@@ -36,7 +36,6 @@ import json
 import logging
 import os
 import queue
-import re
 import threading
 import time
 from pathlib import Path
@@ -55,13 +54,6 @@ from utils.ros_lifecycle import dispose_node
 from plugins.image_input import BadInput, load_image_bytes
 
 log = logging.getLogger(__name__)
-
-# Reject malformed capture identities before they consume inference capacity.
-_CAPTURE_FRAME = re.compile(
-    r"motus\.capture/1\|[A-Za-z][A-Za-z0-9_]{0,47}\|"
-    r"[A-Za-z][A-Za-z0-9_]{0,79}\|[0-9a-f]{32}\|[1-9][0-9]{0,15}\|"
-    r"(host_read|hardware)\|[0-9a-f]{32}"
-)
 
 _LOW_LAT_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -553,10 +545,10 @@ class _VOPNode(Node):
             return self._status()
 
     def _image_cb(self, msg: CompressedImage):
+        from utils.frame_source import is_invalid_capture
+
         header = getattr(msg, "header", None)
-        frame_id = getattr(header, "frame_id", None)
-        if (isinstance(frame_id, str) and frame_id.startswith("motus.capture/1|")
-                and _CAPTURE_FRAME.fullmatch(frame_id) is None):
+        if is_invalid_capture(header):
             return
         now = time.monotonic()
         if now - self._last_inference_time < self._frame_interval:
