@@ -4,7 +4,7 @@ from __future__ import annotations
 import heapq
 import math
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from struct import pack
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -102,33 +102,64 @@ def route_velocity_change(points, x_limit, y_limit, yaw_limit, previous):
     return min(aligned + abs(prior_yaw), fixed) if x_limit[1] > 0. else fixed
 
 
-def route_clearance_cost(points, obstacles, geometry, half_width):
-    """Prefer a measured passage midpoint or clearance from an isolated edge."""
-    if obstacles is None or not len(obstacles.centers):
+@dataclass(frozen=True)
+class ClearanceProfile:
+    """Soft distances to registered occupied squares; all distances saturate at preferred."""
+    minimum: float
+    exit: float
+    low_distance: float
+    low_extent: float
+    exposure: float
+    cost: float
+
+
+def clearance_profile(gaps, axis, distance, preferred):
+    shortfall = np.clip(1. - gaps / preferred, 0., 1.)
+    weights = np.diff(axis)
+    mean = float(np.dot(weights, (shortfall[:-1] + shortfall[1:]) / 2) / weights.sum()
+                 if weights.sum() else shortfall[-1])
+    # Length/time exposed according to the piecewise-linear capped gap at the sampled poses.
+    low = (shortfall[:-1] > 0.) | (shortfall[1:] > 0.)
+    low_distance = float(np.sum(np.diff(distance)[low]))
+    cost = .35 * shortfall.max() + .4 * mean + .25 * shortfall[-1]
+    return ClearanceProfile(float(gaps.min()), float(gaps[-1]), low_distance, float(weights[low].sum()), mean, float(cost))
+
+
+def route_clearance_cost(points, obstacles, geometry, half_width, *, lateral=True, margin=0., preferred=.30,
+                         measured_faces=None, unknown=None):
+    """Map prior on the finite reference, sampled about the actual drive pivot."""
+    layers = obstacles if isinstance(obstacles, PreparedObstacleLayers) else PreparedObstacleLayers(obstacles, ())
+    if not layers.layers and unknown is None:
         return 0.
-    route = np.asarray(points, dtype=float)
-    lengths = np.r_[0., np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))]
-    body_length = max(RESOLUTION, geometry.front + geometry.rear)
-    count = min(16, max(1, math.ceil(lengths[-1] / RESOLUTION)))
-    along = (np.arange(count) + .5) * lengths[-1] / count
-    forward, right = (np.interp(along, lengths, axis) for axis in route.T)
-    (min_f, min_r), (max_f, max_r) = SUPPORTED_REGION
-    inside = (min_f <= forward) & (forward <= max_f) & (min_r <= right) & (right <= max_r)
-    if not inside.any():
+    vertices = np.asarray(points, dtype=float)
+    starts, steps = vertices[:-1], np.diff(vertices, axis=0)
+    lengths = np.linalg.norm(steps, axis=1)
+    valid = lengths > 1e-8
+    if not valid.any():
         return 0.
-    cell_forward, cell_right = obstacles.centers.T
-    df = cell_forward - forward[inside, None]
-    dr = cell_right - right[inside, None]
-    half_cell = RESOLUTION / 2
-    longitudinal = np.maximum(np.maximum(df - geometry.front, -df - geometry.rear) - half_cell, 0.)
-    lateral = np.maximum(np.abs(dr) - half_width - half_cell, 0.)
-    gap = np.hypot(longitudinal, lateral).min(axis=1)
-    left = np.min(np.where((longitudinal == 0.) & (dr < 0.), -dr, np.inf), axis=1)
-    right = np.min(np.where((longitudinal == 0.) & (dr > 0.), dr, np.inf), axis=1)
-    cost = _clearance_shortfall(gap, body_length)
-    passage = np.isfinite(left + right) & (left + right >= 2 * (half_width + half_cell))
-    cost[passage] = np.square((left[passage] - right[passage]) / (left[passage] + right[passage]))
-    return float(cost.mean())
+    lengths, starts, steps = lengths[valid], starts[valid], steps[valid]
+    ends = np.cumsum(lengths)
+    # A map prior can only compare local references. Keep an external goal
+    # from allocating a trajectory proportional to its world distance.
+    window = min(ends[-1], math.hypot(*(np.subtract(SUPPORTED_REGION[1], SUPPORTED_REGION[0]))))
+    axis = np.unique(np.r_[0., ends[ends < window], np.linspace(0., window, max(2, math.ceil(window / RESOLUTION) + 1))])
+    segment = np.searchsorted(ends, axis, side="left").clip(max=len(ends)-1)
+    tangents = steps[segment] / lengths[segment, None]
+    xy = starts[segment] + (axis - (ends-lengths)[segment])[:, None] * tangents
+    yaw = np.zeros(len(axis)) if lateral else np.arctan2(tangents[:, 1], tangents[:, 0])
+    c, s = np.cos(yaw), np.sin(yaw)
+    pf, pr = geometry.pivot
+    xy += np.column_stack((pf*(1-c) + pr*s, pr*(1-c) - pf*s))
+    poses = np.column_stack((xy, yaw))
+    front, rear = geometry.front + margin, geometry.rear + margin
+    gaps = layers.row_clearance(poses, front, rear, half_width, 0., preferred)
+    if unknown is not None:
+        gaps = np.minimum(gaps, unknown.row_clearance(poses, front, rear, half_width, 0., preferred))
+    profile = clearance_profile(gaps, axis, axis, preferred)
+    faces = layers if measured_faces is None else measured_faces
+    center = xy + (front-rear)/2 * np.column_stack((c, s))
+    imbalance = faces.flank_imbalance(center, tangents, yaw, (front+rear)/2, half_width)
+    return profile.cost + float(np.dot(np.diff(axis), (imbalance[1:]+imbalance[:-1])/2) / axis[-1])
 
 
 def _clearance_shortfall(gap, desired):
@@ -487,6 +518,22 @@ class Detour:
     passage_exit: tuple[tuple[float, float], tuple[float, float]] | None = None
     corridor_corner: bool = False
     blocker_exit: tuple[tuple[float, float], tuple[float, float]] | None = None  # rear-clear line in route coordinates
+    exit_face: tuple[tuple[float, float], tuple[float, float]] | None = None  # physical far face in the grid
+
+
+def rear_past_face(face, front, rear, width, error=0.):
+    """Compare the least-advanced corner of the current body with a registered physical face."""
+    if face is None:
+        return True
+    a, b = np.asarray(face)
+    edge = b-a
+    length = math.hypot(*edge)
+    if length <= 1e-8:
+        return False
+    nx, ny = edge[1]/length, -edge[0]/length
+    trailing = min(nx*front, -nx*rear) - abs(ny)*width
+    return trailing > nx*a[0] + ny*a[1] + error
+
 
 
 def passage_ahead(exit_line, origin=(0., 0.)):
@@ -1168,6 +1215,42 @@ _PREPARED_PAIR_BUDGET = 32768
 _CONTACT_EPS = 1e-10
 
 
+class ClearanceSurvey:
+    """The boundary of positively supported cells in one registered exposure."""
+    def __init__(self, observed, view):
+        self.observed, self.view = observed, view
+
+    @cached_property
+    def edges(self):
+        observed, view = self.observed, self.view
+        if view is None or observed is None or not observed.any():
+            return None
+        # A convex footprint centered in observed space reaches an unknown
+        # component at its boundary first. Include an outside row on all four edges.
+        known = np.pad(observed, 1)
+        adjacent = np.pad(known, 1)
+        rows, cols = known.shape
+        boundary = ~known & np.logical_or.reduce([adjacent[r:r+rows, c:c+cols]
+                                                   for r in range(3) for c in range(3)])
+        centers = (np.argwhere(boundary) - (np.asarray(START)+1)) * RESOLUTION
+        return PreparedObstacleLayers(view.squares(ObstacleSquares(centers, 0.)), ())
+
+    def row_clearance(self, poses, front, rear, width, padding, preferred, directional=None):
+        if self.edges is None:
+            return np.zeros(len(poses))
+        axis = np.column_stack((np.cos(poses[:, 2]), np.sin(poses[:, 2])))
+        xy = poses[:, :2] + (front-rear)/2 * axis
+        index = np.rint(self.view.source_points(xy)/RESOLUTION).astype(int) + START
+        inside = ((index >= 0) & (index < self.observed.shape)).all(axis=1)
+        inside[inside] &= self.observed[tuple(index[inside].T)]
+        gaps = np.zeros(len(poses))
+        if inside.any():
+            pad = np.broadcast_to(padding, inside.shape)[inside]
+            extents = tuple(item[inside] for item in directional) if directional is not None else None
+            gaps[inside] = self.edges.row_clearance(poses[inside], front, rear, width, pad, preferred, extents)
+        return gaps
+
+
 class PreparedObstacleLayers:
     """Packed original squares from one registered DWA scene."""
 
@@ -1193,6 +1276,73 @@ class PreparedObstacleLayers:
         self.error = np.asarray([square.alignment_error for square, _ in self.layers])
         self.native_shapes = (np.isfinite(self.error).all() and np.isfinite(sx).all() and np.isfinite(sy).all()
                               and all(square.centers.dtype == np.float64 for square, _ in self.layers))
+
+    def row_clearance(self, poses, front, rear, width, padding, preferred, directional=None):
+        """Minimum certificate at EACH pose, including different nearest cells at later rows."""
+        f, r, yaw = np.asarray(poses, dtype=float).T
+        length, shift = (front + rear) / 2, (front - rear) / 2
+        f, r = f + shift*np.cos(yaw), r + shift*np.sin(yaw)
+        padding = np.broadcast_to(padding, f.shape)
+        result = np.full(len(f), preferred, dtype=float)
+        for square, _ in self.layers:
+            c, s = math.cos(square.yaw), math.sin(square.yaw)
+            cell = RESOLUTION / 2 * (abs(c) + abs(s)) + square.alignment_error
+            radius = math.hypot(length, width) + cell + preferred + padding.max()
+            ox, oy = square.centers.T
+            keep = ((ox >= f.min()-radius) & (ox <= f.max()+radius)
+                    & (oy >= r.min()-radius) & (oy <= r.max()+radius))
+            indices = np.flatnonzero(keep)
+            for start in range(0, len(indices), 256):
+                cols = indices[start:start+256]
+                batch = max(1, _PREPARED_PAIR_BUDGET // len(cols))
+                for i in range(0, len(f), batch):
+                    rows = slice(i, i+batch)
+                    df, dr = ox[cols]-f[rows, None], oy[cols]-r[rows, None]
+                    dx, dy = c*df+s*dr, -s*df+c*dr
+                    a = np.broadcast_to(np.cos(yaw[rows]-square.yaw)[:, None], df.shape).ravel()
+                    b = np.broadcast_to(np.sin(yaw[rows]-square.yaw)[:, None], df.shape).ravel()
+                    gap = self.point_distances(dx.ravel(), dy.ravel(), a, b, b == 0., length,
+                                               RESOLUTION/2, width).reshape(df.shape)
+                    gap -= padding[rows, None] + square.alignment_error
+                    if directional is not None:
+                        ef, er = directional
+                        axis_gap = np.hypot(np.maximum(0., abs(df)-ef[rows, None]-cell),
+                                            np.maximum(0., abs(dr)-er[rows, None]-cell))
+                        np.maximum(gap, axis_gap, out=gap)
+                    result[rows] = np.minimum(result[rows], gap.min(axis=1))
+        return result
+
+    def flank_imbalance(self, centers, tangents, yaw, length, width):
+        """Intersect registered squares with the same cross-section through each body center."""
+        normal = np.column_stack((-tangents[:, 1], tangents[:, 0]))
+        axis = np.column_stack((np.cos(yaw), np.sin(yaw)))
+        body = length * abs((axis*normal).sum(axis=1)) + width * abs((axis*tangents).sum(axis=1))
+        left = np.full(len(body), np.inf)
+        right = left.copy()
+        for square, _ in self.layers:
+            c, s = math.cos(square.yaw), math.sin(square.yaw)
+            # Clip a line in its own normal coordinate to both slabs of each source square.
+            for start in range(0, len(square.centers), max(1, _PREPARED_PAIR_BUDGET // len(body))):
+                points = square.centers[start:start+max(1, _PREPARED_PAIR_BUDGET // len(body))]
+                df, dr = points[:, 0]-centers[:, 0, None], points[:, 1]-centers[:, 1, None]
+                lo, hi = np.full(df.shape, -np.inf), np.full(df.shape, np.inf)
+                for x, y in ((c, s), (-s, c)):
+                    delta = x*df+y*dr
+                    direction = (normal[:, 0]*x+normal[:, 1]*y)[:, None]
+                    parallel = abs(direction) < 1e-12
+                    half = RESOLUTION/2
+                    den = np.where(parallel, 1., direction)
+                    a, b = (delta-half)/den, (delta+half)/den
+                    lo = np.maximum(lo, np.where(parallel, -np.inf, np.minimum(a,b)))
+                    hi = np.minimum(hi, np.where(parallel, np.where(abs(delta)<=half, np.inf, -np.inf), np.maximum(a,b)))
+                valid = lo <= hi
+                left = np.minimum(left, np.where(valid & (hi < 0.), -hi-square.alignment_error, np.inf).min(axis=1))
+                right = np.minimum(right, np.where(valid & (lo > 0.), lo-square.alignment_error, np.inf).min(axis=1))
+        paired = np.isfinite(left + right)
+        result = np.zeros(len(body))
+        result[paired] = np.minimum(1., ((left[paired]-right[paired]) /
+                                    np.maximum(RESOLUTION, left[paired]+right[paired]-2*body[paired]))**2)
+        return result
 
     def axis_clearance(self, f, r, extent_f, extent_r, first_hit):
         """Prove separation using grid-axis bounds, including each source's cell size and registration."""
@@ -1492,7 +1642,10 @@ def _measured_passage_cost(occupied, half_width):
     opening = ((left >= 0) & (right < len(cols))
                & ((right - left - 1) * RESOLUTION >= 2 * half_width - 1e-9))
     midline_error = abs(cols - (left + right) / 2) * RESOLUTION
-    return opening, np.where(opening, 8. * np.square(midline_error / half_width), 0.)
+    residual = (right-left-1)*RESOLUTION/2 - half_width
+    # A tight measured slot rewards its midpoint without adding a hard clearance threshold.
+    scale = np.clip(residual, RESOLUTION, half_width)
+    return opening, np.where(opening, 8. * np.square(midline_error / scale), 0.)
 
 
 def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, body_half_width, start, target, allow_lateral):
@@ -1790,8 +1943,16 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         if search_status is not None:
             search_status["complete"] = False
         return None
+    face = None
+    if blocker_exit is not None:
+        a, b = np.asarray(blocker_exit)
+        edge = (b-a)/np.linalg.norm(b-a)
+        # The reference line already includes a turn-independent rear reserve.
+        # Recover the observed physical face in grid coordinates once at creation.
+        shift = np.asarray(geometry.pivot) - np.array((edge[1], -edge[0]))*math.hypot(geometry.rear, half_width)
+        face = tuple(a+shift), tuple(b+shift)
     return Detour(None, points, geometry, reachable_prefix=reachable_prefix, topology=topology,
-                  blocker_exit=blocker_exit)
+                  blocker_exit=blocker_exit, exit_face=face)
 
 
 def opening_route(frame, occupied, geometry, half_width, plane, target, allow_detour=False, travel_limits=None,
@@ -1834,8 +1995,9 @@ def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, all
             if travel_limits is None:
                 return math.hypot(*midpoint) + math.dist(midpoint, target)
             route = (0., 0.), midpoint, target
-            return (route_velocity_change(route, *travel_limits, previous)
-                    + route_clearance_cost(route, cells, geometry, half_width))
+            change = route_velocity_change(route, *travel_limits, previous)
+            return (.25*(1.-1./(1.+change))
+                    + 4.*route_clearance_cost(route, cells, geometry, half_width, lateral=any(travel_limits[1])))
 
         gaps.sort(key=opening_cost)
     else:
@@ -1901,7 +2063,9 @@ def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, all
                        for forward in np.arange(0., end + 1e-9, RESOLUTION))
         exit_line = ((points[-1][0], lo), (points[-1][0], hi))
         if on_route_side(points, side_constraint):
-            yield Detour(None, points, geometry, passage_exit=exit_line)
+            jambs = band & (np.isclose(RIGHT, lo) | np.isclose(RIGHT, hi))
+            far = float(FORWARD[jambs].max()) + RESOLUTION/2
+            yield Detour(None, points, geometry, passage_exit=exit_line, exit_face=((far, lo), (far, hi)))
     return None
 
 
@@ -1927,8 +2091,7 @@ def extend_passage(opening, grid, half_width, target, stop, *, finish_offset=Fal
         return opening
     exit_points = tuple((float(FORWARD[cell]), float(RIGHT[cell])) for cell in path[1:])
     points = opening.points + exit_points
-    return Detour(None, points, geometry, passage_exit=opening.passage_exit,
-                  corridor_corner=has_corridor_corner(points, half_width))
+    return replace(opening, points=points, corridor_corner=has_corridor_corner(points, half_width))
 
 
 def _turnable_endpoints(cells, occupied, geometry, half_width):

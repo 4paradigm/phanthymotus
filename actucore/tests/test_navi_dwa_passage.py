@@ -465,3 +465,54 @@ def test_survey_uncertainty_requires_evidence_past_the_finite_endpoint():
     assert policy._surveyed_repair_branch(points, (0., 0.), .20, free, local_path.GridTransform())
     assert not policy._surveyed_repair_branch(points, (0., 0.), .20, free,
                                                local_path.GridTransform(shift_error=.010))
+
+
+def test_registered_oblique_rails_measure_full_body_and_route_normal_offset():
+    from plugins.navi import dwa, motion
+    theta = np.deg2rad(35.)
+    tangent = np.array((np.cos(theta), np.sin(theta)))
+    normal = np.array((-tangent[1], tangent[0]))
+    center = np.array((1.30, .30))
+    along = np.arange(-.60, .61, .05)
+    points = np.concatenate([center+along[:,None]*tangent+sign*.33*normal for sign in (-1., 1.)])
+    rails = local_path.ObstacleSquares(points, theta, .004)
+    spec = motion.FootprintSpec(.50, .50, .18, .02)
+    layers = local_path.PreparedObstacleLayers((), rails)
+    poses = np.asarray([(*center, 0.), (*center, theta)])
+    gaps = layers.row_clearance(poses, .52, .52, .20, 0., dwa.PREFERRED_CLEARANCE_M)
+    assert gaps[0] <= 0. and gaps[1] == pytest.approx(.33 - .025 - .004 - .20)
+    geom = local_path.Geometry(None, None, np.eye(4), spec.front, spec.rear, None)
+    def cost(offset, lateral):
+        route = [center+d*tangent+offset*normal for d in (-.40,.40)]
+        return local_path.route_clearance_cost(route, layers, geom, .20, margin=.02, lateral=lateral)
+    assert cost(0., False) < cost(.04, False)
+    assert cost(0., False) < cost(0., True)
+
+
+def test_observed_shoulders_limit_quality_when_walls_or_floor_disappear():
+    from plugins.navi import dwa
+    from test_navi_dwa import _geometry
+    f, r = local_path.FORWARD, local_path.RIGHT
+    route = ((.1, 0.), (1.45, 0.))
+    cell = (f >= .6) & (f <= 1.1) & np.isclose(r, .40)
+    def quality(occupied, supported):
+        survey = local_path.ClearanceSurvey(supported, local_path.GridTransform())
+        return local_path.route_clearance_cost(route, occupied, _geometry(), .26, unknown=survey)
+    observed = np.ones_like(cell)
+    empty = np.zeros_like(cell)
+    assert quality(empty, observed) < quality(cell, observed)
+    assert quality(empty, ~cell) >= quality(cell, observed) - 1e-12
+    assert quality(empty, empty) >= quality(empty, ~cell)
+
+
+def test_registered_exit_requires_the_trailing_corner_beyond_the_physical_face():
+    # The camera/body origin is already past the face. Slanted faces also
+    # include half width in the rear support, and registration error is spent once.
+    axis = np.array((.8, .6))
+    normal = np.array((-.6,.8))
+    rear = .52*.8 + .20*.6
+    def face(distance):
+        return (-axis*distance-normal, -axis*distance+normal)
+    assert not local_path.rear_past_face(face(rear-.01), .22,.52,.20)
+    assert not local_path.rear_past_face(face(rear+.01), .22,.52,.20,.02)
+    assert local_path.rear_past_face(face(rear+.03), .22,.52,.20,.02)

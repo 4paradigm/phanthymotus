@@ -1476,3 +1476,72 @@ def test_finite_pursuit_and_recovery_share_only_stopped_physics(blocked):
     budget.time_left = lambda: 0.
     assert _run(((0., 0.), (1.5, 0.)), diagnostics=second, **options) is None
     assert second["reason"] == "search_deadline"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_longer_wider_reference_gets_a_checked_entry_in_positive_short_window(reverse):
+    f, r = local_path.FORWARD, local_path.RIGHT
+    wall = (f >= .55) & (f <= 1.40) & np.isclose(r, .40)
+    routes = [((0., 0.), (1.95, 0.)), ((0., 0.), (.50, -.20), (1.45, -.20), (1.95, 0.))]
+    if reverse:
+        routes.reverse()
+    seen = []
+    def visible(command, *args):
+        seen.append(command)
+        return dwa.CandidateCheck(True)
+    budget = dwa.CandidateBudget(64, time_left=lambda: .05, early_return_s=.1)
+    choice = _run(routes[0], grid=(~wall, wall), lateral=True, alternate_routes=routes[1:],
+                  candidate_budget=budget, validate_candidate=visible)
+    assert choice is not None and choice.trace.stopped and choice.check.accepted
+    assert routes[choice.reference_index][1][1] < 0.
+    assert choice.command[1] > 0. or choice.command[2] > 0.
+    assert choice.command in seen and (.1, 0., 0.) in seen
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_finite_route_checks_separating_translation_from_a_shared_wall(side):
+    wall = np.isclose(local_path.RIGHT, side * .35)
+    diag = {}
+    choice = _run(((0., 0.), (1.95, 0.)), grid=(~wall, wall), lateral=True,
+                  measured=(.2, 0., 0.), previous=(.2, 0., 0.), yaw_limits=(0., 0.),
+                  follow_published=True, candidate_budget=dwa.CandidateBudget(8), diagnostics=diag)
+    assert choice and choice.check.accepted and choice.trace.stopped and choice.progress > .1
+    assert choice.command[1] * side > 0.
+    assert choice.route_recovery and abs(choice.trace.body_poses[-1][1]) > .05
+    assert diag['physical_evaluations'] <= 8
+
+
+def test_profile_keeps_each_rows_nearest_square_and_directional_stop_allowance():
+    from plugins.navi import motion
+    near = local_path.ObstacleSquares(np.array([(0.,.245), (1.,.40), *((10.+i,9.) for i in range(40))]), 0.)
+    late = local_path.ObstacleSquares(np.array([[2., .475]]), np.pi/4, .01)
+    poses = np.array([(0.,0.,0.), (1.,0.,0.), (2.,0.,0.)])
+    prepared = local_path.PreparedObstacleLayers(near, late)
+    gaps = prepared.row_clearance(poses, .2, .2, .2, 0., .30)
+    assert gaps == pytest.approx([.02, .175, .475-.2-.025*np.sqrt(2)-.01])
+    zero = (0., 0., 0.)
+    trace = motion.predict_motion(zero, zero, (.5,0.,0.), hold_s=1.2, latency_s=.7,
+                                  acceleration=(1.,1.,1.), braking=(.5,.5,.5), geometry=_geometry(), mode="body")
+    square = local_path.ObstacleSquares(np.array([[trace.body_poses[-1][0],.35]]), 0.)
+    spec = motion.FootprintSpec(.2,.2,.2,0.)
+    proof = motion.evaluate_motion(trace, footprint=spec, occupied=(), remembered=square, supported_region=None,
+                                  original_goal=None, stop_distance_m=0.)
+    result = motion.stopping_clearance_profile(trace, spec, local_path.PreparedObstacleLayers((), square), .30)
+    assert proof.accepted and result.minimum == pytest.approx(proof.min_clearance_m)
+    assert 0. < result.low_distance <= trace.body_travel_m + 1e-9
+
+
+def test_lattice_uses_a_checked_separating_direction_before_spending_short_budget():
+    wall = np.isclose(local_path.RIGHT, .35)
+    options = dict(grid=(~wall, wall), lateral=True, measured=(.2,0.,0.), previous=(.2,0.,0.),
+                   yaw_limits=(0.,0.), x_limit=(0.,.35))
+    seen = []
+    def guard(cmd, *args):
+        seen.append(cmd)
+        return dwa.CandidateCheck(True)
+    diag = {}
+    choice = _run(((0.,0.), (1.95,0.)), **options, diagnostics=diag, validate_candidate=guard,
+                  candidate_budget=dwa.CandidateBudget(5, time_left=lambda: .03))
+    assert choice and choice.command[1] > 0. and choice.progress >= .15
+    assert choice.command in seen and (.2,0.,0.) in seen
+    assert (1,0) in diag["covered_directions"] and not diag["uncovered_directions"]

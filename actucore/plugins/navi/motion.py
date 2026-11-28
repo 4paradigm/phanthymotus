@@ -476,6 +476,34 @@ def _directional_extents(trace, intervals, physical, length, width, c, s):
             physical + length * abs(s) + width * abs(c) + _endpoint_allowance(interval_r))
 
 
+def stopping_clearance_profile(trace, footprint, layers, preferred, survey=None):
+    """Score the exact held and braking poses with the same uncertainty as their physical proof."""
+    poses = np.asarray(trace.camera_poses if trace.mode == "camera_approx" else trace.body_poses)
+    front, rear, width, radius = footprint.envelope(trace)
+    physical, intervals, padding = _sample_allowance(trace, radius)
+    yaw = poses[:, 2]
+    extents = _directional_extents(trace, intervals, physical, (front+rear)/2, width, np.cos(yaw), np.sin(yaw))
+    gaps = layers.row_clearance(poses, front, rear, width, padding, preferred, extents)
+    if survey is not None:
+        # A gap in occupied returns is only a measured clearance up to the edge of observed support.
+        known = survey.row_clearance(poses, front, rear, width, padding, preferred, extents)
+        gaps = np.minimum(gaps, np.maximum(0., known))
+    times = np.asarray(trace.times)
+    end = trace.moving_count - 1
+    distance = np.r_[0., np.cumsum(np.linalg.norm(np.diff(np.asarray(trace.body_poses)[:, :2], axis=0), axis=1))]
+    profile = local_path.clearance_profile(gaps, times, distance, preferred)
+    held = local_path.clearance_profile(gaps[:end+1], times[:end+1], distance[:end+1], preferred)
+    # Compare every tail over one common window. After the certified stop its
+    # final gap only contributes a constant cost, with no extra predicted motion.
+    shortfall = np.clip(1.-gaps[end:]/preferred, 0., 1.)
+    tail_time = times[-1]-times[end]
+    tail = (np.dot(np.diff(times[end:]), (shortfall[1:]+shortfall[:-1])/2)
+            + (_BRAKE_BUDGET_S-tail_time)*shortfall[-1]) / _BRAKE_BUDGET_S
+    cost = (.25 * (1.-profile.minimum/preferred) + .25*held.exposure
+            + .25*tail + .25*shortfall[-1])
+    return replace(profile, cost=float(cost))
+
+
 def evaluate_motion(trace, *, footprint, occupied, remembered, supported_region,
                     original_goal, stop_distance_m, terminal_boundary=None, prepared_layers=None,
                     cull_obstacles=False):

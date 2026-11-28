@@ -1337,3 +1337,97 @@ def test_first_view_of_eight_centimetre_top_blocks_only_its_sweep(shift, blocked
         assert state.dwa_trace["rejected"]["footprint_collision"] > 0
     else:
         assert decision.dwa_acceptance and decision.values[0] > 0.
+
+
+def test_finite_controller_crosses_unique_gate_until_asymmetric_rear_clears():
+    # A single surveyed slot has 0.65 m between faces for the padded 0.56 m chassis.
+    rails = [(x, side*.35) for x in np.arange(.45, .96, .05) for side in (-1, 1)]
+    jambs = [(.70, y) for y in np.arange(-1.4, 1.41, .05) if abs(y) >= .36]
+    world = np.asarray(rails+jambs)
+    geometry = local_path.Geometry(None, None, np.eye(4), .20, .48, None, rotation_center=(.04, 0.))
+    spec = motion.FootprintSpec(.20, .48, .26, .02)
+    position = speed = 0.
+    previous = (0., 0., 0.)
+    far_face = .975
+    crossed_front = False
+    for tick in range(80):
+        cells = world - (position, 0.)
+        rail = local_path.ObstacleSquares(cells, 0.)
+        occupied = np.zeros(local_path.SHAPE, dtype=bool)
+        ids = np.rint(cells/local_path.RESOLUTION).astype(int) + local_path.START
+        inside = ((ids >= 0) & (ids < local_path.SHAPE)).all(axis=1)
+        occupied[tuple(ids[inside].T)] = True
+        choice = dwa.select(route=((0.,0.),(2.5-position,0.)), grid=(~occupied,occupied), geometry=geometry,
+                            footprint=spec, occupied=rail, measured=(speed,0.,0.), previous=previous,
+                            x_limit=(0.,.45), y_limit=(-.2,.2), yaw_limit=(0.,0.), floors=(.08,.08,0.,0.),
+                            target=(3.-position,0.), horizon=1., follow_published=True, max_candidates=8)
+        assert choice and choice.check.accepted and choice.trace.stopped and choice.command[1:] == (0.,0.)
+        assert choice.clearance > 0.
+        desired = choice.command[0]
+        rate = .5 if desired >= speed else .45
+        dt = .20
+        ramp = min(dt, abs(desired-speed)/rate)
+        after = speed + np.sign(desired-speed)*rate*ramp
+        position += (speed+after)/2*ramp + desired*(dt-ramp)
+        speed, previous = after, choice.command
+        crossed_front |= position + spec.front >= far_face and position - spec.rear < far_face
+        if position - spec.rear - spec.clearance_margin_m > far_face:
+            break
+    assert crossed_front and position - spec.rear - spec.clearance_margin_m > far_face
+
+
+def test_finite_return_turn_waits_for_asymmetric_rear_to_clear_registered_post():
+    geometry = local_path.Geometry(None, None, np.eye(4), .10, .60, None, rotation_center=(.08, 0.))
+    spec = motion.FootprintSpec(.10, .60, .18, .02)
+    empty = np.zeros(local_path.SHAPE, dtype=bool)
+    def check(route, past, limits):
+        obstacle = local_path.ObstacleSquares(np.array([[-.48-past, .40]]), .24, .008)
+        return dwa.select(route=route, grid=(~empty, empty), geometry=geometry, footprint=spec,
+                          occupied=(), remembered=(obstacle,), measured=(0., 0., 0.), previous=(0., 0., 0.),
+                          x_limit=(0., limits[0]), y_limit=(0.,0.), yaw_limit=(0., limits[1]),
+                          floors=(.08, 0., .8, .04), horizon=1.2, follow_published=True, max_candidates=16)
+    assert check(((0., 0.), (0., -.8)), 0., (0., .8)) is None
+    continuation = check(((0., 0.), (.90, 0.)), 0., (.35, 0.))
+    assert continuation and continuation.progress > .15 and continuation.trace.stopped
+    # Re-register after a measured straight displacement, keeping the original world post.
+    turn = check(((0., 0.), (0., -.8)), .55, (0., .8))
+    assert turn and turn.command == (0., 0., .8) and turn.route_recovery and turn.check.accepted
+
+
+def test_differential_chassis_aligns_and_crosses_oblique_slot_through_its_rear():
+    theta = math.radians(35.)
+    axis = np.array((math.cos(theta), math.sin(theta)))
+    normal = np.array((-axis[1], axis[0]))
+    world = np.asarray([x*axis + y*normal for x in np.arange(1.4,2.01,.05) for y in (-.33,.33)]
+                       + [1.55*axis + y*normal for y in np.arange(-1.5,1.51,.05) if abs(y)>.36])
+    geometry = local_path.Geometry(None, None, np.eye(4), .25, .51, None)
+    spec = motion.FootprintSpec(.25,.51,.18,.02)
+    empty = np.zeros(local_path.SHAPE, dtype=bool)
+    position, yaw = np.zeros(2), 0.
+    previous = (0.,0.,0.)
+    speed = turn = 0.
+    for _ in range(140):
+        c, s = math.cos(yaw), math.sin(yaw)
+        rotation = np.array(((c,-s),(s,c)))
+        rails = local_path.ObstacleSquares((world-position)@rotation, theta-yaw)
+        route = tuple(map(tuple, (np.array([(0.,0.),3.1*axis])-position)@rotation))
+        command = dwa.select(route=route, geometry=geometry, grid=(~empty,empty), footprint=spec, occupied=rails,
+                             measured=(speed,0.,turn), previous=previous, x_limit=(0.,.35), y_limit=(0.,0.),
+                             yaw_limit=(-.8,.8), floors=(.05,0.,.15,.04), target=tuple((3.4*axis-position)@rotation),
+                             horizon=.9, follow_published=True, max_candidates=16)
+        assert command and command.check.accepted and command.trace.stopped
+        assert command.clearance > 0. and command.command[1] == 0.
+        previous = command.command
+        for _ in range(20):
+            dv = np.clip(previous[0]-speed, -.0045, .005)
+            dw = np.clip(previous[2]-turn, -.01, .01)
+            dyaw = -(turn+dw/2)*.01
+            position += (speed+dv/2)*.01*np.array((math.cos(yaw+dyaw/2), math.sin(yaw+dyaw/2)))
+            speed, turn, yaw = speed+dv, turn+dw, yaw+dyaw
+        if 1.4 <= position@axis <= 2.:
+            assert abs(yaw-theta) < .12 and abs(position@normal) < .06
+        # Compare the least-advanced padded corner to the actual far rail face.
+        support = (.51+.02)*math.cos(yaw-theta) + (.18+.02)*abs(math.sin(yaw-theta))
+        if position@axis - support > 2.025:
+            break
+    assert position@axis - support > 2.025

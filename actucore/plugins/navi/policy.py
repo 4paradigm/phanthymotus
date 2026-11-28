@@ -1074,6 +1074,7 @@ class DwaAcceptance:
     repair_parent: tuple | None = None
     repair_side: float = 0.
     repair_evidence: tuple = ()
+    exit_face: tuple | None = None
 
     @property
     def target_observed(self):
@@ -1878,7 +1879,8 @@ def step(*, detections, depth, target_observation: TargetObservation | None, odo
                 corridor_corner=(isinstance(proposal, DwaProposal) and proposal.reference.corridor_corner),
                 locks_detour=(isinstance(proposal, DwaProposal) and proposal.branch in ("route", "reachable_prefix")
                               and not trace.get("unlocked_detour")),
-                blocker_exit=proposal.reference.blocker_exit if isinstance(proposal, DwaProposal) else None)
+                blocker_exit=proposal.reference.blocker_exit if isinstance(proposal, DwaProposal) else None,
+                exit_face=proposal.reference.exit_face if isinstance(proposal, DwaProposal) else None)
             trace.update(controller_used="dwa", accepted_twist=proposal.command, fallback_reason=None)
         else:
             if state.dwa_selected:
@@ -4459,8 +4461,16 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         measured = inputs.measured_target
         spacing = config.stop_distance_m
         preferred_spacing = spacing + config.stop_tolerance_m
+    known, survey_view = _clearance_survey(scan, config, geometry, state, inputs.checked_ms, inputs.pose,
+                                          inputs.measured, inputs.previous)
+    if survey_view is not None:
+        exposure_ms = _rolling_origin(scan, scan.views[-1], geometry)[0]
+        if not 0 <= inputs.checked_ms-exposure_ms < config.depth_age_limit_ms:
+            survey_view = None
+    faces = () if survey_view is None else (survey_view.squares(scan.views[-1][3]),)
     proposed = dwa.select(
         route=route.points, grid=grid, geometry=geometry, footprint=inputs.footprint,
+        clearance_evidence=(known, survey_view, faces),
         occupied=inputs.observed, remembered=inputs.remembered, supported_region=local_path.SUPPORTED_REGION,
         latency_s=(inputs.deadline_ms - inputs.checked_ms) / 1000,
         measured=inputs.measured, previous=inputs.previous, x_limit=(0., max(0., limit_x)),
@@ -4654,6 +4664,31 @@ def _remaining_corner(points):
     return (*[s.start for s in segments[index:]], points[-1])
 
 
+def _clearance_survey(scan, config, geometry, state, now, current, measured, previous):
+    """Identify observed support at its own exposure and bound its current registration."""
+    if not scan.views:
+        return None, None
+    latest = scan.views[-1]
+    observed = latest[2] | latest[3]
+    if len(latest) > 7 and latest[7] is not None:
+        observed &= ~latest[7]
+    stamp, origin = _rolling_origin(scan, latest, geometry)
+    if origin is None or origin.stamp_ms != stamp:
+        origin = dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
+    survey_view = None
+    if (origin is not None and origin.stamp_ms == stamp and current is not None and stamp <= current.stamp_ms
+            and 0 <= now - current.stamp_ms < config.max_feedback_gap_ms):
+        # Use the measured control pose as returned. Reserve motion over its
+        # uncovered tail even when the latest velocity sample was stationary.
+        envelope = config.gap_speed_bounds or (config.vx_max, config.vy_max, config.wz_max)
+        try:
+            survey_view = dwa_registration(origin, current, stamp, now, geometry, (measured, previous, envelope),
+                                           reference=dwa_pose_reference(scan, state.dwa_odom))
+        except DwaFrameMismatch:
+            pass
+    return observed, survey_view
+
+
 def _surveyed_repair_branch(points, pivot, half_width, observed, view):
     """Check coverage across this finite corridor in the current exposure."""
     if view is None:
@@ -4691,26 +4726,9 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
     free, occupied = grid = scan.grid()
     keep = _keepout_m(config)
     target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
-    latest = scan.views[-1]
-    observed = latest[2] | latest[3]
-    if len(latest) > 7 and latest[7] is not None:
-        observed &= ~latest[7]
-    now = depth["control_ms"]
-    stamp, origin = _rolling_origin(scan, latest, geometry)
-    current = dwa_grid_pose(scan, geometry, now, state.dwa_odom)
-    if origin is None or origin.stamp_ms != stamp:
-        origin = dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
-    survey_view = None
-    if (origin is not None and origin.stamp_ms == stamp and current is not None and stamp <= current.stamp_ms
-            and 0 <= now - current.stamp_ms < config.max_feedback_gap_ms):
-        # Use the measured control pose as returned. Reserve motion over its
-        # uncovered tail even when the latest velocity sample was stationary.
-        envelope = config.gap_speed_bounds or (config.vx_max, config.vy_max, config.wz_max)
-        try:
-            survey_view = dwa_registration(origin, current, stamp, now, geometry, (scan.motion, state.commanded, envelope),
-                                           reference=dwa_pose_reference(scan, state.dwa_odom))
-        except DwaFrameMismatch:
-            pass
+    current = dwa_grid_pose(scan, geometry, depth["control_ms"], state.dwa_odom)
+    observed, survey_view = _clearance_survey(scan, config, geometry, state, depth["control_ms"], current,
+                                              scan.motion, state.commanded)
     shadow = scan.occlusion(geometry) if scan.receipt_only and not config.use_lateral else None
     side = constraint[-1]
     retained_exit = route.passage_exit if side == commitment.side else None
@@ -4790,7 +4808,8 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
         ref = replace(plan, points=points[:visible], preview=points if visible < len(points) else (),
                       passage_exit=retained_exit or plan.passage_exit,
                       corridor_corner=plan.corridor_corner or side == commitment.side and route.corridor_corner,
-                      blocker_exit=original_blocker or plan.blocker_exit)
+                      blocker_exit=original_blocker or plan.blocker_exit,
+                      exit_face=(route.exit_face if side == commitment.side and route.exit_face else plan.exit_face))
         before = len(state.dwa_trace["attempts"])
         proposal = _dwa_detour(depth, config, state, ref, distance, bearing, branch="reachable_prefix",
                                recovery=True, follow_published=True, shadow=shadow, side_constraint=constraint)
@@ -4902,13 +4921,18 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
                  if previous.passage_exit is not None else None)
     blocker_exit = (tuple(map(tuple, transform.points(previous.blocker_exit)))
                     if previous.blocker_exit is not None else None)
+    face = tuple(map(tuple, transform.points(previous.exit_face))) if previous.exit_face is not None else None
+    width = guard.footprint.half_width + guard.footprint.clearance_margin_m
+    error = transform.error(max(math.hypot(*p) for p in previous.exit_face)) if face is not None else 0.
+    rear_clear = local_path.rear_past_face(face, geometry.front + guard.footprint.clearance_margin_m,
+                                          geometry.rear + guard.footprint.clearance_margin_m, width, error)
     # In single-view mode the obstacle can leave the front camera before
     # the chassis clears it. Pursue the route using a fresh sweep.
-    if config.use_obstacle_history and not foreground and not local_path.passage_ahead(exit_line):
+    if rear_clear and config.use_obstacle_history and not foreground and not local_path.passage_ahead(exit_line):
         return None
     route = Detour(None, tuple(map(tuple, transform.points(previous.route_points))), geometry,
                    passage_exit=exit_line, corridor_corner=previous.corridor_corner,
-                   blocker_exit=blocker_exit)
+                   blocker_exit=blocker_exit, exit_face=face)
     remaining = dwa.remaining_route_length(route.points)
     camera_detour = (geometry.camera_approx and not config.use_obstacle_history
                      and previous is state.committed_route)
@@ -4919,14 +4943,14 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         clear_tail = (remaining <= 3 * local_path.RESOLUTION and distance is not None and bearing is not None
                       and track is not None and track.observed
                       and _target_corridor_clear(depth, config, scan, distance, bearing))
-        if (at_end or clear_tail) and not local_path.passage_ahead(blocker_exit):
+        if rear_clear and (at_end or clear_tail) and not local_path.passage_ahead(blocker_exit):
             state.committed_route = state.published_dwa_route = None
             return None
     # An opening guides the straight handoff only if the centerline crosses it.
     # The live corridor check below still covers the full chassis width.
     crossing_straight = (local_path.passage_ahead(exit_line)
                          and min(right for _, right in exit_line) <= 0. <= max(right for _, right in exit_line))
-    if (camera_detour
+    if (camera_detour and rear_clear
             and not corner_only and not route.corridor_corner and not crossing_straight
             and not local_path.passage_ahead(blocker_exit)
             and (may_yield or blocker_exit is not None or (config.use_lateral and exit_line is not None))):
@@ -4975,7 +4999,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
                                        side_constraint=constraint)
             else:
                 proposal = replace(proposal, guard=replace(proposal.guard, repair_constraint=constraint))
-    if (proposal is None and locked and not local_path.passage_ahead(blocker_exit)
+    if (proposal is None and locked and rear_clear and not local_path.passage_ahead(blocker_exit)
             and remaining <= 5 * local_path.RESOLUTION
             and distance is not None and bearing is not None and track is not None and track.observed
             and state.dwa_trace.get("rejected", {}).keys() == {"insufficient_room"}
@@ -5048,8 +5072,9 @@ def _route_travel_limits(config):
 def _route_rank(plan, target, config, previous, cells):
     change = local_path.route_velocity_change(plan.points, *_route_travel_limits(config), previous)
     residual = math.dist(plan.points[-1], local_path.horizontal_target_in_grid(plan.geometry, *target))
-    clearance = local_path.route_clearance_cost(plan.points, cells, plan.geometry, _keepout_m(config))
-    return change + clearance, max(0., residual - config.stop_distance_m)
+    clearance = local_path.route_clearance_cost(plan.points, cells, plan.geometry, _keepout_m(config),
+                                               lateral=config.use_lateral)
+    return .25*(1. - 1./(1.+change)) + 4.*clearance, max(0., residual - config.stop_distance_m)
 
 
 def _dwa_route_reference(plan, visible, target, stop, tolerance):
@@ -5061,7 +5086,8 @@ def _dwa_route_reference(plan, visible, target, stop, tolerance):
                 and stop - 1e-9 <= residual <= stop + max(tolerance, local_path.RESOLUTION) + 1e-9)
     ref = Detour(None, points[:visible], plan.geometry, points if visible < len(points) else (),
                  reachable_prefix=not complete, topology=topology, passage_exit=plan.passage_exit,
-                 corridor_corner=plan.corridor_corner and visible == len(points), blocker_exit=plan.blocker_exit)
+                 corridor_corner=plan.corridor_corner and visible == len(points), blocker_exit=plan.blocker_exit,
+                 exit_face=plan.exit_face)
     return ("route" if complete else "reachable_prefix"), ref
 
 
@@ -5133,6 +5159,8 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                 if proposal is not None:
                     return _use_dwa(state, proposal, math.copysign(1., detour_opening.points[-1][1]))
 
+    guidance_candidate = None
+    guidance_memory = None
     if dwa_only and target is not None and depth.get("ground") is not None:
         previous = ()
         origin = scan.pose[:2]
@@ -5160,13 +5188,9 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                 # target even when the local topology ends before standoff.
                 branch, ref = _dwa_route_reference(
                     guidance, visible, target, config.stop_distance_m, config.stop_tolerance_m)
-                proposal = _dwa_detour(depth, config, state, ref, target_distance, target_bearing,
-                                       branch=branch, shadow=shadow, recovery=True, guidance=True)
-                if proposal is not None:
-                    state.dwa_guidance = DwaGuidance(
-                        scan.motion_frame, state.goal_anchor,
-                        tuple(PathLeg.world_point(scan.pose, point) for point in points), origin)
-                    return _use_dwa(state, proposal, math.copysign(1., ref.points[-1][1]))
+                guidance_candidate = branch, ref
+                guidance_memory = DwaGuidance(scan.motion_frame, state.goal_anchor,
+                                              tuple(PathLeg.world_point(scan.pose, p) for p in points), origin)
 
     def routes():
         if opening is not None:
@@ -5224,6 +5248,9 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
             # offset opening is an extra hypothesis for complete DWA checks.
             dwa_candidates += ((detour_opening, True, "route"),)
         groups = {"route": [], "reachable_prefix": [], "prefix": []}
+        if guidance_candidate is not None:
+            branch, ref = guidance_candidate
+            groups[branch].append(ref)
         for plan, require_observed, branch in dwa_candidates:
             visible, preview = visible_plan(plan)
             # Keep the observed-evidence rules on the bounded reference. The
@@ -5236,7 +5263,8 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                         plan, visible, target, config.stop_distance_m, config.stop_tolerance_m)
                 else:
                     ref = Detour(None, plan.points[:visible], geometry, plan.points if visible < len(plan.points) else ())
-                groups[branch].append(ref)
+                if all(other.points != ref.points for other in groups[branch]):
+                    groups[branch].append(ref)
         for branch, references in groups.items():
             if not references:
                 continue
@@ -5247,6 +5275,8 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                 recovery=dwa_only, alternates=references[1:],
                 guidance=branch != "prefix" and not (config.use_lateral and config.vy_max))
             if proposal is not None:
+                if guidance_candidate is not None and proposal.reference is guidance_candidate[1]:
+                    state.dwa_guidance = guidance_memory
                 side = math.copysign(1., proposal.reference.points[-1][1])
                 return _use_dwa(state, proposal, side)
         if dwa_only:
@@ -5538,15 +5568,19 @@ class CameraPassage:
             turn = min(turn, yaw_rate * delta / 1000 + .025)
         pivot = geometry.pivot[0]
         exit_line = source.passage_exit
-        points = local_path.register_passage_route(source.points + (exit_line or ()), earlier, occupied,
+        # This registrar accepts pivot-relative route points. The measured face is in grid coordinates.
+        face = tuple((f-pivot,r) for f,r in source.exit_face) if source.exit_face else ()
+        points = local_path.register_passage_route(source.points + (exit_line or ()) + face, earlier, occupied,
                                                    travel, turn, pivot=pivot)
         if points is None:
             if keyframe is not None:
                 return replace(self, keyframe=None).register(config, geometry, occupied, capture_ms,
                                                               previous=previous, residual=residual)
             return None
-        return Detour(None, points[:-2] if exit_line else points, geometry,
-                      passage_exit=points[-2:] if exit_line else None, corridor_corner=source.corridor_corner)
+        registered_face = tuple((f+pivot,r) for f,r in points[-2:]) if face else None
+        count = len(source.points)
+        return replace(source, points=points[:count], geometry=geometry, exit_face=registered_face,
+                       passage_exit=points[count:count+2] if exit_line else None)
 
     def advance(self, config, route, occupied, capture_ms, *, corner_only=False):
         keyframe = None
