@@ -963,6 +963,7 @@ class DwaMotionGuard(DwaMotionInputs):
     corner_only: bool = False
     route_error: float = 0.
     cached_goal_standoff_m: float = 0.
+    recovery_points: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -995,6 +996,7 @@ class DwaAcceptance:
     angle_controlled: bool = False
     route_points: tuple = ()
     followed_route: bool = False
+    route_recovery: bool = False
     passage_exit: tuple | None = None
     corridor_corner: bool = False
     locks_detour: bool = False
@@ -1796,6 +1798,7 @@ def step(*, detections, depth, target_observation: TargetObservation | None, odo
                 state.dwa_motion_guard, isinstance(proposal, DwaTurn),
                 proposal.reference.points if isinstance(proposal, DwaProposal) and proposal.branch not in ("visual_probe", "direct") else (),
                 followed_route=bool(trace.get("retained_route")),
+                route_recovery=isinstance(proposal, DwaProposal) and proposal.choice.route_recovery,
                 passage_exit=proposal.reference.passage_exit if isinstance(proposal, DwaProposal) else None,
                 corridor_corner=(isinstance(proposal, DwaProposal) and proposal.reference.corridor_corner),
                 locks_detour=(isinstance(proposal, DwaProposal) and proposal.branch in ("route", "reachable_prefix")
@@ -4413,7 +4416,8 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
     guard = DwaMotionGuard(**vars(inputs), trace=proposed.trace, check=proposed.check,
                            visibility_required=shadow is not None,
                            probe_region=state.tracker.track.image_region if visual else None,
-                           corner_only=corner_only, route_error=route_error if route.corridor_corner else 0.,
+                           corner_only=corner_only, route_error=route_error if route.corridor_corner or proposed.route_recovery else 0.,
+                           recovery_points=route.points if proposed.route_recovery else (),
                            cached_goal_standoff_m=cached_goal_standoff)
     return DwaProposal(proposed, routes[proposed.reference_index], branch, guard)
 
@@ -4613,22 +4617,6 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
     if proposal is None:
         reason = state.dwa_trace.get("fallback_reason")
         blocked = state.dwa_trace.get("rejected", {}).keys() & {"footprint_collision", "remembered_obstacle"}
-        if (locked and not config.use_lateral and not config.use_obstacle_history and geometry.camera_approx
-                and exit_line is None and not route.corridor_corner and not corner_only
-                and "remembered_obstacle" in blocked and scan.near_hits is not None):
-            # Changing speed keeps the blocked curvature. Try a short
-            # continuation away from the remembered flank with the same sweep.
-            near = scan.near_hits & (FORWARD >= -geometry.rear) & (FORWARD <= geometry.half_length)
-            if near.any():
-                across = RIGHT[near]
-                flank = across[np.argmin(abs(across))]
-                length = geometry.half_length + local_path.RESOLUTION
-                point = (length / 2, -math.copysign(length * math.sqrt(3) / 2, flank))
-                tangent = Detour(None, ((0., 0.), point), geometry)
-                proposal = _dwa_detour(depth, config, state, tangent, distance, bearing,
-                                       branch="reachable_prefix", follow_published=True, recovery=True)
-                if proposal is not None:
-                    return _use_dwa(state, proposal, state.escape_side)
         if (locked and not config.use_obstacle_history and geometry.camera_approx
                 and exit_line is None and not route.corridor_corner and not corner_only
                 and reason in ("no_admissible_candidates", "initial_remembered_overlap") and blocked

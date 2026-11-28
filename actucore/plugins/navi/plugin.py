@@ -3864,6 +3864,9 @@ class NaviPlugin:
             admission = min(admission, hold)
         else:
             hold = policy_mod.dwa_hold(config, admission)
+        recovery_points = check.planning_guard.recovery_points if check.planning_guard is not None else ()
+        if recovery_points:
+            corner_route = recovery_points
         if corner_route is not None:
             planned = check.planning_guard
             if planned.pose is None or current is None or current.stamp_ms < planned.pose.stamp_ms:
@@ -3874,9 +3877,12 @@ class NaviPlugin:
                     reference=policy_mod.dwa_pose_reference(sources, odom))
             except policy_mod.DwaFrameMismatch:
                 return reject("geometry_mismatch")
-            room = (dwa.remaining_route_length(transform.points(corner_route)) - planned.route_error
+            registered_points = transform.points(corner_route)
+            room = (dwa.remaining_route_length(registered_points) - planned.route_error
                     - transform.error(math.hypot(*corner_route[-1])))
-            boundary = motion.TravelBudget(room)
+            if room <= 0.:
+                return reject("insufficient_room")
+            boundary = motion.TravelBudget(min(room, route_room) if route_room is not None else room)
         prediction = motion.predict_motion(measured, previous, command, hold_s=hold,
                                            latency_s=admission, geometry=geometry, mode=guard.footprint.mode,
                                            acceleration=config.motion_acceleration, braking=config.motion_braking)
@@ -3929,6 +3935,8 @@ class NaviPlugin:
         if not result.accepted:
             diagnostics["reason"] = result.reason
             return obs_ms, deadline, False, check
+        if recovery_points and dwa.recovery_progress(registered_points, prediction, guard.footprint.half_width) is None:
+            return reject("insufficient_progress")
         if shadow is not None:
             poses = prediction.camera_poses if guard.footprint.mode == "camera_approx" else prediction.body_poses
             if not policy_mod.dwa_trace_visible(poses, shadow, view):
@@ -6072,6 +6080,19 @@ class NaviPlugin:
         swept_into_obstacle = skip_turn_samples = False
         keep_detour = self._state.committed_route is origin.acceptance
         (forward_floor, _), (lateral_floor, _) = policy_mod._local_velocity_limits(cfg, 1.)
+        if origin.acceptance.route_recovery:
+            vx, vy, wz = origin.acceptance.command
+            values = [vx, vy, 0., 0., 0., wz]
+            room = dwa.remaining_route_length(points) - route_error
+            if (room <= 0. or self._shape_command(values, previous) != values
+                    or math.hypot(vx, vy) > nominal + 1e-8 or not yaw_limit[0] <= wz <= yaw_limit[1]):
+                diagnostics["reason"] = "insufficient_room" if room <= 0. else "postcheck_veto"
+                return None, None
+            checked = self._recheck_dwa_motion(
+                check, values, max_age, now_ms, snapshot, renew=renew, diagnostics=diagnostics, scan=scan,
+                route_room=room, packet_deadline_ms=packet_deadline_ms, target_refresh=target_refresh,
+                cover_slower_feedback=cover_slower_feedback, keep_detour=keep_detour)
+            return checked, values
         ramping_lateral = previous[1] if abs(measured[1]) < lateral_floor else 0.
         yaw_step = cfg.handoff_yaw_slew / self._rate_hz
         try_sidestep = (cfg.use_lateral and yaw_step < cfg.floor_wz_moving and view_bearing is None

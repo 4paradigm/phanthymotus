@@ -4844,3 +4844,26 @@ def test_predicted_coast_keeps_its_certified_speed_interval_across_depth(monkeyp
             assert len(packets) == 2 and packets[-1]["seq"] > first["seq"] and not card._wire_moving
         if scene == "near_obstacle":
             assert evaluated == [None, "footprint_collision"]
+
+
+def test_committed_recovery_turn_reaches_wire_on_updated_feedback(monkeypatch):
+    card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
+    assert card._stage_command(first, card._output_epoch)
+    active = card._scheduled_command
+    route = replace(card._state.committed_route, route_points=((0., 0.), (0., .7), (1., .7)),
+                    locks_detour=True, passage_exit=None, blocker_exit=None)
+    active.dwa_origin = card._wire_dwa_origin = replace(active.dwa_origin, acceptance=route)
+    card._state.committed_route = route
+    card._cancel_scheduled_motion(stop=(1000, "wait for measured stop", False))
+    card._config.floor_vx = card._config.vx_max + .01
+    advance_snapshot(snapshot, clock, 1050, vx=0., record_speed=True)
+    objects, depth, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene(dict(objects, timestamp=1.05), depth, odom, 1050)
+    message = card.next_command()
+    accepted = card._last_decision.dwa_acceptance
+    assert accepted is not None and accepted.route_recovery and accepted.command[:2] == (0., 0.)
+    assert accepted.route_points and not accepted.angle_controlled
+    advance_snapshot(snapshot, clock, 1060, vx=0., record_speed=True)
+    card._stage_command(message, card._output_epoch)
+    assert tuple(packets[-1]["values"][i] for i in (0, 1, 5)) == accepted.command
+    assert card._wire_forward_check.motion_guard.trace.stopped

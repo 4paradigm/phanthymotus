@@ -67,6 +67,7 @@ class Choice:
 
     components: CandidateScore | None = None
     reference_index: int = 0
+    route_recovery: bool = False
 
 
 def _obstacle_key(layer):
@@ -436,6 +437,57 @@ def view_yaw_limits(limits, bearing, half_fov, horizon, *, protect_person_view=F
     return (lower, min(upper, outward)) if bearing > 0. else (max(lower, -outward), upper)
 
 
+def _lookahead_point(segments, remaining, distance):
+    end = segments[-1].walked + segments[-1].length
+    along = min(end, end - remaining + distance)
+    segment = next((s for s in segments if s.walked + s.length >= along), segments[-1])
+    return tuple(p + (along - segment.walked) * d for p, d in zip(segment.start, segment.tangent))
+
+
+def recovery_progress(points, trace, half_width, lookahead=.45):
+    """Check the actual held movement against the finite path and its local heading."""
+    segments = _route_segments(points)
+    room = remaining_route_length(points, segments=segments)
+    if room <= 0.:
+        return None
+    start = trace.body_poses[0]
+    end = trace.body_poses[trace.moving_count - 1]
+    along = _project_to_route(end[:2], points, segments)[0] - _project_to_route(start[:2], points, segments)[0]
+    if any(trace.command[:2]):
+        if along <= 1e-8 or not stays_on_route(points, (p[:2] for p in trace.body_poses[:trace.moving_count]), half_width):
+            return None
+    else:
+        f, r = _lookahead_point(segments, room, lookahead)
+        desired = math.atan2(r-start[1], f-start[0])
+        if abs(math.remainder(end[2]-desired, math.tau)) >= abs(math.remainder(start[2]-desired, math.tau)) - 1e-8:
+            return None
+    return along
+
+
+def _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead):
+    xl, yl, wl = limits
+    f, r = _lookahead_point(segments, remaining_route_length(points, segments=segments), lookahead)
+    sign = -1. if r > 0. else 1.
+    low = floors[0] or xl[1] / 8
+    yaw = abs(wl[0] if sign < 0. else wl[1])
+    lateral = abs(yl[0] if sign < 0. else yl[1])
+    seeds = [('low_straight', (low, 0., 0.))]
+    if abs(r) > 1e-8:
+        seeds.extend((('low_arc', (low, 0., sign * max(floors[3], yaw / 2))),
+                      ('standing_turn', (0., 0., sign * max(floors[2], yaw / 4))),
+                      ('lateral', (0., sign * (floors[1] or lateral / 2), 0.)),
+                      ('strong_arc', (low, 0., sign * yaw)),
+                      ('mild_arc', (low, 0., sign * (floors[3] or yaw / 4)))))
+    result = {}
+    for family, seed in seeds:
+        if not _legal_command(seed, limits, floors):
+            continue
+        command = packet_command(seed, previous, command_step)
+        if _legal_command(command, limits, floors):
+            result.setdefault(command, family)
+    return result
+
+
 def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lookahead_m=None, yaw_floor=0.,
                 lateral_floor=0., view_bearing=None, steering_horizon=None, hold_heading=False,
                 ramping_lateral=0., lateral_step=0., previous_yaw=0., measured_yaw=0., yaw_step=0.):
@@ -444,13 +496,9 @@ def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lo
     remaining = remaining_route_length(points, segments=segments)
     if remaining <= 1e-8:
         return None
-    end = segments[-1].walked + segments[-1].length
-    if lookahead_m is None:
-        lookahead_m = max(.45, nominal * horizon)
-    lookahead = min(end, end - remaining + lookahead_m)
-    segment = next((s for s in segments if s.walked + s.length >= lookahead), segments[-1])
-    f, r = (start + (lookahead - segment.walked) * axis - pivot
-            for start, axis, pivot in zip(segment.start, segment.tangent, body_origin))
+    lookahead = max(.45, nominal * horizon) if lookahead_m is None else lookahead_m
+    point = _lookahead_point(segments, remaining, lookahead)
+    f, r = (v - pivot for v, pivot in zip(point, body_origin))
     if f <= 0. and (not lateral or abs(r) <= abs(f)):
         return None
     speed = min(nominal, remaining / horizon)
@@ -604,7 +652,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     points = tuple((float(f), float(r)) for f, r in route)
     if target is not None and not all(map(math.isfinite, target)):
         return None
-    routes = (points, *(tuple((float(f), float(r)) for f, r in alt) for alt in alternate_routes))
+    routes = (points,) if follow_published else (points, *(tuple((float(f), float(r)) for f, r in alt) for alt in alternate_routes))
     if not all(len(ref) >= 2 and all(math.isfinite(f) and math.isfinite(r) for f, r in ref)
                for ref in routes):
         return None
@@ -635,7 +683,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     if guidance:
         # Include the body length so bends are visible before the leading corners enter them.
         coverage += geometry.front + geometry.rear
-    references = tuple(_score_route(ref, coverage) for ref in routes)
+    references = routes if follow_published else tuple(_score_route(ref, coverage) for ref in routes)
     if any(ref is None for ref in references):
         return None
     translation_speed = math.hypot(x_speed, y_speed)
@@ -727,8 +775,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                       check.min_clearance_m, prediction, check, components, choice.reference_index)
 
     if follow_published:
-        # The existing path has priority. Only these pursuit arcs can renew
-        # it, and each still needs a fresh complete sweep through braking.
+        # Pursuit has priority. Recovery stays on this exact finite reference.
         body_origin = ((rotation_center or (-geometry.lens_front_offset, 0.))
                        if footprint_mode == "camera_approx" else (0., 0.))
         lookahead = max(.45, x_speed * horizon)
@@ -748,9 +795,11 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 fallback_scales = ROUTE_SPEED_SCALES[-1:]
             if floors[0] <= x_speed * ROUTE_CRAWL_SCALE:
                 fallback_scales += (ROUTE_CRAWL_SCALE,)
+        pursuit_slots = slots if y_speed and slots >= 8 else max(1, slots - min(2, slots // 3))
+        tried = set()
         for steering, scale in pursuit_options(yaw_limit, scales,
                                               fallback_scales=fallback_scales):
-            if budget.expired() or diag["sampled_candidates"] >= slots:
+            if budget.expired() or diag["sampled_candidates"] >= (slots if best else min(slots, pursuit_slots)):
                 break
             if scale in fallback_scales and (best is not None or not swept_into_obstacle):
                 break
@@ -773,6 +822,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             if (not any(command[:2]) or not _legal_command(command, limits, floors)
                     or (hold_heading and not command[1] and not swept_into_obstacle)):
                 continue
+            if command in tried:
+                continue
+            tried.add(command)
             budget.remaining -= 1
             diag["sampled_candidates"] += 1
             diag["considered_candidates"] += 1
@@ -821,8 +873,80 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if best is not None:
             diag.update(reference_scores=diag["admissible_candidates"],
                         scores_by_reference=[diag["admissible_candidates"]], reason=None)
-            return interpolate(best, best_room)
-        diag["reason"] = "search_deadline" if budget.expired() else "no_admissible_candidates"
+            choice = interpolate(best, best_room)
+            if not budget.expired():
+                return choice
+            diag["reason"] = "search_deadline"
+            return None
+        remaining = remaining_route_length(points, segments=segments)
+        room = remaining - route_error
+        diag["covered_families"] = []
+        if room <= 0.:
+            rejected["insufficient_room"] = rejected.get("insufficient_room", 0) + 1
+        else:
+            seeds = _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead)
+            diag["uncovered_families"] = list(seeds.values())
+            outcomes = budget.for_context(context)
+            for command, family in seeds.items():
+                if budget.expired() or diag["considered_candidates"] >= max_candidates:
+                    break
+                if command in tried:
+                    diag["uncovered_families"].remove(family)
+                    diag["covered_families"].append(family)
+                    continue
+                if command not in outcomes:
+                    if budget.remaining <= 0:
+                        break
+                    budget.remaining -= 1
+                    diag["sampled_candidates"] += 1
+                    prediction = context.predict(command)
+                    outcomes[command] = prediction, None
+                else:
+                    diag["cached_candidates"] += 1
+                diag["considered_candidates"] += 1
+                prediction, check = outcomes[command]
+                if budget.expired():
+                    break
+                reason = None
+                if prediction.travel_bound_m > room:
+                    reason = "insufficient_room"
+                else:
+                    if check is None:
+                        check = context.evaluate(prediction)
+                        outcomes[command] = prediction, check
+                        diag["physical_evaluations"] += 1
+                    reason = check.reason if not check.accepted else None
+                    poses = prediction.camera_poses if footprint_mode == "camera_approx" else prediction.body_poses
+                    if reason is None and validate_candidate is not None:
+                        visible = validate_candidate(command, poses, prediction.duration)
+                        if not visible.accepted:
+                            reason = visible.reason or "candidate_guard"
+                    if reason is None:
+                        progress = recovery_progress(points, prediction, half_width)
+                        if progress is None:
+                            reason = "insufficient_progress"
+                if budget.expired():
+                    break
+                diag["uncovered_families"].remove(family)
+                diag["covered_families"].append(family)
+                if reason is not None:
+                    rejected[reason] = rejected.get(reason, 0) + 1
+                    continue
+                cost = pursuit_cost(command, previous, max(x_speed, y_speed), yaw_limit, check)
+                rank = (not any(command[:2]), cost)
+                diag["admissible_candidates"] += 1
+                if best_rank is None or rank < best_rank:
+                    components = CandidateScore(0., -progress, _obstacle_score(check), 0., 0., 0.)
+                    best = Choice(command, poses[:prediction.moving_count], components.total, progress,
+                                  check.min_clearance_m, prediction, check, components, route_recovery=True)
+                    best_rank = rank
+        if budget.expired():
+            diag["reason"] = "search_deadline"
+            return None
+        if best is not None:
+            diag.update(reference_scores=diag["admissible_candidates"], scores_by_reference=[diag["admissible_candidates"]], reason=None)
+            return best
+        diag["reason"] = "candidate_budget" if diag["uncovered_families"] else "no_admissible_candidates"
         return None
     outcomes = budget.for_context(context)
     straight = (x_speed, 0., 0.)

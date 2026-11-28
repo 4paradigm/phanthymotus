@@ -264,8 +264,9 @@ def test_a_bent_route_sweeps_the_declared_turn_floor_before_sending(side, arc_cl
                   target=None, x_limit=(0., .12), floors=(.12, 0., .4, .2),
                   validate_candidate=visible)
     expected = (.12, 0., -side * .2)
-    assert swept == [expected]
+    assert swept[0] == expected and len(set(swept)) == len(swept)
     if arc_clear:
+        assert swept == [expected]
         assert choice.command == expected and choice.check.accepted
     else:
         assert choice is None
@@ -1383,3 +1384,40 @@ def test_compact_blocker_beside_an_opening_needs_visible_room_on_its_outer_side(
     if visible_outside:
         passing = next(r for f, r in route.topology if f >= 1.5)
         assert passing > .30 + .20
+
+@pytest.mark.parametrize("obstacle,route,standing", [
+    (None, ((0., 0.), (0., .50), (1., .50)), True),
+    ((.40, .15), ((0., 0.), (.40, .27), (1.20, .40)), True),
+    ((.45, .15), ((0., 0.), (.40, .27), (1.20, .40)), False),
+])
+def test_committed_reference_recovers_exact_stopped_motion(obstacle, route, standing):
+    def validate(command, poses, duration):
+        # A floor-speed entry arc is the supported translating family in the third case.
+        allowed = standing or (command[0] == .08 and command[2] < 0.)
+        return dwa.CandidateCheck(allowed, None if allowed else "test_family")
+
+    diag = {}
+    choice = _run(route, grid=_grid(obstacles=[obstacle] if obstacle else []),
+                  measured=(0., 0., 0.), previous=(0., 0., 0.), target=None,
+                  floors=(.08, .08, .20, .04), follow_published=True,
+                  footprint=dwa.FootprintSpec(.30, .30, .24, .02, "body"),
+                  diagnostics=diag, validate_candidate=validate)
+    assert choice is not None
+    assert choice.route_recovery and choice.trace.stopped and choice.check.accepted
+    assert choice.command == choice.trace.command
+    assert choice.command[1] == 0. and choice.command[2] < 0.
+    if obstacle is not None:
+        assert (choice.command[0] == 0.) == standing
+
+
+def test_committed_recovery_reports_budget_and_respects_finite_room():
+    route = ((0., 0.), (0., .12))
+    for budget, error, reason in ((dwa.CandidateBudget(0), 0., "candidate_budget"),
+                                  (dwa.CandidateBudget(2, time_left=lambda: 0.), 0., "search_deadline"),
+                                  (dwa.CandidateBudget(12), .13, "no_admissible_candidates")):
+        diag = {}
+        choice = _run(route, measured=(.2, 0., 0.), previous=(.2, 0., 0.), target=None,
+                      follow_published=True, candidate_budget=budget, route_error=error,
+                      diagnostics=diag, alternate_routes=(((0., 0.), (3., 0.)),))
+        assert choice is None and diag["reason"] == reason
+        assert budget.remaining >= 0

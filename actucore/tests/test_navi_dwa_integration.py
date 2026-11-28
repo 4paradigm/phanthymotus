@@ -1266,8 +1266,20 @@ def test_differential_route_keeps_clearance_from_remembered_flanks(side, flank, 
         assert result is not None and result[0] > 0. and result[1:3] == (0., 0.)
         assert state.dwa_proposal.guard.check.accepted
         assert state.dwa_proposal.guard.footprint.clearance_margin_m == local_path.RESOLUTION
-    else:
+    elif opposite_blocked:
         assert result is None and state.dwa_proposal is None
+    else:
+        # The nominal straight passes inside the configured margin. A slower
+        # curved complete stop on the same finite route can remain clear.
+        assert state.dwa_proposal.choice.route_recovery
+        assert state.dwa_proposal.reference.points == route.points
+        guard = state.dwa_proposal.guard
+        assert guard.trace.stopped and guard.check.accepted and guard.check.min_clearance_m > 0.
+        assert guard.footprint.clearance_margin_m == local_path.RESOLUTION
+        clearance, _ = local_path.rectangle_clearance(
+            guard.trace.camera_poses, squares, guard.footprint.front, guard.footprint.rear,
+            guard.footprint.half_width, padding=guard.footprint.clearance_margin_m)
+        assert clearance > 0.
     assert scan.near_squares is squares
     assert state.committed_route is old
 
