@@ -1657,9 +1657,36 @@ def _round_grid_route(points, allowed, geometry, occupied, half_width, *, margin
     return (*rounded, tuple(vertices[-1]))
 
 
+def route_side_offset(forward, right, constraint):
+    """Signed distance from an oriented goal axis in the current route coordinates."""
+    f, r, df, dr, side = constraint
+    return side * (df * (right-r) - dr * (forward-f)) / math.hypot(df, dr)
+
+
+def on_route_side(points, constraint, *, require_entry=True):
+    if constraint is None:
+        return True
+    f, r = np.asarray(points).T
+    offset = route_side_offset(f, r, constraint)
+    tolerance = RESOLUTION / 2
+    if offset[0] < -tolerance:
+        # A deliberate crossing may begin on the old side. Approach the axis
+        # monotonically until this route enters the designated half-plane.
+        reached = np.flatnonzero(offset >= -tolerance)
+        approach = offset[:reached[0]] if reached.size else offset
+        if np.any(approach < np.maximum.accumulate(approach)-tolerance):
+            return False
+        if not reached.size:
+            return not require_entry
+        offset = offset[reached[0]:]
+    return bool(np.all(offset >= -tolerance))
+
+
 def clearance_route(grid, geometry, half_width, target, stop, approach_origin, previous=(), *,
-                    body_half_width=None, allow_lateral=False):
-    """Find a clearance-weighted reference about the body pivot, on either side of the goal line."""
+                    body_half_width=None, allow_lateral=False, side_constraint: tuple | None = None, search_status=None):
+    """Find a reference; an optional side is (origin_f, origin_r, axis_f, axis_r, sign), pivot-relative."""
+    if search_status is not None:
+        search_status["complete"] = False
     free, occupied = grid
     if not free.any() or not occupied.any() or target is None:
         return None
@@ -1698,6 +1725,11 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
     # occupied squares and the complete oriented footprint to a stop.
     allowed = clearance > half_width - RESOLUTION
     allowed[start] = True
+    if side_constraint is not None:
+        lower = min(0., route_side_offset(0., 0., side_constraint)) - RESOLUTION / 2
+        allowed &= route_side_offset(FORWARD-pivot_f, RIGHT-pivot_r, side_constraint) >= lower
+        if not allowed[start]:
+            return None
     desired = geometry.front + geometry.rear
     gap = np.maximum(0., clearance - half_width)
     cost = 3. * _clearance_shortfall(gap, desired)
@@ -1728,6 +1760,10 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
     cost += 5. * unknown / size**2
     preferred = goal & (tangent_goal if tangent_goal is not None else lateral <= RESOLUTION) & allowed
     allowed &= remaining >= stop
+    if search_status is not None:
+        # The graph includes unobserved cells at a cost. Disconnection by
+        # the measured occupied geometry is a completed bounded graph search.
+        search_status["complete"] = True
     if not (goal & allowed).any():
         return None
     path = shortest_path(allowed, start, start, target_cells=preferred, cell_cost=cost) if preferred.any() else None
@@ -1747,6 +1783,12 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
                                geometry, squares, half_width, margin=margin, allow_lateral=allow_lateral)
     if math.dist(topology[0], geometry.pivot) > 1e-8 and not _route_splice_clear(
             np.asarray(points[:2]), 0., geometry, squares, half_width, margin, allow_lateral):
+        if search_status is not None:
+            search_status["complete"] = False
+        return None
+    if not on_route_side(points, side_constraint):
+        if search_status is not None:
+            search_status["complete"] = False
         return None
     return Detour(None, points, geometry, reachable_prefix=reachable_prefix, topology=topology,
                   blocker_exit=blocker_exit)
@@ -1754,26 +1796,29 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
 
 def opening_route(frame, occupied, geometry, half_width, plane, target, allow_detour=False, travel_limits=None,
                   previous=(0., 0., 0.)):
-    """Propose a measured opening; checked detours may leave the direct goal ray."""
+    """Return the highest-ranked measured opening for ordinary planning."""
+    return next(opening_routes(frame, occupied, geometry, half_width, plane, target, allow_detour,
+                               travel_limits, previous), None)
+
+
+def opening_routes(frame, occupied, geometry, half_width, plane, target, allow_detour, travel_limits,
+                   previous, side_constraint=None):
     if (plane <= geometry.front or target is None or target[0] <= plane
             or geometry.horizontal is None or geometry.vertical is None or geometry.base_from_optical[0, 2] <= 0.):
-        return None
-    route = _opening_at_plane(frame, occupied, geometry, half_width, plane, target, allow_detour, travel_limits, previous)
-    if route is not None or not allow_detour:
-        return route
-    # The nearest obstacle determines braking. Its depth can be the edge of a
-    # much nearer object, so it need not be a usable plane for checking jambs.
-    depths = FORWARD[occupied.any(axis=1), 0]
-    nearby = depths[(depths >= plane + RESOLUTION)
-                    & (depths < min(target[0], plane + 1.5))]
-    for probe in nearby[::2]:
-        route = _opening_at_plane(frame, occupied, geometry, half_width, probe, target, True, travel_limits, previous)
-        if route is not None:
-            return route
-    return None
+        return
+    yield from _openings_at_plane(frame, occupied, geometry, half_width, plane, target, allow_detour,
+                                  travel_limits, previous, side_constraint)
+    if allow_detour:
+        # The nearest obstacle need not be a usable plane for checking jambs.
+        depths = FORWARD[occupied.any(axis=1), 0]
+        nearby = depths[(depths >= plane + RESOLUTION) & (depths < min(target[0], plane + 1.5))]
+        for probe in nearby[::2]:
+            yield from _openings_at_plane(frame, occupied, geometry, half_width, probe, target, True,
+                                          travel_limits, previous, side_constraint)
 
 
-def _opening_at_plane(frame, occupied, geometry, half_width, plane, target, allow_detour, travel_limits, previous):
+def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, allow_detour,
+                       travel_limits, previous, side_constraint):
     band = occupied & (abs(FORWARD - plane) <= .10)
     cols = np.flatnonzero(band.any(axis=0))
     if allow_detour:
@@ -1847,7 +1892,8 @@ def _opening_at_plane(frame, occupied, geometry, half_width, plane, target, allo
         points = tuple((forward, middle * min(1., forward / entry) if align else forward * middle / plane)
                        for forward in np.arange(0., end + 1e-9, RESOLUTION))
         exit_line = ((points[-1][0], lo), (points[-1][0], hi))
-        return Detour(None, points, geometry, passage_exit=exit_line)
+        if on_route_side(points, side_constraint):
+            yield Detour(None, points, geometry, passage_exit=exit_line)
     return None
 
 

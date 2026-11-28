@@ -464,6 +464,14 @@ def recovery_progress(points, trace, half_width, lookahead=.45):
     return along
 
 
+def poses_on_route_side(poses, offset, constraint):
+    """Compare the drive pivot with the registered route axis through braking."""
+    ox, oy = offset
+    pivot = [(f - ox*math.cos(a) + oy*math.sin(a), r - ox*math.sin(a) - oy*math.cos(a))
+             for f, r, a in poses]
+    return local_path.on_route_side(np.asarray(pivot) - pivot[0], constraint, require_entry=False)
+
+
 def _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead):
     xl, yl, wl = limits
     f, r = _lookahead_point(segments, remaining_route_length(points, segments=segments), lookahead)
@@ -478,14 +486,18 @@ def _route_recovery_commands(points, segments, limits, floors, previous, command
                       ('lateral', (0., sign * (floors[1] or lateral / 2), 0.)),
                       ('strong_arc', (low, 0., sign * yaw)),
                       ('mild_arc', (low, 0., sign * (floors[3] or yaw / 4)))))
-    result = {}
+    result, unreachable = {}, []
     for family, seed in seeds:
         if not _legal_command(seed, limits, floors):
             continue
         command = packet_command(seed, previous, command_step)
-        if _legal_command(command, limits, floors):
-            result.setdefault(command, family)
-    return result
+        if not _legal_command(command, limits, floors):
+            unreachable.append(family)
+            continue
+        if any(bool(v) != bool(w) or v*w < 0. for v, w in zip(seed, command)):
+            unreachable.append(family)
+        result.setdefault(command, family)
+    return result, unreachable
 
 
 def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lookahead_m=None, yaw_floor=0.,
@@ -797,9 +809,11 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 fallback_scales += (ROUTE_CRAWL_SCALE,)
         pursuit_slots = slots if y_speed and slots >= 8 else max(1, slots - min(2, slots // 3))
         tried = set()
+        pursuit_incomplete = False
         for steering, scale in pursuit_options(yaw_limit, scales,
                                               fallback_scales=fallback_scales):
             if budget.expired() or diag["sampled_candidates"] >= (slots if best else min(slots, pursuit_slots)):
+                pursuit_incomplete = True
                 break
             if scale in fallback_scales and (best is not None or not swept_into_obstacle):
                 break
@@ -884,7 +898,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if room <= 0.:
             rejected["insufficient_room"] = rejected.get("insufficient_room", 0) + 1
         else:
-            seeds = _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead)
+            seeds, diag["unreachable_families"] = _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead)
             diag["uncovered_families"] = list(seeds.values())
             outcomes = budget.for_context(context)
             for command, family in seeds.items():
@@ -946,7 +960,10 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if best is not None:
             diag.update(reference_scores=diag["admissible_candidates"], scores_by_reference=[diag["admissible_candidates"]], reason=None)
             return best
-        diag["reason"] = "candidate_budget" if diag["uncovered_families"] else "no_admissible_candidates"
+        diag["committed_search_complete"] = (room <= 0. or (not pursuit_incomplete and not diag["uncovered_families"]
+                                             and not diag.get("unreachable_families")))
+        diag["reason"] = ("candidate_budget" if diag["uncovered_families"] or pursuit_incomplete and room > 0.
+                          else "no_admissible_candidates")
         return None
     outcomes = budget.for_context(context)
     straight = (x_speed, 0., 0.)

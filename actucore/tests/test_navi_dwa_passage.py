@@ -390,3 +390,55 @@ def test_pursuit_after_blocker_exit_scales_candidates_before_the_braking_check(m
     guard = state.dwa_proposal.guard
     assert guard.check.accepted and guard.trace.stopped
     assert guard.trace.body_travel_m + guard.trace.delay_travel_error <= room
+
+
+def test_repair_side_constraint_is_fixed_to_original_axis_after_camera_turn():
+    from plugins.navi import policy
+    basis = policy.RouteCommitment((1, 1), (1, 1), None, None, 1000,
+                                   ((0., 0.), (2., 1.)), 1., 7)
+    for yaw in (0., np.pi / 2, np.pi):
+        transform = local_path.GridTransform(.35, -.21, yaw)
+        constraint = basis.constraint(transform)
+        right = transform.points(((.5, .65), (1., .75)))
+        left = transform.points(((.5, -.3), (1., -.25)))
+        assert local_path.on_route_side(right, constraint)
+        assert not local_path.on_route_side(left, constraint)
+
+
+def test_repair_votes_require_distinct_registered_unrevoked_exposures():
+    from plugins.navi import policy
+    votes = policy.RepairEvidence()
+    token = object()
+    def add(ns, now, **fields):
+        depth = dict(source_key=("camera", 1), source_stamp_ns=ns, capture_ms=1000,
+                     control_ms=now, **fields)
+        return votes.record(depth, 250, token)
+    assert [add(ns, 1020) for ns in (100, 100, 101, 101, 102)] == [1, 1, 2, 2, 3]
+    assert add(103, 1020, receipt_timed=True) == 0
+    assert add(104, 1020, superseded_target_revisions=(token,)) == 0
+    assert add(105, 1250) == 0
+
+
+def test_clearance_route_limits_search_to_signed_world_axis():
+    geometry = local_path.Geometry(None, None, np.eye(4), .3, .3, None)
+    occupied = np.isclose(local_path.FORWARD, 1.2) & (abs(local_path.RIGHT) <= .15)
+    for sign in (-1., 1.):
+        constraint = (0., 0., 1., 0., sign)
+        route = local_path.clearance_route((~occupied, occupied), geometry, .24,
+                                          (2.4, 0.), .5, (0., 0.), side_constraint=constraint)
+        assert route is not None
+        assert all(sign * r >= -local_path.RESOLUTION / 2 for _, r in route.points)
+        assert max(sign * r for _, r in route.points) > .24
+
+
+def test_committed_standing_recovery_credits_measured_heading_improvement_once():
+    from plugins.navi import policy
+    from plugins.navi.odom import PlanarPose
+    progress = policy.DwaProgress()
+    route = ((0., 0.), (0., .5), (.5, .5))
+    pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    for stamp, yaw, expected in [(1010, -.24, True), (1010, -.24, False),
+                                 (1020, -.04, False), (1030, -.24, False), (1040, -.5, True)]:
+        after = PlanarPose(stamp, pose.frame, 0., 0., yaw)
+        assert progress.advance_turn((1, 1), pose, after, route) == expected
+        pose = after

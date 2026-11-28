@@ -797,11 +797,34 @@ class DwaProgress:
     goal_generation: int | None = None
     credited_range: float | None = None
     startup_allowance_s: float | None = None
+    turn_route: tuple | None = None
+    turn_heading: float = 0.
+    turn_error: float = math.inf
+
+    def advance_turn(self, route_id, before, pose, route):
+        if not route or pose.frame != before.frame or pose.stamp_ns <= before.stamp_ns:
+            return False
+        key = route_id, pose.frame
+        if key != self.turn_route:
+            segments = dwa._route_segments(route)
+            room = dwa.remaining_route_length(route, segments=segments)
+            if room <= 0.:
+                return False
+            f, r = dwa._lookahead_point(segments, room, .45)
+            self.turn_route = key
+            self.turn_heading = before.yaw - math.atan2(r, f)
+            self.turn_error = abs(math.remainder(before.yaw-self.turn_heading, math.tau))
+        error = abs(math.remainder(pose.yaw-self.turn_heading, math.tau))
+        if self.turn_error - error < ANGLE / 2:
+            return False
+        self.turn_error = error
+        return True
 
     def rebaseline(self):
         self.approach_fix = None
         self.pose = self.source = self.route_origin = self.checkpoint = None
         self.route = ()
+        self.turn_route = None
         self.interrupted = False
         self.along_m = 0.
 
@@ -834,6 +857,49 @@ class DwaGuidance:
     approach_origin: tuple
 
 
+@dataclass(frozen=True)
+class RouteCommitment:
+    lineage: tuple
+    route_id: tuple
+    anchor: DetourGoal | None
+    pose: PlanarPose
+    stamp_ms: int
+    axis: tuple
+    side: float
+    generation: int | None
+
+    def constraint(self, transform, side=None):
+        origin, target = transform.points(self.axis)
+        return (*origin, *(target-origin), self.side if side is None else side)
+
+
+@dataclass
+class RepairEvidence:
+    scope: tuple | None = None
+    high_ns: int = 0
+    samples: tuple = ()
+
+    def record(self, depth, max_age, token, target_deadline=None):
+        source = depth.get("source_stamp_ns")
+        capture, now = depth.get("capture_ms"), depth.get("control_ms")
+        scope = depth.get("source_key"), depth.get("motion_revision", 0)
+        retired = depth.get("superseded_target_revisions", ())
+        if scope != self.scope:
+            self.scope, self.high_ns, self.samples = scope, 0, ()
+        if now is None:
+            return 0
+        self.samples = tuple(v for v in self.samples if v[1] > now and v[2] not in retired)
+        if (scope[0] is None or type(source) is not int or source <= 0 or depth.get("receipt_timed") or depth.get("capture_invalid")
+                or capture is None or not 0 <= now-capture < max_age or token in retired
+                or target_deadline is not None and now >= target_deadline):
+            return 0
+        if source > self.high_ns:
+            self.high_ns = source
+            expiry = capture + max_age
+            self.samples = (*self.samples[-2:], (source, min(expiry, target_deadline or expiry), token))
+        return len(self.samples)
+
+
 @dataclass
 class State:
     """What the policy remembers between ticks. Owned by the card, passed in."""
@@ -861,6 +927,9 @@ class State:
     published_straight_handoff: DwaAcceptance | None = None
     published_camera_passage: CameraPassage | None = None
     committed_route: DwaAcceptance | None = None
+    route_commitment: RouteCommitment | None = None
+    retained_failures: RepairEvidence = field(default_factory=RepairEvidence)
+    same_side_failures: RepairEvidence = field(default_factory=RepairEvidence)
     parking_hold_generation: int | None = None
     parking_target_generation: int | None = None
     route_in_view: Detour | None = None
@@ -964,6 +1033,7 @@ class DwaMotionGuard(DwaMotionInputs):
     route_error: float = 0.
     cached_goal_standoff_m: float = 0.
     recovery_points: tuple = ()
+    repair_constraint: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -996,11 +1066,14 @@ class DwaAcceptance:
     angle_controlled: bool = False
     route_points: tuple = ()
     followed_route: bool = False
-    route_recovery: bool = False
     passage_exit: tuple | None = None
     corridor_corner: bool = False
     locks_detour: bool = False
     blocker_exit: tuple | None = None
+    route_recovery: bool = False
+    repair_parent: tuple | None = None
+    repair_side: float = 0.
+    repair_evidence: tuple = ()
 
     @property
     def target_observed(self):
@@ -1798,6 +1871,8 @@ def step(*, detections, depth, target_observation: TargetObservation | None, odo
                 state.dwa_motion_guard, isinstance(proposal, DwaTurn),
                 proposal.reference.points if isinstance(proposal, DwaProposal) and proposal.branch not in ("visual_probe", "direct") else (),
                 followed_route=bool(trace.get("retained_route")),
+                repair_parent=trace.get("repair_parent"), repair_side=trace.get("repair_side", 0.),
+                repair_evidence=trace.get("repair_evidence", ()),
                 route_recovery=isinstance(proposal, DwaProposal) and proposal.choice.route_recovery,
                 passage_exit=proposal.reference.passage_exit if isinstance(proposal, DwaProposal) else None,
                 corridor_corner=(isinstance(proposal, DwaProposal) and proposal.reference.corridor_corner),
@@ -3225,7 +3300,13 @@ def _account_dwa_progress(decision, state, config, odom, depth, route, dt):
         elif measured or (pose == before and source == progress.source):
             advanced = _direct_return_progress(progress, state, decision, basis, moved,
                                                (odom or {}).get("obstacle_pose"))
+        committed = state.committed_route
+        if (measured and state.route_commitment is not None and committed is not None and committed.route_recovery
+                and committed.command[2] and not any(committed.command[:2]) and route):
+            advanced |= progress.advance_turn(state.route_commitment.route_id, before, pose, route)
         if advanced:
+            state.retained_failures = RepairEvidence()
+            state.same_side_failures = RepairEvidence()
             progress.view_frame = basis.frame
             progress.viewed[:] = [-basis.yaw]
         if (decision.status == SEARCHING and measured and decision.values is not None
@@ -4249,7 +4330,7 @@ def _visual_approach(depth, config, state, geometry, track, feedback, objects_ms
 def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
                 branch="route", motion=None, speed_limit=None,
                 candidate_commands=(), shadow=None, recovery=False, alternates=(), guidance=False,
-                follow_published=False, route_error=0., corner_only=False):
+                follow_published=False, route_error=0., corner_only=False, side_constraint=None):
     """Select a finite swept footprint on a local navigation reference."""
     if config.local_controller != "dwa":
         return None
@@ -4321,7 +4402,11 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
             return unavailable("geometry_mismatch")
 
     def visible(command, trajectory, duration_s):
-        clear = dwa_trace_visible(trajectory, shadow, view)
+        if side_constraint is not None:
+            offset = tuple(-v for v in geometry.pivot)
+            if not dwa.poses_on_route_side(trajectory, offset, side_constraint):
+                return dwa.CandidateCheck(False, "off_committed_side")
+        clear = shadow is None or dwa_trace_visible(trajectory, shadow, view)
         return dwa.CandidateCheck(clear, None if clear else "occluded_prefix")
 
     diagnostics = {}
@@ -4387,7 +4472,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         view_bearing=view_bearing,
         acceleration=config.motion_acceleration, braking=config.motion_braking,
         horizon=inputs.prediction_horizon_s, max_candidates=limit,
-        candidate_commands=candidate_commands, command_step=config.command_step, validate_candidate=visible if shadow is not None else None,
+        candidate_commands=candidate_commands, command_step=config.command_step, validate_candidate=visible if shadow is not None or side_constraint is not None else None,
         diagnostics=diagnostics, alternate_routes=tuple(ref.points for ref in alternates),
         candidate_budget=state.dwa_budget, motion_frame=(scan.motion_frame, inputs.pose), guidance=guidance,
         follow_published=follow_published, route_error=route_error,
@@ -4417,7 +4502,8 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
                            visibility_required=shadow is not None,
                            probe_region=state.tracker.track.image_region if visual else None,
                            corner_only=corner_only, route_error=route_error if route.corridor_corner or proposed.route_recovery else 0.,
-                           recovery_points=route.points if proposed.route_recovery else (),
+                           recovery_points=route.points if proposed.route_recovery or side_constraint is not None else (),
+                           repair_constraint=side_constraint,
                            cached_goal_standoff_m=cached_goal_standoff)
     return DwaProposal(proposed, routes[proposed.reference_index], branch, guard)
 
@@ -4495,10 +4581,237 @@ def _detour_still_locked(route, remaining, distance, bearing):
     return future_offset <= current_offset + local_path.RESOLUTION * math.hypot(df, dr)
 
 
+def install_route_commitment(state, acceptance, packet_id, geometry):
+    """Install lineage only at the successful moving write that owns this finite route."""
+    old = state.route_commitment
+    if old is not None and state.committed_route is not None and old.anchor is state.goal_anchor:
+        if acceptance is state.committed_route or acceptance.followed_route:
+            return
+        if acceptance.repair_parent == old.route_id:
+            state.route_commitment = replace(old, route_id=packet_id, side=acceptance.repair_side)
+            state.escape_side = acceptance.repair_side
+            state.retained_failures = RepairEvidence()
+            state.same_side_failures = RepairEvidence()
+            return
+    state.route_commitment = None
+    state.retained_failures = RepairEvidence()
+    state.same_side_failures = RepairEvidence()
+    anchor, guard = state.goal_anchor, acceptance.motion_guard
+    if (not acceptance.locks_detour or anchor is None or guard is None or guard.pose is None
+            or anchor.generation != guard.generation):
+        return
+    target = local_path.horizontal_target_in_grid(geometry, anchor.x, -anchor.y)
+    df, dr = np.subtract(target, geometry.pivot)
+    if math.hypot(df, dr) < local_path.RESOLUTION:
+        return
+    points = acceptance.route_points
+    offsets = [df*r-dr*f for f, r in points]
+    offset = max(offsets, key=abs)
+    if abs(offset) < local_path.RESOLUTION * math.hypot(df, dr) / 2 and acceptance.passage_exit:
+        f, r = np.mean(acceptance.passage_exit, axis=0)
+        offset = df*r-dr*f
+    side = math.copysign(1., offset) if offset else state.escape_side or 1.
+    state.route_commitment = RouteCommitment(packet_id, packet_id, anchor, guard.pose, guard.checked_ms,
+                                              ((0., 0.), (df, dr)), side, guard.generation)
+
+
+def _crosses_committed_exit(points, exit_line):
+    if not local_path.passage_ahead(exit_line):
+        return True
+    left, right = np.asarray(exit_line)
+    aperture = right-left
+    for a, b in zip(points, points[1:]):
+        if local_path.passage_ahead(exit_line, a) and not local_path.passage_ahead(exit_line, b):
+            a, b = np.asarray(a), np.asarray(b)
+            # Intersect the two finite segments, including their endpoints.
+            df, dr = b-a
+            det = df*aperture[1]-dr*aperture[0]
+            t = (df*(a[1]-left[1])-dr*(a[0]-left[0])) / det
+            return 0. <= t <= 1.
+    return False
+
+
+def _geometric_route_failure(attempt):
+    reasons = set(attempt.get("rejected", ()))
+    return (attempt.get("committed_search_complete") and attempt.get("reason") == "no_admissible_candidates"
+            and not attempt.get("uncovered_families") and not attempt.get("unreachable_families")
+            and bool(reasons & {"footprint_collision", "remembered_obstacle", "insufficient_room"})
+            and reasons <= {"footprint_collision", "remembered_obstacle", "insufficient_room", "insufficient_progress", "off_committed_side"})
+
+
+def _remaining_corner(points):
+    segments = dwa._route_segments(points)
+    if len(segments) < 2:
+        return ()
+    along = segments[-1].walked + segments[-1].length - dwa.remaining_route_length(points, segments=segments)
+    turns = [(a.tangent[0]*b.tangent[0]+a.tangent[1]*b.tangent[1], i)
+             for i, (a, b) in enumerate(zip(segments, segments[1:]), 1) if b.walked > along]
+    if not turns:
+        return ()
+    alignment, index = min(turns)
+    if alignment >= math.cos(ANGLE_TOLERANCE):
+        return ()
+    return (*[s.start for s in segments[index:]], points[-1])
+
+
+def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bearing, commitment, constraint, route):
+    """Compare finite references on one registered side under the decision's existing budget."""
+    scan = state.active_scan
+    budget = state.dwa_budget
+    free, occupied = grid = scan.grid()
+    keep = _keepout_m(config)
+    target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
+    observed = scan.views[-1][2]
+    shadow = scan.occlusion(geometry) if scan.receipt_only and not config.use_lateral else None
+    side = constraint[-1]
+    retained_exit = route.passage_exit if side == commitment.side else None
+    original_blocker = route.blocker_exit if side == commitment.side else None
+    corner = _remaining_corner(route.points) if route.corridor_corner and side == commitment.side else ()
+    coverage = dict(side=side, references=0, complete=True, blocked=False)
+    state.dwa_trace.setdefault("repair_searches", []).append(coverage)
+    observation = dict(depth, projected_grid=grid, body_half_width=config.half_width_m, closest=True,
+                       allow_unknown=True, finite_turn=True, stop_target=(distance*math.cos(bearing),
+                       distance*math.sin(bearing), config.stop_distance_m, config.stop_tolerance_m))
+
+    def references():
+        if corner:
+            yield replace(route, points=((0., 0.), *corner))
+        if local_path.passage_ahead(retained_exit):
+            # Make the committed aperture available even when a different door
+            # currently ranks first in the image. Keep the old post-crossing tail.
+            midpoint = tuple(np.mean(retained_exit, axis=0))
+            tail = tuple(point for point in route.points if not local_path.passage_ahead(retained_exit, point))
+            if tail:
+                yield replace(route, points=((0., 0.), midpoint, *tail))
+        if depth.get("ground") is not None:
+            graph = {}
+            plan = local_path.clearance_route(grid, geometry, keep, target, config.stop_distance_m, constraint[:2],
+                                             body_half_width=config.half_width_m, allow_lateral=config.use_lateral,
+                                             side_constraint=constraint, search_status=graph)
+            if plan is not None:
+                yield plan
+            elif not graph["complete"]:
+                coverage["complete"] = False
+        if ahead is not None:
+            plane = ahead * geometry.base_from_optical[0, 2] + geometry.base_from_optical[0, 3]
+            openings = local_path.opening_routes(depth["map"], occupied, geometry, keep, plane, target, True,
+                                                 _route_travel_limits(config), state.commanded, constraint)
+            for opening in openings:
+                if budget.expired():
+                    return
+                yield local_path.extend_passage(opening, grid, keep, target, config.stop_distance_m)
+                yield opening
+            for camera_side in (1., -1.):
+                if budget.expired():
+                    return
+                plan = state.local_plan.route(observation, geometry, keep, ahead, camera_side,
+                                              config.depth_age_limit_ms, config.watchdog_ms)
+                if plan is not None:
+                    yield plan
+        # Include side-entry prefixes even on body/door routes and without a
+        # measured ground mask. Visibility and the whole stopped sweep gate them.
+        for angle in (0., math.pi/6, -math.pi/6, math.pi/3, -math.pi/3, math.pi/2, -math.pi/2):
+            length = max(geometry.half_length + local_path.RESOLUTION, .35)
+            yield Detour(None, ((0., 0.), (length*math.cos(angle), length*math.sin(angle))), geometry)
+
+    seen = set()
+    contact = False
+    for plan in references():
+        if budget.expired():
+            coverage["complete"] = False
+            break
+        points = plan.points
+        if (points in seen or not local_path.on_route_side(points, constraint)
+                or not _crosses_committed_exit(points, retained_exit)
+                or corner and points[-len(corner):] != corner):
+            continue
+        seen.add(points)
+        visible = local_path.visible_prefix(points, shadow) if shadow is not None else len(points)
+        require_support = depth.get("ground") is not None and geometry.free_space_validated
+        while visible > 1 and require_support and not local_path.observed_waypoint(free, *points[visible-1]):
+            visible -= 1
+        if visible < len(points) or not observed.any():
+            coverage["complete"] = False
+        if visible < 2:
+            continue
+        if (side != commitment.side and max(local_path.route_side_offset(f, r, constraint)
+                                             for f, r in points[:visible]) <= local_path.RESOLUTION / 2):
+            continue
+        ref = replace(plan, points=points[:visible], preview=points if visible < len(points) else (),
+                      passage_exit=retained_exit or plan.passage_exit,
+                      corridor_corner=plan.corridor_corner or side == commitment.side and route.corridor_corner,
+                      blocker_exit=original_blocker or plan.blocker_exit)
+        before = len(state.dwa_trace["attempts"])
+        proposal = _dwa_detour(depth, config, state, ref, distance, bearing, branch="reachable_prefix",
+                               recovery=True, follow_published=True, shadow=shadow, side_constraint=constraint)
+        coverage["references"] += 1
+        if proposal is not None:
+            state.dwa_trace.update(repair_parent=commitment.route_id, repair_side=side,
+                                   repair_evidence=(state.same_side_failures.samples if side != commitment.side
+                                                    else state.retained_failures.samples))
+            if side == commitment.side:
+                state.same_side_failures = RepairEvidence()
+            proposal = replace(proposal, choice=replace(proposal.choice, route_recovery=True))
+            # Keep the old active side until the proposal reaches the wire.
+            return _use_dwa(state, proposal, state.escape_side)
+        attempts = state.dwa_trace["attempts"][before:]
+        if not attempts or not _geometric_route_failure(attempts[-1]):
+            coverage["complete"] = False
+        elif set(attempts[-1]["rejected"]) & {"footprint_collision", "remembered_obstacle"}:
+            contact = True
+    coverage["complete"] &= bool(coverage["references"] and not budget.expired())
+    coverage["blocked"] = coverage["complete"] and contact
+    return False
+
+
+def _repair_committed_route(depth, config, state, geometry, route, current, attempt):
+    commitment, anchor, track = state.route_commitment, state.goal_anchor, state.tracker.track
+    scan = state.active_scan
+    if (commitment is None or anchor is None or commitment.anchor is not anchor or not attempt
+            or not _geometric_route_failure(attempt) or not scan.matches_route_view(depth)
+            or track is None or not track.observed or not track.navigation_range_known or anchor.target_missing
+            or track.generation != commitment.generation
+            or anchor.registration_missing or track.measured_point is None
+            or math.hypot(*scan.motion[:2]) > STILL_LINEAR or abs(scan.motion[2]) > STILL_YAW):
+        return None
+    now = depth.get("control_ms")
+    try:
+        transform = dwa_registration(commitment.pose, current, commitment.stamp_ms, now, geometry,
+                                     (scan.motion, state.commanded), reference=dwa_pose_reference(scan, state.dwa_odom))
+    except DwaFrameMismatch:
+        return None
+    age = min(config.max_obs_age_ms, config.depth_age_limit_ms)
+    fix = track.measured_point
+    if now is None or fix.observation_ms is None or not 0 <= now-fix.observation_ms < age:
+        return None
+    token, target_deadline = fix.revision, fix.observation_ms + age
+    source = depth.get("source_stamp_ns")
+    failures = state.retained_failures
+    duplicate = (failures.scope == (depth.get("source_key"), depth.get("motion_revision", 0))
+                 and source is not None and source <= failures.high_ns)
+    if failures.record(depth, age, token, target_deadline) < 3 or duplicate:
+        return None
+    distance, bearing = math.hypot(anchor.x, anchor.y), math.atan2(-anchor.y, anchor.x)
+    ahead = projected_forward_clearance(scan.grid()[1], geometry, config)
+    for side in (commitment.side, -commitment.side):
+        result = _start_detour_segment(depth, config, state, geometry, ahead, (1., -1.), distance, bearing,
+                                       closest=True, dwa_only=True, repair=(commitment, commitment.constraint(transform, side), route))
+        if isinstance(result, tuple):
+            return result
+        searches = state.dwa_trace.get("repair_searches", ())
+        if (side != commitment.side or not searches or not searches[-1]["blocked"]
+                or state.same_side_failures.record(depth, age, token, target_deadline) < 3):
+            break
+    return None
+
+
 def _follow_published_route(depth, config, state, geometry, distance, bearing, *,
                             foreground, corner_only=False, approach_speed=None):
     previous = state.published_dwa_route
+    logical = previous is state.committed_route and previous.locks_detour and state.route_commitment is not None
     if _dwa_unavailable_reason(depth, config, state):
+        if logical:
+            state.dwa_trace["wait_for_committed_route"] = True
         return None
     scan, guard = state.active_scan, previous.motion_guard
     track = state.tracker.track
@@ -4508,17 +4821,26 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
     generation_matches = (corner_only or guard.generation == (track.generation if track is not None else None)
                           or (locked and (track is None or (track.observed and track.navigation_range_known))))
     if (guard.footprint.front, guard.footprint.rear) != (geometry.front, geometry.rear):
+        if logical:
+            state.dwa_trace["wait_for_committed_route"] = True
+            return None
         if locked:
             # A route from the body frame cannot be continued in the camera frame.
             state.committed_route = state.published_dwa_route = None
         return None
-    if (guard.target_name != state.target or not generation_matches
+    if (logical and track is not None and track.generation != state.route_commitment.generation
+            or guard.target_name != state.target or not generation_matches
             or current is None or not 0 <= now - current.stamp_ms < config.max_feedback_gap_ms):
+        if logical:
+            state.dwa_trace["wait_for_committed_route"] = True
         return None
     try:
         transform = dwa_registration(guard.pose, current, guard.checked_ms, now, geometry,
                                      (scan.motion, state.commanded), reference=dwa_pose_reference(scan, state.dwa_odom))
     except DwaFrameMismatch:
+        if locked and state.route_commitment is not None:
+            state.dwa_trace["wait_for_committed_route"] = True
+            return None
         if locked:
             # The old route cannot be checked in the new motion frame. Keep
             # the target and let normal planning use the current observation.
@@ -4545,7 +4867,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         clear_tail = (remaining <= 3 * local_path.RESOLUTION and distance is not None and bearing is not None
                       and track is not None and track.observed
                       and _target_corridor_clear(depth, config, scan, distance, bearing))
-        if at_end or clear_tail:
+        if (at_end or clear_tail) and not local_path.passage_ahead(blocker_exit):
             state.committed_route = state.published_dwa_route = None
             return None
     # An opening guides the straight handoff only if the centerline crosses it.
@@ -4576,9 +4898,31 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         # can give all four samples the same insufficient braking room.
         tail_limit = max(0., remaining - route_error) / guard.prediction_horizon_s
         speed_limit = tail_limit if speed_limit is None else min(speed_limit, tail_limit)
+    before = len(state.dwa_trace.get("attempts", ()))
+    following_original = True
     proposal = _dwa_detour(depth, config, state, route, distance, bearing, speed_limit=speed_limit,
                            follow_published=True, route_error=route_error,
                            corner_only=corner_only)
+    attempts = state.dwa_trace.get("attempts", ())
+    incumbent_attempt = attempts[-1] if len(attempts) > before else None
+    constraint = None
+    if logical and (proposal is None or proposal.choice.route_recovery):
+        basis = state.route_commitment
+        try:
+            registration = dwa_registration(basis.pose, current, basis.stamp_ms, now, geometry,
+                                            (scan.motion, state.commanded), reference=dwa_pose_reference(scan, state.dwa_odom))
+        except DwaFrameMismatch:
+            state.dwa_trace["wait_for_committed_route"] = True
+            return None
+        constraint = basis.constraint(registration)
+        if proposal is not None:
+            trace = proposal.guard.trace
+            if not dwa.poses_on_route_side(trace.body_poses, trace.body_offset, constraint):
+                proposal = _dwa_detour(depth, config, state, route, distance, bearing, speed_limit=speed_limit,
+                                       follow_published=True, route_error=route_error, corner_only=corner_only,
+                                       side_constraint=constraint)
+            else:
+                proposal = replace(proposal, guard=replace(proposal.guard, repair_constraint=constraint))
     if (proposal is None and locked and not local_path.passage_ahead(blocker_exit)
             and remaining <= 5 * local_path.RESOLUTION
             and distance is not None and bearing is not None and track is not None and track.observed
@@ -4612,41 +4956,16 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
                     and (supported & (along <= min(target_room, forward + geometry.half_length))).any()
                     and local_path.segment_clear(occupied, geometry, keep, 0., forward)):
                 continuation = replace(route, points=((0., 0.), (forward, 0.)))
+                following_original = False
                 proposal = _dwa_detour(depth, config, state, continuation, distance, bearing,
-                                       speed_limit=speed_limit, follow_published=True)
+                                       speed_limit=speed_limit, follow_published=True, side_constraint=constraint)
     if proposal is None:
-        reason = state.dwa_trace.get("fallback_reason")
-        blocked = state.dwa_trace.get("rejected", {}).keys() & {"footprint_collision", "remembered_obstacle"}
-        if (locked and not config.use_obstacle_history and geometry.camera_approx
-                and exit_line is None and not route.corridor_corner and not corner_only
-                and reason in ("no_admissible_candidates", "initial_remembered_overlap") and blocked
-                and distance is not None and bearing is not None and current_target_observed(state)
-                and track.generation == guard.generation and scan.new_dwa_view()):
-            scan.dwa_failures += 1
-            # Repeated fresh sweeps can invalidate a committed path. Keep the
-            # old route until a replacement passes a complete sweep from rest.
-            if (scan.dwa_failures >= 3 and math.hypot(*scan.motion[:2]) <= STILL_LINEAR
-                    and abs(scan.motion[2]) <= STILL_YAW):
-                ahead = projected_forward_clearance(scan.grid()[1], geometry, config)
-                if ahead is not None and ahead + FORWARD_CLEARANCE_MARGIN_M < distance:
-                    side = state.escape_side or 1.
-                    replanned = _start_detour_segment(depth, config, state, geometry, ahead, (side, -side),
-                                                     distance, bearing, closest=True, dwa_only=True)
-                    if isinstance(replanned, tuple):
-                        return replanned
-                if (config.use_lateral and ahead is None
-                        and "remembered_obstacle" in blocked and scan.near_hits is not None):
-                    forwards = FORWARD[scan.near_hits]
-                    room = distance * math.cos(bearing) - config.stop_distance_m
-                    length = min(geometry.rear + 3 * local_path.RESOLUTION, room)
-                    if forwards.size and forwards.max() <= 0. and length > 3 * local_path.RESOLUTION:
-                        # The front camera has passed the blocker, but the
-                        # rear still needs room before the return turn.
-                        prefix = Detour(None, ((0., 0.), (length, 0.)), geometry)
-                        proposal = _dwa_detour(depth, config, state, prefix, distance, bearing,
-                                               branch="reachable_prefix", follow_published=True, recovery=True)
-                        if proposal is not None:
-                            return _use_dwa(state, proposal, state.escape_side)
+        if locked and state.route_commitment is not None and not corner_only:
+            state.dwa_trace["wait_for_committed_route"] = True
+            repaired = _repair_committed_route(depth, config, state, geometry, route, current, incumbent_attempt)
+            if repaired is not None:
+                return repaired
+            return None
         if (remaining > 2 * local_path.RESOLUTION
                 and state.dwa_trace.get("fallback_reason") == "search_deadline"):
             state.dwa_trace["wait_for_committed_route"] = True
@@ -4656,7 +4975,15 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
             state.published_dwa_route = None
             state.dwa_guidance = None
         return None
-    state.dwa_trace.update(retained_route=True, unlocked_detour=may_yield)
+    if following_original and logical:
+        # A fresh feasible sweep ends the obstruction episode, irrespective of
+        # whether this candidate subsequently wins the output handoff.
+        state.retained_failures = RepairEvidence()
+        state.same_side_failures = RepairEvidence()
+    if not following_original and state.route_commitment is not None:
+        commitment = state.route_commitment
+        state.dwa_trace.update(repair_parent=commitment.route_id, repair_side=commitment.side)
+    state.dwa_trace.update(retained_route=following_original, unlocked_detour=may_yield)
     return _use_dwa(state, proposal, state.escape_side)
 
 
@@ -4687,8 +5014,10 @@ def _dwa_route_reference(plan, visible, target, stop, tolerance):
 
 
 def _start_detour_segment(depth, config, state, geometry, ahead, directions, target_distance, target_bearing,
-                          *, reroute=False, rooms=None, closest=False, rolling=None, dwa_only=False):
+                          *, reroute=False, rooms=None, closest=False, rolling=None, dwa_only=False, repair=None):
     """Choose a checked moving prefix or prepare a turn-and-drive segment."""
+    if repair is not None:
+        return _repair_detour_segment(depth, config, state, geometry, ahead, target_distance, target_bearing, *repair)
     floor_x, limit_x = _local_velocity_limits(config, 1.)[0]
     if limit_x <= 0. or limit_x < floor_x:
         return False

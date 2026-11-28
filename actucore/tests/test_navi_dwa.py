@@ -1421,3 +1421,18 @@ def test_committed_recovery_reports_budget_and_respects_finite_room():
                       diagnostics=diag, alternate_routes=(((0., 0.), (3., 0.)),))
         assert choice is None and diag["reason"] == reason
         assert budget.remaining >= 0
+
+
+def test_committed_recovery_reserves_calibrated_excess_at_finite_end():
+    from dataclasses import replace
+    from plugins.navi.motion import TrackingResidual
+
+    route = ((0., 0.), (0., .12))
+    kwargs = dict(measured=(0., 0., 0.), previous=(0., 0., 0.), target=None,
+                  follow_published=True, x_limit=(0., 0.), yaw_limits=(-.7, .7))
+    clear = _run(route, **kwargs)
+    assert clear is not None and clear.route_recovery and clear.trace.travel_bound_m < .12
+    geometry = replace(_geometry(), tracking_residual=TrackingResidual("test", excess_travel_m=.13))
+    diag = {}
+    assert _run(route, geometry=geometry, diagnostics=diag, **kwargs) is None
+    assert diag["rejected"]["insufficient_room"] > 0

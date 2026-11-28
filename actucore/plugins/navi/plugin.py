@@ -3053,7 +3053,11 @@ class NaviPlugin:
                 view = policy_mod.dwa_registration(capture_pose, motion_guard.pose, stamp, motion_guard.checked_ms,
                            geometry, (motion_guard.measured, motion_guard.previous, motion_guard.trace.command),
                            reference=policy_mod.dwa_pose_reference(scan, odom))
-                evidence = self._sweep_evidence(motion_guard, decision.values, depth, geometry, view, None)
+                boundary = None
+                if motion_guard.recovery_points:
+                    available = dwa.remaining_route_length(motion_guard.recovery_points) - motion_guard.route_error
+                    boundary = motion.TravelBudget(available)
+                evidence = self._sweep_evidence(motion_guard, decision.values, depth, geometry, view, boundary)
             except policy_mod.DwaFrameMismatch:
                 pass
         metric_ms = fix.observation_ms if objects_ms and fix and not probe else objects_ms
@@ -3201,6 +3205,10 @@ class NaviPlugin:
             return math.hypot(a.x-b.x, a.y-b.y) + reach * abs(math.remainder(a.yaw-b.yaw, math.tau))
         body_pairs = [(a, b) for a, b in zip(body_before, body_now) if a is not None or b is not None]
         body_shift = max(displacement(a, b, now_ms - guard.checked_ms) for a, b in (body_pairs or [(None, None)]))
+        if guard.recovery_points and (guard.repair_constraint is not None or not any(guard.trace.command[:2])) and body_shift > 1e-10:
+            # A changed starting pose can consume the admitted heading gain or
+            # cross the side boundary. Re-register it in a new complete check.
+            return None, "geometry_mismatch"
         capture_shift = displacement(witness.capture, depth.get("obstacle_capture_pose"),
                                      depth_mod.observation_ms(depth) - proof.depth_ms)
         speed_ms = odom.get("speed_observation_ms", odom.get("received_speed_ms", odom.get("received_ms")))
@@ -3935,6 +3943,12 @@ class NaviPlugin:
         if not result.accepted:
             diagnostics["reason"] = result.reason
             return obs_ms, deadline, False, check
+        constraint = check.planning_guard.repair_constraint if recovery_points else None
+        if constraint is not None:
+            f, r, df, dr, sign = constraint
+            start, end = transform.points(((f, r), (f+df, r+dr)))
+            if not dwa.poses_on_route_side(prediction.body_poses, prediction.body_offset, (*start, *(end-start), sign)):
+                return reject("off_route")
         if recovery_points and dwa.recovery_progress(registered_points, prediction, guard.footprint.half_width) is None:
             return reject("insufficient_progress")
         if shadow is not None:
@@ -4968,8 +4982,26 @@ class NaviPlugin:
         staged = self._staged_dwa_command
         return staged[1] if staged is not None and staged[0] == message["seq"] else None
 
+    def _repair_current(self, origin, now_ms):
+        acceptance = origin.acceptance
+        if acceptance.repair_parent is None or self._state.committed_route is acceptance:
+            return True
+        basis = self._state.route_commitment
+        if (basis is None or self._state.committed_route is None or basis.route_id != acceptance.repair_parent
+                or basis.anchor is not self._state.goal_anchor
+                or basis.generation != origin.generation):
+            return False
+        evidence = acceptance.repair_evidence
+        switching = acceptance.repair_side != basis.side
+        current = self._state.same_side_failures if switching else self._state.retained_failures
+        if switching and len(evidence) < 3 or evidence and current.samples != evidence:
+            return False
+        return all(now_ms < expiry and token not in self._superseded_pair_revisions for _, expiry, token in evidence)
+
     def _dwa_publish_rejection(self, message, origin, now_ms, *, sent=False):
         self._dwa_veto_detail = None
+        if not self._repair_current(origin, now_ms):
+            return "superseded"
         track = self._state.tracker.track
         if (origin.epoch != self._output_epoch or origin.state_id != id(self._state)
                 or origin.target != self._state.target or origin.action_id != self._acp_action_id
@@ -5326,6 +5358,9 @@ class NaviPlugin:
                         != work.message["values"]):
                 return None
         elif (not self._continuing_dwa_output(origin) or not origin.acceptance.route_points
+              # A recovery steers to a particular finite lookahead/side. A coast
+              # interval alone cannot establish the present route-relative heading.
+              or origin.acceptance.route_recovery
               or origin.acceptance.angle_controlled or origin.acceptance.corridor_corner
               or (track is not None and track.generation != origin.generation)
               or self._dwa_publish_rejection(work.message, origin, now_ms, sent=True) is not None):
@@ -7272,6 +7307,8 @@ class NaviPlugin:
                         if origin is not None:
                             self._veto_dwa(origin, "publish_expired")
                         return self._wire_moving
+                if moving and origin is not None and not self._repair_current(origin, write_ms):
+                    return self._wire_moving
                 self._publisher.publish(payload)
         except _WireSceneChanged as changed:
             reason = changed.args[0]
@@ -7382,6 +7419,11 @@ class NaviPlugin:
             else:
                 work.expires_ms = min(work.expires_ms, guard.deadline_ms)
                 work.expires_at = min(work.expires_at, write_tick + (work.expires_ms - write_ms) / 1000)
+                if (origin.acceptance.route_recovery and not any(message["values"][:2]) and message["values"][5]
+                        and work.repeat_until is None and guard.pose is not None and origin.forward_check.renewable
+                        and watchdog == self._config.watchdog_ms):
+                    end = min(work.expires_ms, message["stamp_ms"] + message["ttl_ms"])
+                    work.repeat_until = end, min(work.expires_at, write_tick + (end-write_ms)/1000)
         self._wire_moving = moving
         self._wire_twist = tuple(message["values"][i] for i in (0, 1, 5))
         self._wire_forward_check = (prediction.wire_check if moving and prediction is not None else
@@ -7392,6 +7434,8 @@ class NaviPlugin:
         if moving:
             state = self._state
             if origin is not None and origin.acceptance.route_points and origin.forward_check is not None:
+                policy_mod.install_route_commitment(state, origin.acceptance, (self._wire_session, self._last_wire_seq),
+                                                    origin.forward_check.geometry)
                 state.committed_route = origin.acceptance
                 state.route_in_view = local_path.Detour(
                     None, origin.acceptance.route_points, origin.forward_check.geometry)
@@ -7404,6 +7448,11 @@ class NaviPlugin:
                 if straight_handoff is not None and state.committed_route is straight_handoff:
                     state.goal_anchor = state.dwa_guidance = None
                 state.committed_route = state.route_in_view = None
+        if self._state.committed_route is None:
+            self._state.route_commitment = None
+        if record is not None:
+            basis = self._state.route_commitment
+            record.update(detour_lineage=basis.lineage if basis else None, logical_route_id=basis.route_id if basis else None)
         totals = self._state.dwa_totals
         if origin is not None and moving:
             if self._dwa_last_published != origin.identity:

@@ -605,12 +605,12 @@ def test_measured_target_limits_motion_independently_of_fixed_anchor(monkeypatch
     assert anchor.x == 5.6
 
 
-@pytest.mark.parametrize("front,expected_vx", [(1., None), (1.025, .075), (1.06, .075), (1.1, .15)])
+@pytest.mark.parametrize("front,expected_vx", [(.90, None), (1., .0375), (1.025, .075), (1.06, .075), (1.1, .15)])
 def test_detour_sweeps_the_nearer_person_surface_before_selecting_a_speed(monkeypatch, front, expected_vx):
     from dataclasses import replace
     from plugins.navi import dwa, policy
 
-    card, _, _, snapshot, _ = selected_card(monkeypatch, body=False, live_target=True)
+    card, packets, _, snapshot, _ = selected_card(monkeypatch, body=False, live_target=True)
     state, config = card._state, card._config
     track = state.tracker.track
     track.measured_point = replace(track.measured_point, standoff_point=(front, 0.))
@@ -625,6 +625,19 @@ def test_detour_sweeps_the_nearer_person_surface_before_selecting_a_speed(monkey
     assert proposal is not None and proposal.command[0] == pytest.approx(expected_vx)
     point, error = proposal.guard.measured_target
     assert dwa.minimum_target_distance(proposal.guard.trace, point) >= config.stop_distance_m + error
+    if front == 1.:
+        # Replay selection of this specific short finite reference through the
+        # normal acceptance/deadband, first-send checks and local transport.
+        def select_reference(*args, **kwargs):
+            vx, vy, yaw, status, reason = policy._use_dwa(state, proposal, state.escape_side)
+            return policy.Decision(policy._twist(vx, vy, yaw), status, reason, distance_m=track.measured_range_m)
+        monkeypatch.setattr(policy, "_decide", select_reference)
+        message = card.next_command()
+        assert card._stage_command(message, card._output_epoch)
+        wire = card._wire_forward_check.motion_guard
+        assert wire.trace.command == tuple(packets[-1]["values"][i] for i in (0, 1, 5)) == proposal.command
+        assert wire.check.accepted and wire.trace.stopped and wire.measured_target == proposal.guard.measured_target
+        assert dwa.minimum_target_distance(wire.trace, point) >= config.stop_distance_m + error
 
 
 @pytest.mark.parametrize("body", [True, False], ids=["body-pose", "camera-twist-history"])
@@ -1254,7 +1267,7 @@ def test_held_detour_processes_fresh_brake_feedback_before_pursuit(monkeypatch, 
         assert state.dwa_trace["retained_route"]
 
 
-def test_committed_detour_replans_when_old_odometry_frame_cannot_register(monkeypatch):
+def test_committed_detour_holds_original_side_when_odometry_frame_cannot_register(monkeypatch):
     from dataclasses import replace
 
     card, _, clock, snapshot, first = selected_card(monkeypatch, body=False, live_target=True)
@@ -1272,11 +1285,14 @@ def test_committed_detour_replans_when_old_odometry_frame_cannot_register(monkey
 
     candidate = card.next_command()
 
-    assert state.committed_route is not stale
-    assert candidate["values"][0] > 0.
-    assert not state.dwa_trace.get("retained_route")
-    guard = card._last_decision.dwa_acceptance.motion_guard
-    assert guard.pose.frame != old_pose.frame and guard.check.accepted and guard.trace.stopped
+    assert state.committed_route is stale and not any(candidate["values"])
+    assert state.dwa_trace["wait_for_committed_route"] and state.retained_failures.samples == ()
+    original = state.route_commitment
+    state.committed_route = committed
+    advance_snapshot(snapshot, clock, 1120, vx=0.)
+    restored = card.next_command()
+    assert any(restored["values"]) and card._stage_command(restored, card._output_epoch)
+    assert state.route_commitment.route_id == original.route_id
 
 
 @pytest.mark.parametrize("use_lateral, side_only", [
@@ -1301,6 +1317,8 @@ def test_blocked_camera_detour_replans_after_distinct_stationary_views(monkeypat
             return None
         reason = "remembered_obstacle" if side_only else "footprint_collision"
         state.dwa_trace.update(fallback_reason="no_admissible_candidates", rejected={reason: 4})
+        state.dwa_trace.setdefault("attempts", []).append(dict(committed_search_complete=True,
+            reason="no_admissible_candidates", rejected={reason: 4}, uncovered_families=[]))
         if side_only:
             hits = np.zeros(policy.FORWARD.shape, dtype=bool)
             hits[(policy.FORWARD == 0.) & np.isclose(policy.RIGHT, -.40)] = True
@@ -1311,19 +1329,19 @@ def test_blocked_camera_detour_replans_after_distinct_stationary_views(monkeypat
     monkeypatch.setattr(policy, "_detour_still_locked", lambda *args: True)
     monkeypatch.setattr(policy, "_dwa_detour", blocked)
     monkeypatch.setattr(policy, "projected_forward_clearance", lambda *args: None if side_only else 1.)
-    monkeypatch.setattr(policy, "_start_detour_segment", lambda *args, **kwargs: replans.append(args))
+    monkeypatch.setattr(policy, "_start_detour_segment", lambda *args, **kwargs: replans.append(kwargs["repair"]))
     for stamp, depth_stamp in ((1100, 1100), (1200, 1100), (1300, 1300), (1400, 1400)):
         advance_snapshot(snapshot, clock, stamp, vx=0.)
         objects, depth, odom, _ = snapshot[0]
-        depth.update(frame_id=depth_stamp, source_stamp_ns=depth_stamp, capture_ms=depth_stamp)
+        depth.update(frame_id=depth_stamp, source_stamp_ns=depth_stamp, capture_ms=depth_stamp,
+                     source_key=("synthetic-camera", 1))
         snapshot[0] = acquired_scene(dict(objects, timestamp=stamp / 1000), depth, odom, stamp)
         card.next_command()
         assert len(replans) == int(stamp == 1400)
         assert state.committed_route is route
-    if side_only:
-        points, = replans
-        assert points[0] == (0., 0.)
-        assert points[1][0] > 0. and points[1][1] == 0.
+    (parent, constraint, retained), = replans
+    assert parent is state.route_commitment and constraint[-1] == parent.side
+    assert parent.anchor is state.goal_anchor and retained.passage_exit == route.passage_exit
 
 
 @pytest.mark.parametrize("clear", [True, False], ids=["clear-route", "new-obstacle"])

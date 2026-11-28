@@ -1231,7 +1231,7 @@ def test_committed_body_route_is_only_released_when_the_footprint_changes(change
 @pytest.mark.parametrize("flank, opposite_blocked, accepted", [
     (.38, False, True), (.36, False, False), (.38, True, False),
 ], ids=["clear-margin", "inside-margin", "opposite-blocked"])
-def test_differential_route_keeps_clearance_from_remembered_flanks(side, flank, opposite_blocked, accepted):
+def test_differential_route_keeps_clearance_from_remembered_flanks(monkeypatch, side, flank, opposite_blocked, accepted):
     config, state, depth, odom = advance_case(body=False)
     camera = config.local_geometry
     geometry = local_path.camera_square(camera.horizontal, camera.vertical, .30, half_length=.30, at_front=True)
@@ -1282,6 +1282,38 @@ def test_differential_route_keeps_clearance_from_remembered_flanks(side, flank, 
         assert clearance > 0.
     assert scan.near_squares is squares
     assert state.committed_route is old
+
+    # Deliver the measured flank at the same boundary as the updated scan.
+    # A synthetic NearProjection installed only before next_command is
+    # replaced when that tick projects its own map.
+    flank_sample = scan.near_projection
+    update = scan.update_near_obstacles
+    def flank_observation(*args, **kwargs):
+        result = update(*args, **kwargs)
+        scan.near_projection = flank_sample
+        return result
+    monkeypatch.setattr(scan, "update_near_obstacles", flank_observation)
+    card, packets = card_for_case(monkeypatch, config, state, depth, odom)
+    card._ttl_ms = 200
+    monkeypatch.setattr(plugin.time, "time", lambda: 1.1)
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: 1.1)
+    message = card.next_command()
+    card._stage_command(message, card._output_epoch)
+    if opposite_blocked:
+        assert not any(any(packet["values"]) for packet in packets)
+    else:
+        assert packets and any(packets[-1]["values"]), state.dwa_trace
+        wire = card._wire_forward_check.motion_guard
+        assert wire.trace.command == tuple(packets[-1]["values"][i] for i in (0, 1, 5))
+        assert wire.trace.stopped and wire.check.accepted
+        assert wire.footprint.clearance_margin_m == local_path.RESOLUTION
+        physical, _ = local_path.rectangle_clearance(wire.trace.camera_poses, squares, wire.footprint.front,
+                                                      wire.footprint.rear, wire.footprint.half_width,
+                                                      padding=wire.footprint.clearance_margin_m)
+        assert physical > 0.
+        if not accepted:
+            assert card._wire_dwa_origin.acceptance.route_recovery and wire.trace.command[2]*side < 0.
+
 
 
 @pytest.mark.parametrize("shift,blocked", [(0, True), (71, False)])

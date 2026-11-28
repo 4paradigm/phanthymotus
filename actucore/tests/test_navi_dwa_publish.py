@@ -4848,6 +4848,7 @@ def test_predicted_coast_keeps_its_certified_speed_interval_across_depth(monkeyp
 
 def test_committed_recovery_turn_reaches_wire_on_updated_feedback(monkeypatch):
     card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
+    card._descriptor["rate"]["watchdog_ms"] = card._config.watchdog_ms
     assert card._stage_command(first, card._output_epoch)
     active = card._scheduled_command
     route = replace(card._state.committed_route, route_points=((0., 0.), (0., .7), (1., .7)),
@@ -4867,3 +4868,132 @@ def test_committed_recovery_turn_reaches_wire_on_updated_feedback(monkeypatch):
     card._stage_command(message, card._output_epoch)
     assert tuple(packets[-1]["values"][i] for i in (0, 1, 5)) == accepted.command
     assert card._wire_forward_check.motion_guard.trace.stopped
+    seq, end = packets[-1]["seq"], packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"]
+    advance_snapshot(snapshot, clock, 1100, vx=0., record_speed=True)
+    card._dispatch_command()
+    assert packets[-1]["seq"] > seq and packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= end
+    assert tuple(packets[-1]["values"][i] for i in (0, 1, 5)) == accepted.command
+    assert card._wire_forward_check.motion_guard.trace.command == accepted.command
+
+
+@pytest.mark.parametrize("reject_write", [False, True])
+def test_registered_repair_changes_logical_route_only_after_successful_write(monkeypatch, reject_write):
+    card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
+    assert card._stage_command(first, card._output_epoch)
+    old = card._state.committed_route
+    basis = card._state.route_commitment
+    assert basis is not None
+    card._cancel_scheduled_motion(stop=(1000, "measured standstill", False))
+    assert card._wire_route_id is None and card._state.route_commitment is basis
+    advance_snapshot(snapshot, clock, 1050, vx=0., record_speed=True)
+    objects, depth, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene(dict(objects, timestamp=1.05), depth, odom, 1050)
+    message = card.next_command()
+    origin = card._staged_dwa_command[1]
+    proposal = replace(origin.acceptance, followed_route=False, repair_parent=basis.route_id,
+                       repair_side=basis.side)
+    card._staged_dwa_command = message["seq"], replace(origin, acceptance=proposal)
+    assert card._state.committed_route is old and card._state.route_commitment is basis
+    if reject_write:
+        # A different parent wins before this candidate reaches the output lock.
+        card._state.route_commitment = replace(basis, route_id=("newer", 7))
+    card._stage_command(message, card._output_epoch)
+    if reject_write:
+        assert not any(packets[-1]["values"])
+        assert card._state.committed_route is old
+    else:
+        assert packets[-1]["values"] == message["values"] and any(packets[-1]["values"])
+        installed = card._state.route_commitment
+        assert installed.lineage == basis.lineage and installed.route_id == (card._wire_session, packets[-1]["seq"])
+        assert installed.anchor is basis.anchor and installed.generation == basis.generation
+        assert installed.axis == basis.axis and installed.side == basis.side
+
+
+@pytest.mark.parametrize("failure", ["complete", "deadline", "missing_family", "occluded"])
+def test_distinct_failed_views_gate_body_passage_side_comparison(monkeypatch, failure):
+    card, _, _, snapshot, message = selected_card(monkeypatch, body=True, live_target=True)
+    assert card._stage_command(message, card._output_epoch)
+    state, cfg = card._state, card._config
+    basis, old = state.route_commitment, state.committed_route
+    original_anchor = state.goal_anchor
+    scan = state.active_scan
+    scan.motion = (0., 0., 0.)
+    route = local_path.Detour(None, old.route_points, cfg.scan_geometry,
+                              passage_exit=((.7, -.3), (.7, .1)), corridor_corner=True)
+    calls = []
+    def search(depth, config, active, geometry, ahead, directions, distance, bearing, *, repair, **kwargs):
+        parent, constraint, incumbent = repair
+        assert parent is basis and incumbent.passage_exit == route.passage_exit and incumbent.corridor_corner
+        assert distance == pytest.approx(np.hypot(original_anchor.x, original_anchor.y))
+        calls.append((depth["source_stamp_ns"], constraint[-1]))
+        state.dwa_trace.setdefault("repair_searches", []).append(dict(blocked=failure == "complete"))
+        return False
+    monkeypatch.setattr(policy, "_start_detour_segment", search)
+    for i, ns in enumerate((1001, 1001, 1002, 1003, 1003, 1004, 1005)):
+        depth = dict(snapshot[0][1], capture_ms=1000+i, control_ms=1000+i, source_stamp_ns=ns,
+                     source_key=("synthetic-camera", 1))
+        scan.source_frame = ns
+        state.dwa_trace = dict(attempts=[dict(
+            committed_search_complete=failure == "complete",
+            reason="search_deadline" if failure == "deadline" else "no_admissible_candidates",
+            rejected={"occluded_prefix" if failure == "occluded" else "footprint_collision": 1},
+            uncovered_families=["standing_turn"] if failure == "missing_family" else [])])
+        assert policy._repair_committed_route(depth, cfg, state, cfg.scan_geometry, route, old.motion_guard.pose,
+                                              state.dwa_trace["attempts"][-1]) is None
+    assert state.goal_anchor is original_anchor and state.committed_route is old
+    expected = [(1003, basis.side), (1004, basis.side), (1005, basis.side), (1005, -basis.side)]
+    assert calls == (expected if failure == "complete" else [])
+
+
+@pytest.mark.parametrize("switch_side", [False, True])
+def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, switch_side):
+    card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
+    assert card._stage_command(first, card._output_epoch)
+    state = card._state
+    basis, old = state.route_commitment, state.committed_route
+    card._cancel_scheduled_motion(stop=(1000, "stopped on retained route", False))
+    select = policy._dwa_detour
+    def retained_blocked(depth, cfg, state, route, *args, **kwargs):
+        incumbent = kwargs.get("follow_published") and not kwargs.get("recovery")
+        constraint = kwargs.get("side_constraint")
+        if incumbent and switch_side:
+            # Supply a fully surveyed synthetic local region for a completed
+            # geometric comparison. Ordinary empty support must remain unresolved.
+            scan = state.active_scan
+            observed = scan.observed_grid()
+            view = scan.views[-1]
+            scan.views[-1] = (*view[:2], ~observed[1], *view[3:])
+        if incumbent or (switch_side and constraint is not None and constraint[-1] == basis.side):
+            # Isolate repeatable completed failures of the incumbent. All new
+            # references use the real route generator, voter, selector and wire proof.
+            state.dwa_trace.setdefault("attempts", []).append(dict(reason="no_admissible_candidates",
+                committed_search_complete=True, uncovered_families=[], rejected={"footprint_collision": 1}))
+            state.dwa_trace["fallback_reason"] = "no_admissible_candidates"
+            return None
+        return select(depth, cfg, state, route, *args, **kwargs)
+    monkeypatch.setattr(policy, "_dwa_detour", retained_blocked)
+    sources = (1020, 1020, 1040, 1060, 1080, 1100) if switch_side else (1020, 1020, 1040, 1060)
+    for i, source in enumerate(sources):
+        now = 1020 + i * 20
+        advance_snapshot(snapshot, clock, now, vx=0., record_speed=True)
+        objects, depth, odom, _ = snapshot[0]
+        depth = dict(depth, source_stamp_ns=source, capture_ms=source, source_key=("synthetic-camera", 1))
+        snapshot[0] = acquired_scene(dict(objects, timestamp=now/1000), depth, odom, now)
+        message = card.next_command()
+        assert state.route_commitment is basis and state.committed_route is old
+        if source < sources[-1]:
+            assert not any(message["values"])
+        else:
+            proposal = card._last_decision.dwa_acceptance
+            assert proposal is not None, state.dwa_trace
+            expected_side = -basis.side if switch_side else basis.side
+            assert proposal.repair_parent == basis.route_id and proposal.repair_side == expected_side
+            if switch_side:
+                constraint = proposal.motion_guard.repair_constraint
+                assert max(local_path.route_side_offset(f, r, constraint) for f, r in proposal.route_points) > local_path.RESOLUTION/2
+                assert len(proposal.repair_evidence) == 3
+            assert proposal.motion_guard.trace.stopped and proposal.motion_guard.check.accepted
+            assert card._stage_command(message, card._output_epoch)
+            assert packets[-1]["values"] == message["values"]
+            assert state.route_commitment.lineage == basis.lineage and state.route_commitment.route_id != basis.route_id
+            assert state.route_commitment.side == expected_side and state.goal_anchor is basis.anchor
