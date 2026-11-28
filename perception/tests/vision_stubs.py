@@ -115,13 +115,10 @@ class _FakeString:
 
 
 class _FakeHeader:
-    """`stamp` is the only field anything here sets, but the attribute has to
-    exist: a publisher that stamps its outgoing frames (pose's overlay) would
-    otherwise fail inside its own try/except and publish nothing, which looks
-    like a disabled feature rather than a missing stub."""
+    """A default ROS image header has a zero stamp and an empty frame ID."""
 
     def __init__(self):
-        self.stamp = 0
+        self.stamp = types.SimpleNamespace(sec=0, nanosec=0)
         self.frame_id = ""
 
 
@@ -129,10 +126,12 @@ class _FakeCompressedImage:
     # Defaults so a plugin that *publishes* one can construct it the way ROS
     # does — `CompressedImage()` then assign — as well as tests that build an
     # incoming frame in one call.
-    def __init__(self, data: bytes = b"", fmt="jpeg"):
+    def __init__(self, data: bytes = b"", fmt="jpeg", *, stamp_ns=0, frame_id=""):
         self.data = data
         self.format = fmt
         self.header = _FakeHeader()
+        self.header.stamp.sec, self.header.stamp.nanosec = divmod(stamp_ns, 10**9)
+        self.header.frame_id = frame_id
 
 
 class _FakeAudioChunk:

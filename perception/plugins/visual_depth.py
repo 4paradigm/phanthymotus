@@ -927,7 +927,7 @@ class _DepthNode(Node):
         self._depth_pub = self.create_publisher(CompressedImage, self._depth_topic, _PUB_QOS)
         self._summary_pub = self.create_publisher(String, self._summary_topic, _PUB_QOS)
         self._sub: Optional[object] = None
-        self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._frame_queue: queue.Queue[tuple[bytes, int | None, str | None]] = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._last_inference_time = 0.0
@@ -1015,17 +1015,20 @@ class _DepthNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        stamp = msg.header.stamp
+        source_stamp_ns = (stamp.sec * 10**9 + stamp.nanosec) or None
+        queued_frame = (bytes(msg.data), source_stamp_ns, msg.header.frame_id or None)
         # Drop the stale frame rather than queue up: a depth map from two
         # seconds ago is worse than no depth map.
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(queued_frame)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(queued_frame)
             except queue.Full:
                 pass
 
@@ -1035,7 +1038,7 @@ class _DepthNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, source_stamp_ns, source_frame_id = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             try:
@@ -1056,7 +1059,8 @@ class _DepthNode(Node):
                     depth_m = cv2.resize(depth_m, (DEPTH_WIDTH, DEPTH_HEIGHT),
                                          interpolation=cv2.INTER_NEAREST)
                 depth_m = self._mask_lens_barrel(frame, depth_m)
-                self._publish(depth_m)
+                self._publish(depth_m, source_stamp_ns=source_stamp_ns,
+                              source_frame_id=source_frame_id)
             except Exception as e:
                 log.error(f"[visual_depth] inference error: {e}", exc_info=True)
 
@@ -1088,7 +1092,8 @@ class _DepthNode(Node):
         out[mask] = np.nan
         return out
 
-    def _publish(self, depth_m: np.ndarray, summary: Optional[dict] = None):
+    def _publish(self, depth_m: np.ndarray, summary: Optional[dict] = None, *,
+                 source_stamp_ns: int | None = None, source_frame_id: str | None = None):
         """Publish one depth map and its summary.
 
         `summary` is optional so a one-shot answer can reuse the richer stats it
@@ -1099,10 +1104,18 @@ class _DepthNode(Node):
         depth_msg = CompressedImage()
         depth_msg.format = "16UC1; compressedDepth zlib"
         depth_msg.data = encode_depth(depth_m, self._max_depth_m)
+        if source_stamp_ns is not None:
+            depth_msg.header.stamp.sec, depth_msg.header.stamp.nanosec = divmod(source_stamp_ns, 10**9)
+        if source_frame_id is not None:
+            depth_msg.header.frame_id = source_frame_id
         self._depth_pub.publish(depth_msg)
 
         summary = dict(summary) if summary is not None else summarize_depth(depth_m, self._scale_label)
         summary["timestamp"] = time.time()
+        if source_stamp_ns is not None:
+            summary["source_stamp_ns"] = source_stamp_ns
+        if source_frame_id is not None:
+            summary["source_frame_id"] = source_frame_id
         msg = String()
         msg.data = json.dumps(summary, ensure_ascii=False)
         self._summary_pub.publish(msg)
