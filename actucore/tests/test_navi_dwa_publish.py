@@ -16,8 +16,11 @@ from test_navi_dwa_integration import advance_case, card_for_case, observation_c
 
 
 def observation_card(monkeypatch, *, body=True, live_target=False, mount_forward=None,
-                     confirm_stamps=(700, 800, 900), detector_timestamp=True):
+                     confirm_stamps=(700, 800, 900), detector_timestamp=True, target_range=None):
     config, state, depth, odom = observation_case(body=body)
+    if target_range is not None:
+        depth["map"][:160] = target_range
+        depth["source_stamp_ns"] = depth["capture_ms"] * 10**6
     if mount_forward is not None:
         mount = config.scan_geometry.base_from_optical.copy()
         mount[0, 3] = mount_forward
@@ -34,7 +37,7 @@ def observation_card(monkeypatch, *, body=True, live_target=False, mount_forward
             paired_step(state.tracker.step,
                 detections=(dict(objects, timestamp=stamp / 1000) if detector_timestamp else objects),
                 depth=dict(depth, frame_id=stamp, capture_ms=stamp,
-                           control_ms=stamp, source_stamp_ns=stamp),
+                           control_ms=stamp, source_stamp_ns=stamp * (10**6 if target_range is not None else 1)),
                 target=state.target, config=config, ego=(0., 0., 0.),
                 ego_measured=True, dt=.1)
         state.goal_anchor = None
@@ -2753,6 +2756,20 @@ def test_bounded_watchdog_repeat_requires_new_clear_sweep(monkeypatch, change):
         return result
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", during_repeat)
+    if change.startswith("second_depth"):
+        reconcile = card._reconcile_motion_proof
+        def frame_after_regional_check(*args, **kwargs):
+            result = reconcile(*args, **kwargs)
+            advance_snapshot(snapshot, clock, 1102, obstacle=change.endswith("obstacle"))
+            objects, depth, odom, receipt = snapshot[0]
+            image = depth["map"]
+            image = np.frombuffer(image.tobytes(), dtype=image.dtype).reshape(image.shape)
+            projection = local_path.DepthProjection.received(image, None)
+            card._prepare_sweep_planes(projection, args[0].geometry)
+            snapshot[0] = (objects, dict(depth, map=image, grid_projection=projection),
+                           dict(odom, component_speed_ms=1102, received_speed_ms=1102), receipt)
+            return result
+        monkeypatch.setattr(card, "_reconcile_motion_proof", frame_after_regional_check)
     if change == "obstacle_failed_stop":
         attempts = []
         publish = card._publisher.publish
@@ -2778,7 +2795,7 @@ def test_bounded_watchdog_repeat_requires_new_clear_sweep(monkeypatch, change):
     elif change in ("clear", "new_depth_clear", "second_depth_clear"):
         assert len(packets) == 2 and packets[-1]["values"] == message["values"]
         if change.startswith("second_depth"):
-            assert checks == 3 and packets[-1]["stamp_ms"] == 1102
+            assert checks == 1 and packets[-1]["stamp_ms"] == 1102
         card._dispatch_command()
         assert len(packets) == 2
         clock[0] += 500
@@ -2787,7 +2804,7 @@ def test_bounded_watchdog_repeat_requires_new_clear_sweep(monkeypatch, change):
     else:
         assert len(packets) == 2 and not any(packets[-1]["values"])
         if change.startswith("second_depth"):
-            assert checks == 3
+            assert checks == 1
         card._dispatch_command()
         assert len(packets) == 2
 
@@ -2864,16 +2881,16 @@ def test_route_timer_brakes_for_new_depth_inside_its_stopping_sweep(monkeypatch,
     frame[220:370, 302:338] = obstacle
     feed(cutoff - 20 if fresh_feedback else 1100, .10, frame=frame, sample=None if fresh_feedback else 1000)
     evaluate = motion.evaluate_motion
-    traces = []
+    full, regional = [], []
 
     def count_evaluations(trace, **kwargs):
-        traces.append(trace)
+        (regional if kwargs.get("cull_obstacles") else full).append(trace)
         return evaluate(trace, **kwargs)
 
     monkeypatch.setattr(motion, "evaluate_motion", count_evaluations)
     card._dispatch_command()
-    assert 1 <= len(traces) <= (len(dwa.ROUTE_SPEED_SCALES) if fresh_feedback and clear else 1)
-    assert all(trace.stopped for trace in traces)
+    assert len(full) == 1 and len(regional) <= 1
+    assert all(trace.stopped for trace in (*full, *regional))
     if clear:
         assert len(packets) == (2 if fresh_feedback else 1)
         assert packets[-1]["values"][0] > 0
@@ -2944,7 +2961,7 @@ def test_failed_route_handoff_keeps_only_a_still_valid_route(monkeypatch, latest
     if latest == "unswept_obstacle_near_goal":
         monkeypatch.setattr(card, "_goal_beyond_local_grid", lambda origin: False)
     assert card._stage_command(message, card._output_epoch)
-    assert len(checks) == (3 if latest == "blocked" else 2)
+    assert 1 <= len(checks) <= 2
     if latest in ("target_update", "depth_update") or latest.startswith("unswept_obstacle"):
         # The candidate never earned the wire. The sent route keeps its own
         # window, and its controller makes the next physical check.
@@ -3003,11 +3020,11 @@ def test_blocked_candidate_brakes_only_if_outgoing_motion_is_also_blocked(
         assert len(packets) == 1 and card._scheduled_command is previous
         assert (previous.expires_ms, previous.expires_at, previous.repeat_until) == window
 
-def tracked_route_card(monkeypatch, *, latest_depth_only=False):
+def tracked_route_card(monkeypatch, *, latest_depth_only=False, target_range=None):
     """A sent route on measured poses, and a feeder for later odometry reports."""
     from plugins.navi.odom import PlanarPose
 
-    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True, target_range=target_range)
     if latest_depth_only:
         card._config.use_obstacle_history = False
     card._descriptor["rate"]["watchdog_ms"] = card._config.watchdog_ms = 500
@@ -3054,11 +3071,13 @@ def test_route_controller_resweeps_late_feedback_before_expiration(monkeypatch):
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", new_speed_during_sweep)
     card._dispatch_command()
-    assert len(checks) == 2 and all(check and check[2] for check in checks)
+    assert len(checks) == 1 and checks[0][2]
     assert len(packets) == 2 and packets[-1]["values"][0] > 0
-    assert packets[-1]["stamp_ms"] == cutoff - 5
+    assert packets[-1]["stamp_ms"] == cutoff - 35
     assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= cutoff
-    assert card._wire_dwa_origin.forward_check.motion_guard.measured == (.05, 0., 0.)
+    proof = card._wire_dwa_origin.forward_check
+    assert proof.motion_guard.measured == (.1, 0., 0.)
+    assert proof.sweep_evidence.checked_revision[1][0] == (.05, 0., 0.)
 
 
 def test_straight_route_recheck_can_retry_slower_for_target_spacing(monkeypatch):
@@ -3113,9 +3132,9 @@ def test_retained_route_retries_early_when_feedback_overtakes_its_sweep(monkeypa
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", feedback_during_sweep)
     card._dispatch_command()
-    assert len(checks) == 2 and all(check and check[2] for check in checks)
+    assert len(checks) == 1 and checks[0][2]
     assert len(packets) == 2 and packets[-1]["values"][0] > 0
-    assert packets[-1]["stamp_ms"] == cutoff - 270
+    assert packets[-1]["stamp_ms"] == cutoff - 300
     assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= cutoff
 
 
@@ -3264,7 +3283,7 @@ def test_route_controller_resweeps_new_memory_before_expiration(monkeypatch, blo
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", change_memory_during_sweep)
     card._dispatch_command()
-    assert len(checks) == 2 and checks[0][2] and checks[1][2] == (not blocked)
+    assert len(checks) == 1 and checks[0][2]
     assert len(packets) == 2 and any(packets[-1]["values"]) == (not blocked)
     if blocked:
         assert card._dwa_publication["reason"] == "remembered_obstacle"
@@ -3467,9 +3486,9 @@ def test_newer_feedback_keeps_a_sweep_only_inside_its_swept_speeds(change, cover
 
 @pytest.mark.parametrize("arrival,near_goal,checks_run,written", [
     ("repeated_speed", False, 1, True), ("inside_swept_speeds", False, 1, True),
-    ("new_depth", False, 2, True), ("new_obstacle", False, 2, False),
+    ("new_depth", False, 1, True), ("new_obstacle", False, 1, False),
     ("overspeed", False, 1, False), ("rising_speed", False, 1, False),
-    ("inside_swept_speeds", True, 1, False), ("same_pose", True, 1, True),
+    ("inside_swept_speeds", True, 1, True), ("same_pose", True, 1, True),
 ])
 def test_route_controller_writes_a_checked_sweep_while_feedback_keeps_arriving(
         monkeypatch, arrival, near_goal, checks_run, written):
@@ -3508,7 +3527,7 @@ def test_route_controller_writes_a_checked_sweep_while_feedback_keeps_arriving(
         assert len(packets) == 2 and packets[-1]["values"][0] > 0
         # The window still belongs to the feedback sample that was swept.
         proof = card._wire_dwa_origin.forward_check
-        assert proof is checks[-1][3] and packets[-1]["stamp_ms"] == clock[0]
+        assert proof.motion_guard is checks[-1][3].motion_guard and packets[-1]["stamp_ms"] == clock[0]
         assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= proof.motion_guard.deadline_ms
     else:
         assert len(packets) == 1 and card._wire_moving
@@ -3520,40 +3539,58 @@ def test_route_controller_writes_a_checked_sweep_while_feedback_keeps_arriving(
                 packets[0]["values"][0] + .05)
 
 
-@pytest.mark.parametrize("start,frames,checks_run,written,near_goal", [
-    (1100, 3, 3, False, False), (1320, 3, 4, True, False), (1320, 99, 18, False, False), (1320, 3, 4, True, True),
-], ids=["next_visit_in_time", "window_closing", "never_settles", "near_goal"])
-def test_route_controller_keeps_checking_only_when_the_next_visit_is_too_late(
-        monkeypatch, start, frames, checks_run, written, near_goal):
-    card, packets, clock, snapshot, feed = tracked_route_card(monkeypatch)
-    if near_goal:
-        monkeypatch.setattr(card, "_goal_beyond_local_grid", lambda origin: False)
-    feed(start, .1)
+@pytest.mark.parametrize("update_ms", [10, 34])
+@pytest.mark.parametrize("near_goal", [True, False])
+def test_checked_route_writes_during_equivalent_exposures(monkeypatch, update_ms, near_goal):
+    card, packets, clock, snapshot, feed = tracked_route_card(monkeypatch, target_range=2.8 if near_goal else 5.)
+    work = card._scheduled_command
+    cutoff = work.expires_ms
+    assert card._goal_beyond_local_grid(work.dwa_origin) != near_goal
+    feed(1320, .1)
     recheck = card._recheck_dwa_motion
     checks = []
 
     def frame_during_sweep(*args, **kwargs):
         result = recheck(*args, **kwargs)
         checks.append(result)
-        if len(checks) <= frames:
-            # Every sweep takes 10 ms and is overtaken by another camera frame.
-            feed(start + 10 * len(checks), .1, frame=snapshot[0][1]["map"].copy())
+        stamp = clock[0] + update_ms
+        feed(stamp, .1, frame=snapshot[0][1]["map"].copy())
+        snapshot[0][1]["source_stamp_ns"] = stamp * 10**6
+        snapshot[0][2]["speed_observation_ms"] = stamp
         return result
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", frame_during_sweep)
     card._dispatch_command()
-    assert all(result and result[2] for result in checks)
-    assert len(checks) == checks_run
-    if written:
-        # The fourth sweep used the newest frame, inside the window already sent.
-        assert len(packets) == 2 and packets[-1]["values"][0] > 0 and packets[-1]["stamp_ms"] == start + 30
-        assert card._wire_dwa_origin.forward_check is checks[-1][3]
-    elif frames == 3:
-        assert len(packets) == 1 and card._wire_moving
-    else:
-        # The old packet's watchdog ends at 1500. No unchecked frame extends it.
-        assert clock[0] == 1500 and len(packets) == 1 and card._scheduled_command is None
-        assert card._dwa_publication["reason"] == "publish_expired"
+    assert len(packets) == 2 and any(packets[1]["values"])
+    assert len(checks) == 1 and checks[0][2]
+    assert packets[1]["seq"] > packets[0]["seq"] and clock[0] < cutoff
+    assert packets[1]["stamp_ms"] + packets[1]["ttl_ms"] <= cutoff
+    assert packets[1]["obs_stamp_ms"] <= checks[0][0]
+
+
+def test_capture_successful_wire_packets_and_interrupted_route(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger=plugin.log.name)
+    card, packets, clock, _, _ = tracked_route_card(monkeypatch)
+    previous = card._publisher.publish
+
+    def failed_write(payload):
+        raise RuntimeError("transport unavailable")
+
+    card._publisher.publish = failed_write
+    card._cancel_scheduled_motion(stop=(clock[0], "operator", False), dwa_reason="operator_stop")
+    card._publisher.publish = previous
+    card._dispatch_command()
+    events = [json.loads(r.getMessage().removeprefix("navi wire write: ")) for r in caplog.records
+              if r.getMessage().startswith("navi wire write: ")]
+    assert len(packets) == len(events) == 2
+    for packet, event in zip(packets, events):
+        for key in ("seq", "values", "stamp_ms", "ttl_ms", "obs_stamp_ms", "source", "mode"):
+            assert event[key] == packet[key]
+        assert event["write_ms"] == clock[0] and event["write_monotonic_s"] == clock[0] / 1000
+    assert any(events[0]["values"]) and not any(events[1]["values"])
+    assert events[1]["reason"] == "operator_stop"
+    assert events[1]["route_id"] == events[0]["seq"] == events[0]["route_id"]
+    assert events[1]["seq"] > events[0]["seq"] + 1
 
 
 def test_route_controller_takes_the_clock_of_a_detection_matched_without_renewal(monkeypatch):
@@ -3574,7 +3611,7 @@ def test_route_controller_takes_the_clock_of_a_detection_matched_without_renewal
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", detection_during_sweep)
     card._dispatch_command()
-    assert len(checks) == 2 and len(packets) == 2 and packets[-1]["values"][0] > 0
+    assert len(checks) == 1 and len(packets) == 2 and packets[-1]["values"][0] > 0
     proof = card._wire_dwa_origin.forward_check
     assert (proof.target_source, proof.target_receipt_ms, proof.target_ms) == (1.105, 1105, 1000)
     assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= 1000 + card._config.max_obs_age_ms
@@ -3582,7 +3619,7 @@ def test_route_controller_takes_the_clock_of_a_detection_matched_without_renewal
     # The next fresh sweep matches that same frame and may now run on its original 1100 ms capture time.
     feed(1200, .1)
     card._dispatch_command()
-    assert len(checks) == 3 and len(packets) == 3 and packets[-1]["values"][0] > 0
+    assert len(checks) == 2 and len(packets) == 3 and packets[-1]["values"][0] > 0
     proof = card._wire_dwa_origin.forward_check
     assert (proof.target_source, proof.target_receipt_ms, proof.target_ms) == (1.105, 1105, 1100)
 
@@ -3749,9 +3786,11 @@ def test_direct_controller_checks_new_target_before_the_old_packet_expires(monke
     depth = snapshot[0][1]
     feedback_updates = "feedback_during_check", "repeat_feedback_during_check"
     if update in (*feedback_updates, "obstacle_during_check"):
+        full_checks = []
         recheck = card._recheck_forward
 
         def late_input(*args, **kwargs):
+            full_checks.append(1)
             result = recheck(*args, **kwargs)
             if kwargs.get("refresh_direct") and kwargs.get("outgoing_deadline_ms") is None:
                 assert result and result[2]
@@ -3778,6 +3817,8 @@ def test_direct_controller_checks_new_target_before_the_old_packet_expires(monke
             return result
         monkeypatch.setattr(motion, "evaluate_motion", observe)
     card._dispatch_command()
+    if update in (*feedback_updates, "obstacle_during_check"):
+        assert len(full_checks) == 1
     if update == "step_exceeds_cap":
         assert all(not any(packet["values"]) for packet in packets[1:])
         assert not swept
@@ -3816,8 +3857,8 @@ def test_first_send_retry_uses_original_association_to_refresh_the_target_clock(
         result = recheck(*args, **kwargs)
         results.append(result)
         if len(results) == 1:
-            assert result and result[2] and not kwargs["renew"]
-            assert result[3].target_source != proof.target_source and result[3].target_ms == proof.target_ms
+            assert result and result[2] and kwargs["renew"]
+            assert result[3].target_source != proof.target_source and result[3].target_ms == start
             advance_snapshot(snapshot, clock, deadline - 1)
         return result
 
@@ -4076,9 +4117,11 @@ def test_short_target_loss_resweeps_the_previous_route(monkeypatch, scene):
     _, depth, odom, _ = snapshot[0]
     snapshot[0] = acquired_scene({"timestamp": 1.18, "objects": []}, depth, odom, 1180)
     if scene.startswith("newer"):
+        attempts = []
         check = card._check_predicted_outgoing_route
 
         def check_with_arriving_depth(*args, **kwargs):
+            attempts.append(1)
             proof = check(*args, **kwargs)
             if proof is not None and clock[0] == 1180:
                 latest = frame.copy()
@@ -4093,6 +4136,8 @@ def test_short_target_loss_resweeps_the_previous_route(monkeypatch, scene):
 
     assert len(packets) == 2
     assert packets[-1]["values"] == ([0.] * 6 if "blocked" in scene else previous["values"])
+    if scene.startswith("newer"):
+        assert len(attempts) == 1
     if scene == "newer_depth":
         assert packets[-1]["obs_stamp_ms"] == 1190
 
@@ -4280,3 +4325,199 @@ def test_front_consistency_requires_the_original_measured_capture_even_with_moti
     fix = MeasuredPoint((1., 0.), frame, 1050, None, standoff_point=(1., 0.))
     assert not card._same_person_front(fix, (1., 0.), geo, timeline.at(1100), 1100, 1100,
                                        {"velocity_timeline": timeline}, ((0., 0., 0.),))
+
+
+@pytest.mark.parametrize("third", ["equivalent", "footprint", "coverage", "pose_jump"])
+def test_completed_scene_between_proof_and_wire(monkeypatch, third):
+    card, packets, clock, snapshot, feed = tracked_route_card(monkeypatch)
+    initial = packets[0]
+    feed(1320, .1)
+    geometry = card._scheduled_command.forward_check.geometry
+
+    def exposure(stamp, change):
+        image = snapshot[0][1]["map"].copy()
+        if change == "footprint":
+            image[220:370, 302:338] = .10
+        if change == "coverage":
+            image[220:370, 302:338] = np.nan
+        image = np.frombuffer(image.tobytes(), dtype=image.dtype).reshape(image.shape)
+        feed(stamp, .1, frame=image)
+        objects, depth, odom, receipt = snapshot[0]
+        if change == "pose_jump":
+            pose = replace(odom["motion_pose"], x=2.)
+            odom = dict(odom, obstacle_pose=pose, motion_pose=pose)
+        projection = local_path.DepthProjection.received(image, None)
+        card._prepare_sweep_planes(projection, geometry)
+        snapshot[0] = objects, dict(depth, grid_projection=projection), odom, receipt
+
+    recheck = card._recheck_dwa_motion
+    def followed_by_frame(*args, **kwargs):
+        result = recheck(*args, **kwargs)
+        exposure(1330, "equivalent")
+        return result
+
+    dumps = json.dumps
+    injected = []
+    def before_write(payload, *args, **kwargs):
+        encoded = dumps(payload, *args, **kwargs)
+        if not injected and isinstance(payload, dict) and payload.get("schema") == initial["schema"]:
+            injected.append(True)
+            exposure(1340, third)
+        return encoded
+
+    monkeypatch.setattr(card, "_recheck_dwa_motion", followed_by_frame)
+    monkeypatch.setattr(json, "dumps", before_write)
+    card._dispatch_command()
+    assert injected
+    if third == "pose_jump":
+        assert not any(any(p["values"]) for p in packets[1:])
+    else:
+        assert len(packets) == 2
+        assert any(packets[1]["values"]) == (third == "equivalent")
+
+
+@pytest.mark.parametrize("where", ["first_check", "serialize"])
+def test_pause_can_write_while_candidate_is_checking_or_serializing(monkeypatch, where):
+    card, packets, clock, snapshot, feed = tracked_route_card(monkeypatch)
+    feed(1100, .1, frame=snapshot[0][1]["map"])
+    objects, depth, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene(dict(objects, timestamp=1.1), depth, odom, 1100)
+    message = card.next_command()
+    entered, release = threading.Event(), threading.Event()
+    owner, name = (card, "_recheck_dwa_inputs") if where == "first_check" else (json, "dumps")
+    original = getattr(owner, name)
+    def suspend(*args, **kwargs):
+        if (threading.current_thread() is candidate and not entered.is_set()
+                and (where != "serialize" or isinstance(args[0], dict) and args[0].get("schema") == "motus.control/1")):
+            entered.set()
+            assert release.wait(3)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(owner, name, suspend)
+    candidate = threading.Thread(target=card._stage_command, args=(message, card._output_epoch))
+    stopped = threading.Event()
+    def pause():
+        card._cancel_scheduled_motion(block=True, stop=(clock[0], "operator", True))
+        stopped.set()
+    pauser = threading.Thread(target=pause)
+    candidate.start()
+    try:
+        assert entered.wait(2)
+        pauser.start()
+        assert stopped.wait(.5)
+        assert len(packets) == 2 and not any(packets[-1]["values"])
+    finally:
+        release.set()
+        candidate.join(3)
+        if pauser.ident:
+            pauser.join(3)
+    assert len(packets) == 2
+
+
+def test_first_send_reconciles_a_new_obstacle_without_another_prediction(monkeypatch):
+    card, packets, clock, snapshot, message = selected_card(monkeypatch)
+    advance_snapshot(snapshot, clock, 1010)
+    predict = motion.predict_motion
+    predictions = []
+    def arrival(*args, **kwargs):
+        trace = predict(*args, **kwargs)
+        predictions.append(trace)
+        if len(predictions) == 1:
+            advance_snapshot(snapshot, clock, 1020, obstacle=True)
+        return trace
+    monkeypatch.setattr(motion, "predict_motion", arrival)
+    card._publish_command(message)
+    assert packets and not any(packets[-1]["values"])
+    assert len(predictions) == 1
+
+
+def test_candidate_veto_checks_cached_wire_trace_without_repredicting(monkeypatch):
+    card, packets, clock, snapshot, feed = tracked_route_card(monkeypatch)
+    owner = card._scheduled_command
+    original = owner.message.copy()
+    feed(1100, .1, frame=snapshot[0][1]["map"].copy())
+    count = 0
+    predict = motion.predict_motion
+    def counted(*args, **kwargs):
+        nonlocal count
+        count += 1
+        return predict(*args, **kwargs)
+    monkeypatch.setattr(motion, "predict_motion", counted)
+    assert card._retain_checked_route(owner, clock[0], check_outgoing_sweep=True)
+    assert count == 0 and len(packets) == 1 and owner.message == original
+
+
+def test_a_publisher_attempt_proves_one_shaped_candidate(monkeypatch):
+    card, packets, _, snapshot, feed = tracked_route_card(monkeypatch)
+    feed(1100, .1, frame=snapshot[0][1]["map"])
+    evaluate = motion.evaluate_motion
+    tried = []
+    def narrow_route(trace, **kwargs):
+        result = evaluate(trace, **kwargs)
+        if kwargs.get("terminal_boundary") is not None:
+            tried.append(trace.command)
+            return replace(result, accepted=False, reason="insufficient_room")
+        return result
+    monkeypatch.setattr(motion, "evaluate_motion", narrow_route)
+    card._dispatch_command()
+    assert len(tried) == 1
+    assert len(packets) == 1 and card._wire_moving
+
+
+@pytest.mark.parametrize("offset", [-.001, 0., .001])
+def test_incumbent_monotonic_lease_at_final_witness(monkeypatch, offset):
+    card, packets, clock, _, feed = tracked_route_card(monkeypatch)
+    feed(1320, .1)
+    monotonic = [1.320]
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: monotonic[0])
+    cutoff = card._scheduled_command.expires_at
+    inspect = card._sweep_update
+    def wait_for_final_validation(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        if kwargs["prepared_only"]:
+            monotonic[0] = cutoff + offset
+        return result
+    monkeypatch.setattr(card, "_sweep_update", wait_for_final_validation)
+    card._dispatch_command()
+    assert len(packets) == (2 if offset < 0 else 1)
+
+def test_retained_predicted_packet_rechecks_its_actual_stopping_trace(monkeypatch):
+    card, packets, _, snapshot, feed = tracked_route_card(monkeypatch, latest_depth_only=True)
+    work = card._scheduled_command
+    feed(1180, packets[0]["values"][0], frame=snapshot[0][1]["map"].copy())
+    _, depth, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene({"timestamp": 1.18, "objects": []}, depth, odom, 1180)
+    evaluate = motion.evaluate_motion
+    traces = []
+    def capture(trace, **kwargs):
+        traces.append(trace)
+        return evaluate(trace, **kwargs)
+    monkeypatch.setattr(motion, "evaluate_motion", capture)
+    assert card._continue_without_target(work, 1180)
+    assert len(packets) == 2 and any(packets[-1]["values"])
+    accepted = traces[-1]
+    assert accepted.stopped
+    traces.clear()
+    assert card._wire_sweep_reason(work, snapshot[0], 1180) is None
+    assert len(traces) == 1 and traces[0] is accepted
+
+def test_same_depth_bytes_use_prepared_surface_classification():
+    config, _, depth, _ = observation_case()
+    geometry = config.scan_geometry
+    frame = depth["map"].copy()
+    patch = np.zeros(frame.shape, bool)
+    patch[235:247, 311:329] = True
+    frame[patch] = .55
+    evidence = plugin.depth_mod.classify_surface(frame, geometry.horizontal, geometry.vertical, geometry=geometry)
+    ground = evidence.ground & ~patch
+    uncertain = replace(evidence, ground=ground, obstacle=evidence.obstacle & ~patch, unknown=evidence.unknown | patch)
+    occupied = replace(uncertain, obstacle=uncertain.obstacle | patch, unknown=uncertain.unknown & ~patch)
+    floor = replace(uncertain, ground=ground | patch, unknown=uncertain.unknown & ~patch)
+    planes = [local_path.DepthProjection.received(frame, ground, surface).sweep_planes(
+        geometry, config.half_width_m, False) for surface in (uncertain, occupied, floor)]
+    uncertain, occupied, floor = planes
+    assert uncertain.valid_rays == occupied.valid_rays == floor.valid_rays
+    promoted = occupied.occupied & ~uncertain.occupied
+    assert promoted and promoted & uncertain.ambiguous
+    supported = floor.confirmed & ~uncertain.confirmed
+    assert supported
+    assert plugin.NaviPlugin._sweep_coverage_lost(SimpleNamespace(planes=floor, region=supported), uncertain)

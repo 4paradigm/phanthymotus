@@ -739,6 +739,22 @@ def front_corner_sweep_grid(frame, geometry, half_width, occupied, *, guard_blin
     return guard
 
 
+def mask_bits(mask):
+    """Flat bit plane with the same cell order for every exposure."""
+    return int.from_bytes(np.packbits(mask, bitorder="little").tobytes(), "little")
+
+
+@dataclass(frozen=True)
+class SweepPlanes:
+    occupied: int
+    free: int
+    confirmed: int
+    ambiguous: int
+    shadow: int
+    valid_rays: int
+    shape: tuple
+
+
 class DepthProjection:
     """Keep raw projections for one received frame, shared by both timers."""
 
@@ -747,6 +763,7 @@ class DepthProjection:
         self._lock = Lock()
         self._grids = {}
         self._surfaces = {}
+        self._sweep_planes = {}
         self._received = False
 
     @classmethod
@@ -767,6 +784,26 @@ class DepthProjection:
                 and projection.evidence is depth.get("surface_evidence", projection.evidence)):
             return projection
         return DepthProjection(depth["map"], depth.get("ground"), depth.get("surface_evidence"))
+
+    def sweep_planes(self, geometry, half_width, blind, *, prepared_only=False):
+        key = (geometry.horizontal, geometry.vertical, geometry.front, geometry.rear, geometry.height,
+               geometry.base_from_optical.tobytes(), geometry.camera_approx, half_width, blind)
+        with self._lock:
+            if key in self._sweep_planes or prepared_only:
+                return self._sweep_planes.get(key)
+        grid = self.grid_for(geometry, require_valid_depth=True, check_free_space=True)
+        if grid is None:
+            return None
+        occupied = front_corner_sweep_grid(self.frame, geometry, half_width, grid[1], guard_blind_sides=blind)
+        ambiguous = getattr(grid, "ambiguous", None)
+        planes = SweepPlanes(mask_bits(occupied), mask_bits(grid[0]), mask_bits(confirmed_free(grid)),
+                             mask_bits(ambiguous) if ambiguous is not None else 0,
+                             mask_bits(occluded_cells(*grid, geometry)),
+                             mask_bits(np.isfinite(self.frame) & (self.frame > 0.)), self.frame.shape)
+        with self._lock:
+            if len(self._sweep_planes) >= 4:
+                self._sweep_planes.clear()
+            return self._sweep_planes.setdefault(key, planes)
 
     def surface_for(self, geometry):
         if self.evidence is not None:

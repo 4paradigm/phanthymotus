@@ -33,7 +33,7 @@ an answer, so this one does, and pushes the ACP callback when it gets there.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 import json
 import logging
@@ -46,7 +46,7 @@ import threading
 import time
 from weakref import WeakKeyDictionary, WeakSet
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from statistics import median
 
 import numpy as np
@@ -299,6 +299,50 @@ class _TargetCaptureDependency:
                    sample.get("mount_accuracy_validated"), local_path.array_revision(sample.get("ground")))
 
 
+class _OutputLock:
+    """Reentrant wire ownership. Expensive preparation temporarily yields all nested holds."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._held = threading.local()
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._held.depth = getattr(self._held, "depth", 0) + 1
+        return self
+
+    def __exit__(self, *_):
+        self._held.depth -= 1
+        self._lock.release()
+
+    @contextmanager
+    def preparing(self):
+        depth = getattr(self._held, "depth", 0)
+        for _ in range(depth):
+            self.__exit__()
+        try:
+            yield
+        finally:
+            for _ in range(depth):
+                self.__enter__()
+
+
+class _WireSceneChanged(Exception):
+    """Leave sensor/output commit without writing the overtaken candidate."""
+
+
+@dataclass(frozen=True)
+class _SweepEvidence:
+    values: tuple
+    planes: local_path.SweepPlanes = field(repr=False)
+    region: int = field(repr=False)
+    room: float
+    capture: object
+    view: local_path.GridTransform
+    checked_revision: tuple | None = None
+    deadline_at: float = math.inf
+
+
 @dataclass(frozen=True)
 class _ForwardCheck:
     geometry: local_path.Geometry
@@ -340,6 +384,10 @@ class _ForwardCheck:
 
     source_key: tuple | None = None
     range_revision: object = None
+    sweep_evidence: _SweepEvidence | None = None
+    prior_range_revisions: tuple = ()
+    prior_range_deadline_ms: int | None = None
+    direct_sweep: _ForwardCheck | None = field(default=None, repr=False)
 
     def matches_target_receipt(self, receipt_ms):
         return (self.planning_guard.association is None or self.target_source is not None
@@ -419,6 +467,8 @@ class _PredictedRouteCheck:
     depth_ms: int
     coast_end_ms: int | None = None
     motion_bounds: tuple | None = None
+    wire_check: _ForwardCheck | None = None
+    deadline_at: float = math.inf
 
 # A direct hardware depth topic is allowed to come up after Navi.  Do not wait
 # in ``start`` (that would turn an upstream loading delay into a canvas-wide
@@ -545,7 +595,7 @@ class NaviPlugin:
         self._last_tick = 0.0
         self._command_window = (0., 0.)
         # The velocity timer never takes the planner's lock.
-        self._output_lock = threading.RLock()
+        self._output_lock = _OutputLock()
         self._scheduled_command = None
         self._pending_route = None
         self._staged_forward_check = None
@@ -557,10 +607,14 @@ class NaviPlugin:
         self._dwa_veto_detail = None
         self._wire_diagnostic = None
         self._wire_dwa_origin = None
+        self._wire_forward_check = None
         self._output_epoch = 0
         self._output_blocked = False
         self._output_stop = None
         self._wire_seq = 0
+        self._wire_session = uuid.uuid4().hex
+        self._wire_route_id = None
+        self._last_wire_seq = 0
         self._can_replan_search = False
         self._wire_moving = False
         self._wire_twist = None
@@ -1048,6 +1102,9 @@ class NaviPlugin:
                     self._output_blocked = self._wire_moving = False
                     self._wire_twist = None
                     self._wire_seq = 0
+                    self._wire_session = uuid.uuid4().hex
+                    self._wire_route_id = None
+                    self._last_wire_seq = 0
                     self._command_timer = self._node.create_timer(
                         1.0 / rate, self._dispatch_command, callback_group=MutuallyExclusiveCallbackGroup())
             except Exception as error:                        # noqa: BLE001
@@ -2542,6 +2599,7 @@ class NaviPlugin:
                                               source_stamp_ns=stamp)
         ground = evidence.ground if evidence.ground.any() else None
         projection = local_path.DepthProjection.received(before.frame, ground, evidence)
+        self._prepare_sweep_planes(projection, geometry)
         with self._obs_lock:
             _, current_pose = self._surface_pose(self._config.scan_geometry or self._config.local_geometry,
                                                  stamp, self._depth_ms)
@@ -2632,6 +2690,7 @@ class NaviPlugin:
             ground = evidence.ground if evidence is not None and evidence.ground.any() else None
             bands = depth_mod.nearest_by_band(depth)
             projection = local_path.DepthProjection.received(depth, ground, evidence)
+            self._prepare_sweep_planes(projection, geometry)
             flanks = passing = visible = (False, False)
             if (config.local_controller == "dwa" and not config.use_obstacle_history
                     and geometry is not None and geometry.camera_approx and not self._binding.get("body_mount")):
@@ -2969,7 +3028,20 @@ class NaviPlugin:
             else:
                 passage = policy_mod.CameraPassage(state.view_detour, occupied, capture,
                                                     track.generation if track else None, state.view_detour.corridor_corner)
+        evidence = None
+        if motion_guard is not None and motion_guard.check.accepted:
+            stamp, capture = policy_mod.dwa_depth_origin(depth, depth_ms)
+            capture_pose = policy_mod.dwa_grid_pose(scan, geometry, stamp, odom, capture=capture)
+            try:
+                view = policy_mod.dwa_registration(capture_pose, motion_guard.pose, stamp, motion_guard.checked_ms,
+                           geometry, (motion_guard.measured, motion_guard.previous, motion_guard.trace.command),
+                           reference=policy_mod.dwa_pose_reference(scan, odom))
+                evidence = self._sweep_evidence(motion_guard, decision.values, depth, geometry, view, None)
+            except policy_mod.DwaFrameMismatch:
+                pass
         metric_ms = fix.observation_ms if objects_ms and fix and not probe else objects_ms
+        max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or config.max_obs_age_ms
+        range_end = metric_ms + min(max_age, config.max_obs_age_ms) if metric_ms and direct_association else None
         return _ForwardCheck(geometry, depth["frame_id"], depth.get("source_stamp_ns"),
                              metric_ms, straight_distance or decision.distance_m,
                              previous_twist, mount_frame,
@@ -2988,15 +3060,231 @@ class NaviPlugin:
                                  and target_source == motion_guard.association.source) else None,
                              direct_association, camera_passage=passage, target_source_ms=fix.capture_ms if fix else None,
                              straight_handoff=straight_handoff, straight_forward=straight_distance is not None, source_key=depth.get("source_key"),
-                             range_revision=fix.revision if fix is not None else None)
+                             range_revision=fix.revision if fix is not None else None, sweep_evidence=evidence,
+                             prior_range_deadline_ms=range_end)
+
+    def _publication_owner(self):
+        return (id(self._state), self._output_epoch, self._acp_action_id, id(self._scheduled_command),
+                self._last_wire_seq, self._paused, self._output_blocked, self._running)
+
+    def _prepare_for_owner(self, check, *args, **kwargs):
+        owner = self._publication_owner()
+        with self._output_lock.preparing():
+            result = check(*args, **kwargs)
+        return owner == self._publication_owner(), result
+
+    def _prepare_sweep_planes(self, projection, geometry):
+        if (self._config.local_controller == "dwa" and geometry is not None
+                and geometry.horizontal is not None and geometry.vertical is not None):
+            return projection.sweep_planes(geometry, policy_mod._keepout_m(self._config),
+                                           not self._config.use_obstacle_history)
+        return None
+
+    def _sweep_evidence(self, guard, values, depth, geometry, view, boundary):
+        projection = local_path.DepthProjection.for_observation(depth)
+        planes = self._prepare_sweep_planes(projection, geometry)
+        if planes is None:
+            return None
+        lo, hi = guard.check.swept_bounds
+        corners = view.source_points(((lo[0], lo[1]), (lo[0], hi[1]), (hi[0], lo[1]), (hi[0], hi[1])))
+        reach = max(math.hypot(*p) for p in corners)
+        room = guard.check.min_clearance_m
+        if isinstance(boundary, motion.TravelBudget):
+            room = min(room, boundary.limit_m - boundary.consumed_m - guard.trace.travel_bound_m)
+        for constraint, threshold in ((guard.measured_target, self._config.stop_distance_m),
+                                      ((guard.goal, guard.goal_error), guard.cached_goal_standoff_m)):
+            if threshold and constraint and constraint[0] is not None:
+                room = min(room, motion.minimum_target_distance(guard.trace, constraint[0]) - constraint[1] - threshold)
+        speed = math.hypot(self._config.vx_max, self._config.vy_max if self._config.use_lateral else 0.)
+        speed += self._config.wz_max * (reach + math.hypot(*guard.trace.camera_offset))
+        room = min(room, max(local_path.RESOLUTION, 2 * speed * self._config.max_feedback_gap_ms / 1000))
+        # A source square can intersect following any transform in this envelope.
+        pad = local_path.RESOLUTION * math.sqrt(.5) + room + view.error(reach + room)
+        low, high = corners.min(axis=0) - pad, corners.max(axis=0) + pad
+        region = local_path.mask_bits((low[0] <= local_path.FORWARD) & (local_path.FORWARD <= high[0])
+                                     & (low[1] <= local_path.RIGHT) & (local_path.RIGHT <= high[1]))
+        return _SweepEvidence(tuple(values), planes, region, max(0., room),
+                              depth.get("obstacle_capture_pose"), view)
+
+    def _sweep_update(self, proof, snapshot, values, now_ms, *, prepared_only):
+        """Compare immutable measurement facts to the original complete stopped sweep."""
+        witness, guard = proof.sweep_evidence, proof.motion_guard
+        objects, depth, odom, receipt = snapshot
+        if not depth or not odom or guard is None or proof.input_revision is None:
+            return None, "stale_observation"
+        retired = depth.get("superseded_target_revisions", ())
+        if proof.range_revision in retired or any(token in retired for token in proof.prior_range_revisions):
+            return None, "stale_observation"
+        before = proof.input_revision
+        current = _motion_inputs(objects, depth, odom)
+        if (not proof.matches_target_receipt(receipt) or before[2] != current[2]
+                or policy_mod.dwa_target_revision(self._state) != proof.target_revision):
+            return None, "stale_observation"
+        memory = policy_mod.dwa_memory_revision(self._state.active_scan, now_ms)
+        memory_changed = not _only_expired_views(proof.memory_revision, memory, now_ms)
+        if (guard.trace.command != tuple(values[i] for i in (0, 1, 5)) or any(values[2:5])
+                or witness is not None and tuple(values) != witness.values):
+            return None, "postcheck_veto"
+        if current == before or witness is not None and current == witness.checked_revision:
+            return (None, "sweep_changed") if memory_changed else (current, None)
+        gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
+        if before[0] == current[0] and not memory_changed and (
+                _slower_forward_within_sweep(proof, current, gap)
+                or _speed_only_feedback_within_sweep(proof, current, values, gap, now_ms)):
+            return current, None
+        if witness is None:
+            return None, "stale_observation"
+        if (before[0] == current[0] and before[1] != current[1] and proof.forward_feedback_room_m is not None
+                and before[1][3:5] == (None, None)):
+            return None, "no_feedback"
+        old, new = before[0], current[0]
+        if (new[2] != old[2] or new[5] != old[5] or new[7:13] != old[7:13]
+                or new[14:] != old[14:] or depth.get("capture_invalid")
+                or old[4] is None or new[4] is None or new[4] < old[4]
+                or depth_mod.observation_ms(depth) < proof.depth_ms):
+            return None, "geometry_mismatch"
+        if current[1] != before[1]:
+            comparable = (before[0], current[1], before[2])
+            if _continuous_feedback_update(before, comparable, gap, stationary=False):
+                tail = current[1][-1]
+                start = tail.index(before[1][-1][-1]) + 1
+                # A slower start between zero and the measured forward speed
+                # traverses a subset of the same straight stopped path when
+                # both actuator requests are already at least that fast.
+                straight = (guard.trace.straight_axis is not None and guard.measured[1:] == (0., 0.)
+                            and guard.previous[1:] == (0., 0.) and guard.trace.command[1:] == (0., 0.)
+                            and 0 < guard.measured[0] <= min(guard.previous[0], guard.trace.command[0]))
+                if any(rate != guard.measured and not (straight and rate and rate[1:] == (0., 0.)
+                       and 0 <= rate[0] <= guard.measured[0]) for _, _, rate in tail[start:]):
+                    return None, "no_feedback"
+            elif (current[1][0] != before[1][0] or current[1][0] != guard.measured
+                  or any(a is not None for a in (*before[1][3:5], *current[1][3:5]))
+                  or current[1][1] is None or before[1][1] is None
+                  or not 0 <= current[1][1] - before[1][1] < gap):
+                return None, "no_feedback"
+        body_before, body_now = before[1][3:5], current[1][3:5]
+        reach = max(math.hypot(f, r) for f in (guard.check.swept_bounds[0][0], guard.check.swept_bounds[1][0])
+                    for r in (guard.check.swept_bounds[0][1], guard.check.swept_bounds[1][1])) + local_path.RESOLUTION
+        max_speed = math.hypot(self._config.vx_max, self._config.vy_max if self._config.use_lateral else 0.) + self._config.wz_max * (
+            reach + math.hypot(*guard.trace.camera_offset))
+        def displacement(a, b, elapsed_ms):
+            if a is None and b is None:
+                return abs(elapsed_ms) / 1000 * max_speed
+            if a is None or b is None or a.frame != b.frame:
+                return math.inf
+            return math.hypot(a.x-b.x, a.y-b.y) + reach * abs(math.remainder(a.yaw-b.yaw, math.tau))
+        body_pairs = [(a, b) for a, b in zip(body_before, body_now) if a is not None or b is not None]
+        body_shift = max(displacement(a, b, now_ms - guard.checked_ms) for a, b in (body_pairs or [(None, None)]))
+        capture_shift = displacement(witness.capture, depth.get("obstacle_capture_pose"),
+                                     depth_mod.observation_ms(depth) - proof.depth_ms)
+        speed_ms = odom.get("speed_observation_ms", odom.get("received_speed_ms", odom.get("received_ms")))
+        if (body_shift + capture_shift > witness.room
+                or type(speed_ms) is not int or not 0 <= now_ms - speed_ms < gap):
+            return None, "geometry_mismatch"
+        projection = local_path.DepthProjection.for_observation(depth)
+        planes = projection.sweep_planes(proof.geometry, policy_mod._keepout_m(self._config),
+                                         not self._config.use_obstacle_history, prepared_only=prepared_only)
+        if planes is None:
+            return None, "stale_observation" if prepared_only else "coverage_lost"
+        prior, region = witness.planes, witness.region
+        occupied_change = bool(region & (planes.occupied & ~prior.occupied))
+        coverage_loss = self._sweep_coverage_lost(witness, planes)
+        if occupied_change or memory_changed:
+            return None, "sweep_and_coverage_changed" if coverage_loss else "sweep_changed"
+        if coverage_loss:
+            return None, "coverage_lost"
+        return current, None
+
+    @staticmethod
+    def _sweep_coverage_lost(witness, planes):
+        prior, region = witness.planes, witness.region
+        return (planes.shape != prior.shape or prior.valid_rays & ~planes.valid_rays
+                         or region & ((prior.free & ~planes.free) | (prior.confirmed & ~planes.confirmed)
+                                      | (planes.ambiguous & ~prior.ambiguous) | (planes.shadow & ~prior.shadow)))
+
+    def _reconcile_motion_proof(self, proof: _ForwardCheck, snapshot: tuple, values: tuple, *,
+                                now_ms: int, deadline_at: float) -> tuple[_ForwardCheck | None, str | None]:
+        guard = proof.motion_guard
+        if guard is None or now_ms >= guard.deadline_ms or time.monotonic() >= deadline_at:
+            return None, "publish_expired"
+        before = proof.input_revision
+        after = _motion_inputs(*snapshot[:3])
+        if (before and before[:2] == after[:2] and before[2] != after[2]
+                and self._wire_dwa_origin is not None and self._wire_dwa_origin.forward_check is not None
+                and self._wire_dwa_origin.forward_check.planning_guard is proof.planning_guard
+                and guard.association is not None and proof.sweep_evidence is not None):
+            objects, depth, odom, receipt = snapshot
+            pair = depth.get("target_observation")
+            sample, config = paired_inputs(pair, replace(self._config, scan_geometry=proof.geometry), now_ms)
+            source = observation_source(objects)
+            if (sample is not None and source is not None and proof.target_source is not None and source > proof.target_source
+                    and proof.target_receipt_ms < receipt <= now_ms):
+                match = self._dwa_target_match(proof, objects, depth, odom, receipt, proof.geometry, proof.front_required,
+                                               follow_route=True)
+                if match is not None and match.point is not None and match.generation == guard.generation:
+                    scan = self._state.active_scan
+                    capture = policy_mod.dwa_grid_pose(scan, config.scan_geometry, pair.capture_ms, odom,
+                                                       capture=sample.get("obstacle_capture_pose"))
+                    try:
+                        view = policy_mod.dwa_registration(capture, guard.pose, pair.capture_ms, guard.checked_ms,
+                            config.scan_geometry, (guard.measured, guard.previous, guard.trace.command),
+                            reference=policy_mod.dwa_pose_reference(scan, odom))
+                    except policy_mod.DwaFrameMismatch:
+                        return None, "geometry_mismatch"
+                    p = match.standoff_point if match.standoff_point is not None else match.point
+                    point = local_path.horizontal_target_in_grid(config.scan_geometry, p[0], -p[1])
+                    front = tuple(view.points(point)), view.error(math.hypot(*point))
+                    room = motion.minimum_target_distance(guard.trace, front[0]) - front[1] - config.stop_distance_m
+                    fronts = self._new_person_fronts(proof, objects, depth, receipt, now_ms, config.scan_geometry)
+                    if room < 0 or self._person_front_too_close(guard.trace, fronts, config.scan_geometry, view,
+                                                               config.stop_distance_m):
+                        return None, "target_standoff"
+                    witness = replace(proof.sweep_evidence, room=min(proof.sweep_evidence.room, room))
+                    deps = tuple(dict.fromkeys((*proof.prior_range_revisions, proof.range_revision)))
+                    proof = replace(proof, sweep_evidence=witness, input_revision=(*before[:2], after[2]),
+                                    range_revision=pair.revision, prior_range_revisions=tuple(t for t in deps if t),
+                                    target_source=source, target_receipt_ms=receipt, target_capture_ms=pair.capture_ms,
+                                    target_source_ms=sample.get("capture_ms"), target_detection=(receipt, after[2]),
+                                    motion_guard=replace(guard, measured_target=front))
+        revision, reason = self._sweep_update(proof, snapshot, values, now_ms, prepared_only=False)
+        if reason in ("sweep_changed", "sweep_and_coverage_changed"):
+            _, depth, odom, _ = snapshot
+            sources = policy_mod.dwa_scene_sources(self._state.active_scan, now_ms, odom)
+            try:
+                scene = self._registered_dwa_scene(proof, depth, odom, now_ms, depth_mod.observation_ms(depth),
+                    proof.geometry, (guard.measured, guard.previous, guard.trace.command),
+                    scan=self._state.active_scan, sources=sources, anchor_changed=False)
+            except policy_mod.DwaFrameMismatch:
+                return None, "geometry_mismatch"
+            if scene is None:
+                return None, "coverage_lost"
+            _, _, occupied, remembered, _, _, _, _ = scene
+            result = motion.evaluate_motion(guard.trace, footprint=guard.footprint, occupied=occupied,
+                        remembered=remembered, supported_region=local_path.SUPPORTED_REGION,
+                        original_goal=None, stop_distance_m=0., cull_obstacles=True)
+            if not result.accepted:
+                return None, result.reason
+            if reason == "sweep_and_coverage_changed":
+                return None, "coverage_lost"
+            revision, reason = _motion_inputs(*snapshot[:3]), None
+            proof = replace(proof, memory_revision=sources.revision)
+        if reason is not None:
+            return None, reason
+        if time.monotonic() >= deadline_at or int(time.time() * 1000) >= guard.deadline_ms:
+            return None, "publish_expired"
+        if proof.sweep_evidence is not None:
+            proof = replace(proof, sweep_evidence=replace(proof.sweep_evidence, checked_revision=revision,
+                                                         deadline_at=deadline_at))
+        return proof, None
 
     def _registered_dwa_scene(self, check, depth, odom, now_ms, depth_ms, geometry, twists, *, scan, sources,
-                              anchor_changed):
-        """Express current and retained measurements at the new prediction origin."""
+                              anchor_changed, at_wire_origin=False):
+        """Express current and retained measurements at the specified stopped sweep's origin."""
         guard = check.motion_guard
-        current = policy_mod.dwa_grid_pose(sources, geometry, now_ms, odom)
+        control_ms = guard.checked_ms if at_wire_origin else now_ms
+        current = guard.pose if at_wire_origin else policy_mod.dwa_grid_pose(sources, geometry, now_ms, odom)
         reference = policy_mod.dwa_pose_reference(sources, odom)
-        old = policy_mod.dwa_registration(guard.pose, current, guard.checked_ms, now_ms, geometry, twists,
+        old = policy_mod.dwa_registration(guard.pose, current, guard.checked_ms, control_ms, geometry, twists,
                                           reference=reference)
 
         def registration(stamp, capture=None, *, grid_pose=None):
@@ -3008,7 +3296,7 @@ class NaviPlugin:
                     if saved is not None and (pose is None or (saved.frame == pose.frame
                             and abs(stamp - saved.stamp_ms) < abs(stamp - pose.stamp_ms))):
                         pose = saved
-            return policy_mod.dwa_registration(pose, current, stamp, now_ms, geometry, twists,
+            return policy_mod.dwa_registration(pose, current, stamp, control_ms, geometry, twists,
                                                reference=reference)
 
         view = registration(*policy_mod.dwa_depth_origin(depth, depth_ms))
@@ -3578,7 +3866,10 @@ class NaviPlugin:
                               pose=current, goal=goal, goal_error=goal_error, measured=measured,
                               previous=previous, observed=occupied, remembered=remembered,
                               measured_target=front_constraint, trace=prediction, check=result)
-        newer = replace(check, target_ms=target_ms if refresh_target else check.target_ms,
+        evidence = self._sweep_evidence(newer_guard, diagnostics.get("visual_command", values), depth, geometry, view, boundary)
+        newer = replace(check, sweep_evidence=evidence,
+                        range_revision=pair.revision if live_point is not None and pair is not None else check.range_revision,
+                        target_ms=target_ms if refresh_target else check.target_ms,
                         geometry=geometry, motion_guard=newer_guard, frame_id=depth["frame_id"],
                         source_id=source, feedback_source=feedback, feedback_ms=odom_ms, depth_ms=depth_ms,
                         input_revision=revision, target_revision=target_revision, memory_revision=memory_revision,
@@ -3625,8 +3916,11 @@ class NaviPlugin:
             return self._recheck_dwa_motion(check, values, max_age, now_ms, snapshot,
                                             renew=renew, diagnostics=diagnostics if diagnostics is not None else {},
                                             handoff_deadline_ms=handoff_deadline_ms)
-        if check.range_revision in self._superseded_pair_revisions:
+        if (check.range_revision in self._superseded_pair_revisions
+                or any(token in self._superseded_pair_revisions for token in check.prior_range_revisions)):
             return None
+        if check.direct_values is not None and check.direct_values != tuple(values):
+            check = replace(check, direct_values=None, direct_sweep=None)
         distance_ms = check.target_ms or check.checked_ms
         target_age = min(max_age, config.max_obs_age_ms)
         if not refresh_direct and not distance_ms <= now_ms < distance_ms + target_age:
@@ -3733,12 +4027,19 @@ class NaviPlugin:
                                 diagnostics["reason"] = "direct_target_cap_unreachable"
                             return None
                         check = replace(check, direct_values=tuple(shaped))
+                    prior_tokens, prior_deadline = (), None
+                    if check.distance_m < match.range_m:
+                        prior_deadline = check.prior_range_deadline_ms or distance_ms + target_age
+                    if prior_deadline is not None and check.range_revision is not None:
+                        prior_tokens = tuple(dict.fromkeys((*check.prior_range_revisions, check.range_revision)))
                     distance_ms = pair.capture_ms
                     check = replace(check, input_revision=revision, range_revision=pair.revision,
+                                    prior_range_revisions=prior_tokens,
+                                    prior_range_deadline_ms=min(prior_deadline or math.inf, distance_ms + target_age),
                                     target_ms=distance_ms, target_receipt_ms=receipt, target_source=source,
                                     target_capture_ms=distance_ms, target_source_ms=sample.get("capture_ms"),
                                     distance_m=min(check.distance_m, match.range_m))
-        target_deadline = distance_ms + target_age
+        target_deadline = min(distance_ms + target_age, check.prior_range_deadline_ms or math.inf)
         stamps = (distance_ms, depth_ms) if command_only else (distance_ms, depth_ms, odom_ms)
         obs_ms = min(stamps)
         deadline = min(target_deadline, depth_ms + config.depth_age_limit_ms, obs_ms + max_age)
@@ -3814,6 +4115,10 @@ class NaviPlugin:
                 supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.,
                 cull_obstacles=True)
             clear = result.accepted
+            if clear:
+                physical = self._physical_wire_check(check, (objects, depth, odom, receipt), now_ms, deadline,
+                    trace, result, footprint, measured, previous, geometry, view, False, None)
+                check = replace(check, direct_values=tuple(proposed), direct_sweep=physical)
             if diagnostics is not None and not clear:
                 diagnostics["reason"] = result.reason
         newer = replace(check, input_revision=revision, geometry=geometry, frame_id=depth["frame_id"],
@@ -4727,100 +5032,80 @@ class NaviPlugin:
         cover_slower_feedback = bool(outgoing is not None and outgoing.repeat_until is not None
                                      and origin.acceptance.route_points
                                      and 0 < min(outgoing.expires_ms, outgoing.repeat_until[0]) - now_ms <= 2 * period)
-        for attempt in range(2):
-            slow_first_send = (now_ms - origin.acceptance.motion_guard.checked_ms >= period
-                               and origin.forward_check.motion_guard.deadline_ms - now_ms <= 2 * period)
-            depth = snapshot[1] or {}
-            original_depth_ms = origin.forward_check.depth_ms
-            depth_deadline = original_depth_ms + min(max_age, self._config.depth_age_limit_ms)
-            latest_ms = depth.get("frame_id") if depth.get("receipt_timed") else depth.get("capture_ms")
-            newer_exposure = ((latest_ms or 0) > original_depth_ms
-                              and depth_deadline - now_ms <= period)
-            renew = (slow_first_send or newer_exposure) and self._fresh_first_send(origin, snapshot, now_ms)
-            # A fixed-window check can match a new detector frame without
-            # taking its timestamp. Renew from the original association so
-            # the newer frame has to earn its own deadline on a fresh sweep.
-            if renew or check.motion_guard.deadline_ms > origin.forward_check.motion_guard.deadline_ms:
-                check = origin.forward_check
-            checked = self._recheck_dwa_motion(check, values, max_age, now_ms, snapshot,
-                                               renew=renew, diagnostics=diagnostics,
-                                               handoff_deadline_ms=handoff_deadline,
-                                               cover_slower_feedback=cover_slower_feedback,
-                                               corner_route=corner_route)
-            now_ms = int(time.time() * 1000)
-            if checked is not None and checked[2] and not checked[0] <= now_ms < checked[1]:
-                diagnostics["reason"] = "publish_expired"
-                checked = None
-            if checked is None or not checked[2]:
-                reason = diagnostics.get("reason", "postcheck_veto")
-                if attempt == 0 and reason in ("stale_observation", "no_feedback", "geometry_mismatch",
-                                                "target_missing", "publish_expired"):
-                    latest = self._observation_snapshot(with_capture_timing=True)
-                    changed = _motion_inputs(*latest[:3]) != _motion_inputs(*snapshot[:3]) or latest[3] != snapshot[3]
-                    if changed and (reason != "publish_expired" or self._fresh_first_send(origin, latest, now_ms)):
-                        snapshot = latest
-                        diagnostics.clear()
-                        continue
-                return reason, None
-            newer = checked[3]
-            # Either a cached comparison or a rebuild can overlap a new sample.
-            # Compare the result with the newest snapshot before sending.
-            checked_receipt = snapshot[3]
-            snapshot = self._observation_snapshot(with_capture_timing=True)
-            revision = _motion_inputs(*snapshot[:3])
-            if (newer.matches_target_receipt(snapshot[3]) and (not renew or snapshot[3] == newer.target_receipt_ms)
-                    and _only_expired_views(newer.memory_revision, policy_mod.dwa_memory_revision(
-                        self._state.active_scan, now_ms), now_ms)
-                    and policy_mod.dwa_target_revision(self._state) == newer.target_revision):
-                gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
-                if revision == newer.input_revision or (checked_receipt == snapshot[3] and (
-                        _continuous_feedback_update(newer.input_revision, revision, gap,
-                                                    stationary=False, unchanged=True)
-                        or (outgoing is None and origin.acceptance.route_points
-                            and _feedback_within_sweep(newer, revision, values, gap)))):
-                    return None, checked
-                if (cover_slower_feedback and checked_receipt == snapshot[3]
-                        and now_ms < min(outgoing.expires_ms, outgoing.repeat_until[0])
-                        and time.monotonic() < min(outgoing.expires_at, outgoing.repeat_until[1])
-                        and _slower_forward_within_sweep(newer, revision, gap)):
-                    return None, checked
-                if (checked_receipt == snapshot[3] and _continuous_feedback_update(
-                        newer.input_revision, revision, gap, stationary=False)):
-                    work = self._scheduled_command
-                    previous = work.previous_route if work is not None else None
-                    if (origin.acceptance.route_points and origin.forward_check.renewable and not origin.handoff
-                            and previous is not None and self._continuing_dwa_output(previous.dwa_origin)):
-                        return "handoff_inputs_updated", None
-                    # Depth and target stayed fixed while odometry advanced. Reuse
-                    # the projected pixels, register every layer on the new pose and
-                    # recheck the latest complete stop inside the existing deadline.
-                    guard = newer.motion_guard
-                    fixed = (replace(newer, motion_guard=replace(guard, deadline_ms=checked[1]))
-                             if guard.deadline_ms > checked[1] else newer)
-                    compact = self._recheck_dwa_motion(fixed, values, max_age, now_ms, snapshot, renew=False,
-                                                       diagnostics={}, handoff_deadline_ms=handoff_deadline,
-                                                       corner_route=corner_route)
-                    if compact is not None and compact[2]:
-                        latest = self._observation_snapshot(with_capture_timing=True)
-                        now_ms = int(time.time() * 1000)
-                        current = _motion_inputs(*latest[:3])
-                        if (compact[0] <= now_ms < compact[1]
-                                and (current == revision or (outgoing is None and origin.acceptance.route_points and
-                                     _feedback_within_sweep(compact[3], current, values, gap)))
-                                and latest[3] == snapshot[3] and _only_expired_views(compact[3].memory_revision,
-                                    policy_mod.dwa_memory_revision(self._state.active_scan, now_ms), now_ms)
-                                and policy_mod.dwa_target_revision(self._state) == compact[3].target_revision):
-                            return None, compact
-                        snapshot = latest
-            check = newer
-        if origin.acceptance.route_points and now_ms < checked[1]:
-            if (origin.acceptance.motion_guard.corner_only
-                    or any(target_objects(snapshot[0], origin.target, self._config))):
-                # Both sweeps passed but newer evidence overtook them.
+        started = time.monotonic()
+        initial = snapshot
+        slow_first_send = (now_ms - origin.acceptance.motion_guard.checked_ms >= period
+                           and origin.forward_check.motion_guard.deadline_ms - now_ms <= 2 * period)
+        depth = snapshot[1] or {}
+        original_depth_ms = origin.forward_check.depth_ms
+        depth_deadline = original_depth_ms + min(max_age, self._config.depth_age_limit_ms)
+        latest_ms = depth.get("frame_id") if depth.get("receipt_timed") else depth.get("capture_ms")
+        newer_exposure = ((latest_ms or 0) > original_depth_ms
+                          and depth_deadline - now_ms <= period)
+        pair = depth.get("target_observation")
+        newer_pair = (outgoing is None and pair is not None and pair.capture_ms is not None
+                      and pair.capture_ms > check.target_ms and snapshot[3] > check.target_receipt_ms
+                      and check.target_source is not None and observation_source(snapshot[0]) is not None
+                      and observation_source(snapshot[0]) > check.target_source)
+        renew = (slow_first_send or newer_exposure or newer_pair) and self._fresh_first_send(origin, snapshot, now_ms)
+        # A fixed-window check can match a new detector frame without
+        # taking its timestamp. Renew from the original association so
+        # the newer frame has to earn its own deadline on a fresh sweep.
+        if renew or check.motion_guard.deadline_ms > origin.forward_check.motion_guard.deadline_ms:
+            check = origin.forward_check
+        checked = self._recheck_dwa_motion(check, values, max_age, now_ms, snapshot,
+                                           renew=renew, diagnostics=diagnostics,
+                                           handoff_deadline_ms=handoff_deadline,
+                                           cover_slower_feedback=cover_slower_feedback,
+                                           corner_route=corner_route)
+        latest = self._observation_snapshot(with_capture_timing=True)
+        finished_ms = int(time.time() * 1000)
+        # A cached comparison (or absent inputs) consumed no trajectory prediction.
+        # It can precede the attempt's one full check on a newly completed scene.
+        cached = checked is not None and checked[2] and checked[3] is check
+        missing = checked is None and (not snapshot[1] or not snapshot[2])
+        if cached and outgoing is not None and outgoing.repeat_until is not None and latest[3] == snapshot[3]:
+            before, after = _motion_inputs(*snapshot[:3]), _motion_inputs(*latest[:3])
+            if before[0] == after[0] and before[2] == after[2] and before[1] != after[1]:
                 return "handoff_inputs_updated", None
-            if isinstance(snapshot[0], Mapping) and snapshot[3] > checked[3].target_receipt_ms:
+        if ((missing or cached) and (latest[3] != snapshot[3]
+                or _motion_inputs(*latest[:3]) != _motion_inputs(*snapshot[:3]))):
+            if cached and finished_ms >= checked[1]:
+                renew = self._fresh_first_send(origin, latest, finished_ms)
+                if not renew:
+                    return "publish_expired", None
+            snapshot = latest
+            checked = self._recheck_dwa_motion(check, values, max_age, finished_ms, snapshot,
+                                               renew=renew, diagnostics=diagnostics, handoff_deadline_ms=handoff_deadline,
+                                               cover_slower_feedback=cover_slower_feedback, corner_route=corner_route)
+            latest = self._observation_snapshot(with_capture_timing=True)
+        if checked is None or not checked[2]:
+            return diagnostics.get("reason", "postcheck_veto"), None
+        obs_ms, deadline, _, proof = checked
+        deadline_at = started + (deadline - now_ms) / 1000
+        if outgoing is not None and outgoing.repeat_until is not None:
+            deadline_at = min(deadline_at, outgoing.expires_at, outgoing.repeat_until[1])
+        now_ms = int(time.time() * 1000)
+        if now_ms < obs_ms or now_ms >= deadline or time.monotonic() >= deadline_at:
+            return "publish_expired", None
+        if renew and (origin.acceptance.decision_id != self._state.decision_id
+                      or origin.identity == self._dwa_last_published or latest[3] != proof.target_receipt_ms):
+            return "superseded", None
+        reconciled, reason = self._reconcile_motion_proof(proof, latest, values, now_ms=now_ms, deadline_at=deadline_at)
+        if (outgoing is not None and outgoing.repeat_until is not None and (
+                initial[3] != latest[3] or _motion_inputs(*initial[:3]) != _motion_inputs(*latest[:3]))):
+            if any(target_objects(initial[0], check.target, self._config)) and not any(
+                    target_objects(latest[0], check.target, self._config)):
                 return "target_missing", None
-        return "stale_observation", None
+            if reason in (None, "geometry_mismatch", "no_feedback", "stale_observation"):
+                # Keep the already-written owner until the separate handoff
+                # dispatch checks a command from the updated route position.
+                return "handoff_inputs_updated", None
+        if reconciled is not None:
+            return None, (obs_ms, deadline, True, reconciled)
+        if reason in ("geometry_mismatch", "no_feedback", "stale_observation") and origin.acceptance.route_points:
+            return "handoff_inputs_updated", None
+        return reason, None
 
     def _continuing_dwa_output(self, origin):
         return bool(origin is not None and self._wire_moving and self._wire_dwa_origin is not None
@@ -4892,6 +5177,27 @@ class NaviPlugin:
             return True
         stamp = odom.get("speed_observation_ms", odom.get("received_speed_ms", odom.get("received_ms")))
         return type(stamp) is not int or not 0 <= now_ms - stamp < self._config.max_feedback_gap_ms
+
+    def _physical_wire_check(self, check, snapshot, now_ms, deadline, trace, result, footprint,
+                              measured, previous, geometry, registration, visibility, room):
+        # This admitted stopping sweep cannot refresh feedback or target age.
+        _, depth, odom, _ = snapshot
+        scan = self._state.active_scan
+        anchor = policy_mod.dwa_grid_pose(scan, geometry, now_ms, odom)
+        memory = policy_mod.dwa_memory_revision(scan, now_ms)
+        target = policy_mod.dwa_target_revision(self._state)
+        generation = getattr(self._state.tracker.track, "generation", None)
+        guard = policy_mod.DwaMotionGuard(
+            checked_ms=now_ms, deadline_ms=deadline, prediction_horizon_s=trace.duration, footprint=footprint,
+            goal=None, goal_error=0., measured=measured, previous=previous, pose=anchor, observed=(),
+            remembered=(), memory_revision=memory, target_revision=target, generation=generation,
+            association=None, association_pose=None, measured_target=None, front_required=False,
+            target_name=check.target, trace=trace, check=result, visibility_required=visibility)
+        evidence = self._sweep_evidence(guard, (trace.command[0], trace.command[1], 0., 0., 0., trace.command[2]), depth, geometry,
+                                        registration, motion.TravelBudget(room) if room is not None else None)
+        return replace(check, direct_sweep=None, planning_guard=guard, motion_guard=guard, geometry=geometry,
+                       input_revision=_motion_inputs(*snapshot[:3]), memory_revision=memory, target_revision=target,
+                       depth_ms=depth_mod.observation_ms(depth), sweep_evidence=evidence)
 
     def _check_predicted_outgoing_route(self, work, snapshot, now_ms, *, renew, target_pending=False,
                                         timing=False):
@@ -5054,13 +5360,16 @@ class NaviPlugin:
                                                initial_bounds=bounds)
             if self._person_front_too_close(prediction, fronts, target_geometry, target_registration, config.stop_distance_m):
                 return None
-            if not motion.evaluate_motion(
-                    prediction, footprint=footprint, occupied=occupied, remembered=remembered,
-                    supported_region=local_path.SUPPORTED_REGION, original_goal=None,
-                    stop_distance_m=0., terminal_boundary=motion.TravelBudget(room)).accepted:
+            result = motion.evaluate_motion(
+                prediction, footprint=footprint, occupied=occupied, remembered=remembered,
+                supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.,
+                terminal_boundary=motion.TravelBudget(room))
+            if not result.accepted:
                 return None
+            wire_check = self._physical_wire_check(check, snapshot, now_ms, deadline_ms, prediction, result, footprint,
+                measured, previous, geometry, registration, visibility_required, room)
             return _PredictedRouteCheck(work, _motion_inputs(*snapshot[:3]), objects_ms, observation_ms,
-                                        deadline_ms, depth_ms, coast_end_ms, bounds)
+                                        deadline_ms, depth_ms, coast_end_ms, bounds, wire_check)
         end = max(work.expires_ms, work.message["stamp_ms"] + work.message["ttl_ms"] + config.watchdog_ms,
                   deadline_ms + config.watchdog_ms if renew else now_ms)
         prediction = motion.predict_motion(command, command, command, hold_s=(end - now_ms + 50) / 1000,
@@ -5107,8 +5416,10 @@ class NaviPlugin:
             poses = prediction.camera_poses if guard.footprint.mode == "camera_approx" else prediction.body_poses
             if not policy_mod.dwa_trace_visible(poses, shadow, registration):
                 return None
+        wire_check = self._physical_wire_check(check, snapshot, now_ms, deadline_ms, prediction, result, guard.footprint,
+            measured, previous, geometry, registration, visibility_required, room)
         return _PredictedRouteCheck(work, _motion_inputs(*snapshot[:3]), objects_ms, observation_ms, deadline_ms,
-                                    depth_ms, coast_end_ms, bounds if target_pending or timing else None)
+                                    depth_ms, coast_end_ms, bounds if target_pending or timing else None, wire_check)
 
     def _prediction_inputs_current(self, proof):
         latest = self._observation_snapshot(with_capture_timing=True)
@@ -5139,12 +5450,50 @@ class NaviPlugin:
         renew = (depth_ms is not None and depth_ms > last_depth
                  and (now_ms - work.message["stamp_ms"] >= period_ms
                       or now_ms + period_ms >= work.expires_ms or time.monotonic() >= work.expires_at))
-        proof = self._check_predicted_outgoing_route(work, snapshot, now_ms, renew=renew,
-                                                    target_pending=target_pending, timing=timing)
+        owner = self._publication_owner()
+        started = time.monotonic()
+        with self._output_lock.preparing():
+            proof = self._check_predicted_outgoing_route(work, snapshot, now_ms, renew=renew,
+                                                        target_pending=target_pending, timing=timing)
+        if owner != self._publication_owner():
+            return None
         if proof is None:
             return False
+        proof = replace(proof, deadline_at=started + (proof.deadline_ms - now_ms) / 1000)
         if not self._prediction_inputs_current(proof):
-            return None
+            if not target_pending or proof.wire_check is None:
+                return None
+            latest = self._observation_snapshot(with_capture_timing=True)
+            revision = _motion_inputs(*latest[:3])
+            stamp = int(time.time() * 1000)
+            previous = proof.revision
+            gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
+            feedback = (previous[0], revision[1], previous[2])
+            if (stamp >= proof.deadline_ms or time.monotonic() >= proof.deadline_at
+                    or not latest[1] or latest[3] != proof.objects_ms or previous[2] != revision[2]
+                    or previous[0][2] != revision[0][2] or previous[0][7:13] != revision[0][7:13]
+                    or previous[0][14:] != revision[0][14:]
+                    or (previous[1] != revision[1] and not _continuous_feedback_update(
+                        previous, feedback, gap, stationary=False))):
+                return None
+            if previous[1] != revision[1]:
+                low, high = proof.motion_bounds
+                history = revision[1][-1]
+                tail = history[history.index(previous[1][-1][-1]) + 1:]
+                if any(not lo <= v <= hi for _, _, rate in tail for v, lo, hi in zip(rate, low, high)):
+                    return None
+            with self._output_lock.preparing():
+                reason = self._cached_stopping_reason(proof.wire_check, latest, stamp)
+            if owner != self._publication_owner():
+                return None
+            if reason is not None:
+                return False
+            depth_ms = depth_mod.observation_ms(latest[1])
+            if depth_ms is None or not proof.depth_ms <= depth_ms <= stamp:
+                return None
+            proof = replace(proof, revision=revision, observation_ms=depth_ms, depth_ms=depth_ms)
+            if not self._prediction_inputs_current(proof):
+                return None
         if not renew:
             return now_ms < work.expires_ms and time.monotonic() < work.expires_at
         message = dict(work.message, obs_stamp_ms=proof.observation_ms)
@@ -5168,12 +5517,6 @@ class NaviPlugin:
             return False
         continued = self._continue_predicted_route(
             work, self._observation_snapshot(with_capture_timing=True), now_ms, target_pending=True)
-        if continued is None and self._scheduled_command is work:
-            # One newer depth frame can overtake the sweep. Check it before
-            # abandoning the already admitted action.
-            continued = self._continue_predicted_route(
-                work, self._observation_snapshot(with_capture_timing=True),
-                int(time.time() * 1000), target_pending=True)
         if not continued:
             return False
         self._state.commanded = self._wire_twist
@@ -5184,6 +5527,76 @@ class NaviPlugin:
             decision.status = policy_mod.AVOIDING if work.dwa_origin is not None else policy_mod.APPROACHING
             decision.reason = "目标暂不可用，沿当前路线续发"
         return True
+
+    def _wire_sweep_reason(self, work, snapshot, now_ms):
+        """Inspect the complete stopped trajectory of the last successful wire write."""
+        origin = self._wire_dwa_origin
+        if (work is None or self._wire_forward_check is None or work.message["seq"] != self._last_wire_seq
+                or origin is not None and not self._continuing_dwa_output(origin)):
+            return "superseded"
+        return self._cached_stopping_reason(self._wire_forward_check, snapshot, now_ms)
+
+    def _cached_stopping_reason(self, proof, snapshot, now_ms):
+        guard = proof.motion_guard
+        objects, depth, odom, receipt = snapshot
+        if (guard is None or guard.trace.command != self._wire_twist or not guard.trace.stopped or not depth
+                or depth.get("capture_invalid") or depth.get("map") is None):
+            return "coverage_lost"
+        if (proof.input_revision[0][-1] != self._motion_revision or proof.source_key != depth.get("source_key")
+                or self._state.active_scan.correction_hold_until >= now_ms):
+            return "geometry_mismatch"
+        scan = self._freeze_motion_scan()
+        sources = policy_mod.dwa_scene_sources(scan, now_ms, odom)
+        geometry = proof.geometry
+        twists = (guard.measured, guard.previous, guard.trace.command)
+        try:
+            scene = self._registered_dwa_scene(proof, depth, odom, now_ms, depth_mod.observation_ms(depth), geometry,
+                                               twists, scan=scan, sources=sources, anchor_changed=False,
+                                               at_wire_origin=True)
+        except policy_mod.DwaFrameMismatch:
+            return "geometry_mismatch"
+        if scene is None:
+            return "coverage_lost"
+        current, view, occupied, remembered, _, _, target, shadow = scene
+        result = motion.evaluate_motion(guard.trace, footprint=guard.footprint, occupied=occupied, remembered=remembered,
+                                        supported_region=local_path.SUPPORTED_REGION, original_goal=None,
+                                        stop_distance_m=0., cull_obstacles=True)
+        result = dwa.check_measured_standoff(guard.trace, result, target, self._config.stop_distance_m)
+        if not result.accepted:
+            return result.reason
+        if shadow is not None:
+            poses = guard.trace.camera_poses if guard.footprint.mode == "camera_approx" else guard.trace.body_poses
+            if not policy_mod.dwa_trace_visible(poses, shadow, view):
+                return "occluded_prefix"
+        witness = proof.sweep_evidence
+        if witness is not None:
+            planes = self._prepare_sweep_planes(local_path.DepthProjection.for_observation(depth), geometry)
+            if planes is None or self._sweep_coverage_lost(witness, planes):
+                return "coverage_lost"
+        fronts = self._new_person_fronts(proof, objects, depth, receipt, now_ms, geometry)
+        if any(front is not None for front in fronts):
+            pair = depth.get("target_observation")
+            sample, config = paired_inputs(pair, replace(self._config, scan_geometry=geometry), now_ms)
+            if sample is None:
+                return "target_range_unavailable"
+            capture = policy_mod.dwa_grid_pose(sources, config.scan_geometry, pair.capture_ms, odom,
+                                                capture=sample.get("obstacle_capture_pose"))
+            try:
+                front_view = policy_mod.dwa_registration(capture, current, pair.capture_ms, guard.checked_ms,
+                                                         config.scan_geometry, twists,
+                                                         reference=policy_mod.dwa_pose_reference(sources, odom))
+            except policy_mod.DwaFrameMismatch:
+                return "geometry_mismatch"
+            if self._person_front_too_close(guard.trace, fronts, config.scan_geometry, front_view,
+                                           self._config.stop_distance_m):
+                return "target_standoff"
+        return None
+
+    def _freeze_motion_scan(self):
+        scan = copy(self._state.active_scan)
+        scan.poses = deque(scan.poses, maxlen=scan.poses.maxlen)
+        scan.views = deque(scan.views, maxlen=scan.views.maxlen)
+        return scan
 
     def _retain_checked_route(self, work, now_ms, *, rejected=None, check_outgoing_sweep=False):
         # A failed handoff does not extend the checked route or authorize a
@@ -5203,19 +5616,13 @@ class NaviPlugin:
             # A failed replacement can intersect a different obstacle than the
             # packet already on the wire. Check only that packet's stopping envelope.
             snapshot = self._observation_snapshot(with_capture_timing=True)
-            max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or self._config.max_obs_age_ms
-            checked = self._recheck_dwa_motion(
-                origin.forward_check, work.message["values"], max_age, now_ms, snapshot, renew=True,
-                diagnostics={}, scan=copy(self._state.active_scan),
-                packet_deadline_ms=work.message["stamp_ms"] + work.message["ttl_ms"])
-            if (checked is None or not checked[2]
-                    or time.monotonic() >= min(work.expires_at, work.repeat_until[1])
+            owner = self._publication_owner()
+            with self._output_lock.preparing():
+                reason = self._wire_sweep_reason(work, snapshot, now_ms)
+            if owner != self._publication_owner():
+                return True
+            if (reason or time.monotonic() >= min(work.expires_at, work.repeat_until[1])
                     or int(time.time() * 1000) >= min(work.expires_ms, work.repeat_until[0])):
-                return False
-            latest = self._observation_snapshot(with_capture_timing=True)
-            revision = _motion_inputs(*snapshot[:3])
-            current = _motion_inputs(*latest[:3])
-            if current[0] != revision[0] or current[2] != revision[2] or latest[3] != snapshot[3]:
                 return False
             work.retry_after_rejection = True
         if rejected is not None:
@@ -5475,9 +5882,14 @@ class NaviPlugin:
         if (work.depth_grid is None or work.depth_grid[:2] != (source, depth_ms)
                 or work.depth_grid[4] is not projection):
             observation = {"map": frame, "ground": ground, "grid_projection": projection}
-            grid = local_path.project_observation(observation, leg.geometry, require_valid_depth=True,
-                                                  check_free_space=feedback.occluded_route)
-            shadow = local_path.occluded_cells(*grid, leg.geometry) if feedback.occluded_route and grid is not None else None
+            owner = self._publication_owner()
+            with self._output_lock.preparing():
+                grid = local_path.project_observation(observation, leg.geometry, require_valid_depth=True,
+                                                      check_free_space=feedback.occluded_route)
+                shadow = (local_path.occluded_cells(*grid, leg.geometry)
+                          if feedback.occluded_route and grid is not None else None)
+            if owner != self._publication_owner():
+                return None
             work.depth_grid = (source, depth_ms, grid, shadow, projection)
         command = tuple(work.message["values"][:2])
         brake_horizon = (config.watchdog_ms + 50) / 1000
@@ -5510,7 +5922,7 @@ class NaviPlugin:
         return None
 
     def _check_route_control(self, origin, check, max_age, now_ms, snapshot, scan, diagnostics, *,
-                             renew, packet_deadline_ms, target_refresh=False, cover_slower_feedback=False):
+                             renew, packet_deadline_ms, target_refresh=False, cover_slower_feedback=False, single_packet=False):
         odom = snapshot[2] or {}
         original = check.planning_guard
         current = policy_mod.dwa_grid_pose(scan, check.geometry, now_ms, odom)
@@ -5598,6 +6010,8 @@ class NaviPlugin:
                 cover_slower_feedback=(cover_slower_feedback or target_refresh or self._goal_beyond_local_grid(origin)),
                 target_refresh=target_refresh, keep_detour=keep_detour)
             values = diagnostics.pop("visual_command", candidate)
+            if single_packet:
+                return checked, values
             if checked is not None and checked[2]:
                 result = checked[3].motion_guard.check
                 cost = dwa.pursuit_cost(tuple(values[i] for i in (0, 1, 5)), previous, nominal, yaw_limit, result,
@@ -5633,6 +6047,7 @@ class NaviPlugin:
         # Its lifetime and the last admitted packet's watchdog are independent.
         with self._output_lock:
             origin = work.dwa_origin
+            wire_seq = self._last_wire_seq
             now_ms = int(time.time() * 1000)
             started = time.monotonic()
             route_end, route_end_at = work.repeat_until or (work.expires_ms, work.expires_at)
@@ -5678,6 +6093,8 @@ class NaviPlugin:
                 sample = odom.get("source_sample_id")
                 fresh_feedback = sample is not None and check.feedback_source is not None and sample > check.feedback_source
             new_scene = revision[0] != check.input_revision[0] or revision[2] != check.input_revision[2]
+            if check.sweep_evidence is not None and revision == check.sweep_evidence.checked_revision:
+                fresh_feedback = target_refresh = new_scene = False
             if not fresh_feedback and not target_refresh and not new_scene and odom:
                 message = work.message
                 deadline = min(cutoff, check.motion_guard.deadline_ms, message["stamp_ms"] + message["ttl_ms"])
@@ -5695,76 +6112,45 @@ class NaviPlugin:
                 return
             work.checking_new_target = target_refresh
             # Keep scratch caches and pose registration local to this attempt.
-            scan = copy(self._state.active_scan)
+            scan = self._freeze_motion_scan()
             max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or self._config.max_obs_age_ms
         # Projection and the full receive-watchdog/braking sweep may overlap
         # cancellation or a replacement plan. Reclaim the wire only afterwards.
-        diagnostics = {}
-        if (fresh_feedback or target_refresh) and not fixed_arc:
-            checked, values = self._check_route_control(
-                origin, check, max_age, now_ms, snapshot, scan, diagnostics, renew=True,
-                packet_deadline_ms=cutoff, target_refresh=target_refresh)
-        else:
-            # A new obstacle/target can veto the outstanding wire command even
-            # if the driver has repeated its most recent speed measurement.
-            values = work.message["values"]
-            outgoing = check
-            if fixed_arc and not any(target_objects(snapshot[0], origin.target, self._config)):
-                # Detector loss does not steer a committed corner. Depth still
-                # checks the actual packet's braking envelope.
-                outgoing = replace(check, motion_guard=replace(check.motion_guard,
-                                                               association=None, corner_only=True))
-            checked = self._recheck_dwa_motion(outgoing, values, max_age, now_ms, snapshot, renew=not fixed_arc,
-                                               diagnostics=diagnostics, scan=scan,
-                                               packet_deadline_ms=work.message["stamp_ms"] + work.message["ttl_ms"],
-                                               check_outgoing=fixed_arc,
-                                               corner_route=origin.acceptance.route_points if fixed_arc else None)
-        # New scene evidence needs its own sweep. When the next timer visit
-        # may be too late, also retry once if feedback or planner state
-        # overtook the sweep.
-        retries = 0
-        same_scene_retried = False
+        with self._output_lock.preparing():
+            diagnostics = {}
+            if (fresh_feedback or target_refresh) and not fixed_arc:
+                checked, values = self._check_route_control(
+                    origin, check, max_age, now_ms, snapshot, scan, diagnostics, renew=True,
+                    packet_deadline_ms=cutoff, target_refresh=target_refresh, single_packet=True)
+            else:
+                # A new obstacle/target can veto the outstanding wire command even
+                # if the driver has repeated its most recent speed measurement.
+                values = work.message["values"]
+                outgoing = check
+                if fixed_arc and not any(target_objects(snapshot[0], origin.target, self._config)):
+                    # Detector loss does not steer a committed corner. Depth still
+                    # checks the actual packet's braking envelope.
+                    outgoing = replace(check, motion_guard=replace(check.motion_guard,
+                                                                   association=None, corner_only=True))
+                checked = self._recheck_dwa_motion(outgoing, values, max_age, now_ms, snapshot, renew=not fixed_arc,
+                                                   diagnostics=diagnostics, scan=scan,
+                                                   packet_deadline_ms=work.message["stamp_ms"] + work.message["ttl_ms"],
+                                                   check_outgoing=fixed_arc,
+                                                   corner_route=origin.acceptance.route_points if fixed_arc else None)
         gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
-        retry_window_ms = math.ceil(2000 / self._rate_hz)
-        period = 1 / self._rate_hz
-        while not fixed_arc and (fresh_feedback or target_refresh) and checked is not None and checked[2]:
+        if not fixed_arc and (fresh_feedback or target_refresh) and checked is not None and checked[2]:
             latest = self._observation_snapshot(with_capture_timing=True)
-            newer = _motion_inputs(*latest[:3])
-            scene_changed = newer[0] != revision[0] or newer[2] != revision[2] or latest[3] != snapshot[3]
             now_ms = int(time.time() * 1000)
-            now = time.monotonic()
-            if now_ms >= cutoff or now >= cutoff_at:
+            if now_ms >= cutoff or time.monotonic() >= cutoff_at:
                 return
-            early_retry = False
-            if not scene_changed:
-                proof = checked[3]
-                # Leave the next 10 Hz visit time for a sweep if it is
-                # already imminent, even after this visit ran over a tick.
-                until_next = period - (now - started) % period
-                # After a rejected handoff, reserve an extra control period
-                # for one bounded retry before the outgoing packet expires.
-                early_retry = work.retry_after_rejection and cutoff - now_ms <= retry_window_ms + math.ceil(period * 1000)
-                if (same_scene_retried or (not early_retry and cutoff_at - now > until_next + period / 2)
-                        or (self._repeat_feedback_admitted(origin, proof, newer, values, gap)
-                            and self._repeat_state_current(proof, now_ms))):
-                    break
-                same_scene_retried = True
-            if retries >= 2 and cutoff - now_ms > retry_window_ms:
-                # The next timer visit still has time for the newest evidence.
-                break
-            with self._output_lock:
-                if (self._scheduled_command is not work or work.dwa_origin is not origin
-                        or not self._continuing_dwa_output(origin)):
-                    return
-                if early_retry:
-                    work.retry_after_rejection = False
-                scan = copy(self._state.active_scan)
-            checked, values = self._check_route_control(
-                origin, checked[3], max_age, now_ms, latest, scan, diagnostics, renew=True,
-                packet_deadline_ms=cutoff, target_refresh=target_refresh)
-            snapshot, revision = latest, newer
-            odom = latest[2] or {}
-            retries += 1
+            proof, reason = self._reconcile_motion_proof(checked[3], latest, tuple(values),
+                                                        now_ms=now_ms, deadline_at=cutoff_at)
+            if reason is not None:
+                diagnostics["reason"] = reason
+                checked = None
+            else:
+                checked = (*checked[:3], proof)
+            snapshot, revision = latest, _motion_inputs(*latest[:3])
         reason = diagnostics.get("reason")
         if (not fixed_arc and (fresh_feedback or target_refresh) and (checked is None or not checked[2])
                 and reason in ("target_range_unavailable", "target_standoff")):
@@ -5776,20 +6162,14 @@ class NaviPlugin:
                         and _only_expired_views(check.memory_revision, policy_mod.dwa_memory_revision(
                             self._state.active_scan, now_ms), now_ms)):
                     return
-                # Check the actual packet's complete stop without renewing it.
-                outgoing = self._recheck_dwa_motion(
-                    check, work.message["values"], max_age, now_ms, snapshot, renew=False,
-                    diagnostics=diagnostics, scan=copy(self._state.active_scan),
-                    packet_deadline_ms=work.message["stamp_ms"] + work.message["ttl_ms"], check_outgoing=True)
-                latest = self._observation_snapshot(with_capture_timing=True)
-                if (outgoing is not None and outgoing[2] and latest[3] == snapshot[3]
-                        and _motion_inputs(*latest[:3]) == revision
-                        and time.monotonic() < cutoff_at):
+                incumbent_reason = self._wire_sweep_reason(work, snapshot, now_ms)
+                if incumbent_reason is None:
                     return
-                checked = None if outgoing is not None and outgoing[2] else outgoing
+                diagnostics["reason"] = incumbent_reason
+                checked = None
         with self._output_lock:
             if (self._scheduled_command is not work or work.dwa_origin is not origin
-                    or not self._continuing_dwa_output(origin)):
+                    or self._last_wire_seq != wire_seq or not self._continuing_dwa_output(origin)):
                 return
             now_ms = int(time.time() * 1000)
             if checked is None or not checked[2]:
@@ -5815,6 +6195,15 @@ class NaviPlugin:
                         and not any(target_objects(snapshot[0], origin.target, self._config))
                         and self._hold_route_for_search(work, now_ms, rejected=origin)):
                     return
+                if ((fresh_feedback or target_refresh) and not fixed_arc
+                        and reason in ("footprint_collision", "remembered_obstacle", "insufficient_room",
+                                       "outside_grid", "occluded_prefix", "coverage_lost")):
+                    owner = self._publication_owner()
+                    with self._output_lock.preparing():
+                        incumbent_reason = self._wire_sweep_reason(work, snapshot, now_ms)
+                    if owner != self._publication_owner() or incumbent_reason is None:
+                        return
+                    reason = incumbent_reason
                 if reason in _DISCARD_WITHOUT_STOP:
                     # Leave the already sent packet on its original deadline.
                     # The next tick can try new evidence without renewing it here.
@@ -5883,15 +6272,17 @@ class NaviPlugin:
                 self._pending_route = None
                 self._veto_dwa(origin, "publish_expired")
                 return False
-            scan = copy(self._state.active_scan)
+            scan = self._freeze_motion_scan()
             max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or self._config.max_obs_age_ms
             snapshot = self._observation_snapshot(with_capture_timing=True)
+            owner = self._publication_owner()
         diagnostics = {}
-        checked, values = self._check_route_control(origin, check, max_age, now_ms, snapshot, scan, diagnostics,
-                                                   renew=True, packet_deadline_ms=route_end,
+        with self._output_lock.preparing():
+            checked, values = self._check_route_control(origin, check, max_age, now_ms, snapshot, scan, diagnostics,
+                                                   renew=True, single_packet=True, packet_deadline_ms=route_end,
                                                    cover_slower_feedback=handoff_cutoff - now_ms <= math.ceil(1000 / self._rate_hz))
         with self._output_lock:
-            if self._pending_route is not pending or self._scheduled_command is not previous:
+            if owner != self._publication_owner() or self._pending_route is not pending:
                 return False
             self._pending_route = None
             now_ms = int(time.time() * 1000)
@@ -5964,11 +6355,15 @@ class NaviPlugin:
         with self._output_lock:
             active = self._scheduled_command
             now_ms = int(time.time() * 1000)
-            if (active is not None and active.sent and self._wire_moving and active.forward_check is not None
-                    and self._outgoing_person_standoff(
-                        active.forward_check, active.message["values"], now_ms,
-                        min(active.expires_ms, active.message["stamp_ms"] + active.message["ttl_ms"]),
-                        self._observation_snapshot(with_capture_timing=True))):
+            too_close = False
+            if active is not None and active.sent and self._wire_moving and active.forward_check is not None:
+                current, too_close = self._prepare_for_owner(
+                    self._outgoing_person_standoff, active.forward_check, active.message["values"], now_ms,
+                    min(active.expires_ms, active.message["stamp_ms"] + active.message["ttl_ms"]),
+                    self._observation_snapshot(with_capture_timing=True))
+                if not current:
+                    return
+            if too_close:
                 self._cancel_scheduled_motion(stop=(now_ms, "局部规划：目标间距不足，停车", True),
                                               dwa_reason="target_standoff")
                 return
@@ -6077,7 +6472,10 @@ class NaviPlugin:
                 else:
                     stop = (DEPTH_RECHECK_HOLD, True)
             elif stop is None and work.leg is not None:
+                owner = self._publication_owner()
                 stop = self._check_scheduled_leg(work, now_ms, remaining_ms)
+                if owner != self._publication_owner():
+                    return
                 now_ms = int(time.time() * 1000)
                 remaining_ms = min(work.expires_ms - now_ms,
                                    round((work.expires_at - time.monotonic()) * 1000))
@@ -6099,10 +6497,12 @@ class NaviPlugin:
                                   and work.forward_check.direct_association is not None
                                   and not self._state.failed_reason)
                 snapshot = self._observation_snapshot(with_capture_timing=True) if refresh_direct else None
-                checked = self._recheck_forward(work.forward_check, work.message["values"],
+                current_owner, checked = self._prepare_for_owner(self._recheck_forward, work.forward_check, work.message["values"],
                                                 max_age, now_ms, allow_same_depth=True,
                                                 diagnostics=recheck_diagnostics, snapshot=snapshot,
                                                 refresh_direct=refresh_direct)
+                if not current_owner:
+                    return
                 now_ms = int(time.time() * 1000)
                 remaining_ms = min(work.expires_ms - now_ms,
                                    round((work.expires_at - time.monotonic()) * 1000))
@@ -6118,9 +6518,33 @@ class NaviPlugin:
                                  revision, current, gap, stationary=False))):
                         # Keep the matched range and check the latest depth or
                         # measured twist before the outgoing window closes.
-                        checked = self._recheck_forward(checked[3], work.message["values"], max_age, now_ms,
-                                                        allow_same_depth=True, snapshot=latest, recheck_feedback=True,
-                                                        diagnostics=recheck_diagnostics)
+                        obs_ms, deadline, _, newer = checked
+                        physical = newer.direct_sweep
+                        if physical is None:
+                            checked = None
+                        else:
+                            current_owner, result = self._prepare_for_owner(
+                                self._reconcile_motion_proof, physical, latest, tuple(newer.direct_values),
+                                now_ms=now_ms, deadline_at=work.expires_at)
+                            if not current_owner:
+                                return
+                            physical, reason = result
+                            if (reason == "no_feedback" and revision[0] != current[0]
+                                    and tuple(work.message["values"]) == newer.direct_values):
+                                # A malformed newer speed report cannot authorize the
+                                # candidate. A new obstacle can still revoke actual motion.
+                                current_owner, hazard = self._prepare_for_owner(
+                                    self._cached_stopping_reason, newer.direct_sweep, latest, now_ms)
+                                if not current_owner:
+                                    return
+                                reason = hazard or reason
+                            if physical is None:
+                                checked = None
+                                if reason not in _DISCARD_WITHOUT_STOP:
+                                    recheck_diagnostics["reason"] = reason
+                            else:
+                                checked = (obs_ms, deadline, True,
+                                           replace(newer, direct_sweep=physical, input_revision=current))
                         now_ms = int(time.time() * 1000)
                         remaining_ms = min(work.expires_ms - now_ms,
                                            round((work.expires_at - time.monotonic()) * 1000))
@@ -6334,6 +6758,8 @@ class NaviPlugin:
                                         if seq == plan_seq), 0)
         straight_handoff = None
         direct_proof = None
+        direct_dependencies = ()
+        direct_wire_check = None
         range_revision = (prediction.work.forward_check.range_revision if prediction is not None
                           and prediction.work.forward_check is not None else None)
         shaped_revision = None
@@ -6352,24 +6778,32 @@ class NaviPlugin:
                 if check.direct_association is not None and check.input_revision is not None:
                     direct_proof = check.input_revision[2]
                     range_revision = check.range_revision
+                    direct_dependencies = check.prior_range_revisions
+                    if check.direct_sweep is not None and tuple(message["values"]) == check.direct_values:
+                        shaped_revision = check.input_revision
+                        direct_wire_check = check.direct_sweep
                 front_blocked = False
                 if check.straight_forward:
                     near_hits = (self._state.active_scan.near_hits
                                  if check.mount_frame is None and check.geometry.camera_approx else None)
-                    cap = policy_mod.straight_handoff_speed(
-                        snapshot[1], self._config, check.distance_m,
+                    current, cap = self._prepare_for_owner(
+                        policy_mod.straight_handoff_speed, snapshot[1], self._config, check.distance_m,
                         odom_mod.planar_feedback(snapshot[2]), self._wire_twist or check.previous_twist,
                         near_hits=near_hits)
+                    if not current:
+                        return self._wire_moving
                     if cap < message["values"][0]:
                         values = [cap, *message["values"][1:]]
                         front_blocked = cap <= 0. or self._shape_command(values, self._wire_twist or check.previous_twist) != values
                         if not front_blocked:
                             # Reducing only vx can tighten a residual turn. Prove the actual
                             # packet, including the previous wire request and full brake tail.
-                            checked = self._recheck_forward(
-                                replace(check, direct_values=None), values, self._config.max_obs_age_ms, now_ms,
+                            current, checked = self._prepare_for_owner(
+                                self._recheck_forward, replace(check, direct_values=None), values, self._config.max_obs_age_ms, now_ms,
                                 snapshot=snapshot, allow_same_depth=True, recheck_feedback=True,
                                 renew=False, changed_command=True)
+                            if not current:
+                                return self._wire_moving
                             wire_end = message["stamp_ms"] + message["ttl_ms"]
                             front_blocked = checked is None or not checked[2]
                             if not front_blocked:
@@ -6377,9 +6811,14 @@ class NaviPlugin:
                                 front_blocked = end <= int(time.time() * 1000)
                                 message = dict(message, values=values, ttl_ms=end - message["stamp_ms"])
                                 shaped_revision = _motion_inputs(*snapshot[:3])
-                if front_blocked or self._outgoing_person_standoff(check, message["values"], now_ms,
-                                                  message["stamp_ms"] + message["ttl_ms"],
-                                                  snapshot):
+                                direct_wire_check = checked[3].direct_sweep
+                too_close = False
+                if not front_blocked:
+                    current, too_close = self._prepare_for_owner(self._outgoing_person_standoff, check, message["values"],
+                            now_ms, message["stamp_ms"] + message["ttl_ms"], snapshot)
+                    if not current:
+                        return self._wire_moving
+                if front_blocked or too_close:
                     self._scheduled_command = None
                     stop_reason = "forward_obstacle" if front_blocked else "target_standoff"
                     message = dict(message, values=[0.] * ACTION_DIM, stamp_ms=now_ms,
@@ -6387,10 +6826,12 @@ class NaviPlugin:
                 elif direct_proof is not None and direct_proof != _motion_inputs(*snapshot[:3])[2]:
                     # A newer detector may coexist with the admitted target's
                     # fixed lifetime. Sweep the exact tuple on this scene before writing.
-                    checked = self._recheck_forward(
-                        replace(check, direct_values=None), message["values"], self._config.max_obs_age_ms,
+                    current, checked = self._prepare_for_owner(
+                        self._recheck_forward, replace(check, direct_values=None), message["values"], self._config.max_obs_age_ms,
                         now_ms, snapshot=snapshot, allow_same_depth=True, recheck_feedback=True,
                         renew=False, changed_command=True, refresh_direct=True)
+                    if not current:
+                        return self._wire_moving
                     if checked is None or not checked[2]:
                         return self._wire_moving
                     _, deadline, _, proof = checked
@@ -6401,6 +6842,8 @@ class NaviPlugin:
                                    values=list(proof.direct_values or message["values"]))
                     direct_proof = proof.input_revision[2]
                     range_revision = proof.range_revision
+                    direct_dependencies = proof.prior_range_revisions
+                    direct_wire_check = proof.direct_sweep
                     shaped_revision = proof.input_revision
         if origin is not None and any(message["values"]):
             now_ms = int(time.time() * 1000)
@@ -6422,14 +6865,14 @@ class NaviPlugin:
                         or speed_ms != feedback.get("received_speed_ms") or not 0 <= now_ms - speed_ms < gap
                         or speed_ms < repeat_feedback["component_speed_ms"])):
                     return self._wire_moving
-                if (latest[3] != proof.target_receipt_ms
-                        or not self._repeat_feedback_admitted(origin, proof, revision, message["values"], gap)
-                        or not self._repeat_state_current(proof, now_ms)):
-                    return self._wire_moving
             elif rejection is None:
                 # An unsent route does not own the wire. Reuse its original
                 # proof for unchanged inputs, or check the newer stopping sweep.
-                rejection, checked = self._recheck_dwa_inputs(origin, message["values"], now_ms)
+                owner = self._publication_owner()
+                with self._output_lock.preparing():
+                    rejection, checked = self._recheck_dwa_inputs(origin, message["values"], now_ms)
+                if owner != self._publication_owner():
+                    return self._wire_moving
                 now_ms = int(time.time() * 1000)
                 if checked is not None:
                     obs_ms, deadline, _, proof = checked
@@ -6502,7 +6945,11 @@ class NaviPlugin:
             # sequence. Resolve plan-sequence-specific proof before renumbering.
             message = dict(message, seq=self._next_wire_seq(message["seq"]))
         payload = String()
-        payload.data = json.dumps(message, ensure_ascii=False)
+        owner = self._publication_owner()
+        with self._output_lock.preparing():
+            payload.data = json.dumps(message, ensure_ascii=False)
+        if owner != self._publication_owner() or message["seq"] <= self._last_wire_seq:
+            return self._wire_moving
         write_ms, write_tick = int(time.time() * 1000), time.monotonic()
         work = self._scheduled_command
         moving = any(message["values"])
@@ -6532,6 +6979,12 @@ class NaviPlugin:
             proof_revision = origin.forward_check.input_revision
         if proof_revision is not None:
             checked_motion_revision = proof_revision[0][-1]
+        range_dependencies = direct_dependencies
+        if origin is not None and origin.forward_check is not None:
+            range_revision = origin.forward_check.range_revision
+            range_dependencies = origin.forward_check.prior_range_revisions
+        elif moving and work is not None and work.forward_check is not None:
+            range_dependencies = tuple(dict.fromkeys((*range_dependencies, *work.forward_check.prior_range_revisions)))
         camera_write = moving and work is not None and work.camera_arc_end_ms is not None
         try:
             with self._obs_lock if moving else nullcontext():
@@ -6539,9 +6992,22 @@ class NaviPlugin:
                     return self._wire_moving
                 if moving and (checked_motion_revision != self._motion_revision
                                or self._state.motion_revision != self._motion_revision or
-                               range_revision in self._superseded_pair_revisions or target_generation != self._pair_generation or
+                               range_revision in self._superseded_pair_revisions
+                               or any(token in self._superseded_pair_revisions for token in range_dependencies)
+                               or target_generation != self._pair_generation or
                                target_evidence is not self._usable_target_pair()):
                     return self._wire_moving
+                if (moving and origin is not None and origin.forward_check is not None
+                        and prediction is None and origin.forward_check.sweep_evidence is not None):
+                    auth = origin.forward_check
+                    latest = self._observation_snapshot(with_capture_timing=True)
+                    current_revision, changed = self._sweep_update(auth, latest, message["values"],
+                                                                   int(time.time() * 1000), prepared_only=True)
+                    if changed is not None:
+                        raise _WireSceneChanged(changed)
+                    if current_revision != auth.sweep_evidence.checked_revision:
+                        evidence = replace(auth.sweep_evidence, checked_revision=current_revision)
+                        origin = replace(origin, forward_check=replace(auth, sweep_evidence=evidence))
                 if direct_proof is not None and moving:
                     latest = self._observation_snapshot(with_capture_timing=True)
                     if _motion_inputs(*latest[:3])[2] != direct_proof:
@@ -6568,15 +7034,39 @@ class NaviPlugin:
                         if diagnostic is not None:
                             self._dwa_event(diagnostic, "veto", "publish_expired")
                         return self._wire_moving
+                write_ms, write_tick = int(time.time() * 1000), time.monotonic()
                 if moving:
-                    # Sample at the wire after serialization, lock acquisition
-                    # and all input checks. A packet is invalid at its deadline.
+                    # Both clocks are sampled after all validation and lock waits.
+                    deadline = message["stamp_ms"] + message["ttl_ms"]
+                    deadline_at = math.inf
+                    if prediction is not None:
+                        deadline_at = prediction.deadline_at
+                    elif direct_wire_check and direct_wire_check.sweep_evidence:
+                        deadline_at = direct_wire_check.sweep_evidence.deadline_at
+                    elif origin and origin.forward_check and origin.forward_check.sweep_evidence:
+                        deadline_at = origin.forward_check.sweep_evidence.deadline_at
+                    if work is not None and (work.command_only or camera_write or repeat_feedback is not None):
+                        deadline, deadline_at = min(deadline, work.expires_ms), min(deadline_at, work.expires_at)
+                    if repeat_feedback is not None:
+                        deadline, deadline_at = min(deadline, write_before), min(deadline_at, write_before_at)
+                    if camera_write:
+                        deadline = min(deadline, work.camera_arc_end_ms)
                     write_ms, write_tick = int(time.time() * 1000), time.monotonic()
-                    if not message["stamp_ms"] <= write_ms < message["stamp_ms"] + message["ttl_ms"]:
+                    if not message["stamp_ms"] <= write_ms < deadline or write_tick >= deadline_at:
                         if origin is not None:
                             self._veto_dwa(origin, "publish_expired")
                         return self._wire_moving
                 self._publisher.publish(payload)
+        except _WireSceneChanged as changed:
+            reason = changed.args[0]
+            if reason in ("sweep_changed", "sweep_and_coverage_changed", "coverage_lost") and self._wire_moving:
+                incumbent = work.previous_route if work and work.previous_route else work
+                owner = self._publication_owner()
+                with self._output_lock.preparing():
+                    unsafe = self._wire_sweep_reason(incumbent, latest, int(time.time() * 1000))
+                if unsafe is not None and owner == self._publication_owner():
+                    self._cancel_scheduled_motion(stop=(write_ms, "局部规划：已发运动的扫掠证据失效", False), dwa_reason=unsafe)
+            return self._wire_moving
         except Exception:
             if origin is not None:
                 self._veto_dwa(origin, "publish_error")
@@ -6590,6 +7080,25 @@ class NaviPlugin:
                     dict(message), 0, 0., None, dwa_origin=origin, diagnostic=diagnostic,
                     stop_reason=stop_reason or "publish_error")
             raise
+        self._last_wire_seq = message["seq"]
+        route_id = self._wire_route_id
+        if moving:
+            if origin is None or not origin.acceptance.route_points:
+                route_id = None
+            elif self._wire_dwa_origin is None or (
+                    self._wire_dwa_origin.acceptance is not origin.acceptance and not origin.acceptance.followed_route):
+                route_id = message["seq"]
+        self._wire_route_id = route_id if moving else None
+        record = None
+        if log.isEnabledFor(logging.DEBUG):
+            track = self._state.tracker.track
+            record = {key: message[key] for key in ("seq", "values", "stamp_ms", "ttl_ms", "obs_stamp_ms", "source", "mode")}
+            record.update(session=self._wire_session, write_ms=write_ms, write_monotonic_s=write_tick,
+                          reason=None if moving else stop_reason or (diagnostic and diagnostic.veto_reason) or "policy_stop",
+                          epoch=self._output_epoch, action_id=diagnostic.action_id if diagnostic else self._acp_action_id,
+                          target_generation=(origin.forward_check.motion_guard.generation if origin and origin.forward_check
+                                             and origin.forward_check.motion_guard else getattr(track, "generation", None)),
+                          route_id=route_id, decision_id=diagnostic.decision_id if diagnostic else None)
         self._published += 1
         if moving and renewed_first_send:
             remaining = message["stamp_ms"] + message["ttl_ms"] - write_ms
@@ -6650,6 +7159,9 @@ class NaviPlugin:
                 work.expires_at = min(work.expires_at, write_tick + (work.expires_ms - write_ms) / 1000)
         self._wire_moving = moving
         self._wire_twist = tuple(message["values"][i] for i in (0, 1, 5))
+        self._wire_forward_check = (prediction.wire_check if moving and prediction is not None else
+                                    origin.forward_check if moving and origin is not None else
+                                    direct_wire_check if moving else None)
         self._wire_dwa_origin = origin if moving else None
         self._wire_diagnostic = diagnostic if moving else None
         if moving:
@@ -6681,7 +7193,7 @@ class NaviPlugin:
             reasons = totals.setdefault("stop_reasons", {})
             reasons[reason] = reasons.get(reason, 0) + 1
             if diagnostic is not None:
-                self._dwa_event(diagnostic, "stopped", reason, packet=message)
+                self._dwa_event(diagnostic, "stopped", reason, packet=message, write_ms=write_ms)
             if origin is not None:
                 work = self._scheduled_command
                 if work is not None and work.dwa_origin is not None and work.dwa_origin.identity == origin.identity:
@@ -6690,7 +7202,10 @@ class NaviPlugin:
                     else:
                         self._cancel_scheduled_motion(stop=(int(time.time() * 1000), reason, False),
                                                       dwa_reason=reason)
-        return moving
+        if record is not None:
+            with self._output_lock.preparing():
+                log.debug("navi wire write: %s", json.dumps(record))
+        return self._wire_moving
 
     def _publish_stop_if_moving(self):
         if self._scheduled_command is not None and self._scheduled_command.stop_reason is not None:

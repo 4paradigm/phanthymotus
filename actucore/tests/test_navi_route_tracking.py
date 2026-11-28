@@ -194,12 +194,13 @@ def test_expiry_during_new_plan_wire_check_does_not_evict_live_route(monkeypatch
 
 
 def test_collision_found_while_proposal_expires_stops_previous_route(monkeypatch):
-    card, packets, clock, _ = route_card(monkeypatch)
+    card, packets, clock, observations = route_card(monkeypatch)
     proposal = card.next_command()
     assert any(proposal["values"])
 
     def late_collision(check, values, max_age, now_ms, snapshot, **kwargs):
-        clock[0] += 5
+        # The same new scene really intersects the incumbent's cached stopped path.
+        advance_snapshot(observations, clock, clock[0] + 5, obstacle=True)
         kwargs["diagnostics"]["reason"] = "footprint_collision"
         return now_ms - 10, now_ms + 3, False, check
 
