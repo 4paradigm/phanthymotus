@@ -4932,7 +4932,7 @@ def test_distinct_failed_views_gate_body_passage_side_comparison(monkeypatch, fa
     for i, ns in enumerate((1001, 1001, 1002, 1003, 1003, 1004, 1005)):
         depth = dict(snapshot[0][1], capture_ms=1000+i, control_ms=1000+i, source_stamp_ns=ns,
                      source_key=("synthetic-camera", 1))
-        scan.source_frame = ns
+        scan.source_frame, scan.view_source_key = ns, depth["source_key"]
         state.dwa_trace = dict(attempts=[dict(
             committed_search_complete=failure == "complete",
             reason="search_deadline" if failure == "deadline" else "no_admissible_candidates",
@@ -4945,9 +4945,12 @@ def test_distinct_failed_views_gate_body_passage_side_comparison(monkeypatch, fa
     assert calls == (expected if failure == "complete" else [])
 
 
-@pytest.mark.parametrize("switch_side", [False, True])
-def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, switch_side):
-    card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
+@pytest.mark.parametrize("switch_side, sparse", [(False, False), (True, False), (True, True)])
+def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, switch_side, sparse):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
+    if sparse:
+        card._config.use_lateral = True
+    first = card.next_command()
     assert card._stage_command(first, card._output_epoch)
     state = card._state
     basis, old = state.route_commitment, state.committed_route
@@ -4957,12 +4960,15 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
         incumbent = kwargs.get("follow_published") and not kwargs.get("recovery")
         constraint = kwargs.get("side_constraint")
         if incumbent and switch_side:
-            # Supply a fully surveyed synthetic local region for a completed
-            # geometric comparison. Ordinary empty support must remain unresolved.
+            # Survey the local branch. Unrelated space behind the robot remains unknown.
             scan = state.active_scan
             observed = scan.observed_grid()
             view = scan.views[-1]
-            scan.views[-1] = (*view[:2], ~observed[1], *view[3:])
+            survey = ~observed[1] & (local_path.FORWARD >= -.30)
+            if sparse:
+                survey[:] = False
+                survey[-1, -1] = True
+            scan.views[-1] = (*view[:2], survey, *view[3:])
         if incumbent or (switch_side and constraint is not None and constraint[-1] == basis.side):
             # Isolate repeatable completed failures of the incumbent. All new
             # references use the real route generator, voter, selector and wire proof.
@@ -4981,8 +4987,13 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
         snapshot[0] = acquired_scene(dict(objects, timestamp=now/1000), depth, odom, now)
         message = card.next_command()
         assert state.route_commitment is basis and state.committed_route is old
-        if source < sources[-1]:
+        if sparse or source < sources[-1]:
             assert not any(message["values"])
+            if sparse and source == sources[-1]:
+                assert state.dwa_trace["repair_searches"]
+                assert all(s["side"] == basis.side and not s["complete"] for s in state.dwa_trace["repair_searches"])
+                assert card._stage_command(message, card._output_epoch)
+                assert not any(packets[-1]["values"])
         else:
             proposal = card._last_decision.dwa_acceptance
             assert proposal is not None, state.dwa_trace

@@ -1802,23 +1802,23 @@ def opening_route(frame, occupied, geometry, half_width, plane, target, allow_de
 
 
 def opening_routes(frame, occupied, geometry, half_width, plane, target, allow_detour, travel_limits,
-                   previous, side_constraint=None):
+                   previous, side_constraint=None, *, search_status=None):
     if (plane <= geometry.front or target is None or target[0] <= plane
             or geometry.horizontal is None or geometry.vertical is None or geometry.base_from_optical[0, 2] <= 0.):
         return
     yield from _openings_at_plane(frame, occupied, geometry, half_width, plane, target, allow_detour,
-                                  travel_limits, previous, side_constraint)
+                                  travel_limits, previous, side_constraint, search_status)
     if allow_detour:
         # The nearest obstacle need not be a usable plane for checking jambs.
         depths = FORWARD[occupied.any(axis=1), 0]
         nearby = depths[(depths >= plane + RESOLUTION) & (depths < min(target[0], plane + 1.5))]
         for probe in nearby[::2]:
             yield from _openings_at_plane(frame, occupied, geometry, half_width, probe, target, True,
-                                          travel_limits, previous, side_constraint)
+                                          travel_limits, previous, side_constraint, search_status)
 
 
 def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, allow_detour,
-                       travel_limits, previous, side_constraint):
+                       travel_limits, previous, side_constraint, search_status=None):
     band = occupied & (abs(FORWARD - plane) <= .10)
     cols = np.flatnonzero(band.any(axis=0))
     if allow_detour:
@@ -1864,17 +1864,25 @@ def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, all
             r = np.append(r, target[1] * plane / target[0])
         f = np.full(r.size, plane)
         optical = (np.column_stack((f, -r, np.full_like(f, z))) - origin) @ transform[:3, :3]
+        compared = search_status is not None and on_route_side(((0., 0.), (plane, middle)), side_constraint)
         if np.any(optical[:, 2] <= 0):
+            if compared:
+                search_status["complete"] = False
             continue
         u = np.rint(cx + fx * optical[:, 0] / optical[:, 2]).astype(int)
         v = np.rint(cy + fy * optical[:, 1] / optical[:, 2]).astype(int)
         if np.any((u < 0) | (u >= width) | (v < 0) | (v >= height)):
+            if compared:
+                search_status["complete"] = False
             continue
         measured = frame[v, u]
         valid = np.isfinite(measured) & (measured > 0.)
         opening_valid = valid if allow_detour else valid[:-1]
-        if ((not allow_detour and not valid[-1]) or np.count_nonzero(opening_valid) < .75 * samples
-                or np.any(measured[valid] <= optical[valid, 2] + 2 * RESOLUTION)):
+        if np.any(measured[valid] <= optical[valid, 2] + 2 * RESOLUTION):
+            continue
+        if (not allow_detour and not valid[-1]) or np.count_nonzero(opening_valid) < .75 * samples:
+            if compared:
+                search_status["complete"] = False
             continue
         # The caller takes the longest safe prefix and checks it again after turning.
         end = min(plane + geometry.rear + .25, FORWARD[-1, 0] - geometry.front)

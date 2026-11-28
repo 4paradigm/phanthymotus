@@ -1436,3 +1436,43 @@ def test_committed_recovery_reserves_calibrated_excess_at_finite_end():
     diag = {}
     assert _run(route, geometry=geometry, diagnostics=diag, **kwargs) is None
     assert diag["rejected"]["insufficient_room"] > 0
+
+
+@pytest.mark.parametrize("allowed", [-1, 1])
+def test_registered_rear_axis_keeps_both_standing_turns(allowed):
+    route = local_path.GridTransform(yaw=math.pi).points(((0., 0.), (1., 0.)))
+    seen = []
+    def visible(command, poses, duration):
+        seen.append(command)
+        ok = command[2] * allowed > 0.
+        return dwa.CandidateCheck(ok, None if ok else "occluded_prefix")
+    choice = _run(tuple(map(tuple, route)), target=None, previous=(0.,)*3, measured=(0.,)*3,
+                  follow_published=True, validate_candidate=visible, floors=(.08, .08, .2, .04))
+    assert choice is not None and choice.trace.stopped
+    assert choice.command == (0., 0., allowed * .2)
+    assert choice.trace.travel_bound_m == 0.
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_finite_pursuit_and_recovery_share_only_stopped_physics(blocked):
+    grid = _grid(obstacles=[(.15, 0.)] if blocked else [])
+    budget = dwa.CandidateBudget(8)
+    calls = []
+    def reject(command, poses, duration):
+        calls.append(command)
+        return dwa.CandidateCheck(False, "occluded_prefix")
+    options = dict(grid=grid, target=None, previous=(0.,)*3, measured=(0.,)*3, max_candidates=8,
+                   candidate_budget=budget, follow_published=True)
+    first, second = {}, {}
+    assert _run(((0., 0.), (1., 0.)), diagnostics=first, validate_candidate=reject, **options) is None
+    remaining = budget.remaining
+    assert first["physical_evaluations"] > 0 and first["committed_search_complete"]
+    choice = _run(((0., 0.), (1.5, 0.)), diagnostics=second, **options)
+    assert second["physical_evaluations"] == 0 and budget.remaining == remaining
+    if blocked:
+        assert choice is None and second["committed_search_complete"]
+    else:
+        assert calls and choice is not None and choice.trace.stopped
+    budget.time_left = lambda: 0.
+    assert _run(((0., 0.), (1.5, 0.)), diagnostics=second, **options) is None
+    assert second["reason"] == "search_deadline"

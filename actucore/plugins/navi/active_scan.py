@@ -505,6 +505,7 @@ class ActiveScan:
     result_frame: int = 0
     receipt_only: bool = False
     source_frame: int | None = None
+    view_source_key: tuple | None = None
     odom_source: int | None = None
     velocity_timeline: VelocityTimeline | None = None
     correction_hold_until: float = 0
@@ -707,10 +708,15 @@ class ActiveScan:
             return self.interrupt()
         self.current_frame = capture
         revision = getattr(depth.get("surface_evidence"), "revision", None)
+        source, key = depth.get("source_stamp_ns"), depth.get("source_key")
         if self.views and capture == self.views[-1][0]:
-            if revision is not None and revision is not self._surface_revision:
+            if key == self.view_source_key and source is not None and self.source_frame is not None and source < self.source_frame:
+                return self.interrupt()
+            if ((source, key) != (self.source_frame, self.view_source_key)
+                    or revision is not None and revision is not self._surface_revision):
                 grid = self._project_view(depth, geometry)
                 self.views[-1] = self._source_view(capture, self.views[-1][1], grid, depth, geometry)
+                self.source_frame, self.view_source_key = source, key
                 self._surface_revision = revision
             return
         self._surface_revision = revision
@@ -719,7 +725,7 @@ class ActiveScan:
             self.current_frame = 0
             return self.interrupt()
         grid = self._project_view(depth, geometry)
-        self.source_frame = depth.get("source_stamp_ns")
+        self.source_frame, self.view_source_key = source, key
         if not self.use_obstacle_history:
             self.views.clear()
         self.views.append(self._source_view(capture, pose, grid, depth, geometry))
@@ -999,7 +1005,8 @@ class ActiveScan:
         source = (depth or {}).get("source_stamp_ns")
         if type(source) is not int or source <= 0:
             source = None
-        if source is not None and self.source_frame is not None and self.views:
+        key = (depth or {}).get("source_key")
+        if source is not None and self.source_frame is not None and key == self.view_source_key and self.views:
             if source < self.source_frame:
                 return self.invalidate()
             if source == self.source_frame:
@@ -1021,16 +1028,18 @@ class ActiveScan:
         self.current_frame = frame
         revision = getattr(depth.get("surface_evidence"), "revision", None)
         if self.views and self.views[-1][0] == frame:
-            if revision is not None and revision is not self._surface_revision:
+            if ((source, key) != (self.source_frame, self.view_source_key)
+                    or revision is not None and revision is not self._surface_revision):
                 self._pending_projection = (depth, geometry, anchor)
                 self.views[-1] = (frame, self.views[-1][1], None, None)
+                self.source_frame, self.view_source_key = source, key
                 self._surface_revision = revision
             return
         self._surface_revision = revision
         # Only the latest receipt-time view can contribute to the grid.
         # Project it when a turn or local plan needs it.
         self._pending_projection = (depth, geometry, anchor)
-        self.source_frame = source
+        self.source_frame, self.view_source_key = source, key
         if self.use_obstacle_history and self.keep_physical_views and self.views:
             previous = self.views[-1]
             if len(previous) > 5 and previous[5][1] is not None:
@@ -1368,11 +1377,13 @@ class ActiveScan:
         """Match the route's depth image to the projected observation."""
         if not self.current_frame:
             return False
+        source = depth.get("source_stamp_ns")
+        if (source, depth.get("source_key")) != (self.source_frame, self.view_source_key):
+            return False
         if not self.receipt_only:
             return self.current_frame == depth.get("capture_ms")
-        source = depth.get("source_stamp_ns")
-        if self.source_frame is not None:
-            return source == self.source_frame
+        if source is not None:
+            return True
         return self.current_frame == depth.get("frame_id")
 
     @staticmethod
@@ -1815,7 +1826,7 @@ class ActiveScan:
         self.pending_depth = None
         self._physical_views = self._pending_projection = self._fused_view = self._occlusion_view = None
         self.historical_free = self.near_free = None
-        self.source_frame = None
+        self.source_frame = self.view_source_key = None
         self.odom_source = None
         self.velocity_timeline = None
         self.route_retry_frame = None

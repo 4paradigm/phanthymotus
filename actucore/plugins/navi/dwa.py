@@ -486,6 +486,11 @@ def _route_recovery_commands(points, segments, limits, floors, previous, command
                       ('lateral', (0., sign * (floors[1] or lateral / 2), 0.)),
                       ('strong_arc', (low, 0., sign * yaw)),
                       ('mild_arc', (low, 0., sign * (floors[3] or yaw / 4)))))
+    elif f < 0.:
+        # Both signs shorten a half-turn to a registered reference directly behind.
+        for family, limit in (("standing_left", wl[1]), ("standing_right", wl[0])):
+            if limit:
+                seeds.append((family, (0., 0., math.copysign(max(floors[2], abs(limit) / 4), limit))))
     result, unreachable = {}, []
     for family, seed in seeds:
         if not _legal_command(seed, limits, floors):
@@ -731,6 +736,35 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                             supported_region, target, stop_distance, acceleration, braking, rotation_center,
                             terminal_boundary, motion_frame, measured_target, measured_standoff_m)
 
+    outcomes = budget.for_context(context)
+
+    def prediction_for(command, new_slot):
+        if budget.expired() or diag["considered_candidates"] >= max_candidates:
+            return None
+        if command in outcomes:
+            diag["cached_candidates"] += 1
+        elif new_slot and budget.remaining > 0:
+            if budget.predictions is None:
+                trace = context.predict(command)
+            else:
+                trace, reused = budget.predictions.get(context, command)
+                diag["response_reuse"] += int(reused)
+            outcomes[command] = trace, None
+            budget.remaining -= 1
+            diag["sampled_candidates"] += 1
+        else:
+            return None
+        diag["considered_candidates"] += 1
+        return outcomes[command][0]
+
+    def physical_check(command, prediction):
+        check = outcomes[command][1]
+        if check is None and not budget.expired():
+            check = context.evaluate(prediction)
+            outcomes[command] = prediction, check
+            diag["physical_evaluations"] += 1
+        return check
+
     def interpolate(choice, room=math.inf):
         if not (transition_slot or entry_slot) or choice is None or not any(choice.command[:2]) or budget.expired():
             return choice
@@ -759,11 +793,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         command = packet_command(command, previous, command_step)
         if not _legal_command(command, limits, floors):
             return choice
-        budget.remaining -= 1
-        diag["sampled_candidates"] += 1
-        diag["considered_candidates"] += 1
-        prediction = context.predict(command)
-        if prediction.travel_bound_m > room:
+        prediction = prediction_for(command, True)
+        if prediction is None or prediction.travel_bound_m > room:
             return choice
         reference = points if follow_published else references[choice.reference_index]
         components, progress, _ = score_candidate(
@@ -771,9 +802,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             progress_scale=progress_scale, target=target, guidance=guidance)
         if components is None or progress < choice.progress - local_path.RESOLUTION / 2:
             return choice
-        diag["physical_evaluations"] += 1
-        check = context.evaluate(prediction)
-        if not check.accepted:
+        check = physical_check(command, prediction)
+        if check is None or not check.accepted or budget.expired():
             return choice
         poses = prediction.camera_poses if footprint_mode == "camera_approx" else prediction.body_poses
         if validate_candidate is not None and not validate_candidate(command, poses, prediction.duration).accepted:
@@ -812,7 +842,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         pursuit_incomplete = False
         for steering, scale in pursuit_options(yaw_limit, scales,
                                               fallback_scales=fallback_scales):
-            if budget.expired() or diag["sampled_candidates"] >= (slots if best else min(slots, pursuit_slots)):
+            if budget.expired():
                 pursuit_incomplete = True
                 break
             if scale in fallback_scales and (best is not None or not swept_into_obstacle):
@@ -838,18 +868,18 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 continue
             if command in tried:
                 continue
+            new_limit = slots if best else min(slots, pursuit_slots)
+            prediction = prediction_for(command, diag["sampled_candidates"] < new_limit)
+            if prediction is None:
+                pursuit_incomplete = True
+                continue
             tried.add(command)
-            budget.remaining -= 1
-            diag["sampled_candidates"] += 1
-            diag["considered_candidates"] += 1
-            prediction = context.predict(command)
             if prediction.travel_bound_m > room - route_error:
                 rejected["insufficient_room"] = rejected.get("insufficient_room", 0) + 1
                 continue
-            if budget.expired():
+            check = physical_check(command, prediction)
+            if check is None or budget.expired():
                 break
-            diag["physical_evaluations"] += 1
-            check = context.evaluate(prediction)
             if not check.accepted:
                 swept_into_obstacle |= bool(command[2] and check.reason in ("footprint_collision", "remembered_obstacle"))
                 rejected[check.reason] = rejected.get(check.reason, 0) + 1
@@ -900,35 +930,25 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         else:
             seeds, diag["unreachable_families"] = _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead)
             diag["uncovered_families"] = list(seeds.values())
-            outcomes = budget.for_context(context)
             for command, family in seeds.items():
-                if budget.expired() or diag["considered_candidates"] >= max_candidates:
+                if budget.expired():
                     break
                 if command in tried:
                     diag["uncovered_families"].remove(family)
                     diag["covered_families"].append(family)
                     continue
-                if command not in outcomes:
-                    if budget.remaining <= 0:
-                        break
-                    budget.remaining -= 1
-                    diag["sampled_candidates"] += 1
-                    prediction = context.predict(command)
-                    outcomes[command] = prediction, None
-                else:
-                    diag["cached_candidates"] += 1
-                diag["considered_candidates"] += 1
-                prediction, check = outcomes[command]
+                prediction = prediction_for(command, True)
+                if prediction is None:
+                    continue
                 if budget.expired():
                     break
                 reason = None
                 if prediction.travel_bound_m > room:
                     reason = "insufficient_room"
                 else:
-                    if check is None:
-                        check = context.evaluate(prediction)
-                        outcomes[command] = prediction, check
-                        diag["physical_evaluations"] += 1
+                    check = physical_check(command, prediction)
+                    if check is None or budget.expired():
+                        break
                     reason = check.reason if not check.accepted else None
                     poses = prediction.camera_poses if footprint_mode == "camera_approx" else prediction.body_poses
                     if reason is None and validate_candidate is not None:
@@ -965,7 +985,6 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         diag["reason"] = ("candidate_budget" if diag["uncovered_families"] or pursuit_incomplete and room > 0.
                           else "no_admissible_candidates")
         return None
-    outcomes = budget.for_context(context)
     straight = (x_speed, 0., 0.)
     continuing = previous == straight
     straight_reference = (route_cost_sum[0] == min(route_cost_sum) and candidate_budget is not None and target is not None and target[0] > 0.

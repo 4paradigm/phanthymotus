@@ -1968,3 +1968,24 @@ def test_separate_current_hit_outlives_older_unregistered_fused_cell():
     look.project_history(current, current=occupied, capture_pose=current)
     look.invalidate_registration()
     assert look.correction_hold_until == 1200 + scan.MAP_AGE_MS
+
+
+def test_registered_projection_tracks_native_exposures_in_the_same_millisecond(monkeypatch):
+    look, geometry, _, blocked = _setup(monkeypatch)
+    first = dict(_depth(1000), source_stamp_ns=1000000000, source_key=("depth", 1))
+    blocked[30, 20] = True
+    look.update(first, _odom(1000), geometry)
+    assert look.observed_grid()[1][30, 20]
+    previous = first
+    for ns in (1000000001, 1000000002):
+        current = dict(first, source_stamp_ns=ns)
+        blocked[30, 20] = not blocked[30, 20]
+        assert not look.matches_route_view(current)
+        look.update(current, _odom(1000), geometry)
+        assert look.matches_route_view(current) and not look.matches_route_view(previous)
+        assert look.observed_grid()[1][30, 20] == blocked[30, 20]
+        view = look.views[-1]
+        look.update(current, _odom(1000), geometry)
+        assert look.views[-1] is view
+        previous = current
+    assert not look.matches_route_view(dict(previous, source_key=("depth", 2)))

@@ -442,3 +442,18 @@ def test_committed_standing_recovery_credits_measured_heading_improvement_once()
         after = PlanarPose(stamp, pose.frame, 0., 0., yaw)
         assert progress.advance_turn((1, 1), pose, after, route) == expected
         pose = after
+
+
+@pytest.mark.parametrize("value,side,complete", [(np.nan, 1., False), (.4, 1., True),
+                                                 (3., 1., True), (np.nan, -1., True)])
+def test_repair_aperture_distinguishes_unknown_from_measured_exclusion(value, side, complete):
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    geometry = local_path.camera_square(HorizontalIntrinsics(80, 45., 40.), (60, 45., 30.), .20)
+    occupied = np.isclose(local_path.FORWARD, 1.) & (np.isclose(local_path.RIGHT, .1)
+                                                        | np.isclose(local_path.RIGHT, .6))
+    status = {"complete": True}
+    routes = list(local_path.opening_routes(np.full((60, 80), value), occupied, geometry, .12,
+                  1., (2., 0.), True, None, (0.,)*3, (0., 0., 1., 0., side), search_status=status))
+    assert status["complete"] is complete
+    assert bool(routes) == (value == 3. and side == 1.)

@@ -4654,6 +4654,30 @@ def _remaining_corner(points):
     return (*[s.start for s in segments[index:]], points[-1])
 
 
+def _surveyed_repair_branch(points, pivot, half_width, observed, view):
+    """Check coverage across this finite corridor in the current exposure."""
+    if view is None:
+        return False
+    resolution = local_path.RESOLUTION
+    vertices = view.source_points(np.asarray(points) + pivot)
+    for start, end in zip(vertices, vertices[1:]):
+        delta = end - start
+        length = math.hypot(*delta)
+        if length < 1e-8:
+            continue
+        width = half_width + view.error(max(math.hypot(*start), math.hypot(*end)))
+        steps = max(2, math.ceil(2 * length / resolution) + 1)
+        centerline = np.linspace(start, end, steps)
+        normal = np.array([-delta[1], delta[0]]) / length
+        across = np.linspace(-width, width, math.ceil(4 * width / resolution) + 1)
+        cells = local_path.START + np.rint((centerline[:, None] + across[:, None] * normal) / resolution).astype(int)
+        rows, cols = cells.T
+        if (np.any((rows < 0) | (rows >= observed.shape[0]) | (cols < 0) | (cols >= observed.shape[1]))
+                or not observed[rows, cols].all()):
+            return False
+    return True
+
+
 def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bearing, commitment, constraint, route):
     """Compare finite references on one registered side under the decision's existing budget."""
     scan = state.active_scan
@@ -4661,7 +4685,19 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
     free, occupied = grid = scan.grid()
     keep = _keepout_m(config)
     target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
-    observed = scan.views[-1][2]
+    latest = scan.views[-1]
+    observed = latest[2] | latest[3]
+    if len(latest) > 7 and latest[7] is not None:
+        observed &= ~latest[7]
+    now = depth["control_ms"]
+    stamp, origin = _rolling_origin(scan, latest, geometry)
+    current = dwa_grid_pose(scan, geometry, now, state.dwa_odom)
+    origin = origin or dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
+    try:
+        survey_view = dwa_registration(origin, current, stamp, now, geometry, (scan.motion, state.commanded),
+                                       reference=dwa_pose_reference(scan, state.dwa_odom))
+    except DwaFrameMismatch:
+        survey_view = None
     shadow = scan.occlusion(geometry) if scan.receipt_only and not config.use_lateral else None
     side = constraint[-1]
     retained_exit = route.passage_exit if side == commitment.side else None
@@ -4695,7 +4731,8 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
         if ahead is not None:
             plane = ahead * geometry.base_from_optical[0, 2] + geometry.base_from_optical[0, 3]
             openings = local_path.opening_routes(depth["map"], occupied, geometry, keep, plane, target, True,
-                                                 _route_travel_limits(config), state.commanded, constraint)
+                                                 _route_travel_limits(config), state.commanded, constraint,
+                                                 search_status=coverage)
             for opening in openings:
                 if budget.expired():
                     return
@@ -4730,7 +4767,7 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
         require_support = depth.get("ground") is not None and geometry.free_space_validated
         while visible > 1 and require_support and not local_path.observed_waypoint(free, *points[visible-1]):
             visible -= 1
-        if visible < len(points) or not observed.any():
+        if visible < len(points):
             coverage["complete"] = False
         if visible < 2:
             continue
@@ -4755,6 +4792,8 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
             # Keep the old active side until the proposal reaches the wire.
             return _use_dwa(state, proposal, state.escape_side)
         attempts = state.dwa_trace["attempts"][before:]
+        if coverage["complete"] and not _surveyed_repair_branch(ref.points, geometry.pivot, keep, observed, survey_view):
+            coverage["complete"] = False
         if not attempts or not _geometric_route_failure(attempts[-1]):
             coverage["complete"] = False
         elif set(attempts[-1]["rejected"]) & {"footprint_collision", "remembered_obstacle"}:
