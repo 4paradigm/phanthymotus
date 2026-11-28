@@ -693,3 +693,112 @@ def test_unmapped_speed_identity_replay_preserves_first_receipt(monkeypatch):
     replay = _robot_velocity(card, 1100, 809000, .2)
     assert replay["received_ms"] == latest["received_ms"] == 1050
     assert replay["vx"] == .1 and "stamp_ms" not in replay and "velocity_timeline" not in replay
+
+
+@pytest.mark.parametrize("at_wire", [1044, 1045, 1046])
+def test_direct_wire_rechecks_clock_after_serialization(monkeypatch, at_wire):
+    from test_navi_dwa_publish import direct_tracking_card
+    card, packets, clock = direct_tracking_card(monkeypatch, body=False)
+    objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    gap = min(card._odom_max_age_ms, card._config.max_feedback_gap_ms)
+    _robot_velocity(card, 1000, 1045 - gap, .1)
+    speed = plugin.NaviPlugin._observation_snapshot(card, with_capture_timing=True)[2]
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (objects, depth, speed, receipt))
+    msg = card.next_command()
+    assert msg["values"][0] > 0
+    dumps = json.dumps
+
+    def advance_clock(payload, **kwargs):
+        encoded = dumps(payload, **kwargs)
+        if payload.get("schema") == "motus.control/1" and any(payload["values"]):
+            assert payload["stamp_ms"] + payload["ttl_ms"] == 1045
+            clock[0] = at_wire
+        return encoded
+
+    monkeypatch.setattr(json, "dumps", advance_clock)
+    card._stage_command(msg, card._output_epoch)
+    assert any(any(p["values"]) for p in packets) == (at_wire < 1045)
+
+
+def test_reader_cannot_use_previous_floor_during_historical_reclassification(monkeypatch):
+    from test_navi_timing import card_and_clock, depth_input, scene
+    from plugins.navi import depth as depth_mod
+    card, clock = card_and_clock(monkeypatch)
+    config = measured_case(body=True)[0]
+    card._config = config
+    config.depth_intrinsics = config.scan_geometry.horizontal
+    card._depth_vertical = config.scan_geometry.vertical
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1005, 1000, 0.)
+    clock[0] = 1200
+    _robot_velocity(card, 1200, 1200, 0.)
+    depth_input(card, 1150 * 10**6, 1200)
+    before = scene(card)
+    classify = depth_mod.classify_surface
+    during = []
+
+    def read_while_classifying(*args, **kwargs):
+        during.append(scene(card))
+        return classify(*args, **kwargs)
+
+    monkeypatch.setattr(depth_mod, "classify_surface", read_while_classifying)
+    _robot_velocity(card, 1200, 1100, 1.)
+    assert during and all(view is None or (view.get("capture_invalid") and not any(
+        key in view for key in ("surface_evidence", "grid_projection", "ground"))) for view in during)
+    after = scene(card)
+    assert after["surface_evidence"] is not before["surface_evidence"]
+    assert after["obstacle_capture_pose"].x == pytest.approx(.0875)
+    assert after["frame_id"] == 1200
+
+
+def test_appended_absolute_fix_revises_consumed_registration(monkeypatch):
+    from test_navi_timing import card_and_clock, depth_input, scene
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+
+    def fix(stamp, x):
+        payload = dict(schema="motus.odom/1", frame="body", stamp_ms=stamp,
+                       twist=[0., 0., None, None, None, 0.],
+                       pose=dict(stamp_ms=stamp, frame_id="odom", child_frame_id="base_link",
+                                 position=[x, 0., 0.], quaternion=[0., 0., 0., 1.]),
+                       vendor=dict(motus_slam=dict(status="tracking", segment_id="run")))
+        card._on_string("odom", SimpleNamespace(data=json.dumps(payload)))
+
+    fix(1000, 0.)
+    clock[0] = 1200
+    _robot_velocity(card, 1200, 1200, 0.)
+    depth_input(card, 1150 * 10**6, 1200)
+    before = scene(card)
+    assert before["obstacle_capture_pose"].x == 0.
+    fix(1200, .2)
+    after = scene(card)
+    assert after["obstacle_capture_pose"].x == pytest.approx(.15)
+    assert after.get("motion_revision", 0) > before.get("motion_revision", 0)
+    assert after["frame_id"] == before["frame_id"] == 1200
+    fix(1200, .2)
+    assert scene(card)["motion_revision"] == after["motion_revision"]
+
+
+@pytest.mark.parametrize("ns", [1150 * 10**6, 987654321000000])
+def test_matched_mount_cannot_time_an_unmapped_surface(monkeypatch, ns):
+    from test_navi_timing import card_and_clock, depth_input, scene
+    card, clock = card_and_clock(monkeypatch, mapped=False)
+    config = measured_case(body=True)[0]
+    card._config = config
+    geometry = config.scan_geometry
+    config.depth_intrinsics, card._depth_vertical = geometry.horizontal, geometry.vertical
+    card._binding["body_mount"] = "/mount"
+    mount = geometry.base_from_optical.copy()
+    mount[0, 3] += .125
+    card._mounts[ns] = mount, True
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1005, 1000, 1.)
+    clock[0] = 1200
+    _robot_velocity(card, 1200, 1200, 1.)
+    depth_input(card, ns, 3100)
+    measured = scene(card)
+    assert measured["mount_accuracy_validated"] and measured["receipt_timed"]
+    assert np.array_equal(measured["body_from_optical"], mount)
+    assert measured["surface_evidence"].calibration[-1][0] == mount.tobytes()
+    assert measured["surface_evidence"].capture_transform is None

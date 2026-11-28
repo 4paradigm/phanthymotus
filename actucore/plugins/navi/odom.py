@@ -217,6 +217,20 @@ def obstacle_pose_at(history, ns, *, max_gap_ms=250):
     return None
 
 
+def capture_pose_at(history, timeline, ns):
+    """Resolve one exposure on a comparable clock, in a measured body frame."""
+    absolute = obstacle_pose_at(history, ns)
+    if absolute is not None or timeline is None:
+        return absolute
+    pose = timeline.at_ns(ns)
+    if pose is None or not history:
+        return pose
+    # Keep extrapolation anchored to the original preceding absolute fix.
+    # A future fix can refine its bracket, but cannot move older intervals.
+    anchor = next((p for stamp, p in reversed(history) if stamp <= ns), history[0][1])
+    return timeline.register(anchor, pose) or pose
+
+
 def _integrate_interval(pose, a, b, stamp, max_gap_ms, lateral_bias):
     _, t0, v0 = a
     _, t1, v1 = b

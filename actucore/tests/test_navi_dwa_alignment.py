@@ -172,3 +172,18 @@ def test_old_absolute_fix_cannot_masquerade_as_covered_target_delta():
     end = policy.target_body_pose(1600, feedback, (1., 0., 0.))
     assert end.stamp_ms == 1100
     assert policy.target_body_delta(absolute, 1100, 1600, feedback, (1., 0., 0.), end) is None
+
+
+def test_dwa_grid_retains_two_exact_exposures_within_one_millisecond():
+    from plugins.navi import policy
+    from plugins.navi.active_scan import ActiveScan
+    from plugins.navi.odom import VelocityTimeline
+    from test_navi_dwa_registration import measured_case
+    geometry = measured_case(body=True)[0].scan_geometry
+    timeline = VelocityTimeline()
+    for ms in (1000, 1100):
+        timeline = timeline.insert((ms, ms, (1., 0., 0.)), gap_ms=250, bias=0.)
+    odom = {"velocity_timeline": timeline}
+    for ns, x in ((1050100000, .0501), (1050900000, .0509)):
+        pose = policy.dwa_grid_pose(ActiveScan(), geometry, 1050, odom, capture=timeline.at_ns(ns))
+        assert pose.stamp_ns == ns and pose.x == pytest.approx(x)

@@ -1891,3 +1891,80 @@ def test_turn_timer_detects_a_source_speed_excursion_that_ends_before_publicatio
     for t, wz in [(1100, -1.4), (1200, -.2)]:
         timeline = timeline.insert((1200, t, (0., 0., wz)), gap_ms=200)
     assert look.check_turn_feedback(timeline, 1200, 1.) == (scan.TURN_SPEED_REDUCTION, False)
+
+
+@pytest.mark.parametrize("late_speed", [0., 1.])
+def test_late_knot_repairs_registered_view_without_a_phantom_hazard(late_speed):
+    from plugins.navi.odom import VelocityTimeline
+    timeline = VelocityTimeline()
+    for ms in (1000, 1200):
+        timeline = timeline.insert((ms, ms, (0., 0., 0.)), gap_ms=250, bias=0.)
+    look = scan.ActiveScan(keep_physical_views=True)
+    look._sync_source_motion(timeline)
+    clear = np.ones(scan.SHAPE, bool)
+    empty = np.zeros_like(clear)
+    view = (1150, (0., 0., 0.), clear, empty, clear, (1150, timeline.at(1150)), empty, empty)
+    look.views.append(view)
+    changed = timeline.insert((1210, 1100, (late_speed, 0., 0.)), gap_ms=250, bias=0.)
+    look._sync_source_motion(changed)
+    assert not look.correction_hold_until
+    if late_speed:
+        # Free votes made at a corrected pose cannot clear obstacles.
+        assert not look.views or not look.views[-1][2].any()
+    else:
+        assert look.views and look.views[-1][5] == view[5] and look.views[-1][2].all()
+
+
+def test_moved_registered_hit_keeps_its_exact_origin_and_can_be_cleared_by_a_new_view():
+    from plugins.navi import policy
+    from plugins.navi.odom import VelocityTimeline
+    from test_navi_dwa_registration import measured_case
+    geometry = measured_case(body=True)[0].scan_geometry
+    old = VelocityTimeline()
+    for ms in (1000, 1200):
+        old = old.insert((ms, ms, (0., 0., 0.)), gap_ms=250, bias=0.)
+    look = scan.ActiveScan(keep_physical_views=True)
+    look._sync_source_motion(old)
+    hit = np.zeros(scan.SHAPE, bool)
+    hit[scan.START[0]+3, scan.START[1]] = True
+    empty = np.zeros_like(hit)
+    ns = 1150100000
+    view = (1150, (0., 0., 0.), ~hit, hit, ~hit, (1150, old.at_ns(ns)), hit, empty)
+    look.registered_history = (view,)
+    corrected = old.insert((1210, 1100, (1., 0., 0.)), gap_ms=250, bias=0.)
+    look._sync_source_motion(corrected)
+    assert not look.correction_hold_until
+    corrected_view, = look.registered_history
+    assert corrected_view[5][1].x == pytest.approx(.08754995)
+    assert corrected_view[5][1].stamp_ns == ns
+    assert corrected_view[3][scan.START[0]+3, scan.START[1]]
+    assert not corrected_view[2].any() and not corrected_view[4].any()
+    sources = policy.dwa_scene_sources(look, 1210)
+    layers = policy._rolling_layers(look, sources, geometry)
+    assert len(layers) == 1 and layers[0][0] == 1150
+    fresh = (1200, (.1, 0., 0.), ~empty, empty, ~empty, (1200, corrected.at(1200)), empty, empty)
+    look.views.append(fresh)
+    assert not policy._rolling_layers(look, policy.dwa_scene_sources(look, 1210), geometry)
+
+
+def test_unrepairable_hit_hold_uses_cell_date_instead_of_new_projection_time():
+    look = scan.ActiveScan(keep_physical_views=True)
+    occupied = np.zeros(scan.SHAPE, bool)
+    occupied[scan.START[0]+3, scan.START[1]] = True
+    first = PlanarPose(1170, ("old",), 0., 0., 0.)
+    look.near_obstacles.remember(first, occupied)
+    look.near_projection = scan.NearProjection(occupied, None, replace(first, stamp_ms=1200), 1200)
+    look.invalidate_registration()
+    assert look.correction_hold_until == 1170 + scan.MAP_AGE_MS
+
+
+def test_separate_current_hit_outlives_older_unregistered_fused_cell():
+    look = scan.ActiveScan(keep_physical_views=True)
+    occupied = np.zeros(scan.SHAPE, bool)
+    occupied[scan.START[0]+3, scan.START[1]] = True
+    first = PlanarPose(1000, ("old",), 0., 0., 0.)
+    look.obstacles.remember(first, occupied)
+    current = replace(first, stamp_ms=1200)
+    look.project_history(current, current=occupied, capture_pose=current)
+    look.invalidate_registration()
+    assert look.correction_hold_until == 1200 + scan.MAP_AGE_MS

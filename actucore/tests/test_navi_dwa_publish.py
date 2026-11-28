@@ -4254,3 +4254,29 @@ def test_superseded_direct_range_is_not_restored_by_another_pending_detector(mon
     assert original.revision in card._superseded_pair_revisions
     card._stage_command(message, card._output_epoch)
     assert all(not any(packet["values"]) for packet in packets)
+
+
+def test_newer_submillisecond_front_cannot_certify_an_earlier_exposure(monkeypatch):
+    from plugins.navi.track import MeasuredPoint, ObservationFrame
+    from plugins.navi.odom import PlanarPose
+    card, _, _ = direct_tracking_card(monkeypatch, body=True)
+    geo = card._config.scan_geometry
+    prior = PlanarPose(1050, ("odom",), .0509, 0., 0., 1050900000)
+    current = PlanarPose(1050, ("odom",), .0501, 0., 0., 1050100000)
+    frame = ObservationFrame.from_geometry(geo)
+    fix = MeasuredPoint((1., 0.), frame, 1050, prior, standoff_point=(1., 0.))
+    assert not card._same_person_front(fix, (1., 0.), geo, current, 1050, 1051, {}, ((1., 0., 0.),))
+
+
+def test_front_consistency_requires_the_original_measured_capture_even_with_motion_history(monkeypatch):
+    from plugins.navi.track import MeasuredPoint, ObservationFrame
+    from plugins.navi.odom import VelocityTimeline
+    card, _, _ = direct_tracking_card(monkeypatch, body=True)
+    geo = card._config.scan_geometry
+    timeline = VelocityTimeline()
+    for ms in (1000, 1100):
+        timeline = timeline.insert((ms, ms, (0., 0., 0.)), gap_ms=250, bias=0.)
+    frame = ObservationFrame.from_geometry(geo)
+    fix = MeasuredPoint((1., 0.), frame, 1050, None, standoff_point=(1., 0.))
+    assert not card._same_person_front(fix, (1., 0.), geo, timeline.at(1100), 1100, 1100,
+                                       {"velocity_timeline": timeline}, ((0., 0., 0.),))

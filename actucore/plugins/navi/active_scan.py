@@ -12,7 +12,7 @@ from .depth import has_valid_returns, observation_ms
 from .local_path import (FORWARD, FREE, OCCUPIED, RESOLUTION, RIGHT, SHAPE, START, UNKNOWN,
                          DepthGrid, Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
                          occluded_cells, project_observation, visible_prefix)
-from .odom import PlanarPose, VelocityTimeline, planar_feedback
+from .odom import PlanarPose, VelocityTimeline, capture_pose_at, planar_feedback
 
 ANGLE = math.radians(20)
 ANGLE_TOLERANCE = math.radians(2)
@@ -724,36 +724,77 @@ class ActiveScan:
             self.views.clear()
         self.views.append(self._source_view(capture, pose, grid, depth, geometry))
 
-    def invalidate_registration(self):
-        # Previously fused occupancy can include a blind face or a clearing
-        # vote from an earlier projection. Wait out the original map lifetime
-        # before restarting, and require fresh observations in the corrected frame.
+    def _repair_view(self, view, timeline, absolute_history):
+        if len(view) < 6 or view[5][1] is None or view[3] is None:
+            return None
+        stamp, origin = view[5]
+        ns = origin.stamp_ns
+        old_relative = self.velocity_timeline.at_ns(ns) if self.velocity_timeline else None
+        new_relative = timeline.at_ns(ns) if timeline else None
+        before = view[8] if len(view) > 8 else old_relative
+        after = (new_relative if old_relative is not None and old_relative.frame == origin.frame
+                 else capture_pose_at(absolute_history, timeline, ns))
+        if (before is None or before.frame != origin.frame or after is None or before.frame != after.frame
+                or (old_relative is not None and (new_relative is None or old_relative.frame != new_relative.frame))):
+            return None
+        coords = view[1] if new_relative is None else (new_relative.x, -new_relative.y, -new_relative.yaw)
+        if before == after and coords == view[1]:
+            return view
+        # Carry the physical grid origin (including any front-camera offset)
+        # with its body, without replaying a vote or advancing measurement age.
+        f, left, yaw = origin.relative_to(before)
+        c, s = math.cos(after.yaw), math.sin(after.yaw)
+        corrected = replace(after, x=after.x + c*f - s*left, y=after.y + s*f + c*left, yaw=after.yaw + yaw)
+        empty = frozen_mask(np.zeros_like(view[3]))
+        # Earlier floor/clearing votes cannot be transported after a change in
+        # registration. Preserve measured obstacles at their corrected origin.
+        return (view[0], coords, empty, view[3], empty, (stamp, corrected),
+                view[6] if len(view) > 6 else view[3], view[7] if len(view) > 7 else None, after)
+
+    def invalidate_registration(self, timeline=None, absolute_history=()):
+        retained = []
+
+        def repaired(views):
+            result = []
+            for view in views:
+                new = self._repair_view(view, timeline, absolute_history)
+                if new is not None:
+                    result.append(new)
+                elif view[3] is not None and view[3].any():
+                    retained.append(view[5][0] if len(view) > 5 else view[0])
+            return result
+
+        self.views = deque(repaired(self.views), maxlen=self.views.maxlen)
+        self.registered_history = tuple(repaired(self.registered_history))
+        # The projection time is when a fused blind cell was most recently
+        # displayed. Only its original observation can date an unresolved hit.
         memories = self.near_obstacles, self.obstacles
-        retained = [t for memory in memories for t in memory.observed_ms.values()]
-        retained.extend(v[5][0] if len(v) > 5 else v[0]
-                        for v in (*self.views, *self.registered_history) if v[3] is not None)
-        retained.extend(p.stamp_ms for p, cells in self.historical_layers if p is not None)
-        if self.near_projection.origin is not None:
-            retained.append(self.near_projection.stamp_ms)
-        undated = []
         for memory in memories:
-            if not memory.has_occupied:
-                continue
             occupied = set(memory.cells)
             if memory.free_cells is not None:
                 rolling = np.argwhere(memory.free_cells == OCCUPIED) + memory.free_center - FREE_MEMORY_RADIUS_CELLS
                 occupied.update(map(tuple, rolling))
             if not occupied.issubset(memory.observed_ms):
-                undated.append(memory)
-        if undated:
-            # With no registered origin or expiry, retain the blind hazards.
-            # A fresh navigation action can establish an independent map.
-            self.unregistered_obstacles += tuple(undated)
-            retained.append(math.inf)
+                self.unregistered_obstacles += (memory,)
+                retained.append(math.inf)
+            retained.extend(memory.observed_ms[cell] for cell in occupied if cell in memory.observed_ms)
+        for pose, cells in self.historical_layers:
+            # project_history also carries the newest raw mask separately
+            # from the fused world-cell squares. Each has its own source age.
+            if isinstance(cells, ObstacleSquares):
+                if self.obstacles.has_occupied or not len(cells.centers):
+                    continue
+            elif not cells.any():
+                continue
+            retained.append(pose.stamp_ms if pose is not None else math.inf)
+        if not self.near_obstacles.has_occupied:
+            near = self.near_projection
+            if ((near.hits is not None and near.hits.any())
+                    or (near.squares is not None and len(near.squares.centers))):
+                retained.append(near.stamp_ms or math.inf)
         if retained:
             self.correction_hold_until = max(self.correction_hold_until, max(retained) + MAP_AGE_MS)
-        self.views = deque(maxlen=self.views.maxlen)
-        self.registered_history = self.historical_layers = ()
+        self.historical_layers = ()
         self.observed_vantages = deque(maxlen=self.observed_vantages.maxlen)
         self.observed_world = deque(maxlen=self.observed_world.maxlen)
         self.near_obstacles, self.obstacles = ObservedObstacles(), ObservedObstacles()
@@ -764,13 +805,13 @@ class ActiveScan:
         self.result_frame = self.current_frame = self.side_frame = 0
         self.dwa_view = self.advance_origin = None
 
-    def _sync_source_motion(self, timeline):
+    def _sync_source_motion(self, timeline, *, registration_changed=False, absolute_history=()):
         """Install source-knot poses atomically, even if a consumed endpoint did not advance."""
         old = self.velocity_timeline
         end = timeline.poses[-1]
         changed = old is not None and (old.revision != timeline.revision or old.epoch != timeline.epoch)
-        if changed:
-            self.invalidate_registration()
+        if changed or registration_changed:
+            self.invalidate_registration(timeline, absolute_history)
         if self.motion_frame != end.frame[1]:
             self.motion_frame = end.frame[1]
         self.velocity_timeline = timeline
@@ -1237,7 +1278,7 @@ class ActiveScan:
                             f, left, yaw = source.relative_to(baseline)
                             capture = self._body_pose_at(capture_ms, (f, -left, -yaw), anchor)
         origin = self._footprint_origin(capture, geometry) if capture is not None else None
-        return stamp, coords, free, occupied, clear, (capture_ms, origin), grid.rememberable, grid.ambiguous
+        return stamp, coords, free, occupied, clear, (capture_ms, origin), grid.rememberable, grid.ambiguous, capture
 
     def _body_pose_at(self, stamp, coords, origin):
         if origin is None:

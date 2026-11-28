@@ -534,6 +534,8 @@ def _measured_displacement(start_ms, end_ms, odom, fallback):
 def target_body_pose(stamp, odom, fallback, capture=None):
     """Use a body pose at the observation time when one is available."""
     odom = odom or {}
+    if capture is not None and capture.stamp_ms == stamp:
+        return capture
     timeline = odom.get("velocity_timeline")
     if timeline:
         base = capture or odom.get("obstacle_pose") or odom.get("motion_pose")
@@ -1599,12 +1601,14 @@ def step(*, detections, depth, target_observation: TargetObservation | None, odo
     now = (depth or {}).get("control_ms") or (odom or {}).get("control_ms") or (odom or {}).get("received_ms", 0)
     if revision != state.motion_revision:
         state.motion_revision = revision
-        scan.invalidate_registration()
         state.dwa_association = state.committed_route = state.published_dwa_route = None
         state.published_camera_passage = state.published_straight_handoff = state.detour_leg = None
         if timeline is not None:
             scan.control_ms = now
-            scan._sync_source_motion(timeline)
+            scan._sync_source_motion(timeline, registration_changed=True,
+                                     absolute_history=odom.get("absolute_pose_history", ()))
+        else:
+            scan.invalidate_registration(absolute_history=(odom or {}).get("absolute_pose_history", ()))
     if scan.correction_hold_until and now <= scan.correction_hold_until:
         fix = getattr(state.tracker.track, "measured_point", None)
         if fix is not None and fix.revision in (depth or {}).get("superseded_target_revisions", ()):
@@ -3827,8 +3831,8 @@ def _registered_dwa_pose(pose, reference):
     relative, absolute = reference
     f, left, yaw = pose.relative_to(relative)
     c, s = math.cos(absolute.yaw), math.sin(absolute.yaw)
-    return PlanarPose(pose.stamp_ms, absolute.frame, absolute.x + c * f - s * left,
-                      absolute.y + s * f + c * left, absolute.yaw + yaw)
+    return replace(pose, frame=absolute.frame, x=absolute.x + c * f - s * left,
+                   y=absolute.y + s * f + c * left, yaw=absolute.yaw + yaw)
 
 
 def dwa_body_pose(scan, stamp, odom, *, capture=None):
