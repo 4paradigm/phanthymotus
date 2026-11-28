@@ -6590,3 +6590,14 @@ def test_visible_goal_with_clear_path_checks_an_alternative_to_blocked_sweep(mon
                       target_distance=2.4, target_bearing=.04, may_scan=True, desired_forward=.3)
     assert calls == [("direct", .3, 2.4, .04, True)]
     assert result[:3] == (checked[:3] if accepted else (0., 0., 0.))
+
+
+@pytest.mark.parametrize("survey_in_driver", [False, True])
+def test_longitudinal_representation_uses_the_most_reliable_source(survey_in_driver):
+    survey = {"half_length": .55, "source": "measured", "half_width": .22}
+    estimate = {"front": .16, "rear": .16, "source": "estimate"}
+    driver, startup = (survey, estimate) if survey_in_driver else (estimate, survey)
+    cfg = _cfg(footprint=startup)
+    P.adopt_limits(cfg, {"footprint": driver})
+    assert cfg.body_extents is None and cfg.body_half_length == .55
+    assert cfg.body_sources["half_length"] == "measured"

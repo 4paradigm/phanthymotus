@@ -451,6 +451,31 @@ def _layers_in_sweep(evidence, bounds):
     return tuple(close)
 
 
+def _endpoint_allowance(intervals):
+    # Each endpoint covers its half of both neighboring intervals.
+    return np.maximum(np.r_[0., intervals], np.r_[intervals, 0.])
+
+
+def _sample_allowance(trace, radius):
+    physical = trace.residual_m + radius * min(2., trace.residual_rad)
+    intervals = np.asarray([linear + radius * min(2., angular) for linear, angular in trace.interval_errors])
+    return physical, intervals, _endpoint_allowance(intervals) + physical
+
+
+def _directional_extents(trace, intervals, physical, length, width, c, s):
+    heading_span = trace.heading_span + trace.delay_yaw_error
+    if trace.delay_travel_error <= 0. or heading_span >= math.pi / 2:
+        return None
+    # Delivery displacement along a body axis contributes at full strength
+    # only on that grid axis. Keep the independent pose/shape allowances.
+    axes = np.asarray(trace.delay_axes)
+    cross_discount = 1. - math.sin(heading_span)
+    interval_f = intervals - cross_discount * axes[:, 1]
+    interval_r = intervals - cross_discount * axes[:, 0]
+    return (physical + length * abs(c) + width * abs(s) + _endpoint_allowance(interval_f),
+            physical + length * abs(s) + width * abs(c) + _endpoint_allowance(interval_r))
+
+
 def evaluate_motion(trace, *, footprint, occupied, remembered, supported_region,
                     original_goal, stop_distance_m, terminal_boundary=None, prepared_layers=None,
                     cull_obstacles=False):
@@ -464,13 +489,8 @@ def evaluate_motion(trace, *, footprint, occupied, remembered, supported_region,
     front, rear, width, radius = footprint.envelope(trace)
     linear_error = trace.position_error + trace.half_travel + trace.delay_position_error
     angular_error = trace.half_turn + trace.delay_yaw_error
-    physical_error = trace.residual_m + radius * min(2., trace.residual_rad)
+    physical_error, intervals, sweep_padding = _sample_allowance(trace, radius)
     padding = linear_error + radius * min(2., angular_error) + physical_error
-    # Each endpoint covers its half of both adjacent intervals. Use the
-    # end-of-interval error to bound every delivery time within that interval.
-    intervals = np.asarray([linear + radius * min(2., angular)
-                            for linear, angular in trace.interval_errors])
-    sweep_padding = np.maximum(np.r_[0., intervals], np.r_[intervals, 0.]) + physical_error
     f, r, yaw = poses.T
     c, s = np.cos(yaw), np.sin(yaw)
     length, shift = (front+rear)/2, (front-rear)/2
@@ -497,24 +517,13 @@ def evaluate_motion(trace, *, footprint, occupied, remembered, supported_region,
                 clearance = min(clearance, distance)
                 if hit is not None and (first_hit is None or hit < first_hit):
                     reason, first_hit = collision, hit
-    heading_span = trace.heading_span + trace.delay_yaw_error
-    if first_hit is not None and trace.delay_travel_error > 0. and heading_span < math.pi / 2:
-        # The delivery-induced body-axis displacement can point in a different
-        # direction at each integration step. Nominal rotation plus the delivery yaw error bounds
-        # |sin(delta heading)| between any two points on the trace. The
-        # independent yaw/pose and between-sample allowances stay isotropic.
-        axes = np.asarray(trace.delay_axes)
-        mix = math.sin(heading_span)
-        # The earlier scalar allowance includes dx + dy. In each grid axis
-        # only one of those terms can contribute at full strength.
-        interval_f = intervals - (1. - mix) * axes[:, 1]
-        interval_r = intervals - (1. - mix) * axes[:, 0]
-        extent_f = physical_error + length * abs(c) + width * abs(s) + np.maximum(np.r_[0., interval_f], np.r_[interval_f, 0.])
-        extent_r = physical_error + length * abs(s) + width * abs(c) + np.maximum(np.r_[0., interval_r], np.r_[interval_r, 0.])
-        layers = prepared_layers or local_path.PreparedObstacleLayers(occupied, remembered)
-        refined = layers.axis_clearance(f, r, extent_f, extent_r, first_hit)
-        if refined > 1e-10:
-            clearance, first_hit, reason = refined, None, None
+    if first_hit is not None:
+        extents = _directional_extents(trace, intervals, physical_error, length, width, c, s)
+        if extents is not None:
+            layers = prepared_layers or local_path.PreparedObstacleLayers(occupied, remembered)
+            refined = layers.axis_clearance(f, r, *extents, first_hit)
+            if refined > 1e-10:
+                clearance, first_hit, reason = refined, None, None
     if not trace.stopped:
         reason = "braking_incomplete"
     if reason is None and supported_region is not None:
@@ -551,19 +560,23 @@ def measured_points_covered(trace, footprint, elapsed_s, points):
             or points.ndim != 2 or points.shape[1] != 2 or not points.size or not np.isfinite(points).all()):
         return None
     front, rear, width, radius = footprint.envelope(trace)
-    poses = trace.camera_poses if trace.mode == "camera_approx" else trace.body_poses
+    poses = np.asarray(trace.camera_poses if trace.mode == "camera_approx" else trace.body_poses)
+    physical, intervals, padding = _sample_allowance(trace, radius)
+    c, s = np.cos(poses[:, 2]), np.sin(poses[:, 2])
+    length, shift = (front + rear) / 2, (front - rear) / 2
+    extents = _directional_extents(trace, intervals, physical, length, width, c, s)
     end = min(len(poses) - 1, int(np.searchsorted(trace.times, elapsed_s)))
     for index in {max(0, end - 1), end}:
-        neighbors = trace.interval_errors[max(0, index-1):index+1]
-        padding = max((linear + radius * min(2., angular) for linear, angular in neighbors), default=0.)
-        padding += trace.residual_m + radius * min(2., trace.residual_rad)
-        x, y, yaw = poses[index]
-        dx, dy = (points - (x, y)).T
-        c, s = math.cos(yaw), math.sin(yaw)
-        f, r = c * dx + s * dy, -s * dx + c * dy
+        dx, dy = (points - poses[index, :2]).T
+        if extents is not None:
+            df = abs(dx - shift*c[index])
+            dr = abs(dy - shift*s[index])
+            if np.any((df > extents[0][index] + 1e-10) | (dr > extents[1][index] + 1e-10)):
+                continue
+        f, r = c[index] * dx + s[index] * dy, -s[index] * dx + c[index] * dy
         outside_x = np.maximum(np.maximum(-rear-f, f-front), 0.)
         outside_y = np.maximum(abs(r)-width, 0.)
-        if np.all(np.hypot(outside_x, outside_y) <= padding + 1e-10):
+        if np.all(np.hypot(outside_x, outside_y) <= padding[index] + 1e-10):
             return True
     return False
 

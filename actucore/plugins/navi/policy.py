@@ -1067,6 +1067,7 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
     def finite(x):
         return type(x) in (int, float) and math.isfinite(x)
 
+    longitudinal = []
     for footprint, source in entries:
         declared = footprint.get("half_width")
         sides = footprint.get("left"), footprint.get("right")
@@ -1075,21 +1076,29 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
         if config.footprint_source is None and finite(declared) and declared > 0:
             config.half_width_m = float(declared)
             config.footprint_source = config.body_sources["width"] = source
+        # A pair and a symmetric length describe the same physical dimension.
+        # Rank the reliability first; prefer the explicit pair at equal reliability.
+        priority = (source == "estimate", source != "measured")
         ends = footprint.get("front"), footprint.get("rear")
-        if (config.body_extents is None and all(finite(x) and x >= 0 for x in ends)
-                and 0 < sum(ends) < math.inf):
-            config.body_extents = tuple(map(float, ends))
-            config.body_sources["extents"] = source
         length = footprint.get("half_length")
-        if config.body_half_length is None and finite(length) and length > 0:
-            config.body_half_length = float(length)
-            config.body_sources["half_length"] = source
+        if all(finite(x) and x >= 0 for x in ends) and 0 < sum(ends) < math.inf:
+            longitudinal.append((priority, False, tuple(map(float, ends)), source))
+        elif finite(length) and length > 0:
+            longitudinal.append((priority, True, float(length), source))
         center = footprint.get("rotation_center")
         # Device/config coordinates follow base_link (forward,left), in metres.
         if (config.rotation_center is None and isinstance(center, (tuple, list)) and len(center) == 2
                 and all(finite(x) for x in center)):
             config.rotation_center = float(center[0]), -float(center[1])
             config.body_sources["rotation_center"] = source
+    if longitudinal:
+        _, symmetric, extent, source = min(longitudinal, key=lambda entry: entry[:2])
+        if symmetric:
+            config.body_half_length = extent
+            config.body_sources["half_length"] = source
+        else:
+            config.body_extents = extent
+            config.body_sources["extents"] = source
     if config.footprint_source is None:
         return ([f"下游底盘没有有效 footprint —— 避障走廊按 ±{config.half_width_m:g} m 算"]
                 if descriptor or entries else [])

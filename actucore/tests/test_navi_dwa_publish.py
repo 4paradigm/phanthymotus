@@ -3702,12 +3702,15 @@ def test_first_detour_freezes_its_measured_goal_before_publish(monkeypatch, chan
 
 
 @pytest.mark.parametrize("update", [
-    "fresh", "early", "slower", "below_moving_floor",
+    "fresh", "early", "slower", "step_allows_cap", "step_exceeds_cap", "below_moving_floor",
     "feedback_during_check", "repeat_feedback_during_check", "obstacle_during_check",
     "duplicate", "obstacle", "no_feedback", "different_target",
 ])
 def test_direct_controller_checks_new_target_before_the_old_packet_expires(monkeypatch, update):
     card, packets, clock = direct_tracking_card(monkeypatch, body=True)
+    if update in ("step_allows_cap", "step_exceeds_cap"):
+        card._config.command_step = ((.08 if update == "step_allows_cap" else .005), None, None)
+        card._wire_twist = (.3, 0., 0.)
     snapshot = [card._observation_snapshot(with_capture_timing=True)]
     monkeypatch.setattr(card, "_observation_snapshot", lambda **_: snapshot[0])
     card._command_timer = object()
@@ -3725,7 +3728,7 @@ def test_direct_controller_checks_new_target_before_the_old_packet_expires(monke
     if update != "duplicate":
         objects = dict(objects, timestamp=stamp / 1000)
     target_ms = stamp
-    if update in ("slower", "below_moving_floor"):
+    if update in ("slower", "step_allows_cap", "step_exceeds_cap", "below_moving_floor"):
         card._config.align_tol = .01
         objects["objects"] = [dict(objects["objects"][0], position=[.2, -.6])]
         if update == "below_moving_floor":
@@ -3757,8 +3760,24 @@ def test_direct_controller_checks_new_target_before_the_old_packet_expires(monke
             return result
 
         monkeypatch.setattr(card, "_recheck_forward", late_input)
+    swept = []
+    if update in ("step_allows_cap", "step_exceeds_cap"):
+        physical_check = motion.evaluate_motion
+        def observe(trace, **kwargs):
+            result = physical_check(trace, **kwargs)
+            if result.accepted:
+                swept.append(trace.command)
+            return result
+        monkeypatch.setattr(motion, "evaluate_motion", observe)
     card._dispatch_command()
-    if update in ("fresh", "early", "slower", *feedback_updates):
+    if update == "step_exceeds_cap":
+        assert all(not any(packet["values"]) for packet in packets[1:])
+        assert not swept
+        return
+    if update == "step_allows_cap":
+        cmd = tuple(packets[-1]["values"][i] for i in (0, 1, 5))
+        assert cmd in swept and cmd[0] == pytest.approx(.22875)
+    if update in ("fresh", "early", "slower", "step_allows_cap", *feedback_updates):
         assert len(packets) == 2 and packets[-1]["values"][0] > 0
         assert packets[-1]["stamp_ms"] == clock[0]
         assert deadline < clock[0] + packets[-1]["ttl_ms"] <= stamp + card._config.max_obs_age_ms

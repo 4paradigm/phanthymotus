@@ -309,7 +309,7 @@ class _ForwardCheck:
     target_capture_ms: int | None = None
     target_detection: tuple | None = None
     direct_association: tuple | None = None
-    direct_vx: float | None = None
+    direct_values: tuple | None = None  # exact shaped six-axis request used in the renewal sweep
     forward_feedback_room_m: float | None = None
     bearing_only: bool = False
     camera_passage: policy_mod.CameraPassage | None = None
@@ -3140,7 +3140,13 @@ class NaviPlugin:
                         floor = max(moving_floor, deadband[0] if deadband is not None else 0.)
                         if any(values[1:5]) or cap <= 0. or cap < floor:
                             return None
-                        check = replace(check, direct_vx=cap)
+                        requested = [cap, *values[1:]]
+                        shaped = self._shape_command(requested, self._wire_twist or check.previous_twist)
+                        if not 0. < shaped[0] <= cap or any(shaped[1:5]):
+                            if diagnostics is not None:
+                                diagnostics["reason"] = "direct_target_cap_unreachable"
+                            return None
+                        check = replace(check, direct_values=tuple(shaped))
                     distance_ms = receipt
                     check = replace(check, target_ms=receipt, target_source=source,
                                     distance_m=min(check.distance_m, match.range_m))
@@ -3163,9 +3169,10 @@ class NaviPlugin:
                 return None
             occupied = grid[1]
         clear = True
+        proposed = check.direct_values or values
+        command = tuple(proposed[i] for i in (0, 1, 5))
         if command_only:
-            command_vx = check.direct_vx if check.direct_vx is not None else values[0]
-            speeds = (measured, check.previous_twist, (command_vx, values[1], values[5]))
+            speeds = (measured, check.previous_twist, command)
             if self._wire_twist is not None:
                 speeds += (self._wire_twist,)
             speed = max(math.hypot(vx, vy) for vx, vy, _ in speeds)
@@ -3182,7 +3189,6 @@ class NaviPlugin:
                          and ahead <= policy_mod.forward_stop_line(config, speed) + delayed_travel)
         elif changed_command or check.direct_association is not None or not same_depth:
             previous = self._wire_twist or check.previous_twist
-            command = (values[0] if check.direct_vx is None else check.direct_vx, values[1], values[5])
             rates = measured, previous, command
             scan = self._state.active_scan
             reference = policy_mod.dwa_pose_reference(scan, odom)
@@ -5509,10 +5515,8 @@ class NaviPlugin:
                     elif min(now_ms + self._ttl_ms, deadline) > now_ms + remaining_ms:
                         work.forward_check = newer
                         work.message = dict(work.message, obs_stamp_ms=obs_ms)
-                        if newer.direct_vx is not None:
-                            values = list(work.message["values"])
-                            values[0] = newer.direct_vx
-                            work.message["values"] = values
+                        if newer.direct_values is not None:
+                            work.message["values"] = list(newer.direct_values)
                         remaining_ms = min(self._ttl_ms, deadline - now_ms)
                         if work.dwa_origin is not None:
                             work.message = dict(work.message, stamp_ms=now_ms, ttl_ms=remaining_ms)
@@ -5717,7 +5721,7 @@ class NaviPlugin:
                             # Reducing only vx can tighten a residual turn. Prove the actual
                             # packet, including the previous wire request and full brake tail.
                             checked = self._recheck_forward(
-                                replace(check, direct_vx=None), values, self._config.max_obs_age_ms, now_ms,
+                                replace(check, direct_values=None), values, self._config.max_obs_age_ms, now_ms,
                                 snapshot=snapshot, allow_same_depth=True, recheck_feedback=True,
                                 renew=False, changed_command=True)
                             wire_end = message["stamp_ms"] + message["ttl_ms"]

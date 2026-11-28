@@ -3302,3 +3302,40 @@ def test_late_capture_pose_revises_one_surface_without_a_receipt_vote(monkeypatc
     assert paired["surface_evidence"].obstacle[395, 292]
     card._refresh_paired_surface()
     assert card.observation()[1]["surface_evidence"] is paired["surface_evidence"]
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_longitudinal_survey_keeps_the_tail_when_driver_estimates_shorter_ends(monkeypatch, mounted):
+    from plugins.navi import local_path, motion
+    from plugins.navi.camera import HorizontalIntrinsics
+    import numpy as np
+
+    card = _card(footprint={"half_length": .55, "half_width": .22, "source": "measured"})
+    monkeypatch.setattr(card, "_open_publisher", lambda: None)
+    monkeypatch.setattr(card, "_bind_inputs", lambda *args: ({"depth_map": "/depth"}, ""))
+    def camera(*args):
+        card._config.depth_intrinsics = HorizontalIntrinsics(640, 315, 337)
+        card._depth_vertical = (480, 420., 243.)
+        return ""
+    monkeypatch.setattr(card, "_adopt_camera", camera)
+    estimate = {"front": .16, "rear": .16, "half_width": .18, "source": "estimate"}
+    args = {"control_interface": _descriptor(footprint=estimate)}
+    if mounted:
+        args["camera_info"] = {"/depth": {"vendor": {"body_from_optical": [
+            [0, 0, 1, .1], [-1, 0, 0, 0], [0, -1, 0, .2], [0, 0, 0, 1]]}}}
+    try:
+        assert card._start(args)["state"] == "running"
+        geometry = card._config.local_geometry
+        mode = "body" if mounted else "camera_approx"
+        zeros = (0., 0., 0.)
+        trace = motion.predict_motion(zeros, zeros, zeros, hold_s=0., latency_s=0.,
+                                      acceleration=(1., 1., 1.), braking=(1., 1., 1.), geometry=geometry, mode=mode)
+        footprint = motion.FootprintSpec(geometry.front, geometry.rear, card._config.half_width_m, 0., mode)
+        # The same square sits 0.45 m behind the body origin in both grids.
+        obstacle = local_path.ObstacleSquares(np.array([[(-.45 if mounted else -1.), 0.]]), 0.)
+        checked = motion.evaluate_motion(trace, footprint=footprint, occupied=obstacle, remembered=(),
+                                         supported_region=None, original_goal=None, stop_distance_m=0.)
+        assert checked.reason == "footprint_collision"
+        assert (geometry.front, geometry.rear) == ((.55, .55) if mounted else (0., 1.10))
+    finally:
+        card._stop()

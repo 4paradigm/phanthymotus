@@ -444,3 +444,19 @@ def test_directional_residual_and_travel_budget_stay_in_their_own_units():
     assert trace.travel_bound_m == pytest.approx(trace.body_travel_m + .03)
     assert check(trace, terminal_boundary=TravelBudget(trace.travel_bound_m)).accepted
     assert check(trace, terminal_boundary=TravelBudget(trace.travel_bound_m - .01)).reason == "insufficient_room"
+
+
+def test_replay_respects_directional_delivery_allowance_at_full_stop():
+    from plugins.navi import motion
+
+    zero = (0., 0., 0.)
+    trace = motion.predict_motion(zero, zero, (.5, 0., 0.), hold_s=1.2, latency_s=.7,
+                                  acceleration=(1., 1., 1.), braking=(.5, .5, .5), geometry=GEOMETRY, mode="body")
+    spec = motion.FootprintSpec(.2, .2, .2, 0.)
+    x = trace.body_poses[-1][0]
+    for point, covered in (((x, .35), False), ((x + .30, .19), True)):
+        square = local_path.ObstacleSquares(np.array([point]), 0.)
+        result = motion.evaluate_motion(trace, footprint=spec, occupied=square, remembered=(),
+                                        supported_region=None, original_goal=None, stop_distance_m=0.)
+        assert result.accepted is (not covered)
+        assert motion.measured_points_covered(trace, spec, trace.duration, [point]) is covered
