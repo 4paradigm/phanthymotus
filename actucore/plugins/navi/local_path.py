@@ -1458,10 +1458,11 @@ def motion_sweep_clear(grid, geometry, half_width, horizon, velocities):
     return not motion_sweep_hits(grid[1], geometry, half_width, horizon, velocities).any()
 
 
-def _segment_obstacle_cells(occupied, geometry, half_width, angle, length, *, heading_tolerance=0., origin=0.):
+def _segment_obstacle_cells(occupied, geometry, half_width, angle, length, *, heading_tolerance=0.,
+                            origin=(0., 0.)):
     rows, cols = np.nonzero(occupied)
     cos, sin = math.cos(angle), math.sin(angle)
-    f, r = FORWARD[rows, cols] - origin, RIGHT[rows, cols]
+    f, r = FORWARD[rows, cols] - origin[0], RIGHT[rows, cols] - origin[1]
     forward, right = f * cos + r * sin, -f * sin + r * cos
     cell = RESOLUTION / math.sqrt(2)
     if heading_tolerance:
@@ -1584,9 +1585,47 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
     return cost, exit_region & (exit_error <= RESOLUTION), exit_line
 
 
-def _round_grid_route(points, allowed, origin):
-    """Round grid corners only when the shortcut stays in the allowed cells."""
+def _route_splice_clear(points, heading, geometry, squares, half_width, margin, allow_lateral):
+    """Check straight chords and their heading changes about the drive pivot."""
+    if not squares.centers.size:
+        return True
+    pivot_f, pivot_r = geometry.pivot
+    front, rear = geometry.front + margin, geometry.rear + margin
+    corner_radius = math.hypot(max(abs(front - pivot_f), abs(rear + pivot_f)),
+                               half_width + abs(pivot_r))
+    spacing = RESOLUTION / 10
+    poses, padding = [], []
+    for start, end in zip(points, points[1:]):
+        df, dr = end - start
+        if not allow_lateral:
+            turn = math.remainder(math.atan2(dr, df) - heading, math.tau)
+            corner_travel = corner_radius * abs(turn)
+            steps = max(1, math.ceil(corner_travel / spacing))
+            poses.extend((*start, yaw) for yaw in np.linspace(heading, heading + turn, steps + 1))
+            padding.extend([corner_travel / (2 * steps)] * (steps + 1))
+            heading += turn
+        distance = math.hypot(df, dr)
+        steps = max(1, math.ceil(distance / spacing))
+        poses.extend((*point, heading) for point in np.linspace(start, end, steps + 1))
+        padding.extend([distance / (2 * steps)] * (steps + 1))
+
+    # Each chord/turn includes both endpoints, each padded for half its own
+    # sample interval. Rotate the footprint origin around the displaced pivot.
+    f, r, yaw = np.asarray(poses).T
+    c, s = np.cos(yaw), np.sin(yaw)
+    reference = np.column_stack((f + pivot_f * (1 - c) + pivot_r * s,
+                                 r + pivot_r * (1 - c) - pivot_f * s, yaw))
+    _, hit = rectangle_clearance(reference, squares, front, rear, half_width, padding=padding)
+    return hit is None
+
+
+def _round_grid_route(points, allowed, geometry, occupied, half_width, *, margin=0., allow_lateral=False):
+    """Compress straight runs and round only physically clear splices."""
     points = np.asarray(points, dtype=float)
+    steps = np.diff(points, axis=0)
+    points = points[np.r_[True, np.linalg.norm(steps, axis=1) > 1e-8]]
+    if len(points) <= 2:
+        return tuple(map(tuple, points))
     steps = np.diff(points, axis=0)
     directions = steps / np.linalg.norm(steps, axis=1)[:, None]
     corners = np.linalg.norm(np.diff(directions, axis=0), axis=1) > 1e-6
@@ -1596,20 +1635,25 @@ def _round_grid_route(points, allowed, origin):
     # Do not shift the first waypoint chosen by the tangent or passage cost.
     rounded = list(map(tuple, vertices[:2]))
     t = np.linspace(0., 1., 12)[:, None]
+    squares = occupied_squares(occupied)
     for a, b, c in zip(vertices[1:], vertices[2:], vertices[3:]):
         incoming, outgoing = b - a, c - b
         before, after = np.linalg.norm(incoming), np.linalg.norm(outgoing)
         start = b - incoming * min(.45, .20 / before)
         end = b + outgoing * min(.45, .20 / after)
         arc = (1. - t) ** 2 * start + 2. * t * (1. - t) * b + t ** 2 * end
-        cells = np.rint((arc + origin) / RESOLUTION).astype(int) + START
+        cells = np.rint((arc + geometry.pivot) / RESOLUTION).astype(int) + START
         rows, cols = cells.T
         inside = (rows >= 0) & (rows < allowed.shape[0]) & (cols >= 0) & (cols < allowed.shape[1])
         if (inside.all() and allowed[rows, cols].all()
                 and allowed[rows[:-1], cols[1:]].all() and allowed[rows[1:], cols[:-1]].all()):
-            rounded.extend(map(tuple, arc))
-        else:
-            rounded.append(tuple(b))
+            df, dr = np.subtract(rounded[-1], rounded[-2])
+            heading = 0. if allow_lateral else math.atan2(dr, df)
+            splice = np.vstack((rounded[-1], arc, c))
+            if _route_splice_clear(splice, heading, geometry, squares, half_width, margin, allow_lateral):
+                rounded.extend(map(tuple, arc))
+                continue
+        rounded.append(tuple(b))
     return (*rounded, tuple(vertices[-1]))
 
 
@@ -1621,10 +1665,11 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         return None
     remaining = np.hypot(FORWARD-target[0], RIGHT-target[1])
     goal = (remaining >= stop) & (remaining <= stop + RESOLUTION)
-    pivot = geometry.pivot[0]
-    angle = math.atan2(target[1], target[0] - pivot)
+    pivot_f, pivot_r = geometry.pivot
+    target_f, target_r = target[0] - pivot_f, target[1] - pivot_r
+    angle = math.atan2(target_r, target_f)
     blockers = _segment_obstacle_cells(occupied, geometry, half_width, angle,
-                                      max(0., math.hypot(target[0] - pivot, target[1]) - stop), origin=pivot)
+                                      max(0., math.hypot(target_f, target_r) - stop), origin=geometry.pivot)
     reachable_prefix = not goal.any()
     if reachable_prefix:
         # Plan around a visible blocker before the true standoff ring enters
@@ -1644,9 +1689,9 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
     lateral = np.minimum(columns - low, high - columns)
     row_dist = np.subtract.outer(np.arange(rows), np.arange(rows)) ** 2
     clearance = np.sqrt((row_dist[:, :, None] + lateral[None, :, :] ** 2).min(axis=1)) * RESOLUTION
-    start = (START[0] + round(pivot / RESOLUTION), START[1])
+    start = (START[0] + round(pivot_f / RESOLUTION), START[1] + round(pivot_r / RESOLUTION))
     radius = math.ceil(half_width / RESOLUTION)
-    if not 0 <= start[0] < rows or 2*radius >= min(rows, cols):
+    if not (0 <= start[0] < rows and 0 <= start[1] < cols) or 2*radius >= min(rows, cols):
         return None
     # Fusion can spread a measured cell over neighbouring centres. Use the
     # field for route preference. Every command still checks the original
@@ -1658,7 +1703,8 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
     cost = 3. * _clearance_shortfall(gap, desired)
     # Rejoin the original approach line when the obstruction ends. Otherwise
     # any point on the standoff circle, even far to the side, is equally good.
-    dx, dy = target[0] - (approach_origin[0] + pivot), target[1] - approach_origin[1]
+    dx = target_f - approach_origin[0]
+    dy = target_r - approach_origin[1]
     length = max(RESOLUTION, math.hypot(dx, dy))
     lateral = abs((FORWARD-target[0])*dy - (RIGHT-target[1])*dx) / length
     cost += .5 * lateral / max(.15, half_width)
@@ -1670,7 +1716,7 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
     if previous:
         distance = np.full_like(clearance, np.inf)
         for f, r in previous:
-            np.minimum(distance, (FORWARD - pivot - f)**2 + (RIGHT - r)**2, out=distance)
+            np.minimum(distance, (FORWARD - pivot_f - f)**2 + (RIGHT - pivot_r - r)**2, out=distance)
         cost += .5 * np.minimum(1., np.sqrt(distance) / max(.1, half_width))
     # A single visible centre can lie next to an unseen obstacle face. Prefer
     # a path with measured floor under the whole chassis while remaining able
@@ -1689,15 +1735,16 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         path = shortest_path(allowed, start, start, target_cells=goal, cell_cost=cost)
     if not path or len(path) < 2:
         return None
-    # Steer toward the measured lookahead, rather than following a stair-step
-    # tangent of the discretized path. The supporting cells remain observable.
+    # Keep the entry supports in the reference. The tracker chooses its
+    # lookahead along these segments without changing their geometry.
     topology = tuple((FORWARD[cell], RIGHT[cell]) for cell in path)
-    relative = tuple((f - pivot, r) for f, r in topology)
-    look = next((i for i, point in enumerate(relative) if math.hypot(*point) >= .40), len(relative) - 1)
-    points = ((0., 0.), *relative[look:])
+    relative = tuple((f - pivot_f, r - pivot_r) for f, r in topology)
+    points = ((0., 0.), *relative)
     # Use the preexisting keepout plus two cells of room on any rounded
     # segment. A tight bypass continues to use its support waypoints.
-    points = _round_grid_route(points, allowed & (clearance >= half_width + 2 * RESOLUTION), (pivot, 0.))
+    margin = max(0., half_width - body_half_width) if body_half_width is not None else 0.
+    points = _round_grid_route(points, allowed & (clearance >= half_width + 2 * RESOLUTION),
+                               geometry, occupied, half_width, margin=margin, allow_lateral=allow_lateral)
     return Detour(None, points, geometry, reachable_prefix=reachable_prefix, topology=topology,
                   blocker_exit=blocker_exit)
 

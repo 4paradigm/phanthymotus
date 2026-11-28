@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from navi_acquisition import paired_match, paired_step
-from plugins.navi import active_scan, dwa, local_path, plugin, policy
+from plugins.navi import active_scan, dwa, local_path, motion, plugin, policy
 from plugins.navi.active_scan import NearProjection
 from plugins.navi.camera import HorizontalIntrinsics
 from plugins.navi.track import Track
@@ -1022,12 +1022,75 @@ def test_clearance_route_keeps_every_original_turn_node_as_its_topology(monkeypa
     plan = local_path.clearance_route((~occupied, occupied), geometry, .22, (1.8, 0.), .50, (0., 0.))
     allowed, path = seen[-1]
     raw = tuple((local_path.FORWARD[node], local_path.RIGHT[node]) for node in path)
-    assert len(plan.points) < len(raw)
+    # A clear rounded corner can use as many samples as the original raster.
+    assert plan.points != raw
+    assert plan.points[:2] == (raw[0], raw[2])
     assert not allowed[local_path.START[0] + 4, local_path.START[1] - 2]
     assert plan.topology == raw
     tier, ref = policy._dwa_route_reference(plan, 2, (1.8, 0.), .50, .05)
     assert tier == "route" and ref.points == plan.points[:2]
     assert ref.topology == raw and ref.geometry is geometry
+
+
+def test_clearance_route_preserves_the_clear_lateral_entry_in_the_dwa_reference():
+    geometry = local_path.Geometry(None, None, np.eye(4), .30, .30, None)
+    occupied = np.isclose(local_path.FORWARD, .40) & np.isclose(local_path.RIGHT, -.15)
+    target = (1.80, .60)
+    plan = local_path.clearance_route((~occupied, occupied), geometry, .26, target, .50, (0., 0.),
+                                       body_half_width=.24, allow_lateral=True)
+    assert plan is not None
+    branch, ref = policy._dwa_route_reference(plan, 2, target, .50, .05)
+    assert branch == "route"
+    assert ref.topology == plan.topology
+    assert ref.topology[1] == (0., .05)
+    start, end = ref.points
+    count = math.ceil(math.dist(start, end) / .005) + 1
+    poses = [(*point, 0.) for point in np.linspace(start, end, count)]
+    clearance, hit = local_path.rectangle_clearance(poses, local_path.occupied_squares(occupied),
+                                                     .31, .31, .25, padding=.0025)
+    assert hit is None and clearance > 0.
+    assert start == (0., 0.) and end[0] == 0. and end[1] > 0.
+
+
+@pytest.mark.parametrize("lateral", [False, True], ids=["differential", "omni"])
+@pytest.mark.parametrize("turn", [False, True], ids=["straight", "turn"])
+def test_clearance_route_reference_can_be_followed_to_a_complete_stop(lateral, turn):
+    geometry = local_path.Geometry(None, None, np.eye(4), .30, .30, None)
+    obstacle = (.55, -.15) if turn else (1.65, .95)
+    target = (1.80, .60) if turn else (2.80, 0.)
+    occupied = (np.isclose(local_path.FORWARD, obstacle[0])
+                & np.isclose(local_path.RIGHT, obstacle[1]))
+    grid = (~occupied, occupied)
+    plan = local_path.clearance_route(grid, geometry, .26, target, .50, (0., 0.),
+                                       body_half_width=.24, allow_lateral=lateral)
+    assert plan is not None
+    branch, ref = policy._dwa_route_reference(plan, len(plan.points), target, .50, .05)
+    assert branch == "route"
+    if turn:
+        assert ref.points[1][0] == 0. and ref.points[1][1] > 0.
+    else:
+        assert len(ref.topology) == 46
+        assert ref.points == ((0., 0.), (2.25, 0.))
+
+    choice = dwa.select(route=ref.points, grid=grid, geometry=geometry,
+                        footprint=motion.FootprintSpec(.30, .30, .24, .01),
+                        measured=(0., 0., 0.), previous=(0., 0., 0.), x_limit=(0., .50),
+                        y_limit=(-.40, .40) if lateral else (0., 0.), yaw_limit=(-.70, .70),
+                        floors=(.08, .08, .20, .04), horizon=1., target=target, stop_distance=.50,
+                        max_candidates=64, guidance=True, follow_published=True)
+    assert choice is not None and choice.check.accepted and choice.trace.stopped
+    assert choice.progress > 0. and choice.check.min_clearance_m > 0.
+    assert choice.trace.velocities[-1] == pytest.approx((0., 0., 0.), abs=1e-12)
+    vx, vy, wz = choice.command
+    assert 0. < vx <= .50
+    if turn:
+        assert -.70 <= wz < 0.
+        if lateral:
+            assert -.40 <= vy < 0.
+        else:
+            assert vy == 0.
+    else:
+        assert vy == wz == 0.
 
 
 def test_default_latest_depth_only_executes_a_visible_detour(monkeypatch):

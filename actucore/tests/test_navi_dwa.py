@@ -1208,13 +1208,61 @@ def test_isolated_blocker_detour_enters_on_expanded_circle_tangent():
 def test_grid_route_rounds_a_corner_only_with_clearance():
     points = ((0., 0.), (.4, 0.), (.7, .3), (1.2, .3))
     allowed = np.ones(local_path.SHAPE, dtype=bool)
-    rounded = local_path._round_grid_route(points, allowed, (0., 0.))
+    geometry = _geometry()
+    occupied = np.zeros_like(allowed)
+    rounded = local_path._round_grid_route(points, allowed, geometry, occupied, .26)
     assert rounded[:2] == points[:2] and rounded[-1] == points[-1]
     assert len(rounded) > len(points)
     steps = np.diff(rounded[1:], axis=0)
     headings = np.arctan2(steps[:, 1], steps[:, 0])
     assert np.max(abs(np.diff(np.unwrap(headings)))) < math.pi / 4 - 1e-3
-    assert local_path._round_grid_route(points, ~allowed, (0., 0.)) == points
+    assert local_path._round_grid_route(points, ~allowed, geometry, occupied, .26) == points
+
+
+def _sample_reference(points, pivot, lateral):
+    """Independent fine sampling of pivot turns and straight chords."""
+    poses = []
+    yaw = 0.
+
+    def pose(point, heading):
+        forward, right = point
+        pf, pr = pivot
+        c, s = math.cos(heading), math.sin(heading)
+        return forward + pf - c * pf + s * pr, right + pr - s * pf - c * pr, heading
+
+    for start, end in zip(points, points[1:]):
+        if not lateral:
+            df, dr = np.subtract(end, start)
+            turn = math.remainder(math.atan2(dr, df) - yaw, math.tau)
+            count = math.ceil(abs(turn) / .004) + 1
+            poses.extend(pose(start, heading) for heading in np.linspace(yaw, yaw + turn, count))
+            yaw += turn
+        count = math.ceil(math.dist(start, end) / .002) + 1
+        poses.extend(pose(point, yaw) for point in np.linspace(start, end, count))
+    return poses
+
+
+@pytest.mark.parametrize("lateral", [False, True], ids=["differential", "omni"])
+def test_grid_route_rounding_checks_asymmetric_footprint_about_offset_pivot(lateral):
+    points = ((0., 0.), (.40, 0.), (.70, .30), (1.20, .30))
+    geometry = Geometry(None, None, np.eye(4), .60, .44, None, rotation_center=(-.15, .10))
+    _, occupied = _grid(obstacles=[(1.45, .60)])
+    squares = local_path.occupied_squares(occupied)
+    distance = np.hypot(local_path.FORWARD - 1.45, local_path.RIGHT - .60)
+    allowed = distance >= .27
+
+    def contact(reference):
+        return local_path.rectangle_clearance(_sample_reference(reference, geometry.pivot, lateral),
+                                               squares, .62, .46, .17, padding=.0024)[1]
+
+    assert contact(points) is None
+    rounded = local_path._round_grid_route(points, allowed, geometry, occupied, .17,
+                                           margin=.02, allow_lateral=lateral)
+    assert contact(rounded) is None
+    if lateral:
+        assert len(rounded) > len(points)
+    else:
+        assert rounded == points
 
 
 @pytest.mark.parametrize("jambs_only", [False, True])
