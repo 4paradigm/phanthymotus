@@ -169,6 +169,23 @@ class ObservedObstacles:
     def _world_cells(pose, mask):
         return np.rint(ObservedObstacles._world_coordinates(pose, mask)).astype(int).T
 
+    @classmethod
+    def _overlapping_world_cells(cls, pose, mask):
+        """World cells with positive-area overlap with a measured grid square."""
+        x, y = cls._world_coordinates(pose, mask)
+        centers = np.rint(np.column_stack((x, y))).astype(int)
+        c, s = math.cos(pose.yaw), math.sin(pose.yaw)
+        limit = .5 * (1. + abs(c) + abs(s)) - 1e-10
+        touched = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                cells = centers + (dx, dy)
+                ex, ey = cells[:, 0] - x, cells[:, 1] - y
+                overlap = ((abs(ex) < limit) & (abs(ey) < limit)
+                           & (abs(c*ex + s*ey) < limit) & (abs(s*ex - c*ey) < limit))
+                touched.append(cells[overlap])
+        return np.concatenate(touched)
+
     def _free_window(self, pose):
         # Keep a fixed world-aligned window, recentering only after a metre
         # of movement so a control tick never scans the traversed route.
@@ -228,6 +245,11 @@ class ObservedObstacles:
         hits = self._world_cells(pose, occupied)
         free_indices = tuple((self._world_cells(pose, confirmed) - origin).T)
         window[free_indices] = np.where(window[free_indices] == OCCUPIED, OCCUPIED, FREE)
+        if ambiguous is not None and ambiguous.any():
+            # A measured unknown supersedes older floor. A subsequent hole
+            # has no measurement that could restore those world cells.
+            disputed = tuple((self._overlapping_world_cells(pose, ambiguous) - origin).T)
+            window[disputed] = np.where(window[disputed] == FREE, UNKNOWN, window[disputed])
         candidates = hits[window[tuple((hits - origin).T)] == FREE]
         if candidates.size:
             row, col = self._local_coordinates(pose, candidates)
@@ -251,18 +273,7 @@ class ObservedObstacles:
             # several exposures even as the nearest lattice centre changes.
             # Vote only on intersections of the two original squares. Only
             # a voxel selected by a real measured centre can be retained.
-            x, y = self._world_coordinates(pose, remember_occupied)
-            c, s = math.cos(pose.yaw), math.sin(pose.yaw)
-            limit = .5 * (1. + abs(c) + abs(s))
-            votes = []
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    cells = selected + (dx, dy)
-                    ex, ey = cells[:, 0] - x, cells[:, 1] - y
-                    overlap = ((abs(ex) < limit) & (abs(ey) < limit)
-                               & (abs(c*ex + s*ey) < limit) & (abs(s*ex - c*ey) < limit))
-                    votes.append(cells[overlap])
-            support = np.concatenate(votes)
+            support = self._overlapping_world_cells(pose, remember_occupied)
         long_term = tuple((support - origin).T)
         long_term_votes = np.minimum(self.hit_votes[long_term] + 1, OCCUPANCY_MEMORY_SAMPLES)
         self.vote_stamps.append(pose.stamp_ms)

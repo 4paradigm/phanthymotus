@@ -1827,3 +1827,32 @@ def test_pending_physical_votes_use_individual_capture_times(stamps, admitted):
         memory.remember_view(pose, empty, hit, remember_occupied=hit, clear=empty,
                              physical_support=True, source_id=stamp*10**6)
         assert memory.has_occupied == expected
+
+
+@pytest.mark.parametrize("yaw", [0., math.pi/2])
+def test_receipt_grid_keeps_disproved_free_unknown_until_floor_is_remeasured(yaw):
+    look = scan.ActiveScan(receipt_only=True)
+    pose = PlanarPose(1000, ("odom",), .10, -.15, yaw)
+    empty = np.zeros(scan.SHAPE, bool)
+    cell = scan.START[0]+12, scan.START[1]
+    neighbor = cell[0], cell[1]+1
+    occupied_cell = cell[0]+2, cell[1]
+    floor, ambiguous, obstacle = (empty.copy() for _ in range(3))
+    floor[cell] = floor[neighbor] = True
+    ambiguous[cell] = ambiguous[occupied_cell] = True
+    obstacle[occupied_cell] = True
+    look.near_obstacles.remember(pose, obstacle)
+    sequence = []
+    for stamp, positive, uncertain in ((1000, floor, empty), (1100, empty, ambiguous),
+                                       (1200, empty, empty), (1300, floor, empty)):
+        capture = replace(pose, stamp_ms=stamp)
+        look.views.clear()
+        look.views.append((stamp, (0., 0., 0.), positive, empty, positive, None, None, uncertain))
+        look.near_obstacles.remember_view(capture, positive, empty, clear=positive, ambiguous=uncertain,
+                                         physical_support=True, source_id=stamp*10**6)
+        look.near_free = look.near_obstacles.project_free(capture)
+        look.historical_hits = look.near_obstacles.project(capture)
+        available, hits = look.grid()
+        sequence.append(bool(available[cell]))
+        assert available[neighbor] and hits[occupied_cell] and not available[occupied_cell]
+    assert sequence == [True, False, False, True]
