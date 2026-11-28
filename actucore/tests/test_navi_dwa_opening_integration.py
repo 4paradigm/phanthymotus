@@ -19,7 +19,7 @@ def _case(body, controller):
     anchor = policy.DetourGoal(target[0], -target[1])
     state = policy.State(target="person", motion_source="measured", goal_anchor=anchor)
     depth = dict(map=frame, ground=depth_mod.ground_mask(frame, geometry.horizontal, geometry.vertical),
-                 frame_id=1000, source_frame_id=1000, capture_ms=1000, control_ms=1000)
+                 frame_id=1000, source_stamp_ns=1000, capture_ms=1000, control_ms=1000)
     odom = dict(vx=0., vy=0., wz=0., received_ms=1000, stamp_ms=1000, source_sample_id=1000)
     state.dwa_odom = odom
     state.dwa_projection = local_path.DepthProjection(frame, depth["ground"])

@@ -2,6 +2,7 @@
 
 import pytest
 
+from navi_acquisition import paired_step
 from plugins.navi import local_path, policy
 from plugins.navi.camera import HorizontalIntrinsics
 from plugins.navi.odom import PlanarPose
@@ -22,7 +23,7 @@ def _approach(*, local_planning=False, odom_expected=False, feedback_after=None)
     for tick in range(220):
         stamp = 1000 + tick * 100
         objects, depth = scene.observe()
-        depth.update(frame_id=stamp, source_frame_id=stamp, capture_ms=stamp,
+        depth.update(frame_id=stamp, source_stamp_ns=stamp, capture_ms=stamp,
                      control_ms=stamp)
         odom = None
         if feedback_after is not None and feedback_after <= tick < feedback_after + 6:
@@ -30,7 +31,7 @@ def _approach(*, local_planning=False, odom_expected=False, feedback_after=None)
             odom = dict(motion_pose=pose, obstacle_pose=pose, received_ms=stamp,
                         source_sample_id=stamp, vx=previous[0], vy=previous[1],
                         wz=previous[5], pose_feedback_since_ms=stamp - 100)
-        result = policy.step(detections=objects, depth=depth, odom=odom,
+        result = paired_step(policy.step, detections=objects, depth=depth, odom=odom,
                              config=config, state=state, dt=.1,
                              control_period_s=.1)
         records.append((tick, result, state.idle_for_s, scene.relative()[0]))
@@ -94,8 +95,8 @@ def test_unwired_navi_uses_a_forward_arc_on_a_clear_side(monkeypatch, corner):
     for stamp in (1000, 1100, 1200):
         objects, depth = scene.observe()
         depth.update(bands={"left": .95, "center": .95, "right": 3.},
-                     frame_id=stamp, source_frame_id=stamp, capture_ms=stamp, control_ms=stamp)
-        result = policy.step(detections=objects, depth=depth, odom=None, config=config, state=state,
+                     frame_id=stamp, source_stamp_ns=stamp, capture_ms=stamp, control_ms=stamp)
+        result = paired_step(policy.step, detections=objects, depth=depth, odom=None, config=config, state=state,
                              dt=.1, control_period_s=.1, dwa_admission_ms=200)
     assert state.motion_source == "command"
     assert result.values[0] > 0. and result.values[5] < 0., result

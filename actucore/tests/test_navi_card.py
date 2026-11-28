@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 # ROS stubs live in conftest.py so every module in the suite shares one set —
 # two files installing their own let whichever is collected last win.
+from navi_acquisition import acquisition
 from plugins.navi import NaviPlugin  # noqa: E402
 from plugins.navi import plugin as navi_plugin  # noqa: E402
 
@@ -382,8 +383,8 @@ def test_late_local_translation_rechecks_new_depth_without_restamping_target(mon
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
     monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
     ground = np.ones((4, 4), dtype=bool)
-    old = dict(map=ground, ground=ground, frame_id=99_100, source_frame_id=100)
-    new = dict(old, frame_id=99_920, source_frame_id=100 if case == "duplicate" else 101)
+    old = dict(map=ground, ground=ground, frame_id=99_100, source_stamp_ns=100)
+    new = dict(old, frame_id=99_920, source_stamp_ns=100 if case == "duplicate" else 101)
     odom = dict(vx=0., vy=0., wz=0., received_ms=99_980)
     if case == "old_odom":
         odom["stamp_ms"] = 99_740
@@ -594,6 +595,8 @@ def test_card_keeps_consecutive_motion_when_one_speed_axis_is_missing(monkeypatc
         card._objects = {"timestamp": i + 1, "objects": [
             {"name": "person", "position": [0., 0.], "confidence": .99,
              "bbox_norm": (.20, .10, .80, .90)}]}
+        card._target_observation = acquisition(card._objects, dict(map=frame, frame_id=now))
+        card._objects = card._target_observation.detections
         return card.next_command()
 
     for i in range(4):
@@ -684,7 +687,7 @@ def test_legacy_card_can_scan_with_existing_depth_and_odom_without_capture_metad
             card._depth_map = np.ones((4, 4), dtype=float)
             card._depth_ground = np.ones((4, 4), dtype=bool)
             card._depth_ms = stamp
-            card._depth_source_ms = stamp
+            card._depth_source_ns = stamp * 10**6
         return card.next_command()
 
     if pose_only:
@@ -1034,7 +1037,8 @@ def test_no_odom_timer_only_repeats_checked_forward_motion_within_original_deadl
     occupied = np.zeros(local_path.SHAPE, dtype=bool)
     monkeypatch.setattr(local_path, "project_observation", lambda *args, **kwargs: (~occupied, occupied))
     card._depth_map = np.ones((4, 4))
-    card._depth_ms = card._depth_source_ms = card._objects_ms = 1000
+    card._depth_ms = card._objects_ms = 1000
+    card._depth_source_ns = 1_000_000_000
     card._objects = {"objects": [{"name": "person"}]}
     values = [.20, 0., 0., 0., 0., 0.]
     decision = policy.Decision(values, policy.APPROACHING, distance_m=1.15 if event == "standoff" else 2.)
@@ -1048,7 +1052,8 @@ def test_no_odom_timer_only_repeats_checked_forward_motion_within_original_deadl
     now = card._depth_ms = 1100
     card._dispatch_command()
     assert len(wire) == 1
-    now = card._depth_ms = card._depth_source_ms = 1200
+    now = card._depth_ms = 1200
+    card._depth_source_ns = 1_200_000_000
     if event == "obstacle":
         occupied[local_path.START[0] + 3, local_path.START[1]] = True
     elif event == "late":
@@ -1071,7 +1076,8 @@ def test_no_odom_timer_only_repeats_checked_forward_motion_within_original_deadl
         assert wire[1]["values"] == [0.] * 6
     now = max(now, 1300)
     card._dispatch_command()
-    now = card._depth_ms = card._depth_source_ms = 1410
+    now = card._depth_ms = 1410
+    card._depth_source_ns = 1_410_000_000
     card._dispatch_command()
     assert len(wire) == expected
 
@@ -2387,7 +2393,7 @@ def test_bumi_compressed_depth_creates_only_the_compressed_subscription():
     details = [entry for entry in node.subscription_details
                if entry[1] == '/ubuntu/camera/depth']
     assert [entry[0].__name__ for entry in details] == ['CompressedImage']
-    assert details[0][2] == card._on_depth_map
+    assert details[0][2].func == card._on_depth_map
 
 
 def test_explicit_input_binding_selects_depth_type_while_ros_graph_is_empty():
@@ -2569,7 +2575,8 @@ def test_full_depth_frames_filter_floor_only_for_avoidance():
 
     card._set_depth_map(frame)
     observation = card.observation()[1]
-    assert observation["map"] is frame
+    np.testing.assert_equal(observation["map"], frame)
+    assert not observation["map"].flags.writeable
     assert depth.sample_box(observation["map"], (0.4, 0.8, 0.6, 0.85)) < 1.5
     assert policy._clearance(observation, card._config)[0] > 1.5
 
@@ -3011,10 +3018,10 @@ def test_forward_timer_refreshes_a_short_window_only_after_a_new_clear_observati
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
     monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
     frame = np.ones((4, 4))
-    old = dict(map=frame, frame_id=950, capture_ms=350, source_frame_id=350)
-    new = dict(map=frame, frame_id=1090, capture_ms=900, source_frame_id=900)
+    old = dict(map=frame, frame_id=950, capture_ms=350, source_stamp_ns=350)
+    new = dict(map=frame, frame_id=1090, capture_ms=900, source_stamp_ns=900)
     if next_frame == "duplicate":
-        new["source_frame_id"] = old["source_frame_id"]
+        new["source_stamp_ns"] = old["source_stamp_ns"]
     sample_ms = 740 if next_frame == "duplicate_feedback" else 995
     odom = dict(vx=.1, vy=0., wz=0., received_ms=sample_ms, source_sample_id=sample_ms)
     objects_ms = 600 if next_frame == "old_target" else 970
@@ -3076,7 +3083,7 @@ def test_forward_timer_can_recheck_same_unexpired_depth_with_new_feedback(monkey
     now = 1000
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
     monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    depth = dict(map=np.ones((4, 4)), frame_id=950, capture_ms=700, source_frame_id=700)
+    depth = dict(map=np.ones((4, 4)), frame_id=950, capture_ms=700, source_stamp_ns=700)
 
     def snapshot(**kwargs):
         source = now - 5 if new_feedback else 995
@@ -3132,7 +3139,7 @@ def test_delayed_prefix_uses_new_feedback_before_publishing_short_window(
     scan.current_frame, scan.source_frame = 950, 700
     occupied = np.zeros(local_path.SHAPE, dtype=bool)
     scan.views.append((950, scan.pose, ~occupied, occupied))
-    depth = dict(map=np.ones((4, 4)), frame_id=950, capture_ms=700, source_frame_id=700)
+    depth = dict(map=np.ones((4, 4)), frame_id=950, capture_ms=700, source_stamp_ns=700)
     snapshots = iter(
         ({"objects": []}, depth, dict(vx=.15, vy=0., wz=0., received_ms=t, source_sample_id=t), 960)
         for t in (850, 1150 if new_feedback else 850)

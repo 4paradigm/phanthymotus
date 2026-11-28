@@ -58,6 +58,7 @@ protects an interrupted command stream.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -72,7 +73,7 @@ from .active_scan import (ANGLE, ANGLE_TOLERANCE, ActiveScan, CAMERA_OCCUPANCY_M
                           NearProjection, SCAN_ODOM_LINEAR_TOLERANCE_MPS, STILL_LINEAR, STILL_YAW,
                           TURN_SPEED_REDUCTION, confirmed_square_coverage, relative_pose_at)
 from .depth import box_median_agrees, has_valid_returns, observation_ms
-from .track import LOST, AssociationSnapshot, ObservationFrame, Track, Tracker, observation_source, observation_transform, target_objects
+from .track import LOST, AssociationSnapshot, ObservationFrame, TargetObservation, Track, Tracker, observation_source, observation_transform, target_objects
 from . import local_path
 from . import dwa
 from . import motion as motion_model
@@ -1501,7 +1502,7 @@ def camera_odometry_inputs(config, state, depth, odom):
     return depth, odom
 
 
-def step(*, detections, depth, odom, config: Config, state: State,
+def step(*, detections, depth, target_observation: TargetObservation | None, odom, config: Config, state: State,
          dt: float, control_period_s: float | None = None, command_dt_s: float | None = None,
          command_interrupted: bool = False, dwa_admission_ms: int = 0, objects_ms: int = 0,
          dwa_time_left=None) -> Decision:
@@ -1561,7 +1562,8 @@ def step(*, detections, depth, odom, config: Config, state: State,
         else:
             depth = dict(depth, body_mount_required=False)
     scan_before, phase_before = state.active_scan, state.active_scan.phase
-    decision = _decide(detections, depth, odom, config, state, dt, control_period_s=control_period_s, objects_ms=objects_ms)
+    decision = _decide(detections, depth, odom, config, state, dt, control_period_s=control_period_s, objects_ms=objects_ms,
+                       target_observation=target_observation)
     scan = state.active_scan
     if (decision.status == AVOIDING and decision.values is not None and not any(decision.values)
             and scan.phase == "brake" and (scan is not scan_before or phase_before != "brake")
@@ -2036,7 +2038,7 @@ def _obstacle_reference(odom, depth):
 
 
 def _decide(detections, depth, odom, config: Config, state: State,
-            dt: float, *, control_period_s: float | None, objects_ms=0) -> Decision:
+            dt: float, *, target_observation, control_period_s: float | None, objects_ms=0) -> Decision:
     """One tick.
 
     `detections` — vop's latest payload, or None if stale/absent.
@@ -2090,11 +2092,11 @@ def _decide(detections, depth, odom, config: Config, state: State,
                             or current_track.generation == state.reacquire_generation
                             or (committed is not None and committed.motion_guard is not None
                                 and current_track.generation == committed.motion_guard.generation)))
-    track = state.tracker.step(detections=detections, depth=depth,
+    track = state.tracker.step(detections=detections, depth=depth, target_observation=target_observation,
                                target=state.target, config=config,
                                ego=ego, ego_measured=ego_measured, dt=dt,
-                               receipt_ms=objects_ms if recovering and state.target == "person" else 0,
-                               retain_identity=retained_target)
+                               receipt_ms=objects_ms,
+                               retain_identity=retained_target, odom=odom)
     person_dwa = state.target == "person" and config.local_controller == "dwa"
     if person_dwa and isinstance(track, Track) and track.accepted_detection and track.image_region:
         bearing = track.image_region[0][0] if track.image_region[0] else track.bearing_rad
@@ -2111,7 +2113,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
     if (config.local_controller == "dwa" and isinstance(track, Track) and track.observed
             and track.accepted_detection and track.range_known and track.source is not None):
         if track.measured_range_m is not None and track.navigation_range_known and objects_ms:
-            state.dwa_target_receipt = track.generation, objects_ms
+            state.dwa_target_receipt = track.generation, track.measured_point.observation_ms
         stamp = (depth or {}).get("control_ms")
         pose = target_body_pose(stamp, odom, ego, depth.get("obstacle_capture_pose")) if stamp is not None else None
         if pose is not None:
@@ -2576,6 +2578,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
             state.side_stall_s[side] = state.side_stall_s.get(side, 0.) + state.command_dt_s
 
     bands = depth.get("bands") or {}
+    if (depth.get("map") is None and track is not None and not track.navigation_range_known
+            and bands.get("center") is not None and bands["center"] <= config.obstacle_stop_m):
+        return Decision(_twist(0., 0., 0.), AVOIDING, "深度摘要显示前方有障碍，等待目标配对测距")
 
     scan = state.active_scan
     if (not freeze_goal and anchor is not None and target_fix is not None and target_fix[0] > config.arrival_distance_m + 1e-6
@@ -3021,7 +3026,7 @@ def _direct_return_progress(progress, state, decision, pose, moved, obstacle_pos
     measured = track.measured_point if current_target_observed(state) else None
     capture = measured.capture_pose if measured is not None else None
     origin = capture or pose
-    if origin.frame != pose.frame:
+    if state.tracker.capture_frame_mismatch or origin.frame != pose.frame:
         progress.approach_fix = None
         return False
     previous = progress.approach_fix
@@ -4894,7 +4899,7 @@ def _observed_obstacle_ahead(scan, depth, config, geometry, pose, target_distanc
     corridor = (abs(RIGHT) <= _keepout_m(config)) & (FORWARD >= 0.) & (FORWARD <= lookahead)
     transform = geometry.base_from_optical
     memory = scan.obstacles
-    source = depth.get("source_stamp_ns") or depth.get("source_frame_id") or depth.get("capture_ms")
+    source = depth.get("source_stamp_ns") or depth.get("capture_ms")
     max_depth = target_distance - FORWARD_CLEARANCE_MARGIN_M if target_distance is not None else None
     if not config.use_obstacle_history or (depth.get("body_mount_required") and not geometry.free_space_validated):
         # An estimated moving mount suffices for this view, but must not
@@ -5461,7 +5466,7 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
                  for s in (-1.0, 1.0)}
         if config.local_planning:
             order = _local_side_order(rooms, config, state,
-                                      depth.get("source_frame_id", depth.get("frame_id")))
+                                      depth.get("source_stamp_ns", depth.get("frame_id")))
             if (config.local_controller == "dwa" and may_scan and target_distance is not None
                     and target_bearing is not None and scan is not None and not scan.command_only):
                 unavailable = _dwa_unavailable_reason(depth, config, state, recovery=True)
@@ -5717,7 +5722,7 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
     if state is not None:
         if side != state.escape_side:
             state.side_better_frames = 0
-            state.side_compare_frame = depth.get("source_frame_id", depth.get("frame_id"))
+            state.side_compare_frame = depth.get("source_stamp_ns", depth.get("frame_id"))
         state.escape_side = side
     if proposal is not None:
         return _use_dwa(state, proposal, side)
@@ -5917,7 +5922,7 @@ def _advance_after_scan(depth, config, state, odom, ahead, stop, target_distance
                     and math.hypot(*motion[:2]) <= tolerance
                     and math.hypot(*previous[:2]) <= STILL_LINEAR):
                 rooms = {s: _clearance(depth, config, lateral_offset_m=s * keep) for s in (-1., 1.)}
-                frame = depth.get("source_frame_id", depth.get("frame_id"))
+                frame = depth.get("source_stamp_ns", depth.get("frame_id"))
                 order = _local_side_order(rooms, config, state, frame)
                 new_route = _start_detour_segment(
                     depth, config, state, geometry, ahead, order,
@@ -6277,7 +6282,7 @@ def hue_of(obj) -> str:
     中，10/10 帧都看得见。
     """
     colour = obj.get("color")
-    if isinstance(colour, dict):
+    if isinstance(colour, Mapping):
         return str(colour.get("dominant_hue") or "").strip()
     text = str(colour or "").strip()
     return text.split(" ")[-1] if text else ""
@@ -6286,7 +6291,7 @@ def hue_of(obj) -> str:
 def colour_text(obj) -> str:
     """一句能读的颜色，同样两种形态都认。"""
     colour = obj.get("color")
-    if isinstance(colour, dict):
+    if isinstance(colour, Mapping):
         return str(colour.get("color_name") or colour.get("dominant_hue") or "")
     return str(colour or "")
 

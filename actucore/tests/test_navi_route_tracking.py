@@ -5,6 +5,7 @@ from threading import Event
 import numpy as np
 import pytest
 
+from navi_acquisition import acquired_scene, paired_step
 from plugins.navi import dwa, policy
 from plugins.navi.odom import PlanarPose
 from test_navi_dwa_integration import card_for_case, observation_case
@@ -72,7 +73,7 @@ def test_unregistered_or_interrupted_route_cannot_move_the_wire(monkeypatch, cha
         objects, depth, odom, _ = snapshot[0]
         del depth["obstacle_capture_pose"], odom["obstacle_pose"], odom["motion_pose"]
         odom["velocity_history"] = ((1000, 1000, (.10, 0., 0.)), (1400, 1400, (.10, 0., 0.)))
-        snapshot[0] = dict(objects, timestamp=1.4), depth, odom, 1400
+        snapshot[0] = acquired_scene(dict(objects, timestamp=1.4), depth, odom, 1400)
     else:
         snapshot[0] = objects, depth, None, receipt
     card._dispatch_command()
@@ -250,8 +251,8 @@ def test_far_anchored_target_keeps_direct_control_when_the_corridor_clears(monke
     objects = {"timestamp": 1., "objects": [
         {"name": "person", "position": [(u - 320) / 320, -.6], "confidence": .95}]}
     for stamp in (700, 800, 900):
-        state.tracker.step(detections=dict(objects, timestamp=stamp / 1000),
-                           depth=dict(depth, frame_id=stamp, capture_ms=stamp, source_frame_id=stamp),
+        paired_step(state.tracker.step, detections=dict(objects, timestamp=stamp / 1000),
+                           depth=dict(depth, frame_id=stamp, capture_ms=stamp, source_stamp_ns=stamp),
                            target=state.target, config=config, ego=(0., 0., 0.), ego_measured=True, dt=.1)
     state.goal_anchor = None
     state.escape_side = 1.

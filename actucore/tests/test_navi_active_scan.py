@@ -382,7 +382,7 @@ def test_legacy_buffered_route_survives_a_depth_lapse_and_checks_the_new_view(mo
     look, geometry, _, blocked = _setup(monkeypatch)
 
     def tick(stamp, *, wz=0., source=None):
-        depth = None if source is None else dict(_depth(stamp), control_ms=stamp, source_frame_id=source)
+        depth = None if source is None else dict(_depth(stamp), control_ms=stamp, source_stamp_ns=source)
         odom = dict(_odom(stamp, wz), received_ms=stamp, source_sample_id=stamp,
                     velocity_history=((stamp, stamp, (0., 0., wz)),))
         update = look.update(depth, odom, geometry, receipt_only=True, max_depth_age_ms=600)
@@ -426,8 +426,8 @@ def test_legacy_buffered_route_survives_a_depth_lapse_and_checks_the_new_view(mo
                          goal_anchor=policy.DetourGoal(2., 0.))
     odom = dict(_odom(2700), received_ms=2700, source_sample_id=2700,
                 velocity_history=((2700, 2700, (0., 0., 0.)),))
-    depth = dict(_depth(2700), map=np.full(scan.SHAPE, 4.), control_ms=2700, source_frame_id=2650)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config, state=state, dt=.1)
+    depth = dict(_depth(2700), map=np.full(scan.SHAPE, 4.), control_ms=2700, source_stamp_ns=2650)
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config, state=state, dt=.1)
     assert decision.values[0] > 0. and not any(decision.values[1:])
     assert decision.reason == "主动观察：转稳后直行"
 
@@ -435,7 +435,7 @@ def test_legacy_buffered_route_survives_a_depth_lapse_and_checks_the_new_view(mo
 @pytest.mark.parametrize("blocked_sweep", [False, True])
 def test_checked_turn_can_start_without_a_preceding_stop(monkeypatch, blocked_sweep):
     look, geometry, _, blocked = _setup(monkeypatch)
-    depth = dict(_depth(1000), control_ms=1000, source_frame_id=900)
+    depth = dict(_depth(1000), control_ms=1000, source_stamp_ns=900)
     odom = dict(_odom(1000), vx=.15, received_ms=1000, source_sample_id=1000,
                 velocity_history=((1000, 1000, (.15, 0., 0.)),))
     look.update(depth, odom, geometry, receipt_only=True)
@@ -458,7 +458,7 @@ def test_route_turn_checks_the_direction_of_measured_forward_motion(monkeypatch,
     look, geometry, _, hits = _setup(monkeypatch)
     at_forward, at_right = obstacle
     hits[:] = np.isclose(scan.FORWARD, at_forward) & np.isclose(scan.RIGHT, at_right)
-    depth = dict(_depth(1000), control_ms=1000, source_frame_id=900)
+    depth = dict(_depth(1000), control_ms=1000, source_stamp_ns=900)
     odom = dict(_odom(1000), vx=.15, received_ms=1000, source_sample_id=1000,
                 velocity_history=((1000, 1000, (.15, 0., 0.)),))
     look.update(depth, odom, geometry, receipt_only=True)
@@ -729,7 +729,7 @@ def test_drift_before_first_yaw_can_replan_with_the_current_depth(monkeypatch, a
     look, geometry, _, _ = _setup(monkeypatch)
 
     def tick(stamp, source, vx=0.):
-        look.update(dict(_depth(stamp), source_frame_id=source),
+        look.update(dict(_depth(stamp), source_stamp_ns=source),
                     {**_odom(stamp), "received_ms": stamp, "vx": vx},
                     geometry, receipt_only=True)
         return look.command(geometry, .375, 1., 500)
@@ -766,7 +766,7 @@ def test_interrupted_turn_can_replan_after_two_interruptions(monkeypatch, interr
     look, geometry, _, _ = _setup(monkeypatch)
 
     def tick(stamp, source, *, depth=True):
-        observation = dict(_depth(stamp), source_frame_id=source) if depth else None
+        observation = dict(_depth(stamp), source_stamp_ns=source) if depth else None
         hold = look.update(observation, dict(_odom(stamp), received_ms=stamp),
                            geometry, receipt_only=True)
         return hold or look.command(geometry, .33, 1., 600)
@@ -1139,7 +1139,7 @@ def test_sweep_stops_for_an_occupied_cell_that_straddles_the_footprint(monkeypat
 
 def test_receipt_only_scan_rejects_a_republished_depth_frame(monkeypatch):
     look, geometry, _, _ = _setup(monkeypatch)
-    view = {**_depth(1000), "source_frame_id": 80_000}
+    view = {**_depth(1000), "source_stamp_ns": 80_000}
     look.update(view, {**_odom(1000), "received_ms": 1000}, geometry, receipt_only=True)
     assert look.begin((1., -1.))
     for stamp in (1050, 1150, 1250, 1350, 1450):
@@ -1157,7 +1157,7 @@ def test_observed_turn_can_use_the_current_depth_after_turning(monkeypatch):
     look, geometry, _, _ = _setup(monkeypatch)
 
     def tick(stamp, source):
-        look.update(dict(_depth(stamp), source_frame_id=source),
+        look.update(dict(_depth(stamp), source_stamp_ns=source),
                     dict(_odom(stamp), received_ms=stamp), geometry, receipt_only=True)
         return look.command(geometry, .25, 1., 600)
 
@@ -1317,7 +1317,7 @@ def test_camera_near_obstacle_bootstraps_from_velocity_only_with_received_depth(
     free[:] = False
     hits[scan.START[0] + 16, scan.START[1]] = True
     for stamp in (980, 990, 1000):
-        frame = dict(_depth(stamp), source_frame_id=124_000 + stamp)
+        frame = dict(_depth(stamp), source_stamp_ns=124_000 + stamp)
         first_odom = dict(_odom(stamp), received_ms=stamp, vx=.25)
         look.update(frame, first_odom, geometry, receipt_only=True)
         look.update_near_obstacles(frame, geometry, None, .30, 1.5, approaching=True)
@@ -1326,7 +1326,7 @@ def test_camera_near_obstacle_bootstraps_from_velocity_only_with_received_depth(
     hits = hits.copy()
     hits[:] = False
     monkeypatch.setattr(scan, "observe", lambda *args: (free, hits))
-    new_frame = dict(_depth(1200), source_frame_id=125_200)
+    new_frame = dict(_depth(1200), source_stamp_ns=125_200)
     new_odom = dict(_odom(1200), received_ms=1200, vx=.25)
     look.update(new_frame, new_odom, geometry, receipt_only=True)
     look.update_near_obstacles(new_frame, geometry, None, .30, 1.5, approaching=True)
@@ -1340,7 +1340,7 @@ def test_camera_near_obstacle_bootstraps_from_velocity_only_with_received_depth(
     look.update_near_obstacles(repeat, geometry, None, .30, 1.5, approaching=True)
     assert look.near_obstacles.cells
 
-    newer = dict(_depth(1300), source_frame_id=125_300)
+    newer = dict(_depth(1300), source_stamp_ns=125_300)
     look.update(newer, dict(_odom(1300), received_ms=1300), geometry, receipt_only=True)
     look.update_near_obstacles(newer, geometry, None, .30, 1.5, approaching=True)
     assert not look.near_obstacles.cells
@@ -1658,9 +1658,9 @@ def test_observation_checks_the_requested_finite_turn(monkeypatch, right, blocke
     scan.near_projection = NearProjection(squares=local_path.ObstacleSquares(np.array([[0., right]]), .01),
                                           stamp_ms=1000)
     # The same view already started the scan. Only its angular command is due.
-    depth.update(frame_id=1000, control_ms=1000, source_frame_id=1000)
+    depth.update(frame_id=1000, control_ms=1000, source_stamp_ns=1000)
     odom.update(received_ms=1000, source_sample_id=1000)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     assert (decision.values[5] == 0.) == blocked
     if not blocked:
@@ -1696,7 +1696,7 @@ def test_floorless_view_remembers_both_short_and_tall_measured_faces():
     active = scan.ActiveScan(receipt_only=True, keep_physical_views=True)
 
     for stamp in (1000, 1100, 1200):
-        depth = dict(map=image, frame_id=stamp, source_frame_id=stamp, capture_ms=stamp)
+        depth = dict(map=image, frame_id=stamp, source_stamp_ns=stamp, capture_ms=stamp)
         odom = dict(_odom(stamp), received_ms=stamp, source_sample_id=stamp)
         assert active.update(depth, odom, geometry, receipt_only=True) is None
         active.update_near_obstacles(depth, geometry, None, .3, 1.5, approaching=True)
@@ -1713,7 +1713,7 @@ def test_retained_receipt_view_requires_a_registered_exposure(capture_time):
     look = scan.ActiveScan(receipt_only=True, keep_physical_views=True)
     geometry = camera_square(HorizontalIntrinsics(8, 6, 4), (8, 6, 4), .20, at_front=True)
     for stamp in (1000, 1100):
-        depth = dict(map=np.full((8, 8), .60), frame_id=stamp, source_frame_id=stamp, control_ms=stamp)
+        depth = dict(map=np.full((8, 8), .60), frame_id=stamp, source_stamp_ns=stamp, control_ms=stamp)
         if capture_time:
             depth["capture_ms"] = stamp
         odom = dict(vx=0., vy=0., wz=0., received_ms=stamp, source_sample_id=stamp)

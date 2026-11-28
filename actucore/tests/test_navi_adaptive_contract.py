@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from navi_acquisition import acquisition
 from test_navi_card import _card, _running_generic_card
 from test_navi_policy import _detections, _obj, _solid_depth
 
@@ -16,6 +17,9 @@ def feed(card, distance, bearing=0.0):
     card._depth_map = _solid_depth(distance)
     card._depth_bands = {name: distance for name in ("left", "center", "right")}
     card._objects_ms = card._depth_ms = int(now * 1000)
+    pair = acquisition(card._objects, {"map": card._depth_map, "frame_id": card._depth_ms},
+                       card._objects_ms)
+    card._objects, card._target_observation = pair.detections, pair
     card._last_tick = time.monotonic() - 0.1
     return card.next_command()
 

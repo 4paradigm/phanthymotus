@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from navi_acquisition import paired_match, paired_step
 from plugins.navi import active_scan, dwa, local_path, plugin, policy
 from plugins.navi.active_scan import NearProjection
 from plugins.navi.camera import HorizontalIntrinsics
@@ -34,7 +35,7 @@ def observation_case(*, controller="dwa", body=True, attempted=True):
     image = np.full((480, 640), 5.)
     image[220:370, 302:338] = 2.
     depth = dict(map=image, frame_id=1000, capture_ms=1000, control_ms=1000,
-                 source_frame_id=1000)
+                 source_stamp_ns=1000)
     odom = dict(vx=.10, vy=0., wz=0., received_ms=1000, source_sample_id=1000,
                 velocity_history=((1000, 1000, (.10, 0., 0.)),))
     return config, state, depth, odom
@@ -59,7 +60,7 @@ def test_open_camera_detour_checks_an_extra_footprint_margin(monkeypatch, use_la
     config.use_lateral = use_lateral
     config.use_obstacle_history = False
     calls = observe_selector(monkeypatch)
-    policy.step(detections=None, depth=depth, odom=odom, config=config, state=state, dt=.1)
+    policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config, state=state, dt=.1)
     assert calls
     choices = [kwargs["footprint"] for kwargs, _ in calls]
     assert any(footprint.clearance_margin_m == local_path.RESOLUTION for footprint in choices)
@@ -114,7 +115,7 @@ def test_checked_prefix_reaches_real_dwa_and_publishes_its_exact_command(monkeyp
 def test_legacy_checked_prefix_does_not_call_dwa(monkeypatch, body):
     config, state, depth, odom = observation_case(controller="legacy", body=body)
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert calls == []
     assert decision.values == [.15, 0., 0., 0., 0., .25]
@@ -124,7 +125,7 @@ def test_legacy_checked_prefix_does_not_call_dwa(monkeypatch, body):
 def test_existing_body_route_still_uses_real_dwa(monkeypatch):
     config, state, depth, odom = observation_case(attempted=False)
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     accepted = [choice for _, choice in calls if choice is not None]
     assert accepted and state.dwa_selected
@@ -133,7 +134,7 @@ def test_existing_body_route_still_uses_real_dwa(monkeypatch):
 
 def test_dwa_policy_intersects_operator_and_directional_lateral_limits(monkeypatch):
     config, state, depth, odom = observation_case(controller="legacy")
-    policy.step(detections=None, depth=depth, odom=odom, config=config,
+    policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                 state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     config.local_controller = "dwa"
     config.use_lateral = True
@@ -159,7 +160,7 @@ def advance_case(*, body):
     floor_depth = .35 * 72. / np.maximum(rows, 1.)
     image = np.broadcast_to(np.minimum(floor_depth, 5.), (height, width)).copy()
     ground = np.broadcast_to((rows > 0.) & (floor_depth < 5.), image.shape).copy()
-    depth = dict(map=image, ground=ground, frame_id=1000, control_ms=1000, source_frame_id=1000)
+    depth = dict(map=image, ground=ground, frame_id=1000, control_ms=1000, source_stamp_ns=1000)
     odom = dict(vx=0., vy=0., wz=0., received_ms=1000, source_sample_id=1000)
     state = policy.State(target="chair", motion_source="measured", goal_anchor=policy.DetourGoal(3., 0.))
     scan = state.active_scan
@@ -167,7 +168,7 @@ def advance_case(*, body):
     assert scan.begin((1.,), advance_m=1.25, turn_angle=.25, route_segment=True)
     scan.origin, scan.origin_set = (0., 0., -.25), True
     scan.phase, scan.side_frame = "evaluate", scan.current_frame
-    return config, state, dict(depth, frame_id=1100, control_ms=1100, source_frame_id=1100), dict(
+    return config, state, dict(depth, frame_id=1100, control_ms=1100, source_stamp_ns=1100), dict(
         odom, received_ms=1100, source_sample_id=1100)
 
 
@@ -199,7 +200,7 @@ def test_ready_advance_hands_motion_to_dwa_and_retires_the_fixed_leg(monkeypatch
     config, state, depth, odom = advance_case(body=body)
     anchor = state.goal_anchor
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert calls and any(choice is not None for _, choice in calls)
     assert state.dwa_selected and state.checked_prefix
@@ -220,7 +221,7 @@ def test_advance_can_decelerate_yaw_without_standing_first(monkeypatch, blocked)
         squares = local_path.ObstacleSquares(np.array([[.05, .20]]), .01)
         state.active_scan.near_projection = NearProjection(squares=squares, stamp_ms=1100)
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     assert calls and calls[0][0]["measured"][2] == .12
     assert calls[0][0]["previous"] == (0., 0., .12)
@@ -235,7 +236,7 @@ def test_ready_advance_still_obeys_freshness_conditions(monkeypatch):
     config, state, depth, odom = advance_case(body=False)
     depth["capture_invalid"] = True
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert decision.values == [0.] * 6
     assert not state.dwa_selected
@@ -254,7 +255,7 @@ def test_a_changed_nonzero_policy_result_cannot_keep_an_unchecked_dwa_motion(mon
         return decision
 
     monkeypatch.setattr(policy, "_account_dwa_progress", alter_after_selection)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert any(choice is not None for _, choice in calls)
     assert decision.values == [0.] * 6
@@ -269,7 +270,7 @@ def test_a_changed_nonzero_policy_result_cannot_keep_an_unchecked_dwa_motion(mon
 def test_accepted_identity_retains_full_tail_check_and_true_participation_counts(monkeypatch, body):
     config, state, depth, odom = observation_case(body=body)
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     accepted = decision.dwa_acceptance
     assert accepted is not None
@@ -293,7 +294,7 @@ def test_route_selection_precedes_the_legacy_straight_waypoint_gate(monkeypatch,
     # Put the bend within this command's held trajectory.
     depth["map"][220:370, 302:338] = 1.
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     kwargs, choice = calls[0]
     assert choice is not None
@@ -311,7 +312,7 @@ def test_route_selection_precedes_the_legacy_straight_waypoint_gate(monkeypatch,
 
 def prepared_reference_case(*, body=False):
     config, state, depth, odom = observation_case(controller="legacy", body=body)
-    policy.step(detections=None, depth=depth, odom=odom, config=config,
+    policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                 state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert state.view_detour is not None
     config.local_controller = "dwa"
@@ -544,7 +545,7 @@ def test_dwa_scan_and_raw_occupancy_share_the_fresh_projection(monkeypatch, mode
 
     monkeypatch.setattr(local_path, "observe", observe)
     monkeypatch.setattr(active_scan, "observe", observe)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=0)
     assert decision.dwa_acceptance is not None
     assert state.active_scan.receipt_only == (mode != "synchronized")
@@ -565,7 +566,7 @@ def test_duplicate_source_keeps_fresh_raw_occupancy(changed):
                                             unknown=actual.unknown | unseen)
 
     def tick():
-        return policy.step(detections=None, depth=depth, odom=odom, config=config,
+        return policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=0)
 
     assert tick().dwa_acceptance
@@ -586,13 +587,13 @@ def test_duplicate_source_keeps_fresh_raw_occupancy(changed):
 def test_advance_handoff_does_not_resume_the_old_leg_on_the_next_tick():
     config, state, depth, odom = advance_case(body=False)
     anchor = state.goal_anchor
-    first = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    first = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                         state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert first.dwa_acceptance is not None
-    depth = dict(depth, frame_id=1200, control_ms=1200, source_frame_id=1200)
+    depth = dict(depth, frame_id=1200, control_ms=1200, source_stamp_ns=1200)
     odom = dict(odom, vx=first.values[0], wz=first.values[5],
                 received_ms=1200, source_sample_id=1200)
-    second = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    second = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                          state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert state.goal_anchor is anchor
     assert state.active_scan.advance_m is None
@@ -609,7 +610,7 @@ def test_public_stop_reports_why_dwa_did_not_run(monkeypatch, reason):
     else:
         depth["capture_invalid"] = True
     calls = observe_selector(monkeypatch)
-    policy.step(detections=None, depth=depth, odom=odom, config=config,
+    policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                 state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert calls == []
     assert state.dwa_trace["fallback_reason"] == reason
@@ -641,7 +642,7 @@ def test_real_obstacle_is_evaluated_inside_the_configured_stop_line(monkeypatch,
     state.commanded = (0., 0., 0.)
     odom.update(vx=0., velocity_history=((1000, 1000, (0., 0., 0.)),))
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert calls, "Use the real route selector at the previously bypassed stop line"
     assert all(kwargs["x_limit"][1] > 0. for kwargs, _ in calls)
@@ -656,7 +657,7 @@ def test_reference_endpoint_is_not_a_physical_wall(monkeypatch, body):
     config.dwa_horizon_s = 3.
     config.floor_vx_moving = .08
     calls = observe_selector(monkeypatch)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, control_period_s=.1, dwa_admission_ms=0)
     assert calls
     assert decision.dwa_acceptance is not None
@@ -717,7 +718,7 @@ def test_partial_reference_precedes_scan_exhaustion(monkeypatch):
     # This observed wall extends across the complete local map.
     monkeypatch.setattr(state.active_scan, "_project_view", lambda *args: (~wall, wall))
     anchor = state.goal_anchor
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     assert decision.dwa_acceptance and decision.values[0] > 0.
     assert state.dwa_trace["branch"] == "reachable_prefix"
@@ -729,10 +730,10 @@ def test_partial_reference_precedes_scan_exhaustion(monkeypatch):
 def test_observation_hysteresis_never_reuses_invalid_motion():
     config, state, depth, odom = observation_case(attempted=False)
     def tick(stamp, source):
-        observation = dict(depth, control_ms=stamp, frame_id=stamp, capture_ms=stamp, source_frame_id=source)
+        observation = dict(depth, control_ms=stamp, frame_id=stamp, capture_ms=stamp, source_stamp_ns=source)
         feedback = dict(odom, vx=0., received_ms=stamp, source_sample_id=stamp,
                         velocity_history=((stamp, stamp, (0., 0., 0.)),))
-        return policy.step(detections=None, depth=observation, odom=feedback, config=config,
+        return policy.step(target_observation=None, detections=None, depth=observation, odom=feedback, config=config,
                            state=state, dt=.05, dwa_admission_ms=100)
 
     assert tick(1000, 1000).dwa_acceptance
@@ -760,7 +761,7 @@ def test_parking_yaw_checks_the_actual_body_motion(contact):
     state.commanded = (0., 0., 0.)
     squares = local_path.ObstacleSquares(np.array([[0., .20 if contact else .31]]), .01)
     scan.near_projection = NearProjection(squares=squares, stamp_ms=1100)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     if contact:
         assert decision.values == [0.] * 6
@@ -782,7 +783,7 @@ def test_policy_keeps_complete_adopted_width_route_through_slot(monkeypatch):
     slot = (local_path.FORWARD >= 1.35) & (abs(local_path.RIGHT - .55) >= .30)
     occupied = post | slot
     monkeypatch.setattr(state.active_scan, "_project_view", lambda *args: (~occupied, occupied))
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     assert decision.dwa_acceptance and decision.values[0] > 0.
     assert state.view_detour.preview[-1] == pytest.approx((2., .55))
@@ -809,7 +810,7 @@ def test_detour_goal_is_fixed_in_motion_reference(body, vx, vy, yaw):
     odom = dict(vx=vx, vy=vy, wz=yaw, received_ms=2000)
     if body:
         odom["motion_pose"] = end
-    policy.step(detections=None, depth=dict(depth, control_ms=2000, frame_id=2000),
+    policy.step(target_observation=None, detections=None, depth=dict(depth, control_ms=2000, frame_id=2000),
                 odom=odom, state=state, config=config, dt=1.)
     c, s = math.cos(yaw), math.sin(yaw)
     world = (dx + c * (anchor.x + .2) - s * anchor.y, dy + s * (anchor.x + .2) + c * anchor.y)
@@ -821,8 +822,8 @@ def test_visible_same_track_updates_range_but_only_clear_route_releases_goal(bod
     config, state, depth, odom = observation_case(body=body)
     person = {"name": "person", "position": [0., -.6], "confidence": .9}
     for stamp in (700, 800, 900):
-        state.tracker.step(detections={"timestamp": stamp, "objects": [person]},
-                           depth=dict(depth, frame_id=stamp, source_frame_id=stamp),
+        paired_step(state.tracker.step, detections={"timestamp": stamp, "objects": [person]},
+                           depth=dict(depth, frame_id=stamp, source_stamp_ns=stamp),
                            ego=(0., 0., 0.), dt=.1, config=config, target="person")
     state.goal_anchor = None
     state.escape_side = 1.
@@ -844,8 +845,8 @@ def test_visible_same_track_updates_range_but_only_clear_route_releases_goal(bod
         wx += arc * (.1 * c - .04 * s)
         wy += arc * (.1 * s + .04 * c)
         heading += yaw
-        frame = dict(depth, map=image, control_ms=stamp, capture_ms=stamp, frame_id=stamp, source_frame_id=stamp)
-        policy.step(detections=payload, depth=frame, odom=odom, config=config, state=state, dt=.1)
+        frame = dict(depth, map=image, control_ms=stamp, capture_ms=stamp, frame_id=stamp, source_stamp_ns=stamp)
+        paired_step(policy.step, detections=payload, depth=frame, odom=odom, config=config, state=state, dt=.1)
         assert state.tracker.track.accepted_detection
         assert anchor.verified_range_m == pytest.approx(4.9 * math.hypot(1., .02 * i * 320 / 420))
         assert state.goal_anchor is anchor
@@ -859,8 +860,8 @@ def test_visible_same_track_updates_range_but_only_clear_route_releases_goal(bod
     ground = np.broadcast_to((rows > 0.) & (floor < 4.9), image.shape).copy()
     for stamp in (1200, 1300, 1400):
         frame = dict(depth, map=clear, ground=ground, control_ms=stamp, capture_ms=stamp,
-                     frame_id=stamp, source_frame_id=stamp)
-        result = policy.step(detections=dict(payload, timestamp=stamp), depth=frame,
+                     frame_id=stamp, source_stamp_ns=stamp)
+        result = paired_step(policy.step, detections=dict(payload, timestamp=stamp), depth=frame,
                              odom=dict(odom, received_ms=stamp), config=config, state=state, dt=.1)
     assert state.goal_anchor is None
     assert result.bearing > .01 and result.distance_m < 4.95
@@ -887,10 +888,10 @@ def test_paired_mount_update_preserves_original_world_anchor(monkeypatch):
         c, s = math.cos(yaw), math.sin(yaw)
         mount[:2] = np.array([[c, -s], [s, c]]) @ mount[:2]
         mount[0, 3] = offset
-        frame = dict(depth, frame_id=stamp, capture_ms=stamp, source_frame_id=stamp, control_ms=stamp,
+        frame = dict(depth, frame_id=stamp, capture_ms=stamp, source_stamp_ns=stamp, control_ms=stamp,
                      obstacle_capture_pose=pose, body_from_optical=mount, body_mount_required=True)
         feedback = dict(vx=0., vy=0., wz=0., received_ms=stamp, obstacle_pose=pose, motion_pose=pose, stamp_ms=stamp)
-        policy.step(detections=None, depth=frame, odom=feedback, config=config, state=state, dt=.1)
+        policy.step(target_observation=None, detections=None, depth=frame, odom=feedback, config=config, state=state, dt=.1)
         assert (actual[-1].front, actual[-1].rear, actual[-1].free_space_validated) == (.08, .58, False)
         assert state.use_body_mount and state.goal_anchor is anchor
         world = offset + c * anchor.x - s * anchor.y, s * anchor.x + c * anchor.y
@@ -908,11 +909,11 @@ def test_paired_mount_update_matches_in_the_current_camera_frame():
     mount[0, 3] = .20
     for stamp in (800, 900, 1000):
         pose = PlanarPose(stamp, ("odom",), 0., 0., 0.)
-        frame = dict(depth, frame_id=stamp, capture_ms=stamp, source_frame_id=stamp, control_ms=stamp,
+        frame = dict(depth, frame_id=stamp, capture_ms=stamp, source_stamp_ns=stamp, control_ms=stamp,
                      obstacle_capture_pose=pose, body_from_optical=mount, body_mount_required=True)
         feedback = dict(vx=0., vy=0., wz=0., received_ms=stamp, obstacle_pose=pose, motion_pose=pose, stamp_ms=stamp)
         objects = {"timestamp": stamp / 1000, "objects": [person]}
-        policy.step(detections=objects, depth=frame, odom=feedback, config=config, state=state, dt=.1)
+        paired_step(policy.step, detections=objects, depth=frame, odom=feedback, config=config, state=state, dt=.1)
     track = state.tracker.track
     assert state.use_body_mount and track.observed and track.measured_range_m == 5.
     frozen = track.snapshot(1000)
@@ -921,17 +922,17 @@ def test_paired_mount_update_matches_in_the_current_camera_frame():
     pose = PlanarPose(1100, ("odom",), 0., 0., 0.)
     fresh = dict(objects, timestamp=1.1)
     frame = dict(frame, map=np.full_like(depth["map"], 4.95), frame_id=1100, capture_ms=1100,
-                 source_frame_id=1100, control_ms=1100, obstacle_capture_pose=pose, body_from_optical=mount)
+                 source_stamp_ns=1100, control_ms=1100, obstacle_capture_pose=pose, body_from_optical=mount)
     current = replace(geometry, base_from_optical=mount)
     config.gate_chi2 = .00001
-    match = match_observation(frozen, fresh, frame, ego_motion=(0., 0., 0.), elapsed_s=.1, target="person",
+    match = paired_match(match_observation, frozen, fresh, frame, ego_motion=(0., 0., 0.), elapsed_s=.1, target="person",
                               config=replace(config, scan_geometry=current))
     assert match is not None and match.point == pytest.approx((4.95, 0.))
     stale_range = dict(frame, map=np.full_like(depth["map"], 5.))
-    assert match_observation(frozen, fresh, stale_range, ego_motion=(0., 0., 0.), elapsed_s=.1,
+    assert paired_match(match_observation, frozen, fresh, stale_range, ego_motion=(0., 0., 0.), elapsed_s=.1,
                              target="person", config=replace(config, scan_geometry=current)) is None
     feedback = dict(feedback, received_ms=1100, obstacle_pose=pose, motion_pose=pose, stamp_ms=1100)
-    policy.step(detections=fresh, depth=frame, odom=feedback, config=config, state=state, dt=.1)
+    paired_step(policy.step, detections=fresh, depth=frame, odom=feedback, config=config, state=state, dt=.1)
     assert track.accepted_detection and track.measured_range_m == 4.95
 
 
@@ -1196,7 +1197,7 @@ def test_first_view_of_eight_centimetre_top_blocks_only_its_sweep(shift, blocked
     evidence = local_path.classify_surface(frame, geometry.horizontal, geometry.vertical, geometry=geometry)
     assert evidence.obstacle[patch].any()
     depth.update(map=frame, surface_evidence=evidence, ground=evidence.ground)
-    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     if blocked:
         assert decision.values == [0.] * 6

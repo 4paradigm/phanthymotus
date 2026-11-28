@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from navi_acquisition import paired_step
 from plugins.navi import active_scan, local_path, plugin, policy
 from plugins.navi.odom import PlanarPose
 from test_navi_dwa_integration import observation_case
@@ -22,7 +23,7 @@ def measured_case(*, body=False):
     def sample(index, *, absolute=False, frame=WORLD, offset_ms=0):
         stamp = 1000 + 100 * index
         history.append((stamp, stamp, (.1, 0., 0.)))
-        depth = dict(original, frame_id=stamp, capture_ms=stamp, control_ms=stamp, source_frame_id=stamp)
+        depth = dict(original, frame_id=stamp, capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp)
         odom = dict(original_odom, received_ms=stamp, source_sample_id=stamp,
                     velocity_history=tuple(history))
         if absolute:
@@ -34,7 +35,7 @@ def measured_case(*, body=False):
 
     def step(index, **kwargs):
         depth, odom = sample(index, **kwargs)
-        decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+        decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                                state=state, dt=.1, dwa_admission_ms=100)
         return decision, depth, odom
 
@@ -80,7 +81,7 @@ def test_relative_feedback_bridges_optional_absolute_pose_after_a_dropout(mount_
         state.use_body_mount = False
     if not complete_twist:
         odom.update(wz=None, pose_feedback=(.1, 0., 0.))
-    result = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    result = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                          state=state, dt=.1, dwa_admission_ms=100)
     if not complete_twist:
         assert result.dwa_acceptance is None
@@ -168,7 +169,7 @@ def test_relative_history_after_feedback_break_cannot_reuse_old_registration(int
     elif interrupt == 'history_missing':
         odom['velocity_history'] = (*odom['velocity_history'][:-1],
                                     (1150, 1150, None), odom['velocity_history'][-1])
-    result = policy.step(detections=None, depth=depth, odom=odom, config=config,
+    result = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                          state=state, dt=.1, dwa_admission_ms=100)
     assert result.dwa_acceptance is None
     assert state.active_scan.pose_registration is not before
@@ -191,7 +192,7 @@ def test_active_scan_cannot_keep_relative_registration_after_missing_current_fee
     odom['vx'] = odom['pose_feedback'] = None
     if through_policy:
         odom.pop('velocity_history')
-        stopped = policy.step(detections=None, depth=depth, odom=odom, config=config,
+        stopped = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
                               state=state, dt=.1, dwa_admission_ms=100)
     else:
         stopped = scan.update(depth, odom, config.local_geometry, receipt_only=True)
@@ -257,9 +258,9 @@ def test_short_velocity_gap_preserves_blind_hazard_and_expires_old_views_before_
     def step(stamp, capture=None):
         history.append((stamp, stamp, (0., 0., 0.)))
         frame = dict(depth, frame_id=stamp, capture_ms=stamp if capture is None else capture,
-                     control_ms=stamp, source_frame_id=stamp)
+                     control_ms=stamp, source_stamp_ns=stamp)
         odom = dict(original, vx=0., received_ms=stamp, source_sample_id=stamp, velocity_history=tuple(history))
-        return policy.step(detections=None, depth=frame, odom=odom, config=config,
+        return policy.step(target_observation=None, detections=None, depth=frame, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
 
     assert step(1000).dwa_acceptance
@@ -296,7 +297,7 @@ def test_unbounded_velocity_gap_keeps_the_original_blind_obstacle(fault):
         policy.adopt_limits(config, {"limits": {"lower": [-.6, -.4, 0, 0, 0, -1.],
                                                 "upper": [.6, .4, 0, 0, 0, 1.]}})
     def step(frame, feedback):
-        return policy.step(detections=None, depth=frame, odom=feedback, config=config,
+        return policy.step(target_observation=None, detections=None, depth=frame, odom=feedback, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
 
     assert step(depth, odom).dwa_acceptance
@@ -314,7 +315,7 @@ def test_unbounded_velocity_gap_keeps_the_original_blind_obstacle(fault):
     if fault == "missing_history_endpoint":
         history = odom["velocity_history"]
     feedback = dict(odom, vx=twist[0], received_ms=stamp, source_sample_id=source, velocity_history=history)
-    frame = dict(depth, frame_id=stamp, capture_ms=stamp, control_ms=stamp, source_frame_id=stamp)
+    frame = dict(depth, frame_id=stamp, capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp)
     assert step(frame, feedback).values == [0.] * 6
     assert scan.motion_frame is not old[1]
     assert scan.near_obstacles.frame == old
@@ -353,7 +354,7 @@ def test_short_gap_cannot_publish_a_pre_gap_command(monkeypatch, sent):
         assert packets[-1]["values"][0] > 0.
     clock[0] = 1.280
     sample = (1280, 1280, (.1, 0., 0.))
-    snapshot[1:3] = [dict(depth, control_ms=1280, frame_id=1280, capture_ms=1280, source_frame_id=1280),
+    snapshot[1:3] = [dict(depth, control_ms=1280, frame_id=1280, capture_ms=1280, source_stamp_ns=1280),
                      dict(odom, received_ms=1280, source_sample_id=1280,
                           velocity_history=(*odom["velocity_history"], sample))]
     if sent:
@@ -369,8 +370,8 @@ def test_out_of_window_blind_memory_blocks_restart_even_without_a_visible_projec
     policy.adopt_limits(config, {"limits": {"lower": [-.6, -.4, 0, 0, 0, -1.],
                                             "upper": [.6, .4, 0, 0, 0, 1.]}})
     def step(stamp):
-        return policy.step(detections=None, depth=dict(depth, frame_id=stamp, control_ms=stamp,
-                                                       capture_ms=stamp, source_frame_id=stamp),
+        return policy.step(target_observation=None, detections=None, depth=dict(depth, frame_id=stamp, control_ms=stamp,
+                                                       capture_ms=stamp, source_stamp_ns=stamp),
                            odom=dict(odom, vx=0., received_ms=stamp, source_sample_id=stamp,
                                      velocity_history=((stamp, stamp, (0., 0., 0.)),)),
                            config=config, state=state, dt=.1, dwa_admission_ms=100)
@@ -400,7 +401,7 @@ def test_visual_person_without_range_uses_the_same_gap_recovery(monkeypatch):
                             range_known=False)
     monkeypatch.setattr(state.tracker, "step", lambda **_: track)
     depth, odom = sample(3)
-    result = policy.step(detections={}, depth=depth, odom=odom, config=config, state=state, dt=.1,
+    result = paired_step(policy.step, detections={}, depth=depth, odom=odom, config=config, state=state, dt=.1,
                          dwa_admission_ms=100)
     assert not any(result.values)
     assert "反馈间隔过长" in result.reason
@@ -433,7 +434,7 @@ def test_new_feedback_after_285_ms_can_only_resume_with_the_larger_gap(timed_fee
 
     clock[0] = 1.285
     depth, odom = snapshot[1:3]
-    snapshot[1] = dict(depth, frame_id=1285, control_ms=1285, capture_ms=1285, source_frame_id=1285)
+    snapshot[1] = dict(depth, frame_id=1285, control_ms=1285, capture_ms=1285, source_stamp_ns=1285)
     snapshot[2] = dict(odom, received_ms=1285, source_sample_id=1285,
                        velocity_history=(*odom["velocity_history"], (1285, 1285, (.10, 0., 0.))))
     card._stage_command(card.next_command(), card._output_epoch)
@@ -454,7 +455,7 @@ def test_missing_feedback_caps_wire_ttl_even_with_fresh_depth(timed_feedback_car
     depth = snapshot[1]
     for stamp in range(1050, deadline + 1, 50):
         clock[0] = stamp / 1000
-        snapshot[1] = dict(depth, frame_id=stamp, control_ms=stamp, capture_ms=stamp, source_frame_id=stamp)
+        snapshot[1] = dict(depth, frame_id=stamp, control_ms=stamp, capture_ms=stamp, source_stamp_ns=stamp)
         card._dispatch_command()
         assert all(p["stamp_ms"] + p["ttl_ms"] <= deadline for p in packets if any(p["values"]))
     assert not any(p["stamp_ms"] >= deadline and any(p["values"]) for p in packets)

@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from navi_acquisition import acquired_scene, paired_step
 from plugins.navi import policy
 from test_navi_dwa_publish import advance_snapshot, observation_card
 
@@ -11,7 +12,7 @@ def test_detour_remembers_the_last_associated_image_side(monkeypatch):
     state = card._state
     objects, depth, odom, receipt = snapshot[0]
     person = dict(objects["objects"][0], position=[-.05, -.6])
-    snapshot[0] = dict(objects, objects=[person]), depth, odom, receipt
+    snapshot[0] = acquired_scene(dict(objects, objects=[person]), depth, odom, receipt)
 
     card.next_command()
 
@@ -48,7 +49,7 @@ def test_blocked_recovery_turn_only_retries_toward_original_target(monkeypatch):
     assert state.last_seen_side == 1.
 
 
-def test_fresh_depth_on_the_last_seen_person_can_start_a_checked_approach(monkeypatch):
+def test_unpaired_depth_cannot_start_a_new_last_seen_person_approach(monkeypatch):
     from plugins.navi.depth import ground_mask
     from test_navi_dwa_integration import card_for_case, observation_case
 
@@ -65,18 +66,17 @@ def test_fresh_depth_on_the_last_seen_person_can_start_a_checked_approach(monkey
     depth.update(map=frame, ground=ground_mask(frame, geometry.horizontal, geometry.vertical))
     person = {"name": "person", "position": [0., -.2], "confidence": .95,
               "bbox_norm": [.4, .25, .6, .54]}
-    track = state.tracker.step(detections={"timestamp": .9, "objects": [person]},
-                               depth=dict(depth, frame_id=900, source_frame_id=900, control_ms=900),
+    track = paired_step(state.tracker.step, detections={"timestamp": .9, "objects": [person]},
+                               depth=dict(depth, frame_id=900, source_stamp_ns=900, capture_ms=900, control_ms=900),
                                target="person", config=config, ego=(0., 0., 0.), dt=.1)
     assert track.front_fix is not None
     card, packets = card_for_case(monkeypatch, config, state, depth, odom)
     monkeypatch.setattr(card, "_observation_snapshot",
                         lambda **_: ({"timestamp": 1., "objects": []}, depth, odom, 1000))
     command = card.next_command()
-    assert not track.observed and track.measured_range_m == pytest.approx(1.8)
-    assert card._last_decision.dwa_acceptance is not None, card._last_decision.reason
-    card._publish_command(command)
-    assert packets[-1]["values"][0] > 0.
+    assert not track.observed and track.measured_range_m is None
+    assert track.measured_point.observation_ms == 900
+    assert command is None or not any(command["values"][:2])
 
 
 @pytest.mark.parametrize("stamped", [True, False], ids=["source-stamp", "receipt-only"])
@@ -92,7 +92,7 @@ def test_search_resumes_on_the_first_associated_person_with_depth(monkeypatch, s
         frame = {"objects": objects}
         if stamped:
             frame["timestamp"] = stamp / 1000
-        snapshot[0] = frame, depth, odom, stamp
+        snapshot[0] = acquired_scene(frame, depth, odom, stamp)
 
     observe(1010, [])
     card._publish_command(motion)
@@ -131,16 +131,19 @@ def test_new_depth_can_finish_recovery_between_detector_frames(monkeypatch):
     for stamp in (1050, 1100, 1150):
         advance_snapshot(snapshot, clock, stamp, vx=0.)
         _, depth, odom, _ = snapshot[0]
-        depth.update(frame_id=last_depth, source_frame_id=last_depth, capture_ms=last_depth)
-        snapshot[0] = {"timestamp": stamp / 1000, "objects": [person]}, depth, odom, stamp
-        assert card.next_command()["values"] == [0.] * 6
+        depth.update(frame_id=last_depth, source_stamp_ns=last_depth, capture_ms=last_depth)
+        snapshot[0] = ({"timestamp": stamp / 1000, "objects": [person]},
+                       dict(depth, target_observation=None), odom, stamp)
+        assert not any(card.next_command()["values"][:2])
 
     assert state.last_seen_side == -1., "Search should face the last associated side"
     assert track.observed and track.measured_range_m is None
     assert state.reacquire_generation == track.generation
     advance_snapshot(snapshot, clock, 1170, vx=0.)
+    objects, depth, odom, receipt = snapshot[0]
+    snapshot[0] = acquired_scene(objects, dict(depth, capture_ms=receipt), odom, receipt)
     command = card.next_command()
-    assert not track.accepted_detection and track.measured_range_m is not None
+    assert track.measured_range_m is not None
     assert state.reacquire_generation is None
     assert card._last_decision.dwa_acceptance is not None
     card._publish_command(command)
@@ -162,7 +165,7 @@ def test_confirmed_person_cannot_be_replaced_during_parking_alignment(monkeypatc
     for stamp in range(1100, 2601, 100):
         advance_snapshot(snapshot, clock, stamp, vx=0.)
         _, depth, odom, _ = snapshot[0]
-        snapshot[0] = {"timestamp": stamp / 1000, "objects": [other]}, depth, odom, stamp
+        snapshot[0] = acquired_scene({"timestamp": stamp / 1000, "objects": [other]}, depth, odom, stamp)
         card.next_command()
 
     assert state.tracker.track is original
@@ -179,7 +182,7 @@ def test_out_of_order_detection_cannot_restore_tracking(monkeypatch, stale_stamp
             (1060, stale_stamp, stale_receipt, original), (1100, 1.1, 1100, original)):
         advance_snapshot(snapshot, clock, now, vx=0.)
         _, depth, odom, _ = snapshot[0]
-        snapshot[0] = {"timestamp": source, "objects": objects}, depth, odom, receipt
+        snapshot[0] = acquired_scene({"timestamp": source, "objects": objects}, depth, odom, receipt)
         if now == 1010:
             card._publish_command(motion)
         command = card.next_command()
@@ -214,7 +217,7 @@ def test_lost_person_can_pause_once_for_matching_depth(monkeypatch, view):
         _, depth, odom, _ = snapshot[0]
         image = depth["map"].copy()
         image[:150] = distance
-        snapshot[0] = {"timestamp": stamp / 1000, "objects": people}, dict(depth, map=image), odom, stamp
+        snapshot[0] = acquired_scene({"timestamp": stamp / 1000, "objects": people}, dict(depth, map=image), odom, stamp)
         return card.next_command()
 
     message = observe(1050, 12.)
@@ -272,7 +275,7 @@ def test_near_depth_does_not_release_committed_person_route_with_far_upper_suppo
         # A background layer agrees with the original target farther away.
         crop[:, int(crop.shape[1] * .4):] = 3.
     person = {"name": "person", "position": [0., -.6], "bbox_norm": box, "confidence": .95}
-    snapshot[0] = {"timestamp": stamp / 1000, "objects": [person]}, dict(depth, map=image), odom, stamp
+    snapshot[0] = acquired_scene({"timestamp": stamp / 1000, "objects": [person]}, dict(depth, map=image), odom, stamp)
 
     next_packet = card.next_command()
 

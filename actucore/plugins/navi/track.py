@@ -69,12 +69,12 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .depth import observation_ms
 from .odom import PlanarPose
+from .timing import freeze
 
 CONFIRMED = "confirmed"
 COASTING = "coasting"      # not seen this tick; position is predicted
@@ -190,7 +190,44 @@ class TargetMatch:
     standoff_point: tuple[float, float] | None = None
 
 
+@dataclass(frozen=True, eq=False)
+class TargetObservation:
+    """One registered acquisition. Both the detector crop and metric sample are owned."""
+    detections: dict
+    depth: dict
+    capture_ms: int | None
+    source_key: tuple
+    revision: object = field(default_factory=object, init=False, repr=False)
+
+    def matches(self, objects):
+        return self.detections is objects or (objects is not None and self.detections == freeze(objects))
+
+    def __post_init__(self):
+        object.__setattr__(self, "detections", freeze(self.detections))
+        object.__setattr__(self, "depth", freeze(self.depth))
+        object.__setattr__(self, "source_key", freeze(self.source_key))
+
+
+def paired_inputs(pair, config, now_ms=None):
+    if pair is None or pair.capture_ms is None:
+        return None, config
+    depth = pair.depth
+    if (depth.get("capture_invalid") or (now_ms is not None and
+            not 0 <= now_ms - pair.capture_ms < min(config.max_obs_age_ms, config.depth_age_limit_ms))):
+        return None, config
+    if depth.get("body_mount_required"):
+        mount = depth.get("body_from_optical")
+        geometry = config.local_geometry or config.scan_geometry
+        if mount is None or depth.get("obstacle_capture_pose") is None or geometry is None:
+            return None, config
+        config = replace(config, scan_geometry=geometry.mounted(mount))
+    return depth, config
+
+
 def observation_source(detections):
+    ns = (detections or {}).get("source_stamp_ns")
+    if type(ns) is int and ns > 0:
+        return ns
     stamp = (detections or {}).get("timestamp")
     return stamp if type(stamp) in (int, float) and math.isfinite(stamp) else None
 
@@ -239,12 +276,12 @@ class Track:
     image_region: tuple | None = None
     frame: ObservationFrame | None = None
 
-    def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None):
+    def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None, frame=None, observation_ms=None):
         self.measured_range_m = range_m
         self.measured_point = MeasuredPoint(
-            tuple(point), self.frame, depth.get("capture_ms") or depth.get("frame_id") or depth.get("control_ms"),
+            tuple(point), frame or self.frame, depth.get("capture_ms") or depth.get("frame_id") or depth.get("control_ms"),
             depth.get("obstacle_capture_pose"), standoff_point, self.front_box,
-            depth.get("frame_id") if depth.get("receipt_timed") else None, optical_z)
+            observation_ms, optical_z)
 
     def snapshot(self, reference_ms):
         return AssociationSnapshot(
@@ -569,13 +606,19 @@ def _correct(mean, cov, candidate, config):
     return mean, cov
 
 
-def match_observation(snapshot, detections, depth, *, ego_motion, elapsed_s, target, config,
+def match_observation(snapshot, detections, depth, *, target_observation: TargetObservation | None, ego_motion, elapsed_s, target, config,
                       original_receipt=None, allow_missing_surface=False):
     """Gate a current measurement against a copied track, without consuming evidence.
 
     ego_motion is the displacement (forward, left, yaw) of the observation
     body pivot since the snapshot, expressed in its original axes.
     """
+    if target_observation is None or not target_observation.matches(detections):
+        return None
+    depth, config = paired_inputs(target_observation, config, (depth or {}).get("control_ms"))
+    if depth is None:
+        return None
+    detections = target_observation.detections
     if (snapshot.state != CONFIRMED or not 0 <= elapsed_s <= config.max_coast_s - snapshot.since_obs_s
             or not depth or depth.get("map") is None or depth.get("capture_invalid")):
         return None
@@ -606,7 +649,7 @@ def match_observation(snapshot, detections, depth, *, ego_motion, elapsed_s, tar
     point = candidate["point"]
     box = candidate["obj"].get("bbox_norm")
     if snapshot.front_required or (candidate["name"].lower() == "person" and box and _has_intrinsics(config)):
-        frame = depth.get("source_frame_id") or depth.get("frame_id")
+        frame = depth.get("source_stamp_ns") or depth.get("frame_id")
         if (not box or not _has_intrinsics(config) or type(frame) is not int or frame <= 0
                 or (snapshot.front_frame_id is not None and frame < snapshot.front_frame_id)):
             return None
@@ -632,18 +675,21 @@ class Tracker:
         self.track: Track | None = None
         self._generation = 0
         self.matched_detections = None
+        self.capture_frame_mismatch = False
         self.reentry_visible = False
         # Keep recent stamps across blind ticks and out-of-order delivery.
         self._detection_stamps = deque(maxlen=64)
-        self._unmatched_recovery = None
+        self._source_key = None
+        self._last_metric = None
+        self._metric_detector = None
         self._range_frames = deque(maxlen=64)
         # Expose why a target was lost or recovered in info().
         self.last_reason = ""
 
     # ── the tick ─────────────────────────────────────────────────────────────
 
-    def step(self, *, detections, depth, target: str, config, ego, dt: float,
-             ego_measured: bool = True, receipt_ms: int = 0, retain_identity: bool = False):
+    def step(self, *, detections, depth, target_observation: TargetObservation | None, target: str, config, ego, dt: float,
+             ego_measured: bool = True, receipt_ms: int = 0, retain_identity: bool = False, odom=None):
         """Predict, associate, update. Returns the track if it may drive, else None.
 
         `ego` is our own twist as (vx, vy, wz) in the body frame. `ego_measured`
@@ -652,7 +698,40 @@ class Tracker:
         `detections` may be None (no fresh payload), which counts as a miss
         rather than as nothing happening.
         """
+        self.capture_frame_mismatch = False
         self.reentry_visible = False
+        now_ms = (depth or {}).get("control_ms")
+        source_key = target_observation.source_key if target_observation else (depth or {}).get("source_key")
+        if source_key is not None and self._source_key is not None and self._source_key != source_key:
+            self._detection_stamps.clear()
+            self._range_frames.clear()
+            self._last_metric = self._metric_detector = None
+            if self.track is not None:
+                self.track.source = self.track.latest_source = self.track.front_frame_id = None
+                self.track.range_known = False
+                self.track.measured_point = self.track.front_fix = self.track.front_reference = None
+        if source_key is not None:
+            self._source_key = source_key
+        depth, capture_config = paired_inputs(target_observation, config, now_ms)
+        capture_frame = ObservationFrame.from_geometry(capture_config.scan_geometry or capture_config.local_geometry)
+        current_frame = ObservationFrame.from_geometry(config.scan_geometry or config.local_geometry)
+        delta = (0., 0., 0.)
+        capture_ms = depth.get("capture_ms") if depth is not None else None
+        if capture_ms is not None and now_ms is not None and capture_ms < now_ms and odom:
+            from . import policy as policy_mod
+            capture = depth.get("obstacle_capture_pose")
+            current = policy_mod.target_body_pose(now_ms, odom, ego)
+            if capture and current and capture.frame != current.frame:
+                self.capture_frame_mismatch = True
+                depth = None
+            else:
+                delta = policy_mod.target_body_delta(capture, capture_ms, now_ms, odom, ego, current)
+        metric = None
+        if depth is not None and target_observation.matches(detections):
+            detections = target_observation.detections
+            metric = (target_observation.source_key, depth.get("source_stamp_ns"))
+        else:
+            depth = None
         expired = False
         if self.track is not None:
             self._predict(ego, dt, config, ego_measured)
@@ -663,6 +742,11 @@ class Tracker:
             track.measured_range_m = None
             track.front_age_s += dt
             front_limit = config.depth_age_limit_ms if config.local_planning else config.max_obs_age_ms
+            fix = track.measured_point
+            if (now_ms is not None and fix is not None and fix.observation_ms is not None and
+                    not 0 <= now_ms - fix.observation_ms < min(config.max_obs_age_ms, front_limit)):
+                track.range_known = False
+                track.front_fix = None
             if track.front_age_s > front_limit / 1000:
                 track.front_fix = None
             # Expiry always ends coasting. A committed detour may still use
@@ -680,31 +764,26 @@ class Tracker:
 
         # Apply each detector sample to the filter once. Prediction and a
         # new depth measurement can still advance between detector frames.
-        stamp = (detections or {}).get("timestamp")
+        stamp = observation_source(detections)
         if stamp is None and detections is not None and receipt_ms:
             stamp = ("receipt", receipt_ms)
-        depth_frame = None
-        if depth is not None and depth.get("map") is not None and not depth.get("capture_invalid"):
-            depth_frame = depth.get("source_frame_id") or depth.get("frame_id")
+        repeated = stamp is not None and stamp in self._detection_stamps
         if stamp is not None:
-            # A late, previously unseen detector frame cannot refresh a DWA
-            # motion origin. Its producer clock is used only for ordering.
             older = (config.local_controller == "dwa" and self.track is not None
                      and isinstance(stamp, (int, float)) and self.track.latest_source is not None
                      and stamp < self.track.latest_source)
-            repeated = stamp in self._detection_stamps
-            last = repeated and stamp == self._detection_stamps[-1]
-            pending = self._unmatched_recovery
-            # A rejected detector sample can be associated once a newer depth frame arrives.
-            retry = (last and expired and self.track is not None and pending is not None
-                     and pending[0] == stamp and type(depth_frame) is int
-                     and depth_frame > (pending[1] or 0))
-            if older or (repeated and not retry):
-                if last and self.track is not None:
-                    self._update_front(depth, config, dt)
-                return self.track if (self.track and self.track.drivable) else None
+            promote = (repeated and stamp == self._detection_stamps[-1] and metric is not None
+                       and self._metric_detector != stamp)
+            if older or (repeated and not promote):
+                return self.track if self.track and self.track.drivable else None
             if not repeated:
                 self._detection_stamps.append(stamp)
+        if metric is not None:
+            if self._last_metric == metric:
+                depth = None
+            else:
+                self._last_metric = metric
+                self._metric_detector = stamp
 
         track = self.track
         position = track.position if track is not None else None
@@ -712,8 +791,17 @@ class Tracker:
             # Keep the measured front, transported by ego motion, as the
             # association reference after the velocity prediction expires.
             position = track.front_reference
-        candidates = _candidates(detections, depth, target, config, position,
+        candidates = _candidates(detections, depth, target, capture_config, position,
                                  person=track is not None and track.front_required)
+        for candidate in candidates:
+            raw = candidate["measurement"]
+            candidate["capture_measurement"] = raw
+            if raw.point is not None and (any(delta) or capture_frame != current_frame):
+                rotation, shift = observation_transform(delta, current_frame, capture_frame)
+                point = rotation @ (raw.point - shift)
+                surface = rotation @ (raw.surface - shift) if raw.surface is not None else None
+                candidate.update(point=point, range_m=math.hypot(*point),
+                                 measurement=replace(raw, point=point, surface=surface))
         all_candidates = candidates
         pending_recovery = bool(expired and track is not None and target == "person" and receipt_ms and candidates)
         association_age = track.since_obs_s if track is not None else 0.
@@ -740,12 +828,14 @@ class Tracker:
                             point=point_of(prior_range, polar_of(candidate["point"])[1]))
                 self.reentry_visible = _gate_cost(
                     position, track.cov, association_age, track.hue, beam, config) is not None
-        if stamp is not None:
-            self._unmatched_recovery = (stamp, depth_frame) if matched is None and pending_recovery else None
-
         self.matched_detections = detections if matched is not None else None
         if matched is not None:
+            previously_seen = repeated and self.track is not None and self.track.source == observation_source(detections)
             self._hit(matched, config)
+            if previously_seen:
+                self.track.hits -= 1
+            if depth is not None and now_ms is not None:
+                self.track.since_obs_s = max(0., (now_ms-target_observation.capture_ms)/1000)
             if self.track.accepted_detection:
                 self.track.source = observation_source(detections)
                 if self.track.source is not None:
@@ -755,66 +845,48 @@ class Tracker:
                 if matched["name"].lower() == "person" and box and _has_intrinsics(config):
                     self.track.front_required = True
                 self.track.front_box = tuple(box) if self.track.front_required and box else None
-                self._update_front(depth, config, dt, matched["measurement"])
+                self._update_front(depth, config, dt, matched["measurement"], matched["capture_measurement"], capture_frame, now_ms,
+                                   target_observation.capture_ms if target_observation else None)
             if (self.track.accepted_detection and not self.track.front_required and matched["range_measured"]
                     and depth is not None and depth.get("map") is not None
                     and not depth.get("capture_invalid")):
-                depth_id = depth.get("source_frame_id", depth.get("frame_id"))
+                depth_id = depth.get("source_stamp_ns", depth.get("frame_id"))
                 if depth_id is None or depth_id not in self._range_frames:
-                    self.track.record_range(matched["range_m"], matched["point"], depth,
-                                            optical_z=matched["measurement"].optical_z)
+                    original = matched["capture_measurement"]
+                    self.track.record_range(original.range_m, original.point, depth, optical_z=original.optical_z,
+                                            frame=capture_frame, observation_ms=target_observation.capture_ms)
                     if depth_id is not None:
                         self._range_frames.append(depth_id)
         elif not expired:
             self._miss(candidates)
-            if self.track is not None:
-                self._update_front(depth, config, dt)
 
         return self.track if (self.track and self.track.drivable) else None
 
-    def _update_front(self, depth, config, dt, measurement=None):
+    def _update_front(self, depth, config, dt, measurement, original, capture_frame, now, measured_ms):
         """Measure the associated person in the newest usable depth image."""
         track = self.track
         box = track.front_box
         if (not box or not _has_intrinsics(config) or depth is None or depth.get("map") is None
                 or depth.get("capture_invalid")):
             return
-        frame = depth.get("source_frame_id") or depth.get("frame_id")
+        frame = depth.get("source_stamp_ns") or depth.get("frame_id")
         if type(frame) is not int or frame <= 0 or (
                 track.front_frame_id is not None and frame <= track.front_frame_id):
             return
         track.front_frame_id = frame
-        stamp = observation_ms(depth)
-        now = depth.get("control_ms")
-        depth_age_ms = now - stamp if type(now) is int and type(stamp) is int else 0
-        coasting = not track.observed
-        if coasting and (track.front_fix is None or track.front_reference is None
-                         or track.since_obs_s * 1000 >= config.max_obs_age_ms
-                         or not 0 <= depth_age_ms < min(config.depth_age_limit_ms, config.max_obs_age_ms)):
-            return
-        if measurement is None:
-            from . import policy as policy_mod
-            obj = dict(position=track.image_region[0], bbox_norm=box)
-            measurement = policy_mod._target_measurement(obj, depth, config, person=True)
+        depth_age_ms = now - measured_ms if type(now) is int and type(measured_ms) is int else 0
         range_m, surface = measurement.range_m, measurement.surface
         point = _front_point(surface, config, track.front_reference, track.front_fix is not None,
                              track.range_known, track.position, dt)
         if point is None:
             return
-        if coasting:
-            # The remembered crop can contain a new foreground object. Both
-            # the box range and the coherent front must agree with the
-            # transported target before the new depth can verify arrival.
-            tolerance = config.stop_tolerance_m
-            if (abs(range_m - track.range_m) > tolerance
-                    or math.dist(point, track.front_reference) > tolerance):
-                return
         track.front_fix = measurement.point
         track.front_reference = point
         # Frame reception and processing may already have used part of
         # the depth budget. Reading this frame again cannot renew it.
         track.front_age_s = max(0, depth_age_ms) / 1000
-        track.record_range(range_m, track.front_fix, depth, standoff_point=tuple(point), optical_z=measurement.optical_z)
+        track.record_range(original.range_m, original.point, depth, standoff_point=tuple(original.surface),
+                           optical_z=original.optical_z, frame=capture_frame, observation_ms=measured_ms)
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 

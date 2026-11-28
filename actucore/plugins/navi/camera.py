@@ -213,3 +213,61 @@ def capture_mount(vendor, sample):
             or not math.isclose(np.linalg.det(mat[:3, :3]), 1., abs_tol=1e-5)):
         return None
     return mat, declared.get("accuracy_validated") is True and sample.get("accuracy_validated") is True
+
+
+def registered_target_source(binding, detector, depth):
+    """Identify a common JPEG or separately clocked, registered optical grids."""
+    objects, metric = binding.get("objects") or "", binding.get("depth_map") or ""
+    if not objects or not metric:
+        return None
+    root = objects.removesuffix("/objects")
+    common = objects.endswith("/objects") and bool(root) and metric == root + "/visual_depth"
+    for name in ("id", "distortion_model", "D"):
+        if detector.get(name) is not None and depth.get(name) is not None and detector[name] != depth[name]:
+            return None
+    if detector.get("half_fov_rad") is not None and depth.get("half_fov_rad") is not None:
+        try:
+            if not math.isclose(float(detector["half_fov_rad"]), float(depth["half_fov_rad"]), rel_tol=1e-6):
+                return None
+        except (ValueError, TypeError):
+            return None
+    vendors = [entry.get("vendor") or {} for entry in (detector, depth)]
+    for name in ("frame_id", "clock_id", "clock_reference", "timestamp_semantics", "timestamp_source"):
+        a, b = (vendor.get(name) for vendor in vendors)
+        if a and b and a != b:
+            return None
+    for entry, stage in ((detector, "perception/vop"), (depth, "perception/visual_depth")):
+        if common and entry.get("pipeline") and entry["pipeline"][-1] != stage:
+            return None
+        if any(entry.get(key) or (entry.get("vendor") or {}).get(key) for key in ("crop", "roi")):
+            return None
+    if common and detector.get("pipeline") and depth.get("pipeline") and detector["pipeline"][:-1] != depth["pipeline"][:-1]:
+        return None
+    if detector.get("K") and depth.get("K"):
+        try:
+            def normalized(entry):
+                k = entry["K"]
+                if len(k) != 9:
+                    raise ValueError("invalid K")
+                return [float(v) / dimension for v, dimension in zip(k, [entry["width"]] * 3 +
+                                                                     [entry["height"]] * 3 + [1] * 3)]
+            if not all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-8)
+                       for a, b in zip(normalized(detector), normalized(depth))):
+                return None
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return None
+    if common:
+        return "jpeg", root, camera_id(detector) or camera_id(depth)
+    # Matching camera names or timestamps alone do not identify the same rays.
+    # On one declared optical frame, matching normalized calibration identifies
+    # rays across full-frame resize, including the principal point and distortion.
+    if (camera_id(detector) and camera_id(detector) == camera_id(depth)
+            and detector.get("K") and depth.get("K") and detector.get("distortion_model") in ("pinhole", "plumb_bob")
+            and detector.get("distortion_model") == depth.get("distortion_model")
+            and detector.get("D") is not None and detector.get("D") == depth.get("D")
+            and all(source_capture_clock(v) and v.get("timestamp_source") != "driver_receive" for v in vendors)
+            and vendors[0].get("frame_id") and vendors[0]["frame_id"] == vendors[1].get("frame_id")
+            and horizontal_intrinsics(detector) and horizontal_intrinsics(depth)
+            and vertical_intrinsics(detector) and vertical_intrinsics(depth)):
+        return "registered", objects, metric, vendors[0]["frame_id"]
+    return None

@@ -704,7 +704,7 @@ class ActiveScan:
             self.current_frame = 0
             return self.interrupt()
         grid = self._project_view(depth, geometry)
-        self.source_frame = depth.get("source_frame_id")
+        self.source_frame = depth.get("source_stamp_ns")
         if not self.use_obstacle_history:
             self.views.clear()
         self.views.append(self._source_view(capture, pose, grid, depth, geometry))
@@ -864,7 +864,7 @@ class ActiveScan:
         # Receipt times establish liveness.
         # The original header, when present, only identifies repeated frames.
         frame = (depth or {}).get("frame_id")
-        source = (depth or {}).get("source_frame_id")
+        source = (depth or {}).get("source_stamp_ns")
         if type(source) is not int or source <= 0:
             source = None
         if source is not None and self.source_frame is not None and self.views:
@@ -917,7 +917,7 @@ class ActiveScan:
         self.current_frame = 0
         self.single_depth_ms = 0
         frame = (depth or {}).get("frame_id")
-        source = (depth or {}).get("source_frame_id")
+        source = (depth or {}).get("source_stamp_ns")
         if type(source) is int and self.single_source_id is not None:
             if source < self.single_source_id:
                 return self.interrupt()
@@ -1232,7 +1232,7 @@ class ActiveScan:
             return False
         if not self.receipt_only:
             return self.current_frame == depth.get("capture_ms")
-        source = depth.get("source_frame_id")
+        source = depth.get("source_stamp_ns")
         if self.source_frame is not None:
             return source == self.source_frame
         return self.current_frame == depth.get("frame_id")
