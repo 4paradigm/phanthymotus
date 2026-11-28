@@ -2009,9 +2009,11 @@ def test_direct_forward_renewal_checks_the_latest_obstacle_sweep(monkeypatch):
     assert diagnostics["reason"] == "footprint_collision"
 
 
-@pytest.mark.parametrize("feedback, late_feedback, advances", [(.35, None, True), (.40, None, False), (0., .40, False)])
+@pytest.mark.parametrize("feedback, late_feedback, expires, advances",
+                         [(.35, None, False, True), (.40, None, False, False),
+                          (0., .40, False, False), (.35, None, True, False)])
 def test_close_lateral_person_approach_checks_the_full_stop_before_publishing(
-        monkeypatch, feedback, late_feedback, advances):
+        monkeypatch, feedback, late_feedback, expires, advances):
     card, packets, clock = direct_tracking_card(monkeypatch, body=False)
     card._config.use_lateral = True
     card._config.use_obstacle_history = False
@@ -2027,15 +2029,22 @@ def test_close_lateral_person_approach_checks_the_full_stop_before_publishing(
     if late_feedback is not None:
         assert message["values"][0] > 0.
         advance_snapshot(snapshot, clock, 1010, vx=late_feedback)
+    if expires:
+        guard = card._last_decision.dwa_acceptance.motion_guard
+        assert message["values"][0] > 0. and guard.approach_standoff_m == card._config.arrival_min_distance_m
+        clock[0] = guard.deadline_ms
     card._stage_command(message, card._output_epoch)
-
+    if expires:
+        assert not any(any(p["values"]) for p in packets)
+        return
     assert packets
     vx = packets[-1]["values"][0]
     if advances:
         assert 0. < vx < .05
         guard = card._wire_dwa_origin.forward_check.motion_guard
         point, error = guard.measured_target
-        assert dwa.minimum_target_distance(guard.trace, point) >= card._config.arrival_min_distance_m + error
+        assert not guard.finite_points and guard.approach_standoff_m == card._config.arrival_min_distance_m
+        assert dwa.minimum_target_distance(guard.trace, point) >= guard.approach_standoff_m + error
     else:
         assert vx == 0.
 

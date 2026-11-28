@@ -753,8 +753,13 @@ def test_reference_length_does_not_reward_wrong_straight_motion():
     left = (.22, 0., .18)
     options = dict(grid=grid, previous=straight, measured=straight, x_limit=(0., .22),
                    max_candidates=1)
-    short = _run(((0., 0.), (.08, 0.)), **options)
-    long = _run(((0., 0.), (1.2, 0.)), **options)
+    # These are heading hints for approaching the independently protected goal.
+    short = _run(((0., 0.), (.08, 0.)), goal_approach=True, **options)
+    long = _run(((0., 0.), (1.2, 0.)), goal_approach=True, **options)
+    # The identical explicit finite leg must stop inside its own 8 cm.
+    assert _run(((0., 0.), (.08, 0.)), **options) is None
+    assert _run(((0., 0.), (.08, 0.)), goal_approach=True, target=None, stop_distance=0., **options) is None
+    assert _run(((0., 0.), (.08, 0.)), goal_approach=True, target=(.85,0.), stop_distance=.70, **options) is None
     assert short is not None and long is not None
     assert short.progress == pytest.approx(long.progress)
     assert short.score == pytest.approx(long.score)
@@ -1088,8 +1093,11 @@ def test_previous_clear_straight_is_checked_before_building_the_command_lattice(
 
 def test_clear_near_equivalent_arc_retains_checked_chassis_command():
     previous = (.5, 0., -.04)
-    route = ((0., 0.), (.45, -.03), (.75, -.03))
+    short = ((0., 0.), (.45, -.03), (.75, -.03))
+    route = (*short, (1.15, -.03))
     options = dict(previous=previous, measured=previous)
+    slower = _run(short, candidate_budget=dwa.CandidateBudget(64), **options)
+    assert slower and slower.command[0] < previous[0] and slower.trace.travel_bound_m <= dwa.remaining_route_length(short)
     choice = _run(route, candidate_budget=dwa.CandidateBudget(64), **options)
     assert choice.command == previous
     guarded = _run(route, candidate_budget=dwa.CandidateBudget(64), **options,
@@ -1640,3 +1648,37 @@ def test_impossible_competitor_cannot_win_via_standing_turn_or_subfloor_axis(y_l
         choice = _run(refs[0], alternate_routes=refs[1:], grid=(~wall, wall), y_limit=y_limit,
                       yaw_limits=yaw_limits, floors=floors, candidate_budget=dwa.CandidateBudget(64))
         assert choice is not None and refs[choice.reference_index] == straight and choice.command[0] > 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_fresh_sideways_reference_can_enter_by_legal_standing_turn(side):
+    zero = (0., 0., 0.)
+    route = ((0., 0.), (0., side * 1.2))
+    # The negotiated yaw range contains the standing floor but excludes the moving floor.
+    choice = _run(route, measured=zero, previous=zero, yaw_limits=(-.4,.4),
+                  floors=(.08,.08,.1,.5), guidance=True, candidate_budget=dwa.CandidateBudget(64))
+    assert choice and choice.command[:2] == (0.,0.) and side*choice.command[2] <= -.1
+    assert choice.trace.stopped and choice.check.accepted
+    assert choice.trace.travel_bound_m <= 1.2
+    assert dwa.recovery_progress(route, choice.trace, .26) is not None
+    aligned = local_path.GridTransform(yaw=-side * math.pi/2).points(route)
+    drive = _run(aligned, measured=zero, previous=zero, yaw_limits=(-.4,.4),
+                 floors=(.08,.08,.1,.5), follow_published=True)
+    assert drive and drive.command[0] > 0. and drive.command[1:] == (0.,0.) and drive.trace.stopped
+
+
+def test_pruning_preserves_pair_eligibility_near_the_finite_route_end():
+    route = ((0.,0.), (.32,.05))
+    wall = (local_path.FORWARD >= .60) & np.isclose(local_path.RIGHT,.30)
+    options = dict(grid=(~wall, wall), measured=(.35,0.,0.), previous=(.35,0.,0.), x_limit=(0.,.4), lateral=True)
+    choices, diagnostics = [], []
+    for budget in (None, dwa.CandidateBudget(64)):
+        diag = {}
+        choices.append(_run(route, candidate_budget=budget, diagnostics=diag, **options))
+        diagnostics.append(diag)
+    a, b = choices
+    assert all(c and c.check.accepted and c.trace.stopped for c in choices)
+    assert a.command == b.command and a.score == pytest.approx(b.score)
+    assert a.preserve_clearance_command and b.preserve_clearance_command
+    assert all(c.trace.travel_bound_m <= dwa.remaining_route_length(route) for c in choices)
+    assert diagnostics[1]["bound_skips"] > 0

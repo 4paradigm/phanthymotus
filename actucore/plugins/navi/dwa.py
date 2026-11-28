@@ -423,6 +423,24 @@ def remaining_route_length(points, *, segments=None):
     return segments[-1].walked + segments[-1].length - max(0., progress)
 
 
+def _rolling_prefix(points, limits, previous):
+    """Return the remaining legs before the first necessary standing turn."""
+    segments = _route_segments(points)
+    remaining = remaining_route_length(points, segments=segments)
+    if not segments or remaining <= 0.:
+        return ()
+    at = segments[-1].walked + segments[-1].length - remaining
+    prefix = [_lookahead_point(segments, remaining, 0.)]
+    for segment in segments:
+        if segment.walked + segment.length <= at + 1e-8:
+            continue
+        endpoint = tuple(p+d for p,d in zip(segment.start, segment.delta))
+        if not math.isfinite(local_path.route_velocity_change((*prefix, endpoint), *limits, previous)):
+            break
+        prefix.append(endpoint)
+    return tuple(prefix) if len(prefix) > 1 else ()
+
+
 def stays_on_route(points, positions, half_width, *, segments=None):
     segments = _route_segments(points) if segments is None else segments
     return bool(segments) and all(
@@ -680,7 +698,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
            candidate_budget: CandidateBudget | None = None, motion_frame=(), measured_target=None,
            measured_standoff_m=None, preferred_standoff_m=None, view_bearing=None,
            guidance=False, follow_published=False, route_error=0., handoff_yaw_step=0., retry_from_rest=False,
-           steering_horizon=None, lateral_step=0., clearance_evidence=None) -> Choice | None:
+           steering_horizon=None, lateral_step=0., clearance_evidence=None, goal_approach=False) -> Choice | None:
     """Select a legal target velocity whose complete predicted stop is admissible.
 
     Routes, occupied cells and targets share the current grid frame. Each
@@ -688,6 +706,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     The validator receives the mode's reference poses and full stop time.
     Older callers pass a laterally padded half_width. A physical FootprintSpec
     carries its own single margin and takes precedence over that legacy width.
+    A route is finite by default. A direct approach can use its geometric
+    reference for steering when the physical proof independently enforces the
+    original or measured target's standoff.
     """
     diag = diagnostics if diagnostics is not None else {}
     rejected = {}
@@ -732,6 +753,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         yaw_limit = (0., 0.)
     limits = (x_limit, y_limit, yaw_limit)
     travel_limits = local_path.executable_limits(limits, (floors[0], floors[1], floors[3]))
+    # A route may stop, change heading, and drive the next leg. Each
+    # required signed turn still needs either legal standing or rolling yaw.
+    topology_limits = local_path.executable_limits(limits, (floors[0], floors[1], min(floors[2:])))
     x_speed, y_speed = travel_limits[0][1], max(map(abs, travel_limits[1]))
     # Include residual/previous motion in the held-distance window. Both
     # references see the same window and score normalization.
@@ -749,29 +773,22 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     if budget.expired():
         diag["reason"] = "search_deadline"
         return None
-    executable_prefix = ()
     can_translate = True
     if follow_published and not math.isfinite(local_path.route_velocity_change(points, *travel_limits, previous)):
-        # Start at the current projection. A no-longer-available turn behind the
-        # robot cannot invalidate the remaining route. Stop before the first
-        # upcoming corner requiring an unavailable signed axis.
-        segments = _route_segments(points)
-        remaining = remaining_route_length(points, segments=segments)
-        if segments and remaining > 0.:
-            at = segments[-1].walked + segments[-1].length - remaining
-            suffix = [_lookahead_point(segments, remaining, 0.)]
-            for segment in segments:
-                if segment.walked + segment.length > at + 1e-8:
-                    suffix.append(tuple(p+d for p,d in zip(segment.start, segment.delta)))
-            end = next((i for i in range(2, len(suffix)+1) if not math.isfinite(
-                local_path.route_velocity_change(suffix[:i], *travel_limits, previous))), len(suffix)+1)
-            can_translate = end > 2
-            if can_translate:
-                points = executable_prefix = tuple(suffix[:end-1])
-                routes = references = (points,)
-        else:
-            can_translate = False
-    motion_costs = tuple(local_path.route_motion_costs(ref, *travel_limits, previous) for ref in routes)
+        executable_prefix = _rolling_prefix(points, travel_limits, previous)
+        can_translate = bool(executable_prefix)
+        if can_translate:
+            points = executable_prefix
+            routes = references = (points,)
+    motion_costs = tuple(local_path.route_motion_costs(ref, *topology_limits, previous) for ref in routes)
+    turn_then_drive = tuple(topology_limits != travel_limits and math.isfinite(min(cost))
+                            and not math.isfinite(local_path.route_velocity_change(ref, *travel_limits, previous))
+                            for ref, cost in zip(routes, motion_costs))
+    # A short steering hint can extrapolate only on an explicitly requested
+    # direct approach with independent physical standoff protection.
+    has_standoff = ((target is not None and stop_distance > 0.) or
+                    (measured_target is not None and (measured_standoff_m or 0.) > 0.))
+    finite_route = not (goal_approach and has_standoff and len(routes) == 1 and not guidance and not follow_published)
     route_costs = tuple((.25*(1.-1./(1.+min(costs))) if len(routes)>1 else 0.)
                         if math.isfinite(min(costs)) else math.inf for costs in motion_costs)
     nominal = min(max(x_speed, y_speed), .35)
@@ -879,31 +896,46 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             diag["physical_evaluations"] += 1
         return check
 
-    # Score each physical packet against its own finite wire dependency. Some
-    # ordinary callers also use a reference as an unbounded steering hint;
-    # those may extrapolate only when no clearance preference is carried.
-    finite_segments = tuple(_route_segments(ref) for ref in routes)
-    finite_rooms = tuple(remaining_route_length(ref, segments=segments) - route_error
-                         for ref, segments in zip(routes, finite_segments))
+    # Check the finite endpoint and progress on each actual reference before
+    # its scoring polyline is extended to the common lookahead.
+    def finite_reference(ref):
+        segments = _route_segments(ref)
+        return ref, segments, remaining_route_length(ref, segments=segments) - route_error
+
+    whole = tuple(finite_reference(ref) for ref in routes)
+    # A translating packet cannot pass a corner that requires a standing
+    # turn. A standing packet is checked against the original finite route.
+    rolling = tuple(finite_reference(_rolling_prefix(ref, travel_limits, previous)) if required else full
+                    for ref, required, full in zip(routes, turn_then_drive, whole))
     finite_checks = {}
 
-    def fits_reference(prediction, index):
+    def reference_rejection(prediction, index):
         identity = prediction.command, index
         if identity not in finite_checks:
-            finite_checks[identity] = (prediction.travel_bound_m <= finite_rooms[index]
-                                       and recovery_progress(routes[index], prediction, footprint.half_width,
-                                                             segments=finite_segments[index]) is not None)
+            ref, segments, room = (rolling if any(prediction.command[:2]) else whole)[index]
+            if not ref:
+                reason = "unreachable_reference"
+            elif prediction.travel_bound_m > room:
+                reason = "insufficient_room"
+            elif recovery_progress(ref, prediction, footprint.half_width, segments=segments) is None:
+                reason = "insufficient_progress"
+            else:
+                reason = None
+            finite_checks[identity] = reason
         return finite_checks[identity]
 
     def record(choice):
         if choice is not None:
             profile = profiles.get(choice.command)
             if profile is not None:
-                # Preserve a clearance-ranked ordinary packet across publisher feedback.
-                # In an open lane live curvature tracking remains free to adjust the heading.
-                preserve = (not follow_published and separating_by_ref[choice.reference_index] is not None
-                            or any(other.cost > profile.cost + 1e-8 for other in profiles.values()))
-                choice = replace(choice, executable_prefix=executable_prefix, preserve_clearance_command=preserve)
+                index = choice.reference_index
+                # Keep exact clearance-sensitive actions local to their own
+                # stopped sweep; pruning a different command cannot affect them.
+                preserve = finite_route and (turn_then_drive[index] or separating_by_ref[index] is not None
+                                             or choice.check.min_clearance_m < PREFERRED_CLEARANCE_M
+                                             or 1e-8 < profile.cost < 1.-1e-8)
+                ref, _, _ = (rolling if any(choice.command[:2]) else whole)[index]
+                choice = replace(choice, executable_prefix=ref if finite_route else (), preserve_clearance_command=preserve)
                 diag["clearance_profile"] = dict(minimum_m=profile.minimum, exit_m=profile.exit,
                                                  low_length_m=profile.low_distance, low_time_s=profile.low_extent,
                                                  mean_shortfall=profile.exposure,
@@ -912,7 +944,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
 
     def interpolate(choice, room=math.inf):
         if (not (transition_slot or entry_slot) or choice is None or not any(choice.command[:2]) or budget.expired()
-                or not fits_reference(choice.trace, choice.reference_index)):
+                or finite_route and reference_rejection(choice.trace, choice.reference_index) is not None):
             return choice
         vx, vy, wz = choice.command
         delta = wz - previous[2]
@@ -941,7 +973,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             return choice
         prediction = prediction_for(command, True)
         if (prediction is None or prediction.travel_bound_m > room
-                or not fits_reference(prediction, choice.reference_index)):
+                or finite_route and reference_rejection(prediction, choice.reference_index) is not None):
             return choice
         reference = points if follow_published else references[choice.reference_index]
         components, progress, _ = score_candidate(
@@ -1070,7 +1102,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                     continue
             start = _project_to_route(prediction.body_poses[0][:2], points, segments)[0]
             progress = _project_to_route(prediction.body_poses[prediction.moving_count - 1][:2], points, segments)[0] - start
-            if progress <= 0. or not fits_reference(prediction, 0):
+            if progress <= 0. or reference_rejection(prediction, 0) is not None:
                 continue
             components = CandidateScore(0., -progress, _obstacle_score(check, profile_for(prediction, check)), 0., 0., 0.)
             diag["admissible_candidates"] += 1
@@ -1252,7 +1284,6 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     bounded = candidate_budget is not None
     entries = []
     first_checked = None
-    steering_hints = []
     straight_check = None
     # Reserve a physical representative for each materially different requested heading.
     # Identical shaped twists share one check, but scoring one twist on every reference
@@ -1314,7 +1345,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 # finite reference. Do not give an impossible competing
                 # topology the benefit of the clearance of its entire bend.
                 if (len(routes) > 1 or guidance or any(cmd[:2]) and any(
-                        _project_to_route(pose[:2], points, finite_segments[index])[1] > local_path.RESOLUTION
+                        _project_to_route(pose[:2], points, whole[index][1])[1] > local_path.RESOLUTION
                         for pose in prediction.body_poses)):
                     rejection = "unreachable_reference"
                     continue
@@ -1323,11 +1354,11 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 progress_scale=progress_scale, target=target, segments=segments_by_reference[index],
                 initial_position=initial_positions[index], guidance=guidance)
             if components is not None:
-                if separating_by_ref[index] is not None:
-                    if not fits_reference(prediction, index):
-                        rejection = ("insufficient_room" if prediction.travel_bound_m > finite_rooms[index]
-                                     else "insufficient_progress")
+                if finite_route:
+                    rejection = reference_rejection(prediction, index)
+                    if rejection is not None:
                         continue
+                if separating_by_ref[index] is not None:
                     components = replace(components, path=.25*components.path, smooth=.2*components.smooth)
                 components = replace(components, route_change=route_costs[index] if math.isfinite(route_costs[index]) else 0.,
                                      route_clearance=clearance_costs[index] if math.isfinite(clearance_costs[index]) else 0.)
@@ -1368,8 +1399,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                             scores_by_reference=scores_by_reference, reason=None)
                 report_directions()
                 return record(interpolate(choice))
-            if (not retaining_speed and fits_reference(prediction, index)
-                    and (first_checked is None or choice.score < first_checked.score)):
+            if not retaining_speed and (first_checked is None or choice.score < first_checked.score):
                 first_checked = choice
         if retaining_speed:
             continue  # Ordinary detour ranking only admits speeds inside its cap.
@@ -1422,12 +1452,6 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             # Follow an admissible forward arc on the route before falling back
             # to a stationary heading change.
             key = (guidance and not any(cmd[:2]), components.total, routes[index], cmd)
-            if not fits_reference(prediction, index):
-                # This pair can only serve as an ordinary steering hint. It
-                # cannot bound or displace a finite clearance-selected packet.
-                steering_hints.append((key, Choice(cmd, poses[:prediction.moving_count], components.total, progress,
-                                            check.min_clearance_m, prediction, check, components, index)))
-                continue
             if (cmd == previous and cmd[0] > 0. and (cmd[1] or cmd[2]) and obstacle == 0.
                     and (retained is None or components.total < retained.score)):
                 retained = Choice(cmd, poses[:prediction.moving_count], components.total, progress,
@@ -1436,12 +1460,6 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 best_key = key
                 best = Choice(cmd, poses[:prediction.moving_count], components.total, progress,
                               check.min_clearance_m, prediction, check, components, index)
-    if steering_hints:
-        highest_clearance_cost = max(profile.cost for profile in profiles.values())
-        for key, hint in steering_hints:
-            if (profiles[hint.command].cost + 1e-8 >= highest_clearance_cost
-                    and (best_key is None or key < best_key)):
-                best_key, best = key, hint
     if (retained is not None and best is not None and retained.reference_index == best.reference_index
             and math.dist(retained.trajectory[-1][:2], best.trajectory[-1][:2])
                 + half_width * abs(retained.trajectory[-1][2] - best.trajectory[-1][2]) <= local_path.RESOLUTION / 2

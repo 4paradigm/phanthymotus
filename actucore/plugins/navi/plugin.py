@@ -3054,8 +3054,9 @@ class NaviPlugin:
                            geometry, (motion_guard.measured, motion_guard.previous, motion_guard.trace.command),
                            reference=policy_mod.dwa_pose_reference(scan, odom))
                 boundary = None
-                if motion_guard.recovery_points:
-                    available = dwa.remaining_route_length(motion_guard.recovery_points) - motion_guard.route_error
+                points = motion_guard.finite_points or motion_guard.recovery_points
+                if points:
+                    available = dwa.remaining_route_length(points) - motion_guard.route_error
                     boundary = motion.TravelBudget(available)
                 evidence = self._sweep_evidence(motion_guard, decision.values, depth, geometry, view, boundary)
             except policy_mod.DwaFrameMismatch:
@@ -3872,11 +3873,10 @@ class NaviPlugin:
             admission = min(admission, hold)
         else:
             hold = policy_mod.dwa_hold(config, admission)
-        recovery_points = check.planning_guard.recovery_points if check.planning_guard is not None else ()
-        if recovery_points:
-            corner_route = recovery_points
-        if corner_route is not None:
-            planned = check.planning_guard
+        planned = check.planning_guard
+        recovery_points = planned.recovery_points if planned is not None else ()
+        finite_points = planned.finite_points if planned is not None else ()
+        if corner_route is not None or finite_points or recovery_points:
             if planned.pose is None or current is None or current.stamp_ms < planned.pose.stamp_ms:
                 return reject("no_feedback")
             try:
@@ -3885,12 +3885,21 @@ class NaviPlugin:
                     reference=policy_mod.dwa_pose_reference(sources, odom))
             except policy_mod.DwaFrameMismatch:
                 return reject("geometry_mismatch")
-            registered_points = transform.points(corner_route)
-            room = (dwa.remaining_route_length(registered_points) - planned.route_error
-                    - transform.error(math.hypot(*corner_route[-1])))
+            # A later corner may shorten the planner's finite path. Apply
+            # every independently applicable bound to the same stopped trace.
+            room = route_room if route_room is not None else math.inf
+            references = (corner_route, finite_points, recovery_points)
+            for index, ref in enumerate(references):
+                if ref is None or not len(ref) or any(ref is other for other in references[:index]):
+                    continue
+                registered = transform.points(ref)
+                room = min(room, dwa.remaining_route_length(registered) - planned.route_error
+                           - transform.error(math.hypot(*ref[-1])))
+                if ref is recovery_points:
+                    registered_points = registered
             if room <= 0.:
                 return reject("insufficient_room")
-            boundary = motion.TravelBudget(min(room, route_room) if route_room is not None else room)
+            boundary = motion.TravelBudget(room)
         prediction = motion.predict_motion(measured, previous, command, hold_s=hold,
                                            latency_s=admission, geometry=geometry, mode=guard.footprint.mode,
                                            acceleration=config.motion_acceleration, braking=config.motion_braking)
@@ -3928,7 +3937,11 @@ class NaviPlugin:
         new_front = live_point is not None or (
             guard.association is None and target_revision[1] != check.target_revision[1])
         translating = any(command[:2]) or any(measured[:2]) or any(previous[:2])
-        if checking_route or (translating and (memory_first_send or new_front)):
+        if guard.approach_standoff_m and translating:
+            if front_constraint is None:
+                return reject("target_range_unavailable")
+            result = dwa.check_measured_standoff(prediction, result, front_constraint, guard.approach_standoff_m)
+        if checking_route or recovery_points or (translating and (memory_first_send or new_front)):
             result = dwa.check_measured_standoff(prediction, result, front_constraint, config.stop_distance_m)
         if translating and anchor_changed and goal is not None:
             old_anchor, new_anchor = check.target_revision[0], target_revision[0]

@@ -401,7 +401,10 @@ def test_candidate_rejections_preserve_the_actual_constraint(monkeypatch, reason
     trace = state.dwa_trace
     assert trace["sampled_candidates"] > 0 and trace["admissible_candidates"] == 0
     assert trace["rejected"][reason] > 0
-    assert set(trace["rejected"]) <= {reason, "outside_grid", "off_route", "insufficient_progress"}
+    # Its short finite reference also excludes faster packets before their
+    # physical guard. The slow candidates must still report the actual veto.
+    assert trace["rejected"]["insufficient_room"] > 0
+    assert set(trace["rejected"]) <= {reason, "insufficient_room", "outside_grid", "off_route", "insufficient_progress"}
     assert sum(trace["rejected"].values()) == trace["sampled_candidates"]
 
 

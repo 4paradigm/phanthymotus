@@ -1034,6 +1034,8 @@ class DwaMotionGuard(DwaMotionInputs):
     cached_goal_standoff_m: float = 0.
     recovery_points: tuple = ()
     repair_constraint: tuple | None = None
+    finite_points: tuple = ()
+    approach_standoff_m: float = 0.
 
 
 @dataclass(frozen=True)
@@ -4463,6 +4465,9 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         measured = inputs.measured_target
         spacing = config.stop_distance_m
         preferred_spacing = spacing + config.stop_tolerance_m
+    goal_approach = branch == "direct" and not follow_published and target is not None
+    if goal_approach and measured is None:
+        cached_goal_standoff = config.stop_distance_m
     known, survey_view = _clearance_survey(scan, config, geometry, state.dwa_odom, inputs.checked_ms, inputs.pose,
                                           inputs.measured, inputs.previous)
     faces = () if survey_view is None else (survey_view.squares(scan.views[-1][3]),)
@@ -4483,7 +4488,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         candidate_commands=candidate_commands, command_step=config.command_step, validate_candidate=visible if shadow is not None or side_constraint is not None else None,
         diagnostics=diagnostics, alternate_routes=tuple(ref.points for ref in alternates),
         candidate_budget=state.dwa_budget, motion_frame=(scan.motion_frame, inputs.pose), guidance=guidance,
-        follow_published=follow_published, route_error=route_error,
+        follow_published=follow_published, route_error=route_error, goal_approach=goal_approach,
         steering_horizon=config.dwa_horizon_s if camera_detour else None,
         lateral_step=config.lateral_step,
         handoff_yaw_step=state.dwa_handoff_yaw_step if not visual else 0.,
@@ -4507,14 +4512,16 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
                 return unavailable("initial_remembered_overlap")
         return unavailable(diagnostics["reason"])
     selected_ref = routes[proposed.reference_index]
-    guarded_points = proposed.executable_prefix
-    if not guarded_points and (proposed.route_recovery or proposed.preserve_clearance_command or side_constraint is not None):
-        guarded_points = selected_ref.points
+    finite_points = proposed.executable_prefix
+    check_progress = (proposed.route_recovery or proposed.preserve_clearance_command or side_constraint is not None
+                      or finite_points and finite_points != selected_ref.points)
+    guarded_points = (finite_points or selected_ref.points) if check_progress else ()
     guard = DwaMotionGuard(**vars(inputs), trace=proposed.trace, check=proposed.check,
                            visibility_required=shadow is not None,
                            probe_region=state.tracker.track.image_region if visual else None,
-                           corner_only=corner_only, route_error=route_error if selected_ref.corridor_corner or guarded_points else 0.,
-                           recovery_points=guarded_points,
+                           corner_only=corner_only, route_error=route_error if selected_ref.corridor_corner or finite_points else 0.,
+                           recovery_points=guarded_points, finite_points=finite_points,
+                           approach_standoff_m=spacing if goal_approach and measured is not None else 0.,
                            repair_constraint=side_constraint,
                            cached_goal_standoff_m=cached_goal_standoff)
     return DwaProposal(proposed, selected_ref, branch, guard)
@@ -5071,7 +5078,7 @@ def _route_travel_limits(config):
     (floor_x, forward), (floor_y, right) = _local_velocity_limits(config, 1.)
     _, (_, left) = _local_velocity_limits(config, -1.)
     limits = (0., forward), (-right, left), (-_scan_yaw_rate(config, 1.), _scan_yaw_rate(config, -1.))
-    return local_path.executable_limits(limits, (floor_x, floor_y, config.floor_wz_moving))
+    return local_path.executable_limits(limits, (floor_x, floor_y, min(config.floor_wz, config.floor_wz_moving)))
 
 
 def _route_rank(plan, target, config, previous, cells):
