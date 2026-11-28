@@ -228,6 +228,7 @@ class Config:
     # wider than any door.
     half_fov_rad: float = 0.888
     depth_intrinsics: HorizontalIntrinsics | None = None
+    detector_size: tuple[int, int] | None = None
     # Sidestep while approaching, and to get out from in front of an obstacle.
     # Turn it off for a base with no lateral degree of freedom — the descriptor
     # pinning vy to zero does that on its own, but this says so in one place.
@@ -1419,25 +1420,70 @@ def _bearing(obj) -> float:
     return float(position[0]) if position else 0.0
 
 
+@dataclass(frozen=True)
+class TargetMeasurement:
+    bearing: float
+    point: np.ndarray | None = None   # horizontal forward/left from the lens
+    optical_z: float | None = None
+    surface: np.ndarray | None = None
+    surface_z: float | None = None
+
+    @property
+    def range_m(self):
+        return math.hypot(*self.point) if self.point is not None else None
+
+
 def target_distance(obj, depth, config: Config) -> float | None:
-    return _target_measurement(obj, depth, config)[0]
+    """Horizontal target distance, or the available uncalibrated range estimate."""
+    return _target_measurement(obj, depth, config).range_m
 
 
-def _target_measurement(obj, depth, config):
-    """Sample the steering range and the independent physical standoff point together."""
-    if depth is None:
-        return None, None
+def _target_measurement(obj, depth, config, *, person=False):
     from . import depth as depth_mod
+    from .track import point_of
 
-    if depth.get("map") is not None:
-        bbox = obj.get("bbox_norm")
-        if bbox and config.depth_intrinsics is not None and (obj.get("name") or "").lower() == "person":
-            return depth_mod.person_box_measurement(depth["map"], bbox, config.depth_intrinsics, depth.get("ground"))
-        if bbox:
-            return depth_mod.sample_box(depth["map"], bbox), None
-        return depth_mod.sample_point(depth["map"], obj.get("position") or [0, 0]), None
-    # Summary-only evidence can constrain motion but cannot confirm the target range.
-    return (depth.get("bands") or {}).get(_band_of(_bearing(obj))), None
+    image = (depth or {}).get("map")
+    geometry = config.scan_geometry or config.local_geometry
+    horizontal = (geometry.horizontal if geometry is not None else None) or config.depth_intrinsics
+    position = obj.get("position") or (0., 0.)
+    x, y = position
+    box = obj.get("bbox_norm")
+    bearing = x * config.half_fov_rad
+    if horizontal is not None:
+        # VOP offsets use source pixel indices relative to (width/2,height/2).
+        # Map the source pixel centre once; depth-map sample indices already
+        # use the destination convention.
+        width, height = config.detector_size or (
+            horizontal.width, geometry.vertical[0] if geometry is not None and geometry.vertical is not None else
+            (image.shape[0] if image is not None else 1))
+        h, w = image.shape if image is not None else (height, width)
+        u = (x + 1) * w / 2 + (.5 * w / width - .5)
+        v = (y + 1) * h / 2 + (.5 * h / height - .5)
+        projection = local_path.target_projection(geometry, horizontal, (h, w))
+        direction = projection.point(u, v, 1.)
+        bearing = math.atan2(-direction[1], direction[0])
+        if image is not None:
+            if box:
+                sample, front = depth_mod.target_samples(
+                    image, box, (u, v), projection, depth.get("ground"),
+                    person=person or (obj.get("name") or "").lower() == "person")
+            else:
+                # Without a box the steering estimator uses the window percentile
+                # on the detector-centre ray; it supplies no coherent front.
+                z = depth_mod.sample_point(image, position)
+                sample, front = (None if z is None else (u, v, z)), None
+            if sample is None:
+                return TargetMeasurement(bearing)
+            point = np.array(projection.point(*sample))
+            surface = np.array(projection.point(*front)) if front is not None else None
+            return TargetMeasurement(math.atan2(-point[1], point[0]), point, sample[2],
+                                     surface, front[2] if front is not None else None)
+    if image is not None:
+        # Legacy uncalibrated estimate: the depth statistic approximates range.
+        estimate = depth_mod.sample_box(image, box) if box else depth_mod.sample_point(image, position)
+    else:
+        estimate = ((depth or {}).get("bands") or {}).get(_band_of(x))
+    return TargetMeasurement(bearing, point_of(estimate, bearing) if estimate is not None else None)
 
 
 def _band_of(bearing: float) -> str:
@@ -1886,7 +1932,7 @@ def _parking_alignment(depth, config, state, odom, distance, bearing, measured, 
             else:
                 angle = bearing * config.half_fov_rad
                 point = parking_range * math.cos(angle), parking_range * math.sin(angle)
-            target = local_path.target_in_grid(geometry, *point)
+            target = local_path.horizontal_target_in_grid(geometry, *point)
             if not _check_dwa_turn(depth, config, state, geometry, target, "parking", (0., 0., yaw)):
                 track = state.tracker.track
                 if track is not None and state.dwa_trace.get("fallback_reason") == "target_standoff":
@@ -1967,7 +2013,7 @@ def _observation_command(scan, geometry, config, state, odom, dt, control_period
     (floor, limit), _ = _local_velocity_limits(config, 1.)
     check_motion = None
     if config.local_controller == "dwa" and not scan.command_only:
-        target = local_path.target_in_grid(geometry, anchor.x, -anchor.y) if anchor is not None else None
+        target = local_path.horizontal_target_in_grid(geometry, anchor.x, -anchor.y) if anchor is not None else None
         check_motion = partial(_check_dwa_turn, depth, config, state, geometry, target, "observation")
 
     return scan.command(geometry, config.half_width_m, max(yaw_limits), config.watchdog_ms,
@@ -2364,7 +2410,8 @@ def _decide(detections, depth, odom, config: Config, state: State,
                     x0, y0, x1, y1 = track.front_box
                     top = (x0, y0, x1, y0 + (y1 - y0) / 4)
                     if (box_median_agrees(depth["map"], top, anchor.x, 3 * config.range_std_m)
-                            and not box_median_agrees(depth["map"], top, measured, config.range_std_m)):
+                            and track.measured_point is not None and track.measured_point.optical_z is not None
+                            and not box_median_agrees(depth["map"], top, track.measured_point.optical_z, config.range_std_m)):
                         return Decision(_twist(0., 0., 0.), AVOIDING, "近距测量与保留目标位置不一致，停车等待复测",
                                         distance_m=measured, target_pending=True)
                 state.committed_route = state.published_dwa_route = published = None
@@ -2706,7 +2753,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         hold = dwa_hold(config, state.dwa_admission_ms / 1000)
         reach = approach_speed * hold + approach_speed ** 2 / (2 * config.motion_braking[0])
         if distance <= config.arrival_distance_m + reach:
-            target = local_path.target_in_grid(geometry, distance * math.cos(bearing_rad),
+            target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing_rad),
                                                distance * math.sin(bearing_rad))
             route = Detour(None, ((0., 0.), target), geometry)
             approach = _dwa_detour(depth, config, state, route, distance, bearing_rad, branch="direct",
@@ -2725,7 +2772,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
             and scan.views and scan.matches_route_view(depth)):
         # A lateral prefix fixes the heading. Check a turn towards the visible
         # person before committing to another sideways step.
-        target = local_path.target_in_grid(geometry, distance * math.cos(bearing_rad), distance * math.sin(bearing_rad))
+        target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing_rad), distance * math.sin(bearing_rad))
         limit = _scan_yaw_rate(config, 1. if tracking_wz < 0. else -1.)
         yaw = _lift(tracking_wz, config.floor_wz, limit) if limit >= config.floor_wz else 0.
         if yaw and _check_dwa_turn(depth, config, state, geometry, target, "align", (0., 0., yaw)):
@@ -3853,7 +3900,7 @@ def dwa_measured_target(track, geometry, now_ms, depth_age_ms, registration, *, 
         point = min((surface, track.front_fix), key=lambda p: math.hypot(*p))
         frame, stamp, pose = track.frame, track_ms, None
     point = (frame.grid_point(point, geometry) if frame is not None else
-             local_path.target_in_grid(geometry, point[0], -point[1]))
+             local_path.horizontal_target_in_grid(geometry, point[0], -point[1]))
     view = registration(stamp, pose)
     return tuple(view.points(point)), view.error(math.hypot(*point))
 
@@ -4047,9 +4094,11 @@ def _visual_approach(depth, config, state, geometry, track, feedback, objects_ms
             and any((tuple(obj.get("position") or ()), tuple(obj.get("bbox_norm") or ())) == region
                     for obj in target_objects(detections, state.target, config))):
         return hold
-    bearing = float(region[0][0]) * config.half_fov_rad if region[0] else 0.
+    bearing = _target_measurement(dict(position=region[0]), None, config).bearing
     lookahead = config.approach_check_distance_m
-    point = local_path.target_in_grid(geometry, lookahead * math.cos(bearing), lookahead * math.sin(bearing))
+    project = (local_path.horizontal_target_in_grid if geometry.horizontal is not None
+               else local_path.target_in_grid)
+    point = project(geometry, lookahead * math.cos(bearing), lookahead * math.sin(bearing))
     route = Detour(None, ((0., 0.), point), geometry)
     side = math.copysign(1., bearing)
     heading = -_clamp(bearing, _scan_yaw_rate(config, side))
@@ -4129,7 +4178,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         return unavailable("search_deadline")
     target = None
     if not (visual or corner_only or target_missing):
-        target = local_path.target_in_grid(geometry, target_distance * math.cos(target_bearing),
+        target = local_path.horizontal_target_in_grid(geometry, target_distance * math.cos(target_bearing),
                                           target_distance * math.sin(target_bearing))
     (floor_x, limit_x), _ = _local_velocity_limits(config, 1.)
     floor_y, left_vy = _local_velocity_limits(config, -1.)[1]
@@ -4439,7 +4488,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
             # Continue forward through the same opening. Ground observations
             # may start beyond the nearby blind area of the front camera.
             exit_forward = left_f - left_r * (right_f - left_f) / (right_r - left_r)
-            target_f, _ = local_path.target_in_grid(
+            target_f, _ = local_path.horizontal_target_in_grid(
                 geometry, distance * math.cos(bearing), distance * math.sin(bearing))
             target_room = target_f - config.stop_distance_m
             _, max_vx = _local_velocity_limits(config, 1.)[0]
@@ -4524,7 +4573,7 @@ def _route_travel_limits(config):
 
 def _route_rank(plan, target, config, previous, cells):
     change = local_path.route_velocity_change(plan.points, *_route_travel_limits(config), previous)
-    residual = math.dist(plan.points[-1], local_path.target_in_grid(plan.geometry, *target))
+    residual = math.dist(plan.points[-1], local_path.horizontal_target_in_grid(plan.geometry, *target))
     clearance = local_path.route_clearance_cost(plan.points, cells, plan.geometry, _keepout_m(config))
     return change + clearance, max(0., residual - config.stop_distance_m)
 
@@ -4562,14 +4611,14 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
         observation["scan_revision"] = scan.near_revision
     if not scan.receipt_only:
         observation.update(scan_grid=grid, scan_revision=scan.poses[-1][0])
-    target, optical_target = None, None
+    target, horizontal_target = None, None
     if target_distance is not None and target_bearing is not None:
         forward = target_distance * math.cos(target_bearing)
         right = target_distance * math.sin(target_bearing)
         observation["stop_target"] = (
             forward, right, config.stop_distance_m, config.stop_tolerance_m)
-        optical_target = (forward, right)
-        target = local_path.target_in_grid(geometry, forward, right)
+        horizontal_target = (forward, right)
+        target = local_path.horizontal_target_in_grid(geometry, forward, right)
     keep = _keepout_m(config)
     # Prefer an A* passing lane with enough room for the turn to settle.
     # A tight passage may still have a feasible shorter leg at the normal width.
@@ -4660,9 +4709,9 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                 yield plan
 
     def candidates():
-        cells = local_path.occupied_squares(occupied) if closest and optical_target is not None else None
-        plans = (sorted(routes(), key=lambda plan: _route_rank(plan, optical_target, config, state.commanded, cells))
-                 if closest and optical_target is not None else routes())
+        cells = local_path.occupied_squares(occupied) if closest and horizontal_target is not None else None
+        plans = (sorted(routes(), key=lambda plan: _route_rank(plan, horizontal_target, config, state.commanded, cells))
+                 if closest and horizontal_target is not None else routes())
         for plan in plans:
             yield plan, True, "reachable_prefix" if plan.reachable_prefix else "route"
         if rolling is None and not config.use_lateral and not scan.command_only and scan.near_hits is not None:
@@ -4804,7 +4853,7 @@ def _dwa_route_motion(depth, config, state, geometry, ahead, distance, bearing, 
     if not seeds:
         return None
     if ahead is None:
-        points = ((0., 0.), local_path.target_in_grid(geometry, forward, distance * math.sin(bearing)))
+        points = ((0., 0.), local_path.horizontal_target_in_grid(geometry, forward, distance * math.sin(bearing)))
         references = (Detour(None, points, geometry),)
     else:
         references = _prefix_references(geometry, seeds, dwa_hold(config, state.dwa_admission_ms / 1000))
@@ -4928,7 +4977,7 @@ def _target_corridor_clear(depth, config, scan, distance, bearing, velocities=No
     free, occupied = scan.grid()
     if not (free.any() or occupied.any()):
         return False
-    forward, right = local_path.target_in_grid(
+    forward, right = local_path.horizontal_target_in_grid(
         geometry, distance * math.cos(bearing), distance * math.sin(bearing))
     if (forward <= 0. or _target_path_obstacle(
             occupied, geometry, config, (forward, right), config.stop_distance_m) is not None):
@@ -5075,7 +5124,7 @@ def _preview_corridor_corner(depth, config, state, geometry, distance, bearing):
     if (distance <= config.arrival_distance_m or not scan.current_frame or not scan.matches_route_view(depth)):
         return None
     grid = scan.observed_grid()
-    target = local_path.target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
+    target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
     if _target_path_obstacle(grid[1], geometry, config, target, config.stop_distance_m) is None:
         return None
     route = local_path.corridor_corner_route(grid, geometry, _keepout_m(config), target)
@@ -5106,7 +5155,7 @@ def _camera_detour(depth, config, state, geometry, vx, distance, bearing, *,
             or not scan.matches_route_view(depth)):
         return None
     target = (None if corner_only else
-              local_path.target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing)))
+              local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing)))
     if target is not None and target[0] <= 0.:
         return None
     grid = scan.observed_grid()
@@ -5213,7 +5262,7 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
     if (config.local_controller == "dwa" and may_scan and geometry is not None and scan is not None
             and not scan.has_result and not scan.attempted and target_distance is not None
             and target_bearing is not None and scan.views and scan.matches_route_view(depth)):
-        target = local_path.target_in_grid(geometry, target_distance * math.cos(target_bearing),
+        target = local_path.horizontal_target_in_grid(geometry, target_distance * math.cos(target_bearing),
                                            target_distance * math.sin(target_bearing))
         free, occupied = scan.grid(include_near=False)
         if target[0] > 0. and (occupied.any() or ((current_target_observed(state) or last_seen_range) and free.any())):
@@ -5264,7 +5313,7 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
         current_geometry = (geometry if state.use_body_mount or leg.geometry is geometry
                             else config.local_geometry)
         goal = (None if target_distance is None or target_bearing is None or current_geometry is None
-                else PathLeg.world_point(scan.pose, local_path.target_in_grid(
+                else PathLeg.world_point(scan.pose, local_path.horizontal_target_in_grid(
                     current_geometry, target_distance * math.cos(target_bearing),
                     target_distance * math.sin(target_bearing))))
         brake_horizon = (config.watchdog_ms + 50) / 1000
@@ -5680,7 +5729,7 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
                 and local_route is not None and len(local_route.points) > 1
                 and target_distance is not None and target_bearing is not None):
             leg_geometry = local_route.geometry
-            goal = PathLeg.world_point(scan.pose, local_path.target_in_grid(
+            goal = PathLeg.world_point(scan.pose, local_path.horizontal_target_in_grid(
                 leg_geometry, target_distance * math.cos(target_bearing),
                 target_distance * math.sin(target_bearing)))
             state.detour_leg = state.executing_leg = PathLeg(

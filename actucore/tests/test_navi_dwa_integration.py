@@ -847,7 +847,7 @@ def test_visible_same_track_updates_range_but_only_clear_route_releases_goal(bod
         frame = dict(depth, map=image, control_ms=stamp, capture_ms=stamp, frame_id=stamp, source_frame_id=stamp)
         policy.step(detections=payload, depth=frame, odom=odom, config=config, state=state, dt=.1)
         assert state.tracker.track.accepted_detection
-        assert anchor.verified_range_m == pytest.approx(4.9)
+        assert anchor.verified_range_m == pytest.approx(4.9 * math.hypot(1., .02 * i * 320 / 420))
         assert state.goal_anchor is anchor
         c, s = math.cos(heading), math.sin(heading)
         assert (wx + c * (anchor.x + offset) - s * anchor.y,

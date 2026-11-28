@@ -243,8 +243,12 @@ def test_far_anchored_target_keeps_direct_control_when_the_corridor_clears(monke
     image[210:360, left:left + 135] = 1.4
     ground[210:360, left:left + 135] = False
     depth = dict(depth, map=image, ground=ground)
+    # Keep the original 5 m target and physical bearing on the calibrated ray.
+    angle = .34 * config.half_fov_rad
+    u = 320 + 420 * np.tan(angle)
+    image[60:132, int(u) - 34:int(u) + 35] = 5 * np.cos(angle)
     objects = {"timestamp": 1., "objects": [
-        {"name": "person", "position": [.34, -.6], "confidence": .95}]}
+        {"name": "person", "position": [(u - 320) / 320, -.6], "confidence": .95}]}
     for stamp in (700, 800, 900):
         state.tracker.step(detections=dict(objects, timestamp=stamp / 1000),
                            depth=dict(depth, frame_id=stamp, capture_ms=stamp, source_frame_id=stamp),
@@ -258,7 +262,7 @@ def test_far_anchored_target_keeps_direct_control_when_the_corridor_clears(monke
     assert card._stage_command(card.next_command(), card._output_epoch)
     packet, = packets
     decision = card._last_decision
-    assert decision.distance_m == pytest.approx(5.)
+    assert decision.distance_m == pytest.approx(5., abs=.0006)
     if blocking:
         assert state.dwa_trace["branch"] == "reachable_prefix" and state.dwa_selected
         assert packet["values"][0] > 0

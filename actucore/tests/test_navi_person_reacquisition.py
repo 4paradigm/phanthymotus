@@ -277,7 +277,8 @@ def test_near_depth_does_not_release_committed_person_route_with_far_upper_suppo
     next_packet = card.next_command()
 
     assert state.tracker.track is track
-    assert track.measured_range_m == pytest.approx(.744)
+    # The nearest pixel supporting the mixed crop percentile is at u=312.
+    assert track.measured_range_m == pytest.approx(.744 * np.hypot(1., 8 / 420 if mixed else 0.))
     assert next_packet["values"][:2] == [0., 0.]
     if mixed:
         assert next_packet["values"] == [0.] * 6

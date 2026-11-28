@@ -125,9 +125,11 @@ class ObservationFrame:
         if geometry is None:
             return None
         mount = geometry.base_from_optical
-        axes = ((mount[0, 2], -mount[0, 0]), (mount[1, 2], -mount[1, 0]))
+        axes = geometry.heading_axes
+        if axes is None:
+            return None
         front_offset = geometry.lens_front_offset
-        return cls(axes, (mount[0, 3] + front_offset, mount[1, 3]))
+        return cls(tuple(map(tuple, axes)), (mount[0, 3] + front_offset, mount[1, 3]))
 
     def grid_point(self, point, geometry):
         """Project a point in this retained camera frame into the body's grid."""
@@ -138,7 +140,7 @@ class ObservationFrame:
 
 @dataclass(frozen=True)
 class MeasuredPoint:
-    """Last real range point, kept in its original optical frame for standoff."""
+    """Last horizontal range point retained in its original camera heading frame."""
 
     point: tuple[float, float]
     frame: ObservationFrame | None
@@ -147,6 +149,7 @@ class MeasuredPoint:
     standoff_point: tuple[float, float] | None = None
     box: tuple | None = None
     received_ms: int | None = None
+    optical_z: float | None = None
 
     @property
     def observation_ms(self):
@@ -236,12 +239,12 @@ class Track:
     image_region: tuple | None = None
     frame: ObservationFrame | None = None
 
-    def record_range(self, range_m, point, depth, *, standoff_point=None):
+    def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None):
         self.measured_range_m = range_m
         self.measured_point = MeasuredPoint(
             tuple(point), self.frame, depth.get("capture_ms") or depth.get("frame_id") or depth.get("control_ms"),
             depth.get("obstacle_capture_pose"), standoff_point, self.front_box,
-            depth.get("frame_id") if depth.get("receipt_timed") else None)
+            depth.get("frame_id") if depth.get("receipt_timed") else None, optical_z)
 
     def snapshot(self, reference_ms):
         return AssociationSnapshot(
@@ -331,13 +334,11 @@ def observation_transform(ego_motion, frame, previous):
     previous = previous or frame
     axes = np.asarray(frame.axes)
     old_axes = np.asarray(previous.axes)
-    inverse = np.linalg.pinv(axes)
     # p_new = A_new^-1 [R (A_old p_old + origin_old - d) - origin_new].
     # Express the pivot displacement in the original image axes so stationary
     # track points, front references, and the Kalman control share one transform.
-    linear = np.eye(2) + inverse @ (rotation @ old_axes - axes)
-    old_inverse = inverse if frame.axes == previous.axes else np.linalg.pinv(old_axes)
-    translation = old_inverse @ (delta + rotation.T @ frame.origin - previous.origin)
+    linear = axes.T @ rotation @ old_axes
+    translation = old_axes.T @ (delta + rotation.T @ frame.origin - previous.origin)
     return linear, translation
 
 
@@ -396,7 +397,7 @@ def target_objects(detections, target, config):
             yield obj
 
 
-def _candidates(detections, depth, target: str, config, position) -> list:
+def _candidates(detections, depth, target: str, config, position, *, person=False) -> list:
     """Detections that could be our target, each as a body-frame point.
 
     The name/key matching is the same as it always was; what is new is that
@@ -406,28 +407,28 @@ def _candidates(detections, depth, target: str, config, position) -> list:
 
     out = []
     for obj in target_objects(detections, target, config):
-        bearing_rad = policy_mod._bearing(obj) * config.half_fov_rad
-        range_m, surface = policy_mod._target_measurement(obj, depth, config)
-        measured = range_m is not None
+        measurement = policy_mod._target_measurement(obj, depth, config, person=person)
+        point, range_m = measurement.point, measurement.range_m
+        measured = point is not None
         if not measured:
-            # No depth at this object — a hole in the map, or the summary
-            # fallback with nothing in that band. Place it at the range we
-            # already believe, which makes this a bearing-only update in
-            # disguise: it can correct where the target is *pointing* and
-            # must not be allowed to claim anything about how far.
-            range_m = (polar_of(position)[0] if position is not None
-                       else config.assumed_range_m)
+            range_m = polar_of(position)[0] if position is not None else config.assumed_range_m
+            point = point_of(range_m, measurement.bearing)
         out.append({
             "obj": obj,
-            "point": point_of(range_m, bearing_rad),
+            "point": point,
             "confidence": float(obj.get("confidence") or 0),
             "hue": policy_mod.hue_of(obj),
             "name": obj.get("name") or "",
             "range_measured": measured,
-            "surface": surface,
+            "measurement": measurement,
             "range_m": range_m,
         })
     return out
+
+
+def _has_intrinsics(config):
+    geometry = config.scan_geometry or config.local_geometry
+    return config.depth_intrinsics is not None or (geometry is not None and geometry.horizontal is not None)
 
 
 def _associate(candidates, config, position, cov=None, since_obs_s=0., hue="", *, person_box=None):
@@ -582,7 +583,7 @@ def match_observation(snapshot, detections, depth, *, ego_motion, elapsed_s, tar
     rotation, translation = observation_transform(ego_motion, frame, snapshot.frame)
     mean, cov = _prediction(np.asarray(snapshot.mean), np.asarray(snapshot.cov), rotation, translation,
                             elapsed_s, config, True)
-    candidates = _candidates(detections, depth, target, config, mean[:2])
+    candidates = _candidates(detections, depth, target, config, mean[:2], person=snapshot.front_required)
     source = observation_source(detections)
     if source is None:
         # A fixed-window caller can identify an unstamped detector receipt
@@ -604,9 +605,9 @@ def match_observation(snapshot, detections, depth, *, ego_motion, elapsed_s, tar
         return None
     point = candidate["point"]
     box = candidate["obj"].get("bbox_norm")
-    if snapshot.front_required or (candidate["name"].lower() == "person" and box and config.depth_intrinsics):
+    if snapshot.front_required or (candidate["name"].lower() == "person" and box and _has_intrinsics(config)):
         frame = depth.get("source_frame_id") or depth.get("frame_id")
-        if (not box or config.depth_intrinsics is None or type(frame) is not int or frame <= 0
+        if (not box or not _has_intrinsics(config) or type(frame) is not int or frame <= 0
                 or (snapshot.front_frame_id is not None and frame < snapshot.front_frame_id)):
             return None
         reference = (rotation @ (np.asarray(snapshot.front_reference) - translation)
@@ -614,10 +615,7 @@ def match_observation(snapshot, detections, depth, *, ego_motion, elapsed_s, tar
         corrected, _ = _correct(mean, cov, candidate, config)
         front_limit = config.depth_age_limit_ms if config.local_planning else config.max_obs_age_ms
         has_fix = snapshot.has_front_fix and snapshot.front_age_s + elapsed_s <= front_limit / 1000
-        surface = candidate["surface"]
-        if candidate["name"].lower() != "person":
-            from .depth import front_surface
-            surface = front_surface(depth["map"], box, config.depth_intrinsics, depth.get("ground"))
+        surface = candidate["measurement"].surface
         surface = _front_point(surface, config, reference, has_fix, True, corrected[:2], elapsed_s)
         if surface is None:
             return (TargetMatch(snapshot.generation, source, None, None, _image_region(candidate["obj"]))
@@ -714,7 +712,8 @@ class Tracker:
             # Keep the measured front, transported by ego motion, as the
             # association reference after the velocity prediction expires.
             position = track.front_reference
-        candidates = _candidates(detections, depth, target, config, position)
+        candidates = _candidates(detections, depth, target, config, position,
+                                 person=track is not None and track.front_required)
         all_candidates = candidates
         pending_recovery = bool(expired and track is not None and target == "person" and receipt_ms and candidates)
         association_age = track.since_obs_s if track is not None else 0.
@@ -753,17 +752,17 @@ class Tracker:
                     self.track.latest_source = self.track.source
                 self.track.image_region = _image_region(matched["obj"])
                 box = matched["obj"].get("bbox_norm")
-                if matched["name"].lower() == "person" and box and config.depth_intrinsics is not None:
+                if matched["name"].lower() == "person" and box and _has_intrinsics(config):
                     self.track.front_required = True
                 self.track.front_box = tuple(box) if self.track.front_required and box else None
-                measurement = (matched["range_m"], matched["surface"]) if matched["name"].lower() == "person" else None
-                self._update_front(depth, config, dt, measurement)
+                self._update_front(depth, config, dt, matched["measurement"])
             if (self.track.accepted_detection and not self.track.front_required and matched["range_measured"]
                     and depth is not None and depth.get("map") is not None
                     and not depth.get("capture_invalid")):
                 depth_id = depth.get("source_frame_id", depth.get("frame_id"))
                 if depth_id is None or depth_id not in self._range_frames:
-                    self.track.record_range(matched["range_m"], matched["point"], depth)
+                    self.track.record_range(matched["range_m"], matched["point"], depth,
+                                            optical_z=matched["measurement"].optical_z)
                     if depth_id is not None:
                         self._range_frames.append(depth_id)
         elif not expired:
@@ -777,8 +776,7 @@ class Tracker:
         """Measure the associated person in the newest usable depth image."""
         track = self.track
         box = track.front_box
-        intrinsics = config.depth_intrinsics
-        if (not box or intrinsics is None or depth is None or depth.get("map") is None
+        if (not box or not _has_intrinsics(config) or depth is None or depth.get("map") is None
                 or depth.get("capture_invalid")):
             return
         frame = depth.get("source_frame_id") or depth.get("frame_id")
@@ -795,9 +793,10 @@ class Tracker:
                          or not 0 <= depth_age_ms < min(config.depth_age_limit_ms, config.max_obs_age_ms)):
             return
         if measurement is None:
-            from .depth import person_box_measurement
-            measurement = person_box_measurement(depth["map"], box, intrinsics, depth.get("ground"))
-        range_m, surface = measurement
+            from . import policy as policy_mod
+            obj = dict(position=track.image_region[0], bbox_norm=box)
+            measurement = policy_mod._target_measurement(obj, depth, config, person=True)
+        range_m, surface = measurement.range_m, measurement.surface
         point = _front_point(surface, config, track.front_reference, track.front_fix is not None,
                              track.range_known, track.position, dt)
         if point is None:
@@ -810,15 +809,12 @@ class Tracker:
             if (abs(range_m - track.range_m) > tolerance
                     or math.dist(point, track.front_reference) > tolerance):
                 return
-            bearing = track.bearing_rad
-        else:
-            bearing = (track.image_region[0] or (0.,))[0] * config.half_fov_rad
-        track.front_fix = point_of(range_m, bearing)
+        track.front_fix = measurement.point
         track.front_reference = point
         # Frame reception and processing may already have used part of
         # the depth budget. Reading this frame again cannot renew it.
         track.front_age_s = max(0, depth_age_ms) / 1000
-        track.record_range(range_m, track.front_fix, depth, standoff_point=tuple(point))
+        track.record_range(range_m, track.front_fix, depth, standoff_point=tuple(point), optical_z=measurement.optical_z)
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 
@@ -833,7 +829,7 @@ class Tracker:
         track = self.track
         vx, vy, wz = (float(ego[0] or 0.0), float(ego[1] or 0.0),
                       float(ego[2] or 0.0))
-        geometry = (config.scan_geometry or config.local_geometry) if config.local_controller == "dwa" else None
+        geometry = config.scan_geometry or config.local_geometry
         frame = ObservationFrame.from_geometry(geometry)
         rotation, translation = observation_transform((vx * dt, vy * dt, wz * dt), frame, track.frame)
         track.frame = frame
@@ -892,8 +888,7 @@ class Tracker:
         self._generation += 1
         self.track = Track(
             generation=self._generation,
-            frame=(ObservationFrame.from_geometry(config.scan_geometry or config.local_geometry)
-                   if config.local_controller == "dwa" else None),
+            frame=ObservationFrame.from_geometry(config.scan_geometry or config.local_geometry),
             mean=np.concatenate([candidate["point"], np.zeros(2)]),
             cov=self._initial_cov(candidate, config),
             hue=candidate["hue"],

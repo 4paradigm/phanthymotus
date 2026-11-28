@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 import numpy as np
 
 from .camera import HorizontalIntrinsics
-from .depth import SurfaceEvidence, classify_surface
+from .depth import SurfaceEvidence, TargetProjection, classify_surface
 
 UNKNOWN, FREE, OCCUPIED = 0, 1, 2
 CARDINAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
@@ -260,6 +260,13 @@ def intrinsics_for(geometry, height, width):
     return fx, cx, fy, cy
 
 
+def target_projection(geometry, horizontal, shape):
+    if geometry is None or geometry.horizontal is None or geometry.vertical is None:
+        return TargetProjection(*horizontal.for_width(shape[1])) if horizontal is not None else None
+    axes = geometry.heading_axes.T @ geometry.base_from_optical[:2, :3]
+    return TargetProjection(*intrinsics_for(geometry, *shape), tuple(map(tuple, axes)))
+
+
 def optical_ground_plane(frame, geometry, ground):
     """Optical plane (normal, offset), where normal · point = offset."""
     if ground is None:
@@ -375,6 +382,17 @@ class Geometry:
     rotation_center: tuple[float, float] | None = None
     tracking_residual: TrackingResidual | None = None
     startup_delay_s: float | None = None
+
+    @property
+    def heading_axes(self):
+        """Orthonormal camera heading and left direction in the horizontal body plane."""
+        dx, dy = self.base_from_optical[:2, 2]
+        norm = math.hypot(dx, dy)
+        if norm:
+            return np.array(((dx, -dy), (dy, dx))) / norm
+        # A vertical lens has no horizontal heading. Use the body axes for
+        # measured points; footprint-only geometries have no camera frame.
+        return np.eye(2) if self.horizontal is not None else None
 
     @property
     def camera_approx(self):
@@ -616,6 +634,16 @@ def register_passage_route(route, previous, current, travel_m, turn_rad, *, pivo
 
 def target_in_grid(geometry, forward, right):
     f, left = geometry.base_from_optical[:2] @ (right, 0., forward, 1.)
+    return float(f), -float(left)
+
+
+def horizontal_target_in_grid(geometry, forward, right):
+    """Map horizontal, lens-relative target coordinates to grid forward/right."""
+    axes = geometry.heading_axes
+    if axes is None:
+        # A footprint without a forward-facing camera has no metric heading frame.
+        return target_in_grid(geometry, forward, right)
+    f, left = axes @ (forward, -right) + geometry.base_from_optical[:2, 3]
     return float(f), -float(left)
 
 
@@ -1839,8 +1867,8 @@ def _checked_translation(frame, ground, geometry, half_width, ahead, side, max_a
     path, target_cells = None, None
     reachable_prefix = False
     if target is not None:
-        optical_forward, optical_right, stop, tolerance = target
-        target_f, target_r = target_in_grid(geometry, optical_forward, optical_right)
+        forward_m, right_m, stop, tolerance = target
+        target_f, target_r = horizontal_target_in_grid(geometry, forward_m, right_m)
         target_r *= side
         ranges = np.hypot(forward - target_f, right - target_r)
         allowed &= ranges >= stop

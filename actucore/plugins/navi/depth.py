@@ -159,23 +159,68 @@ def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
     return round(float(np.percentile(valid, TARGET_PERCENTILE)), 3)
 
 
+def unproject_pixel(u: float, v: float, z: float, *, fx: float, fy: float,
+                    cx: float, cy: float) -> tuple[float, float, float]:
+    """Pinhole sample in optical axes (right, down, forward), using axial depth."""
+    return (u - cx) * z / fx, (v - cy) * z / fy, z
+
+
+@dataclass(frozen=True)
+class TargetProjection:
+    """Optical rays mapped to horizontal forward/left displacements from the lens."""
+
+    fx: float
+    cx: float
+    fy: float = 1.
+    cy: float = 0.
+    rotation: tuple = ((0., 0., 1.), (-1., 0., 0.))
+
+    def point(self, u, v, z):
+        x, y, z = unproject_pixel(u, v, z, fx=self.fx, fy=self.fy, cx=self.cx, cy=self.cy)
+        return tuple(a * x + b * y + c * z for a, b, c in self.rotation)
+
+
 def front_surface(depth_m, bbox_norm, intrinsics, ground=None):
-    """Project the nearest coherent patch in a detection box to (forward, left)."""
-    return _person_surface(depth_m, bbox_norm, intrinsics, ground)[0]
+    """Level-camera compatibility result for a coherent surface."""
+    projection = TargetProjection(*intrinsics.for_width(depth_m.shape[1]))
+    sample, _ = _person_surface(depth_m, bbox_norm, projection, ground)
+    return np.array(projection.point(*sample)) if sample is not None else None
 
 
 def person_box_measurement(depth_m, box, intrinsics, ground=None):
-    """Exclude a foreground layer only when the coherent surface identifies an occluder."""
-    measured = sample_box(depth_m, box)
-    if measured is None:
+    """Level-camera box optical Z and independent front in forward/left metres."""
+    projection = TargetProjection(*intrinsics.for_width(depth_m.shape[1]))
+    x0, y0, x1, y1 = box
+    h, w = depth_m.shape
+    sample, front = target_samples(depth_m, box, ((x0 + x1) * w / 2, (y0 + y1) * h / 2),
+                                   projection, ground, person=True)
+    return (sample[2] if sample else None,
+            np.array(projection.point(*front)) if front else None)
+
+
+def target_samples(image, box, pixel, projection, ground=None, *, person=False):
+    """Representative percentile Z on its supporting ray, and nearest coherent person patch."""
+    rows, cols = _box_slices(image.shape, box)
+    patch = image[rows, cols]
+    valid = np.isfinite(patch) & (patch > 0.)
+    if person and ground is not None:
+        valid &= ~ground[rows, cols]
+    if not valid.any():
         return None, None
-    point, split = _person_surface(depth_m, box, intrinsics, ground)
-    if split is not None and measured < split:
-        measured = float(point[0])
-    return measured, point
+    z = round(float(np.percentile(patch[valid], TARGET_PERCENTILE)), 3)
+    front, split = _person_surface(image, box, projection, ground) if person else (None, None)
+    if split is not None and z < split:
+        return front, front
+    # Percentiles can interpolate. Select the closest supporting depth and break
+    # ties by image distance to the detector centre, then raster order.
+    difference = np.where(valid, np.abs(patch - z), np.inf)
+    yy, xx = np.nonzero(difference == difference.min())
+    u, v = pixel
+    i = np.argmin((xx + cols.start - u) ** 2 + (yy + rows.start - v) ** 2)
+    return (int(xx[i]) + cols.start, int(yy[i]) + rows.start, z), front
 
 
-def _person_surface(depth_m, bbox_norm, intrinsics, ground):
+def _person_surface(depth_m, bbox_norm, projection, ground):
     rows, cols = _box_slices(depth_m.shape, bbox_norm)
     patch = depth_m[rows, cols]
     if min(patch.shape) < 3:
@@ -190,9 +235,10 @@ def _person_surface(depth_m, bbox_norm, intrinsics, ground):
     if not supported.any():
         return None, None
     centre = windows[:, :, 1, 1]
-    fx, cx = intrinsics.for_width(depth_m.shape[1])
-    ray = (np.arange(cols.start + 1, cols.stop - 1) - cx) / fx
-    horizontal_range = np.where(supported, centre * np.hypot(1., ray), np.inf)
+    u = np.arange(cols.start + 1, cols.stop - 1)
+    v = np.arange(rows.start + 1, rows.stop - 1)[:, None]
+    forward, left = projection.point(u, v, 1.)
+    horizontal_range = np.where(supported, centre * np.hypot(forward, left), np.inf)
     row, col = np.unravel_index(np.argmin(horizontal_range), horizontal_range.shape)
     middle = centre.shape[0] // 2
     bottom = 3 * centre.shape[0] // 4
@@ -222,8 +268,7 @@ def _person_surface(depth_m, bbox_norm, intrinsics, ground):
                     horizontal_range[lower] = np.inf
                     row, col = np.unravel_index(np.argmin(horizontal_range), horizontal_range.shape)
                     occluded_below = float(centre[row, col])
-    forward = float(centre[row, col])
-    return np.array([forward, -forward * ray[col]]), occluded_below
+    return (cols.start + col + 1, rows.start + row + 1, float(centre[row, col])), occluded_below
 
 
 def _wide_lower_occluder(depth_m, ground, rows, cols, centre, supported, row, col):

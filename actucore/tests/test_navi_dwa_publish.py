@@ -3730,7 +3730,9 @@ def test_direct_controller_checks_new_target_before_the_old_packet_expires(monke
     target_ms = stamp
     if update in ("slower", "step_allows_cap", "step_exceeds_cap", "below_moving_floor"):
         card._config.align_tol = .01
-        objects["objects"] = [dict(objects["objects"][0], position=[.2, -.6])]
+        # The original cap is specified at 0.2 half-FOV of physical bearing.
+        offset = 420 * np.tan(.2 * card._config.half_fov_rad) / 320
+        objects["objects"] = [dict(objects["objects"][0], position=[offset, -.6])]
         if update == "below_moving_floor":
             card._config.floor_vx_moving = first["values"][0]
     if update == "different_target":

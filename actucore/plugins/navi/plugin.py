@@ -1091,6 +1091,8 @@ class NaviPlugin:
         objects_decl = for_topic(declarations, binding.get("objects"))
         self._objects_frame = (objects_decl.get("width") or 0,
                                objects_decl.get("height") or 0)
+        if all(type(size) is int and size > 0 for size in self._objects_frame):
+            self._config.detector_size = self._objects_frame
         depth_id, objects_id = camera_id(depth_decl), camera_id(objects_decl)
         if depth_id and objects_id and depth_id != objects_id:
             return (f"两路输入来自不同的相机：检测结果来自 {objects_id}，深度图来自 "
@@ -2533,7 +2535,7 @@ class NaviPlugin:
             anchor_ms = scan.control_ms or guard.checked_ms
             anchor_tf = registration(anchor_ms)
             point = (anchor.frame.grid_point((anchor.x, anchor.y), geometry) if anchor.frame is not None else
-                     local_path.target_in_grid(geometry, anchor.x, -anchor.y))
+                     local_path.horizontal_target_in_grid(geometry, anchor.x, -anchor.y))
             goal, goal_error = tuple(anchor_tf.points(point)), anchor_tf.error(math.hypot(*point))
         measured_target = None
         if guard.measured_target is not None:
@@ -2620,16 +2622,13 @@ class NaviPlugin:
                 or (floor is not None and (source is None or source < floor))):
             return ()
         fronts = []
+        config = replace(config, scan_geometry=geometry)
         for person in target_objects(objects, "person", config):
-            box = person.get("bbox_norm")
-            representative, front = (depth_mod.person_box_measurement(
-                depth["map"], box, geometry.horizontal, depth.get("ground")) if box else (None, None))
-            if front is not None:
-                # An unassociated box can contain a nearer foreground patch.
-                # Require support from the box's representative depth before
-                # using this ray as evidence of a closer person.
-                if representative > front[0]:
-                    front = (representative, front[1] * representative / front[0])
+            measurement = policy_mod._target_measurement(person, depth, config)
+            front = measurement.surface
+            if front is not None and measurement.optical_z > measurement.surface_z:
+                # Compare depths on the optical axis before scaling the physical ray.
+                front = front * (measurement.optical_z / measurement.surface_z)
             fronts.append(front)
         return tuple(fronts)
 
@@ -2637,7 +2636,7 @@ class NaviPlugin:
         for front in fronts:
             if front is None:
                 continue
-            point = local_path.target_in_grid(geometry, front[0], -front[1])
+            point = local_path.horizontal_target_in_grid(geometry, front[0], -front[1])
             if dwa.minimum_target_distance(prediction, view.points(point)) < (
                     stop_distance + view.error(math.hypot(*point)) - 1e-10):
                 return True
@@ -2678,14 +2677,15 @@ class NaviPlugin:
         association = check.direct_association
         if (association is not None and track is not None and track.observed
                 and association[0].generation == track.generation and track.front_reference is not None
-                and len(fronts) == 1 and fronts[0] is not None
-                and math.dist(fronts[0], track.front_reference) <= policy_mod.FORWARD_CLEARANCE_MARGIN_M):
-            # A consistent update of the tracked front leaves the range
-            # controller in charge. Brake if even an immediate stop would
-            # enter the inner ring edge. Other fronts check the whole packet.
-            command = (0., 0., 0.)
-            admission = hold = 0.
-            stop_distance = config.arrival_min_distance_m
+                and len(fronts) == 1 and fronts[0] is not None and track.frame is not None):
+            new_front = local_path.horizontal_target_in_grid(geometry, fronts[0][0], -fronts[0][1])
+            prior_front = track.frame.grid_point(track.front_reference, geometry)
+            if math.dist(new_front, prior_front) <= policy_mod.FORWARD_CLEARANCE_MARGIN_M:
+                # A consistent front leaves the range controller in charge.
+                # Other fronts constrain the entire outgoing packet.
+                command = (0., 0., 0.)
+                admission = hold = 0.
+                stop_distance = config.arrival_min_distance_m
         mode = "camera_approx" if geometry.camera_approx else "body"
         prediction = motion.predict_motion(measured, previous, command, hold_s=hold,
                                            latency_s=admission, geometry=geometry, mode=mode,
@@ -2852,10 +2852,12 @@ class NaviPlugin:
                     if now_ms >= deadline:
                         return reject("publish_expired")
                 elif route_room is not None and match.image_region and match.image_region[0]:
-                    bearing = float(match.image_region[0][0])
+                    visual_config = replace(config, scan_geometry=geometry)
+                    angle = policy_mod._target_measurement(dict(position=match.image_region[0]), None, visual_config).bearing
+                    bearing = angle / config.half_fov_rad
                     dx, dy, _ = command
                     yaw_limit = policy_mod._scan_yaw_rate(config, math.copysign(1., bearing))
-                    yaw = -policy_mod._clamp(bearing * config.half_fov_rad, yaw_limit)
+                    yaw = -policy_mod._clamp(angle, yaw_limit)
                     vx = min(math.hypot(dx, dy), config.vx_max * policy_mod._alignment_scale(bearing, config))
                     visual = [vx, 0., 0., 0., 0., yaw]
                     visual = self._shape_command(visual, previous)
@@ -2917,10 +2919,11 @@ class NaviPlugin:
             return reject("stale_observation")
         current, view, occupied, remembered, goal, goal_error, front_constraint, shadow = scene
         if guard.probe_region and guard.probe_region[1]:
-            front = depth_mod.front_surface(depth["map"], guard.probe_region[1], geometry.horizontal,
-                                            depth.get("ground"))
+            probe = dict(position=guard.probe_region[0], bbox_norm=guard.probe_region[1])
+            front = policy_mod._target_measurement(
+                probe, depth, replace(config, scan_geometry=geometry), person=True).surface
             if front is not None:
-                point = local_path.target_in_grid(geometry, front[0], -front[1])
+                point = local_path.horizontal_target_in_grid(geometry, front[0], -front[1])
                 front_constraint = tuple(view.points(point)), view.error(math.hypot(*point))
         if retained_detection:
             if (current is None or current.stamp_ms < guard.pose.stamp_ms
@@ -2974,7 +2977,7 @@ class NaviPlugin:
                 if boundary is not None:
                     boundary = replace(boundary, consumed_m=feedback_room)
         if live_point is not None:
-            point = local_path.target_in_grid(geometry, *live_point)
+            point = local_path.horizontal_target_in_grid(geometry, *live_point)
             front_constraint = tuple(view.points(point)), view.error(math.hypot(*point))
         checking_route = route_room is not None or corner_route is not None
         result = motion.evaluate_motion(
@@ -3269,7 +3272,7 @@ class NaviPlugin:
         grid = local_path.project_observation(depth, geometry, require_valid_depth=True, check_free_space=False)
         if grid is None:
             return None
-        goal = None if corner_only else local_path.target_in_grid(geometry, match.point[0], -match.point[1])
+        goal = None if corner_only else local_path.horizontal_target_in_grid(geometry, match.point[0], -match.point[1])
         previous = self._wire_twist or check.previous_twist
         occupied = policy_mod.camera_arc_obstacles(
             depth, config, geometry, now_ms, grid[1], previous, self._state.command_tail)
@@ -6258,8 +6261,7 @@ class NaviPlugin:
             box = obj.get("bbox_norm")
             if not box:
                 continue
-            position = obj.get("position") or [0.0, 0.0]
-            obj_bearing = float(position[0]) * self._config.half_fov_rad
+            obj_bearing = policy_mod._target_measurement(obj, None, self._config).bearing
             gap = abs(obj_bearing - bearing)
             if gap < best_gap:
                 best, best_gap, best_obj = box, gap, obj

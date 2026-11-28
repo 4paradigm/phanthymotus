@@ -947,3 +947,100 @@ def test_person_front_behind_a_wide_lower_occluder(case, expected):
     _, surface = person_box_measurement(depth, box, HorizontalIntrinsics(160, 150., 80.), ground)
     np.testing.assert_equal(depth, original)
     assert surface[0] == pytest.approx(expected)
+
+
+def _projected_person(pitch=0., roll=0., *, at_front=False):
+    from plugins.navi.camera import HorizontalIntrinsics
+    from plugins.navi import local_path
+
+    horizontal = HorizontalIntrinsics(640, 492., 319.5)
+    geometry = local_path.camera_square(horizontal, (480, 480., 239.5), .2, at_front=at_front)
+    mount = geometry.base_from_optical.copy()
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cr, sr = math.cos(roll), math.sin(roll)
+    mount[:3, :3] = (np.array([[cp, 0., sp], [0., 1., 0.], [-sp, 0., cp]])
+                     @ np.array([[1., 0., 0.], [0., cr, -sr], [0., sr, cr]]) @ mount[:3, :3])
+    mount[:3, 3] = [.25, -.1, .45]
+    from dataclasses import replace
+    geometry = replace(geometry, base_from_optical=mount)
+    cfg = _cfg(local_geometry=geometry, depth_intrinsics=horizontal)
+    person = dict(_obj("person", bearing=.8), position=[.8, 119 / 240],
+                  bbox_norm=(550 / 640, 100 / 480, 602 / 640, 421 / 480))
+    image = np.full((480, 640), np.nan)
+    image[358:361, 575:578] = 3.
+    return cfg, person, dict(map=image, frame_id=100, capture_ms=85)
+
+
+def test_target_optical_z_uses_pinhole_ray():
+    cfg, person, depth = _projected_person()
+    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
+    assert track.last_obs == pytest.approx((3., -1.56402439))
+    assert track.measured_point.point == pytest.approx(track.last_obs)
+    assert track.range_m == pytest.approx(3.38321922)
+    assert track.measured_range_m == pytest.approx(track.range_m)
+
+
+@pytest.mark.parametrize("pitch,roll", [(.24, 0.), (.24, .45), (0., math.pi / 2)])
+def test_person_standoff_registers_the_selected_patch_row_at_exposure(pitch, roll):
+    from plugins.navi import local_path
+
+    cfg, person, depth = _projected_person(pitch, roll)
+    person["position"][1] = -.1  # The coherent patch lies well below the detector centre.
+    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
+    fix = track.measured_point
+    assert fix.capture_ms == 85
+    optical = np.array([1.5640243902439024, .746875, 3., 1.])
+    body = cfg.local_geometry.base_from_optical @ optical
+    registered, error = P.dwa_measured_target(
+        track, cfg.local_geometry, 105, 100, lambda stamp, pose: local_path.GridTransform(),
+        track_ms=100)
+    assert registered == pytest.approx((body[0], -body[1]))
+    assert error == 0.
+
+
+def test_bearing_only_target_uses_rolled_ray_without_range_evidence():
+    cfg, person, depth = _projected_person(roll=math.pi / 2)
+    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person",
+                  depth=dict(depth, map=np.zeros_like(depth["map"])))
+    assert track.bearing_rad == pytest.approx(-math.atan(.746875 / 3.))
+    assert not track.range_known and track.measured_point is None
+
+
+@pytest.mark.parametrize("z,arrived", [(1., False), (.90, True)])
+def test_parking_uses_horizontal_range_on_an_off_axis_ray(z, arrived):
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    cfg = _cfg(stop_distance_m=1., stop_tolerance_m=.04, arrive_align_tol=1.,
+               depth_intrinsics=HorizontalIntrinsics(80, 60., 40.))
+    image = np.full((60, 80), z)
+    state = P.State(target="chair")
+    result = P.step(detections=_stamped(1., _obj(bearing=.75)), depth=dict(map=image, frame_id=100),
+                    odom=dict(vx=0., vy=0., wz=0.), config=cfg, state=state, dt=.1)
+    assert (result.status == P.ARRIVED) == arrived
+    assert state.tracker.track.measured_range_m == pytest.approx(z * math.sqrt(1.25))
+
+
+def test_tracker_maps_detector_pixel_centres_from_the_declared_source_size():
+    from plugins.navi.camera import HorizontalIntrinsics
+    cfg = _cfg(depth_intrinsics=HorizontalIntrinsics(640, 400., 307.5))
+    # Source pixel 400 in a 1280-wide detection image maps to destination
+    # pixel 99.625 in a 320-wide depth map. Its scaled principal point is 153.5.
+    cfg.detector_size = (1280, 960)
+    chair = _obj(bearing=400 / 640 - 1)
+    track = _feed(T.Tracker(), _stamped(1., chair), config=cfg,
+                  depth=dict(map=np.full((240, 320), 2.), frame_id=100))
+    assert track.measured_point.point == pytest.approx((2., .53875))
+
+
+def test_vertical_optical_axis_keeps_both_horizontal_displacements():
+    from dataclasses import replace
+    cfg, person, depth = _projected_person()
+    geometry = cfg.local_geometry
+    # A moving camera can face straight down while motion admission is held.
+    # Its heading is undefined; the body axes still define a horizontal point.
+    mount = np.array([[0., -1., 0., .25], [-1., 0., 0., -.10],
+                      [0., 0., -1., .45], [0., 0., 0., 1.]])
+    cfg.local_geometry = replace(geometry, base_from_optical=mount)
+    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
+    assert track.frame.grid_point(track.measured_point.point, cfg.local_geometry) == pytest.approx(
+        (.25 - .746875, .1 + 1.56402439))

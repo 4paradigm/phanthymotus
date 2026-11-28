@@ -5311,7 +5311,7 @@ def test_last_seen_person_arrival_requires_a_new_consistent_depth_range(range_m,
     assert not state.tracker.track.observed
     assert (decision.status == P.ARRIVED) is arrived
     if arrived:
-        assert decision.distance_m == pytest.approx(.63)
+        assert decision.distance_m == pytest.approx(.63 * math.hypot(1., .5 / 65))
 
 
 def test_legacy_wheeled_box_corner_prefers_longer_checked_escape_to_the_open_side(monkeypatch):

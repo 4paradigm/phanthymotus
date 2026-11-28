@@ -915,3 +915,15 @@ def test_registered_floor_prior_vetoes_a_new_platform_over_its_measured_footprin
     corrected = D.classify_surface(raised, camera, vertical, geometry=lowered, previous=base,
                                    pose=p, source_stamp_ns=1100_000_000)
     assert corrected.ground[380, 337]
+
+
+def test_unproject_pixel_uses_resized_pixel_centres_on_both_axes():
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    geometry = local_path.camera_square(HorizontalIntrinsics(640, 400., 307.5),
+                                       (480, 450., 217.5), .2)
+    fx, cx, fy, cy = local_path.intrinsics_for(geometry, 240, 320)
+    # Destination (200,150) covers source pixel centre (400.5,300.5).
+    assert D.unproject_pixel(200, 150, 2., fx=fx, fy=fy, cx=cx, cy=cy) == pytest.approx(
+        (.465, 166 / 450, 2.))

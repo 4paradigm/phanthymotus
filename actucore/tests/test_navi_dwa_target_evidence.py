@@ -1,5 +1,6 @@
 """A DWA renewal needs actual evidence for the requested target."""
 from copy import deepcopy
+import math
 
 import pytest
 
@@ -531,7 +532,8 @@ def test_accepted_target_jitter_can_publish(monkeypatch, body, offset, confidenc
     probe = deepcopy(card._state.tracker)
     matched = probe.step(detections=fresh, depth=depth, target="person", config=card._config,
                          ego=(.1, 0., 0.), dt=.01)
-    assert matched.accepted_detection and matched.measured_range_m == 5.
+    assert matched.accepted_detection
+    assert matched.measured_range_m == pytest.approx(5 * math.hypot(1., offset * 320 / 420))
     if body:
         card._publish_command(message)
     else:
@@ -644,10 +646,10 @@ def test_association_uses_the_motion_at_the_detector_observation(monkeypatch, bo
     c, s = math.cos(yaw), math.sin(yaw)
     x, y = 5.2 - .02, -.03
     camera_x, camera_y = c * x + s * y - .2, -s * x + c * y
-    distance = math.hypot(camera_x, camera_y)
-    bearing = math.atan2(-camera_y, camera_x) / card._config.half_fov_rad
+    # Invert the calibrated level-camera projection to produce detector pixels and optical Z.
+    bearing = -camera_y * 420 / (camera_x * 320)
     fresh = dict(objects, timestamp=1.1, objects=[dict(objects["objects"][0], position=[bearing, -.6])])
-    measured = dict(depth, map=np.full_like(depth["map"], distance), capture_ms=1100, frame_id=1100)
+    measured = dict(depth, map=np.full_like(depth["map"], camera_x), capture_ms=1100, frame_id=1100)
     if body:
         odom = dict(odom, obstacle_pose=PlanarPose(1100, initial.frame, .02, .03, yaw))
     else:
@@ -1697,7 +1699,7 @@ def test_committed_detour_checks_that_near_range_disagrees_with_box_top(monkeypa
     track.front_box = (.25, .25, .75, .75)
     track.front_fix = (.73, 0.)
     track.front_required = True
-    track.record_range(.73, track.front_fix, depth)
+    track.record_range(.73, track.front_fix, depth, optical_z=.73)
     monkeypatch.setattr(state.tracker, "step", lambda **_: track)
 
     message = card.next_command()
@@ -1739,3 +1741,97 @@ def test_retained_target_does_not_start_parking_turn_on_a_predicted_range(monkey
     assert packet["values"][5] == 0.
     assert card._last_decision.dwa_acceptance is not None
     assert card._last_decision.dwa_acceptance.motion_guard.check.accepted
+
+
+def test_publisher_and_tracker_reassociate_static_target_after_mount_tilt(monkeypatch):
+    from dataclasses import replace
+    import numpy as np
+    from plugins.navi import local_path, policy
+
+    card, _, _, snapshot = observation_card(monkeypatch, body=True, live_target=True, mount_forward=.2)
+    objects, depth, odom, stamp = snapshot[0]
+    odom = dict(odom, vx=0., velocity_history=((stamp, stamp, (0., 0., 0.)),))
+    snapshot[0] = objects, depth, odom, stamp
+    card.next_command()
+    check = card._staged_dwa_command[1].forward_check
+    track, anchor = card._state.tracker.track, card._state.goal_anchor
+    gen = track.generation
+    cfg = card._config
+    mount = check.geometry.base_from_optical.copy()
+    # The original optical ray passes through pixel (320,96) at Z=5.
+    world = mount @ (0., -144 * 5 / 420, 5., 1.)
+    cr, sr = math.cos(.22), math.sin(.22)
+    cp, sp = math.cos(.15), math.sin(.15)
+    mount[:3, :3] = (np.array([[cp, 0., sp], [0., 1., 0.], [-sp, 0., cp]])
+                     @ np.array([[1., 0., 0.], [0., cr, -sr], [0., sr, cr]]) @ mount[:3, :3])
+    mount[:3, 3] = [.26, -.08, .03]
+    geometry = replace(check.geometry, base_from_optical=mount)
+    current = replace(cfg, scan_geometry=geometry, local_geometry=geometry, gate_chi2=.0001)
+    x, y, z, _ = np.linalg.solve(mount, world)
+    fresh = dict(objects, timestamp=1.1, objects=[dict(objects["objects"][0],
+                 position=[420 * x / z / 320, 420 * y / z / 240])])
+    frame = dict(depth, map=np.full_like(depth["map"], z), capture_ms=1100, frame_id=1100,
+                 source_frame_id=1100, control_ms=1100)
+    match = card._dwa_target_match(check, fresh, frame, odom, 1100, geometry, False)
+    assert match is not None and match.generation == gen and match.source == 1.1
+    assert match.point == pytest.approx(world[:2] - mount[:2, 3], abs=.0006)
+    assert local_path.horizontal_target_in_grid(geometry, match.point[0], -match.point[1]) == pytest.approx(
+        (world[0], -world[1]), abs=.0006)
+    # A coasting update followed by the same observation also tests the
+    # observation-centric velocity reset independently of the publisher match.
+    card._state.tracker.step(detections=None, depth=None, ego=(0., 0., 0.), dt=.05, target="person", config=current)
+    updated = card._state.tracker.step(detections=fresh, depth=frame, ego=(0., 0., 0.),
+                                      dt=.05, target="person", config=current)
+    assert updated is track and updated.generation == gen and updated.accepted_detection
+    assert updated.mean[2:] == pytest.approx((0., 0.), abs=.006)
+    point, _ = policy.dwa_measured_target(
+        updated, geometry, 1100, 250, lambda stamp, pose: local_path.GridTransform(), track_ms=1100)
+    assert point == pytest.approx((world[0], -world[1]), abs=.0006)
+    anchor.advance(odom, (0., 0., 0.), .1, geometry=geometry, now_ms=1100)
+    assert anchor is card._state.goal_anchor and anchor.generation == gen
+    assert anchor.frame.grid_point((anchor.x, anchor.y), geometry) == pytest.approx((world[0], -world[1]))
+
+
+def test_publisher_person_front_scales_optical_z_on_the_mounted_patch_ray(monkeypatch):
+    from dataclasses import replace
+    import numpy as np
+
+    card, _, _, snapshot, _ = selected_card(monkeypatch, body=True, live_target=True)
+    check = card._staged_dwa_command[1].forward_check
+    _, depth, _, _ = snapshot[0]
+    geometry = check.geometry
+    mount = geometry.base_from_optical.copy()
+    # A quarter roll makes optical down the camera's horizontal left axis.
+    mount[:3, :3] = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]]) @ mount[:3, :3]
+    geometry = replace(geometry, base_from_optical=mount)
+    image = np.full_like(depth["map"], 3.)
+    image[266:269, 510:513] = 2.42
+    objects = {"timestamp": 1.1, "objects": [{"name": "person", "confidence": .95,
+        "position": [.6, 0.], "bbox_norm": [.75, .4, .85, .6]}]}
+    front, = card._new_person_fronts(check, objects, dict(depth, map=image), 1100, 1100, geometry)
+    # Representative Z=3 scales the independent supported ray (511,267,2.42).
+    assert front == pytest.approx((3., 3 * (267 - 240) / 420))
+
+
+def test_front_in_a_moved_lens_frame_cannot_relax_the_outgoing_person_stop(monkeypatch):
+    from dataclasses import replace
+    import numpy as np
+    from test_navi_dwa_publish import direct_tracking_card
+
+    card, _, _ = direct_tracking_card(monkeypatch, body=True)
+    objects, depth, odom, _ = card._observation_snapshot(with_capture_timing=True)
+    message = card.next_command()
+    check = card._staged_forward_check[1]
+    card._config.stop_distance_m = .7
+    check = replace(check, mount_frame=("odom",))
+    mount = check.geometry.base_from_optical.copy()
+    mount[0, 3] += .25
+    # The old front and the new person's front are .73 m in their respective
+    # camera frames, but they are 25 cm apart when expressed in body axes.
+    card._state.tracker.track.front_reference = np.array([.73, 0.])
+    person = dict(objects["objects"][0], bbox_norm=(.48, .12, .52, .26))
+    objects = dict(objects, timestamp=1.01, objects=[person])
+    depth = dict(depth, map=np.full_like(depth["map"], .73), body_from_optical=mount,
+                 frame_id=1010, capture_ms=1010)
+    assert card._outgoing_person_standoff(
+        check, message["values"], 1010, 1100, (objects, depth, odom, 1010))
