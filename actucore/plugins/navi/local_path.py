@@ -785,6 +785,22 @@ class DepthProjection:
             return projection
         return DepthProjection(depth["map"], depth.get("ground"), depth.get("surface_evidence"))
 
+    def approach_rays(self, geometry, low, high):
+        """Measured returns in or ahead of the swept native corridor, including its registration margin.
+
+        Classified occupancy and positive ground/visibility support anywhere in the
+        full regional footprint are checked independently. Distant returns solely
+        beside that footprint are not positive range evidence for this command.
+        """
+        frame = self.frame
+        rows, cols = np.ogrid[:frame.shape[0], :frame.shape[1]]
+        fx, cx, fy, cy = intrinsics_for(geometry, *frame.shape)
+        mount = geometry.base_from_optical
+        with np.errstate(invalid="ignore"):
+            forward = frame * (mount[0, 0]*(cols-cx)/fx + mount[0, 1]*(rows-cy)/fy + mount[0, 2]) + mount[0, 3]
+            right = -frame * (mount[1, 0]*(cols-cx)/fx + mount[1, 1]*(rows-cy)/fy + mount[1, 2]) - mount[1, 3]
+        return mask_bits((forward >= low[0]) & (right >= low[1]) & (right <= high[1]))
+
     def sweep_planes(self, geometry, half_width, blind, *, prepared_only=False):
         key = (geometry.horizontal, geometry.vertical, geometry.front, geometry.rear, geometry.height,
                geometry.base_from_optical.tobytes(), geometry.camera_approx, half_width, blind)

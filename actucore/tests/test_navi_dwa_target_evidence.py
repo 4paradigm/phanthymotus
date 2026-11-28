@@ -1578,11 +1578,11 @@ def test_straight_handoff_publishes_slower_speed_when_clearance_shrinks(monkeypa
     assert card._state.committed_route is None
 
 
-@pytest.mark.parametrize("opening", ["too_narrow", "fits", "one_jamb"])
+@pytest.mark.parametrize("opening", ["too_narrow", "fits", "one_jamb", "one_clear_jamb"])
 def test_straight_handoff_keeps_a_measured_narrow_opening_in_the_braking_distance(monkeypatch, opening):
     import numpy as np
 
-    from plugins.navi import local_path, policy
+    from plugins.navi import local_path, motion, policy
     from plugins.navi.active_scan import NearProjection
 
     card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
@@ -1599,16 +1599,31 @@ def test_straight_handoff_keeps_a_measured_narrow_opening_in_the_braking_distanc
 
     # The latest camera view is clear even though previously seen jambs
     # are already beside the camera and still ahead of the chassis.
-    span = .30 if opening == "fits" else .20
+    span = .30 if opening in ("fits", "one_clear_jamb") else .20
     right = np.isclose(local_path.RIGHT, span)
-    if opening != "one_jamb":
+    if opening not in ("one_jamb", "one_clear_jamb"):
         right |= np.isclose(local_path.RIGHT, -span)
     hits = right & np.isclose(local_path.FORWARD, .20)
     card._state.active_scan.near_projection = NearProjection(hits=hits, stamp_ms=1100)
 
+    evaluated = []
+    evaluate = motion.evaluate_motion
+
+    def record(trace, **kwargs):
+        result = evaluate(trace, **kwargs)
+        evaluated.append((trace.command, result.reason))
+        return result
+
+    monkeypatch.setattr(motion, "evaluate_motion", record)
+    old = packets[-1]
     assert card._stage_command(message, card._output_epoch)
-    assert bool(packets[-1]["values"][0]) is (opening != "too_narrow")
+    assert packets[-1]["seq"] > old["seq"]
+    assert bool(packets[-1]["values"][0]) is (opening in ("fits", "one_clear_jamb"))
     assert packets[-1]["values"][1:] == [0.] * 5
+    assert len(evaluated) <= 2
+    if opening == "one_jamb":
+        assert evaluated == [((message["values"][0], 0., 0.), "remembered_obstacle"),
+                             ((old["values"][0], 0., 0.), "remembered_obstacle")]
 
 
 @pytest.mark.parametrize("blocked", [False, True])
