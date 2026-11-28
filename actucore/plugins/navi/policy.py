@@ -4692,12 +4692,17 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
     now = depth["control_ms"]
     stamp, origin = _rolling_origin(scan, latest, geometry)
     current = dwa_grid_pose(scan, geometry, now, state.dwa_odom)
-    origin = origin or dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
-    try:
-        survey_view = dwa_registration(origin, current, stamp, now, geometry, (scan.motion, state.commanded),
-                                       reference=dwa_pose_reference(scan, state.dwa_odom))
-    except DwaFrameMismatch:
-        survey_view = None
+    if origin is None or origin.stamp_ms != stamp:
+        origin = dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
+    # A blocked-side vote needs measured coverage at both ends of the transform.
+    # The ordinary motion check also allows a bounded, uncovered feedback tail.
+    survey_view = None
+    if origin is not None and origin.stamp_ms == stamp and current is not None and current.stamp_ms == now:
+        try:
+            survey_view = dwa_registration(origin, current, stamp, now, geometry, (scan.motion, state.commanded),
+                                           reference=dwa_pose_reference(scan, state.dwa_odom))
+        except DwaFrameMismatch:
+            pass
     shadow = scan.occlusion(geometry) if scan.receipt_only and not config.use_lateral else None
     side = constraint[-1]
     retained_exit = route.passage_exit if side == commitment.side else None

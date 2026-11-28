@@ -4945,8 +4945,12 @@ def test_distinct_failed_views_gate_body_passage_side_comparison(monkeypatch, fa
     assert calls == (expected if failure == "complete" else [])
 
 
-@pytest.mark.parametrize("switch_side, sparse", [(False, False), (True, False), (True, True)])
-def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, switch_side, sparse):
+@pytest.mark.parametrize("switch_side,survey", [(False, "native"), (True, "native"), (True, "sparse"),
+                                             (True, "current_knot"), (True, "paired_knots")])
+def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, switch_side, survey):
+    from plugins.navi.odom import VelocityTimeline
+
+    sparse = survey == "sparse"
     card, packets, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
     if sparse:
         card._config.use_lateral = True
@@ -4964,11 +4968,11 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
             scan = state.active_scan
             observed = scan.observed_grid()
             view = scan.views[-1]
-            survey = ~observed[1] & (local_path.FORWARD >= -.30)
+            free = ~observed[1] & (local_path.FORWARD >= -.30)
             if sparse:
-                survey[:] = False
-                survey[-1, -1] = True
-            scan.views[-1] = (*view[:2], survey, *view[3:])
+                free[:] = False
+                free[-1, -1] = True
+            scan.views[-1] = (*view[:2], free, *view[3:])
         if incumbent or (switch_side and constraint is not None and constraint[-1] == basis.side):
             # Isolate repeatable completed failures of the incumbent. All new
             # references use the real route generator, voter, selector and wire proof.
@@ -4978,6 +4982,34 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
             return None
         return select(depth, cfg, state, route, *args, **kwargs)
     monkeypatch.setattr(policy, "_dwa_detour", retained_blocked)
+    compared = []
+    if survey in ("current_knot", "paired_knots"):
+        compare = policy._repair_detour_segment
+        def compare_with_timeline(depth, cfg, state, geometry, ahead, distance, bearing, commitment, constraint, route):
+            if constraint[-1] != basis.side:
+                return compare(depth, cfg, state, geometry, ahead, distance, bearing, commitment, constraint, route)
+            capture, now = depth["capture_ms"], depth["control_ms"]
+            compared.append((capture, now))
+            scan = state.active_scan
+            view = scan.views[-1]
+            assert view[5][0] == capture < now
+            timeline = VelocityTimeline()
+            knots = (capture, now) if survey == "paired_knots" else (now,)
+            for stamp in knots:
+                timeline = timeline.insert((stamp, stamp, (0., 0., 0.)), gap_ms=250)
+            odom = {"velocity_timeline": timeline}
+            assert policy.dwa_grid_pose(scan, geometry, now, odom) is not None
+            assert (policy.dwa_grid_pose(scan, geometry, capture, odom) is not None) == (survey == "paired_knots")
+            # Replace only the evidence available to this same-side comparison.
+            # The alternate, if admitted, must reach the normal selector and writer.
+            original = state.dwa_odom
+            try:
+                state.dwa_odom = odom
+                scan.views[-1] = (*view[:5], (capture, None), *view[6:])
+                return compare(depth, cfg, state, geometry, ahead, distance, bearing, commitment, constraint, route)
+            finally:
+                state.dwa_odom, scan.views[-1] = original, view
+        monkeypatch.setattr(policy, "_repair_detour_segment", compare_with_timeline)
     sources = (1020, 1020, 1040, 1060, 1080, 1100) if switch_side else (1020, 1020, 1040, 1060)
     for i, source in enumerate(sources):
         now = 1020 + i * 20
@@ -4987,9 +5019,12 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
         snapshot[0] = acquired_scene(dict(objects, timestamp=now/1000), depth, odom, now)
         message = card.next_command()
         assert state.route_commitment is basis and state.committed_route is old
-        if sparse or source < sources[-1]:
+        if survey in ("current_knot", "paired_knots") and source == sources[-1]:
+            assert compared == [(1060, 1080), (1080, 1100), (1100, 1120)]
+        if sparse or survey == "current_knot" or source < sources[-1]:
             assert not any(message["values"])
-            if sparse and source == sources[-1]:
+            if source == sources[-1]:
+                assert not state.same_side_failures.samples
                 assert state.dwa_trace["repair_searches"]
                 assert all(s["side"] == basis.side and not s["complete"] for s in state.dwa_trace["repair_searches"])
                 assert card._stage_command(message, card._output_epoch)
