@@ -4691,3 +4691,98 @@ def test_exception_from_superseded_first_send_preserves_replacement(monkeypatch)
         first.join(3)
     assert card._scheduled_command is replacement and card._output_epoch == epoch
     assert packets[-1]["seq"] == last and card._wire_moving
+
+
+@pytest.mark.parametrize("lateral", [0., 2.])
+def test_new_near_square_covers_transferred_stopped_sweep(monkeypatch, lateral):
+    card, packets, _, snapshot, feed = tracked_route_card(monkeypatch)
+    incumbent = card._scheduled_command
+    original_window = incumbent.expires_ms, incumbent.expires_at
+    first, = packets
+    frame = snapshot[0][1]["map"].copy()
+    feed(1320, .1, frame=frame)
+    check = card._recheck_dwa_motion
+    measurements = []
+    evaluated = []
+    evaluate = motion.evaluate_motion
+
+    def after_check(*args, **kwargs):
+        result = check(*args, **kwargs)
+        assert result is not None and result[2]
+        guard = result[3].motion_guard
+        edge = guard.check.swept_bounds[1][0]
+        forward = edge + local_path.RESOLUTION / 2 + .0001
+        square = local_path.ObstacleSquares(np.array([[forward, lateral]]), 0.)
+        card._state.active_scan.near_projection = NearProjection(squares=square, origin=guard.pose, stamp_ms=1320)
+        old_x = snapshot[0][2]["motion_pose"].x
+        feed(1450, .1, frame=frame.copy())
+        shift = snapshot[0][2]["motion_pose"].x - old_x
+        measurements.append((result[3], square, shift))
+        return result
+
+    def count(trace, **kwargs):
+        evaluated.append(trace)
+        return evaluate(trace, **kwargs)
+
+    monkeypatch.setattr(card, "_recheck_dwa_motion", after_check)
+    monkeypatch.setattr(motion, "evaluate_motion", count)
+    card._dispatch_command()
+    assert len(measurements) == 1 and len(evaluated) <= 2
+    proof, square, shift = measurements[0]
+    assert shift == pytest.approx(.013)
+    guard = proof.motion_guard
+    latest = policy.dwa_grid_pose(card._state.active_scan, proof.geometry, 1450, snapshot[0][2])
+    view = policy.dwa_registration(guard.pose, latest, 1320, 1450, proof.geometry,
+                                   (guard.measured, guard.previous, guard.trace.command))
+    # Independent oracle after dispatch, outside the publisher's collision count.
+    at_new_pose = evaluate(guard.trace, footprint=guard.footprint, occupied=(), remembered=(view.squares(square),),
+                           supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.)
+    assert at_new_pose.reason == (None if lateral else "remembered_obstacle")
+    if lateral:
+        assert len(packets) == 2 and packets[-1]["seq"] > first["seq"] and any(packets[-1]["values"])
+    else:
+        assert not any(any(packet["values"]) for packet in packets[1:])
+        if len(packets) == 1:
+            assert card._scheduled_command is incumbent and (incumbent.expires_ms, incumbent.expires_at) == original_window
+
+
+@pytest.mark.parametrize("late_memory", [True, False])
+def test_predicted_equivalent_view_reserves_collision_check_for_wire_owner(monkeypatch, late_memory):
+    card, packets, _, snapshot, feed = tracked_route_card(monkeypatch, latest_depth_only=True)
+    work = card._scheduled_command
+    initial, = packets
+    frame = snapshot[0][1]["map"].copy()
+    feed(1180, initial["values"][0], frame=frame)
+    _, depth, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene({"timestamp": 1.18, "objects": []}, depth, odom, 1180)
+    check = card._check_predicted_outgoing_route
+    evaluate = motion.evaluate_motion
+    evaluated = []
+    deadline = []
+
+    def arrive(*args, **kwargs):
+        result = check(*args, **kwargs)
+        assert result is not None
+        deadline.append(result.deadline_ms)
+        feed(1190, initial["values"][0], frame=frame.copy())
+        return result
+
+    def count(trace, **kwargs):
+        result = evaluate(trace, **kwargs)
+        evaluated.append(result.reason)
+        return result
+
+    monkeypatch.setattr(card, "_check_predicted_outgoing_route", arrive)
+    monkeypatch.setattr(motion, "evaluate_motion", count)
+    if late_memory:
+        _during_packet_encoding(monkeypatch, lambda _: _remember_wire_obstacle(card, work.forward_check.motion_guard.pose, .2))
+    card._continue_without_target(work, 1180)
+    assert len(packets) == 2 and packets[-1]["seq"] > initial["seq"]
+    assert any(packets[-1]["values"]) != late_memory
+    assert len(deadline) == 1
+    if late_memory:
+        assert card._scheduled_command is None and not card._wire_moving
+    else:
+        assert card._scheduled_command is work and card._wire_moving
+        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= deadline[0]
+    assert len(evaluated) == (2 if late_memory else 1)

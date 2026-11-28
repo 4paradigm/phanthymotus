@@ -3300,7 +3300,12 @@ class NaviPlugin:
                     view = policy_mod.dwa_registration(pose, guard.pose, stamp, guard.checked_ms, proof.geometry,
                         (guard.measured, guard.previous, guard.trace.command), reference=policy_mod.dwa_pose_reference(sources, odom))
                     cells = view.squares(near.squares if near.squares is not None else near.hits)
-                    if not motion._layers_in_sweep(cells, guard.check.swept_bounds):
+                    # The proof may move anywhere within its original transfer allowance.
+                    # Include that room in addition to each registered cell's extent/error.
+                    lo, hi = guard.check.swept_bounds
+                    room = proof.sweep_evidence.room
+                    transfer_bounds = (tuple(v - room for v in lo), tuple(v + room for v in hi))
+                    if not motion._layers_in_sweep(cells, transfer_bounds):
                         proof = replace(proof, memory_revision=new)
                         revision, reason = self._sweep_update(proof, snapshot, values, now_ms, prepared_only=False)
                 except policy_mod.DwaFrameMismatch:
@@ -5559,11 +5564,23 @@ class NaviPlugin:
                 if any(not lo <= v <= hi for _, _, rate in tail for v, lo, hi in zip(rate, low, high)):
                     return None
             with self._output_lock.preparing():
-                reason = self._cached_stopping_reason(proof.wire_check, latest, stamp)
+                physical, reason = self._reconcile_motion_proof(
+                    proof.wire_check, latest, tuple(work.message["values"]), now_ms=stamp,
+                    deadline_at=proof.deadline_at)
             if owner != self._publication_owner():
                 return None
-            if reason is not None:
-                return False
+            if reason in ("check_wire_region", "coverage_lost"):
+                current, hazard = self._prepare_for_owner(self._wire_sweep_reason, work, latest, stamp)
+                if not current:
+                    return None
+                if hazard is not None:
+                    reason = "coverage_lost" if hazard in _DISCARD_WITHOUT_STOP else hazard
+                    self._cancel_scheduled_motion(stop=(stamp, "局部规划：已发运动复检未通过", False), dwa_reason=reason)
+                    return False
+                return stamp < work.expires_ms and time.monotonic() < work.expires_at
+            if physical is None:
+                return None
+            proof = replace(proof, wire_check=physical)
             depth_ms = depth_mod.observation_ms(latest[1])
             if depth_ms is None or not proof.depth_ms <= depth_ms <= stamp:
                 return None
@@ -6698,7 +6715,9 @@ class NaviPlugin:
                 if (work.camera_arc_end_ms is not None
                         or (work.dwa_origin is not None and work.dwa_origin.acceptance.route_points)):
                     written = self._published > published and self._wire_moving
-                work.sent = work.sent or written
+                # A staged direct handoff is acknowledged by its own successful wire write.
+                if work.previous_route is None or work.dwa_origin is not None:
+                    work.sent = work.sent or written
                 if (work.dwa_origin is not None and self._wire_dwa_origin is not None
                         and self._wire_dwa_origin.identity == work.dwa_origin.identity):
                     work.dwa_origin = self._wire_dwa_origin
@@ -7282,6 +7301,8 @@ class NaviPlugin:
                 work.expires_ms = write_ms + watchdog
                 work.expires_at = write_tick + watchdog / 1000
                 self._command_window = (write_tick, work.expires_at)
+        if moving and work is not None and work.previous_route is not None and origin is None:
+            work.sent = True
         if moving and direct_candidate is not None and work is not None:
             end = message["stamp_ms"] + message["ttl_ms"]
             work.message, work.forward_check = message, direct_candidate

@@ -1930,3 +1930,40 @@ def test_outgoing_front_consistency_uses_common_capture_pose(monkeypatch, case, 
                                          now, now + 90, inputs)
     assert card._outgoing_person_standoff(check, message["values"], now, now + 90, inputs) == blocked
     assert track.measured_point is fix and fix.observation_ms == start
+
+
+@pytest.mark.parametrize("tick", [1.119, 1.120])
+def test_unsent_direct_handoff_takes_ownership_only_after_its_write(monkeypatch, tick):
+    from plugins.navi import plugin, policy
+    from test_navi_dwa_publish import _during_packet_encoding
+
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    card._config.use_lateral = True
+    card._config.use_obstacle_history = False
+    assert card._stage_command(card.next_command(), card._output_epoch)
+    incumbent = card._scheduled_command
+    original = incumbent.expires_ms, incumbent.expires_at, incumbent.forward_check
+    first, = packets
+    monkeypatch.setattr(policy, "_detour_still_locked", lambda *args: False)
+    advance_snapshot(snapshot, clock, 1100, vx=0.)
+    objects, depth, odom, _ = snapshot[0]
+    depth["map"].fill(5.)
+    snapshot[0] = acquired_scene(dict(objects, timestamp=1.1), depth, odom, 1100)
+    candidate = dict(card.next_command(), ttl_ms=20)
+    mono = [1.100]
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: mono[0])
+    def after_encoding(_):
+        mono[0] = tick
+
+    _during_packet_encoding(monkeypatch, after_encoding)
+    assert card._stage_command(candidate, card._output_epoch)
+    assert mono[0] == tick and first["seq"] == 1
+    if tick < 1.120:
+        assert len(packets) == 2 and packets[-1]["seq"] > first["seq"] and any(packets[-1]["values"])
+        assert card._scheduled_command is not incumbent and card._scheduled_command.sent
+        assert card._scheduled_command.expires_ms == 1120
+        assert card._scheduled_command.message["seq"] == packets[-1]["seq"]
+    else:
+        assert packets == [first] and card._last_wire_seq == first["seq"]
+        assert card._scheduled_command is incumbent
+        assert incumbent.sent and (incumbent.expires_ms, incumbent.expires_at, incumbent.forward_check) == original
