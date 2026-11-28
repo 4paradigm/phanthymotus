@@ -892,6 +892,21 @@ def test_registered_floor_prior_vetoes_a_new_platform_over_its_measured_footprin
                                  pose=p, source_stamp_ns=1100_000_000)
     assert current.unknown[380, 337] and not current.ground[380, 337]
     assert current.height_sigma_m[380, 337] > base.height_sigma_m[380, 337]
+    # The conflict survives intervening exposures, including a hole. Its
+    # first measurement must expire even if the platform remains visible.
+    prior = current
+    cell = (local_path.START[0] + round(raised[380, 337]/local_path.RESOLUTION), local_path.START[1])
+    for stamp in (1200, 1300, 1500, 1501):
+        observation = raised.copy()
+        if stamp == 1300:
+            observation[367:394, 318:351] = np.nan
+        prior = D.classify_surface(observation, camera, vertical, geometry=geometry, previous=prior,
+                                   pose=replace(pose, stamp_ms=stamp), source_stamp_ns=stamp*10**6)
+        assert bool(prior.ground[380, 337]) == (stamp > 1500)
+        grid = local_path.observe(observation, geometry, local_path.RIGHT, local_path.FORWARD,
+                                  local_path.RESOLUTION, prior)
+        assert bool(grid[0][cell]) == (stamp > 1500)
+        assert bool(grid.confirmed_free[cell]) == (stamp > 1500)
     # A genuinely moved camera explained by its capture transform preserves
     # the same floor measurement in the common reference frame.
     mount = geometry.base_from_optical.copy()

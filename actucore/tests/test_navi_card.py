@@ -3253,7 +3253,8 @@ def test_person_overlay_keeps_matched_box_without_range_and_marks_short_detector
     assert not expired["box_last_seen"]
 
 
-def test_late_capture_pose_revises_one_surface_without_a_receipt_vote(monkeypatch):
+@pytest.mark.parametrize("mount_valid", [None, True, False], ids=["static", "validated", "unvalidated"])
+def test_late_capture_pose_revises_one_surface_without_a_receipt_vote(monkeypatch, mount_valid):
     from dataclasses import replace
     from plugins.navi import local_path
     from plugins.navi.camera import HorizontalIntrinsics
@@ -3269,10 +3270,15 @@ def test_late_capture_pose_revises_one_surface_without_a_receipt_vote(monkeypatc
     card._config.scan_geometry = geometry
     card._depth_vendor.update(timestamp_semantics="source_capture_mapped", clock_reference=dict(
         clock_id="host_realtime", timestamp_basis="host_realtime", domain_id="boot1"))
+    if mount_valid is not None:
+        card._binding["body_mount"] = "/mount"
+        for source in (1_000_000_000, 1_100_000_000):
+            card._mounts[source] = (geometry.base_from_optical, mount_valid)
     pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
     card._obstacle_poses.append((1_000_000_000, pose))
     image = _floor_scene()
     row, col = 395, 337
+    image[388:402, 287:300] *= (.42-.08)/.42
     image[row, col] *= (.42-.035)/.42
     card._set_depth_map(image, source_stamp_ns=1_000_000_000, received_ms=1005)
     assert card._depth_projection.evidence.unknown[row, col]
@@ -3286,6 +3292,8 @@ def test_late_capture_pose_revises_one_surface_without_a_receipt_vote(monkeypatc
     assert paired["frame_id"] == unpaired["frame_id"] == 1105
     assert paired["map"] is unpaired["map"]
     assert paired["surface_evidence"] is paired["grid_projection"].evidence
-    assert paired["surface_evidence"].obstacle[row, col]
+    assert bool(paired["surface_evidence"].obstacle[row, col]) == (mount_valid is not False)
+    assert bool(paired["surface_evidence"].unknown[row, col]) == (mount_valid is False)
+    assert paired["surface_evidence"].obstacle[395, 292]
     card._refresh_paired_surface()
     assert card.observation()[1]["surface_evidence"] is paired["surface_evidence"]

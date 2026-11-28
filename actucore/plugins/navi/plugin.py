@@ -2067,6 +2067,8 @@ class NaviPlugin:
         mount = self._mounts.get(source)
         if mount is not None:
             geometry = replace(geometry, base_from_optical=mount[0])
+            if not mount[1]:
+                return geometry, None
         elif (self._binding.get("body_mount") or geometry is not self._config.scan_geometry
               or not camera_mod.source_capture_clock(self._depth_vendor)):
             return geometry, None

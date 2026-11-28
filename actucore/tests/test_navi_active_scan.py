@@ -1787,3 +1787,43 @@ def test_outage_reprojection_preserves_original_rolling_obstacle_expiry():
     expired = replace(fresh, stamp_ms=fresh.stamp_ms+1)
     assert carried.project(expired) is None
     assert not carried.project_free(expired).any()
+
+
+@pytest.mark.parametrize("receipt_only", [True, False])
+def test_measured_ambiguity_vetoes_old_free_through_view_and_memory_fusion(receipt_only):
+    from plugins.navi import local_path
+
+    look = scan.ActiveScan(receipt_only=receipt_only)
+    all_free = np.ones(scan.SHAPE, bool)
+    empty = np.zeros_like(all_free)
+    ambiguous = empty.copy()
+    row, col = scan.START
+    ambiguous[row+12, col] = True
+    identity = (0., 0., 0.)
+    look.views.append((1000, identity, all_free, empty, all_free))
+    look.views.append((1100, identity, empty, empty, empty, None, None, ambiguous))
+    look.near_free = look.historical_free = all_free
+    look.pose = identity if receipt_only else (local_path.RESOLUTION, 0., 0.)
+    look.poses.append((1100, look.pose))
+    cell = row+(12 if receipt_only else 11), col
+    assert not look.observed_grid()[0][cell]
+    assert not look.grid()[0][cell]
+    assert look.grid()[0][cell[0], col+1]  # No measurement here vetoes historical floor.
+    look.views.append((1200, look.pose, all_free, empty, all_free, None, None, empty))
+    look.poses.append((1200, look.pose))
+    assert look.grid()[0][cell]
+
+
+@pytest.mark.parametrize("stamps,admitted", [
+    ((1000, 1100, 12000, 12050, 12100), (False, False, False, False, True)),
+    ((1000, 3400, 3600, 3650), (False, False, False, True)),
+])
+def test_pending_physical_votes_use_individual_capture_times(stamps, admitted):
+    memory = scan.ObservedObstacles()
+    empty = np.zeros(scan.SHAPE, bool)
+    hit = np.isclose(scan.FORWARD, .50) & np.isclose(scan.RIGHT, 0.)
+    for stamp, expected in zip(stamps, admitted):
+        pose = PlanarPose(stamp, ("odom",), 0., 0., 0.)
+        memory.remember_view(pose, empty, hit, remember_occupied=hit, clear=empty,
+                             physical_support=True, source_id=stamp*10**6)
+        assert memory.has_occupied == expected

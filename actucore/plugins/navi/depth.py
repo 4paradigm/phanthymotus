@@ -587,6 +587,7 @@ class SurfaceEvidence:
     weak_points: np.ndarray
     weak_plane_ids: np.ndarray
     ground_reference: np.ndarray  # measured optical XYZ, supporting plane and height sigma
+    ground_reference_stamps: np.ndarray
     calibration: tuple
     revision: object = field(default_factory=object, init=False, repr=False)
 
@@ -703,21 +704,32 @@ def _local_ramps(z, x, y, root, height, sigma, support, ground, planes):
         planes.append(normal)
 
 
+_SURFACE_PRIOR_AGE_NS = 500_000_000
+
+
 def _registered_transform(previous, transform, pose_frame, stamp):
     if (previous is None or transform is None or previous.capture_transform is None
             or previous.pose_frame != pose_frame or previous.source_stamp_ns is None
-            or stamp is None or not 0 < stamp - previous.source_stamp_ns <= 500_000_000):
+            or stamp is None or not 0 < stamp - previous.source_stamp_ns <= _SURFACE_PRIOR_AGE_NS):
         return None
     return np.linalg.solve(transform, previous.capture_transform)
 
 
-def _check_ground_prior(previous, relative, x, y, z, height, sigma, ground):
+def _floor_reference(previous, relative, stamp):
+    if relative is None:
+        return np.empty((0, 8), np.float32), np.empty(0, np.int64)
+    fresh = previous.ground_reference_stamps >= stamp - _SURFACE_PRIOR_AGE_NS
+    reference = previous.ground_reference[fresh]
+    reference[:, :3] = reference[:, :3] @ relative[:3, :3].T + relative[:3, 3]
+    reference[:, 3:7] = reference[:, 3:7] @ np.linalg.inv(relative)
+    return reference, previous.ground_reference_stamps[fresh]
+
+
+def _check_ground_prior(reference, x, y, z, height, sigma, ground):
     """Veto false free only over the measured footprint of a registered floor."""
-    if relative is None or not len(previous.ground_reference) or not ground.any():
+    if not len(reference) or not ground.any():
         return
-    reference = previous.ground_reference
-    points = reference[:, :3] @ relative[:3, :3].T + relative[:3, 3]
-    planes = reference[:, 3:7] @ np.linalg.inv(relative)
+    points = reference[:, :3]
     # The earlier observations can be at different pixels now. Compare in
     # horizontal 3-D bins, retaining the original point-to-plane uncertainty.
     inside = (points[:, 2] > 0.) & (points[:, 2] < 16.) & (abs(points[:, 0]) < 16.)
@@ -731,7 +743,7 @@ def _check_ground_prior(previous, relative, x, y, z, height, sigma, ground):
     ids = bins[(z[r, c]/cell_size).astype(int), (x[r, c]/cell_size + 160).astype(int)]
     match = ids >= 0
     ids, r, c = ids[match], r[match], c[match]
-    prior = planes[ids]
+    prior = reference[ids, 3:7]
     h = prior[:, 0]*x[r, c] + prior[:, 1]*y[r, c] + prior[:, 2]*z[r, c] + prior[:, 3]
     disagreement = abs(h - height[r, c])
     conflict = disagreement > .012 + 2*(sigma[r, c] + reference[ids, 7])
@@ -803,6 +815,7 @@ def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, 
     transform = capture_transform_for(geometry, pose, source_stamp_ns)
     pose_frame = pose.frame if transform is not None else None
     relative = _registered_transform(previous, transform, pose_frame, source_stamp_ns)
+    reference, reference_stamps = _floor_reference(previous, relative, source_stamp_ns)
     seed = _floor_seed(z, horizontal, vertical)
     up = geometry.base_from_optical[2, :3] if geometry is not None else np.array([0., -1., 0.])
     if seed is not None and seed[0][:3] @ up < .80:
@@ -831,7 +844,7 @@ def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, 
         sigma[domain] = error[domain]
         ground = literal & domain & (abs(height) + 2*sigma <= _GROUND_TOLERANCE_M)
         _local_ramps(z, x, y, root, height, sigma, support, ground, planes)
-        _check_ground_prior(previous, relative, x, y, z, height, sigma, ground)
+        _check_ground_prior(reference, x, y, z, height, sigma, ground)
         lower = height - 2*sigma
         # A coherent patch of measured, raised surface. A single row outlier
         # or isolated pixel cannot demonstrate a solid top.
@@ -861,15 +874,22 @@ def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, 
         vertical_cosine = (planes[:, :3] @ up)[support]
         obstacle &= ~(height > (geometry.height + .05) * vertical_cosine)
     obstacle &= valid & ~ground
-    reference = np.empty((0, 8), np.float32)
     if transform is not None and ground.any():
         row_step, col_step = max(1, rows//48), max(1, cols//64)
         gr, gc = np.nonzero(ground[::row_step, ::col_step])
         gr, gc = gr*row_step, gc*col_step
-        reference = np.column_stack((x[gr, gc], y[gr, gc], z[gr, gc],
-                                     planes[support[gr, gc]], sigma[gr, gc])).astype(np.float32)
+        measured = np.column_stack((x[gr, gc], y[gr, gc], z[gr, gc],
+                                    planes[support[gr, gc]], sigma[gr, gc])).astype(np.float32)
+        # Keep one observation per horizontal support bin. Only a newly
+        # accepted ground measurement supersedes the old source and its age.
+        reference = np.concatenate((measured, reference))
+        reference_stamps = np.concatenate((np.full(len(measured), source_stamp_ns, np.int64),
+                                           reference_stamps))
+        bins = np.floor(reference[:, (0, 2)] / .10).astype(np.int32)
+        _, keep = np.unique(bins, axis=0, return_index=True)
+        reference, reference_stamps = reference[keep], reference_stamps[keep]
     return SurfaceEvidence(ground, obstacle, ~(ground | obstacle), height, sigma, planes, support,
-                           source_stamp_ns, pose_frame, transform, points, ids, reference,
+                           source_stamp_ns, pose_frame, transform, points, ids, reference, reference_stamps,
                            surface_calibration(horizontal, vertical, geometry))
 
 

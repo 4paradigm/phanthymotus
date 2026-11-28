@@ -10,7 +10,7 @@ import numpy as np
 
 from .depth import has_valid_returns, observation_ms
 from .local_path import (FORWARD, FREE, OCCUPIED, RESOLUTION, RIGHT, SHAPE, START, UNKNOWN,
-                         Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
+                         DepthGrid, Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
                          occluded_cells, project_observation, visible_prefix)
 from .odom import PlanarPose, planar_feedback
 
@@ -121,9 +121,21 @@ class ObservedObstacles:
     free_center: tuple[int, int] = (0, 0)
     hit_votes: np.ndarray | None = field(default=None, repr=False, compare=False)
 
+    vote_stamps: deque = field(default_factory=lambda: deque(maxlen=max(
+        FREE_TO_OCCUPIED_SAMPLES, OCCUPANCY_MEMORY_SAMPLES)), repr=False)
     observed_ms: dict = field(default_factory=dict, repr=False)
 
     def _expire(self, now):
+        # Each cell's votes are a consecutive suffix of processed views:
+        # remember_view zeros cells without supporting returns on every view.
+        # The fresh suffix bounds each cell's admissible count, including
+        # cells which have never accumulated enough votes for observed_ms.
+        removed = False
+        while self.vote_stamps and now - self.vote_stamps[0] > MAP_AGE_MS:
+            self.vote_stamps.popleft()
+            removed = True
+        if removed and self.hit_votes is not None:
+            np.minimum(self.hit_votes, len(self.vote_stamps), out=self.hit_votes)
         expired = [cell for cell, stamp in self.observed_ms.items() if now - stamp > MAP_AGE_MS]
         if not expired:
             return
@@ -253,6 +265,7 @@ class ObservedObstacles:
             support = np.concatenate(votes)
         long_term = tuple((support - origin).T)
         long_term_votes = np.minimum(self.hit_votes[long_term] + 1, OCCUPANCY_MEMORY_SAMPLES)
+        self.vote_stamps.append(pose.stamp_ms)
         self.hit_votes.fill(0)
         self.hit_votes[recent] = recent_votes
         self.hit_votes[long_term] = long_term_votes
@@ -1058,7 +1071,8 @@ class ActiveScan:
         return self.historical_hits | self.near_hits
 
     def grid(self, *, include_near=True):
-        free, hits = self.observed_grid()
+        measured = self.observed_grid()
+        free, hits = measured
         remembered = self.remembered_hits if include_near else self.historical_hits
         if self.near_free is not None:
             free = free | self.near_free
@@ -1066,6 +1080,9 @@ class ActiveScan:
             free = free | self.historical_free
         if remembered is not None:
             hits = hits | remembered
+        ambiguous = getattr(measured, "ambiguous", None)
+        if ambiguous is not None:
+            free = free & ~ambiguous
         return free & ~hits, hits
 
     def near_motion_hits(self, geometry, half_width, horizon, velocities):
@@ -1131,7 +1148,10 @@ class ActiveScan:
                 grid = self._project_view(depth, geometry)
                 self.views[-1] = self._source_view(frame, pose, grid, depth, geometry, anchor)
                 self._pending_projection = None
-            return self.views[-1][2:4]
+            view = self.views[-1]
+            if len(view) > 7:
+                return DepthGrid(view[2], view[3], view[4], view[6], view[7])
+            return view[2:4]
         stamp = self.poses[-1][0]
         latest = self.views[-1] if self.views else None
         if self._fused_view is not None:
@@ -1140,6 +1160,7 @@ class ActiveScan:
                 return grid
         free = np.zeros(SHAPE, dtype=bool)
         occupied = np.zeros_like(free)
+        ambiguous = np.zeros_like(free)
         expires = math.inf
         forward, right, yaw = self.pose
         for capture, (before_f, before_r, before_yaw), view_free, view_occupied, *evidence in self.views:
@@ -1154,13 +1175,15 @@ class ActiveScan:
             col = (FORWARD * math.sin(delta) + RIGHT * math.cos(delta) + offset_r) / RESOLUTION + START[1]
             row, col = np.round(row, 7), np.round(col, 7)
             view_clear = evidence[0] if evidence else view_free
-            # One lookup carries all three votes. Border cells are neither
+            # One lookup carries the projected evidence. Border cells are neither
             # confirmed nor visible and cannot contribute an occupied hit.
             votes = np.empty((SHAPE[0] + 1, SHAPE[1] + 1), dtype=np.uint8)
             votes[0] = votes[:, 0] = 3
             votes[1:, 1:] = ((~view_clear).astype(np.uint8)
                              | ((~view_free).astype(np.uint8) << 1)
                              | (view_occupied.astype(np.uint8) << 2))
+            if len(evidence) > 3 and evidence[3] is not None:
+                votes[1:, 1:] |= evidence[3].astype(np.uint8) << 3
 
             def neighbours(axis, size):
                 pair = np.array((np.floor(axis), np.ceil(axis)), dtype=int)
@@ -1173,8 +1196,11 @@ class ActiveScan:
             visible = (combined & 2) == 0
             projected_hits = (combined & 4) != 0
             occupied = (occupied & ~confirmed) | projected_hits
-            free = (free | visible) & ~projected_hits
-        grid = free & ~occupied, occupied
+            projected_ambiguous = (combined & 8) != 0
+            ambiguous = (ambiguous & ~visible & ~projected_hits) | projected_ambiguous
+            free = (free | visible) & ~projected_hits & ~ambiguous
+        free &= ~occupied
+        grid = DepthGrid(free, occupied, free, ambiguous=ambiguous)
         self._fused_view = (latest, self.pose, stamp, expires, grid)
         return grid
 
