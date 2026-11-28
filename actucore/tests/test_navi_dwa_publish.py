@@ -4214,7 +4214,8 @@ def test_direct_write_uses_the_pair_from_the_swept_command(monkeypatch):
     assert all(not any(packet["values"]) for packet in packets)
 
 
-def test_superseded_direct_range_is_not_restored_by_another_pending_detector(monkeypatch):
+@pytest.mark.parametrize("pending_first", [True, False])
+def test_superseded_direct_range_is_not_restored_by_another_pending_detector(monkeypatch, pending_first):
     from plugins.navi.odom import PlanarPose
 
     card, packets, clock = direct_tracking_card(monkeypatch, body=False)
@@ -4222,21 +4223,30 @@ def test_superseded_direct_range_is_not_restored_by_another_pending_detector(mon
     initial = depth["target_observation"]
     ns = receipt * 10**6
     card._depth_history.add(dict(initial.depth, source_key=initial.source_key, source_stamp_ns=ns))
-    stored = card._depth_history.match(initial.source_key, ns, max_delta_ns=0)
-    original = replace(initial, depth=stored)
-    card._target_observation = original
+    card._pair_source, card._pair_clock_mapped = initial.source_key, True
+    card._objects = initial.detections
+    card._pending_detections[ns] = (card._objects, receipt)
+    card._join_target(ns, receipt)
+    original = card._target_observation
+    assert original is not None and original.revision not in card._superseded_pair_revisions
     live = [objects, depth, odom, receipt]
     monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (
         live[0], dict(live[1], target_observation=card._target_observation), live[2], live[3]))
     message = card.next_command()
     assert message["values"][0] > 0
-    card._obstacle_poses.append((ns, PlanarPose(receipt, ("odom",), -.3, 0., 0.)))
-    card._refresh_target_geometry()
-    assert card._target_observation is not original
+    def correct():
+        card._obstacle_poses.append((ns, PlanarPose(receipt, ("odom",), -.3, 0., 0.)))
+        card._refresh_target_geometry()
 
-    # Detector B is only a bearing. It cannot restore A's superseded range proof.
-    clock[0] += 10
-    live[0], live[3] = dict(objects, timestamp=clock[0] / 1000), clock[0]
-    card._target_observation = None
+    def pending():
+        clock[0] += 10
+        payload = dict(objects, timestamp=clock[0] / 1000, source_stamp_ns=clock[0] * 10**6)
+        card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+        live[0], live[3] = card._objects, card._objects_ms
+        assert card._target_observation is None
+
+    for event in ((pending, correct) if pending_first else (correct, pending)):
+        event()
+    assert original.revision in card._superseded_pair_revisions
     card._stage_command(message, card._output_epoch)
     assert all(not any(packet["values"]) for packet in packets)

@@ -1079,7 +1079,9 @@ def test_consumed_historical_pair_correction_cannot_steer_on_original_geometry(m
         assert track.measured_point is None and track.measured_range_m is None
 
 
-def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkeypatch):
+@pytest.mark.parametrize("pending_first", [True, False])
+@pytest.mark.parametrize("evicted", [True, False])
+def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkeypatch, pending_first, evicted):
     from plugins.navi.odom import PlanarPose
     from test_navi_timing import card_and_clock, depth_input, detector_input
 
@@ -1096,12 +1098,25 @@ def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkey
 
     track = observe()
     assert track.navigation_range_known
-    original = track.measured_point
-    card._obstacle_poses.append((source, PlanarPose(1000, ("odom",), .2, 0., 0.)))
-    card._refresh_paired_surface()
-    clock[0] = 1105
-    detector_input(card, 1100 * 10**6)
+    original, hits = track.measured_point, track.hits
+    if evicted:
+        card._depth_history.max_frames = 1
+        clock[0] = 1095
+        depth_input(card, 1090 * 10**6, 2000)
+        assert card._depth_history.match(card._pair_source, source, max_delta_ns=0) is None
+
+    def correct():
+        card._obstacle_poses.append((source, PlanarPose(1000, ("odom",), .2, 0., 0.)))
+        card._refresh_paired_surface()
+
+    def pending():
+        clock[0] = 1105
+        detector_input(card, 1100 * 10**6)
+
+    for event in ((pending, correct) if pending_first else (correct, pending)):
+        event()
+    assert original.observation_ms == 1000
     assert observe() is track and track.generation == 1
-    assert not track.navigation_range_known and track.measured_point is None
+    assert track.hits == hits + 1 and not track.navigation_range_known and track.measured_point is None
     depth_input(card, 1100 * 10**6, 3900)
-    assert observe() is track and track.measured_point.observation_ms > original.observation_ms
+    assert observe() is track and track.hits == hits + 1 and track.measured_point.observation_ms > original.observation_ms

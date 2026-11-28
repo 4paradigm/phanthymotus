@@ -574,3 +574,59 @@ def test_registered_nearest_pairs_do_not_rewind_or_reuse_a_metric_capture(monkey
         assert scene(card).get("target_observation") is None
     depth_input(card, 1006 * 10**6, 2500)
     assert scene(card)["target_observation"].depth["capture_ms"] == 1006
+
+
+def test_pending_detector_keeps_revocation_live_without_retaining_source_pixels(monkeypatch):
+    import gc
+    import weakref
+    from plugins.navi.track import Tracker
+
+    card, clock = card_and_clock(monkeypatch)
+    card._depth_history.max_frames = 1
+    depth_input(card, 1000 * 10**6, 4000)
+    detector_input(card, 1000 * 10**6)
+    tracker = Tracker()
+    objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
+    pair = depth["target_observation"]
+    track = tracker.step(detections=objects, depth=depth, target_observation=pair, target="chair", config=card._config,
+                         ego=(0., 0., 0.), dt=.01, receipt_ms=receipt)
+    token = track.measured_point.revision
+    pixels = weakref.ref(pair.depth)
+    clock[0] = 1105
+    depth_input(card, 1090 * 10**6, 1200)
+    detector_input(card, 1100 * 10**6)
+    del pair, depth
+    gc.collect()
+    assert pixels() is None
+
+    # The real ROS string adapter commits pose metadata under the observation
+    # lock. A fresh reader must see revocation before surface reprojection runs.
+    observed = []
+    monkeypatch.setattr(card, "_refresh_paired_surface", lambda: observed.append(scene(card)))
+    pose = dict(stamp_ms=1000, frame_id="odom", child_frame_id="base_link", position=[.2, 0., 0.],
+                quaternion=[0., 0., 0., 1.])
+    card._on_string("odom", SimpleNamespace(data=json.dumps(dict(schema="motus.odom/1", stamp_ms=1000, pose=pose))))
+    latest, = observed
+    assert token in latest["superseded_target_revisions"] and latest.get("target_observation") is None
+    assert latest["source_stamp_ns"] == 1090 * 10**6 and track.measured_point.observation_ms == 1000
+
+
+def test_late_detector_cannot_publish_a_range_from_already_corrected_capture_geometry(monkeypatch):
+    card, _ = card_and_clock(monkeypatch)
+    depth_input(card, 1000 * 10**6, 4000)
+    pose = dict(stamp_ms=1000, frame_id="odom", child_frame_id="base_link", position=[.2, 0., 0.],
+                quaternion=[0., 0., 0., 1.])
+    card._on_string("odom", SimpleNamespace(data=json.dumps(dict(schema="motus.odom/1", stamp_ms=1000, pose=pose))))
+    before_rebuild = []
+    refresh = card._refresh_target_geometry
+
+    def observe_before_rebuild():
+        before_rebuild.append(scene(card).get("target_observation"))
+        refresh()
+
+    monkeypatch.setattr(card, "_refresh_target_geometry", observe_before_rebuild)
+    detector_input(card, 1000 * 10**6)
+    early, = before_rebuild
+    assert early is None or early.depth["obstacle_capture_pose"].x == .2
+    pair = scene(card)["target_observation"]
+    assert pair.capture_ms == 1000 and pair.depth["obstacle_capture_pose"].x == .2

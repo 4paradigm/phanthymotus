@@ -208,15 +208,13 @@ class TargetObservation:
     def matches(self, objects):
         return self.detections is objects or (objects is not None and self.detections == freeze(objects))
 
-    def same_metric_geometry(self, other):
+    def metric_geometry(self):
         from .local_path import array_revision
 
         fields = ("capture_ms", "capture_invalid", "obstacle_capture_pose", "body_mount_required",
                   "mount_accuracy_validated")
-        if any(self.depth.get(k) != other.depth.get(k) for k in fields):
-            return False
-        return all(array_revision(self.depth.get(k)) == array_revision(other.depth.get(k))
-                   for k in ("map", "ground", "body_from_optical"))
+        return (tuple(self.depth.get(k) for k in fields),
+                tuple(array_revision(self.depth.get(k)) for k in ("map", "ground", "body_from_optical")))
 
     def __post_init__(self):
         object.__setattr__(self, "detections", freeze(self.detections))
@@ -702,7 +700,7 @@ class Tracker:
         self._detection_stamps = deque(maxlen=64)
         self._source_key = None
         self._last_metric = None
-        self._metric_pair = None
+        self._metric_revision = self._metric_geometry = None
         self._metric_detector = None
         self._range_frames = deque(maxlen=64)
         # Expose why a target was lost or recovered in info().
@@ -730,7 +728,8 @@ class Tracker:
         if source_key is not None and self._source_key is not None and self._source_key != source_key:
             self._detection_stamps.clear()
             self._range_frames.clear()
-            self._last_metric = self._metric_detector = self._metric_pair = None
+            self._last_metric = self._metric_detector = None
+            self._metric_revision = self._metric_geometry = None
             if self.track is not None:
                 self.track.source = self.track.latest_source = self.track.front_frame_id = None
                 self.track.retire_range()
@@ -783,6 +782,7 @@ class Tracker:
                     track.mean[2:] = 0.
                 else:
                     self.track = None
+                    self._metric_revision = self._metric_geometry = None
                 expired = True
                 self.last_reason = (f"目标消失超过 {config.max_coast_s:.1f}s，"
                                     "外推已不可信，放弃轨迹")
@@ -793,16 +793,14 @@ class Tracker:
         if stamp is None and detections is not None and receipt_ms:
             stamp = ("receipt", receipt_ms)
         repeated = stamp is not None and stamp in self._detection_stamps
-        previous = self._metric_pair
-        if (repeated and self.track is not None and stamp == self._metric_detector
-                and target_observation is not None and previous is not None and previous is not target_observation
-                and previous.source_key == target_observation.source_key
-                and previous.depth.get("source_stamp_ns") == target_observation.depth.get("source_stamp_ns")):
+        if (repeated and self.track is not None and stamp == self._metric_detector and target_observation is not None
+                and self._metric_revision is not None and self._metric_revision is not target_observation.revision
+                and self._last_metric == (target_observation.source_key, target_observation.depth.get("source_stamp_ns"))):
             # A new registration of the same pixels is not a second Kalman update.
-            # Retire the superseded metric fix until an independent capture arrives.
-            if not previous.same_metric_geometry(target_observation):
+            geometry = target_observation.metric_geometry()
+            if self._metric_geometry != geometry:
                 self.track.retire_range()
-            self._metric_pair = target_observation
+            self._metric_revision, self._metric_geometry = target_observation.revision, geometry
         if stamp is not None:
             older = (config.local_controller == "dwa" and self.track is not None
                      and isinstance(stamp, (int, float)) and self.track.latest_source is not None
@@ -820,7 +818,8 @@ class Tracker:
             else:
                 self._last_metric = metric
                 self._metric_detector = stamp
-                self._metric_pair = target_observation
+                self._metric_revision = target_observation.revision
+                self._metric_geometry = target_observation.metric_geometry()
 
         track = self.track
         position = track.position if track is not None else None

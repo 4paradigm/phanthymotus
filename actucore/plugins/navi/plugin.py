@@ -44,7 +44,7 @@ import queue
 import sys
 import threading
 import time
-from weakref import WeakSet
+from weakref import WeakKeyDictionary, WeakSet
 import uuid
 from dataclasses import dataclass, replace
 from statistics import median
@@ -280,6 +280,22 @@ def _speed_only_feedback_within_sweep(proof, revision, values, max_gap_ms, now_m
     # checking and writing, including rotation about the body pivot.
     shift = max(math.hypot(*v[:2]) for v in rates) + reach * max(abs(v[2]) for v in rates)
     return 0 <= elapsed and elapsed * shift <= room
+
+
+@dataclass(frozen=True)
+class _TargetCaptureDependency:
+    stamp_ns: int
+    mounted: bool
+    pose: odom_mod.PlanarPose | None
+    mount_revision: tuple | None
+    validated: bool | None
+    ground_revision: tuple | None
+
+    @classmethod
+    def from_sample(cls, sample):
+        return cls(sample["source_stamp_ns"], bool(sample.get("body_mount_required")),
+                   sample.get("obstacle_capture_pose"), local_path.array_revision(sample.get("body_from_optical")),
+                   sample.get("mount_accuracy_validated"), local_path.array_revision(sample.get("ground")))
 
 
 @dataclass(frozen=True)
@@ -556,6 +572,7 @@ class NaviPlugin:
         self._obs_lock = threading.RLock()
         self._input_epoch = 0
         self._pair_source = None
+        self._target_capture_dependencies = WeakKeyDictionary()
         self._superseded_pair_revisions = WeakSet()
         self._pair_generation = 0
         self._pair_skew_ns = 0
@@ -905,6 +922,8 @@ class NaviPlugin:
 
         with self._obs_lock:
             self._input_epoch += 1
+            self._superseded_pair_revisions.update(self._target_capture_dependencies)
+            self._target_capture_dependencies.clear()
             self._pair_source = None
             self._pair_diagnostics.clear()
             self._depth_coordinate_frame = None
@@ -1170,7 +1189,7 @@ class NaviPlugin:
         """
         with self._obs_lock:
             frames = list(self._recent)
-            pair = self._target_observation
+            pair = self._usable_target_pair()
         depth, target_config = paired_inputs(pair, self._config, int(time.time() * 1000))
         if not frames:
             # Report your own state before pointing at anyone else's. A card
@@ -2013,7 +2032,39 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
+    def _install_target_pair(self, pair):
+        """Publish under the observation lock; outstanding proofs hold only the small revision token."""
+        self._target_observation = pair
+        if pair.capture_ms is not None:
+            capture = _TargetCaptureDependency.from_sample(pair.depth)
+            if self._target_capture_changed(capture):
+                self._superseded_pair_revisions.add(pair.revision)
+            else:
+                self._target_capture_dependencies[pair.revision] = capture
+
+    def _target_capture_changed(self, capture):
+        mount = self._mounts.get(capture.stamp_ns) if capture.mounted else None
+        matrix, valid = mount if mount is not None else (None, None)
+        pose = odom_mod.obstacle_pose_at(self._obstacle_poses, capture.stamp_ns)
+        return (pose != capture.pose or valid != capture.validated
+                or local_path.array_revision(matrix) != capture.mount_revision
+                or (self._depth_source_ns == capture.stamp_ns
+                    and local_path.array_revision(self._depth_ground) != capture.ground_revision))
+
+    def _retire_changed_target_captures(self):
+        """Called under the observation lock, including on the geometry writer's commit."""
+        for revision, capture in tuple(self._target_capture_dependencies.items()):
+            if self._target_capture_changed(capture):
+                self._superseded_pair_revisions.add(revision)
+                del self._target_capture_dependencies[revision]
+
+    def _usable_target_pair(self):
+        pair = self._target_observation
+        return pair if pair is not None and pair.revision not in self._superseded_pair_revisions else None
+
     def _reset_pair_source(self, source):
+        self._superseded_pair_revisions.update(self._target_capture_dependencies)
+        self._target_capture_dependencies.clear()
         self._pair_generation += 1
         self._pair_source = (self._pair_generation, *source) if source else None
         self._paired_depth_high_ns = 0
@@ -2075,7 +2126,7 @@ class NaviPlugin:
         depth_ns = sample["source_stamp_ns"]
         self._paired_depth_high_ns = depth_ns
         capture_ms = min(ns, depth_ns) // 10**6 if self._pair_clock_mapped else None
-        self._target_observation = TargetObservation(objects, sample, capture_ms, self._pair_source)
+        self._install_target_pair(TargetObservation(objects, sample, capture_ms, self._pair_source))
         self._pair_diagnostics.append(dict(source_key=self._pair_source, source_stamp_ns=ns,
             capture_ms=capture_ms, depth_stamp_ns=depth_ns, depth_receipt_ms=sample["frame_id"],
             detector_receipt_ms=receipt, detector_publication_s=objects.get("timestamp"),
@@ -2244,6 +2295,8 @@ class NaviPlugin:
                     # Backwards compatibility for old producers whose timing
                     # contract predates stamp_source.
                     self._odom_ms = now
+            if role in ("body_mount", "odom"):
+                self._retire_changed_target_captures()
 
         if role in ("body_mount", "odom"):
             self._refresh_paired_surface()
@@ -2265,14 +2318,17 @@ class NaviPlugin:
         return geometry, odom_mod.obstacle_pose_at(self._obstacle_poses, source)
 
     def _refresh_target_geometry(self):
-        # The last requested target may predate the current obstacle frame.
+        # Revoke changed capture geometry even after a newer detector clears the live pair.
         with self._obs_lock:
+            self._retire_changed_target_captures()
             pair = self._target_observation
             if pair is None or pair.capture_ms is None:
                 return
             sample = pair.depth
             ns = sample["source_stamp_ns"]
             if self._depth_history.match(pair.source_key, ns, max_delta_ns=0) is not sample:
+                if pair.revision in self._superseded_pair_revisions:
+                    self._target_observation = None
                 return
             pose = odom_mod.obstacle_pose_at(self._obstacle_poses, ns)
             mount = self._mounts.get(ns) if sample.get("body_mount_required") else None
@@ -2296,14 +2352,16 @@ class NaviPlugin:
         updated = dict(sample, obstacle_capture_pose=pose, body_from_optical=matrix,
                        mount_accuracy_validated=validated, ground=ground)
         with self._obs_lock:
-            if self._target_observation is pair:
-                replacement = self._depth_history.revise(sample, updated)
-                if replacement is not None:
-                    # Keep revocation visible to outstanding proofs even after a
-                    # newer detector replaces the pair. Tokens own no image data.
-                    self._superseded_pair_revisions.add(pair.revision)
-                    self._target_observation = TargetObservation(pair.detections, replacement,
-                                                                 pair.capture_ms, pair.source_key)
+            if self._target_observation is not pair or self._target_capture_changed(
+                    _TargetCaptureDependency.from_sample(updated)):
+                return
+            replacement = self._depth_history.revise(sample, updated)
+            if replacement is not None:
+                # Keep revocation visible to outstanding proofs even after a
+                # newer detector replaces the pair. Tokens own no image data.
+                self._superseded_pair_revisions.add(pair.revision)
+                self._install_target_pair(TargetObservation(pair.detections, replacement,
+                                                           pair.capture_ms, pair.source_key))
 
     def _refresh_paired_surface(self):
         self._refresh_obstacle_surface()
@@ -2336,6 +2394,7 @@ class NaviPlugin:
         with self._obs_lock:
             if self._depth_projection is before:
                 self._depth_projection, self._depth_ground = projection, projection.ground
+                self._retire_changed_target_captures()
 
     def _on_image(self, message):
         """The raw camera frame, kept compressed until something draws it."""
@@ -2574,7 +2633,7 @@ class NaviPlugin:
                     depth["source_stamp_ns"] = self._depth_source_ns
                 if self._depth_coordinate_frame:
                     depth["source_frame_id"] = self._depth_coordinate_frame
-                pair = self._target_observation
+                pair = self._usable_target_pair()
                 if (pair is not None and pair.detections is objects and
                         0 <= now-pair.depth["frame_id"] < min(max_age, depth_age) and
                         (pair.capture_ms is None or 0 <= now-pair.capture_ms < min(max_age, depth_age))):
@@ -6031,7 +6090,7 @@ class NaviPlugin:
         from std_msgs.msg import String
 
         with self._obs_lock:
-            target_generation, target_evidence = self._pair_generation, self._target_observation
+            target_generation, target_evidence = self._pair_generation, self._usable_target_pair()
         renewed_first_send = False
         origin = dwa_origin
         if origin is None and diagnostic is None:
@@ -6244,7 +6303,7 @@ class NaviPlugin:
         try:
             with self._obs_lock if moving else nullcontext():
                 if moving and (range_revision in self._superseded_pair_revisions or target_generation != self._pair_generation or
-                               target_evidence is not self._target_observation):
+                               target_evidence is not self._usable_target_pair()):
                     return self._wire_moving
                 if direct_proof is not None and moving:
                     latest = self._observation_snapshot(with_capture_timing=True)
