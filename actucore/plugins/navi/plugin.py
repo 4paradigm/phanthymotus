@@ -6115,11 +6115,12 @@ class NaviPlugin:
         swept_into_obstacle = skip_turn_samples = False
         keep_detour = self._state.committed_route is origin.acceptance
         (forward_floor, _), (lateral_floor, _) = policy_mod._local_velocity_limits(cfg, 1.)
-        if origin.acceptance.route_recovery:
+        if origin.acceptance.route_recovery or origin.acceptance.preserve_clearance_command:
             vx, vy, wz = origin.acceptance.command
             values = [vx, vy, 0., 0., 0., wz]
             room = dwa.remaining_route_length(points) - route_error
-            if (room <= 0. or self._shape_command(values, previous) != values
+            (_, max_x), (_, max_y) = policy_mod._local_velocity_limits(cfg, -1. if vy > 0 else 1.)
+            if (room <= 0. or vx > max_x or abs(vy) > max_y or self._shape_command(values, previous) != values
                     or math.hypot(vx, vy) > nominal + 1e-8 or not yaw_limit[0] <= wz <= yaw_limit[1]):
                 diagnostics["reason"] = "insufficient_room" if room <= 0. else "postcheck_veto"
                 return None, None
@@ -6127,7 +6128,15 @@ class NaviPlugin:
                 check, values, max_age, now_ms, snapshot, renew=renew, diagnostics=diagnostics, scan=scan,
                 route_room=room, packet_deadline_ms=packet_deadline_ms, target_refresh=target_refresh,
                 cover_slower_feedback=cover_slower_feedback, keep_detour=keep_detour)
+            if checked is not None and checked[2]:
+                evidence = checked[3].sweep_evidence
+                if (diagnostics.pop("visual_command", values) != values
+                        or checked[3].motion_guard.trace.command != (vx, vy, wz)
+                        or evidence is not None and evidence.values != tuple(values)):
+                    diagnostics["reason"] = "postcheck_veto"
+                    return None, None
             return checked, values
+        survey = None
         ramping_lateral = previous[1] if abs(measured[1]) < lateral_floor else 0.
         yaw_step = cfg.handoff_yaw_slew / self._rate_hz
         try_sidestep = (cfg.use_lateral and yaw_step < cfg.floor_wz_moving and view_bearing is None
@@ -6175,13 +6184,20 @@ class NaviPlugin:
             if single_packet:
                 return checked, values
             if checked is not None and checked[2]:
-                result = checked[3].motion_guard.check
+                guard = checked[3].motion_guard
+                result = guard.check
+                if survey is None:
+                    survey = local_path.ClearanceSurvey(*policy_mod._clearance_survey(
+                        scan, cfg, check.geometry, odom, now_ms, current, measured, previous))
+                layers = local_path.PreparedObstacleLayers(guard.observed, guard.remembered)
+                profile = motion.stopping_clearance_profile(guard.trace, guard.footprint, layers,
+                                                            dwa.PREFERRED_CLEARANCE_M, survey)
                 cost = dwa.pursuit_cost(tuple(values[i] for i in (0, 1, 5)), previous, nominal, yaw_limit, result,
-                                        lateral_camera=cfg.use_lateral and check.geometry.camera_approx)
+                                        profile=profile, lateral_camera=cfg.use_lateral and check.geometry.camera_approx)
                 if cost < best_cost:
                     best_cost = cost
                     best = checked, values, diagnostics.copy()
-                if (scale == 1. and result.min_clearance_m >= dwa.PREFERRED_CLEARANCE_M
+                if (scale == 1. and profile.cost == 0.
                         and values[5] * previous[2] >= 0.):
                     if not try_sidestep:
                         break

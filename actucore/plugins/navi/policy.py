@@ -1075,6 +1075,7 @@ class DwaAcceptance:
     repair_side: float = 0.
     repair_evidence: tuple = ()
     exit_face: tuple | None = None
+    preserve_clearance_command: bool = False
 
     @property
     def target_observed(self):
@@ -1875,6 +1876,7 @@ def step(*, detections, depth, target_observation: TargetObservation | None, odo
                 repair_parent=trace.get("repair_parent"), repair_side=trace.get("repair_side", 0.),
                 repair_evidence=trace.get("repair_evidence", ()),
                 route_recovery=isinstance(proposal, DwaProposal) and proposal.choice.route_recovery,
+                preserve_clearance_command=isinstance(proposal, DwaProposal) and proposal.choice.preserve_clearance_command,
                 passage_exit=proposal.reference.passage_exit if isinstance(proposal, DwaProposal) else None,
                 corridor_corner=(isinstance(proposal, DwaProposal) and proposal.reference.corridor_corner),
                 locks_detour=(isinstance(proposal, DwaProposal) and proposal.branch in ("route", "reachable_prefix")
@@ -4461,12 +4463,8 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         measured = inputs.measured_target
         spacing = config.stop_distance_m
         preferred_spacing = spacing + config.stop_tolerance_m
-    known, survey_view = _clearance_survey(scan, config, geometry, state, inputs.checked_ms, inputs.pose,
+    known, survey_view = _clearance_survey(scan, config, geometry, state.dwa_odom, inputs.checked_ms, inputs.pose,
                                           inputs.measured, inputs.previous)
-    if survey_view is not None:
-        exposure_ms = _rolling_origin(scan, scan.views[-1], geometry)[0]
-        if not 0 <= inputs.checked_ms-exposure_ms < config.depth_age_limit_ms:
-            survey_view = None
     faces = () if survey_view is None else (survey_view.squares(scan.views[-1][3]),)
     proposed = dwa.select(
         route=route.points, grid=grid, geometry=geometry, footprint=inputs.footprint,
@@ -4508,14 +4506,18 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
                    for layer in inputs.remembered):
                 return unavailable("initial_remembered_overlap")
         return unavailable(diagnostics["reason"])
+    selected_ref = routes[proposed.reference_index]
+    guarded_points = proposed.executable_prefix
+    if not guarded_points and (proposed.route_recovery or proposed.preserve_clearance_command or side_constraint is not None):
+        guarded_points = selected_ref.points
     guard = DwaMotionGuard(**vars(inputs), trace=proposed.trace, check=proposed.check,
                            visibility_required=shadow is not None,
                            probe_region=state.tracker.track.image_region if visual else None,
-                           corner_only=corner_only, route_error=route_error if route.corridor_corner or proposed.route_recovery else 0.,
-                           recovery_points=route.points if proposed.route_recovery or side_constraint is not None else (),
+                           corner_only=corner_only, route_error=route_error if selected_ref.corridor_corner or guarded_points else 0.,
+                           recovery_points=guarded_points,
                            repair_constraint=side_constraint,
                            cached_goal_standoff_m=cached_goal_standoff)
-    return DwaProposal(proposed, routes[proposed.reference_index], branch, guard)
+    return DwaProposal(proposed, selected_ref, branch, guard)
 
 
 def _use_dwa(state, proposal, side):
@@ -4664,7 +4666,7 @@ def _remaining_corner(points):
     return (*[s.start for s in segments[index:]], points[-1])
 
 
-def _clearance_survey(scan, config, geometry, state, now, current, measured, previous):
+def _clearance_survey(scan, config, geometry, odom, now, current, measured, previous):
     """Identify observed support at its own exposure and bound its current registration."""
     if not scan.views:
         return None, None
@@ -4674,7 +4676,7 @@ def _clearance_survey(scan, config, geometry, state, now, current, measured, pre
         observed &= ~latest[7]
     stamp, origin = _rolling_origin(scan, latest, geometry)
     if origin is None or origin.stamp_ms != stamp:
-        origin = dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
+        origin = dwa_grid_pose(scan, geometry, stamp, odom)
     survey_view = None
     if (origin is not None and origin.stamp_ms == stamp and current is not None and stamp <= current.stamp_ms
             and 0 <= now - current.stamp_ms < config.max_feedback_gap_ms):
@@ -4683,9 +4685,11 @@ def _clearance_survey(scan, config, geometry, state, now, current, measured, pre
         envelope = config.gap_speed_bounds or (config.vx_max, config.vy_max, config.wz_max)
         try:
             survey_view = dwa_registration(origin, current, stamp, now, geometry, (measured, previous, envelope),
-                                           reference=dwa_pose_reference(scan, state.dwa_odom))
+                                           reference=dwa_pose_reference(scan, odom))
         except DwaFrameMismatch:
             pass
+    if not 0 <= now - stamp < config.depth_age_limit_ms:
+        survey_view = None
     return observed, survey_view
 
 
@@ -4727,7 +4731,7 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
     keep = _keepout_m(config)
     target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
     current = dwa_grid_pose(scan, geometry, depth["control_ms"], state.dwa_odom)
-    observed, survey_view = _clearance_survey(scan, config, geometry, state, depth["control_ms"], current,
+    observed, survey_view = _clearance_survey(scan, config, geometry, state.dwa_odom, depth["control_ms"], current,
                                               scan.motion, state.commanded)
     shadow = scan.occlusion(geometry) if scan.receipt_only and not config.use_lateral else None
     side = constraint[-1]
@@ -5070,10 +5074,13 @@ def _route_travel_limits(config):
 
 
 def _route_rank(plan, target, config, previous, cells):
-    change = local_path.route_velocity_change(plan.points, *_route_travel_limits(config), previous)
+    fixed, steered = local_path.route_motion_costs(plan.points, *_route_travel_limits(config), previous)
+    change = min(fixed, steered)
     residual = math.dist(plan.points[-1], local_path.horizontal_target_in_grid(plan.geometry, *target))
+    if not math.isfinite(change):
+        return math.inf, max(0., residual - config.stop_distance_m)
     clearance = local_path.route_clearance_cost(plan.points, cells, plan.geometry, _keepout_m(config),
-                                               lateral=config.use_lateral)
+                                               lateral=fixed <= steered)
     return .25*(1. - 1./(1.+change)) + 4.*clearance, max(0., residual - config.stop_distance_m)
 
 

@@ -5059,3 +5059,117 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
             assert packets[-1]["values"] == message["values"]
             assert state.route_commitment.lineage == basis.lineage and state.route_commitment.route_id != basis.route_id
             assert state.route_commitment.side == expected_side and state.goal_anchor is basis.anchor
+
+
+@pytest.mark.parametrize("block_on_renewal", [False, True])
+def test_ordinary_wall_departure_keeps_its_checked_twist_at_the_next_local_write(monkeypatch, block_on_renewal):
+    from plugins.navi.odom import PlanarPose
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
+    cfg = card._config
+    cfg.use_lateral, cfg.vy_max = True, .30
+    cfg.use_obstacle_history = True
+    card._command_timer = object()
+    card._descriptor["rate"]["watchdog_ms"] = cfg.watchdog_ms
+    objects, depth, odom, receipt = snapshot[0]
+    pose = PlanarPose(1000, ("odom",), 0.,0.,0.)
+    odom.update(motion_pose=pose, obstacle_pose=pose)
+    depth["obstacle_capture_pose"] = pose
+    wall = np.isclose(local_path.RIGHT, .30)
+    squares = local_path.occupied_squares(wall)
+    # Supply a registered surveyed wall to the planner and renewal. Target
+    # acquisition, shaping, stopped motion checks, owner barrier and local writes remain live.
+    source = policy._dwa_motion_inputs
+    def inputs(*args, **kwargs):
+        result, grid = source(*args, **kwargs)
+        return (replace(result, observed=(squares,)), (~wall, wall)) if result else (result,grid)
+    monkeypatch.setattr(policy, "_dwa_motion_inputs", inputs)
+    monkeypatch.setattr(card._state.active_scan, "_project_view", lambda *_: (~wall,wall))
+    scene = card._registered_dwa_scene
+    def registered(*args, **kwargs):
+        current = scene(*args, **kwargs)
+        return (*current[:2], (squares,), *current[3:]) if current is not None else None
+    monkeypatch.setattr(card, "_registered_dwa_scene", registered)
+    choices = observe_selector(monkeypatch)
+    initial = card.next_command()
+    accepted = card._last_decision.dwa_acceptance
+    assert accepted is not None and not accepted.route_recovery
+    assert accepted.command[1] > 0., [(c.command if c else None, k["route"]) for k,c in choices]
+    assert card._stage_command(initial, card._output_epoch)
+    assert tuple(packets[-1]["values"][i] for i in (0,1,5)) == accepted.command
+    # Compare the same initial envelope and full stopped profiles for two real, safe actions.
+    kwargs, choice = next((k,c) for k,c in choices if c and c.trace is accepted.motion_guard.trace)
+    common = dict(geometry=kwargs["geometry"], mode="body", acceleration=cfg.motion_acceleration,
+                  braking=cfg.motion_braking, hold_s=kwargs["horizon"], latency_s=kwargs["latency_s"])
+    straight = motion.predict_motion(kwargs["measured"], kwargs["previous"], (choice.command[0],0.,0.), **common)
+    guard = accepted.motion_guard
+    layers = local_path.PreparedObstacleLayers(guard.observed,guard.remembered)
+    survey = local_path.ClearanceSurvey(*kwargs["clearance_evidence"][:2])
+    straight_proof = motion.evaluate_motion(straight, footprint=guard.footprint, occupied=guard.observed,
+        remembered=guard.remembered, supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.)
+    assert straight_proof.accepted and choice.check.accepted and straight.body_poses[0] == choice.trace.body_poses[0]
+    held, departing = (motion.stopping_clearance_profile(t, guard.footprint, layers, dwa.PREFERRED_CLEARANCE_M, survey)
+                       for t in (straight, choice.trace))
+    front, rear, width, _ = guard.footprint.envelope(straight)
+    start_gaps = layers.row_clearance(np.array([straight.body_poses[0], choice.trace.body_poses[0]]),
+                                     front, rear, width, 0., dwa.PREFERRED_CLEARANCE_M)
+    assert 0. < start_gaps[0] == start_gaps[1] < dwa.PREFERRED_CLEARANCE_M
+    # The straight alternative even has the larger minimum once delay uncertainty is included.
+    assert held.minimum >= departing.minimum
+    assert departing.exit > held.exit and departing.cost < held.cost
+    if block_on_renewal:
+        wall |= np.isclose(local_path.FORWARD,.25) & np.isclose(local_path.RIGHT,0.)
+        squares = local_path.occupied_squares(wall)
+    # Fresh measured feedback under the initial target deadline.
+    clock[0] = 1070
+    current_pose = replace(pose, stamp_ms=1070)
+    snapshot[0] = objects,depth,dict(odom, source_sample_id=1070, received_ms=1070,
+                                    motion_pose=current_pose, obstacle_pose=current_pose,
+                                    velocity_history=(*odom["velocity_history"],(1070,1070,(.10,0.,0.)))),receipt
+    checks = []
+    real = card._recheck_dwa_motion
+    def count(*args, **kwargs):
+        checks.append(tuple(args[1]))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(card, "_recheck_dwa_motion", count)
+    card._dispatch_command()
+    assert len(checks) == 1 and checks[0] == tuple(initial["values"])
+    if block_on_renewal:
+        assert all(not any(packet["values"]) for packet in packets[1:])
+        return
+    assert len(packets) == 2
+    actual = tuple(packets[-1]["values"][i] for i in (0,1,5))
+    assert actual == accepted.command
+    assert card._wire_forward_check.motion_guard.trace.command == actual
+    assert card._wire_forward_check.motion_guard.trace.stopped
+
+
+@pytest.mark.parametrize("slope", [0., .25])
+def test_policy_releases_short_portal_reference_after_generated_far_face(monkeypatch, slope):
+    from plugins.navi.odom import PlanarPose
+    card, _, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
+    objects, depth, odom, receipt = snapshot[0]
+    pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    odom.update(motion_pose=pose, obstacle_pose=pose)
+    depth["obstacle_capture_pose"] = pose
+    cfg, state = card._config, card._state
+    geom = cfg.scan_geometry
+    initial = card.next_command()
+    assert card._stage_command(initial, card._output_epoch)
+    original = card._last_decision.dwa_acceptance
+    assert original is not None
+    f, r = local_path.FORWARD, local_path.RIGHT
+    rails = (f >= .45-1e-8) & (f <= .95+1e-8) & (abs(abs(r-slope*(f-.55))-.35) <= .026)
+    generated = next(local_path.opening_routes(depth["map"], rails, geom, .15, .55, (2., 0.), True, None, (0.,)*3))
+    branch, clipped = policy._dwa_route_reference(generated, 2, (2.,0.), cfg.stop_distance_m, cfg.stop_tolerance_m)
+    assert len(clipped.points) < len(generated.points)
+    route = replace(original, locks_detour=True, route_points=clipped.points, passage_exit=clipped.passage_exit,
+                    exit_face=clipped.exit_face, blocker_exit=clipped.blocker_exit)
+    state.committed_route = state.published_dwa_route = route
+    rear = geom.rear + route.motion_guard.footprint.clearance_margin_m
+    for stamp, station, expect_release in ((1040, .90+rear, False), (1080, 1.03+rear, True)):
+        clock[0] = stamp
+        current = replace(pose, stamp_ms=stamp, x=station)
+        state.dwa_odom = dict(odom, motion_pose=current, obstacle_pose=current, received_ms=stamp, source_sample_id=stamp)
+        active = dict(depth, control_ms=stamp)
+        policy._follow_published_route(active, cfg, state, geom, 3., 0., foreground=True)
+        assert (state.committed_route is None) == expect_release

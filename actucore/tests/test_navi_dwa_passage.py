@@ -516,3 +516,19 @@ def test_registered_exit_requires_the_trailing_corner_beyond_the_physical_face()
     assert not local_path.rear_past_face(face(rear-.01), .22,.52,.20)
     assert not local_path.rear_past_face(face(rear+.01), .22,.52,.20,.02)
     assert local_path.rear_past_face(face(rear+.03), .22,.52,.20,.02)
+
+
+@pytest.mark.parametrize('slope', [0., .25])
+def test_generated_exit_includes_the_connected_far_jamb(slope):
+    from plugins.navi.camera import HorizontalIntrinsics
+    geom = local_path.camera_square(HorizontalIntrinsics(160,70.,80.),(120,70.,60.),.20)
+    f,r = local_path.FORWARD,local_path.RIGHT
+    center = slope*(f-.55)
+    rails = (f >= .45-1e-8) & (f <= .95+1e-8) & (abs(abs(r-center)-.35) <= .026)
+    # An unrelated occupied square farther downrange cannot extend the rail.
+    occupied = rails | (np.isclose(f,1.65) & np.isclose(r,.35))
+    route = next(local_path.opening_routes(np.full((120,160),4.),occupied,geom,.15,.55,(2.,0.),True,None,(0.,)*3))
+    assert route.exit_face[0][0] == pytest.approx(.975)
+    for station, clear in ((.95,False),(1.20,True)):
+        registered = np.asarray(route.exit_face)-(station,0.)
+        assert bool(local_path.rear_past_face(registered,.20,.20,.15)) == clear

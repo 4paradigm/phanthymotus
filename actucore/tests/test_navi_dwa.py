@@ -1545,3 +1545,82 @@ def test_lattice_uses_a_checked_separating_direction_before_spending_short_budge
     assert choice and choice.command[1] > 0. and choice.progress >= .15
     assert choice.command in seen and (.2,0.,0.) in seen
     assert (1,0) in diag["covered_directions"] and not diag["uncovered_directions"]
+
+
+def test_timeout_cannot_resurrect_faster_handoff_beyond_finite_straight():
+    remaining = [1.]
+    def visible(command, poses, duration):
+        remaining[0] = 0.
+        return dwa.CandidateCheck(True)
+    choice = _run(((0.,0.),(.15,0.)), previous=(.30,0.,.01), x_limit=(0.,.15),
+                  candidate_budget=dwa.CandidateBudget(64, time_left=lambda: remaining[0]),
+                  straight_handoff_limit=.30, validate_candidate=visible)
+    assert choice is None or choice.command[0] <= .15
+
+
+def test_unavailable_signed_drive_axes_cannot_win_a_wider_route():
+    f, r = local_path.FORWARD, local_path.RIGHT
+    wall = (f >= .55) & (f <= 1.4) & np.isclose(r,.40)
+    straight = ((0.,0.),(1.95,0.))
+    bent = ((0.,0.),(.5,-.2),(1.45,-.2),(1.95,0.))
+    for y_limits in ((0.,0.),(-.4,0.)):
+        choice = _run(straight, alternate_routes=(bent,), grid=(~wall,wall),
+                      y_limit=y_limits, yaw_limits=(0.,0.))
+        assert choice and choice.reference_index == 0 and choice.command[1:] == (0.,0.)
+
+
+@pytest.mark.parametrize("finite", [True, False])
+def test_action_quality_cannot_improve_when_a_wall_becomes_unknown(finite):
+    wall = np.isclose(local_path.RIGHT, .35)
+    empty = np.zeros_like(wall)
+    def select(grid):
+        return _run(((0.,0.),(1.95,0.)), grid=grid, y_limit=(0.,0.), yaw_limits=(0.,0.),
+                    x_limit=(0.,.2), previous=(.2,0.,0.), measured=(.2,0.,0.),
+                    follow_published=finite)
+    known = select((~wall,wall))
+    removed = select((~wall,empty))
+    unknown = select((empty,empty))
+    assert known and removed and unknown
+    assert removed.components.obstacle >= known.components.obstacle - 1e-10
+    assert unknown.components.obstacle >= removed.components.obstacle > 0.
+
+
+def test_reference_permutation_preserves_command_cost_and_support_quality():
+    wall = np.isclose(local_path.RIGHT, .35)
+    wide = ((0.,0.),(.5,-.2),(1.45,-.2),(1.95,0.))
+    straight = ((0.,0.),(1.95,0.))
+    winners = []
+    for budget in (None, 64):
+        for routes in ((straight,wide),(wide,straight)):
+            diag = {}
+            result = _run(routes[0], alternate_routes=routes[1:], grid=(~wall,wall), lateral=True,
+                          yaw_limits=(0.,0.), candidate_budget=dwa.CandidateBudget(budget) if budget else None,
+                          diagnostics=diag)
+            assert result and routes[result.reference_index] == wide
+            winners.append((result.command,result.score,diag['clearance_profile']['observed_support']))
+    assert all(winner == winners[0] for winner in winners)
+
+
+def test_vetoed_last_budget_slot_is_partial_and_finite_room_is_not_a_physical_attempt():
+    diag = {}
+    choice = _run(((0.,0.),(1.95,0.)), max_candidates=1, candidate_budget=dwa.CandidateBudget(1),
+                  diagnostics=diag, validate_candidate=lambda *_: dwa.CandidateCheck(False,"shadow"))
+    assert choice is None and diag['reason'] == 'candidate_budget' and diag['physical_evaluations'] == 1
+    wall = np.isclose(local_path.RIGHT, .35)
+    diag = {}
+    _run(((0.,0.),(.03,0.)), grid=(~wall,wall), follow_published=True, lateral=True, diagnostics=diag,
+         previous=(.2,0.,0.), measured=(.2,0.,0.))
+    assert 'separating' in diag['finite_room_exclusions']
+    assert 'separating' not in diag['covered_families']
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_finite_reference_respects_signed_axis_and_stops_before_unavailable_corner(sign):
+    limits = (0.,.4) if sign > 0 else (-.4,0.)
+    right = sign*.4
+    kwargs = dict(y_limit=limits, yaw_limits=(0.,0.), follow_published=True, previous=(0.,)*3, measured=(0.,)*3)
+    assert _run(((0.,0.),(.5,right)), **kwargs) is None
+    available = _run(((0.,0.),(.5,-right)), **kwargs)
+    assert available is not None and available.command[1]*sign > 0.
+    short = _run(((0.,0.),(.3,0.),(.8,right)), **kwargs)
+    assert short and short.trace.travel_bound_m <= .30 and short.executable_prefix[-1] == (.3,0.)

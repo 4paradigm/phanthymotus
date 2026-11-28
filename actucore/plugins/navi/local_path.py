@@ -58,7 +58,7 @@ def allowed_centers(grid, start, half_cells, allow_unknown=False):
     return np.pad(blocked_count == 0, ((rear, front), (dc, dc)), constant_values=False)
 
 
-def route_velocity_change(points, x_limit, y_limit, yaw_limit, previous):
+def route_motion_costs(points, x_limit, y_limit, yaw_limit, previous):
     """Estimate total normalized twist variation along a geometric reference.
 
     Score fixed-heading translation and forward steering using the available
@@ -74,7 +74,7 @@ def route_velocity_change(points, x_limit, y_limit, yaw_limit, previous):
     fixed = abs(prior_yaw)
     vx, vy = previous[:2]
     for (f, r), (next_f, next_r) in zip(points, points[1:]):
-        dx, dy = next_f - f, r - next_r
+        dx, dy = next_f - f, r - next_r  # grid-right is negative body lateral velocity
         if math.hypot(dx, dy) < 1e-8:
             continue
         tangent = math.atan2(dy, dx)
@@ -99,7 +99,11 @@ def route_velocity_change(points, x_limit, y_limit, yaw_limit, previous):
                 current_vx, current_vy = dx / interval, dy / interval
                 fixed += abs(current_vx - vx) / x_scale + abs(current_vy - vy) / y_scale
                 vx, vy = current_vx, current_vy
-    return min(aligned + abs(prior_yaw), fixed) if x_limit[1] > 0. else fixed
+    return fixed, aligned + abs(prior_yaw) if x_limit[1] > 0. else math.inf
+
+
+def route_velocity_change(points, x_limit, y_limit, yaw_limit, previous):
+    return min(route_motion_costs(points, x_limit, y_limit, yaw_limit, previous))
 
 
 @dataclass(frozen=True)
@@ -1220,6 +1224,28 @@ class ClearanceSurvey:
     def __init__(self, observed, view):
         self.observed, self.view = observed, view
 
+    def covers_bounds(self, bounds, preferred):
+        """Fast sufficient positive support test for the whole stopped sweep plus its soft radius."""
+        if self.view is None or self.observed is None:
+            return False
+        (f0, r0), (f1, r1) = bounds
+        corners = self.view.source_points(((f0,r0),(f0,r1),(f1,r0),(f1,r1)))
+        radius = np.linalg.norm(corners,axis=1).max() + preferred + RESOLUTION
+        pad = preferred + self.view.error(radius)
+        lo = np.floor((corners.min(axis=0)-pad)/RESOLUTION).astype(int) + START
+        hi = np.ceil((corners.max(axis=0)+pad)/RESOLUTION).astype(int) + START
+        return ((lo >= 0).all() and (hi < self.observed.shape).all()
+                and self.observed[lo[0]:hi[0]+1, lo[1]:hi[1]+1].all())
+
+    def unsupported_centers(self, endpoints):
+        """True if every possible center between the endpoints lies in unknown grid cells."""
+        if self.view is None or self.observed is None:
+            return True
+        cells = np.rint(self.view.source_points(endpoints) / RESOLUTION).astype(int) + START
+        lo = np.maximum(0, cells.min(axis=0))
+        hi = np.minimum(self.observed.shape, cells.max(axis=0) + 1)
+        return not self.observed[lo[0]:max(lo[0], hi[0]), lo[1]:max(lo[1], hi[1])].any()
+
     @cached_property
     def edges(self):
         observed, view = self.observed, self.view
@@ -1648,6 +1674,20 @@ def _measured_passage_cost(occupied, half_width):
     return opening, np.where(opening, 8. * np.square(midline_error / scale), 0.)
 
 
+def _connected_occupancy(occupied, seeds):
+    """Original eight-connected cells meeting one or more surveyed seeds."""
+    remaining = set(zip(*np.nonzero(occupied)))
+    component = list(seeds)
+    remaining.difference_update(component)
+    for row, col in component:
+        for dr, dc in STEPS:
+            neighbor = row + dr, col + dc
+            if neighbor in remaining:
+                remaining.remove(neighbor)
+                component.append(neighbor)
+    return component
+
+
 def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, body_half_width, start, target, allow_lateral):
     """Weight the measured corridor midpoint or the tangents of a compact blocker."""
     opening, midline_cost = _measured_passage_cost(occupied, half_width)
@@ -1657,15 +1697,7 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
     body_midpoint = (geometry.front - geometry.rear) / 2
     nearest = np.hypot(FORWARD[blockers] - body_midpoint, RIGHT[blockers]).argmin()
     seed = tuple(int(axis[nearest]) for axis in blockers)
-    remaining = set(zip(*np.nonzero(occupied)))
-    remaining.remove(seed)
-    component = [seed]
-    for row, col in component:
-        for dr, dc in STEPS:
-            neighbor = row + dr, col + dc
-            if neighbor in remaining:
-                remaining.remove(neighbor)
-                component.append(neighbor)
+    component = _connected_occupancy(occupied, [seed])
     low, high = np.min(component, axis=0), np.max(component, axis=0)
     if (low == 0).any() or (high == np.array(occupied.shape) - 1).any():
         return cost, None, None
@@ -1996,6 +2028,8 @@ def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, all
                 return math.hypot(*midpoint) + math.dist(midpoint, target)
             route = (0., 0.), midpoint, target
             change = route_velocity_change(route, *travel_limits, previous)
+            if not math.isfinite(change):
+                return math.inf
             return (.25*(1.-1./(1.+change))
                     + 4.*route_clearance_cost(route, cells, geometry, half_width, lateral=any(travel_limits[1])))
 
@@ -2064,7 +2098,8 @@ def _openings_at_plane(frame, occupied, geometry, half_width, plane, target, all
         exit_line = ((points[-1][0], lo), (points[-1][0], hi))
         if on_route_side(points, side_constraint):
             jambs = band & (np.isclose(RIGHT, lo) | np.isclose(RIGHT, hi))
-            far = float(FORWARD[jambs].max()) + RESOLUTION/2
+            connected = _connected_occupancy(occupied, zip(*np.nonzero(jambs)))
+            far = (max(row for row, _ in connected) - START[0] + .5)*RESOLUTION
             yield Detour(None, points, geometry, passage_exit=exit_line, exit_face=((far, lo), (far, hi)))
     return None
 

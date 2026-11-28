@@ -68,6 +68,8 @@ class Choice:
     components: CandidateScore | None = None
     reference_index: int = 0
     route_recovery: bool = False
+    preserve_clearance_command: bool = False
+    executable_prefix: tuple = ()
 
 
 def _obstacle_key(layer):
@@ -570,8 +572,11 @@ def pursuit_cost(command, previous, nominal_speed, yaw_limit, check, *, lateral_
     change += .75 * abs(command[2] - previous[2]) / max(.2, *map(abs, yaw_limit))
     # A lateral route can run parallel to the same obstacle at several
     # speeds. Rank by the clearance of each complete stop in that case.
-    clearance_weight = 1. if lateral_camera else 1. + speed_fraction
-    return change + .75 * (1. - speed_fraction) + _obstacle_score(check, profile) * clearance_weight
+    clearance = _obstacle_score(check, profile)
+    # Unknown contributes the same soft shortfall at every speed. Apply the
+    # additional speed penalty only where occupied evidence actually limits the stop.
+    speed_cost = 0. if lateral_camera else speed_fraction * min(clearance, _obstacle_score(check))
+    return change + .75 * (1. - speed_fraction) + clearance + speed_cost
 
 
 def _separating_command(layers, footprint, limits, floors, speed, lookahead):
@@ -742,15 +747,36 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     if budget.expired():
         diag["reason"] = "search_deadline"
         return None
-    def change_cost(ref):
-        change = local_path.route_velocity_change(ref, *limits, previous)
-        return .25 * (1.-1./(1.+change))
-    route_costs = tuple(change_cost(ref) for ref in routes) if len(routes) > 1 else (0.,)
+    executable_prefix = ()
+    can_translate = True
+    if follow_published and not math.isfinite(local_path.route_velocity_change(points, *limits, previous)):
+        # Start at the current projection. A no-longer-available turn behind the
+        # robot cannot invalidate the remaining route. Stop before the first
+        # upcoming corner requiring an unavailable signed axis.
+        segments = _route_segments(points)
+        remaining = remaining_route_length(points, segments=segments)
+        if segments and remaining > 0.:
+            at = segments[-1].walked + segments[-1].length - remaining
+            suffix = [_lookahead_point(segments, remaining, 0.)]
+            for segment in segments:
+                if segment.walked + segment.length > at + 1e-8:
+                    suffix.append(tuple(p+d for p,d in zip(segment.start, segment.delta)))
+            end = next((i for i in range(2, len(suffix)+1) if not math.isfinite(
+                local_path.route_velocity_change(suffix[:i], *limits, previous))), len(suffix)+1)
+            can_translate = end > 2
+            if can_translate:
+                points = executable_prefix = tuple(suffix[:end-1])
+                routes = references = (points,)
+        else:
+            can_translate = False
+    motion_costs = tuple(local_path.route_motion_costs(ref, *limits, previous) for ref in routes)
+    route_costs = tuple((.25*(1.-1./(1.+min(costs))) if len(routes)>1 else 0.)
+                        if math.isfinite(min(costs)) else math.inf for costs in motion_costs)
     nominal = min(max(x_speed, y_speed), .35)
     turn_horizon = horizon if steering_horizon is None else steering_horizon
-    preferred = tuple(_preferred_command(ref, nominal, turn_horizon, yaw_limit,
+    preferred = tuple(_preferred_command(references[i], nominal, turn_horizon, yaw_limit,
                                          differential=guidance and not y_speed and footprint_mode == "body")
-                      for ref in references)
+                      for i in sorted(range(len(routes)), key=routes.__getitem__) if math.isfinite(route_costs[i]))
 
     slots = min(budget.remaining, max_candidates)
     # Only reserve work for an abrupt release of an ongoing turn. Smaller
@@ -786,31 +812,39 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if not route_layers.layers and clearance_evidence is None:
             route_layers = local_path.PreparedObstacleLayers(grid[1], ())
         clearance_costs = []
-        for ref in routes:
+        for ref, (fixed, steered) in zip(routes,motion_costs):
             if budget.expired():
                 diag["reason"] = "search_deadline"
                 return None
+            if not math.isfinite(min(fixed, steered)):
+                clearance_costs.append(math.inf)
+                continue
             clearance_costs.append(4.*local_path.route_clearance_cost(
-                ref, route_layers, geometry, half_width, lateral=bool(y_speed),
+                ref, route_layers, geometry, half_width, lateral=fixed <= steered,
                 margin=footprint.clearance_margin_m, measured_faces=measured_faces, unknown=survey))
     else:
         clearance_costs = (0.,)
-    route_cost_sum = tuple(change + cost for change, cost in zip(route_costs, clearance_costs))
-    segments = _route_segments(points)
     lookahead = max(.45, x_speed*horizon)
-    room = remaining_route_length(points, segments=segments)
-    separating = (_separating_command(measured_faces if measured_faces is not None else context.prepared_layers,
-                                      footprint, limits, floors, x_speed,
-                                      _lookahead_point(segments, room, lookahead)) if segments else None)
-    profiles = {}
-    def profile_for(trace, check, *, measured=False):
-        if not measured and check.min_clearance_m >= PREFERRED_CLEARANCE_M:
+    def separating_on(ref, cost):
+        segments = _route_segments(ref)
+        if not segments or not math.isfinite(cost):
             return None
-        key = trace.command, measured
-        if key not in profiles:
-            profiles[key] = stopping_clearance_profile(trace, footprint, context.prepared_layers,
-                                                        PREFERRED_CLEARANCE_M, survey if measured else None)
-        return profiles[key]
+        room = remaining_route_length(ref, segments=segments)
+        return _separating_command(measured_faces if measured_faces is not None else context.prepared_layers,
+                                   footprint, limits, floors, x_speed, _lookahead_point(segments, room, lookahead))
+    separating_by_ref = tuple(separating_on(ref, cost) for ref, cost in zip(routes,route_costs))
+    separating_commands = sorted({cmd for cmd in separating_by_ref if cmd is not None})
+    profiles = {}
+    def profile_for(trace, check):
+        if trace.command not in profiles:
+            if check.min_clearance_m >= PREFERRED_CLEARANCE_M and survey.covers_bounds(
+                    check.swept_bounds, PREFERRED_CLEARANCE_M):
+                profiles[trace.command] = local_path.ClearanceProfile(PREFERRED_CLEARANCE_M, PREFERRED_CLEARANCE_M,
+                                                                     0., 0., 0., 0.)
+            else:
+                profiles[trace.command] = stopping_clearance_profile(trace, footprint, context.prepared_layers,
+                                                                     PREFERRED_CLEARANCE_M, survey)
+        return profiles[trace.command]
 
     outcomes = budget.for_context(context)
 
@@ -843,12 +877,16 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
 
     def record(choice):
         if choice is not None:
-            profile = profiles.get((choice.command, True)) or profiles.get((choice.command, False))
+            profile = profiles.get(choice.command)
             if profile is not None:
+                # Preserve a clearance-ranked ordinary packet across publisher feedback.
+                # In an open lane live curvature tracking remains free to adjust the heading.
+                choice = replace(choice, executable_prefix=executable_prefix, preserve_clearance_command=any(
+                    other.cost > profile.cost + 1e-8 for other in profiles.values()))
                 diag["clearance_profile"] = dict(minimum_m=profile.minimum, exit_m=profile.exit,
                                                  low_length_m=profile.low_distance, low_time_s=profile.low_extent,
                                                  mean_shortfall=profile.exposure,
-                                                 observed_support=(choice.command, True) in profiles)
+                                                 observed_support=survey.view is not None and survey.observed is not None and bool(survey.observed.any()))
         return choice
 
     def interpolate(choice, room=math.inf):
@@ -906,6 +944,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                       check.min_clearance_m, prediction, check, components, choice.reference_index)
 
     if follow_published:
+        separating = separating_by_ref[0]
         # Pursuit has priority. Recovery stays on this exact finite reference.
         body_origin = ((rotation_center or (-geometry.lens_front_offset, 0.))
                        if footprint_mode == "camera_approx" else (0., 0.))
@@ -928,9 +967,11 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 fallback_scales += (ROUTE_CRAWL_SCALE,)
         pursuit_slots = slots if y_speed and slots >= 8 else max(1, slots - min(2, slots // 3))
         tried = set()
+        room_excluded = set()
+        diag["finite_room_exclusions"] = []
         pursuit_incomplete = False
         room = remaining_route_length(points, segments=segments)
-        options = list(pursuit_options(yaw_limit, scales, fallback_scales=fallback_scales))
+        options = list(pursuit_options(yaw_limit, scales, fallback_scales=fallback_scales)) if can_translate else []
         if separating is not None:
             options.insert(1, (None, 1.))
             diag["uncovered_families"].append("separating")
@@ -964,11 +1005,16 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             if separate and (not _legal_command(command, limits, floors)
                              or any(bool(a) != bool(b) or a*b < 0. for a,b in zip(separating, command))):
                 diag.setdefault("unreachable_families", []).append("separating")
+                diag["uncovered_families"].remove("separating")
                 continue
             if (not any(command[:2]) or not _legal_command(command, limits, floors)
                     or (hold_heading and not command[1] and not swept_into_obstacle)):
                 continue
             if command in tried:
+                if separate:
+                    diag["uncovered_families"].remove("separating")
+                    category = "finite_room_exclusions" if command in room_excluded else "covered_families"
+                    diag.setdefault(category, []).append("separating")
                 continue
             new_limit = slots if best else min(slots, pursuit_slots)
             prediction = prediction_for(command, diag["sampled_candidates"] < new_limit)
@@ -977,9 +1023,10 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 continue
             tried.add(command)
             if prediction.travel_bound_m > room - route_error:
+                room_excluded.add(command)
                 if separate:
                     diag["uncovered_families"].remove("separating")
-                    diag.setdefault("covered_families", []).append("separating")
+                    diag["finite_room_exclusions"].append("separating")
                 rejected["insufficient_room"] = rejected.get("insufficient_room", 0) + 1
                 continue
             check = physical_check(command, prediction)
@@ -1005,7 +1052,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             components = CandidateScore(0., -progress, _obstacle_score(check, profile_for(prediction, check)), 0., 0., 0.)
             diag["admissible_candidates"] += 1
             cost = pursuit_cost(command, previous, max(x_speed, y_speed), yaw_limit, check,
-                                profile=profile_for(prediction, check, measured=separating is not None), lateral_camera=bool(y_speed) and footprint_mode == "camera_approx")
+                                profile=profile_for(prediction, check), lateral_camera=bool(y_speed) and footprint_mode == "camera_approx")
             # Among complete safe stops, prefer one with room for the next feedback update.
             # If every safe arc is close, keep the normal pursuit ranking.
             near_limit = (preferred_standoff_m is not None and measured_target is not None
@@ -1017,7 +1064,16 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 best = Choice(command, poses[:prediction.moving_count], components.total, progress,
                               check.min_clearance_m, prediction, check, components, route_recovery=separate)
                 best_room = room - route_error
-            if (scale == 1. and not near_limit and check.min_clearance_m >= PREFERRED_CLEARANCE_M
+            # Slower collinear packets cannot gain survey support when even
+            # the whole interval of their possible body centers is unobserved.
+            straight_unknown = False
+            if (scale == 1. and not y_speed and not any((*command[1:], *previous[1:], *measured[1:]))
+                    and min(command[0], previous[0], measured[0]) >= 0. and check.min_clearance_m >= PREFERRED_CLEARANCE_M
+                    and profile_for(prediction, check).cost >= 1.-1e-10):
+                shift = (footprint.front - footprint.rear)/2
+                endpoints = [(poses[i][0]+shift, poses[i][1]) for i in (0,-1)]
+                straight_unknown = survey.unsupported_centers(endpoints)
+            if (scale == 1. and not near_limit and (profile_for(prediction, check).cost == 0. or straight_unknown)
                     and command[2] * previous[2] >= 0.):
                 if not try_sidestep and (separating is None or separate):
                     break
@@ -1040,11 +1096,16 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             diag.setdefault("unreachable_families", []).extend(unreachable)
             diag["uncovered_families"].extend(seeds.values())
             for command, family in seeds.items():
+                if not can_translate and any(command[:2]):
+                    diag["uncovered_families"].remove(family)
+                    diag["unreachable_families"].append(family)
+                    continue
                 if budget.expired():
                     break
                 if command in tried:
                     diag["uncovered_families"].remove(family)
-                    diag["covered_families"].append(family)
+                    category = "finite_room_exclusions" if command in room_excluded else "covered_families"
+                    diag[category].append(family)
                     continue
                 prediction = prediction_for(command, True)
                 if prediction is None:
@@ -1071,7 +1132,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 if budget.expired():
                     break
                 diag["uncovered_families"].remove(family)
-                diag["covered_families"].append(family)
+                category = "finite_room_exclusions" if reason == "insufficient_room" else "covered_families"
+                diag[category].append(family)
                 if reason is not None:
                     rejected[reason] = rejected.get(reason, 0) + 1
                     continue
@@ -1097,7 +1159,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         return None
     straight = (x_speed, 0., 0.)
     continuing = previous == straight
-    straight_reference = (route_cost_sum[0] == min(route_cost_sum) and candidate_budget is not None and target is not None and target[0] > 0.
+    straight_reference = (len(routes) == 1 and candidate_budget is not None and target is not None and target[0] > 0.
                           and abs(math.atan2(target[1], target[0])) <= .1
                           and all(f >= 0. and abs(r) <= (max(1e-8, min(local_path.RESOLUTION / 2, .1 * f))
                                                          if continuing else 1e-8)
@@ -1106,7 +1168,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     # Only this one straight command may retain the incoming tracking speed.
     # A close obstacle or a stop beyond the observed reference restores the detour limit.
     handoff = (previous[0], 0., 0.)
-    try_handoff = (straight_handoff_limit is not None and x_speed < previous[0] <= straight_handoff_limit
+    try_handoff = (len(routes) == 1 and straight_handoff_limit is not None and x_speed < previous[0] <= straight_handoff_limit
                    and previous[0] >= floors[0] and not previous[1] and straight_reference and slots > 1
                    and all(f >= 0. and abs(r) <= local_path.RESOLUTION / 2 for f, r in route))
 
@@ -1121,9 +1183,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if first:
             yield previous
         recovery_speed = local_path.RESOLUTION / horizon if retry_from_rest else 0.
-        extra = (separating, *candidate_commands) if separating is not None else candidate_commands
-        distinct, missing = (_commands(previous, measured, preferred, limits, floors, extra,
-                                       max_candidates, recovery_speed=recovery_speed, requested=family_commands) if slots else ((), []))
+        extra = (*separating_commands, *candidate_commands)
+        distinct, missing = _commands(previous, measured, preferred, limits, floors, extra,
+                                      max_candidates, recovery_speed=recovery_speed, requested=family_commands)
         diag["uncovered_families"] = missing
         cached = (cmd for cmd in outcomes if _legal_command(cmd, limits, floors))
         shaped = (packet_command(cmd, previous, command_step) for cmd in (*distinct, *cached))
@@ -1163,6 +1225,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     best = None
     scores_by_reference = [0] * len(references)
     segments_by_reference = tuple(_route_segments(ref) for ref in references)
+    finite_segments = _route_segments(points) if len(routes) == 1 and not math.isfinite(route_costs[0]) else ()
     initial_positions = None
     bounded = candidate_budget is not None
     entries = []
@@ -1174,8 +1237,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     def direction(command):
         return tuple(int(np.sign(x)) for x in command[1:])
     pending = {direction(pref) for pref in preferred}
-    if separating is not None:
-        pending.add(direction(separating))
+    pending.update(direction(cmd) for cmd in separating_commands)
     attempted = set()
     def report_directions():
         diag["covered_directions"] = sorted(attempted)
@@ -1194,6 +1256,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             diag["covered_families"] = sorted(covered)
             diag["uncovered_families"] = sorted(uncovered)
             diag["unreachable_families"] = sorted(unreachable)
+    skipped_for_slots = False
     for ordinal, cmd in enumerate(commands()):
         if budget.expired():
             break
@@ -1212,6 +1275,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             budget.remaining -= 1
             diag["sampled_candidates"] += 1
         else:
+            skipped_for_slots = True
             continue
         diag["considered_candidates"] += 1
         if initial_positions is None:
@@ -1221,14 +1285,25 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         scores, rejection = [], None
         for index, reference in enumerate(references):
             scores_by_reference[index] += 1
+            if not math.isfinite(route_costs[index]) and any(cmd[:2]):
+                # A sole unguided approach can execute a short axial packet
+                # where its actual pivot remains within one map cell of the
+                # finite reference. Do not give an impossible competing
+                # topology the benefit of the clearance of its entire bend.
+                if (len(routes) > 1 or guidance or any(
+                        _project_to_route(pose[:2], points, finite_segments)[1] > local_path.RESOLUTION
+                        for pose in prediction.body_poses)):
+                    rejection = "unreachable_reference"
+                    continue
             components, progress, reason = score_candidate(
                 cmd, prediction, None, reference, previous, half_width=half_width, limits=limits,
                 progress_scale=progress_scale, target=target, segments=segments_by_reference[index],
                 initial_position=initial_positions[index], guidance=guidance)
             if components is not None:
-                if separating is not None:
+                if separating_by_ref[index] is not None:
                     components = replace(components, path=.25*components.path, smooth=.2*components.smooth)
-                components = replace(components, route_change=route_costs[index], route_clearance=clearance_costs[index])
+                components = replace(components, route_change=route_costs[index] if math.isfinite(route_costs[index]) else 0.,
+                                     route_clearance=clearance_costs[index] if math.isfinite(clearance_costs[index]) else 0.)
                 scores.append((components, progress, index))
             else:
                 rejection = reason
@@ -1254,7 +1329,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             prediction, check, poses = checked
             if capped_straight:
                 straight_check = checked
-            obstacle = _obstacle_score(check, profile_for(prediction, check, measured=separating is not None))
+            obstacle = _obstacle_score(check, profile_for(prediction, check))
             components, progress, index = (scores[0] if preferred_check and not early_translation
                                            else min(scores, key=lambda item: (item[0].total, routes[item[2]])))
             components = replace(components, obstacle=obstacle)
@@ -1266,7 +1341,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                             scores_by_reference=scores_by_reference, reason=None)
                 report_directions()
                 return record(interpolate(choice))
-            if first_checked is None or choice.score < first_checked.score:
+            if not retaining_speed and (first_checked is None or choice.score < first_checked.score):
                 first_checked = choice
         if retaining_speed:
             continue  # Ordinary detour ranking only admits speeds inside its cap.
@@ -1313,7 +1388,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             reject(rejection)
             continue
         diag["admissible_candidates"] += 1
-        obstacle = _obstacle_score(check, profile_for(prediction, check, measured=separating is not None))
+        obstacle = _obstacle_score(check, profile_for(prediction, check))
         for components, progress, index in scores:
             components = replace(components, obstacle=obstacle)
             # Follow an admissible forward arc on the route before falling back
@@ -1340,5 +1415,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     diag["reference_scores"] = sum(scores_by_reference)
     diag["scores_by_reference"] = scores_by_reference
     diag["reason"] = None if best is not None else (
-        "search_deadline" if budget.expired() else "no_admissible_candidates")
+        "search_deadline" if budget.expired() else
+        "candidate_budget" if skipped_for_slots or diag["uncovered_families"] and (budget.remaining <= 0 or diag["sampled_candidates"] >= max_candidates) else
+        "no_admissible_candidates")
     return record(interpolate(best))
