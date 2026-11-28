@@ -1816,6 +1816,7 @@ def test_publisher_person_front_scales_optical_z_on_the_mounted_patch_ray(monkey
 def test_front_in_a_moved_lens_frame_cannot_relax_the_outgoing_person_stop(monkeypatch):
     from dataclasses import replace
     import numpy as np
+    from plugins.navi.odom import PlanarPose
     from test_navi_dwa_publish import direct_tracking_card
 
     card, _, _ = direct_tracking_card(monkeypatch, body=True)
@@ -1828,10 +1829,83 @@ def test_front_in_a_moved_lens_frame_cannot_relax_the_outgoing_person_stop(monke
     mount[0, 3] += .25
     # The old front and the new person's front are .73 m in their respective
     # camera frames, but they are 25 cm apart when expressed in body axes.
-    card._state.tracker.track.front_reference = np.array([.73, 0.])
+    pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    track = card._state.tracker.track
+    track.front_reference = np.array([.73, 0.])
+    track.record_range(.73, track.front_reference, dict(depth, capture_ms=1000, obstacle_capture_pose=pose),
+                       standoff_point=(.73, 0.))
     person = dict(objects["objects"][0], bbox_norm=(.48, .12, .52, .26))
     objects = dict(objects, timestamp=1.01, objects=[person])
     depth = dict(depth, map=np.full_like(depth["map"], .73), body_from_optical=mount,
-                 frame_id=1010, capture_ms=1010)
+                 frame_id=1010, capture_ms=1010, obstacle_capture_pose=replace(pose, stamp_ms=1010))
+    odom = dict(odom, obstacle_pose=depth["obstacle_capture_pose"])
     assert card._outgoing_person_standoff(
         check, message["values"], 1010, 1100, (objects, depth, odom, 1010))
+
+
+@pytest.mark.parametrize("label", ["person", "person in blue"])
+def test_outgoing_packet_checks_front_for_every_recognized_person_label(monkeypatch, label):
+    import numpy as np
+    from test_navi_dwa_publish import direct_tracking_card
+
+    card, _, _ = direct_tracking_card(monkeypatch, body=True)
+    objects, depth, odom, _ = card._observation_snapshot(with_capture_timing=True)
+    message = card.next_command()
+    check = card._staged_forward_check[1]
+    card._config.stop_distance_m = .7
+    person = dict(objects["objects"][0], name=label, bbox_norm=(.48, .12, .52, .26))
+    frame = dict(depth, map=np.full_like(depth["map"], .59), frame_id=1010, capture_ms=1010)
+    fresh = dict(objects, timestamp=1.01, objects=[person])
+    assert card._outgoing_person_standoff(check, message["values"], 1010, 1100, (fresh, frame, odom, 1010))
+
+
+@pytest.mark.parametrize("case,blocked", [("different_world_point", True), ("same_world_point", False),
+                                           ("absent_pose", True), ("frame_reset", True),
+                                           ("current_frame_reset", True), ("prior_expired", True)])
+def test_outgoing_front_consistency_uses_common_capture_pose(monkeypatch, case, blocked):
+    from dataclasses import replace
+    import numpy as np
+    from plugins.navi import policy
+    from test_navi_dwa_publish import direct_tracking_card
+
+    card, _, _ = direct_tracking_card(monkeypatch, body=True)
+    objects, depth, odom, start = card._observation_snapshot(with_capture_timing=True)
+    first = policy.PlanarPose(start, ("body",), 0., 0., 0.)
+    initial = dict(odom, obstacle_pose=first, motion_pose=first)
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (objects, depth, initial, start))
+    message = card.next_command()
+    check = card._staged_forward_check[1]
+    card._config.stop_distance_m = .7
+    track = card._state.tracker.track
+    # Last coherent measurement in the original camera, before 0.25 rad yaw.
+    track.front_reference = np.array([.73, 0.])
+    prior_depth = dict(depth, capture_ms=start, obstacle_capture_pose=first if case != "absent_pose" else None)
+    track.record_range(.73, track.front_reference, prior_depth, standoff_point=(.73, 0.))
+    stamp = 1120
+    last = replace(first, stamp_ms=stamp, yaw=.25,
+                   frame=("reset",) if case == "frame_reset" else first.frame)
+    # Invert the new lens transform to put the *same* stationary world point
+    # in the depth map, rounding only its pixel. Reusing u=320 after the
+    # turn instead puts the new person 2*.73*sin(.25/2)=.182 m away.
+    stationary = case in ("same_world_point", "current_frame_reset", "prior_expired")
+    u = round(320 + 420 * math.tan(.25)) if stationary else 320
+    z = .73 * math.cos(.25) if stationary else .73
+    image = np.zeros_like(depth["map"])
+    image[94:97, u - 1:u + 2] = z
+    person = dict(objects["objects"][0], position=[(u - 320) / 320, -.6],
+                  bbox_norm=((u - 10) / 640, .12, (u + 10) / 640, .26))
+    pose = None if case == "absent_pose" else last
+    frame = dict(depth, map=image, frame_id=stamp, capture_ms=stamp, obstacle_capture_pose=pose)
+    now = start + card._config.depth_age_limit_ms if case == "prior_expired" else stamp
+    current = replace(pose, stamp_ms=now) if pose is not None else None
+    if case == "current_frame_reset":
+        current = replace(current, frame=("reset",))
+    moved = dict(odom, obstacle_pose=current, motion_pose=current, velocity_history=())
+    fresh = dict(objects, timestamp=1.12, objects=[person])
+    inputs = (fresh, frame, moved, now)
+    fix = track.measured_point
+    # The full outgoing packet always reaches the stop radius in this fixture.
+    assert card._outgoing_person_standoff(replace(check, direct_association=None), message["values"],
+                                         now, now + 90, inputs)
+    assert card._outgoing_person_standoff(check, message["values"], now, now + 90, inputs) == blocked
+    assert track.measured_point is fix and fix.observation_ms == start

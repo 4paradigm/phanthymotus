@@ -2624,7 +2624,7 @@ class NaviPlugin:
         fronts = []
         config = replace(config, scan_geometry=geometry)
         for person in target_objects(objects, "person", config):
-            measurement = policy_mod._target_measurement(person, depth, config)
+            measurement = policy_mod._target_measurement(person, depth, config, person=True)
             front = measurement.surface
             if front is not None and measurement.optical_z > measurement.surface_z:
                 # Compare depths on the optical axis before scaling the physical ray.
@@ -2641,6 +2641,21 @@ class NaviPlugin:
                     stop_distance + view.error(math.hypot(*point)) - 1e-10):
                 return True
         return False
+
+    def _same_person_front(self, fix, front, geometry, source, depth_ms, now_ms, odom, rates):
+        """Compare measured standoffs at their capture poses in the new exposure's grid."""
+        if (fix is None or fix.standoff_point is None or fix.frame is None or fix.capture_ms is None
+                or fix.capture_ms > depth_ms or not 0 <= now_ms - fix.observation_ms < self._config.depth_age_limit_ms
+                or source is None or source.stamp_ms != depth_ms):
+            return False
+        prior = policy_mod.dwa_grid_pose(self._state.active_scan, geometry, fix.capture_ms, odom,
+                                         capture=fix.capture_pose)
+        if prior is None or prior.stamp_ms != fix.capture_ms or prior.frame != source.frame:
+            return False
+        registration = policy_mod.dwa_registration(prior, source, fix.capture_ms, depth_ms, geometry, rates)
+        point = fix.frame.grid_point(fix.standoff_point, geometry)
+        measured = local_path.horizontal_target_in_grid(geometry, front[0], -front[1])
+        return math.dist(registration.points(point), measured) <= policy_mod.FORWARD_CLEARANCE_MARGIN_M
 
     def _outgoing_person_standoff(self, check, values, now_ms, deadline_ms, snapshot):
         """Check newly seen people against the packet's remaining motion and braking."""
@@ -2669,23 +2684,23 @@ class NaviPlugin:
             view = policy_mod.dwa_registration(source, current, depth_ms, now_ms, geometry, rates,
                                                reference=policy_mod.dwa_pose_reference(scan, odom))
         except policy_mod.DwaFrameMismatch:
+            source = None
             view = policy_mod.dwa_registration(None, None, depth_ms, now_ms, geometry, rates)
         admission = max(0., (deadline_ms - now_ms) / 1000)
         hold = admission + (config.watchdog_ms + 50) / 1000
         stop_distance = config.stop_distance_m
         track = self._state.tracker.track
         association = check.direct_association
-        if (association is not None and track is not None and track.observed
+        if (association is not None and current is not None and track is not None and track.observed
                 and association[0].generation == track.generation and track.front_reference is not None
-                and len(fronts) == 1 and fronts[0] is not None and track.frame is not None):
-            new_front = local_path.horizontal_target_in_grid(geometry, fronts[0][0], -fronts[0][1])
-            prior_front = track.frame.grid_point(track.front_reference, geometry)
-            if math.dist(new_front, prior_front) <= policy_mod.FORWARD_CLEARANCE_MARGIN_M:
-                # A consistent front leaves the range controller in charge.
-                # Other fronts constrain the entire outgoing packet.
-                command = (0., 0., 0.)
-                admission = hold = 0.
-                stop_distance = config.arrival_min_distance_m
+                and len(fronts) == 1 and fronts[0] is not None
+                and self._same_person_front(track.measured_point, fronts[0], geometry, source,
+                                            depth_ms, now_ms, odom, rates)):
+            # A consistent front leaves the range controller in charge.
+            # Other fronts constrain the entire outgoing packet.
+            command = (0., 0., 0.)
+            admission = hold = 0.
+            stop_distance = config.arrival_min_distance_m
         mode = "camera_approx" if geometry.camera_approx else "body"
         prediction = motion.predict_motion(measured, previous, command, hold_s=hold,
                                            latency_s=admission, geometry=geometry, mode=mode,

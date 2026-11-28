@@ -398,7 +398,7 @@ def target_objects(detections, target, config):
 
 
 def _candidates(detections, depth, target: str, config, position, *, person=False) -> list:
-    """Detections that could be our target, each as a body-frame point.
+    """Detections that could be our target, in horizontal forward/left metres from the lens.
 
     The name/key matching is the same as it always was; what is new is that
     a match is a *candidate*, not a decision.
