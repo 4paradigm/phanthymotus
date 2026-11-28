@@ -34,16 +34,15 @@ def test_near_ground_projection_distinguishes_floor_endpoints_from_missing_or_we
     assert not occupied[patched]
     if surface == "foreground":
         weak = replay.START[0] + 21, center_col
-        assert free[weak] and not clear[weak] and not occupied[weak]
+        assert not free[weak] and not clear[weak]
     # The floor at 0.55 m is below the image.
     blind = replay.START[0] + 11, center_col
     assert not free[blind] and not clear[blind] and not occupied[blind]
 
 
-@pytest.mark.parametrize("height,calibrated,blocked", [
-    (.199, False, False), (.199, True, False), (.201, False, True), (.201, True, True),
-])
-def test_camera_grid_uses_the_same_twenty_centimetre_threshold(height, calibrated, blocked):
+@pytest.mark.parametrize("height", [.08, .199, .201])
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_camera_grid_keeps_supported_raised_surfaces(height, calibrated):
     horizontal = HorizontalIntrinsics(640, 315, 337)
     vertical = (480, 420, 243)
     geometry = replay.camera_square(horizontal, vertical, .20)
@@ -63,12 +62,10 @@ def test_camera_grid_uses_the_same_twenty_centimetre_threshold(height, calibrate
     free, occupied = grid
     _, safety_occupied = replay.observe(*args, check_free_space=False)
     np.testing.assert_array_equal(safety_occupied, occupied)
-    center = (abs(replay.RIGHT) <= .05) & (replay.FORWARD > .90) & (replay.FORWARD < 1.20)
-    assert bool((occupied & center).any()) is blocked
-    if not blocked:
-        sample = frame[433, 332]
-        patch_cell = replay.START[0] + round(sample / replay.RESOLUTION), replay.START[1]
-        assert free[patch_cell] and not replay.confirmed_free(grid)[patch_cell]
+    center = ((abs(replay.RIGHT) <= .05) & (replay.FORWARD >= frame[patch].min() - .025)
+              & (replay.FORWARD <= frame[patch].max() + .025))
+    assert (occupied & center).any()
+    assert not (occupied & free).any()
 
 
 def test_grid_can_make_a_complete_right_detour_with_confirmed_space():
@@ -500,9 +497,9 @@ def test_pose_aligned_scan_uses_only_obstacles_at_the_current_pose(monkeypatch):
     ("low_pair", 0),
     ("low_strip", 0),
     ("thin_leg", 1),
-    ("near_obstacle", 1),
+    ("near_single_row", 0),
 ])
-def test_depth_grid_drops_small_noise_and_low_patches(case, occupied_cells):
+def test_depth_grid_requires_spatial_support_and_preserves_thin_legs(case, occupied_cells):
     horizontal = HorizontalIntrinsics(640, 420, 320)
     vertical = (480, 420, 240)
     geometry = replay.camera_square(horizontal, vertical, .20)
@@ -529,8 +526,8 @@ def test_depth_grid_drops_small_noise_and_low_patches(case, occupied_cells):
                             replay.RESOLUTION, ground, check_free_space=False)
     assert np.array_equal(fast, occupied)
     if occupied_cells == 0:
-        patch_cell = replay.START[0] + 18, replay.START[1]
-        assert free[patch_cell] and not replay.confirmed_free(grid)[patch_cell]
+        patch_cell = replay.START[0] + (6 if case == "near_single_row" else 18), replay.START[1]
+        assert not free[patch_cell] and not replay.confirmed_free(grid)[patch_cell]
 
 
 def test_depth_without_floor_can_plan_around_a_visible_post():
@@ -570,7 +567,7 @@ def test_fresh_frames_without_floor_are_usable_for_active_scan():
 
 
 @pytest.mark.parametrize("case", ["floor_patch", "unknown_context", "low_edge", "tilted_edge", "thin_rod"])
-def test_camera_projection_drops_small_low_patches_but_keeps_the_taller_rod(case):
+def test_camera_projection_distinguishes_two_row_patches_from_upright_edges(case):
     horizontal = HorizontalIntrinsics(640, 480, 320)
     geometry = replay.camera_square(horizontal, (480, 480, 240), .275, at_front=True)
     tangent = (np.arange(480) - 240) / 480
@@ -599,32 +596,25 @@ def test_camera_projection_drops_small_low_patches_but_keeps_the_taller_rod(case
     free, occupied = replay.observe(*args)
     _, fast = replay.observe(*args, check_free_space=False)
     assert np.array_equal(fast, occupied)
-    assert bool(occupied.any()) is (case == "thin_rod")
+    assert bool(occupied.any()) is (case in ("low_edge", "tilted_edge", "thin_rod"))
     if case == "floor_patch":
-        assert free[replay.START[0] + 46, replay.START[1]]
+        assert not free[replay.START[0] + 46, replay.START[1]]
 
 
-@pytest.mark.parametrize("heights,remaining", [
-    ((np.nextafter(.20, 0.),), 0), ((.20,), 1), ((.21, .19, .21), 2), (None, 3),
-])
-def test_occupancy_keeps_height_boundary_and_floorless_returns(heights, remaining):
-    n = len(heights) if heights is not None else 3
+def test_rasterizer_preserves_classified_hits_and_unknown_voxels():
     horizontal = HorizontalIntrinsics(640, 480, 320)
     geometry = replay.camera_square(horizontal, (480, 480, 240), .275, at_front=True)
-    depth = np.repeat(1.2 + np.arange(n) * .05, 8)
-    right = np.repeat(.10 + np.arange(n) * .05, 8)
-    raised = np.ones(len(depth), dtype=bool)
-    kwargs = {"heights": np.repeat(heights, 8) if heights is not None else None}
-
-    free, occupied = replay._project_observed(
-        geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
-        right, np.zeros_like(depth), depth, raised, check_free_space=True, **kwargs)
-    _, fast = replay._project_observed(
-        geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
-        right, np.zeros_like(depth), depth, raised, check_free_space=False, **kwargs)
-    assert occupied.sum() == remaining
-    assert np.array_equal(fast, occupied)
-    assert free.sum() == n - remaining
+    depth = np.array([1., 1.05, 1.05, 1.1, 1.15])
+    x = np.zeros_like(depth)
+    hit = np.array([True, False, False, False, False])
+    floor = np.array([False, True, False, True, False])
+    args = geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION, x, x, depth, hit
+    grid = replay._project_observed(*args, floor_samples=floor, check_free_space=True)
+    fast = replay._project_observed(*args, floor_samples=floor, check_free_space=False)
+    assert np.array_equal(grid[1], fast[1])
+    assert grid[1].sum() == grid[0].sum() == 1
+    assert grid.ambiguous.sum() == 2
+    assert not fast[0].any()
 
 
 def test_dwa_route_can_end_at_a_waypoint_with_limited_turning_space():
@@ -659,13 +649,11 @@ def test_clear_straight_goal_uses_its_grid_path_without_expanding_neighbors(monk
 
 def test_depth_cutoff_preserves_the_visible_edge_of_a_platform():
     geometry = replay.camera_square(HorizontalIntrinsics(640, 480, 320), (480, 480, 240), .275)
-    rows, cols = np.indices((5, 5))
-    f = np.repeat(1. + rows.ravel() * .05, 8)
-    r = np.repeat(cols.ravel() * .05, 8)
-    grid = replay._project_observed(geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
-        r, np.zeros_like(f), f, np.ones(len(f), bool), check_free_space=False,
-        heights=np.full(len(f), .21), max_hit_depth=1.01)
-    assert grid[1].sum() == 5
+    frame = np.broadcast_to(np.linspace(.95, 1.3, 640), (480, 640)).copy()
+    grid = replay.observe(frame, geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
+                          None, check_free_space=False, max_hit_depth=1.01)
+    assert grid[1].any()
+    assert replay.FORWARD[grid[1]].max() <= 1.025
 
 
 def test_depth_passage_transfers_the_same_bend_to_the_next_view():

@@ -333,7 +333,14 @@ def test_projection_applies_obstacle_height_to_far_surfaces(surface):
     grid = local_path.project_observation(dict(map=frame, ground=ground), geometry)
     roi = (local_path.FORWARD >= 3.15) & (local_path.FORWARD <= 3.45) & (
         local_path.RIGHT >= .80) & (local_path.RIGHT <= 1.6)
-    assert bool(grid[1][roi].any()) == (surface in ("occluded_step", "tall_step", "leg"))
+    assert bool(grid[1][roi].any()) == (surface in ("step", "occluded_step", "tall_step", "leg"))
+    if surface in ("step", "tall_step"):
+        assert grid[1][np.isclose(local_path.FORWARD, 3.05) & (local_path.RIGHT > .80)].any()
+    if surface in ("slope", "gap"):
+        evidence = D.classify_surface(frame, camera, vertical, geometry=geometry)
+        assert evidence.unknown[~np.isfinite(frame)].all()
+        if surface == "slope":
+            assert evidence.ground[(frame[:, 495] > 3.15) & (frame[:, 495] < 3.45), 495].all()
 
 
 def test_ground_filter_preserves_raised_obstacles_and_rejects_a_wall():
@@ -349,7 +356,8 @@ def test_ground_filter_preserves_raised_obstacles_and_rejects_a_wall():
     assert _corridor(frame, intrinsics=camera, ground=ground)[0] < 1.5
     assert D.ground_mask(np.full_like(frame, 0.55), camera, vertical) is None
     frame[407:, :320] = np.nan
-    assert D.ground_mask(frame, camera, vertical) is None
+    partial = D.ground_mask(frame, camera, vertical)
+    assert partial is not None and partial[450:, 400:].all() and not partial[407:, :320].any()
 
 
 def test_ground_fit_recovers_floor_beside_a_box_that_reaches_the_bottom():
@@ -505,8 +513,8 @@ def test_ground_fit_keeps_sparse_missing_pixels_unclassified():
     assert not ground[missing].any()
 
 
-@pytest.mark.parametrize(("height_m", "is_ground"), [(.018, True), (.021, False)])
-def test_ground_mask_checks_the_two_centimetre_upper_tolerance(height_m, is_ground):
+@pytest.mark.parametrize(("height_m", "is_ground"), [(.005, True), (.021, False)])
+def test_ground_requires_a_bounded_height_interval(height_m, is_ground):
     from plugins.navi.camera import HorizontalIntrinsics
 
     frame = _floor_scene()
@@ -654,8 +662,7 @@ def test_outside_seed_does_not_use_an_off_center_raised_platform_as_floor():
     assert ground is None or not ground[raised].any()
 
 
-@pytest.mark.parametrize("has_floor", [False, True])
-def test_grid_classifies_measured_cells_without_requiring_ground_or_vertical_probes(monkeypatch, has_floor):
+def test_grid_marks_unsupported_measured_endpoints_unknown():
     from plugins.navi import local_path
     from plugins.navi.camera import HorizontalIntrinsics
 
@@ -665,16 +672,10 @@ def test_grid_classifies_measured_cells_without_requiring_ground_or_vertical_pro
     image[:, 100:200] = np.linspace(.70, 2.30, 480, dtype=np.float32)[:, None]
     image[:, 300:340] = 1.4
     ground = None
-    if has_floor:
-        ground = np.zeros_like(image, dtype=bool)
-        ground[:, 100:200] = True
-        monkeypatch.setattr(local_path, "optical_ground_plane",
-                            lambda *_: (np.array([0., 1., 0.]), .42))
-
     grid_args = geom, local_path.RIGHT, local_path.FORWARD, local_path.RESOLUTION
     free, occupied = local_path.observe(image, *grid_args, ground)
     row, col = local_path.START
-    assert free.any()
+    assert not free.any()
     assert occupied[row + 28, col]
     assert not (free & occupied).any()
     rows, cols = np.nonzero(np.isfinite(image))
@@ -684,7 +685,8 @@ def test_grid_classifies_measured_cells_without_requiring_ground_or_vertical_pro
     cell_cols = col + np.rint(measured_right / local_path.RESOLUTION).astype(int)
     visible = np.zeros_like(free)
     visible[cell_rows, cell_cols] = True
-    assert np.array_equal(free | occupied, visible)
+    assert not ((free | occupied) & ~visible).any()
+    assert (visible & ~free & ~occupied).any()
     assert not local_path.observe(image, *grid_args, ground, check_free_space=False)[0].any()
 
 
@@ -734,8 +736,8 @@ def test_repeated_depth_revisions_preserve_pixel_order_and_mutable_edits():
 
 
 @pytest.mark.parametrize("wide", [False, True])
-@pytest.mark.parametrize("height", [.19, .21])
-def test_metric_clearance_uses_the_same_height_threshold_as_the_planning_grid(wide, height):
+@pytest.mark.parametrize("height", [.08, .19, .21])
+def test_low_obstacle_blocks_grid_and_corridor_on_first_exposure(wide, height):
     from plugins.navi import local_path, policy
     from plugins.navi.camera import HorizontalIntrinsics
 
@@ -753,13 +755,148 @@ def test_metric_clearance_uses_the_same_height_threshold_as_the_planning_grid(wi
     raw, coverage = _corridor(frame, ground=ground, intrinsics=camera,
                               half_width_m=policy._keepout_m(config),
                               reference_m=config.obstacle_stop_m)
-    assert raw < 1.
     clearance, measured = policy._clearance(depth, config)
     grid = local_path.project_observation(depth, geometry)
-    assert bool(grid[1].any()) is (height >= .20)
-    if height >= .20:
-        obstacle = frame[rows, columns]
-        assert obstacle.min() <= clearance <= obstacle.max()
-    else:
-        assert clearance > 1.5
+    obstacle = frame[rows, columns]
+    rr, cc = np.indices(obstacle.shape)
+    cells = (np.rint(obstacle / local_path.RESOLUTION).astype(int) + local_path.START[0],
+             np.rint((cc + columns.start - camera.cx) / camera.fx * obstacle
+                     / local_path.RESOLUTION).astype(int) + local_path.START[1])
+    assert grid[1][cells].any()
+    assert not grid[0][cells].any()
+    assert not grid.confirmed_free[cells].any()
+    assert obstacle.min() - .001 <= clearance <= obstacle.max() + .001
     assert measured == coverage
+
+
+def test_noisy_partial_floor_preserves_supported_ground_without_a_false_wall():
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243.2)
+    geometry = local_path.camera_square(camera, vertical, .275)
+    frame = _floor_scene().astype(float)
+    frame[frame > 3.] = np.nan
+    frame[407:, :340] = np.nan
+    frame += np.random.default_rng(8).normal(0, .006, frame.shape)
+    ground = D.ground_mask(frame, camera, vertical)
+    grid = local_path.project_observation(dict(map=frame, ground=ground), geometry)
+    assert not grid[1].any()
+    assert ground is not None and ground[420:, 380:].mean() > .95
+    assert not ground[407:, :340].any()
+
+
+def test_weak_obstacle_requires_registered_measurements_on_distinct_exposures():
+    from dataclasses import replace
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+    from plugins.navi.odom import PlanarPose
+
+    camera = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243.2)
+    geometry = local_path.camera_square(camera, vertical, .275)
+    pose = PlanarPose(1000, ("odom", 7), 0., 0., 0.)
+    row, col = 395, 337
+    first = _floor_scene()
+    first[row, col] *= (.42 - .035) / .42
+    z = first[row, col]
+    stamp = pose.stamp_ms * 10**6
+    evidence = D.classify_surface(first, camera, vertical, geometry=geometry, pose=pose, source_stamp_ns=stamp)
+    assert evidence.unknown[row, col]
+    next_frame = _floor_scene()
+    next_frame[row, col+6] = z
+    moved = replace(pose, stamp_ms=1100, y=6*z/camera.fx)
+
+    def observe(p, ns):
+        return D.classify_surface(next_frame, camera, vertical, geometry=geometry,
+                                  pose=p, source_stamp_ns=ns, previous=evidence)
+
+    next_stamp = moved.stamp_ms * 10**6
+    result = observe(moved, next_stamp)
+    assert result.obstacle[row, col+6] and not result.obstacle[row, col]
+    assert result.ground[420, 400]
+    assert (result.ground.astype(int) + result.obstacle + result.unknown == 1).all()
+    for p, ns in [(replace(moved, stamp_ms=1000), stamp), (replace(moved, stamp_ms=999), stamp-1),
+                  (replace(moved, stamp_ms=3000), stamp+2_000_000_000),
+                  (replace(moved, frame=("odom", 8)), next_stamp),
+                  (replace(moved, y=0.), next_stamp), (None, next_stamp), (moved, None)]:
+        uncertain = observe(p, ns)
+        assert uncertain.unknown[row, col+6] and uncertain.ground[420, 400]
+    next_frame[row, col+6] -= .06
+    assert observe(moved, next_stamp).unknown[row, col+6]
+    patch = evidence.ground_support[row, col]
+    plane = evidence.ground_planes[patch]
+    point = np.array([(col-camera.cx)/camera.fx*z, (row-243.2)/420*z, z, 1.])
+    assert patch >= 0 and np.linalg.norm(plane[:3]) == pytest.approx(1.)
+    assert evidence.height_m[row, col] == pytest.approx(plane @ point, abs=1e-6)
+    assert 0. < evidence.height_sigma_m[row, col] < evidence.height_m[row, col]
+    assert not any(value.flags.writeable for value in vars(evidence).values() if isinstance(value, np.ndarray))
+
+
+def test_thin_near_post_bounds_corridor_with_a_broad_distant_wall():
+    from plugins.navi import local_path, policy
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243.2)
+    geometry = local_path.camera_square(camera, vertical, .275)
+    frame = np.full((480, 640), 3.)
+    frame[430:470, 336:337] = .65
+    config = policy.Config(local_geometry=geometry, depth_intrinsics=camera)
+    assert policy._clearance(dict(map=frame), config)[0] == pytest.approx(.65)
+    frame[:] = np.nan
+    frame[430:432, 336] = .65
+    evidence = D.classify_surface(frame, camera, vertical, geometry=geometry)
+    assert evidence.unknown.all()
+    assert policy._clearance(dict(map=frame, surface_evidence=evidence), config)[0] is None
+
+
+def test_isolated_floor_like_return_without_local_support_stays_unknown():
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243.2)
+    frame = _floor_scene()
+    value = frame[395, 337]
+    frame[386:405, 325:350] = np.nan
+    frame[395, 337] = value
+    geometry = local_path.camera_square(camera, vertical, .275)
+    surface = D.classify_surface(frame, camera, vertical, geometry=geometry)
+    assert surface.unknown[395, 337] and surface.ground[420, 395]
+    grid = local_path.observe(frame, geometry, local_path.RIGHT, local_path.FORWARD,
+                              local_path.RESOLUTION, surface)
+    cell = local_path.START[0] + round(value/local_path.RESOLUTION), local_path.START[1]
+    assert not grid[0][cell] and not grid[1][cell]
+
+
+def test_registered_floor_prior_vetoes_a_new_platform_over_its_measured_footprint():
+    from dataclasses import replace
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+    from plugins.navi.odom import PlanarPose
+
+    camera = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243.2)
+    geometry = local_path.camera_square(camera, vertical, .275)
+    first = _floor_scene()
+    first[first > 3.] = np.nan
+    pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    base = D.classify_surface(first, camera, vertical, geometry=geometry, pose=pose,
+                              source_stamp_ns=1000_000_000)
+    raised = first * (.34/.42)
+    # This entire visible plane is 8 cm above the registered earlier floor.
+    p = replace(pose, stamp_ms=1100)
+    current = D.classify_surface(raised, camera, vertical, geometry=geometry, previous=base,
+                                 pose=p, source_stamp_ns=1100_000_000)
+    assert current.unknown[380, 337] and not current.ground[380, 337]
+    assert current.height_sigma_m[380, 337] > base.height_sigma_m[380, 337]
+    # A genuinely moved camera explained by its capture transform preserves
+    # the same floor measurement in the common reference frame.
+    mount = geometry.base_from_optical.copy()
+    mount[2, 3] -= .08
+    lowered = replace(geometry, base_from_optical=mount)
+    corrected = D.classify_surface(raised, camera, vertical, geometry=lowered, previous=base,
+                                   pose=p, source_stamp_ns=1100_000_000)
+    assert corrected.ground[380, 337]

@@ -121,6 +121,23 @@ class ObservedObstacles:
     free_center: tuple[int, int] = (0, 0)
     hit_votes: np.ndarray | None = field(default=None, repr=False, compare=False)
 
+    observed_ms: dict = field(default_factory=dict, repr=False)
+
+    def _expire(self, now):
+        expired = [cell for cell, stamp in self.observed_ms.items() if now - stamp > MAP_AGE_MS]
+        if not expired:
+            return
+        self.cells.difference_update(expired)
+        for cell in expired:
+            del self.observed_ms[cell]
+            self.cell_sources.pop(cell, None)
+        if self.free_cells is not None:
+            local = np.asarray(expired) - self.free_center + FREE_MEMORY_RADIUS_CELLS
+            inside = ((local >= 0) & (local < self.free_cells.shape)).all(axis=1)
+            index = tuple(local[inside].T)
+            self.free_cells[index] = np.where(self.free_cells[index] == OCCUPIED, UNKNOWN, self.free_cells[index])
+            self.hit_votes[index] = 0
+
     @property
     def has_cells(self):
         return bool(self.cells) or self.free_cells is not None
@@ -168,16 +185,18 @@ class ObservedObstacles:
         self.frame = pose.frame
         cells = self._world_cells(pose, occupied)
         self.cells.update(map(tuple, cells))
+        self.observed_ms.update(dict.fromkeys(map(tuple, cells), pose.stamp_ms))
         if self.free_cells is not None:
             window, origin = self._free_window(pose)
             window[tuple((cells - origin).T)] = UNKNOWN
 
     def remember_view(self, pose, free, occupied, *, remember_occupied=None, rolling_range=None,
-                      clear=None, physical_support=False, source_id=None):
+                      clear=None, physical_support=False, source_id=None, ambiguous=None):
         if self.has_cells and self.frame != pose.frame:
             return
+        self._expire(pose.stamp_ms)
         if physical_support and source_id is not None:
-            if self.last_vote_source == source_id:
+            if self.last_vote_source is not None and source_id <= self.last_vote_source:
                 return
             self.last_vote_source = source_id
         confirmed = (free if clear is None else clear) & ~occupied
@@ -185,7 +204,10 @@ class ObservedObstacles:
             # A weak measurement can still overlap a cell that projects
             # between grid centers and conflict with adjacent clear evidence.
             conflicting = occupied | (free & ~confirmed)
-            self.project(pose, observed_free=confirmed, observed_occupied=conflicting, full_clear=physical_support)
+            if ambiguous is not None:
+                conflicting = conflicting | ambiguous
+            self.project(pose, observed_free=confirmed, observed_occupied=conflicting,
+                         full_clear=physical_support or ambiguous is not None)
         if self.free_cells is None and not confirmed.any() and remember_occupied is None:
             return
 
@@ -245,6 +267,10 @@ class ObservedObstacles:
         window[tuple((confirmed_hits - origin).T)] = remembered
         retained = selected[self.hit_votes[tuple((selected-origin).T)] == OCCUPANCY_MEMORY_SAMPLES]
         self.cells.update(map(tuple, retained))
+        rolling = hits[window[tuple((hits - origin).T)] == OCCUPIED]
+        refreshed = self.cells.intersection(map(tuple, hits))
+        self.observed_ms.update(dict.fromkeys(refreshed, pose.stamp_ms))
+        self.observed_ms.update(dict.fromkeys(map(tuple, rolling), pose.stamp_ms))
         if physical_support and source_id is not None:
             for cell in self.cells.intersection(map(tuple, hits)):
                 last = self.cell_sources.get(cell)
@@ -262,7 +288,12 @@ class ObservedObstacles:
         persistent = np.asarray(list(self.cells), dtype=int).reshape(-1, 2)
         rolling = (np.argwhere(self.free_cells == OCCUPIED) + self.free_center - FREE_MEMORY_RADIUS_CELLS
                    if self.free_cells is not None else np.empty((0, 2), dtype=int))
+        groups = []
         for cells, is_rolling in ((persistent, False), (rolling, True)):
+            stamps = np.asarray([self.observed_ms.get(tuple(cell), -1) for cell in cells])
+            for stamp in np.unique(stamps):
+                groups.append((cells[stamps == stamp], is_rolling, stamp))
+        for cells, is_rolling, stamp in groups:
             if not len(cells):
                 continue
             offsets = cells - pivot
@@ -289,16 +320,22 @@ class ObservedObstacles:
                     np.add.at(counts, corner, sign)
             cover = counts.cumsum(axis=0).cumsum(axis=1)[:-1, :-1] > 0
             if is_rolling:
-                result.free_cells = np.where(cover, OCCUPIED, UNKNOWN).astype(np.uint8)
-                result.hit_votes = np.zeros_like(result.free_cells)
+                if result.free_cells is None:
+                    result.free_cells = np.zeros(cover.shape, np.uint8)
+                    result.hit_votes = np.zeros_like(result.free_cells)
+                result.free_cells[cover] = OCCUPIED
                 result.free_center = tuple(window_center)
             else:
                 result.cells.update(map(tuple, np.argwhere(cover) + window_origin))
+            if stamp >= 0:
+                for cell in map(tuple, np.argwhere(cover) + window_origin):
+                    result.observed_ms[cell] = max(stamp, result.observed_ms.get(cell, -1))
         return result
 
     def project_free(self, pose):
         if self.free_cells is None or pose is None or pose.frame != self.frame:
             return None
+        self._expire(pose.stamp_ms)
         window, origin = self._free_window(pose)
         x, y = self._world_coordinates(pose, np.s_[:, :])
         cols, rows = np.rint(x).astype(int) - origin[0], np.rint(y).astype(int) - origin[1]
@@ -315,6 +352,7 @@ class ObservedObstacles:
     def project(self, pose, observed_free=None, *, observed_occupied=None, include_squares=False, full_clear=False):
         if not self.has_cells or pose is None or pose.frame != self.frame:
             return (None, None) if include_squares else None
+        self._expire(pose.stamp_ms)
         cells = np.asarray(list(self.cells), dtype=int).reshape(-1, 2)
         window = None
         if self.free_cells is not None:
@@ -354,6 +392,7 @@ class ObservedObstacles:
             self.cells.difference_update(map(tuple, cleared_cells))
             for cell in cleared_cells:
                 self.cell_sources.pop(tuple(cell), None)
+                self.observed_ms.pop(tuple(cell), None)
             if window is not None:
                 window[tuple((cleared_cells - origin).T)] = FREE
         hits = np.zeros(SHAPE, dtype=bool)
@@ -424,6 +463,7 @@ class ActiveScan:
     current_frame: int = 0
     pending_depth: dict | None = None
     _pending_projection: tuple | None = None
+    _surface_revision: object | None = field(default=None, repr=False, compare=False)
     keep_physical_views: bool = False
     use_obstacle_history: bool = True
     registered_history: tuple = ()
@@ -627,8 +667,14 @@ class ActiveScan:
             # Reject out-of-order observations without replacing the map.
             return self.interrupt()
         self.current_frame = capture
+        revision = getattr(depth.get("surface_evidence"), "revision", None)
         if self.views and capture == self.views[-1][0]:
+            if revision is not None and revision is not self._surface_revision:
+                grid = self._project_view(depth, geometry)
+                self.views[-1] = self._source_view(capture, self.views[-1][1], grid, depth, geometry)
+                self._surface_revision = revision
             return
+        self._surface_revision = revision
         pose = self._pose_at(capture)
         if pose is None:
             self.current_frame = 0
@@ -817,8 +863,14 @@ class ActiveScan:
                 return ScanCommand(reason=DEPTH_RECHECK_HOLD)
             self.turn_depth_paused = False
         self.current_frame = frame
+        revision = getattr(depth.get("surface_evidence"), "revision", None)
         if self.views and self.views[-1][0] == frame:
+            if revision is not None and revision is not self._surface_revision:
+                self._pending_projection = (depth, geometry, anchor)
+                self.views[-1] = (frame, self.views[-1][1], None, None)
+                self._surface_revision = revision
             return
+        self._surface_revision = revision
         # Only the latest receipt-time view can contribute to the grid.
         # Project it when a turn or local plan needs it.
         self._pending_projection = (depth, geometry, anchor)
@@ -928,7 +980,9 @@ class ActiveScan:
                 stamp = depth.get("capture_ms") or self.current_frame
                 coords = self._pose_at(stamp)
                 capture = self._relative_near_pose(stamp, coords) if coords is not None else None
-            if capture is not None and capture.frame == pose.frame:
+            source_id = depth.get("source_stamp_ns") or self.source_frame or depth.get("capture_ms")
+            if (capture is not None and capture.frame == pose.frame
+                    and (source_id is not None or not self.keep_physical_views)):
                 if self._pending_projection is not None:
                     self.observed_grid()
                 _, _, free, occupied, *evidence = self.views[-1]
@@ -952,7 +1006,8 @@ class ActiveScan:
                 memory.remember_view(capture, free, occupied, remember_occupied=selected,
                                      rolling_range=CAMERA_OCCUPANCY_MEMORY_RANGE_M, clear=clear,
                                      physical_support=self.keep_physical_views,
-                                     source_id=self.source_frame if self.source_frame is not None else self.current_frame)
+                                     ambiguous=evidence[3] if len(evidence) > 3 else None,
+                                     source_id=source_id)
         origin = self._footprint_origin(pose, geometry)
         hits, squares = memory.project(origin, include_squares=True)
         self.near_free = memory.project_free(origin)
@@ -968,7 +1023,9 @@ class ActiveScan:
             return None
         cells = np.asarray(list(memory.cell_sources))
         rows, cols = memory._local_coordinates(pose, cells)
-        latest = self.source_frame if self.source_frame is not None else self.current_frame
+        latest = (memory.last_vote_source if self.current_frame and memory.last_source == self.current_frame
+                  and memory.last_vote_source
+                  else self.source_frame if self.source_frame is not None else self.current_frame)
         for i in np.argsort((rows - START[0])**2 + (cols - START[1])**2):
             forward, right = ((rows[i] - START[0]) * RESOLUTION, (cols[i] - START[1]) * RESOLUTION)
             if math.hypot(forward, right) > CAMERA_OCCUPANCY_MEMORY_RANGE_M:
@@ -1029,7 +1086,7 @@ class ActiveScan:
     def _project_view(depth, geometry):
         if depth.get("grid_projection") is not None:
             return project_observation(depth, geometry)
-        return observe(depth["map"], geometry, RIGHT, FORWARD, RESOLUTION, depth.get("ground"))
+        return observe(depth["map"], geometry, RIGHT, FORWARD, RESOLUTION, depth.get("surface_evidence"))
 
     def _source_view(self, stamp, coords, grid, depth, geometry, anchor=None):
         grid = frozen_grid(grid)
@@ -1055,7 +1112,7 @@ class ActiveScan:
                             f, left, yaw = source.relative_to(baseline)
                             capture = self._body_pose_at(capture_ms, (f, -left, -yaw), anchor)
         origin = self._footprint_origin(capture, geometry) if capture is not None else None
-        return stamp, coords, free, occupied, clear, (capture_ms, origin), grid.rememberable
+        return stamp, coords, free, occupied, clear, (capture_ms, origin), grid.rememberable, grid.ambiguous
 
     def _body_pose_at(self, stamp, coords, origin):
         if origin is None:

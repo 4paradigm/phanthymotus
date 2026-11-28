@@ -1674,7 +1674,7 @@ def test_empty_near_projection_preserves_dwa_only_in_its_registered_frame(monkey
     snapshot[0][2].update(obstacle_pose=current, motion_pose=current,
                           velocity_history=((21000, 21000, (.1, 0., 0.)),))
     scan, geometry = card._state.active_scan, card._config.local_geometry
-    old = PlanarPose(1000, (memory_frame,), -2., 0., 0.)
+    old = PlanarPose(20000, (memory_frame,), -2., 0., 0.)
     cells = np.isclose(local_path.FORWARD, .10) & np.isclose(local_path.RIGHT, .10)
     scan.near_obstacles.remember(scan._footprint_origin(old, geometry), cells)
     retained = set(scan.near_obstacles.cells)
@@ -1718,7 +1718,7 @@ def test_first_absolute_pose_keeps_only_a_continuous_fresh_dwa_proof(monkeypatch
     assert card._last_decision.dwa_acceptance is not None
     scan, geometry = card._state.active_scan, card._config.local_geometry
     relative = ("navi_relative", scan.motion_frame)
-    old = PlanarPose(1000, relative, -2., 0., 0.)
+    old = PlanarPose(20000, relative, -2., 0., 0.)
     cells = np.isclose(local_path.FORWARD, .10) & np.isclose(local_path.RIGHT, .10)
     scan.near_obstacles.remember(scan._footprint_origin(old, geometry), cells)
     retained = set(scan.near_obstacles.cells)

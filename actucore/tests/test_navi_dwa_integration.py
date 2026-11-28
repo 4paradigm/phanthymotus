@@ -552,12 +552,17 @@ def test_dwa_scan_and_raw_occupancy_share_the_fresh_projection(monkeypatch, mode
     assert "grid_projection" not in depth
 
 
-@pytest.mark.parametrize("changed", ["map", "ground"])
+@pytest.mark.parametrize("changed", ["map", "surface_evidence"])
 def test_duplicate_source_keeps_fresh_raw_occupancy(changed):
     config, state, depth, odom = observation_case()
-    if changed == "ground":
-        depth["map"][220:370, 302:338] = .20
-        depth["ground"] = np.ones_like(depth["map"], dtype=bool)
+    if changed == "surface_evidence":
+        geometry = config.local_geometry
+        depth["map"][235:355, 315:325] = .20
+        actual = local_path.classify_surface(depth["map"], geometry.horizontal, geometry.vertical, geometry=geometry)
+        # Simulate revised classification of an existing exposure.
+        unseen = depth["map"] < 1.
+        depth["surface_evidence"] = replace(actual, obstacle=actual.obstacle & ~unseen,
+                                            unknown=actual.unknown | unseen)
 
     def tick():
         return policy.step(detections=None, depth=depth, odom=odom, config=config,
@@ -568,9 +573,13 @@ def test_duplicate_source_keeps_fresh_raw_occupancy(changed):
     if changed == "map":
         depth["map"][:] = .18
     else:
-        depth["ground"][220:370, 302:338] = False
+        depth["surface_evidence"] = actual
     assert tick().values == [0.] * 6
-    assert state.active_scan.views[-1] is retained_view
+    if changed == "map":
+        assert state.active_scan.views[-1] is retained_view
+    else:
+        assert state.active_scan.views[-1][0] == retained_view[0]
+        assert len(state.active_scan.views) == 1
     assert state.dwa_trace["rejected"]["footprint_collision"] > 0
 
 
@@ -1160,3 +1169,26 @@ def test_differential_route_keeps_clearance_from_remembered_flanks(side, flank, 
         assert result is None and state.dwa_proposal is None
     assert scan.near_squares is squares
     assert state.committed_route is old
+
+
+@pytest.mark.parametrize("shift,blocked", [(0, True), (71, False)])
+def test_first_view_of_eight_centimetre_top_blocks_only_its_sweep(shift, blocked):
+    config, state, depth, odom = advance_case(body=True)
+    geometry = config.scan_geometry
+    mount = geometry.base_from_optical.copy()
+    mount[0, 3] = -.11
+    geometry = replace(geometry, base_from_optical=mount)
+    config = replace(config, scan_geometry=geometry, local_geometry=geometry)
+    frame = depth["map"].copy()
+    patch = np.s_[106:117, 74+shift:86+shift]
+    frame[patch] *= (.35-.08)/.35
+    evidence = local_path.classify_surface(frame, geometry.horizontal, geometry.vertical, geometry=geometry)
+    assert evidence.obstacle[patch].any()
+    depth.update(map=frame, surface_evidence=evidence, ground=evidence.ground)
+    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
+                           state=state, dt=.1, dwa_admission_ms=100)
+    if blocked:
+        assert decision.values == [0.] * 6
+        assert state.dwa_trace["rejected"]["footprint_collision"] > 0
+    else:
+        assert decision.dwa_acceptance and decision.values[0] > 0.

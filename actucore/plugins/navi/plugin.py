@@ -113,7 +113,7 @@ def _motion_inputs(objects, depth, odom):
              depth.get("source_frame_id", depth.get("frame_id")), depth.get("mount_accuracy_validated"),
              depth.get("capture_ms"), depth.get("capture_invalid"), depth.get("body_mount_required"),
              depth.get("front_flank_ms"), depth.get("blind_passing_flank_ms"), depth.get("obstacle_driver_ms"),
-             depth.get("obstacle_driver_pose")),
+             depth.get("obstacle_driver_pose"), getattr(depth.get("surface_evidence"), "revision", None)),
             (odom_mod.planar_feedback(odom), odom.get("source_sample_id", odom.get("received_ms")),
              odom.get("stamp_ms"), odom.get("motion_pose"), odom.get("obstacle_pose"),
              tuple(odom.get("velocity_history", ()))),
@@ -566,6 +566,7 @@ class NaviPlugin:
         self._depth_map = None
         self._depth_ground = None
         self._depth_projection = None
+        self._surface_previous = None
         self._depth_front_flank_ms = (None, None)
         self._depth_passing_flanks = ((None, False), (None, False))
         self._depth_vertical = None
@@ -880,6 +881,7 @@ class NaviPlugin:
             self._depth_map = None
             self._depth_ground = None
             self._depth_projection = None
+            self._surface_previous = None
             self._depth_front_flank_ms = (None, None)
             self._depth_passing_flanks = ((None, False), (None, False))
             self._depth_vertical = None
@@ -2055,6 +2057,49 @@ class NaviPlugin:
                     # contract predates stamp_source.
                     self._odom_ms = now
 
+        if role in ("body_mount", "odom"):
+            self._refresh_paired_surface()
+
+    def _surface_pose(self, geometry, source, received_ms):
+        """Called under the observation lock. Receipt-time poses cannot corroborate weak pixels."""
+        if geometry is None or not source or not 0 <= received_ms-source//10**6 <= self._config.depth_age_limit_ms:
+            return geometry, None
+        mount = self._mounts.get(source)
+        if mount is not None:
+            geometry = replace(geometry, base_from_optical=mount[0])
+        elif (self._binding.get("body_mount") or geometry is not self._config.scan_geometry
+              or not camera_mod.source_capture_clock(self._depth_vendor)):
+            return geometry, None
+        return geometry, odom_mod.obstacle_pose_at(self._obstacle_poses, source)
+
+    def _refresh_paired_surface(self):
+        # A mount or the second bracketing odometry sample can arrive after Z.
+        # Replace this exposure's projection atomically without advancing its age.
+        with self._obs_lock:
+            before = self._depth_projection
+            if before is None or before.evidence is None or self._depth_source_ns is None:
+                return
+            stamp = self._depth_source_ns
+            geometry, pose = self._surface_pose(self._config.scan_geometry or self._config.local_geometry,
+                                                stamp, self._depth_ms)
+            transform = depth_mod.capture_transform_for(geometry, pose, stamp)
+            horizontal, vertical = self._config.depth_intrinsics, self._depth_vertical
+            if (before.evidence.calibration == depth_mod.surface_calibration(horizontal, vertical, geometry)
+                    and np.array_equal(transform, before.evidence.capture_transform)
+                    and (pose is None or pose.frame == before.evidence.pose_frame)):
+                return
+            if horizontal is None or vertical is None:
+                return
+            previous = self._surface_previous
+        evidence = depth_mod.classify_surface(before.frame, horizontal, vertical,
+                                              geometry=geometry, pose=pose, previous=previous,
+                                              source_stamp_ns=stamp)
+        ground = evidence.ground if evidence.ground.any() else None
+        projection = local_path.DepthProjection.received(before.frame, ground, evidence)
+        with self._obs_lock:
+            if self._depth_projection is before:
+                self._depth_projection, self._depth_ground = projection, projection.ground
+
     def _on_image(self, message):
         """The raw camera frame, kept compressed until something draws it."""
         with self._obs_lock:
@@ -2104,13 +2149,21 @@ class NaviPlugin:
         received_ms = int(time.time() * 1000) if received_ms is None else received_ms
         horizontal = self._config.depth_intrinsics
         vertical = self._depth_vertical
-        ground = None
-        if horizontal is not None and vertical is not None:
-            ground = depth_mod.ground_mask(depth, horizontal, vertical)
-        bands = depth_mod.nearest_by_band(depth)
-        projection = local_path.DepthProjection.received(depth, ground)
+        source = source_stamp_ns or (capture_ms * 10**6 if capture_ms else None)
         config = self._config
-        geometry = config.scan_geometry or config.local_geometry
+        with self._obs_lock:
+            before = self._depth_projection
+            previous = before.evidence if before is not None else None
+            if source and source == self._depth_source_ns:
+                return
+            geometry, pose = self._surface_pose(config.scan_geometry or config.local_geometry, source, received_ms)
+        evidence = None
+        if horizontal is not None and vertical is not None:
+            evidence = depth_mod.classify_surface(depth, horizontal, vertical, geometry=geometry,
+                                                  previous=previous, pose=pose, source_stamp_ns=source)
+        ground = evidence.ground if evidence is not None and evidence.ground.any() else None
+        bands = depth_mod.nearest_by_band(depth)
+        projection = local_path.DepthProjection.received(depth, ground, evidence)
         flanks = passing = visible = (False, False)
         if (config.local_controller == "dwa" and not config.use_obstacle_history
                 and geometry is not None and geometry.front == 0. and not self._binding.get("body_mount")):
@@ -2120,13 +2173,15 @@ class NaviPlugin:
             expected_frame = self._depth_vendor.get("frame_id")
             if expected_frame and source_frame and source_frame != expected_frame:
                 return
-            source = source_stamp_ns or (capture_ms * 10**6 if capture_ms else None)
             if source and source == self._depth_source_ns:
                 # A repeated exposure is still the same observation.
                 return
+            if self._depth_projection is not before and received_ms < self._depth_ms:
+                return  # A more recent callback finished while this exposure was being classified.
             self._observe_lateral_pose_bias(projection.frame, source, received_ms)
             self._depth_map = projection.frame
             self._depth_ground = projection.ground
+            self._surface_previous = previous
             self._depth_projection = projection
             self._depth_front_flank_ms = tuple(received_ms if hit else stamp
                                                for hit, stamp in zip(flanks, self._depth_front_flank_ms))
@@ -2137,6 +2192,8 @@ class NaviPlugin:
             self._depth_ms = received_ms
             self._depth_source_ns = source or None
             self._depth_source_ms = capture_ms or None
+        if evidence is not None and source:
+            self._refresh_paired_surface()
 
     def _on_depth_map(self, message):
         received_ms = int(time.time() * 1000)
@@ -2213,6 +2270,8 @@ class NaviPlugin:
             if depth is not None:
                 if self._depth_projection is not None and self._depth_projection.frame is depth["map"]:
                     depth["grid_projection"] = self._depth_projection
+                    if self._depth_projection.evidence is not None:
+                        depth["surface_evidence"] = self._depth_projection.evidence
                 if any(stamp is not None for stamp in self._depth_front_flank_ms):
                     depth["front_flank_ms"] = self._depth_front_flank_ms
                 blind_flanks = tuple(None if seen else stamp for stamp, seen in self._depth_passing_flanks)
@@ -4716,12 +4775,13 @@ class NaviPlugin:
             depth_ms = work.depth_grid[1]
         if not 0 <= now_ms - depth_ms < config.depth_age_limit_ms or not depth_mod.has_valid_returns(frame):
             return "局部规划：深度暂不可用，停车后重规划", True
-        if (work.depth_grid is None or work.depth_grid[:2] != (source, depth_ms)):
+        if (work.depth_grid is None or work.depth_grid[:2] != (source, depth_ms)
+                or work.depth_grid[4] is not projection):
             observation = {"map": frame, "ground": ground, "grid_projection": projection}
             grid = local_path.project_observation(observation, leg.geometry, require_valid_depth=True,
                                                   check_free_space=feedback.occluded_route)
             shadow = local_path.occluded_cells(*grid, leg.geometry) if feedback.occluded_route and grid is not None else None
-            work.depth_grid = (source, depth_ms, grid, shadow)
+            work.depth_grid = (source, depth_ms, grid, shadow, projection)
         command = tuple(work.message["values"][:2])
         brake_horizon = (config.watchdog_ms + 50) / 1000
         horizon = brake_horizon + min(remaining_ms, config.depth_age_limit_ms) / 1000

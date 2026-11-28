@@ -3141,10 +3141,13 @@ def _clearance(depth, config: Config, lateral_offset_m: float = 0.0):
                 else "right" if lateral_offset_m > 0 else "left")
         return bands.get(band), 1.0
     geometry = config.scan_geometry or config.local_geometry
-    ignored = None
-    if geometry is not None and depth.get("ground") is not None:
-        grid = local_path.project_observation(depth, geometry, require_valid_depth=True)
-        ignored = getattr(grid, "ignored_low_pixels", None)
+    evidence = depth.get("surface_evidence")
+    if (evidence is None and geometry is not None and geometry.horizontal is not None
+            and geometry.vertical is not None):
+        projection = depth.get("grid_projection")
+        evidence = (projection.surface_for(geometry) if isinstance(projection, local_path.DepthProjection)
+                    else depth_mod.classify_surface(depth["map"], geometry.horizontal, geometry.vertical,
+                                                    geometry=geometry))
     return depth_mod.corridor(depth["map"],
                               half_width_m=_keepout_m(config),
                               half_fov_rad=config.half_fov_rad,
@@ -3152,7 +3155,7 @@ def _clearance(depth, config: Config, lateral_offset_m: float = 0.0):
                               lateral_offset_m=lateral_offset_m,
                               intrinsics=config.depth_intrinsics,
                               ground=depth.get("ground"),
-                              ignored_low_pixels=ignored)
+                              evidence=evidence)
 
 
 def forward_stop_line(config, speed):
@@ -4772,7 +4775,7 @@ def _observed_obstacle_ahead(scan, depth, config, geometry, pose, target_distanc
         selected = None
         if may_scan:
             _, hits = local_path.observe(depth["map"], geometry, RIGHT, FORWARD,
-                                         local_path.RESOLUTION, depth.get("ground"),
+                                         local_path.RESOLUTION, depth.get("surface_evidence"),
                                          max_hit_depth=max_depth, check_free_space=False)
             if (hits & corridor).any():
                 selected = hits & (FORWARD >= 0.) & (FORWARD <= lookahead)
@@ -4783,11 +4786,15 @@ def _observed_obstacle_ahead(scan, depth, config, geometry, pose, target_distanc
             if config.local_controller == "dwa":
                 nearby = grid[1] & (FORWARD**2 + RIGHT**2 <= CAMERA_OCCUPANCY_MEMORY_RANGE_M**2)
                 selected = nearby if selected is None else selected | nearby
-            memory.remember_view(capture_pose, *grid, remember_occupied=selected,
-                                 clear=local_path.confirmed_free(grid), physical_support=config.local_controller == "dwa")
+            if selected is not None and getattr(grid, "rememberable", None) is not None:
+                selected = selected & grid.rememberable
+            memory.remember_view(capture_pose, *grid, remember_occupied=selected, source_id=source,
+                                 clear=local_path.confirmed_free(grid), ambiguous=getattr(grid, "ambiguous", None),
+                                 physical_support=config.local_controller == "dwa")
             scan.historical_free = memory.project_free(pose)
         elif selected is not None:
-            memory.remember_view(capture_pose, np.zeros_like(hits), hits, remember_occupied=selected)
+            memory.remember_view(capture_pose, np.zeros_like(hits), hits, remember_occupied=selected,
+                                 physical_support=config.local_controller == "dwa", source_id=source)
     scan.project_history(pose, current=current, capture_pose=capture_pose)
     if scan.historical_hits is not None:
         blocked = corridor & scan.historical_hits
@@ -5268,7 +5275,12 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
     elif ahead is not None and ahead < config.slow_distance_m:
         scale = max(0., (ahead - stop) / max(1e-6, config.slow_distance_m - stop))
         if status != ALIGNING:
-            status, reason = AVOIDING, f"{reason}；走廊内 {ahead:.2f} m 处有障碍，减速"
+            # The measured target is itself a physical return. A slower
+            # direct approach still needs its publication-time standoff check.
+            if not (status == APPROACHING and config.local_controller == "dwa" and not foreground
+                    and track is not None and track.observed and track.navigation_range_known):
+                status = AVOIDING
+            reason = f"{reason}；走廊内 {ahead:.2f} m 处有障碍，减速"
     if needs_detour:
         stationary_line = config.obstacle_stop_m + LOCAL_BLOCKED_APPROACH_BUFFER_M
         brake_at = min(check_distance, max(stop, stationary_line) if config.local_planning

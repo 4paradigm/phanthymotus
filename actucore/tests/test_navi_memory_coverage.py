@@ -113,8 +113,12 @@ def test_measured_floor_releases_rotated_memory_only_when_its_area_is_covered(mi
         # This current face occupies the old square's bounding-box corner,
         # outside its actual area even after the .05-cell translation.
         floor[25:70, 89:92] = .55
+    # This fixture isolates square coverage. The five-cell floor cross has
+    # explicit labels and is too small to independently anchor a new floor.
+    evidence = local_path.classify_surface(floor, geometry.horizontal, geometry.vertical, geometry=geometry)
+    evidence = replace(evidence, ground=ground, unknown=~(ground | evidence.obstacle))
     newer = local_path.observe(floor, geometry, local_path.RIGHT, local_path.FORWARD,
-                               local_path.RESOLUTION, ground)
+                               local_path.RESOLUTION, evidence)
     assert np.argwhere(newer[1]).tolist() == ([[31, 29]] if corner_hit else [])
     assert local_path.confirmed_free(newer).sum() == (4 if missing_support else 5)
 
@@ -135,3 +139,30 @@ def test_measured_floor_releases_rotated_memory_only_when_its_area_is_covered(mi
     expected_reason = "remembered_obstacle" if missing_support else "footprint_collision" if corner_hit else None
     assert result.reason == expected_reason
     assert bool(memory.has_occupied) is missing_support
+
+
+def test_low_obstacle_persists_in_a_blind_turn_then_expires_to_unknown():
+    from test_navi_depth import _floor_scene
+
+    geometry = local_path.camera_square(HorizontalIntrinsics(640, 315, 337), (480, 420, 243.2), .20)
+    image = _floor_scene()
+    image[388:402, 318:350] *= (.42 - .08)/.42
+    observed = local_path.observe(image, geometry, local_path.RIGHT, local_path.FORWARD,
+                                  local_path.RESOLUTION, None)
+    memory = active_scan.ObservedObstacles()
+    pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    for i, stamp in enumerate((1000, 1000, 1100, 1200)):
+        capture = replace(pose, stamp_ms=stamp)
+        memory.remember_view(capture, *observed, remember_occupied=observed.rememberable,
+                             clear=observed.confirmed_free, physical_support=True, source_id=stamp*10**6)
+        assert memory.has_occupied == (i == 3)
+    blind = np.zeros_like(observed[0])
+    current = replace(pose, stamp_ms=1350, x=.96, yaw=math.pi/2)
+    memory.remember_view(current, blind, blind, clear=blind, physical_support=True, source_id=1_350_000_000)
+    hits, squares = memory.project(current, include_squares=True)
+    assert hits.any() and local_path.motion_sweep_hits(
+        squares, geometry, .20, .3, ((.10, 0., 0.),)).any()
+    past = replace(current, stamp_ms=1200 + active_scan.MAP_AGE_MS + 1)
+    assert memory.project(past) is None
+    original = replace(pose, stamp_ms=past.stamp_ms)
+    assert not memory.project_free(original)[observed[1]].any()

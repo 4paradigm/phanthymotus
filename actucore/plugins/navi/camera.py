@@ -166,14 +166,18 @@ def camera_id(declaration: dict) -> str:
     return str(declaration.get("id") or "")
 
 
+def source_capture_clock(vendor):
+    """Whether a camera's capture stamps are mapped to the host pose timeline."""
+    clock = vendor.get("clock_reference")
+    return (isinstance(clock, dict) and bool(clock.get("domain_id"))
+            and clock.get("clock_id") == clock.get("timestamp_basis") == "host_realtime"
+            and vendor.get("timestamp_semantics") == "source_capture_mapped")
+
+
 def mount_topic(vendor):
     """Use a body mount only when its camera also declares a pose-pairing clock."""
     mount = vendor.get("body_mount")
-    clock = vendor.get("clock_reference")
-    if (not isinstance(clock, dict) or not clock.get("domain_id")
-            or clock.get("clock_id") != "host_realtime"
-            or clock.get("timestamp_basis") != "host_realtime"
-            or vendor.get("timestamp_semantics") != "source_capture_mapped"
+    if (not source_capture_clock(vendor)
             or not isinstance(mount, dict) or mount.get("schema") != "motus.camera_mount/1"
             or mount.get("mode") != "dynamic" or mount.get("length_unit") != "m"
             or mount.get("parent_frame") not in ("base_link", "base_footprint", "body")

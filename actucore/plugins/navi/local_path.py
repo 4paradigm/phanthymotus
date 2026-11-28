@@ -11,12 +11,12 @@ from threading import Lock
 import numpy as np
 
 from .camera import HorizontalIntrinsics
+from .depth import SurfaceEvidence, classify_surface
 
 UNKNOWN, FREE, OCCUPIED = 0, 1, 2
 CARDINAL_STEPS = ((0, 1), (1, 0), (0, -1), (-1, 0))
 STEPS = CARDINAL_STEPS + ((1, 1), (1, -1), (-1, 1), (-1, -1))
 RESOLUTION = .05
-MIN_OBSTACLE_HEIGHT_M = .20
 # Preserve the forward range while covering the body behind a front camera.
 START = (20, 28)
 SHAPE = (87, 57)
@@ -271,55 +271,14 @@ def optical_ground_plane(frame, geometry, ground):
     return np.array([-a, 1., -b]), c
 
 
-def _neighbor_count(mask):
-    rows, cols = mask.shape
-    padded = np.pad(mask, 1)
-    return sum(padded[r:r + rows, c:c + cols]
-               for r in range(3) for c in range(3) if (r, c) != (1, 1))
-
-
-def _floorless_hits(frame):
-    """Keep vertically supported range returns when a floor plane is unavailable."""
-    step = max(1, frame.shape[0] // 50)
-    hits = np.zeros(frame.shape, dtype=bool)
-    upper, lower = frame[:-step], frame[step:]
-    # A floor usually recedes rapidly up the image; vertical faces keep a
-    # similar range across several rows. Keep both ends of a supported pair.
-    with np.errstate(invalid="ignore"):
-        supported = (upper > 0.) & (lower > 0.) & (
-            abs(upper - lower) <= .015 + .005 * np.minimum(upper, lower))
-    hits[:-step] |= supported
-    hits[step:] |= supported
-    return hits
-
-
-def _vertical_face_evidence(frame, heights, pixels, intrinsics, optical_normal):
-    """Keep a sparse return when depth also shows a vertical face beneath it."""
-    fx, cx, fy, cy = intrinsics
-    row, col = np.divmod(pixels, frame.shape[1])
-    depth = frame[row, col]
-    x, y = (col - cx) * depth / fx, (row - cy) * depth / fy
-    down = optical_normal / np.linalg.norm(optical_normal)
-    face = np.ones(len(row), dtype=bool)
-    for distance in (.0225, .045):
-        dx, dy, dz = distance * down
-        expected = depth + dz
-        r = np.rint(cy + (y + dy) * fy / expected).astype(int)
-        c = np.rint(cx + (x + dx) * fx / expected).astype(int)
-        face &= (r >= 0) & (r < frame.shape[0]) & (c >= 0) & (c < frame.shape[1])
-        r, c = np.clip(r, 0, frame.shape[0] - 1), np.clip(c, 0, frame.shape[1] - 1)
-        face &= (abs(frame[r, c] - expected) <= .008) & (heights[r, c] >= .003)
-    return face
-
-
 class DepthGrid(tuple):
     """Planning visibility and occupancy, with stronger evidence for clearing memory."""
 
-    def __new__(cls, free, occupied, confirmed_free, ignored_low_pixels=None, rememberable=None):
+    def __new__(cls, free, occupied, confirmed_free, rememberable=None, ambiguous=None):
         grid = super().__new__(cls, (free, occupied))
         grid.confirmed_free = confirmed_free
-        grid.ignored_low_pixels = ignored_low_pixels
         grid.rememberable = rememberable
+        grid.ambiguous = ambiguous
         return grid
 
 
@@ -340,11 +299,11 @@ def frozen_grid(grid):
     free, occupied = grid
     clear = confirmed_free(grid)
     frozen_free = frozen_mask(free)
-    ignored = getattr(grid, "ignored_low_pixels", None)
     rememberable = getattr(grid, "rememberable", None)
+    ambiguous = getattr(grid, "ambiguous", None)
     return DepthGrid(frozen_free, frozen_mask(occupied), frozen_free if clear is free else frozen_mask(clear),
-                     frozen_mask(ignored) if ignored is not None else None,
-                     frozen_mask(rememberable) if rememberable is not None else None)
+                     frozen_mask(rememberable) if rememberable is not None else None,
+                     frozen_mask(ambiguous) if ambiguous is not None else None)
 
 
 def observe(frame, geometry, right, forward, resolution, ground, *, max_hit_depth=None,
@@ -355,150 +314,45 @@ def observe(frame, geometry, right, forward, resolution, ground, *, max_hit_dept
             return None
         empty = np.zeros(right.shape, dtype=bool)
         return empty, empty.copy()
-    plane = optical_ground_plane(frame, geometry, ground)
-    height, width = frame.shape
-    fx, cx, fy, cy = intrinsics_for(geometry, height, width)
-    u = (np.arange(width) - cx) / fx
-    v = (np.arange(height) - cy) / fy
-    above_floor = None
-    if plane is not None:
-        optical_normal, c = plane
-        normal = geometry.base_from_optical[:3, :3] @ optical_normal
-        if abs(normal[2]) >= .5 * np.linalg.norm(normal):
-            top = geometry.height if geometry.height is not None else abs(c / normal[2])
-            if .02 < top <= 2.5:
-                x, y = u * frame, v[:, None] * frame
-                above_floor = (y + optical_normal[0]*x + optical_normal[2]*frame - c) / normal[2]
-    ignored_low_pixels = None
-    if above_floor is None:
-        hits = valid & _floorless_hits(frame)
-    else:
-        hits = valid & ~ground & (above_floor >= MIN_OBSTACLE_HEIGHT_M)
-        if geometry.height is not None:
-            hits &= above_floor <= geometry.height + .05
-        if check_free_space:
-            low = valid & ~ground & (above_floor >= 0.) & (above_floor < MIN_OBSTACLE_HEIGHT_M)
-            if low.any():
-                ignored_low_pixels = low
-    if max_hit_depth is not None and above_floor is None:
-        valid &= frame <= max_hit_depth
-        hits &= valid
-    samples = valid if check_free_space else hits
+    evidence = ground if isinstance(ground, SurfaceEvidence) else classify_surface(
+        frame, geometry.horizontal, geometry.vertical, geometry=geometry)
+    samples = valid if check_free_space else evidence.obstacle
+    if max_hit_depth is not None:
+        samples = samples & (frame <= max_hit_depth)
     transform = geometry.base_from_optical
     if transform[0, 0] == transform[0, 1] == 0. and transform[0, 2] == 1.:
-        # With an optical axis parallel to grid forward, depth alone bounds
-        # the supported rows. Keep boundary ties for the normal rasterizer.
         lower = forward[0, 0] - transform[0, 3] - resolution
         upper = forward[-1, 0] - transform[0, 3] + resolution
         samples = samples & (frame >= lower) & (frame <= upper)
     row, col = np.nonzero(samples)
     z = frame[row, col]
-    x, y = u[col] * z, v[row] * z
-    floor_context = None
-    floor_samples = ground[samples] if above_floor is not None and check_free_space else None
-    if above_floor is not None:
-        floor_context = (frame, above_floor, samples, (fx, cx, fy, cy), optical_normal)
+    fx, cx, fy, cy = intrinsics_for(geometry, *frame.shape)
+    x, y = (col-cx)/fx*z, (row-cy)/fy*z
     return _project_observed(geometry, right, forward, resolution, x, y, z,
-                             hits[samples], check_free_space=check_free_space,
-                             heights=above_floor[samples] if above_floor is not None else None,
-                             floor_context=floor_context, floor_samples=floor_samples,
-                             pixel_samples=samples if check_free_space and above_floor is not None else None,
-                             ignored_low_pixels=ignored_low_pixels,
-                             max_hit_depth=max_hit_depth if above_floor is not None else None)
+                             evidence.obstacle[row, col], floor_samples=evidence.ground[row, col],
+                             check_free_space=check_free_space)
 
 
 def _project_observed(geometry, right, forward, resolution, x, y, z, hits, *,
-                      check_free_space, heights, floor_context=None, floor_samples=None, pixel_samples=None,
-                      ignored_low_pixels=None, max_hit_depth=None):
-    within_depth = z <= max_hit_depth if max_hit_depth is not None else None
+                      check_free_space, floor_samples):
     transform = geometry.base_from_optical
     body_f = x * transform[0, 0] + y * transform[0, 1] + z * transform[0, 2] + transform[0, 3]
-    hit_row = np.rint((body_f - forward[0, 0]) / resolution).astype(int)
-    in_rows = (hit_row >= 0) & (hit_row < right.shape[0])
-    all_rows = in_rows.all()
-    # Returns outside forward support cannot vote in any grid cell.
-    if not all_rows:
-        x, y, z = x[in_rows], y[in_rows], z[in_rows]
     body_l = x * transform[1, 0] + y * transform[1, 1] + z * transform[1, 2] + transform[1, 3]
-    hit_col = np.rint((-body_l - right[0, 0]) / resolution).astype(int)
-    in_cols = (hit_col >= 0) & (hit_col < right.shape[1])
-    if all_rows:
-        in_grid = in_cols
-    else:
-        in_grid = in_rows.copy()
-        in_grid[in_rows] = in_cols
-    cells = (hit_row[in_grid], hit_col[in_cols])
-    possible_hits = hits[in_grid]
-    raised = possible_hits
-    if heights is not None:
-        heights = heights[in_grid]
-        raised = possible_hits & (heights >= MIN_OBSTACLE_HEIGHT_M)
-    cell_ids = cells[0] * right.shape[1] + cells[1]
-    counts = np.bincount(cell_ids[raised], minlength=right.size).reshape(right.shape)
-    occupied = counts >= 3
-    if within_depth is not None:
-        keep = within_depth[in_grid]
-        in_grid[in_grid] = keep
-        cells = cells[0][keep], cells[1][keep]
-        cell_ids, possible_hits, raised = cell_ids[keep], possible_hits[keep], raised[keep]
-        if heights is not None:
-            heights = heights[keep]
-        counts = np.bincount(cell_ids[raised], minlength=right.size).reshape(right.shape)
-        occupied = counts >= 3
-    neighbors = _neighbor_count(occupied)
-    ends = occupied & (neighbors == 1)
-    small = occupied & ((neighbors == 0) | (ends & (_neighbor_count(ends) == 1)))
-    if small.any():
-        near = max(.40, geometry.front + 2 * resolution)
-        far = forward**2 + right**2 > near**2
-        weak = (counts < 8) & far
-        if heights is None:
-            occupied &= ~(small & weak)
-        else:
-            sparse_hits = small[cells] & raised
-            sparse_cells = cells[0][sparse_hits], cells[1][sparse_hits]
-            highest = np.zeros(right.shape)
-            lowest = np.full(right.shape, np.inf)
-            np.maximum.at(highest, sparse_cells, heights[sparse_hits])
-            np.minimum.at(lowest, sparse_cells, heights[sparse_hits])
-            weak = small & weak & (highest - lowest < .05)
-            candidates = weak[cells] & raised
-            if floor_context is not None and candidates.any():
-                frame, above_floor, samples, intrinsics, optical_normal = floor_context
-                pixels = np.flatnonzero(samples)[in_grid][candidates]
-                face = _vertical_face_evidence(frame, above_floor, pixels, intrinsics, optical_normal)
-                face_votes = np.bincount(cell_ids[candidates][face], minlength=right.size).reshape(right.shape)
-                weak &= face_votes < 2
-            occupied &= ~weak
-    # Only metric returns establish visibility. Unseen gaps, blind regions,
-    # and cells behind the last measured surface retain the unknown state.
-    free = np.zeros(right.shape, dtype=bool)
+    row = np.rint((body_f - forward[0, 0]) / resolution).astype(int)
+    col = np.rint((-body_l - right[0, 0]) / resolution).astype(int)
+    inside = (row >= 0) & (row < right.shape[0]) & (col >= 0) & (col < right.shape[1])
+    cells = row[inside] * right.shape[1] + col[inside]
+    occupied = np.zeros(right.shape, bool)
+    occupied.flat[cells[hits[inside]]] = True
+    free = np.zeros(right.shape, bool)
     if not check_free_space:
         return free, occupied
-    free[cells] = True
-    free &= ~occupied
-
-    # Dropping a possible obstacle only changes current occupancy. A fitted
-    # floor needs local support, and floorless clearance needs denser returns.
-    rememberable = None
-    if heights is None and occupied.any():
-        # Floorless pixels can block the current view. A blind-spot cell
-        # needs vertical extent, which a shallow patch of carpet can lack.
-        height = (x * transform[2, 0] + y * transform[2, 1] + z * transform[2, 2])[in_cols][raised]
-        lower, upper = np.full(right.size, np.inf), np.full(right.size, -np.inf)
-        np.minimum.at(lower, cell_ids[raised], height)
-        np.maximum.at(upper, cell_ids[raised], height)
-        rememberable = occupied & ((upper - lower).reshape(right.shape) >= MIN_OBSTACLE_HEIGHT_M)
-    if floor_samples is None:
-        clear_samples, minimum_clear_samples = ~possible_hits, 8
-    else:
-        clear_samples, minimum_clear_samples = floor_samples[in_grid], 3
-    clear_votes = np.bincount(cell_ids[clear_samples], minlength=right.size).reshape(right.shape)
-    clear = clear_votes >= minimum_clear_samples
-    if ignored_low_pixels is not None:
-        possible_hits |= ignored_low_pixels[pixel_samples][in_grid]
-    clear[cells[0][possible_hits], cells[1][possible_hits]] = False
-    return DepthGrid(free, occupied, clear, ignored_low_pixels, rememberable)
+    floor = floor_samples[inside]
+    ambiguous = np.zeros(right.shape, bool)
+    ambiguous.flat[cells[~floor & ~hits[inside]]] = True
+    votes = np.bincount(cells[floor], minlength=right.size).reshape(right.shape)
+    free = (votes > 0) & ~occupied & ~ambiguous
+    return DepthGrid(free, occupied, free & (votes >= 3), occupied, ambiguous)
 
 
 @dataclass(frozen=True)
@@ -812,19 +666,20 @@ def front_corner_sweep_grid(frame, geometry, half_width, occupied, *, guard_blin
 class DepthProjection:
     """Keep raw projections for one received frame, shared by both timers."""
 
-    def __init__(self, frame, ground):
-        self.frame, self.ground = frame, ground
+    def __init__(self, frame, ground, evidence=None):
+        self.frame, self.ground, self.evidence = frame, ground, evidence
         self._lock = Lock()
         self._grids = {}
+        self._surfaces = {}
         self._received = False
 
     @classmethod
-    def received(cls, frame, ground):
+    def received(cls, frame, ground, evidence=None):
         # Only the decoder's bytes-backed frames are safe to share across timers.
         immutable = isinstance(getattr(frame.base, "base", None), bytes) and not frame.flags.writeable
-        if immutable and ground is not None:
+        if immutable and ground is not None and evidence is None:
             ground = np.frombuffer(ground.tobytes(), dtype=ground.dtype).reshape(ground.shape)
-        projection = cls(frame, ground)
+        projection = cls(frame, ground, evidence)
         projection._received = immutable
         return projection
 
@@ -832,9 +687,28 @@ class DepthProjection:
     def for_observation(depth):
         projection = depth.get("grid_projection")
         if (isinstance(projection, DepthProjection) and projection._received
-                and projection.frame is depth["map"] and projection.ground is depth.get("ground")):
+                and projection.frame is depth["map"] and projection.ground is depth.get("ground")
+                and projection.evidence is depth.get("surface_evidence", projection.evidence)):
             return projection
-        return DepthProjection(depth["map"], depth.get("ground"))
+        return DepthProjection(depth["map"], depth.get("ground"), depth.get("surface_evidence"))
+
+    def surface_for(self, geometry):
+        if self.evidence is not None:
+            # This exposure's measured calibration owns its optical evidence.
+            # Consumers may project it into more than one chassis footprint.
+            return self.evidence
+        if geometry.horizontal is None or geometry.vertical is None:
+            return None
+        key = (geometry.horizontal, geometry.vertical, geometry.height, geometry.base_from_optical.tobytes())
+        with self._lock:
+            surface = self._surfaces.get(key)
+        if surface is None:
+            surface = classify_surface(self.frame, geometry.horizontal, geometry.vertical, geometry=geometry)
+            with self._lock:
+                if len(self._surfaces) >= 2:
+                    self._surfaces.clear()
+                surface = self._surfaces.setdefault(key, surface)
+        return surface
 
     def grid_for(self, geometry, *, require_valid_depth, check_free_space):
         geometry_key = (geometry.horizontal, geometry.vertical, geometry.front, geometry.height,
@@ -851,7 +725,7 @@ class DepthProjection:
         if not cached:
             # The command timer can check occupancy while planning computes
             # free space for the same image.
-            projected = observe(self.frame, geometry, RIGHT, FORWARD, RESOLUTION, self.ground,
+            projected = observe(self.frame, geometry, RIGHT, FORWARD, RESOLUTION, self.surface_for(geometry),
                                 require_valid_depth=True, check_free_space=check_free_space)
             if projected is not None:
                 projected = frozen_grid(projected)
@@ -859,6 +733,10 @@ class DepthProjection:
                 if key not in self._grids and len(self._grids) == 4:
                     del self._grids[next(iter(self._grids))]
                 grid = self._grids.setdefault(key, projected)
+        if grid is not None and not check_free_space and key == full:
+            empty = np.zeros(SHAPE, bool)
+            empty.setflags(write=False)
+            return DepthGrid(empty, grid[1], empty, grid.rememberable)
         if grid is None and not require_valid_depth:
             empty = np.zeros(SHAPE, dtype=bool)
             return empty, empty.copy()
@@ -870,7 +748,7 @@ def project_observation(observation, geometry, *, require_valid_depth=False, che
     if projection is not None:
         return projection.grid_for(geometry, require_valid_depth=require_valid_depth,
                                    check_free_space=check_free_space)
-    return observe(observation["map"], geometry, RIGHT, FORWARD, RESOLUTION, observation.get("ground"),
+    return observe(observation["map"], geometry, RIGHT, FORWARD, RESOLUTION, observation.get("surface_evidence"),
                    require_valid_depth=require_valid_depth, check_free_space=check_free_space)
 
 
@@ -878,7 +756,7 @@ def project_observation(observation, geometry, *, require_valid_depth=False, che
 class PlanCache:
     key: tuple | None = None
     plans: dict[float, Detour | None] = field(default_factory=dict)
-    grid_frame: int | None = None
+    grid_frame: tuple | None = None
     grid_geometry: Geometry | None = None
     grid: tuple | None = None
 
@@ -894,10 +772,10 @@ class PlanCache:
             return project_scan_view()
         if observation.get("grid_projection") is not None:
             return project_observation(observation, geometry)
-        frame = observation["frame_id"]
+        frame = observation["frame_id"], getattr(observation.get("surface_evidence"), "revision", None)
         if self.grid_frame != frame or self.grid_geometry is not geometry:
             self.grid = observe(observation["map"], geometry, RIGHT, FORWARD,
-                                RESOLUTION, observation.get("ground"))
+                                RESOLUTION, observation.get("surface_evidence"))
             self.grid_frame, self.grid_geometry = frame, geometry
         return self.grid
 
@@ -911,10 +789,10 @@ class PlanCache:
     def route(self, observation, geometry, half_width, ahead, side, max_age_ms,
               watchdog_ms=300, *, velocity_limits=None, allow_forward=True, allow_return=True):
         frame = observation.get("frame_id")
-        ground = observation.get("ground")
+        ground = observation.get("surface_evidence", observation.get("ground"))
         if frame is None or observation.get("map") is None or geometry is None:
             return None
-        key = (frame, round(ahead, 2), half_width, max_age_ms, watchdog_ms, observation.get("scan_revision"),
+        key = (frame, id(ground), id(geometry), round(ahead, 2), half_width, max_age_ms, watchdog_ms, observation.get("scan_revision"),
                allow_forward, allow_return, velocity_limits, observation.get("stop_target"),
                observation.get("body_half_width"), observation.get("closest"),
                observation.get("preferred_heading"), observation.get("allow_unknown", False),
@@ -933,7 +811,7 @@ class PlanCache:
                 closest=observation.get("closest", False), finite_turn=observation.get("finite_turn", False),
                 preferred_heading=observation.get("preferred_heading"),
                 allow_unknown=observation.get("allow_unknown", False),
-                require_observed_endpoint=(ground is not None and geometry.free_space_validated
+                require_observed_endpoint=(observation.get("ground") is not None and geometry.free_space_validated
                                            and not observation.get("preview_occluded")))
         return self.plans[side]
 

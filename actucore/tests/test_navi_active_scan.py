@@ -1450,7 +1450,7 @@ def test_projected_weak_depth_keeps_obstacle_until_supported_clearance(receipt_o
         assert view(stamp, obstacle)[1][center]
     assert look.near_obstacles.has_occupied
     free, occupied = view(1300, weak)
-    assert look.views[-1][2][center]  # The planner can still see the measured cell.
+    assert not look.views[-1][2][center]  # Ambiguous returns cannot establish free space.
     assert not look.views[-1][3][center]
     assert bool(look.observed_grid()[1][center]) is not receipt_only
     assert occupied[center] and not free[center]
@@ -1687,7 +1687,7 @@ def test_physical_memory_requires_three_views_and_complete_free_support():
     assert not memory.has_occupied
 
 
-def test_floorless_view_keeps_only_vertically_supported_hits_in_near_memory():
+def test_floorless_view_remembers_both_short_and_tall_measured_faces():
     horizontal = HorizontalIntrinsics(640, 420., 320.)
     geometry = camera_square(horizontal, (480, 420., 240.), .25, at_front=True)
     image = np.zeros((480, 640))
@@ -1704,7 +1704,7 @@ def test_floorless_view_keeps_only_vertically_supported_hits_in_near_memory():
     _, observed = active.observed_grid()
     assert (observed & (scan.RIGHT < 0.)).any()
     assert (observed & (scan.RIGHT > 0.)).any()
-    assert not (active.near_hits & (scan.RIGHT < 0.)).any()
+    assert (active.near_hits & (scan.RIGHT < 0.)).any()
     assert (active.near_hits & (scan.RIGHT > 0.)).any()
 
 
@@ -1768,3 +1768,22 @@ def test_memory_recheck_uses_distinct_exposures_and_keeps_unseen_side():
     assert view["right_m"] == pytest.approx(.3)
     memory.remember_view(pose, occupied, empty, clear=occupied, physical_support=True, source_id=4)
     assert not memory.has_occupied and active.memory_recheck() is None
+
+
+def test_outage_reprojection_preserves_original_rolling_obstacle_expiry():
+    memory = scan.ObservedObstacles()
+    base = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    cell = np.isclose(scan.FORWARD, .50) & np.isclose(scan.RIGHT, 0.)
+    empty = np.zeros_like(cell)
+    memory.remember_view(base, cell, empty, clear=cell, physical_support=True, source_id=1000)
+    for i in range(scan.FREE_TO_OCCUPIED_SAMPLES):
+        measured = replace(base, stamp_ms=1100 + 100*i)
+        memory.remember_view(measured, empty, cell, clear=empty, physical_support=True,
+                             source_id=measured.stamp_ms)
+    assert memory.has_occupied and not memory.cells
+    carried = memory.after_velocity_gap(("next",), (0., 0.), .05, .03)
+    fresh = replace(measured, frame=("next",), stamp_ms=measured.stamp_ms + scan.MAP_AGE_MS)
+    assert carried.project(fresh).any()
+    expired = replace(fresh, stamp_ms=fresh.stamp_ms+1)
+    assert carried.project(expired) is None
+    assert not carried.project_free(expired).any()

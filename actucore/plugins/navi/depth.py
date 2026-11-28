@@ -29,6 +29,7 @@ around, for the same reason.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import zlib
 
 import numpy as np
@@ -329,7 +330,7 @@ def bands_from_summary(summary: dict) -> dict:
 _GROUND_TOLERANCE_M = 0.025
 
 
-def ground_mask(depth_m: np.ndarray, horizontal, vertical) -> np.ndarray | None:
+def _floor_seed(depth_m, horizontal, vertical):
     """Identify a broadly supported floor in this rectified optical depth frame.
 
     Fit Y = a*X + b*Z + c from below the obstacle crop. The camera coordinates
@@ -351,7 +352,7 @@ def ground_mask(depth_m: np.ndarray, horizontal, vertical) -> np.ndarray | None:
     narrow = max(2, count // 8)
     quarter = max(narrow, count // 4)
     valid = np.isfinite(seed) & (seed > 0.10) & (seed < 4.0)
-    if valid.mean() < 0.6:
+    if min(seed.shape) < 3 or valid.sum() < 6:
         return None
     x = (u[columns][None, :] * seed)[valid]
     y = (v[bottom][:, None] * seed)[valid]
@@ -457,7 +458,7 @@ def ground_mask(depth_m: np.ndarray, horizontal, vertical) -> np.ndarray | None:
                 observed = valid[:, excluded]
                 foreground = observed & (side < -occlusion_margin)
                 below = observed & (side > occlusion_margin)
-                if foreground.mean() < 0.2 or below.mean() >= 0.2:
+                if (observed.mean() >= .20 and foreground.mean() < .2) or below.mean() >= .2:
                     return None
             # The occluded sides did not verify this plane. Keep their returns
             # available to obstacle detection even if they touch the plane.
@@ -475,7 +476,10 @@ def ground_mask(depth_m: np.ndarray, horizontal, vertical) -> np.ndarray | None:
         ground = on_ground(residual(slice(None), slice(None)))
         if keep_columns is not None:
             ground[:, ~keep_columns] = False
-        return ground
+        normal = np.array([a, -1., b, c]) / np.linalg.norm([a, -1., b])
+        errors = (a * x[inliers] + b * z[inliers] + c - y[inliers]) * -normal[1]
+        scatter = max(.001, 1.4826 * np.median(abs(errors - np.median(errors))))
+        return normal, ground, scatter, near, far
 
     ground = fit(all_points)
     if ground is not None:
@@ -567,9 +571,316 @@ def ground_mask(depth_m: np.ndarray, horizontal, vertical) -> np.ndarray | None:
     return fit(all_points, near_wall=True)
 
 
+@dataclass(frozen=True, eq=False)
+class SurfaceEvidence:
+    """One exposure in optical coordinates. A supported plane has n·p + d = height."""
+    ground: np.ndarray
+    obstacle: np.ndarray
+    unknown: np.ndarray
+    height_m: np.ndarray
+    height_sigma_m: np.ndarray
+    ground_planes: np.ndarray
+    ground_support: np.ndarray
+    source_stamp_ns: int | None
+    pose_frame: tuple | None
+    capture_transform: np.ndarray | None
+    weak_points: np.ndarray
+    weak_plane_ids: np.ndarray
+    ground_reference: np.ndarray  # measured optical XYZ, supporting plane and height sigma
+    calibration: tuple
+    revision: object = field(default_factory=object, init=False, repr=False)
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            if isinstance(value, np.ndarray):
+                # The projection and target mask cross timer threads. A bytes
+                # owner also prevents a consumer from re-enabling writes.
+                backing = getattr(value.base, "base", None)
+                if not isinstance(backing, bytes) or value.flags.writeable:
+                    frozen = np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
+                    object.__setattr__(self, name, frozen)
+
+
+def _vertical_structure(z, fy):
+    """Contiguous, near-constant range along a vertical line at several baselines.
+
+    The endpoints span at least a few centimetres at their measured range.
+    A single column can support a post. Never bridge missing rows.
+    """
+    rows = z.shape[0]
+    hits = np.zeros(z.shape, bool)
+    # Geometric spacing bounds the work while giving both close walls and
+    # distant slender posts a baseline appropriate to their angular size.
+    for length in (4, 8, 16, 32, 64, 128):
+        if rows <= length:
+            break
+        first, last = z[:-length], z[length:]
+        span = length * first / fy
+        with np.errstate(invalid="ignore"):
+            line = ((span >= .018) & ((span < .036) | (length == 4))
+                    & (np.abs(last - first) <= .27 * span))
+        if not line.any():
+            continue
+        # Inspect original rows, including intermediate holes. Processing only
+        # plausible columns keeps a one-pixel post inexpensive.
+        active = np.flatnonzero(line.any(axis=0))
+        a, b, supported = first[:, active], last[:, active], line[:, active]
+        for i in range(1, length):
+            expected = a + (b-a) * (i/length)
+            supported &= abs(z[i:rows-length+i, active] - expected) <= .003 + .001*a
+        # A difference array paints each confirmed line without resampling Z.
+        starts = np.zeros((rows+1, len(active)), np.int16)
+        starts[:rows-length] += supported
+        starts[length+1:] -= supported
+        hits[:, active] |= np.cumsum(starts[:-1], axis=0) > 0
+    return hits
+
+
+def _floor_domain(z, measured, horizontal):
+    # Bin measured floor in optical X/Z. A bounded neighbourhood lets nearby
+    # observations support the ground beneath a small foreground occluder.
+    cell_size = .20
+    horizon = 16.  # Only local support is used for navigating the near grid.
+    radius = int(horizon / cell_size)
+    safe = np.isfinite(z) & (z > 0.) & (z <= horizon) & (abs(horizontal) < horizon)
+    iz = np.where(safe, z / cell_size, 0).astype(int)
+    ix = np.where(safe, horizontal / cell_size + radius, 0).astype(int)
+    bins = np.zeros((radius + 1, 2*radius + 1), bool)
+    source = measured & safe
+    bins[iz[source], ix[source]] = True
+    padded = np.pad(bins, 2)
+    rows, columns = bins.shape
+    nearby = np.logical_or.reduce([padded[r:r+rows, c:c+columns]
+                                   for r in range(5) for c in range(5)
+                                   if (r-2)**2 + (c-2)**2 <= 4])
+    return nearby[iz, ix] & safe
+
+
+def _local_ramps(z, x, y, root, height, sigma, support, ground, planes):
+    """Extend the near floor over sloping patches with a measured, continuous join."""
+    rows, cols = z.shape
+    stride = max(12, cols // 20)
+    for left in range(0, cols, max(6, stride // 2)):
+        region = np.s_[:, left:left+stride]
+        h = height[region]
+        # Only fit a second surface where a transition is visible along range.
+        candidate = (h > .018) & (h < .55)
+        if candidate.sum() < 40:
+            continue
+        sample = np.s_[::3, ::3]
+        selected = candidate[sample]
+        if selected.sum() < 9:
+            continue
+        zs = z[region][sample][selected]
+        if np.ptp(zs) < .30:
+            continue
+        xs, ys = x[region][sample][selected], y[region][sample][selected]
+        points = np.column_stack((xs, zs, np.ones_like(zs)))
+        coefficients = np.linalg.lstsq(points, ys, rcond=None)[0]
+        residual = points @ coefficients - ys
+        if np.percentile(abs(residual), 80) > .012:
+            continue
+        a, b, d = coefficients
+        normal = np.array([a, -1., b, d]) / np.linalg.norm([a, -1., b])
+        if abs(normal[2] - root[2]) < .045 or np.dot(normal[:3], root[:3]) < .92:
+            continue
+        predicted = normal[0]*x[region] + normal[1]*y[region] + normal[2]*z[region] + normal[3]
+        on_ramp = abs(predicted) < .018
+        join = ground[region] & on_ramp & (z[region] >= zs.min() - .25) & (z[region] <= zs.min())
+        if join.sum() < 8:
+            continue
+        # Only extend up a measured run connected to a join in that column.
+        # A neighbouring column cannot bridge a hole under a raised tread.
+        runs = np.cumsum(~on_ramp, axis=0)
+        connected = np.maximum.accumulate(np.where(join, runs, -1)[::-1], axis=0)[::-1] == runs
+        extent = on_ramp & connected & (z[region] <= zs.max() + .05)
+        if not extent.any():
+            continue
+        support[region][extent] = len(planes)
+        height[region][extent] = predicted[extent]
+        sigma[region][extent] = max(.003, 1.4826*np.median(abs(residual)))
+        ground[region][extent] = abs(predicted[extent]) + 2*sigma[region][extent] <= .025
+        planes.append(normal)
+
+
+def _registered_transform(previous, transform, pose_frame, stamp):
+    if (previous is None or transform is None or previous.capture_transform is None
+            or previous.pose_frame != pose_frame or previous.source_stamp_ns is None
+            or stamp is None or not 0 < stamp - previous.source_stamp_ns <= 500_000_000):
+        return None
+    return np.linalg.solve(transform, previous.capture_transform)
+
+
+def _check_ground_prior(previous, relative, x, y, z, height, sigma, ground):
+    """Veto false free only over the measured footprint of a registered floor."""
+    if relative is None or not len(previous.ground_reference) or not ground.any():
+        return
+    reference = previous.ground_reference
+    points = reference[:, :3] @ relative[:3, :3].T + relative[:3, 3]
+    planes = reference[:, 3:7] @ np.linalg.inv(relative)
+    # The earlier observations can be at different pixels now. Compare in
+    # horizontal 3-D bins, retaining the original point-to-plane uncertainty.
+    inside = (points[:, 2] > 0.) & (points[:, 2] < 16.) & (abs(points[:, 0]) < 16.)
+    if not inside.any():
+        return
+    cell_size = .10
+    bins = np.full((161, 321), -1, np.int32)
+    before = points[inside]
+    bins[(before[:, 2]/cell_size).astype(int), (before[:, 0]/cell_size + 160).astype(int)] = np.flatnonzero(inside)
+    r, c = np.nonzero(ground & (z < 16.) & (abs(x) < 16.))
+    ids = bins[(z[r, c]/cell_size).astype(int), (x[r, c]/cell_size + 160).astype(int)]
+    match = ids >= 0
+    ids, r, c = ids[match], r[match], c[match]
+    prior = planes[ids]
+    h = prior[:, 0]*x[r, c] + prior[:, 1]*y[r, c] + prior[:, 2]*z[r, c] + prior[:, 3]
+    disagreement = abs(h - height[r, c])
+    conflict = disagreement > .012 + 2*(sigma[r, c] + reference[ids, 7])
+    r, c = r[conflict], c[conflict]
+    sigma[r, c] = np.maximum(sigma[r, c], disagreement[conflict]/2)
+    ground[r, c] = False
+
+
+def _registered_weak(previous, relative, points, plane_ids, planes, fx, cx, fy, cy, shape):
+    confirmed = np.zeros(len(points), bool)
+    if relative is None or not len(previous.weak_points) or not len(points):
+        return confirmed
+    prior = previous.weak_points @ relative[:3, :3].T + relative[:3, 3]
+    # A prior floor is only a local prior at an actual prior measurement.
+    # Check both its registered height and the new independently fitted plane.
+    old_planes = previous.ground_planes[previous.weak_plane_ids] @ np.linalg.inv(relative)
+    keep = np.isfinite(prior).all(axis=1) & (prior[:, 2] > .05)
+    prior, old_planes = prior[keep], old_planes[keep]
+    r = np.rint(cy + fy * prior[:, 1] / prior[:, 2]).astype(int)
+    c = np.rint(cx + fx * prior[:, 0] / prior[:, 2]).astype(int)
+    inside = (r >= 0) & (r < shape[0]) & (c >= 0) & (c < shape[1])
+    r, c, prior, old_planes = r[inside], c[inside], prior[inside], old_planes[inside]
+    lookup = np.full(shape, -1, np.int32)
+    rr = np.rint(cy + fy * points[:, 1] / points[:, 2]).astype(int)
+    cc = np.rint(cx + fx * points[:, 0] / points[:, 2]).astype(int)
+    lookup[rr, cc] = np.arange(len(points))
+    ids = lookup[r, c]
+    match = ids >= 0
+    ids, prior, old_planes = ids[match], prior[match], old_planes[match]
+    current = points[ids]
+    measured = np.linalg.norm(current - prior, axis=1) < .008 + .003 * current[:, 2]
+    delta = planes[plane_ids[ids]] - old_planes
+    agree = abs((delta[:, :3] * current).sum(axis=1) + delta[:, 3]) < .012
+    confirmed[ids[measured & agree]] = True
+    return confirmed
+
+
+def surface_calibration(horizontal, vertical, geometry):
+    return (horizontal, vertical, None if geometry is None else
+            (geometry.base_from_optical.tobytes(), geometry.height))
+
+
+def capture_transform_for(geometry, pose, stamp):
+    if (pose is None or geometry is None or stamp is None
+            or stamp <= 0 or pose.stamp_ms != stamp // 10**6):
+        return None
+    c, s = np.cos(pose.yaw), np.sin(pose.yaw)
+    world = np.array([[c, -s, 0, pose.x], [s, c, 0, pose.y], [0, 0, 1, 0], [0, 0, 0, 1]])
+    return world @ geometry.base_from_optical
+
+
+def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, pose=None,
+                     source_stamp_ns=None):
+    """Classify original depth endpoints against bounded local support in this exposure."""
+    rows, cols = depth_m.shape
+    fx, cx = horizontal.for_width(cols)
+    source_height, fy, cy = vertical
+    fy, cy = fy * rows/source_height, (cy + .5) * rows/source_height - .5
+    u = ((np.arange(cols) - cx) / fx).astype(np.float32)
+    v = ((np.arange(rows) - cy) / fy).astype(np.float32)[:, None]
+    valid = np.isfinite(depth_m) & (depth_m > 0.)
+    z = np.where(valid, depth_m, np.nan).astype(np.float32, copy=False)
+    support = np.full(z.shape, -1, np.int16)
+    height = np.full(z.shape, np.nan, np.float32)
+    sigma = np.full(z.shape, np.inf, np.float32)
+    ground = np.zeros(z.shape, bool)
+    planes = []
+    vertical_face = _vertical_structure(z, fy)
+    transform = capture_transform_for(geometry, pose, source_stamp_ns)
+    pose_frame = pose.frame if transform is not None else None
+    relative = _registered_transform(previous, transform, pose_frame, source_stamp_ns)
+    seed = _floor_seed(z, horizontal, vertical)
+    up = geometry.base_from_optical[2, :3] if geometry is not None else np.array([0., -1., 0.])
+    if seed is not None and seed[0][:3] @ up < .80:
+        seed = None
+    weak = np.zeros(z.shape, bool)
+    obstacle = vertical_face
+    if seed is not None:
+        root, literal, scatter, near, far = seed
+        planes.append(root)
+        x, y = u*z, v*z
+        ray = root[0]*u + root[1]*v + root[2]
+        residual = ray*z + root[3]
+        # A vertical wall intersecting the fitted plane is not evidence of
+        # floor at that range. Preserve only genuinely measured floor support.
+        literal &= valid & ~vertical_face
+        padded_floor = np.pad(literal, 1)
+        across = padded_floor[1:-1, :-2] | padded_floor[1:-1, 2:]
+        along = padded_floor[:-2, 1:-1] | padded_floor[2:, 1:-1]
+        literal &= across & along
+        domain = _floor_domain(z, literal, x)
+        support[domain] = 0
+        height[domain] = residual[domain]
+        leverage = np.maximum(0., np.maximum(near-z, z-far))
+        error = (scatter + abs(ray)*(.002 + .001*z*z)
+                 + .0015*z + .001*leverage/max(.10, far-near))
+        sigma[domain] = error[domain]
+        ground = literal & domain & (abs(height) + 2*sigma <= _GROUND_TOLERANCE_M)
+        _local_ramps(z, x, y, root, height, sigma, support, ground, planes)
+        _check_ground_prior(previous, relative, x, y, z, height, sigma, ground)
+        lower = height - 2*sigma
+        # A coherent patch of measured, raised surface. A single row outlier
+        # or isolated pixel cannot demonstrate a solid top.
+        elevated = lower > .012
+        padded = np.pad(elevated, 1)
+        neighbours = sum(padded[i:i+rows, j:j+cols].astype(np.uint8)
+                         for i in range(3) for j in range(3))
+        # Compare the vertical depth gradient to the local floor. A receding
+        # ramp beyond a hole without a verified join is ambiguous, not a wall.
+        stable = np.zeros(z.shape, bool)
+        delta = abs(residual[2:] - residual[:-2])
+        stable[1:-1] = (delta < .0008 + .045 * abs(z[2:] - z[:-2])) & elevated[2:] & elevated[:-2]
+        top = elevated & (neighbours >= 6) & stable
+        obstacle = (vertical_face & (~domain | (height > .003))) | top
+        weak = (support >= 0) & ~ground & ~obstacle & (height > .009) & (lower > 0.)
+    wr, wc = np.nonzero(weak) if transform is not None else (np.array([], int), np.array([], int))
+    wz = z[wr, wc]
+    points = np.column_stack((wz*u[wc], wz*v[wr, 0], wz))
+    planes = np.asarray(planes, dtype=float).reshape(-1, 4)
+    ids = support[wr, wc]
+    repeated = _registered_weak(previous, relative, points,
+                                ids, planes, fx, cx, fy, cy, z.shape)
+    obstacle[wr[repeated], wc[repeated]] = True
+    if geometry is not None and geometry.height is not None and len(planes):
+        # The body envelope is vertical. Plane height is perpendicular to
+        # the measured local floor, including on a ramp.
+        vertical_cosine = (planes[:, :3] @ up)[support]
+        obstacle &= ~(height > (geometry.height + .05) * vertical_cosine)
+    obstacle &= valid & ~ground
+    reference = np.empty((0, 8), np.float32)
+    if transform is not None and ground.any():
+        row_step, col_step = max(1, rows//48), max(1, cols//64)
+        gr, gc = np.nonzero(ground[::row_step, ::col_step])
+        gr, gc = gr*row_step, gc*col_step
+        reference = np.column_stack((x[gr, gc], y[gr, gc], z[gr, gc],
+                                     planes[support[gr, gc]], sigma[gr, gc])).astype(np.float32)
+    return SurfaceEvidence(ground, obstacle, ~(ground | obstacle), height, sigma, planes, support,
+                           source_stamp_ns, pose_frame, transform, points, ids, reference,
+                           surface_calibration(horizontal, vertical, geometry))
+
+
+def ground_mask(depth_m, horizontal, vertical):
+    evidence = classify_surface(depth_m, horizontal, vertical, geometry=None)
+    return evidence.ground if evidence.ground.any() else None
+
+
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
              reference_m: float, lateral_offset_m: float = 0.0,
-             intrinsics=None, ground=None, ignored_low_pixels=None):
+             intrinsics=None, ground=None, evidence=None):
     """Nearest obstacle inside a metric corridor, and how much of it was measured.
 
     Returns `(clearance_m | None, coverage)`. With floor returns only, clearance
@@ -630,11 +941,16 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     # Ground returns still contribute to depth coverage. Holes remain unknown.
     if ground is not None:
         valid &= ~ground[top:bottom]
-    if ignored_low_pixels is not None:
-        valid &= ~ignored_low_pixels[top:bottom]
-    samples = rows[valid]
-    clearance = (round(float(np.percentile(samples, OBSTACLE_PERCENTILE)), 3)
-                 if samples.size else None)
+    if evidence is None:
+        samples = rows[valid]
+        clearance = (round(float(np.percentile(samples, OBSTACLE_PERCENTILE)), 3)
+                     if samples.size else None)
+    else:
+        ground = evidence.ground
+        rr, cc = np.nonzero(evidence.obstacle)
+        distances = depth_m[rr, cc]
+        samples = distances[abs(tangent[cc]*distances - lateral_offset_m) <= half_width_m]
+        clearance = round(float(samples.min()), 3) if samples.size else None
     if clearance is None and ground is not None:
         # If everything we saw was floor, report a conservative observed
         # depth bound. Require floor returns across the width of the corridor.
