@@ -3132,7 +3132,7 @@ class NaviPlugin:
                               depth.get("obstacle_capture_pose"), view,
                               projection.approach_rays(geometry, low, high))
 
-    def _sweep_update(self, proof, snapshot, values, now_ms, *, prepared_only):
+    def _sweep_update(self, proof, snapshot, values, now_ms, *, prepared_only, verified_feedback_interval=None):
         """Compare immutable measurement facts to the original complete stopped sweep."""
         witness, guard = proof.sweep_evidence, proof.motion_guard
         objects, depth, odom, receipt = snapshot
@@ -3169,7 +3169,9 @@ class NaviPlugin:
                 or old[4] is None or new[4] is None or new[4] < old[4]
                 or depth_mod.observation_ms(depth) < proof.depth_ms):
             return None, "geometry_mismatch"
-        if current[1] != before[1]:
+        # Coast prediction can certify a wider interval than a measured command.
+        # Its caller checked every rate between these exact two feedback revisions.
+        if current[1] != before[1] and verified_feedback_interval != (before[1], current[1]):
             comparable = (before[0], current[1], before[2])
             no_pose = before[1][3:5] == current[1][3:5] == (None, None)
             if _continuous_feedback_update(before, comparable, gap, stationary=False, speed_only=no_pose):
@@ -3241,7 +3243,8 @@ class NaviPlugin:
                                       | (planes.ambiguous & ~prior.ambiguous) | (planes.shadow & ~prior.shadow)))
 
     def _reconcile_motion_proof(self, proof: _ForwardCheck, snapshot: tuple, values: tuple, *,
-                                now_ms: int, deadline_at: float) -> tuple[_ForwardCheck | None, str | None]:
+                                now_ms: int, deadline_at: float,
+                                verified_feedback_interval: tuple | None = None) -> tuple[_ForwardCheck | None, str | None]:
         guard = proof.motion_guard
         if guard is None or now_ms >= guard.deadline_ms or time.monotonic() >= deadline_at:
             return None, "publish_expired"
@@ -3284,7 +3287,8 @@ class NaviPlugin:
                                     target_source=source, target_receipt_ms=receipt, target_capture_ms=pair.capture_ms,
                                     target_source_ms=sample.get("capture_ms"), target_detection=(receipt, after[2]),
                                     motion_guard=replace(guard, measured_target=front))
-        revision, reason = self._sweep_update(proof, snapshot, values, now_ms, prepared_only=False)
+        revision, reason = self._sweep_update(proof, snapshot, values, now_ms, prepared_only=False,
+                                             verified_feedback_interval=verified_feedback_interval)
         if reason == "sweep_changed" and proof.sweep_evidence is not None:
             # A newly registered near layer can change memory without touching
             # either stopped path. Restrict the broad phase to that changed layer.
@@ -3307,7 +3311,9 @@ class NaviPlugin:
                     transfer_bounds = (tuple(v - room for v in lo), tuple(v + room for v in hi))
                     if not motion._layers_in_sweep(cells, transfer_bounds):
                         proof = replace(proof, memory_revision=new)
-                        revision, reason = self._sweep_update(proof, snapshot, values, now_ms, prepared_only=False)
+                        revision, reason = self._sweep_update(
+                            proof, snapshot, values, now_ms, prepared_only=False,
+                            verified_feedback_interval=verified_feedback_interval)
                 except policy_mod.DwaFrameMismatch:
                     return None, "geometry_mismatch"
         if reason in ("sweep_changed", "sweep_and_coverage_changed"):
@@ -5566,7 +5572,7 @@ class NaviPlugin:
             with self._output_lock.preparing():
                 physical, reason = self._reconcile_motion_proof(
                     proof.wire_check, latest, tuple(work.message["values"]), now_ms=stamp,
-                    deadline_at=proof.deadline_at)
+                    deadline_at=proof.deadline_at, verified_feedback_interval=(previous[1], revision[1]))
             if owner != self._publication_owner():
                 return None
             if reason in ("check_wire_region", "coverage_lost"):

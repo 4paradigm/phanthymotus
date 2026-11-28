@@ -4786,3 +4786,61 @@ def test_predicted_equivalent_view_reserves_collision_check_for_wire_owner(monke
         assert card._scheduled_command is work and card._wire_moving
         assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= deadline[0]
     assert len(evaluated) == (2 if late_memory else 1)
+
+
+@pytest.mark.parametrize("scene", ["clear", "near_obstacle", "coverage_loss", "registration_gap",
+                                   "above_bound", "intervening_excursion"])
+def test_predicted_coast_keeps_its_certified_speed_interval_across_depth(monkeypatch, scene):
+    card, packets, _, snapshot, feed = tracked_route_card(monkeypatch, latest_depth_only=True)
+    work = card._scheduled_command
+    first, = packets
+    frame = snapshot[0][1]["map"].copy()
+    feed(1180, .30, frame=frame)
+    _, depth, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene({"timestamp": 1.18, "objects": []}, depth, odom, 1180)
+    check = card._check_predicted_outgoing_route
+    evaluate = motion.evaluate_motion
+    proofs, evaluated = [], []
+
+    def after_full_check(*args, **kwargs):
+        proof = check(*args, **kwargs)
+        if proof is not None and not proofs:
+            proofs.append(proof)
+            if scene == "intervening_excursion":
+                feed(1185, .35)
+            latest = frame.copy()
+            if scene == "near_obstacle":
+                latest[220:370, 302:338] = .15
+            if scene == "coverage_loss":
+                latest[220:370, 302:338] = np.nan
+            feed(1190, .35 if scene == "above_bound" else .05, frame=latest)
+            if scene == "registration_gap":
+                objects, newest, odom, receipt = snapshot[0]
+                pose = replace(newest["obstacle_capture_pose"], stamp_ms=-2000)
+                snapshot[0] = objects, dict(newest, obstacle_capture_pose=pose), odom, receipt
+        return proof
+
+    def count(trace, **kwargs):
+        result = evaluate(trace, **kwargs)
+        evaluated.append(result.reason)
+        return result
+
+    monkeypatch.setattr(card, "_check_predicted_outgoing_route", after_full_check)
+    monkeypatch.setattr(motion, "evaluate_motion", count)
+    card._dispatch_command()
+    proof, = proofs
+    assert proof.motion_bounds[0][0] == 0. and proof.motion_bounds[1][0] == pytest.approx(.30)
+    assert len(evaluated) <= 2
+    if scene == "clear":
+        assert len(packets) == 2 and packets[-1]["seq"] > first["seq"]
+        assert packets[-1]["values"] == first["values"] and packets[-1]["values"][0] == pytest.approx(.30)
+        assert packets[-1]["obs_stamp_ms"] == 1190
+        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= proof.deadline_ms
+        assert card._scheduled_command is work and card._wire_moving
+        assert evaluated == [None]
+    else:
+        assert not any(any(packet["values"]) for packet in packets[1:])
+        if scene in ("near_obstacle", "coverage_loss"):
+            assert len(packets) == 2 and packets[-1]["seq"] > first["seq"] and not card._wire_moving
+        if scene == "near_obstacle":
+            assert evaluated == [None, "footprint_collision"]
