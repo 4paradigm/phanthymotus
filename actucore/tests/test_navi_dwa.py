@@ -1624,3 +1624,19 @@ def test_finite_reference_respects_signed_axis_and_stops_before_unavailable_corn
     assert available is not None and available.command[1]*sign > 0.
     short = _run(((0.,0.),(.3,0.),(.8,right)), **kwargs)
     assert short and short.trace.travel_bound_m <= .30 and short.executable_prefix[-1] == (.3,0.)
+
+
+@pytest.mark.parametrize("y_limit,yaw_limits,offset", [
+    ((0., 0.), (0., .8), -.60),
+    ((-.025, .025), (0., 0.), -.20),
+    ((0., 0.), (-.02, .02), -.20),
+])
+def test_impossible_competitor_cannot_win_via_standing_turn_or_subfloor_axis(y_limit, yaw_limits, offset):
+    wall = (local_path.FORWARD > .50) & np.isclose(local_path.RIGHT, .40)
+    straight = ((0., 0.), (1.95, 0.))
+    bent = ((0., 0.), (.5, offset), (1.45, offset), (1.95, 0.))
+    floors = (.08, .08, .15, .04)
+    for refs in ((straight, bent), (bent, straight)):
+        choice = _run(refs[0], alternate_routes=refs[1:], grid=(~wall, wall), y_limit=y_limit,
+                      yaw_limits=yaw_limits, floors=floors, candidate_budget=dwa.CandidateBudget(64))
+        assert choice is not None and refs[choice.reference_index] == straight and choice.command[0] > 0.

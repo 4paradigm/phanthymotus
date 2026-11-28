@@ -5068,9 +5068,10 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
 
 
 def _route_travel_limits(config):
-    (_, forward), (_, right) = _local_velocity_limits(config, 1.)
+    (floor_x, forward), (floor_y, right) = _local_velocity_limits(config, 1.)
     _, (_, left) = _local_velocity_limits(config, -1.)
-    return (0., forward), (-right, left), (-_scan_yaw_rate(config, 1.), _scan_yaw_rate(config, -1.))
+    limits = (0., forward), (-right, left), (-_scan_yaw_rate(config, 1.), _scan_yaw_rate(config, -1.))
+    return local_path.executable_limits(limits, (floor_x, floor_y, config.floor_wz_moving))
 
 
 def _route_rank(plan, target, config, previous, cells):

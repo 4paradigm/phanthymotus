@@ -5061,8 +5061,7 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
             assert state.route_commitment.side == expected_side and state.goal_anchor is basis.anchor
 
 
-@pytest.mark.parametrize("block_on_renewal", [False, True])
-def test_ordinary_wall_departure_keeps_its_checked_twist_at_the_next_local_write(monkeypatch, block_on_renewal):
+def _registered_wall_card(monkeypatch):
     from plugins.navi.odom import PlanarPose
     card, packets, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
     cfg = card._config
@@ -5089,6 +5088,18 @@ def test_ordinary_wall_departure_keeps_its_checked_twist_at_the_next_local_write
         current = scene(*args, **kwargs)
         return (*current[:2], (squares,), *current[3:]) if current is not None else None
     monkeypatch.setattr(card, "_registered_dwa_scene", registered)
+    def block_path():
+        nonlocal squares
+        wall[np.isclose(local_path.FORWARD,.25) & np.isclose(local_path.RIGHT,0.)] = True
+        squares = local_path.occupied_squares(wall)
+    return card, packets, clock, snapshot, pose, block_path
+
+
+@pytest.mark.parametrize("block_on_renewal", [False, True])
+def test_ordinary_wall_departure_keeps_its_checked_twist_at_the_next_local_write(monkeypatch, block_on_renewal):
+    card, packets, clock, snapshot, pose, block = _registered_wall_card(monkeypatch)
+    cfg = card._config
+    objects, depth, odom, receipt = snapshot[0]
     choices = observe_selector(monkeypatch)
     initial = card.next_command()
     accepted = card._last_decision.dwa_acceptance
@@ -5117,8 +5128,7 @@ def test_ordinary_wall_departure_keeps_its_checked_twist_at_the_next_local_write
     assert held.minimum >= departing.minimum
     assert departing.exit > held.exit and departing.cost < held.cost
     if block_on_renewal:
-        wall |= np.isclose(local_path.FORWARD,.25) & np.isclose(local_path.RIGHT,0.)
-        squares = local_path.occupied_squares(wall)
+        block()
     # Fresh measured feedback under the initial target deadline.
     clock[0] = 1070
     current_pose = replace(pose, stamp_ms=1070)
@@ -5173,3 +5183,35 @@ def test_policy_releases_short_portal_reference_after_generated_far_face(monkeyp
         active = dict(depth, control_ms=stamp)
         policy._follow_published_route(active, cfg, state, geom, 3., 0., foreground=True)
         assert (state.committed_route is None) == expect_release
+
+
+@pytest.mark.parametrize("block_at_write,slow_only", [(False, False), (False, True), (True, False)])
+def test_ordinary_short_wall_reference_selects_a_stopped_successor_before_first_write(monkeypatch, block_at_write, slow_only):
+    card, packets, _, _, _, block = _registered_wall_card(monkeypatch)
+    if slow_only:
+        card._config.vx_max = .075
+        card._config.floor_vy_moving = .30
+    detour = policy._dwa_detour
+    def short_reference(depth, config, state, route, *args, **kwargs):
+        kwargs["alternates"] = ()
+        return detour(depth, config, state, replace(route, points=((0.,0.),(.32,0.))), *args, **kwargs)
+    monkeypatch.setattr(policy, "_dwa_detour", short_reference)
+    initial = card.next_command()
+    accepted = card._last_decision.dwa_acceptance
+    assert accepted and accepted.route_points == ((0.,0.),(.32,0.))
+    trace = accepted.motion_guard.trace
+    assert trace.stopped and trace.travel_bound_m <= .32
+    assert accepted.preserve_clearance_command and accepted.motion_guard.recovery_points == accepted.route_points
+    if slow_only:
+        assert accepted.command == (.075, 0., 0.) and trace.travel_bound_m == pytest.approx(.121, abs=.001)
+    assert dwa.recovery_progress(accepted.route_points, trace, accepted.motion_guard.footprint.half_width) is not None
+    if block_at_write:
+        block()
+    assert card._stage_command(initial, card._output_epoch)
+    assert len(packets) == 1
+    if block_at_write:
+        assert not any(packets[-1]["values"])
+    else:
+        assert any(packets[-1]["values"]) and packets[-1]["values"] == initial["values"]
+        assert card._wire_dwa_origin.acceptance is accepted
+        assert card._wire_forward_check.motion_guard.trace.command == accepted.command

@@ -58,6 +58,12 @@ def allowed_centers(grid, start, half_cells, allow_unknown=False):
     return np.pad(blocked_count == 0, ((rear, front), (dc, dc)), constant_values=False)
 
 
+def executable_limits(limits, floors):
+    """Remove each signed direction that cannot produce a nonzero negotiated command."""
+    return tuple(tuple(bound if abs(bound) >= floor else 0. for bound in axis)
+                 for axis, floor in zip(limits, floors))
+
+
 def route_motion_costs(points, x_limit, y_limit, yaw_limit, previous):
     """Estimate total normalized twist variation along a geometric reference.
 
