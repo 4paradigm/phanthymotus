@@ -1501,8 +1501,8 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
     cost = np.where(opening, midline_cost, cost)
     if not len(blockers[0]):
         return cost, None, None
-    pivot = (geometry.front - geometry.rear) / 2
-    nearest = np.hypot(FORWARD[blockers] - pivot, RIGHT[blockers]).argmin()
+    body_midpoint = (geometry.front - geometry.rear) / 2
+    nearest = np.hypot(FORWARD[blockers] - body_midpoint, RIGHT[blockers]).argmin()
     seed = tuple(int(axis[nearest]) for axis in blockers)
     remaining = set(zip(*np.nonzero(occupied)))
     remaining.remove(seed)
@@ -1532,7 +1532,7 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
         if not any(strip.size == width and strip.all() for strip in (left, right)):
             return cost, None, None
     center = ((low + high) / 2 - START) * RESOLUTION
-    forward, lateral = center[0] - pivot, center[1]
+    forward, lateral = center[0] - body_midpoint, center[1]
     distance = math.hypot(forward, lateral)
     # Bias the compact-blocker tangents outward by 2.25 chassis widths.
     radius = math.hypot(*span) / 2 + 4.5 * body_half_width
@@ -1580,7 +1580,7 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
     cost = np.where((along >= 0.) & (along <= target_range) & ~opening,
                     8. * np.square(exit_error / half_width), cost)
     exit_region = (along >= rear_clear) & (along <= target_range) & ~opening
-    exit_point = center + rear_clear * direction - (pivot, 0.)
+    exit_point = center + rear_clear * direction - geometry.pivot
     exit_line = tuple(exit_point - normal), tuple(exit_point + normal)
     return cost, exit_region & (exit_error <= RESOLUTION), exit_line
 
@@ -1735,16 +1735,19 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         path = shortest_path(allowed, start, start, target_cells=goal, cell_cost=cost)
     if not path or len(path) < 2:
         return None
-    # Keep the entry supports in the reference. The tracker chooses its
-    # lookahead along these segments without changing their geometry.
     topology = tuple((FORWARD[cell], RIGHT[cell]) for cell in path)
-    relative = tuple((f - pivot_f, r - pivot_r) for f, r in topology)
-    points = ((0., 0.), *relative)
+    # The first raster cell represents the current pose. Leave it in the
+    # topology and connect the exact pivot to the next support in the reference.
+    points = ((0., 0.), *((f - pivot_f, r - pivot_r) for f, r in topology[1:]))
     # Use the preexisting keepout plus two cells of room on any rounded
     # segment. A tight bypass continues to use its support waypoints.
     margin = max(0., half_width - body_half_width) if body_half_width is not None else 0.
+    squares = occupied_squares(occupied)
     points = _round_grid_route(points, allowed & (clearance >= half_width + 2 * RESOLUTION),
-                               geometry, occupied, half_width, margin=margin, allow_lateral=allow_lateral)
+                               geometry, squares, half_width, margin=margin, allow_lateral=allow_lateral)
+    if math.dist(topology[0], geometry.pivot) > 1e-8 and not _route_splice_clear(
+            np.asarray(points[:2]), 0., geometry, squares, half_width, margin, allow_lateral):
+        return None
     return Detour(None, points, geometry, reachable_prefix=reachable_prefix, topology=topology,
                   blocker_exit=blocker_exit)
 

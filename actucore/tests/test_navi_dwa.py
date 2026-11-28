@@ -1265,6 +1265,32 @@ def test_grid_route_rounding_checks_asymmetric_footprint_about_offset_pivot(late
         assert rounded == points
 
 
+@pytest.mark.parametrize("lateral, obstacle", [(True, (.40, .05)), (False, (.40, 0.))],
+                         ids=["omni-chord", "differential-turn"])
+def test_clearance_route_withholds_an_off_grid_entry_that_cannot_clear(lateral, obstacle, monkeypatch):
+    geometry = Geometry(None, None, np.eye(4), .30, .30, None, rotation_center=(.08, 0.))
+    _, occupied = _grid(obstacles=[obstacle])
+    squares = local_path.occupied_squares(occupied)
+    search = local_path.shortest_path
+    paths = []
+
+    def retain_path(*args, **kwargs):
+        path = search(*args, **kwargs)
+        if path is not None:
+            paths.append(path)
+        return path
+
+    monkeypatch.setattr(local_path, "shortest_path", retain_path)
+    route = local_path.clearance_route((~occupied, occupied), geometry, .25, (2.80, 0.), .50, (0., 0.),
+                                       body_half_width=.24, allow_lateral=lateral)
+    assert local_path.rectangle_clearance(((0., 0., 0.),), squares, .31, .31, .25)[1] is None
+    next_cell = paths[-1][1]
+    first_support = np.subtract((local_path.FORWARD[next_cell], local_path.RIGHT[next_cell]), geometry.pivot)
+    poses = _sample_reference(((0., 0.), tuple(first_support)), geometry.pivot, lateral)
+    assert local_path.rectangle_clearance(poses, squares, .31, .31, .25, padding=.0024)[1] is not None
+    assert route is None
+
+
 @pytest.mark.parametrize("jambs_only", [False, True])
 def test_two_observed_boundaries_center_the_passing_route(jambs_only):
     f, r = local_path.FORWARD, local_path.RIGHT
@@ -1305,6 +1331,26 @@ def test_box_detour_holds_passing_lane_until_the_rear_clears():
     side = [abs(right) for forward, right in route.topology if 1.60 <= forward < clear_at]
     assert len(side) > 2
     assert all(after >= before - 1e-9 for before, after in zip(side, side[1:]))
+
+
+@pytest.mark.parametrize("pivot", [(0., -.10), (.10, -.10)])
+def test_oblique_blocker_exit_is_relative_to_the_same_pivot_as_the_route(pivot):
+    geometry = Geometry(None, None, np.eye(4), .30, .30, None, rotation_center=pivot)
+    obstacle, target = (1.45, .15), (2.80, .60)
+    _, occupied = _grid(obstacles=[obstacle])
+    half_width = .26
+    route = local_path.clearance_route((~occupied, occupied), geometry, half_width, target, .50, (0., 0.),
+                                       body_half_width=.24)
+    assert route is not None and route.blocker_exit is not None
+    assert route.points[-1] == pytest.approx(np.subtract(route.topology[-1], pivot))
+    axis = np.subtract(target, obstacle)
+    axis /= np.linalg.norm(axis)
+    extent = local_path.RESOLUTION / 2 * np.abs(axis).sum()
+    rear_clear = extent + math.hypot(geometry.rear, half_width)
+    crossing = np.asarray(obstacle) + rear_clear * axis - pivot
+    assert np.mean(route.blocker_exit, axis=0) == pytest.approx(crossing)
+    assert local_path.passage_ahead(route.blocker_exit, crossing - .01 * axis)
+    assert not local_path.passage_ahead(route.blocker_exit, crossing + .01 * axis)
 
 
 def test_compact_detour_exit_follows_the_tangent_toward_the_target():

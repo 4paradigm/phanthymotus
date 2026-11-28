@@ -1053,6 +1053,32 @@ def test_clearance_route_preserves_the_clear_lateral_entry_in_the_dwa_reference(
 
 
 @pytest.mark.parametrize("lateral", [False, True], ids=["differential", "omni"])
+@pytest.mark.parametrize("obstacle", [(-.35, 0.), (1.65, .95)], ids=["rear-cell", "open"])
+def test_clearance_route_leaves_the_off_grid_pivot_without_backtracking(lateral, obstacle):
+    geometry = local_path.Geometry(None, None, np.eye(4), .30, .30, None, rotation_center=(.12, 0.))
+    occupied = np.isclose(local_path.FORWARD, obstacle[0]) & np.isclose(local_path.RIGHT, obstacle[1])
+    target = (2.80, 0.)
+    plan = local_path.clearance_route((~occupied, occupied), geometry, .25, target, .50, (0., 0.),
+                                       body_half_width=.24, allow_lateral=lateral)
+    assert plan is not None
+    tier, ref = policy._dwa_route_reference(plan, 2, target, .50, .05)
+    assert tier == "route"
+    assert ref.topology[0] == (.10, 0.)
+    squares = local_path.occupied_squares(occupied)
+    if obstacle[0] < 0.:
+        seed = ref.topology[0][0] - geometry.pivot[0]
+        assert local_path.rectangle_clearance(((0., 0., 0.),), squares, .31, .31, .25)[1] is None
+        assert local_path.rectangle_clearance(((seed, 0., 0.),), squares, .31, .31, .25)[1] == 0
+    start, end = ref.points
+    count = math.ceil(math.dist(start, end) / .005) + 1
+    poses = [(*point, 0.) for point in np.linspace(start, end, count)]
+    gap, hit = local_path.rectangle_clearance(poses, squares, .31, .31, .25, padding=.0025)
+    assert hit is None and gap > 0.
+    assert start == (0., 0.) and end == pytest.approx((2.13, 0.))
+    assert len(plan.points) == 2
+
+
+@pytest.mark.parametrize("lateral", [False, True], ids=["differential", "omni"])
 @pytest.mark.parametrize("turn", [False, True], ids=["straight", "turn"])
 def test_clearance_route_reference_can_be_followed_to_a_complete_stop(lateral, turn):
     geometry = local_path.Geometry(None, None, np.eye(4), .30, .30, None)
