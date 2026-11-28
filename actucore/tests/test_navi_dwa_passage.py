@@ -457,3 +457,11 @@ def test_repair_aperture_distinguishes_unknown_from_measured_exclusion(value, si
                   1., (2., 0.), True, None, (0.,)*3, (0., 0., 1., 0., side), search_status=status))
     assert status["complete"] is complete
     assert bool(routes) == (value == 3. and side == 1.)
+
+
+def test_survey_uncertainty_requires_evidence_past_the_finite_endpoint():
+    points = ((0., 0.), (.518, 0.))
+    free = local_path.FORWARD <= .5
+    assert policy._surveyed_repair_branch(points, (0., 0.), .20, free, local_path.GridTransform())
+    assert not policy._surveyed_repair_branch(points, (0., 0.), .20, free,
+                                               local_path.GridTransform(shift_error=.010))

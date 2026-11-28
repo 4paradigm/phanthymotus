@@ -4665,10 +4665,16 @@ def _surveyed_repair_branch(points, pivot, half_width, observed, view):
         length = math.hypot(*delta)
         if length < 1e-8:
             continue
-        width = half_width + view.error(max(math.hypot(*start), math.hypot(*end)))
-        steps = max(2, math.ceil(2 * length / resolution) + 1)
-        centerline = np.linspace(start, end, steps)
-        normal = np.array([-delta[1], delta[0]]) / length
+        # A geometric exclusion must locate this corridor to the map's cell
+        # precision, including the outer edge during a heading change.
+        error = view.error(max(math.hypot(*start), math.hypot(*end)) + half_width)
+        if not 0. <= error < resolution / 2:
+            return False
+        width = half_width + error
+        direction = delta / length
+        steps = max(2, math.ceil(2 * (length + 2 * error) / resolution) + 1)
+        centerline = np.linspace(start - direction * error, end + direction * error, steps)
+        normal = np.array([-direction[1], direction[0]])
         across = np.linspace(-width, width, math.ceil(4 * width / resolution) + 1)
         cells = local_path.START + np.rint((centerline[:, None] + across[:, None] * normal) / resolution).astype(int)
         rows, cols = cells.T
@@ -4694,12 +4700,14 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
     current = dwa_grid_pose(scan, geometry, now, state.dwa_odom)
     if origin is None or origin.stamp_ms != stamp:
         origin = dwa_grid_pose(scan, geometry, stamp, state.dwa_odom)
-    # A blocked-side vote needs measured coverage at both ends of the transform.
-    # The ordinary motion check also allows a bounded, uncovered feedback tail.
     survey_view = None
-    if origin is not None and origin.stamp_ms == stamp and current is not None and current.stamp_ms == now:
+    if (origin is not None and origin.stamp_ms == stamp and current is not None and stamp <= current.stamp_ms
+            and 0 <= now - current.stamp_ms < config.max_feedback_gap_ms):
+        # Use the measured control pose as returned. Reserve motion over its
+        # uncovered tail even when the latest velocity sample was stationary.
+        envelope = config.gap_speed_bounds or (config.vx_max, config.vy_max, config.wz_max)
         try:
-            survey_view = dwa_registration(origin, current, stamp, now, geometry, (scan.motion, state.commanded),
+            survey_view = dwa_registration(origin, current, stamp, now, geometry, (scan.motion, state.commanded, envelope),
                                            reference=dwa_pose_reference(scan, state.dwa_odom))
         except DwaFrameMismatch:
             pass
