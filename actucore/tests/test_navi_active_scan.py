@@ -343,7 +343,7 @@ def test_legacy_card_renews_a_short_turn_with_continuous_velocity_feedback(monke
     if expiry == "observation":
         # A still-valid frame can expire before the normal command lease.
         next_message = tick(101_050, depth_stamp=100_600)
-        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 150
+        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 50
         stop = tick(101_250)
     else:
         next_message = tick(101_050)
@@ -1856,3 +1856,38 @@ def test_receipt_grid_keeps_disproved_free_unknown_until_floor_is_remeasured(yaw
         sequence.append(bool(available[cell]))
         assert available[neighbor] and hits[occupied_cell] and not available[occupied_cell]
     assert sequence == [True, False, False, True]
+
+
+@pytest.mark.parametrize("order", [(1100, 1200), (1200, 1100)])
+def test_source_knots_correct_consumed_scan_and_policy_pose(monkeypatch, order):
+    from plugins.navi import plugin, policy
+    from test_navi_timing import card_and_clock
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", topic="odom", rate_hz=10,
+                                    timing={"stamp_source": "robot"}), bound_topic="odom")
+    look, geometry, _, _ = _setup(monkeypatch)
+    for stamp in (1000, *order, 1200):
+        clock[0] = max(clock[0] + 1, stamp)
+        payload = dict(schema="motus.odom/1", frame="body", stamp_ms=stamp,
+                       twist=[float(stamp == 1100), 0., None, None, None, 0.])
+        card._on_string("odom", SimpleNamespace(data=json.dumps(payload)))
+        odom = card._observation_snapshot(with_capture_timing=True)[2]
+        look.update(dict(_depth(clock[0]), control_ms=clock[0]), odom, geometry, receipt_only=True)
+    assert look.pose == pytest.approx((.1, 0., 0.))
+    assert look.poses[-1][0] == 1200
+    assert odom["received_ms"] == 1200
+    assert odom["stamp_ms"] == 1200 and odom["vx"] == 0.
+    assert look._pose_at(1050)[0] == pytest.approx(.0125)
+    current = policy.dwa_body_pose(look, 1230, odom)
+    assert current.stamp_ms == 1200 and current.x == pytest.approx(.1)
+
+
+def test_turn_timer_detects_a_source_speed_excursion_that_ends_before_publication():
+    from plugins.navi.odom import VelocityTimeline
+    look = scan.ActiveScan(phase="turn", receipt_only=True, buffered_odom=True,
+                           directions=(1.,), turn_yaw=.7, turn_angle=.7)
+    timeline = VelocityTimeline().insert((1000, 1000, (0., 0., 0.)), gap_ms=200)
+    look._sync_source_motion(timeline)
+    for t, wz in [(1100, -1.4), (1200, -.2)]:
+        timeline = timeline.insert((1200, t, (0., 0., wz)), gap_ms=200)
+    assert look.check_turn_feedback(timeline, 1200, 1.) == (scan.TURN_SPEED_REDUCTION, False)

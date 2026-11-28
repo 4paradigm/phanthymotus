@@ -38,7 +38,7 @@ def _return_over_recorded_corridor(observation, *, local_planning=True, motion="
                     wz=feedback[5], pose_feedback_since_ms=stamp - 100)
         objects, depth = scene.observe()
         depth.update(map=np.full((120, 160), scene.relative()[0], dtype=np.float32),
-                     frame_id=stamp, source_stamp_ns=stamp, capture_ms=stamp,
+                     frame_id=stamp, source_stamp_ns=stamp * 10**6, capture_ms=stamp,
                      control_ms=stamp, obstacle_capture_pose=pose)
         if hold:
             if observation == "missing-depth":

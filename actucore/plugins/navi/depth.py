@@ -65,7 +65,7 @@ class DepthError(ValueError):
 
 
 def observation_ms(depth, fallback=None):
-    """Return the observation time used for motion admission and registration."""
+    """Return the mapped capture clock, or the original explicit receipt approximation."""
     if depth is None:
         return fallback
     if depth.get("receipt_timed"):

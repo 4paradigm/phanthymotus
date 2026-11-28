@@ -12,7 +12,7 @@ from .depth import has_valid_returns, observation_ms
 from .local_path import (FORWARD, FREE, OCCUPIED, RESOLUTION, RIGHT, SHAPE, START, UNKNOWN,
                          DepthGrid, Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
                          occluded_cells, project_observation, visible_prefix)
-from .odom import PlanarPose, planar_feedback
+from .odom import PlanarPose, VelocityTimeline, planar_feedback
 
 ANGLE = math.radians(20)
 ANGLE_TOLERANCE = math.radians(2)
@@ -506,6 +506,9 @@ class ActiveScan:
     receipt_only: bool = False
     source_frame: int | None = None
     odom_source: int | None = None
+    velocity_timeline: VelocityTimeline | None = None
+    correction_hold_until: float = 0
+    unregistered_obstacles: tuple = field(default=(), repr=False, compare=False)
     buffered_odom: bool = False
     pose_origin: PlanarPose | None = None
     pose_registration: tuple[PlanarPose, PlanarPose] | None = None
@@ -599,17 +602,29 @@ class ActiveScan:
                     return self._hold_for_feedback_gap("主动观察：运动反馈暂不可用，停车后重规划")
                 return self.hold_for_replan("主动观察：运动反馈暂不可用，停车后重规划")
             return self.invalidate()
+        timeline = odom.get("velocity_timeline")
         history = odom.get("velocity_history")
+        if timeline is not None:
+            stamp = timeline.rows[-1][1]
+        if history and self.control_ms - stamp > self.max_feedback_gap_ms:
+            return self._hold_for_feedback_gap()
         # Receipt-time turns and checked legs share this velocity history
         # with the publisher. Pose deltas only supply its missing axes.
         body_pose = None if receipt_only and history else odom.get("motion_pose")
         lateral_bias = odom.get("lateral_pose_bias", 0.) if body_pose is None else 0.
         self.buffered_odom = bool(history)
+        if timeline is not None:
+            body_pose = None
         if self.poses and ((body_pose is None) != (self.pose_origin is None)
                            or (body_pose is not None and body_pose.frame != self.pose_origin.frame)):
             self.invalidate()
         source = (odom or {}).get("source_sample_id") if self.receipt_only else None
-        if self.poses:
+        if timeline is not None:
+            hold = self._sync_source_motion(timeline)
+            source = self.odom_source
+            if hold:
+                return hold
+        elif self.poses:
             previous = self.poses[-1][0]
             gap = self.max_feedback_gap_ms if self.receipt_only and body_pose is None else ODOM_GAP_MS
             if (self.receipt_only and (self.active or follow_leg or self.near_obstacles.has_cells
@@ -708,6 +723,74 @@ class ActiveScan:
         if not self.use_obstacle_history:
             self.views.clear()
         self.views.append(self._source_view(capture, pose, grid, depth, geometry))
+
+    def invalidate_registration(self):
+        # Previously fused occupancy can include a blind face or a clearing
+        # vote from an earlier projection. Wait out the original map lifetime
+        # before restarting, and require fresh observations in the corrected frame.
+        memories = self.near_obstacles, self.obstacles
+        retained = [t for memory in memories for t in memory.observed_ms.values()]
+        retained.extend(v[5][0] if len(v) > 5 else v[0]
+                        for v in (*self.views, *self.registered_history) if v[3] is not None)
+        retained.extend(p.stamp_ms for p, cells in self.historical_layers if p is not None)
+        if self.near_projection.origin is not None:
+            retained.append(self.near_projection.stamp_ms)
+        undated = []
+        for memory in memories:
+            if not memory.has_occupied:
+                continue
+            occupied = set(memory.cells)
+            if memory.free_cells is not None:
+                rolling = np.argwhere(memory.free_cells == OCCUPIED) + memory.free_center - FREE_MEMORY_RADIUS_CELLS
+                occupied.update(map(tuple, rolling))
+            if not occupied.issubset(memory.observed_ms):
+                undated.append(memory)
+        if undated:
+            # With no registered origin or expiry, retain the blind hazards.
+            # A fresh navigation action can establish an independent map.
+            self.unregistered_obstacles += tuple(undated)
+            retained.append(math.inf)
+        if retained:
+            self.correction_hold_until = max(self.correction_hold_until, max(retained) + MAP_AGE_MS)
+        self.views = deque(maxlen=self.views.maxlen)
+        self.registered_history = self.historical_layers = ()
+        self.observed_vantages = deque(maxlen=self.observed_vantages.maxlen)
+        self.observed_world = deque(maxlen=self.observed_world.maxlen)
+        self.near_obstacles, self.obstacles = ObservedObstacles(), ObservedObstacles()
+        self.near_projection = NearProjection()
+        self.historical_hits = self.near_free = self.historical_free = None
+        self._pending_projection = self._fused_view = self._physical_views = self._occlusion_view = None
+        self.pose_registration = self.observation_pose = self.turn_sweep = None
+        self.result_frame = self.current_frame = self.side_frame = 0
+        self.dwa_view = self.advance_origin = None
+
+    def _sync_source_motion(self, timeline):
+        """Install source-knot poses atomically, even if a consumed endpoint did not advance."""
+        old = self.velocity_timeline
+        end = timeline.poses[-1]
+        changed = old is not None and (old.revision != timeline.revision or old.epoch != timeline.epoch)
+        if changed:
+            self.invalidate_registration()
+        if self.motion_frame != end.frame[1]:
+            self.motion_frame = end.frame[1]
+        self.velocity_timeline = timeline
+        self.poses = deque(((p.stamp_ms, (p.x, -p.y, -p.yaw), row[2][2])
+                            for p, row in zip(timeline.poses, timeline.rows)
+                            if p.frame == end.frame and row[2] is not None), maxlen=32)
+        self.odom_source, self.motion = timeline.rows[-1][1:]
+        if not self.poses or self.motion is None:
+            return self._hold_for_feedback_gap()
+        self.pose = self.poses[-1][1]
+        if changed and self.active:
+            return self.hold_for_replan("主动观察：位姿配准已更新，停车复检")
+        if self.correction_hold_until and self.control_ms <= self.correction_hold_until:
+            return self.hold_for_replan("主动观察：等待旧近障观测退出配准窗口")
+        if self.phase == "turn" and not self.issued_yaw and old is not None:
+            tolerance = self.odom_linear_tolerance_mps
+            rates = (row[2] for row in timeline.rows if row[2] is not None and row[1] > old.rows[-1][1])
+            if any((vx < -tolerance or abs(vy) > tolerance if self.advance_m is not None
+                    else math.hypot(vx, vy) > tolerance) for vx, vy, _ in rates):
+                return self.hold_for_replan("主动观察：检测到平移，停车后重规划", retry_scan=False)
 
     def _integrate_motion(self, motion, dt, lateral_bias=0.):
         vx, vy, wz = motion
@@ -818,6 +901,12 @@ class ActiveScan:
 
     def sync_buffered_motion(self, history, now_ms):
         """Consume every feedback sample since the copied control pose."""
+        if isinstance(history, VelocityTimeline):
+            self.control_ms = now_ms
+            if not history.rows or not 0 <= now_ms - history.rows[-1][1] <= self.max_feedback_gap_ms:
+                return "主动观察：运动反馈间隔过长，停车后重规划", True
+            hold = self._sync_source_motion(history)
+            return (hold.reason, True) if hold is not None else None
         if not history or not 0 <= now_ms - history[-1][0] <= self.max_feedback_gap_ms:
             return "主动观察：运动反馈间隔过长，停车后重规划", True
         stamp, source, motion = history[-1]
@@ -834,12 +923,15 @@ class ActiveScan:
 
     def check_turn_feedback(self, history, now_ms, max_yaw):
         """Check a copy of the approved turn from the velocity timer."""
+        consumed = self.poses[-1][0] if self.poses else 0
         stop = self.sync_buffered_motion(history, now_ms)
         if stop is not None:
             return stop
-        motion = history[-1][2]
+        motion = self.motion if isinstance(history, VelocityTimeline) else history[-1][2]
         error = self.origin[2] + self.directions[0] * self.turn_angle - self.pose[2]
-        if abs(motion[2]) > max_yaw + .10:
+        rows = history.rows if isinstance(history, VelocityTimeline) else ()
+        if abs(motion[2]) > max_yaw + .10 or any(
+                abs(twist[2]) > max_yaw + .10 for _, t, twist in rows if t > consumed and twist is not None):
             return TURN_SPEED_REDUCTION, False
         if abs(error) <= ANGLE_TOLERANCE or self.turn_yaw * error > 0:
             return "主动观察：达到转角，停车等待速度反馈", False
@@ -861,9 +953,8 @@ class ActiveScan:
         self.turn_until_ms = 0
 
     def _update_latest(self, depth, geometry, stamp, max_depth_age_ms, anchor=None):
-        # Receipt times establish liveness.
-        # The original header, when present, only identifies repeated frames.
-        frame = (depth or {}).get("frame_id")
+        # Mapped captures retain their measurement time even in camera-only planning.
+        frame = observation_ms(depth)
         source = (depth or {}).get("source_stamp_ns")
         if type(source) is not int or source <= 0:
             source = None
@@ -905,7 +996,8 @@ class ActiveScan:
                 self.registered_history = tuple(v for v in (*self.registered_history, previous)
                                                 if frame - v[5][0] <= MAP_AGE_MS)[-40:]
         self.views.clear()
-        self.views.append((frame, self.pose, None, None))
+        coords = self._pose_at(frame) if self.velocity_timeline is not None else None
+        self.views.append((frame, coords if coords is not None else self.pose, None, None))
 
     def observe_single(self, depth, geometry, max_depth_age_ms, now_ms):
         """Use the latest single view, preserving the receipt of repeated frames."""
@@ -931,6 +1023,11 @@ class ActiveScan:
         return self._update_latest(dict(depth, frame_id=frame), geometry, now_ms, max_depth_age_ms)
 
     def _pose_at(self, stamp):
+        if self.velocity_timeline is not None:
+            pose = self.velocity_timeline.at(stamp)
+            if pose is None or pose.frame != ("navi_relative", self.motion_frame):
+                return None
+            return pose.x, -pose.y, -pose.yaw
         return relative_pose_at(self.poses, stamp)
 
     def _near_pose(self, pose):
@@ -1679,6 +1776,7 @@ class ActiveScan:
         self.historical_free = self.near_free = None
         self.source_frame = None
         self.odom_source = None
+        self.velocity_timeline = None
         self.route_retry_frame = None
         self.poses.clear()
         self.views.clear()

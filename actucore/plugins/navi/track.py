@@ -699,6 +699,7 @@ class Tracker:
         # Keep recent stamps across blind ticks and out-of-order delivery.
         self._detection_stamps = deque(maxlen=64)
         self._source_key = None
+        self._measured_body = None
         self._last_metric = None
         self._metric_revision = self._metric_geometry = None
         self._metric_detector = None
@@ -749,6 +750,10 @@ class Tracker:
                 depth = None
             else:
                 delta = policy_mod.target_body_delta(capture, capture_ms, now_ms, odom, ego, current)
+                if delta is None:
+                    self.capture_frame_mismatch = True
+                    depth = None
+                    delta = (0., 0., 0.)
         metric = None
         if (depth is not None and type(depth.get("source_stamp_ns")) is int and depth["source_stamp_ns"] > 0
                 and target_observation.matches(detections)):
@@ -757,8 +762,21 @@ class Tracker:
         else:
             depth = None
         expired = False
+        timeline = (odom or {}).get("velocity_timeline")
+        measured_delta = None
+        if timeline is not None:
+            current = timeline.at(timeline.rows[-1][1])
+            previous = self._measured_body
+            measured_delta = (0., 0., 0.)
+            if current and previous and current.frame == previous.frame:
+                measured_delta = current.relative_to(previous)
+            elif self.track and previous and (current is None or previous.frame != current.frame):
+                self.track.retire_range()
+            self._measured_body = current
+        else:
+            self._measured_body = None
         if self.track is not None:
-            self._predict(ego, dt, config, ego_measured)
+            self._predict(ego, dt, config, ego_measured, measured_delta=measured_delta)
             track = self.track
             track.age_s += dt
             track.since_obs_s += dt
@@ -928,7 +946,7 @@ class Tracker:
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 
-    def _predict(self, ego, dt: float, config, ego_measured: bool = True):
+    def _predict(self, ego, dt: float, config, ego_measured: bool = True, *, measured_delta=None):
         """Move the track by the target's own velocity and by ours, inverted.
 
         This is the ego-motion compensation, and on this robot it is the larger
@@ -941,7 +959,8 @@ class Tracker:
                       float(ego[2] or 0.0))
         geometry = config.scan_geometry or config.local_geometry
         frame = ObservationFrame.from_geometry(geometry)
-        rotation, translation = observation_transform((vx * dt, vy * dt, wz * dt), frame, track.frame)
+        displacement = measured_delta if measured_delta is not None else (vx * dt, vy * dt, wz * dt)
+        rotation, translation = observation_transform(displacement, frame, track.frame)
         track.frame = frame
 
         track.mean, track.cov = _prediction(track.mean, track.cov, rotation, translation,

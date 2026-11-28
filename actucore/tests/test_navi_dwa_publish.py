@@ -4042,6 +4042,8 @@ def test_mounted_depth_is_paired_to_its_exposure_pose(monkeypatch, paired):
     config, _, view, _ = observation_case()
     card = plugin.NaviPlugin({}, executor=None)
     card._config = config
+    card._depth_vendor = {"timestamp_semantics": "source_capture_mapped", "clock_reference": {
+        "clock_id": "host_realtime", "timestamp_basis": "host_realtime", "domain_id": "test"}}
     card._binding = {"body_mount": "/test/mount"}
     card._depth_map, card._depth_ms = view["map"], 1300
     card._depth_source_ns = 1000 * 10**6
@@ -4054,10 +4056,12 @@ def test_mounted_depth_is_paired_to_its_exposure_pose(monkeypatch, paired):
     _, depth, _, _ = card._observation_snapshot(with_capture_timing=True)
 
     assert depth["frame_id"] == 1300
-    assert depth.get("capture_ms") == (1000 if paired else None)
-    pose = depth["obstacle_capture_pose"]
-    assert pose.stamp_ms == (1000 if paired else 1300)
-    assert pose.x == pytest.approx(.01 if paired else .12)
+    assert depth["capture_ms"] == 1000
+    pose = depth.get("obstacle_capture_pose")
+    if paired:
+        assert pose.stamp_ms == 1000 and pose.x == pytest.approx(.01)
+    else:
+        assert pose is None
 
 
 @pytest.mark.parametrize("scene", ["clear", "blocked", "newer_depth", "newer_blocked"])

@@ -31,7 +31,7 @@ Spec: `phanthymotus-driver/README_dev.md` § "Robot Odometry (motus.odom/1)".
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 SCHEMA = "motus.odom/1"
 
@@ -72,6 +72,15 @@ class PlanarPose:
     x: float
     y: float
     yaw: float
+    # Only sub-millisecond measurements need the extra precision. Existing
+    # millisecond-only fixes and registration clients keep their original shape.
+    precise_ns: int | None = None
+
+    @property
+    def stamp_ns(self):
+        if self.precise_ns is not None and self.precise_ns // 10**6 == self.stamp_ms:
+            return self.precise_ns
+        return self.stamp_ms * 10**6
 
     def relative_to(self, origin):
         dx, dy = self.x - origin.x, self.y - origin.y
@@ -186,10 +195,10 @@ def measured_obstacle_pose(sample, camera_vendor):
             ns = precise
         continuity = (measurement.get("clock_epoch"), measurement.get("source_generation"))
         body = replace(body, frame=body.frame + continuity)
-    return ns, body
+    return ns, replace(body, precise_ns=ns) if ns % 10**6 else body
 
 
-def obstacle_pose_at(history, ns):
+def obstacle_pose_at(history, ns, *, max_gap_ms=250):
     for index, (stamp, pose) in enumerate(history):
         if stamp == ns:
             return pose
@@ -197,9 +206,139 @@ def obstacle_pose_at(history, ns):
             if not index:
                 return None
             previous, before = history[index-1]
+            if before.frame != pose.frame or not 0 < stamp - previous <= max_gap_ms * 10**6:
+                return None
             part = (ns - previous) / (stamp - previous)
             return PlanarPose(ns // 10**6, pose.frame,
                               before.x + part * (pose.x - before.x),
                               before.y + part * (pose.y - before.y),
-                              before.yaw + part * math.remainder(pose.yaw - before.yaw, math.tau))
+                              before.yaw + part * math.remainder(pose.yaw - before.yaw, math.tau),
+                              ns if ns % 10**6 else None)
     return None
+
+
+def _integrate_interval(pose, a, b, stamp, max_gap_ms, lateral_bias):
+    _, t0, v0 = a
+    _, t1, v1 = b
+    if (not 0 < t1 - t0 <= max_gap_ms or v0 is None or v1 is None
+            or not all(type(v) in (float, int) and math.isfinite(v) for v in (*v0, *v1))):
+        return pose
+    # Linearly interpolated endpoint rates average to the rate at the
+    # midpoint of the clipped interval, including when the base is inside it.
+    fraction = ((pose.stamp_ms - t0) + (stamp - t0)) / (2 * (t1 - t0))
+    vx, vy, wz = (lo + (hi - lo) * fraction for lo, hi in zip(v0, v1))
+    dt = (stamp - pose.stamp_ms) / 1000
+    mid = pose.yaw + wz * dt / 2
+    vy -= lateral_bias
+    return PlanarPose(stamp, pose.frame, pose.x + dt * (vx * math.cos(mid) - vy * math.sin(mid)),
+                      pose.y + dt * (vx * math.sin(mid) + vy * math.cos(mid)), pose.yaw + wz * dt)
+
+
+def integrate_velocity_history(pose: PlanarPose, stamp_ms: int, history: tuple, *,
+                               max_gap_ms: int, lateral_bias: float = 0.0) -> PlanarPose:
+    """Integrate contiguous instantaneous body-origin speeds on their mapped source clock."""
+    ordered = {}
+    for row in history:
+        source = row[1]
+        if type(source) is not int or source <= 0:
+            continue
+        previous = ordered.setdefault(source, row)
+        if previous[2] != row[2]:
+            ordered[source] = previous[0], source, None
+    rows = sorted(ordered.values(), key=lambda row: row[1])
+    for a, b in zip(rows, rows[1:]):
+        if b[1] <= pose.stamp_ms:
+            continue
+        if pose.stamp_ms >= stamp_ms or a[1] > pose.stamp_ms:
+            break
+        advanced = _integrate_interval(pose, a, b, min(stamp_ms, b[1]), max_gap_ms, lateral_bias)
+        if advanced is pose:
+            break
+        pose = advanced
+    return pose
+
+
+@dataclass(frozen=True, eq=False)
+class VelocityTimeline:
+    """Immutable canonical body poses and producer knots, including the retained left boundary."""
+    rows: tuple = ()
+    poses: tuple = ()
+    epoch: object = None
+    revision: int = 0
+    evicted: bool = False
+    gap_ms: int = 250
+    bias: float = 0.
+    stream: object = field(default_factory=object)
+
+    def insert(self, row, *, gap_ms, bias=0., limit=32):
+        receipt, stamp, twist = row
+        rows = list(self.rows)
+        if rows and stamp < rows[0][1] and self.evicted:
+            return self
+        index = next((i for i, old in enumerate(rows) if old[1] >= stamp), len(rows))
+        revised = index < len(rows) or (bool(rows) and (bias != self.bias or gap_ms != self.gap_ms))
+        if index < len(rows) and rows[index][1] == stamp:
+            old = rows[index]
+            if old[2] == twist or old[2] is None:
+                return self
+            rows[index] = old[0], stamp, None
+        else:
+            rows.insert(index, row)
+
+        def origin(t):
+            return PlanarPose(t, ("navi_relative", (self.stream, t)), 0., 0., 0.)
+
+        poses = [self.poses[0] if self.rows and rows[0][1] == self.rows[0][1] else origin(rows[0][1])]
+        if index and bias == self.bias and gap_ms == self.gap_ms:
+            poses = list(self.poses[:index])
+        for a, b in zip(rows[len(poses)-1:], rows[len(poses):]):
+            pose = integrate_velocity_history(poses[-1], b[1], (a, b), max_gap_ms=gap_ms, lateral_bias=bias)
+            if pose.stamp_ms != b[1]:
+                pose = origin(b[1])
+            poses.append(pose)
+        # Dropping rows also commits the retained boundary pose and its original twist.
+        keep = max(0, len(rows) - limit)
+        while keep + 1 < len(rows) and rows[-1][1] - rows[keep+1][1] > gap_ms * limit:
+            keep += 1
+        # An uncovered interval starts a new frame even on a chronological append.
+        broken = self.poses and poses[-1].frame != self.poses[-1].frame
+        return replace(self, rows=tuple(rows[keep:]), poses=tuple(poses[keep:]),
+                       revision=self.revision + int(bool(revised or broken)), evicted=self.evicted or bool(keep),
+                       gap_ms=gap_ms, bias=bias)
+
+    def at_ns(self, ns):
+        for i, (row, pose) in enumerate(zip(self.rows, self.poses)):
+            delta_ns = ns - row[1] * 10**6
+            if delta_ns == 0:
+                return pose if row[2] is not None else None
+            if delta_ns < 0:
+                if not i or self.poses[i-1].frame != pose.frame:
+                    return None
+                left, right = self.rows[i-1], row
+                # Calculate the fraction relative to the left knot; a large Unix
+                # timestamp converted to float first would alias distinct exposures.
+                base = self.poses[i-1]
+                offset = (ns - left[1] * 10**6) / 10**6
+                local = _integrate_interval(replace(base, stamp_ms=0), (0, 0, left[2]),
+                                            (0, right[1]-left[1], right[2]), offset, self.gap_ms, self.bias)
+                return replace(local, stamp_ms=ns // 10**6, precise_ns=ns if ns % 10**6 else None)
+        return None
+
+    def at(self, stamp_ms):
+        return self.at_ns(stamp_ms * 10**6)
+
+    def register(self, base, target):
+        reference = self.at_ns(base.stamp_ns)
+        if reference is None or target is None or reference.frame != target.frame:
+            return None
+        f, left, _ = target.relative_to(reference)
+        c, s = math.cos(base.yaw), math.sin(base.yaw)
+        return PlanarPose(target.stamp_ms, base.frame, base.x + c*f - s*left, base.y + s*f + c*left,
+                          base.yaw + target.yaw - reference.yaw, target.precise_ns)
+
+    def transport(self, base, stamp_ms):
+        """Keep the original fix when source coverage cannot extend it."""
+        if not self.rows:
+            return base
+        target = self.at(min(stamp_ms, self.rows[-1][1]))
+        return self.register(base, target) or base

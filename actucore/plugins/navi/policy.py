@@ -534,6 +534,10 @@ def _measured_displacement(start_ms, end_ms, odom, fallback):
 def target_body_pose(stamp, odom, fallback, capture=None):
     """Use a body pose at the observation time when one is available."""
     odom = odom or {}
+    timeline = odom.get("velocity_timeline")
+    if timeline:
+        base = capture or odom.get("obstacle_pose") or odom.get("motion_pose")
+        return timeline.transport(base, stamp) if base is not None else timeline.at(min(stamp, timeline.rows[-1][1]))
     poses = [p for p in (capture, odom.get("obstacle_pose"), odom.get("motion_pose"))
              if p is not None and p.stamp_ms <= stamp]
     if not poses:
@@ -547,6 +551,22 @@ def target_body_pose(stamp, odom, fallback, capture=None):
 
 
 def target_body_delta(reference, start_ms, end_ms, odom, fallback, pose):
+    timeline = (odom or {}).get("velocity_timeline")
+    if timeline is not None:
+        # The last measured pose can precede the control tail, but neither a
+        # stale absolute fix nor a disconnected speed segment covers a gap.
+        covered = min(end_ms, timeline.rows[-1][1])
+        if end_ms - covered > timeline.gap_ms:
+            return None
+        if reference is not None and pose is not None:
+            if reference.frame != pose.frame or pose.stamp_ms != covered:
+                return None
+            if reference.stamp_ms == start_ms:
+                return pose.relative_to(reference)
+        start, end = timeline.at(start_ms), timeline.at(covered)
+        if start is None or end is None or start.frame != end.frame:
+            return None
+        return end.relative_to(start)
     if reference is not None and pose is not None and reference.frame == pose.frame:
         return pose.relative_to(reference)
     return _measured_displacement(start_ms, end_ms, odom, fallback)
@@ -570,12 +590,46 @@ class DetourGoal:
     generation: int | None = None
     reference_ms: int | None = None
     frame: ObservationFrame | None = None
+    source_anchor: tuple | None = None
+    registration_missing: bool = False
 
     def advance(self, odom, command, dt, *, approach_command=None, geometry=None, now_ms=None):
         odom = odom or {}
         pose = None if odom.get("velocity_history") else odom.get("motion_pose")
         axes = planar_axes(odom)
         pose_delta = pose is not None and self.pose is not None and pose.frame == self.pose.frame
+        timeline = odom.get("velocity_timeline")
+        if geometry is not None and timeline is not None:
+            # Keep the frozen lens-frame point at its own source knot. A historical
+            # edit can move both this pivot and the current one under that same point.
+            frame = ObservationFrame.from_geometry(geometry)
+            stamp = min(now_ms if now_ms is not None else timeline.rows[-1][1], timeline.rows[-1][1])
+            current = timeline.at(stamp)
+            self.registration_missing = True
+            if current is None:
+                return
+            if self.source_anchor is None:
+                base = timeline.at(min(self.reference_ms or stamp, stamp))
+                if base is None:
+                    return
+                self.source_anchor = (base, self.frame or frame, (self.x, self.y))
+            saved, original_frame, point = self.source_anchor
+            base = timeline.at(saved.stamp_ms) or saved
+            if base.frame != current.frame:
+                return
+            self.source_anchor = base, original_frame, point
+            self.registration_missing = False
+            linear, shift = observation_transform(current.relative_to(base), frame, original_frame)
+            self.x, self.y = linear @ (np.asarray(point) - shift)
+            if approach_command is not None and self.pose is not None and self.pose.stamp_ms < current.stamp_ms:
+                previous = timeline.at(self.pose.stamp_ms)
+                if previous is not None and current.frame == previous.frame:
+                    dx, dy, _ = current.relative_to(previous)
+                    vx, vy = approach_command
+                    distance = (dx*vx + dy*vy) / math.hypot(vx, vy)
+                    self.approach_travel_m = max(0., self.approach_travel_m + distance)
+            self.pose, self.frame, self.reference_ms = current, frame, current.stamp_ms
+            return
         if geometry is not None:
             now_ms = now_ms if now_ms is not None else (self.reference_ms or 0) + round(1000 * dt)
             start = self.reference_ms if self.reference_ms is not None else now_ms - round(1000 * dt)
@@ -722,6 +776,7 @@ class DwaProgress:
     # Once feedback is expected or used, losing it cannot turn commands into
     # evidence of progress. Only a new navigation action resets this latch.
     requires_feedback: bool = False
+    motion_revision: int = 0
     pose: PlanarPose | None = None
     source: int | None = None
     interrupted: bool = False
@@ -780,6 +835,8 @@ class DwaGuidance:
 @dataclass
 class State:
     """What the policy remembers between ticks. Owned by the card, passed in."""
+
+    motion_revision: int = field(default=0, kw_only=True)
 
     target: str = ""
     yaw_gate: Gate = field(default_factory=Gate)
@@ -1536,6 +1593,25 @@ def step(*, detections, depth, target_observation: TargetObservation | None, odo
                            proposed_twist=None, accepted_twist=None, fallback_reason=None, veto_reason=None)
     state.search_sweep_checked = False
     state.executing_leg = None
+    revision = (depth or {}).get("motion_revision", (odom or {}).get("motion_revision", state.motion_revision))
+    timeline = (odom or {}).get("velocity_timeline")
+    scan = state.active_scan
+    now = (depth or {}).get("control_ms") or (odom or {}).get("control_ms") or (odom or {}).get("received_ms", 0)
+    if revision != state.motion_revision:
+        state.motion_revision = revision
+        scan.invalidate_registration()
+        state.dwa_association = state.committed_route = state.published_dwa_route = None
+        state.published_camera_passage = state.published_straight_handoff = state.detour_leg = None
+        if timeline is not None:
+            scan.control_ms = now
+            scan._sync_source_motion(timeline)
+    if scan.correction_hold_until and now <= scan.correction_hold_until:
+        fix = getattr(state.tracker.track, "measured_point", None)
+        if fix is not None and fix.revision in (depth or {}).get("superseded_target_revisions", ()):
+            state.tracker.track.retire_range()
+        state.commanded = (0., 0., 0.)
+        state.commanded_vx = 0.
+        return Decision(_twist(0., 0., 0.), AVOIDING, "位姿配准已更正，等待旧近障观测复检")
     if config.local_planning and config.local_geometry is not None and (depth or {}).get("body_mount_required"):
         capture_pose = depth.get("obstacle_capture_pose")
         pose = (odom or {}).get("obstacle_pose")
@@ -2168,7 +2244,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         if config.local_controller != "dwa" or not config.local_planning or config.local_geometry is None:
             history = (odom or {}).get("velocity_history")
             if scan.receipt_only and scan.near_obstacles.has_cells and scan.poses and history:
-                scan.sync_buffered_motion(history, odom.get("received_ms", history[-1][0]))
+                scan.sync_buffered_motion(odom.get("velocity_timeline") or history, odom.get("received_ms", history[-1][0]))
             return Decision(_twist(0., 0., 0.), BLIND, "等待目标最前端的有效深度")
     elif track is not None and getattr(track, "front_required", False) and track.front_fix is None and anchor is None:
         track = None
@@ -2181,6 +2257,8 @@ def _decide(detections, depth, odom, config: Config, state: State,
         now_ms = (depth or {}).get("control_ms") or (odom or {}).get("received_ms")
         anchor.advance(odom, ego, dt, geometry=geometry, now_ms=now_ms, approach_command=(
             approach_command if state.active_scan.exhausted and any(approach_command) else None))
+        if anchor.registration_missing:
+            return Decision(_twist(0., 0., 0.), AVOIDING, "原目标尚无连续位姿配准，停车等待")
         target_fix = _fresh_detour_fix(anchor, track, config, depth)
         if visual_only or track is None or not track.observed or (freeze_goal and track.generation != anchor.generation):
             anchor.target_missing = True
@@ -2855,6 +2933,12 @@ def _extend_progress_pose(progress, base, received, history, max_gap):
 
 def _direct_progress_pose(progress, odom, max_gap):
     """Register fresh velocities at the measured pivot, including between absolute pose fixes."""
+    timeline = odom.get("velocity_timeline")
+    if timeline is not None:
+        stamp = timeline.rows[-1][1]
+        pose = target_body_pose(stamp, odom, None)
+        return pose, stamp, bool(pose and progress.pose and pose.frame == progress.pose.frame
+                                 and timeline.at(progress.pose.stamp_ms))
     before, anchor = progress.pose, odom.get("obstacle_pose") or odom.get("motion_pose")
     last = progress.direct_anchor
     if anchor is not None:
@@ -3083,6 +3167,14 @@ def _account_dwa_progress(decision, state, config, odom, depth, route, dt):
     if decision.status in (ARRIVED, FAILED, IDLE):
         return decision
     progress = state.dwa_progress
+    revision = (odom or {}).get("motion_revision", (depth or {}).get("motion_revision", 0))
+    if revision != progress.motion_revision:
+        progress.motion_revision = revision
+        progress.rebaseline()
+        progress.relative_passage = PassageCoverage()
+        progress.scan_reference = progress.direct_anchor = None
+        progress.viewed.clear()
+        progress.credited_range = None
     if progress.goal_generation is None and current_target_observed(state):
         progress.goal_generation = state.tracker.track.generation
     pose, source, bridged = _progress_sample(state, odom, depth, config.max_feedback_gap_ms)
@@ -3676,6 +3768,9 @@ class DwaFrameMismatch(ValueError):
 
 def _advance_dwa_pose(pose, stamp, odom, max_gap):
     """Integrate the contiguous measured prefix after this pose, up to stamp."""
+    timeline = odom.get("velocity_timeline")
+    if timeline is not None:
+        return timeline.transport(pose, stamp)
     last_source = None
     lateral_bias = odom.get("lateral_pose_bias", 0.)
     for received, source, twist in odom.get("velocity_history", ()):
@@ -3739,6 +3834,9 @@ def _registered_dwa_pose(pose, reference):
 def dwa_body_pose(scan, stamp, odom, *, capture=None):
     """Locate the measured body pivot without applying the camera-front offset."""
     odom = odom or {}
+    timeline = odom.get("velocity_timeline")
+    if timeline is not None:
+        return target_body_pose(stamp, odom, None, capture)
     pose = capture or odom.get("obstacle_pose") or odom.get("motion_pose")
     motion_pose = odom.get("motion_pose")
     if (capture is None and pose is not None and motion_pose is not None and motion_pose.frame == pose.frame

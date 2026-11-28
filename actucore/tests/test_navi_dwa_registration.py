@@ -459,3 +459,237 @@ def test_missing_feedback_caps_wire_ttl_even_with_fresh_depth(timed_feedback_car
         card._dispatch_command()
         assert all(p["stamp_ms"] + p["ttl_ms"] <= deadline for p in packets if any(p["values"]))
     assert not any(p["stamp_ms"] >= deadline and any(p["values"]) for p in packets)
+
+
+def test_mapped_capture_keeps_original_age_without_a_pose(monkeypatch):
+    from plugins.navi.depth import observation_ms
+    from test_navi_timing import card_and_clock, depth_input, scene
+    card, clock = card_and_clock(monkeypatch)
+    clock[0] = 1170
+    depth_input(card, 1000000000, 3100)
+    measured = scene(card)
+    assert observation_ms(measured) == 1000
+    assert measured["frame_id"] == 1170 and measured.get("obstacle_capture_pose") is None
+
+
+def _robot_velocity(card, receipt, source, vx, *, vendor=None, vy=0., wz=0.):
+    import json
+    from types import SimpleNamespace
+    payload = dict(schema="motus.odom/1", frame="body", stamp_ms=source,
+                   twist=[vx, vy, None, None, None, wz], vendor=vendor or {})
+    card._on_string("odom", SimpleNamespace(data=json.dumps(payload)))
+    return card._observation_snapshot(with_capture_timing=True)[2]
+
+
+@pytest.mark.parametrize("when", ["before_publish", "during_serialization"])
+def test_motion_only_historical_edit_blocks_previously_checked_packet(monkeypatch, when):
+    import json
+    from test_navi_dwa_publish import direct_tracking_card
+    card, packets, clock = direct_tracking_card(monkeypatch, body=False)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1000, 850, 0.)
+    _robot_velocity(card, 1000, 950, 0.)
+    msg = card.next_command()
+    assert msg["values"][0] > 0
+    # Correct only the speed trajectory on the observation writer. The visual
+    # snapshot fixture deliberately retains the exact admitted target and depth.
+    if when == "before_publish":
+        _robot_velocity(card, 1000, 900, .5)
+    else:
+        dumps = json.dumps
+        def correct(payload, *args, **kwargs):
+            if payload.get("schema") == "motus.control/1":
+                _robot_velocity(card, 1000, 900, .5)
+            return dumps(payload, *args, **kwargs)
+        monkeypatch.setattr(json, "dumps", correct)
+    card._stage_command(msg, card._output_epoch)
+    assert not any(any(p["values"]) for p in packets)
+
+
+def test_historical_velocity_revises_goal_from_original_point_without_extra_progress(monkeypatch):
+    from test_navi_timing import card_and_clock
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    odom = _robot_velocity(card, 1005, 1000, 0.)
+    geometry = measured_case()[0].local_geometry
+    anchor = policy.DetourGoal(2., 0., generation=7, reference_ms=1000)
+    anchor.advance(odom, (0., 0., 0.), 0., geometry=geometry, now_ms=1000)
+    clock[0] = 1200
+    odom = _robot_velocity(card, 1200, 1200, 0.)
+    anchor.advance(odom, (0., 0., 0.), .2, geometry=geometry, now_ms=1200)
+    assert anchor.x == pytest.approx(2.)
+    clock[0] = 1210
+    odom = _robot_velocity(card, 1210, 1100, 1.)
+    anchor.advance(odom, (0., 0., 0.), .01, geometry=geometry, now_ms=1210, approach_command=(1., 0.))
+    assert anchor.x == pytest.approx(1.9)
+    assert anchor.reference_ms == 1200 and anchor.generation == 7 and anchor.approach_travel_m == 0.
+
+
+def test_component_time_dates_robot_speed_and_unknown_axis_breaks_coverage(monkeypatch):
+    from test_navi_timing import card_and_clock
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1005, 1000, .2)
+    clock[0] = 1200
+    odom = _robot_velocity(card, 1200, 1200, .2, vendor={"sample_timestamps_ms": {"speed": 1000}})
+    assert odom["received_ms"] == 1005 and odom["stamp_ms"] == 1000
+    clock[0] = 1220
+    odom = _robot_velocity(card, 1220, 1220, None, vy=.3)
+    assert odom["vx"] is None and odom["vy"] == .3
+    from plugins.navi.odom import planar_axes
+    assert planar_axes(odom) == (None, .3, 0.)
+    assert policy.target_body_pose(1220, odom, (1., 0., 0.)) is None
+
+
+def test_late_speed_knot_revokes_historical_front_after_new_detector(monkeypatch):
+    from test_navi_timing import card_and_clock, depth_input, detector_input, scene
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1005, 1000, 0.)
+    clock[0] = 1200
+    _robot_velocity(card, 1200, 1200, 0.)
+    a = 1150 * 10**6 + 500_000
+    depth_input(card, a, 1200)
+    detector_input(card, a)
+    old = scene(card)["target_observation"]
+    assert old.depth["obstacle_capture_pose"].x == 0.
+    detector_input(card, 1200 * 10**6)
+    clock[0] = 1210
+    _robot_velocity(card, 1210, 1100, 1.)
+    after = scene(card)
+    assert old.revision in after["superseded_target_revisions"] and "target_observation" not in after
+    assert old.capture_ms == 1150 and old.depth["frame_id"] == 1200
+    assert after["obstacle_capture_pose"].x == pytest.approx(.08774875)
+
+
+def test_changed_speed_epoch_at_same_stamp_rejects_an_old_epoch(monkeypatch):
+    from test_navi_timing import card_and_clock
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    for clock[0], stamp, epoch, speed in ((1005, 1000, 1, .1), (1100, 1100, 1, .1),
+                                            (1105, 1100, 2, .5), (1110, 1110, 1, 8.)):
+        odom = _robot_velocity(card, clock[0], stamp, speed, vendor={"clock_epoch": epoch})
+    assert odom["stamp_ms"] == 1100 and odom["vx"] == .5
+    assert odom["velocity_timeline"].at(1000) is None
+    assert odom["velocity_timeline"].at(1100).x == 0.
+
+
+def test_late_speed_does_not_release_a_blind_hazard_through_direct_policy(monkeypatch):
+    from test_navi_timing import card_and_clock
+    from plugins.navi.active_scan import ActiveScan, MAP_AGE_MS
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    config, state, _, _ = measured_case()
+    _robot_velocity(card, 1005, 1000, 0.)
+    clock[0] = 1200
+    odom = _robot_velocity(card, 1200, 1200, 0.)
+    look = state.active_scan = ActiveScan(receipt_only=True, keep_physical_views=True)
+    look._sync_source_motion(odom["velocity_timeline"])
+    # A near face observed at 1170 is now outside the newest camera view.
+    occupied = np.zeros(local_path.SHAPE, dtype=bool)
+    occupied[local_path.START[0]+3, local_path.START[1]-1] = True
+    look.near_obstacles.remember(odom["velocity_timeline"].at(1170), occupied)
+    clock[0] = 1210
+    odom = _robot_velocity(card, 1210, 1100, 1.)
+    for time_ms in (1210, 1220):
+        depth = {"control_ms": time_ms, "frame_id": time_ms, "map": np.full((24,32), 4.)}
+        result = policy.step(detections=None, target_observation=None, depth=depth, odom=odom, config=config,
+                             state=state, dt=.01)
+        assert not any(result.values or ()) and look.correction_hold_until >= 1170 + MAP_AGE_MS
+
+
+def test_delayed_robot_speed_caps_the_actual_direct_packet(monkeypatch):
+    from test_navi_dwa_publish import direct_tracking_card
+    card, packets, clock = direct_tracking_card(monkeypatch, body=False)
+    before = card._observation_snapshot(with_capture_timing=True)
+    objects, depth, odom, receipt = before
+    gap = min(card._odom_max_age_ms, card._config.max_feedback_gap_ms)
+    source = clock[0] - gap + 45
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, clock[0], source, .1)
+    raw = plugin.NaviPlugin._observation_snapshot(card, with_capture_timing=True)[2]
+    assert raw is not None and raw["received_ms"] == clock[0]
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (objects, depth, raw, receipt))
+    msg = card.next_command()
+    assert msg["values"][0] > 0
+    card._stage_command(msg, card._output_epoch)
+    assert len(packets) == 1 and packets[0]["values"][0] > 0
+    assert packets[0]["stamp_ms"] + packets[0]["ttl_ms"] <= source + gap
+
+
+def test_repeated_driver_speed_cannot_retime_the_receipt_approximation(monkeypatch):
+    from test_navi_timing import card_and_clock
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "received"}))
+    vendor = {"sample_timestamps_ms": {"speed": 995}}
+    a = _robot_velocity(card, 1005, 1000, .2, vendor=vendor)
+    clock[0] = 1150
+    b = _robot_velocity(card, 1150, 1150, .2, vendor=vendor)
+    assert b["received_ms"] == a["received_ms"] == 1005
+    assert b["velocity_history"] == a["velocity_history"]
+    assert b["component_speed_ms"] == 995 and "stamp_ms" not in b
+
+
+def test_newer_capture_pose_wins_a_racing_obstacle_reclassification(monkeypatch):
+    from test_navi_timing import card_and_clock
+    from plugins.navi import depth as depth_mod
+    card, clock = card_and_clock(monkeypatch)
+    config, _, _, _ = measured_case(body=True)
+    card._config = config
+    config.depth_intrinsics = config.scan_geometry.horizontal
+    card._depth_vertical = config.scan_geometry.vertical
+    card._depth_vendor["timestamp_semantics"] = "source_capture_mapped"
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1005, 1000, 0.)
+    clock[0] = 1200
+    _robot_velocity(card, 1200, 1200, 0.)
+    original = depth_mod.classify_surface
+    observed = []
+    def late_knot(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not observed:
+            observed.append(kwargs["pose"])
+            _robot_velocity(card, 1200, 1100, 1.)
+        return result
+    monkeypatch.setattr(depth_mod, "classify_surface", late_knot)
+    installed = []
+    refresh = card._refresh_paired_surface
+    def read_before_enrichment():
+        view = card._observation_snapshot(with_capture_timing=True)[1]
+        if view and view.get("surface_evidence"):
+            installed.append(view["surface_evidence"].capture_transform)
+        refresh()
+    monkeypatch.setattr(card, "_refresh_paired_surface", read_before_enrichment)
+    card._set_depth_map(np.ones((480,640)), source_stamp_ns=1150*10**6, received_ms=1200)
+    depth = card._observation_snapshot(with_capture_timing=True)[1]
+    # The raw source and receipt stay fixed even when classification must restart.
+    assert depth["capture_ms"] == 1150 and depth["frame_id"] == 1200
+    assert observed[0].x == 0. and depth["obstacle_capture_pose"].x == pytest.approx(.0875)
+    expected = depth_mod.capture_transform_for(config.scan_geometry, depth["obstacle_capture_pose"], 1150*10**6)
+    assert installed and np.allclose(installed[0], expected)
+    assert np.allclose(depth["surface_evidence"].capture_transform, expected)
+
+
+def test_undated_blind_cell_survives_a_revision_alongside_dated_rolling_view():
+    from plugins.navi.active_scan import ActiveScan
+    look = ActiveScan(keep_physical_views=True)
+    memory = look.near_obstacles
+    memory.frame = ("navi_relative", look.motion_frame)
+    memory.cells.add((0, 20))
+    grid = np.zeros(local_path.SHAPE, dtype=bool)
+    look.views.append((1200, (0.,0.,0.), grid, grid))
+    look.invalidate_registration()
+    assert math.isinf(look.correction_hold_until)
+    assert memory.cells == {(0, 20)}
+
+
+def test_unmapped_speed_identity_replay_preserves_first_receipt(monkeypatch):
+    from test_navi_timing import card_and_clock
+    card, clock = card_and_clock(monkeypatch)
+    _robot_velocity(card, 1005, 809000, .2)
+    clock[0] = 1050
+    latest = _robot_velocity(card, 1050, 809050, .1)
+    clock[0] = 1100
+    replay = _robot_velocity(card, 1100, 809000, .2)
+    assert replay["received_ms"] == latest["received_ms"] == 1050
+    assert replay["vx"] == .1 and "stamp_ms" not in replay and "velocity_timeline" not in replay

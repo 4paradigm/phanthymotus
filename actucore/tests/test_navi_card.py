@@ -1482,9 +1482,9 @@ def _first_command(card):
     card._state = navi_plugin.policy_mod.State(target="chair")
     card._objects = {"objects": [{"name": "chair", "confidence": 0.9,
                                   "position": [0.5, 0.0]}]}
-    card._objects_ms = 10 ** 13
+    card._objects_ms = int(navi_plugin.time.time() * 1000)
     card._depth_bands = {"left": 5.0, "center": 5.0, "right": 5.0}
-    card._depth_ms = 10 ** 13
+    card._depth_ms = card._objects_ms
     card._config.max_obs_age_ms = 10 ** 13
     # The policy will not command anything from a track it has not confirmed,
     # so the card has to tick a few times before there is a first command at

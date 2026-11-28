@@ -6367,7 +6367,7 @@ def test_checked_dwa_return_can_progress_through_a_previously_visited_corridor(a
         objects, _ = scene.observe()
         pose = PlanarPose(stamp, ("odom",), x, 0., 0.)
         depth = dict(map=np.full((120, 160), scene.relative()[0], dtype=np.float32),
-                     frame_id=stamp, source_stamp_ns=stamp, capture_ms=stamp,
+                     frame_id=stamp, source_stamp_ns=stamp * 10**6, capture_ms=stamp,
                      control_ms=stamp, obstacle_capture_pose=pose)
         paired_step(state.tracker.step, detections=objects, depth=depth, target=state.target,
                            config=cfg, ego=(vx, 0., 0.), dt=.1)
