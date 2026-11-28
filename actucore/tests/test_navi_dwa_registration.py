@@ -802,3 +802,45 @@ def test_matched_mount_cannot_time_an_unmapped_surface(monkeypatch, ns):
     assert np.array_equal(measured["body_from_optical"], mount)
     assert measured["surface_evidence"].calibration[-1][0] == mount.tobytes()
     assert measured["surface_evidence"].capture_transform is None
+
+
+@pytest.mark.parametrize("separate_speed", [False, True], ids=["mixed-packet", "delayed-speed"])
+def test_velocity_covering_first_absolute_fix_revokes_earlier_registration(monkeypatch, separate_speed):
+    from test_navi_timing import card_and_clock, depth_input, detector_input
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    _robot_velocity(card, 1005, 1000, 0.)
+    clock[0] = 1100
+    _robot_velocity(card, 1100, 1100, 0.)
+    ns = 1050 * 10**6
+    depth_input(card, ns, 2100)
+    detector_input(card, ns)
+    before = card._observation_snapshot(with_capture_timing=True)
+    pose = before[1]["obstacle_capture_pose"]
+    assert pose.frame[0] == "navi_relative" and pose.x == 0.
+    old_pair = before[1]["target_observation"]
+    checked_motion = plugin._motion_inputs(*before[:3])[0][-1]
+    clock[0] = 1200
+    vendor = dict(motus_slam=dict(status="tracking", segment_id="run"))
+    if separate_speed:
+        vendor["sample_timestamps_ms"] = {"speed": 1100}
+    packet = dict(schema="motus.odom/1", frame="body", stamp_ms=1200,
+                  twist=[0., 0., None, None, None, 0.], vendor=vendor,
+                  pose=dict(stamp_ms=1200, frame_id="odom", child_frame_id="base_link",
+                            position=[.2, 0., 0.], quaternion=[0., 0., 0., 1.]))
+    card._on_string("odom", SimpleNamespace(data=json.dumps(packet)))
+    if separate_speed:
+        assert card._observation_snapshot(with_capture_timing=True)[1]["obstacle_capture_pose"] == pose
+        _robot_velocity(card, 1200, 1200, 0.)
+    after = card._observation_snapshot(with_capture_timing=True)
+    depth = after[1]
+    assert depth["obstacle_capture_pose"].frame[0] == "odom"
+    assert depth["obstacle_capture_pose"].x == pytest.approx(.2)
+    assert (depth["source_stamp_ns"], depth["capture_ms"], depth["frame_id"]) == (ns, 1050, 1100)
+    assert after[3] == before[3] == 1100
+    assert old_pair.revision in depth["superseded_target_revisions"]
+    assert plugin._motion_inputs(*after[:3])[0][-1] > checked_motion
+    assert depth["target_observation"].capture_ms == old_pair.capture_ms == 1050
+    revision = card._motion_revision
+    _robot_velocity(card, 1200, 1200, 0.)
+    assert card._motion_revision == revision

@@ -2257,24 +2257,51 @@ class NaviPlugin:
                     history.extend(rows[-32:])
                     self._motion_revision += 1
                     return False
-        # A chronological absolute fix can replace dead reckoning between
-        # already admitted camera exposures. A new fix beyond their interval
-        # leaves their original registrations and proofs valid.
-        after = history[-1][0] if history else 0
-        evict_before = history[1][0] if len(history) == history.maxlen else 0
-        stamps = {(stamp, measured) for received, stamp, measured in self._registration_times
-                  if (stamp > after or stamp < evict_before) and now - received <= MAP_AGE_MS}
-
-        def registered(stamp, measured):
-            return self._capture_pose_at(stamp) if measured else odom_mod.obstacle_pose_at(history, stamp)
-
-        previous = {key: registered(*key) for key in stamps}
         history.append(sample)
-        if any(registered(*key) != old for key, old in previous.items()):
-            self._motion_revision += 1
         return True
 
     def _ingest_odom(self, payload, now, received):
+        # One input message may supply both an absolute anchor and the
+        # velocity needed to reach it. Compare the two complete registrations
+        # under the observation lock, including when the knot arrives later.
+        old_history = tuple(self._obstacle_poses)
+        old_timeline, revision = self._velocity_timeline, self._motion_revision
+        self._apply_odom(payload, now, received)
+        history, timeline = self._obstacle_poses, self._velocity_timeline
+        if revision != self._motion_revision or not self._registration_times:
+            return
+        same_fixes = old_history == tuple(history)
+        if same_fixes and old_timeline is timeline:
+            return
+
+        # A chronological velocity append leaves its retained overlap intact.
+        # Absolute anchors in either newly covered or evicted time can still
+        # change the frame of an exposure inside that overlap.
+        stable_lo, stable_hi = 1, 0
+        if same_fixes and old_timeline is not None and timeline is not None:
+            old_lo, old_hi = old_timeline.rows[0][1] * 10**6, old_timeline.rows[-1][1] * 10**6
+            new_lo, new_hi = timeline.rows[0][1] * 10**6, timeline.rows[-1][1] * 10**6
+            if all((old_lo <= t <= old_hi) == (new_lo <= t <= new_hi) for t, _ in history):
+                stable_lo, stable_hi = max(old_lo, new_lo), min(old_hi, new_hi)
+
+        for seen, stamp, measured in reversed(self._registration_times):
+            if now - seen > MAP_AGE_MS:
+                continue
+            if measured:
+                if stable_lo <= stamp <= stable_hi:
+                    continue
+                before = odom_mod.capture_pose_at(old_history, old_timeline, stamp)
+                after = odom_mod.capture_pose_at(history, timeline, stamp)
+            elif not same_fixes:
+                before = odom_mod.obstacle_pose_at(old_history, stamp)
+                after = odom_mod.obstacle_pose_at(history, stamp)
+            else:
+                continue
+            if before != after:
+                self._motion_revision += 1
+                break
+
+    def _apply_odom(self, payload, now, received):
         timing = self._odom_interface.get("timing") or {}
         vendor = payload.get("vendor")
         vendor = vendor if isinstance(vendor, dict) else {}
