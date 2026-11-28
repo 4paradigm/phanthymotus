@@ -213,7 +213,7 @@ def test_late_pose_revises_historical_pair_at_its_own_capture(monkeypatch):
     card._refresh_paired_surface()
     result = scene(card)
     fresh = result["target_observation"]
-    assert fresh is not old and fresh.depth["map"] is old.depth["map"]
+    assert fresh is not old and np.shares_memory(fresh.depth["map"], old.depth["map"])
     assert fresh.depth["obstacle_capture_pose"].x == .04
     assert old.depth["obstacle_capture_pose"] is None and result["source_stamp_ns"] == 1100000000
     assert fresh.capture_ms == old.capture_ms == 1000
@@ -488,3 +488,89 @@ def test_late_pair_checks_person_front_at_unchanged_visual_receipt(monkeypatch):
     _, latest, _, _ = acquired_scene(objects, near, odom, receipt)
     fronts = card._new_person_fronts(check, objects, latest, receipt, receipt, check.geometry)
     assert len(fronts) == 1 and fronts[0][0] == pytest.approx(.65, abs=.04)
+
+
+def test_blocked_newer_exposure_finishing_after_delayed_clear_wins(monkeypatch):
+    from threading import Event, Thread
+
+    card, clock = card_and_clock(monkeypatch)
+    entered, release = Event(), Event()
+    bands = plugin.depth_mod.nearest_by_band
+
+    def delayed_bands(frame):
+        if frame[0, 0] < 1:
+            entered.set()
+            assert release.wait(4)
+        return bands(frame)
+
+    monkeypatch.setattr(plugin.depth_mod, "nearest_by_band", delayed_bands)
+    clock[0] = 1110
+    thread = Thread(target=depth_input, args=(card, 1100 * 10**6, 350))
+    thread.start()
+    try:
+        assert entered.wait(4)
+        clock[0] = 1115
+        depth_input(card, 1000 * 10**6, 4400)
+    finally:
+        release.set()
+        thread.join(4)
+    assert not thread.is_alive()
+    depth_input(card, 1100 * 10**6, 350)
+    latest = scene(card)
+    assert latest["source_stamp_ns"] == 1100 * 10**6
+    assert latest["frame_id"] == 1110 and latest["map"][0, 0] == pytest.approx(.35)
+
+
+def test_unmapped_replay_of_both_outputs_preserves_obstacle_source_floor(monkeypatch):
+    card, clock = card_and_clock(monkeypatch, mapped=False)
+    key = card._pair_source
+    for receipt, source, mm in ((1005, 1000, 4400), (3005, 3000, 350), (5005, 1000, 4400)):
+        clock[0] = receipt
+        detector_input(card, source * 10**6)
+        depth_input(card, source * 10**6, mm)
+    assert card._pair_source == key
+    assert card._depth_source_ns == 3000 * 10**6 and card._depth_ms == 3005
+    assert scene(card) is None
+
+
+def test_depth_history_owns_array_headers_without_copying_lookup_pixels():
+    import warnings
+    from plugins.navi.timing import DepthHistory
+
+    history = DepthHistory(retain_ms=100, max_frames=2)
+    original = np.frombuffer(bytes(24), dtype=np.float32).reshape(2, 3)
+    history.add(dict(source_key=("camera",), source_stamp_ns=1, map=original))
+    record = history.match(("camera",), 1, max_delta_ns=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        original.shape = (6,)
+        assert record["map"].shape == (2, 3)
+        header = record["map"]
+        try:
+            header.dtype = np.uint8
+        except (ValueError, TypeError, AttributeError):
+            pass
+    reread = history.match(("camera",), 1, max_delta_ns=0)
+    assert reread is record and reread["map"].dtype == np.float32
+    assert np.shares_memory(original, reread["map"]) and not reread["map"].flags.writeable
+
+
+def test_registered_nearest_pairs_do_not_rewind_or_reuse_a_metric_capture(monkeypatch):
+    card, clock = card_and_clock(monkeypatch, depth_topic="/front/hardware_depth")
+    binding = card._binding
+    declarations = {topic: dict(schema="motus.camera/1", id="front", topic=topic, width=640, height=480,
+                                K=[400, 0, 320, 0, 400, 240, 0, 0, 1], D=[0.] * 5,
+                                distortion_model="pinhole", vendor=card._depth_vendor) for topic in binding.values()}
+    card._cfg["target_pair_max_delta_ns"] = 5 * 10**6
+    card._adopt_camera(declarations, binding)
+    clock[0] = 1010
+    depth_input(card, 1005 * 10**6, 2600)
+    detector_input(card, 1000 * 10**6)
+    original = scene(card)["target_observation"]
+    assert original.capture_ms == 1000 and original.depth["capture_ms"] == 1005
+    depth_input(card, 1001 * 10**6, 600)
+    for detector_ms in (1001, 1004):
+        detector_input(card, detector_ms * 10**6)
+        assert scene(card).get("target_observation") is None
+    depth_input(card, 1006 * 10**6, 2500)
+    assert scene(card)["target_observation"].depth["capture_ms"] == 1006

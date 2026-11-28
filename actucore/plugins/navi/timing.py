@@ -11,7 +11,7 @@ class FrozenSample(Mapping):
     _data: Mapping
 
     def __init__(self, values):
-        object.__setattr__(self, "_data", MappingProxyType({key: freeze(value) for key, value in values.items()}))
+        object.__setattr__(self, "_data", MappingProxyType({key: _store(value) for key, value in values.items()}))
 
     def __iter__(self):
         return iter(self._data)
@@ -20,7 +20,7 @@ class FrozenSample(Mapping):
         return len(self._data)
 
     def __getitem__(self, key):
-        return self._data[key]
+        return _read(self._data[key])
 
     def __reduce__(self):
         return type(self), (dict(self),)
@@ -29,21 +29,49 @@ class FrozenSample(Mapping):
         return self
 
 
-def freeze(value):
+@dataclass(frozen=True)
+class _ArrayValue:
+    """Own only immutable bytes and layout. Each reader receives a private header."""
+
+    pixels: bytes
+    shape: tuple
+    dtype: np.dtype
+
+    @classmethod
+    def capture(cls, value):
+        owner = value
+        while isinstance(owner, np.ndarray):
+            owner = owner.base
+        if not (isinstance(owner, bytes) and value.flags.c_contiguous and len(owner) == value.nbytes):
+            owner = value.tobytes()
+        return cls(owner, value.shape, value.dtype)
+
+    def view(self):
+        return np.frombuffer(self.pixels, dtype=self.dtype).reshape(self.shape)
+
+
+def _store(value):
     if isinstance(value, FrozenSample):
         return value
     if isinstance(value, Mapping):
         return FrozenSample(value)
     if isinstance(value, np.ndarray):
-        owner = value
-        while isinstance(owner, np.ndarray):
-            owner = owner.base
-        if isinstance(owner, bytes) and not value.flags.writeable:
-            return value
-        return np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
+        return _ArrayValue.capture(value)
     if isinstance(value, (list, tuple)):
-        return tuple(freeze(item) for item in value)
+        return tuple(_store(item) for item in value)
     return value
+
+
+def _read(value):
+    if isinstance(value, _ArrayValue):
+        return value.view()
+    if isinstance(value, tuple):
+        return tuple(_read(item) for item in value)
+    return value
+
+
+def freeze(value):
+    return _read(_store(value))
 
 
 class DepthHistory:
@@ -89,11 +117,11 @@ class DepthHistory:
             return self._frames[index]
         return None
 
-    def match(self, source_key: tuple, source_stamp_ns: int, *, max_delta_ns: int) -> Mapping | None:
-        exact = self._frames.get((source_key, source_stamp_ns))
+    def match(self, source_key: tuple, source_stamp_ns: int, *, max_delta_ns: int, after_ns: int = 0) -> Mapping | None:
+        exact = self._frames.get((source_key, source_stamp_ns)) if source_stamp_ns > after_ns else None
         if exact is not None or max_delta_ns <= 0:
             return exact
-        stamps = (ns for key, ns in self._frames if key == source_key and abs(ns - source_stamp_ns) <= max_delta_ns)
+        stamps = (ns for key, ns in self._frames if key == source_key and ns > after_ns and abs(ns - source_stamp_ns) <= max_delta_ns)
         closest = min(stamps, key=lambda ns: (abs(ns - source_stamp_ns), ns), default=None)
         return self._frames.get((source_key, closest))
 

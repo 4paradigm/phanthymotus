@@ -4190,3 +4190,53 @@ def test_negotiated_packet_delta_is_applied_before_the_selected_wire_sweep(monke
     else:
         assert card._stage_command(message, card._output_epoch)
     assert packets[-1]["values"] == message["values"]
+
+
+def test_direct_write_uses_the_pair_from_the_swept_command(monkeypatch):
+    card, packets, _ = direct_tracking_card(monkeypatch, body=False)
+    objects, depth, odom, receipt = card._observation_snapshot(with_capture_timing=True)
+    original = depth["target_observation"]
+    card._target_observation = original
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (
+        objects, dict(depth, target_observation=card._target_observation), odom, receipt))
+    message = card.next_command()
+    assert message["values"][0] > 0
+    publish = card._publish_checked_command
+
+    def correct_before_publication(*args, **kwargs):
+        with card._obs_lock:
+            card._target_observation = replace(original, depth=dict(original.depth, body_mount_required=True,
+                                                                    body_from_optical=None))
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(card, "_publish_checked_command", correct_before_publication)
+    card._stage_command(message, card._output_epoch)
+    assert all(not any(packet["values"]) for packet in packets)
+
+
+def test_superseded_direct_range_is_not_restored_by_another_pending_detector(monkeypatch):
+    from plugins.navi.odom import PlanarPose
+
+    card, packets, clock = direct_tracking_card(monkeypatch, body=False)
+    objects, depth, odom, receipt = card._observation_snapshot(with_capture_timing=True)
+    initial = depth["target_observation"]
+    ns = receipt * 10**6
+    card._depth_history.add(dict(initial.depth, source_key=initial.source_key, source_stamp_ns=ns))
+    stored = card._depth_history.match(initial.source_key, ns, max_delta_ns=0)
+    original = replace(initial, depth=stored)
+    card._target_observation = original
+    live = [objects, depth, odom, receipt]
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (
+        live[0], dict(live[1], target_observation=card._target_observation), live[2], live[3]))
+    message = card.next_command()
+    assert message["values"][0] > 0
+    card._obstacle_poses.append((ns, PlanarPose(receipt, ("odom",), -.3, 0., 0.)))
+    card._refresh_target_geometry()
+    assert card._target_observation is not original
+
+    # Detector B is only a bearing. It cannot restore A's superseded range proof.
+    clock[0] += 10
+    live[0], live[3] = dict(objects, timestamp=clock[0] / 1000), clock[0]
+    card._target_observation = None
+    card._stage_command(message, card._output_epoch)
+    assert all(not any(packet["values"]) for packet in packets)

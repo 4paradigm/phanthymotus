@@ -516,11 +516,11 @@ def test_accepted_bearing_with_no_valid_target_range_has_no_range_evidence(depth
 def test_two_detections_do_not_reuse_the_same_depth_frame_as_evidence(depth_id):
     config = _cfg()
     tracker = T.Tracker()
-    for index in range(config.confirm_hits):
-        _feed(tracker, _stamped(index, _obj()), config=config)
-
     def depth_frame(frame, receipt):
-        return {**_depth(), "frame_id": receipt, depth_id: frame}
+        return {**_depth(), "frame_id": receipt, depth_id: frame * 10**6 if depth_id == "source_stamp_ns" else frame}
+
+    for index in range(config.confirm_hits):
+        _feed(tracker, _stamped(index, _obj()), config=config, depth=depth_frame(index + 1, index + 1))
 
     track = _feed(tracker, _stamped(10, _obj()), config=config,
                   depth=depth_frame(20, 30))
@@ -1045,3 +1045,63 @@ def test_vertical_optical_axis_keeps_both_horizontal_displacements():
     track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
     assert track.frame.grid_point(track.measured_point.point, cfg.local_geometry) == pytest.approx(
         (.25 - .746875, .1 + 1.56402439))
+
+
+def test_consumed_historical_pair_correction_cannot_steer_on_original_geometry(monkeypatch):
+    from plugins.navi.odom import PlanarPose
+    from test_navi_timing import card_and_clock, depth_input, detector_input
+
+    card, clock = card_and_clock(monkeypatch)
+    clock[0] = 1150
+    source = 1000 * 10**6
+    depth_input(card, source, 5000)
+    detector_input(card, source)
+    current = PlanarPose(1150, ("odom",), .2, 0., 0.)
+    capture = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    tracker = T.Tracker()
+
+    def observe():
+        objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
+        return tracker.step(detections=objects, depth=depth, target_observation=depth["target_observation"],
+                            target="chair", config=card._config, ego=(0., 0., 0.), dt=.01, receipt_ms=receipt,
+                            odom=dict(vx=0., vy=0., wz=0., received_ms=1150, obstacle_pose=current))
+
+    track = observe()
+    assert track.navigation_range_known and track.measured_point.capture_pose is None
+    age, hits, generation = track.since_obs_s, track.hits, track.generation
+    card._obstacle_poses.extend([(source, capture), (1150 * 10**6, current)])
+    card._refresh_paired_surface()
+    assert observe() is track and track.hits == hits and track.generation == generation and track.since_obs_s >= age
+    if track.navigation_range_known:
+        assert track.measured_point.capture_pose == capture and track.measured_point.observation_ms == 1000
+        assert track.position == pytest.approx((4.8, 0.))
+    else:
+        assert track.measured_point is None and track.measured_range_m is None
+
+
+def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkeypatch):
+    from plugins.navi.odom import PlanarPose
+    from test_navi_timing import card_and_clock, depth_input, detector_input
+
+    card, clock = card_and_clock(monkeypatch)
+    source = 1000 * 10**6
+    depth_input(card, source, 4000)
+    detector_input(card, source)
+    tracker = T.Tracker()
+
+    def observe():
+        objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
+        return tracker.step(detections=objects, depth=depth, target_observation=depth.get("target_observation"),
+                            target="chair", config=card._config, ego=(0., 0., 0.), dt=.01, receipt_ms=receipt)
+
+    track = observe()
+    assert track.navigation_range_known
+    original = track.measured_point
+    card._obstacle_poses.append((source, PlanarPose(1000, ("odom",), .2, 0., 0.)))
+    card._refresh_paired_surface()
+    clock[0] = 1105
+    detector_input(card, 1100 * 10**6)
+    assert observe() is track and track.generation == 1
+    assert not track.navigation_range_known and track.measured_point is None
+    depth_input(card, 1100 * 10**6, 3900)
+    assert observe() is track and track.measured_point.observation_ms > original.observation_ms
