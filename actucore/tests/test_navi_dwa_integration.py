@@ -866,10 +866,20 @@ def test_visible_same_track_updates_range_but_only_clear_route_releases_goal(bod
     assert result.bearing > .01 and result.distance_m < 4.95
 
 
-def test_paired_mount_update_preserves_original_world_anchor():
+def test_paired_mount_update_preserves_original_world_anchor(monkeypatch):
     from plugins.navi.odom import PlanarPose
 
     config, state, depth, odom = observation_case(body=True)
+    from dataclasses import replace
+    config.local_geometry = replace(config.local_geometry, body_extents=(.08, .58))
+    actual = []
+    decide = policy._decide
+
+    def capture(*args, **kwargs):
+        actual.append(args[3].local_geometry)
+        return decide(*args, **kwargs)
+
+    monkeypatch.setattr(policy, "_decide", capture)
     anchor = state.goal_anchor
     for stamp, offset, yaw in ((1000, .20, 0.), (1100, .25, 0.), (1200, .25, .12)):
         pose = PlanarPose(stamp, ("odom",), 0., 0., 0.)
@@ -881,6 +891,7 @@ def test_paired_mount_update_preserves_original_world_anchor():
                      obstacle_capture_pose=pose, body_from_optical=mount, body_mount_required=True)
         feedback = dict(vx=0., vy=0., wz=0., received_ms=stamp, obstacle_pose=pose, motion_pose=pose, stamp_ms=stamp)
         policy.step(detections=None, depth=frame, odom=feedback, config=config, state=state, dt=.1)
+        assert (actual[-1].front, actual[-1].rear, actual[-1].free_space_validated) == (.08, .58, False)
         assert state.use_body_mount and state.goal_anchor is anchor
         world = offset + c * anchor.x - s * anchor.y, s * anchor.x + c * anchor.y
         assert world == pytest.approx((3.20, 0.))

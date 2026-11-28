@@ -1519,7 +1519,8 @@ def test_near_side_face_can_be_passed_without_turning_into_it(monkeypatch, block
         assert decision.dwa_acceptance.motion_guard.check.accepted
 
 
-def test_straight_handoff_publishes_slower_speed_when_clearance_shrinks(monkeypatch):
+@pytest.mark.parametrize("remembered_contact", [False, True])
+def test_straight_handoff_publishes_slower_speed_when_clearance_shrinks(monkeypatch, remembered_contact):
     from plugins.navi import policy
 
     card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
@@ -1540,9 +1541,33 @@ def test_straight_handoff_publishes_slower_speed_when_clearance_shrinks(monkeypa
     cap = policy.straight_handoff_speed(depth, card._config, card._last_decision.distance_m,
                                         (0., 0., 0.), card._wire_twist)
     assert 0. < cap < message["values"][0]
+    import numpy as np
+    from plugins.navi import local_path, motion
+    swept = []
+    physical_check = motion.evaluate_motion
+    predict = motion.predict_motion
+    commands = {}
+    def traced(measured, previous, command, **kwargs):
+        trace = predict(measured, previous, command, **kwargs)
+        commands[id(trace)] = tuple(command)
+        return trace
+    def checked(trace, **kwargs):
+        if remembered_contact:
+            square = local_path.ObstacleSquares(np.array([[-.1, 0.]]), 0.)
+            kwargs["remembered"] = (*kwargs["remembered"], square)
+        result = physical_check(trace, **kwargs)
+        if result.accepted:
+            swept.append(commands[id(trace)])
+        return result
+    monkeypatch.setattr(motion, "predict_motion", traced)
+    monkeypatch.setattr(motion, "evaluate_motion", checked)
     assert card._stage_command(message, card._output_epoch)
+    if remembered_contact:
+        assert not swept and not any(packets[-1]["values"])
+        return
     assert 0. < packets[-1]["values"][0] <= cap
     assert packets[-1]["values"][1:] == [0.] * 5
+    assert tuple(packets[-1]["values"][i] for i in (0, 1, 5)) in swept
     assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= message["stamp_ms"] + message["ttl_ms"]
     assert card._state.committed_route is None
 

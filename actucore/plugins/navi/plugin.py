@@ -246,7 +246,7 @@ def _slower_forward_within_sweep(proof, revision, max_gap_ms):
     footprint = guard.footprint
     radius = math.hypot(max(footprint.front, footprint.rear) + footprint.clearance_margin_m,
                         footprint.half_width + footprint.clearance_margin_m)
-    reach = radius + guard.trace.body_travel_m + guard.trace.delay_travel_error + math.hypot(*guard.trace.camera_offset)
+    reach = radius + guard.trace.travel_bound_m + math.hypot(*guard.trace.camera_offset) + guard.trace.residual_m
     for a, b in zip(old[3:5], new[3:5]):
         if a is None and b is None:
             continue
@@ -271,7 +271,7 @@ def _speed_only_feedback_within_sweep(proof, revision, values, max_gap_ms, now_m
     footprint = guard.footprint
     radius = math.hypot(max(footprint.front, footprint.rear) + footprint.clearance_margin_m,
                         footprint.half_width + footprint.clearance_margin_m)
-    reach = radius + guard.trace.body_travel_m + guard.trace.delay_travel_error + math.hypot(*guard.trace.camera_offset)
+    reach = radius + guard.trace.travel_bound_m + math.hypot(*guard.trace.camera_offset) + guard.trace.residual_m
     # Bound how far any point on the swept footprint can shift between
     # checking and writing, including rotation about the body pivot.
     shift = max(math.hypot(*v[:2]) for v in rates) + reach * max(abs(v[2]) for v in rates)
@@ -437,11 +437,16 @@ def _policy_config(settings: dict) -> policy_mod.Config:
     margin = settings.get("clearance_margin_m")
     if type(margin) not in (int, float) or not 0 <= margin <= sys.float_info.max:
         margin = None
-    return policy_mod.Config(_clearance_margin_override_m=margin, **{
+    sources = {name: "configuration" for name, key in (
+        ("acceleration", "motion_acceleration"), ("braking", "motion_braking"),
+        ("startup_delay_s", "startup_delay_s")) if settings.get(key) is not None}
+    return policy_mod.Config(_clearance_margin_override_m=margin, response_sources=sources, **{
         k: v for k, v in settings.items()
         if (k in policy_mod.Config.__dataclass_fields__
-            and k not in ("stop_tolerance_m", "motion_acceleration", "motion_braking", "lateral_step",
-                          "_clearance_margin_override_m"))
+            and not (k in ("motion_acceleration", "motion_braking") and v is None)
+            and k not in ("stop_tolerance_m", "lateral_step", "response_sources",
+                          "command_slew", "command_step", "_clearance_margin_override_m",
+                          "body_extents", "body_half_length", "footprint_source", "body_sources", "rotation_center"))
     })
 
 
@@ -849,11 +854,10 @@ class NaviPlugin:
         # adopt_limits mutates its input; reusing the previous Config would
         # preserve the former chassis's yaw and velocity restrictions.
         self._config = _policy_config(self._cfg)
-        self._limit_notes = policy_mod.adopt_limits(self._config, descriptor)
-        self._response_notes = policy_mod.adopt_response(self._config, descriptor)
-
         rate = negotiate.effective_rate(capabilities, descriptor,
                                         self._cfg.get("rate_hz"))
+        self._limit_notes = policy_mod.adopt_limits(self._config, descriptor, rate_hz=rate)
+        self._response_notes = policy_mod.adopt_response(self._config, descriptor)
 
         inputs = list(args.get("input_topics") or [])
         single = args.get("input_topic")
@@ -934,23 +938,20 @@ class NaviPlugin:
         self._binding = binding
         from .camera import for_topic
         from .local_path import body_square, camera_square
-        footprint = descriptor.get("footprint") or {}
-        half_width = footprint.get("half_width")
-        valid_width = (type(half_width) in (int, float)
-                       and math.isfinite(half_width) and half_width > 0)
-        if binding.get("depth_map") and valid_width:
+        cfg = self._config
+        if binding.get("depth_map") and cfg.footprint_source is not None:
             self._config.local_geometry = camera_square(
-                self._config.depth_intrinsics, self._depth_vertical, half_width,
-                half_length=footprint.get("half_length"), at_front=True)
+                cfg.depth_intrinsics, self._depth_vertical, cfg.half_width_m, at_front=True,
+                half_length=cfg.body_half_length, body_extents=cfg.body_extents,
+                rotation_center=cfg.rotation_center, tracking_residual=cfg.tracking_residual,
+                startup_delay_s=cfg.startup_delay_s)
             depth_decl = for_topic(args.get("camera_info"), binding["depth_map"])
             self._config.scan_geometry = body_square(self._config.local_geometry,
                                                      depth_decl.get("vendor"))
             if self._config.scan_geometry is None:
                 self._camera_notes.append("主动观察以相机作为底盘前缘，按最新有效单视角规划")
             else:
-                half_length = self._config.scan_geometry.half_length
-                self._config.local_geometry = replace(self._config.local_geometry,
-                                                      front=half_length, rear=half_length)
+                self._config.local_geometry = self._config.scan_geometry
         self._config.local_planning = bool(
             binding.get("depth_map") and (binding.get("odom") or self._config.local_geometry is not None))
         if self._config.local_geometry is not None:
@@ -1436,7 +1437,7 @@ class NaviPlugin:
                     setattr(candidate, key, changed.get(
                         key, self._cfg.get(
                             key, policy_mod.Config.__dataclass_fields__[key].default)))
-                notes = policy_mod.adopt_limits(candidate, descriptor)
+                notes = policy_mod.adopt_limits(candidate, descriptor, rate_hz=self._rate_hz)
             if any(key in changed and getattr(candidate, key) != getattr(self._config, key)
                    for key in ("stop_distance_m",
                                "stop_tolerance_m", "slow_distance_m")):
@@ -1488,6 +1489,21 @@ class NaviPlugin:
                                "format": "image/jpeg"}],
                 "target": self._state.target,
                 "rate_hz": self._rate_hz,
+                "body_model": {"footprint_source": self._config.footprint_source,
+                               "sources": dict(self._config.body_sources),
+                               "declared_front_rear_m": self._config.body_extents,
+                               "declared_half_length_m": self._config.body_half_length,
+                               "pivot_forward_right_m": self._config.rotation_center,
+                               "half_width_m": self._config.half_width_m},
+                "motion_response": {"command_slew": self._config.command_slew,
+                                    "acceleration": self._config.motion_acceleration,
+                                    "braking": self._config.motion_braking,
+                                    "axis_units": ("m/s²", "m/s²", "rad/s²"),
+                                    "sources": {"acceleration": "generic_default", "braking": "generic_default",
+                                                **self._config.response_sources},
+                                    "startup_delay_s": self._config.startup_delay_s,
+                                    "tracking_residual": (vars(self._config.tracking_residual).copy()
+                                                          if self._config.tracking_residual else None)},
                 "config": {**{key: getattr(self._config, key)
                               for key in _TUNING_FIELDS},
                            "max_obs_age_ms": self._config.max_obs_age_ms,
@@ -2066,7 +2082,7 @@ class NaviPlugin:
             return geometry, None
         mount = self._mounts.get(source)
         if mount is not None:
-            geometry = replace(geometry, base_from_optical=mount[0])
+            geometry = replace(geometry.mounted(mount[0]), free_space_validated=mount[1])
             if not mount[1]:
                 return geometry, None
         elif (self._binding.get("body_mount") or geometry is not self._config.scan_geometry
@@ -2168,7 +2184,7 @@ class NaviPlugin:
         projection = local_path.DepthProjection.received(depth, ground, evidence)
         flanks = passing = visible = (False, False)
         if (config.local_controller == "dwa" and not config.use_obstacle_history
-                and geometry is not None and geometry.front == 0. and not self._binding.get("body_mount")):
+                and geometry is not None and geometry.camera_approx and not self._binding.get("body_mount")):
             flanks, passing, visible = local_path.front_flank_observations(
                 projection, geometry, policy_mod._keepout_m(config))
         with self._obs_lock:
@@ -2670,7 +2686,7 @@ class NaviPlugin:
             command = (0., 0., 0.)
             admission = hold = 0.
             stop_distance = config.arrival_min_distance_m
-        mode = "camera_approx" if geometry.front == 0. else "body"
+        mode = "camera_approx" if geometry.camera_approx else "body"
         prediction = motion.predict_motion(measured, previous, command, hold_s=hold,
                                            latency_s=admission, geometry=geometry, mode=mode,
                                            acceleration=config.motion_acceleration, braking=config.motion_braking)
@@ -2778,7 +2794,7 @@ class NaviPlugin:
         if (packet_deadline_ms is None and not refresh_target and check.input_revision == revision and check.memory_revision == memory_revision
                 and check.matches_target_receipt(objects_ms) and check.target_revision == target_revision
                 and deadline <= guard.deadline_ms and guard.measured == measured
-                and previous in (guard.previous, command)):
+                and guard.trace.command == command and previous in (guard.previous, command)):
             return obs_ms, deadline, guard.check.accepted, check
 
         geometry = check.geometry
@@ -2842,7 +2858,7 @@ class NaviPlugin:
                     yaw = -policy_mod._clamp(bearing * config.half_fov_rad, yaw_limit)
                     vx = min(math.hypot(dx, dy), config.vx_max * policy_mod._alignment_scale(bearing, config))
                     visual = [vx, 0., 0., 0., 0., yaw]
-                    visual = policy_mod.apply_deadband(visual, self._deadband_for(visual))
+                    visual = self._shape_command(visual, previous)
                     if not visual[0]:
                         return reject("target_range_unavailable")
                     command = visual[0], 0., visual[5]
@@ -3032,7 +3048,7 @@ class NaviPlugin:
 
     def _recheck_forward(self, check, values, max_age, now_ms, *, allow_same_depth=False,
                          snapshot=None, diagnostics=None, renew=True, handoff_deadline_ms=None,
-                         refresh_direct=False, recheck_feedback=False, command_only=False):
+                         refresh_direct=False, recheck_feedback=False, command_only=False, changed_command=False):
         """Try the short motion against current depth and feedback without retiming either."""
         config = self._config
         if check.motion_guard is not None:
@@ -3056,6 +3072,10 @@ class NaviPlugin:
                       and feedback is not None and check.feedback_source is not None
                       and (feedback > check.feedback_source or (
                           recheck_feedback and feedback == check.feedback_source)))
+        if changed_command and depth["frame_id"] == check.frame_id and source == check.source_id:
+            # This is a new full check of the same exposure at its original age,
+            # including receipt-only devices. It buys no new sensor lifetime.
+            same_depth = True
         if (not same_depth and (depth["frame_id"] <= check.frame_id
                                 or (check.source_id is not None and (source or 0) <= check.source_id))):
             return None
@@ -3160,7 +3180,7 @@ class NaviPlugin:
             delayed_travel = speed * (depth_ms - depth.get("obstacle_driver_ms", depth_ms)) / 1000
             clear = not (ahead is not None and ahead + policy_mod.FORWARD_CLEARANCE_MARGIN_M < check.distance_m
                          and ahead <= policy_mod.forward_stop_line(config, speed) + delayed_travel)
-        elif check.direct_association is not None or not same_depth:
+        elif changed_command or check.direct_association is not None or not same_depth:
             previous = self._wire_twist or check.previous_twist
             command = (values[0] if check.direct_vx is None else check.direct_vx, values[1], values[5])
             rates = measured, previous, command
@@ -3168,17 +3188,25 @@ class NaviPlugin:
             reference = policy_mod.dwa_pose_reference(scan, odom)
             current_pose = policy_mod.dwa_grid_pose(scan, geometry, now_ms, odom)
 
-            def registration(stamp, capture):
-                pose = policy_mod.dwa_grid_pose(scan, geometry, stamp, odom, capture=capture)
+            def registration(stamp, capture=None, *, grid_pose=None):
+                pose = grid_pose or policy_mod.dwa_grid_pose(scan, geometry, stamp, odom, capture=capture)
                 return policy_mod.dwa_registration(pose, current_pose, stamp, now_ms,
                                                    geometry, rates, reference=reference)
 
             try:
                 view = registration(*policy_mod.dwa_depth_origin(depth, depth_ms))
                 layers = policy_mod.dwa_depth_layers(depth, occupied, depth_ms, view, registration, config)
+                remembered = ()
+                if changed_command:
+                    sources = policy_mod.dwa_scene_sources(scan, now_ms, odom)
+                    if config.use_obstacle_history:
+                        observed, remembered = policy_mod.dwa_obstacles(scan, sources, geometry, registration)
+                        layers += observed
+                    else:
+                        remembered = policy_mod.dwa_remembered(sources, registration)
             except policy_mod.DwaFrameMismatch:
                 return None
-            mode = "camera_approx" if geometry.front == 0. else "body"
+            mode = "camera_approx" if geometry.camera_approx else "body"
             footprint = motion.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
                                             config.clearance_margin_m, mode)
             admission = min(self._ttl_ms, deadline - now_ms) / 1000
@@ -3187,7 +3215,7 @@ class NaviPlugin:
                                           latency_s=admission, geometry=geometry, mode=mode,
                                           acceleration=config.motion_acceleration, braking=config.motion_braking)
             result = motion.evaluate_motion(
-                trace, footprint=footprint, remembered=(),
+                trace, footprint=footprint, remembered=remembered,
                 occupied=layers + policy_mod.dwa_front_flank_guard(depth, config, geometry, now_ms),
                 supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.,
                 cull_obstacles=True)
@@ -3319,7 +3347,7 @@ class NaviPlugin:
                 self._state.commanded = self._wire_twist
                 self._state.commanded_vx = self._wire_twist[0]
             self._state.dwa_handoff_yaw_step = (
-                min(self._config.motion_acceleration[2], self._config.motion_braking[2]) * control_period_s
+                self._config.handoff_yaw_slew * control_period_s
                 if self._wire_moving and tick < deadline else 0.)
         coverage = max(0., min(tick, deadline) - max(previous_tick or tick, started))
 
@@ -3439,13 +3467,13 @@ class NaviPlugin:
         # legged chassis declare a much smaller moving-yaw floor than their
         # standstill floor. Applying the standstill figure to a command that
         # also translates inflates a small correction and creates weaving.
-        values = policy_mod.apply_deadband(decision.values,
-                                           self._deadband_for(decision.values))
+        values = self._shape_command(decision.values, previous_twist)
         checked_search = self._config.local_planning and decision.status == policy_mod.SEARCHING
         if (values != decision.values and self._config.local_planning
                 and (self._state.avoidance_yaw_override or scan_guarded or scan.active or checked_search)):
             values = decision.values = [0.] * ACTION_DIM
             decision.reason = "底盘速度死区会改变已检查的运动；保持停车"
+        shaped_approach = bool(any(values) and self._config.local_planning and values != decision.values)
         now_ms = int(now * 1000)
         obs_ms = (now_ms if objects is None and self._state.goal_anchor is not None
                   else objects_ms or now_ms)
@@ -3491,13 +3519,26 @@ class NaviPlugin:
                            objects is not None and not corner_only)
         visual_probe = guard is not None and guard.probe_region
         straight_handoff = self._state.dwa_trace.get("straight_handoff")
-        forward_check = (self._forward_check(decision, previous_twist, depth, odom,
+        forward_check = (self._forward_check(replace(decision, values=values) if shaped_approach else decision,
+                                             previous_twist, depth, odom,
                                              objects_ms if target_observed or visual_probe else 0,
                                              renewable=target_observed and bounded_age, input_revision=input_revision,
                                              target_source=observation_source(objects))
-                         if (origin is not None or camera_arc or straight_handoff
+                         if (shaped_approach or origin is not None or camera_arc or straight_handoff
                              or (bounded_age and (objects is not None or corner_only)))
-                         and values == decision.values else None)
+                         and (shaped_approach or values == decision.values) else None)
+        if shaped_approach:
+            checked = (self._recheck_forward(
+                forward_check, values, max_age if bounded_age else self._config.max_obs_age_ms, now_ms,
+                snapshot=(objects, depth, odom, objects_ms), allow_same_depth=True, recheck_feedback=True,
+                changed_command=True) if forward_check is not None and origin is None else None)
+            if checked is None or not checked[2]:
+                values = decision.values = [0.] * ACTION_DIM
+                decision.reason = "整形后的速度未通过完整停车扫掠"
+                forward_check = None
+            else:
+                obs_ms, recheck_deadline, _, forward_check = checked
+                decision.values = values
         if straight_handoff and forward_check is None and any(values):
             values = decision.values = [0.] * ACTION_DIM
             decision.status, decision.reason = policy_mod.AVOIDING, "直行缺少有效观测，保留原路线"
@@ -3758,6 +3799,17 @@ class NaviPlugin:
             }
         return message
 
+    def _shape_command(self, values, previous):
+        values = policy_mod.apply_deadband(values, self._deadband_for(values))
+        if any(self._config.command_step) and any(values):
+            cmd = tuple(values[i] for i in (0, 1, 5))
+            vx, vy, wz = motion.packet_command(cmd, previous, self._config.command_step)
+            values = [vx, vy, 0., 0., 0., wz]
+            # A deadband and a packet step can have no shared nonzero value.
+            if policy_mod.apply_deadband(values, self._deadband_for(values)) != values:
+                return [0.] * ACTION_DIM
+        return values
+
     def _deadband_for(self, values) -> list:
         """The floors that apply to *this* command.
 
@@ -3866,7 +3918,8 @@ class NaviPlugin:
         footprint = (None if geometry is None else
                      (geometry.front, geometry.rear, geometry.height,
                       geometry.horizontal, geometry.vertical,
-                      geometry.free_space_validated, tuple(geometry.base_from_optical.flat)))
+                      geometry.free_space_validated, geometry.frame, geometry.pivot, geometry.startup_delay_s,
+                      geometry.tracking_residual, tuple(geometry.base_from_optical.flat)))
         fields = ("local_controller", "local_planning", "vx_max", "vy_max", "wz_max", "use_lateral",
                   "floor_vx", "floor_vy", "floor_wz", "floor_vx_moving", "floor_vy_moving",
                   "floor_wz_moving", "left_vy_limit", "right_vy_limit", "left_wz_limit",
@@ -3921,6 +3974,9 @@ class NaviPlugin:
             return self._note_dwa_veto_detail(origin, "publish_contract", "values_changed")
         if origin.constraints != self._dwa_constraints():
             return self._note_dwa_veto_detail(origin, "publish_contract", "constraints_changed")
+        if (self._wire_twist is not None and any(self._config.command_step)
+                and self._shape_command(values, self._wire_twist) != values):
+            return self._note_dwa_veto_detail(origin, "publish_contract", "packet_step_changed")
         if policy_mod.apply_deadband(values, self._deadband_for(values)) != values:
             return self._note_dwa_veto_detail(origin, "publish_contract", "deadband_changed")
         config = self._config
@@ -4860,11 +4916,11 @@ class NaviPlugin:
         keep_detour = self._state.committed_route is origin.acceptance
         (forward_floor, _), (lateral_floor, _) = policy_mod._local_velocity_limits(cfg, 1.)
         ramping_lateral = previous[1] if abs(measured[1]) < lateral_floor else 0.
-        yaw_step = min(cfg.motion_acceleration[2], cfg.motion_braking[2]) / self._rate_hz
+        yaw_step = cfg.handoff_yaw_slew / self._rate_hz
         try_sidestep = (cfg.use_lateral and yaw_step < cfg.floor_wz_moving and view_bearing is None
                         and (previous[2] != 0. or abs(measured[2]) > policy_mod.STILL_YAW))
         can_crawl = ((cfg.use_lateral and cfg.floor_wz_moving > 0.)
-                     or (not cfg.use_lateral and check.geometry.front == 0.))
+                     or (not cfg.use_lateral and check.geometry.camera_approx))
         crawl = can_crawl and forward_floor <= nominal * dwa.ROUTE_CRAWL_SCALE
         for steering, scale in dwa.pursuit_options(yaw_limit,
                                                   fallback_scales=(dwa.ROUTE_CRAWL_SCALE,) if crawl else ()):
@@ -4879,7 +4935,7 @@ class NaviPlugin:
                 points, nominal * scale, original.prediction_horizon_s, steering,
                 body_origin=original.trace.body_poses[0][:2], lateral=cfg.use_lateral,
                 yaw_floor=cfg.floor_wz_moving, lateral_floor=lateral_floor, view_bearing=view_bearing,
-                steering_horizon=cfg.dwa_horizon_s if camera_detour and check.geometry.front == 0. else None,
+                steering_horizon=cfg.dwa_horizon_s if camera_detour and check.geometry.camera_approx else None,
                 hold_heading=hold_heading, ramping_lateral=ramping_lateral, lateral_step=cfg.lateral_step,
                 previous_yaw=previous[2], measured_yaw=measured[2], yaw_step=yaw_step)
             if tracked is None:
@@ -4889,7 +4945,7 @@ class NaviPlugin:
             if max_y < lateral_floor:
                 vy = 0.
             candidate = [min(vx, max_x), math.copysign(min(abs(vy), max_y), vy), 0., 0., 0., wz]
-            candidate = policy_mod.apply_deadband(candidate, self._deadband_for(candidate))
+            candidate = self._shape_command(candidate, previous)
             if room <= route_error:
                 break
             if (not any(candidate[:2]) or candidate == previous_values
@@ -4906,7 +4962,7 @@ class NaviPlugin:
             if checked is not None and checked[2]:
                 result = checked[3].motion_guard.check
                 cost = dwa.pursuit_cost(tuple(values[i] for i in (0, 1, 5)), previous, nominal, yaw_limit, result,
-                                        lateral_camera=cfg.use_lateral and check.geometry.front == 0.)
+                                        lateral_camera=cfg.use_lateral and check.geometry.camera_approx)
                 if cost < best_cost:
                     best_cost = cost
                     best = checked, values, diagnostics.copy()
@@ -5633,6 +5689,7 @@ class NaviPlugin:
                 and (message["values"] != prediction.work.message["values"] or not self._prediction_inputs_current(prediction))):
             return self._wire_moving
         straight_handoff = None
+        shaped_revision = None
         if origin is None and prediction is None and any(message["values"][:2]):
             work = self._scheduled_command
             staged = self._staged_forward_check
@@ -5648,16 +5705,28 @@ class NaviPlugin:
                 front_blocked = False
                 if check.straight_forward:
                     near_hits = (self._state.active_scan.near_hits
-                                 if check.mount_frame is None and check.geometry.front == 0. else None)
+                                 if check.mount_frame is None and check.geometry.camera_approx else None)
                     cap = policy_mod.straight_handoff_speed(
                         snapshot[1], self._config, check.distance_m,
                         odom_mod.planar_feedback(snapshot[2]), self._wire_twist or check.previous_twist,
                         near_hits=near_hits)
                     if cap < message["values"][0]:
                         values = [cap, *message["values"][1:]]
-                        front_blocked = cap <= 0. or policy_mod.apply_deadband(values, self._deadband_for(values)) != values
+                        front_blocked = cap <= 0. or self._shape_command(values, self._wire_twist or check.previous_twist) != values
                         if not front_blocked:
-                            message = dict(message, values=values)
+                            # Reducing only vx can tighten a residual turn. Prove the actual
+                            # packet, including the previous wire request and full brake tail.
+                            checked = self._recheck_forward(
+                                replace(check, direct_vx=None), values, self._config.max_obs_age_ms, now_ms,
+                                snapshot=snapshot, allow_same_depth=True, recheck_feedback=True,
+                                renew=False, changed_command=True)
+                            wire_end = message["stamp_ms"] + message["ttl_ms"]
+                            front_blocked = checked is None or not checked[2]
+                            if not front_blocked:
+                                end = min(checked[1], wire_end)
+                                front_blocked = end <= int(time.time() * 1000)
+                                message = dict(message, values=values, ttl_ms=end - message["stamp_ms"])
+                                shaped_revision = _motion_inputs(*snapshot[:3])
                 if front_blocked or self._outgoing_person_standoff(check, message["values"], now_ms,
                                                   message["stamp_ms"] + message["ttl_ms"],
                                                   snapshot):
@@ -5742,6 +5811,11 @@ class NaviPlugin:
                 stop_reason = rejection
                 message = dict(message, values=[0.] * ACTION_DIM, stamp_ms=now_ms,
                                obs_stamp_ms=now_ms, ttl_ms=self._ttl_ms)
+        if origin is not None and any(message["values"]):
+            guard = origin.forward_check.motion_guard if origin.forward_check else origin.acceptance.motion_guard
+            if guard.trace.command != tuple(message["values"][i] for i in (0, 1, 5)):
+                self._veto_dwa(origin, "postcheck_veto")
+                return self._wire_moving
         # With no outstanding motion there is nothing to brake. Drop only
         # this rejected plan so the checked search can take the wire slot.
         if (self._can_replan_search and not self._wire_moving and not any(message["values"])
@@ -5783,7 +5857,12 @@ class NaviPlugin:
                 return self._wire_moving
         camera_write = moving and work is not None and work.camera_arc_end_ms is not None
         try:
-            with self._obs_lock if camera_write or prediction is not None else nullcontext():
+            with self._obs_lock if camera_write or prediction is not None or shaped_revision is not None else nullcontext():
+                if shaped_revision is not None and moving:
+                    latest = self._observation_snapshot(with_capture_timing=True)
+                    if (_motion_inputs(*latest[:3]) != shaped_revision
+                            or int(time.time() * 1000) >= message["stamp_ms"] + message["ttl_ms"]):
+                        return self._wire_moving
                 if prediction is not None and not self._prediction_inputs_current(prediction):
                     return self._wire_moving
                 if camera_write:

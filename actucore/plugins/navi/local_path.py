@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from struct import pack
 from threading import Lock
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .motion import TrackingResidual
 
 import numpy as np
 
@@ -364,23 +368,68 @@ class Geometry:
     rear: float
     height: float | None
     free_space_validated: bool = True
+    # Old positional constructors use front=0 for a lens-origin approximation.
+    frame: str | None = None
+    body_extents: tuple[float, float] | None = None
+    # Physical pivot in (forward,right) relative to the odometry body origin.
+    rotation_center: tuple[float, float] | None = None
+    tracking_residual: TrackingResidual | None = None
+    startup_delay_s: float | None = None
+
+    @property
+    def camera_approx(self):
+        return self.frame == "camera_approx" if self.frame is not None else self.front == 0.
+
+    @property
+    def lens_front_offset(self):
+        if not self.camera_approx:
+            return 0.
+        return self.body_extents[0] if self.body_extents else self.half_length
+
+    @property
+    def pivot(self):
+        x, y = self.rotation_center or (0., 0.)
+        if self.camera_approx:
+            # In fallback mode the camera is assumed at the physical front.
+            return x - self.lens_front_offset, y
+        return x, y
+
+    def mounted(self, transform):
+        extents = self.body_extents or ((self.half_length, self.half_length)
+                                        if self.camera_approx else (self.front, self.rear))
+        return replace(self, base_from_optical=transform, front=extents[0], rear=extents[1], frame="body")
 
     @property
     def half_length(self):
         return (self.front + self.rear) / 2
 
 
-def camera_square(horizontal, vertical, half_width, *, half_length=None, at_front=False):
+def camera_square(horizontal, vertical, half_width, *, half_length=None, at_front=False,
+                  body_extents=None, rotation_center=None, tracking_residual=None, startup_delay_s=None):
     """Build a camera-frame approximation of the chassis footprint."""
-    if horizontal is None or vertical is None:
+    if (horizontal is None or vertical is None or type(half_width) not in (int, float)
+            or not 0 < half_width < math.inf):
         return None
+    if body_extents is not None and (not isinstance(body_extents, (tuple, list)) or len(body_extents) != 2
+            or any(type(x) not in (int, float) or not 0 <= x < math.inf for x in body_extents)
+            or not 0 < sum(body_extents) < math.inf):
+        return None
+    if rotation_center is not None and (not isinstance(rotation_center, (tuple, list)) or len(rotation_center) != 2
+            or any(type(x) not in (int, float) or not math.isfinite(x) for x in rotation_center)):
+        return None
+    body_extents = tuple(body_extents) if body_extents is not None else None
+    rotation_center = tuple(rotation_center) if rotation_center is not None else None
     # Axis convention only: optical (right, down, forward) to (forward, left, up).
     axes = np.array([[0., 0., 1., 0.], [-1., 0., 0., 0.],
                      [0., -1., 0., 0.], [0., 0., 0., 1.]])
     extent = (half_length if type(half_length) in (int, float)
               and math.isfinite(half_length) and half_length > 0 else half_width)
-    front, rear = (0., 2 * extent) if at_front else (extent, extent)
-    return Geometry(horizontal, vertical, axes, front, rear, None)
+    extents = body_extents or (extent, extent)
+    front, rear = (0., sum(extents)) if at_front else extents
+    return Geometry(horizontal, vertical, axes, front, rear, None,
+                    frame="camera_approx" if at_front else "body", body_extents=body_extents,
+                    rotation_center=rotation_center, tracking_residual=tracking_residual,
+                    startup_delay_s=startup_delay_s)
 
 
 def body_square(geometry, vendor):
@@ -406,8 +455,7 @@ def body_square(geometry, vendor):
         transform = np.linalg.inv(transform)
     if transform[0, 2] < .75:  # Unambiguous forward-facing optical axis.
         return None
-    return Geometry(geometry.horizontal, geometry.vertical, transform,
-                    geometry.half_length, geometry.half_length, geometry.height)
+    return geometry.mounted(transform)
 
 
 @dataclass(frozen=True)
@@ -447,7 +495,7 @@ def has_corridor_corner(points, span):
 def corridor_corner_route(grid, geometry, half_width, target):
     """Preview a forward quarter turn only where a wall and a clear exit are observed."""
     free, occupied = grid
-    pivot = -geometry.half_length if geometry.front == 0. else 0.
+    pivot = geometry.pivot[0]
     if target[0] <= pivot:
         return None
     sides = (math.copysign(1., target[1]),) if abs(target[1]) >= half_width else (1., -1.)
@@ -486,7 +534,7 @@ def corridor_corner_route(grid, geometry, half_width, target):
                    for r in np.linspace(0., half_width, math.ceil(half_width / RESOLUTION) + 1)[1:]]
         path = (*approach, *curve, *leaving)
         poses = tuple((pivot + f, r, yaw) for f, r, yaw in path)
-        front, rear = (geometry.half_length, geometry.half_length) if pivot else (geometry.front, geometry.rear)
+        front, rear = (geometry.front - pivot, geometry.rear + pivot)
         gap, hit = rectangle_clearance(poses, obstacles, front, rear, half_width, padding=RESOLUTION / 2)
         if hit is not None:
             return None, 0.
@@ -613,7 +661,7 @@ def front_flank_guard(geometry, half_width, left, right):
 
 def front_corner_sweep_grid(frame, geometry, half_width, occupied, *, guard_blind_sides=False):
     """Constrain the blind corner beside a continuous wall reaching the image edge."""
-    if geometry.front != 0. or geometry.horizontal is None or geometry.vertical is None or not occupied.any():
+    if not geometry.camera_approx or geometry.horizontal is None or geometry.vertical is None or not occupied.any():
         return occupied
     height, width = frame.shape
     fx, cx, _, cy = intrinsics_for(geometry, height, width)
@@ -1259,9 +1307,9 @@ def _square_sweep_hits(squares, lower, upper, radius):
 
 
 def _sweep_circle(geometry, half_width):
-    center = (geometry.front - geometry.rear) / 2
-    radius = math.hypot(geometry.half_length, half_width) + clearance_margin(half_width)
-    return center, radius
+    x, y = geometry.pivot
+    radius = math.hypot(max(abs(geometry.front - x), abs(geometry.rear + x)), half_width + abs(y))
+    return x, radius + clearance_margin(half_width)
 
 
 def motion_sweep_bounds(geometry, half_width, horizon, velocities, *, padding=0., directional=False):
@@ -1274,14 +1322,19 @@ def motion_sweep_bounds(geometry, half_width, horizon, velocities, *, padding=0.
     f_max, r_max = max(map(abs, forward)), max(map(abs, right))
     bend_f = bend_r = 0.
     radius += padding
+    if geometry.tracking_residual is not None:
+        linear, angular = geometry.tracking_residual.bounds(velocities)
+        # The complete stationary circle already contains every body heading.
+        radius += linear + math.hypot(f_max, r_max) * min(2., angular)
     if directional and turn <= math.pi / 2:
         # A rotation by at most 90 degrees can only shrink the component
         # along each original axis. Bound the cross-axis travel separately.
         bend_f, bend_r = r_max * turn / 2, f_max * turn / 2
     else:
         radius += math.hypot(f_max, r_max) * min(2., turn / 2)
-    lower = center + min(0., *forward) - bend_f, min(0., *right) - bend_r
-    upper = center + max(0., *forward) + bend_f, max(0., *right) + bend_r
+    lateral = geometry.pivot[1]
+    lower = center + min(0., *forward) - bend_f, lateral + min(0., *right) - bend_r
+    upper = center + max(0., *forward) + bend_f, lateral + max(0., *right) + bend_r
     return lower, upper, radius
 
 
@@ -1417,7 +1470,7 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
     heading = np.arctan2(r, f)
     error = np.minimum.reduce([np.square(heading - angle) for angle in tangents])
     entry_length = max(.45, geometry.front + geometry.rear)
-    if allow_lateral and geometry.front == 0.:
+    if allow_lateral and geometry.camera_approx:
         # Keep the tangent influential during the approach in the camera frame.
         entry_length = max(entry_length, 2 * (forward - span[0] / 2 - radius))
     weight = np.clip((entry_length + RESOLUTION - travel) / RESOLUTION, 0., 1.)
@@ -1487,7 +1540,7 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         return None
     remaining = np.hypot(FORWARD-target[0], RIGHT-target[1])
     goal = (remaining >= stop) & (remaining <= stop + RESOLUTION)
-    pivot = -geometry.half_length if geometry.front == 0. else 0.
+    pivot = geometry.pivot[0]
     angle = math.atan2(target[1], target[0] - pivot)
     blockers = _segment_obstacle_cells(occupied, geometry, half_width, angle,
                                       max(0., math.hypot(target[0] - pivot, target[1]) - stop), origin=pivot)
@@ -1654,7 +1707,7 @@ def _opening_at_plane(frame, occupied, geometry, half_width, plane, target, allo
         entry = plane - geometry.front - RESOLUTION
         align = (allow_detour and entry > RESOLUTION
                  and hi - lo - RESOLUTION < 2 * (half_width + geometry.half_length))
-        if (align and geometry.front == 0. and (lo + half_width > 0. or hi - half_width < 0.)
+        if (align and geometry.camera_approx and (lo + half_width > 0. or hi - half_width < 0.)
                 and travel_limits is not None and not any(travel_limits[1])):
             # Finish steering before the near jamb enters the camera's blind area.
             entry = max(2 * RESOLUTION, entry - geometry.half_length)
@@ -1700,7 +1753,7 @@ def _turnable_endpoints(cells, occupied, geometry, half_width):
         return cells
     center, radius = _sweep_circle(geometry, half_width)
     half = RESOLUTION / 2
-    goals_f, goals_r = FORWARD[rows, cols] + center, RIGHT[rows, cols]
+    goals_f, goals_r = FORWARD[rows, cols] + center, RIGHT[rows, cols] + geometry.pivot[1]
     obstacles_f, obstacles_r = FORWARD[occupied], RIGHT[occupied]
     result = cells.copy()
     for start in range(0, len(rows), 64):

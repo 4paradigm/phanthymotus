@@ -112,3 +112,33 @@ def test_default_forward_gain_stops_at_the_configured_arrival_threshold(monkeypa
     assert len(zeros) == 1
     assert card._last_decision.status == "arrived"
     assert emitted[-1] is None
+
+
+def test_partial_device_geometry_combines_with_a_survey_in_the_same_body_frame():
+    from plugins.navi import policy
+    cfg = policy.Config(footprint={"front": 0., "rear": .58, "left": .20, "right": .24,
+                                  "rotation_center": [-.12, .03], "source": "measured"})
+    policy.adopt_limits(cfg, {"footprint": {"half_width": .18, "source": "estimate"}})
+    assert cfg.body_extents == (0., .58)
+    assert cfg.half_width_m == .24
+    assert cfg.rotation_center == (-.12, -.03)
+    assert cfg.footprint_source == "measured"
+    assert cfg.body_sources["extents"] == "measured"
+
+
+def test_driver_response_keeps_known_axes_and_unknown_measurements_visible(monkeypatch):
+    from test_navi_card import _descriptor, _FakeNode
+    card = _card(motion_braking=[.18, .15, .35])
+    monkeypatch.setattr(card, "_open_publisher", lambda: setattr(card, "_node", _FakeNode({})))
+    desc = _descriptor(response={"source": "vendor-spec", "acceleration": [.6, .4, .9],
+                                 "startup_delay_s": .25})
+    try:
+        assert card._start({"control_interface": desc, "input_topics": ["/cam/objects", "/cam/depth"]})["state"] == "running"
+        readback = card._info()["motion_response"]
+        assert readback["acceleration"] == (.6, .4, .9)
+        assert readback["braking"] == (.18, .15, .35)
+        assert readback["sources"] == {"acceleration": "vendor-spec", "braking": "configuration",
+                                        "startup_delay_s": "vendor-spec"}
+        assert readback["tracking_residual"] is None
+    finally:
+        card._stop()

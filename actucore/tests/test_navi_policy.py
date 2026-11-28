@@ -5531,6 +5531,24 @@ def test_acceleration_lag_is_not_a_stop_reason(accelerates):
         assert decision.values == [0.] * 6
 
 
+@pytest.mark.parametrize("starts", [False, True])
+def test_declared_startup_delay_has_one_finite_progress_allowance(starts):
+    cfg = _cfg(local_controller="dwa", stuck_window_s=.2, idle_timeout_s=.4, startup_delay_s=.6)
+    scene = _depth(map_=_solid_depth(5.))
+    state = seed(_state(), _detections(_obj()), scene, cfg)
+    for i in range(16):
+        stamp = 1000 + 100 * i
+        vx = .25 if starts and i >= 6 else 0.
+        odom = dict(vx=vx, vy=0., wz=0., received_ms=stamp, source_sample_id=stamp)
+        decision = _step(_detections(_obj()), scene, odom, cfg, state)
+        if decision.status == P.FAILED:
+            break
+    if starts:
+        assert decision.status == P.APPROACHING
+    else:
+        assert decision.status == P.FAILED and .9 <= (i + 1) * .1 <= 1.2
+
+
 @pytest.mark.parametrize("feedback", ["outward", "stationary", "duplicate", "regressing", "oscillating", "camera_turn"])
 def test_detour_progress_requires_net_measured_body_displacement(monkeypatch, feedback):
     from plugins.navi.local_path import Detour

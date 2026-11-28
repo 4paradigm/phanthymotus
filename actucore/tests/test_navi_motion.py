@@ -355,3 +355,92 @@ def test_dense_uniform_heading_layers_keep_the_packed_clearance_check(monkeypatc
     monkeypatch.setattr(local_path, "rectangle_clearance", unexpected)
     actual = check(trace, **options, prepared_layers=local_path.PreparedObstacleLayers(observed, None))
     assert actual == expected
+
+
+@pytest.mark.parametrize("turn", [-1., 1.])
+def test_calibrated_rear_corner_sweeps_about_offset_pivot(turn):
+    from dataclasses import replace
+
+    # Synthetic survey about base_link; yaw requests rotate about the declared pivot.
+    camera = local_path.camera_square((640, 320., 320.), (480, 240., 240.), .2,
+                                      at_front=True, body_extents=(.1, .6), rotation_center=(.08, 0.))
+    camera = replace(camera, free_space_validated=False)
+    body = local_path.body_square(camera, {"body_from_optical": camera.base_from_optical})
+    assert (body.front, body.rear, body.free_space_validated) == (.1, .6, False)
+    trace = predict((0., 0., turn), measured=ZERO, previous=ZERO, geometry=body)
+    f, r, yaw = trace.body_poses[-1]
+    assert f == pytest.approx(.08 * (1. - math.cos(yaw)))
+    assert r == pytest.approx(-.08 * math.sin(yaw))
+    # Only the long tail hits the cell on the outside of this turn.
+    wall = local_path.ObstacleSquares(np.array([[-.48, turn*.40]]), 0.)
+    assert not check(trace, geometry=body, occupied=wall).accepted
+    short = replace(body, rear=.1)
+    assert check(trace, geometry=short, occupied=wall).accepted
+
+
+def test_residual_excess_covers_lateral_sway_once():
+    from dataclasses import replace
+    from plugins.navi.motion import TrackingResidual
+    geometry = replace(GEOMETRY, tracking_residual=TrackingResidual(
+        source="synthetic fixture", forward_s=.10, lateral_s=.20, yaw_s=.30))
+    trace = predict((.20, 0., 0.), geometry=geometry)
+    for lateral, allowed in ((.26, False), (.28, True)):
+        wall = local_path.ObstacleSquares(np.array([[.05, lateral]]), 0.)
+        assert check(trace, geometry=geometry, occupied=wall).accepted is allowed
+
+
+@pytest.mark.parametrize("invalid", [True, float("nan"), float("inf"), -1.])
+def test_invalid_footprint_width_preserves_fallback(invalid):
+    config = policy.Config()
+    before = config.half_width_m
+    assert policy.adopt_limits(config, {"footprint": {"half_width": invalid}})
+    assert config.half_width_m == before
+
+
+def test_replay_checks_independent_body_corners_and_complete_braking_tail():
+    from dataclasses import replace
+    from plugins.navi.motion import FootprintSpec, TrackingResidual, predict_motion, measured_points_covered
+
+    # A synthetic, independently integrated straight velocity ramp from 0.2 to zero.
+    # The footprint survey excludes an extra 15 mm of lateral gait.
+    geometry = replace(GEOMETRY, tracking_residual=TrackingResidual("fixture", translation_m=.02))
+    spec = FootprintSpec(.2, .2, .2, 0.)
+    speed, hold, brake = .2, .4, .25
+    trace = predict_motion((speed, 0., 0.), (speed, 0., 0.), (speed, 0., 0.), hold_s=hold,
+                           latency_s=0., acceleration=(1., 1., 1.), braking=(brake, 1., 1.),
+                           geometry=geometry, mode="body")
+    for elapsed in (0., .3, .45, .66, 1.19, 1.2):
+        tail = max(0., elapsed - hold)
+        x = speed * elapsed - .5 * brake * tail**2
+        corners = [(x + dx, dy + .015) for dx in (-.2, .2) for dy in (-.2, .2)]
+        assert measured_points_covered(trace, spec, elapsed, corners)
+        assert not measured_points_covered(trace, spec, elapsed, [(x + .2, .28)])
+    assert trace.stopped and trace.duration == pytest.approx(hold + speed/brake)
+    assert measured_points_covered(trace, spec, 1.3, corners) is None
+
+
+@pytest.mark.parametrize("previous", [ZERO, (.2, 0., 0.), (0., .12, 0.)])
+def test_calibrated_startup_includes_both_immediate_and_delayed_onset(previous):
+    from dataclasses import replace
+    from plugins.navi.motion import FootprintSpec, measured_points_covered
+    g = replace(GEOMETRY, startup_delay_s=.35)
+    trace = predict((.2, 0., 0.), measured=ZERO, previous=previous, geometry=g, hold=.7)
+    foot = FootprintSpec(.2, .2, .2, 0.)
+    for elapsed in (.2, .35, .5, .7):
+        for delay in (0., .175, .35):
+            t = max(0., elapsed - delay)
+            x = .25*min(.4, t)**2 + .2*max(0., t-.4)
+            assert measured_points_covered(trace, foot, elapsed, [(x + .2, .2), (x - .2, -.2)])
+
+
+def test_directional_residual_and_travel_budget_stay_in_their_own_units():
+    from dataclasses import replace
+    from plugins.navi.motion import TravelBudget, TrackingResidual
+    calibration = TrackingResidual("fixture", forward_s=.2, reverse_s=.4, lateral_s=.1,
+                                  right_s=.3, yaw_s=.05, clockwise_s=.25, excess_travel_m=.03)
+    assert calibration.bounds(((.5, .2, 1.),)) == pytest.approx((.12, .05))
+    assert calibration.bounds(((-.5, -.2, -1.),)) == pytest.approx((.26, .25))
+    trace = predict((.2, 0., 0.), geometry=replace(GEOMETRY, tracking_residual=calibration))
+    assert trace.travel_bound_m == pytest.approx(trace.body_travel_m + .03)
+    assert check(trace, terminal_boundary=TravelBudget(trace.travel_bound_m)).accepted
+    assert check(trace, terminal_boundary=TravelBudget(trace.travel_bound_m - .01)).reason == "insufficient_room"

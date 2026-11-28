@@ -153,6 +153,18 @@ class Config:
     dwa_samples: int = 64
     motion_acceleration: tuple = motion_model._DEFAULT_ACCELERATION
     motion_braking: tuple = motion_model._DEFAULT_BRAKING
+    command_slew: tuple = (None, None, None)  # planar command units per second
+    command_step: tuple = (None, None, None)  # planar command units per accepted packet
+    footprint: dict | None = None  # optional surveyed startup footprint in body coordinates
+    body_extents: tuple | None = None
+    body_half_length: float | None = None
+    rotation_center: tuple | None = None  # forward/right, internal grid convention
+    footprint_source: str | None = None
+    body_sources: dict = field(default_factory=dict)
+    startup_delay_s: float | None = None
+    tracking_residual: motion_model.TrackingResidual | None = None
+    response_sources: dict = field(default_factory=dict)
+
     odom_expected: bool = False
     local_geometry: Geometry | None = None
     scan_geometry: Geometry | None = None
@@ -379,7 +391,25 @@ class Config:
             return self._clearance_margin_override_m
         return local_path.clearance_margin(self.half_width_m)
 
+    @property
+    def handoff_yaw_slew(self):
+        # Retain the legacy nominal handoff when the sink declares no slew.
+        return self.command_slew[2] or min(motion_model._DEFAULT_ACCELERATION[2], motion_model._DEFAULT_BRAKING[2])
+
     def __post_init__(self):
+        for key in ("motion_acceleration", "motion_braking"):
+            values = getattr(self, key)
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(x) not in (int, float) or not 0 < x < math.inf for x in values)):
+                raise ValueError(f"{key} requires three finite positive planar axis rates")
+            setattr(self, key, tuple(map(float, values)))
+        if self.startup_delay_s is not None and (
+                type(self.startup_delay_s) not in (int, float) or not 0 <= self.startup_delay_s < math.inf):
+            raise ValueError("startup_delay_s must be finite and nonnegative")
+        if isinstance(self.tracking_residual, dict):
+            self.tracking_residual = motion_model.TrackingResidual(**self.tracking_residual)
+        if self.tracking_residual is not None and not isinstance(self.tracking_residual, motion_model.TrackingResidual):
+            raise ValueError("tracking_residual must describe a bounded response residual")
         if self.local_controller not in ("legacy", "dwa"):
             raise ValueError("local_controller must be 'legacy' or 'dwa'")
         if type(self.dwa_samples) is not int or not 1 <= self.dwa_samples <= 256:
@@ -707,6 +737,7 @@ class DwaProgress:
     approach_fix: DirectApproachFix | None = None
     goal_generation: int | None = None
     credited_range: float | None = None
+    startup_allowance_s: float | None = None
 
     def rebaseline(self):
         self.approach_fix = None
@@ -1024,18 +1055,50 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
     the robot is wider than it is costs some unnecessary slowing; believing it
     is narrower puts a shoulder into a doorframe.
     """
-    footprint = (descriptor or {}).get("footprint") or {}
-    declared = footprint.get("half_width")
-    if not isinstance(declared, (int, float)) or declared <= 0:
-        if descriptor:
-            return [f"下游底盘没有声明 footprint —— 避障走廊按保守的 "
-                    f"±{config.half_width_m:g} m 算，可能比实际车宽保守很多"]
-        return []
-    config.half_width_m = float(declared)
-    if footprint.get("source") == "estimate":
-        return [f"底盘的 footprint 标注为 estimate（±{declared:g} m），"
-                "不是量出来的，避障余量按此理解"]
-    return []
+    entries = [(data, str(data.get("source") or origin))
+               for data, origin in (((descriptor or {}).get("footprint"), "driver"),
+                                    (config.footprint, "configuration")) if isinstance(data, dict)]
+    # Prefer surveyed values, then unlabelled declarations, then estimates.
+    # Front/rear and left/right pairs must each come from a single body survey.
+    entries.sort(key=lambda entry: (entry[1] == "estimate", entry[1] != "measured"))
+    config.body_sources = {}
+    config.body_extents = config.body_half_length = config.rotation_center = config.footprint_source = None
+
+    def finite(x):
+        return type(x) in (int, float) and math.isfinite(x)
+
+    for footprint, source in entries:
+        declared = footprint.get("half_width")
+        sides = footprint.get("left"), footprint.get("right")
+        if all(finite(x) and x >= 0 for x in sides) and max(sides) > 0:
+            declared = max(*sides, declared if finite(declared) else 0.)
+        if config.footprint_source is None and finite(declared) and declared > 0:
+            config.half_width_m = float(declared)
+            config.footprint_source = config.body_sources["width"] = source
+        ends = footprint.get("front"), footprint.get("rear")
+        if (config.body_extents is None and all(finite(x) and x >= 0 for x in ends)
+                and 0 < sum(ends) < math.inf):
+            config.body_extents = tuple(map(float, ends))
+            config.body_sources["extents"] = source
+        length = footprint.get("half_length")
+        if config.body_half_length is None and finite(length) and length > 0:
+            config.body_half_length = float(length)
+            config.body_sources["half_length"] = source
+        center = footprint.get("rotation_center")
+        # Device/config coordinates follow base_link (forward,left), in metres.
+        if (config.rotation_center is None and isinstance(center, (tuple, list)) and len(center) == 2
+                and all(finite(x) for x in center)):
+            config.rotation_center = float(center[0]), -float(center[1])
+            config.body_sources["rotation_center"] = source
+    if config.footprint_source is None:
+        return ([f"下游底盘没有有效 footprint —— 避障走廊按 ±{config.half_width_m:g} m 算"]
+                if descriptor or entries else [])
+    notes = []
+    if config.footprint_source == "estimate":
+        notes.append(f"底盘 footprint 标注为 estimate（±{config.half_width_m:g} m）")
+    if config.body_extents is None and config.body_half_length is None:
+        notes.append("footprint 缺少有效前后长度，按宽度估计车长")
+    return notes
 
 
 def _adopt_camera(config: Config, declaration: dict) -> list[str]:
@@ -1085,7 +1148,7 @@ def _adopt_camera(config: Config, declaration: dict) -> list[str]:
     return notes
 
 
-def adopt_limits(config: Config, descriptor: dict) -> list[str]:
+def adopt_limits(config: Config, descriptor: dict, *, rate_hz=None) -> list[str]:
     """Fit the policy's ceilings to the robot that will execute them.
 
     Returns human-readable notes about anything it had to change, for the card
@@ -1147,21 +1210,21 @@ def adopt_limits(config: Config, descriptor: dict) -> list[str]:
     # its nominal ramp at the producer cadence declared by the sink.
     deltas = limits.get("max_delta_per_step") or ()
     config.lateral_step = 0.
-    hz = rate.get("expected_hz")
+    hz = rate.get("expected_hz") if rate_hz is None else rate_hz
     nominal_ramp = [None] * 3
+    steps = [None] * 3
     if isinstance(deltas, (list, tuple)) and type(hz) in (int, float) and 0 < hz < math.inf:
         for axis, index in enumerate((0, 1, 5)):
             if index >= len(deltas) or signed_at(lower, index) == signed_at(upper, index) == 0.:
                 continue
             step = deltas[index]
             if type(step) in (int, float) and 0 < step < math.inf and math.isfinite(step * hz):
+                steps[axis] = float(step)
                 nominal_ramp[axis] = step * hz
                 if index == 1:
                     config.lateral_step = step
-    config.motion_acceleration = tuple(rate or fallback for rate, fallback in
-                                       zip(nominal_ramp, motion_model._DEFAULT_ACCELERATION))
-    config.motion_braking = tuple(rate or fallback for rate, fallback in
-                                  zip(nominal_ramp, motion_model._DEFAULT_BRAKING))
+    config.command_slew = tuple(nominal_ramp)
+    config.command_step = tuple(steps)
 
     bounds = [(signed_at(lower, i), signed_at(upper, i)) for i in (0, 1, 5)]
     config.gap_speed_bounds = (tuple(max(-lo, hi) for lo, hi in bounds)
@@ -1262,6 +1325,24 @@ def adopt_response(config: Config, descriptor: dict) -> list[str]:
     configured fixed P controller.
     """
     response = (descriptor or {}).get("response") or {}
+    if isinstance(response, dict):
+        source = str(response.get("source") or "driver")
+        for key in ("acceleration", "braking"):
+            rates = response.get(key)
+            if (isinstance(rates, (tuple, list)) and len(rates) == 3
+                    and all(type(x) in (int, float) and 0 < x < math.inf for x in rates)):
+                setattr(config, "motion_" + key, tuple(map(float, rates)))
+                config.response_sources[key] = source
+        delay = response.get("startup_delay_s")
+        if type(delay) in (int, float) and 0 <= delay < math.inf:
+            config.startup_delay_s = delay
+            config.response_sources["startup_delay_s"] = source
+        residual = response.get("tracking_residual")
+        if isinstance(residual, dict):
+            try:
+                config.tracking_residual = motion_model.TrackingResidual(**dict({"source": source}, **residual))
+            except (ValueError, TypeError):
+                pass  # Keep the valid configured fallback and its provenance.
     yaw = response.get("wz") if isinstance(response, dict) else None
     config.response_yaw_gain = None
     if yaw is None:
@@ -1419,9 +1500,8 @@ def step(*, detections, depth, odom, config: Config, state: State,
             state.use_body_mount = paired
         if state.use_body_mount:
             calibrated = depth.get("mount_accuracy_validated") is True
-            half_length = config.local_geometry.half_length
-            geometry = replace(config.local_geometry, base_from_optical=depth["body_from_optical"],
-                               front=half_length, rear=half_length, free_space_validated=calibrated)
+            geometry = replace(config.local_geometry.mounted(depth["body_from_optical"]),
+                               free_space_validated=calibrated)
             config = replace(config, scan_geometry=geometry, local_geometry=geometry)
         else:
             depth = dict(depth, body_mount_required=False)
@@ -1550,6 +1630,11 @@ def step(*, detections, depth, odom, config: Config, state: State,
                                     else None)
     if state.dwa_selected and state.dwa_proposal is not None and decision.values is not None:
         final = tuple(decision.values[i] for i in (0, 1, 5))
+        if isinstance(state.dwa_proposal, DwaTurn) and final != state.dwa_proposal.command:
+            shaped = motion_model.packet_command(final, state.dwa_motion_guard.previous, config.command_step)
+            if shaped == state.dwa_proposal.command:
+                final = shaped
+                decision.values = _twist(*shaped)
         if any(decision.values) and (final != state.dwa_proposal.command or any(decision.values[2:5])):
             decision = Decision(_twist(0., 0., 0.), AVOIDING,
                                 "DWA：后置处理改变已检查的速度，停车后重新采样",
@@ -1668,7 +1753,7 @@ NO_ROUTE_CONTINUATION = "绕行：保留原路线，等待安全续发"
 
 
 def lateral_camera_detour(config, geometry, route):
-    return (config.use_lateral and geometry is not None and geometry.front == 0.
+    return (config.use_lateral and geometry is not None and geometry.camera_approx
             and route is not None and route.locks_detour)
 
 
@@ -2602,7 +2687,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         may_scan=live or anchor is not None or last_seen_measurement is not None,
         dt=dt, desired_forward=speed if driving else 0.)
     if (person_approach and live and distance is not None and status == APPROACHING and vx > 0.
-            and config.use_lateral and geometry.front == 0. and not scan.command_only
+            and config.use_lateral and geometry.camera_approx and not scan.command_only
             and not state.dwa_trace.get("straight_handoff")
             and not state.dwa_selected and not state.camera_arc_selected and state.executing_leg is None):
         # Near arrival, a proportional range request alone cannot account
@@ -3001,7 +3086,14 @@ def _account_dwa_progress(decision, state, config, odom, depth, route, dt):
             if _new_recovery_view(progress, state.active_scan, depth, config.depth_age_limit_ms, -basis.yaw):
                 advanced = True
     state.idle_for_s = 0. if advanced else state.idle_for_s + dt
-    if state.idle_for_s < config.idle_timeout_s:
+    if advanced:
+        progress.startup_allowance_s = None
+    elif progress.startup_allowance_s is None and decision.values and any(decision.values):
+        measured = planar_feedback(odom)
+        if measured is not None:
+            at_rest = math.hypot(*measured[:2]) <= STILL_LINEAR and abs(measured[2]) <= STILL_YAW
+            progress.startup_allowance_s = config.startup_delay_s if at_rest else 0.
+    if state.idle_for_s < config.idle_timeout_s + (progress.startup_allowance_s or 0.):
         return decision
     state.failed_reason = (f"no measured navigation progress for {config.idle_timeout_s:g}s "
                            f"(last state: {decision.status} — {decision.reason})")
@@ -3635,8 +3727,8 @@ def dwa_registration(source, current, source_ms, now_ms, geometry, velocities, *
     # Current-end rotation acts on the known displacement between grid origins
     # as well as on each cell's source-relative radius (handled by GridTransform).
     shift_error = travel + math.hypot(f, left) * min(2., current_turn)
-    if geometry.front == 0.:
-        shift_error += geometry.half_length * (min(2., source_turn) + min(2., current_turn))
+    if geometry.camera_approx:
+        shift_error += geometry.lens_front_offset * (min(2., source_turn) + min(2., current_turn))
     return local_path.GridTransform(f, -left, -yaw, shift_error, source_turn + current_turn)
 
 
@@ -3771,7 +3863,7 @@ def _blind_passing_flanks(depth, config, now_ms):
 
 
 def dwa_front_flank_guard(depth, config, geometry, now_ms):
-    if geometry.front != 0. or config.use_obstacle_history:
+    if not geometry.camera_approx or config.use_obstacle_history:
         return ()
     # A flank can go blind while the last admitted motion is still stopping.
     hold_ms = config.depth_age_limit_ms + config.watchdog_ms
@@ -3894,6 +3986,9 @@ def _check_dwa_turn(depth, config, state, geometry, target, branch, command):
     if inputs is None:
         return False
     context = _dwa_context(inputs, geometry, config, scan.motion_frame)
+    command = motion_model.packet_command(command, inputs.previous, config.command_step)
+    if any(command[:2]) or not command[2] or abs(command[2]) < config.floor_wz:
+        return False
     outcomes = state.dwa_budget.for_context(context) if state.dwa_budget is not None else {}
     if command in outcomes:
         prediction, check = outcomes[command]
@@ -4124,7 +4219,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         view_bearing=view_bearing,
         acceleration=config.motion_acceleration, braking=config.motion_braking,
         horizon=inputs.prediction_horizon_s, max_candidates=limit,
-        candidate_commands=candidate_commands, validate_candidate=visible if shadow is not None else None,
+        candidate_commands=candidate_commands, command_step=config.command_step, validate_candidate=visible if shadow is not None else None,
         diagnostics=diagnostics, alternate_routes=tuple(ref.points for ref in alternates),
         candidate_budget=state.dwa_budget, motion_frame=(scan.motion_frame, inputs.pose), guidance=guidance,
         follow_published=follow_published, route_error=route_error,
@@ -4272,7 +4367,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
                    passage_exit=exit_line, corridor_corner=previous.corridor_corner,
                    blocker_exit=blocker_exit)
     remaining = dwa.remaining_route_length(route.points)
-    camera_detour = (geometry.front == 0. and not config.use_obstacle_history
+    camera_detour = (geometry.camera_approx and not config.use_obstacle_history
                      and previous is state.committed_route)
     may_yield = (camera_detour and config.use_lateral
                  and not _detour_still_locked(route, remaining, distance, bearing))
@@ -4353,7 +4448,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
     if proposal is None:
         reason = state.dwa_trace.get("fallback_reason")
         blocked = state.dwa_trace.get("rejected", {}).keys() & {"footprint_collision", "remembered_obstacle"}
-        if (locked and not config.use_lateral and not config.use_obstacle_history and geometry.front == 0.
+        if (locked and not config.use_lateral and not config.use_obstacle_history and geometry.camera_approx
                 and exit_line is None and not route.corridor_corner and not corner_only
                 and "remembered_obstacle" in blocked and scan.near_hits is not None):
             # Changing speed keeps the blocked curvature. Try a short
@@ -4369,7 +4464,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
                                        branch="reachable_prefix", follow_published=True, recovery=True)
                 if proposal is not None:
                     return _use_dwa(state, proposal, state.escape_side)
-        if (locked and not config.use_obstacle_history and geometry.front == 0.
+        if (locked and not config.use_obstacle_history and geometry.camera_approx
                 and exit_line is None and not route.corridor_corner and not corner_only
                 and reason in ("no_admissible_candidates", "initial_remembered_overlap") and blocked
                 and distance is not None and bearing is not None and current_target_observed(state)
@@ -4490,7 +4585,7 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                       if config.local_controller == "dwa" and (not closest or dwa_only) else None)
     if detour_opening is not None:
         (_, lo), (_, hi) = detour_opening.passage_exit
-        finish_offset = (geometry.front == 0. and not config.use_lateral
+        finish_offset = (geometry.camera_approx and not config.use_lateral
                          and (lo + keep > 0. or hi - keep < 0.))
         joined = local_path.extend_passage(detour_opening, grid, keep, target, config.stop_distance_m,
                                            finish_offset=finish_offset)
@@ -4516,7 +4611,7 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
             reference_start = c*(origin[0]-f) + s*(origin[1]-r), -s*(origin[0]-f) + c*(origin[1]-r)
             previous = tuple((c*(x-f) + s*(y-r), -s*(x-f) + c*(y-r)) for x, y in saved.waypoints)
         clearance_width = keep
-        if geometry.front == 0. and not config.use_obstacle_history:
+        if geometry.camera_approx and not config.use_obstacle_history:
             clearance_width = max(keep, config.half_width_m + local_path.RESOLUTION)
         guidance = local_path.clearance_route(grid, geometry, clearance_width, target, config.stop_distance_m,
                                               reference_start, previous, body_half_width=config.half_width_m,
@@ -4863,7 +4958,7 @@ def camera_arc_obstacles(depth, config, geometry, now_ms, cells, previous, resid
 def camera_arc_clear(geometry, config, command, previous, residual, admission_s, *,
                      occupied, route_room=None):
     """Check the full stopping sweep against the latest depth and route room."""
-    mode = "camera_approx" if geometry.front == 0. else "body"
+    mode = "camera_approx" if geometry.camera_approx else "body"
     footprint = motion_model.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
                                            config.clearance_margin_m, mode)
     bounds = tuple(tuple(bound(0., p, r) for p, r in zip(previous, residual)) for bound in (min, max))
@@ -4907,7 +5002,7 @@ class CameraPassage:
         if self.corridor_corner and previous is not None:
             yaw_rate = max(abs(previous[2]), abs(residual[2]) if residual is not None else 0.)
             turn = min(turn, yaw_rate * delta / 1000 + .025)
-        pivot = -geometry.half_length if geometry.front == 0. else 0.
+        pivot = geometry.pivot[0]
         exit_line = source.passage_exit
         points = local_path.register_passage_route(source.points + (exit_line or ()), earlier, occupied,
                                                    travel, turn, pivot=pivot)

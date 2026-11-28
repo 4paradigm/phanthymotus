@@ -126,14 +126,13 @@ class ObservationFrame:
             return None
         mount = geometry.base_from_optical
         axes = ((mount[0, 2], -mount[0, 0]), (mount[1, 2], -mount[1, 0]))
-        front_offset = geometry.half_length if geometry.front == 0. else 0.
+        front_offset = geometry.lens_front_offset
         return cls(axes, (mount[0, 3] + front_offset, mount[1, 3]))
 
     def grid_point(self, point, geometry):
         """Project a point in this retained camera frame into the body's grid."""
         forward, left = np.asarray(self.axes) @ point + self.origin
-        if geometry.front == 0.:
-            forward -= geometry.half_length
+        forward -= geometry.lens_front_offset
         return forward, -left
 
 

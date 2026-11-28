@@ -43,7 +43,7 @@ def _card(**cfg):
 
 
 def test_runtime_driver_declaration_updates_yaw_without_restarting(monkeypatch):
-    card = _card()
+    card = _card(rate_hz=4., motion_acceleration=[.4, .3, .2], motion_braking=[.1, .2, .3])
     monkeypatch.setattr(card, "_open_publisher", lambda: setattr(
         card, "_node", _FakeNode({"/camera/depth": ["sensor_msgs/msg/CompressedImage"]})))
 
@@ -58,8 +58,9 @@ def test_runtime_driver_declaration_updates_yaw_without_restarting(monkeypatch):
         assert card.dispatch("navi", {"action": "start", "control_interface": descriptor(1., .1),
                                       "input_topics": ["/camera/objects", "/camera/depth"]})["state"] == "running"
         original_state = card._state
-        assert card._config.motion_acceleration == pytest.approx((.30, .30, 1.))
-        assert card._config.motion_braking == pytest.approx((.30, .30, 1.))
+        assert card._config.command_slew == pytest.approx((.12, .12, .4))
+        assert card._config.motion_acceleration == pytest.approx((.4, .3, .2))
+        assert card._config.motion_braking == pytest.approx((.1, .2, .3))
         card._command_message([0.] * 6, 1., 1000)
         fast_ramp = descriptor(1., 3.)
         assert card.dispatch("navi", {"action": "config",
@@ -67,8 +68,9 @@ def test_runtime_driver_declaration_updates_yaw_without_restarting(monkeypatch):
         info = card.dispatch("navi", {"action": "info"})
         assert info["config"]["wz_max"] == pytest.approx(1.)
         assert info["downstream_limits"]["max_delta_per_step"][5] == 3.
-        assert card._config.motion_acceleration == pytest.approx((.30, .30, 30.))
-        assert card._config.motion_braking == pytest.approx((.30, .30, 30.))
+        assert card._config.command_slew == pytest.approx((.12, .12, 12.))
+        assert card._config.motion_acceleration == pytest.approx((.4, .3, .2))
+        assert card._config.motion_braking == pytest.approx((.1, .2, .3))
         assert card._command_message([0.] * 6, 1., 1000)["control_interface"] == fast_ramp
         updated = descriptor(.52, 3.)
         assert card.dispatch("navi", {"action": "config", "control_interface": updated})["status"] == "configured"
@@ -986,7 +988,7 @@ def test_local_geometry_starts_separate_planning_and_velocity_timers(monkeypatch
         return ""
 
     monkeypatch.setattr(card, "_adopt_camera", camera)
-    descriptor = _descriptor(footprint={"half_width": .20})
+    descriptor = _descriptor(footprint={"half_width": .20, "front": .08, "rear": .48})
     descriptor["rate"].update(max_hz=max_hz, expected_hz=min(10, max_hz))
     args = {"control_interface": descriptor}
     if body_geometry:
@@ -995,6 +997,9 @@ def test_local_geometry_starts_separate_planning_and_velocity_timers(monkeypatch
     try:
         assert card._start(args)["state"] == "running"
         assert (card._config.scan_geometry is not None) == body_geometry
+        geometry = card._config.local_geometry
+        assert (geometry.front, geometry.rear) == pytest.approx((.08, .48) if body_geometry else (0., .56))
+        assert geometry.camera_approx is (not body_geometry)
         assert [timer[0] for timer in node.timers] == [1 / min(10, max_hz)] * 2
         assert [timer[1] for timer in node.timers] == [card._tick, card._dispatch_command]
         assert node.timers[0][2] is not node.timers[1][2]

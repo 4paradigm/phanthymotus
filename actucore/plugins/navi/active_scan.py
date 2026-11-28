@@ -962,9 +962,9 @@ class ActiveScan:
     @staticmethod
     def _footprint_origin(pose, geometry):
         # Camera-relative cells start at the chassis front in fallback mode.
-        if geometry.front != 0.:
+        if not geometry.camera_approx:
             return pose
-        offset = geometry.half_length
+        offset = geometry.lens_front_offset
         return replace(pose, x=pose.x + offset * math.cos(pose.yaw),
                        y=pose.y + offset * math.sin(pose.yaw))
 

@@ -20,7 +20,7 @@ import numpy as np
 from . import local_path
 from .active_scan import STILL_YAW
 from .motion import (FootprintSpec, MotionCheck, MotionTrace, Pose, Twist, _DEFAULT_ACCELERATION, _DEFAULT_BRAKING,
-                     evaluate_motion, minimum_target_distance, predict_motion, stopping_horizon)
+                     evaluate_motion, minimum_target_distance, packet_command, predict_motion, stopping_horizon)
 
 
 MAX_SEARCH_CANDIDATES = 64
@@ -119,7 +119,7 @@ class MotionContext:
         g = self.geometry
         mount = _array_key(g.base_from_optical) if g.base_from_optical is not None else None
         geometry = (g.horizontal, g.vertical, g.front, g.rear, g.height, g.free_space_validated,
-                    mount)
+                    g.frame, g.pivot, g.rotation_center, g.tracking_residual, g.startup_delay_s, mount)
         return (tuple(self.measured), tuple(self.previous), self.horizon, self.latency, geometry,
                 self.footprint, _obstacle_key(self.occupied), _obstacle_key(self.remembered),
                 tuple(map(tuple, self.supported_region)) if self.supported_region is not None else None,
@@ -142,7 +142,8 @@ class MotionContext:
         # still use the original predictor and its validation directly.
         if not all(type(x) in (float, np.float64) and math.isfinite(x) for x in values):
             return None
-        return (self.footprint.mode, self.rotation_center is None, tuple(map(type, values)),
+        return (self.footprint.mode, self.rotation_center is None, g.pivot, g.rotation_center,
+                g.tracking_residual, g.startup_delay_s, tuple(map(type, values)),
                 pack(f"!{len(values)}d", *values),
                 _array_key(g.base_from_optical) if g.base_from_optical is not None else None)
 
@@ -566,7 +567,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
            x_limit, y_limit, yaw_limit, floors, target=None, stop_distance=0.,
            horizon=1.2, max_candidates=MAX_SEARCH_CANDIDATES, allow_yaw=True,
            acceleration=_DEFAULT_ACCELERATION, braking=_DEFAULT_BRAKING,
-           candidate_commands: tuple[Twist, ...] = (), straight_handoff_limit=None,
+           candidate_commands: tuple[Twist, ...] = (), straight_handoff_limit=None, command_step=None,
            validate_candidate: Callable[[Twist, tuple[Pose, ...], float], CandidateCheck] | None = None,
            footprint_mode: Literal["body", "camera_approx"] = "body",
            rotation_center: tuple[float, float] | None = None, diagnostics: dict | None = None,
@@ -679,7 +680,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if entry_slot and vx > 0. and vy == 0.:
             # Track the selected reference at the incoming forward speed.
             # The first packet can turn without reopening the route decision.
-            body_origin = ((rotation_center or ((geometry.front - geometry.rear) / 2, 0.))
+            body_origin = ((rotation_center or (-geometry.lens_front_offset, 0.))
                            if footprint_mode == "camera_approx" else (0., 0.))
             tracked = track_route(routes[choice.reference_index], vx, horizon, yaw_limit,
                                   body_origin=body_origin, lateral=False,
@@ -695,13 +696,14 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             if not transition_slot or abs(wz) >= handoff_yaw_step or abs(delta) <= 2 * handoff_yaw_step:
                 return choice
             command = vx, vy, previous[2] + math.copysign(handoff_yaw_step, delta)
+        command = packet_command(command, previous, command_step)
         if not _legal_command(command, limits, floors):
             return choice
         budget.remaining -= 1
         diag["sampled_candidates"] += 1
         diag["considered_candidates"] += 1
         prediction = context.predict(command)
-        if prediction.body_travel_m + prediction.delay_travel_error > room:
+        if prediction.travel_bound_m > room:
             return choice
         reference = points if follow_published else references[choice.reference_index]
         components, progress, _ = score_candidate(
@@ -727,7 +729,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     if follow_published:
         # The existing path has priority. Only these pursuit arcs can renew
         # it, and each still needs a fresh complete sweep through braking.
-        body_origin = (rotation_center or ((geometry.front - geometry.rear) / 2, 0.)
+        body_origin = ((rotation_center or (-geometry.lens_front_offset, 0.))
                        if footprint_mode == "camera_approx" else (0., 0.))
         lookahead = max(.45, x_speed * horizon)
         segments = _route_segments(points)
@@ -767,6 +769,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             if tracked is None:
                 break
             command, room = tracked
+            command = packet_command(command, previous, command_step)
             if (not any(command[:2]) or not _legal_command(command, limits, floors)
                     or (hold_heading and not command[1] and not swept_into_obstacle)):
                 continue
@@ -774,7 +777,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             diag["sampled_candidates"] += 1
             diag["considered_candidates"] += 1
             prediction = context.predict(command)
-            if prediction.body_travel_m + prediction.delay_travel_error > room - route_error:
+            if prediction.travel_bound_m > room - route_error:
                 rejected["insufficient_room"] = rejected.get("insufficient_room", 0) + 1
                 continue
             if budget.expired():
@@ -851,8 +854,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                                        max_candidates, recovery_speed=recovery_speed) if slots else ((), []))
         diag["uncovered_families"] = missing
         cached = (cmd for cmd in outcomes if _legal_command(cmd, limits, floors))
-        for cmd in dict.fromkeys((*distinct, *cached)):
-            if not first or cmd != previous:
+        shaped = (packet_command(cmd, previous, command_step) for cmd in (*distinct, *cached))
+        for cmd in dict.fromkeys(shaped):
+            if (not first or cmd != previous) and _legal_command(cmd, limits, floors):
                 yield cmd
 
     def reject(reason):

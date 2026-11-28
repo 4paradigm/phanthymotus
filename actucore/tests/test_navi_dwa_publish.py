@@ -4144,3 +4144,22 @@ def test_search_handoff_from_pose_to_velocity_keeps_turning(monkeypatch):
     assert all(packet["values"] == first["values"] for packet in packets), card._last_decision
     assert state.feedback_guard_s == 0.
     assert state.motion_source == "measured"
+
+
+@pytest.mark.parametrize("body", [True, False])
+def test_negotiated_packet_delta_is_applied_before_the_selected_wire_sweep(monkeypatch, body):
+    card, packets, _, _ = observation_card(monkeypatch, body=body)
+    # Limits are in driver packet units, while the odometry body is already moving.
+    card._config.command_step = (.08, .06, .12)
+    prior = card._wire_twist or card._state.commanded
+    message = card.next_command()
+    assert message is not None and any(message["values"])
+    cmd = tuple(message["values"][i] for i in (0, 1, 5))
+    assert all(abs(v - p) <= step + 1e-10 for v, p, step in zip(cmd, prior, card._config.command_step))
+    proof = card._last_decision.dwa_acceptance.motion_guard
+    assert proof.trace.command == cmd and proof.trace.stopped
+    if body:
+        card._publish_command(message)
+    else:
+        assert card._stage_command(message, card._output_epoch)
+    assert packets[-1]["values"] == message["values"]
