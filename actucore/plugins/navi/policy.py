@@ -2586,12 +2586,6 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 # still comes from the newest exposure.
                 scan.near_free = None
             if near_hold is not None:
-                if not config.use_obstacle_history and not corner:
-                    straight = _straight_handoff(depth, config, state, published, None)
-                    if straight is not None:
-                        vx, vy, wz, status, reason = straight
-                        return Decision(_twist(vx, vy, wz), status, reason,
-                                        distance_m=state.dwa_trace["straight_handoff"])
                 return Decision(_twist(0., 0., 0.), AVOIDING, near_hold.reason)
         if scan.gap_recheck is not None:
             return Decision(_twist(0., 0., 0.), AVOIDING,

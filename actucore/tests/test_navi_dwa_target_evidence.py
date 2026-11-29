@@ -1495,14 +1495,8 @@ def test_straight_handoff_from_committed_detour_uses_forward_clearance(monkeypat
         assert card._staged_forward_check[1].straight_handoff is original
 
 
-@pytest.mark.parametrize("use_lateral", [False, True], ids=["differential", "lateral"])
-@pytest.mark.parametrize("side", [-1, 1], ids=["left", "right"])
-@pytest.mark.parametrize("blocked", [True, False], ids=["in-sweep", "outside-sweep"])
-def test_straight_handoff_with_one_retained_obstacle(monkeypatch, use_lateral, side, blocked):
+def past_blocker_card(monkeypatch, use_lateral):
     from dataclasses import replace
-
-    import numpy as np
-    from plugins.navi import local_path
 
     card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
     config, state = card._config, card._state
@@ -1510,12 +1504,23 @@ def test_straight_handoff_with_one_retained_obstacle(monkeypatch, use_lateral, s
     config.use_obstacle_history = False
     assert card._stage_command(card.next_command(), card._output_epoch)
 
-    # The original blocker has passed behind the chassis. A different cell
-    # remains just outside the front camera's field of view.
+    # The original blocker has passed behind the chassis.
     work = card._scheduled_command
     route = replace(state.committed_route, blocker_exit=((-.30, -.40), (-.30, .40)))
     state.committed_route = route
     work.dwa_origin = replace(work.dwa_origin, acceptance=route)
+    return card, packets, clock, snapshot, route
+
+
+@pytest.mark.parametrize("use_lateral", [False, True], ids=["differential", "lateral"])
+@pytest.mark.parametrize("side", [-1, 1], ids=["left", "right"])
+@pytest.mark.parametrize("blocked", [True, False], ids=["in-sweep", "outside-sweep"])
+def test_straight_handoff_with_one_retained_obstacle(monkeypatch, use_lateral, side, blocked):
+    import numpy as np
+    from plugins.navi import local_path
+
+    card, packets, clock, snapshot, route = past_blocker_card(monkeypatch, use_lateral)
+    config, state = card._config, card._state
     scan = state.active_scan
     offset = .15 if blocked else .45
     cell = np.isclose(local_path.FORWARD, .10) & np.isclose(local_path.RIGHT, side * offset)
@@ -1540,6 +1545,47 @@ def test_straight_handoff_with_one_retained_obstacle(monkeypatch, use_lateral, s
         assert len(packets) == count + 1
         assert packets[-1]["values"][0] > 0. and packets[-1]["values"][1:] == [0.] * 5
         assert state.committed_route is None
+
+
+@pytest.mark.parametrize("use_lateral", [False, True], ids=["differential", "lateral"])
+@pytest.mark.parametrize("side", [-1, 1], ids=["left", "right"])
+@pytest.mark.parametrize("gap", [False, True], ids=["registered", "lost-frame"])
+def test_handoff_with_off_grid_memory_requires_continuous_registration(monkeypatch, use_lateral, side, gap):
+    from dataclasses import replace
+
+    import numpy as np
+    from plugins.navi import local_path
+
+    card, packets, clock, snapshot, route = past_blocker_card(monkeypatch, use_lateral)
+    config, scan = card._config, card._state.active_scan
+    pose = scan._footprint_origin(scan._near_pose(None), config.local_geometry)
+    cell = np.isclose(local_path.FORWARD, .10) & np.isclose(local_path.RIGHT, side * .15)
+    scan.near_obstacles.remember(replace(pose, x=-4.), cell)
+    width = config.half_width_m + config.clearance_margin_m
+    scan.update_near_obstacles(None, config.local_geometry, None, width, 2., approaching=False)
+    assert scan.near_obstacles.has_occupied and scan.near_hits is None and scan.near_squares is None
+    original_frame = scan.motion_frame
+    for stamp in ((1300, 1400) if gap else (1100,)):
+        advance_snapshot(snapshot, clock, stamp, vx=0., record_speed=True)
+        objects, depth, odom, _ = snapshot[0]
+        depth["map"].fill(5.)
+        snapshot[0] = acquired_scene(dict(objects, timestamp=stamp / 1000), depth, odom, stamp)
+        message = card.next_command()
+        card._stage_command(message, card._output_epoch)
+
+        assert scan.near_obstacles.has_occupied
+        if gap:
+            assert scan.motion_frame is not original_frame
+            assert not card._state.dwa_trace.get("straight_handoff")
+            assert message["values"] == [0.] * 6
+            assert card._state.committed_route is route
+            assert len(packets) >= 2 and all(p["values"] == [0.] * 6 for p in packets[1:])
+        else:
+            assert scan.motion_frame is original_frame
+            assert card._state.dwa_trace.get("straight_handoff")
+            assert len(packets) == 2 and packets[-1]["values"][0] > 0.
+            assert packets[-1]["values"][1:] == [0.] * 5
+            assert card._state.committed_route is None
 
 
 def test_detour_only_locks_an_inbound_first_half():
@@ -1692,7 +1738,7 @@ def test_straight_handoff_keeps_a_measured_narrow_opening_in_the_braking_distanc
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_only_a_clear_forward_corridor_can_bypass_unregistered_near_memory(monkeypatch, blocked):
+def test_initial_approach_holds_for_unregistered_near_memory(monkeypatch, blocked):
     card, packets, _, snapshot = observation_card(monkeypatch, body=False, live_target=True)
     card._config.use_lateral = True
     card._config.use_obstacle_history = False
@@ -1707,8 +1753,8 @@ def test_only_a_clear_forward_corridor_can_bypass_unregistered_near_memory(monke
     message = card.next_command()
     assert message is not None
     assert card._stage_command(message, card._output_epoch)
-    assert (packets[-1]["values"][0] > 0.) is not blocked
-    assert packets[-1]["values"][1:] == [0.] * 5
+    assert packets[-1]["values"] == [0.] * 6
+    assert not card._state.dwa_trace.get("straight_handoff")
     assert scan.near_obstacles.cells
 
 
