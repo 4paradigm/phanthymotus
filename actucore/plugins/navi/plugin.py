@@ -3670,6 +3670,10 @@ class NaviPlugin:
                                self._odom_max_age_ms, config.max_feedback_gap_ms), obs_ms + max_age))
         if not check_outgoing and not (renew and check.renewable and fresh):
             deadline = min(deadline, guard.deadline_ms)
+        planned = check.planning_guard
+        if not check_outgoing and planned and planned.finite_points and not any(planned.trace.command[:2]):
+            # An alignment packet may be re-registered within its original window.
+            deadline = min(deadline, planned.deadline_ms)
         if route_room is not None:
             deadline = min(deadline, packet_deadline_ms)
         if not max(target_ms, depth_ms, odom_ms) <= now_ms < deadline:
@@ -3873,7 +3877,6 @@ class NaviPlugin:
             admission = min(admission, hold)
         else:
             hold = policy_mod.dwa_hold(config, admission)
-        planned = check.planning_guard
         recovery_points = planned.recovery_points if planned is not None else ()
         finite_points = planned.finite_points if planned is not None else ()
         if corner_route is not None or finite_points or recovery_points:

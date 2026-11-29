@@ -4515,7 +4515,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
     selected_ref = routes[proposed.reference_index]
     finite_points = proposed.executable_prefix
     check_progress = (proposed.route_recovery or proposed.preserve_clearance_command or side_constraint is not None
-                      or finite_points and finite_points != selected_ref.points)
+                      or finite_points and (finite_points != selected_ref.points or not any(proposed.command[:2])))
     guarded_points = (finite_points or selected_ref.points) if check_progress else ()
     guard = DwaMotionGuard(**vars(inputs), trace=proposed.trace, check=proposed.check,
                            visibility_required=shadow is not None,

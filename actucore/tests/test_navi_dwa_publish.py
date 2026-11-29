@@ -5262,3 +5262,59 @@ def test_nearly_aligned_finite_leg_rechecks_registered_offset_at_first_write(
         assert 1020 + packets[0]["ttl_ms"] == accepted.motion_guard.deadline_ms == 1250
     else:
         assert not any(packets[0]["values"])
+
+
+@pytest.mark.parametrize("left_shift", [0., .015], ids=["same-side", "switched-side"])
+def test_ordinary_finite_standing_turn_checks_registered_heading_at_first_write(monkeypatch, left_shift):
+    from unittest.mock import Mock
+    from plugins.navi.odom import PlanarPose
+
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
+    card._config.floor_vx = .15
+    card._state.commanded = (0., 0., 0.)
+    objects, depth, odom, receipt = snapshot[0]
+    pose = PlanarPose(1000, ("odom",), 0., 0., 0.)
+    stopped = (0., 0., 0.)
+    odom.update(vx=0., velocity_history=((1000, 1000, stopped),), motion_pose=pose, obstacle_pose=pose)
+    depth["obstacle_capture_pose"] = pose
+    angle = np.deg2rad(8.)
+    route = ((0., 0.), (.10*np.cos(angle), -.10*np.sin(angle)))
+    detour = policy._dwa_detour
+    def finite_leg(depth, config, state, reference, *args, **kwargs):
+        kwargs.update(branch="route", alternates=(), guidance=False)
+        return detour(depth, config, state, replace(reference, points=route), *args, **kwargs)
+    monkeypatch.setattr(policy, "_dwa_detour", finite_leg)
+
+    message = card.next_command()
+    accepted = card._last_decision.dwa_acceptance
+    assert accepted and not accepted.route_recovery and not accepted.preserve_clearance_command
+    guard = accepted.motion_guard
+    assert accepted.command[:2] == (0., 0.) and accepted.command[2] > 0.
+    assert guard.trace.stopped and guard.check.accepted and guard.finite_points == route
+    assert dwa.recovery_progress(route, guard.trace, guard.footprint.half_width) is not None
+
+    clock[0] = 1120
+    current = replace(pose, stamp_ms=1120, y=left_shift)
+    snapshot[0] = objects, depth, dict(odom, source_sample_id=1120, received_ms=1120,
+        motion_pose=current, obstacle_pose=current,
+        velocity_history=(*odom["velocity_history"], (1120, 1120, stopped))), receipt
+    registered = tuple((f, r + left_shift) for f, r in route)
+    assert (registered[-1][1] > 0.) == bool(left_shift)
+    predict = Mock(wraps=motion.predict_motion)
+    evaluate = Mock(wraps=motion.evaluate_motion)
+    monkeypatch.setattr(motion, "predict_motion", predict)
+    monkeypatch.setattr(motion, "evaluate_motion", evaluate)
+    assert card._stage_command(message, card._output_epoch)
+    assert predict.call_count == 1 and 1 <= evaluate.call_count <= 2
+    if left_shift:
+        assert not any(any(sent["values"]) for sent in packets)
+        assert card._wire_dwa_origin is None
+        assert card._dwa_publication["reason"] == "insufficient_progress"
+    else:
+        sent, = packets
+        assert sent["values"] == message["values"] == [0., 0., 0., 0., 0., accepted.command[2]]
+        proof = card._wire_forward_check
+        assert proof.sweep_evidence.values == tuple(sent["values"])
+        assert proof.motion_guard.trace.command == accepted.command
+        assert dwa.recovery_progress(registered, proof.motion_guard.trace, guard.footprint.half_width) is not None
+        assert sent["stamp_ms"] + sent["ttl_ms"] <= guard.deadline_ms
