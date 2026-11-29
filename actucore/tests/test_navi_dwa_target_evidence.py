@@ -1495,6 +1495,53 @@ def test_straight_handoff_from_committed_detour_uses_forward_clearance(monkeypat
         assert card._staged_forward_check[1].straight_handoff is original
 
 
+@pytest.mark.parametrize("use_lateral", [False, True], ids=["differential", "lateral"])
+@pytest.mark.parametrize("side", [-1, 1], ids=["left", "right"])
+@pytest.mark.parametrize("blocked", [True, False], ids=["in-sweep", "outside-sweep"])
+def test_straight_handoff_with_one_retained_obstacle(monkeypatch, use_lateral, side, blocked):
+    from dataclasses import replace
+
+    import numpy as np
+    from plugins.navi import local_path
+
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    config, state = card._config, card._state
+    config.use_lateral = use_lateral
+    config.use_obstacle_history = False
+    assert card._stage_command(card.next_command(), card._output_epoch)
+
+    # The original blocker has passed behind the chassis. A different cell
+    # remains just outside the front camera's field of view.
+    work = card._scheduled_command
+    route = replace(state.committed_route, blocker_exit=((-.30, -.40), (-.30, .40)))
+    state.committed_route = route
+    work.dwa_origin = replace(work.dwa_origin, acceptance=route)
+    scan = state.active_scan
+    offset = .15 if blocked else .45
+    cell = np.isclose(local_path.FORWARD, .10) & np.isclose(local_path.RIGHT, side * offset)
+    pose = scan._footprint_origin(scan._near_pose(None), config.local_geometry)
+    scan.near_obstacles.remember(pose, cell)
+
+    advance_snapshot(snapshot, clock, 1100, vx=0.)
+    objects, depth, odom, _ = snapshot[0]
+    depth["map"].fill(5.)
+    snapshot[0] = acquired_scene(dict(objects, timestamp=1.1), depth, odom, 1100)
+    message = card.next_command()
+    count = len(packets)
+    card._stage_command(message, card._output_epoch)
+
+    assert scan.near_squares is not None and len(scan.near_squares.centers)
+    if blocked:
+        assert not state.dwa_trace.get("straight_handoff")
+        assert len(packets) == count + 1 and packets[-1]["values"] == [0.] * 6
+        assert state.committed_route is route
+    else:
+        assert state.dwa_trace.get("straight_handoff")
+        assert len(packets) == count + 1
+        assert packets[-1]["values"][0] > 0. and packets[-1]["values"][1:] == [0.] * 5
+        assert state.committed_route is None
+
+
 def test_detour_only_locks_an_inbound_first_half():
     from plugins.navi import dwa, local_path, policy
     from test_navi_dwa_integration import observation_case

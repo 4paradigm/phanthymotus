@@ -4598,6 +4598,21 @@ def _use_dwa(state, proposal, side):
     return (*proposal.command, AVOIDING, "局部规划：DWA沿已验证绕行轨迹运动")
 
 
+def direct_stopping_sweep(config, geometry, measured, previous, command, admission, *, occupied, remembered):
+    """Check a direct packet through its delivery, watchdog and complete brake tail."""
+    mode = "camera_approx" if geometry.camera_approx else "body"
+    footprint = motion_model.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
+                                           config.clearance_margin_m, mode)
+    trace = motion_model.predict_motion(measured, previous, command,
+                                        hold_s=admission + (config.watchdog_ms + 50) / 1000,
+                                        latency_s=admission, geometry=geometry, mode=mode,
+                                        acceleration=config.motion_acceleration, braking=config.motion_braking)
+    result = motion_model.evaluate_motion(trace, footprint=footprint, occupied=occupied, remembered=remembered,
+                                          supported_region=local_path.SUPPORTED_REGION, original_goal=None,
+                                          stop_distance_m=0.)
+    return trace, footprint, result
+
+
 def _straight_handoff(depth, config, state, route, approach_speed):
     track = state.tracker.track
     if (track is None or not track.observed or not track.navigation_range_known
@@ -4615,11 +4630,35 @@ def _straight_handoff(depth, config, state, route, approach_speed):
     cap = straight_handoff_speed(depth, config, distance, state.active_scan.motion, state.commanded,
                                  near_hits=state.active_scan.near_hits)
     vx = min(approach_speed, limit, cap)
-    if vx > 0. and vx >= floor:
-        state.dwa_trace["straight_handoff"] = distance
-        reason = "沿目标方向直行" if route is None else "绕行结束，沿目标方向直行"
-        return vx, 0., 0., APPROACHING, reason
-    return None
+    if vx <= 0. or vx < floor:
+        return None
+    scan = state.active_scan
+    if scan.near_squares is not None or scan.near_hits is not None or scan.historical_layers:
+        # A single cell can leave the front camera before the body passes it.
+        # Register retained squares at the chassis pose before yielding the detour.
+        geometry = config.scan_geometry or config.local_geometry
+        now = depth.get("control_ms") or scan.control_ms or observation_ms(depth)
+        sources = dwa_scene_sources(scan, now, state.dwa_odom)
+        current = dwa_grid_pose(sources, geometry, now, state.dwa_odom)
+        reference = dwa_pose_reference(sources, state.dwa_odom)
+        command = motion_model.packet_command((vx, 0., 0.), state.commanded, config.command_step)
+        rates = scan.motion, state.commanded, command
+
+        def register(stamp, *, grid_pose):
+            pose = grid_pose or dwa_grid_pose(sources, geometry, stamp, state.dwa_odom)
+            return dwa_registration(pose, current, stamp, now, geometry, rates, reference=reference)
+
+        try:
+            remembered = dwa_remembered(sources, register)
+        except DwaFrameMismatch:
+            return None
+        _, _, checked = direct_stopping_sweep(config, geometry, *rates, state.dwa_admission_ms / 1000,
+                                              occupied=(), remembered=remembered)
+        if not checked.accepted:
+            return None
+    state.dwa_trace["straight_handoff"] = distance
+    reason = "沿目标方向直行" if route is None else "绕行结束，沿目标方向直行"
+    return vx, 0., 0., APPROACHING, reason
 
 
 def _detour_still_locked(route, remaining, distance, bearing):

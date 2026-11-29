@@ -473,6 +473,7 @@ class _ScheduledCommand:
     checking: bool = False
     checking_new_target: bool = False
     retry_after_rejection: bool = False
+    pursuit_retry_option: int = 0  # ordering hint only; the next timer tick rechecks the live scene
     predicted_depth_ms: int | None = None
     pending_pair: _PendingPair | None = None
 
@@ -2991,9 +2992,8 @@ class NaviPlugin:
             return None
         acceptance = decision.dwa_acceptance
         motion_guard = acceptance.motion_guard if acceptance is not None else None
-        squares = None if straight_distance else scan.near_squares
-        remembered = (None if straight_distance else
-                      scan.historical_hits if squares is not None else scan.remembered_hits)
+        squares = scan.near_squares
+        remembered = scan.historical_hits if squares is not None else scan.remembered_hits
         if (not straight_distance and remembered is None and squares is None
                 and (scan.obstacles.has_occupied or scan.near_obstacles.has_occupied)):
             if motion_guard is None or scan.obstacles.has_occupied:
@@ -4350,18 +4350,10 @@ class NaviPlugin:
                     remembered = policy_mod.dwa_remembered(sources, registration)
             except policy_mod.DwaFrameMismatch:
                 return None
-            mode = "camera_approx" if geometry.camera_approx else "body"
-            footprint = motion.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
-                                            config.clearance_margin_m, mode)
             admission = min(self._ttl_ms, deadline - now_ms) / 1000
-            trace = motion.predict_motion(measured, previous, command,
-                                          hold_s=admission + (config.watchdog_ms + 50) / 1000,
-                                          latency_s=admission, geometry=geometry, mode=mode,
-                                          acceleration=config.motion_acceleration, braking=config.motion_braking)
-            result = motion.evaluate_motion(
-                trace, footprint=footprint, remembered=remembered,
-                occupied=layers + policy_mod.dwa_front_flank_guard(depth, config, geometry, now_ms),
-                supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.)
+            trace, footprint, result = policy_mod.direct_stopping_sweep(
+                config, geometry, measured, previous, command, admission, remembered=remembered,
+                occupied=layers + policy_mod.dwa_front_flank_guard(depth, config, geometry, now_ms))
             clear = result.accepted
             if clear:
                 physical = self._physical_wire_check(check, (objects, depth, odom, receipt), now_ms, deadline,
@@ -6332,7 +6324,8 @@ class NaviPlugin:
         return None
 
     def _check_route_control(self, origin, check, max_age, now_ms, snapshot, scan, diagnostics, *,
-                             renew, packet_deadline_ms, target_refresh=False, cover_slower_feedback=False, single_packet=False):
+                             renew, packet_deadline_ms, target_refresh=False, cover_slower_feedback=False,
+                             single_packet=False, retry_option=0):
         odom = snapshot[2] or {}
         original = check.planning_guard
         current = policy_mod.dwa_grid_pose(scan, check.geometry, now_ms, odom)
@@ -6374,7 +6367,8 @@ class NaviPlugin:
         previous = self._wire_twist or original.previous
         best = None
         best_cost = math.inf
-        swept_into_obstacle = skip_turn_samples = False
+        swept_into_obstacle = bool(retry_option)
+        skip_turn_samples = False
         keep_detour = self._state.committed_route is origin.acceptance
         (forward_floor, _), (lateral_floor, _) = policy_mod._local_velocity_limits(cfg, 1.)
         if origin.acceptance.route_recovery or origin.acceptance.preserve_clearance_command:
@@ -6406,13 +6400,19 @@ class NaviPlugin:
         can_crawl = ((cfg.use_lateral and cfg.floor_wz_moving > 0.)
                      or (not cfg.use_lateral and check.geometry.camera_approx))
         crawl = can_crawl and forward_floor <= nominal * dwa.ROUTE_CRAWL_SCALE
-        for steering, scale in dwa.pursuit_options(yaw_limit,
-                                                  fallback_scales=(dwa.ROUTE_CRAWL_SCALE,) if crawl else ()):
+        options = dwa.pursuit_options(yaw_limit, fallback_scales=(dwa.ROUTE_CRAWL_SCALE,) if crawl else ())
+        if single_packet:
+            # Check the held heading at the same speed before slowing. Each
+            # timer tick proves only one packet, within the existing lease.
+            options = sorted(options, key=lambda option: -option[1])
+        for index, (steering, scale) in enumerate(options):
+            if index < retry_option:
+                continue
             if scale == dwa.ROUTE_CRAWL_SCALE and (best is not None or not swept_into_obstacle):
                 break
             hold_heading = steering != yaw_limit
             if hold_heading and not (try_sidestep or (best is None and swept_into_obstacle)):
-                break
+                continue
             if skip_turn_samples and not hold_heading:
                 continue
             tracked = dwa.track_route(
@@ -6443,7 +6443,11 @@ class NaviPlugin:
                 cover_slower_feedback=(cover_slower_feedback or target_refresh or self._goal_beyond_local_grid(origin)),
                 target_refresh=target_refresh, keep_detour=keep_detour)
             values = diagnostics.pop("visual_command", candidate)
+            contact = diagnostics.get("reason") in ("footprint_collision", "remembered_obstacle")
             if single_packet:
+                if (checked is not None and not checked[2] and contact
+                        and (candidate[5] or previous[2] or retry_option) and index + 1 < len(options)):
+                    diagnostics["next_pursuit_option"] = index + 1
                 return checked, values
             if checked is not None and checked[2]:
                 guard = checked[3].motion_guard
@@ -6466,9 +6470,10 @@ class NaviPlugin:
                     skip_turn_samples = True
             else:
                 reason = diagnostics.get("reason")
-                swept_into_obstacle |= bool(reason == "footprint_collision" and (wz or previous[2]))
+                swept_into_obstacle |= bool(contact and (wz or previous[2]))
                 if (checked is None or reason not in
-                        ("insufficient_room", "outside_grid", "footprint_collision", "occluded_prefix", "target_standoff")
+                        ("insufficient_room", "outside_grid", "footprint_collision", "remembered_obstacle",
+                         "occluded_prefix", "target_standoff")
                         or (not (wz or previous[2] or try_sidestep) and not hold_heading
                             and reason not in ("insufficient_room", "target_standoff"))):
                     break
@@ -6561,7 +6566,8 @@ class NaviPlugin:
             if (fresh_feedback or target_refresh) and not fixed_arc:
                 checked, values = self._check_route_control(
                     origin, check, max_age, now_ms, snapshot, scan, diagnostics, renew=True,
-                    packet_deadline_ms=cutoff, target_refresh=target_refresh, single_packet=True)
+                    packet_deadline_ms=cutoff, target_refresh=target_refresh, single_packet=True,
+                    retry_option=work.pursuit_retry_option)
             else:
                 # A new obstacle/target can veto the outstanding wire command even
                 # if the driver has repeated its most recent speed measurement.
@@ -6612,6 +6618,8 @@ class NaviPlugin:
                     or self._last_wire_seq != wire_seq or not self._continuing_dwa_output(origin)):
                 return
             now_ms = int(time.time() * 1000)
+            if fresh_feedback or target_refresh:
+                work.pursuit_retry_option = 0
             if checked is None or not checked[2]:
                 reason = diagnostics.get("reason", "postcheck_veto")
                 if checked is None and diagnostics.get("reason") != "target_standoff":
@@ -6641,7 +6649,10 @@ class NaviPlugin:
                     owner = self._publication_owner()
                     with self._output_lock.preparing():
                         incumbent_reason = self._wire_sweep_reason(work, snapshot, now_ms)
-                    if owner != self._publication_owner() or incumbent_reason is None:
+                    if owner != self._publication_owner():
+                        return
+                    if incumbent_reason is None:
+                        work.pursuit_retry_option = diagnostics.get("next_pursuit_option", 0)
                         return
                     reason = incumbent_reason
                 if reason in _DISCARD_WITHOUT_STOP:
@@ -7751,6 +7762,7 @@ class NaviPlugin:
                 if repeat_feedback is not None:
                     work.predicted_depth_ms = None
                     work.expiry_stop_reason = None
+                work.pursuit_retry_option = 0
                 work.retry_after_rejection = False
                 work.expires_ms = write_ms + watchdog
                 work.expires_at = write_tick + watchdog / 1000

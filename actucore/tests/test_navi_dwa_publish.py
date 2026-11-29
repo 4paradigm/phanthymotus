@@ -2938,6 +2938,61 @@ def test_visual_probe_rechecks_new_depth_when_detection_has_only_a_bearing(monke
     assert packets[-1]["values"] == message["values"] and message["values"][0] > 0.
 
 
+@pytest.mark.parametrize("next_scene", ["clear", "remembered-contact", "new-depth-contact"])
+@pytest.mark.parametrize("side", [-1, 1], ids=["left", "right"])
+def test_renewal_checks_alternatives_after_remembered_arc_contact(monkeypatch, side, next_scene):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    card._config.use_obstacle_history = False
+    card._descriptor["rate"]["watchdog_ms"] = card._config.watchdog_ms
+    assert card._stage_command(card.next_command(), card._output_epoch)
+    work = card._scheduled_command
+    check = work.forward_check
+    route = ((0., 0.), (.4, side * .27), (1.2, side * .4))
+    accepted = replace(work.dwa_origin.acceptance, route_points=route, passage_exit=None, blocker_exit=None)
+    work.dwa_origin = replace(work.dwa_origin, acceptance=accepted)
+    card._state.committed_route = card._state.published_dwa_route = accepted
+    scan = card._state.active_scan
+    flank = [.15, side * .35]
+    squares = local_path.ObstacleSquares(np.array([flank]), 0.)
+    scan.near_projection = NearProjection(None, squares, check.motion_guard.pose, 1000)
+
+    attempts = []
+    recheck = card._recheck_dwa_motion
+
+    def record(proof, values, *args, **kwargs):
+        result = recheck(proof, values, *args, **kwargs)
+        attempts.append((tuple(values), kwargs["diagnostics"].get("reason")))
+        return result
+
+    monkeypatch.setattr(card, "_recheck_dwa_motion", record)
+    cutoff = min(work.expires_ms, work.repeat_until[0])
+    advance_snapshot(snapshot, clock, 1100, record_speed=True)
+    card._dispatch_command()
+    assert len(attempts) == 1 and attempts[0][0][5] and attempts[0][1] == "remembered_obstacle"
+    assert len(packets) == 1 and card._scheduled_command is work
+    assert cutoff == min(work.expires_ms, work.repeat_until[0])
+
+    if next_scene == "remembered-contact":
+        squares = local_path.ObstacleSquares(np.array([flank, [.15, -side * .15]]), 0.)
+        scan.near_projection = NearProjection(None, squares, check.motion_guard.pose, 1000)
+    advance_snapshot(snapshot, clock, 1200, obstacle=next_scene == "new-depth-contact", record_speed=True)
+    card._dispatch_command()
+    assert len(attempts) == 2 and attempts[-1][0][5] == 0.
+    assert len(packets) == 2 and packets[-1]["stamp_ms"] == 1200, attempts
+    if next_scene == "clear":
+        assert packets[-1]["values"][0] > 0. and packets[-1]["values"][1:] == [0.] * 5
+        assert tuple(packets[-1]["values"]) == attempts[-1][0]
+        proof = card._wire_forward_check.motion_guard
+        assert proof.check.accepted and proof.trace.stopped
+        assert proof.trace.command == (packets[-1]["values"][0], 0., 0.)
+        assert card._scheduled_command is work
+        assert 1200 < 1200 + packets[-1]["ttl_ms"] <= cutoff
+    else:
+        assert attempts[-1][1] in ("remembered_obstacle", "footprint_collision")
+        assert packets[-1]["values"] == [0.] * 6
+        assert card._scheduled_command is None
+
+
 @pytest.mark.parametrize("latest", [
     "target_update", "target_lost", "blocked", "depth_update", "unswept_obstacle", "unswept_obstacle_near_goal",
 ])
