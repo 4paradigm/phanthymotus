@@ -53,6 +53,7 @@ import numpy as np
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
+from ..control_stream.message import STATE_EVIDENCE_SCHEMA, validate_state_evidence
 from . import timing as timing_mod
 from . import dwa
 from . import camera as camera_mod
@@ -340,6 +341,14 @@ class _TargetCaptureDependency:
                    detector_ns, registrations)
 
 
+@dataclass
+class _DetectorOrder:
+    """Ingress tickets for one binding generation, protected by the observation lock."""
+
+    next_ticket: int = 0
+    turn: int = 0
+
+
 class _OutputLock:
     """Reentrant wire ownership. Expensive preparation temporarily yields all nested holds."""
 
@@ -430,6 +439,9 @@ class _ForwardCheck:
     prior_range_revisions: tuple = ()
     admission_deadline_at: float = math.inf
     prior_range_deadline_ms: int | None = None
+    range_pair: object = field(default=None, repr=False)
+    coast_deadline_ms: int | None = None
+    range_grid_point: tuple | None = None
     direct_sweep: _ForwardCheck | None = field(default=None, repr=False)
 
     def matches_target_receipt(self, receipt_ms):
@@ -578,6 +590,7 @@ def _policy_config(settings: dict) -> policy_mod.Config:
         if (k in policy_mod.Config.__dataclass_fields__
             and not (k in ("motion_acceleration", "motion_braking") and v is None)
             and k not in ("stop_tolerance_m", "lateral_step", "response_sources",
+                          "state_evidence_schema",
                           "command_slew", "command_step", "_clearance_margin_override_m",
                           "body_extents", "body_half_length", "footprint_source", "body_sources", "rotation_center"))
     })
@@ -687,6 +700,8 @@ class NaviPlugin:
         # executor threads and read by the timer thread, and sharing would put
         # a publish behind the decode of a depth frame.
         self._obs_lock = threading.RLock()
+        self._detector_ready = threading.Condition(self._obs_lock)
+        self._detector_order = _DetectorOrder()
         self._input_epoch = 0
         self._pair_source = None
         self._target_capture_dependencies = WeakKeyDictionary()
@@ -697,6 +712,7 @@ class NaviPlugin:
         self._pair_input_diagnostics = deque(maxlen=128)
         self._target_mount_required = False
         self._pair_projection_distortion = ()
+        self._pair_compensation_mapped = False
         self._pair_clock_mapped = False
         self._target_observation = None
         self._projection_attempt = None
@@ -706,8 +722,7 @@ class NaviPlugin:
         self._pending_detections = {}
         # Retain the configured time window at sensor cadence. A separate byte
         # budget bounds decoded images without silently reducing that window to eight frames.
-        self._depth_history = timing_mod.DepthHistory(retain_ms=max(1, min(self._config.max_obs_age_ms,
-            int(self._cfg.get("target_history_ms", self._config.max_obs_age_ms)))),
+        self._depth_history = timing_mod.DepthHistory(retain_ms=max(1, int(self._cfg.get("target_history_ms", MAP_AGE_MS))),
             max_frames=(max(1, min(32, int(self._cfg["target_history_frames"])))
                         if self._cfg.get("target_history_frames") is not None else None),
             max_bytes=max(1, int(self._cfg.get("target_history_bytes", 64 * 1024**2))))
@@ -748,6 +763,10 @@ class NaviPlugin:
         self._depth_high_ns = None
         self._depth_source_ns = None
         self._depth_vendor = {}
+        self._depth_inflight = set()
+        self._compensation_revisions = {}
+        self._pair_compensation_revision = None
+        self._next_compensation_revision = 0
         self._lateral_depth_reference = None
         self._lateral_pose_bias = 0.
         self._mounts = {}
@@ -759,6 +778,7 @@ class NaviPlugin:
         self._velocity_timeline = None
         self._motion_revision = 0
         self._retired_pose_frames = deque(maxlen=32)
+        self._pose_segment_start_ns = 0
         self._retired_speed_epochs = deque(maxlen=32)
         self._velocity_history = deque(maxlen=32)
         self._received_speed_samples = deque(maxlen=2)
@@ -1057,6 +1077,7 @@ class NaviPlugin:
 
         with self._obs_lock:
             self._input_epoch += 1
+            self._reset_detector_order()
             self._superseded_pair_revisions.update(self._target_capture_dependencies)
             self._target_capture_dependencies.clear()
             self._pair_source = None
@@ -1094,6 +1115,7 @@ class NaviPlugin:
             self._odom_source_ms = None
             self._reset_velocity_timeline()
             self._retired_pose_frames.clear()
+            self._pose_segment_start_ns = 0
             self._retired_speed_epochs.clear()
             self._received_speed_samples.clear()
             self._motion_pose = None
@@ -1306,6 +1328,8 @@ class NaviPlugin:
                     and math.isfinite(value) for value in distortion) else None)
             self._pair_clock_mapped = (source is not None and any(camera_mod.source_capture_clock(v) for v in vendors)
                                        and all(v.get("timestamp_source") != "driver_receive" for v in vendors))
+            self._pair_compensation_mapped = self._pair_clock_mapped and all(
+                camera_mod.source_capture_clock(v) for v in vendors)
             if source is not None and not self._pair_clock_mapped and not self._target_mount_required:
                 self._camera_notes.append("相机未声明映射到主机的采集时钟，目标测距按检测与深度中较早的接收时间过期")
             self._pair_skew_ns = (min(self._depth_history.retain_ns, max(0, int(
@@ -2200,7 +2224,7 @@ class NaviPlugin:
 
     def _target_capture_changed(self, capture):
         for ns, original_pose, original_mount, original_valid in capture.registrations:
-            mounted = self._mounts.get(ns)
+            mounted = self._projection_mount(ns)
             if (self._capture_pose_at(ns) != original_pose or mounted is None
                     or local_path.array_revision(mounted[0]) != original_mount or mounted[1] != original_valid):
                 return True
@@ -2223,10 +2247,17 @@ class NaviPlugin:
         pair = self._target_observation
         return pair if pair is not None and pair.revision not in self._superseded_pair_revisions else None
 
+    def _reset_detector_order(self):
+        with self._detector_ready:
+            self._detector_order = _DetectorOrder()
+            self._detector_ready.notify_all()
+
     def _reset_pair_source(self, source):
         self._superseded_pair_revisions.update(self._target_capture_dependencies)
         self._target_capture_dependencies.clear()
         self._pair_generation += 1
+        self._reset_detector_order()
+        self._depth_inflight.clear()
         self._pair_source = (self._pair_generation, *source) if source else None
         self._paired_depth_high_ns = 0
         self._detector_high_ns = None
@@ -2265,15 +2296,24 @@ class NaviPlugin:
 
     def _expire_target_inputs(self, now):
         self._depth_history.expire(now)
+        retain_ms = self._depth_history.retain_ns // 10**6
+        if not self._compensation_enabled():
+            retain_ms = min(retain_ms, self._config.max_obs_age_ms)
         for stamp, (_, receipt) in tuple(self._pending_detections.items()):
-            if now - receipt >= min(self._config.max_obs_age_ms, self._depth_history.retain_ns // 10**6):
+            if now - receipt >= retain_ms:
                 del self._pending_detections[stamp]
+
+    def _projection_mount(self, ns):
+        if self._target_mount_required:
+            return self._mounts.get(ns)
+        geometry = self._config.scan_geometry or self._config.local_geometry
+        return (geometry.base_from_optical, None) if geometry is not None else None
 
     def _project_target_crops(self, objects, later, sample):
         """Use actual body/mount captures to carry detector crops into native depth."""
         geometry = self._config.scan_geometry or self._config.local_geometry
         depth_ns = sample["source_stamp_ns"]
-        depth_pose, depth_mount = self._capture_pose_at(depth_ns), self._mounts.get(depth_ns)
+        depth_pose, depth_mount = self._capture_pose_at(depth_ns), self._projection_mount(depth_ns)
         if (not self._pair_clock_mapped or geometry is None or geometry.horizontal is None
                 or geometry.vertical is None or depth_pose is None or depth_mount is None):
             return (), (), ()
@@ -2289,7 +2329,7 @@ class NaviPlugin:
         frames = objects, *later
         for frame in frames:
             stamp = frame.get("source_stamp_ns")
-            pose, mount = self._capture_pose_at(stamp), self._mounts.get(stamp)
+            pose, mount = self._capture_pose_at(stamp), self._projection_mount(stamp)
             if pose is None or mount is None or pose.frame != depth_pose.frame:
                 return (), (), ()
             transform = depth_mod.capture_transform_for(geometry.mounted(mount[0]), pose, stamp)
@@ -2315,7 +2355,8 @@ class NaviPlugin:
         pending = self._pending_detections
         if self._pair_source is None or ns not in pending:
             return
-        current, receipt = pending[ns]
+        current, current_receipt = pending[ns]
+        receipt = current_receipt
         if current is not self._objects:
             return
         sample = (None if rebuild else self._depth_history.match(self._pair_source, ns,
@@ -2348,20 +2389,28 @@ class NaviPlugin:
                 # detector bracket or give its metric pixels a younger age.
                 return
             objects, receipt = pending[ns]
-            if self._detector_high_ns - ns >= min(self._depth_history.retain_ns, self._config.depth_age_limit_ms * 10**6):
+            skew_limit = self._depth_history.retain_ns
+            compensate = self._compensation_enabled() and self._pair_compensation_mapped
+            if not compensate:
+                skew_limit = min(skew_limit, self._config.depth_age_limit_ms * 10**6)
+            if self._detector_high_ns - ns >= skew_limit:
                 return
             later = tuple(frame for stamp, (frame, _) in sorted(pending.items()) if stamp > ns)
-            if self._target_mount_required:
+            if self._target_mount_required or (self._compensation_enabled() and self._pair_compensation_mapped):
                 indices, crops, registrations = self._project_target_crops(objects, later, sample)
-            else:
+            if not self._target_mount_required and not registrations:
                 indices = corroborated_crops(objects, later, sample["map"].shape, self._config.sustain_confidence)
             if not any(index is not None for index in indices):
                 return
+        elif (ns != sample["source_stamp_ns"] and self._compensation_enabled() and self._pair_compensation_mapped):
+            _, crops, registrations = self._project_target_crops(objects, (), sample)
         age_limit = min(self._config.max_obs_age_ms, self._config.depth_age_limit_ms)
         depth_ns = sample["source_stamp_ns"]
         capture_ms = min(ns, depth_ns) // 10**6 if self._pair_clock_mapped else None
-        if (not 0 <= now-receipt < age_limit or not 0 <= now-sample["frame_id"] < age_limit
-                or (capture_ms is not None and not 0 <= now-capture_ms < age_limit)
+        live_receipt = current_receipt if registrations and self._compensation_enabled() else receipt
+        if (not 0 <= now-live_receipt < age_limit or not 0 <= now-sample["frame_id"] < age_limit
+                or (capture_ms is not None and (capture_ms > now or
+                    (not self._compensation_enabled() and now - capture_ms >= age_limit)))
                 or (objects.get("source_frame_id") and sample.get("source_frame_id")
                     and objects["source_frame_id"] != sample["source_frame_id"])):
             return
@@ -2397,12 +2446,39 @@ class NaviPlugin:
         self._join_target(self._detector_high_ns, int(time.time() * 1000))
 
     def _on_string(self, role, message, *, epoch=None):
-        generation = self._pair_generation
+        # The identity is inside the JSON. Assign arrival order before
+        # parallel parsing so a fast duplicate cannot replace the original.
         received = int(time.time() * 1000)
+        with self._detector_ready if role == "objects" else nullcontext():
+            generation = self._pair_generation
+            if epoch is None:
+                epoch = self._input_epoch
+            if role == "objects":
+                if epoch != self._input_epoch:
+                    return
+                owner = self._detector_order
+                ticket = owner.next_ticket
+                owner.next_ticket += 1
         try:
             payload = json.loads(message.data)
         except Exception:                                     # noqa: BLE001
-            return          # one bad frame must not take the stream down
+            payload = None
+        if role != "objects":
+            self._apply_string(role, payload, epoch, generation, received)
+            return
+        with self._detector_ready:
+            self._detector_ready.wait_for(lambda: owner is not self._detector_order or ticket == owner.turn)
+            if owner is not self._detector_order:
+                return
+        try:
+            self._apply_string(role, payload, epoch, generation, received)
+        finally:
+            with self._detector_ready:
+                if owner is self._detector_order:
+                    owner.turn += 1
+                    self._detector_ready.notify_all()
+
+    def _apply_string(self, role, payload, epoch, generation, received):
         if not isinstance(payload, dict):
             return
         now = int(time.time() * 1000)
@@ -2445,7 +2521,10 @@ class NaviPlugin:
                     self._mounts[stamp] = camera_mod.capture_mount(self._depth_vendor, payload)
                     # Capture metadata must outlive each still-valid depth and
                     # detector frame, independently of the feedback sample rate.
-                    cutoff = (now - max(self._config.max_obs_age_ms, self._config.depth_age_limit_ms)) * 10**6
+                    retain_ms = max(self._config.max_obs_age_ms, self._config.depth_age_limit_ms)
+                    if self._compensation_enabled():
+                        retain_ms = max(retain_ms, self._depth_history.retain_ns // 10**6)
+                    cutoff = (now - retain_ms) * 10**6
                     for old in tuple(self._mounts):
                         if old < cutoff:
                             del self._mounts[old]
@@ -2475,6 +2554,7 @@ class NaviPlugin:
             return False
         if history and pose.frame != history[-1][1].frame:
             self._retired_pose_frames.append(history[-1][1].frame)
+            self._pose_segment_start_ns = ns
             history.clear()
             self._motion_revision += 1
         if history and ns <= history[-1][0]:
@@ -2487,6 +2567,7 @@ class NaviPlugin:
                 if old[0] == ns:
                     if old != sample:
                         self._motion_revision += 1
+                        self._pose_segment_start_ns = max(self._pose_segment_start_ns, ns + 1)
                         history.clear()
                     return False
                 if old[0] > ns:
@@ -2557,14 +2638,17 @@ class NaviPlugin:
             if epoch in self._retired_speed_epochs:
                 return
             if timeline is not None and epoch != timeline.epoch:
+                self._pose_segment_start_ns = received * 10**6
                 self._retired_speed_epochs.append(timeline.epoch)
                 self._reset_velocity_timeline()
                 self._obstacle_poses.clear()
                 self._motion_pose = self._pose_feedback = None
                 timeline = None
         sample = odom_mod.measured_obstacle_pose(payload, self._depth_vendor)
-        if sample is None and payload.get("pose") is not None and self._obstacle_poses:
+        if payload.get("valid") is False or (sample is None and payload.get("pose") is not None and self._obstacle_poses):
+            self._pose_segment_start_ns = now * 10**6
             self._obstacle_poses.clear()
+            self._motion_pose = self._pose_feedback = None
             self._motion_revision += 1
         self._record_absolute_pose(sample, now)
         if timing.get("stamp_source") == "robot":
@@ -2712,8 +2796,9 @@ class NaviPlugin:
                 return geometry, None
         elif self._binding.get("body_mount") or geometry is not self._config.scan_geometry:
             return geometry, None
-        if (not camera_mod.source_capture_clock(self._depth_vendor)
-                or not 0 <= received_ms-source//10**6 <= self._config.depth_age_limit_ms):
+        if (not camera_mod.source_capture_clock(self._depth_vendor) or source // 10**6 > received_ms
+                or self._depth_vendor.get("timestamp_source") == "driver_receive"
+                or (not self._compensation_enabled() and received_ms - source // 10**6 > self._config.depth_age_limit_ms)):
             return geometry, None
         return geometry, self._capture_pose_at(source)
 
@@ -2868,23 +2953,43 @@ class NaviPlugin:
             self._lateral_pose_bias = bias if .015 <= abs(bias) <= policy_mod.STILL_LINEAR else 0.
 
     def _set_depth_map(self, depth, *, capture_ms=None, source_stamp_ns=None, source_frame=None,
-                       received_ms=None, epoch=None, generation=None):
-        received_ms = int(time.time() * 1000) if received_ms is None else received_ms
-        horizontal = self._config.depth_intrinsics
-        vertical = self._depth_vertical
+                       received_ms=None, epoch=None, generation=None, encoded=False):
         source = source_stamp_ns if type(source_stamp_ns) is int and source_stamp_ns > 0 else (
             capture_ms * 10**6 if type(capture_ms) is int and capture_ms > 0 else None)
-        config = self._config
         with self._obs_lock:
-            before = self._depth_projection
+            received_ms = int(time.time() * 1000) if received_ms is None else received_ms
             if epoch is None:
                 epoch = self._input_epoch
             if (epoch != self._input_epoch or (generation is not None and generation != self._pair_generation)
-                    or not self._accept_source("depth", source, int(time.time() * 1000))):
+                    or not self._accept_source("depth", source, received_ms)):
                 return
             source_generation = self._pair_generation
+            owner = (epoch, source_generation, source)
+            if source:
+                if (owner in self._depth_inflight or source == self._depth_source_ns or
+                        self._depth_history.match(self._pair_source, source, max_delta_ns=0) is not None):
+                    return
+                self._depth_inflight.add(owner)
+            before = self._depth_projection
             self._pair_input_diagnostics.append(dict(role="depth", source_key=self._pair_source,
                                                       source_stamp_ns=source, receipt_ms=received_ms))
+        try:
+            if encoded:
+                try:
+                    depth = depth_mod.decode(bytes(depth))
+                except depth_mod.DepthError as error:
+                    with self._lock:
+                        self._last_error = f"深度图解码失败：{error}"
+                    return
+            self._install_depth_map(depth, before, source, source_frame, received_ms, epoch, source_generation)
+        finally:
+            if source:
+                with self._obs_lock:
+                    self._depth_inflight.discard(owner)
+
+    def _install_depth_map(self, depth, before, source, source_frame, received_ms, epoch, source_generation):
+        config = self._config
+        horizontal, vertical = config.depth_intrinsics, self._depth_vertical
         depth = timing_mod.freeze(depth)
         while True:
             with self._obs_lock:
@@ -2954,25 +3059,15 @@ class NaviPlugin:
             self._refresh_paired_surface()
 
     def _on_depth_map(self, message, *, epoch=None):
-        with self._obs_lock:
-            epoch = self._input_epoch if epoch is None else epoch
-            generation = self._pair_generation
-        received_ms = int(time.time() * 1000)
-        data = bytes(getattr(message, "data", b"") or b"")
-        if not data:
+        data = getattr(message, "data", None)
+        if data is None or not len(data):
             return
-        try:
-            depth = depth_mod.decode(data)
-        except depth_mod.DepthError as error:
-            with self._lock:
-                self._last_error = f"深度图解码失败：{error}"
-            return
-        stamp = getattr(getattr(message, "header", None), "stamp", None)
+        header = getattr(message, "header", None)
+        stamp = getattr(header, "stamp", None)
         sec, nano = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
         ns = sec * 10**9 + nano if type(sec) is int and sec >= 0 and type(nano) is int and 0 <= nano < 10**9 else None
-        self._set_depth_map(depth, capture_ms=ns // 10**6 if ns else None, source_stamp_ns=ns,
-                            source_frame=getattr(getattr(message, "header", None), "frame_id", None),
-                            received_ms=received_ms, epoch=epoch, generation=generation)
+        self._set_depth_map(data, source_stamp_ns=ns, source_frame=getattr(header, "frame_id", None),
+                            epoch=epoch, encoded=True)
 
     def _open_publisher(self):
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -3020,6 +3115,105 @@ class NaviPlugin:
             return self._depth_source_ns // 10**6
         return self._depth_ms
 
+    def _compensation_enabled(self):
+        return self._config.state_evidence_schema == STATE_EVIDENCE_SCHEMA
+
+    def _compensated_capture(self, ns, receipt, now, *, ground=None):
+        """Build a bounded registration candidate under the observation lock."""
+        vendor = self._depth_vendor
+        if (not self._compensation_enabled() or not ns or not receipt
+                or not camera_mod.source_capture_clock(vendor) or vendor.get("timestamp_source") == "driver_receive"
+                or ns < self._pose_segment_start_ns or ns // 10**6 > receipt
+                or not 0 <= now - receipt < self._config.depth_age_limit_ms):
+            return None
+        if self._pair_source is not None and self._depth_history.match(self._pair_source, ns, max_delta_ns=0) is None:
+            return None
+        mount = self._mounts.get(ns)
+        if ((self._binding.get("body_mount") or self._target_mount_required)
+                and (mount is None or not mount[1])):
+            return None
+        odom_receipt = self._odom_received_ms
+        feedback_age = min(self._config.max_feedback_gap_ms, self._odom_max_age_ms)
+        if not odom_receipt or not 0 <= now - odom_receipt < feedback_age:
+            return None
+        history, timeline = self._obstacle_poses, self._velocity_timeline
+        reference_ns = max(history[-1][0] if history else 0,
+                           timeline.rows[-1][1] * 10**6 if timeline and timeline.rows else 0)
+        reference_ms = reference_ns // 10**6
+        deadline = min(receipt + self._config.depth_age_limit_ms, odom_receipt + feedback_age,
+                       reference_ms + feedback_age)
+        if ns > reference_ns or not reference_ms <= now < deadline:
+            return None
+        poses = odom_mod.capture_registration(history, timeline, ns, reference_ns)
+        if poses is None:
+            return None
+        capture, reference, shift_error, turn_error = poses
+        source = self._pair_source or (self._input_epoch, self._binding.get("depth_map"),
+                                       vendor.get("frame_id"))
+        calibration = depth_mod.surface_calibration(self._config.depth_intrinsics, self._depth_vertical,
+                                                    self._config.scan_geometry or self._config.local_geometry)
+        key = (self._pair_generation, source, ns, receipt, self._motion_revision, capture, calibration, shift_error, turn_error,
+               local_path.array_revision(mount[0]) if mount else None,
+               mount[1] if mount else None, local_path.array_revision(ground))
+        saved = self._compensation_revisions.get(ns)
+        if saved is None or saved[0] != key:
+            self._next_compensation_revision += 1
+            saved = key, self._next_compensation_revision
+            self._compensation_revisions[ns] = saved
+            if len(self._compensation_revisions) > 1024:
+                del self._compensation_revisions[min(self._compensation_revisions)]
+        return timing_mod.CompensatedObservation(ns // 10**6, reference_ms, int(deadline),
+                                                  source, saved[1], capture, reference, shift_error, turn_error)
+
+    def _compensated_pair(self, pair, now):
+        if (not self._pair_compensation_mapped or pair.capture_ms is None
+                or pair.detector_receipt_ms is None or pair.depth.get("capture_invalid")):
+            return None
+        depth = pair.depth
+        ns = depth["source_stamp_ns"]
+        detector_ns = pair.detections.get("source_stamp_ns")
+        # A different optical exposure needs a registered detector-to-depth crop.
+        if detector_ns != ns and (not pair.registrations or not any(pair.sample_crops)):
+            return None
+        candidate = self._compensated_capture(ns, depth["frame_id"], now, ground=depth.get("ground"))
+        if candidate is None or candidate.capture_pose != depth.get("obstacle_capture_pose"):
+            return None
+        detector_shift = detector_turn = 0.
+        for stamp, _, _, validated in pair.registrations:
+            if validated is False or stamp < self._pose_segment_start_ns:
+                return None
+            registered = odom_mod.capture_registration(self._obstacle_poses, self._velocity_timeline,
+                                                        stamp, candidate.reference_pose.stamp_ns)
+            if registered is None:
+                return None
+            if stamp != ns:
+                detector_shift = max(detector_shift, registered[2])
+                detector_turn = max(detector_turn, registered[3])
+        detector_receipt = pair.detector_receipt_ms
+        if pair.confirmed_by is not None and pair.registrations:
+            confirmed_ns = pair.confirmed_by.get("source_stamp_ns")
+            live = self._pending_detections.get(confirmed_ns)
+            if live is None or live[0] is not pair.confirmed_by or pair.registrations[-1][0] != confirmed_ns:
+                return None
+            # A newly acquired, geometrically corroborating detector can
+            # establish current target visibility. The native range retains
+            # its original first receipt and its independent expiry.
+            detector_receipt = live[1]
+        deadline = min(candidate.deadline_ms, detector_receipt + self._config.max_obs_age_ms)
+        if not detector_receipt <= now < deadline:
+            return None
+        if detector_shift or detector_turn:
+            # Native pixels and the independently registered detector crop
+            # each contribute to the point's spatial uncertainty.
+            key = (pair.revision, candidate.revision, detector_shift, detector_turn)
+            saved = self._pair_compensation_revision
+            if saved is None or saved[0] != key:
+                self._next_compensation_revision += 1
+                saved = self._pair_compensation_revision = key, self._next_compensation_revision
+            candidate = replace(candidate, revision=saved[1], shift_error=candidate.shift_error + detector_shift,
+                                turn_error=candidate.turn_error + detector_turn)
+        return pair.with_compensation(replace(candidate, capture_ms=pair.capture_ms, deadline_ms=deadline))
+
     def _observation_snapshot(self, *, with_capture_timing):
         max_age = self._config.max_obs_age_ms
         depth_age = self._config.depth_age_limit_ms
@@ -3029,7 +3223,10 @@ class NaviPlugin:
             objects_ms = self._objects_ms
             objects = self._objects if now - objects_ms <= max_age else None
             observation = self._obstacle_observation_ms()
-            fresh_depth = 0 <= now - observation <= depth_age
+            candidate = (self._compensated_capture(self._depth_source_ns, self._depth_ms, now,
+                                                   ground=self._depth_ground)
+                         if with_capture_timing and self._depth_map is not None else None)
+            fresh_depth = candidate is not None or 0 <= now - observation <= depth_age
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands),
                       "frame_id": self._depth_ms} if fresh_depth else None)
             if (depth is not None and self._depth_projection is not None
@@ -3041,6 +3238,8 @@ class NaviPlugin:
                     # Classification runs without this lock. The old floor,
                     # projection and target crop cannot accompany a new pose.
                     depth = None
+            if depth is not None and candidate is not None:
+                depth["compensation"] = candidate
             if depth is not None and self._depth_map is not None:
                 depth["receipt_timed"] = True
                 if self._depth_source_ns and camera_mod.source_capture_clock(self._depth_vendor):
@@ -3095,10 +3294,13 @@ class NaviPlugin:
                 if self._depth_coordinate_frame:
                     depth["source_frame_id"] = self._depth_coordinate_frame
                 pair = self._usable_target_pair()
-                if (pair is not None and pair.matches(objects) and
-                        0 <= now-pair.depth["frame_id"] < min(max_age, depth_age) and
-                        (pair.observation_ms is not None and 0 <= now-pair.observation_ms < min(max_age, depth_age))):
-                    depth["target_observation"] = pair
+                if pair is not None and pair.matches(objects):
+                    qualified = self._compensated_pair(pair, now) if with_capture_timing else None
+                    if qualified is not None:
+                        depth["target_observation"] = qualified
+                    elif (0 <= now-pair.depth["frame_id"] < min(max_age, depth_age)
+                          and pair.observation_ms is not None and 0 <= now-pair.observation_ms < min(max_age, depth_age)):
+                        depth["target_observation"] = pair
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= self._odom_max_age_ms else None)
@@ -3220,7 +3422,7 @@ class NaviPlugin:
             revision = policy_mod.dwa_target_revision(state)
             if revision[1] == motion_guard.target_revision[1]:
                 motion_guard = replace(motion_guard, target_revision=revision, deadline_ms=min(
-                    motion_guard.deadline_ms, fix.observation_ms + config.depth_age_limit_ms))
+                    motion_guard.deadline_ms, self._visual_deadline(depth, fix.observation_ms, config.depth_age_limit_ms)))
         direct_association = None
         if (motion_guard is None and config.local_controller == "dwa"
                 and (target_source is not None or state.camera_arc_selected)
@@ -3260,8 +3462,8 @@ class NaviPlugin:
                 pass
         metric_ms = fix.observation_ms if objects_ms and fix and not probe else objects_ms
         max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or config.max_obs_age_ms
-        range_end = metric_ms + min(max_age, config.max_obs_age_ms) if metric_ms and direct_association else None
-        return _ForwardCheck(geometry, depth["frame_id"], depth.get("source_stamp_ns"),
+        range_end = self._visual_deadline(depth, metric_ms, min(max_age, config.max_obs_age_ms)) if metric_ms and direct_association else None
+        check = _ForwardCheck(geometry, depth["frame_id"], depth.get("source_stamp_ns"),
                              metric_ms, straight_distance or decision.distance_m,
                              previous_twist, mount_frame,
                              (odom or {}).get("source_sample_id"), (odom or {}).get("speed_observation_ms", (odom or {}).get("received_ms")),
@@ -3281,7 +3483,27 @@ class NaviPlugin:
                              direct_association, camera_passage=passage, target_source_ms=fix.capture_ms if fix else None,
                              straight_handoff=straight_handoff, straight_forward=straight_distance is not None, source_key=depth.get("source_key"),
                              range_revision=fix.revision if fix is not None else None, sweep_evidence=evidence,
+                             range_pair=depth.get("target_observation"),
                              prior_range_deadline_ms=range_end)
+        if (motion_guard is None or motion_guard.corner_only or motion_guard.probe_region
+                or depth.get("compensation") is None or track is None or track.state != COASTING
+                or decision.dwa_acceptance.target_observed):
+            return check
+        # A missed detection can still supply obstacle pixels. Bind a coasting
+        # route to the last measured range actually admitted for this track.
+        prior = self._wire_forward_check
+        if (prior is None or prior.motion_guard is None or prior.motion_guard.generation != track.generation
+                or prior.target != state.target or prior.source_key != check.source_key or fix is None
+                or prior.range_revision is not fix.revision or prior.range_pair is None
+                or prior.range_pair.revision is not fix.revision or not prior.target_receipt_ms
+                or prior.target_ms != fix.observation_ms or prior.range_pair.depth.get("compensation") is None):
+            return replace(check, coast_deadline_ms=0)
+        end = min(prior.range_pair.state_deadline_ms(max_age),
+                  prior.target_receipt_ms + round(config.max_coast_s * 1000))
+        return replace(check, target_ms=prior.target_ms, target_receipt_ms=prior.target_receipt_ms,
+                       range_pair=prior.range_pair, range_revision=prior.range_revision,
+                       range_grid_point=prior.range_grid_point, coast_deadline_ms=end)
+
 
     def _publication_owner(self):
         return (id(self._state), self._output_epoch, self._acp_action_id, id(self._scheduled_command),
@@ -3325,6 +3547,104 @@ class NaviPlugin:
             return projection.sweep_planes(geometry, policy_mod._keepout_m(self._config),
                                            not self._config.use_obstacle_history)
         return None
+
+    @staticmethod
+    def _visual_deadline(depth, stamp, age, check=None):
+        """Budget a selected visual acquisition. Keep its raw identity and timestamp."""
+        pair = (depth or {}).get("target_observation")
+        deadlines = []
+        if depth and depth_mod.observation_ms(depth) == stamp:
+            deadlines.append(depth_mod.state_deadline_ms(depth, age))
+        if pair is not None and pair.observation_ms == stamp:
+            deadlines.append(pair.state_deadline_ms(age))
+        if check is not None and check.coast_deadline_ms is not None and check.target_ms == stamp:
+            deadlines.append(check.coast_deadline_ms)
+        return min(deadlines, default=stamp + age)
+
+    def _wire_state_evidence(self, message, proof, snapshot, deadline, *, coasting=False):
+        """Authorize the exact stopped trace in the current acquisition's demonstrated space."""
+        objects, depth, odom, _ = snapshot
+        candidate = (depth or {}).get("compensation")
+        guard = proof.motion_guard if proof is not None else None
+        if (candidate is None or guard is None or self._config.state_evidence_schema != STATE_EVIDENCE_SCHEMA
+                or not guard.check.accepted or not guard.trace.stopped or guard.pose is None
+                or proof.input_revision != _motion_inputs(objects, depth, odom)
+                or any(message["values"][2:5])
+                or guard.trace.command != tuple(message["values"][i] for i in (0, 1, 5))
+                or proof.source_id != depth.get("source_stamp_ns") or proof.depth_ms != candidate.capture_ms
+                or candidate.capture_pose is None or candidate.reference_pose is None):
+            return None
+        geometry = proof.geometry
+        source = policy_mod.ActiveScan._footprint_origin(candidate.capture_pose, geometry)
+        reference = policy_mod.ActiveScan._footprint_origin(candidate.reference_pose, geometry)
+        if (guard.pose.frame != source.frame or reference.frame != source.frame
+                or candidate.capture_ms > candidate.reference_ms or candidate.reference_ms > guard.checked_ms
+                or guard.pose.stamp_ms < candidate.reference_ms or guard.pose.stamp_ms > guard.checked_ms):
+            return None
+        trace = guard.trace
+        maximum = (self._config.vx_max, self._config.vy_max if self._config.use_lateral else 0., self._config.wz_max)
+        rates = (guard.measured, guard.previous, trace.command, maximum, *(trace.initial_body_bounds or ()))
+        try:
+            view = policy_mod.dwa_compensated_view(depth, geometry, guard.pose, guard.checked_ms, rates)
+        except policy_mod.DwaFrameMismatch:
+            return None
+        grid = local_path.DepthProjection.for_observation(depth).grid_for(
+            geometry, require_valid_depth=True, check_free_space=True)
+        if grid is None or not policy_mod.dwa_stopped_in_view(
+                trace, guard.footprint, local_path.confirmed_free(grid) & ~grid[1], view):
+            return None
+        occupied = view.squares(grid[1])
+        if occupied is not None and not motion.evaluate_motion(trace, footprint=guard.footprint,
+                occupied=(occupied,), remembered=(), supported_region=local_path.SUPPORTED_REGION,
+                original_goal=None, stop_distance_m=0., cull_obstacles=True).accepted:
+            return None
+        capture = candidate.capture_ms
+        end = min(deadline, guard.deadline_ms, candidate.deadline_ms)
+        # Guard selection and feedback may use different snapshots. Only the
+        # original measured target that contributed to this trace can qualify.
+        if proof.coast_deadline_ms is not None:
+            coasting = True
+            end = min(end, proof.coast_deadline_ms)
+        if not guard.corner_only and guard.measured_target is not None and not proof.target_ms:
+            return None
+        if proof.target_ms and not guard.corner_only:
+            pair = depth.get("target_observation")
+            if coasting:
+                prior = proof.range_pair
+                if (prior is None or prior.revision is not proof.range_revision
+                        or prior.depth.get("compensation") is None):
+                    return None
+                end = min(end, prior.state_deadline_ms(self._config.max_obs_age_ms))
+                with self._obs_lock:
+                    if prior.revision in self._superseded_pair_revisions:
+                        return None
+                    pair = self._compensated_pair(prior, guard.checked_ms)
+            if (pair is None or pair.observation_ms != proof.target_ms
+                    or proof.range_revision is not pair.revision or pair.depth.get("compensation") is None):
+                return None
+            capture = min(capture, pair.observation_ms)
+            end = min(end, pair.state_deadline_ms(self._config.max_obs_age_ms))
+            try:
+                if proof.range_grid_point is None:
+                    envelope = policy_mod.dwa_target_envelope(self._state.tracker.track, pair, geometry,
+                                                             guard.pose, guard.checked_ms, rates)
+                else:
+                    target_view = policy_mod.dwa_compensated_view(pair.depth, geometry, guard.pose, guard.checked_ms, rates)
+                    point = proof.range_grid_point
+                    envelope = tuple(target_view.points(point)), target_view.error(math.hypot(*point))
+            except policy_mod.DwaFrameMismatch:
+                return None
+            age = (guard.checked_ms - pair.observation_ms) / 1000
+            if envelope is None or not policy_mod.dwa_moving_target_clear(trace, envelope, age, self._config):
+                return None
+        stamp = message["stamp_ms"]
+        if (capture != message["obs_stamp_ms"] or not candidate.reference_ms <= stamp < end
+                or not trace.moving_count or
+                guard.checked_ms + round(trace.times[trace.moving_count - 1] * 1000) < end + self._config.watchdog_ms):
+            return None
+        return validate_state_evidence(dict(schema=STATE_EVIDENCE_SCHEMA, capture_stamp_ms=capture,
+            estimate_stamp_ms=candidate.reference_ms, valid_until_ms=int(end), source="navi/registered-depth",
+            revision=candidate.revision), stamp_ms=stamp, obs_stamp_ms=capture)
 
     def _sweep_evidence(self, guard, values, depth, geometry, view, boundary):
         projection = local_path.DepthProjection.for_observation(depth)
@@ -3614,7 +3934,7 @@ class NaviPlugin:
         original_end_at = min(witness.deadline_at, started_at + (deadline-now_ms)/1000)
         return replace(proof, sweep_evidence=replace(witness, room=min(witness.room, room), deadline_at=original_end_at),
                        input_revision=(*before[:2], revision), prior_range_revisions=deps,
-                       range_revision=pair.revision, prior_range_deadline_ms=deadline, target_detection=(receipt, revision),
+                       range_revision=pair.revision, range_pair=pair, range_grid_point=tuple(point), prior_range_deadline_ms=deadline, target_detection=(receipt, revision),
                        target_source=source, target_receipt_ms=receipt, target_capture_ms=pair.capture_ms,
                        target_source_ms=capture_ms, motion_guard=replace(guard, measured_target=measured,
                                                                         deadline_ms=min(guard.deadline_ms, deadline))), None
@@ -3751,7 +4071,8 @@ class NaviPlugin:
             return policy_mod.dwa_registration(pose, current, stamp, control_ms, geometry, twists,
                                                reference=reference)
 
-        view = registration(*policy_mod.dwa_depth_origin(depth, depth_ms))
+        view = policy_mod.dwa_compensated_view(depth, geometry, current, control_ms, twists,
+                    registration(*policy_mod.dwa_depth_origin(depth, depth_ms)))
         projection = local_path.DepthProjection.for_observation(depth)
         grid = projection.grid_for(geometry, require_valid_depth=True, check_free_space=guard.visibility_required)
         if grid is None:
@@ -3936,7 +4257,8 @@ class NaviPlugin:
         """Compare measured standoffs at their capture poses in the new exposure's grid."""
         if (fix is None or fix.standoff_point is None or fix.frame is None or fix.capture_ms is None
                 or fix.capture_pose is None or fix.capture_pose.stamp_ms != fix.capture_ms
-                or fix.capture_ms > depth_ms or not 0 <= now_ms - fix.observation_ms < self._config.depth_age_limit_ms
+                or fix.capture_ms > depth_ms or not fix.observation_ms <= now_ms < (fix.state_deadline_ms or
+                    fix.observation_ms + self._config.depth_age_limit_ms)
                 or source is None or source.stamp_ms != depth_ms):
             return False
         prior = policy_mod.dwa_grid_pose(self._state.active_scan, geometry, fix.capture_ms, odom,
@@ -3955,7 +4277,7 @@ class NaviPlugin:
         depth_ms = depth_mod.observation_ms(depth)
         config = self._config
         if (check is None or not any(values[:2]) or depth_ms is None or depth.get("capture_invalid")
-                or depth.get("map") is None or not 0 <= now_ms - depth_ms < config.depth_age_limit_ms):
+                or depth.get("map") is None or not depth_ms <= now_ms < self._visual_deadline(depth, depth_ms, config.depth_age_limit_ms)):
             return False
         geometry = check.geometry
         if check.mount_frame is not None and depth.get("body_from_optical") is not None:
@@ -3978,7 +4300,10 @@ class NaviPlugin:
         try:
             view = policy_mod.dwa_registration(source, current, depth_ms, now_ms, geometry, rates,
                                                reference=policy_mod.dwa_pose_reference(scan, odom))
+            view = policy_mod.dwa_compensated_view(sample, geometry, current, now_ms, rates, view)
         except policy_mod.DwaFrameMismatch:
+            if sample.get("compensation") is not None:
+                return True
             source = None
             view = policy_mod.dwa_registration(None, None, depth_ms, now_ms, geometry, rates)
         admission = max(0., (deadline_ms - now_ms) / 1000)
@@ -4058,11 +4383,12 @@ class NaviPlugin:
         refresh_target = refresh_target and sample is not None
         # Visual receipt orders arrivals. Only a matched acquisition dates a measured range.
         target_ms = (depth_ms if guard.corner_only else
+                     check.target_ms if check.coast_deadline_ms is not None else
                      pair.observation_ms if sample is not None and (refresh_target or check_outgoing) else (check.target_ms or check.checked_ms))
         obs_ms = min(target_ms, depth_ms, odom_ms)
-        deadline = int(min(now_ms + self._ttl_ms, target_ms + min(max_age, config.max_obs_age_ms),
-                           depth_ms + config.depth_age_limit_ms, odom_ms + min(
-                               self._odom_max_age_ms, config.max_feedback_gap_ms), obs_ms + max_age))
+        deadline = int(min(now_ms + self._ttl_ms, self._visual_deadline(depth, target_ms, min(max_age, config.max_obs_age_ms), check),
+                           self._visual_deadline(depth, depth_ms, config.depth_age_limit_ms), odom_ms + min(
+                               self._odom_max_age_ms, config.max_feedback_gap_ms), self._visual_deadline(depth, obs_ms, max_age, check)))
         if not check_outgoing and not (renew and check.renewable and fresh):
             deadline = min(deadline, guard.deadline_ms)
         planned = check.planning_guard
@@ -4148,7 +4474,7 @@ class NaviPlugin:
                               and depth_ms > check.target_capture_ms)
         if retained_detection:
             obs_ms = min(obs_ms, check.target_capture_ms)
-            deadline = min(deadline, check.target_capture_ms + config.depth_age_limit_ms, obs_ms + max_age)
+            deadline = min(deadline, self._visual_deadline(depth, check.target_capture_ms, config.depth_age_limit_ms), self._visual_deadline(depth, obs_ms, max_age))
             if not check.target_capture_ms <= now_ms < deadline:
                 return reject("publish_expired")
         elif not same_target_sample and (guard.association is not None
@@ -4167,7 +4493,7 @@ class NaviPlugin:
                     # A bearing without a range cannot redirect this detour.
                     refresh_target = False
                     obs_ms = min(obs_ms, check.target_ms or guard.checked_ms)
-                    deadline = min(deadline, guard.deadline_ms, obs_ms + max_age)
+                    deadline = min(deadline, guard.deadline_ms, self._visual_deadline(depth, obs_ms, max_age))
                     if now_ms >= deadline:
                         return reject("publish_expired")
                 elif route_room is not None and match.image_region and match.image_region[0]:
@@ -4259,6 +4585,7 @@ class NaviPlugin:
             try:
                 target_view = policy_mod.dwa_registration(target_pose, current, pair.depth_observation_ms, now_ms,
                     target_geometry, twists, reference=policy_mod.dwa_pose_reference(scan, odom))
+                target_view = policy_mod.dwa_compensated_view(sample, target_geometry, current, now_ms, twists, target_view)
             except policy_mod.DwaFrameMismatch:
                 return reject("geometry_mismatch")
         if (sample is not None and guard.probe_region and guard.probe_region[1] and any(
@@ -4285,7 +4612,7 @@ class NaviPlugin:
             hold = max(0., (packet_deadline_ms + config.watchdog_ms + 50 - now_ms) / 1000)
             admission = min(admission, hold)
         else:
-            hold = policy_mod.dwa_hold(config, admission)
+            hold = policy_mod.dwa_hold(config, admission, registered=depth.get("compensation") is not None)
         recovery_points = planned.recovery_points if planned is not None else ()
         finite_points = planned.finite_points if planned is not None else ()
         if corner_route is not None or finite_points or recovery_points:
@@ -4427,7 +4754,10 @@ class NaviPlugin:
             evidence = replace(evidence, room=min(evidence.room, local_path.RESOLUTION / 2))
         newer = replace(check, sweep_evidence=evidence,
                         range_revision=pair.revision if live_point is not None and pair is not None else check.range_revision,
-                        target_ms=target_ms if refresh_target else check.target_ms,
+                        range_pair=pair if live_point is not None and pair is not None else check.range_pair,
+                        range_grid_point=tuple(point) if live_point is not None else check.range_grid_point,
+                        target_ms=(pair.observation_ms if live_point is not None and depth.get("compensation") is not None
+                                   else target_ms if refresh_target else check.target_ms),
                         geometry=geometry, motion_guard=newer_guard, frame_id=depth["frame_id"],
                         source_id=source, feedback_source=feedback, feedback_ms=odom_ms, depth_ms=depth_ms,
                         input_revision=revision, target_revision=target_revision, memory_revision=memory_revision,
@@ -4527,10 +4857,10 @@ class NaviPlugin:
             check = replace(check, direct_values=None, direct_sweep=None)
         distance_ms = check.target_ms or check.checked_ms
         target_age = min(max_age, config.max_obs_age_ms)
-        if not refresh_direct and not distance_ms <= now_ms < distance_ms + target_age:
-            return None
         objects, depth, odom, receipt = (self._observation_snapshot(with_capture_timing=True)
                                         if snapshot is None else snapshot)
+        if not refresh_direct and not distance_ms <= now_ms < self._visual_deadline(depth, distance_ms, target_age):
+            return None
         if check is not None and check.source_key != (depth or {}).get("source_key"):
             return None
         if depth is None or depth.get("capture_invalid") or depth.get("map") is None:
@@ -4639,20 +4969,23 @@ class NaviPlugin:
                         check = replace(check, direct_values=tuple(shaped))
                     prior_tokens, prior_deadline = (), None
                     if check.distance_m < match.range_m:
-                        prior_deadline = check.prior_range_deadline_ms or distance_ms + target_age
+                        prior_deadline = check.prior_range_deadline_ms or self._visual_deadline(depth, distance_ms, target_age)
                     if prior_deadline is not None and check.range_revision is not None:
                         prior_tokens = tuple(dict.fromkeys((*check.prior_range_revisions, check.range_revision)))
                     distance_ms = pair.observation_ms
-                    check = replace(check, input_revision=revision, range_revision=pair.revision,
+                    target_point = match.standoff_point or match.point
+                    point = local_path.horizontal_target_in_grid(geometry, target_point[0], -target_point[1])
+                    check = replace(check, input_revision=revision, range_revision=pair.revision, range_pair=pair,
+                                    range_grid_point=tuple(point),
                                     prior_range_revisions=prior_tokens,
-                                    prior_range_deadline_ms=min(prior_deadline or math.inf, distance_ms + target_age),
+                                    prior_range_deadline_ms=min(prior_deadline or math.inf, self._visual_deadline(depth, distance_ms, target_age)),
                                     target_ms=distance_ms, target_receipt_ms=receipt, target_source=source,
                                     target_capture_ms=pair.capture_ms, target_source_ms=sample.get("capture_ms"),
                                     distance_m=min(check.distance_m, match.range_m))
-        target_deadline = min(distance_ms + target_age, check.prior_range_deadline_ms or math.inf)
+        target_deadline = min(self._visual_deadline(depth, distance_ms, target_age), check.prior_range_deadline_ms or math.inf)
         stamps = (distance_ms, depth_ms) if command_only else (distance_ms, depth_ms, odom_ms)
         obs_ms = min(stamps)
-        deadline = min(target_deadline, depth_ms + config.depth_age_limit_ms, obs_ms + max_age)
+        deadline = min(target_deadline, self._visual_deadline(depth, depth_ms, config.depth_age_limit_ms), self._visual_deadline(depth, obs_ms, max_age))
         if command_only and handoff_deadline_ms is not None:
             deadline = min(deadline, handoff_deadline_ms)
         elif not command_only:
@@ -4720,7 +5053,8 @@ class NaviPlugin:
                                                    geometry, rates, reference=reference)
 
             try:
-                view = registration(*policy_mod.dwa_depth_origin(depth, depth_ms))
+                view = policy_mod.dwa_compensated_view(depth, geometry, current_pose, now_ms, rates,
+                            registration(*policy_mod.dwa_depth_origin(depth, depth_ms)))
                 layers = policy_mod.dwa_depth_layers(depth, occupied, depth_ms, view, registration, config)
                 if config.use_obstacle_history and sources.views and sources.current_frame:
                     observed, remembered = policy_mod.dwa_obstacles(scan, sources, geometry, registration)
@@ -4749,6 +5083,28 @@ class NaviPlugin:
                         input_revision=revision, geometry=geometry, frame_id=depth["frame_id"],
                         source_id=depth.get("source_stamp_ns"), feedback_source=feedback_source, feedback_ms=odom_ms, occupied=occupied)
         return obs_ms, deadline, clear, newer
+
+    def _fit_compensated_direct(self, check, values, max_age, now_ms, snapshot, raw_ms):
+        """Select a legal forward speed whose complete stop remains in the registered observations."""
+        floor, _ = policy_mod._local_velocity_limits(self._config, 1.)[0]
+        tried = set()
+        for scale in dwa.ROUTE_SPEED_SCALES:
+            command = list(values)
+            command[0] = max(floor, command[0] * scale)
+            command = self._shape_command(command, self._wire_twist or check.previous_twist)
+            if tuple(command) in tried or not 0. < command[0] <= values[0]:
+                continue
+            tried.add(tuple(command))
+            checked = self._recheck_forward(check, command, max_age, now_ms, snapshot=snapshot,
+                allow_same_depth=True, recheck_feedback=True, changed_command=True,
+                admission_deadline_ms=now_ms + self._ttl_ms)
+            if checked is None or not checked[2]:
+                continue
+            obs_ms, deadline, _, proposed = checked
+            packet = dict(values=command, stamp_ms=now_ms, ttl_ms=deadline-now_ms, obs_stamp_ms=min(raw_ms, obs_ms))
+            if self._wire_state_evidence(packet, proposed.direct_sweep, snapshot, deadline) is not None:
+                return command, proposed, deadline
+        return None
 
     def _plan_camera_successor(self, check, values, max_age, now_ms, *, snapshot=None):
         """Plan a new camera arc when the earlier snapshot has already expired."""
@@ -4786,9 +5142,9 @@ class NaviPlugin:
             return None
         depth_ms = depth_mod.observation_ms(depth)
         obs_ms = depth_ms if corner_only else min(depth_ms, pair.observation_ms)
-        deadline = int(min(now_ms + self._ttl_ms, obs_ms + max_age, depth_ms + config.depth_age_limit_ms))
+        deadline = int(min(now_ms + self._ttl_ms, self._visual_deadline(depth, obs_ms, max_age), self._visual_deadline(depth, depth_ms, config.depth_age_limit_ms)))
         if sample is not None:
-            deadline = min(deadline, pair.observation_ms + min(config.max_obs_age_ms, config.depth_age_limit_ms))
+            deadline = min(deadline, pair.state_deadline_ms(min(config.max_obs_age_ms, config.depth_age_limit_ms)))
         if not depth_ms <= now_ms < deadline:
             return None
         grid = local_path.project_observation(depth, geometry, require_valid_depth=True, check_free_space=False)
@@ -4887,7 +5243,7 @@ class NaviPlugin:
         max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
         bounded_age = type(max_age) in (int, float) and 0 < max_age < math.inf
         frame_ms = depth_mod.observation_ms(depth)
-        if bounded_age and frame_ms is not None and depth.get("control_ms", frame_ms) - frame_ms >= max_age:
+        if bounded_age and frame_ms is not None and depth.get("control_ms", frame_ms) >= self._visual_deadline(depth, frame_ms, max_age):
             depth["capture_invalid"] = True
         input_revision, selection_constraints, admission_ms = None, None, 0
         dwa_time_left = None
@@ -4899,7 +5255,7 @@ class NaviPlugin:
             capture = frame_ms or planning_ms
             feedback = (odom or {}).get("received_ms") or planning_ms
             feedback = min(feedback, (odom or {}).get("speed_observation_ms", (odom or {}).get("stamp_ms", feedback)))
-            admission_deadline = min(planning_ms + self._ttl_ms, capture + self._config.depth_age_limit_ms)
+            admission_deadline = min(planning_ms + self._ttl_ms, self._visual_deadline(depth, capture, self._config.depth_age_limit_ms))
             if odom is not None or self._config.odom_expected:
                 admission_deadline = min(admission_deadline,
                                          feedback + min(self._odom_max_age_ms, self._config.max_feedback_gap_ms))
@@ -4912,7 +5268,8 @@ class NaviPlugin:
                 target_stamp = pair.observation_ms if pair is not None and pair.observation_ms is not None else (objects_ms if objects and objects_ms else planning_ms)
                 if corner and not any(target_objects(objects, self._state.target, self._config)):
                     target_stamp = planning_ms
-                admission_deadline = min(admission_deadline, min(capture, feedback, target_stamp) + planning_age)
+                admission_deadline = min(admission_deadline, feedback + planning_age, self._visual_deadline(depth, target_stamp, planning_age),
+                                         self._visual_deadline(depth, capture, planning_age))
                 if (depth and (depth.get("receipt_timed") or depth.get("capture_ms")) and not depth.get("capture_invalid")
                         and admission_deadline > planning_ms):
                     # Leave part of a tick for first-write validation and publishing.
@@ -4932,6 +5289,14 @@ class NaviPlugin:
         scan_guarded = previous_scan.active or bool(previous_scan.result_frame)
         was_searching = (self._config.local_planning and self._last_decision is not None
                          and self._last_decision.status == policy_mod.SEARCHING)
+        wire_check = self._wire_forward_check
+        if (wire_check is not None and wire_check.range_pair is not None and depth is not None
+                and depth.get("compensation") is not None and wire_check.source_key == depth.get("source_key")
+                and not any(target_objects(objects, self._state.target, self._config))):
+            with self._obs_lock:
+                retained = self._compensated_pair(wire_check.range_pair, planning_ms)
+            if retained is not None:
+                depth = dict(depth, coasting_pair=retained)
         decision = policy_mod.step(detections=objects, target_observation=(depth or {}).get("target_observation"), depth=depth, odom=odom,
                                    config=self._config, state=self._state,
                                    dt=dt, control_period_s=control_period_s, command_dt_s=coverage,
@@ -5032,7 +5397,7 @@ class NaviPlugin:
         if camera_arc and not bounded_age:
             max_age, bounded_age = self._config.max_obs_age_ms, True
         stale = (self._config.local_planning and any(values)
-                 and bounded_age and max_age <= now_ms - obs_ms)
+                 and bounded_age and now_ms >= self._visual_deadline(depth, obs_ms, max_age))
         prefix_deadline = None
         if self._state.checked_prefix and any(values):
             stamp_key = "received_ms" if scan.receipt_only else "stamp_ms"
@@ -5040,12 +5405,12 @@ class NaviPlugin:
             depth_ms = depth_mod.observation_ms(depth, scan.current_frame)
             if feedback_ms is not None and depth_ms:
                 prefix_deadline = min(feedback_ms + self._config.max_feedback_gap_ms,
-                                      depth_ms + self._config.depth_age_limit_ms)
+                                      self._visual_deadline(depth, depth_ms, self._config.depth_age_limit_ms))
         # Only the actions consuming these measured inputs inherit their
         # original deadlines. A fresh protocol message cannot renew either.
         measured_deadlines = []
         if any(values) and self._config.local_planning and depth and depth.get("capture_ms") and not depth.get("receipt_timed"):
-            measured_deadlines.append(depth["capture_ms"] + self._config.depth_age_limit_ms)
+            measured_deadlines.append(self._visual_deadline(depth, depth["capture_ms"], self._config.depth_age_limit_ms))
         if any(values) and odom is not None and "speed_observation_ms" in odom:
             measured_deadlines.append(odom["speed_observation_ms"] + min(self._odom_max_age_ms, self._config.max_feedback_gap_ms))
         evidence_deadline = min(measured_deadlines, default=None)
@@ -5057,7 +5422,7 @@ class NaviPlugin:
         if corner_only and depth is not None:
             obs_ms = min(depth_mod.observation_ms(depth),
                          (odom or {}).get("received_ms", now_ms), now_ms)
-            stale = bounded_age and max_age <= now_ms - obs_ms
+            stale = bounded_age and now_ms >= self._visual_deadline(depth, obs_ms, max_age)
         target_observed = (origin.acceptance.target_observed if origin is not None else
                            objects is not None and not corner_only)
         visual_probe = guard is not None and guard.probe_region
@@ -5070,7 +5435,26 @@ class NaviPlugin:
                          if (shaped_approach or origin is not None or camera_arc or straight_handoff
                              or (bounded_age and (objects is not None or corner_only)))
                          and (shaped_approach or values == decision.values) else None)
-        if shaped_approach:
+        config_age = self._config.max_obs_age_ms
+        fit_direct = (origin is None and forward_check is not None and not camera_arc and not straight_handoff
+                      and values[0] > 0. and not any(values[1:]) and depth.get("compensation") is not None
+                      and obs_ms + min(config_age, self._config.depth_age_limit_ms) < now_ms + self._ttl_ms)
+        if fit_direct:
+            fit = self._fit_compensated_direct(forward_check, values, max_age if bounded_age else config_age,
+                                               now_ms, (objects, depth, odom, objects_ms), obs_ms)
+            if fit is None:
+                if obs_ms + min(config_age, self._config.depth_age_limit_ms) <= now_ms:
+                    values = decision.values = [0.] * ACTION_DIM
+                    decision.status = policy_mod.AVOIDING
+                    decision.reason = "延迟观测中的可见空间或目标间距不足以完成停车"
+                    forward_check = None
+                    obs_ms = now_ms
+            else:
+                fitted, forward_check, recheck_deadline = fit
+                if fitted != values:
+                    decision.reason += "，按已观测的停车空间减速"
+                values = decision.values = fitted
+        elif shaped_approach:
             checked = (self._recheck_forward(
                 forward_check, values, max_age if bounded_age else self._config.max_obs_age_ms, now_ms,
                 snapshot=(objects, depth, odom, objects_ms), allow_same_depth=True, recheck_feedback=True,
@@ -5092,7 +5476,7 @@ class NaviPlugin:
         if (camera_arc or straight_handoff) and any(values):
             prefix_deadline = planning_ms + admission_ms
             if forward_check is not None and forward_check.target_capture_ms is not None:
-                prefix_deadline = min(prefix_deadline, forward_check.target_capture_ms + self._config.depth_age_limit_ms)
+                prefix_deadline = min(prefix_deadline, self._visual_deadline(depth, forward_check.target_capture_ms, self._config.depth_age_limit_ms))
         # An expired candidate has no executable arc. The planner can try
         # to form a fresh proof before handing any result to the publisher.
         route_deadline = (forward_check.motion_guard.deadline_ms if origin is not None
@@ -5110,8 +5494,8 @@ class NaviPlugin:
             latest = self._observation_snapshot(with_capture_timing=True)
             recheck = self._new_observation_after_duplicate(forward_check, depth, odom, objects_ms, latest, now_ms)
         if (needs_refresh and recheck is not None and recheck.renewable and bounded_age
-                and (short_prefix or expired_route_proof or obs_ms + max_age - now_ms < 1000 * control_period_s)):
-            original_deadline = min(obs_ms + max_age, now_ms + self._ttl_ms)
+                and (short_prefix or expired_route_proof or self._visual_deadline(depth, obs_ms, max_age) - now_ms < 1000 * control_period_s)):
+            original_deadline = min(self._visual_deadline(depth, obs_ms, max_age), now_ms + self._ttl_ms)
             if prefix_deadline is not None:
                 original_deadline = min(original_deadline, prefix_deadline)
             if expired_route_proof:
@@ -5125,7 +5509,7 @@ class NaviPlugin:
                                                      diagnostics=recheck_diagnostics)
             now = time.time()
             now_ms = int(now * 1000)
-            stale = max_age <= now_ms - obs_ms
+            stale = now_ms >= self._visual_deadline(depth, obs_ms, max_age)
             if refreshed is not None and not refreshed[2]:
                 recheck_blocked = True
             elif refreshed is not None and refreshed[0] <= now_ms < refreshed[1]:
@@ -5174,7 +5558,7 @@ class NaviPlugin:
                 # duration to the controller, with the original freshness cap.
                 scan.turn_until_ms += now_ms - checked_ms
         if buffered_turn and not stale and type(max_age) in (int, float) and 0 < max_age < math.inf:
-            scan.turn_until_ms = min(scan.turn_until_ms, int(obs_ms + max_age))
+            scan.turn_until_ms = min(scan.turn_until_ms, int(self._visual_deadline(depth, obs_ms, max_age)))
         expired_turn = values[5] and scan.turn_until_ms and now_ms >= scan.turn_until_ms
         if buffered_turn:
             # A renewed command may not bridge an expiry that happened while
@@ -5246,6 +5630,9 @@ class NaviPlugin:
         self._state.commanded = (values[0], values[1], values[5])
         if values[0] <= .05:
             self._state.moving_for_s = 0.
+        if forward_check is not None and forward_check.coast_deadline_ms is not None and any(values):
+            obs_ms = min(obs_ms, forward_check.target_ms)
+            evidence_deadline = min(forward_check.coast_deadline_ms, evidence_deadline or math.inf)
         message = self._command_message(values, now, obs_ms)
         self._command_motion_revisions.append((message["seq"], (depth or {}).get("motion_revision",
                                                                (odom or {}).get("motion_revision", 0))))
@@ -5270,6 +5657,7 @@ class NaviPlugin:
             if buffered_turn:
                 scan.turn_until_ms = now_ms + message["ttl_ms"]
         if origin is not None and any(values):
+            origin = replace(origin, forward_check=forward_check)
             rejection = self._dwa_publish_rejection(message, origin, now_ms)
             if rejection is not None:
                 publication_veto = rejection
@@ -5278,7 +5666,6 @@ class NaviPlugin:
                 message = dict(message, values=values, obs_stamp_ms=now_ms, ttl_ms=self._ttl_ms)
                 forward_check = None
             else:
-                origin = replace(origin, forward_check=forward_check)
                 self._staged_dwa_command = (message["seq"], origin)
         if any(values):
             if forward_check is not None and self._state.executing_leg is None:
@@ -5541,7 +5928,12 @@ class NaviPlugin:
                 expires_ms = min(expires_ms, origin.forward_check.motion_guard.deadline_ms)
             max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms")
             if type(max_age) in (int, float) and 0 < max_age < math.inf:
-                expires_ms = min(expires_ms, message["obs_stamp_ms"] + max_age)
+                raw_end = message["obs_stamp_ms"] + max_age
+                if self._config.state_evidence_schema == STATE_EVIDENCE_SCHEMA and raw_end < expires_ms:
+                    _, depth, _, _ = self._observation_snapshot(with_capture_timing=True)
+                    raw_end = self._visual_deadline(depth, message["obs_stamp_ms"], max_age,
+                                                    origin.forward_check if origin else None)
+                expires_ms = min(expires_ms, raw_end)
             if not message["stamp_ms"] <= now_ms < expires_ms:
                 return "publish_expired"
         values = message["values"]
@@ -5644,7 +6036,7 @@ class NaviPlugin:
             return False
         depth_ms = depth_mod.observation_ms(depth) or 0
         feedback_ms = min(odom.get("received_ms", 0), odom.get("stamp_ms", now_ms))
-        if (not 0 <= now_ms - depth_ms < self._config.depth_age_limit_ms
+        if (not depth_ms <= now_ms < self._visual_deadline(depth, depth_ms, self._config.depth_age_limit_ms)
                 or not 0 <= now_ms - feedback_ms < min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)):
             return False
         source = observation_source(objects)
@@ -5653,7 +6045,7 @@ class NaviPlugin:
         if source > check.target_source:
             return check.target_receipt_ms < receipt <= now_ms
         return (source == check.target_source and receipt == check.target_receipt_ms
-                and 0 <= now_ms - check.target_ms < self._config.max_obs_age_ms
+                and check.target_ms <= now_ms < self._visual_deadline(depth, check.target_ms, self._config.max_obs_age_ms)
                 and _motion_inputs(objects, depth, None)[2] == check.input_revision[2])
 
     def _recheck_dwa_inputs(self, origin, values, now_ms):
@@ -5892,7 +6284,8 @@ class NaviPlugin:
                                         registration, motion.TravelBudget(room) if room is not None else None)
         return replace(check, direct_sweep=None, planning_guard=guard, motion_guard=guard, geometry=geometry,
                        input_revision=_motion_inputs(*snapshot[:3]), memory_revision=memory, target_revision=target,
-                       depth_ms=depth_mod.observation_ms(depth), sweep_evidence=evidence)
+                       depth_ms=depth_mod.observation_ms(depth), source_id=depth.get("source_stamp_ns"),
+                       frame_id=depth["frame_id"], sweep_evidence=evidence)
 
     def _check_predicted_outgoing_route(self, work, snapshot, now_ms, *, renew, target_pending=False,
                                         timing=False):
@@ -5933,7 +6326,7 @@ class NaviPlugin:
               or (track is not None and track.generation != origin.generation)
               or self._dwa_publish_rejection(work.message, origin, now_ms, sent=True) is not None):
             return None
-        coast_end_ms = None
+        coast_end_ms = coast_start = coast_pair = None
         pair = depth.get("target_observation")
         target_ms = pair.observation_ms if pair is not None and pair.observation_ms is not None else check.target_ms
         if target_pending:
@@ -5945,20 +6338,32 @@ class NaviPlugin:
             receipt = state.dwa_target_receipt
             if not target_ms and origin is not None and receipt is not None and receipt[0] == origin.generation:
                 target_ms = receipt[1]
-            if state.target != "person" or not target_ms or target_ms > now_ms:
+            if (state.target != "person" and check.coast_deadline_ms is None) or not target_ms or target_ms > now_ms:
                 return None
             # An open front-camera detour must not outlive the target's short
             # coast. Other routes retain their independently bounded room.
             coast_s = config.idle_timeout_s
             if origin is not None and policy_mod.lateral_camera_detour(config, geometry, origin.acceptance):
                 coast_s = min(coast_s, config.max_coast_s)
-            coast_end_ms = target_ms + round(coast_s * 1000)
+            coast_start = target_ms
+            if depth.get("compensation") is not None:
+                coast_pair = check.range_pair
+                if (coast_pair is None or coast_pair.revision is not check.range_revision
+                        or coast_pair.observation_ms != target_ms or coast_pair.depth.get("compensation") is None):
+                    return None
+                # This is the first measured state of the incumbent's acquired
+                # target. Feedback or a new camera-only exposure cannot move it.
+                coast_start = min(coast_pair.depth["frame_id"], check.target_receipt_ms)
+            coast_end_ms = coast_start + round(coast_s * 1000)
+            if coast_pair is not None:
+                coast_end_ms = min(coast_end_ms, coast_pair.state_deadline_ms(config.max_obs_age_ms),
+                                   check.coast_deadline_ms if check.coast_deadline_ms is not None else math.inf)
         elif (track is None or not track.observed or objects is None):
             return None
         depth_ms = depth_mod.observation_ms(depth)
         max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or config.max_obs_age_ms
-        if (depth_ms is None or not 0 <= now_ms - depth_ms < min(config.depth_age_limit_ms, max_age)
-                or (not target_pending and not 0 <= now_ms - target_ms < min(config.max_obs_age_ms, max_age))):
+        if (depth_ms is None or not depth_ms <= now_ms < self._visual_deadline(depth, depth_ms, min(config.depth_age_limit_ms, max_age))
+                or (not target_pending and not target_ms <= now_ms < self._visual_deadline(depth, target_ms, min(config.max_obs_age_ms, max_age)))):
             return None
         mount = depth.get("body_from_optical")
         if check.mount_frame is not None:
@@ -5975,14 +6380,16 @@ class NaviPlugin:
                                            check.front_required, follow_route=True)
             if match is None or match.point is None:
                 return None
-        observation_ms = depth_ms if target_pending else min(depth_ms, target_ms)
+        observation_ms = depth_ms if target_pending and coast_pair is None else min(depth_ms, target_ms)
+        visual_end = (coast_end_ms if coast_pair is not None else
+                      self._visual_deadline(depth, observation_ms, max_age))
         period_ms = math.ceil(1000 / self._rate_hz)
         # Cover another depth interval on straight, non-lateral motion. The
         # braking sweep below includes the entire extended command window.
         hold_periods = 3 if not config.use_lateral and not command[2] else 2
         deadline_ms = int(min(now_ms + min(self._ttl_ms, hold_periods * period_ms),
-                              depth_ms + config.depth_age_limit_ms, observation_ms + max_age,
-                              coast_end_ms if target_pending else target_ms + config.max_obs_age_ms))
+                              self._visual_deadline(depth, depth_ms, min(max_age, config.depth_age_limit_ms)), visual_end,
+                              coast_end_ms if target_pending else self._visual_deadline(depth, target_ms, config.max_obs_age_ms)))
         if now_ms >= deadline_ms:
             return None
         visibility_required = guard is not None and guard.visibility_required
@@ -5991,6 +6398,8 @@ class NaviPlugin:
         if grid is None:
             return None
         partial = odom_mod.planar_axes(odom)
+        if depth.get("compensation") is not None and any(value is None for value in partial):
+            return None
         previous = guard.previous if guard is not None else check.previous_twist
         measured = tuple(value if value is not None else requested for value, requested in zip(partial, command))
         rates = (command, previous, (0., 0., 0.), measured)
@@ -6003,10 +6412,16 @@ class NaviPlugin:
             # A slowing feedback sample cannot add back distance that could
             # already have been travelled before this check.
             speed_cap = math.hypot(config.vx_max, config.vy_max if config.use_lateral else 0.)
-            unobserved_travel = (now_ms - target_ms) * max(speed, speed_cap) / 1000
+            unobserved_travel = (now_ms - coast_start) * max(speed, speed_cap) / 1000
         motion_room = policy_mod.MAX_PREDICTED_DETOUR_TRAVEL_M - unobserved_travel
         source_ms, _ = policy_mod.dwa_depth_origin(depth, depth_ms)
         registration = policy_mod.dwa_registration(None, None, source_ms, now_ms, geometry, rates)
+        if depth.get("compensation") is not None:
+            try:
+                current = policy_mod.dwa_grid_pose(sources, geometry, now_ms, odom)
+                registration = policy_mod.dwa_compensated_view(depth, geometry, current, now_ms, rates)
+            except policy_mod.DwaFrameMismatch:
+                return None
         target_geometry, target_registration = geometry, registration
         sample, target_config = paired_inputs(pair, replace(config, scan_geometry=geometry), now_ms)
         fronts = self._new_person_fronts(check, objects, depth, objects_ms, now_ms, geometry)
@@ -6020,6 +6435,8 @@ class NaviPlugin:
             try:
                 target_registration = policy_mod.dwa_registration(target_pose, current_pose, capture, now_ms,
                     target_geometry, rates, reference=policy_mod.dwa_pose_reference(scan, odom))
+                target_registration = policy_mod.dwa_compensated_view(
+                    sample, target_geometry, current_pose, now_ms, rates, target_registration)
             except policy_mod.DwaFrameMismatch:
                 return None
         occupied = (registration.squares(grid[1]),) + policy_mod.dwa_front_flank_guard(
@@ -6069,8 +6486,16 @@ class NaviPlugin:
                                         deadline_ms, depth_ms, coast_end_ms, bounds, wire_check)
         end = max(work.expires_ms, work.message["stamp_ms"] + work.message["ttl_ms"] + config.watchdog_ms,
                   deadline_ms + config.watchdog_ms if renew else now_ms)
-        prediction = motion.predict_motion(command, command, command, hold_s=(end - now_ms + 50) / 1000,
-                                           latency_s=0., geometry=geometry, mode=guard.footprint.mode,
+        initial, incumbent, latency = command, command, 0.
+        if (coast_pair is not None and odom.get("component_speed_ms", odom.get("speed_observation_ms")) == now_ms
+                and odom.get("received_speed_ms", odom.get("received_ms")) == now_ms and odom_mod.planar_feedback(odom) is not None):
+            # Bind the initial velocity to the actual knot. Carry the preceding
+            # request through its remaining possible delivery interval.
+            initial, incumbent = measured, guard.previous
+            latency = max(0., (work.message["stamp_ms"] + work.message["ttl_ms"] - now_ms) / 1000)
+            bounds = (measured, measured)
+        prediction = motion.predict_motion(initial, incumbent, command, hold_s=(end - now_ms + 50) / 1000,
+                                           latency_s=latency, geometry=geometry, mode=guard.footprint.mode,
                                            acceleration=config.motion_acceleration, braking=config.motion_braking,
                                            initial_bounds=bounds)
         planned = check.planning_guard
@@ -6204,7 +6629,9 @@ class NaviPlugin:
             depth_ms = depth_mod.observation_ms(latest[1])
             if depth_ms is None or not proof.depth_ms <= depth_ms <= stamp:
                 return None
-            proof = replace(proof, revision=revision, observation_ms=depth_ms, depth_ms=depth_ms)
+            retained = target_pending and physical.range_pair is not None and physical.range_pair.depth.get("compensation") is not None
+            raw_ms = min(physical.target_ms, depth_ms) if retained and physical.target_ms else depth_ms
+            proof = replace(proof, revision=revision, observation_ms=raw_ms, depth_ms=depth_ms)
             if not self._prediction_inputs_current(proof):
                 return None
         if not renew:
@@ -6632,7 +7059,12 @@ class NaviPlugin:
             expires_ms = message["stamp_ms"] + message["ttl_ms"]
             max_age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms")
             if type(max_age) in (int, float) and 0 < max_age < math.inf:
-                expires_ms = min(expires_ms, int(message["obs_stamp_ms"] + max_age))
+                raw_end = message["obs_stamp_ms"] + max_age
+                if self._config.state_evidence_schema == STATE_EVIDENCE_SCHEMA and raw_end < expires_ms:
+                    _, depth, _, _ = self._observation_snapshot(with_capture_timing=True)
+                    raw_end = self._visual_deadline(depth, message["obs_stamp_ms"], max_age,
+                                                    origin.forward_check if origin else None)
+                expires_ms = min(expires_ms, int(raw_end))
             scan = self._state.active_scan
             turn = None
             leg = self._state.executing_leg
@@ -7025,6 +7457,11 @@ class NaviPlugin:
             check = origin.forward_check
             fixed_arc = self._fixed_arc(work)
             snapshot = self._observation_snapshot(with_capture_timing=True)
+            if check.coast_deadline_ms is not None and not fixed_arc and origin.acceptance.route_points:
+                if (now_ms < min(check.coast_deadline_ms, work.message["stamp_ms"] + work.message["ttl_ms"], cutoff)
+                        and started < cutoff_at and not any(target_objects(snapshot[0], check.target, self._config))):
+                    if self._continue_predicted_route(work, snapshot, now_ms, target_pending=True):
+                        return
             if (not fixed_arc and origin.acceptance.route_points
                     and not self._config.use_obstacle_history and self._route_feedback_missing(snapshot[2], now_ms)):
                 continued = self._continue_predicted_route(work, snapshot, now_ms)
@@ -7770,6 +8207,11 @@ class NaviPlugin:
                                  repeat_feedback=None, prediction=None, direct_candidate=None):
         from std_msgs.msg import String
 
+        if "state_evidence" in message:
+            # A retry may copy the earlier packet, including its wire proof.
+            # Only this write's verified trace can supply an estimate.
+            message = message.copy()
+            del message["state_evidence"]
         entered_ms, entered_at = int(time.time()*1000), time.monotonic()
         direct_packet_end_at = entered_at + (message["stamp_ms"] + message["ttl_ms"] - entered_ms)/1000
         with self._obs_lock:
@@ -8035,6 +8477,28 @@ class NaviPlugin:
         successor_reason = None
         try:
             with self._output_lock.preparing():
+                # Compute the geometric witness before taking either commit lock.
+                # A later snapshot may invalidate this exact proof at write time.
+                prepared_evidence = prepared_pair = None
+                if any(message["values"]) and self._config.state_evidence_schema == STATE_EVIDENCE_SCHEMA:
+                    age = min(self._config.max_obs_age_ms, self._config.depth_age_limit_ms)
+                    raw_end = message["obs_stamp_ms"] + age
+                    packet_end = message["stamp_ms"] + message["ttl_ms"]
+                    if packet_end > raw_end:
+                        physical = (prediction.wire_check if prediction is not None else
+                                    origin.forward_check if origin is not None else direct_wire_check)
+                        scene = self._observation_snapshot(with_capture_timing=True)
+                        scene_pair = (scene[1] or {}).get("target_observation")
+                        prepared_pair = scene_pair.depth.get("compensation") if scene_pair is not None else None
+                        prepared_evidence = self._wire_state_evidence(message, physical, scene, packet_end,
+                            coasting=prediction is not None and prediction.coast_end_ms is not None)
+                        if prepared_evidence is None:
+                            if int(time.time() * 1000) >= raw_end:
+                                return self._wire_moving
+                            message = dict(message, ttl_ms=int(raw_end - message["stamp_ms"]))
+                        else:
+                            message = dict(message, state_evidence=prepared_evidence,
+                                           ttl_ms=prepared_evidence["valid_until_ms"] - message["stamp_ms"])
                 payload.data = json.dumps(message, ensure_ascii=False)
                 if any(message["values"]):
                     with self._obs_lock:
@@ -8222,6 +8686,19 @@ class NaviPlugin:
                     if not message["stamp_ms"] <= write_ms < deadline or write_tick >= deadline_at:
                         if origin is not None:
                             self._veto_dwa(origin, "publish_expired")
+                        return self._wire_moving
+                if moving and prepared_evidence is not None:
+                    latest = self._observation_snapshot(with_capture_timing=True)
+                    candidate = (latest[1] or {}).get("compensation")
+                    latest_pair = (latest[1] or {}).get("target_observation")
+                    pair_state = latest_pair.depth.get("compensation") if latest_pair is not None else None
+                    if (prepared_pair != pair_state or successor is not None or corroborated is None or candidate is None
+                            or candidate.revision != prepared_evidence["revision"]
+                            or candidate.reference_ms != prepared_evidence["estimate_stamp_ms"]
+                            or candidate.deadline_ms < prepared_evidence["valid_until_ms"]
+                            or corroborated.input_revision != _motion_inputs(*latest[:3])
+                            or prepared_evidence["valid_until_ms"] > deadline
+                            or int(time.time() * 1000) >= deadline or time.monotonic() >= deadline_at):
                         return self._wire_moving
                 if moving and origin is not None and not self._repair_current(origin, write_ms):
                     return self._wire_moving

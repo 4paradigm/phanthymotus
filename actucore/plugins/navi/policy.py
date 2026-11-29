@@ -66,13 +66,14 @@ from functools import partial
 
 import numpy as np
 
+from ..control_stream.message import STATE_EVIDENCE_SCHEMA
 from .camera import HorizontalIntrinsics
 from .camera import half_fov as _resolve_half_fov
 from .active_scan import (ANGLE, ANGLE_TOLERANCE, ActiveScan, CAMERA_OCCUPANCY_MEMORY_RANGE_M,
                           DEFAULT_FEEDBACK_GAP_MS, MAP_AGE_MS, ODOM_GAP_MS,
                           NearProjection, SCAN_ODOM_LINEAR_TOLERANCE_MPS, STILL_LINEAR, STILL_YAW,
                           TURN_SPEED_REDUCTION, confirmed_square_coverage, relative_pose_at)
-from .depth import box_median, has_valid_returns, observation_ms
+from .depth import box_median, has_valid_returns, observation_ms, state_deadline_ms
 from .track import LOST, AssociationSnapshot, ObservationFrame, TargetObservation, Track, Tracker, observation_source, observation_transform, paired_inputs, target_objects
 from . import local_path
 from . import dwa
@@ -273,6 +274,8 @@ class Config:
     lost_frames: int = 10
     max_obs_age_ms: int = 500
     max_depth_age_ms: int | None = None
+    # Negotiated by adopt_limits, never an operator assertion of sink support.
+    state_evidence_schema: str | None = None
     scan_odom_linear_tolerance_mps: float = SCAN_ODOM_LINEAR_TOLERANCE_MPS
     gap_speed_bounds: tuple | None = None
     use_obstacle_history: bool = False
@@ -897,12 +900,12 @@ class RepairEvidence:
         # expiring all history here makes three samples impossible at low rates.
         self.samples = tuple(v for v in self.samples if v[2] not in retired)
         if (scope[0] is None or type(source) is not int or source <= 0 or depth.get("capture_invalid")
-                or observed is None or not 0 <= now-observed < max_age or token in retired
+                or observed is None or not observed <= now < state_deadline_ms(depth, max_age) or token in retired
                 or target_deadline is not None and now >= target_deadline):
             return 0
         if source > self.high_ns:
             self.high_ns = source
-            expiry = observed + max_age
+            expiry = state_deadline_ms(depth, max_age)
             self.samples = (*self.samples[-2:], (source, min(expiry, target_deadline or expiry), token))
         return len(self.samples)
 
@@ -1028,6 +1031,7 @@ class DwaMotionInputs:
     measured_target: tuple | None
     front_required: bool
     target_name: str
+    stop_validator: object = field(default=None, kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1358,6 +1362,8 @@ def adopt_limits(config: Config, descriptor: dict, *, rate_hz=None) -> list[str]
       run.
     """
     notes: list[str] = []
+    advertised = (descriptor or {}).get("state_evidence_schema")
+    config.state_evidence_schema = STATE_EVIDENCE_SCHEMA if advertised == STATE_EVIDENCE_SCHEMA else None
     notes.extend(_adopt_footprint(config, descriptor))
     rate = (descriptor or {}).get("rate") or {}
     watchdog = rate.get("watchdog_ms")
@@ -3274,7 +3280,7 @@ def _new_recovery_view(progress, scan, depth, max_age, heading):
     stamp, view, free, occupied, *_ = scan.views[-1]
     now = depth.get("control_ms") or scan.control_ms or stamp
     if (not stamp or stamp != scan.current_frame or free is None or occupied is None
-            or not 0 <= now - stamp < max_age):
+            or not stamp <= now < state_deadline_ms(depth, max_age, stamp)):
         return False
     key = (("source", scan.source_frame) if scan.source_frame is not None else
            ("receipt" if scan.receipt_only else "capture", stamp))
@@ -4193,9 +4199,9 @@ def dwa_obstacles(scan, sources, geometry, registration):
     return observed, dwa_remembered(sources, registration)
 
 
-def dwa_hold(config, admission_s):
-    return max(config.dwa_horizon_s, (config.depth_age_limit_ms + config.watchdog_ms + 50) / 1000,
-               admission_s + (config.watchdog_ms + 50) / 1000)
+def dwa_hold(config, admission_s, *, registered=False):
+    window = admission_s if registered else max(admission_s, config.depth_age_limit_ms / 1000)
+    return max(config.dwa_horizon_s, window + (config.watchdog_ms + 50) / 1000)
 
 
 def dwa_measured_target(track, geometry, now_ms, depth_age_ms, registration, *, track_ms):
@@ -4206,7 +4212,7 @@ def dwa_measured_target(track, geometry, now_ms, depth_age_ms, registration, *, 
     if fix.observation_ms is None:
         if track.measured_range_m is None:
             return None
-    elif not 0 <= now_ms - fix.observation_ms < depth_age_ms:
+    elif not fix.observation_ms <= now_ms < (fix.state_deadline_ms or fix.observation_ms + depth_age_ms):
         return None
     point, frame = fix.standoff_point or fix.point, fix.frame
     stamp, pose = fix.capture_ms or fix.observation_ms or track_ms, fix.capture_pose
@@ -4262,6 +4268,52 @@ def passing_speed_limit(depth, config, now_ms, speed):
     return speed
 
 
+def dwa_compensated_view(depth, geometry, current, now_ms, rates, ordinary=None):
+    """Locate the actual exposure and carry the discrepancy of independent pose sources."""
+    candidate = depth.get("compensation")
+    if candidate is None:
+        return ordinary
+    if candidate.capture_pose is None or candidate.reference_pose is None or current is None:
+        raise DwaFrameMismatch
+    source = ActiveScan._footprint_origin(candidate.capture_pose, geometry)
+    measured = ActiveScan._footprint_origin(candidate.reference_pose, geometry)
+    if (source.frame != measured.frame or current.frame != measured.frame
+            or not candidate.reference_ms <= now_ms < candidate.deadline_ms):
+        raise DwaFrameMismatch
+    # Use the measured capture and measured reference, even if the planning
+    # origin continued integrating after the last measured knot. Bound the
+    # unmeasured endpoint and any difference from the planner's chosen origin.
+    view = dwa_registration(source, measured, depth.get("capture_ms") or source.stamp_ms, now_ms, geometry, rates)
+    shift_error = candidate.shift_error
+    turn_error = candidate.turn_error
+    offset = geometry.lens_front_offset if geometry.camera_approx else 0.
+    delta = math.dist((current.x, current.y), (measured.x, measured.y))
+    yaw = abs(math.remainder(current.yaw - measured.yaw, math.tau))
+    return replace(view, shift_error=view.shift_error + shift_error + offset * min(2., turn_error) + delta
+                   + math.hypot(view.forward, view.right) * min(2., yaw),
+                   turn_error=view.turn_error + turn_error + yaw)
+
+
+def dwa_target_envelope(track, pair, geometry, current, now_ms, rates):
+    """Register the paired target's original range and measured uncertainty."""
+    fix = track.measured_point if track is not None else None
+    if (pair is None or fix is None or fix.revision is not pair.revision
+            or fix.capture_pose is None or current is None or fix.capture_pose.frame != current.frame
+            or pair.depth.get("compensation") is None):
+        return None
+    point = fix.standoff_point or fix.point
+    point = (fix.frame.grid_point(point, geometry) if fix.frame is not None else
+             local_path.horizontal_target_in_grid(geometry, point[0], -point[1]))
+    view = dwa_compensated_view(pair.depth, geometry, current, now_ms, rates)
+    return tuple(view.points(point)), view.error(math.hypot(*point))
+
+
+def dwa_moving_target_clear(trace, envelope, age_s, config):
+    point, error = envelope
+    reach = error + config.max_target_speed * (age_s + trace.duration)
+    return motion_model.minimum_target_distance(trace, point) >= config.stop_distance_m + reach
+
+
 def dwa_depth_layers(depth, cells, received_ms, view, registration, config):
     if depth.get("obstacle_driver_ms") is None:
         return (view.squares(cells),)
@@ -4283,9 +4335,11 @@ def _dwa_motion_inputs(depth, config, state, geometry, target, motion, *, corner
     scan = state.active_scan
     mode = "body" if config.scan_geometry is not None else "camera_approx"
     now_ms = depth.get("control_ms") or scan.control_ms or scan.current_frame
-    admission_ms = max(0, min(state.dwa_admission_ms, scan.current_frame + config.depth_age_limit_ms - now_ms))
+    end = (depth["compensation"].deadline_ms if depth.get("compensation") else
+           scan.current_frame + config.depth_age_limit_ms)
+    admission_ms = max(0, min(state.dwa_admission_ms, end - now_ms))
     admission = admission_ms / 1000
-    horizon = dwa_hold(config, admission)
+    horizon = dwa_hold(config, admission, registered=depth.get("compensation") is not None)
     if horizon > 3.:
         return None, "prediction_horizon"
     odom = state.dwa_odom
@@ -4314,7 +4368,8 @@ def _dwa_motion_inputs(depth, config, state, geometry, target, motion, *, corner
             cells = (local_path.front_corner_sweep_grid(
                 state.dwa_projection.frame, geometry, _keepout_m(config), raw[1],
                 guard_blind_sides=not config.use_obstacle_history) if raw is not None else grid[1])
-            view = registration(*dwa_depth_origin(depth, sources.current_frame))
+            view = dwa_compensated_view(depth, geometry, current, now_ms, velocities,
+                                        registration(*dwa_depth_origin(depth, sources.current_frame)))
             observed += dwa_depth_layers(depth, cells, sources.current_frame, view, registration, config)
             observed += dwa_front_flank_guard(depth, config, geometry, now_ms)
     except DwaFrameMismatch:
@@ -4333,11 +4388,36 @@ def _dwa_motion_inputs(depth, config, state, geometry, target, motion, *, corner
                                                   registration, track_ms=now_ms)
         except DwaFrameMismatch:
             return None, "geometry_mismatch"
+    stop_validator = None
+    candidate = depth.get("compensation")
+    if candidate and now_ms + admission_ms > candidate.capture_ms + min(config.depth_age_limit_ms, config.max_obs_age_ms):
+        projection = local_path.DepthProjection.for_observation(depth)
+        survey = projection.grid_for(geometry, require_valid_depth=True, check_free_space=True)
+        if survey is None:
+            return None, "coverage_lost"
+        pair = (depth.get("coasting_pair") if track is not None and not track.observed
+                else depth.get("target_observation"))
+        try:
+            survey_view = dwa_compensated_view(depth, geometry, current, now_ms, velocities)
+            envelope = None if corner_only or pair is None else dwa_target_envelope(
+                track, pair, geometry, current, now_ms, velocities)
+        except DwaFrameMismatch:
+            return None, "geometry_mismatch"
+        clear = local_path.confirmed_free(survey) & ~survey[1]
+        age = (now_ms - pair.observation_ms) / 1000 if envelope is not None else 0.
+
+        def stop_validator(trace, footprint):
+            if not dwa_stopped_in_view(trace, footprint, clear, survey_view):
+                return "coverage_lost"
+            if envelope is not None and not dwa_moving_target_clear(trace, envelope, age, config):
+                return "target_standoff"
+            return None
+
     inputs = DwaMotionInputs(now_ms, now_ms + admission_ms, horizon, footprint, target, 0.,
                              motion, previous, current, observed, remembered,
                              sources.revision, dwa_target_revision(state),
                              track.generation if track is not None else None, association, association_pose, measured_target,
-                             bool(track is not None and track.front_required), state.target)
+                             bool(track is not None and track.front_required), state.target, stop_validator=stop_validator)
     return inputs, grid
 
 
@@ -4348,7 +4428,7 @@ def _dwa_context(inputs, geometry, config, motion_frame):
         inputs.observed, inputs.remembered, local_path.SUPPORTED_REGION, inputs.goal, 0.,
         acceleration=config.motion_acceleration, braking=config.motion_braking,
         frame=(motion_frame, inputs.pose), measured_target=inputs.measured_target,
-        measured_standoff_m=config.arrival_min_distance_m)
+        measured_standoff_m=config.arrival_min_distance_m, stop_validator=inputs.stop_validator)
 
 
 def _check_dwa_turn(depth, config, state, geometry, target, branch, command):
@@ -4385,6 +4465,49 @@ def _check_dwa_turn(depth, config, state, geometry, target, branch, command):
     state.dwa_trace.update(branch=branch, eligible=True, geometry_mode=inputs.footprint.mode,
                            proposed_twist=command, guard_horizon_s=prediction.duration)
     return True
+
+
+def dwa_stopped_in_view(trace, footprint, confirmed, view):
+    """Check the full braking footprint against unknown cells in acquisition coordinates."""
+    if not trace.stopped or confirmed.shape != local_path.SHAPE:
+        return False
+
+    def in_view(poses):
+        array = np.asarray(poses)
+        points = view.source_points(array[:, :2])
+        return tuple(map(tuple, np.column_stack((points, array[:, 2] - view.yaw))))
+
+    poses = trace.camera_poses if trace.mode == "camera_approx" else trace.body_poses
+    reach = max(np.linalg.norm(view.source_points(np.asarray(poses)[:, :2]), axis=1))
+    _, _, _, radius = footprint.envelope(trace)
+    error = view.error(reach + radius + trace.travel_bound_m)
+    if not math.isfinite(error):
+        return False
+    if (trace.straight_axis == 0 and trace.residual_m == trace.residual_rad == 0.
+            and poses[-1][0] >= poses[0][0] and not trace.heading_span):
+        # For monotonic translation the difference between the swept physical
+        # rectangle and its initial occupied body is exactly its entering front
+        # strip. Check that continuous strip through the farthest possible stop;
+        # the ordinary obstacle sweep still checks the whole initial rectangle.
+        start = np.array(poses[0][:2]) + (footprint.front, 0.)
+        length = trace.travel_bound_m + footprint.clearance_margin_m
+        width = footprint.half_width + footprint.clearance_margin_m
+        corners = view.source_points([start + (f, r) for f in (0., length) for r in (-width, width)])
+        lo, hi = local_path.SUPPORTED_REGION
+        if np.any(corners.min(axis=0) - error < lo) or np.any(corners.max(axis=0) + error > hi):
+            return False
+        position = (*view.source_points(start), -view.yaw)
+        _, first = local_path.rectangle_clearance([position], local_path.occupied_squares(~confirmed),
+                                                   length, 0., width, padding=error)
+        return first is None
+    # Rotate the trace itself so the measured grid boundary and its unknown
+    # cells use exactly the same basis. Axis-specific refinements assume the
+    # original grid axes; use the conservative general sweep after rotation.
+    transformed = replace(trace, body_poses=in_view(trace.body_poses), camera_poses=in_view(trace.camera_poses),
+                          straight_axis=None, heading_span=math.pi, residual_m=trace.residual_m + error)
+    return motion_model.evaluate_motion(transformed, footprint=footprint, occupied=~confirmed,
+                                        remembered=None, supported_region=local_path.SUPPORTED_REGION,
+                                        original_goal=None, stop_distance_m=0., cull_obstacles=True).accepted
 
 
 def dwa_trace_visible(poses, shadow, view=None, *, pad_cell=False, padding_m=0.):
@@ -4607,11 +4730,11 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
     if goal_approach and measured is None:
         cached_goal_standoff = config.stop_distance_m
     known, survey_view = _clearance_survey(scan, config, geometry, state.dwa_odom, inputs.checked_ms, inputs.pose,
-                                          inputs.measured, inputs.previous)
+                                          inputs.measured, inputs.previous, depth=depth)
     faces = () if survey_view is None else (survey_view.squares(scan.views[-1][3]),)
     proposed = dwa.select(
         route=route.points, grid=grid, geometry=geometry, footprint=inputs.footprint,
-        clearance_evidence=(known, survey_view, faces),
+        clearance_evidence=(known, survey_view, faces), stop_validator=inputs.stop_validator,
         occupied=inputs.observed, remembered=inputs.remembered, supported_region=local_path.SUPPORTED_REGION,
         latency_s=(inputs.deadline_ms - inputs.checked_ms) / 1000,
         measured=inputs.measured, previous=inputs.previous, x_limit=(0., max(0., limit_x)),
@@ -4853,7 +4976,7 @@ def _remaining_corner(points):
     return (*[s.start for s in segments[index:]], points[-1])
 
 
-def _clearance_survey(scan, config, geometry, odom, now, current, measured, previous):
+def _clearance_survey(scan, config, geometry, odom, now, current, measured, previous, *, depth=None):
     """Identify observed support at its own exposure and bound its current registration."""
     if not scan.views:
         return None, None
@@ -4875,7 +4998,13 @@ def _clearance_survey(scan, config, geometry, odom, now, current, measured, prev
                                            reference=dwa_pose_reference(scan, odom))
         except DwaFrameMismatch:
             pass
-    if not 0 <= now - stamp < config.depth_age_limit_ms:
+    if (depth or {}).get("compensation") is not None and depth.get("capture_ms") == stamp:
+        try:
+            survey_view = dwa_compensated_view(depth, geometry, current, now, (measured, previous,
+                config.gap_speed_bounds or (config.vx_max, config.vy_max, config.wz_max)), survey_view)
+        except DwaFrameMismatch:
+            survey_view = None
+    elif not 0 <= now - stamp < config.depth_age_limit_ms:
         survey_view = None
     return observed, survey_view
 
@@ -4919,7 +5048,7 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
     target = local_path.horizontal_target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
     current = dwa_grid_pose(scan, geometry, depth["control_ms"], state.dwa_odom)
     observed, survey_view = _clearance_survey(scan, config, geometry, state.dwa_odom, depth["control_ms"], current,
-                                              scan.motion, state.commanded)
+                                              scan.motion, state.commanded, depth=depth)
     shadow = scan.occlusion(geometry) if scan.receipt_only and not config.use_lateral else None
     side = constraint[-1]
     retained_exit = route.passage_exit if side == commitment.side else None
@@ -5044,11 +5173,11 @@ def _repair_committed_route(depth, config, state, geometry, route, current, atte
     age = min(config.max_obs_age_ms, config.depth_age_limit_ms)
     fix = track.measured_point
     observed = observation_ms(depth)
-    if (now is None or fix.observation_ms is None or not 0 <= now-fix.observation_ms < age
+    if (now is None or fix.observation_ms is None or not fix.observation_ms <= now < (fix.state_deadline_ms or fix.observation_ms + age)
             or depth.get("capture_invalid") or observed is None
-            or not 0 <= now-observed < config.depth_age_limit_ms):
+            or not observed <= now < state_deadline_ms(depth, config.depth_age_limit_ms)):
         return None
-    token, target_deadline = fix.revision, fix.observation_ms + age
+    token, target_deadline = fix.revision, fix.state_deadline_ms or fix.observation_ms + age
     if token in depth.get("superseded_target_revisions", ()):
         return None
     state.retained_failures.record(depth, config.depth_age_limit_ms, token, target_deadline)
@@ -5209,8 +5338,8 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         (left_f, left_r), (right_f, right_r) = exit_line
         if (not config.use_obstacle_history and not route.corridor_corner and not corner_only
                 and left_r <= -margin and right_r >= margin
-                and 0 <= now - observation_ms(depth, scan.current_frame)
-                < min(config.depth_age_limit_ms, config.max_feedback_gap_ms)):
+                and observation_ms(depth, scan.current_frame) <= now < state_deadline_ms(
+                    depth, min(config.depth_age_limit_ms, config.max_feedback_gap_ms), scan.current_frame)):
             # Continue forward through the same opening. Ground observations
             # may start beyond the nearby blind area of the front camera.
             exit_forward = left_f - left_r * (right_f - left_f) / (right_r - left_r)

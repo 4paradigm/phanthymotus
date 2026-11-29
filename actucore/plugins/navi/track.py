@@ -151,6 +151,7 @@ class MeasuredPoint:
     received_ms: int | None = None
     optical_z: float | None = None
     revision: object = None
+    state_deadline_ms: int | None = None
 
     @property
     def observation_ms(self):
@@ -238,6 +239,22 @@ class TargetObservation:
         return None
 
     @property
+    def state_ms(self):
+        candidate = self.depth.get("compensation")
+        return candidate.reference_ms if candidate is not None else self.observation_ms
+
+    def state_deadline_ms(self, age_ms):
+        candidate = self.depth.get("compensation")
+        if candidate is not None:
+            return min(candidate.deadline_ms, candidate.reference_ms + age_ms)
+        return self.observation_ms + age_ms if self.observation_ms is not None else None
+
+    def with_compensation(self, candidate):
+        result = replace(self, depth={**self.depth, "compensation": candidate})
+        object.__setattr__(result, "revision", self.revision)
+        return result
+
+    @property
     def depth_observation_ms(self):
         """Date the sampled pixels at their mapped exposure or earliest established receipt."""
         return self.depth.get("capture_ms") or self.observation_ms
@@ -272,7 +289,7 @@ def paired_inputs(pair, config, now_ms=None):
         return None, config
     depth = pair.depth
     if (depth.get("capture_invalid") or (now_ms is not None and
-            not 0 <= now_ms - pair.observation_ms < min(config.max_obs_age_ms, config.depth_age_limit_ms))):
+            not pair.state_ms <= now_ms < pair.state_deadline_ms(min(config.max_obs_age_ms, config.depth_age_limit_ms)))):
         return None, config
     if depth.get("body_mount_required"):
         mount = depth.get("body_from_optical")
@@ -505,7 +522,7 @@ class Track:
         self.measured_range_m = None
 
     def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None, frame=None,
-                     observation_ms=None, revision=None, box=None):
+                     observation_ms=None, revision=None, box=None, state_deadline_ms=None):
         capture_ms = depth.get("capture_ms")
         if capture_ms is None and not depth.get("receipt_timed"):
             capture_ms = depth.get("frame_id") or depth.get("control_ms")
@@ -513,7 +530,7 @@ class Track:
         self.measured_point = MeasuredPoint(
             tuple(point), frame or self.frame, capture_ms,
             depth.get("obstacle_capture_pose"), standoff_point, box or self.front_box,
-            observation_ms, optical_z, revision)
+            observation_ms, optical_z, revision, state_deadline_ms)
 
     def snapshot(self, reference_ms):
         return AssociationSnapshot(
@@ -999,7 +1016,7 @@ class Tracker:
             front_limit = config.depth_age_limit_ms if config.local_planning else config.max_obs_age_ms
             fix = track.measured_point
             if (now_ms is not None and fix is not None and fix.observation_ms is not None and
-                    not 0 <= now_ms - fix.observation_ms < min(config.max_obs_age_ms, front_limit)):
+                    not fix.observation_ms <= now_ms < (fix.state_deadline_ms or fix.observation_ms + min(config.max_obs_age_ms, front_limit))):
                 track.range_known = False
                 track.front_fix = None
             if track.front_age_s > front_limit / 1000:
@@ -1107,7 +1124,7 @@ class Tracker:
             if previously_seen:
                 self.track.hits -= 1
             if matched["range_measured"] and now_ms is not None:
-                self.track.since_obs_s = max(0., (now_ms-target_observation.observation_ms)/1000)
+                self.track.since_obs_s = max(0., (now_ms - target_observation.state_ms)/1000)
             if self.track.accepted_detection:
                 self.track.source = observation_source(detections)
                 if self.track.source is not None:
@@ -1127,7 +1144,8 @@ class Tracker:
                     original = matched["capture_measurement"]
                     self.track.record_range(original.range_m, original.point, depth, optical_z=original.optical_z,
                                             frame=capture_frame, observation_ms=target_observation.observation_ms,
-                                            revision=target_observation.revision)
+                                            revision=target_observation.revision,
+                                            state_deadline_ms=target_observation.state_deadline_ms(min(config.depth_age_limit_ms, config.max_obs_age_ms)))
                     if depth_id is not None:
                         self._range_frames.append(depth_id)
         elif not expired:
@@ -1148,7 +1166,7 @@ class Tracker:
                 track.front_frame_id is not None and frame <= track.front_frame_id):
             return
         track.front_frame_id = frame
-        depth_age_ms = now - measured_ms if type(now) is int and type(measured_ms) is int else 0
+        depth_age_ms = now - pair.state_ms if type(now) is int and type(pair.state_ms) is int else 0
         range_m, surface = measurement.range_m, measurement.surface
         point = _front_point(surface, config, track.front_reference, track.front_fix is not None,
                              track.range_known, track.position, dt)
@@ -1161,7 +1179,7 @@ class Tracker:
         track.front_age_s = max(0, depth_age_ms) / 1000
         track.record_range(original.range_m, original.point, depth, standoff_point=tuple(original.surface),
                            optical_z=original.optical_z, frame=capture_frame, observation_ms=measured_ms, revision=pair.revision,
-                           box=tuple(crop["bbox_norm"]))
+                           box=tuple(crop["bbox_norm"]), state_deadline_ms=pair.state_deadline_ms(min(config.depth_age_limit_ms, config.max_obs_age_ms)))
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 

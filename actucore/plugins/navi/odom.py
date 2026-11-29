@@ -99,7 +99,7 @@ class PlanarPose:
 def planar_pose(sample, stamp_ms):
     """Read a body-oriented tracking pose and preserve its continuity identifiers."""
     pose = sample.get("pose")
-    if sample.get("schema") != SCHEMA or stamp_ms is None or not isinstance(pose, dict):
+    if sample.get("schema") != SCHEMA or sample.get("valid") is False or stamp_ms is None or not isinstance(pose, dict):
         return None
     vendor = sample.get("vendor")
     vendor = vendor if isinstance(vendor, dict) else {}
@@ -230,6 +230,56 @@ def capture_pose_at(history, timeline, ns):
     # A future fix can refine its bracket, but cannot move older intervals.
     anchor = next((p for stamp, p in reversed(history) if stamp <= ns), history[0][1])
     return timeline.register(anchor, pose) or pose
+
+
+def capture_registration(history, timeline, first_ns, last_ns, *, max_gap_ms=250):
+    """Return measured endpoints and observed translation/heading disagreement in metres/radians."""
+    if first_ns > last_ns:
+        return None
+    before = capture_pose_at(history, timeline, first_ns)
+    after = capture_pose_at(history, timeline, last_ns)
+    if before is None or after is None or before.frame != after.frame:
+        return None
+    # Exact absolute fixes across a dropout may still name the same map.
+    if history and history[0][0] <= first_ns and last_ns <= history[-1][0]:
+        previous = None
+        for stamp, pose in history:
+            if previous is not None and stamp > first_ns and previous[0] < last_ns:
+                if pose.frame != previous[1].frame or stamp - previous[0] > max_gap_ms * 10**6:
+                    break
+            if stamp >= last_ns:
+                return before, after, 0., 0.
+            previous = stamp, pose
+    if timeline is not None:
+        start, end = timeline.at_ns(first_ns), timeline.at_ns(last_ns)
+        # Relative frames are unique to uninterrupted, fully measured planar segments.
+        if start is not None and end is not None and start.frame == end.frame:
+            if before.frame == start.frame:
+                return before, after, 0., 0.
+            # The anchored velocity path and intermittent absolute fixes are
+            # independent measurements. Preserve their greatest discrepancy,
+            # including the final reference, for the geometric proof.
+            shift_error = turn_error = 0.
+            fixes = (pose for stamp, pose in history if first_ns < stamp < last_ns)
+            for measured in (*fixes, after):
+                expected = timeline.register(before, timeline.at_ns(measured.stamp_ns))
+                if expected is None or expected.frame != measured.frame:
+                    return None
+                dx, dy, yaw = measured.relative_to(expected)
+                if not all(math.isfinite(value) for value in (dx, dy, yaw)):
+                    return None
+                shift_error = max(shift_error, math.hypot(dx, dy))
+                turn_error = max(turn_error, abs(yaw))
+            return before, after, shift_error, turn_error
+    return None
+
+
+def connected_capture_poses(history, timeline, first_ns, last_ns, *, max_gap_ms=250):
+    """Strict endpoint-only lookup for consumers which cannot carry spatial error."""
+    registered = capture_registration(history, timeline, first_ns, last_ns, max_gap_ms=max_gap_ms)
+    if registered is None or max(registered[2:]) > 1e-9:
+        return None
+    return registered[:2]
 
 
 def _integrate_interval(pose, a, b, stamp, max_gap_ms, lateral_bias):

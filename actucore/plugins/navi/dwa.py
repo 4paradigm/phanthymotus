@@ -118,6 +118,7 @@ class MotionContext:
     frame: tuple = ()
     measured_target: tuple | None = None
     measured_standoff_m: float | None = None
+    stop_validator: Callable | None = None
 
     def key(self):
         g = self.geometry
@@ -130,7 +131,7 @@ class MotionContext:
                 tuple(self.target) if self.target is not None else None, self.stop_distance,
                 tuple(self.acceleration), tuple(self.braking),
                 tuple(self.rotation_center) if self.rotation_center is not None else None,
-                self.terminal_boundary, self.frame, self.measured_target, self.measured_standoff_m)
+                self.terminal_boundary, self.frame, self.measured_target, self.measured_standoff_m, self.stop_validator)
 
     @property
     def response_key(self):
@@ -168,7 +169,12 @@ class MotionContext:
             stop_distance_m=self.stop_distance, terminal_boundary=self.terminal_boundary,
             prepared_layers=self.prepared_layers)
         spacing = self.stop_distance if self.measured_standoff_m is None else self.measured_standoff_m
-        return check_measured_standoff(prediction, checked, self.measured_target, spacing)
+        checked = check_measured_standoff(prediction, checked, self.measured_target, spacing)
+        if checked.accepted and self.stop_validator is not None:
+            reason = self.stop_validator(prediction, self.footprint)
+            if reason is not None:
+                return replace(checked, accepted=False, reason=reason)
+        return checked
 
     def check(self, command):
         prediction = self.predict(command)
@@ -869,7 +875,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
            candidate_budget: CandidateBudget | None = None, motion_frame=(), measured_target=None,
            measured_standoff_m=None, preferred_standoff_m=None, view_bearing=None,
            guidance=False, follow_published=False, route_error=0., handoff_yaw_step=0., retry_from_rest=False,
-           steering_horizon=None, lateral_step=0., clearance_evidence=None, goal_approach=False) -> Choice | None:
+           steering_horizon=None, lateral_step=0., clearance_evidence=None, goal_approach=False, stop_validator=None) -> Choice | None:
     """Select a legal target velocity whose complete predicted stop is admissible.
 
     Routes, occupied cells and targets share the current grid frame. Each
@@ -984,7 +990,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     obstacles = local_path.occupied_squares(grid[1]) if occupied is None else occupied
     context = MotionContext(measured, previous, horizon, latency_s, geometry, footprint, obstacles, remembered,
                             supported_region, target, stop_distance, acceleration, braking, rotation_center,
-                            terminal_boundary, motion_frame, measured_target, measured_standoff_m)
+                            terminal_boundary, motion_frame, measured_target, measured_standoff_m, stop_validator)
 
     if clearance_evidence is None:
         supported = grid[0] | grid[1]

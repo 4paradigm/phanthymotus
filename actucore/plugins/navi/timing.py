@@ -6,6 +6,21 @@ from types import MappingProxyType
 import numpy as np
 
 
+@dataclass(frozen=True)
+class CompensatedObservation:
+    """Measured registration for policy input; outgoing motion still needs a swept-space proof."""
+
+    capture_ms: int
+    reference_ms: int
+    deadline_ms: int
+    source_key: tuple
+    revision: int
+    capture_pose: object
+    reference_pose: object
+    shift_error: float = 0.
+    turn_error: float = 0.
+
+
 @dataclass(frozen=True, eq=False)
 class FrozenSample(Mapping):
     _data: Mapping

@@ -460,3 +460,20 @@ def test_replay_respects_directional_delivery_allowance_at_full_stop():
                                         supported_region=None, original_goal=None, stop_distance_m=0.)
         assert result.accepted is (not covered)
         assert motion.measured_points_covered(trace, spec, trace.duration, [point]) is covered
+
+
+def test_registered_free_space_covers_stopping_tail_and_side_corner():
+    from plugins.navi.motion import FootprintSpec
+    footprint = FootprintSpec(.20, .20, .20, .02)
+    trace = predict((.20, 0., 0.), hold=.4)
+    view = local_path.GridTransform(-.25, 0., 0.)
+    free = np.ones(local_path.SHAPE, bool)
+    assert policy.dwa_stopped_in_view(trace, footprint, free, view)
+    # This acquisition-space cell touches a front corner only during braking.
+    free[np.isclose(local_path.FORWARD, .60) & np.isclose(local_path.RIGHT, .20)] = False
+    assert not policy.dwa_stopped_in_view(trace, footprint, free, view)
+    free[:] = True
+    free[np.isclose(local_path.FORWARD, .55) & np.isclose(local_path.RIGHT, .30)] = False
+    assert policy.dwa_stopped_in_view(trace, footprint, free, view)
+    uncertain = local_path.GridTransform(-.25, 0., 0., shift_error=.07)
+    assert not policy.dwa_stopped_in_view(trace, footprint, free, uncertain)

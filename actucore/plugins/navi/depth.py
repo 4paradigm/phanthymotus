@@ -73,6 +73,20 @@ def observation_ms(depth, fallback=None):
     return depth.get("capture_ms") or (depth.get("frame_id") if fallback is None else fallback)
 
 
+def state_ms(depth, fallback=None):
+    """Time of the measured state to which these pixels can be registered."""
+    candidate = (depth or {}).get("compensation")
+    return candidate.reference_ms if candidate is not None else observation_ms(depth, fallback)
+
+
+def state_deadline_ms(depth, age_ms, fallback=None):
+    candidate = (depth or {}).get("compensation")
+    if candidate is not None:
+        return min(candidate.deadline_ms, candidate.reference_ms + age_ms)
+    stamp = observation_ms(depth, fallback)
+    return stamp + age_ms if stamp is not None else None
+
+
 def opening_lateral_shift(before, after, fx, cx, cy):
     """Measure lateral displacement from two unambiguous, level doorway edges."""
     row = round(cy)

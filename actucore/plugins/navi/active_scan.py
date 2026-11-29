@@ -586,6 +586,13 @@ class ActiveScan:
             depth.pop("obstacle_capture_pose")
         return depth, odom
 
+    @staticmethod
+    def _depth_usable(depth, capture, reference, age):
+        candidate = (depth or {}).get("compensation")
+        if candidate is not None:
+            return candidate.capture_ms == capture and capture <= reference < candidate.deadline_ms
+        return abs(reference - capture) <= age
+
     def update(self, depth, odom, geometry, *, receipt_only=False, max_depth_age_ms=500, follow_leg=False,
                gap_speed_bounds=None):
         """Update measured motion and the latest usable depth observation."""
@@ -699,7 +706,7 @@ class ActiveScan:
         else:
             self.pending_depth = None
         ground = (depth or {}).get("ground")
-        if (type(capture) is not int or not 0 <= stamp - capture <= max_depth_age_ms
+        if (type(capture) is not int or capture > stamp or not self._depth_usable(depth, capture, stamp, max_depth_age_ms)
                 or (ground is None and (geometry.horizontal is None or geometry.vertical is None))
                 or not has_valid_returns((depth or {}).get("map"))):
             return self.interrupt()
@@ -721,6 +728,11 @@ class ActiveScan:
             return
         self._surface_revision = revision
         pose = self._pose_at(capture)
+        candidate = depth.get("compensation")
+        if (pose is None and candidate is not None and self.pose_origin is not None
+                and candidate.capture_pose.frame == self.pose_origin.frame):
+            forward, left, yaw = candidate.capture_pose.relative_to(self.pose_origin)
+            pose = forward, -left, -yaw
         if pose is None:
             self.current_frame = 0
             return self.interrupt()
@@ -1014,7 +1026,7 @@ class ActiveScan:
                     return self.interrupt("主动观察：收到过期的重复深度帧，停车")
                 frame = self.views[-1][0]
         ground = (depth or {}).get("ground")
-        if (type(frame) is not int or abs(stamp - frame) > max_depth_age_ms
+        if (type(frame) is not int or not self._depth_usable(depth, frame, stamp, max_depth_age_ms)
                 or (ground is None and (geometry.horizontal is None or geometry.vertical is None))
                 or not has_valid_returns((depth or {}).get("map"))):
             if self.active and not self.command_only:
