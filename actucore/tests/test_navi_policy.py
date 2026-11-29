@@ -5600,17 +5600,19 @@ def test_turning_in_place_cannot_reset_progress_forever(monkeypatch):
     stamp = 0
     heading = 0.
 
-    def turn(*args, **kwargs):
+    def turn(_detections, depth, *args, **kwargs):
         scan.pose = (0., 0., heading)
         scan.poses.append((stamp, scan.pose, -.3))
-        scan.source_frame = scan.side_frame = scan.current_frame = stamp
+        scan.source_frame, scan.view_source_key = depth["source_stamp_ns"], depth["source_key"]
+        scan.side_frame = scan.current_frame = stamp
         scan.views.append((stamp, scan.pose, grid, ~grid))
         return P.Decision(P._twist(0., 0., -.3), P.AVOIDING, "evaluate view")
 
     monkeypatch.setattr(P, "_decide", turn)
     for i, heading in enumerate((0., 0., ANGLE, ANGLE, 2*ANGLE, ANGLE, 0., ANGLE, 2*ANGLE)):
         stamp = 1000 + 100*i
-        depth = dict(capture_ms=stamp, control_ms=stamp)
+        depth = dict(capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp * 1_000_000 + 125_000,
+                     source_key=(1, "jpeg", "/camera", "front"))
         decision = P.step(target_observation=None, detections=None, depth=depth, odom=None, state=state, config=cfg, dt=.1)
         if i in (2, 4):
             assert state.idle_for_s == 0., "a newly evaluated heading earns one credit"
@@ -5794,19 +5796,22 @@ def test_recovery_view_can_be_projected_after_its_measured_heading(monkeypatch):
     grid = np.ones((2, 2), dtype=bool)
     stamp = 0
 
-    def turn(*args, **kwargs):
+    def turn(_detections, depth, *args, **kwargs):
         scan.pose = (0., 0., 0. if stamp == 1000 else ANGLE)
         pose_ms = min(stamp, 1100)
         if not scan.poses or scan.poses[-1][0] < pose_ms:
             scan.poses.append((pose_ms, scan.pose, 0.))
-        scan.source_frame = scan.current_frame = stamp
+        scan.source_frame, scan.view_source_key = depth["source_stamp_ns"], depth["source_key"]
+        scan.current_frame = stamp
         scan.views.append((stamp, scan.pose, grid, ~grid))
         scan.side_frame = stamp if stamp >= 1150 else 0
         return P.Decision(P._twist(0., 0., -.3), P.AVOIDING, "observe")
 
     monkeypatch.setattr(P, "_decide", turn)
     for stamp in (1000, 1100, 1150, 1200):
-        P.step(target_observation=None, detections=None, depth=dict(control_ms=stamp, capture_ms=stamp),
+        depth = dict(capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp * 1_000_000 + 125_000,
+                     source_key=(1, "jpeg", "/camera", "front"))
+        P.step(target_observation=None, detections=None, depth=depth,
                odom=None, state=state, config=cfg, dt=.05)
         if stamp == 1150:
             assert state.idle_for_s == 0.
