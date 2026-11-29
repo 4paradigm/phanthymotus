@@ -475,6 +475,21 @@ def _lookahead_point(segments, remaining, distance):
     return tuple(p + (along - segment.walked) * d for p, d in zip(segment.start, segment.tangent))
 
 
+def _standing_bearing(segments, remaining, lookahead=.45):
+    # The registered route starts in the current grid frame. A camera grid
+    # already includes the camera-to-pivot offset in the predicted poses.
+    forward, right = _lookahead_point(segments, remaining, lookahead)
+    return math.atan2(right, forward)
+
+
+def _aligns_requested_yaw(yaw, start, held, bearing):
+    error = math.remainder(bearing - start, math.tau)
+    # Positive requested yaw turns left, opposite the grid's rightward angle.
+    # At a half-turn either direction can shorten the remaining turn.
+    toward = yaw * error < 0. or abs(abs(error) - math.pi) <= 1e-10
+    return yaw != 0. and toward and abs(math.remainder(bearing - held, math.tau)) < abs(error) - 1e-8
+
+
 def _relative_pivot_positions(poses, offset):
     ox, oy = offset
     pivot = np.array([(f - ox*math.cos(a) + oy*math.sin(a), r - ox*math.sin(a) - oy*math.cos(a))
@@ -525,9 +540,8 @@ def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None
                                                 half_width, segments=segments):
             return None
     else:
-        f, r = _lookahead_point(segments, room, lookahead)
-        desired = math.atan2(r-start[1], f-start[0])
-        if abs(math.remainder(end[2]-desired, math.tau)) >= abs(math.remainder(start[2]-desired, math.tau)) - 1e-8:
+        bearing = _standing_bearing(segments, room, lookahead)
+        if not _aligns_requested_yaw(trace.command[2], start[2], end[2], bearing):
             return None
     return along
 
@@ -676,7 +690,7 @@ def pursuit_options(yaw_limit, scales=ROUTE_SPEED_SCALES, *, fallback_scales=())
 
 
 def score_candidate(command, trace, check, reference, previous, *, half_width, limits,
-                    progress_scale, target, segments=None, initial_position=None, guidance=False):
+                    progress_scale, target, segments=None, initial_position=None, guidance=False, standing_bearing=None):
     """Score the held part of a physically admissible trace on one reference."""
     poses = trace.camera_poses if trace.mode == "camera_approx" else trace.body_poses
     if segments is None:
@@ -690,24 +704,31 @@ def score_candidate(command, trace, check, reference, previous, *, half_width, l
         initial_position = _project_to_route(start_body[:2], reference, segments)[0]
     progress = end_position - initial_position
     desired_heading = math.atan2(tangent[1], tangent[0])
-    if guidance and end_position < segments[-1].walked + segments[-1].length - local_path.RESOLUTION:
+    standing = not any(command[:2])
+    if standing:
+        desired_heading = standing_bearing
+        if desired_heading is None:
+            room = remaining_route_length(reference, segments=segments)
+            desired_heading = _standing_bearing(segments, room)
+    elif guidance and end_position < segments[-1].walked + segments[-1].length - local_path.RESOLUTION:
         # Aim back onto the route. Its tangent alone can reward driving
         # parallel to a shifted doorway approach with the body off-centre.
         desired_heading = math.atan2(reference[-1][1] - end_pose[1], reference[-1][0] - end_pose[0])
     heading_error = abs(math.remainder(end_pose[2] - desired_heading, math.tau))
     initial_error = abs(math.remainder(poses[0][2] - desired_heading, math.tau))
-    turns_toward_route = command[0] == command[1] == 0. and heading_error < initial_error - 1e-10
+    if standing and not _aligns_requested_yaw(command[2], poses[0][2], end_pose[2], desired_heading):
+        return None, progress, "insufficient_progress"
     # A creeping entry arc may gain heading before gaining half a grid cell.
     # It still has to stay on the route and pass the complete braking sweep.
     entering_turn = (command[0] > 0. and command[2] != 0. and progress > 0.
                      and math.dist(start_body[:2], end_body[:2]) <= local_path.RESOLUTION
                      and initial_error - heading_error >= .05)
-    if progress < .025 and not (turns_toward_route or entering_turn):
+    if progress < .025 and not (standing or entering_turn):
         return None, progress, "insufficient_progress"
     errors = [_project_to_route(p[:2], reference, segments)[1] for p in poses[:trace.moving_count:4]]
     # A front camera traces an arc while the chassis turns toward the route.
     # Keep that deviation as a score; the complete footprint still checks the turn.
-    if not turns_toward_route and (error > max(.24, .75 * half_width)
+    if not standing and (error > max(.24, .75 * half_width)
                                   or max(errors, default=0.) > max(.30, half_width)):
         return None, progress, "off_route"
 
@@ -945,6 +966,10 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         return ref, segments, remaining_route_length(ref, segments=segments) - route_error, straight_entry
 
     whole = tuple(finite_reference(ref) for ref in routes)
+    if any(not segments for _, segments, _, _ in whole):
+        return None
+    standing_bearings = tuple(_standing_bearing(segments, remaining_route_length(ref, segments=segments))
+                              for ref, segments, _, _ in whole)
     # A translating packet cannot pass a corner that requires a standing
     # turn. A standing packet is checked against the original finite route.
     rolling = tuple(finite_reference(*_rolling_prefix(ref, travel_limits, previous)) if required else full
@@ -1386,22 +1411,23 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         scores, rejection = [], None
         for index, reference in enumerate(references):
             scores_by_reference[index] += 1
-            if not math.isfinite(route_costs[index]):
-                # A sole unguided approach can execute a short axial packet
-                # where its actual pivot remains within one map cell of the
-                # finite reference. Do not give an impossible competing
-                # topology the benefit of the clearance of its entire bend.
-                if (len(routes) > 1 or guidance or any(cmd[:2]) and any(
-                        _project_to_route(pose[:2], points, whole[index][1])[1] > local_path.RESOLUTION
-                        for pose in prediction.body_poses)):
-                    rejection = "unreachable_reference"
-                    continue
+            unreachable = not math.isfinite(route_costs[index])
+            if unreachable and (len(routes) > 1 or guidance):
+                rejection = "unreachable_reference"
+                continue
             components, progress, reason = score_candidate(
                 cmd, prediction, None, reference, previous, half_width=half_width, limits=limits,
                 progress_scale=progress_scale, target=target, segments=segments_by_reference[index],
-                initial_position=initial_positions[index], guidance=guidance)
+                initial_position=initial_positions[index], guidance=guidance, standing_bearing=standing_bearings[index])
             if components is not None:
                 if finite_route:
+                    # A sole finite leg can still accept a short axial entry.
+                    # A protected direct target bearing is only a steering hint.
+                    if unreachable and any(cmd[:2]) and any(
+                            _project_to_route(pose[:2], routes[index], whole[index][1])[1] > local_path.RESOLUTION
+                            for pose in prediction.body_poses):
+                        rejection = "unreachable_reference"
+                        continue
                     rejection = reference_rejection(prediction, index)
                     if rejection is not None:
                         continue

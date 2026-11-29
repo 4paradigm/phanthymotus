@@ -112,6 +112,21 @@ def test_turn_away_from_reference_is_not_admitted_as_alignment(side):
     assert components is None and reason == "insufficient_progress"
 
 
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_reversing_standing_request_cannot_claim_residual_heading_progress(side):
+    options = _case(side, yaw=1.)
+    command = (0., 0., -side)
+    trace, checked = _context(options).check(command)
+    bearing = math.atan2(options["route"][-1][1], options["route"][-1][0])
+    held_yaw = trace.body_poses[trace.moving_count - 1][2]
+    # The incoming yaw carries this opposite request closer to the route
+    # before it reverses. The full stopped physical sweep is clear.
+    assert checked.accepted and trace.stopped and abs(held_yaw - bearing) < abs(bearing)
+    components, _, reason = _score(options, command, trace, checked)
+    assert components is None and reason == "insufficient_progress"
+    assert dwa.recovery_progress(options["route"], trace, .3025) is None
+
+
 def test_translating_off_route_motion_keeps_its_existing_rejection():
     options = _case()
     free = np.ones(local_path.SHAPE, dtype=bool)

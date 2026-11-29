@@ -1752,9 +1752,10 @@ def test_committed_detour_checks_that_near_range_disagrees_with_box_top(monkeypa
 
 
 def test_retained_target_does_not_start_parking_turn_on_a_predicted_range(monkeypatch):
+    from plugins.navi import dwa
     from plugins.navi.track import point_of
 
-    card, _, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
     card._config.use_lateral = True
     card._config.use_obstacle_history = False
     state = card._state
@@ -1777,7 +1778,26 @@ def test_retained_target_does_not_start_parking_turn_on_a_predicted_range(monkey
     assert packet["values"][0] > 0.
     assert packet["values"][5] == 0.
     assert card._last_decision.dwa_acceptance is not None
-    assert card._last_decision.dwa_acceptance.motion_guard.check.accepted
+    guard = card._last_decision.dwa_acceptance.motion_guard
+    assert guard.check.accepted and guard.trace.stopped
+    assert guard.generation == track.generation and state.parking_target_generation is None
+    point, error = guard.measured_target
+    # The registered coasting front is the closer of the two surfaces. It
+    # retains its original observation time and independently limits the stop.
+    assert point == pytest.approx((track.front_fix[0], -track.front_fix[1]))
+    assert math.hypot(*point) < math.hypot(*track.measured_point.point)
+    assert guard.approach_standoff_m == card._config.arrival_min_distance_m
+    assert dwa.minimum_target_distance(guard.trace, point) >= guard.approach_standoff_m + error
+    assert card._stage_command(packet, card._output_epoch)
+    sent, = packets
+    assert sent["values"] == packet["values"]
+    assert sent["stamp_ms"] + sent["ttl_ms"] <= guard.deadline_ms
+    assert card._wire_dwa_origin.forward_check.motion_guard.measured_target == guard.measured_target
+
+    clock[0] = guard.deadline_ms
+    card._dispatch_command()
+    assert card._scheduled_command is None
+    assert not any(any(message["values"]) for message in packets[1:])
 
 
 def test_publisher_and_tracker_reassociate_static_target_after_mount_tilt(monkeypatch):
