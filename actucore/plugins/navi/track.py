@@ -207,6 +207,10 @@ class TargetObservation:
     confirmed_by: dict | None = None
     # For a bracketed acquisition, each current object indexes its original crop.
     crop_indices: tuple = ()
+    # Native-depth crops projected from the original detector acquisition.
+    sample_crops: tuple = ()
+    # Capture registrations used to associate those pixels, including detector views.
+    registrations: tuple = ()
     revision: object = field(default_factory=_PairRevision, init=False, repr=False)
 
     def matches(self, objects):
@@ -219,9 +223,10 @@ class TargetObservation:
         for i, candidate in enumerate(current.get("objects") or ()):
             if candidate is obj or candidate == obj:
                 if self.confirmed_by is None:
-                    return candidate
+                    return self.sample_crops[i] if self.sample_crops else candidate
                 index = self.crop_indices[i]
-                return self.detections["objects"][index] if index is not None else None
+                return ((self.sample_crops or self.detections["objects"])[index]
+                        if index is not None else None)
         return None
 
     @property
@@ -237,10 +242,11 @@ class TargetObservation:
         """Date the sampled pixels at their mapped exposure or earliest established receipt."""
         return self.depth.get("capture_ms") or self.observation_ms
 
-    def corroborated_by(self, current, indices):
+    def corroborated_by(self, current, indices, registrations=None):
         # Same immutable pixels, calibration and measurement age. Corroboration
         # changes which current objects can refer to this existing acquisition.
-        result = replace(self, confirmed_by=current, crop_indices=indices)
+        result = replace(self, confirmed_by=current, crop_indices=indices,
+                         registrations=self.registrations if registrations is None else registrations)
         object.__setattr__(result, "revision", self.revision)
         return result
 
@@ -257,6 +263,8 @@ class TargetObservation:
         object.__setattr__(self, "confirmed_by", freeze(self.confirmed_by))
         object.__setattr__(self, "depth", freeze(self.depth))
         object.__setattr__(self, "source_key", freeze(self.source_key))
+        object.__setattr__(self, "sample_crops", freeze(self.sample_crops))
+        object.__setattr__(self, "registrations", freeze(self.registrations))
 
 
 def paired_inputs(pair, config, now_ms=None):
@@ -332,6 +340,119 @@ def corroborated_crops(first, subsequent, shape, minimum_confidence):
         if not surviving:
             break
     return indices
+
+
+def _projected_crop_window(box, transform, shape, intrinsics, depth_bounds):
+    """Bound the detector frustum in native pixels before doing per-pixel work."""
+    height, width = shape
+    fx, cx, fy, cy = intrinsics
+    inverse = np.linalg.inv(transform)
+    rays = np.array([[(u * width - cx) / fx, (v * height - cy) / fy, 1.]
+                     for u in (box[0], box[2]) for v in (box[1], box[3])])
+    rays = rays @ inverse[:3, :3].T
+    if np.any(rays[:, 2] <= 1e-8):
+        return 0, height, 0, width
+    points = []
+    for z in depth_bounds:
+        distance = (z - inverse[2, 3]) / rays[:, 2]
+        if np.any(distance <= 0.):
+            return 0, height, 0, width
+        points.append(rays * distance[:, None] + inverse[:3, 3])
+    points = np.concatenate(points)
+    u = cx + fx * points[:, 0] / points[:, 2]
+    v = cy + fy * points[:, 1] / points[:, 2]
+    left, right = max(0, math.floor(u.min()) - 1), min(width, math.ceil(u.max()) + 2)
+    top, bottom = max(0, math.floor(v.min()) - 1), min(height, math.ceil(v.max()) + 2)
+    return top, bottom, left, right
+
+
+def reprojected_crops(first, subsequent, image, intrinsics, transforms, minimum_confidence, detector_size):
+    """Associate measured native pixels through complete capture transforms.
+
+    Each first detector crop owns a finite native pixel mask. Later detections
+    corroborate that mask; they never replace its pixels, age, or camera frame.
+    The first crop's frustum bounds the work, so a small target does not cause
+    a whole VGA reprojection for every intervening detector frame.
+    """
+    from .depth import CropMask
+
+    valid = np.isfinite(image) & (image > 0.)
+    if not valid.any():
+        return (), ()
+    bounds = float(image[valid].min()), float(image[valid].max())
+    height, width = image.shape
+    fx, cx, fy, cy = intrinsics
+    frames = (first, *subsequent)
+    if len(frames) != len(transforms):
+        return (), ()
+
+    def project(points, transform):
+        x, y, z = (sum(transform[row, col] * points[col] for col in range(3)) + transform[row, 3]
+                   for row in range(3))
+        good = np.isfinite(z) & (z > 0.)
+        z = np.where(good, z, 1.)
+        return (cx + fx * x / z) / width, (cy + fy * y / z) / height, good
+
+    def inside(u, v, good, box):
+        return good & (u >= box[0]) & (u < box[2]) & (v >= box[1]) & (v < box[3])
+
+    before = [_crop_region(obj, image.shape, minimum_confidence) for obj in first.get("objects") or ()]
+    crops, supports = [], []
+    for obj, region in zip(first.get("objects") or (), before):
+        if region is None:
+            crops.append(None)
+            supports.append(None)
+            continue
+        top, bottom, left, right = _projected_crop_window(region[1], transforms[0], image.shape, intrinsics, bounds)
+        if bottom <= top or right <= left:
+            crops.append(None)
+            supports.append(None)
+            continue
+        z = image[top:bottom, left:right]
+        yy, xx = np.mgrid[top:bottom, left:right]
+        points = ((xx - cx) * z / fx, (yy - cy) * z / fy, z)
+        u, v, good = project(points, transforms[0])
+        mask = inside(u, v, good & valid[top:bottom, left:right], region[1])
+        if not mask.any():
+            crops.append(None)
+            supports.append(None)
+            continue
+        target_u, target_v = (region[1][0] + region[1][2]) / 2, (region[1][1] + region[1][3]) / 2
+        row, col = np.unravel_index(np.argmin(np.where(mask, (u-target_u)**2 + (v-target_v)**2, np.inf)), mask.shape)
+        source_width, source_height = detector_size or (width, height)
+        position = [2 * (col + left - (.5 * width / source_width - .5)) / width - 1,
+                    2 * (row + top - (.5 * height / source_height - .5)) / height - 1]
+        crops.append(dict(obj, position=position, bbox_norm=(left/width, top/height, right/width, bottom/height),
+                          _sample_mask=CropMask(top, left, mask.shape, mask.tobytes())))
+        supports.append((points, mask))
+    surviving = {i for i, support in enumerate(supports) if support is not None}
+    indices = ()
+    for later, transform in zip(frames[1:], transforms[1:]):
+        if first.get("source_frame_id") != later.get("source_frame_id"):
+            return (), ()
+        regions = [_crop_region(obj, image.shape, minimum_confidence) for obj in later.get("objects") or ()]
+        hits = [[] for _ in regions]
+        for index, support in enumerate(supports):
+            if support is None:
+                continue
+            points, mask = support
+            u, v, good = project(points, transform)
+            retained = mask & good
+            if retained.sum() < mask.sum() / 2:
+                continue
+            box = (float(u[retained].min()), float(v[retained].min()),
+                   float(u[retained].max()) + 1/width, float(v[retained].max()) + 1/height)
+            for current, region in enumerate(regions):
+                if (_same_region((before[index][0], box), region)
+                        and np.count_nonzero(mask & inside(u, v, good, region[1])) >= mask.sum() / 2):
+                    hits[current].append(index)
+        counts = Counter(index for row in hits for index in row)
+        indices = tuple(row[0] if len(row) == 1 and row[0] in surviving and counts[row[0]] == 1
+                        else None for row in hits)
+        surviving.intersection_update(indices)
+        if not surviving:
+            return indices, tuple(crops)
+    return indices, tuple(crops)
 
 
 def _image_region(obj):
@@ -555,7 +676,7 @@ def _candidates(detections, depth, target: str, config, position, *, person=Fals
 
     out = []
     for obj in target_objects(detections, target, config):
-        crop = pair.crop_for(obj) if pair is not None and pair.confirmed_by is not None else obj
+        crop = pair.crop_for(obj) if pair is not None else obj
         measurement = policy_mod._target_measurement(crop or obj, depth if crop is not None else None,
                                                      config, person=person)
         point, range_m = measurement.point, measurement.range_m

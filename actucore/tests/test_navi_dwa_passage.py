@@ -405,16 +405,16 @@ def test_repair_side_constraint_is_fixed_to_original_axis_after_camera_turn():
         assert not local_path.on_route_side(left, constraint)
 
 
-def test_repair_votes_require_distinct_registered_unrevoked_exposures():
+def test_repair_votes_require_distinct_current_unrevoked_exposures():
     from plugins.navi import policy
     votes = policy.RepairEvidence()
     token = object()
     def add(ns, now, **fields):
-        depth = dict(source_key=("camera", 1), source_stamp_ns=ns, capture_ms=1000,
+        depth = dict(source_key=("camera", 1), source_stamp_ns=ns, capture_ms=1000, frame_id=1000,
                      control_ms=now, **fields)
         return votes.record(depth, 250, token)
     assert [add(ns, 1020) for ns in (100, 100, 101, 101, 102)] == [1, 1, 2, 2, 3]
-    assert add(103, 1020, receipt_timed=True) == 0
+    assert add(103, 1020, receipt_timed=True) == 3
     assert add(104, 1020, superseded_target_revisions=(token,)) == 0
     assert add(105, 1250) == 0
 

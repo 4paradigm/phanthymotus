@@ -164,6 +164,26 @@ def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
     return round(float(np.percentile(valid, TARGET_PERCENTILE)), 3)
 
 
+@dataclass(frozen=True)
+class CropMask:
+    """Owned native-depth pixels selected through a registered detector view."""
+
+    top: int
+    left: int
+    shape: tuple
+    pixels: bytes
+
+    def apply(self, image):
+        mask = np.frombuffer(self.pixels, dtype=bool).reshape(self.shape)
+        rows = slice(self.top, self.top + self.shape[0])
+        cols = slice(self.left, self.left + self.shape[1])
+        if image[rows, cols].shape != mask.shape:
+            return np.full_like(image, np.nan)
+        result = np.full_like(image, np.nan)
+        result[rows, cols] = np.where(mask, image[rows, cols], np.nan)
+        return result
+
+
 def unproject_pixel(u: float, v: float, z: float, *, fx: float, fy: float,
                     cx: float, cy: float) -> tuple[float, float, float]:
     """Pinhole sample in optical axes (right, down, forward), using axial depth."""

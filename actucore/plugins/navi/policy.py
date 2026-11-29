@@ -878,27 +878,31 @@ class RouteCommitment:
 
 @dataclass
 class RepairEvidence:
+    """Distinct failures in one route episode, separate from live motion evidence."""
     scope: tuple | None = None
     high_ns: int = 0
     samples: tuple = ()
 
     def record(self, depth, max_age, token, target_deadline=None):
         source = depth.get("source_stamp_ns")
-        capture, now = depth.get("capture_ms"), depth.get("control_ms")
+        observed, now = observation_ms(depth), depth.get("control_ms")
         scope = depth.get("source_key"), depth.get("motion_revision", 0)
         retired = depth.get("superseded_target_revisions", ())
         if scope != self.scope:
             self.scope, self.high_ns, self.samples = scope, 0, ()
         if now is None:
             return 0
-        self.samples = tuple(v for v in self.samples if v[1] > now and v[2] not in retired)
-        if (scope[0] is None or type(source) is not int or source <= 0 or depth.get("receipt_timed") or depth.get("capture_invalid")
-                or capture is None or not 0 <= now-capture < max_age or token in retired
+        # Old failures establish persistence, not present obstacle geometry.
+        # The newest failure and the replacement sweep must still be current;
+        # expiring all history here makes three samples impossible at low rates.
+        self.samples = tuple(v for v in self.samples if v[2] not in retired)
+        if (scope[0] is None or type(source) is not int or source <= 0 or depth.get("capture_invalid")
+                or observed is None or not 0 <= now-observed < max_age or token in retired
                 or target_deadline is not None and now >= target_deadline):
             return 0
         if source > self.high_ns:
             self.high_ns = source
-            expiry = capture + max_age
+            expiry = observed + max_age
             self.samples = (*self.samples[-2:], (source, min(expiry, target_deadline or expiry), token))
         return len(self.samples)
 
@@ -1301,6 +1305,41 @@ def _adopt_camera(config: Config, declaration: dict) -> list[str]:
     return notes
 
 
+def command_limit_problems(descriptor: dict) -> list[str]:
+    """Explain a Driver step/deadband conflict before navigation can stall.
+
+    The shared velocity contract requires a packet step to reach the declared
+    executable floor. Subfloor setpoints are accepted by ControlSink but do not
+    execute on the chassis; Navi cannot substitute them for a checked motion,
+    or silently raise the Driver's step. Disabled axes have no such transition.
+    """
+    limits = (descriptor or {}).get("limits") or {}
+    if not isinstance(limits, Mapping):
+        return []
+
+    def value(key, axis):
+        row = limits.get(key)
+        if not isinstance(row, (tuple, list)) or axis >= len(row):
+            return None
+        item = row[axis]
+        return item if type(item) in (int, float) and math.isfinite(item) else None
+
+    translation = any(not value("lower", i) == value("upper", i) == 0. for i in (0, 1))
+    problems = []
+    for axis, name in ((0, "vx"), (1, "vy"), (5, "wz")):
+        step = value("max_delta_per_step", axis)
+        if step is None or step <= 0. or value("lower", axis) == value("upper", axis) == 0.:
+            continue
+        keys = ("min_magnitude", "min_magnitude_moving") if translation else ("min_magnitude",)
+        for key in keys:
+            floor = value(key, axis)
+            if floor is not None and step + 1e-12 < floor:
+                problems.append(
+                    f"下游 {name} 的 max_delta_per_step={step:g} 小于 {key}={floor:g}；"
+                    "每包步长无法跨过最小可执行量，请在 Driver 侧提供一致的步长和死区限制")
+    return problems
+
+
 def adopt_limits(config: Config, descriptor: dict, *, rate_hz=None) -> list[str]:
     """Fit the policy's ceilings to the robot that will execute them.
 
@@ -1586,6 +1625,9 @@ def _target_measurement(obj, depth, config, *, person=False):
     from .track import point_of
 
     image = (depth or {}).get("map")
+    mask = obj.get("_sample_mask")
+    if image is not None and isinstance(mask, depth_mod.CropMask):
+        image = mask.apply(image)
     geometry = config.scan_geometry or config.local_geometry
     horizontal = (geometry.horizontal if geometry is not None else None) or config.depth_intrinsics
     position = obj.get("position") or (0., 0.)
@@ -4345,16 +4387,33 @@ def _check_dwa_turn(depth, config, state, geometry, target, branch, command):
     return True
 
 
-def dwa_trace_visible(poses, shadow, view=None, *, pad_cell=False):
-    if not shadow.any():
-        return True
-    if pad_cell:
-        rows, cols = shadow.shape
-        padded = np.pad(shadow, 1)
-        shadow = np.logical_or.reduce([padded[r:r + rows, c:c + cols] for r in range(3) for c in range(3)])
+def dwa_trace_visible(poses, shadow, view=None, *, pad_cell=False, padding_m=0.):
+    if not math.isfinite(padding_m) or padding_m < 0.:
+        return False
     points = np.asarray(poses)[:, :2]
     if view is not None:
         points = view.source_points(points)
+    if padding_m:
+        low, high = local_path.SUPPORTED_REGION
+        if (np.any(points - padding_m < np.asarray(low))
+                or np.any(points + padding_m > np.asarray(high))):
+            return False
+    cells = max(int(pad_cell), math.ceil(padding_m / local_path.RESOLUTION))
+    if not shadow.any() and not cells:
+        return True
+    if cells:
+        rows, cols = shadow.shape
+        if cells >= max(rows, cols):
+            return False
+        # A square contains the continuous uncertainty disk. An integral
+        # image keeps dilation bounded by grid size, not by radius squared.
+        # Outside the measured grid is unknown whenever physical padding is
+        # requested; the legacy single-cell check retains its old boundary.
+        padded = np.pad(shadow, cells, constant_values=padding_m > 0.)
+        summed = np.pad(padded.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)))
+        width = 2 * cells + 1
+        shadow = (summed[width:, width:] - summed[:-width, width:]
+                  - summed[width:, :-width] + summed[:-width, :-width]) > 0
     return local_path.visible_prefix(points, shadow) == len(points)
 
 
@@ -4635,7 +4694,8 @@ def _use_dwa(state, proposal, side):
     return (*proposal.command, AVOIDING, "局部规划：DWA沿已验证绕行轨迹运动")
 
 
-def direct_stopping_sweep(config, geometry, measured, previous, command, admission, *, occupied, remembered):
+def direct_stopping_sweep(config, geometry, measured, previous, command, admission, *, occupied, remembered,
+                          initial_bounds=None):
     """Check a direct packet through its delivery, watchdog and complete brake tail."""
     mode = "camera_approx" if geometry.camera_approx else "body"
     footprint = motion_model.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
@@ -4643,7 +4703,8 @@ def direct_stopping_sweep(config, geometry, measured, previous, command, admissi
     trace = motion_model.predict_motion(measured, previous, command,
                                         hold_s=admission + (config.watchdog_ms + 50) / 1000,
                                         latency_s=admission, geometry=geometry, mode=mode,
-                                        acceleration=config.motion_acceleration, braking=config.motion_braking)
+                                        acceleration=config.motion_acceleration, braking=config.motion_braking,
+                                        initial_bounds=initial_bounds)
     result = motion_model.evaluate_motion(trace, footprint=footprint, occupied=occupied, remembered=remembered,
                                           supported_region=local_path.SUPPORTED_REGION, original_goal=None,
                                           stop_distance_m=0.)
@@ -4947,7 +5008,7 @@ def _repair_detour_segment(depth, config, state, geometry, ahead, distance, bear
         if proposal is not None:
             state.dwa_trace.update(repair_parent=commitment.route_id, repair_side=side,
                                    repair_evidence=(state.same_side_failures.samples if side != commitment.side
-                                                    else state.retained_failures.samples))
+                                                    else ()))
             if side == commitment.side:
                 state.same_side_failures = RepairEvidence()
             proposal = replace(proposal, choice=replace(proposal.choice, route_recovery=True))
@@ -4972,8 +5033,7 @@ def _repair_committed_route(depth, config, state, geometry, route, current, atte
             or not _geometric_route_failure(attempt) or not scan.matches_route_view(depth)
             or track is None or not track.observed or not track.navigation_range_known or anchor.target_missing
             or track.generation != commitment.generation
-            or anchor.registration_missing or track.measured_point is None
-            or math.hypot(*scan.motion[:2]) > STILL_LINEAR or abs(scan.motion[2]) > STILL_YAW):
+            or anchor.registration_missing or track.measured_point is None):
         return None
     now = depth.get("control_ms")
     try:
@@ -4983,17 +5043,20 @@ def _repair_committed_route(depth, config, state, geometry, route, current, atte
         return None
     age = min(config.max_obs_age_ms, config.depth_age_limit_ms)
     fix = track.measured_point
-    if now is None or fix.observation_ms is None or not 0 <= now-fix.observation_ms < age:
+    observed = observation_ms(depth)
+    if (now is None or fix.observation_ms is None or not 0 <= now-fix.observation_ms < age
+            or depth.get("capture_invalid") or observed is None
+            or not 0 <= now-observed < config.depth_age_limit_ms):
         return None
     token, target_deadline = fix.revision, fix.observation_ms + age
-    source = depth.get("source_stamp_ns")
-    failures = state.retained_failures
-    duplicate = (failures.scope == (depth.get("source_key"), depth.get("motion_revision", 0))
-                 and source is not None and source <= failures.high_ns)
-    if failures.record(depth, age, token, target_deadline) < 3 or duplicate:
+    if token in depth.get("superseded_target_revisions", ()):
         return None
+    state.retained_failures.record(depth, config.depth_age_limit_ms, token, target_deadline)
     distance, bearing = math.hypot(anchor.x, anchor.y), math.atan2(-anchor.y, anchor.x)
     ahead = projected_forward_clearance(scan.grid()[1], geometry, config)
+    # A same-side repair preserves the physical goal and commitment. Search it
+    # from the measured moving state immediately; its complete stopping sweep
+    # decides executability. Only changing sides needs persistent branch failure.
     for side in (commitment.side, -commitment.side):
         result = _start_detour_segment(depth, config, state, geometry, ahead, (1., -1.), distance, bearing,
                                        closest=True, dwa_only=True, repair=(commitment, commitment.constraint(transform, side, current_pivot=geometry.pivot), route))
@@ -5001,7 +5064,7 @@ def _repair_committed_route(depth, config, state, geometry, route, current, atte
             return result
         searches = state.dwa_trace.get("repair_searches", ())
         if (side != commitment.side or not searches or not searches[-1]["blocked"]
-                or state.same_side_failures.record(depth, age, token, target_deadline) < 3):
+                or state.same_side_failures.record(depth, config.depth_age_limit_ms, token, target_deadline) < 3):
             break
     return None
 

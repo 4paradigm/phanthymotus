@@ -1298,7 +1298,7 @@ def test_committed_detour_holds_original_side_when_odometry_frame_cannot_registe
 @pytest.mark.parametrize("use_lateral, side_only", [
     (True, False), (True, True), (False, False),
 ], ids=["forward-blocker", "remembered-side-blocker", "differential-forward-blocker"])
-def test_blocked_camera_detour_replans_after_distinct_stationary_views(monkeypatch, use_lateral, side_only):
+def test_blocked_camera_detour_tries_same_side_repair_from_each_current_view(monkeypatch, use_lateral, side_only):
     import numpy as np
     from plugins.navi import policy
     from plugins.navi.active_scan import NearProjection
@@ -1330,18 +1330,18 @@ def test_blocked_camera_detour_replans_after_distinct_stationary_views(monkeypat
     monkeypatch.setattr(policy, "_dwa_detour", blocked)
     monkeypatch.setattr(policy, "projected_forward_clearance", lambda *args: None if side_only else 1.)
     monkeypatch.setattr(policy, "_start_detour_segment", lambda *args, **kwargs: replans.append(kwargs["repair"]))
-    for stamp, depth_stamp in ((1100, 1100), (1200, 1100), (1300, 1300), (1400, 1400)):
+    for index, (stamp, depth_stamp) in enumerate(((1100, 1100), (1200, 1100), (1300, 1300), (1400, 1400)), 1):
         advance_snapshot(snapshot, clock, stamp, vx=0.)
         objects, depth, odom, _ = snapshot[0]
         depth.update(frame_id=depth_stamp, source_stamp_ns=depth_stamp, capture_ms=depth_stamp,
                      source_key=("synthetic-camera", 1))
         snapshot[0] = acquired_scene(dict(objects, timestamp=stamp / 1000), depth, odom, stamp)
         card.next_command()
-        assert len(replans) == int(stamp == 1400)
+        assert len(replans) == index
         assert state.committed_route is route
-    (parent, constraint, retained), = replans
-    assert parent is state.route_commitment and constraint[-1] == parent.side
-    assert parent.anchor is state.goal_anchor and retained.passage_exit == route.passage_exit
+    for parent, constraint, retained in replans:
+        assert parent is state.route_commitment and constraint[-1] == parent.side
+        assert parent.anchor is state.goal_anchor and retained.passage_exit == route.passage_exit
 
 
 def tick_detour_scene(card, packets, clock, snapshot, stamp, objects, *, obstacle=None, target_range=None, paired=True):

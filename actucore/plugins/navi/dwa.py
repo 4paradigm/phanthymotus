@@ -19,7 +19,7 @@ import numpy as np
 
 from . import local_path
 from .active_scan import STILL_YAW
-from .motion import (FootprintSpec, MotionCheck, MotionTrace, Pose, Twist, _DEFAULT_ACCELERATION, _DEFAULT_BRAKING,
+from .motion import (FootprintSpec, MotionCheck, MotionTrace, Pose, Twist, _DEFAULT_ACCELERATION, _DEFAULT_BRAKING, _sample_allowance,
                      evaluate_motion, minimum_target_distance, packet_command, predict_motion, stopping_clearance_profile, stopping_horizon)
 
 
@@ -490,6 +490,18 @@ def _aligns_requested_yaw(yaw, start, held, bearing):
     return yaw != 0. and toward and abs(math.remainder(bearing - held, math.tau)) < abs(error) - 1e-8
 
 
+def _bearing_interval(bearing, error, start, held):
+    # Absolute wrapped angular distances are piecewise linear in bearing.
+    # Their difference reaches its minimum at an endpoint or one of these
+    # zero/half-turn corners, including when a turn overshoots the target.
+    candidates = [bearing-error, bearing+error]
+    for yaw in (start, held):
+        offset = math.remainder(yaw-bearing, math.tau)
+        candidates.extend(bearing+offset+k*math.pi for k in (-2, -1, 0, 1, 2)
+                          if -error <= offset+k*math.pi <= error)
+    return candidates
+
+
 def _relative_pivot_positions(poses, offset):
     ox, oy = offset
     pivot = np.array([(f - ox*math.cos(a) + oy*math.sin(a), r - ox*math.sin(a) - oy*math.cos(a))
@@ -524,35 +536,127 @@ def _straight_entry_progress(points, trace, segments, route_error):
     return held - start
 
 
+def motion_position_errors(trace, *, pivot=False):
+    """The same per-position uncertainty used by the complete physical sweep."""
+    radius = 0. if pivot else math.hypot(*trace.body_offset)
+    return _sample_allowance(trace, radius)[2]
+
+
+def route_side_position_errors(trace, transform, route_error=0.):
+    """Bound line registration at every compared pivot position, including its tail."""
+    positions = _relative_pivot_positions(trace.body_poses, trace.body_offset)
+    # A line's orientation error acts at the distance from its transform
+    # origin to the point being compared, including beyond either endpoint.
+    radius = np.linalg.norm(positions - (transform.forward, transform.right), axis=1).max()
+    return motion_position_errors(trace, pivot=True) + route_error + transform.error(radius)
+
+
+def _route_position_interval(point, radius, points, segments):
+    """Bound nearest-route progress, retaining a proven single affine projection."""
+    at, distance, _ = _project_to_route(point, points, segments)
+    if radius <= 0.:
+        return at, at, None
+    intervals = []
+    for index, segment in enumerate(segments):
+        dx, dy = point[0] - segment.start[0], point[1] - segment.start[1]
+        along = dx * segment.tangent[0] + dy * segment.tangent[1]
+        clipped = min(segment.length, max(0., along))
+        gap = math.hypot(dx - clipped * segment.tangent[0], dy - clipped * segment.tangent[1])
+        # Distance to each segment and to their union is 1-Lipschitz. A
+        # segment farther away cannot become the closest inside this disk.
+        if gap <= distance + 2 * radius:
+            low = along - radius if index == 0 else max(0., along - radius)
+            high = along + radius if index == 0 else max(0., along + radius)
+            gradient = (segment.tangent if (index == 0 or along-radius >= 0.)
+                        and along+radius <= segment.length else None)
+            intervals.append((segment.walked + min(segment.length, low),
+                              segment.walked + min(segment.length, high), gradient))
+    # Parallel segments can have different route-coordinate constants. A
+    # unique tangent alone cannot rule out jumps at a nearest-segment boundary.
+    gradient = intervals[0][2] if len(intervals) == 1 else None
+    return min(lo for lo, _, _ in intervals), max(hi for _, hi, _ in intervals), gradient
+
+
 def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None, straight_entry=False, route_error=0.,
-                      heading_error=0.):
+                      heading_error=0., bounded=False, origin_error=0., origin_translation_error=0.):
     """Check the actual held movement against the finite path and its local heading."""
     segments = _route_segments(points) if segments is None else segments
     room = remaining_route_length(points, segments=segments)
     if room <= 0.:
         return None
     if straight_entry:
-        return _straight_entry_progress(points, trace, segments, route_error)
-    start = trace.body_poses[0]
-    end = trace.body_poses[trace.moving_count - 1]
+        progress = _straight_entry_progress(points, trace, segments, route_error)
+        if progress is None or not bounded:
+            return progress
+    positions = (_relative_pivot_positions(trace.body_poses, trace.body_offset)
+                 if straight_entry else trace.body_poses)
+    start = positions[0]
+    end = positions[trace.moving_count - 1]
     along = _project_to_route(end[:2], points, segments)[0] - _project_to_route(start[:2], points, segments)[0]
+    errors = motion_position_errors(trace, pivot=straight_entry) + route_error if bounded else None
     if any(trace.command[:2]):
-        if along <= 1e-8 or not stays_on_route(points, (p[:2] for p in trace.body_poses[:trace.moving_count]),
+        if errors is not None:
+            end_low, _, end_gradient = _route_position_interval(end[:2], errors[trace.moving_count-1], points, segments)
+            _, start_high, start_gradient = _route_position_interval(start[:2], errors[0], points, segments)
+            along = end_low - start_high
+            if start_gradient is not None and end_gradient is not None:
+                # One shared translation changes affine route progress by
+                # (end_gradient-start_gradient) dot displacement. Only that
+                # common part cancels; rotation and future drift stay charged.
+                common = min(origin_translation_error, origin_error, errors[0], errors[trace.moving_count-1])
+                along += common * max(0., 2. - math.dist(start_gradient, end_gradient))
+            if any(_project_to_route(p[:2], points, segments)[1] + error > max(.30, half_width)
+                   for p, error in zip(positions, errors)):
+                return None
+        if along <= 1e-8 or not stays_on_route(points, (p[:2] for p in positions[:trace.moving_count]),
                                                 half_width, segments=segments):
             return None
     else:
         bearing = _standing_bearing(segments, room, lookahead)
-        if heading_error and (abs(math.remainder(bearing - end[2], math.tau)) + heading_error
-                              >= abs(math.remainder(bearing - start[2], math.tau)) - 1e-8):
-            return None
-        if not _aligns_requested_yaw(trace.command[2], start[2], end[2], bearing):
-            return None
+        bearings = (bearing,)
+        if errors is not None:
+            point = _lookahead_point(segments, room, lookahead)
+            common = route_error + origin_error
+            shift = max(math.hypot(p[0]-start[0], p[1]-start[1]) + max(0., error-common)
+                        for p, error in zip(trace.body_poses[:trace.moving_count], errors))
+            distance = math.hypot(*point)
+            if common + shift >= distance:
+                return None
+            # Check-to-wire origin displacement and route registration affect
+            # both bearings together. Future motion error affects the held
+            # bearing; charging it again at the measured start invents drift.
+            bearings = _bearing_interval(bearing, math.asin(common / distance), start[2], end[2])
+            heading_error += math.asin(shift / (distance-common)) + 2 * trace.residual_rad
+        for bearing in bearings:
+            if heading_error and (abs(math.remainder(bearing - end[2], math.tau)) + heading_error
+                                  >= abs(math.remainder(bearing - start[2], math.tau)) - 1e-8):
+                return None
+            if not _aligns_requested_yaw(trace.command[2], start[2], end[2], bearing):
+                return None
     return along
 
 
-def poses_on_route_side(poses, offset, constraint):
+def poses_on_route_side(poses, offset, constraint, *, errors=None):
     """Compare the drive pivot with the registered route axis through braking."""
-    return local_path.on_route_side(_relative_pivot_positions(poses, offset), constraint, require_entry=False)
+    positions = _relative_pivot_positions(poses, offset)
+    if errors is None or constraint is None:
+        return local_path.on_route_side(positions, constraint, require_entry=False)
+    errors = np.asarray(errors)
+    if errors.shape != (len(positions),) or not np.isfinite(errors).all() or np.any(errors < 0.):
+        return False
+    offsets = local_path.route_side_offset(*positions.T, constraint)
+    low, high = offsets-errors, offsets+errors
+    tolerance = local_path.RESOLUTION / 2
+    possible_entry = high[0] >= -tolerance
+    if possible_entry and low[0] < -tolerance:
+        return False
+    highest = high[0]
+    for lower, upper in zip(low[1:], high[1:]):
+        if (possible_entry and lower < -tolerance) or (not possible_entry and lower < highest-tolerance):
+            return False
+        possible_entry |= upper >= -tolerance
+        highest = max(highest, upper)
+    return True
 
 
 def _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead):

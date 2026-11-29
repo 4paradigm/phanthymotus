@@ -3248,6 +3248,127 @@ def test_normal_acceleration_can_renew_during_a_slow_full_sweep(monkeypatch):
         assert proof.motion_guard.trace.stopped
 
 
+@pytest.mark.parametrize("feedback", ["variable_duration", "quantized", "quantized_yaw", "yaw_crossing", "lateral_crossing"])
+def test_route_renewal_retains_observed_check_duration_and_measured_interval(monkeypatch, feedback):
+    card, packets, clock, snapshot, raw_feed = tracked_route_card(monkeypatch)
+    work = card._scheduled_command
+    original_end = work.expires_ms
+    measured = .1
+    measured_yaw = 0.
+    measured_lateral = 0.
+    integrated = [1000, .1, 0.]
+    checks = []
+    recheck = card._recheck_dwa_motion
+
+    def feed(stamp, rate, *, frame=None):
+        previous_stamp, previous_rate, x = integrated
+        assert stamp >= previous_stamp
+        actual = rate if feedback == "variable_duration" else .1
+        x += (stamp - previous_stamp) / 1000 * (previous_rate + actual) / 2
+        raw_feed(stamp, rate, frame=frame)
+        odom = snapshot[0][2]
+        pose = replace(odom["motion_pose"], x=x)
+        history = odom["velocity_history"]
+        odom.update(motion_pose=pose, obstacle_pose=pose, vy=measured_lateral, wz=measured_yaw,
+                    velocity_history=(*history[:-1], (stamp, stamp, (rate, measured_lateral, measured_yaw))))
+        if frame is not None:
+            snapshot[0][1]["obstacle_capture_pose"] = pose
+        integrated[:] = stamp, actual, x
+
+    def feedback_during_check(*args, **kwargs):
+        nonlocal measured, measured_yaw, measured_lateral
+        result = recheck(*args, **kwargs)
+        checks.append(result)
+        duration = 60 if feedback == "variable_duration" and len(checks) % 2 == 0 else 10
+        if feedback == "quantized":
+            # Independent absolute pose is exact constant-speed motion. The
+            # velocity producer quantizes/noises that motion by only 6 mm/s.
+            measured = .106 if measured == .1 else .1
+        elif feedback == "quantized_yaw":
+            measured_yaw = .012 if measured_yaw == 0. else 0.
+        elif feedback == "yaw_crossing":
+            measured_yaw = -measured_yaw
+        elif feedback == "lateral_crossing":
+            measured_lateral = -measured_lateral
+        else:
+            measured += card._config.motion_acceleration[0] * duration / 1000
+        feed(clock[0] + duration, measured)
+        return result
+
+    monkeypatch.setattr(card, "_recheck_dwa_motion", feedback_during_check)
+    for stamp in (1100, 1200, 1300, 1400):
+        if feedback == "quantized":
+            measured = .1
+        elif feedback == "quantized_yaw":
+            measured_yaw = 0.
+        elif feedback == "yaw_crossing":
+            measured_yaw = .001
+        elif feedback == "lateral_crossing":
+            measured_lateral = .001
+        feed(stamp, measured, frame=snapshot[0][1]["map"])
+        card._dispatch_command()
+        # The next bounded attempt must learn the slower retry, before the
+        # actual receive watchdog can expire. A measurement age is not reset.
+        if stamp >= 1200:
+            assert packets[-1]["stamp_ms"] >= stamp
+            proof = card._wire_forward_check
+            assert proof.motion_guard.trace.stopped
+            bounds = proof.motion_guard.trace.initial_body_bounds
+            assert bounds is not None
+            assert all(lo <= rate <= hi for lo, rate, hi in zip(
+                bounds[0], (measured, measured_lateral, measured_yaw), bounds[1]))
+        assert all(p["stamp_ms"] + p["ttl_ms"] <= original_end for p in packets)
+
+    assert len(packets) >= 4
+    assert all(any(packet["values"]) for packet in packets)
+    assert max(b["stamp_ms"] - a["stamp_ms"] for a, b in zip(packets, packets[1:])) < card._config.watchdog_ms
+
+
+@pytest.mark.parametrize("change", ["obstacle", "nonfinite", "missing_axis", "frame", "cancel", "expiry", "overspeed"])
+def test_quantized_feedback_interval_cannot_bypass_changed_physical_constraints(monkeypatch, change):
+    card, packets, clock, snapshot, feed = tracked_route_card(monkeypatch)
+    work = card._scheduled_command
+    original_end = work.expires_ms
+    feed(1100, .1, frame=snapshot[0][1]["map"])
+    recheck = card._recheck_dwa_motion
+    checks = []
+
+    def during_check(*args, **kwargs):
+        result = recheck(*args, **kwargs)
+        checks.append(result)
+        if len(checks) == 1:
+            feed(1110, .106)
+        elif change == "obstacle":
+            image = snapshot[0][1]["map"].copy()
+            image[220:370, 302:338] = .10
+            feed(1120, .1, frame=image)
+        elif change == "nonfinite":
+            feed(1120, float("nan"))
+        elif change == "missing_axis":
+            feed(1120, .1)
+            odom = snapshot[0][2]
+            odom["vy"] = None
+            odom["velocity_history"] = (*odom["velocity_history"][:-1], (1120, 1120, None))
+        elif change == "frame":
+            feed(1120, .1)
+            odom = snapshot[0][2]
+            odom["motion_pose"] = odom["obstacle_pose"] = replace(odom["motion_pose"], frame=("reset",))
+        elif change == "cancel":
+            card._cancel_scheduled_motion(stop=(clock[0], "operator", False))
+        elif change == "expiry":
+            clock[0] = original_end
+        else:
+            feed(1120, 1.)
+        return result
+
+    monkeypatch.setattr(card, "_recheck_dwa_motion", during_check)
+    card._dispatch_command()
+    assert len(checks) == 2 and all(result is not None and result[2] for result in checks)
+    assert all(not any(packet["values"]) for packet in packets[1:])
+    if change in ("obstacle", "cancel"):
+        assert len(packets) == 2 and not card._wire_moving
+
+
 def test_route_controller_resweeps_late_feedback_before_expiration(monkeypatch):
     card, packets, clock, _, feed = tracked_route_card(monkeypatch)
     cutoff = card._scheduled_command.expires_ms
@@ -5112,10 +5233,12 @@ def test_recovery_turn_feedback_transfer_rejects_changed_physical_constraints(mo
     advance_snapshot(snapshot, clock, 1100, vx=0., record_speed=True)
     recheck = card._recheck_dwa_motion
     checked = []
+    rejected = []
 
     def receive_after_check(*args, **kwargs):
         result = recheck(*args, **kwargs)
         checked.append(result)
+        rejected.append(kwargs["diagnostics"].get("reason"))
         stamp = clock[0] + 10
         clock[0] = stamp
         objects, depth, odom, receipt = snapshot[0]
@@ -5142,9 +5265,15 @@ def test_recovery_turn_feedback_transfer_rejects_changed_physical_constraints(mo
 
     monkeypatch.setattr(card, "_recheck_dwa_motion", receive_after_check)
     card._dispatch_command()
-    assert len(checked) == 2 and all(result is not None and result[2] for result in checked)
-    assert checked[-1][3].motion_guard.trace.stopped
-    assert bool(checked[-1][3].motion_guard.trace.initial_body_bounds) == (change != "physical_pivot")
+    assert len(checked) == 2 and checked[0] is not None and checked[0][2]
+    if change == "physical_pivot":
+        # Its finite heading must now cover the interval's physical body
+        # translation as well, so this case fails before late transfer.
+        assert checked[-1] is None and rejected[-1] == "insufficient_progress"
+    else:
+        assert checked[-1] is not None and checked[-1][2]
+        assert checked[-1][3].motion_guard.trace.stopped
+        assert checked[-1][3].motion_guard.trace.initial_body_bounds is not None
     assert not any(any(packet["values"]) for packet in packets if packet["seq"] > first["seq"])
     if card._scheduled_command is not None:
         assert card._scheduled_command.expires_ms <= first["stamp_ms"] + first["ttl_ms"]
@@ -5215,7 +5344,9 @@ def test_distinct_failed_views_gate_body_passage_side_comparison(monkeypatch, fa
         assert policy._repair_committed_route(depth, cfg, state, cfg.scan_geometry, route, old.motion_guard.pose,
                                               state.dwa_trace["attempts"][-1]) is None
     assert state.goal_anchor is original_anchor and state.committed_route is old
-    expected = [(1003, basis.side), (1004, basis.side), (1005, basis.side), (1005, -basis.side)]
+    expected = [(1001, basis.side), (1001, basis.side), (1002, basis.side),
+                (1003, basis.side), (1003, -basis.side), (1003, basis.side), (1003, -basis.side),
+                (1004, basis.side), (1004, -basis.side), (1005, basis.side), (1005, -basis.side)]
     assert calls == (expected if failure == "complete" else [])
 
 
@@ -5223,7 +5354,7 @@ def test_distinct_failed_views_gate_body_passage_side_comparison(monkeypatch, fa
                                              (True, "current_knot"), (True, "paired_knots"),
                                              (True, "offset"), (True, "rolling_offset"),
                                              (True, "stale_feedback"), (True, "uncertain_branch")])
-def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, switch_side, survey):
+def test_current_failure_publishes_only_a_qualified_body_repair(monkeypatch, switch_side, survey):
     from plugins.navi.odom import VelocityTimeline
 
     sparse = survey == "sparse"
@@ -5300,9 +5431,9 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
             finally:
                 state.dwa_odom, scan.motion, scan.views[-1] = original, original_motion, view
         monkeypatch.setattr(policy, "_repair_detour_segment", compare_with_timeline)
-    sources = (1020, 1020, 1040, 1060, 1080, 1100) if switch_side else (1020, 1020, 1040, 1060)
+    sources = (1020, 1020, 1040, 1060) if switch_side else (1020,)
     for i, source in enumerate(sources):
-        now = 1020 + i * 20
+        now = 1040 + i * 20
         advance_snapshot(snapshot, clock, now, vx=0., record_speed=True)
         objects, depth, odom, _ = snapshot[0]
         depth = dict(depth, source_stamp_ns=source, capture_ms=source, source_key=("synthetic-camera", 1))
@@ -5310,7 +5441,7 @@ def test_three_blocked_exposures_publish_a_checked_body_repair(monkeypatch, swit
         message = card.next_command()
         assert state.route_commitment is basis and state.committed_route is old
         if use_timeline and source == sources[-1]:
-            assert compared == [(1060, 1080), (1080, 1100), (1100, 1120)]
+            assert compared == [(1020, 1040), (1020, 1060), (1040, 1080), (1060, 1100)]
         if survey in ("sparse", "current_knot", "stale_feedback", "uncertain_branch") or source < sources[-1]:
             assert not any(message["values"])
             if source == sources[-1]:

@@ -74,13 +74,26 @@ def freeze(value):
     return _read(_store(value))
 
 
+def _array_bytes(value):
+    if isinstance(value, _ArrayValue):
+        return len(value.pixels)
+    if isinstance(value, FrozenSample):
+        return sum(_array_bytes(item) for item in value._data.values())
+    if isinstance(value, tuple):
+        return sum(_array_bytes(item) for item in value)
+    return 0
+
+
 class DepthHistory:
-    def __init__(self, *, retain_ms: int, max_frames: int):
-        if retain_ms <= 0 or max_frames <= 0:
+    def __init__(self, *, retain_ms: int, max_frames: int | None = None, max_bytes: int = 64 * 1024**2):
+        if retain_ms <= 0 or (max_frames is not None and max_frames <= 0) or max_bytes <= 0:
             raise ValueError("positive retention and capacity required")
         self.retain_ns = retain_ms * 10**6
         self.max_frames = max_frames
+        self.max_bytes = max_bytes
+        self.bytes_used = 0
         self._frames = {}
+        self._sizes = {}
         self._discarded = {}
 
     def add(self, depth: dict) -> None:
@@ -88,11 +101,17 @@ class DepthHistory:
         if type(ns) is not int or ns <= self._discarded.get(key, 0) or (key, ns) in self._frames:
             return
         self._frames[key, ns] = freeze(depth)
+        self._sizes[key, ns] = _array_bytes(self._frames[key, ns])
+        self.bytes_used += self._sizes[key, ns]
         newest = max(stamp for source, stamp in self._frames if source == key)
         for index in tuple(self._frames):
             if index[0] == key and newest - index[1] > self.retain_ns:
                 self._discard(index)
-        if len(self._frames) > self.max_frames:
+        self._limit()
+
+    def _limit(self):
+        while (self.bytes_used > self.max_bytes or
+               self.max_frames is not None and len(self._frames) > self.max_frames):
             first_source = next(iter(self._frames))[0]
             oldest = min(i for i in self._frames if i[0] == first_source)
             self._discard(oldest)
@@ -100,8 +119,9 @@ class DepthHistory:
     def _discard(self, index):
         source, ns = index
         self._discarded[source] = max(ns, self._discarded.get(source, 0))
-        if len(self._discarded) > self.max_frames:
+        if len(self._discarded) > (self.max_frames or 64):
             del self._discarded[next(iter(self._discarded))]
+        self.bytes_used -= self._sizes.pop(index)
         del self._frames[index]
 
     def expire(self, now_ms):
@@ -114,7 +134,11 @@ class DepthHistory:
         index = old["source_key"], old["source_stamp_ns"]
         if self._frames.get(index) is old:
             self._frames[index] = freeze(replacement)
-            return self._frames[index]
+            size = _array_bytes(self._frames[index])
+            self.bytes_used += size - self._sizes[index]
+            self._sizes[index] = size
+            self._limit()
+            return self._frames.get(index)
         return None
 
     def newest_between(self, source_key, first_ns, last_ns):
@@ -132,4 +156,6 @@ class DepthHistory:
 
     def clear(self) -> None:
         self._frames.clear()
+        self._sizes.clear()
+        self.bytes_used = 0
         self._discarded.clear()

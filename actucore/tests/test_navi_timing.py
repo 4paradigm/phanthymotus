@@ -929,3 +929,74 @@ def test_point_then_box_person_needs_pixels_from_a_box_to_establish_front(monkey
     depth_input(card, 1200 * 10**6, 800)
     assert update() is track
     assert track.navigation_range_known and track.measured_range_m == pytest.approx(.8, abs=.01)
+
+
+@pytest.mark.parametrize("rate_hz", [30, 60])
+def test_depth_history_keeps_fresh_frames_until_delayed_detection_returns(monkeypatch, rate_hz):
+    card, clock = card_and_clock(monkeypatch)
+    for index in range(int(rate_hz * .32) + 1):
+        stamp = 1000 + round(index * 1000 / rate_hz)
+        clock[0] = stamp
+        depth_input(card, stamp * 10**6, 2500)
+    clock[0] = 1320
+    detector_input(card, 1000 * 10**6)
+    pair = scene(card).get("target_observation")
+    assert pair is not None
+    assert pair.depth["source_stamp_ns"] == 1000 * 10**6 and pair.observation_ms == 1000
+    assert pair.depth["map"][240, 320] == pytest.approx(2.5)
+    clock[0] = 1510
+    assert (scene(card) or {}).get("target_observation") is None
+
+
+def test_default_history_keeps_sixty_hz_for_the_observation_window(monkeypatch):
+    card, clock = card_and_clock(monkeypatch)
+    for index in range(31):
+        stamp = 1000 + round(index * 1000 / 60)
+        clock[0] = stamp
+        depth_input(card, stamp * 10**6, 2500)
+    assert len(card._depth_history._frames) == 31
+    assert card._depth_history.bytes_used <= card._depth_history.max_bytes
+    assert card._depth_history.max_bytes <= 64 * 1024**2
+
+
+def test_depth_history_enforces_a_byte_budget_separately_from_time():
+    from plugins.navi.timing import DepthHistory
+    history = DepthHistory(retain_ms=500, max_bytes=100)
+    for stamp in (1000, 1100, 1200):
+        history.add(dict(source_key=("front",), source_stamp_ns=stamp * 10**6,
+                         map=np.ones((3, 4), dtype=np.float32)))
+    assert history.bytes_used == 96
+    assert history.match(("front",), 1000 * 10**6, max_delta_ns=0) is None
+    assert history.match(("front",), 1100 * 10**6, max_delta_ns=0) is not None
+    history.clear()
+    assert history.bytes_used == 0
+
+
+@pytest.mark.parametrize("rate_hz", [30, 60])
+def test_delayed_high_rate_depth_resumes_reacquisition_on_the_wire(receipt_camera_publisher, rate_hz):
+    from plugins.navi import policy
+    card, packets, clock, objects, pixels = receipt_camera_publisher
+    card._state = policy.State(target="chair", reacquire_generation=1,
+                               reacquire_receipt_ms=900, reacquire_source=900_000_000)
+    objects = dict(objects, objects=[dict(obj, name="chair") for obj in objects["objects"]])
+    data = zlib.compress(pixels.tobytes())
+    events = [(1000 + round(i * 1000 / rate_hz), "depth") for i in range(int(rate_hz * .4) + 1)]
+    events += [(stamp, "odom") for stamp in range(1000, 1401, 50)]
+    events += [(1320, "objects")]
+    for stamp, kind in sorted(events):
+        clock[0] = stamp
+        if kind == "depth":
+            header = SimpleNamespace(stamp=SimpleNamespace(sec=stamp // 1000,
+                                     nanosec=stamp % 1000 * 10**6), frame_id="front_optical")
+            card._on_depth_map(SimpleNamespace(header=header, data=data))
+        elif kind == "odom":
+            speed = dict(schema="motus.odom/1", stamp_ms=stamp, frame="body", twist=[.1, 0., 0., 0., 0., 0.])
+            card._on_string("odom", SimpleNamespace(data=json.dumps(speed)))
+        else:
+            card._on_string("objects", SimpleNamespace(data=json.dumps(dict(objects,
+                source_stamp_ns=1000 * 10**6, source_frame_id="front_optical"))))
+    clock[0] = 1400
+    card._tick()
+    assert card._state.reacquire_generation is None
+    assert packets[-1]["stamp_ms"] == 1400 and packets[-1]["values"][0] > 0.
+    assert scene(card)["target_observation"].observation_ms == 1000

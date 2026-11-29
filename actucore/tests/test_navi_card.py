@@ -90,6 +90,91 @@ def test_runtime_driver_declaration_updates_yaw_without_restarting(monkeypatch):
         card._stop()
 
 
+@pytest.mark.parametrize("axis,standing,moving,step", [
+    (0, .08, None, .03),
+    (1, .12, None, .03),
+    (5, .4, None, .1),
+    (5, .1, .4, .2),
+])
+def test_start_reports_a_packet_step_that_cannot_reach_the_executable_floor(
+        monkeypatch, axis, standing, moving, step):
+    card = _card()
+    monkeypatch.setattr(card, "_open_publisher", lambda: setattr(card, "_node", _FakeNode({
+        "/camera/depth": ["sensor_msgs/msg/CompressedImage"]})))
+    floors = [0.] * 6
+    floors[axis] = standing
+    steps = [1.] * 6
+    steps[axis] = step
+    limits = {"lower": [-1.] * 6, "upper": [1.] * 6,
+              "min_magnitude": floors, "max_delta_per_step": steps}
+    if moving is not None:
+        limits["min_magnitude_moving"] = [moving if i == axis else value
+                                             for i, value in enumerate(floors)]
+    try:
+        result = card.dispatch("navi", {"action": "start", "control_interface": _descriptor(limits=limits),
+                                         "input_topics": ["/camera/objects", "/camera/depth"]})
+        assert result["state"] == "error", result
+        assert not card._running
+        assert card._publisher is None
+        assert navi_plugin.TWIST_AXES[axis] in result["message"]
+        assert "max_delta_per_step" in result["message"]
+        assert str(step) in result["message"]
+        assert str(max(standing, moving or 0.)) in result["message"]
+    finally:
+        card._stop()
+
+
+@pytest.mark.parametrize("standing,moving,steps,disabled", [
+    ([.08, .12, 0., 0., 0., .4], None, [.08, .12, 1., 1., 1., .4], ()),
+    ([.08, .12, 0., 0., 0., .4], [.04, .06, 0., 0., 0., .1], [.08, .12, 1., 1., 1., .4], ()),
+    ([.08, .12, 0., 0., 0., .4], None, [1.] * 6, ()),
+    ([.08, .12, 0., 0., 0., .4], None, [.08, 1e-6, 1., 1., 1., 1e-6], (1, 5)),
+    ([.08, .12, 0., 0., 0., .1], [.08, .12, 0., 0., 0., .4], [1e-6, 1e-6, 1., 1., 1., .1], (0, 1)),
+    ([0.] * 6, None, [.03] * 6, ()),
+])
+def test_compatible_deadband_and_packet_steps_still_start(monkeypatch, standing, moving, steps, disabled):
+    card = _card()
+    monkeypatch.setattr(card, "_open_publisher", lambda: setattr(card, "_node", _FakeNode({
+        "/camera/depth": ["sensor_msgs/msg/CompressedImage"]})))
+    limits = {"lower": [0. if i in disabled else -1. for i in range(6)],
+              "upper": [0. if i in disabled else 1. for i in range(6)],
+              "min_magnitude": standing, "max_delta_per_step": steps}
+    if moving is not None:
+        limits["min_magnitude_moving"] = moving
+    try:
+        result = card.dispatch("navi", {"action": "start", "control_interface": _descriptor(limits=limits),
+                                         "input_topics": ["/camera/objects", "/camera/depth"]})
+        assert result["state"] == "running", result
+        assert card._config.command_step[0] == (None if 0 in disabled else steps[0])
+    finally:
+        card._stop()
+
+
+def test_incompatible_runtime_packet_step_keeps_the_active_platform_contract(monkeypatch):
+    card = _card()
+    monkeypatch.setattr(card, "_open_publisher", lambda: setattr(card, "_node", _FakeNode({
+        "/camera/depth": ["sensor_msgs/msg/CompressedImage"]})))
+    limits = {"lower": [-.3, 0., 0., 0., 0., -1.],
+              "upper": [.3, 0., 0., 0., 0., 1.],
+              "min_magnitude": [.08, 0., 0., 0., 0., .4],
+              "max_delta_per_step": [.08, .03, 1e-6, 1e-6, 1e-6, .4]}
+    descriptor = _descriptor(limits=limits)
+    try:
+        assert card.dispatch("navi", {"action": "start", "control_interface": descriptor,
+                                      "input_topics": ["/camera/objects", "/camera/depth"]})["state"] == "running"
+        config, state, epoch = card._config, card._state, card._output_epoch
+        incompatible = dict(descriptor, limits=dict(limits, max_delta_per_step=[.03, .03, 1e-6, 1e-6, 1e-6, .4]))
+        result = card.dispatch("navi", {"action": "config", "control_interface": incompatible,
+                                         "stop_distance_m": 1.1})
+        assert result["state"] == "error", result
+        assert card._config is config and card._descriptor is descriptor
+        assert card._state is state and card._output_epoch == epoch
+        assert card._config.stop_distance_m == .8 and card._running
+        assert card._shape_command([.2, 0., 0., 0., 0., 0.], (0., 0., 0.)) == [.08, 0., 0., 0., 0., 0.]
+    finally:
+        card._stop()
+
+
 # ── refusing to start ────────────────────────────────────────────────────────
 
 def test_no_downstream_card_is_not_a_reason_to_refuse():
