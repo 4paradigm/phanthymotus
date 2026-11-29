@@ -172,7 +172,12 @@ def test_inventory_uses_paired_distance_not_latest_obstacle(monkeypatch):
     depth_input(card, 1100000000, 800)
     detector_input(card, 1000000000)
     assert card._list_visible_objects()["objects"][0]["distance_m"] == pytest.approx(3.2, abs=.02)
-    detector_input(card, 1110000000)
+    # The newer obstacle exposure is not bracketed yet. A matching detector
+    # can still refer to the original completed range, without renewing it.
+    detector_input(card, 1050000000)
+    assert scene(card)["target_observation"].depth["source_stamp_ns"] == 1000000000
+    assert card._list_visible_objects()["objects"][0]["distance_m"] == pytest.approx(3.2, abs=.02)
+    clock[0] = 1500
     assert card._list_visible_objects()["objects"][0]["distance_m"] is None
 
 
@@ -324,6 +329,7 @@ def test_pending_target_pair_does_not_block_obstacle_or_publish(monkeypatch, blo
     speed_at(1000, .1)
     payload = dict(objects, source_stamp_ns=1_000_000_000, source_frame_id="front_optical")
     card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+    original_pair = scene(card)["target_observation"]
     card._tick()
     first, = packets
     work = card._scheduled_command
@@ -334,7 +340,12 @@ def test_pending_target_pair_does_not_block_obstacle_or_publish(monkeypatch, blo
     if blocked:
         pixels[220:370, 302:338] = 250
     image_at(1300, pixels)
-    assert scene(card).get("target_observation") is None
+    current_scene = scene(card)
+    retained = current_scene["target_observation"]
+    assert retained.revision is original_pair.revision
+    assert retained.observation_ms == original_pair.observation_ms
+    assert retained.depth["source_stamp_ns"] == 1_000_000_000
+    assert current_scene["source_stamp_ns"] == 1_300_000_000
     old_deadline = work.forward_check.target_ms + card._config.max_obs_age_ms
     import threading
     worker = threading.Thread(target=card._dispatch_command, daemon=True)
@@ -568,6 +579,7 @@ def test_registered_nearest_pairs_do_not_rewind_or_reuse_a_metric_capture(monkey
     detector_input(card, 1000 * 10**6)
     original = scene(card)["target_observation"]
     assert original.capture_ms == 1000 and original.depth["capture_ms"] == 1005
+    assert original.depth_observation_ms == 1005
     depth_input(card, 1001 * 10**6, 600)
     for detector_ms in (1001, 1004):
         detector_input(card, detector_ms * 10**6)
@@ -665,3 +677,255 @@ def test_preview_keeps_the_box_and_image_but_withholds_a_revoked_range(monkeypat
             assert metres is None
         else:
             assert metres == pytest.approx(1.95)
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("depth_source,depth_receipt", [(1000, 1190), (1000, 1260), (1050, 1070)])
+def test_staggered_same_camera_inputs_supply_current_control_range(monkeypatch, mapped, depth_source, depth_receipt):
+    from plugins.navi import policy
+
+    card, clock = card_and_clock(monkeypatch, mapped=mapped)
+    card._state = policy.State(target="chair")
+    detector_input(card, 1000 * 10**6)
+    for receipt, fn in sorted([(1210, lambda: detector_input(card, 1200 * 10**6)),
+                               (depth_receipt, lambda: depth_input(card, depth_source * 10**6, 800))]):
+        clock[0] = receipt
+        fn()
+    objects, depth, odom, received = card._observation_snapshot(with_capture_timing=True)
+    pair = depth.get("target_observation")
+    assert pair is not None
+    assert objects["source_stamp_ns"] == 1200 * 10**6 and received == 1210
+    assert pair.detections["source_stamp_ns"] == 1000 * 10**6
+    assert pair.depth["source_stamp_ns"] == depth_source * 10**6
+    assert pair.capture_ms == (1000 if mapped else None)
+    decision = policy.step(detections=objects, depth=depth, target_observation=pair, odom=odom,
+                           state=card._state, config=card._config, dt=.1, objects_ms=received)
+    assert decision.distance_m == pytest.approx(.8), (decision, card._state.tracker.track)
+    assert card._state.tracker.track.latest_source == objects["source_stamp_ns"]
+    assert card._state.tracker.track.measured_point.observation_ms == (1000 if mapped else 1005)
+    assert card._state.tracker.track.measured_range_m == pytest.approx(.8)
+    clock[0] = 1510
+    assert (scene(card) or {}).get("target_observation") is None
+
+
+@pytest.mark.parametrize("mapped,axes", [(False, None), (True, [0., None, 0.]), (True, [0., 0., 0.])])
+def test_same_camera_range_survives_optional_clock_and_velocity_axes(monkeypatch, mapped, axes):
+    from plugins.navi import local_path, policy
+    card, clock = card_and_clock(monkeypatch, mapped=mapped)
+    card._state = policy.State(target="chair")
+    card._config.depth_intrinsics = plugin.camera_mod.HorizontalIntrinsics(640, 400., 320.)
+    card._depth_vertical = (480, 400., 240.)
+    card._config.local_geometry = local_path.camera_square(card._config.depth_intrinsics, card._depth_vertical,
+                                                           .2, half_length=.3, at_front=True)
+    card._config.local_planning = True
+    if axes:
+        card._binding["odom"] = "/odom"
+        card._config.odom_expected = True
+        card._adopt_odom_interface(dict(schema="motus.odom/1", topic="/odom", rate_hz=10,
+                                        timing=dict(stamp_source="robot", max_measurement_delay_ms=10)),
+                                   bound_topic="/odom")
+    for stamp in (1000, 1100, 1200):
+        clock[0] = stamp + 5
+        if axes:
+            vx, vy, wz = axes
+            packet = dict(schema="motus.odom/1", valid=True, stamp_ms=stamp, frame="body",
+                          twist=[vx, vy, None, None, None, wz])
+            card._on_string("odom", SimpleNamespace(data=json.dumps(packet)))
+        pixels = np.full((480, 640), 5000, dtype="<u2")
+        pixels[150:330, 245:395] = 800
+        card._on_depth_map(SimpleNamespace(data=zlib.compress(pixels.tobytes()), header=SimpleNamespace(
+            stamp=SimpleNamespace(sec=stamp // 1000, nanosec=stamp % 1000 * 10**6), frame_id="front_optical")))
+        detector_input(card, stamp * 10**6)
+        objects, depth, odom, received = card._observation_snapshot(with_capture_timing=True)
+        decision = policy.step(detections=objects, depth=depth, target_observation=depth["target_observation"],
+                               odom=odom, config=card._config, state=card._state, dt=.1, objects_ms=received)
+        if axes:
+            assert odom["vy"] == axes[1]
+        if decision.status == policy.ARRIVED:
+            break
+    assert decision.distance_m == pytest.approx(.8), (decision, card._state.tracker.track)
+    assert decision.status == policy.ARRIVED and not any(decision.values)
+
+
+@pytest.fixture
+def receipt_camera_publisher(monkeypatch):
+    from test_navi_dwa_publish import direct_tracking_card
+
+    card, packets, clock = direct_tracking_card(monkeypatch, body=False)
+    objects, depth, _, _ = card._observation_snapshot(with_capture_timing=True)
+    monkeypatch.setattr(card, "_observation_snapshot", plugin.NaviPlugin._observation_snapshot.__get__(card))
+    binding = {"objects": "/front/jpeg/objects", "depth_map": "/front/jpeg/visual_depth"}
+    camera = dict(schema="motus.camera/1", id="front", width=640, height=480,
+                  K=[420, 0, 320, 0, 420, 240, 0, 0, 1], distortion_model="pinhole",
+                  vendor=dict(frame_id="front_optical"))
+    card._binding = binding
+    assert not card._adopt_camera({topic: dict(camera, topic=topic) for topic in binding.values()}, binding)
+    pixels = np.rint(depth["map"] * 1000).astype("<u2")
+    return card, packets, clock, objects, pixels
+
+
+@pytest.mark.parametrize("phase", ["exact", "bracketed"])
+def test_receipt_timed_pair_drives_scheduled_publisher(receipt_camera_publisher, phase):
+    card, packets, clock, objects, pixels = receipt_camera_publisher
+    data = zlib.compress(pixels.tobytes())
+    for stamp in (1000, 1200, 1400):
+        clock[0] = stamp
+        speed = dict(schema="motus.odom/1", stamp_ms=stamp, frame="body", twist=[.1, 0., 0., 0., 0., 0.])
+        card._on_string("odom", SimpleNamespace(data=json.dumps(speed)))
+        if stamp != 1000 or phase == "exact":
+            exposure = stamp if phase == "exact" else stamp - 150
+            header = SimpleNamespace(stamp=SimpleNamespace(sec=exposure // 1000,
+                                     nanosec=exposure % 1000 * 10**6), frame_id="front_optical")
+            card._on_depth_map(SimpleNamespace(header=header, data=data))
+        payload = dict(objects, source_stamp_ns=stamp * 10**6, source_frame_id="front_optical")
+        card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+        if stamp != 1000 or phase == "exact":
+            pair = scene(card)["target_observation"]
+            assert pair.capture_ms is None
+            card._tick()
+            assert packets and packets[-1]["stamp_ms"] == stamp and packets[-1]["values"][0] > 0.
+            assert packets[-1]["ttl_ms"] + stamp <= pair.observation_ms + card._config.max_obs_age_ms
+
+    # A closer person above the obstacle grid independently vetoes the
+    # outstanding translating packet, even on the receipt-timed path.
+    check = card._scheduled_command.forward_check
+    assert check is not None
+    clock[0] = 1410
+    pixels[55:126, 300:343] = 400
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=410_000_000), frame_id="front_optical")
+    card._on_depth_map(SimpleNamespace(header=header, data=zlib.compress(pixels.tobytes())))
+    person = dict(objects["objects"][0], bbox_norm=[.48, .12, .52, .25])
+    payload = dict(objects, source_stamp_ns=1410 * 10**6, source_frame_id="front_optical", objects=[person])
+    card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+    snapshot = card._observation_snapshot(with_capture_timing=True)
+    assert card._outgoing_person_standoff(check, packets[-1]["values"], 1410, 1510, snapshot)
+    count = len(packets)
+    card._dispatch_command()
+    assert all(not any(packet["values"]) for packet in packets[count:])
+
+
+def test_late_person_depth_uses_original_receipt_for_wire_standoff(receipt_camera_publisher):
+    card, packets, clock, objects, pixels = receipt_camera_publisher
+
+    def speed(stamp, vx):
+        clock[0] = stamp
+        odom = dict(schema="motus.odom/1", stamp_ms=stamp, frame="body", twist=[vx, 0., 0., 0., 0., 0.])
+        card._on_string("odom", SimpleNamespace(data=json.dumps(odom)))
+
+    def detect(stamp, entries):
+        payload = dict(objects, objects=entries, source_stamp_ns=stamp * 10**6, source_frame_id="front_optical")
+        card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+
+    def depth(stamp):
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=stamp // 1000, nanosec=stamp % 1000 * 10**6),
+                                 frame_id="front_optical")
+        card._on_depth_map(SimpleNamespace(header=header, data=zlib.compress(pixels.tobytes())))
+
+    speed(1000, .1)
+    depth(1000)
+    detect(1000, objects["objects"])
+    card._tick()
+    first, = packets
+    assert first["values"][0] == pytest.approx(.3)
+
+    speed(1100, .5)
+    detect(1100, [dict(name="person", confidence=.95, position=[0., -.7], bbox_norm=[.46, .07, .54, .21])])
+    speed(1360, .5)
+    # The person's upper box sits above the obstacle grid. Its independent
+    # clearance accounts for movement since the JPEG was first observed.
+    pixels[30:105, 290:350] = 1175
+    depth(1100)
+    pair = scene(card)["target_observation"]
+    assert pair.capture_ms is None and pair.observation_ms == 1100 and pair.depth["frame_id"] == 1360
+    card._dispatch_command()
+    first, stopped = packets
+    assert stopped["values"] == [0.] * 6 and card._dwa_publication["reason"] == "target_standoff"
+
+
+@pytest.mark.parametrize("with_box", [True, False])
+@pytest.mark.parametrize("change", ["unrelated", "missing", "moved", "ambiguous"])
+def test_only_continuously_corroborated_regions_supply_async_range(monkeypatch, with_box, change):
+    from plugins.navi.track import Tracker
+
+    card, clock = card_and_clock(monkeypatch, mapped=False)
+    chair = dict(name="chair", position=[0., 0.], confidence=.95)
+    if with_box:
+        chair["bbox_norm"] = [.4, .4, .6, .6]
+    other = dict(name="plant", confidence=.99, position=[.75, -.2])
+    changed = dict(chair, position=[.7, 0.])
+    if with_box:
+        changed["bbox_norm"] = [.75, .4, .95, .6]
+    def detect(stamp, objects):
+        clock[0] = stamp + 10
+        card._on_string("objects", SimpleNamespace(data=json.dumps(dict(objects=objects,
+            source_frame_id="front_optical", source_stamp_ns=stamp * 10**6))))
+    detect(1000, [chair])
+    changes = dict(unrelated=[chair, other], missing=[], moved=[changed], ambiguous=[chair, chair])
+    detect(1200, changes[change])
+    clock[0] = 1260
+    depth_input(card, 1000 * 10**6, 2300)
+    # Detector centres fluctuate even while the same sampling windows overlap.
+    detect(1400, [other, dict(chair, position=[.02, -.02])])
+    objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
+    pair = depth.get("target_observation")
+    if change != "unrelated":
+        assert pair is None
+        return
+    assert pair is not None and pair.observation_ms == 1010
+    for obj, expected in [("chair", 2.3), ("plant", None)]:
+        track = Tracker().step(detections=objects, depth=depth, target_observation=pair, target=obj,
+                               config=card._config, ego=(0., 0., 0.), dt=.1, receipt_ms=receipt)
+        assert track is not None
+        if expected is None:
+            assert not track.range_known and track.measured_point is None
+        else:
+            assert track.range_m == pytest.approx(expected)
+            assert track.measured_point.capture_ms is None and track.measured_point.observation_ms == 1010
+
+
+def test_partial_complete_transitions_keep_component_floor_and_break_coverage(monkeypatch):
+    from test_navi_dwa_registration import _robot_velocity
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=10, timing={"stamp_source": "robot"}))
+    for stamp, vy, epoch in [(1000, None, 1), (1100, .1, 1), (1200, None, 1), (1300, None, 1),
+                             (1400, None, 2), (1500, .1, 2)]:
+        clock[0] = stamp + 5
+        odom = _robot_velocity(card, clock[0], stamp, .2, vy=vy, vendor=dict(clock_epoch=epoch))
+        assert odom["vx"] == .2 and odom["vy"] == vy
+        assert ("velocity_timeline" in odom) == (vy is not None)
+        if stamp == 1200:
+            partial_revision = card._motion_revision
+        elif stamp == 1300:
+            assert card._motion_revision == partial_revision
+            late = _robot_velocity(card, clock[0], stamp - 50, 2., vy=None, vendor=dict(clock_epoch=epoch))
+            assert late["vx"] == .2 and late["source_sample_id"] == stamp
+    assert odom["velocity_timeline"].at(1100) is None and odom["velocity_timeline"].at(1450) is None
+    stale_epoch = _robot_velocity(card, clock[0], 1500, 2., vy=.1, vendor=dict(clock_epoch=1))
+    assert stale_epoch["vx"] == .2
+
+
+def test_point_then_box_person_needs_pixels_from_a_box_to_establish_front(monkeypatch):
+    from plugins.navi.track import Tracker
+    card, clock = card_and_clock(monkeypatch, mapped=False)
+    card._config.depth_intrinsics = plugin.camera_mod.HorizontalIntrinsics(640, 400., 320.)
+    tracker = Tracker()
+    person = dict(name="person", confidence=.95, position=[0., 0.])
+    def detector(stamp):
+        clock[0] = stamp + 5
+        card._on_string("objects", SimpleNamespace(data=json.dumps(dict(objects=[person],
+                       source_stamp_ns=stamp * 10**6, source_frame_id="front_optical"))))
+    def update():
+        objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
+        pair = depth["target_observation"]
+        return tracker.step(detections=objects, depth=depth, target_observation=pair, target="person",
+                            config=card._config, ego=(0., 0., 0.), dt=.1, receipt_ms=receipt)
+    detector(1000)
+    clock[0] = 1060
+    depth_input(card, 1050 * 10**6, 800)
+    person["bbox_norm"] = [.45, .435, .55, .565]
+    detector(1200)
+    track = update()
+    assert track.front_required and not track.navigation_range_known and track.measured_point is None
+    depth_input(card, 1200 * 10**6, 800)
+    assert update() is track
+    assert track.navigation_range_known and track.measured_range_m == pytest.approx(.8, abs=.01)

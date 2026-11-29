@@ -330,14 +330,16 @@ def sample_point(depth_m: np.ndarray, position, window: float = 0.05) -> float |
     is vop's centre-relative pair in -1..1. A window rather than one pixel
     because a single sample of a monocular depth map is noise.
     """
-    height, width = depth_m.shape
+    return sample_box(depth_m, point_window(depth_m.shape, position, window))
 
+
+def point_window(shape, position, window=0.05):
+    """Normalized support of the point-only detector depth sample."""
+    height, width = shape
     x, y = position
     half_w, half_h = window, window * width / height
-    return sample_box(depth_m, (
-        (x + 1) / 2 - half_w, (y + 1) / 2 - half_h,
-        (x + 1) / 2 + half_w, (y + 1) / 2 + half_h,
-    ))
+    return ((x + 1) / 2 - half_w, (y + 1) / 2 - half_h,
+            (x + 1) / 2 + half_w, (y + 1) / 2 + half_h)
 
 
 def nearest_by_band(depth_m: np.ndarray) -> dict:

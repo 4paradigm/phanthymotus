@@ -854,7 +854,7 @@ def test_successful_write_gaps_ignore_proposals_and_respect_sequence_coverage():
     assert timeline.wire_metrics([])["moving_gap_ms"]["max"] is None
 
 
-def _recorded_navigation(tmp_path):
+def _recorded_navigation(tmp_path, *, odom_hz=10, end_ms=1400, obstacle_ms=1300):
     import json
     import zlib
     from test_navi_card import _descriptor
@@ -873,10 +873,11 @@ def _recorded_navigation(tmp_path):
                      odom_interface=dict(schema="motus.odom/1", topic=binding["odom"], rate_hz=10,
                                          timing=dict(stamp_source="robot"))))
     schedule = []
-    for i, stamp in enumerate(range(700, 1401, 100)):
+    setup["start"]["odom_interface"]["rate_hz"] = odom_hz
+    for i, stamp in enumerate(range(700, end_ms + 1, 100)):
         ns = stamp * 10**6
         im = np.full((480, 640), 5000, dtype="<u2")
-        im[220:370, 302:338] = 100 if stamp >= 1300 else 2000
+        im[220:370, 302:338] = 100 if stamp >= obstacle_ms else 2000
         name = f"view{i}.z"
         (tmp_path / name).write_bytes(zlib.compress(im.tobytes()))
         sensor = dict(odom=dict(schema="motus.odom/1", stamp_ms=stamp, frame="body",
@@ -889,7 +890,27 @@ def _recorded_navigation(tmp_path):
                 print(json.dumps(dict(received_ns=ns+1000000, data=data)), file=out)
             schedule.append(dict(at_ns=ns+2000000, stream=stream, row=i))
         schedule.extend([dict(at_ns=ns+3000000, stream="control"), dict(at_ns=ns+5000000, stream="publisher")])
+    if odom_hz != 10:
+        schedule = [event for event in schedule if event["stream"] != "odom"]
+        with (tmp_path / "odom.jsonl").open("w") as out:
+            for i, stamp in enumerate(range(700, end_ms + 1, 1000 // odom_hz)):
+                ns = stamp * 10**6
+                data = dict(sensor["odom"], stamp_ms=stamp)
+                print(json.dumps(dict(received_ns=ns + 10**6, data=data)), file=out)
+                schedule.append(dict(at_ns=ns + 2 * 10**6, stream="odom", row=i))
+        schedule.sort(key=lambda event: (event["at_ns"], event["stream"] != "odom"))
     return setup, schedule
+
+
+@pytest.mark.parametrize("hz", [10, 50])
+def test_speed_frequency_preserves_unobstructed_wire_progress(tmp_path, hz):
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path, odom_hz=hz, end_ms=2500, obstacle_ms=2600)
+    run = timeline.simulate(timeline.read_sources(tmp_path), schedule, setup)
+    moving = [event["write_ms"] for event in run["writes"] if any(event["values"])]
+    assert moving and moving[-1] >= 2400
+    assert max(b - a for a, b in zip(moving, moving[1:])) < 500
 
 
 def test_offline_timeline_cli_joins_actual_wire_and_guard_at_registered_owner(tmp_path):
@@ -1433,7 +1454,7 @@ def test_registered_exposures_during_serialization_reach_the_actual_sink(tmp_pat
     ("pending", 1_000_000, "wall-expired"), ("pending", 1_000_000, "mono-expired"),
     ("pending", 1_000_000, "second-retired"), ("pending", 1_000_000, "second-rebind"),
     ("pending", 1_000_000, "second-wall"), ("pending", 1_000_000, "second-monotonic"),
-    ("pending", 1_000_000, "later-source"), ("pending", 1_000_000, "short-candidate"),
+    ("pending", 1_000_000, "late-clear"), ("pending", 1_000_000, "later-source"), ("pending", 1_000_000, "short-candidate"),
 ])
 def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, monkeypatch, phase, delta_ns, scene):
     import json
@@ -1444,7 +1465,7 @@ def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, m
     from tools import replay_local_path as timeline
 
     invalid = scene in ("retired", "generation", "wall-expired", "mono-expired")
-    late = scene in ("later-source", "short-candidate")
+    late = scene in ("late-clear", "later-source", "short-candidate")
     setup, schedule = _recorded_navigation(tmp_path)
     sources = timeline.read_sources(tmp_path)
     schedule = [event for event in schedule if event["at_ns"] < (805_000_000 if invalid else 806_000_000)]
@@ -1456,7 +1477,7 @@ def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, m
     objects = json.loads(sources["objects", 1].raw)["data"]
     objects.update(source_stamp_ns=ns, timestamp=ns/1e9)
     pixels = np.frombuffer(zlib.decompress(sources["depth", 1].image), dtype="<u2").reshape(480, 640).copy()
-    if scene in ("candidate-only", "blocked") or late:
+    if scene in ("candidate-only", "blocked", "later-source", "short-candidate"):
         pixels[220:370, 302:338] = 950 if scene == "candidate-only" else 100
     elif scene == "person":
         pixels[65:145, 370:415] = 730
@@ -1518,7 +1539,12 @@ def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, m
                 card._on_depth_map(image)
             card._on_string("objects", SimpleNamespace(data=dumps(objects)))
             if phase == "pending":
-                assert card._usable_target_pair() is None
+                # The latest acquisition is incomplete, but its matching crop
+                # can still refer to the old immutable range at its original age.
+                retained = card._usable_target_pair()
+                assert retained.revision is original.revision and retained.depth is original.depth
+                assert retained.observation_ms == original.observation_ms
+                assert retained.depth["source_stamp_ns"] < ns
             if scene == "retired":
                 card._superseded_pair_revisions.add(proof.range_revision)
             elif scene == "generation":
@@ -1534,6 +1560,10 @@ def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, m
             result = publish(card, message, *args, **kwargs)
             owners.append((card._scheduled_command is incumbent, card._scheduled_command is challenger))
         assert inserted == [True]
+        if phase == "pending" and not invalid:
+            pending = incumbent.pending_pair
+            assert pending is not None and pending.original.revision is original.revision
+            assert pending.source_ns == ns and pending.candidate is challenger
         assert (incumbent.expires_ms, incumbent.expires_at, incumbent.repeat_until, proof.motion_guard.deadline_ms) == lease
         if late:
             if scene == "later-source":
@@ -1564,7 +1594,13 @@ def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, m
             assert row["guard"]["stopped"] and row["guard"]["trace_command"] == tuple(row["values"][i] for i in (0, 1, 5))
     if late:
         assert owners == [(True, False)] and not waiting
-        assert [(r["write_ms"], r["reason"]) for r in writes[1:]] == [(807, "footprint_collision")]
+        if scene == "late-clear":
+            assert [r["write_ms"] for r in writes] == [703, 807]
+            assert writes[1]["values"] == [.7, 0., 0., 0., 0., 0.]
+            assert writes[1]["obs_stamp_ms"] == 800
+            assert 0 < writes[1]["ttl_ms"] <= 1100 - writes[1]["write_ms"]
+        else:
+            assert [(r["write_ms"], r["reason"]) for r in writes[1:]] == [(807, "footprint_collision")]
     elif scene.startswith("second-"):
         assert faults == [scene] and len(writes) == 1
     elif invalid:

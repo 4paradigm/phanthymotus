@@ -232,7 +232,7 @@ def registered_target_source(binding, detector, depth):
         except (ValueError, TypeError):
             return None
     vendors = [entry.get("vendor") or {} for entry in (detector, depth)]
-    for name in ("frame_id", "clock_id", "clock_reference", "timestamp_semantics", "timestamp_source"):
+    for name in ("frame_id", "clock_id", "clock_reference", "timestamp_semantics", "timestamp_source", "body_mount"):
         a, b = (vendor.get(name) for vendor in vendors)
         if a and b and a != b:
             return None

@@ -1344,6 +1344,193 @@ def test_blocked_camera_detour_replans_after_distinct_stationary_views(monkeypat
     assert parent.anchor is state.goal_anchor and retained.passage_exit == route.passage_exit
 
 
+def tick_detour_scene(card, packets, clock, snapshot, stamp, objects, *, obstacle=None, target_range=None, paired=True):
+    vx = .1 if packets and packets[-1]["values"][0] > .01 else 0.
+    advance_snapshot(snapshot, clock, stamp, vx=vx, record_speed=True)
+    _, depth, odom, _ = snapshot[0]
+    if obstacle is not None:
+        depth["map"][220:370, 302:338] = obstacle
+    if target_range is not None:
+        depth["map"][:160] = target_range
+    snapshot[0] = acquired_scene(dict(timestamp=stamp/1000, count=len(objects), objects=objects),
+                                 depth, odom, stamp)
+    if not paired:
+        snapshot[0][1].pop("target_observation")
+    card._tick()
+    assert not card._last_error
+
+
+@pytest.mark.parametrize("use_lateral", [False, True], ids=["differential", "lateral"])
+@pytest.mark.parametrize("distractor", [False, True], ids=["same-chair", "closer-chair-first"])
+def test_reacquired_chair_keeps_executable_detour_after_coast_expires(monkeypatch, use_lateral, distractor):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True, target="chair")
+    state, config = card._state, card._config
+    config.use_lateral, config.use_obstacle_history = use_lateral, False
+    objects = snapshot[0][0]["objects"]
+    original_range = snapshot[0][1]["map"][80, 320]
+    card._tick()
+    basis = state.route_commitment
+    assert basis and state.committed_route.locks_detour
+    start_x, start_y = basis.anchor.x, basis.anchor.y
+    for stamp in range(1100, 3001, 100):
+        wrong_chair = distractor and 2400 <= stamp < 2600
+        visible = stamp >= 2600 or wrong_chair
+        tick_detour_scene(card, packets, clock, snapshot, stamp, objects if visible else [],
+                          target_range=.40 if wrong_chair else original_range)
+        if wrong_chair:
+            assert not state.tracker.track or not state.tracker.track.accepted_detection
+        if stamp >= 2600:
+            assert state.tracker.track.accepted_detection and state.tracker.track.navigation_range_known
+            assert packets[-1]["stamp_ms"] == stamp and any(packets[-1]["values"][:2])
+            assert state.committed_route.followed_route
+            assert state.goal_anchor is basis.anchor and state.route_commitment.lineage == basis.lineage
+            assert state.route_commitment.side == basis.side
+            assert (state.goal_anchor.x, state.goal_anchor.y) == pytest.approx(
+                (start_x - .10 * (stamp - 1000)/1000, start_y))
+
+
+@pytest.mark.parametrize("same_goal", [True, False], ids=["same-position", "different-position"])
+def test_newly_confirmed_generation_reconciles_only_with_the_same_detour_goal(monkeypatch, same_goal):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True, target="chair")
+    state = card._state
+    card._config.use_obstacle_history = False
+    card._tick()
+    basis = state.route_commitment
+    objects = snapshot[0][0]["objects"]
+    card._config.assumed_range_m = 5. if same_goal else 2.
+    card._config.max_coast_s = .12
+    for stamp in (1100, 1200):
+        tick_detour_scene(card, packets, clock, snapshot, stamp, [])
+    assert state.reacquire_generation == basis.generation
+    # The tracker can expire independently of the route owner. Consume the same
+    # real miss and confirmation path used when starting a new generation.
+    state.tracker.step(detections=None, depth=None, target_observation=None, target="chair",
+                       config=card._config, ego=(0., 0., 0.), dt=card._config.max_coast_s + .01)
+    assert state.tracker.track is None
+    tick_detour_scene(card, packets, clock, snapshot, 1300, objects, paired=False)
+    assert state.tracker.track.measured_range_m is None
+    assert state.route_commitment is basis and state.goal_anchor is basis.anchor
+    assert not any(packets[-1]["values"])
+    for stamp in (1400, 1500, 1600):
+        tick_detour_scene(card, packets, clock, snapshot, stamp, objects, target_range=5. if same_goal else 2.)
+    assert state.tracker.track.generation > basis.generation
+    assert packets[-1]["stamp_ms"] == stamp and any(packets[-1]["values"][:2])
+    if same_goal:
+        assert state.route_commitment.anchor is basis.anchor
+        assert (state.route_commitment.lineage, state.route_commitment.side) == (basis.lineage, basis.side)
+        assert state.route_commitment.generation == state.tracker.track.generation
+        current = state.committed_route.motion_guard.pose
+        assert state.goal_anchor.x == pytest.approx(5. - (current.x - basis.pose.x))
+    else:
+        assert state.goal_anchor is not basis.anchor
+        assert state.route_commitment is None or state.route_commitment.lineage != basis.lineage
+
+
+@pytest.mark.parametrize("new_goal_x", [5., 3.], ids=["same-goal", "replacement"])
+def test_reconciled_generation_earns_only_measured_closure_on_visited_passage(monkeypatch, new_goal_x):
+    from plugins.navi.odom import PlanarPose
+
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True, target="chair")
+    state, config = card._state, card._config
+    config.use_obstacle_history, config.idle_timeout_s = False, 1.
+    state.motion_source = "pose"
+    objects, raw_depth, _, _ = snapshot[0]
+
+    def tick(stamp, x, goal_x=5.):
+        clock[0] = stamp
+        pose = PlanarPose(stamp, ("odom",), x, 0., 0.)
+        odom = dict(vx=.1, vy=0., wz=0., received_ms=stamp, source_sample_id=stamp,
+                    motion_pose=pose, obstacle_pose=pose, pose_feedback_since_ms=stamp-100)
+        depth = dict(raw_depth, map=raw_depth["map"].copy(), frame_id=stamp, capture_ms=stamp,
+                     control_ms=stamp, source_stamp_ns=stamp*10**6, obstacle_capture_pose=pose)
+        depth["map"][:160] = goal_x - x
+        snapshot[0] = acquired_scene(dict(objects, timestamp=stamp/1000), depth, odom, stamp)
+        card._tick()
+        assert not card._last_error and not state.failed_reason
+        assert any(packets[-1]["values"][:2])
+
+    for index in range(21):
+        tick(1000 + 100*index, .01*index)
+    basis, progress = state.route_commitment, state.dwa_progress
+    assert basis and progress.goal_generation == basis.generation
+    visited = dict(progress.world_passage.tiles)
+    # The later absolute fix is back at the start after an uncovered interval.
+    # Moving along this already visited strip can earn only target closure.
+    for index in range(8):
+        tick(3400 + 100*index, .01*index)
+    floor, previous, idle = progress.credited_range, progress.approach_fix, state.idle_for_s
+    assert floor is not None and previous is not None and idle > 0.
+    state.tracker.step(detections=None, depth=None, target_observation=None, target="chair",
+                       config=config, ego=(0., 0., 0.), dt=config.max_coast_s + .01)
+    assert state.tracker.track is None
+
+    tick(4200, .08, new_goal_x)
+    assert state.tracker.track.generation > basis.generation
+    assert progress.world_passage.tiles == visited
+    assert state.idle_for_s == pytest.approx(idle + .1)
+    if new_goal_x == 5.:
+        assert progress.credited_range == floor and progress.approach_fix is previous
+    else:
+        assert progress.credited_range is None and progress.approach_fix is not previous
+    for index in range(9, 21):
+        tick(3400 + 100*index, .01*index, new_goal_x)
+    assert progress.goal_generation == state.tracker.track.generation
+    assert progress.credited_range is not None and progress.credited_range < floor
+    assert progress.world_passage.tiles == visited
+
+
+@pytest.mark.parametrize("use_lateral", [False, True], ids=["differential", "lateral"])
+@pytest.mark.parametrize("obstacle", [.30, .06], ids=["turn-clear", "turn-blocked"])
+def test_expired_blocked_pursuit_hands_off_only_to_a_checked_search(monkeypatch, use_lateral, obstacle):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    state, config = card._state, card._config
+    config.use_lateral, config.use_obstacle_history = use_lateral, False
+    card._tick()
+    route = state.committed_route
+    assert route and route.locks_detour
+    for stamp in range(1100, 3601, 100):
+        tick_detour_scene(card, packets, clock, snapshot, stamp, [], obstacle=obstacle)
+        if state.search_sweep_checked and packets[-1]["values"][5]:
+            assert not any(packets[-1]["values"][:2])
+            assert packets[-1]["obs_stamp_ms"] == stamp
+            assert stamp >= route.motion_guard.checked_ms + config.depth_age_limit_ms
+            break
+    if obstacle == .30:
+        assert state.search_sweep_checked and packets[-1]["values"][5]
+        assert state.reacquire_generation == route.motion_guard.generation
+    else:
+        assert not any(packets[-1]["values"])
+        assert state.committed_route is not None and state.reacquire_generation == route.motion_guard.generation
+        assert state.dwa_trace["rejected"].get("footprint_collision")
+        for stamp in (3700, 3800, 3900):
+            tick_detour_scene(card, packets, clock, snapshot, stamp, [], obstacle=.30)
+            if packets[-1]["values"][5]:
+                break
+        assert state.search_sweep_checked and packets[-1]["values"][5]
+        assert not any(packets[-1]["values"][:2]) and packets[-1]["obs_stamp_ms"] == stamp
+
+
+@pytest.mark.parametrize("action", ["replace", "stop"])
+def test_action_change_retires_the_route_and_its_lost_target(monkeypatch, action):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True, target="chair")
+    state, config = card._state, card._config
+    config.max_coast_s, config.use_obstacle_history = .12, False
+    card._tick()
+    for stamp in (1100, 1200, 1300):
+        tick_detour_scene(card, packets, clock, snapshot, stamp, [])
+    assert state.route_commitment and state.tracker.track.generation == state.reacquire_generation
+    assert any(packets[-1]["values"][:2])
+    if action == "replace":
+        card._navigate_to({"target": "table"})
+        assert card._state.target == "table"
+    else:
+        card._stop_navigation()
+        assert not card._state.target
+    assert not any(packets[-1]["values"])
+    assert card._state.route_commitment is card._state.committed_route is card._state.goal_anchor is None
+    assert card._state.reacquire_generation is None and card._scheduled_command is None
+
+
 @pytest.mark.parametrize("clear", [True, False], ids=["clear-route", "new-obstacle"])
 def test_expired_person_track_keeps_the_committed_detour(monkeypatch, clear):
     card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)

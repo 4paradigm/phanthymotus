@@ -557,7 +557,11 @@ def test_late_speed_knot_revokes_historical_front_after_new_detector(monkeypatch
     clock[0] = 1210
     _robot_velocity(card, 1210, 1100, 1.)
     after = scene(card)
-    assert old.revision in after["superseded_target_revisions"] and "target_observation" not in after
+    assert old.revision in after["superseded_target_revisions"]
+    corrected = after["target_observation"]
+    assert corrected.revision is not old.revision and corrected.revision not in after["superseded_target_revisions"]
+    assert corrected.depth["source_stamp_ns"] == a and corrected.observation_ms == old.observation_ms
+    assert corrected.depth["obstacle_capture_pose"].x == pytest.approx(.08774875)
     assert old.capture_ms == 1150 and old.depth["frame_id"] == 1200
     assert after["obstacle_capture_pose"].x == pytest.approx(.08774875)
 
@@ -844,3 +848,55 @@ def test_velocity_covering_first_absolute_fix_revokes_earlier_registration(monke
     revision = card._motion_revision
     _robot_velocity(card, 1200, 1200, 0.)
     assert card._motion_revision == revision
+
+
+@pytest.mark.parametrize("hz", [10, 20, 50, 100])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_chronological_speed_preserves_registered_capture_through_history_rollover(monkeypatch, hz, absolute):
+    from test_navi_timing import card_and_clock, depth_input, detector_input, scene
+
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=hz, timing={"stamp_source": "robot"}))
+    packet = dict(schema="motus.odom/1", frame="body", twist=[.1, 0., None, None, None, 0.])
+    for stamp in range(1000, 4301, 1000 // hz):
+        clock[0] = stamp
+        payload = dict(packet, stamp_ms=stamp)
+        if absolute and stamp == 1000:
+            payload["pose"] = dict(stamp_ms=stamp, frame_id="map", child_frame_id="base_link",
+                                   position=[.5, 0., 0.], quaternion=[0., 0., 0., 1.])
+        card._on_string("odom", SimpleNamespace(data=json.dumps(payload)))
+        if stamp == 1000:
+            depth_input(card, stamp * 10**6, 2100)
+            detector_input(card, stamp * 10**6)
+            first = scene(card)["target_observation"]
+        if stamp <= 1500:
+            assert card._capture_pose_at(1000 * 10**6) == first.depth["obstacle_capture_pose"]
+        assert card._motion_revision == 0
+    pose = card._capture_pose_at(4300 * 10**6)
+    assert pose.frame == first.depth["obstacle_capture_pose"].frame
+    assert pose.x == pytest.approx((.5 if absolute else 0.) + .33)
+
+
+def test_registration_history_accepts_fractional_observation_age():
+    card = plugin.NaviPlugin({"max_obs_age_ms": 500.5}, executor=None)
+    assert card._config.depth_age_limit_ms == 500.5
+    assert card._obstacle_poses.maxlen >= plugin.MAP_AGE_MS + 502
+
+
+def test_late_conflicting_rate_retires_a_live_capture_after_32_newer_knots(monkeypatch):
+    from test_navi_timing import card_and_clock, depth_input, detector_input, scene
+
+    card, clock = card_and_clock(monkeypatch)
+    card._adopt_odom_interface(dict(schema="motus.odom/1", rate_hz=100, timing={"stamp_source": "robot"}))
+    for stamp in range(1000, 1451, 10):
+        clock[0] = stamp
+        _robot_velocity(card, stamp, stamp, .1)
+        if stamp == 1050:
+            depth_input(card, stamp * 10**6, 2100)
+            detector_input(card, stamp * 10**6)
+            original = scene(card)["target_observation"]
+    assert card._motion_revision == 0
+    _robot_velocity(card, 1450, 1050, .5)
+    assert card._motion_revision > 0
+    assert original.revision in card._superseded_pair_revisions
+    assert card._capture_pose_at(1050 * 10**6) is None

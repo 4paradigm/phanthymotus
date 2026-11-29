@@ -178,6 +178,9 @@ class MotionTrace:
     command: Twist | None = None
     excess_travel_m: float = 0.
 
+    # Body-origin rates for which this complete braking sweep was checked.
+    initial_body_bounds: tuple[Twist, Twist] | None = None
+
     @property
     def travel_bound_m(self):
         return self.body_travel_m + self.delay_travel_error + self.excess_travel_m
@@ -258,6 +261,7 @@ def predict_motion(measured, previous, command, *, hold_s, latency_s, accelerati
                                                    *acceleration, *braking, hold_s, dt))
             or min(*acceleration, *braking, dt) <= 0.):
         raise ValueError("invalid motion response inputs")
+    body_bounds = initial_bounds
     physical_pivot = geometry.rotation_center if geometry is not None else None
     body_offset = tuple(-x for x in physical_pivot) if physical_pivot else (0., 0.)
     if mode == "camera_approx":
@@ -285,7 +289,8 @@ def predict_motion(measured, previous, command, *, hold_s, latency_s, accelerati
     # A measured onset bound only applies from rest. The early/late switches
     # below then include every onset between zero and the supplied upper bound.
     onset = geometry.startup_delay_s if geometry is not None else None
-    starting = bool(onset and not any(measured) and any(command))
+    includes_rest = initial_bounds is not None and all(lo <= 0. <= hi for lo, hi in zip(*initial_bounds))
+    starting = bool(onset and (not any(measured) or includes_rest) and any(command))
     if starting:
         latency_s = min(hold_s, latency_s + onset)
         if any(previous) and initial_bounds is None:
@@ -431,7 +436,8 @@ def predict_motion(measured, previous, command, *, hold_s, latency_s, accelerati
     return MotionTrace(body, camera, tuple(times), tuple(velocities), moving_count, stopped,
                        position_error, half_travel, half_turn, delay_position, delay_yaw,
                        body_travel, delay_travel, offset, mode, straight, tuple(interval_errors), tuple(delay_axes), heading_span,
-                       body_offset, residual_m, residual_rad, tuple(command), residual.excess_travel_m if residual else 0.)
+                       body_offset, residual_m, residual_rad, tuple(command), residual.excess_travel_m if residual else 0.,
+                       body_bounds)
 
 
 def _layers_in_sweep(evidence, bounds):

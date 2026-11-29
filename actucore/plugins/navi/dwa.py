@@ -524,7 +524,8 @@ def _straight_entry_progress(points, trace, segments, route_error):
     return held - start
 
 
-def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None, straight_entry=False, route_error=0.):
+def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None, straight_entry=False, route_error=0.,
+                      heading_error=0.):
     """Check the actual held movement against the finite path and its local heading."""
     segments = _route_segments(points) if segments is None else segments
     room = remaining_route_length(points, segments=segments)
@@ -541,6 +542,9 @@ def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None
             return None
     else:
         bearing = _standing_bearing(segments, room, lookahead)
+        if heading_error and (abs(math.remainder(bearing - end[2], math.tau)) + heading_error
+                              >= abs(math.remainder(bearing - start[2], math.tau)) - 1e-8):
+            return None
         if not _aligns_requested_yaw(trace.command[2], start[2], end[2], bearing):
             return None
     return along

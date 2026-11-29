@@ -117,6 +117,11 @@ class DepthHistory:
             return self._frames[index]
         return None
 
+    def newest_between(self, source_key, first_ns, last_ns):
+        stamps = (ns for key, ns in self._frames if key == source_key and first_ns <= ns <= last_ns)
+        newest = max(stamps, default=None)
+        return self._frames.get((source_key, newest))
+
     def match(self, source_key: tuple, source_stamp_ns: int, *, max_delta_ns: int, after_ns: int = 0) -> Mapping | None:
         exact = self._frames.get((source_key, source_stamp_ns)) if source_stamp_ns > after_ns else None
         if exact is not None or max_delta_ns <= 0:

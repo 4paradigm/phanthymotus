@@ -68,7 +68,7 @@ mistake. Reach for boxmot then, and revisit the licence question with it.
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -203,10 +203,46 @@ class TargetObservation:
     depth: dict
     capture_ms: int | None
     source_key: tuple
+    detector_receipt_ms: int | None = None
+    confirmed_by: dict | None = None
+    # For a bracketed acquisition, each current object indexes its original crop.
+    crop_indices: tuple = ()
     revision: object = field(default_factory=_PairRevision, init=False, repr=False)
 
     def matches(self, objects):
-        return self.detections is objects or (objects is not None and self.detections == freeze(objects))
+        current = self.detections if self.confirmed_by is None else self.confirmed_by
+        return current is objects or (objects is not None and current == freeze(objects))
+
+    def crop_for(self, obj):
+        current = self.detections if self.confirmed_by is None else self.confirmed_by
+        obj = freeze(obj)
+        for i, candidate in enumerate(current.get("objects") or ()):
+            if candidate is obj or candidate == obj:
+                if self.confirmed_by is None:
+                    return candidate
+                index = self.crop_indices[i]
+                return self.detections["objects"][index] if index is not None else None
+        return None
+
+    @property
+    def observation_ms(self):
+        if self.capture_ms is not None:
+            return self.capture_ms
+        if self.depth.get("receipt_timed") and self.detector_receipt_ms is not None:
+            return min(self.detector_receipt_ms, self.depth["frame_id"])
+        return None
+
+    @property
+    def depth_observation_ms(self):
+        """Date the sampled pixels at their mapped exposure or earliest established receipt."""
+        return self.depth.get("capture_ms") or self.observation_ms
+
+    def corroborated_by(self, current, indices):
+        # Same immutable pixels, calibration and measurement age. Corroboration
+        # changes which current objects can refer to this existing acquisition.
+        result = replace(self, confirmed_by=current, crop_indices=indices)
+        object.__setattr__(result, "revision", self.revision)
+        return result
 
     def metric_geometry(self):
         from .local_path import array_revision
@@ -218,21 +254,22 @@ class TargetObservation:
 
     def __post_init__(self):
         object.__setattr__(self, "detections", freeze(self.detections))
+        object.__setattr__(self, "confirmed_by", freeze(self.confirmed_by))
         object.__setattr__(self, "depth", freeze(self.depth))
         object.__setattr__(self, "source_key", freeze(self.source_key))
 
 
 def paired_inputs(pair, config, now_ms=None):
-    if pair is None or pair.capture_ms is None:
+    if pair is None or pair.observation_ms is None:
         return None, config
     depth = pair.depth
     if (depth.get("capture_invalid") or (now_ms is not None and
-            not 0 <= now_ms - pair.capture_ms < min(config.max_obs_age_ms, config.depth_age_limit_ms))):
+            not 0 <= now_ms - pair.observation_ms < min(config.max_obs_age_ms, config.depth_age_limit_ms))):
         return None, config
     if depth.get("body_mount_required"):
         mount = depth.get("body_from_optical")
         geometry = config.local_geometry or config.scan_geometry
-        if mount is None or depth.get("obstacle_capture_pose") is None or geometry is None:
+        if pair.capture_ms is None or mount is None or depth.get("obstacle_capture_pose") is None or geometry is None:
             return None, config
         config = replace(config, scan_geometry=geometry.mounted(mount))
     return depth, config
@@ -244,6 +281,57 @@ def observation_source(detections):
         return ns
     stamp = (detections or {}).get("timestamp")
     return stamp if type(stamp) in (int, float) and math.isfinite(stamp) else None
+
+
+def _crop_region(obj, shape, minimum_confidence):
+    from .depth import point_window
+    from .policy import object_key
+
+    box = obj.get("bbox_norm")
+    try:
+        if not float(obj.get("confidence") or 0.) >= minimum_confidence:
+            return None
+        if not box:
+            box = point_window(shape, obj.get("position"))
+        if (len(box) == 4 and all(math.isfinite(x) for x in box)
+                and box[0] < box[2] and box[1] < box[3]):
+            return object_key(obj), box
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _same_region(first, later):
+    if first is None or later is None or first[0] != later[0]:
+        return False
+    a, b = first[1], later[1]
+    for lo, hi in ((0, 2), (1, 3)):
+        left, right = max(a[lo], b[lo]), min(a[hi], b[hi])
+        # Require mutual support for the central half in each axis.
+        for box in (a, b):
+            margin = (box[hi] - box[lo]) / 4
+            if left > box[lo] + margin or right < box[hi] - margin:
+                return False
+    return True
+
+
+def corroborated_crops(first, subsequent, shape, minimum_confidence):
+    """Map each current detection to its unique supported crop throughout the bracket."""
+    before = [_crop_region(obj, shape, minimum_confidence) for obj in first.get("objects") or ()]
+    surviving = set(range(len(before)))
+    indices = ()
+    for later in subsequent:
+        if first.get("source_frame_id") != later.get("source_frame_id"):
+            return ()
+        after = (_crop_region(obj, shape, minimum_confidence) for obj in later.get("objects") or ())
+        hits = [[i for i, a in enumerate(before) if _same_region(a, b)] for b in after]
+        counts = Counter(i for row in hits for i in row)
+        indices = tuple(row[0] if len(row) == 1 and row[0] in surviving and counts[row[0]] == 1 else None
+                        for row in hits)
+        surviving.intersection_update(indices)
+        if not surviving:
+            break
+    return indices
 
 
 def _image_region(obj):
@@ -295,11 +383,15 @@ class Track:
         self.front_reference = self.front_fix = self.measured_point = self.last_obs = None
         self.measured_range_m = None
 
-    def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None, frame=None, observation_ms=None, revision=None):
+    def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None, frame=None,
+                     observation_ms=None, revision=None, box=None):
+        capture_ms = depth.get("capture_ms")
+        if capture_ms is None and not depth.get("receipt_timed"):
+            capture_ms = depth.get("frame_id") or depth.get("control_ms")
         self.measured_range_m = range_m
         self.measured_point = MeasuredPoint(
-            tuple(point), frame or self.frame, depth.get("capture_ms") or depth.get("frame_id") or depth.get("control_ms"),
-            depth.get("obstacle_capture_pose"), standoff_point, self.front_box,
+            tuple(point), frame or self.frame, capture_ms,
+            depth.get("obstacle_capture_pose"), standoff_point, box or self.front_box,
             observation_ms, optical_z, revision)
 
     def snapshot(self, reference_ms):
@@ -453,7 +545,7 @@ def target_objects(detections, target, config):
             yield obj
 
 
-def _candidates(detections, depth, target: str, config, position, *, person=False) -> list:
+def _candidates(detections, depth, target: str, config, position, *, person=False, pair=None) -> list:
     """Detections that could be our target, in horizontal forward/left metres from the lens.
 
     The name/key matching is the same as it always was; what is new is that
@@ -463,7 +555,9 @@ def _candidates(detections, depth, target: str, config, position, *, person=Fals
 
     out = []
     for obj in target_objects(detections, target, config):
-        measurement = policy_mod._target_measurement(obj, depth, config, person=person)
+        crop = pair.crop_for(obj) if pair is not None and pair.confirmed_by is not None else obj
+        measurement = policy_mod._target_measurement(crop or obj, depth if crop is not None else None,
+                                                     config, person=person)
         point, range_m = measurement.point, measurement.range_m
         measured = point is not None
         if not measured:
@@ -476,7 +570,7 @@ def _candidates(detections, depth, target: str, config, position, *, person=Fals
             "hue": policy_mod.hue_of(obj),
             "name": obj.get("name") or "",
             "range_measured": measured,
-            "measurement": measurement,
+            "measurement": measurement, "crop": crop,
             "range_m": range_m,
         })
     return out
@@ -637,7 +731,7 @@ def match_observation(snapshot, detections, depth, *, target_observation: Target
     depth, config = paired_inputs(target_observation, config, (depth or {}).get("control_ms"))
     if depth is None:
         return None
-    detections = target_observation.detections
+    source = observation_source(detections)
     if (snapshot.state != CONFIRMED or not 0 <= elapsed_s <= config.max_coast_s - snapshot.since_obs_s
             or not depth or depth.get("map") is None or depth.get("capture_invalid")):
         return None
@@ -645,8 +739,7 @@ def match_observation(snapshot, detections, depth, *, target_observation: Target
     rotation, translation = observation_transform(ego_motion, frame, snapshot.frame)
     mean, cov = _prediction(np.asarray(snapshot.mean), np.asarray(snapshot.cov), rotation, translation,
                             elapsed_s, config, True)
-    candidates = _candidates(detections, depth, target, config, mean[:2], person=snapshot.front_required)
-    source = observation_source(detections)
+    candidates = _candidates(detections, depth, target, config, mean[:2], person=snapshot.front_required, pair=target_observation)
     if source is None:
         # A fixed-window caller can identify an unstamped detector receipt
         # only while this generation has never established a producer floor.
@@ -757,7 +850,6 @@ class Tracker:
         metric = None
         if (depth is not None and type(depth.get("source_stamp_ns")) is int and depth["source_stamp_ns"] > 0
                 and target_observation.matches(detections)):
-            detections = target_observation.detections
             metric = (target_observation.source_key, depth.get("source_stamp_ns"))
         else:
             depth = None
@@ -823,8 +915,13 @@ class Tracker:
             older = (config.local_controller == "dwa" and self.track is not None
                      and isinstance(stamp, (int, float)) and self.track.latest_source is not None
                      and stamp < self.track.latest_source)
+            # An older bracket may supply range first. The exact acquisition
+            # can still complete on this same detector receipt.
+            newer_range = (metric is not None and self._last_metric is not None
+                           and target_observation.detections.get("source_stamp_ns") == metric[1] == stamp
+                           and metric[0] == self._last_metric[0] and metric[1] > self._last_metric[1])
             promote = (repeated and stamp == self._detection_stamps[-1] and metric is not None
-                       and self._metric_detector != stamp)
+                       and (self._metric_detector != stamp or newer_range))
             if older or (repeated and not promote):
                 return self.track if self.track and self.track.drivable else None
             if not repeated:
@@ -845,7 +942,7 @@ class Tracker:
             # Keep the measured front, transported by ego motion, as the
             # association reference after the velocity prediction expires.
             position = track.front_reference
-        candidates = _candidates(detections, depth, target, capture_config, position,
+        candidates = _candidates(detections, depth, target, capture_config, position, pair=target_observation if depth is not None else None,
                                  person=track is not None and track.front_required)
         for candidate in candidates:
             raw = candidate["measurement"]
@@ -888,8 +985,8 @@ class Tracker:
             self._hit(matched, config)
             if previously_seen:
                 self.track.hits -= 1
-            if depth is not None and now_ms is not None:
-                self.track.since_obs_s = max(0., (now_ms-target_observation.capture_ms)/1000)
+            if matched["range_measured"] and now_ms is not None:
+                self.track.since_obs_s = max(0., (now_ms-target_observation.observation_ms)/1000)
             if self.track.accepted_detection:
                 self.track.source = observation_source(detections)
                 if self.track.source is not None:
@@ -899,8 +996,8 @@ class Tracker:
                 if matched["name"].lower() == "person" and box and _has_intrinsics(config):
                     self.track.front_required = True
                 self.track.front_box = tuple(box) if self.track.front_required and box else None
-                self._update_front(depth, config, dt, matched["measurement"], matched["capture_measurement"], capture_frame, now_ms,
-                                   target_observation)
+                self._update_front(depth if matched["range_measured"] else None, config, dt, matched["measurement"], matched["capture_measurement"], capture_frame, now_ms,
+                                   target_observation, matched["crop"])
             if (self.track.accepted_detection and not self.track.front_required and matched["range_measured"]
                     and depth is not None and depth.get("map") is not None
                     and not depth.get("capture_invalid")):
@@ -908,7 +1005,7 @@ class Tracker:
                 if depth_id is None or depth_id not in self._range_frames:
                     original = matched["capture_measurement"]
                     self.track.record_range(original.range_m, original.point, depth, optical_z=original.optical_z,
-                                            frame=capture_frame, observation_ms=target_observation.capture_ms,
+                                            frame=capture_frame, observation_ms=target_observation.observation_ms,
                                             revision=target_observation.revision)
                     if depth_id is not None:
                         self._range_frames.append(depth_id)
@@ -917,14 +1014,14 @@ class Tracker:
 
         return self.track if (self.track and self.track.drivable) else None
 
-    def _update_front(self, depth, config, dt, measurement, original, capture_frame, now, pair):
+    def _update_front(self, depth, config, dt, measurement, original, capture_frame, now, pair, crop):
         """Measure the associated person in the newest usable depth image."""
         track = self.track
         box = track.front_box
-        if (not box or not _has_intrinsics(config) or depth is None or depth.get("map") is None
-                or depth.get("capture_invalid")):
+        if (not box or not crop or not crop.get("bbox_norm") or not _has_intrinsics(config)
+                or depth is None or depth.get("map") is None or depth.get("capture_invalid")):
             return
-        measured_ms = pair.capture_ms
+        measured_ms = pair.observation_ms
         frame = depth.get("source_stamp_ns") or depth.get("frame_id")
         if type(frame) is not int or frame <= 0 or (
                 track.front_frame_id is not None and frame <= track.front_frame_id):
@@ -942,7 +1039,8 @@ class Tracker:
         # the depth budget. Reading this frame again cannot renew it.
         track.front_age_s = max(0, depth_age_ms) / 1000
         track.record_range(original.range_m, original.point, depth, standoff_point=tuple(original.surface),
-                           optical_z=original.optical_z, frame=capture_frame, observation_ms=measured_ms, revision=pair.revision)
+                           optical_z=original.optical_z, frame=capture_frame, observation_ms=measured_ms, revision=pair.revision,
+                           box=tuple(crop["bbox_norm"]))
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 

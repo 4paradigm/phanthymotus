@@ -30,6 +30,7 @@ Spec: `phanthymotus-driver/README_dev.md` § "Robot Odometry (motus.odom/1)".
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import math
 from dataclasses import dataclass, field, replace
 
@@ -284,12 +285,16 @@ class VelocityTimeline:
     bias: float = 0.
     stream: object = field(default_factory=object)
 
-    def insert(self, row, *, gap_ms, bias=0., limit=32):
+    # A measured absolute fix can remain the frame origin after its raw
+    # speed knots expire. Retain only its already integrated relative pose.
+    anchor_reference: PlanarPose | None = None
+
+    def insert(self, row, *, gap_ms, bias=0., limit=32, retain_ms=None):
         receipt, stamp, twist = row
         rows = list(self.rows)
         if rows and stamp < rows[0][1] and self.evicted:
             return self
-        index = next((i for i, old in enumerate(rows) if old[1] >= stamp), len(rows))
+        index = len(rows) if not rows or stamp > rows[-1][1] else bisect_left(rows, stamp, key=lambda r: r[1])
         revised = index < len(rows) or (bool(rows) and (bias != self.bias or gap_ms != self.gap_ms))
         if index < len(rows) and rows[index][1] == stamp:
             old = rows[index]
@@ -311,17 +316,25 @@ class VelocityTimeline:
                 pose = origin(b[1])
             poses.append(pose)
         # Dropping rows also commits the retained boundary pose and its original twist.
-        keep = max(0, len(rows) - limit)
-        while keep + 1 < len(rows) and rows[-1][1] - rows[keep+1][1] > gap_ms * limit:
-            keep += 1
+        if retain_ms is None:
+            keep = max(0, len(rows) - limit)
+            while keep + 1 < len(rows) and rows[-1][1] - rows[keep+1][1] > gap_ms * limit:
+                keep += 1
+        else:
+            # Keep one left interpolation endpoint. Source knots have unique
+            # integer millisecond stamps, bounding this window to retain_ms + 2.
+            keep = max(0, bisect_left(rows, rows[-1][1] - retain_ms, key=lambda r: r[1]) - 1)
         # An uncovered interval starts a new frame even on a chronological append.
-        broken = self.poses and poses[-1].frame != self.poses[-1].frame
+        broken = (self.poses and poses[-1].frame != self.poses[-1].frame
+                  and (self.rows[-1][2] is not None or rows[-1][2] is not None))
         return replace(self, rows=tuple(rows[keep:]), poses=tuple(poses[keep:]),
                        revision=self.revision + int(bool(revised or broken)), evicted=self.evicted or bool(keep),
                        gap_ms=gap_ms, bias=bias)
 
     def at_ns(self, ns):
-        for i, (row, pose) in enumerate(zip(self.rows, self.poses)):
+        i = bisect_left(self.rows, ns, key=lambda row: row[1] * 10**6)
+        if i < len(self.rows):
+            row, pose = self.rows[i], self.poses[i]
             delta_ns = ns - row[1] * 10**6
             if delta_ns == 0:
                 return pose if row[2] is not None else None
@@ -343,6 +356,8 @@ class VelocityTimeline:
 
     def register(self, base, target):
         reference = self.at_ns(base.stamp_ns)
+        if reference is None and self.anchor_reference is not None and self.anchor_reference.stamp_ns == base.stamp_ns:
+            reference = self.anchor_reference
         if reference is None or target is None or reference.frame != target.frame:
             return None
         f, left, _ = target.relative_to(reference)

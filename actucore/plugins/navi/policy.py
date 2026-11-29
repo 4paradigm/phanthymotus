@@ -2006,7 +2006,7 @@ def _person_arrival_consistent(track, pair, detections, depth, odom, anchor, sca
     if (sample is None or sample.get("map") is None or not pair.matches(detections) or fix is None
             or fix.revision is not pair.revision or fix.revision in (depth or {}).get("superseded_target_revisions", ())
             or fix.box is None or fix.optical_z is None or fix.capture_ms != sample.get("capture_ms")
-            or fix.capture_ms is None or now_ms is None
+            or now_ms is None
             or geometry is None or paired_config.scan_geometry is not None):
         return False
     x0, y0, x1, y1 = fix.box
@@ -2017,6 +2017,8 @@ def _person_arrival_consistent(track, pair, detections, depth, odom, anchor, sca
         return True
     # The retained goal has already been advanced to the control time. Bring
     # it back to the target exposure before comparing a level camera's axial Z.
+    if fix.capture_ms is None:
+        return False
     start = dwa_grid_pose(scan, geometry, fix.capture_ms, odom, capture=fix.capture_pose)
     current = dwa_grid_pose(scan, geometry, now_ms, odom)
     axes = planar_feedback(odom)
@@ -2099,6 +2101,40 @@ def _reset_detour_route(state):
     scan.turn_sweep = None
     state.detour_leg = None
     state.escape_side, state.recovery = 0., False
+
+
+def _route_target_generation(state, route):
+    # A physical goal can be re-associated before a new packet reaches the wire.
+    basis = state.route_commitment
+    if route is not None and route is state.committed_route and basis is not None and basis.anchor is state.goal_anchor:
+        return basis.generation
+    return route.motion_guard.generation if route is not None and route.motion_guard is not None else None
+
+
+def _reconcile_detour_generation(state, config, track):
+    """Resolve a newly ranged identity against the goal transported to this tick."""
+    basis, anchor = state.route_commitment, state.goal_anchor
+    progress = state.dwa_progress
+    measured = track.front_fix if track.front_required else track.last_obs
+    if (basis is not None and state.committed_route is not None and basis.anchor is anchor
+            and basis.generation == anchor.generation and measured is not None
+            and math.dist(measured, (anchor.x, anchor.y)) <= 3 * config.range_std_m):
+        if progress.goal_generation == anchor.generation:
+            progress.goal_generation = track.generation
+        anchor.generation = track.generation
+        state.route_commitment = replace(basis, generation=track.generation)
+    else:
+        # A confirmed replacement starts from current evidence. Retire every
+        # reference that could hand off to the previous target's route.
+        _reset_detour_route(state)
+        state.goal_anchor = state.committed_route = state.published_dwa_route = None
+        state.published_straight_handoff = state.published_camera_passage = None
+        state.route_commitment = state.dwa_guidance = state.route_in_view = None
+        # Range closure belongs to a physical goal. The new goal needs its
+        # own first measurement; measured passage and elapsed idle time persist.
+        progress.goal_generation = progress.approach_fix = progress.credited_range = None
+    state.retained_failures = RepairEvidence()
+    state.same_side_failures = RepairEvidence()
 
 
 def _parking_alignment(depth, config, state, odom, distance, bearing, measured, observed):
@@ -2290,17 +2326,19 @@ def _decide(detections, depth, odom, config: Config, state: State,
     fresh_recovery = (recovering and detections is not None and objects_ms > state.reacquire_receipt_ms
                       and (state.reacquire_source is None or (detection_source is not None and detection_source > state.reacquire_source)))
     same_receipt = objects_ms == state.reacquire_receipt_ms and detection_source == state.reacquire_source
-    if recovering and state.target == "person" and not (fresh_recovery or same_receipt):
-        # Out-of-order receipts cannot vote for confirming a person.
+    if recovering and not (fresh_recovery or same_receipt):
+        # Out-of-order receipts cannot confirm a recovering target.
         detections = None
     committed = state.committed_route
     current_track = state.tracker.track
-    # A committed detour, reacquisition, and parking keep the same person.
-    retained_target = (current_track is not None and state.target == "person" and config.local_controller == "dwa"
-                       and (current_track.generation == state.parking_target_generation
-                            or current_track.generation == state.reacquire_generation
+    # Retain the association through coast expiry while a detour owns the
+    # physical goal. A LOST track can match a fresh measurement but cannot drive.
+    retained_target = (current_track is not None and config.local_controller == "dwa"
+                       and (current_track.generation == state.reacquire_generation
+                            or current_track.generation == state.parking_target_generation
                             or (committed is not None and committed.motion_guard is not None
-                                and current_track.generation == committed.motion_guard.generation)))
+                                and (committed.locks_detour or state.target == "person")
+                                and current_track.generation == _route_target_generation(state, committed))))
     track = state.tracker.step(detections=detections, depth=depth, target_observation=target_observation,
                                target=state.target, config=config,
                                ego=ego, ego_measured=ego_measured, dt=dt,
@@ -2328,32 +2366,43 @@ def _decide(detections, depth, odom, config: Config, state: State,
         if pose is not None:
             state.dwa_association = track.snapshot(stamp), pose
     anchor = state.goal_anchor
-    if (config.local_controller == "dwa" and anchor is not None and anchor.generation is not None
-            and isinstance(track, Track) and track.observed
-            and track.accepted_detection and track.measured_range_m is not None
-            and track.navigation_range_known and track.generation != anchor.generation):
-        # A newly confirmed range starts a route for this generation. Keeping
-        # the detached goal makes the publisher treat it as a coasting route.
-        _reset_detour_route(state)
-        state.goal_anchor = anchor = None
+    freeze_goal = config.local_controller == "dwa"
+    if anchor is not None:
+        approach_command = state.commanded[:2]
+        geometry = (config.scan_geometry or config.local_geometry) if freeze_goal else None
+        now_ms = (depth or {}).get("control_ms") or (odom or {}).get("received_ms")
+        anchor.advance(odom, ego, dt, geometry=geometry, now_ms=now_ms, approach_command=(
+            approach_command if state.active_scan.exhausted and any(approach_command) else None))
+        if anchor.registration_missing:
+            return Decision(_twist(0., 0., 0.), AVOIDING, "原目标尚无连续位姿配准，停车等待")
+    changed_generation = (freeze_goal and anchor is not None and anchor.generation is not None
+                          and isinstance(track, Track) and track.observed and track.generation != anchor.generation)
+    if changed_generation and state.route_commitment is not None and (
+            track.measured_range_m is None or not track.navigation_range_known):
+        # A bearing-only replacement cannot confirm or retire the physical goal.
+        return Decision(_twist(0., 0., 0.), ALIGNING, "等待新目标的有效测距", target_pending=True)
+    if (changed_generation and track.accepted_detection and track.measured_range_m is not None
+            and track.navigation_range_known):
+        _reconcile_detour_generation(state, config, track)
+        anchor, committed = state.goal_anchor, state.committed_route
     visual_only = bool(track is not None and track.observed and getattr(track, "front_required", False)
                        and track.front_fix is None)
-    matched_person = (state.target == "person" and detections is not None
-                      and state.tracker.track is not None and state.tracker.matched_detections is detections)
+    matched_detection = (detections is not None and state.tracker.track is not None
+                         and state.tracker.matched_detections is detections)
     keep_unranged_detour = (visual_only and config.local_controller == "dwa" and anchor is not None
                           and committed is not None and committed.motion_guard is not None
-                          and committed.motion_guard.generation == anchor.generation == track.generation)
+                          and _route_target_generation(state, committed) == anchor.generation == track.generation)
     if fresh_recovery:
         state.reacquire_receipt_ms, state.reacquire_source = objects_ms, detection_source
-        state.reacquire_candidate = detections if matched_person else None
-    elif recovering and matched_person and track is not None and track.accepted_detection:
+        state.reacquire_candidate = detections if matched_detection else None
+    elif recovering and matched_detection and track is not None and track.accepted_detection:
         state.reacquire_candidate = detections
     # One associated detector receipt can span multiple ticks while its
     # depth arrives on a separate stream.
-    pending_person = (recovering and detections is not None and state.reacquire_candidate is detections
-                      and objects_ms == state.reacquire_receipt_ms and state.tracker.track is not None)
+    pending_detection = (recovering and detections is not None and state.reacquire_candidate is detections
+                         and objects_ms == state.reacquire_receipt_ms and state.tracker.track is not None)
     if track is not None and track.observed and (
-            fresh_recovery and track.accepted_detection or pending_person and track.measured_range_m is not None):
+            fresh_recovery and track.accepted_detection or pending_detection and track.measured_range_m is not None):
         # A confirmed replacement owns a new goal; it cannot inherit the old detour.
         if anchor is not None and (track.generation != anchor.generation or (visual_only and not keep_unranged_detour)):
             _reset_detour_route(state)
@@ -2383,15 +2432,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         track = None
     target_fix = None
     refresh_target = reobserved_target = False
-    freeze_goal = config.local_controller == "dwa"
     if anchor is not None:
-        approach_command = state.commanded[:2]
-        geometry = (config.scan_geometry or config.local_geometry) if freeze_goal else None
-        now_ms = (depth or {}).get("control_ms") or (odom or {}).get("received_ms")
-        anchor.advance(odom, ego, dt, geometry=geometry, now_ms=now_ms, approach_command=(
-            approach_command if state.active_scan.exhausted and any(approach_command) else None))
-        if anchor.registration_missing:
-            return Decision(_twist(0., 0., 0.), AVOIDING, "原目标尚无连续位姿配准，停车等待")
         target_fix = _fresh_detour_fix(anchor, track, config, depth)
         if visual_only or track is None or not track.observed or (freeze_goal and track.generation != anchor.generation):
             anchor.target_missing = True
@@ -2591,8 +2632,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
             return Decision(_twist(0., 0., 0.), AVOIDING,
                             update.reason if update is not None else "主动观察：反馈恢复，停车等待旧视图到期")
         lost = state.tracker.track
-        if (person_dwa and committed is not None and committed.motion_guard is not None
-                and lost is not None and lost.state == LOST and lost.generation == committed.motion_guard.generation
+        committed_generation = _route_target_generation(state, committed)
+        if (committed is not None and committed.motion_guard is not None and (person_dwa or committed.locks_detour)
+                and lost is not None and lost.state == LOST and lost.generation == committed_generation
                 and state.reacquire_generation != lost.generation):
             state.reacquire_generation = lost.generation
             state.reacquire_receipt_ms = objects_ms
@@ -2607,7 +2649,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 and (published.locks_detour or keep_unranged_detour
                      or (person_dwa and lost is not None and not lost.observed))):
             measured = track.measured_range_m if track is not None else None
-            same_target = track is not None and track.generation == published.motion_guard.generation
+            same_target = track is not None and track.generation == committed_generation
             seen_target = track is not None and track.observed and track.navigation_range_known
             if (same_target or seen_target) and measured is not None and measured <= config.arrival_distance_m + 1e-6:
                 if (same_target and anchor is not None and anchor.generation == track.generation
@@ -2629,7 +2671,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 return Decision(_twist(0., 0., 0.), AVOIDING, command.reason)
             else:
                 distance = bearing = None
-                if anchor is not None and anchor.generation == published.motion_guard.generation:
+                if anchor is not None and anchor.generation == committed_generation:
                     distance, bearing = math.hypot(anchor.x, anchor.y), math.atan2(-anchor.y, anchor.x)
                 if seen_target or (same_target and track.navigation_range_known):
                     distance, bearing = track.range_m, track.bearing_rad
@@ -2641,14 +2683,13 @@ def _decide(detections, depth, odom, config: Config, state: State,
                     return Decision(_twist(vx, vy, wz), status, reason, distance_m=distance)
                 # Give the last checked detour fresh views before a brief
                 # range loss can replace it with a search turn.
-                if (person_dwa and not seen_target and state.committed_route is published and now_ms is not None
+                if (not seen_target and state.committed_route is published and now_ms is not None
                         and 0 <= now_ms - published.motion_guard.checked_ms < config.depth_age_limit_ms):
                     return Decision(_twist(0., 0., 0.), AVOIDING, NO_ROUTE_CONTINUATION)
                 recovering_detour = (lost is not None and lost.state == LOST
                                      and lost.generation == state.reacquire_generation)
-                if (state.published_dwa_route is not None
-                        and (state.dwa_trace.get("wait_for_committed_route")
-                             or not (recovering_detour or reobserved_target))):
+                if (state.published_dwa_route is not None and not recovering_detour
+                        and (state.dwa_trace.get("wait_for_committed_route") or not reobserved_target)):
                     return Decision(_twist(0., 0., 0.), AVOIDING, NO_ROUTE_CONTINUATION)
                 published = None
         if state.reacquire_generation is not None:
@@ -2656,8 +2697,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 _reset_detour_route(state)
             if depth is None:
                 return Decision(_twist(0., 0., 0.), BLIND, "原地搜索：等待可用深度")
-            if matched_person:
-                return Decision(_twist(0., 0., 0.), ALIGNING, "已关联到人，停车等待有效测距", target_pending=True)
+            if matched_detection:
+                reason = "已关联到人，停车等待有效测距" if person_dwa else "已关联到目标，停车等待有效测距"
+                return Decision(_twist(0., 0., 0.), ALIGNING, reason, target_pending=True)
             if (now_ms is not None and state.searching_for_s
                     and state.reacquire_pause_until_ms is None and state.tracker.reentry_visible):
                 state.reacquire_pause_until_ms = now_ms + config.depth_age_limit_ms
@@ -2796,13 +2838,13 @@ def _decide(detections, depth, odom, config: Config, state: State,
     if missing_person and track is not None and not last_seen_target and anchor is None and not (
             state.published_dwa_route or state.published_camera_passage or scan.active):
         state.commanded_vx = 0.
-        if matched_person:
+        if matched_detection:
             return Decision(_twist(0., 0., 0.), ALIGNING, "已关联到人，停车等待目标确认", target_pending=True)
         return _search_for_target(depth, config, state, dt, odom)
 
     if track is None and anchor is None:
         if (state.searched_rad > 0. and state.tracker.track is not None
-                and (matched_person if person_approach else any(target_objects(detections, state.target, config)))):
+                and (matched_detection if person_approach else any(target_objects(detections, state.target, config)))):
             return Decision(_twist(0., 0., 0.), ALIGNING, "已看到目标，等待新观测确认", target_pending=True)
         return _search_for_target(depth, config, state, dt, odom)
 
@@ -4125,16 +4167,17 @@ def dwa_measured_target(track, geometry, now_ms, depth_age_ms, registration, *, 
     elif not 0 <= now_ms - fix.observation_ms < depth_age_ms:
         return None
     point, frame = fix.standoff_point or fix.point, fix.frame
-    stamp, pose = fix.capture_ms or track_ms, fix.capture_pose
+    stamp, pose = fix.capture_ms or fix.observation_ms or track_ms, fix.capture_pose
+    receipt_only = fix.capture_ms is None and fix.observation_ms is not None
     if track.front_required and track.front_fix is not None and track.measured_range_m is None:
         # The tracker already transported this coasting front to its tick frame.
         # Its original capture still limits the lifetime above.
         surface = track.front_reference if fix.standoff_point is not None else track.front_fix
         point = min((surface, track.front_fix), key=lambda p: math.hypot(*p))
-        frame, stamp, pose = track.frame, track_ms, None
+        frame, stamp, pose, receipt_only = track.frame, track_ms, None, False
     point = (frame.grid_point(point, geometry) if frame is not None else
              local_path.horizontal_target_in_grid(geometry, point[0], -point[1]))
-    view = registration(stamp, pose)
+    view = registration(stamp, pose, receipt_only=True) if receipt_only else registration(stamp, pose)
     return tuple(view.points(point)), view.error(math.hypot(*point))
 
 
@@ -4218,8 +4261,8 @@ def _dwa_motion_inputs(depth, config, state, geometry, target, motion, *, corner
     current = dwa_grid_pose(sources, geometry, now_ms, odom)
     reference = dwa_pose_reference(sources, odom)
 
-    def registration(stamp, capture=None, *, grid_pose=None):
-        pose = grid_pose or dwa_grid_pose(sources, geometry, stamp, odom, capture=capture)
+    def registration(stamp, capture=None, *, grid_pose=None, receipt_only=False):
+        pose = None if receipt_only else grid_pose or dwa_grid_pose(sources, geometry, stamp, odom, capture=capture)
         return dwa_registration(pose, current, stamp, now_ms, geometry, velocities, reference=reference)
 
     try:
@@ -4976,7 +5019,8 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
     now = depth.get("control_ms") or scan.control_ms or scan.current_frame
     current = dwa_grid_pose(scan, geometry, now, state.dwa_odom)
     locked = previous.locks_detour and previous is state.committed_route
-    generation_matches = (corner_only or guard.generation == (track.generation if track is not None else None)
+    generation = _route_target_generation(state, previous)
+    generation_matches = (corner_only or generation == (track.generation if track is not None else None)
                           or (locked and (track is None or (track.observed and track.navigation_range_known))))
     if (guard.footprint.front, guard.footprint.rear) != (geometry.front, geometry.rear):
         if logical:
