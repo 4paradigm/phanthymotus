@@ -5224,3 +5224,41 @@ def test_ordinary_short_wall_reference_selects_a_stopped_successor_before_first_
         assert any(packets[-1]["values"]) and packets[-1]["values"] == initial["values"]
         assert card._wire_dwa_origin.acceptance is accepted
         assert card._wire_forward_check.motion_guard.trace.command == accepted.command
+
+
+@pytest.mark.parametrize("left_shift,yaw,pivot_forward,allowed", [
+    (0., 0., 0., True), (.003, 0., 0., False),
+    (0., .003, 0., True), (0., .003, .20, False),
+])
+def test_nearly_aligned_finite_leg_rechecks_registered_offset_at_first_write(
+        monkeypatch, left_shift, yaw, pivot_forward, allowed):
+    card, packets, clock, snapshot, pose, _ = _registered_wall_card(monkeypatch)
+    cfg = card._config
+    cfg.use_lateral, cfg.wz_max, cfg.floor_wz, cfg.floor_wz_moving = False, .4, .1, .5
+    cfg.scan_geometry = replace(cfg.scan_geometry, rotation_center=(pivot_forward, 0.))
+    # A nearly parallel finite leg starts ~4.8 cm to the right of the pivot.
+    # A measured 3 mm shift left puts the registered leg outside one cell.
+    # The same small heading update shifts a displaced pivot by another 0.6 mm.
+    route = ((-.10, .0479), (1.20, .0492))
+    detour = policy._dwa_detour
+    def finite_leg(depth, config, state, reference, *args, **kwargs):
+        kwargs.update(branch="route", alternates=())
+        return detour(depth, config, state, replace(reference, points=route), *args, **kwargs)
+    monkeypatch.setattr(policy, "_dwa_detour", finite_leg)
+    message = card.next_command()
+    accepted = card._last_decision.dwa_acceptance
+    assert accepted and accepted.command[0] > 0. and accepted.command[1:] == (0., 0.)
+    assert accepted.motion_guard.trace.stopped and accepted.motion_guard.check.accepted
+    objects, depth, odom, receipt = snapshot[0]
+    clock[0] = 1020
+    current = replace(pose, stamp_ms=1020, y=left_shift, yaw=yaw)
+    snapshot[0] = objects, depth, dict(odom, source_sample_id=1020, received_ms=1020,
+        motion_pose=current, obstacle_pose=current,
+        velocity_history=(*odom["velocity_history"], (1020, 1020, (.10, 0., 0.)))), receipt
+    assert card._stage_command(message, card._output_epoch) and len(packets) == 1
+    if allowed:
+        assert packets[0]["values"] == message["values"] and any(message["values"])
+        assert card._wire_forward_check.motion_guard.trace.command == accepted.command
+        assert 1020 + packets[0]["ttl_ms"] == accepted.motion_guard.deadline_ms == 1250
+    else:
+        assert not any(packets[0]["values"])

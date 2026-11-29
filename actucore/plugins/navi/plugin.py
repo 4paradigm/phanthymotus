@@ -3206,9 +3206,9 @@ class NaviPlugin:
             return math.hypot(a.x-b.x, a.y-b.y) + reach * abs(math.remainder(a.yaw-b.yaw, math.tau))
         body_pairs = [(a, b) for a, b in zip(body_before, body_now) if a is not None or b is not None]
         body_shift = max(displacement(a, b, now_ms - guard.checked_ms) for a, b in (body_pairs or [(None, None)]))
-        if guard.recovery_points and (guard.repair_constraint is not None or not any(guard.trace.command[:2])) and body_shift > 1e-10:
-            # A changed starting pose can consume the admitted heading gain or
-            # cross the side boundary. Re-register it in a new complete check.
+        if (guard.recovery_points and body_shift > 1e-10 and
+                (guard.straight_entry or guard.repair_constraint is not None or not any(guard.trace.command[:2]))):
+            # Re-register a changed start for the one-cell leg, heading gain or side boundary.
             return None, "geometry_mismatch"
         capture_shift = displacement(witness.capture, depth.get("obstacle_capture_pose"),
                                      depth_mod.observation_ms(depth) - proof.depth_ms)
@@ -3889,14 +3889,16 @@ class NaviPlugin:
             # every independently applicable bound to the same stopped trace.
             room = route_room if route_room is not None else math.inf
             references = (corner_route, finite_points, recovery_points)
+            route_transform = transform.at_pivot(geometry.pivot) if planned.straight_entry else transform
             for index, ref in enumerate(references):
                 if ref is None or not len(ref) or any(ref is other for other in references[:index]):
                     continue
-                registered = transform.points(ref)
-                room = min(room, dwa.remaining_route_length(registered) - planned.route_error
-                           - transform.error(math.hypot(*ref[-1])))
+                registration = route_transform if ref is finite_points or ref is recovery_points else transform
+                registered = registration.points(ref)
+                error = planned.route_error + registration.error(math.hypot(*ref[-1]))
+                room = min(room, dwa.remaining_route_length(registered) - error)
                 if ref is recovery_points:
-                    registered_points = registered
+                    registered_points, progress_error = registered, error
             if room <= 0.:
                 return reject("insufficient_room")
             boundary = motion.TravelBudget(room)
@@ -3906,8 +3908,8 @@ class NaviPlugin:
         feedback_room = None
         speed_only = (route_room is not None and current is not None and current.frame[0] == "navi_relative"
                       and revision[1][3:5] == (None, None))
-        if speed_only or (cover_slower_feedback and measured[1:] == (0., 0.)
-                and 0. < measured[0] <= min(previous[0], command[0])):
+        if not guard.straight_entry and (speed_only or (cover_slower_feedback and measured[1:] == (0., 0.)
+                and 0. < measured[0] <= min(previous[0], command[0]))):
             # Reserve half a cell for movement during a speed-only check.
             # For slower straight feedback, initial speeds converge under
             # the same commands. Reserve part of the cell for that difference.
@@ -3962,7 +3964,8 @@ class NaviPlugin:
             start, end = transform.points(((f, r), (f+df, r+dr)))
             if not dwa.poses_on_route_side(prediction.body_poses, prediction.body_offset, (*start, *(end-start), sign)):
                 return reject("off_route")
-        if recovery_points and dwa.recovery_progress(registered_points, prediction, guard.footprint.half_width) is None:
+        if recovery_points and dwa.recovery_progress(registered_points, prediction, guard.footprint.half_width,
+                straight_entry=planned.straight_entry, route_error=progress_error) is None:
             return reject("insufficient_progress")
         if shadow is not None:
             poses = prediction.camera_poses if guard.footprint.mode == "camera_approx" else prediction.body_poses
@@ -5373,7 +5376,7 @@ class NaviPlugin:
         elif (not self._continuing_dwa_output(origin) or not origin.acceptance.route_points
               # A recovery steers to a particular finite lookahead/side. A coast
               # interval alone cannot establish the present route-relative heading.
-              or origin.acceptance.route_recovery
+              or origin.acceptance.route_recovery or guard is not None and guard.straight_entry
               or origin.acceptance.angle_controlled or origin.acceptance.corridor_corner
               or (track is not None and track.generation != origin.generation)
               or self._dwa_publish_rejection(work.message, origin, now_ms, sent=True) is not None):
@@ -6102,10 +6105,11 @@ class NaviPlugin:
             diagnostics["reason"] = "geometry_mismatch"
             return None, None
         cfg = self._config
-        points = transform.points(origin.acceptance.route_points)
+        route_transform = transform.at_pivot(check.geometry.pivot) if original.straight_entry else transform
+        points = route_transform.points(origin.acceptance.route_points)
         nominal = policy_mod.passing_speed_limit(snapshot[1] or {}, cfg, now_ms,
                                                  math.hypot(*origin.acceptance.command[:2]))
-        route_error = transform.error(math.hypot(*origin.acceptance.route_points[-1]))
+        route_error = route_transform.error(math.hypot(*origin.acceptance.route_points[-1]))
         yaw_limit = (-policy_mod._scan_yaw_rate(cfg, 1.), policy_mod._scan_yaw_rate(cfg, -1.))
         track = self._state.tracker.track
         view_bearing = None

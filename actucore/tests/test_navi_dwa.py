@@ -1682,3 +1682,95 @@ def test_pruning_preserves_pair_eligibility_near_the_finite_route_end():
     assert a.preserve_clearance_command and b.preserve_clearance_command
     assert all(c.trace.travel_bound_m <= dwa.remaining_route_length(route) for c in choices)
     assert diagnostics[1]["bound_skips"] > 0
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize("follow", [False, True], ids=["ordinary", "retained"])
+def test_nearly_aligned_finite_leg_admits_a_stopped_forward_packet(side, follow):
+    angle = side * .001
+    route = ((0., 0.), (1.2 * math.cos(angle), 1.2 * math.sin(angle)))
+    choice = _run(route, previous=(0.,)*3, measured=(0.,)*3, target=None,
+                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5), follow_published=follow)
+    assert choice and choice.command[0] > 0. and choice.command[1:] == (0., 0.)
+    assert choice.check.accepted and choice.trace.stopped
+    assert choice.trace.velocities[-1] == pytest.approx((0., 0., 0.), abs=1e-10)
+    assert choice.progress > 0. and choice.trace.travel_bound_m <= 1.2
+    assert choice.executable_prefix[-1] == pytest.approx(route[-1])
+    assert all(abs(r * math.cos(angle) - f * math.sin(angle)) < .05 for f, r, _ in choice.trace.body_poses)
+
+
+@pytest.mark.parametrize("intercept,allowed", [(.04955, True), (.04965, False)])
+def test_nearly_aligned_finite_leg_checks_one_cell_through_braking(intercept, allowed):
+    # At 0.30 m/s the hold ends at 0.30 m and braking at 0.40 m. Both holds
+    # fit the 5 cm tube, only the first complete stop stays inside.
+    route = ((-.10, intercept - .00010), (1.20, intercept + .00120))
+    command = (.30, 0., 0.)
+    choice = _run(route, previous=command, measured=command, max_candidates=1, target=None,
+                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
+    if allowed:
+        assert choice and choice.command == command and choice.check.accepted and choice.trace.stopped
+        assert choice.trace.body_poses[-1][0] == pytest.approx(.40)
+    else:
+        assert choice is None
+
+
+def test_nearly_aligned_finite_leg_stops_before_the_first_required_turn():
+    route = ((0., 0.), (.205, .000205), (.205, 1.20))
+    def drive(speed):
+        command = (speed, 0., 0.)
+        return _run(route, previous=command, measured=command, max_candidates=1, target=None,
+                    yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
+
+    slow = drive(.12)
+    assert slow and slow.trace.stopped and slow.check.accepted
+    assert slow.executable_prefix[-1] == pytest.approx(route[1])
+    # The faster stop is 0.2444 m, still within one cell of the corner, but
+    # continuing straight would consume room belonging to the sideways leg.
+    assert drive(.20) is None
+
+
+def test_nearly_aligned_finite_leg_preserves_the_braking_footprint_veto():
+    route = ((0., 0.), (1.2, .0012))
+    command = (.30, 0., 0.)
+    options = dict(previous=command, measured=command, max_candidates=1, target=None,
+                   yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
+    clear = _run(route, **options)
+    assert clear and clear.check.accepted
+    # At the held endpoint the front is at x=0.60. Only the braking footprint
+    # hits this off-axis square, on the front right of the body.
+    diag = {}
+    assert _run(route, grid=_grid(obstacles=[(.70, .25)]), diagnostics=diag, **options) is None
+    assert diag["rejected"].get("footprint_collision") == 1
+
+
+def test_nearly_aligned_finite_camera_leg_uses_the_displaced_drive_pivot():
+    geometry = Geometry(None, None, np.eye(4), 0., .4, None, rotation_center=(.04, .09))
+    command = (.30, 0., 0.)
+    choice = _run(((0., 0.), (1.2, .0012)), geometry=geometry,
+                  footprint=dwa.FootprintSpec(0., .4, .24, .02, "camera_approx"),
+                  previous=command, measured=command, max_candidates=1, target=None,
+                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
+    assert choice and choice.command == command and choice.trace.stopped and choice.check.accepted
+    assert choice.trace.body_poses[0][:2] == pytest.approx((-.20, 0.))
+    assert choice.trace.travel_bound_m == pytest.approx(.40)
+
+
+def test_nearly_aligned_finite_leg_keeps_the_room_of_registered_collinear_cells():
+    # Transforming a sampled line can round its unit tangents differently at
+    # consecutive 5 cm cells. The first physical corner is still 1.20 m away.
+    cells = tuple((i * .05 - .07, 0.) for i in range(25))
+    registered = tuple(map(tuple, local_path.GridTransform(forward=.07, yaw=.001).points(cells)))
+    command = (.30, 0., 0.)
+    choice = _run(registered, previous=command, measured=command, max_candidates=1, target=None,
+                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
+    assert choice and choice.command == command and choice.trace.stopped and choice.check.accepted
+    assert choice.executable_prefix[-1] == pytest.approx(registered[-1])
+
+
+def test_nearly_aligned_finite_entry_cannot_credit_residual_slide_on_a_sideways_leg():
+    # The 0.20 m/s incoming slide can contribute 4.44 cm along the sideways
+    # leg. The proposed forward packet itself has zero signed projection.
+    choice = _run(((0., 0.), (0., .8)), previous=(.05, 0., 0.), measured=(.05, -.20, 0.),
+                  target=None, horizon=.5, x_limit=(0., .05), max_candidates=1,
+                  yaw_limits=(-.4, .4), floors=(.05, .08, .1, .5))
+    assert choice is None

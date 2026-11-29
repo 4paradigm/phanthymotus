@@ -1118,6 +1118,11 @@ class GridTransform:
     def error(self, radius):
         return self.shift_error + radius * min(2., self.turn_error)
 
+    def at_pivot(self, pivot):
+        """Register pivot-relative displacements using this grid's measured motion."""
+        forward, right = self.points(pivot) - pivot
+        return replace(self, forward=forward, right=right, shift_error=self.error(math.hypot(*pivot)))
+
     def squares(self, cells):
         cells = occupied_squares(cells)
         if cells is None or not cells.centers.size:

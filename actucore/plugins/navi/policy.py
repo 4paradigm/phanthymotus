@@ -1036,6 +1036,7 @@ class DwaMotionGuard(DwaMotionInputs):
     repair_constraint: tuple | None = None
     finite_points: tuple = ()
     approach_standoff_m: float = 0.
+    straight_entry: bool = False
 
 
 @dataclass(frozen=True)
@@ -4521,6 +4522,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
                            probe_region=state.tracker.track.image_region if visual else None,
                            corner_only=corner_only, route_error=route_error if selected_ref.corridor_corner or finite_points else 0.,
                            recovery_points=guarded_points, finite_points=finite_points,
+                           straight_entry=proposed.straight_entry,
                            approach_standoff_m=spacing if goal_approach and measured is not None else 0.,
                            repair_constraint=side_constraint,
                            cached_goal_standoff_m=cached_goal_standoff)
@@ -4941,7 +4943,8 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
     # the chassis clears it. Pursue the route using a fresh sweep.
     if rear_clear and config.use_obstacle_history and not foreground and not local_path.passage_ahead(exit_line):
         return None
-    route = Detour(None, tuple(map(tuple, transform.points(previous.route_points))), geometry,
+    route_transform = transform.at_pivot(geometry.pivot) if guard.straight_entry else transform
+    route = Detour(None, tuple(map(tuple, route_transform.points(previous.route_points))), geometry,
                    passage_exit=exit_line, corridor_corner=previous.corridor_corner,
                    blocker_exit=blocker_exit, exit_face=face)
     remaining = dwa.remaining_route_length(route.points)
@@ -4977,7 +4980,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         travel = limit * (guard.prediction_horizon_s + limit / (2 * config.motion_braking[0]))
         if math.hypot(*point) - error <= config.stop_distance_m + travel:
             speed_limit = max(floor, approach_speed)
-    route_error = transform.error(math.hypot(*previous.route_points[-1]))
+    route_error = route_transform.error(math.hypot(*previous.route_points[-1]))
     if (locked and (blocker_exit is not None or exit_line is not None)
             and not local_path.passage_ahead(blocker_exit) and not local_path.passage_ahead(exit_line)):
         # After the crossing, scale the pursuit samples to the remaining

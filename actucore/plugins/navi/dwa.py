@@ -70,6 +70,7 @@ class Choice:
     route_recovery: bool = False
     preserve_clearance_command: bool = False
     executable_prefix: tuple = ()
+    straight_entry: bool = False
 
 
 def _obstacle_key(layer):
@@ -424,21 +425,29 @@ def remaining_route_length(points, *, segments=None):
 
 
 def _rolling_prefix(points, limits, previous):
-    """Return the remaining legs before the first necessary standing turn."""
+    """Return rolling room, or the first finite leg for a checked straight entry."""
     segments = _route_segments(points)
     remaining = remaining_route_length(points, segments=segments)
     if not segments or remaining <= 0.:
-        return ()
+        return (), False
     at = segments[-1].walked + segments[-1].length - remaining
     prefix = [_lookahead_point(segments, remaining, 0.)]
-    for segment in segments:
+    for index, segment in enumerate(segments):
         if segment.walked + segment.length <= at + 1e-8:
             continue
         endpoint = tuple(p+d for p,d in zip(segment.start, segment.delta))
         if not math.isfinite(local_path.route_velocity_change((*prefix, endpoint), *limits, previous)):
+            if len(prefix) == 1:
+                # Registering collinear grid cells can round their normalized
+                # tangents differently. Stop at the first distinct direction.
+                for continuation in segments[index + 1:]:
+                    if math.dist(segment.tangent, continuation.tangent) > 1e-12:
+                        break
+                    endpoint = tuple(p+d for p,d in zip(continuation.start, continuation.delta))
+                return (prefix[0], endpoint), True
             break
         prefix.append(endpoint)
-    return tuple(prefix) if len(prefix) > 1 else ()
+    return (tuple(prefix) if len(prefix) > 1 else ()), False
 
 
 def stays_on_route(points, positions, half_width, *, segments=None):
@@ -466,12 +475,48 @@ def _lookahead_point(segments, remaining, distance):
     return tuple(p + (along - segment.walked) * d for p, d in zip(segment.start, segment.tangent))
 
 
-def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None):
+def _relative_pivot_positions(poses, offset):
+    ox, oy = offset
+    pivot = np.array([(f - ox*math.cos(a) + oy*math.sin(a), r - ox*math.sin(a) - oy*math.cos(a))
+                      for f, r, a in poses])
+    return pivot - pivot[0]
+
+
+def _straight_entry_progress(points, trace, segments, route_error):
+    """Prove forward progress on this leg and track it through the complete stop."""
+    if (len(segments) != 1 or segments[0].tangent[0] <= 0. or not trace.stopped
+            or trace.command[0] <= 0. or any(trace.command[1:])):
+        return None
+    positions = _relative_pivot_positions(trace.body_poses, trace.body_offset)
+    held_pivot = positions[trace.moving_count - 1]
+    if held_pivot[0] * segments[0].tangent[0] <= 1e-8:
+        return None  # Residual sideways motion alone cannot execute this leg.
+    held = _project_to_route(held_pivot, points, segments)[0]
+    start = _project_to_route(positions[0], points, segments)[0]
+    if held <= start + 1e-8 or _project_to_route(positions[-1], points, segments)[0] <= start + 1e-8:
+        return None
+    tolerance = local_path.RESOLUTION - route_error - trace.residual_m
+    if trace.straight_axis == 0:
+        # Every delivery along the fixed forward axis lies between these
+        # endpoints. The one-cell neighbourhood of a single leg is convex.
+        positions = (positions[0], (trace.travel_bound_m, 0.))
+    else:
+        # A straight request can inherit a turn or slide from feedback.
+        # Include intersample motion and delivery uncertainty for that sweep.
+        tolerance -= trace.position_error + trace.half_travel + trace.delay_position_error
+    if any(_project_to_route(p, points, segments)[1] > tolerance for p in positions):
+        return None
+    return held - start
+
+
+def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None, straight_entry=False, route_error=0.):
     """Check the actual held movement against the finite path and its local heading."""
     segments = _route_segments(points) if segments is None else segments
     room = remaining_route_length(points, segments=segments)
     if room <= 0.:
         return None
+    if straight_entry:
+        return _straight_entry_progress(points, trace, segments, route_error)
     start = trace.body_poses[0]
     end = trace.body_poses[trace.moving_count - 1]
     along = _project_to_route(end[:2], points, segments)[0] - _project_to_route(start[:2], points, segments)[0]
@@ -489,10 +534,7 @@ def recovery_progress(points, trace, half_width, lookahead=.45, *, segments=None
 
 def poses_on_route_side(poses, offset, constraint):
     """Compare the drive pivot with the registered route axis through braking."""
-    ox, oy = offset
-    pivot = [(f - ox*math.cos(a) + oy*math.sin(a), r - ox*math.sin(a) - oy*math.cos(a))
-             for f, r, a in poses]
-    return local_path.on_route_side(np.asarray(pivot) - pivot[0], constraint, require_entry=False)
+    return local_path.on_route_side(_relative_pivot_positions(poses, offset), constraint, require_entry=False)
 
 
 def _route_recovery_commands(points, segments, limits, floors, previous, command_step, lookahead):
@@ -775,8 +817,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         return None
     can_translate = True
     if follow_published and not math.isfinite(local_path.route_velocity_change(points, *travel_limits, previous)):
-        executable_prefix = _rolling_prefix(points, travel_limits, previous)
-        can_translate = bool(executable_prefix)
+        executable_prefix, straight_entry = _rolling_prefix(points, travel_limits, previous)
+        can_translate = bool(executable_prefix) and not straight_entry
         if can_translate:
             points = executable_prefix
             routes = references = (points,)
@@ -898,26 +940,27 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
 
     # Check the finite endpoint and progress on each actual reference before
     # its scoring polyline is extended to the common lookahead.
-    def finite_reference(ref):
+    def finite_reference(ref, straight_entry=False):
         segments = _route_segments(ref)
-        return ref, segments, remaining_route_length(ref, segments=segments) - route_error
+        return ref, segments, remaining_route_length(ref, segments=segments) - route_error, straight_entry
 
     whole = tuple(finite_reference(ref) for ref in routes)
     # A translating packet cannot pass a corner that requires a standing
     # turn. A standing packet is checked against the original finite route.
-    rolling = tuple(finite_reference(_rolling_prefix(ref, travel_limits, previous)) if required else full
+    rolling = tuple(finite_reference(*_rolling_prefix(ref, travel_limits, previous)) if required else full
                     for ref, required, full in zip(routes, turn_then_drive, whole))
     finite_checks = {}
 
     def reference_rejection(prediction, index):
         identity = prediction.command, index
         if identity not in finite_checks:
-            ref, segments, room = (rolling if any(prediction.command[:2]) else whole)[index]
+            ref, segments, room, straight_entry = (rolling if any(prediction.command[:2]) else whole)[index]
             if not ref:
                 reason = "unreachable_reference"
             elif prediction.travel_bound_m > room:
                 reason = "insufficient_room"
-            elif recovery_progress(ref, prediction, footprint.half_width, segments=segments) is None:
+            elif recovery_progress(ref, prediction, footprint.half_width, segments=segments,
+                                   straight_entry=straight_entry, route_error=route_error) is None:
                 reason = "insufficient_progress"
             else:
                 reason = None
@@ -934,8 +977,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 preserve = finite_route and (turn_then_drive[index] or separating_by_ref[index] is not None
                                              or choice.check.min_clearance_m < PREFERRED_CLEARANCE_M
                                              or 1e-8 < profile.cost < 1.-1e-8)
-                ref, _, _ = (rolling if any(choice.command[:2]) else whole)[index]
-                choice = replace(choice, executable_prefix=ref if finite_route else (), preserve_clearance_command=preserve)
+                ref, _, _, straight_entry = (rolling if any(choice.command[:2]) else whole)[index]
+                choice = replace(choice, executable_prefix=ref if finite_route else (), preserve_clearance_command=preserve,
+                                 straight_entry=finite_route and straight_entry)
                 diag["clearance_profile"] = dict(minimum_m=profile.minimum, exit_m=profile.exit,
                                                  low_length_m=profile.low_distance, low_time_s=profile.low_extent,
                                                  mean_shortfall=profile.exposure,
@@ -999,6 +1043,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                       check.min_clearance_m, prediction, check, components, choice.reference_index)
 
     if follow_published:
+        can_translate = can_translate or rolling[0][3]
         separating = separating_by_ref[0]
         # Pursuit has priority. Recovery stays on this exact finite reference.
         body_origin = ((rotation_center or (-geometry.lens_front_offset, 0.))
@@ -1168,7 +1213,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 if budget.expired():
                     break
                 reason = None
-                if prediction.travel_bound_m > room:
+                ref, ref_segments, ref_room, straight_entry = (rolling if any(command[:2]) else whole)[0]
+                if prediction.travel_bound_m > min(room, ref_room):
                     reason = "insufficient_room"
                 else:
                     check = physical_check(command, prediction)
@@ -1181,7 +1227,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                         if not visible.accepted:
                             reason = visible.reason or "candidate_guard"
                     if reason is None:
-                        progress = recovery_progress(points, prediction, half_width)
+                        progress = recovery_progress(ref, prediction, half_width, segments=ref_segments,
+                                                     straight_entry=straight_entry, route_error=route_error)
                         if progress is None:
                             reason = "insufficient_progress"
                 if budget.expired():
