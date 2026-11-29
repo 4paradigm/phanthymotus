@@ -797,3 +797,321 @@ def test_corner_prefers_standoff_when_an_earlier_exit_is_clear(side):
 
     blocked = exit_strip & (abs(replay.FORWARD - 1.) < .4)
     assert route_for(occupied | blocked) is None
+
+
+def test_timeline_preserves_exposure_and_recorded_receipt_through_reordered_delivery(tmp_path, monkeypatch):
+    import json
+    import zlib
+    from test_navi_timing import card_and_clock
+    from tools import replay_local_path as timeline
+
+    card, clock = card_and_clock(monkeypatch)
+    a, b = 1000000001, 1100000002
+    for index, (stamp, mm) in enumerate(((a, 3100), (b, 800))):
+        name = f"{index}.z"
+        (tmp_path / name).write_bytes(zlib.compress(np.full((480, 640), mm, dtype="<u2").tobytes()))
+        row = dict(received_ns=stamp + 1000000, data=dict(file=name, source_stamp_ns=stamp, source_frame_id="front_optical"))
+        with (tmp_path / "depth.jsonl").open("a") as stream:
+            print(json.dumps(row), file=stream)
+    objects = dict(timestamp=1.11, source_stamp_ns=a, source_frame_id="front_optical", objects=[])
+    (tmp_path / "objects.jsonl").write_text(json.dumps(dict(received_ns=1110000000, data=objects)))
+    capture = timeline.read_sources(tmp_path)
+    schedule = [
+        dict(at_ns=1111000000, stream="depth", row=1),
+        dict(at_ns=1112000000, stream="objects", row=0),
+        dict(at_ns=1113000000, stream="depth", row=0),
+        dict(at_ns=1114000000, stream="objects", row=0)]
+    applied = timeline.replay_schedule(capture, schedule, card=card, set_clock=lambda ns: clock.__setitem__(0, ns // 1000000))
+    scene = card._observation_snapshot(with_capture_timing=True)[1]
+    assert scene["source_stamp_ns"] == b and scene["target_observation"].depth["source_stamp_ns"] == a
+    assert scene["map"][240, 320] == pytest.approx(.8)
+    assert scene["target_observation"].depth["map"][240, 320] == pytest.approx(3.1)
+    assert applied[-1]["received_ns"] == 1110000000 and applied[-1]["at_ns"] == 1114000000
+    assert applied[-1]["sha256"] == applied[1]["sha256"]
+    assert len({r["sha256"] for r in applied}) == 3
+
+
+def test_successful_write_gaps_ignore_proposals_and_respect_sequence_coverage():
+    from tools import replay_local_path as timeline
+
+    def packet(seq, ms, speed):
+        return dict(session="s", seq=seq, epoch=1, action_id="go", values=[speed, 0, 0, 0, 0, 0],
+                    write_ms=ms, write_monotonic_s=100 + ms / 1000, stamp_ms=ms-5, ttl_ms=55,
+                    obs_stamp_ms=ms-15, reason=None if speed else "operator_stop")
+    records = [packet(seq, ms, speed) for seq, ms, speed in
+               [(2, 1000, .1), (3, 1080, .1), (5, 1195, .1), (6, 1200, 0), (7, 1201, 0), (8, 1260, .2)]]
+    summary = timeline.wire_metrics(records, complete=True, watchdog_ms=100)
+    assert summary["moving_gap_ms"]["count"] == 2
+    assert summary["moving_gap_ms"]["max"] == pytest.approx(115)
+    assert summary["moving_gap_ms"]["p50"] == pytest.approx(97.5)
+    assert summary["stop_episodes"] == 1 and summary["zero_writes"] == 2
+    assert summary["restart_delay_ms"]["max"] == pytest.approx(60)
+    assert summary["watchdog_overruns"] == 1
+    assert summary["packet_admission_remaining_ms"]["p50"] == 50
+    incomplete = timeline.wire_metrics(records, complete=False)
+    assert incomplete["moving_gap_ms"]["count"] == 1
+    assert incomplete["sequence_holes"] == 1 and incomplete["failed_sends"] is None
+    assert timeline.wire_metrics([])["moving_gap_ms"]["max"] is None
+
+
+def _recorded_navigation(tmp_path):
+    import json
+    import zlib
+    from test_navi_card import _descriptor
+
+    binding = dict(objects="/front/jpeg/objects", depth_map="/front/jpeg/visual_depth", odom="/driver/odom")
+    vendor = dict(frame_id="front_optical", timestamp_semantics="source_capture_mapped",
+                  clock_reference=dict(clock_id="host_realtime", timestamp_basis="host_realtime", domain_id="fixture"))
+    declarations = {binding[role]: dict(id="front", schema="motus.camera/1", distortion_model="pinhole", width=640, height=480,
+                    K=[420., 0, 320., 0, 420., 240., 0, 0, 1], vendor=vendor, half_fov_rad=.65,
+                    topic=binding[role], pipeline=["camera", stage]) for role, stage in
+                    (("objects", "perception/vop"), ("depth_map", "perception/visual_depth"))}
+    setup = dict(config=dict(use_obstacle_history=True), binding=binding, navigate_to=dict(target="chair"),
+                 start=dict(camera_info=declarations, control_interface=_descriptor(
+                     footprint=dict(half_width=.20, half_length=.30),
+                     rate=dict(max_hz=20, expected_hz=10, watchdog_ms=500)),
+                     odom_interface=dict(schema="motus.odom/1", topic=binding["odom"], rate_hz=10,
+                                         timing=dict(stamp_source="robot"))))
+    schedule = []
+    for i, stamp in enumerate(range(700, 1401, 100)):
+        ns = stamp * 10**6
+        im = np.full((480, 640), 5000, dtype="<u2")
+        im[220:370, 302:338] = 100 if stamp >= 1300 else 2000
+        name = f"view{i}.z"
+        (tmp_path / name).write_bytes(zlib.compress(im.tobytes()))
+        sensor = dict(odom=dict(schema="motus.odom/1", stamp_ms=stamp, frame="body",
+                                twist=[.1, 0., None, None, None, 0.]),
+                      depth=dict(file=name, source_stamp_ns=ns, source_frame_id="front_optical"),
+                      objects=dict(timestamp=stamp/1000, source_stamp_ns=ns, source_frame_id="front_optical",
+                                   objects=[dict(name="chair", confidence=.99, position=[0., -.6], bbox=[280, 22, 360, 120])]))
+        for stream, data in sensor.items():
+            with (tmp_path / f"{stream}.jsonl").open("a") as out:
+                print(json.dumps(dict(received_ns=ns+1000000, data=data)), file=out)
+            schedule.append(dict(at_ns=ns+2000000, stream=stream, row=i))
+        schedule.extend([dict(at_ns=ns+3000000, stream="control"), dict(at_ns=ns+5000000, stream="publisher")])
+    return setup, schedule
+
+
+def test_offline_timeline_cli_joins_actual_wire_and_guard_at_registered_owner(tmp_path):
+    import json
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path)
+    (tmp_path / "schedule.json").write_text(json.dumps(schedule))
+    (tmp_path / "config.json").write_text(json.dumps(setup))
+    output = tmp_path / "timeline.json"
+    timeline.timeline_main([str(tmp_path), "--schedule", str(tmp_path / "schedule.json"),
+                            "--run-config", str(tmp_path / "config.json"), "--report", str(output)])
+    report = json.loads(output.read_text())
+    run = report["simulation"]
+    moving = [row for row in run["writes"] if any(row["values"])]
+    assert len(moving) >= 2
+    assert run["metrics"]["moving_gap_ms"]["count"] >= 1
+    assert run["metrics"]["zero_writes"] >= 1
+    assert run["metrics"]["absolute_pair_skew_ms"]["max"] == 0.
+    assert run["metrics"]["source_to_projected_callback_return_ms"]["p50"] == 2.
+    assert run["metrics"]["control_virtual_interval_ms"]["p50"] == 100.
+    assert all(row["guard"]["trace_command"] == [row["values"][i] for i in (0, 1, 5)] for row in moving)
+    assert all(row["guard"]["stopped"] and row["guard"]["remaining_ms"] > 0 for row in moving)
+    assert all(row["guard"]["measured_points_covered"] is None for row in moving)
+    assert any(not any(row["values"]) and row["write_ms"] >= 1300 for row in run["writes"])
+    assert report["recorded_write_metrics"] is None
+
+
+@pytest.mark.parametrize("height_cm", [0, 3, 5, 8, 12, 19, 21])
+def test_startup_height_override_and_longitudinal_stop_have_distinct_effects(height_cm, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import zlib
+    import yaml
+    from plugins.navi import plugin, policy
+    from test_navi_depth import _floor_scene
+
+    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())["plugins"]["navi"]
+    optics = HorizontalIntrinsics(640, 315., 337.)
+    vertical = (480, 420., 243.2)
+    geometry = replay.camera_square(optics, vertical, .275)
+    frame = _floor_scene()
+    patch = np.s_[388:402, 318:350]
+    frame[patch] *= (.42-height_cm/100)/.42
+    frame[425:, :160] = 0  # explicit unmeasured area
+    raw = zlib.compress(np.rint(frame*1000).astype("<u2").tobytes())
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=123), frame_id="fixture")
+    monkeypatch.setattr(plugin.time, "time", lambda: 1.005)
+    results = []
+    for settings in (cfg, dict(cfg, min_obstacle_height_m=.20), dict(cfg, obstacle_stop_m=.20)):
+        card = plugin.NaviPlugin(settings, executor=None)
+        card._config.local_geometry = geometry
+        card._config.depth_intrinsics = optics
+        card._depth_vertical = vertical
+        card._on_depth_map(SimpleNamespace(header=header, data=raw))
+        data = card._observation_snapshot(with_capture_timing=True)[1]
+        surface = data["surface_evidence"]
+        grid = replay.project_observation(data, geometry)
+        z = data["map"][patch]
+        c = np.indices(z.shape)[1] + 318
+        cells = (np.rint(z/replay.RESOLUTION).astype(int)+replay.START[0],
+                 np.rint((c-optics.cx)/optics.fx*z/replay.RESOLUTION).astype(int)+replay.START[1])
+        assert surface.unknown[425:, :160].all() and surface.ground[427:, 395:].all()
+        if height_cm:
+            assert grid[1][cells].any() and grid.rememberable[cells].any() and not grid[0][cells].any()
+            assert float(z.min())-.002 <= policy._clearance(data, card._config)[0] <= float(z.max())+.002
+        else:
+            assert not grid[1].any() and grid[0][cells].all()
+        assert card._config.obstacle_stop_m == settings["obstacle_stop_m"]
+        results.append((surface.ground, surface.obstacle, surface.unknown, grid[0], grid[1], grid.rememberable))
+    for first, second, third in zip(*results):
+        np.testing.assert_array_equal(first, second)
+        np.testing.assert_array_equal(first, third)
+
+
+def test_timeline_uses_independent_control_clock_over_delayed_and_repeated_rows(tmp_path):
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path)
+    inputs = timeline.read_sources(tmp_path)
+    delayed = []
+    for event in schedule:
+        change = dict(event)
+        if event["stream"] == "objects":
+            change["at_ns"] += 34_000_000
+        elif event["stream"] == "depth" and event["row"] == 2:
+            change["at_ns"] += 110_000_000
+        delayed.append(change)
+    duplicate = dict(delayed[2], at_ns=schedule[-1]["at_ns"] + 50_000_000)
+    delayed.append(duplicate)
+    delayed.sort(key=lambda event: event["at_ns"])
+    first = timeline.simulate(inputs, schedule, setup)
+    second = timeline.simulate(inputs, delayed, setup)
+    def source_set(run):
+        return {(r["stream"], r["row"], r["sha256"], r["received_ns"], r["source_stamp_ns"])
+                for r in run["deliveries"] if "row" in r}
+    assert source_set(first) == source_set(second)
+    assert first["metrics"]["publisher_virtual_interval_ms"] == second["metrics"]["publisher_virtual_interval_ms"]
+    assert first["metrics"]["successful_writes"] and second["metrics"]["successful_writes"]
+    assert second["deliveries"][-1]["sha256"] == first["deliveries"][2]["sha256"]
+    assert second["deliveries"][-1]["received_ns"] == first["deliveries"][2]["received_ns"]
+    assert all(row["guard"]["remaining_ms"] > 0 for row in second["writes"] if row.get("guard"))
+
+
+def test_timeline_measurements_match_original_packet_and_directional_outline(tmp_path):
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path)
+    run = timeline.simulate(timeline.read_sources(tmp_path), schedule, setup)
+    row = next(w for w in run["writes"] if w["guard"])
+    proof = row["guard"]
+    elapsed = proof["trace"]["times"][-1]
+    poses = proof["trace"]["camera_poses"] if proof["footprint"]["mode"] == "camera_approx" else proof["trace"]["body_poses"]
+    f, r, _ = poses[-1]
+    base = dict(kind="outline", condition="synthetic", session=row["session"], seq=row["seq"], elapsed_s=elapsed)
+    measurements = [dict(base, points=[(f, r)], clearance_m=.24), dict(base, points=[(f, r+5.)]),
+                    dict(base, elapsed_s=elapsed+2, points=[(f, r)]), dict(base, seq=0, points=[(f, r)])]
+    actual = timeline.measurement_report(run["writes"], measurements, [row])["conditions"]["synthetic"]
+    assert actual["outline_envelope"] == {"positive": 1, "observed": 2, "rate": .5}
+    assert actual["minimum_observed_clearance_m"] == .24
+    assert actual["stopping_distance_m"]["count"] == 0 and actual["detection"]["rate"] is None
+    assert timeline.measurement_report([], [])["observation_count"] == 0
+
+
+def test_timeline_recorded_log_requires_success_and_retains_optional_lineage(tmp_path):
+    import json
+    from tools import replay_local_path as timeline
+
+    row = dict(session="s", seq=11, values=[.3, 0, 0, 0, 0, 0], stamp_ms=1000, obs_stamp_ms=990,
+               write_ms=1010, write_monotonic_s=9., ttl_ms=100, route_id=4,
+               detour_lineage=["s", 2], logical_route_id=["s", 4], epoch=1, action_id="a")
+    trace = tmp_path / "navi.log"
+    trace.write_text('DEBUG navi dwa publication: {"event": "veto", "reason":"publish_error"}\n'
+                     + "DEBUG " + timeline.WIRE_PREFIX + json.dumps(row) + "\n")
+    output = tmp_path / "out.json"
+    timeline.timeline_main([str(tmp_path), "--wire-log", str(trace), "--report", str(output)])
+    report = json.loads(output.read_text())
+    assert report["recorded_writes"] == [row]
+    assert report["recorded_write_metrics"]["successful_writes"] == 1
+    assert report["recorded_write_metrics"]["moving_gap_ms"]["count"] == 0
+    assert report["recorded_write_metrics"]["failed_sends"] is None
+    assert report["physical_measurements"] == dict(observation_count=0, conditions={}, results_available=False)
+
+
+def test_written_route_lineage_across_a_held_zero_and_a_repair(monkeypatch, caplog):
+    import json
+    import logging
+    from dataclasses import replace
+    from test_navi_dwa_publish import selected_card, advance_snapshot
+    from navi_acquisition import acquired_scene
+    from plugins.navi import plugin
+    from tools import replay_local_path as timeline
+
+    caplog.set_level(logging.DEBUG, logger=plugin.log.name)
+    card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
+    assert card._stage_command(first, card._output_epoch)
+    basis = card._state.route_commitment
+    card._cancel_scheduled_motion(stop=(1000, "temporary hold", False))
+    advance_snapshot(snapshot, clock, 1050, vx=0., record_speed=True)
+    obj, dep, odom, _ = snapshot[0]
+    snapshot[0] = acquired_scene(dict(obj, timestamp=1.05), dep, odom, 1050)
+    message = card.next_command()
+    origin = card._staged_dwa_command[1]
+    acceptance = replace(origin.acceptance, followed_route=False, repair_parent=basis.route_id, repair_side=basis.side)
+    card._staged_dwa_command = message["seq"], replace(origin, acceptance=acceptance)
+    card._stage_command(message, card._output_epoch)
+    written = [json.loads(r.getMessage().removeprefix(timeline.WIRE_PREFIX)) for r in caplog.records
+               if r.getMessage().startswith(timeline.WIRE_PREFIX)]
+    first, zero, repaired = written
+    assert [w["values"] for w in written] == [p["values"] for p in packets]
+    assert not any(zero["values"]) and any(repaired["values"])
+    assert first["detour_lineage"] == zero["detour_lineage"] == repaired["detour_lineage"]
+    assert first["logical_route_id"] == zero["logical_route_id"] == [first["session"], first["seq"]]
+    assert repaired["logical_route_id"] == [repaired["session"], repaired["seq"]]
+    assert zero["route_id"] == first["route_id"] != repaired["route_id"]
+    assert timeline.written_guard(card, first) is None
+    assert timeline.written_guard(card, repaired)["detour_side"] == basis.side
+
+
+def test_stationary_cli_keeps_report_and_npz_coordinates(tmp_path, monkeypatch):
+    import json
+    import sys
+    import zlib
+    from tools import replay_local_path as timeline
+
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    intrinsics = dict(schema="motus.camera/1", distortion_model="pinhole", width=640, height=480,
+                      K=[420., 0, 320., 0, 420., 240., 0, 0, 1],
+                      vendor=dict(camera_optical_from_cloud=[[0, -1, 0, 0], [0, 0, -1, 0], [1, 0, 0, 0], [0, 0, 0, 1]]))
+    cards = [dict(tool="camera_front_depth", data=dict(camera_info=[intrinsics])),
+             dict(tool="loco_servo", data=dict(control_interface=dict(footprint=dict(half_width=.2))))]
+    (tmp_path / "cards-before.jsonl").write_text("".join(json.dumps(c)+"\n" for c in cards))
+    frame = np.full((480, 640), 2500, dtype="<u2")
+    (capture / "depth.z").write_bytes(zlib.compress(frame.tobytes()))
+    for name, n, payload in (("depth", 3, dict(file="depth.z")),
+                             ("odom", 10, dict(twist=[0]*6, vendor=dict(stamp_source="robot")))):
+        (capture / f"{name}.jsonl").write_text("".join(json.dumps(dict(
+            received_ns=10**9+i, first_after_subscription=False, data=payload))+"\n" for i in range(n)))
+    output = tmp_path / "stationary.json"
+    monkeypatch.setattr(sys, "argv", ["replay_local_path.py", str(capture), "--end-ns", str(10**9+10),
+                                      "--box-roi", "300", "100", "340", "140", "--report", str(output)])
+    timeline.main()
+    report = json.loads(output.read_text())
+    assert report["depth_frames"] == 3 and report["odom_samples"] == 10
+    assert report["odom_stamp_sources"] == ["robot"] and report["standing_length_estimate_m"] == .6
+    assert report["box_visible_face_optical_m"] == pytest.approx(2.5)
+    with np.load(output.with_suffix(".npz")) as grid:
+        assert set(grid.files) == {"grid", "right", "forward", "start", "via", "goal", "path", "geometry_only"}
+        assert grid["grid"].shape == (len(grid["forward"]), len(grid["right"]))
+        assert grid["right"][grid["start"][1]] == grid["forward"][grid["start"][0]] == 0.
+
+
+def test_recorded_watchdog_boundary_and_action_change_are_explicit():
+    from tools import replay_local_path as timeline
+
+    base = dict(session="s", seq=1, epoch=2, action_id="a", values=[.1, 0, 0, 0, 0, 0],
+                write_monotonic_s=8., stamp_ms=1000, write_ms=1001, obs_stamp_ms=995, ttl_ms=30)
+    rows = [base, dict(base, seq=2, action_id="b", write_monotonic_s=8.4)]
+    report = timeline.wire_metrics(rows, complete=True, watchdog_ms=100, observed_until={"s": 8.5})
+    assert report["moving_gap_ms"]["count"] == 0
+    assert report["watchdog_limit_reached"] == 1 and report["watchdog_overruns"] == 0
+    assert report["observed_tail_ms"]["s"] == pytest.approx(100)
+    partial = timeline.wire_metrics(rows, observed_until={"s": 8.5}, watchdog_ms=100)
+    assert partial["observed_tail_ms"]["s"] is None
