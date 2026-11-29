@@ -909,7 +909,11 @@ def test_offline_timeline_cli_joins_actual_wire_and_guard_at_registered_owner(tm
     assert run["metrics"]["moving_gap_ms"]["count"] >= 1
     assert run["metrics"]["zero_writes"] >= 1
     assert run["metrics"]["absolute_pair_skew_ms"]["max"] == 0.
-    assert run["metrics"]["source_to_projected_callback_return_ms"]["p50"] == 2.
+    assert run["metrics"]["depth_source_to_bound_callback_entry_ms"]["p50"] == 2.
+    assert run["metrics"]["depth_source_to_projection_completion_ms"]["count"] == 0
+    assert run["metrics"]["depth_host_duration_ms"]["count"] == 8
+    assert run["metrics"]["depth_host_duration_ms"]["max"] > 0
+    assert all(row["updated_current_depth_projection"] for row in run["callbacks"] if row["stream"] == "depth")
     assert run["metrics"]["control_virtual_interval_ms"]["p50"] == 100.
     assert all(row["guard"]["trace_command"] == [row["values"][i] for i in (0, 1, 5)] for row in moving)
     assert all(row["guard"]["stopped"] and row["guard"]["remaining_ms"] > 0 for row in moving)
@@ -1012,6 +1016,182 @@ def test_timeline_measurements_match_original_packet_and_directional_outline(tmp
     assert actual["minimum_observed_clearance_m"] == .24
     assert actual["stopping_distance_m"]["count"] == 0 and actual["detection"]["rate"] is None
     assert timeline.measurement_report([], [])["observation_count"] == 0
+
+
+def test_unbound_and_differently_routed_inputs_remain_undelivered(tmp_path):
+    import json
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path)
+    del setup["binding"]["odom"]
+    schedule = schedule[:10]
+    (tmp_path / "body_mount.jsonl").write_text(json.dumps(dict(received_ns=701000000, data={"stamp_ns": 700000000})))
+    schedule.insert(0, dict(stream="body_mount", row=0, at_ns=schedule[0]["at_ns"]))
+    objects = tmp_path / "objects.jsonl"
+    rows = objects.read_text().splitlines()
+    rows[1] = json.dumps(dict(json.loads(rows[1]), topic="/rear/jpeg/objects"))
+    objects.write_text("\n".join(rows))
+    run = timeline.simulate(timeline.read_sources(tmp_path), schedule, setup)
+    skipped = [row for row in run["deliveries"] if row.get("delivered") is False]
+    assert [(r["stream"], r["delivery_reason"]) for r in skipped] == [
+        ("body_mount", "unbound_role"), ("odom", "unbound_role"),
+        ("odom", "unbound_role"), ("objects", "topic_mismatch")]
+    assert all(r["received_ns"] and r["sha256"] for r in skipped)
+    assert all(r["stream"] not in ("odom", "body_mount") for r in run["callbacks"])
+    omitted = [event for event, attempted in zip(schedule, run["deliveries"]) if attempted.get("delivered") is not False]
+    baseline = timeline.simulate(timeline.read_sources(tmp_path), omitted, setup)
+    assert [w["values"] for w in run["writes"]] == [w["values"] for w in baseline["writes"]]
+    assert all(w["guard"] is None or w["guard"]["feedback_ms"] is None for w in run["writes"])
+
+
+def test_control_dispatches_pending_stop_without_repeating_decision(tmp_path, monkeypatch):
+    from plugins.navi import plugin
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path)
+    from unittest.mock import patch
+    tick = plugin.NaviPlugin._tick
+
+    def request_stop_at_second_tick(card):
+        if card._wire_moving:
+            with patch.object(card._publisher, "publish", side_effect=RuntimeError("test sink unavailable")):
+                card._cancel_scheduled_motion(stop=(803, "temporary hold", False))
+            assert card._scheduled_command.stop_reason is not None
+        return tick(card)
+    monkeypatch.setattr(plugin.NaviPlugin, "_tick", request_stop_at_second_tick)
+    run = timeline.simulate(timeline.read_sources(tmp_path), schedule[:10], setup)
+    first, stop = [r for r in run["callbacks"] if r["stream"] == "control"]
+    assert [d["at_ns"] for d in run["decisions"]] == [first["at_ns"]]
+    assert "decision_id" not in stop and stop["write_seqs"] == [3]
+    assert not any(run["writes"][1]["values"])
+
+
+@pytest.fixture
+def recorded_owner(tmp_path):
+    from tools import replay_local_path as timeline
+    setup, schedule = _recorded_navigation(tmp_path)
+    run = timeline.simulate(timeline.read_sources(tmp_path), schedule[:5], setup)
+    wire = run["writes"][0]
+    trace = wire["guard"]["trace"]
+    outline = dict(condition="test", kind="outline", session=wire["session"], seq=wire["seq"],
+                   elapsed_s=trace["times"][-1], points=[trace["camera_poses"][-1][:2]], clearance_m=.17)
+    return wire, outline
+
+
+@pytest.mark.parametrize("corruption", [
+    "unsupported_axis", "trace_command", "wire_conflict", "guard_conflict", "owner", "missing_owner",
+    "packet_changed", "packet_expired", "guard_expired", "guard_future", "monotonic_expired",
+    "range_expired", "unstopped", "terminal_velocity", "footprint", "truncated_trace",
+])
+def test_imported_outline_proof_excludes_invalid_evidence(recorded_owner, corruption):
+    from copy import deepcopy
+    from tools import replay_local_path as timeline
+
+    wire, outline = recorded_owner
+    sidecar = deepcopy(wire)
+    guard = sidecar["guard"]
+    wires, guards = [wire], [sidecar]
+    if corruption == "unsupported_axis":
+        wire["values"][2] = sidecar["values"][2] = .2
+    elif corruption == "trace_command":
+        guard["trace"]["command"] = (.8, 0, 0)
+    elif corruption == "wire_conflict":
+        wires.append(dict(wire, obs_stamp_ms=wire["obs_stamp_ms"]-1))
+    elif corruption == "guard_conflict":
+        other = deepcopy(sidecar)
+        other["guard"]["footprint"]["rear"] += .1
+        guards.append(other)
+    elif corruption == "owner":
+        guard["session"] = "other"
+    elif corruption == "missing_owner":
+        wire["session"] = sidecar["session"] = outline["session"] = None
+    elif corruption == "packet_changed":
+        sidecar["ttl_ms"] += 1
+    elif corruption == "packet_expired":
+        wire["ttl_ms"] = sidecar["ttl_ms"] = 0
+    elif corruption == "guard_expired":
+        guard["deadline_ms"] = wire["write_ms"]
+    elif corruption == "guard_future":
+        guard["checked_ms"] = wire["write_ms"] + 1
+    elif corruption == "monotonic_expired":
+        guard["admission_deadline_monotonic_s"] = wire["write_monotonic_s"]
+    elif corruption == "range_expired":
+        guard["prior_range_deadline_ms"] = wire["write_ms"]
+    elif corruption == "unstopped":
+        guard["trace"]["stopped"] = False
+    elif corruption == "terminal_velocity":
+        guard["trace"]["velocities"] = [(.1, 0, 0)] * len(guard["trace"]["times"])
+    elif corruption == "footprint":
+        guard["footprint"]["mode"] = "body"
+    elif corruption == "truncated_trace":
+        guard["trace"]["camera_poses"] = []
+    result = timeline.measurement_report(wires, [outline], guards)["conditions"]["test"]
+    assert result["outline_envelope"]["observed"] == 0
+    assert result["outline_comparisons"][0]["covered"] is None
+    assert result["outline_comparisons"][0]["reason"]
+    assert result["outline_comparisons"][0]["observation"] == outline
+    assert result["minimum_observed_clearance_m"] == .17
+
+
+def test_imported_outline_after_packet_expiry_uses_original_braking_tail(recorded_owner):
+    from tools import replay_local_path as timeline
+
+    wire, outline = recorded_owner
+    assert wire["guard"]["checked_ms"] + 1000 * outline["elapsed_s"] > wire["stamp_ms"] + wire["ttl_ms"]
+    result = timeline.measurement_report([wire], [outline], [wire])["conditions"]["test"]
+    assert result["outline_envelope"]["observed"] == result["outline_envelope"]["positive"] == 1
+
+
+def test_conflicting_wire_log_retains_raw_outline_without_a_coverage_verdict(tmp_path, recorded_owner):
+    import json
+    from tools import replay_local_path as timeline
+
+    wire, outline = recorded_owner
+    native = {k: v for k, v in wire.items() if k not in ("guard", "matched_selection")}
+    log = tmp_path / "wire.log"
+    log.write_text("".join(timeline.WIRE_PREFIX + json.dumps(r) + "\n" for r in
+                           (native, dict(native, stamp_ms=native["stamp_ms"]-1))))
+    annotations = tmp_path / "measurements.jsonl"
+    annotations.write_text(json.dumps(outline))
+    output = tmp_path / "report.json"
+    timeline.timeline_main([str(tmp_path), "--report", str(output), "--wire-log", str(log),
+                            "--measurements", str(annotations)])
+    result = json.loads(output.read_text())
+    assert result["recorded_write_metrics"] is None and "conflicting" in result["recorded_write_metrics_error"]
+    comparison, = result["physical_measurements"]["conditions"]["test"]["outline_comparisons"]
+    assert comparison["reason"] == "conflicting_owner_records" and comparison["covered"] is None
+    assert comparison["observation"]["clearance_m"] == .17
+
+
+def test_virtual_callback_entry_and_host_runtime_have_separate_endpoints(tmp_path, monkeypatch):
+    from plugins.navi import plugin
+    from tools import replay_local_path as timeline
+
+    setup, schedule = _recorded_navigation(tmp_path)
+    host_ns = [0]
+    callback = plugin.NaviPlugin._on_depth_map
+
+    def timed_projection(card, message):
+        result = callback(card, message)
+        host_ns[0] += 17_000_000
+        return result
+
+    monkeypatch.setattr(timeline.time, "perf_counter_ns", lambda: host_ns[0])
+    monkeypatch.setattr(plugin.NaviPlugin, "_on_depth_map", timed_projection)
+    run = timeline.simulate(timeline.read_sources(tmp_path), schedule[:3], setup)
+    depth, = [row for row in run["callbacks"] if row["stream"] == "depth"]
+    assert depth["updated_current_depth_projection"] and depth["depth_source_to_bound_callback_entry_ms"] == 2
+    assert depth["host_duration_ms"] == 17
+    assert run["metrics"]["depth_source_to_projection_completion_ms"]["max"] is None
+
+
+def test_unmatched_driver_row_has_no_derived_result():
+    from tools import replay_local_path as timeline
+
+    driver = dict(kind="driver", condition="road", session="unknown", seq=2, accepted=True)
+    result = timeline.measurement_report([], [driver])
+    assert result["observation_count"] == 1 and result["results_available"] is False
+    assert result["conditions"]["road"]["driver_exclusions"] == [dict(observation=driver, reason="missing_write")]
 
 
 def test_timeline_recorded_log_requires_success_and_retains_optional_lineage(tmp_path):

@@ -108,11 +108,11 @@ def replay_schedule(sources, schedule=None, *, card=None, set_clock=None, before
         result = dict(at_ns=at, stream=stream)
         if card is not None:
             set_clock(at)
-        if before is not None:
-            before()
+        callback = None
+        args = ()
         if source is None:
             if card is not None:
-                (card._tick if stream == "control" else card._dispatch_command)()
+                callback = card._tick if stream == "control" else card._dispatch_command
         else:
             entry = json.loads(source.raw)
             data = entry["data"]
@@ -124,14 +124,31 @@ def replay_schedule(sources, schedule=None, *, card=None, set_clock=None, before
                           row=event["row"], sha256=source.sha256, received_ns=entry["received_ns"],
                           source_stamp_ns=ns, source_frame_id=frame, stamp_ms=data.get("stamp_ms"),
                           publication_timestamp=data.get("timestamp"))
-            if card is not None and stream == "depth":
-                sec, nano = divmod(ns or 0, 10**9)
-                header = SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nano), frame_id=frame)
-                card._on_depth_map(SimpleNamespace(header=header, data=source.image))
-            elif card is not None:
-                card._on_string(stream, SimpleNamespace(data=json.dumps(data)))
-        if after is not None:
-            after(result)
+            if card is not None:
+                role = "depth_map" if stream == "depth" else stream
+                topic = card._binding.get(role)
+                recorded_topic = entry.get("topic")
+                reason = None
+                if not topic:
+                    reason = "unbound_role"
+                elif recorded_topic is not None and recorded_topic != topic:
+                    reason = "topic_mismatch"
+                result.update(delivered=reason is None, delivery_reason=reason,
+                              bound_topic=topic, recorded_topic=recorded_topic)
+                if reason is None and stream == "depth":
+                    sec, nano = divmod(ns or 0, 10**9)
+                    header = SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nano), frame_id=frame)
+                    callback, args = card._on_depth_map, (SimpleNamespace(header=header, data=source.image),)
+                elif reason is None:
+                    callback, args = card._on_string, (stream, SimpleNamespace(data=json.dumps(data)))
+        if callback is not None:
+            if before is not None:
+                before()
+            start = time.perf_counter_ns()
+            callback(*args)
+            result["host_duration_ms"] = (time.perf_counter_ns() - start) / 1e6
+            if after is not None:
+                after(result)
         deliveries.append(result)
     return deliveries
 
@@ -234,7 +251,13 @@ def written_guard(card, wire, *, elapsed_s=None, points=()):
         covered = None if elapsed_s is None else motion.measured_points_covered(trace, guard.footprint, elapsed_s, points)
         commitment = card._state.route_commitment
         revision = check.sweep_evidence.checked_revision if check.sweep_evidence else None
-        return dict(checked_ms=guard.checked_ms, deadline_ms=guard.deadline_ms,
+        limits = [check.admission_deadline_at]
+        if check.sweep_evidence:
+            limits.append(check.sweep_evidence.deadline_at)
+        cutoff = min(limits)
+        return dict(session=card._wire_session, seq=card._last_wire_seq,
+                    checked_ms=guard.checked_ms, deadline_ms=guard.deadline_ms,
+                    admission_deadline_monotonic_s=cutoff if math.isfinite(cutoff) else None,
                     trace=asdict(trace), footprint=asdict(guard.footprint),
                     reconciled_mapped_depth_ms=revision[0][6] if revision else None,
                     reconciled_driver_entrance_ms=revision[0][11] if revision else None,
@@ -307,6 +330,25 @@ def simulate(sources, schedule, setup):
             # A simulation has no ACP recipient.
             pass
 
+        def next_command(self):
+            # A tick may retry planning twice or just dispatch an owed stop.
+            # Policy initializes a new trace for each actual decision.
+            previous = self._state.dwa_trace
+            epoch, action = self._output_epoch, self._acp_action_id
+            staged = self._staged_diagnostic
+            message = super().next_command()
+            trace = self._state.dwa_trace
+            if trace is not previous and self._last_decision is not None:
+                current = self._staged_diagnostic
+                identity = current[1] if current and current is not staged else None
+                decisions.append(dict(at_ns=clock_ns, action_id=action, epoch=epoch,
+                                      discarded_proposal=identity.discarded_proposal if identity else None,
+                                      expired_route=identity.expired_route if identity else None,
+                                      decision_id=trace.get("decision_id"), status=self._last_decision.status,
+                                      attempts=deepcopy(trace.get("attempts", [])),
+                                      repair_searches=deepcopy(trace.get("repair_searches", []))))
+            return message
+
         def _recheck_dwa_motion(self, *args, **kwargs):
             counters["full_recheck_calls"] += 1
             return super()._recheck_dwa_motion(*args, **kwargs)
@@ -367,28 +409,20 @@ def simulate(sources, schedule, setup):
 
     def before():
         current.clear()
-        current.update(counts=counters.copy(), start=time.perf_counter_ns(), wire_start=len(writes),
+        current.update(counts=counters.copy(), decision_start=len(decisions), wire_start=len(writes),
                        pair=card._pair_diagnostics[-1] if card._pair_diagnostics else None,
                        projection=card._depth_projection)
 
     def after(event):
         stream = event["stream"]
-        row = dict(stream=stream, at_ns=event["at_ns"], host_duration_ms=(time.perf_counter_ns()-current["start"])/1e6,
+        row = dict(stream=stream, at_ns=event["at_ns"], host_duration_ms=event["host_duration_ms"],
                    write_seqs=[item["seq"] for item in writes[current["wire_start"]:]])
         if stream in ("control", "publisher"):
             row.update({k: counters[k]-current["counts"][k] for k in ("full_recheck_calls", "reconciliation_calls", "incremental_collision_checks")})
-        if stream == "control" and card._last_decision is not None:
-            trace = card._state.dwa_trace
-            row["decision_id"] = trace.get("decision_id")
-            staged = card._staged_diagnostic
-            identity = staged[1] if staged and staged[1].decision_id == trace.get("decision_id") else None
-            decisions.append(dict(at_ns=event["at_ns"], action_id=identity.action_id if identity else None,
-                                  epoch=identity.epoch if identity else None,
-                                  discarded_proposal=identity.discarded_proposal if identity else None,
-                                  expired_route=identity.expired_route if identity else None,
-                                  decision_id=trace.get("decision_id"), status=card._last_decision.status,
-                                  attempts=deepcopy(trace.get("attempts", [])),
-                                  repair_searches=deepcopy(trace.get("repair_searches", []))))
+        emitted = decisions[current["decision_start"]:]
+        if emitted:
+            row["decision_ids"] = [decision["decision_id"] for decision in emitted]
+            row["decision_id"] = row["decision_ids"][-1]
         new_pairs = []
         for pair in reversed(card._pair_diagnostics):
             if pair is current["pair"]:
@@ -396,11 +430,13 @@ def simulate(sources, schedule, setup):
             new_pairs.append(dict(pair))
         if new_pairs:
             row["pairs"] = list(reversed(new_pairs))
-        if (stream == "depth" and card._depth_projection is not current["projection"]
-                and card._depth_projection is not None and event["source_stamp_ns"] == card._depth_source_ns
-                and camera.source_capture_clock(card._depth_vendor) and event["source_stamp_ns"] is not None):
-            # Synchronous callback completion on the virtual wall clock. CPU time is separate.
-            row["source_to_projected_callback_return_ms"] = (event["at_ns"]-event["source_stamp_ns"])/1e6
+        if stream == "depth":
+            row["updated_current_depth_projection"] = (card._depth_projection is not current["projection"]
+                                           and card._depth_projection is not None
+                                           and event["source_stamp_ns"] == card._depth_source_ns)
+            exposure = event["source_stamp_ns"]
+            if type(exposure) is int and exposure > 0 and camera.source_capture_clock(card._depth_vendor):
+                row["depth_source_to_bound_callback_entry_ms"] = (event["at_ns"] - exposure) / 1e6
         callbacks.append(row)
 
     handler = Capture()
@@ -448,11 +484,16 @@ def simulate(sources, schedule, setup):
     metrics["proof_remaining_at_write_ms"] = _distribution([w["guard"]["remaining_ms"] for w in writes if w["guard"]])
     pairs = [pair for row in callbacks for pair in row.get("pairs", [])]
     metrics["absolute_pair_skew_ms"] = _distribution([abs(p["source_stamp_ns"]-p["depth_stamp_ns"])/1e6 for p in pairs])
-    metrics["source_to_projected_callback_return_ms"] = _distribution([c["source_to_projected_callback_return_ms"]
-        for c in callbacks if "source_to_projected_callback_return_ms" in c])
-    for role in ("control", "publisher"):
+    metrics["depth_source_to_bound_callback_entry_ms"] = _distribution([
+        c["depth_source_to_bound_callback_entry_ms"] for c in callbacks if "depth_source_to_bound_callback_entry_ms" in c])
+    # The virtual clock does not advance during CPU work. No completion timestamp
+    # comparable to the mapped exposure was captured.
+    metrics["depth_source_to_projection_completion_ms"] = _distribution([])
+    for role in ("depth", "objects", "odom", "body_mount", "control", "publisher"):
         runs = [c for c in callbacks if c["stream"] == role]
         metrics[role+"_host_duration_ms"] = _distribution([c["host_duration_ms"] for c in runs])
+        if role not in ("control", "publisher"):
+            continue
         metrics[role+"_virtual_interval_ms"] = _distribution([(b["at_ns"]-a["at_ns"])/1e6 for a,b in zip(runs,runs[1:])])
     return dict(clock="virtual delivery/control/write; host_duration_ms uses performance counter",
                 source_clock_declarations=setup["start"].get("camera_info"),
@@ -461,27 +502,138 @@ def simulate(sources, schedule, setup):
                 writes=writes, metrics=metrics)
 
 
+def _owner(row):
+    session, seq = row.get("session"), row.get("seq")
+    if isinstance(session, str) and session and type(seq) is int and seq > 0:
+        return session, seq
+    return None
+
+
+def _by_owner(rows):
+    records, conflicts = {}, set()
+    for row in rows:
+        key = _owner(row)
+        if key is None:
+            continue
+        if key in records and records[key] != row:
+            conflicts.add(key)
+        else:
+            records[key] = row
+    return records, conflicts
+
+
+def _finite(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _finite_vector(values, size):
+    return isinstance(values, (list, tuple)) and len(values) == size and all(_finite(v) for v in values)
+
+
+def _stopped_geometry(trace, footprint):
+    """Check the shape and units required by the directional envelope oracle."""
+    if footprint.mode != trace.mode or trace.mode not in ("body", "camera_approx") or trace.stopped is not True:
+        return False
+    bounds = (footprint.front, footprint.rear, footprint.half_width, footprint.clearance_margin_m,
+              trace.residual_m, trace.residual_rad, trace.heading_span, trace.delay_yaw_error, trace.delay_travel_error)
+    if not all(_finite(v) and v >= 0 for v in bounds) or footprint.front + footprint.rear <= 0 or footprint.half_width <= 0:
+        return False
+    times = trace.times
+    if (not isinstance(times, (list, tuple)) or len(times) < 2 or times[0] != 0 or not all(_finite(v) for v in times)
+            or any(b <= a for a, b in zip(times, times[1:]))
+            or type(trace.moving_count) is not int or not 1 <= trace.moving_count <= len(times)):
+        return False
+    for samples in (trace.body_poses, trace.camera_poses, trace.velocities):
+        if len(samples) != len(times) or not all(_finite_vector(sample, 3) for sample in samples):
+            return False
+    for intervals in (trace.interval_errors, trace.delay_axes):
+        if len(intervals) != len(times)-1 or not all(_finite_vector(pair, 2) and min(pair) >= 0 for pair in intervals):
+            return False
+    return (max(map(abs, trace.velocities[-1])) <= 1e-10 and _finite_vector(trace.camera_offset, 2)
+            and _finite_vector(trace.body_offset, 2))
+
+
+def _outline_comparison(row, wire, proof):
+    # Admission is tested at the successful write. A measured time relative to
+    # the prediction origin may legitimately lie later in the braking tail.
+    fields = ("session", "seq", "source", "mode", "stamp_ms", "ttl_ms", "obs_stamp_ms", "write_ms", "write_monotonic_s")
+    if any(k not in wire or k not in proof or wire[k] != proof[k] for k in fields):
+        return None, "packet_mismatch"
+    for key in ("action_id", "epoch", "decision_id", "target_generation", "route_id", "detour_lineage", "logical_route_id"):
+        if wire.get(key) != proof.get(key):
+            return None, "packet_mismatch"
+    command = wire.get("values")
+    if (wire["mode"] != "twist" or not _finite_vector(command, 6) or not any(command) or any(command[2:5])
+            or not _finite_vector(proof.get("values"), 6) or tuple(proof["values"]) != tuple(command)):
+        return None, "unsupported_or_mismatched_command"
+    guard = proof.get("guard")
+    if not isinstance(guard, dict) or _owner(guard) != _owner(wire):
+        return None, "missing_or_mismatched_guard_owner"
+    write = wire["write_ms"]
+    if (not all(type(wire[k]) is int for k in ("write_ms", "stamp_ms", "ttl_ms", "obs_stamp_ms"))
+            or not _finite(wire["write_monotonic_s"]) or wire["obs_stamp_ms"] > write
+            or not wire["stamp_ms"] <= write < wire["stamp_ms"] + wire["ttl_ms"]):
+        return None, "packet_invalid_at_write"
+    checked, deadline = guard.get("checked_ms"), guard.get("deadline_ms")
+    if not _finite(checked) or not _finite(deadline) or not checked <= write < deadline:
+        return None, "guard_invalid_at_write"
+    if guard.get("remaining_ms") != deadline - write:
+        return None, "guard_remaining_mismatch"
+    for field, clock in (("prior_range_deadline_ms", write), ("admission_deadline_monotonic_s", wire["write_monotonic_s"])):
+        if field not in guard:
+            return None, "missing_guard_validity"
+        limit = guard[field]
+        if limit is not None and (not _finite(limit) or clock >= limit):
+            return None, "guard_invalid_at_write"
+    try:
+        trace = motion.MotionTrace(**guard["trace"])
+        footprint = motion.FootprintSpec(**guard["footprint"])
+        planar = (command[0], command[1], command[5])
+        if not all(_finite_vector(v, 3) and tuple(v) == planar for v in (trace.command, guard.get("trace_command"))):
+            return None, "trace_command_mismatch"
+        if (not _stopped_geometry(trace, footprint) or guard.get("stopped") is not True
+                or guard.get("stopped_duration_s") != trace.duration):
+            return None, "invalid_stopped_geometry"
+    except (KeyError, TypeError, ValueError):
+        return None, "invalid_stopped_geometry"
+    if not _finite(row.get("elapsed_s")) or not 0 <= row["elapsed_s"] <= trace.duration + 1e-10:
+        return None, "missing_or_outside_trace_time"
+    points = row.get("points")
+    if not isinstance(points, (tuple, list)) or not points or not all(_finite_vector(p, 2) for p in points):
+        return None, "missing_or_invalid_points"
+    covered = motion.measured_points_covered(trace, footprint, row["elapsed_s"], points)
+    return (bool(covered), None) if covered is not None else (None, "unavailable_envelope_comparison")
+
+
 def measurement_report(writes, measurements, guards=()):
     """Summarize independently annotated measurements by test condition.
 
     Each measurement has a condition and kind (mission, obstacle, floor, braking,
     outline, driver, or platform_timing). A packet observation also carries its session and seq.
     Points must already be registered to the recorded prediction's forward/right
-    frame, with elapsed_s relative to that prediction. Unobserved fields stay null.
+    frame, with elapsed_s relative to that prediction. Supply the independent
+    native write log and the same successful packet with its original guard.
+    Exclusions retain the observation and an explicit reason.
     """
-    by_packet = {(row["session"], row["seq"]): row for row in writes}
-    proofs = {(row["session"], row["seq"]): row for row in guards}
+    by_packet, write_conflicts = _by_owner(writes)
+    proofs, proof_conflicts = _by_owner(guards)
+    results_available = False
     by_condition = {}
     for row in measurements:
         group = by_condition.setdefault(row["condition"], {})
         group.setdefault(row["kind"], []).append(row)
 
     def binary(rows, field):
+        nonlocal results_available
         known = [r[field] for r in rows if type(r.get(field)) is bool]
+        results_available |= bool(known)
         return dict(positive=sum(known), observed=len(known), rate=sum(known)/len(known) if known else None)
 
     def measured(rows, field):
-        return [r[field] for r in rows if type(r.get(field)) in (int, float) and math.isfinite(r[field])]
+        nonlocal results_available
+        values = [r[field] for r in rows if _finite(r.get(field))]
+        results_available |= bool(values)
+        return values
 
     conditions = {}
     for condition, group in by_condition.items():
@@ -490,29 +642,30 @@ def measurement_report(writes, measurements, guards=()):
         braking = group.get("braking", [])
         outline = group.get("outline", [])
         coverage = []
-        driver_delay, applied = [], []
+        driver_delay, applied, driver_exclusions = [], [], []
         for row in outline:
-            key = (row.get("session"), row.get("seq"))
-            wire, proof = by_packet.get(key), proofs.get(key)
-            if not wire or not proof or wire["values"] != proof["values"] or not any(wire["values"]):
-                continue
-            guard = proof.get("guard") or {}
-            if row.get("elapsed_s") is None or not guard.get("trace") or not guard.get("footprint"):
-                continue
-            trace = motion.MotionTrace(**guard["trace"])
-            if tuple(trace.command or ()) != tuple(wire["values"][i] for i in (0, 1, 5)):
-                continue
-            covered = motion.measured_points_covered(trace, motion.FootprintSpec(**guard["footprint"]),
-                                                     row["elapsed_s"], row.get("points", []))
-            if covered is not None:
-                coverage.append({"covered": bool(covered)})
+            key = _owner(row)
+            covered = None
+            if key in write_conflicts or key in proof_conflicts:
+                reason = "conflicting_owner_records"
+            elif key not in by_packet:
+                reason = "missing_write"
+            elif key not in proofs:
+                reason = "missing_proof"
+            else:
+                covered, reason = _outline_comparison(row, by_packet[key], proofs[key])
+            coverage.append(dict(observation=row, covered=covered, reason=reason))
         for row in group.get("driver", []):
-            wire = by_packet.get((row.get("session"), row.get("seq")))
-            if wire:
-                applied.append(row)
-                # A mapped host timestamp is a separate measurement from device-local receipt.
-                if row.get("received_host_ms") is not None:
-                    driver_delay.append(row["received_host_ms"] - wire["write_ms"])
+            key = _owner(row)
+            if key not in by_packet or key in write_conflicts:
+                reason = "conflicting_owner_records" if key in write_conflicts else "missing_write"
+                driver_exclusions.append(dict(observation=row, reason=reason))
+                continue
+            applied.append(row)
+            # Device-local receipt alone has no common clock with the write.
+            if _finite(row.get("received_host_ms")) and _finite(by_packet[key].get("write_ms")):
+                driver_delay.append(row["received_host_ms"] - by_packet[key]["write_ms"])
+        results_available |= bool(driver_delay)
         platform = group.get("platform_timing", [])
         clearance = measured(outline, "clearance_m")
         conditions[condition] = dict(
@@ -523,11 +676,12 @@ def measurement_report(writes, measurements, guards=()):
             detection=binary(obstacles, "detected"), first_reliable_distance_m=_distribution(measured(obstacles, "first_reliable_distance_m")),
             false_occupied=binary(group.get("floor", []), "false_occupied"), stopping_distance_m=_distribution(measured(braking, "distance_m")),
             minimum_observed_clearance_m=min(clearance, default=None), measured_clearance_samples=len(clearance),
-            outline_envelope=binary(coverage, "covered"), driver_accepted=binary(applied, "accepted"),
+            outline_envelope=binary(coverage, "covered"), outline_comparisons=coverage,
+            driver_accepted=binary(applied, "accepted"), driver_exclusions=driver_exclusions,
             write_to_driver_ms=_distribution(driver_delay),
             platform_timing_ms={name: _distribution(measured(platform, name)) for name in
                                 ("full_check_ms", "incremental_check_ms", "scheduler_ms", "delivery_jitter_ms")})
-    return dict(observation_count=len(measurements), conditions=conditions, results_available=bool(conditions))
+    return dict(observation_count=len(measurements), conditions=conditions, results_available=results_available)
 
 
 def timeline_main(argv):
@@ -550,9 +704,17 @@ def timeline_main(argv):
         args.error("--complete-writes requires a capture log")
     ends = json.loads(params.observed_until.read_text()) if params.observed_until else None
     result = dict(source_inventory=[dict(stream=k[0], row=k[1], sha256=v.sha256) for k, v in sources.items()],
-                  proposed_deliveries=replay_schedule(sources, schedule), recorded_writes=wire,
-                  recorded_write_metrics=wire_metrics(wire, complete=params.complete_writes, watchdog_ms=params.watchdog_ms, observed_until=ends)
-                  if params.wire_log else None)
+                  proposed_deliveries=replay_schedule(sources, schedule), recorded_writes=wire, recorded_write_metrics=None)
+    if params.wire_log:
+        if any(_owner(row) is None for row in wire):
+            result["recorded_write_metrics_error"] = "missing successful write owner"
+        else:
+            try:
+                result["recorded_write_metrics"] = wire_metrics(wire, complete=params.complete_writes,
+                                                                watchdog_ms=params.watchdog_ms, observed_until=ends)
+            except (ValueError, KeyError, TypeError) as error:
+                # Raw records and independent measurements survive an unusable wire series.
+                result["recorded_write_metrics_error"] = str(error)
     measurements = [json.loads(line) for line in params.measurements.read_text().splitlines()] if params.measurements else []
     guards = [json.loads(line) for line in params.guards.read_text().splitlines()] if params.guards else []
     result["physical_measurements"] = measurement_report(wire, measurements, guards)
