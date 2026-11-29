@@ -630,3 +630,38 @@ def test_late_detector_cannot_publish_a_range_from_already_corrected_capture_geo
     assert early is None or early.depth["obstacle_capture_pose"].x == .2
     pair = scene(card)["target_observation"]
     assert pair.capture_ms == 1000 and pair.depth["obstacle_capture_pose"].x == .2
+
+
+@pytest.mark.parametrize("name", ["person", "chair"])
+def test_preview_keeps_the_box_and_image_but_withholds_a_revoked_range(monkeypatch, name):
+    import queue
+    from plugins.navi.track import CONFIRMED, Track
+
+    card, clock = card_and_clock(monkeypatch)
+    ns = 1000_000_000
+    depth_input(card, ns, 1950)
+    payload = {"timestamp": 1., "source_stamp_ns": ns, "source_frame_id": "front_optical",
+               "objects": [{"name": name, "confidence": .99, "position": [0., 0.], "bbox": [220, 120, 420, 360]}]}
+    card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+    pair = card._usable_target_pair()
+    assert pair is not None
+    box = tuple(pair.detections["objects"][0]["bbox_norm"])
+    card._state.target = name
+    track = Track(mean=np.array([1.95, 0., 0., 0.]), cov=np.eye(4), hue="", name=name, state=CONFIRMED,
+                  source=ns, front_required=name == "person", front_box=box, front_fix=(1.95, 0.))
+    track.record_range(1.95, (1.95, 0.), pair.depth, revision=pair.revision)
+    card._state.tracker.track = track
+    card._view_queue = queue.Queue()
+    card._image_jpeg, card._image_ms = b"frame", clock[0]
+    for revoked in (False, True):
+        if revoked:
+            card._superseded_pair_revisions.add(pair.revision)
+        card._view_next_at = 0.
+        card._publish_view()
+        view = card._view_queue.get_nowait()
+        shown_box, metres = card._box_for(view)
+        assert tuple(shown_box) == box and view["jpeg"] == b"frame"
+        if revoked:
+            assert metres is None
+        else:
+            assert metres == pytest.approx(1.95)

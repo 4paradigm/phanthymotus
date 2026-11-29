@@ -1388,7 +1388,7 @@ def test_fresh_obstacle_uses_the_translated_body_corridor(monkeypatch):
     fresh = snapshot[0][1]
     fresh["map"].fill(5.)
     fresh["map"][220:370, 607:637] = .37
-    assert policy._clearance(fresh, config)[0] == 5.
+    assert policy._clearance(fresh, config)[0] == pytest.approx(.37)
     _, occupied = local_path.project_observation(fresh, geometry, require_valid_depth=True)
     corridor = occupied & (local_path.FORWARD >= 0.) & (abs(local_path.RIGHT) <= policy._keepout_m(config))
     assert local_path.FORWARD[corridor].min() < config.obstacle_stop_m

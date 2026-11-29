@@ -1715,8 +1715,12 @@ def test_target_loss_in_parking_range_cannot_start_a_search_turn(monkeypatch):
     assert state.tracker.track.generation == generation
 
 
-@pytest.mark.parametrize("top_range", [.73, 1.05], ids=["coherent-near-person", "far-top-occluder"])
-def test_committed_detour_checks_that_near_range_disagrees_with_box_top(monkeypatch, top_range):
+@pytest.mark.parametrize("latest_top", [.73, 1.05])
+@pytest.mark.parametrize("paired_top,revoked,moved", [(.73, False, False), (1.05, False, False),
+                                                     (.73, True, False), (.84, False, True)])
+def test_committed_detour_checks_that_near_range_disagrees_with_box_top(monkeypatch, paired_top, latest_top, revoked, moved):
+    import numpy as np
+    from navi_acquisition import acquisition
     from plugins.navi import policy
 
     card, _, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
@@ -1727,22 +1731,39 @@ def test_committed_detour_checks_that_near_range_disagrees_with_box_top(monkeypa
     route, track = state.committed_route, state.tracker.track
     assert route.locks_detour and state.goal_anchor.generation == track.generation
     state.goal_anchor.x, state.goal_anchor.y = 1.05, 0.
-
     advance_snapshot(snapshot, clock, 1100, vx=0.)
-    _, depth, _, _ = snapshot[0]
-    depth["map"].fill(.73)
-    rows = depth["map"].shape[0]
-    depth["map"][rows // 4:3 * rows // 8, :] = top_range
+    objects, depth, odom, _ = snapshot[0]
+    def image(top):
+        frame = np.full_like(depth["map"], .73)
+        rows = len(frame)
+        frame[rows // 4:3 * rows // 8, :] = top
+        return frame
     track.front_box = (.25, .25, .75, .75)
     track.front_fix = (.73, 0.)
     track.front_required = True
-    track.record_range(.73, track.front_fix, depth, optical_z=.73)
+    person = dict(objects["objects"][0], bbox_norm=track.front_box)
+    detector = dict(objects, objects=[person], timestamp=1.05, source_stamp_ns=1050_000_000)
+    source = dict(depth, map=image(paired_top), frame_id=1050, capture_ms=1050, source_stamp_ns=1050_000_000)
+    previous_anchor = state.goal_anchor
+    if moved:
+        from plugins.navi.odom import PlanarPose
+        initial = PlanarPose(1050, ("odom",), 0., 0., 0.)
+        current = PlanarPose(1100, ("odom",), .05, 0., 0.)
+        source["obstacle_capture_pose"] = initial
+        odom = dict(odom, motion_pose=current, obstacle_pose=current, vx=1.)
+        state.goal_anchor.x, state.goal_anchor.pose, state.goal_anchor.reference_ms = .84, initial, 1050
+        config.range_std_m = .012
+    pair = acquisition(detector, source, 1050)
+    track.record_range(.73, track.front_fix, source, optical_z=.73, observation_ms=1050, revision=pair.revision)
     monkeypatch.setattr(state.tracker, "step", lambda **_: track)
+    latest = dict(depth, map=image(latest_top), frame_id=1100, capture_ms=1100, source_stamp_ns=1100_000_000,
+                  target_observation=None if revoked else pair, superseded_target_revisions=(pair.revision,) if revoked else ())
+    snapshot[0] = pair.detections, latest, odom, 1050
 
-    message = card.next_command()
-
-    assert message["values"] == [0.] * 6
-    if top_range == .73:
+    assert card.next_command()["values"] == [0.] * 6
+    if moved:
+        assert previous_anchor.x == pytest.approx(.79)
+    if paired_top == .73 and not revoked:
         assert state.committed_route is None
         assert card._last_decision.status == policy.ARRIVED
     else:

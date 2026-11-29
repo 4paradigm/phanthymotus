@@ -26,6 +26,7 @@ from vision_stubs import (  # noqa: F401
     _FakeNode,
     _wait_until,
     frame_bytes,
+    publication_clock,
 )
 
 import plugins.visual_depth as depth_plugin  # noqa: E402
@@ -214,24 +215,23 @@ def test_stream_preserves_input_source_stamp_through_queue():
 
 
 @pytest.mark.parametrize("stamp_ns", [0, 1_700_000_000_000_000_001], ids=["unset", "stamped"])
-def test_publish_timestamp_remains_publication_time(stamp_ns):
+def test_publish_timestamp_remains_publication_time(stamp_ns, monkeypatch):
     plugin, executor = _plugin(model=_FakeModel())
     plugin.dispatch("visual_depth", {"action": "start", "input_topic": "/cam/rgb"})
     node = executor.nodes[0]
     depth_pub, summary_pub = node.publishers
+    publication_clock(monkeypatch, depth_plugin, node, "_publish")
     try:
-        before = time.time()
         node._image_cb(_FakeCompressedImage(
             frame_bytes(), stamp_ns=stamp_ns, frame_id="camera_optical"))
         assert _wait_until(lambda: bool(summary_pub.messages))
-        after = time.time()
     finally:
         plugin.shutdown()
 
     summary = json.loads(summary_pub.messages[0])
     assert summary["source_frame_id"] == "camera_optical"
     assert summary.get("source_stamp_ns") == (stamp_ns or None)
-    assert before <= summary["timestamp"] <= after
+    assert summary["timestamp"] == 30.
     header = depth_pub.raw_messages[0].header
     assert header.stamp.sec * 10**9 + header.stamp.nanosec == stamp_ns
     assert header.frame_id == "camera_optical"

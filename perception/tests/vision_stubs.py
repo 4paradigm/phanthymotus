@@ -460,3 +460,19 @@ def _wait_until(predicate, timeout=3.0):
             return True
         time.sleep(0.01)
     return predicate()
+
+
+def publication_clock(monkeypatch, module, node, publish_method):
+    """Expose separate wall times to callback, inference and publication."""
+    import time
+    from types import SimpleNamespace
+
+    stage = [10.]
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: stage[0], monotonic=time.monotonic))
+    def at_time(method, stamp):
+        def invoke(*args, **kwargs):
+            stage[0] = stamp
+            return method(*args, **kwargs)
+        return invoke
+    monkeypatch.setattr(node._model, "infer", at_time(node._model.infer, 20.))
+    monkeypatch.setattr(node, publish_method, at_time(getattr(node, publish_method), 30.))

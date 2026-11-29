@@ -146,9 +146,14 @@ def _box_slices(shape, bbox_norm):
     return slice(top, bottom), slice(left, right)
 
 
-def box_median_agrees(depth_m, bbox_norm, expected, tolerance):
+def box_median(depth_m, bbox_norm):
     valid = _valid(depth_m[_box_slices(depth_m.shape, bbox_norm)])
-    return bool(valid.size and abs(float(np.median(valid)) - expected) <= tolerance)
+    return float(np.median(valid)) if valid.size else None
+
+
+def box_median_agrees(depth_m, bbox_norm, expected, tolerance):
+    median = box_median(depth_m, bbox_norm)
+    return median is not None and abs(median - expected) <= tolerance
 
 
 def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
@@ -199,7 +204,7 @@ def person_box_measurement(depth_m, box, intrinsics, ground=None):
 
 
 def target_samples(image, box, pixel, projection, ground=None, *, person=False):
-    """Representative percentile Z on its supporting ray, and nearest coherent person patch."""
+    """Measured pixel nearest the box percentile, and independent coherent person front."""
     rows, cols = _box_slices(image.shape, box)
     patch = image[rows, cols]
     valid = np.isfinite(patch) & (patch > 0.)
@@ -217,7 +222,7 @@ def target_samples(image, box, pixel, projection, ground=None, *, person=False):
     yy, xx = np.nonzero(difference == difference.min())
     u, v = pixel
     i = np.argmin((xx + cols.start - u) ** 2 + (yy + rows.start - v) ** 2)
-    return (int(xx[i]) + cols.start, int(yy[i]) + rows.start, z), front
+    return (int(xx[i]) + cols.start, int(yy[i]) + rows.start, float(patch[yy[i], xx[i]])), front
 
 
 def _person_surface(depth_m, bbox_norm, projection, ground):
@@ -943,9 +948,67 @@ def ground_mask(depth_m, horizontal, vertical):
     return evidence.ground if evidence.ground.any() else None
 
 
+def _mounted_corridor(image, geometry, evidence, half_width, reference, offset):
+    """Classified returns inside a body-forward strip, in optical-axis-equivalent range."""
+    from .local_path import intrinsics_for, optical_points_in_grid
+
+    height, width = image.shape
+    fx, cx, fy, cy = intrinsics_for(geometry, height, width)
+    mount = geometry.base_from_optical
+    axial_forward = mount[0, 2]
+    if axial_forward <= 1e-6:
+        return None, 0.
+    top, bottom = (int(height * bound) for bound in OBSTACLE_ROW_SPAN)
+
+    def endpoints(mask):
+        rr, cc = np.nonzero(mask)
+        z = image[rr, cc]
+        f, r = optical_points_in_grid(geometry, (cc-cx)/fx*z, (rr-cy)/fy*z, z)
+        valid = np.isfinite(z) & (z > 0.) & (f >= 0.) & (np.abs(r-offset) <= half_width)
+        # Consumers reconstruct the native plane from its optical-axis
+        # equivalent. Preserve that existing scalar convention.
+        return (f[valid] - mount[0, 3]) / axial_forward, r[valid]
+
+    ranges, _ = endpoints(evidence.obstacle)
+    if ranges.size:
+        clearance = max(0., float(ranges.min()))
+    else:
+        ranges, right = endpoints(evidence.ground)
+        boundaries = np.linspace(offset-half_width, offset+half_width, 4)
+        extents = []
+        for lo, hi in zip(boundaries, boundaries[1:]):
+            depths = ranges[(ranges > 0.) & (right >= lo) & (right <= hi)]
+            if depths.size < 16:
+                break
+            extents.append(float(np.percentile(depths, 80)))
+        clearance = min(extents) if len(extents) == 3 else None
+
+    # Project an entire upright cross-section of the drive corridor into
+    # this exposure, including parts outside the imager. A rolled camera
+    # can sample lateral width along its image rows instead of its columns.
+    reference = max(1e-6, reference)
+    forward = reference * axial_forward
+    count = max(1, min(2*width, int(np.ceil(2*half_width*fx / forward))))
+    right = offset - half_width + (np.arange(count)+.5)*(2*half_width/count)
+    left = -right - mount[1, 3]
+    up = reference * (mount[2, 2] - (np.arange(top, bottom)[:, None]-cy)/fy)
+    def optical(axis):
+        return mount[0, axis]*forward + mount[1, axis]*left + mount[2, axis]*up
+    z = optical(2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u, v = fx*optical(0)/z + cx, fy*optical(1)/z + cy
+    visible = (z > 0.) & (u >= -.5) & (u < width-.5) & (v >= -.5) & (v < height-.5)
+    cols = np.rint(np.where(visible, u, 0.)).astype(int).clip(0, width-1)
+    rows = np.rint(np.where(visible, v, 0.)).astype(int).clip(0, height-1)
+    samples = image[rows, cols]
+    supported = evidence.ground[rows, cols] | evidence.obstacle[rows, cols]
+    coverage = float(np.mean(visible & supported & np.isfinite(samples) & (samples > 0.))) if visible.size else 0.
+    return (round(float(clearance), 3) if clearance is not None else None), round(coverage, 3)
+
+
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
              reference_m: float, lateral_offset_m: float = 0.0,
-             intrinsics=None, ground=None, evidence=None):
+             intrinsics=None, ground=None, evidence=None, geometry=None):
     """Nearest obstacle inside a metric corridor, and how much of it was measured.
 
     Returns `(clearance_m | None, coverage)`. With floor returns only, clearance
@@ -984,6 +1047,10 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     not whether the way ahead is clear but whether the way the robot is about to
     move into is.
     """
+    if (evidence is not None and geometry is not None and geometry.horizontal is not None
+            and geometry.vertical is not None and not np.array_equal(geometry.base_from_optical[:2],
+                ((0., 0., 1., 0.), (-1., 0., 0., 0.)))):
+        return _mounted_corridor(depth_m, geometry, evidence, half_width_m, reference_m, lateral_offset_m)
     height, width = depth_m.shape
 
     top = int(height * OBSTACLE_ROW_SPAN[0])

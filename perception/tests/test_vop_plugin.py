@@ -21,6 +21,7 @@ from vision_stubs import (  # noqa: F401
     _FakeNode,
     _wait_until,
     frame_bytes,
+    publication_clock,
 )
 
 import plugins.vop as vop_plugin  # noqa: E402
@@ -366,23 +367,22 @@ def test_stream_preserves_input_source_stamp_through_queue():
     ]
 
 
-def test_publish_timestamp_remains_publication_time():
+def test_publish_timestamp_remains_publication_time(monkeypatch):
     plugin, executor = _plugin(model=_FakeModel())
     node = _node_with(plugin, executor)
     pub = node.publishers[0]
+    publication_clock(monkeypatch, vop_plugin, node, "publish_objects")
     try:
-        before = time.time()
         node._image_cb(_FakeCompressedImage(
             frame_bytes(), stamp_ns=1_700_000_000_000_000_001))
         assert _wait_until(lambda: bool(pub.messages))
-        after = time.time()
     finally:
         plugin.dispatch("vop", {"action": "stop", "instance_id": "/cam/rgb"})
 
     payload = json.loads(pub.messages[0])
     assert payload["source_stamp_ns"] == 1_700_000_000_000_000_001
     assert payload.get("source_frame_id") is None
-    assert before <= payload["timestamp"] <= after
+    assert payload["timestamp"] == 30.
 
 
 def test_low_confidence_detections_are_dropped():

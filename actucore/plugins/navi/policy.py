@@ -72,8 +72,8 @@ from .active_scan import (ANGLE, ANGLE_TOLERANCE, ActiveScan, CAMERA_OCCUPANCY_M
                           DEFAULT_FEEDBACK_GAP_MS, MAP_AGE_MS, ODOM_GAP_MS,
                           NearProjection, SCAN_ODOM_LINEAR_TOLERANCE_MPS, STILL_LINEAR, STILL_YAW,
                           TURN_SPEED_REDUCTION, confirmed_square_coverage, relative_pose_at)
-from .depth import box_median_agrees, has_valid_returns, observation_ms
-from .track import LOST, AssociationSnapshot, ObservationFrame, TargetObservation, Track, Tracker, observation_source, observation_transform, target_objects
+from .depth import box_median, has_valid_returns, observation_ms
+from .track import LOST, AssociationSnapshot, ObservationFrame, TargetObservation, Track, Tracker, observation_source, observation_transform, paired_inputs, target_objects
 from . import local_path
 from . import dwa
 from . import motion as motion_model
@@ -868,8 +868,11 @@ class RouteCommitment:
     side: float
     generation: int | None
 
-    def constraint(self, transform, side=None):
-        origin, target = transform.points(self.axis)
+    pivot: tuple = (0., 0.)
+
+    def constraint(self, transform, side=None, *, current_pivot=None):
+        current = self.pivot if current_pivot is None else current_pivot
+        origin, target = transform.at_pivot(current, source_pivot=self.pivot).points(self.axis)
         return (*origin, *(target-origin), self.side if side is None else side)
 
 
@@ -1995,6 +1998,47 @@ def current_target_observed(state):
                 and (anchor is None or (anchor.generation == track.generation and not anchor.target_missing)))
 
 
+def _person_arrival_consistent(track, pair, detections, depth, odom, anchor, scan, config, now_ms, commanded):
+    """Compare both ranges with the associated person's original upper-box pixels."""
+    fix = track.measured_point
+    sample, paired_config = paired_inputs(pair, config, now_ms)
+    geometry = paired_config.scan_geometry or paired_config.local_geometry
+    if (sample is None or sample.get("map") is None or not pair.matches(detections) or fix is None
+            or fix.revision is not pair.revision or fix.revision in (depth or {}).get("superseded_target_revisions", ())
+            or fix.box is None or fix.optical_z is None or fix.capture_ms != sample.get("capture_ms")
+            or fix.capture_ms is None or now_ms is None
+            or geometry is None or paired_config.scan_geometry is not None):
+        return False
+    x0, y0, x1, y1 = fix.box
+    median = box_median(sample["map"], (x0, y0, x1, y0 + (y1-y0)/4))
+    if median is None:
+        return False
+    if abs(median - fix.optical_z) <= config.range_std_m:
+        return True
+    # The retained goal has already been advanced to the control time. Bring
+    # it back to the target exposure before comparing a level camera's axial Z.
+    start = dwa_grid_pose(scan, geometry, fix.capture_ms, odom, capture=fix.capture_pose)
+    current = dwa_grid_pose(scan, geometry, now_ms, odom)
+    axes = planar_feedback(odom)
+    if axes is None or start is None or current is None:
+        return False
+    try:
+        view = dwa_registration(start, current, fix.capture_ms, now_ms, geometry, (axes, commanded),
+                                reference=dwa_pose_reference(scan, odom))
+    except DwaFrameMismatch:
+        return False
+    frame = anchor.frame or ObservationFrame.from_geometry(geometry)
+    point = view.source_points(frame.grid_point((anchor.x, anchor.y), geometry))
+    mount = geometry.base_from_optical
+    if abs(mount[2, 2]) > 1e-6:
+        return False
+    expected = np.dot((point[0]-mount[0, 3], -point[1]-mount[1, 3]), mount[:2, 2])
+    uncertainty = view.error(math.hypot(*point))
+    if expected + uncertainty <= config.arrival_distance_m + config.stop_tolerance_m:
+        return True
+    return abs(median - expected) > 3*config.range_std_m + uncertainty
+
+
 def _fresh_detour_fix(anchor, track, config, depth):
     if (anchor is None or track is None or not track.observed or track.measured_range_m is None
             or (depth or {}).get("map") is None):
@@ -2573,16 +2617,11 @@ def _decide(detections, depth, odom, config: Config, state: State,
             seen_target = track is not None and track.observed and track.navigation_range_known
             if (same_target or seen_target) and measured is not None and measured <= config.arrival_distance_m + 1e-6:
                 if (same_target and anchor is not None and anchor.generation == track.generation
-                        and anchor.x > config.arrival_distance_m + config.stop_tolerance_m
-                        and config.scan_geometry is None and depth is not None
-                        and depth.get("map") is not None and track.front_box is not None):
-                    x0, y0, x1, y1 = track.front_box
-                    top = (x0, y0, x1, y0 + (y1 - y0) / 4)
-                    if (box_median_agrees(depth["map"], top, anchor.x, 3 * config.range_std_m)
-                            and track.measured_point is not None and track.measured_point.optical_z is not None
-                            and not box_median_agrees(depth["map"], top, track.measured_point.optical_z, config.range_std_m)):
-                        return Decision(_twist(0., 0., 0.), AVOIDING, "近距测量与保留目标位置不一致，停车等待复测",
-                                        distance_m=measured, target_pending=True)
+                        and config.scan_geometry is None and track.front_box is not None
+                        and not _person_arrival_consistent(track, target_observation, detections, depth, odom,
+                                                          anchor, scan, config, now_ms, state.commanded)):
+                    return Decision(_twist(0., 0., 0.), AVOIDING, "近距测量与保留目标位置不一致，停车等待复测",
+                                    distance_m=measured, target_pending=True)
                 state.committed_route = state.published_dwa_route = published = None
             elif depth is None or geometry is None or not scan.current_frame:
                 return Decision(_twist(0., 0., 0.), BLIND, "绕行：保留原路线，等待可用深度")
@@ -3495,7 +3534,7 @@ def _clearance(depth, config: Config, lateral_offset_m: float = 0.0):
                               lateral_offset_m=lateral_offset_m,
                               intrinsics=config.depth_intrinsics,
                               ground=depth.get("ground"),
-                              evidence=evidence)
+                              evidence=evidence, geometry=geometry)
 
 
 def forward_stop_line(config, speed):
@@ -3536,7 +3575,9 @@ def straight_handoff_speed(depth, config, distance, measured, previous, *, near_
     hold = reaction + depth_window
     room = distance - config.stop_distance_m
     if ahead is not None:
-        room = min(room, ahead - config.obstacle_stop_m)
+        geometry = config.scan_geometry or config.local_geometry
+        axial_forward = geometry.base_from_optical[0, 2] if geometry is not None else 1.
+        room = min(room, (ahead - config.obstacle_stop_m) * max(0., axial_forward))
     if room <= 0.:
         return 0.
     braking = config.motion_braking[0]
@@ -4633,7 +4674,7 @@ def install_route_commitment(state, acceptance, packet_id, geometry):
         offset = df*r-dr*f
     side = math.copysign(1., offset) if offset else state.escape_side or 1.
     state.route_commitment = RouteCommitment(packet_id, packet_id, anchor, guard.pose, guard.checked_ms,
-                                              ((0., 0.), (df, dr)), side, guard.generation)
+                                              ((0., 0.), (df, dr)), side, guard.generation, geometry.pivot)
 
 
 def _crosses_committed_exit(points, exit_line):
@@ -4879,7 +4920,7 @@ def _repair_committed_route(depth, config, state, geometry, route, current, atte
     ahead = projected_forward_clearance(scan.grid()[1], geometry, config)
     for side in (commitment.side, -commitment.side):
         result = _start_detour_segment(depth, config, state, geometry, ahead, (1., -1.), distance, bearing,
-                                       closest=True, dwa_only=True, repair=(commitment, commitment.constraint(transform, side), route))
+                                       closest=True, dwa_only=True, repair=(commitment, commitment.constraint(transform, side, current_pivot=geometry.pivot), route))
         if isinstance(result, tuple):
             return result
         searches = state.dwa_trace.get("repair_searches", ())
@@ -5004,7 +5045,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         except DwaFrameMismatch:
             state.dwa_trace["wait_for_committed_route"] = True
             return None
-        constraint = basis.constraint(registration)
+        constraint = basis.constraint(registration, current_pivot=geometry.pivot)
         if proposal is not None:
             trace = proposal.guard.trace
             if not dwa.poses_on_route_side(trace.body_poses, trace.body_offset, constraint):

@@ -625,6 +625,7 @@ class NaviPlugin:
         self._wire_diagnostic = None
         self._wire_dwa_origin = None
         self._wire_forward_check = None
+        self._wire_work = None
         self._output_epoch = 0
         self._output_blocked = False
         self._output_stop = None
@@ -3251,6 +3252,114 @@ class NaviPlugin:
                          or region & ((prior.free & ~planes.free) | (prior.confirmed & ~planes.confirmed)
                                       | (planes.ambiguous & ~prior.ambiguous) | (planes.shadow & ~prior.shadow)))
 
+    def _reconcile_target(self, proof, snapshot, now_ms, *, authority=None):
+        """Corroborate this exact stopped sweep with a distinct registered acquisition."""
+        started_at = time.monotonic()
+        authority = authority or proof
+        guard, witness = proof.motion_guard, proof.sweep_evidence
+        objects, depth, odom, receipt = snapshot
+        pair = (depth or {}).get("target_observation")
+        sample, config = paired_inputs(pair, replace(self._config, scan_geometry=proof.geometry), now_ms)
+        source = observation_source(objects)
+        track = self._state.tracker.track
+        revoked = (depth or {}).get("superseded_target_revisions", ())
+        before = proof.input_revision
+        if (sample is None or before is None or not before[2] or witness is None or guard is None
+                or not pair.matches(objects) or not authority.range_revision or authority.range_revision in revoked
+                or pair.revision in revoked or any(t in revoked for t in authority.prior_range_revisions)
+                or proof.source_key != depth.get("source_key") or source is None or authority.target_source is None
+                or source <= max(authority.target_source, before[2][0] or authority.target_source)
+                or not authority.target_receipt_ms <= receipt <= now_ms
+                or pair.capture_ms <= (authority.target_capture_ms or authority.target_ms)
+                or self._state.reacquire_generation is not None or track is None or track.generation != guard.generation
+                or policy_mod.dwa_target_revision(self._state) != (authority.target_revision or proof.target_revision)):
+            return None, "stale_observation"
+        direct = authority.direct_association
+        if not (authority.planning_guard and authority.planning_guard.association) and direct is None:
+            return None, "stale_observation"
+        match = self._dwa_target_match(authority, objects, depth, odom, receipt, proof.geometry,
+                                       authority.front_required, follow_route=direct is None, direct=direct)
+        if match is None or match.point is None or match.generation != guard.generation:
+            return None, "target_missing"
+        if authority.front_required and match.standoff_point is None:
+            return None, "target_range_unavailable"
+        if direct is not None:
+            bearing = math.atan2(-match.point[1], match.point[0]) / config.half_fov_rad
+            if witness.values[0] > config.vx_max * policy_mod._alignment_scale(bearing, config) + 1e-9:
+                return None, "direct_target_cap_unreachable"
+        capture_ms = sample.get("capture_ms")
+        if capture_ms is None:
+            return None, "geometry_mismatch"
+        scan = self._state.active_scan
+        capture = policy_mod.dwa_grid_pose(scan, config.scan_geometry, capture_ms, odom,
+                                           capture=sample.get("obstacle_capture_pose"))
+        try:
+            view = policy_mod.dwa_registration(capture, guard.pose, capture_ms, guard.checked_ms, config.scan_geometry,
+                        (guard.measured, guard.previous, guard.trace.command), reference=policy_mod.dwa_pose_reference(scan, odom))
+        except policy_mod.DwaFrameMismatch:
+            return None, "geometry_mismatch"
+        point = match.standoff_point if match.standoff_point is not None else match.point
+        point = local_path.horizontal_target_in_grid(config.scan_geometry, point[0], -point[1])
+        front = tuple(view.points(point)), view.error(math.hypot(*point))
+        room = motion.minimum_target_distance(guard.trace, front[0]) - front[1] - config.stop_distance_m
+        fronts = self._new_person_fronts(authority, objects, depth, receipt, now_ms, config.scan_geometry,
+                                        paired_successor=True)
+        if room < 0 or self._person_front_too_close(guard.trace, fronts, config.scan_geometry, view, config.stop_distance_m):
+            return None, "target_standoff"
+        if any(item is None for item in fronts):
+            return None, "target_range_unavailable"
+        revision = _motion_inputs(objects, depth, odom)[2]
+        deps = tuple(dict.fromkeys((*proof.prior_range_revisions, *authority.prior_range_revisions,
+                                    authority.range_revision, pair.revision)))
+        age = min(config.depth_age_limit_ms, config.max_obs_age_ms)
+        deadline = min(proof.prior_range_deadline_ms or math.inf, authority.prior_range_deadline_ms or math.inf,
+                       (authority.target_capture_ms or authority.target_ms) + age, pair.capture_ms + age)
+        if now_ms >= deadline:
+            return None, "publish_expired"
+        measured = guard.measured_target
+        if (measured is None or motion.minimum_target_distance(guard.trace, measured[0])-measured[1]
+                > room + config.stop_distance_m):
+            measured = front
+        original_end_at = min(witness.deadline_at, started_at + (deadline-now_ms)/1000)
+        return replace(proof, sweep_evidence=replace(witness, room=min(witness.room, room), deadline_at=original_end_at),
+                       input_revision=(*before[:2], revision), prior_range_revisions=deps,
+                       range_revision=pair.revision, prior_range_deadline_ms=deadline, target_detection=(receipt, revision),
+                       target_source=source, target_receipt_ms=receipt, target_capture_ms=pair.capture_ms,
+                       target_source_ms=capture_ms, motion_guard=replace(guard, measured_target=measured,
+                                                                        deadline_ms=min(guard.deadline_ms, deadline))), None
+
+    def _pair_at_write(self, physical, authority, original, latest, values, now_ms, prediction):
+        """Compare the serialized tuple without predicting or rechecking another trajectory."""
+        pair = latest[1].get("target_observation") if latest[1] else None
+        if (physical is None or authority is None or original is None or pair is None or pair is original
+                or physical.motion_guard is None or physical.sweep_evidence is None or physical.input_revision is None
+                or not physical.motion_guard.trace.stopped or pair.source_key != original.source_key
+                or original.capture_ms is None or pair.capture_ms is None or pair.capture_ms <= original.capture_ms
+                or original.revision in latest[1].get("superseded_target_revisions", ())
+                or isinstance(pair.detections.get("source_stamp_ns"), int) != isinstance(original.detections.get("source_stamp_ns"), int)
+                or observation_source(pair.detections) is None or observation_source(original.detections) is None
+                or observation_source(pair.detections) <= observation_source(original.detections)):
+            return None, "stale_observation"
+        current = _motion_inputs(*latest[:3])
+        if physical.input_revision[2] != current[2]:
+            physical, reason = self._reconcile_target(physical, latest, now_ms, authority=authority)
+            if reason is not None:
+                return None, reason
+        elif pair.revision not in (*physical.prior_range_revisions, physical.range_revision):
+            return None, "stale_observation"
+        interval = None
+        if prediction is not None:
+            if not self._prediction_feedback_current(prediction, latest[2], current[1], now_ms):
+                return None, "no_feedback"
+            interval = prediction.revision[1], current[1]
+        revision, reason = self._sweep_update(physical, latest, values, now_ms, prepared_only=False,
+                                              verified_feedback_interval=interval)
+        if reason is not None:
+            return None, reason
+        dependencies = tuple(dict.fromkeys((*physical.prior_range_revisions, original.revision, pair.revision)))
+        return replace(physical, prior_range_revisions=dependencies,
+                       sweep_evidence=replace(physical.sweep_evidence, checked_revision=revision)), None
+
     def _reconcile_motion_proof(self, proof: _ForwardCheck, snapshot: tuple, values: tuple, *,
                                 now_ms: int, deadline_at: float,
                                 verified_feedback_interval: tuple | None = None) -> tuple[_ForwardCheck | None, str | None]:
@@ -3259,43 +3368,11 @@ class NaviPlugin:
             return None, "publish_expired"
         before = proof.input_revision
         after = _motion_inputs(*snapshot[:3])
-        if (before and before[:2] == after[:2] and before[2] != after[2]
-                and self._wire_dwa_origin is not None and self._wire_dwa_origin.forward_check is not None
-                and self._wire_dwa_origin.forward_check.planning_guard is proof.planning_guard
-                and guard.association is not None and proof.sweep_evidence is not None):
-            objects, depth, odom, receipt = snapshot
-            pair = depth.get("target_observation")
-            sample, config = paired_inputs(pair, replace(self._config, scan_geometry=proof.geometry), now_ms)
-            source = observation_source(objects)
-            if (sample is not None and source is not None and proof.target_source is not None and source > proof.target_source
-                    and proof.target_receipt_ms < receipt <= now_ms):
-                match = self._dwa_target_match(proof, objects, depth, odom, receipt, proof.geometry, proof.front_required,
-                                               follow_route=True)
-                if match is not None and match.point is not None and match.generation == guard.generation:
-                    scan = self._state.active_scan
-                    capture = policy_mod.dwa_grid_pose(scan, config.scan_geometry, pair.capture_ms, odom,
-                                                       capture=sample.get("obstacle_capture_pose"))
-                    try:
-                        view = policy_mod.dwa_registration(capture, guard.pose, pair.capture_ms, guard.checked_ms,
-                            config.scan_geometry, (guard.measured, guard.previous, guard.trace.command),
-                            reference=policy_mod.dwa_pose_reference(scan, odom))
-                    except policy_mod.DwaFrameMismatch:
-                        return None, "geometry_mismatch"
-                    p = match.standoff_point if match.standoff_point is not None else match.point
-                    point = local_path.horizontal_target_in_grid(config.scan_geometry, p[0], -p[1])
-                    front = tuple(view.points(point)), view.error(math.hypot(*point))
-                    room = motion.minimum_target_distance(guard.trace, front[0]) - front[1] - config.stop_distance_m
-                    fronts = self._new_person_fronts(proof, objects, depth, receipt, now_ms, config.scan_geometry)
-                    if room < 0 or self._person_front_too_close(guard.trace, fronts, config.scan_geometry, view,
-                                                               config.stop_distance_m):
-                        return None, "target_standoff"
-                    witness = replace(proof.sweep_evidence, room=min(proof.sweep_evidence.room, room))
-                    deps = tuple(dict.fromkeys((*proof.prior_range_revisions, proof.range_revision)))
-                    proof = replace(proof, sweep_evidence=witness, input_revision=(*before[:2], after[2]),
-                                    range_revision=pair.revision, prior_range_revisions=tuple(t for t in deps if t),
-                                    target_source=source, target_receipt_ms=receipt, target_capture_ms=pair.capture_ms,
-                                    target_source_ms=sample.get("capture_ms"), target_detection=(receipt, after[2]),
-                                    motion_guard=replace(guard, measured_target=front))
+        if before and before[2] != after[2]:
+            proof, reason = self._reconcile_target(proof, snapshot, now_ms)
+            if reason is not None:
+                return None, reason
+            guard = proof.motion_guard
         revision, reason = self._sweep_update(proof, snapshot, values, now_ms, prepared_only=False,
                                              verified_feedback_interval=verified_feedback_interval)
         if reason == "sweep_changed" and proof.sweep_evidence is not None:
@@ -3356,6 +3433,7 @@ class NaviPlugin:
         if time.monotonic() >= deadline_at or int(time.time() * 1000) >= guard.deadline_ms:
             return None, "publish_expired"
         if proof.sweep_evidence is not None:
+            deadline_at = min(deadline_at, proof.sweep_evidence.deadline_at)
             proof = replace(proof, sweep_evidence=replace(proof.sweep_evidence, checked_revision=revision,
                                                          deadline_at=deadline_at))
         return proof, None
@@ -3428,11 +3506,10 @@ class NaviPlugin:
         return current, view, occupied, remembered, goal, goal_error, measured_target, shadow
 
     def _dwa_target_match(self, check, objects, depth, odom, objects_ms, geometry, front_required, *,
-                          follow_route=False):
+                          follow_route=False, direct=None):
         """Compare a confirmed association to the detector frame without consuming it."""
         guard = check.planning_guard
-        association = guard.association
-        reference = guard.association_pose
+        association, reference = direct if direct is not None else (guard.association, guard.association_pose)
         source = observation_source(objects)
         pair = depth.get("target_observation")
         sample, _ = paired_inputs(pair, self._config, depth.get("control_ms"))
@@ -3482,7 +3559,16 @@ class NaviPlugin:
                 return None
             if pose and reference and pose.frame != reference.frame:
                 return None
-            delta = policy_mod.target_body_delta(reference, association.reference_ms, stamp, odom, axes, pose)
+            start = association.reference_ms
+            # A snapshot at the control tick may be expressed in the last
+            # odometry-covered pose. A newer exposure can fall in that tail.
+            timeline = (odom or {}).get("velocity_timeline")
+            if (timeline is not None and reference is not None and reference.stamp_ms <= stamp < start
+                    and start-reference.stamp_ms < self._config.max_feedback_gap_ms):
+                first, last = timeline.at_ns(reference.stamp_ns), timeline.at(stamp)
+                if first is not None and last is not None and first.frame == last.frame:
+                    start = reference.stamp_ms
+            delta = policy_mod.target_body_delta(reference, start, stamp, odom, axes, pose)
             if delta is None:
                 return None
         if front_required and not association.front_required:
@@ -3493,10 +3579,10 @@ class NaviPlugin:
                                  target=check.target, config=config, original_receipt=original_receipt,
                                  allow_missing_surface=follow_route)
 
-    def _new_person_fronts(self, check, objects, depth, objects_ms, now_ms, geometry):
+    def _new_person_fronts(self, check, objects, depth, objects_ms, now_ms, geometry, *, paired_successor=False):
         """Measure new person boxes for spacing, without changing target association or its clock."""
         config = self._config
-        if (check.target != "person" or not check.target_receipt_ms <= objects_ms <= now_ms
+        if ((check.target != "person" and not paired_successor) or not check.target_receipt_ms <= objects_ms <= now_ms
                 or now_ms - objects_ms >= config.max_obs_age_ms):
             return ()
         source = observation_source(objects)
@@ -3508,7 +3594,7 @@ class NaviPlugin:
                      and revision is not None and revision[1] is not pair.revision)
         track = self._state.tracker.track
         floor = track.latest_source if track is not None else None
-        if (not corrected and (objects_ms == check.target_receipt_ms
+        if (not corrected and ((not paired_successor and objects_ms == check.target_receipt_ms)
                 or (check.target_source is not None and (source is None or source <= check.target_source)))):
             return ()
         if floor is not None and (source is None or source < floor):
@@ -3519,9 +3605,11 @@ class NaviPlugin:
         if sample is None or not pair.matches(objects):
             return ()
         for person in target_objects(pair.detections, "person", config):
+            if paired_successor and not person.get("bbox_norm") and not check.front_required:
+                continue
             measurement = policy_mod._target_measurement(person, sample, config, person=True)
             front = measurement.surface
-            if front is not None and measurement.optical_z > measurement.surface_z:
+            if not paired_successor and front is not None and measurement.optical_z > measurement.surface_z:
                 # Compare depths on the optical axis before scaling the physical ray.
                 front = front * (measurement.optical_z / measurement.surface_z)
             fronts.append(front)
@@ -3964,7 +4052,8 @@ class NaviPlugin:
         constraint = check.planning_guard.repair_constraint if recovery_points else None
         if constraint is not None:
             f, r, df, dr, sign = constraint
-            start, end = transform.points(((f, r), (f+df, r+dr)))
+            pivot_transform = transform.at_pivot(geometry.pivot, source_pivot=check.geometry.pivot)
+            start, end = pivot_transform.points(((f, r), (f+df, r+dr)))
             if not dwa.poses_on_route_side(prediction.body_poses, prediction.body_offset, (*start, *(end-start), sign)):
                 return reject("off_route")
         if recovery_points and dwa.recovery_progress(registered_points, prediction, guard.footprint.half_width,
@@ -5577,16 +5666,22 @@ class NaviPlugin:
         if (self._scheduled_command is not proof.work or latest[3] != proof.objects_ms
                 or now_ms >= proof.deadline_ms):
             return False
+        if proof.revision[0] != current[0] or proof.revision[2] != current[2]:
+            return False
+        return self._prediction_feedback_current(proof, latest[2], current[1], now_ms)
+
+    def _prediction_feedback_current(self, proof, odom, feedback, now_ms):
         if proof.motion_bounds is None:
-            return current == proof.revision and self._route_feedback_missing(latest[2], now_ms)
-        if current == proof.revision:
+            return proof.revision[1] == feedback and self._route_feedback_missing(odom, now_ms)
+        if proof.revision[1] == feedback:
             return True
-        if not _continuous_feedback_update(
-                proof.revision, current, self._config.max_feedback_gap_ms, stationary=False):
+        comparable = proof.revision[0], feedback, proof.revision[2]
+        if not _continuous_feedback_update(proof.revision, comparable, self._config.max_feedback_gap_ms,
+                                           stationary=False):
             return False
         low, high = proof.motion_bounds
-        prior = proof.revision[1][5][-1]
-        history = current[1][5]
+        prior = proof.revision[1][-1][-1]
+        history = feedback[-1]
         return all(lo <= v <= hi for _, _, twist in history[history.index(prior) + 1:]
                    for v, lo, hi in zip(twist, low, high))
 
@@ -5697,7 +5792,7 @@ class NaviPlugin:
             return "superseded"
         return self._cached_stopping_reason(self._wire_forward_check, snapshot, now_ms)
 
-    def _cached_stopping_reason(self, proof, snapshot, now_ms):
+    def _cached_stopping_reason(self, proof, snapshot, now_ms, *, paired_successor=False, target_authority=None):
         guard = proof.motion_guard
         objects, depth, odom, receipt = snapshot
         if (guard is None or guard.trace.command != self._wire_twist or not guard.trace.stopped or not depth
@@ -5706,6 +5801,9 @@ class NaviPlugin:
         if (proof.input_revision[0][-1] != self._motion_revision or proof.source_key != depth.get("source_key")
                 or self._state.active_scan.correction_hold_until >= now_ms):
             return "geometry_mismatch"
+        retired = depth.get("superseded_target_revisions", ())
+        if proof.range_revision in retired or any(token in retired for token in proof.prior_range_revisions):
+            return "stale_observation"
         scan = self._freeze_motion_scan()
         sources = policy_mod.dwa_scene_sources(scan, now_ms, odom)
         geometry = proof.geometry
@@ -5725,6 +5823,12 @@ class NaviPlugin:
         result = dwa.check_measured_standoff(guard.trace, result, target, self._config.stop_distance_m)
         if not result.accepted:
             return result.reason
+        if target_authority is not None and target_authority.target != "person":
+            # A matched object can lie above the obstacle grid. Its standoff
+            # still applies to the packet already moving in its own trace frame.
+            _, reason = self._reconcile_target(proof, snapshot, now_ms, authority=target_authority)
+            if reason == "target_standoff":
+                return reason
         if shadow is not None:
             poses = guard.trace.camera_poses if guard.footprint.mode == "camera_approx" else guard.trace.body_poses
             if not policy_mod.dwa_trace_visible(poses, shadow, view):
@@ -5734,16 +5838,20 @@ class NaviPlugin:
             planes = self._prepare_sweep_planes(local_path.DepthProjection.for_observation(depth), geometry)
             if planes is None or self._sweep_coverage_lost(witness, planes):
                 return "coverage_lost"
-        fronts = self._new_person_fronts(proof, objects, depth, receipt, now_ms, geometry)
+        fronts = self._new_person_fronts(proof, objects, depth, receipt, now_ms, geometry,
+                                        paired_successor=paired_successor)
+        if paired_successor and any(front is None for front in fronts):
+            return "target_range_unavailable"
         if any(front is not None for front in fronts):
             pair = depth.get("target_observation")
             sample, config = paired_inputs(pair, replace(self._config, scan_geometry=geometry), now_ms)
             if sample is None:
                 return "target_range_unavailable"
-            capture = policy_mod.dwa_grid_pose(sources, config.scan_geometry, pair.capture_ms, odom,
-                                                capture=sample.get("obstacle_capture_pose"))
+            capture_ms = sample["capture_ms"]
+            capture = policy_mod.dwa_grid_pose(sources, config.scan_geometry, capture_ms, odom,
+                                               capture=sample.get("obstacle_capture_pose"))
             try:
-                front_view = policy_mod.dwa_registration(capture, current, pair.capture_ms, guard.checked_ms,
+                front_view = policy_mod.dwa_registration(capture, current, capture_ms, guard.checked_ms,
                                                          config.scan_geometry, twists,
                                                          reference=policy_mod.dwa_pose_reference(sources, odom))
             except policy_mod.DwaFrameMismatch:
@@ -7204,10 +7312,54 @@ class NaviPlugin:
             message = dict(message, seq=self._next_wire_seq(message["seq"]))
         payload = String()
         owner = self._publication_owner()
-        with self._output_lock.preparing():
-            payload.data = json.dumps(message, ensure_ascii=False)
+        successor = latest = None
+        successor_reason = None
+        try:
+            with self._output_lock.preparing():
+                payload.data = json.dumps(message, ensure_ascii=False)
+                if any(message["values"]):
+                    with self._obs_lock:
+                        if target_generation == self._pair_generation and target_evidence is not self._usable_target_pair():
+                            latest = self._observation_snapshot(with_capture_timing=True)
+                    if latest is not None:
+                        authority = (work.forward_check if prediction is not None else
+                                     origin.forward_check if origin is not None else direct_wire_check)
+                        physical = (prediction.wire_check if prediction is not None else
+                                    origin.forward_check if origin is not None else direct_wire_check)
+                        successor, successor_reason = self._pair_at_write(
+                            physical, authority, target_evidence, latest, tuple(message["values"]), int(time.time()*1000), prediction)
+        except Exception:
+            if owner != self._publication_owner():
+                return self._wire_moving
+            raise
         if owner != self._publication_owner() or message["seq"] <= self._last_wire_seq:
             return self._wire_moving
+        if successor_reason is not None:
+            if (self._wire_moving and successor_reason not in ("stale_observation", "publish_expired")
+                    and self._wire_forward_check is not None):
+                current, hazard = self._prepare_for_owner(
+                    self._cached_stopping_reason, self._wire_forward_check, latest, int(time.time()*1000),
+                    paired_successor=True, target_authority=authority if successor_reason == "target_standoff" else None)
+                if current and hazard is not None:
+                    if hazard in _DISCARD_WITHOUT_STOP:
+                        hazard = "coverage_lost"
+                    self._cancel_scheduled_motion(stop=(int(time.time()*1000), "局部规划：已发运动复检未通过", False),
+                                                  dwa_reason=hazard)
+                elif current and self._wire_work is not None:
+                    incumbent = self._wire_work
+                    if int(time.time()*1000) < incumbent.expires_ms and time.monotonic() < incumbent.expires_at:
+                        self._scheduled_command = incumbent
+            return self._wire_moving
+        if successor is not None:
+            target_evidence = latest[1]["target_observation"]
+            if prediction is not None:
+                prediction = replace(prediction, wire_check=successor, revision=successor.sweep_evidence.checked_revision,
+                                     objects_ms=latest[3])
+            elif origin is not None:
+                origin = replace(origin, forward_check=successor)
+            else:
+                direct_wire_check, direct_proof = successor, successor.input_revision[2]
+                direct_dependencies = tuple(dict.fromkeys((*direct_dependencies, *successor.prior_range_revisions)))
         write_ms, write_tick = int(time.time() * 1000), time.monotonic()
         work = self._scheduled_command
         moving = any(message["values"])
@@ -7243,6 +7395,9 @@ class NaviPlugin:
             range_dependencies = origin.forward_check.prior_range_revisions
         elif moving and work is not None and work.forward_check is not None:
             range_dependencies = tuple(dict.fromkeys((*range_dependencies, *work.forward_check.prior_range_revisions)))
+        if successor is not None:
+            range_dependencies = tuple(dict.fromkeys((*range_dependencies, *successor.prior_range_revisions,
+                                                      target_evidence.revision)))
         camera_write = moving and work is not None and work.camera_arc_end_ms is not None
         try:
             with self._obs_lock if moving else nullcontext():
@@ -7323,6 +7478,12 @@ class NaviPlugin:
                         deadline_at = direct_wire_check.sweep_evidence.deadline_at
                     elif origin and origin.forward_check and origin.forward_check.sweep_evidence:
                         deadline_at = origin.forward_check.sweep_evidence.deadline_at
+                    corroborated = (prediction.wire_check if prediction is not None else origin.forward_check
+                                    if origin is not None else direct_wire_check)
+                    if corroborated is not None and corroborated.prior_range_revisions and corroborated.sweep_evidence:
+                        deadline = min(deadline, corroborated.motion_guard.deadline_ms,
+                                       corroborated.prior_range_deadline_ms or math.inf)
+                        deadline_at = min(deadline_at, corroborated.sweep_evidence.deadline_at)
                     if origin is None and prediction is None:
                         deadline_at = min(deadline_at, direct_packet_end_at)
                         if work is not None:
@@ -7461,6 +7622,7 @@ class NaviPlugin:
                     end = min(work.expires_ms, message["stamp_ms"] + message["ttl_ms"])
                     work.repeat_until = end, min(work.expires_at, write_tick + (end-write_ms)/1000)
         self._wire_moving = moving
+        self._wire_work = work if moving else None
         self._wire_twist = tuple(message["values"][i] for i in (0, 1, 5))
         self._wire_forward_check = (prediction.wire_check if moving and prediction is not None else
                                     origin.forward_check if moving and origin is not None else
@@ -7590,7 +7752,10 @@ class NaviPlugin:
         project_detour = True
         with self._obs_lock:
             objects, objects_ms = self._objects, self._objects_ms
-            pair = self._target_observation
+            pair = self._usable_target_pair()
+            fix = track.measured_point if track is not None else None
+            if fix is not None and fix.revision in self._superseded_pair_revisions:
+                fix = None
             image_age = int(time.time() * 1000) - self._image_ms
             jpeg = (self._image_jpeg if self._image_ms and 0 <= image_age <= self._config.max_obs_age_ms
                     else None)
@@ -7623,7 +7788,6 @@ class NaviPlugin:
         person_box = person_range = None
         box_last_seen = False
         if person and track.front_box:
-            fix = track.measured_point
             now_ms = int(time.time() * 1000)
             current_box = (track.observed and track.since_obs_s * 1000 < self._config.max_obs_age_ms
                            and 0 <= now_ms - objects_ms < self._config.max_obs_age_ms

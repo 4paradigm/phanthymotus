@@ -927,3 +927,93 @@ def test_unproject_pixel_uses_resized_pixel_centres_on_both_axes():
     # Destination (200,150) covers source pixel centre (400.5,300.5).
     assert D.unproject_pixel(200, 150, 2., fx=fx, fy=fy, cx=cx, cy=cy) == pytest.approx(
         (.465, 166 / 450, 2.))
+
+
+@pytest.mark.parametrize(("near_columns", "pixel", "z"), [
+    (0, (2, 2), 4.4), (1, (2, 2), 4.4), (2, (1, 2), .4), (4, (2, 2), .4),
+])
+def test_target_projection_uses_the_selected_pixels_measured_depth(near_columns, pixel, z):
+    from plugins.navi import local_path, policy
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = HorizontalIntrinsics(4, 3., 1.5)
+    geometry = local_path.camera_square(camera, (4, 3., 1.5), .2)
+    config = policy.Config(depth_intrinsics=camera, local_geometry=geometry, detector_size=(4, 4))
+    box = (0., 0., 1., 1.)
+    obj = {"name": "chair", "position": (0., 0.), "bbox_norm": box}
+    image = np.full((4, 4), 4.4, dtype=np.float32)
+    image[:, :near_columns] = .4
+    sample, _ = D.target_samples(image, box, (2., 2.), local_path.target_projection(geometry, camera, image.shape))
+    assert sample[:2] == pixel
+    assert sample[2] == pytest.approx(float(image[pixel[1], pixel[0]]))
+    measured = policy._target_measurement(obj, {"map": image}, config)
+    assert measured.optical_z == pytest.approx(z)
+    assert measured.point == pytest.approx((z, -(pixel[0]-1.5)*z/3))
+
+
+@pytest.mark.parametrize(("yaw", "column", "in_corridor"), [
+    (0., 337, True), (20., 452, True), (-20., 222, True), (0., 452, False),
+])
+def test_mounted_corridor_measures_the_low_obstacle_in_the_drive_frame(yaw, column, in_corridor):
+    from plugins.navi import local_path, policy
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    cam, vert = HorizontalIntrinsics(640, 315., 337.), (480, 420., 243.2)
+    base = local_path.camera_square(cam, vert, .20, half_length=.275)
+    c, s = np.cos(np.deg2rad(yaw)), np.sin(np.deg2rad(yaw))
+    rotation = np.array(((c, -s, 0, 0), (s, c, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1)))
+    geo = base.mounted(rotation @ base.base_from_optical)
+    config = policy.Config(scan_geometry=geo, local_geometry=geo, depth_intrinsics=cam, half_width_m=.20)
+    image = _floor_scene()
+    patch = np.s_[388:402, column-4:column+5]
+    image[patch] *= (.42-.08)/.42
+    surface = D.classify_surface(image, cam, vert, geometry=geo)
+    observation = dict(map=image, ground=surface.ground, surface_evidence=surface, frame_id=1000, control_ms=1000)
+    grid = local_path.project_observation(observation, geo)
+    hits = grid[1] & (local_path.FORWARD < 2.) & (np.abs(local_path.RIGHT) <= policy._keepout_m(config))
+    assert surface.obstacle[patch].sum() == 108 and bool(hits.any()) == in_corridor
+    ahead, coverage = policy._clearance(observation, config)
+    plane = geo.base_from_optical[0, 2] * ahead + geo.base_from_optical[0, 3]
+    assert coverage > .8
+    if in_corridor:
+        assert plane == pytest.approx(local_path.FORWARD[hits].min(), abs=local_path.RESOLUTION)
+        cap = policy.straight_handoff_speed(observation, config, 3., (0.,)*3, (0.,)*3)
+        hold = (config.watchdog_ms + 50 + config.depth_age_limit_ms) / 1000
+        # The two range planes share the lens origin. The stopped travel
+        # between them is measured along the native drive direction.
+        stop_plane = config.obstacle_stop_m * geo.base_from_optical[0, 2] + geo.base_from_optical[0, 3]
+        assert cap*hold + cap**2/(2*config.motion_braking[0]) <= plane - stop_plane + 1e-9
+        assert cap < .5
+    else:
+        assert plane > 3.
+
+
+def test_rolled_camera_queries_the_shifted_drive_corridor_and_boundaries():
+    from types import SimpleNamespace
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    cam = HorizontalIntrinsics(64, 48., 31.5)
+    base = local_path.camera_square(cam, (48, 48., 23.5), .2)
+    # Optical down now points to chassis right. The lens is 0.10 m left
+    # and 0.25 m forward of the grid origin. Column no longer selects side.
+    mount = np.array(((0., 0., 1., .25), (0., -1., 0., .10), (1., 0., 0., .4), (0., 0., 0., 1.)))
+    geometry = base.mounted(mount)
+    image = np.full((48, 64), np.nan)
+    ground, occupied = np.zeros_like(image, dtype=bool), np.zeros_like(image, dtype=bool)
+    image[38:41, :] = 1.2
+    occupied[38:41, :] = True
+    evidence = SimpleNamespace(ground=ground, obstacle=occupied)
+
+    def corridor(side):
+        return D.corridor(image, half_width_m=.08, half_fov_rad=.6, reference_m=1.2, lateral_offset_m=side,
+                          intrinsics=cam, ground=ground, evidence=evidence, geometry=geometry)
+    assert corridor(.29)[0] == pytest.approx(1.2)
+    assert corridor(-.29)[0] is None and corridor(4.)[1] == 0.
+    image[:] = 2.
+    ground[:], occupied[:] = False, False
+    assert corridor(.29) == (None, 0.)
+    ground[29:31, :] = True
+    assert corridor(.29)[0] is None, "one supported floor strip cannot certify the full width"
+    ground[:] = True
+    assert corridor(.29)[0] == pytest.approx(2.) and corridor(.29)[1] > .95

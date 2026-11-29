@@ -385,13 +385,19 @@ def observe(frame, geometry, right, forward, resolution, ground, *, max_hit_dept
                              check_free_space=check_free_space)
 
 
+def optical_points_in_grid(geometry, x, y, z):
+    """Native forward/right coordinates of optical right/down/forward samples."""
+    transform = geometry.base_from_optical
+    forward = x * transform[0, 0] + y * transform[0, 1] + z * transform[0, 2] + transform[0, 3]
+    left = x * transform[1, 0] + y * transform[1, 1] + z * transform[1, 2] + transform[1, 3]
+    return forward, -left
+
+
 def _project_observed(geometry, right, forward, resolution, x, y, z, hits, *,
                       check_free_space, floor_samples):
-    transform = geometry.base_from_optical
-    body_f = x * transform[0, 0] + y * transform[0, 1] + z * transform[0, 2] + transform[0, 3]
-    body_l = x * transform[1, 0] + y * transform[1, 1] + z * transform[1, 2] + transform[1, 3]
+    body_f, body_r = optical_points_in_grid(geometry, x, y, z)
     row = np.rint((body_f - forward[0, 0]) / resolution).astype(int)
-    col = np.rint((-body_l - right[0, 0]) / resolution).astype(int)
+    col = np.rint((body_r - right[0, 0]) / resolution).astype(int)
     inside = (row >= 0) & (row < right.shape[0]) & (col >= 0) & (col < right.shape[1])
     cells = row[inside] * right.shape[1] + col[inside]
     occupied = np.zeros(right.shape, bool)
@@ -1118,10 +1124,11 @@ class GridTransform:
     def error(self, radius):
         return self.shift_error + radius * min(2., self.turn_error)
 
-    def at_pivot(self, pivot):
+    def at_pivot(self, pivot, *, source_pivot=None):
         """Register pivot-relative displacements using this grid's measured motion."""
-        forward, right = self.points(pivot) - pivot
-        return replace(self, forward=forward, right=right, shift_error=self.error(math.hypot(*pivot)))
+        source = pivot if source_pivot is None else source_pivot
+        forward, right = self.points(source) - pivot
+        return replace(self, forward=forward, right=right, shift_error=self.error(math.hypot(*source)))
 
     def squares(self, cells):
         cells = occupied_squares(cells)

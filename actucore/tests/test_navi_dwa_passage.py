@@ -532,3 +532,36 @@ def test_generated_exit_includes_the_connected_far_jamb(slope):
     for station, clear in ((.95,False),(1.20,True)):
         registered = np.asarray(route.exit_face)-(station,0.)
         assert bool(local_path.rear_past_face(registered,.20,.20,.15)) == clear
+
+
+@pytest.mark.parametrize("yaw", [-45., 0., 45.])
+@pytest.mark.parametrize(("camera", "rotation_center"), [(True, None), (False, None), (False, (.15, -.09))])
+def test_world_detour_side_at_a_stationary_drive_pivot(yaw, camera, rotation_center):
+    from types import SimpleNamespace
+    from plugins.navi import dwa, motion
+    from plugins.navi.camera import HorizontalIntrinsics
+    from plugins.navi.odom import PlanarPose
+
+    geometry = local_path.camera_square(HorizontalIntrinsics(640, 420., 319.5), (480, 420., 239.5),
+                                        .20, half_length=.275, at_front=camera, rotation_center=rotation_center)
+    # Survey the grid origin while the physical pivot remains stationary in the world.
+    pivot_f, pivot_r = geometry.pivot
+    def grid_origin(stamp, angle):
+        c, s = np.cos(angle), np.sin(angle)
+        return PlanarPose(stamp, ("odom",), -c*pivot_f-s*pivot_r, -s*pivot_f+c*pivot_r, angle)
+    initial, current = grid_origin(1000, 0.), grid_origin(1300, np.deg2rad(yaw))
+    state = policy.State(target="chair", goal_anchor=policy.DetourGoal(3., -pivot_r, generation=7))
+    anchor = state.goal_anchor
+    acceptance = SimpleNamespace(locks_detour=True, motion_guard=SimpleNamespace(pose=initial, checked_ms=1000, generation=7),
+                                 route_points=((0., 0.), (.35, .2), (.8, .4)), passage_exit=None)
+    policy.install_route_commitment(state, acceptance, ("wire", 1), geometry)
+    commitment = state.route_commitment
+    transform = policy.dwa_registration(initial, current, 1000, 1300, geometry, ((0., 0., 0.),))
+    constraint = commitment.constraint(transform)
+    assert local_path.route_side_offset(0., 0., constraint) == pytest.approx(0., abs=1e-10)
+    assert commitment.anchor is anchor and commitment.generation == 7 and commitment.side == 1.
+    for speed, allowed in ((.2, False), (-.2, True)):
+        trace = motion.predict_motion((0.,)*3, (0.,)*3, (0., speed, 0.), hold_s=.8, latency_s=0.,
+                                      acceleration=(.5, .5, 1.), braking=(.5, .5, 1.), geometry=geometry,
+                                      mode="camera_approx" if camera else "body")
+        assert dwa.poses_on_route_side(trace.body_poses, trace.body_offset, constraint) == allowed
