@@ -306,12 +306,14 @@ class _TargetCaptureDependency:
     mount_revision: tuple | None
     validated: bool | None
     ground_revision: tuple | None
+    detector_ns: int | None
 
     @classmethod
-    def from_sample(cls, sample):
+    def from_sample(cls, sample, detector_ns=None):
         return cls(sample["source_stamp_ns"], bool(sample.get("body_mount_required")),
                    sample.get("obstacle_capture_pose"), local_path.array_revision(sample.get("body_from_optical")),
-                   sample.get("mount_accuracy_validated"), local_path.array_revision(sample.get("ground")))
+                   sample.get("mount_accuracy_validated"), local_path.array_revision(sample.get("ground")),
+                   detector_ns)
 
 
 class _OutputLock:
@@ -472,6 +474,20 @@ class _ScheduledCommand:
     checking_new_target: bool = False
     retry_after_rejection: bool = False
     predicted_depth_ms: int | None = None
+    pending_pair: _PendingPair | None = None
+
+
+@dataclass(frozen=True)
+class _PendingPair:
+    source_ns: int
+    original: TargetObservation
+    physical: _ForwardCheck
+    authority: _ForwardCheck
+    values: tuple
+    candidate: _ScheduledCommand | None
+    observation_ms: int
+    deadline_ms: int
+    deadline_at: float
 
 
 @dataclass(frozen=True)
@@ -2125,7 +2141,7 @@ class NaviPlugin:
         """Publish under the observation lock; outstanding proofs hold only the small revision token."""
         self._target_observation = pair
         if pair.capture_ms is not None:
-            capture = _TargetCaptureDependency.from_sample(pair.depth)
+            capture = _TargetCaptureDependency.from_sample(pair.depth, pair.detections.get("source_stamp_ns"))
             if self._target_capture_changed(capture):
                 self._superseded_pair_revisions.add(pair.revision)
             else:
@@ -3252,6 +3268,23 @@ class NaviPlugin:
                          or region & ((prior.free & ~planes.free) | (prior.confirmed & ~planes.confirmed)
                                       | (planes.ambiguous & ~prior.ambiguous) | (planes.shadow & ~prior.shadow)))
 
+    def _target_capture_follows(self, pair, previous_ms, previous_revision):
+        if pair.capture_ms is None or previous_ms is None:
+            return False
+        if pair.capture_ms != previous_ms:
+            return pair.capture_ms > previous_ms
+        # Integer milliseconds bound age. Only independently timed, registered
+        # exposures can establish a strict acquisition order within one bin.
+        if type(previous_revision) is not type(pair.revision):
+            return False
+        with self._obs_lock:
+            old = self._target_capture_dependencies.get(previous_revision)
+            new = self._target_capture_dependencies.get(pair.revision)
+        return (old is not None and new is not None and type(old.detector_ns) is int and type(new.detector_ns) is int
+                and 0 < old.detector_ns < new.detector_ns and 0 < old.stamp_ns < new.stamp_ns
+                and old.pose is not None and new.pose is not None and old.pose.frame == new.pose.frame
+                and old.pose.stamp_ns == old.stamp_ns and new.pose.stamp_ns == new.stamp_ns)
+
     def _reconcile_target(self, proof, snapshot, now_ms, *, authority=None):
         """Corroborate this exact stopped sweep with a distinct registered acquisition."""
         started_at = time.monotonic()
@@ -3270,7 +3303,8 @@ class NaviPlugin:
                 or proof.source_key != depth.get("source_key") or source is None or authority.target_source is None
                 or source <= max(authority.target_source, before[2][0] or authority.target_source)
                 or not authority.target_receipt_ms <= receipt <= now_ms
-                or pair.capture_ms <= (authority.target_capture_ms or authority.target_ms)
+                or not self._target_capture_follows(pair, authority.target_capture_ms or authority.target_ms,
+                                                    authority.range_revision)
                 or self._state.reacquire_generation is not None or track is None or track.generation != guard.generation
                 or policy_mod.dwa_target_revision(self._state) != (authority.target_revision or proof.target_revision)):
             return None, "stale_observation"
@@ -3334,7 +3368,7 @@ class NaviPlugin:
         if (physical is None or authority is None or original is None or pair is None or pair is original
                 or physical.motion_guard is None or physical.sweep_evidence is None or physical.input_revision is None
                 or not physical.motion_guard.trace.stopped or pair.source_key != original.source_key
-                or original.capture_ms is None or pair.capture_ms is None or pair.capture_ms <= original.capture_ms
+                or not self._target_capture_follows(pair, original.capture_ms, original.revision)
                 or original.revision in latest[1].get("superseded_target_revisions", ())
                 or isinstance(pair.detections.get("source_stamp_ns"), int) != isinstance(original.detections.get("source_stamp_ns"), int)
                 or observation_source(pair.detections) is None or observation_source(original.detections) is None
@@ -5784,6 +5818,33 @@ class NaviPlugin:
             decision.reason = "目标暂不可用，沿当前路线续发"
         return True
 
+    def _eligible_wire_work(self):
+        """Recover scheduling authority from the packet that actually reached the wire."""
+        work, proof = self._wire_work, self._wire_forward_check
+        track = self._state.tracker.track
+        if (not self._wire_moving or work is None or not work.sent or proof is None or proof.motion_guard is None
+                or proof.source_key is None or proof.range_revision is None
+                or proof.sweep_evidence is None or track is None or self._state.reacquire_generation is not None
+                or proof.motion_guard.generation != track.generation or proof.target != self._state.target
+                or proof.motion_guard.trace.command != self._wire_twist or not proof.motion_guard.trace.stopped):
+            return None
+        identity = self._wire_dwa_origin or self._wire_diagnostic
+        if identity is not None and (identity.epoch != self._output_epoch or identity.state_id != id(self._state)
+                                     or identity.action_id != self._acp_action_id):
+            return None
+        with self._obs_lock:
+            if (proof.source_key != self._pair_source or proof.input_revision[0][-1] != self._motion_revision
+                    or proof.range_revision in self._superseded_pair_revisions
+                    or any(token in self._superseded_pair_revisions for token in proof.prior_range_revisions)):
+                return None
+        deadline, deadline_at = work.repeat_until or (work.expires_ms, work.expires_at)
+        end = min(deadline, work.expires_ms, work.message["stamp_ms"] + work.message["ttl_ms"],
+                  proof.motion_guard.deadline_ms, proof.prior_range_deadline_ms or math.inf)
+        end_at = min(deadline_at, work.expires_at, proof.sweep_evidence.deadline_at)
+        if not work.message["stamp_ms"] <= int(time.time()*1000) < end or time.monotonic() >= end_at:
+            return None
+        return work
+
     def _wire_sweep_reason(self, work, snapshot, now_ms):
         """Inspect the complete stopped trajectory of the last successful wire write."""
         origin = self._wire_dwa_origin
@@ -5791,6 +5852,79 @@ class NaviPlugin:
                 or origin is not None and not self._continuing_dwa_output(origin)):
             return "superseded"
         return self._cached_stopping_reason(self._wire_forward_check, snapshot, now_ms)
+
+    def _keep_wire_after_pair_veto(self, latest, reason, authority):
+        """Check only the successful packet after its replacement lost authority."""
+        incumbent = self._eligible_wire_work()
+        if incumbent is None:
+            if self._scheduled_command is not self._wire_work:
+                self._scheduled_command = None
+            return None
+        current, hazard = self._prepare_for_owner(
+            self._cached_stopping_reason, self._wire_forward_check, latest, int(time.time()*1000),
+            paired_successor=True, target_authority=authority if reason in ("target_standoff", "stale_observation") else None)
+        if not current:
+            return None
+        if hazard is not None:
+            if hazard in _DISCARD_WITHOUT_STOP:
+                hazard = "coverage_lost"
+            self._cancel_scheduled_motion(stop=(int(time.time()*1000), "局部规划：已发运动复检未通过", False),
+                                          dwa_reason=hazard)
+            return None
+        self._scheduled_command = self._eligible_wire_work()
+        return self._scheduled_command
+
+    def _dispatch_pending_pair(self, incumbent, now_ms):
+        pending = incumbent.pending_pair
+        snapshot = self._observation_snapshot(with_capture_timing=True)
+        pair = (snapshot[1] or {}).get("target_observation")
+        source = (snapshot[0] or {}).get("source_stamp_ns")
+        incumbent.pending_pair = None
+        if self._eligible_wire_work() is not incumbent:
+            self._scheduled_command = None
+            return
+        proof, reason = None, "stale_observation"
+        within = now_ms < pending.deadline_ms and time.monotonic() < pending.deadline_at
+        if within and pair is not None and source == pending.source_ns:
+            current, result = self._prepare_for_owner(
+                self._pair_at_write, pending.physical, pending.authority, pending.original, snapshot,
+                pending.values, now_ms, None)
+            if not current:
+                return
+            proof, reason = result
+        candidate = pending.candidate
+        if (proof is not None and candidate is not None and self._eligible_wire_work() is incumbent
+                and int(time.time()*1000) < pending.deadline_ms and time.monotonic() < pending.deadline_at):
+            # Only a completed acquisition can put this proposal back through
+            # normal dispatch. Keep the original packet and work deadlines.
+            if candidate.dwa_origin is not None:
+                candidate.forward_check = proof
+                candidate.dwa_origin = replace(candidate.dwa_origin, forward_check=proof)
+            elif candidate.forward_check is not None:
+                candidate.forward_check = replace(candidate.forward_check, direct_sweep=proof,
+                    prior_range_revisions=proof.prior_range_revisions, prior_range_deadline_ms=proof.prior_range_deadline_ms)
+            remaining = min(candidate.expires_ms - now_ms, pending.deadline_ms - now_ms,
+                            int(1000 * (min(candidate.expires_at, pending.deadline_at) - time.monotonic())))
+            if remaining > 0:
+                previous_seq = self._last_wire_seq
+                self._scheduled_command = candidate
+                candidate.previous_route, candidate.pending_pair = incumbent, pending
+                try:
+                    packet = dict(candidate.message, values=list(pending.values), obs_stamp_ms=pending.observation_ms)
+                    self._send_scheduled(packet, now_ms, remaining, dwa_origin=candidate.dwa_origin,
+                                         diagnostic=candidate.diagnostic)
+                finally:
+                    candidate.previous_route = candidate.pending_pair = None
+                    if self._wire_work is candidate and self._last_wire_seq != previous_seq:
+                        candidate.sent = True
+                    elif self._scheduled_command is candidate:
+                        self._scheduled_command = self._eligible_wire_work()
+            return
+        kept = self._keep_wire_after_pair_veto(snapshot, reason, pending.authority)
+        if kept is incumbent and pair is None:
+            # A superseded or expired proposal cannot return. Its incumbent
+            # still needs the next obstacle exposure within its own wire lease.
+            incumbent.pending_pair = pending if within and source == pending.source_ns else replace(pending, candidate=None)
 
     def _cached_stopping_reason(self, proof, snapshot, now_ms, *, paired_successor=False, target_authority=None):
         guard = proof.motion_guard
@@ -6661,6 +6795,10 @@ class NaviPlugin:
         with self._output_lock:
             active = self._scheduled_command
             now_ms = int(time.time() * 1000)
+            if active is not None and active.pending_pair is not None:
+                if active is self._wire_work:
+                    self._dispatch_pending_pair(active, now_ms)
+                return
             too_close = False
             if active is not None and active.sent and self._wire_moving and active.forward_check is not None:
                 current, too_close = self._prepare_for_owner(
@@ -7310,6 +7448,11 @@ class NaviPlugin:
             # Direct plans and their timer-dispatched stop retries share this
             # sequence. Resolve plan-sequence-specific proof before renumbering.
             message = dict(message, seq=self._next_wire_seq(message["seq"]))
+        deferred = work.pending_pair if work is not None and work is not self._wire_work else None
+        if deferred is not None and any(message["values"]):
+            end = min(message["stamp_ms"] + message["ttl_ms"], deferred.deadline_ms)
+            message = dict(message, ttl_ms=end - message["stamp_ms"],
+                           obs_stamp_ms=min(message["obs_stamp_ms"], deferred.observation_ms))
         payload = String()
         owner = self._publication_owner()
         successor = latest = None
@@ -7335,20 +7478,16 @@ class NaviPlugin:
         if owner != self._publication_owner() or message["seq"] <= self._last_wire_seq:
             return self._wire_moving
         if successor_reason is not None:
-            if (self._wire_moving and successor_reason not in ("stale_observation", "publish_expired")
-                    and self._wire_forward_check is not None):
-                current, hazard = self._prepare_for_owner(
-                    self._cached_stopping_reason, self._wire_forward_check, latest, int(time.time()*1000),
-                    paired_successor=True, target_authority=authority if successor_reason == "target_standoff" else None)
-                if current and hazard is not None:
-                    if hazard in _DISCARD_WITHOUT_STOP:
-                        hazard = "coverage_lost"
-                    self._cancel_scheduled_motion(stop=(int(time.time()*1000), "局部规划：已发运动复检未通过", False),
-                                                  dwa_reason=hazard)
-                elif current and self._wire_work is not None:
-                    incumbent = self._wire_work
-                    if int(time.time()*1000) < incumbent.expires_ms and time.monotonic() < incumbent.expires_at:
-                        self._scheduled_command = incumbent
+            incumbent = self._keep_wire_after_pair_veto(latest, successor_reason, authority)
+            source = (latest[0] or {}).get("source_stamp_ns")
+            if (incumbent is not None and (latest[1] or {}).get("target_observation") is None
+                    and type(source) is int and target_evidence is not None and physical is not None and authority is not None
+                    and physical.sweep_evidence is not None and physical.motion_guard is not None):
+                candidate = work if work is not None and work is not incumbent and not work.sent and prediction is None else None
+                incumbent.pending_pair = _PendingPair(
+                    source, target_evidence, physical, authority, tuple(message["values"]), candidate, message["obs_stamp_ms"],
+                    min(message["stamp_ms"] + message["ttl_ms"], physical.motion_guard.deadline_ms),
+                    min(direct_packet_end_at, physical.sweep_evidence.deadline_at))
             return self._wire_moving
         if successor is not None:
             target_evidence = latest[1]["target_observation"]
@@ -7500,6 +7639,9 @@ class NaviPlugin:
                     if camera_write:
                         deadline = min(deadline, work.camera_arc_end_ms)
                     write_ms, write_tick = int(time.time() * 1000), time.monotonic()
+                    if deferred is not None and (self._eligible_wire_work() is not work.previous_route
+                            or write_ms >= deferred.deadline_ms or write_tick >= deferred.deadline_at):
+                        return self._wire_moving
                     if not message["stamp_ms"] <= write_ms < deadline or write_tick >= deadline_at:
                         if origin is not None:
                             self._veto_dwa(origin, "publish_expired")

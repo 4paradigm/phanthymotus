@@ -1423,3 +1423,169 @@ def test_registered_exposures_during_serialization_reach_the_actual_sink(tmp_pat
         fields = ("values", "seq", "stamp_ms", "obs_stamp_ms", "ttl_ms", "write_ms", "route_id")
         assert [[r[k] for k in fields] for r in concurrent] == [[r[k] for k in fields] for r in ordered]
         assert all(row["guard"]["stopped"] and row["guard"]["remaining_ms"] > 0 for row in concurrent)
+
+@pytest.mark.parametrize(("phase", "delta_ns", "scene"), [
+    ("complete", 1_000_000, "candidate-only"), ("pending", 1_000_000, "candidate-only"),
+    ("complete", 500_000, "candidate-only"), ("complete", 500_000, "clear"),
+    ("pending", 1_000_000, "clear"), ("complete", 500_000, "blocked"),
+    ("pending", 1_000_000, "blocked"), ("pending", 1_000_000, "person"),
+    ("pending", 1_000_000, "retired"), ("pending", 1_000_000, "generation"),
+    ("pending", 1_000_000, "wall-expired"), ("pending", 1_000_000, "mono-expired"),
+    ("pending", 1_000_000, "second-retired"), ("pending", 1_000_000, "second-rebind"),
+    ("pending", 1_000_000, "second-wall"), ("pending", 1_000_000, "second-monotonic"),
+    ("pending", 1_000_000, "later-source"), ("pending", 1_000_000, "short-candidate"),
+])
+def test_incomplete_or_same_millisecond_handoff_keeps_wire_ownership(tmp_path, monkeypatch, phase, delta_ns, scene):
+    import json
+    import zlib
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from plugins.navi import motion, plugin
+    from tools import replay_local_path as timeline
+
+    invalid = scene in ("retired", "generation", "wall-expired", "mono-expired")
+    late = scene in ("later-source", "short-candidate")
+    setup, schedule = _recorded_navigation(tmp_path)
+    sources = timeline.read_sources(tmp_path)
+    schedule = [event for event in schedule if event["at_ns"] < (805_000_000 if invalid else 806_000_000)]
+    if late:
+        schedule.append(dict(at_ns=807_000_000, stream="publisher"))
+    ns = 800_000_000 + delta_ns
+    feedback = json.loads(sources["odom", 1].raw)["data"]
+    feedback["stamp_ms"] = 801
+    objects = json.loads(sources["objects", 1].raw)["data"]
+    objects.update(source_stamp_ns=ns, timestamp=ns/1e9)
+    pixels = np.frombuffer(zlib.decompress(sources["depth", 1].image), dtype="<u2").reshape(480, 640).copy()
+    if scene in ("candidate-only", "blocked") or late:
+        pixels[220:370, 302:338] = 950 if scene == "candidate-only" else 100
+    elif scene == "person":
+        pixels[65:145, 370:415] = 730
+        objects["objects"].append(dict(name="person", confidence=.99, position=[.23, -.56], bbox=[370, 65, 415, 145]))
+    image = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=ns),
+                                                   frame_id="front_optical"), data=zlib.compress(pixels.tobytes()))
+    dumps, publish, dispatch = json.dumps, plugin.NaviPlugin._publish_checked_command, plugin.NaviPlugin._dispatch_command
+    evaluate = motion.evaluate_motion
+    owners, traces, attempts, snapshots, faults, waiting = [], [], [], [], [], []
+
+    def count_dispatch(card):
+        first = len(traces)
+        result = dispatch(card)
+        attempts.append((int(plugin.time.time()*1000), len(traces)-first))
+        if waiting and attempts[-1][0] == 805:
+            card._on_depth_map(waiting.pop())
+        return result
+
+    def count_motion(trace, **kw):
+        result = evaluate(trace, **kw)
+        traces.append((int(plugin.time.time()*1000), trace, result.reason))
+        return result
+
+    def inject(card, message, *args, **kwargs):
+        if owners and scene.startswith("second-") and any(message["values"]) and int(plugin.time.time()*1000) == 805:
+            proof = card._wire_forward_check
+            def at_write(payload, *pos, **kw):
+                value = dumps(payload, *pos, **kw)
+                if faults or not isinstance(payload, dict) or payload.get("schema") != "motus.control/1":
+                    return value
+                faults.append(scene)
+                if scene == "second-retired":
+                    card._superseded_pair_revisions.add(proof.range_revision)
+                elif scene == "second-rebind":
+                    card._reset_pair_source(card._pair_source[1:])
+                elif scene == "second-wall":
+                    clock.setattr(plugin.time, "time", lambda: proof.motion_guard.deadline_ms / 1000)
+                else:
+                    clock.setattr(plugin.time, "monotonic", lambda: proof.sweep_evidence.deadline_at)
+                return value
+            with monkeypatch.context() as clock, patch.object(json, "dumps", at_write):
+                return publish(card, message, *args, **kwargs)
+        if owners or not any(message["values"]) or card._depth_source_ns != 800_000_000:
+            return publish(card, message, *args, **kwargs)
+        incumbent, proof, challenger = card._wire_work, card._wire_forward_check, card._scheduled_command
+        assert incumbent.sent and not challenger.sent and incumbent is not challenger
+        assert proof.motion_guard.trace.command == (.35, 0., 0.) and message["values"][0] == .7
+        lease = incumbent.expires_ms, incumbent.expires_at, incumbent.repeat_until, proof.motion_guard.deadline_ms
+        original = card._usable_target_pair()
+        generation = card._pair_generation
+        inserted = []
+        def encode(payload, *pos, **kw):
+            value = dumps(payload, *pos, **kw)
+            if inserted or not isinstance(payload, dict) or payload.get("schema") != "motus.control/1":
+                return value
+            inserted.append(True)
+            card._on_string("odom", SimpleNamespace(data=dumps(feedback)))
+            if phase == "complete":
+                card._on_depth_map(image)
+            card._on_string("objects", SimpleNamespace(data=dumps(objects)))
+            if phase == "pending":
+                assert card._usable_target_pair() is None
+            if scene == "retired":
+                card._superseded_pair_revisions.add(proof.range_revision)
+            elif scene == "generation":
+                card._state.tracker.track.generation += 1
+            elif scene == "wall-expired":
+                clock.setattr(plugin.time, "time", lambda: proof.motion_guard.deadline_ms / 1000)
+            elif scene == "mono-expired":
+                clock.setattr(plugin.time, "monotonic", lambda: proof.sweep_evidence.deadline_at)
+            return value
+        with monkeypatch.context() as clock, patch.object(json, "dumps", encode):
+            if scene == "short-candidate":
+                message = dict(message, ttl_ms=1)
+            result = publish(card, message, *args, **kwargs)
+            owners.append((card._scheduled_command is incumbent, card._scheduled_command is challenger))
+        assert inserted == [True]
+        assert (incumbent.expires_ms, incumbent.expires_at, incumbent.repeat_until, proof.motion_guard.deadline_ms) == lease
+        if late:
+            if scene == "later-source":
+                card._on_string("odom", SimpleNamespace(data=dumps(dict(feedback, stamp_ms=802))))
+                card._on_string("objects", SimpleNamespace(data=dumps(dict(objects, source_stamp_ns=ns+10**6,
+                                                                            timestamp=(ns+10**6)/1e9))))
+                image.header.stamp.nanosec += 10**6
+            waiting.append(image)
+            snapshots.append((proof.motion_guard.trace, card._last_wire_seq))
+            return result
+        if phase == "pending":
+            card._on_depth_map(image)
+        pair = card._usable_target_pair()
+        assert pair.depth["source_stamp_ns"] == pair.detections["source_stamp_ns"] == pair.depth["obstacle_capture_pose"].stamp_ns == ns
+        assert pair.capture_ms == ns//10**6 and original.capture_ms == 800 and generation == card._pair_generation
+        snapshots.append((proof.motion_guard.trace, card._last_wire_seq))
+        return result
+
+    monkeypatch.setattr(motion, "evaluate_motion", count_motion)
+    monkeypatch.setattr(plugin.NaviPlugin, "_dispatch_command", count_dispatch)
+    monkeypatch.setattr(plugin.NaviPlugin, "_publish_checked_command", inject)
+    writes = timeline.simulate(sources, schedule, setup)["writes"]
+    assert owners and len(snapshots) == 1 and max(n for _, n in attempts) <= 2
+    assert writes[0]["values"] == [.35, 0., 0., 0., 0., 0.] and writes[0]["stamp_ms"] == 703
+    assert writes[0]["ttl_ms"] == 297 and writes[0]["obs_stamp_ms"] == 700
+    for row in writes:
+        if any(row["values"]):
+            assert row["guard"]["stopped"] and row["guard"]["trace_command"] == tuple(row["values"][i] for i in (0, 1, 5))
+    if late:
+        assert owners == [(True, False)] and not waiting
+        assert [(r["write_ms"], r["reason"]) for r in writes[1:]] == [(807, "footprint_collision")]
+    elif scene.startswith("second-"):
+        assert faults == [scene] and len(writes) == 1
+    elif invalid:
+        assert owners == [(False, False)] and len(writes) == 1
+    elif phase == "pending" or scene == "candidate-only":
+        assert owners == [(True, False)]
+        if scene == "candidate-only":
+            assert len(writes) == 1
+        elif scene == "clear":
+            assert [r["write_ms"] for r in writes if any(r["values"])] == [703, 805]
+            assert writes[1]["values"] == [.7, 0., 0., 0., 0., 0.]
+            assert (writes[1]["obs_stamp_ms"], writes[1]["ttl_ms"]) == (800, 295)
+        else:
+            reason = "target_standoff" if scene == "person" else "footprint_collision"
+            assert [(r["write_ms"], r["reason"]) for r in writes[1:]] == [(805, reason)]
+    elif scene == "clear":
+        assert [r["write_ms"] for r in writes if any(r["values"])] == [703, 803]
+        assert writes[1]["obs_stamp_ms"] == 800 and writes[1]["ttl_ms"] == 297
+    else:
+        assert [(r["write_ms"], r["reason"]) for r in writes[1:]] == [(803, "footprint_collision")]
+    if phase == "pending" and scene in ("candidate-only", "blocked", "person"):
+        actual_trace, _ = snapshots[0]
+        checked = [reason for stamp, trace, reason in traces if stamp == 805 and trace is actual_trace]
+        assert checked == ["footprint_collision" if scene == "blocked" else None]
