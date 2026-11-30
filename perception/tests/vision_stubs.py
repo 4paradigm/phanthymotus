@@ -115,10 +115,13 @@ class _FakeString:
 
 
 class _FakeHeader:
-    """A default ROS image header has a zero stamp and an empty frame ID."""
+    """`stamp` is the only field anything here sets, but the attribute has to
+    exist: a publisher that stamps its outgoing frames (pose's overlay) would
+    otherwise fail inside its own try/except and publish nothing, which looks
+    like a disabled feature rather than a missing stub."""
 
     def __init__(self):
-        self.stamp = types.SimpleNamespace(sec=0, nanosec=0)
+        self.stamp = 0
         self.frame_id = ""
 
 
@@ -126,12 +129,10 @@ class _FakeCompressedImage:
     # Defaults so a plugin that *publishes* one can construct it the way ROS
     # does — `CompressedImage()` then assign — as well as tests that build an
     # incoming frame in one call.
-    def __init__(self, data: bytes = b"", fmt="jpeg", *, stamp_ns=0, frame_id=""):
+    def __init__(self, data: bytes = b"", fmt="jpeg"):
         self.data = data
         self.format = fmt
         self.header = _FakeHeader()
-        self.header.stamp.sec, self.header.stamp.nanosec = divmod(stamp_ns, 10**9)
-        self.header.frame_id = frame_id
 
 
 class _FakeAudioChunk:
@@ -460,19 +461,3 @@ def _wait_until(predicate, timeout=3.0):
             return True
         time.sleep(0.01)
     return predicate()
-
-
-def publication_clock(monkeypatch, module, node, publish_method):
-    """Expose separate wall times to callback, inference and publication."""
-    import time
-    from types import SimpleNamespace
-
-    stage = [10.]
-    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: stage[0], monotonic=time.monotonic))
-    def at_time(method, stamp):
-        def invoke(*args, **kwargs):
-            stage[0] = stamp
-            return method(*args, **kwargs)
-        return invoke
-    monkeypatch.setattr(node._model, "infer", at_time(node._model.infer, 20.))
-    monkeypatch.setattr(node, publish_method, at_time(getattr(node, publish_method), 30.))

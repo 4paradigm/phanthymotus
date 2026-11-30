@@ -2105,6 +2105,7 @@ def test_superseded_direct_range_is_not_restored_by_another_pending_detector(mon
     ns = receipt * 10**6
     card._depth_history.add(dict(initial.depth, source_key=initial.source_key, source_stamp_ns=ns))
     card._pair_source, card._pair_clock_mapped = initial.source_key, True
+    card._pair_stamps_comparable = True  # This fixture injects a negotiated capture source.
     card._objects = initial.detections
     card._pending_detections[ns] = (card._objects, receipt)
     card._join_target(ns, receipt)

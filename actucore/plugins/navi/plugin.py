@@ -464,7 +464,12 @@ class NaviPlugin:
         self._pair_projection_distortion = ()
         self._pair_compensation_mapped = False
         self._pair_clock_mapped = False
+        self._pair_stamps_comparable = False
+        self._pair_optical_frame = None
         self._target_observation = None
+        self._receipt_depth = self._receipt_pair = None
+        self._receipt_depth_seen = False
+        self._receipt_depth_sequence = 0
         self._projection_attempt = None
         self._paired_depth_high_ns = 0
         self._detector_high_ns = None
@@ -846,6 +851,9 @@ class NaviPlugin:
             self._paired_depth_high_ns = 0
             self._detector_high_ns = None
             self._target_observation = None
+            self._receipt_depth = self._receipt_pair = None
+            self._receipt_depth_seen = False
+            self._receipt_depth_sequence = 0
             self._pending_detections.clear()
             self._depth_history.clear()
             self._objects, self._objects_ms = None, 0
@@ -1085,16 +1093,23 @@ class NaviPlugin:
                 self._pair_binding = identity
                 self._reset_pair_source(source)
             vendors = self._depth_vendor, (objects_decl.get("vendor") or {})
+            self._pair_optical_frame = next((v["frame_id"] for v in vendors if v.get("frame_id")), None)
             self._target_mount_required = bool(binding.get("body_mount") or any(
                 isinstance(v.get("body_mount"), dict) and v["body_mount"].get("mode") == "dynamic" for v in vendors))
-            distortion = depth_decl.get("D")
+            distortion = camera_mod.optical_distortion(depth_decl)
             self._pair_projection_distortion = (() if distortion is None else tuple(distortion)
                 if isinstance(distortion, (list, tuple)) and all(type(value) in (int, float)
                     and math.isfinite(value) for value in distortion) else None)
-            self._pair_clock_mapped = (source is not None and any(camera_mod.source_capture_clock(v) for v in vendors)
-                                       and all(v.get("timestamp_source") != "driver_receive" for v in vendors))
-            self._pair_compensation_mapped = self._pair_clock_mapped and all(
-                camera_mod.source_capture_clock(v) for v in vendors)
+            capture_clocks = tuple(camera_mod.source_capture_clock(v) for v in vendors)
+            same_clock = (all(capture_clocks) and vendors[0].get("clock_reference") == vendors[1].get("clock_reference")
+                          and all(v.get("timestamp_source") != "driver_receive" for v in vendors))
+            conflicting_clock = any(vendors[0].get(field) and vendors[1].get(field)
+                and vendors[0][field] != vendors[1][field] for field in ("clock_reference", "clock_id", "timestamp_semantics"))
+            shared_image = source is not None and source[0] == "jpeg"
+            self._pair_stamps_comparable = bool(source and (shared_image or (same_clock and not conflicting_clock)))
+            self._pair_clock_mapped = bool(source and not conflicting_clock and (same_clock or (shared_image and any(capture_clocks)
+                and all(v.get("timestamp_source") != "driver_receive" for v in vendors))))
+            self._pair_compensation_mapped = self._pair_clock_mapped and same_clock
             if source is not None and not self._pair_clock_mapped and not self._target_mount_required:
                 self._camera_notes.append("相机未声明映射到主机的采集时钟，目标测距按检测与深度中较早的接收时间过期")
             self._pair_skew_ns = (min(self._depth_history.retain_ns, max(0, int(
@@ -2028,6 +2043,9 @@ class NaviPlugin:
         self._paired_depth_high_ns = 0
         self._detector_high_ns = None
         self._target_observation = None
+        self._receipt_depth = self._receipt_pair = None
+        self._receipt_depth_seen = False
+        self._receipt_depth_sequence = 0
         self._projection_attempt = None
         self._pending_detections.clear()
         self._depth_history.clear()
@@ -2069,6 +2087,64 @@ class NaviPlugin:
         for stamp, (_, receipt) in tuple(self._pending_detections.items()):
             if now - receipt >= retain_ms:
                 del self._pending_detections[stamp]
+
+    def _join_receipt_target(self, now):
+        """Associate legacy inputs on arrival, keeping pixel ownership and original ages.
+
+        A receipt sequence identifies a decoded sample; it is not a source
+        timestamp. Reusing its pixels needs uninterrupted support for the
+        original crop, even across changes in optional source metadata.
+        """
+        sample, objects = self._receipt_depth, self._objects
+        if self._pair_source is None or sample is None or objects is None:
+            return
+        tick = int(time.monotonic() * 1000)
+        valid = (self._receipt_age(sample["frame_id"], sample["received_tick_ms"], now, tick) < self._config.depth_age_limit_ms
+                 and self._receipt_age(self._objects_ms, self._objects_received_tick_ms, now, tick) < self._config.max_obs_age_ms
+                 and not (sample.get("source_frame_id") and objects.get("source_frame_id")
+                          and sample["source_frame_id"] != objects["source_frame_id"]))
+        expected = self._pair_optical_frame
+        valid = valid and all(not expected or not frame or expected == frame
+                             for frame in (objects.get("source_frame_id"), sample.get("source_frame_id")))
+        previous = self._receipt_pair
+        if not valid:
+            self._receipt_depth_seen = True
+            self._receipt_pair = None
+            if previous is not None:
+                self._superseded_pair_revisions.add(previous.revision)
+            return
+        if previous is None:
+            if self._receipt_depth_seen:
+                return
+            self._receipt_depth_seen = True
+            indices = corroborated_crops(objects, (objects,), sample["map"].shape, self._config.sustain_confidence)
+            if not any(index is not None for index in indices):
+                return
+            pair = TargetObservation(objects, sample, None, self._pair_source, self._objects_ms,
+                                     confirmed_by=objects, crop_indices=indices, confirmed_receipt_ms=self._objects_ms,
+                                     visibility_receipt_tick_ms=self._objects_received_tick_ms, receipt_associated=True)
+        elif previous.matches(objects):
+            pair = previous
+        else:
+            indices = corroborated_crops(previous.detections, (objects,), sample["map"].shape,
+                                         self._config.sustain_confidence)
+            if previous.confirmed_by is not None:
+                indices = tuple(index if index in previous.crop_indices else None for index in indices)
+            if not any(index is not None for index in indices):
+                self._superseded_pair_revisions.add(previous.revision)
+                self._receipt_pair = None
+                return
+            pair = previous.corroborated_by(objects, indices, (), self._objects_ms, self._objects_received_tick_ms)
+        self._receipt_pair = pair
+        detector_ns = objects.get("source_stamp_ns")
+        if (self._pair_stamps_comparable and type(detector_ns) is int and detector_ns > 0
+                and sample.get("source_stamp_ns")):
+            return
+        self._install_target_pair(pair)
+        self._pair_diagnostics.append(dict(source_key=self._pair_source, source_stamp_ns=detector_ns,
+            capture_ms=None, depth_stamp_ns=sample.get("source_stamp_ns"), depth_receipt_ms=sample["frame_id"],
+            timing="receipt", detector_receipt_ms=pair.detector_receipt_ms, visibility_receipt_ms=self._objects_ms,
+            detector_publication_s=objects.get("timestamp"), inference_latency_ms=objects.get("latency_ms")))
 
     def _projection_mount(self, ns):
         if self._target_mount_required:
@@ -2120,8 +2196,10 @@ class NaviPlugin:
     def _join_target(self, ns, now, previous=None, *, rebuild=False):
         """Prefer exact acquisitions, then corroborate registered camera crops."""
         pending = self._pending_detections
-        if self._pair_source is None or ns not in pending:
+        if not self._pair_stamps_comparable or self._pair_source is None or ns not in pending:
             return
+        if previous is not None and previous.receipt_associated:
+            previous = None
         current, current_receipt = pending[ns]
         receipt = current_receipt
         if current is not self._objects:
@@ -2172,6 +2250,8 @@ class NaviPlugin:
         if (not 0 <= now - current_receipt < self._config.max_obs_age_ms
                 or not 0 <= now - sample["frame_id"] < self._config.depth_age_limit_ms
                 or (capture_ms is not None and capture_ms > now)
+                or any(self._pair_optical_frame and frame and frame != self._pair_optical_frame
+                       for frame in (objects.get("source_frame_id"), sample.get("source_frame_id")))
                 or (objects.get("source_frame_id") and sample.get("source_frame_id")
                     and objects["source_frame_id"] != sample["source_frame_id"])):
             return
@@ -2277,7 +2357,7 @@ class NaviPlugin:
                 self._objects_received_tick_ms = received_tick_ms
                 self._recent.append(objects)
                 previous, self._target_observation = self._target_observation, None
-                expected = self._depth_vendor.get("frame_id")
+                expected = self._pair_optical_frame
                 valid_frame = not (expected and objects.get("source_frame_id") and objects["source_frame_id"] != expected)
                 if stamped and valid_frame:
                     self._detector_high_ns = ns
@@ -2290,6 +2370,7 @@ class NaviPlugin:
                     self._join_target(ns, now, previous)
                 else:
                     self._pending_detections.clear()
+                self._join_receipt_target(now)
             elif role == "depth_summary":
                 if self._depth_map is not None:
                     return
@@ -2849,6 +2930,20 @@ class NaviPlugin:
                 self._depth_source_ns = source or None
                 if source:
                     self._depth_high_ns = source
+                self._receipt_depth_sequence += 1
+                sample = dict(map=projection.frame, source_key=self._pair_source,
+                    source_frame_id=source_frame, frame_id=received_ms, received_tick_ms=received_tick_ms,
+                    receipt_timed=True, receipt_sequence=self._receipt_depth_sequence)
+                if source:
+                    sample["source_stamp_ns"] = source
+                if projection.ground is not None:
+                    sample["ground"] = projection.ground
+                if self._target_mount_required:
+                    sample["body_mount_required"] = True
+                self._receipt_depth = timing_mod.freeze(sample)
+                self._receipt_pair = None
+                self._receipt_depth_seen = False
+                self._join_receipt_target(int(time.time() * 1000))
             break
         if evidence is not None and source:
             self._refresh_paired_surface()
@@ -3416,6 +3511,16 @@ class NaviPlugin:
             # independently of depth and capture-timing availability.
             odom = dict(odom, control_ms=planning_ms, published_commands=history)
         admission_deadline = planning_ms + self._ttl_ms
+        if self._config.local_planning and depth is not None and not self._state.active_scan.active:
+            image_ms = depth_mod.image_time_bound_ms(depth)
+            if image_ms is not None:
+                image_end = image_ms + min(self._config.depth_age_limit_ms, self._config.max_obs_age_ms)
+                if planning_ms < image_end:
+                    # Active scans retain their own proven depth/feedback
+                    # window. Approach can use the remaining image window
+                    # before asking for a longer registered stopping proof. The same
+                    # deadline follows the plan through the actual wire TTL.
+                    admission_deadline = min(admission_deadline, image_end)
         max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
         bounded_age = type(max_age) in (int, float) and 0 < max_age < math.inf
         frame_ms = depth_mod.observation_ms(depth)
@@ -3429,7 +3534,7 @@ class NaviPlugin:
             selection_constraints = self._dwa_constraints()
             capture = frame_ms or planning_ms
             feedback = (odom or {}).get("received_ms") or planning_ms
-            admission_deadline = min(planning_ms + self._ttl_ms, self._visual_deadline(depth, capture, self._config.depth_age_limit_ms))
+            admission_deadline = min(admission_deadline, self._visual_deadline(depth, capture, self._config.depth_age_limit_ms))
             if odom is not None or self._config.odom_expected:
                 admission_deadline = min(admission_deadline,
                                          feedback + min(self._odom_max_age_ms, self._config.max_feedback_gap_ms))

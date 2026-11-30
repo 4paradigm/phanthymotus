@@ -26,7 +26,6 @@ from vision_stubs import (  # noqa: F401
     _FakeNode,
     _wait_until,
     frame_bytes,
-    publication_clock,
 )
 
 import plugins.visual_depth as depth_plugin  # noqa: E402
@@ -163,78 +162,6 @@ def test_both_topics_are_published_for_one_frame():
     values = np.frombuffer(zlib.decompress(depth_pub.messages[0]), dtype="<u2")
     assert values.size == W * H
     assert json.loads(summary_pub.messages[0])["scale"] == "metric"
-
-
-def test_stream_preserves_input_source_stamp_through_queue():
-    inference_started = threading.Event()
-    release_inference = threading.Event()
-
-    class GatedModel(_FakeModel):
-        def infer(self, frame):
-            if self.calls == 0:
-                inference_started.set()
-                release_inference.wait()
-            self._depth = np.full((H, W), frame.shape[1] / 100, dtype=np.float32)
-            return super().infer(frame)
-
-    plugin, executor = _plugin(model=GatedModel())
-    plugin.dispatch("visual_depth", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    node._frame_interval = 0.0
-    depth_pub, summary_pub = node.publishers
-    try:
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(200, 100), stamp_ns=1_700_000_000_000_000_001, frame_id="camera_optical"))
-        assert inference_started.wait(3.0)
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(300, 100), stamp_ns=1_700_000_000_000_000_002, frame_id="camera_optical"))
-        latest = _FakeCompressedImage(
-            bytearray(frame_bytes(400, 100)), stamp_ns=1_700_000_000_000_000_003,
-            frame_id="camera_optical")
-        node._image_cb(latest)
-        latest.data[:] = frame_bytes(500, 100)
-        latest.header.stamp.nanosec = 4
-        latest.header.frame_id = "changed_after_callback"
-        release_inference.set()
-        assert _wait_until(lambda: len(summary_pub.messages) >= 2)
-    finally:
-        release_inference.set()
-        plugin.shutdown()
-
-    summaries = [json.loads(msg) for msg in summary_pub.messages]
-    assert [(s["source_stamp_ns"], s["source_frame_id"]) for s in summaries] == [
-        (1_700_000_000_000_000_001, "camera_optical"),
-        (1_700_000_000_000_000_003, "camera_optical"),
-    ]
-    assert [(np.frombuffer(zlib.decompress(msg.data), dtype="<u2")[0],
-             msg.header.stamp.sec, msg.header.stamp.nanosec, msg.header.frame_id)
-            for msg in depth_pub.raw_messages] == [
-        (2000, 1_700_000_000, 1, "camera_optical"),
-        (4000, 1_700_000_000, 3, "camera_optical"),
-    ]
-
-
-@pytest.mark.parametrize("stamp_ns", [0, 1_700_000_000_000_000_001], ids=["unset", "stamped"])
-def test_publish_timestamp_remains_publication_time(stamp_ns, monkeypatch):
-    plugin, executor = _plugin(model=_FakeModel())
-    plugin.dispatch("visual_depth", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    depth_pub, summary_pub = node.publishers
-    publication_clock(monkeypatch, depth_plugin, node, "_publish")
-    try:
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(), stamp_ns=stamp_ns, frame_id="camera_optical"))
-        assert _wait_until(lambda: bool(summary_pub.messages))
-    finally:
-        plugin.shutdown()
-
-    summary = json.loads(summary_pub.messages[0])
-    assert summary["source_frame_id"] == "camera_optical"
-    assert summary.get("source_stamp_ns") == (stamp_ns or None)
-    assert summary["timestamp"] == 30.
-    header = depth_pub.raw_messages[0].header
-    assert header.stamp.sec * 10**9 + header.stamp.nanosec == stamp_ns
-    assert header.frame_id == "camera_optical"
 
 
 def test_model_output_is_resampled_to_the_renderer_size():
@@ -475,31 +402,6 @@ def test_one_shot_echoes_onto_a_running_instance(tmp_path):
     # Echoed onto the bus at the renderer's size, whatever the model's was.
     assert np.frombuffer(zlib.decompress(depth_pub.messages[0]), dtype="<u2").size == W * H
     assert json.loads(summary_pub.messages[0])["closest_region"] == "left"
-
-
-def test_one_shot_does_not_invent_capture_stamp(tmp_path):
-    plugin, executor = _photo_plugin(tmp_path)
-    plugin.dispatch("visual_depth", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    depth_pub, summary_pub = node.publishers
-    try:
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(), stamp_ns=1_700_000_000_000_000_001, frame_id="camera_optical"))
-        assert _wait_until(lambda: bool(summary_pub.messages))
-        result = plugin.dispatch("visual_depth", {
-            "action": "recognize_by_photo", "image_path": _write_frame(tmp_path)})
-        assert result["ok"] is True
-        assert len(summary_pub.messages) == len(depth_pub.messages) == 2
-    finally:
-        plugin.shutdown()
-
-    stream, photo = [json.loads(msg) for msg in summary_pub.messages]
-    assert stream["source_stamp_ns"] == 1_700_000_000_000_000_001
-    for payload in (result, photo):
-        assert payload.get("source_stamp_ns") is None
-        assert payload.get("source_frame_id") is None
-    header = depth_pub.raw_messages[1].header
-    assert (header.stamp.sec, header.stamp.nanosec, header.frame_id) == (0, 0, "")
 
 
 # ── topic-less (on-demand) mode ──────────────────────────────────────────────

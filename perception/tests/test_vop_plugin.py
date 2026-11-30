@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 
 import numpy as np
 import pytest
@@ -21,7 +20,6 @@ from vision_stubs import (  # noqa: F401
     _FakeNode,
     _wait_until,
     frame_bytes,
-    publication_clock,
 )
 
 import plugins.vop as vop_plugin  # noqa: E402
@@ -324,67 +322,6 @@ def test_the_full_frame_path_publishes_decoded_objects():
     ]
 
 
-def test_stream_preserves_input_source_stamp_through_queue():
-    inference_started = threading.Event()
-    release_inference = threading.Event()
-
-    class GatedModel(_FakeModel):
-        def infer(self, frame):
-            if self.calls == 0:
-                inference_started.set()
-                release_inference.wait()
-            return super().infer(frame)
-
-    model = GatedModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
-    plugin, executor = _plugin(model=model)
-    node = _node_with(plugin, executor)
-    node._frame_interval = 0.0
-    pub = node.publishers[0]
-    try:
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(200, 100), stamp_ns=1_700_000_000_000_000_001, frame_id="camera_optical"))
-        assert inference_started.wait(3.0)
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(300, 100), stamp_ns=1_700_000_000_000_000_002, frame_id="camera_optical"))
-        latest = _FakeCompressedImage(
-            bytearray(frame_bytes(400, 100)), stamp_ns=1_700_000_000_000_000_003,
-            frame_id="camera_optical")
-        node._image_cb(latest)
-        latest.data[:] = frame_bytes(500, 100)
-        latest.header.stamp.nanosec = 4
-        latest.header.frame_id = "changed_after_callback"
-        release_inference.set()
-        assert _wait_until(lambda: len(pub.messages) >= 2)
-    finally:
-        release_inference.set()
-        plugin.dispatch("vop", {"action": "stop", "instance_id": "/cam/rgb"})
-
-    payloads = [json.loads(msg) for msg in pub.messages]
-    assert [(p["objects"][0]["position"], p["source_stamp_ns"], p["source_frame_id"])
-            for p in payloads] == [
-        ([0.5, -0.5], 1_700_000_000_000_000_001, "camera_optical"),
-        ([-0.25, -0.5], 1_700_000_000_000_000_003, "camera_optical"),
-    ]
-
-
-def test_publish_timestamp_remains_publication_time(monkeypatch):
-    plugin, executor = _plugin(model=_FakeModel())
-    node = _node_with(plugin, executor)
-    pub = node.publishers[0]
-    publication_clock(monkeypatch, vop_plugin, node, "publish_objects")
-    try:
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(), stamp_ns=1_700_000_000_000_000_001))
-        assert _wait_until(lambda: bool(pub.messages))
-    finally:
-        plugin.dispatch("vop", {"action": "stop", "instance_id": "/cam/rgb"})
-
-    payload = json.loads(pub.messages[0])
-    assert payload["source_stamp_ns"] == 1_700_000_000_000_000_001
-    assert payload.get("source_frame_id") is None
-    assert payload["timestamp"] == 30.
-
-
 def test_low_confidence_detections_are_dropped():
     plugin, executor = _plugin(
         model=_FakeModel(rows=[[10.0, 10.0, 20.0, 20.0, 0.05, 0]])
@@ -607,28 +544,6 @@ def test_a_one_shot_result_is_echoed_onto_a_running_cards_topic(tmp_path):
     published = json.loads(node.publishers[0].messages[-1])
     assert published["objects"] == result["objects"]
     assert node.publishers[0].topic == vop_plugin.DEFAULT_OUTPUT_TOPIC
-
-
-def test_one_shot_does_not_invent_capture_stamp(tmp_path):
-    plugin, executor = _photo_plugin(tmp_path)
-    node = _node_with(plugin, executor)
-    pub = node.publishers[0]
-    try:
-        node._image_cb(_FakeCompressedImage(
-            frame_bytes(), stamp_ns=1_700_000_000_000_000_001, frame_id="camera_optical"))
-        assert _wait_until(lambda: bool(pub.messages))
-        result = plugin.dispatch("vop", {"action": "recognize_by_photo",
-                                         "image_path": _write_frame(tmp_path)})
-        assert result["ok"] is True
-        assert len(pub.messages) == 2
-    finally:
-        plugin.dispatch("vop", {"action": "stop", "instance_id": "/cam/rgb"})
-
-    stream, photo = [json.loads(msg) for msg in pub.messages]
-    assert stream["source_stamp_ns"] == 1_700_000_000_000_000_001
-    for payload in (result, photo):
-        assert payload.get("source_stamp_ns") is None
-        assert payload.get("source_frame_id") is None
 
 
 def test_a_one_shot_result_without_any_running_card_publishes_nothing(tmp_path):

@@ -139,6 +139,60 @@ def test_unseen_new_front_strip_cannot_authorize_motion(monkeypatch):
     assert not any(any(packet["values"]) for packet in packets)
 
 
+@pytest.mark.parametrize("delay_ms, ttl_ms", [(300, 200), (301, 199), (400, 100)])
+def test_direct_start_uses_the_remaining_capture_window(monkeypatch, delay_ms, ttl_ms):
+    card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp, speed=0.)
+    for stamp in range(1800, 2300, 100):
+        before = len(packets)
+        tick(card, clock, floor, stamp, stamp - delay_ms, speed=0.)
+        emitted = packets[before:]
+        assert emitted and all(packet["values"][0] > 0. for packet in emitted)
+        for packet in emitted:
+            assert packet["ttl_ms"] == ttl_ms
+            assert packet["stamp_ms"] + packet["ttl_ms"] <= stamp - delay_ms + 500
+
+
+def test_shortened_capture_window_is_preserved_by_the_command_timer(monkeypatch):
+    card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp, speed=0.)
+    tick(card, clock, floor, 1800, 1400, speed=0.)
+    assert packets[-1]["values"][0] > 0.
+    for stamp in (1850, 1900, 1950):
+        tick(card, clock, floor, stamp, speed=0.)
+        card._dispatch_command()
+    moving = [packet for packet in packets if any(packet["values"])]
+    assert moving
+    assert any(packet["stamp_ms"] == 1850 for packet in moving)
+    assert all(packet["stamp_ms"] + packet["ttl_ms"] <= 1900 for packet in moving)
+    assert not any(packet["stamp_ms"] >= 1900 for packet in moving)
+
+
+def test_short_capture_window_keeps_stopping_room_before_an_obstacle(monkeypatch):
+    card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp, speed=0.)
+    for stamp in range(1800, 2200, 100):
+        tick(card, clock, floor, stamp, stamp - 400, speed=0., blocker=.12)
+    assert packets
+    for packet in packets:
+        speed = packet["values"][0]
+        # .12 m maps to the .10 m cell: its near face minus the .02 m
+        # margin leaves .055 m. Include the 100 ms packet, watchdog and brake.
+        assert speed * .45 + speed**2 / .9 <= .055
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_expired_capture_window_does_not_invent_floor_for_startup(monkeypatch, wide):
+    card, packets, clock, floor = delayed_card(monkeypatch, wide=wide)
+    for stamp in range(900, 2200, 100):
+        tick(card, clock, floor, stamp, stamp - 800 if stamp >= 1800 else None, speed=0.)
+    assert packets
+    assert not any(any(packet["values"]) for packet in packets)
+
+
 def test_delayed_route_keeps_checked_side_and_renews_between_plans(monkeypatch):
     card, packets, clock, floor = delayed_card(monkeypatch, center_mount=True)
     # Rear-mounted camera, with the odometry origin at the rear of the chassis.

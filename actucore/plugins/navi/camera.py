@@ -215,16 +215,29 @@ def capture_mount(vendor, sample):
     return mat, declared.get("accuracy_validated") is True and sample.get("accuracy_validated") is True
 
 
+def optical_distortion(declaration):
+    """A rectified pinhole image has no warp when optional D is omitted."""
+    values = declaration.get("D")
+    if declaration.get("distortion_model") == "pinhole" and (values is None or
+            isinstance(values, (list, tuple)) and all(value == 0 for value in values)):
+        return ()
+    return values
+
+
 def registered_target_source(binding, detector, depth):
-    """Identify a common JPEG or separately clocked, registered optical grids."""
+    """Identify a common JPEG or matching optical grids, independently of timing."""
     objects, metric = binding.get("objects") or "", binding.get("depth_map") or ""
     if not objects or not metric:
         return None
     root = objects.removesuffix("/objects")
     common = objects.endswith("/objects") and bool(root) and metric == root + "/visual_depth"
-    for name in ("id", "distortion_model", "D"):
+    for name in ("id", "distortion_model"):
         if detector.get(name) is not None and depth.get(name) is not None and detector[name] != depth[name]:
             return None
+    detector_distortion, depth_distortion = map(optical_distortion, (detector, depth))
+    if (detector_distortion is not None and depth_distortion is not None
+            and detector_distortion != depth_distortion):
+        return None
     if detector.get("half_fov_rad") is not None and depth.get("half_fov_rad") is not None:
         try:
             if not math.isclose(float(detector["half_fov_rad"]), float(depth["half_fov_rad"]), rel_tol=1e-6):
@@ -232,7 +245,9 @@ def registered_target_source(binding, detector, depth):
         except (ValueError, TypeError):
             return None
     vendors = [entry.get("vendor") or {} for entry in (detector, depth)]
-    for name in ("frame_id", "clock_id", "clock_reference", "timestamp_semantics", "timestamp_source", "body_mount"):
+    # Clock metadata controls temporal association, not whether two pixels
+    # describe the same optical ray. Legacy drivers need no new declarations.
+    for name in ("frame_id", "body_mount"):
         a, b = (vendor.get(name) for vendor in vendors)
         if a and b and a != b:
             return None
@@ -264,10 +279,9 @@ def registered_target_source(binding, detector, depth):
     if (camera_id(detector) and camera_id(detector) == camera_id(depth)
             and detector.get("K") and depth.get("K") and detector.get("distortion_model") in ("pinhole", "plumb_bob")
             and detector.get("distortion_model") == depth.get("distortion_model")
-            and detector.get("D") is not None and detector.get("D") == depth.get("D")
-            and all(source_capture_clock(v) and v.get("timestamp_source") != "driver_receive" for v in vendors)
-            and vendors[0].get("frame_id") and vendors[0]["frame_id"] == vendors[1].get("frame_id")
+            and detector_distortion is not None and detector_distortion == depth_distortion
             and horizontal_intrinsics(detector) and horizontal_intrinsics(depth)
             and vertical_intrinsics(detector) and vertical_intrinsics(depth)):
-        return "registered", objects, metric, vendors[0]["frame_id"]
+        optical_frame = vendors[0].get("frame_id") or vendors[1].get("frame_id") or camera_id(detector)
+        return "registered", objects, metric, optical_frame
     return None

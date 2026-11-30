@@ -200,6 +200,8 @@ class AssociationSnapshot:
     latest_source: float | None
     image_region: tuple | None
     frame: ObservationFrame | None
+    source_clock: str | None = None
+    front_frame_clock: str | None = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +236,7 @@ class TargetObservation:
     registrations: tuple = ()
     confirmed_receipt_ms: int | None = None
     visibility_receipt_tick_ms: int | None = None
+    receipt_associated: bool = False
     revision: object = field(default_factory=_PairRevision, init=False, repr=False)
 
     def matches(self, objects):
@@ -261,6 +264,16 @@ class TargetObservation:
     @property
     def metric_receipt_tick_ms(self):
         return self.depth.get("received_tick_ms")
+
+    @property
+    def metric_identity(self):
+        ns = self.depth.get("source_stamp_ns")
+        if type(ns) is int and ns > 0:
+            return self.source_key, "source", ns
+        sequence = self.depth.get("receipt_sequence")
+        if self.receipt_associated and type(sequence) is int and sequence > 0:
+            return self.source_key, "receipt", sequence
+        return None
 
     @property
     def visibility_receipt_ms(self):
@@ -293,6 +306,8 @@ class TargetObservation:
     @property
     def depth_observation_ms(self):
         """Date the sampled pixels at their mapped exposure or earliest established receipt."""
+        if self.receipt_associated:
+            return self.metric_receipt_ms
         stamp = self.depth.get("capture_ms") or self.depth.get("obstacle_driver_ms")
         if (stamp is None and self.metric_receipt_ms is not None and self.detector_receipt_ms is not None
                 and self.depth.get("source_stamp_ns") is not None
@@ -351,6 +366,13 @@ def observation_source(detections):
         return ns
     stamp = (detections or {}).get("timestamp")
     return stamp if type(stamp) in (int, float) and math.isfinite(stamp) else None
+
+
+def observation_clock(detections):
+    ns = (detections or {}).get("source_stamp_ns")
+    if type(ns) is int and ns > 0:
+        return "source"
+    return "publication" if observation_source(detections) is not None else None
 
 
 def _crop_region(obj, shape, minimum_confidence):
@@ -553,11 +575,13 @@ class Track:
     front_reference: np.ndarray | None = None  # last trusted fix, even after expiry
     front_box: tuple | None = None
     front_frame_id: int | None = None
+    front_frame_clock: str | None = None
     front_age_s: float = 0.
 
     generation: int = 0
     source: float | None = None
     latest_source: float | None = None  # remains ordered across an unstamped observation
+    source_clock: str | None = None
     image_region: tuple | None = None
     frame: ObservationFrame | None = None
 
@@ -588,7 +612,7 @@ class Track:
             self.name, self.hue, self.state, self.since_obs_s, self.range_known, self.front_required,
             tuple(self.front_reference) if self.front_reference is not None else None,
             self.front_age_s, self.front_frame_id, self.front_fix is not None, self.source,
-            self.latest_source, self.image_region, self.frame)
+            self.latest_source, self.image_region, self.frame, self.source_clock, self.front_frame_clock)
 
     @property
     def drivable(self) -> bool:
@@ -935,9 +959,10 @@ def match_observation(snapshot, detections, depth, *, target_observation: Target
             return None
         original_frame = original_receipt
     else:
-        if snapshot.latest_source is not None and source < snapshot.latest_source:
+        same_clock = snapshot.source_clock in (None, observation_clock(detections))
+        if same_clock and snapshot.latest_source is not None and source < snapshot.latest_source:
             return None
-        original_frame = source == snapshot.source
+        original_frame = same_clock and source == snapshot.source
     if original_frame and snapshot.image_region is not None:
         # A reused detector frame still refers to its original image region.
         candidates = [c for c in candidates if _image_region(c["obj"]) == snapshot.image_region]
@@ -949,9 +974,11 @@ def match_observation(snapshot, detections, depth, *, target_observation: Target
     point = candidate["point"]
     box = candidate["obj"].get("bbox_norm")
     if snapshot.front_required or (candidate["name"].lower() == "person" and box and _has_intrinsics(config)):
-        frame = depth.get("source_stamp_ns") or depth.get("frame_id")
+        identity = target_observation.metric_identity
+        frame = identity[-1] if identity is not None else None
         if (not box or not _has_intrinsics(config) or type(frame) is not int or frame <= 0
-                or (snapshot.front_frame_id is not None and frame < snapshot.front_frame_id)):
+                or (snapshot.front_frame_clock in (None, identity[1]) and snapshot.front_frame_id is not None
+                    and frame < snapshot.front_frame_id)):
             return None
         reference = (rotation @ (np.asarray(snapshot.front_reference) - translation)
                      if snapshot.front_reference is not None else None)
@@ -1040,10 +1067,9 @@ class Tracker:
                     depth = None
                     delta = (0., 0., 0.)
         metric = None
-        if (depth is not None and type(depth.get("source_stamp_ns")) is int and depth["source_stamp_ns"] > 0
-                and target_observation.matches(detections)):
-            metric = (target_observation.source_key, depth.get("source_stamp_ns"))
-        else:
+        if depth is not None and target_observation.matches(detections):
+            metric = target_observation.metric_identity
+        if metric is None:
             depth = None
         expired = False
         timeline = (odom or {}).get("velocity_timeline")
@@ -1092,39 +1118,42 @@ class Tracker:
         # Apply each detector sample to the filter once. Prediction and a
         # new depth measurement can still advance between detector frames.
         stamp = observation_source(detections)
+        clock = observation_clock(detections)
+        detector = (clock, stamp) if stamp is not None else None
         if stamp is None and detections is not None and receipt_ms:
-            stamp = ("receipt", receipt_ms)
-        repeated = stamp is not None and stamp in self._detection_stamps
-        if (repeated and self.track is not None and stamp == self._metric_detector and target_observation is not None
+            detector = ("receipt", receipt_ms)
+        repeated = detector is not None and detector in self._detection_stamps
+        if (repeated and self.track is not None and detector == self._metric_detector and target_observation is not None
                 and self._metric_revision is not None and self._metric_revision is not target_observation.revision
-                and self._last_metric == (target_observation.source_key, target_observation.depth.get("source_stamp_ns"))):
+                and self._last_metric == target_observation.metric_identity):
             # A new registration of the same pixels is not a second Kalman update.
             geometry = target_observation.metric_geometry()
             if self._metric_geometry != geometry:
                 self.track.retire_range()
             self._metric_revision, self._metric_geometry = target_observation.revision, geometry
-        if stamp is not None:
+        if detector is not None:
             older = (config.local_controller == "dwa" and self.track is not None
-                     and isinstance(stamp, (int, float)) and self.track.latest_source is not None
+                     and stamp is not None and self.track.source_clock in (None, clock) and self.track.latest_source is not None
                      and stamp < self.track.latest_source)
             # An older bracket may supply range first. The exact acquisition
             # can still complete on this same detector receipt.
             newer_range = (metric is not None and self._last_metric is not None
-                           and target_observation.detections.get("source_stamp_ns") == metric[1] == stamp
-                           and metric[0] == self._last_metric[0] and metric[1] > self._last_metric[1])
-            promote = (repeated and stamp == self._detection_stamps[-1] and metric is not None
-                       and (self._metric_detector != stamp or newer_range))
+                           and (target_observation.receipt_associated
+                                or target_observation.detections.get("source_stamp_ns") == metric[-1] == stamp)
+                           and (metric[:2] != self._last_metric[:2] or metric[-1] > self._last_metric[-1]))
+            promote = (repeated and detector == self._detection_stamps[-1] and metric is not None
+                       and (self._metric_detector != detector or newer_range))
             if older or (repeated and not promote):
                 return self.track if self.track and self.track.drivable else None
             if not repeated:
-                self._detection_stamps.append(stamp)
+                self._detection_stamps.append(detector)
         if metric is not None:
-            if (self._last_metric is not None and self._last_metric[0] == metric[0]
-                    and metric[1] <= self._last_metric[1]):
+            if (self._last_metric is not None and self._last_metric[:2] == metric[:2]
+                    and metric[-1] <= self._last_metric[-1]):
                 depth = None
             else:
                 self._last_metric = metric
-                self._metric_detector = stamp
+                self._metric_detector = detector
                 self._metric_revision = target_observation.revision
                 self._metric_geometry = target_observation.metric_geometry()
 
@@ -1183,6 +1212,7 @@ class Tracker:
                 self.track.source = observation_source(detections)
                 if self.track.source is not None:
                     self.track.latest_source = self.track.source
+                    self.track.source_clock = clock
                 self.track.image_region = _image_region(matched["obj"])
                 box = matched["obj"].get("bbox_norm")
                 if matched["name"].lower() == "person" and box and _has_intrinsics(config):
@@ -1193,20 +1223,22 @@ class Tracker:
                 fix = self.track.measured_point
                 if (not matched["range_measured"] and fix is not None and target_observation is not None
                         and target_observation.confirmed_by is not None and target_observation.matches(detections)
-                        and fix.revision is target_observation.revision and fix.crop_index is not None
-                        and target_observation.crop_index_for(matched["obj"]) == fix.crop_index):
-                    # This detector still identifies the original sampled region.
-                    # Update visibility without applying the same range twice.
-                    self.track.measured_point = replace(fix, received_ms=target_observation.observation_ms,
-                        visibility_receipt_ms=target_observation.visibility_receipt_ms,
-                        visibility_receipt_tick_ms=target_observation.visibility_receipt_tick_ms,
-                        state_deadline_ms=target_observation.state_deadline_ms(
-                            config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))
+                        and fix.revision is target_observation.revision and fix.crop_index is not None):
+                    if target_observation.crop_index_for(matched["obj"]) == fix.crop_index:
+                        # This detector still identifies the original sampled region.
+                        # Update visibility without applying the same range twice.
+                        self.track.measured_point = replace(fix, received_ms=target_observation.observation_ms,
+                            visibility_receipt_ms=target_observation.visibility_receipt_ms,
+                            visibility_receipt_tick_ms=target_observation.visibility_receipt_tick_ms,
+                            state_deadline_ms=target_observation.state_deadline_ms(
+                                config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))
+                    else:
+                        self.track.retire_range()
 
             if (self.track.accepted_detection and not self.track.front_required and matched["range_measured"]
                     and depth is not None and depth.get("map") is not None
                     and not depth.get("capture_invalid")):
-                depth_id = depth.get("source_stamp_ns", depth.get("frame_id"))
+                depth_id = target_observation.metric_identity
                 if depth_id is None or depth_id not in self._range_frames:
                     original = matched["capture_measurement"]
                     self.track.record_range(original.range_m, original.point, depth, optical_z=original.optical_z,
@@ -1229,11 +1261,14 @@ class Tracker:
                 or depth is None or depth.get("map") is None or depth.get("capture_invalid")):
             return
         measured_ms = pair.observation_ms
-        frame = depth.get("source_stamp_ns") or depth.get("frame_id")
+        identity = pair.metric_identity
+        frame = identity[-1] if identity is not None else None
         if type(frame) is not int or frame <= 0 or (
-                track.front_frame_id is not None and frame <= track.front_frame_id):
+                track.front_frame_clock in (None, identity[1]) and track.front_frame_id is not None
+                and frame <= track.front_frame_id):
             return
         track.front_frame_id = frame
+        track.front_frame_clock = identity[1]
         depth_age_ms = now - pair.metric_receipt_ms if type(now) is int and type(pair.metric_receipt_ms) is int else 0
         range_m, surface = measurement.range_m, measurement.surface
         point = _front_point(surface, config, track.front_reference, track.front_fix is not None,
