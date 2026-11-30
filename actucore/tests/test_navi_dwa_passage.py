@@ -287,7 +287,7 @@ def test_retained_route_keeps_passing_speed_after_losing_a_near_face(monkeypatch
     assert forward_at(1850) == pytest.approx(.30)
 
 
-@pytest.mark.parametrize("restriction", [None, "blocked", "unobserved", "stale", "other_opening", "blocker_exit"])
+@pytest.mark.parametrize("restriction", [None, "blocked", "unobserved", "delayed_capture", "other_opening", "blocker_exit"])
 def test_short_opening_tail_can_continue_forward_through_the_same_opening(restriction):
     from plugins.navi.track import Track
     from test_navi_dwa_integration import advance_case
@@ -326,7 +326,9 @@ def test_short_opening_tail_can_continue_forward_through_the_same_opening(restri
     if restriction == "unobserved":
         stamp, pose, free, hits, *evidence = scan.views[-1]
         scan.views[-1] = (stamp, pose, free & ~np.isclose(local_path.RIGHT, 0.), hits, *evidence)
-    if restriction == "stale":
+    if restriction == "delayed_capture":
+        # A source timestamp predating the receipt is optional geometry
+        # metadata, not an expired receipt or a new stop requirement.
         depth = dict(depth, capture_ms=depth["control_ms"] - config.max_feedback_gap_ms)
     state.dwa_budget = None
     state.dwa_trace.clear()
@@ -335,9 +337,9 @@ def test_short_opening_tail_can_continue_forward_through_the_same_opening(restri
 
     assert state.committed_route is state.published_dwa_route is committed
     assert "insufficient_room" in state.dwa_trace["rejected"]
-    if restriction != "stale":
+    if restriction != "delayed_capture":
         assert set(state.dwa_trace["rejected"]) == {"insufficient_room"}
-    if restriction:
+    if restriction not in (None, "delayed_capture"):
         assert result is None
         return
     assert result is not None and result[0] > 0. and result[1:3] == (0., 0.)

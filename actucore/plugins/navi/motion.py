@@ -17,10 +17,12 @@ _BRAKE_BUDGET_S = 5.
 
 
 def packet_command(command, previous, steps):
-    """One nonzero request within the sink's per-accepted-packet axis limits."""
+    """Limit nonzero targets without replacing explicit per-axis stops."""
     if steps is None or not any(command):
         return command
-    return tuple(v if step is None or abs(v - old) <= step else old + math.copysign(step, v - old)
+    # Zero remains a requested stop, including on only one axis. The Driver
+    # owns whether that zero is immediate or follows its accumulated ramp.
+    return tuple(v if not v or step is None or abs(v - old) <= step else old + math.copysign(step, v - old)
                  for v, old, step in zip(command, previous, steps))
 
 

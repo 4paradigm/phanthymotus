@@ -1117,6 +1117,9 @@ def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkey
         event()
     assert original.capture_ms == 1000 and original.observation_ms == 1005
     assert observe() is track and track.generation == 1
-    assert track.hits == hits + 1 and not track.navigation_range_known and track.measured_point is None
+    # With the old image evicted, the newer weak range is outside this track's
+    # association gate. It cannot restore the revoked 4 m capture.
+    assert track.hits == hits + (not evicted)
+    assert not track.navigation_range_known and track.measured_point is None
     depth_input(card, 1100 * 10**6, 3900)
     assert observe() is track and track.hits == hits + 1 and track.measured_point.observation_ms > original.observation_ms

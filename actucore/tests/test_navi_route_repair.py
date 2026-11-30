@@ -52,7 +52,11 @@ def repair_case(monkeypatch, *, moving=False, switch_side=False, body=True):
                      receipt_timed=receipt_timed, source_key=("synthetic-camera", 1))
         depth.update(depth_fields)
         if receipt_timed:
-            pair = TargetObservation(objects, depth, None, depth["source_key"], observed)
+            if not depth.get("source_stamp_ns"):
+                objects.pop("source_stamp_ns", None)
+                depth["receipt_sequence"] = observed
+            pair = TargetObservation(objects, depth, None, depth["source_key"], observed,
+                                     receipt_associated=not depth.get("source_stamp_ns"))
             snapshot[0] = objects, dict(depth, target_observation=pair), odom, observed
         else:
             snapshot[0] = acquired_scene(objects, depth, odom, observed)
@@ -98,11 +102,13 @@ def test_same_side_repairs_publish_on_first_current_failure_at_any_camera_rate(
 
 
 @pytest.mark.parametrize("period_ms", [100, 200, 250, 500], ids=["10Hz", "5Hz", "4Hz", "2Hz"])
-def test_side_change_uses_distinct_failures_without_expiring_their_history(monkeypatch, period_ms):
+@pytest.mark.parametrize("source_stamped", [True, False], ids=["source-stamped", "main-perception"])
+def test_side_change_uses_distinct_failures_without_expiring_their_history(monkeypatch, period_ms, source_stamped):
     card, packets, _, _, basis, original, frame = repair_case(monkeypatch, switch_side=True)
     for index in range(1, 4):
         stamp = 1000 + index * period_ms
-        message = frame(stamp)
+        message = frame(stamp, receipt_timed=not source_stamped,
+                        source_stamp_ns=stamp * 10**6 if source_stamped else None)
         acceptance = card._last_decision.dwa_acceptance
         if index < 3:
             assert not any(message["values"])
@@ -188,12 +194,13 @@ def test_receipt_repair_requires_current_data_and_fixed_camera_rules(monkeypatch
     assert card._state.route_commitment is basis
 
 
-def test_failure_history_keeps_counts_but_rejects_replayed_retired_and_changed_sources():
+@pytest.mark.parametrize("source_stamped", [True, False], ids=["source-stamped", "main-perception"])
+def test_failure_history_keeps_counts_but_rejects_replayed_retired_and_changed_sources(source_stamped):
     evidence = policy.RepairEvidence()
     tokens = [object() for _ in range(5)]
 
     def record(index, stamp, **fields):
-        depth = dict(source_key=("camera", 1), source_stamp_ns=stamp * 10**6,
+        depth = dict(source_key=("camera", 1), source_stamp_ns=stamp * 10**6 if source_stamped else None,
                      frame_id=stamp, capture_ms=None, receipt_timed=True, control_ms=stamp)
         depth.update(fields)
         return evidence.record(depth, 500, tokens[index], stamp + 500)

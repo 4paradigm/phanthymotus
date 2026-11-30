@@ -30,11 +30,15 @@ def test_fixed_asynchronous_inputs_use_the_same_crop_evidence_without_odometry(m
     detector_input(card, 1000 * 10**6)
     clock[0] = 1055
     depth_input(card, 1050 * 10**6, 2500)
-    assert scene(card).get("target_observation") is None
+    estimate = scene(card)["target_observation"]
+    assert estimate.receipt_associated and estimate.capture_ms is None
+    assert estimate.depth.get("capture_ms") is None and not estimate.registrations
+    assert estimate.metric_receipt_ms == 1055 and estimate.depth_observation_ms == 1055
     clock[0] = 1205
     detector_input(card, 1200 * 10**6)
     pair = scene(card).get("target_observation")
     assert pair is not None and pair.depth["source_stamp_ns"] == 1050 * 10**6
+    assert not pair.receipt_associated and pair.metric_receipt_ms == 1055
     assert pair.capture_ms == 1000 and pair.depth_observation_ms == 1050
     assert pair.confirmed_by["source_stamp_ns"] == 1200 * 10**6
     assert pair.crop_for(pair.confirmed_by["objects"][0])["bbox_norm"] == pytest.approx([220/640, .25, 420/640, .75])

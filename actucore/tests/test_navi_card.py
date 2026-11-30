@@ -104,7 +104,7 @@ def test_runtime_driver_declaration_updates_yaw_without_restarting(monkeypatch):
     (5, .4, None, .1),
     (5, .1, .4, .2),
 ])
-def test_start_reports_a_packet_step_that_cannot_reach_the_executable_floor(
+def test_start_accepts_a_driver_ramp_below_the_executable_floor(
         monkeypatch, axis, standing, moving, step):
     card = _card()
     monkeypatch.setattr(card, "_open_publisher", lambda: setattr(card, "_node", _FakeNode({
@@ -121,13 +121,13 @@ def test_start_reports_a_packet_step_that_cannot_reach_the_executable_floor(
     try:
         result = card.dispatch("navi", {"action": "start", "control_interface": _descriptor(limits=limits),
                                          "input_topics": ["/camera/objects", "/camera/depth"]})
-        assert result["state"] == "error", result
-        assert not card._running
-        assert card._publisher is None
-        assert navi_plugin.TWIST_AXES[axis] in result["message"]
-        assert "max_delta_per_step" in result["message"]
-        assert str(step) in result["message"]
-        assert str(max(standing, moving or 0.)) in result["message"]
+        assert result["state"] == "running", result
+        assert card._running
+        desired = [0.] * 6
+        desired[axis] = min(1., 2 * max(standing, moving or 0.))
+        # The shared sink accumulates accepted steps. An upstream zero here
+        # would restart that valid Driver ramp on every command.
+        assert card._shape_command(desired, (0., 0., 0.)) == desired
     finally:
         card._stop()
 
@@ -153,12 +153,12 @@ def test_compatible_deadband_and_packet_steps_still_start(monkeypatch, standing,
         result = card.dispatch("navi", {"action": "start", "control_interface": _descriptor(limits=limits),
                                          "input_topics": ["/camera/objects", "/camera/depth"]})
         assert result["state"] == "running", result
-        assert card._config.command_step[0] == (None if 0 in disabled else steps[0])
+        assert card._config.command_slew[0] == (None if 0 in disabled else steps[0] * 10)
     finally:
         card._stop()
 
 
-def test_incompatible_runtime_packet_step_keeps_the_active_platform_contract(monkeypatch):
+def test_smaller_runtime_packet_step_keeps_the_active_navigation_running(monkeypatch):
     card = _card()
     monkeypatch.setattr(card, "_open_publisher", lambda: setattr(card, "_node", _FakeNode({
         "/camera/depth": ["sensor_msgs/msg/CompressedImage"]})))
@@ -170,15 +170,15 @@ def test_incompatible_runtime_packet_step_keeps_the_active_platform_contract(mon
     try:
         assert card.dispatch("navi", {"action": "start", "control_interface": descriptor,
                                       "input_topics": ["/camera/objects", "/camera/depth"]})["state"] == "running"
-        config, state, epoch = card._config, card._state, card._output_epoch
-        incompatible = dict(descriptor, limits=dict(limits, max_delta_per_step=[.03, .03, 1e-6, 1e-6, 1e-6, .4]))
-        result = card.dispatch("navi", {"action": "config", "control_interface": incompatible,
+        config, state = card._config, card._state
+        slower = dict(descriptor, limits=dict(limits, max_delta_per_step=[.03, .03, 1e-6, 1e-6, 1e-6, .4]))
+        result = card.dispatch("navi", {"action": "config", "control_interface": slower,
                                          "stop_distance_m": 1.1})
-        assert result["state"] == "error", result
-        assert card._config is config and card._descriptor is descriptor
-        assert card._state is state and card._output_epoch == epoch
-        assert card._config.stop_distance_m == .8 and card._running
-        assert card._shape_command([.2, 0., 0., 0., 0., 0.], (0., 0., 0.)) == [.08, 0., 0., 0., 0., 0.]
+        assert result["status"] == "configured", result
+        assert card._config is not config and card._descriptor is slower
+        assert card._state is state
+        assert card._config.stop_distance_m == 1.1 and card._running
+        assert card._shape_command([.2, 0., 0., 0., 0., 0.], (0., 0., 0.)) == [.2, 0., 0., 0., 0., 0.]
     finally:
         card._stop()
 

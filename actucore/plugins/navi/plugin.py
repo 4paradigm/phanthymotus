@@ -60,7 +60,7 @@ from . import motion
 from . import local_path
 from . import odom as odom_mod
 from . import policy as policy_mod
-from .track import TargetObservation, corroborated_crops, reprojected_crops, paired_inputs, COASTING, CONFIRMED, observation_source, target_objects
+from .track import TargetObservation, conflicting_crops, corroborated_crops, reprojected_crops, paired_inputs, COASTING, CONFIRMED, observation_source, target_objects
 from .active_scan import ActiveScan, DEPTH_RECHECK_HOLD, MAP_AGE_MS, TURN_SPEED_REDUCTION
 
 log = logging.getLogger(__name__)
@@ -796,9 +796,6 @@ class NaviPlugin:
                 return self._error(
                     f"下游 mode 是 {mode!r}，这张卡片只会产生 {CONTROL_MODE!r} —— "
                     "它输出的是底盘速度，不是关节角")
-            problems = policy_mod.command_limit_problems(descriptor)
-            if problems:
-                return self._error("导航速度限制不兼容：" + "；".join(problems))
 
         # Fit the policy's ceilings to the robot before the first tick.
         #
@@ -1106,8 +1103,9 @@ class NaviPlugin:
             conflicting_clock = any(vendors[0].get(field) and vendors[1].get(field)
                 and vendors[0][field] != vendors[1][field] for field in ("clock_reference", "clock_id", "timestamp_semantics"))
             shared_image = source is not None and source[0] == "jpeg"
-            self._pair_stamps_comparable = bool(source and (shared_image or (same_clock and not conflicting_clock)))
-            self._pair_clock_mapped = bool(source and not conflicting_clock and (same_clock or (shared_image and any(capture_clocks)
+            precise_source = source is not None and source[0] in ("jpeg", "registered")
+            self._pair_stamps_comparable = bool(precise_source and (shared_image or (same_clock and not conflicting_clock)))
+            self._pair_clock_mapped = bool(precise_source and not conflicting_clock and (same_clock or (shared_image and any(capture_clocks)
                 and all(v.get("timestamp_source") != "driver_receive" for v in vendors))))
             self._pair_compensation_mapped = self._pair_clock_mapped and same_clock
             if source is not None and not self._pair_clock_mapped and not self._target_mount_required:
@@ -1447,9 +1445,6 @@ class NaviPlugin:
                     return self._error("下游速度限制无效")
                 if any(lo > hi for lo, hi in zip(limits["lower"], limits["upper"])):
                     return self._error("下游速度限制无效")
-                problems = policy_mod.command_limit_problems(descriptor)
-                if problems:
-                    return self._error("导航速度限制不兼容：" + "；".join(problems))
             # Stage a complete replacement so the policy never observes half
             # of a config request. Copy effective geometry adopted from the
             # camera/chassis; rebuilding from YAML would discard that reading.
@@ -2113,7 +2108,12 @@ class NaviPlugin:
             if previous is not None:
                 self._superseded_pair_revisions.add(previous.revision)
             return
-        if previous is None:
+        if sample.get("map") is None:
+            # A summary carries angular bands, not pixels whose crop can be
+            # registered. Keep that original degraded estimate and receipt age.
+            pair = TargetObservation(objects, sample, None, self._pair_source, self._objects_ms,
+                                     visibility_receipt_tick_ms=self._objects_received_tick_ms, receipt_associated=True)
+        elif previous is None:
             if self._receipt_depth_seen:
                 return
             self._receipt_depth_seen = True
@@ -2131,7 +2131,20 @@ class NaviPlugin:
             if previous.confirmed_by is not None:
                 indices = tuple(index if index in previous.crop_indices else None for index in indices)
             if not any(index is not None for index in indices):
-                self._superseded_pair_revisions.add(previous.revision)
+                # A missed crop, including an unrelated new object elsewhere,
+                # does not disprove the previous metric fix. Stop reusing pixels,
+                # while the established track may coast until its unchanged
+                # measurement deadline. A conflicting visible crop still
+                # invalidates the old association immediately.
+                owner = previous.detections
+                track = self._state.tracker.track
+                fix = track.measured_point if track is not None else None
+                if (fix is not None and fix.revision is previous.revision and fix.crop_index is not None):
+                    # A different object's label/region change cannot revoke
+                    # the one retained metric fix that belongs to this track.
+                    owner = {"objects": (previous.detections["objects"][fix.crop_index],)}
+                if conflicting_crops(owner, objects, sample["map"].shape, self._config.sustain_confidence):
+                    self._superseded_pair_revisions.add(previous.revision)
                 self._receipt_pair = None
                 return
             pair = previous.corroborated_by(objects, indices, (), self._objects_ms, self._objects_received_tick_ms)
@@ -2139,7 +2152,33 @@ class NaviPlugin:
         detector_ns = objects.get("source_stamp_ns")
         if (self._pair_stamps_comparable and type(detector_ns) is int and detector_ns > 0
                 and sample.get("source_stamp_ns")):
-            return
+            owned = self._target_observation
+            if (owned is not None and not owned.receipt_associated
+                    and owned.revision in self._superseded_pair_revisions):
+                # Keep a revoked capture available for its geometry rebuild;
+                # a receipt estimate must not hide a known registration change.
+                return
+            precise = self._usable_target_pair()
+            if (precise is not None and not precise.receipt_associated and precise.matches(objects)
+                    and paired_inputs(precise, self._config, now)[0] is not None):
+                return
+            if (self._target_mount_required or self._pair_source[1] == "registered"
+                    and "target_pair_max_delta_ns" in self._cfg):
+                return
+            pending = self._pending_detections
+            start = max((stamp for stamp in pending if stamp <= sample["source_stamp_ns"]), default=None)
+            if start is not None and start < detector_ns:
+                first = pending[start][0]
+                later = tuple(frame for stamp, (frame, _) in sorted(pending.items()) if stamp > start)
+                if not any(index is not None for index in corroborated_crops(
+                        first, later, sample["map"].shape, self._config.sustain_confidence)):
+                    # Missing timing evidence permits the old weak estimate;
+                    # an observed crop/identity break on the same clock does not.
+                    return
+            # Optional source identifiers must not make a legacy stream less
+            # usable while the exact acquisition or bracketing detector is
+            # still in flight. This estimate keeps both source identities and
+            # its receipt clock; a later exact pair can replace it normally.
         self._install_target_pair(pair)
         self._pair_diagnostics.append(dict(source_key=self._pair_source, source_stamp_ns=detector_ns,
             capture_ms=None, depth_stamp_ns=sample.get("source_stamp_ns"), depth_receipt_ms=sample["frame_id"],
@@ -2198,6 +2237,8 @@ class NaviPlugin:
         pending = self._pending_detections
         if not self._pair_stamps_comparable or self._pair_source is None or ns not in pending:
             return
+        owned = previous if previous is not None else self._target_observation
+        receipt_owned = owned if owned is not None and owned.receipt_associated else None
         if previous is not None and previous.receipt_associated:
             previous = None
         current, current_receipt = pending[ns]
@@ -2254,6 +2295,23 @@ class NaviPlugin:
                        for frame in (objects.get("source_frame_id"), sample.get("source_frame_id")))
                 or (objects.get("source_frame_id") and sample.get("source_frame_id")
                     and objects["source_frame_id"] != sample["source_frame_id"])):
+            return
+        receipt_pair = self._receipt_pair
+        track = self._state.tracker.track
+        fix = track.measured_point if track is not None else None
+        if (fix is not None and receipt_owned is not None and receipt_pair is not None
+                and fix.revision is receipt_owned.revision
+                and receipt_owned.revision is receipt_pair.revision
+                and receipt_pair.depth.get("source_stamp_ns") == depth_ns
+                and receipt_pair.source_key == self._pair_source
+                and any(index is not None for index in corroborated_crops(
+                    receipt_pair.detections, (current,), sample["map"].shape, self._config.sustain_confidence))):
+            # An acquisition consumed by the track as a receipt estimate keeps that
+            # clock and revision. A later bracket may corroborate its crop,
+            # but cannot apply the same pixels again or turn receipt timing
+            # into capture timing. An unconsumed estimate or a different exact
+            # acquisition can still gain the available capture registration.
+            self._join_receipt_target(now)
             return
         if previous is not None and sample is previous.depth and not rebuild:
             self._install_target_pair(previous.corroborated_by(
@@ -2383,6 +2441,13 @@ class NaviPlugin:
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = received
                 self._depth_received_tick_ms = received_tick_ms
+                self._receipt_depth_sequence += 1
+                self._receipt_depth = timing_mod.freeze(dict(bands=self._depth_bands,
+                    source_key=self._pair_source, frame_id=received, received_tick_ms=received_tick_ms,
+                    receipt_timed=True, receipt_sequence=self._receipt_depth_sequence))
+                self._receipt_pair = None
+                self._receipt_depth_seen = False
+                self._join_receipt_target(now)
             elif role == "body_mount":
                 stamp = payload.get("stamp_ns")
                 if type(stamp) is int and stamp > 0:
@@ -3512,14 +3577,14 @@ class NaviPlugin:
             odom = dict(odom, control_ms=planning_ms, published_commands=history)
         admission_deadline = planning_ms + self._ttl_ms
         if self._config.local_planning and depth is not None and not self._state.active_scan.active:
-            image_ms = depth_mod.image_time_bound_ms(depth)
+            image_ms = depth_mod.observation_ms(depth)
             if image_ms is not None:
                 image_end = image_ms + min(self._config.depth_age_limit_ms, self._config.max_obs_age_ms)
                 if planning_ms < image_end:
-                    # Active scans retain their own proven depth/feedback
-                    # window. Approach can use the remaining image window
-                    # before asking for a longer registered stopping proof. The same
-                    # deadline follows the plan through the actual wire TTL.
+                    # Source capture time places geometry; the first receipt
+                    # supplies the legacy execution window. Metadata about an
+                    # older exposure must not consume the packet's delivery
+                    # budget before it has even been planned.
                     admission_deadline = min(admission_deadline, image_end)
         max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
         bounded_age = type(max_age) in (int, float) and 0 < max_age < math.inf

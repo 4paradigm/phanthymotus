@@ -76,7 +76,7 @@ def test_geometry_registers_800ms_of_measured_travel_instead_of_receipt():
     assert view.shift_error == 0.
 
 
-def test_command_only_exposure_reserves_turn_that_ended_before_latest_command():
+def test_command_only_scene_uses_receipt_unless_an_earlier_origin_is_retained():
     from types import SimpleNamespace
     from plugins.navi import policy
 
@@ -86,19 +86,24 @@ def test_command_only_exposure_reserves_turn_that_ended_before_latest_command():
     frame = dict(frame_id=1800, capture_ms=1000, published_commands=history.snapshot())
     view = policy.command_history_view(frame, policy.Config(), SimpleNamespace(camera_approx=False), 1800)
     assert (view.forward, view.right, view.yaw) == (0., 0., 0.)
+    # A capture stamp by itself does not register the earlier robot pose.
+    assert view.shift_error == view.turn_error == 0.
+    view = policy.command_history_view(frame, policy.Config(), SimpleNamespace(camera_approx=False),
+                                       1800, source_ms=1000)
     assert view.shift_error >= .08
     assert view.turn_error >= .32
 
 
-@pytest.mark.parametrize("wide, expected", [(True, True), (False, False)])
-def test_direct_plan_checks_delayed_stopping_space_before_selecting_speed(monkeypatch, wide, expected):
+@pytest.mark.parametrize("wide", [True, False], ids=["wide-camera", "normal-camera"])
+@pytest.mark.parametrize("blocked", [False, True], ids=["clear", "near-obstacle"])
+def test_fresh_receipt_keeps_direct_motion_and_checks_actual_obstacles(monkeypatch, wide, blocked):
     from plugins.navi import policy
     from test_navi_compensated_motion import delayed_card, tick
 
     card, _, clock, floor = delayed_card(monkeypatch, wide=wide)
     for stamp in range(900, 1800, 100):
         tick(card, clock, floor, stamp)
-    tick(card, clock, floor, 1800, 1000, plan=False)
+    tick(card, clock, floor, 1800, 1000, plan=False, blocker=.25 if blocked else None)
     objects, scene, feedback, received = card._observation_snapshot(with_capture_timing=True)
     decision = policy.step(detections=objects, depth=scene, target_observation=scene["target_observation"],
                            odom=feedback, config=card._config, state=card._state, dt=.1,
@@ -106,8 +111,8 @@ def test_direct_plan_checks_delayed_stopping_space_before_selecting_speed(monkey
     values = [.2, 0., 0., 0., 0., 0.]
     selected = policy.select_direct_command(scene, feedback, card._config, card._state, decision, values,
                                             (0., 0., 0.), admission_ms=150, shape=lambda v: v)
-    assert bool(selected) is expected
-    if expected:
+    assert bool(selected) is not blocked
+    if not blocked:
         assert 0 < selected[0] <= values[0]
 
 
@@ -126,8 +131,9 @@ def test_command_history_eviction_cannot_erase_an_overlapping_braking_turn():
     assert envelope.turn_rad == pytest.approx(.15)
 
 
-@pytest.mark.parametrize("wide, expected", [(True, True), (False, False)])
-def test_no_odom_uses_confirmed_space_and_command_bounds_for_delayed_frame(monkeypatch, wide, expected):
+@pytest.mark.parametrize("wide", [True, False], ids=["wide-camera", "normal-camera"])
+@pytest.mark.parametrize("blocked", [False, True], ids=["clear", "near-obstacle"])
+def test_no_odom_keeps_receipt_motion_without_bypassing_actual_obstacles(monkeypatch, wide, blocked):
     from dataclasses import replace
     from plugins.navi import policy
     from test_navi_compensated_motion import delayed_card, tick
@@ -135,7 +141,7 @@ def test_no_odom_uses_confirmed_space_and_command_bounds_for_delayed_frame(monke
     card, _, clock, floor = delayed_card(monkeypatch, wide=wide, center_mount=True)
     for stamp in range(900, 1800, 100):
         tick(card, clock, floor, stamp)
-    tick(card, clock, floor, 1800, 1000, plan=False)
+    tick(card, clock, floor, 1800, 1000, plan=False, blocker=.25 if blocked else None)
     _, scene, _, _ = card._observation_snapshot(with_capture_timing=True)
     scene = {k: v for k, v in scene.items() if k not in ("compensation", "obstacle_capture_pose", "target_observation")}
     history = timing.PublishedCommandHistory()
@@ -148,7 +154,7 @@ def test_no_odom_uses_confirmed_space_and_command_bounds_for_delayed_frame(monke
     decision = policy.Decision(values, policy.APPROACHING, "direct", distance_m=7., bearing=0.)
     selected = policy.select_direct_command(scene, None, config, state, decision, values, (0., 0., 0.),
                                             admission_ms=150, shape=lambda v: v)
-    assert bool(selected) is expected
+    assert bool(selected) is not blocked
 
 
 def test_delayed_direct_plan_selects_slower_command_that_can_stop_before_blocker(monkeypatch):
@@ -172,7 +178,7 @@ def test_delayed_direct_plan_selects_slower_command_that_can_stop_before_blocker
     assert selected is not None and 0 < selected[0] < values[0]
 
 
-def test_earlier_same_image_detector_receipt_bounds_unmapped_motion_without_supplying_a_pose():
+def test_earlier_detector_receipt_does_not_replace_the_pixel_receipt_origin():
     from types import SimpleNamespace
     from plugins.navi import policy
 
@@ -184,6 +190,11 @@ def test_earlier_same_image_detector_receipt_bounds_unmapped_motion_without_supp
     assert depth.image_time_bound_ms(scene) == 1100
     view = policy.command_history_view(scene, policy.Config(), SimpleNamespace(camera_approx=False), 1800)
     assert view.forward == view.yaw == 0.
+    assert view.shift_error == view.turn_error == 0.
+    # The source identity can retain an earlier bound explicitly; it does not
+    # make optional detector timestamps a prerequisite for legacy motion.
+    view = policy.command_history_view(scene, policy.Config(), SimpleNamespace(camera_approx=False),
+                                       1800, source_ms=depth.image_time_bound_ms(scene))
     assert view.shift_error > 0. and view.turn_error > 0.
     assert depth.image_time_bound_ms(dict(scene, source_stamp_ns=4322)) == 1800
     assert depth.image_time_bound_ms(dict(scene, source_key=(2, "jpeg", "/front"))) == 1800
@@ -209,7 +220,8 @@ def test_range_standoff_registers_driver_entrance_without_relabeling_it_as_captu
     assert uncertainty == 0. and point.capture_ms is None and point.observation_ms == 1800
 
 
-def test_unrelated_pair_does_not_redate_an_active_direct_target(monkeypatch):
+@pytest.mark.parametrize("admission_ms", [150, 600], ids=["within-receipt-window", "beyond-receipt-window"])
+def test_unrelated_pair_does_not_redate_an_active_direct_target(monkeypatch, admission_ms):
     from dataclasses import replace
     from plugins.navi import policy
     from test_navi_compensated_motion import delayed_card, tick
@@ -222,6 +234,8 @@ def test_unrelated_pair_does_not_redate_an_active_direct_target(monkeypatch):
     track = card._state.tracker.track
     assert track.measured_point.revision is old_pair.revision
     assert track.measured_point.geometry_ms == 1200
+    fix = track.measured_point
+    assert fix.observation_ms == 2000
     unrelated = replace(old_pair, depth=dict(old_pair.depth, capture_ms=2000))
     scene = dict(scene, target_observation=unrelated)
     ages = []
@@ -232,8 +246,10 @@ def test_unrelated_pair_does_not_redate_an_active_direct_target(monkeypatch):
     monkeypatch.setattr(policy, "dwa_moving_target_clear", record)
     selected = policy.select_direct_command(
         scene, feedback, card._config, card._state, card._last_decision, [.15, 0., 0., 0., 0., 0.],
-        (0., 0., 0.), admission_ms=150, shape=lambda v: v)
-    assert selected and ages == [pytest.approx(.8)]
+        (0., 0., 0.), admission_ms=admission_ms, shape=lambda v: v)
+    assert selected
+    assert ages == ([pytest.approx(.8)] if admission_ms == 600 else [])
+    assert track.measured_point is fix and fix.geometry_ms == 1200 and fix.observation_ms == 2000
 
 
 

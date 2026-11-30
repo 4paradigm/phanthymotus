@@ -136,7 +136,13 @@ def test_unstamped_depth_cannot_reattach_after_crop_continuity_breaks(monkeypatc
     objects_input(card, clock)
     assert (scene(card) or {}).get("target_observation") is None
     track = observe(card, tracker)
-    assert track is None or not track.navigation_range_known
+    if interruption == "empty":
+        # A detector miss does not disprove this track's existing metric fix.
+        # It may coast, but the old pixels cannot become a new measurement.
+        assert track.navigation_range_known and track.measured_range_m is None
+        assert track.measured_point.metric_receipt_ms == 1005
+    else:
+        assert track is None or not track.navigation_range_known
     assert card._list_visible_objects()["objects"][0]["distance_m"] is None
     depth_input(card, mm=1800)
     assert card._list_visible_objects()["objects"][0]["distance_m"] == pytest.approx(1.8)
@@ -253,7 +259,9 @@ def test_target_returns_among_other_objects_without_inheriting_old_pixels(monkey
     clock[0] += 100
     objects_input(card, clock, items=[chair, table])
     track = observe(card, tracker)
-    assert track is not None and not track.navigation_range_known
+    assert track is not None and track.navigation_range_known
+    assert track.measured_range_m is None and track.measured_point.metric_receipt_ms == 1005
+    assert scene(card)["target_observation"].crop_for(card._objects["objects"][0]) is None
     depth_input(card)
     assert observe(card, tracker).navigation_range_known
 

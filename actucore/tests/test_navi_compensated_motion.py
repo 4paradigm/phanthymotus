@@ -132,15 +132,18 @@ def test_capture_delay_and_input_interval_have_independent_command_budgets(monke
         assert "state_evidence" not in packet
 
 
-def test_unseen_new_front_strip_cannot_authorize_motion(monkeypatch):
+def test_delayed_normal_camera_keeps_receipt_motion_and_measured_registration(monkeypatch):
     card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
     for stamp in range(900, 2301, 100):
         tick(card, clock, floor, stamp, stamp - 800 if stamp >= 1800 else None)
-    assert not any(any(packet["values"]) for packet in packets)
+    assert packets and all(packet["values"][0] > 0. for packet in packets)
+    depth = card._observation_snapshot(with_capture_timing=True)[1]
+    assert depth["compensation"].capture_ms == 1500
+    assert depth["compensation"].reference_ms == 2300
 
 
-@pytest.mark.parametrize("delay_ms, ttl_ms", [(300, 200), (301, 199), (400, 100)])
-def test_direct_start_uses_the_remaining_capture_window(monkeypatch, delay_ms, ttl_ms):
+@pytest.mark.parametrize("delay_ms", [300, 301, 400])
+def test_direct_start_keeps_the_receipt_window_across_capture_age_boundary(monkeypatch, delay_ms):
     card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
     for stamp in range(900, 1800, 100):
         tick(card, clock, floor, stamp, speed=0.)
@@ -150,27 +153,28 @@ def test_direct_start_uses_the_remaining_capture_window(monkeypatch, delay_ms, t
         emitted = packets[before:]
         assert emitted and all(packet["values"][0] > 0. for packet in emitted)
         for packet in emitted:
-            assert packet["ttl_ms"] == ttl_ms
-            assert packet["stamp_ms"] + packet["ttl_ms"] <= stamp - delay_ms + 500
+            assert packet["ttl_ms"] == 200
+            assert packet["obs_stamp_ms"] == stamp
+            assert packet["stamp_ms"] + packet["ttl_ms"] <= stamp + 500
 
 
-def test_shortened_capture_window_is_preserved_by_the_command_timer(monkeypatch):
+def test_original_receipt_window_is_preserved_by_the_command_timer(monkeypatch):
     card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
     for stamp in range(900, 1800, 100):
         tick(card, clock, floor, stamp, speed=0.)
     tick(card, clock, floor, 1800, 1400, speed=0.)
     assert packets[-1]["values"][0] > 0.
-    for stamp in (1850, 1900, 1950):
+    for stamp in (1850, 1900, 1950, 2000):
         tick(card, clock, floor, stamp, speed=0.)
         card._dispatch_command()
     moving = [packet for packet in packets if any(packet["values"])]
     assert moving
     assert any(packet["stamp_ms"] == 1850 for packet in moving)
-    assert all(packet["stamp_ms"] + packet["ttl_ms"] <= 1900 for packet in moving)
-    assert not any(packet["stamp_ms"] >= 1900 for packet in moving)
+    assert all(packet["stamp_ms"] + packet["ttl_ms"] == 2000 for packet in moving)
+    assert not any(packet["stamp_ms"] >= 2000 for packet in moving)
 
 
-def test_short_capture_window_keeps_stopping_room_before_an_obstacle(monkeypatch):
+def test_delayed_capture_keeps_stopping_room_for_the_full_packet(monkeypatch):
     card, packets, clock, floor = delayed_card(monkeypatch, wide=False)
     for stamp in range(900, 1800, 100):
         tick(card, clock, floor, stamp, speed=0.)
@@ -180,17 +184,17 @@ def test_short_capture_window_keeps_stopping_room_before_an_obstacle(monkeypatch
     for packet in packets:
         speed = packet["values"][0]
         # .12 m maps to the .10 m cell: its near face minus the .02 m
-        # margin leaves .055 m. Include the 100 ms packet, watchdog and brake.
-        assert speed * .45 + speed**2 / .9 <= .055
+        # margin leaves .055 m. Include the 200 ms packet, watchdog and brake.
+        assert speed * .55 + speed**2 / .9 <= .055
 
 
 @pytest.mark.parametrize("wide", [False, True])
-def test_expired_capture_window_does_not_invent_floor_for_startup(monkeypatch, wide):
+def test_capture_age_does_not_require_new_floor_evidence_for_startup(monkeypatch, wide):
     card, packets, clock, floor = delayed_card(monkeypatch, wide=wide)
     for stamp in range(900, 2200, 100):
         tick(card, clock, floor, stamp, stamp - 800 if stamp >= 1800 else None, speed=0.)
     assert packets
-    assert not any(any(packet["values"]) for packet in packets)
+    assert all(packet["values"][0] > 0. for packet in packets)
 
 
 def test_delayed_route_keeps_checked_side_and_renews_between_plans(monkeypatch):
@@ -279,8 +283,12 @@ def test_delayed_direct_motion_does_not_stop_when_short_feedback_gap_recovers(mo
             assert emitted and all(any(packet["values"]) for packet in emitted), (now, card._last_decision.reason)
 
 
-@pytest.mark.parametrize("event", ["near_obstacle", "turn", "sideways", "map_reset", "source_epoch"])
-def test_feedback_gap_recovery_keeps_physical_motion_and_frame_constraints(monkeypatch, event):
+@pytest.mark.parametrize("event", ["steady", "turn", "sideways", "map_reset", "source_epoch"])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_feedback_gap_recovery_uses_new_receipts_and_keeps_obstacle_checks(monkeypatch, event, blocked):
+    # Older assertions made any capture-history gap or clock/pose event an
+    # unconditional stop, even in a clear new frame. Receipt compatibility
+    # permits that frame's estimate; physical obstacles must still stop it.
     card, packets, clock, floor = delayed_card(monkeypatch, center_mount=True)
     card._config.local_geometry = replace(card._config.local_geometry, front=.45, rear=.02)
     for now in range(900, 3201, 100):
@@ -297,10 +305,19 @@ def test_feedback_gap_recovery_keeps_physical_motion_and_frame_constraints(monke
             card._on_string("odom", SimpleNamespace(data=json.dumps(motion)))
         before = len(packets)
         tick(card, clock, floor, now, now - 800 if now >= 1800 else None, speed=0., feedback=False,
-             blocker=.3 if event == "near_obstacle" and now == 3200 else None)
+             blocker=.3 if blocked and now == 3200 else None)
         if now == 2900:
             assert any(any(packet["values"]) for packet in packets[before:])
-    assert packets[before:] and all(not any(packet["values"]) for packet in packets[before:])
+    assert packets[before:]
+    assert all(any(packet["values"]) != blocked for packet in packets[before:])
+    if event in ("map_reset", "source_epoch"):
+        snapshot = card._observation_snapshot(with_capture_timing=True)[1]
+        assert snapshot.get("compensation") is None
+        pair = snapshot.get("target_observation")
+        assert pair is not None and pair.depth.get("compensation") is None
+        assert pair.depth.get("obstacle_capture_pose") is None
+        point = card._state.tracker.track.measured_point
+        assert point is None or point.geometry_pose is None
 
 
 def gap_observation(rows, *, history_kind="complete"):

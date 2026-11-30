@@ -1,6 +1,8 @@
 """Existing aligned camera outputs remain usable without extra timing metadata."""
 
 from copy import deepcopy
+import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,3 +70,19 @@ def test_timing_compatibility_does_not_pair_conflicting_optics(monkeypatch, chan
     detector_input(card, 1_000_000_000)
 
     assert card._list_visible_objects()["objects"][0]["distance_m"] is None
+
+
+def test_depth_map_keeps_exact_pairing_when_summary_binding_is_also_present(monkeypatch):
+    card, _ = card_and_clock(monkeypatch)
+    card._binding["depth_summary"] = "/front/jpeg/visual_depth_summary"
+    vendor = dict(frame_id="front_optical", timestamp_semantics="source_capture_mapped",
+        clock_reference=dict(clock_id="host_realtime", timestamp_basis="host_realtime", domain_id="boot1"))
+    registered_camera(card, vendor, vendor)
+    depth_input(card, 1_000_000_000, 3000)
+    detector_input(card, 1_000_000_000)
+    pair = scene(card)["target_observation"]
+    assert pair.capture_ms == 1000 and not pair.receipt_associated
+    card._on_string("depth_summary", SimpleNamespace(data=json.dumps(dict(timestamp=1.006,
+        nearest_by_region=dict(left=.1, center=.1, right=.1)))))
+    assert scene(card)["target_observation"] is pair
+    assert card._list_visible_objects()["objects"][0]["distance_m"] == pytest.approx(3.)

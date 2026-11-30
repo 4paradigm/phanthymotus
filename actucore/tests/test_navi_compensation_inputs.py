@@ -92,7 +92,20 @@ def test_byte_eviction_removes_delayed_registration(monkeypatch):
     assert card._depth_history.bytes_used == 0
     latest = scene(card)
     assert latest["frame_id"] == 1800 and latest["map"][0, 0] == 3.
-    assert "target_observation" not in latest and "compensation" not in latest
+    # Eviction removes capture registration, while the latest decoded map may
+    # still supply the baseline receipt estimate with its original age.
+    estimate = latest["target_observation"]
+    assert estimate.receipt_associated and estimate.capture_ms is None
+    assert estimate.depth.get("capture_ms") is None and not estimate.registrations
+    assert "compensation" not in latest and "compensation" not in estimate.depth
+    assert estimate.metric_receipt_ms == estimate.visibility_receipt_ms == 1800
+    clock[0] = 1900
+    depth_input(card, 1000 * 10**6, 500)
+    detector_input(card, 1000 * 10**6)
+    assert scene(card)["target_observation"] is estimate
+    assert estimate.metric_receipt_ms == 1800 and estimate.depth["map"][0, 0] == 3.
+    clock[0] = 2300
+    assert (scene(card) or {}).get("target_observation") is None
 
 
 def test_fresh_depth_cannot_renew_a_silent_detector(monkeypatch):
@@ -169,24 +182,42 @@ def test_consistent_measured_speed_bridges_an_absolute_fix_dropout():
         history[0][1], history[-1][1])
 
 
-def test_delayed_asynchronous_fixed_camera_registers_actual_detector_rays(monkeypatch):
+@pytest.mark.parametrize("consume_estimate", [False, True])
+def test_delayed_asynchronous_fixed_camera_registers_actual_detector_rays(monkeypatch, consume_estimate):
     from plugins.navi import camera, local_path
     card, clock = prepared(monkeypatch)
     geometry = local_path.camera_square(camera.HorizontalIntrinsics(640, 400., 320.), (480, 400., 240.), .2)
     card._config.local_geometry = card._config.scan_geometry = geometry
+    tracker = card._state.tracker
+    def observe():
+        objects, sample, motion, receipt = card._observation_snapshot(with_capture_timing=True)
+        return tracker.step(detections=objects, depth=sample, target_observation=sample.get("target_observation"),
+                            target="chair", config=card._config, ego=(.2, 0., 0.), dt=.1,
+                            receipt_ms=receipt, odom=motion)
     for stamp in range(900, 2001, 100):
         velocity(card, clock, stamp)
         if stamp == 1800:
             detector_input(card, 1000 * 10**6)
         elif stamp == 1900:
             depth_input(card, 1100 * 10**6, 3000)
+            if consume_estimate:
+                track = observe()
+                original = track.measured_point
+                assert original.capture_ms is None and original.metric_receipt_ms == 1900
         elif stamp == 2000:
             detector_input(card, 1200 * 10**6)
     pair = scene(card).get("target_observation")
     assert pair is not None
-    assert pair.capture_ms == 1000 and pair.depth_observation_ms == 1100
-    assert pair.state_ms == 2000 and pair.registrations
-    assert pair.sample_crops[0]["_sample_mask"] is not None
+    if consume_estimate:
+        assert pair.receipt_associated and pair.capture_ms is None
+        assert pair.revision is original.revision and pair.metric_receipt_ms == 1900
+        assert observe() is track and track.measured_range_m is None
+        assert track.measured_point.capture_ms is None and track.measured_point.metric_receipt_ms == 1900
+        assert track.measured_point.state_deadline_ms <= 1900 + card._config.depth_age_limit_ms
+    else:
+        assert pair.capture_ms == 1000 and pair.depth_observation_ms == 1100
+        assert pair.state_ms == 2000 and pair.registrations
+        assert pair.sample_crops[0]["_sample_mask"] is not None
 
 
 @pytest.mark.parametrize("blocked_stage", ["decode", "nearest_by_band"])

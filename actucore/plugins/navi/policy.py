@@ -906,30 +906,38 @@ class RouteCommitment:
 class RepairEvidence:
     """Distinct failures in one route episode, separate from live motion evidence."""
     scope: tuple | None = None
-    high_ns: int = 0
+    high_sample: int = -1
     samples: tuple = ()
 
     def record(self, depth, max_age, token, target_deadline=None):
         source = depth.get("source_stamp_ns")
         observed, now = observation_ms(depth), depth.get("control_ms")
-        scope = depth.get("source_key"), depth.get("motion_revision", 0)
+        source_stamped = type(source) is int and source > 0
+        # Main Perception has no exposure stamp. A distinct received depth
+        # can still disprove a blocked branch; repeated plans of that same
+        # depth cannot. Keep the two ordering domains separate.
+        sample = source if source_stamped else depth.get("received_tick_ms")
+        if sample is None:
+            sample = observed
+        scope = (depth.get("source_key"), depth.get("motion_revision", 0),
+                 "source" if source_stamped else "receipt")
         retired = depth.get("superseded_target_revisions", ())
         if scope != self.scope:
-            self.scope, self.high_ns, self.samples = scope, 0, ()
+            self.scope, self.high_sample, self.samples = scope, -1, ()
         if now is None:
             return 0
         # Old failures establish persistence, not present obstacle geometry.
         # The newest failure and the replacement sweep must still be current;
         # expiring all history here makes three samples impossible at low rates.
         self.samples = tuple(v for v in self.samples if v[2] not in retired)
-        if (scope[0] is None or type(source) is not int or source <= 0 or depth.get("capture_invalid")
+        if (scope[0] is None or type(sample) is not int or sample < 0 or depth.get("capture_invalid")
                 or observed is None or not observed <= now < state_deadline_ms(depth, max_age) or token in retired
                 or target_deadline is not None and now >= target_deadline):
             return 0
-        if source > self.high_ns:
-            self.high_ns = source
+        if sample > self.high_sample:
+            self.high_sample = sample
             expiry = state_deadline_ms(depth, max_age)
-            self.samples = (*self.samples[-2:], (source, min(expiry, target_deadline or expiry), token))
+            self.samples = (*self.samples[-2:], (sample, min(expiry, target_deadline or expiry), token))
         return len(self.samples)
 
 
@@ -1336,41 +1344,6 @@ def _adopt_camera(config: Config, declaration: dict) -> list[str]:
     return notes
 
 
-def command_limit_problems(descriptor: dict) -> list[str]:
-    """Explain a Driver step/deadband conflict before navigation can stall.
-
-    The shared velocity contract requires a packet step to reach the declared
-    executable floor. Subfloor setpoints are accepted by ControlSink but do not
-    execute on the chassis; Navi cannot substitute them for a checked motion,
-    or silently raise the Driver's step. Disabled axes have no such transition.
-    """
-    limits = (descriptor or {}).get("limits") or {}
-    if not isinstance(limits, Mapping):
-        return []
-
-    def value(key, axis):
-        row = limits.get(key)
-        if not isinstance(row, (tuple, list)) or axis >= len(row):
-            return None
-        item = row[axis]
-        return item if type(item) in (int, float) and math.isfinite(item) else None
-
-    translation = any(not value("lower", i) == value("upper", i) == 0. for i in (0, 1))
-    problems = []
-    for axis, name in ((0, "vx"), (1, "vy"), (5, "wz")):
-        step = value("max_delta_per_step", axis)
-        if step is None or step <= 0. or value("lower", axis) == value("upper", axis) == 0.:
-            continue
-        keys = ("min_magnitude", "min_magnitude_moving") if translation else ("min_magnitude",)
-        for key in keys:
-            floor = value(key, axis)
-            if floor is not None and step + 1e-12 < floor:
-                problems.append(
-                    f"下游 {name} 的 max_delta_per_step={step:g} 小于 {key}={floor:g}；"
-                    "每包步长无法跨过最小可执行量，请在 Driver 侧提供一致的步长和死区限制")
-    return problems
-
-
 def adopt_limits(config: Config, descriptor: dict, *, rate_hz=None) -> list[str]:
     """Fit the policy's ceilings to the robot that will execute them.
 
@@ -1444,7 +1417,14 @@ def adopt_limits(config: Config, descriptor: dict, *, rate_hz=None) -> list[str]
                 continue
             step = deltas[index]
             if type(step) in (int, float) and 0 < step < math.inf and math.isfinite(step * hz):
-                steps[axis] = float(step)
+                floor = max(at(floors, index) or 0., at(moving_floors, index) or 0.)
+                # The Driver owns its accumulated packet ramp. It can cross a
+                # gait deadband at startup or during a reversal, even when
+                # one step is larger than the floor. Keep the executable
+                # target on every deadband axis; projecting an intermediate
+                # subfloor step upstream would cancel the whole command.
+                # The original descriptor still reaches ControlSink unchanged.
+                steps[axis] = float(step) if not floor else None
                 nominal_ramp[axis] = step * hz
                 if index == 1:
                     config.lateral_step = step
@@ -4610,7 +4590,7 @@ def _dwa_motion_inputs(depth, config, state, geometry, target, motion, *, corner
     source, capture = dwa_depth_origin(depth, observation_ms(depth, scan.current_frame))
     age_limit = min(config.depth_age_limit_ms, config.max_obs_age_ms)
     image_bound = image_time_bound_ms(depth, source)
-    delayed = now_ms + admission_ms > image_bound + age_limit
+    delayed = now_ms + admission_ms > observation_ms(depth, image_bound) + age_limit
     if delayed or image_bound < source or depth.get("pose_epoch_mismatch"):
         maximum = config.gap_speed_bounds or (config.vx_max, config.vy_max if config.use_lateral else 0., config.wz_max)
         velocities += (maximum,)
@@ -4670,7 +4650,11 @@ def _dwa_motion_inputs(depth, config, state, geometry, target, motion, *, corner
     if measured_target is not None and fix is not None:
         target_stamp = (pair.depth_observation_ms if pair is not None and pair.revision is fix.revision
                         else fix.geometry_ms)
-    target_delayed = not corner_only and target_stamp is not None and now_ms + admission_ms > target_stamp + age_limit
+    target_receipt = fix.observation_ms if fix is not None else None
+    # A retained association may outlive its measured range. Only an active
+    # physical target constraint needs the additional delayed stopping check.
+    target_delayed = (not corner_only and measured_target is not None and target_receipt is not None
+                      and now_ms + admission_ms > target_receipt + age_limit)
     stop_validator = None
     if delayed or target_delayed:
         clear = survey_view = envelope = None
@@ -5160,7 +5144,10 @@ def select_direct_command(depth, odom, config, state, decision, values, previous
         return None
     source, at_capture = dwa_depth_origin(depth, observation_ms(depth, now))
     image_bound = image_time_bound_ms(depth, source)
-    delayed = now + admission_ms > image_bound + min(config.depth_age_limit_ms, config.max_obs_age_ms)
+    # Capture time still registers pixels and obstacles into the current
+    # scene. Execution eligibility follows the first receipt, as it did
+    # before optional source timestamps were introduced.
+    delayed = now + admission_ms > observation_ms(depth, image_bound) + min(config.depth_age_limit_ms, config.max_obs_age_ms)
     projection = state.dwa_projection
     if projection is None or projection.frame is not depth["map"]:
         projection = local_path.DepthProjection.for_observation(depth)
@@ -5185,6 +5172,13 @@ def select_direct_command(depth, odom, config, state, decision, values, previous
                 return receipt_motion_view(image_bound, now, odom, config, geometry)
             stamp = image_bound
         if command_only:
+            # Without measured capture registration the legacy command-only
+            # scene starts at its first receipt. A capture stamp alone does
+            # not establish the robot's earlier pose or a target error radius.
+            if stamp == source:
+                stamp = observation_ms(depth, stamp)
+            elif fix is not None and stamp == fix.geometry_ms and fix.observation_ms is not None:
+                stamp = fix.observation_ms
             return command_history_view(depth, config, geometry, now, source_ms=stamp)
         if receipt_only and not depth.get("pose_epoch_mismatch"):
             return receipt_motion_view(stamp, now, odom, config, geometry)
@@ -5219,7 +5213,8 @@ def select_direct_command(depth, odom, config, state, decision, values, previous
         target = tuple(view.points(point)), view.error(math.hypot(*point))
     target_ms = fix.geometry_ms if fix is not None else (pair.depth_observation_ms if pair is not None else None)
     target_age = max(0, now - (target_ms or source)) / 1000
-    target_delayed = now + admission_ms > (target_ms or source) + min(config.depth_age_limit_ms, config.max_obs_age_ms)
+    target_receipt = fix.observation_ms if fix is not None else observation_ms(depth, source)
+    target_delayed = now + admission_ms > (target_receipt or source) + min(config.depth_age_limit_ms, config.max_obs_age_ms)
     confirmed = local_path.confirmed_free(grid) & ~grid[1] if delayed else None
     bounds = None
     if command_only:
@@ -6327,9 +6322,9 @@ def _near_sweep_hits(config, scan, odom, state, twist):
 
 
 def command_history_view(depth, config, geometry, now_ms, *, source_ms=None):
-    """Bound the possible displacement of an exposure without inventing a measured pose."""
+    """Bound command-only motion from its receipt or an explicitly retained origin."""
     if source_ms is None:
-        source_ms = image_time_bound_ms(depth, now_ms)
+        source_ms = observation_ms(depth, now_ms)
     vx, vy, wz = config.gap_speed_bounds or (
         config.vx_max, config.vy_max if config.use_lateral else 0., config.wz_max)
     history = depth.get("published_commands") or PublishedCommands((), 0)
@@ -6374,7 +6369,7 @@ def camera_arc_clear(geometry, config, command, previous, residual, admission_s,
 def _camera_stop_validator(depth, config, state, geometry, grid, now, target, admission_ms):
     limit = min(config.depth_age_limit_ms, config.max_obs_age_ms)
     source = image_time_bound_ms(depth, now)
-    delayed = now + admission_ms > source + limit
+    delayed = now + admission_ms > observation_ms(depth, source) + limit
     view = command_history_view(depth, config, geometry, now)
     clear = local_path.confirmed_free(grid) & ~grid[1] if delayed else None
     track = state.tracker.track
@@ -6385,6 +6380,8 @@ def _camera_stop_validator(depth, config, state, geometry, grid, now, target, ad
     if target is not None and fix is not None:
         stamp = fix.geometry_ms or fix.observation_ms or source
         def register(stamp, pose, *, receipt_only=False):
+            if stamp == fix.geometry_ms and fix.observation_ms is not None:
+                stamp = fix.observation_ms
             return command_history_view(depth, config, geometry, now, source_ms=stamp)
         envelope = dwa_measured_target(track, geometry, now, limit, register, track_ms=now)
     elif target is not None and state.goal_anchor is None:
@@ -6395,7 +6392,8 @@ def _camera_stop_validator(depth, config, state, geometry, grid, now, target, ad
             return False
         if envelope is None:
             return target is None or fix is None
-        if now + admission_ms > stamp + limit:
+        target_receipt = fix.observation_ms if fix is not None else observation_ms(depth, stamp)
+        if now + admission_ms > (target_receipt or stamp) + limit:
             return dwa_moving_target_clear(trace, envelope, max(0, now - stamp) / 1000, config)
         return motion_model.minimum_target_distance(trace, envelope[0]) >= config.arrival_min_distance_m + envelope[1]
 

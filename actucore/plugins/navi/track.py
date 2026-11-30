@@ -407,6 +407,15 @@ def _same_region(first, later):
     return True
 
 
+def conflicting_crops(first, current, shape, minimum_confidence):
+    """Whether visible evidence contradicts a lost crop rather than just missing it."""
+    before = [_crop_region(obj, shape, minimum_confidence) for obj in first.get("objects") or ()]
+    after = [_crop_region(obj, shape, minimum_confidence) for obj in current.get("objects") or ()]
+    return any(a is not None and b is not None and
+               (a[0] == b[0] or _same_region((None, a[1]), (None, b[1])))
+               for a in before for b in after)
+
+
 def corroborated_crops(first, subsequent, shape, minimum_confidence):
     """Map each current detection to its unique supported crop throughout the bracket."""
     before = [_crop_region(obj, shape, minimum_confidence) for obj in first.get("objects") or ()]
@@ -1009,6 +1018,8 @@ class Tracker:
         self._source_key = None
         self._measured_body = None
         self._last_metric = None
+        self._metric_high = None
+        self._metric_receipt_associated = False
         self._metric_revision = self._metric_geometry = None
         self._metric_detector = None
         self._range_frames = deque(maxlen=64)
@@ -1038,6 +1049,8 @@ class Tracker:
             self._detection_stamps.clear()
             self._range_frames.clear()
             self._last_metric = self._metric_detector = None
+            self._metric_high = None
+            self._metric_receipt_associated = False
             self._metric_revision = self._metric_geometry = None
             if self.track is not None:
                 self.track.source = self.track.latest_source = self.track.front_frame_id = None
@@ -1123,6 +1136,11 @@ class Tracker:
         if stamp is None and detections is not None and receipt_ms:
             detector = ("receipt", receipt_ms)
         repeated = detector is not None and detector in self._detection_stamps
+        fix = self.track.measured_point if self.track is not None else None
+        refine_range = (repeated and detector == self._metric_detector and metric is not None
+                        and self._metric_receipt_associated and not target_observation.receipt_associated
+                        and target_observation.detections.get("source_stamp_ns") == metric[-1] == stamp
+                        and fix is not None and fix.revision is self._metric_revision)
         if (repeated and self.track is not None and detector == self._metric_detector and target_observation is not None
                 and self._metric_revision is not None and self._metric_revision is not target_observation.revision
                 and self._last_metric == target_observation.metric_identity):
@@ -1137,25 +1155,29 @@ class Tracker:
                      and stamp < self.track.latest_source)
             # An older bracket may supply range first. The exact acquisition
             # can still complete on this same detector receipt.
-            newer_range = (metric is not None and self._last_metric is not None
+            newer_range = (metric is not None and self._metric_high is not None
                            and (target_observation.receipt_associated
                                 or target_observation.detections.get("source_stamp_ns") == metric[-1] == stamp)
-                           and (metric[:2] != self._last_metric[:2] or metric[-1] > self._last_metric[-1]))
+                           and (metric[:2] != self._metric_high[:2] or metric[-1] > self._metric_high[-1]))
             promote = (repeated and detector == self._detection_stamps[-1] and metric is not None
-                       and (self._metric_detector != detector or newer_range))
+                       and (self._metric_detector != detector or newer_range or refine_range))
             if older or (repeated and not promote):
                 return self.track if self.track and self.track.drivable else None
             if not repeated:
                 self._detection_stamps.append(detector)
         if metric is not None:
-            if (self._last_metric is not None and self._last_metric[:2] == metric[:2]
-                    and metric[-1] <= self._last_metric[-1]):
+            if (self._metric_high is not None and self._metric_high[:2] == metric[:2]
+                    and metric[-1] <= self._metric_high[-1] and not refine_range):
                 depth = None
             else:
+                if (self._metric_high is None or self._metric_high[:2] != metric[:2]
+                        or metric[-1] > self._metric_high[-1]):
+                    self._metric_high = metric
                 self._last_metric = metric
                 self._metric_detector = detector
                 self._metric_revision = target_observation.revision
                 self._metric_geometry = target_observation.metric_geometry()
+                self._metric_receipt_associated = target_observation.receipt_associated
 
         track = self.track
         position = track.position if track is not None else None
@@ -1187,9 +1209,17 @@ class Tracker:
             candidates = [candidate for candidate in candidates if candidate["range_measured"]
                           and abs(polar_of(candidate["point"])[1] - reentry) <= half_fov]
             association_age = min(association_age, config.max_obs_age_ms / 1000)
-        matched = (_associate(candidates, config, position, track.cov, association_age, track.hue,
-                              person_box=track.front_box)
-                   if track is not None else _associate(candidates, config, None))
+        if refine_range:
+            # An exact acquisition corrects the temporary range of this same
+            # detector object. The old range is not independent evidence for
+            # rejecting the correction or inferring target motion.
+            same = [candidate for candidate in candidates if candidate["range_measured"]
+                    and _image_region(candidate["obj"]) == track.image_region]
+            matched = same[0] if len(same) == 1 else None
+        else:
+            matched = (_associate(candidates, config, position, track.cov, association_age, track.hue,
+                                  person_box=track.front_box)
+                       if track is not None else _associate(candidates, config, None))
         if matched is None and pending_recovery and len(all_candidates) == 1 and not repeated:
             candidate = all_candidates[0]
             if (candidate["confidence"] >= config.min_confidence
@@ -1203,7 +1233,7 @@ class Tracker:
         self.matched_detections = detections if matched is not None else None
         if matched is not None:
             previously_seen = repeated and self.track is not None and self.track.source == observation_source(detections)
-            self._hit(matched, config)
+            self._hit(matched, config, replace_range=refine_range)
             if previously_seen:
                 self.track.hits -= 1
             if matched["range_measured"] and now_ms is not None:
@@ -1232,8 +1262,11 @@ class Tracker:
                             visibility_receipt_tick_ms=target_observation.visibility_receipt_tick_ms,
                             state_deadline_ms=target_observation.state_deadline_ms(
                                 config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))
-                    else:
+                    elif not target_observation.receipt_associated:
                         self.track.retire_range()
+                    # A legacy crop that disappears and returns cannot sample
+                    # these pixels again. The track may still coast from its
+                    # own earlier fix, without renewing that fix's deadline.
 
             if (self.track.accepted_detection and not self.track.front_required and matched["range_measured"]
                     and depth is not None and depth.get("map") is not None
@@ -1321,7 +1354,7 @@ class Tracker:
 
     # ── 3. update ────────────────────────────────────────────────────────────
 
-    def _hit(self, candidate, config):
+    def _hit(self, candidate, config, *, replace_range=False):
         point = candidate["point"]
         if self.track is None:
             self._create(candidate, config)
@@ -1331,7 +1364,12 @@ class Tracker:
         track = self.track
         was_coasting = track.state in (COASTING, LOST)
 
-        if was_coasting and track.last_obs is not None and track.since_obs_s > 1e-6:
+        if replace_range:
+            track.retire_range()
+            track.front_frame_id = track.front_frame_clock = None
+            track.mean = np.concatenate([point, np.zeros(2)])
+            track.cov = self._initial_cov(candidate, config)
+        elif was_coasting and track.last_obs is not None and track.since_obs_s > 1e-6:
             # OC-SORT's observation-centric re-update, in the form this state
             # vector allows. The velocity carried through the coast is the one
             # quantity that has been integrating its own error the whole time,

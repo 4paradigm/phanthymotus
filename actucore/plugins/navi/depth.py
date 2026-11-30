@@ -728,12 +728,18 @@ def _vertical_structure(z, fy):
         # Inspect original rows, including intermediate holes. Processing only
         # plausible columns keeps a one-pixel post inexpensive.
         active = np.flatnonzero(line.any(axis=0))
+        count = len(active)
+        # Walls commonly cover a contiguous column range. Keep those arrays as
+        # row-major views instead of repeatedly gathering full-height columns.
+        if active[-1] - active[0] + 1 == count:
+            active = slice(active[0], active[-1] + 1)
         a, b, supported = first[:, active], last[:, active], line[:, active]
+        delta, tolerance = b - a, .003 + .001*a
         for i in range(1, length):
-            expected = a + (b-a) * (i/length)
-            supported &= abs(z[i:rows-length+i, active] - expected) <= .003 + .001*a
+            expected = a + delta * (i/length)
+            supported &= abs(z[i:rows-length+i, active] - expected) <= tolerance
         # A difference array paints each confirmed line without resampling Z.
-        starts = np.zeros((rows+1, len(active)), np.int16)
+        starts = np.zeros((rows+1, count), np.int16)
         starts[:rows-length] += supported
         starts[length+1:] -= supported
         hits[:, active] |= np.cumsum(starts[:-1], axis=0) > 0

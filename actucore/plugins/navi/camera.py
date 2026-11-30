@@ -225,12 +225,14 @@ def optical_distortion(declaration):
 
 
 def registered_target_source(binding, detector, depth):
-    """Identify a common JPEG or matching optical grids, independently of timing."""
-    objects, metric = binding.get("objects") or "", binding.get("depth_map") or ""
+    """Identify a precise optical pairing or the existing receipt-time fallback."""
+    objects = binding.get("objects") or ""
+    metric = binding.get("depth_map") or binding.get("depth_summary") or ""
     if not objects or not metric:
         return None
     root = objects.removesuffix("/objects")
-    common = objects.endswith("/objects") and bool(root) and metric == root + "/visual_depth"
+    common = objects.endswith("/objects") and bool(root) and metric in (
+        root + "/visual_depth", root + "/visual_depth_summary")
     for name in ("id", "distortion_model"):
         if detector.get(name) is not None and depth.get(name) is not None and detector[name] != depth[name]:
             return None
@@ -260,19 +262,24 @@ def registered_target_source(binding, detector, depth):
         return None
     if detector.get("K") and depth.get("K"):
         try:
-            def normalized(entry):
+            def normalized(entry, principal_offset):
                 k = entry["K"]
                 if len(k) != 9:
                     raise ValueError("invalid K")
-                return [float(v) / dimension for v, dimension in zip(k, [entry["width"]] * 3 +
-                                                                     [entry["height"]] * 3 + [1] * 3)]
-            if not all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-8)
-                       for a, b in zip(normalized(detector), normalized(depth))):
+                dimensions = [entry["width"]] * 3 + [entry["height"]] * 3 + [1] * 3
+                return [(float(v) + (principal_offset if index in (2, 5) else 0.)) / dimension
+                        for index, (v, dimension) in enumerate(zip(k, dimensions))]
+            # Retain direct-scaled declarations and the pixel-centre resize
+            # convention already used by HorizontalIntrinsics.for_width.
+            # Each convention must match the complete calibration matrix.
+            if not any(all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-8)
+                           for a, b in zip(normalized(detector, offset), normalized(depth, offset)))
+                       for offset in (0., .5)):
                 return None
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             return None
     if common:
-        return "jpeg", root, camera_id(detector) or camera_id(depth)
+        return ("jpeg" if binding.get("depth_map") else "summary"), root, camera_id(detector) or camera_id(depth)
     # Matching camera names or timestamps alone do not identify the same rays.
     # On one declared optical frame, matching normalized calibration identifies
     # rays across full-frame resize, including the principal point and distortion.
@@ -284,4 +291,9 @@ def registered_target_source(binding, detector, depth):
             and vertical_intrinsics(detector) and vertical_intrinsics(depth)):
         optical_frame = vendors[0].get("frame_id") or vendors[1].get("frame_id") or camera_id(detector)
         return "registered", objects, metric, optical_frame
-    return None
+    # Incomplete calibration is an existing degraded input tier, not a failed
+    # start. Preserve its image-centre/FOV range estimate without claiming that
+    # acquisition stamps or exact calibrated rays have been registered. Any
+    # explicit identity, calibration, crop or optical-frame conflict above still
+    # prevents association.
+    return "legacy", objects, metric, camera_id(detector) or camera_id(depth)

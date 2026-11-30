@@ -77,7 +77,9 @@ def test_late_depth_can_join_a_pending_detector_within_the_same_millisecond(monk
     card, clock = card_and_clock(monkeypatch)
     detector_input(card, 1000000001)
     depth_input(card, 1000000002, 400)
-    assert scene(card).get("target_observation") is None
+    estimate = scene(card)["target_observation"]
+    assert estimate.receipt_associated and estimate.capture_ms is None
+    assert estimate.depth["source_stamp_ns"] == 1000000002
     assert scene(card)["map"][240, 320] == pytest.approx(.4)
     card._running = True
     card._publisher = SimpleNamespace(publish=lambda _: None)
@@ -88,11 +90,14 @@ def test_late_depth_can_join_a_pending_detector_within_the_same_millisecond(monk
     assert result["target_observation"].depth["map"][240, 320] == pytest.approx(3.5)
 
 
-def test_pairing_requires_registration_and_age_requires_clock_contract(monkeypatch):
+def test_legacy_hardware_range_stays_receipt_timed_without_calibrated_registration(monkeypatch):
     card, _ = card_and_clock(monkeypatch, depth_topic="/another/depth")
     depth_input(card, 1000000000, 2000)
     detector_input(card, 1000000000)
-    assert scene(card).get("target_observation") is None
+    pair = scene(card).get("target_observation")
+    assert pair is not None and pair.capture_ms is None
+    assert pair.metric_receipt_ms == 1005
+    assert card._list_visible_objects()["objects"][0]["distance_m"] == pytest.approx(2.)
     card, _ = card_and_clock(monkeypatch, mapped=False)
     depth_input(card, 1000000000, 2000)
     detector_input(card, 1000000000)
@@ -129,7 +134,7 @@ def test_bounded_immutable_source_history():
     assert history.match(key, 5000000, max_delta_ns=0) is None
 
 
-def test_bearing_then_late_pair_measures_once_at_original_age(monkeypatch):
+def test_receipt_estimate_then_late_exact_pair_corrects_once_at_original_age(monkeypatch):
     from plugins.navi.track import Tracker
     card, clock = card_and_clock(monkeypatch)
     a = 1000000000
@@ -142,15 +147,22 @@ def test_bearing_then_late_pair_measures_once_at_original_age(monkeypatch):
         return tracker.step(detections=objects, depth=depth, target_observation=depth.get("target_observation"),
                             target="chair", config=card._config, ego=(0., 0., 0.), dt=.01, receipt_ms=receipt)
     track = observe()
-    assert track is not None and track.hits == 1 and not track.range_known
+    assert track is not None and track.hits == 1 and track.range_known
+    assert track.measured_range_m == pytest.approx(.5)
+    assert track.measured_point.capture_ms is None
     depth_input(card, a, 3200)
     assert observe() is track
     assert track.hits == 1 and track.measured_point.observation_ms == 1005
     assert track.measured_range_m == pytest.approx(3.2)
+    assert track.range_m == pytest.approx(3.2)
+    assert np.allclose(track.mean[2:], 0.)
     assert track.since_obs_s == pytest.approx(.100)
     clock[0] = 1150
     detector_input(card, a, publication=1.15)
     assert observe().measured_range_m is None and track.hits == 1
+    detector_input(card, 1100000000, publication=1.15)
+    assert observe().measured_range_m is None
+    assert track.measured_point.capture_ms == 1000
 
 
 def test_paired_completion_changes_wire_revision_without_changing_latest_scene(monkeypatch):
@@ -452,7 +464,9 @@ def test_diagnostic_records_unmatched_ingress_for_capacity_measurement(monkeypat
     clock[0] = 1120
     detector_input(card, 1050000001)
     info = card._info()["target_pairing"]
-    assert info["samples"] == []
+    estimate = info["samples"][-1]
+    assert estimate["timing"] == "receipt" and estimate["capture_ms"] is None
+    assert estimate["source_stamp_ns"] == 1050000001 and estimate["depth_stamp_ns"] == 1000000001
     rows = info["recent_inputs"]
     assert [(row["role"], row["source_stamp_ns"], row["receipt_ms"]) for row in rows] == [
         ("depth", 1000000001, 1005), ("objects", 1050000001, 1120)]
@@ -644,7 +658,12 @@ def test_pending_detector_keeps_revocation_live_without_retaining_source_pixels(
                 quaternion=[0., 0., 0., 1.])
     card._on_string("odom", SimpleNamespace(data=json.dumps(dict(schema="motus.odom/1", stamp_ms=1000, pose=pose))))
     latest, = observed
-    assert token in latest["superseded_target_revisions"] and latest.get("target_observation") is None
+    assert token in latest["superseded_target_revisions"]
+    # Newer, independently received pixels may supply a weak estimate. They
+    # cannot restore the revoked capture or retain its source pixel storage.
+    estimate = latest["target_observation"]
+    assert estimate.receipt_associated and estimate.capture_ms is None
+    assert estimate.depth["source_stamp_ns"] == 1090 * 10**6
     assert latest["source_stamp_ns"] == 1090 * 10**6 and track.measured_point.observation_ms == 1005
 
 
@@ -722,6 +741,8 @@ def test_staggered_same_camera_inputs_supply_current_control_range(monkeypatch, 
     assert objects["source_stamp_ns"] == 1200 * 10**6 and received == 1210
     assert pair.detections["source_stamp_ns"] == 1000 * 10**6
     assert pair.depth["source_stamp_ns"] == depth_source * 10**6
+    # No control tick has consumed the temporary receipt estimate, so a later
+    # bracket may still install the known acquisition geometry.
     assert pair.capture_ms == (1000 if mapped else None)
     decision = policy.step(detections=objects, depth=depth, target_observation=pair, odom=odom,
                            state=card._state, config=card._config, dt=.1, objects_ms=received)

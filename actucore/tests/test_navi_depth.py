@@ -852,6 +852,25 @@ def test_thin_near_post_bounds_corridor_with_a_broad_distant_wall():
     assert policy._clearance(dict(map=frame, surface_evidence=evidence), config)[0] is None
 
 
+@pytest.mark.parametrize("columns", [slice(None), slice(150, 500), [7, 320, 632]])
+def test_vertical_surfaces_keep_contiguous_rows_and_do_not_bridge_a_hole(columns):
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    frame = np.full((480, 640), np.nan, np.float32)
+    frame[100:109, columns] = .65
+    frame[150:159, columns] = .65
+    frame[154, columns] = np.nan
+    # At this calibration five adjacent samples demonstrate a 2.6 cm upright
+    # face. The hole leaves two four-sample fragments with no such support.
+    camera = HorizontalIntrinsics(640, 315, 337)
+    evidence = D.classify_surface(frame, camera, (480, 100, 243.2), geometry=None)
+    expected = np.zeros(frame.shape, bool)
+    expected[100:109, columns] = True
+    np.testing.assert_array_equal(evidence.obstacle, expected)
+    assert not evidence.ground.any()
+    assert evidence.unknown[150:159].all()
+
+
 def test_isolated_floor_like_return_without_local_support_stays_unknown():
     from plugins.navi import local_path
     from plugins.navi.camera import HorizontalIntrinsics
