@@ -1334,7 +1334,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             options.insert(1, (None, 1.))
             diag["uncovered_families"].append("separating")
         for steering, scale in options:
-            if budget.expired():
+            attempt_window = budget.time_left() if budget.time_left is not None else None
+            if attempt_window is not None and attempt_window <= 0.:
                 pursuit_incomplete = True
                 break
             if scale in fallback_scales and (best is not None or not swept_into_obstacle):
@@ -1423,6 +1424,14 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 best = Choice(command, poses[:prediction.moving_count], components.total, progress,
                               check.min_clearance_m, prediction, check, components, route_recovery=separate)
                 best_room = room - route_error
+            if attempt_window is not None:
+                remaining = budget.time_left()
+                if 0. < remaining <= attempt_window - remaining:
+                    # Another complete check may consume the remaining search
+                    # window. Return the proved command for normal publication.
+                    count = diag["admissible_candidates"]
+                    diag.update(reference_scores=count, scores_by_reference=[count], reason=None)
+                    return record(best)
             # Slower collinear packets cannot gain survey support when even
             # the whole interval of their possible body centers is unobserved.
             straight_unknown = False

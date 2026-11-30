@@ -810,6 +810,7 @@ class Geometry:
     rotation_center: tuple[float, float] | None = None
     tracking_residual: TrackingResidual | None = None
     startup_delay_s: float | None = None
+    half_width: float | None = None
 
     @property
     def heading_axes(self):
@@ -875,7 +876,7 @@ def camera_square(horizontal, vertical, half_width, *, half_length=None, at_fron
     return Geometry(horizontal, vertical, axes, front, rear, None,
                     frame="camera_approx" if at_front else "body", body_extents=body_extents,
                     rotation_center=rotation_center, tracking_residual=tracking_residual,
-                    startup_delay_s=startup_delay_s)
+                    startup_delay_s=startup_delay_s, half_width=half_width)
 
 
 def body_square(geometry, vendor):
@@ -1449,14 +1450,21 @@ def visible_prefix(points, occluded):
             hits = np.flatnonzero(valid)
             hits = hits[occluded[rows[valid], cols[valid]]]
             return max(1, int(hits[0])) if hits.size else len(points)
-    for index, (start, end) in enumerate(zip(points, points[1:]), 1):
-        count = max(2, math.ceil(2 * math.dist(start, end) / RESOLUTION) + 1)
-        f, r = np.linspace(start, end, count).T
-        rows = START[0] + np.rint(f / RESOLUTION).astype(int)
-        cols = START[1] + np.rint(r / RESOLUTION).astype(int)
+        # Sample each longer segment at the original spacing, then query
+        # all in-grid samples together. Keep the segment index for each hit.
+        counts = np.array([max(2, math.ceil(2 * math.dist(a, b) / RESOLUTION) + 1)
+                           for a, b in zip(samples, samples[1:])])
+        offsets = np.r_[0, counts.cumsum()]
+        segments = np.repeat(np.arange(len(delta)), counts)
+        positions = np.arange(offsets[-1]) - offsets[segments]
+        step = delta / (counts - 1)[:, None]
+        probe = samples[segments] + positions[:, None] * step[segments]
+        probe[offsets[1:] - 1] = samples[1:]
+        rows, cols = (np.rint(probe / RESOLUTION).astype(int) + START).T
         valid = (rows >= 0) & (rows < SHAPE[0]) & (cols >= 0) & (cols < SHAPE[1])
-        if occluded[rows[valid], cols[valid]].any():
-            return index
+        hits = np.flatnonzero(occluded[rows[valid], cols[valid]])
+        if hits.size:
+            return int(segments[valid][hits[0]]) + 1
     return len(points)
 
 

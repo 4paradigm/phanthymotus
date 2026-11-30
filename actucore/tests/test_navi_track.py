@@ -1131,3 +1131,32 @@ def test_retired_range_cannot_extrapolate_target_velocity():
     tracker.track.retire_range()
     tracker._predict(STILL, .5, _cfg())
     assert tracker.track.position == pytest.approx((3., .9))
+
+
+@pytest.mark.parametrize("prior,near_box,other_box,angle,near_angle,other_angle,distance,variance,age,hue,confidence", [
+    ((.530, .103, .650, .653), (.492, .118, .612, .672), (.730, .363, .820, .584),
+     .267, .053, .468, 2.827, .071, .300, "green", .87),
+    ((.616, 0., .886, .951), (.613, 0., .879, .934), (.498, .368, .525, .420),
+     .368, .420, -.029, 1.032, .022, .276, "neutral", .60),
+])
+def test_recent_person_box_keeps_its_owner_across_a_bearing_only_frame(
+        prior, near_box, other_box, angle, near_angle, other_angle, distance, variance, age, hue, confidence):
+    # Two recorded layouts. The ongoing person changes hue in the second;
+    # the other person's box is much smaller and never overlaps the prior box.
+    config = _cfg(local_controller="dwa")
+
+    def bearing_candidate(box, bearing, color, confidence):
+        return dict(obj={"bbox_norm": box}, point=T.point_of(distance, bearing), range_m=distance,
+                    hue=color, confidence=confidence, range_measured=False)
+
+    same = bearing_candidate(near_box, near_angle, hue, .91)
+    other = bearing_candidate(other_box, other_angle, "green", confidence)
+
+    def match(since):
+        return T._associate([same, other], config, T.point_of(distance, angle),
+                            np.eye(4) * variance, since, "green", person_box=prior)
+
+    assert match(age) is same
+    assert match(config.max_obs_age_ms / 1000) is other
+    same["point"] = T.point_of(distance, near_angle + 1.5)
+    assert match(age) is None

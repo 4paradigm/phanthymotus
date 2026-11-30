@@ -500,6 +500,7 @@ class NaviPlugin:
         # overlay draws the depth map alone, exactly as before.
         self._image_jpeg = None
         self._image_ms = 0
+        self._view_image_identity = self._view_registered_frame = self._view_route_end = None
         self._objects_ms = 0
         self._objects_received_tick_ms = None
         self._detector_publication = None
@@ -862,6 +863,7 @@ class NaviPlugin:
             self._recent.clear()
             self._image_jpeg = None
             self._image_ms = 0
+            self._view_image_identity = self._view_registered_frame = self._view_route_end = None
             self._depth_map = None
             self._depth_ground = None
             self._registration_times.clear()
@@ -1095,6 +1097,16 @@ class NaviPlugin:
                 self._pair_binding = identity
                 self._reset_pair_source(source)
             vendors = self._depth_vendor, (objects_decl.get("vendor") or {})
+            image_decl = for_topic(declarations, binding.get("image"))
+            image_vendor = image_decl.get("vendor") or {}
+            image_source = camera_mod.registered_target_source(
+                {"objects": binding.get("image"), "depth_map": binding.get("depth_map")}, image_decl, depth_decl)
+            self._view_registered_frame = (self._depth_vendor.get("frame_id") if (
+                image_source and image_source[0] == "registered" and self._depth_capture_mapped()
+                and camera_mod.source_capture_clock(image_vendor) and image_vendor.get("timestamp_source") != "driver_receive"
+                and image_vendor.get("clock_reference") == self._depth_vendor.get("clock_reference")
+                and image_vendor.get("frame_id") == self._depth_vendor.get("frame_id")
+                and not camera_mod.optical_distortion(depth_decl)) else None)
             self._pair_optical_frame = next((v["frame_id"] for v in vendors if v.get("frame_id")), None)
             self._target_mount_required = bool(binding.get("body_mount") or any(
                 isinstance(v.get("body_mount"), dict) and v["body_mount"].get("mode") == "dynamic" for v in vendors))
@@ -1899,7 +1911,7 @@ class NaviPlugin:
             # runs at 15 fps and the overlay at 5, so decoding on arrival would
             # spend two thirds of the work on frames nobody looks at.
             node.create_subscription(CompressedImage, bound["image"],
-                                     self._on_image, qos)
+                                     lambda msg: self._on_image(msg, epoch=epoch), qos)
         for role in ("objects", "depth_summary", "odom"):
             if bound[role]:
                 node.create_subscription(
@@ -2998,9 +3010,16 @@ class NaviPlugin:
                 self._classified_pose, self._surface_mount = pose, mount
                 self._retire_changed_target_captures()
 
-    def _on_image(self, message):
+    def _on_image(self, message, *, epoch=None):
         """The raw camera frame, kept compressed until something draws it."""
+        header = getattr(message, "header", None)
+        stamp = getattr(header, "stamp", None)
+        sec, nano = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+        ns = sec * 10**9 + nano if type(sec) is int and sec >= 0 and type(nano) is int and 0 <= nano < 10**9 else None
         with self._obs_lock:
+            if epoch is not None and epoch != self._input_epoch:
+                return
+            self._view_image_identity = (ns, getattr(header, "frame_id", None))
             self._image_jpeg = bytes(message.data)
             self._image_ms = int(time.time() * 1000)
 
@@ -4795,6 +4814,9 @@ class NaviPlugin:
             self._last_wire_seq = message["seq"]
             self._wire_seq = max(self._wire_seq, message["seq"])
             self._wire_write_ms = write_ms
+            packet_end = message["stamp_ms"] + message["ttl_ms"]
+            self._view_route_end = ((packet_end, min(end_tick, write_tick + min(
+                self._config.watchdog_ms, packet_end - write_ms) / 1000)) if moving else None)
             route_id = self._wire_route_id
             if moving:
                 if origin is None or not origin.acceptance.route_points:
@@ -4828,13 +4850,11 @@ class NaviPlugin:
                     policy_mod.install_route_commitment(state, origin.acceptance,
                         (self._wire_session, self._last_wire_seq), geometry)
                     state.committed_route = origin.acceptance
-                    state.route_in_view = local_path.Detour(None, origin.acceptance.route_points, geometry)
-                elif work is not None and work.forward_check is not None and work.forward_check.camera_passage is not None:
-                    state.route_in_view = work.forward_check.camera_passage.route
-                elif work is not None and work.forward_check is not None and work.forward_check.straight_handoff is not None:
+                elif (work is not None and work.forward_check is not None and work.forward_check.camera_passage is None
+                      and work.forward_check.straight_handoff is not None):
                     if work.forward_check.straight_handoff is state.committed_route:
                         state.goal_anchor = state.dwa_guidance = None
-                    state.committed_route = state.route_in_view = state.route_commitment = None
+                    state.committed_route = state.route_commitment = None
             totals = state.dwa_totals
             if origin is not None and moving:
                 if self._dwa_last_published != origin.identity:
@@ -4913,31 +4933,11 @@ class NaviPlugin:
         self._view_next_at = now + 1.0 / self._view_hz
 
         track = self._state.tracker.track
-        detour, key = self._state.view_detour, self._state.local_plan.key
-        proposal = self._state.dwa_proposal
-        leg = self._state.executing_leg
-        scan = self._state.active_scan
-        pose = scan.pose
-        selected_route = scan.route_segment and scan.phase in ("brake", "turn", "evaluate")
-        wire_route = None
-        if self._command_timer is not None:
-            with self._output_lock:
-                work = self._scheduled_command
-                wire_route = self._state.route_in_view
-                if work is None or not work.sent or now >= work.expires_at:
-                    leg = None
-                elif work.leg is not None:
-                    leg, pose = work.leg, work.feedback.pose
-        executing = None if leg is None else local_path.Detour(
-            None, ((0., 0.), leg.remaining(pose)), leg.geometry)
-        ended = (self._last_decision is not None
-                 and self._last_decision.status in (policy_mod.IDLE, policy_mod.ARRIVED, policy_mod.FAILED))
-        project_executing = wire_route is None
-        if wire_route is not None:
-            executing = wire_route
-        if ended:
-            executing = None
-        project_detour = True
+        now_ms = int(time.time() * 1000)
+        with self._output_lock:
+            origin = self._wire_dwa_origin
+            route_end = self._view_route_end
+            active = self._view_route_live(origin, route_end)
         with self._obs_lock:
             objects, objects_ms = self._objects, self._objects_ms
             pair = self._usable_target_pair()
@@ -4948,30 +4948,18 @@ class NaviPlugin:
             jpeg = (self._image_jpeg if self._image_ms and 0 <= image_age <= self._config.max_obs_age_ms
                     else None)
             depth, ground = self._depth_map, self._depth_ground
-            if ended or executing is not None:
-                detour = None
-            elif self._command_timer is not None and isinstance(proposal, policy_mod.DwaProposal):
-                detour = None
-            elif isinstance(proposal, policy_mod.DwaProposal):
-                if not self._state.dwa_selected:
-                    detour = None
-                elif proposal.branch in ("route", "reachable_prefix"):
-                    detour = proposal.reference
-                # A newer exposure can arrive while planning. The renderer
-                # can show a schematic path until that exposure is planned.
-                projection = self._state.dwa_projection
-                project_detour = projection is not None and depth is projection.frame
-            elif not selected_route and (key is None or self._depth_ms != key[0]):
-                detour = None
-        if not ended and selected_route and detour is None and executing is None and scan.advance_m is not None:
-            geometry = self._config.scan_geometry or self._config.local_geometry
-            if geometry is not None:
-                origin = scan.advance_origin
-                if origin is None:
-                    f, r, heading = scan.origin if scan.origin_set else scan.pose
-                    origin = (f, r, heading + scan.directions[0] * scan.turn_angle)
-                selected = policy_mod.PathLeg(geometry, (scan.advance_m, 0.), origin)
-                detour = local_path.Detour(None, ((0., 0.), selected.remaining(scan.pose)), geometry)
+            age = self._receipt_age(self._depth_ms, self._depth_received_tick_ms, now_ms, int(now * 1000))
+            if self._depth_source_ns and self._depth_capture_mapped():
+                age = max(age, self._receipt_age(self._depth_source_ns // 10**6, None, now_ms, 0))
+            fresh = age < self._config.depth_age_limit_ms
+            projection = self._depth_projection
+            corridor_input = (dict(map=depth, ground=ground, grid_projection=projection,
+                                   surface_evidence=projection.evidence if projection is not None else None)
+                              if fresh and depth is not None else None)
+            same_image = jpeg is None or (
+                self._view_registered_frame and self._view_registered_frame == self._depth_coordinate_frame
+                and self._view_image_identity == (self._depth_source_ns, self._depth_coordinate_frame))
+            executing = self._registered_view_route(origin) if active and fresh and ground is not None and same_image else None
         person = track is not None and track.front_required
         person_box = person_range = None
         box_last_seen = False
@@ -5000,10 +4988,9 @@ class NaviPlugin:
             # mutated in place, so holding a reference is a safe snapshot.
             "depth_m": depth,
             "ground": ground,
-            "detour": detour,
             "executing": executing,
-            "project_detour": project_detour,
-            "project_executing": project_executing,
+            "route_origin": origin,
+            "route_end": route_end,
             "objects": objects,
             "jpeg": jpeg,
             "decision": self._last_decision,
@@ -5012,8 +4999,7 @@ class NaviPlugin:
             # tick and reading it from another thread would tear.
             "bearing": track.bearing_rad if track is not None else None,
             "target": (self._state.target or "").strip().lower(),
-            "clearance": self._state.last_clearance,
-            "coverage": self._state.last_coverage,
+            "corridor_input": corridor_input,
         }
         try:
             self._view_queue.put_nowait(snapshot)
@@ -5026,6 +5012,51 @@ class NaviPlugin:
                 self._view_queue.put_nowait(snapshot)
             except queue.Full:
                 pass
+
+    def _view_route_live(self, origin, end):
+        return bool(origin is not None and origin is self._wire_dwa_origin and self._wire_moving and self._wire_twist
+                    and any(self._wire_twist[:2]) and origin.acceptance.route_points and origin.epoch == self._output_epoch
+                    and origin.state_id == id(self._state) and origin.action_id == self._acp_action_id
+                    and not self._paused and self._running and not self._output_blocked and end is not None
+                    and int(time.time()*1000) < end[0] and time.monotonic() < end[1]
+                    and self._last_decision is not None and self._last_decision.status not in
+                    (policy_mod.IDLE, policy_mod.ARRIVED, policy_mod.FAILED))
+
+    def _registered_view_route(self, origin):
+        """Called with the observation lock. Express the published reference in this exposure's grid."""
+        check = origin.forward_check
+        ns = self._depth_source_ns
+        if (not ns or check is None or check.frame_id != self._depth_ms or check.source_id != ns
+                or not self._depth_capture_mapped() or not check.input_revision or self._pair_projection_distortion is None
+                or any(self._pair_projection_distortion) or ns < self._pose_segment_start_ns):
+            return None
+        revision = check.input_revision[0]
+        evidence = self._depth_projection.evidence if self._depth_projection is not None else None
+        if (revision[-3] is not getattr(evidence, "revision", None)
+                or (evidence is None and revision[1] != local_path.array_revision(self._depth_ground))
+                or revision[-2] != self._pair_source
+                or revision[-1] != self._motion_revision):
+            return None
+        if self._binding.get("body_mount") or self._target_mount_required:
+            mount = self._mounts.get(ns)
+            if mount is None or not mount[1] or local_path.array_revision(mount[0]) != revision[2]:
+                return None
+        guard = origin.acceptance.motion_guard
+        if guard is None or guard.pose is None:
+            return None
+        points, geometry = origin.acceptance.route_points, check.geometry
+        capture = self._capture_pose_at(ns)
+        if capture != revision[3]:
+            return None
+        if capture is not None:
+            if capture.frame != guard.pose.frame:
+                return None
+            camera = ActiveScan._footprint_origin(capture, geometry)
+            forward, left, yaw = guard.pose.relative_to(camera)
+            points = tuple(map(tuple, local_path.GridTransform(forward, -left, -yaw).points(points)))
+        elif ns != guard.pose.stamp_ns or ns != guard.checked_ms * 10**6:
+            return None
+        return local_path.Detour(None, points, geometry)
 
     def _view_worker(self):
         """Render and publish, off the command tick.
@@ -5047,21 +5078,24 @@ class NaviPlugin:
                 from . import view as view_mod
 
                 box, measured = self._box_for(snapshot)
+                executing = snapshot["executing"]
+                if executing is not None and not self._view_route_live(snapshot["route_origin"], snapshot["route_end"]):
+                    executing = None
+                clearance, coverage = policy_mod._clearance(snapshot["corridor_input"], self._config)
                 frame = view_mod.render(
                     depth_m=snapshot["depth_m"],
                     decision=snapshot["decision"],
                     track=snapshot["track"],
                     box=box, measured=measured, box_last_seen=snapshot["box_last_seen"],
-                    clearance=snapshot["clearance"],
-                    coverage=snapshot["coverage"],
+                    clearance=clearance, coverage=coverage,
                     rgb_jpeg=snapshot["jpeg"], blend=self._view_blend,
-                    ground=snapshot["ground"], detour=snapshot["detour"],
-                    executing=snapshot["executing"], project_detour=snapshot["project_detour"],
-                    project_executing=snapshot["project_executing"],
+                    ground=snapshot["ground"], executing=executing,
                     config=self._config)
                 message = CompressedImage()
                 message.format = "jpeg"
                 message.data = view_mod.encode(frame)
+                if executing is not None and not self._view_route_live(snapshot["route_origin"], snapshot["route_end"]):
+                    continue
                 publisher.publish(message)
             except Exception as error:                        # noqa: BLE001
                 if not self._view_failed:

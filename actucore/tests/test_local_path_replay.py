@@ -68,6 +68,31 @@ def test_camera_grid_keeps_supported_raised_surfaces(height, calibrated):
     assert not (occupied & free).any()
 
 
+@pytest.mark.parametrize("height,row,col,calibrated,obstacle", [
+    (.199, 427, 337, False, False), (.201, 427, 337, False, True),
+    (.199, 427, 337, True, False), (.201, 427, 337, True, True),
+    (.08, 388, 337, False, True), (.08, 427, 450, False, True),
+    (.08, 427, 450, True, False),
+])
+def test_unsupported_top_height_uses_only_the_observed_floor_band(height, row, col, calibrated, obstacle):
+    from plugins.navi import depth
+
+    horizontal = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243)
+    geometry = replay.camera_square(horizontal, vertical, .20, at_front=True)
+    if calibrated:
+        geometry = replay.body_square(geometry, {"body_from_optical": geometry.base_from_optical})
+    floor = np.minimum(.65 / np.maximum((np.arange(480) - 243) / 420 - .02, .001), 4.)
+    frame = np.broadcast_to(floor[:, None], (480, 640)).copy()
+    # The top is visible but the two holes prevent measuring its step edges.
+    frame[row:row+12, col-10:col+11] *= (.65 - height) / .65
+    frame[row:row+12, [col-11, col+11]] = np.nan
+    surface = depth.classify_surface(frame, horizontal, vertical, geometry=geometry)
+    pixel = row+5, col
+    assert surface.ground_support[pixel] >= 0 and not surface.ground[pixel]
+    assert bool(surface.obstacle[pixel]) == obstacle
+
+
 def test_grid_can_make_a_complete_right_detour_with_confirmed_space():
     grid = np.full((34, 33), replay.FREE, dtype=np.int8)
     grid[10:16, 12:19] = replay.OCCUPIED

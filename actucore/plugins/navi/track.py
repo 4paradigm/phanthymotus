@@ -399,18 +399,21 @@ def _crop_region(obj, shape, minimum_confidence):
     return None
 
 
+def _same_span(a, b, lo, hi):
+    left, right = max(a[lo], b[lo]), min(a[hi], b[hi])
+    # Both boxes must cover the central half of the other on this axis.
+    for box in (a, b):
+        margin = (box[hi] - box[lo]) / 4
+        if left > box[lo] + margin or right < box[hi] - margin:
+            return False
+    return True
+
+
 def _same_region(first, later):
     if first is None or later is None or first[0] != later[0]:
         return False
     a, b = first[1], later[1]
-    for lo, hi in ((0, 2), (1, 3)):
-        left, right = max(a[lo], b[lo]), min(a[hi], b[hi])
-        # Require mutual support for the central half in each axis.
-        for box in (a, b):
-            margin = (box[hi] - box[lo]) / 4
-            if left > box[lo] + margin or right < box[hi] - margin:
-                return False
-    return True
+    return _same_span(a, b, 0, 2) and _same_span(a, b, 1, 3)
 
 
 def conflicting_crops(first, current, shape, minimum_confidence):
@@ -829,6 +832,17 @@ def _associate(candidates, config, position, cov=None, since_obs_s=0., hue="", *
         if not confident:
             return None
         return max(confident, key=lambda c: c["confidence"])
+
+    if (person_box and len(person_box) == 4 and config.local_controller == "dwa" and len(candidates) > 1
+            and since_obs_s < config.max_obs_age_ms / 1000 and not any(c["range_measured"] for c in candidates)):
+        # Bearing-only candidates all inherit the same range. When one recent
+        # silhouette still overlaps, a smaller neighbour can otherwise win on hue alone.
+        same_rows = [c for c in candidates if (box := c["obj"].get("bbox_norm")) and len(box) == 4
+                     and _same_span(person_box, box, 1, 3)]
+        if len(same_rows) == 1 and same_rows[0]["confidence"] >= config.min_confidence:
+            box = same_rows[0]["obj"]["bbox_norm"]
+            if max(person_box[0], box[0]) < min(person_box[2], box[2]):
+                candidates = same_rows
 
     if person_box and config.local_controller == "dwa" and hue in _HUE_WHEEL and len(candidates) > 1:
         index = _HUE_WHEEL.index(hue)

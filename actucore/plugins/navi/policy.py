@@ -977,7 +977,6 @@ class State:
     same_side_failures: RepairEvidence = field(default_factory=RepairEvidence)
     parking_hold_generation: int | None = None
     parking_target_generation: int | None = None
-    route_in_view: Detour | None = None
     dwa_handoff_yaw_step: float = 0.
     dwa_motion_guard: DwaMotionGuard | None = None
     dwa_association: tuple[AssociationSnapshot, PlanarPose] | None = None
@@ -2211,7 +2210,7 @@ def _reconcile_detour_generation(state, config, track):
         _reset_detour_route(state)
         state.goal_anchor = state.committed_route = state.published_dwa_route = None
         state.published_straight_handoff = state.published_camera_passage = None
-        state.route_commitment = state.dwa_guidance = state.route_in_view = None
+        state.route_commitment = state.dwa_guidance = None
         # Range closure belongs to a physical goal. The new goal needs its
         # own first measurement; measured passage and elapsed idle time persist.
         progress.goal_generation = progress.approach_fix = progress.credited_range = None

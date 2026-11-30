@@ -431,6 +431,7 @@ def bands_from_summary(summary: dict) -> dict:
 
 
 _GROUND_TOLERANCE_M = 0.025
+_MIN_OBSTACLE_HEIGHT_M = .20
 
 
 def _floor_seed(depth_m, horizontal, vertical):
@@ -758,6 +759,27 @@ def _vertical_structure(z, fy, u, v, up):
     return hits
 
 
+def _bounded_step_top(top, ground, z, height, sigma):
+    """A low raised strip bounded on both sides by independently measured lower floor."""
+    if not top.any():
+        return top
+    # A floor fluctuation can span the whole tolerance band. Each visible
+    # side of a foreground step must exceed that band including uncertainty.
+    lower = height - 2*sigma
+    upper = height + 2*sigma
+    left = (top[:, 1:] & ground[:, :-1] & (z[:, 1:] < z[:, :-1])
+            & (lower[:, 1:] - upper[:, :-1] > 2*_GROUND_TOLERANCE_M))
+    right = (top[:, :-1] & ground[:, 1:] & (z[:, :-1] < z[:, 1:])
+             & (lower[:, :-1] - upper[:, 1:] > 2*_GROUND_TOLERANCE_M))
+    if not left.any() or not right.any():
+        return np.zeros_like(top)
+    starts = top.copy()
+    starts[:, 1:] &= ~top[:, :-1]
+    runs = np.cumsum(starts, dtype=np.int32).reshape(top.shape)
+    bounded = np.intersect1d(runs[:, 1:][left], runs[:, :-1][right])
+    return top & np.isin(runs, bounded)
+
+
 def _floor_domain(z, measured, horizontal):
     # Bin measured floor in optical X/Z. A bounded neighbourhood lets nearby
     # observations support the ground beneath a small foreground occluder.
@@ -979,6 +1001,21 @@ def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, 
         delta = abs(residual[2:] - residual[:-2])
         stable[1:-1] = (delta < .0008 + .045 * abs(z[2:] - z[:-2])) & elevated[2:] & elevated[:-2]
         top = elevated & (neighbours >= 6) & stable
+        # In front of the measured near-floor seed, a short depth layer
+        # must have its own support; nearby background rays do not corroborate it.
+        rr, cc = np.nonzero(top & (z < near))
+        if len(rr):
+            votes = np.zeros(len(rr), np.uint8)
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    yy = np.clip(rr + dr, 0, rows-1)
+                    xx = np.clip(cc + dc, 0, cols-1)
+                    dz = abs(z[yy, xx] - z[rr, cc])
+                    tolerance = .0008 + .045*np.minimum(dz, .20) + np.minimum(sigma[yy, xx], sigma[rr, cc])
+                    votes += (elevated[yy, xx] & (support[yy, xx] == support[rr, cc])
+                              & (abs(height[yy, xx] - height[rr, cc]) <= tolerance)
+                              & (yy == rr+dr) & (xx == cc+dc))
+            top[rr, cc] = votes >= 6
         obstacle = (vertical_face & (~domain | (height > .003))) | top
         weak = (support >= 0) & ~ground & ~obstacle & (height > .009) & (lower > 0.)
     wr, wc = np.nonzero(weak) if transform is not None else (np.array([], int), np.array([], int))
@@ -989,11 +1026,22 @@ def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, 
     repeated = _registered_weak(previous, relative, points,
                                 ids, planes, fx, cx, fy, cy, z.shape)
     obstacle[wr[repeated], wc[repeated]] = True
-    if geometry is not None and geometry.height is not None and len(planes):
-        # The body envelope is vertical. Plane height is perpendicular to
-        # the measured local floor, including on a ramp.
-        vertical_cosine = (planes[:, :3] @ up)[support]
-        obstacle &= ~(height > (geometry.height + .05) * vertical_cosine)
+    if len(planes):
+        # Height is normal to the local plane. Both chassis limits are
+        # vertical; a face outside measured floor support has no height datum.
+        vertical_cosine = (planes[:, :3] @ up).astype(np.float32)[support]
+        raised = height >= _MIN_OBSTACLE_HEIGHT_M * vertical_cosine
+        # Apply the ground margin in the band's measured floor support.
+        # Camera-only geometry cannot certify clearance at the chassis flanks.
+        floor_band = np.s_[int(rows * OBSTACLE_ROW_SPAN[1]):]
+        keep = (support[floor_band] < 0) | raised[floor_band] | vertical_face[floor_band]
+        keep |= _bounded_step_top(top[floor_band] & ~raised[floor_band], ground[floor_band],
+                                  z[floor_band], height[floor_band], sigma[floor_band])
+        if geometry is not None and geometry.camera_approx and geometry.half_width is not None:
+            keep |= abs(x[floor_band]) > geometry.half_width
+        obstacle[floor_band] &= keep
+        if geometry is not None and geometry.height is not None:
+            obstacle &= ~(height > (geometry.height + .05) * vertical_cosine)
     obstacle &= valid & ~ground
     if transform is not None and ground.any():
         row_step, col_step = max(1, rows//48), max(1, cols//64)

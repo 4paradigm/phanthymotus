@@ -1132,7 +1132,15 @@ def test_declared_jpeg_input_binds_before_ros_discovery():
     [(message_type, _, callback, _)] = [
         subscription for subscription in node.subscription_details if subscription[1] == view_source
     ]
-    assert message_type.__name__ == "CompressedImage" and callback == card._on_image
+    assert message_type.__name__ == "CompressedImage"
+    image = message_type()
+    image.data = b"camera bytes"
+    callback(image)
+    assert card._image_jpeg == image.data
+    card._input_epoch += 1
+    image.data = b"late bytes from previous binding"
+    callback(image)
+    assert card._image_jpeg == b"camera bytes"
 
 
 @pytest.mark.parametrize("companion", ["objects", "visual_depth", "visual_depth_summary"])
@@ -2158,6 +2166,28 @@ def test_the_same_camera_on_both_inputs_is_accepted():
     }, _binding()) == ""
 
 
+@pytest.mark.parametrize("mismatch", [None, "crop", "calibration", "clock", "frame", "receive_time"])
+def test_view_registers_only_an_identified_rgb_depth_pair(mismatch):
+    card = _card()
+    rgb = "/ubuntu/camera/main"
+    vendor = dict(frame_id="optical", timestamp_semantics="source_capture_mapped",
+                  clock_reference=dict(domain_id="boot", clock_id="host_realtime", timestamp_basis="host_realtime"))
+    optics = dict(distortion_model="pinhole", K=[420, 0, 320, 0, 420, 240, 0, 0, 1], vendor=vendor)
+    declarations = {topic: _decl(topic, **optics) for topic in (rgb, _DEPTH_TOPIC, _OBJECTS_TOPIC)}
+    if mismatch == "crop":
+        declarations[rgb]["crop"] = [0, 0, 400, 360]
+    elif mismatch == "calibration":
+        declarations[rgb]["K"] = [410, 0, 320, 0, 420, 240, 0, 0, 1]
+    elif mismatch == "clock":
+        declarations[rgb]["vendor"] = dict(vendor, clock_reference=dict(vendor["clock_reference"], domain_id="other"))
+    elif mismatch == "frame":
+        declarations[rgb]["vendor"] = dict(vendor, frame_id="other")
+    elif mismatch == "receive_time":
+        declarations[rgb]["vendor"] = dict(vendor, timestamp_source="driver_receive")
+    assert card._adopt_camera(declarations, _binding(image=rgb)) == ""
+    assert card._view_registered_frame == ("optical" if mismatch is None else None)
+
+
 def test_a_camera_that_never_said_its_resolution_is_reported():
     """Not a cosmetic loss. Without the frame size vop's pixel boxes cannot be
     normalised, and `target_distance` silently drops from "percentile over the
@@ -2229,7 +2259,7 @@ def test_the_tick_hands_the_frame_off_instead_of_rendering_it():
     # Everything the worker needs, and nothing that has to be recomputed on the
     # tick to get it.
     assert set(snapshot) >= {"depth_m", "objects", "jpeg", "decision", "track",
-                             "bearing", "target", "clearance", "coverage"}
+                             "bearing", "target", "corridor_input"}
 
 
 def test_restarting_without_rgb_clears_the_previous_camera_snapshot(monkeypatch):
@@ -2847,11 +2877,8 @@ def test_checked_local_leg_uses_its_independent_timer_and_fixed_end(monkeypatch)
     assert not card._stage_command(request, before)
 
 
-@pytest.mark.parametrize(("branch", "expected"), [
-    ("route", ((0., 0.), (.8, .3), (1.5, .3))),
-    ("prefix", ((0., 0.), (.1, .03))),
-])
-def test_view_uses_the_valid_dwa_route_without_a_legacy_plan_cache(branch, expected):
+@pytest.mark.parametrize("branch", ["route", "prefix"])
+def test_unpublished_dwa_selection_has_no_executing_overlay(branch):
     import queue
 
     import numpy as np
@@ -2873,24 +2900,10 @@ def test_view_uses_the_valid_dwa_route_without_a_legacy_plan_cache(branch, expec
 
     card._publish_view()
     snapshot = card._view_queue.get_nowait()
-    assert snapshot["detour"] is not None
-    assert snapshot["detour"].points == expected
-    assert snapshot["project_detour"]
-
-    card._depth_map = card._depth_map.copy()
-    card._view_next_at = 0.
-    card._publish_view()
-    snapshot = card._view_queue.get_nowait()
-    assert snapshot["detour"].points == expected
-    assert not snapshot["project_detour"]
-
-    state.dwa_selected = False
-    card._view_next_at = 0.
-    card._publish_view()
-    assert card._view_queue.get_nowait()["detour"] is None
+    assert snapshot["executing"] is None
 
 
-def test_selected_turn_route_survives_new_depth_without_a_plan_cache():
+def test_turn_preview_with_new_depth_has_no_executing_overlay():
     import queue
 
     from plugins.navi.camera import HorizontalIntrinsics
@@ -2905,7 +2918,7 @@ def test_selected_turn_route_survives_new_depth_without_a_plan_cache():
     candidate = Detour(None, ((0., 0.), (.955, .296), (1.5, .30)), geometry)
     card._state.view_detour = candidate
     card._publish_view()
-    assert card._view_queue.get_nowait()["detour"] == candidate
+    assert card._view_queue.get_nowait()["executing"] is None
 
     card._state.view_detour = None
     card._depth_ms = 2
@@ -2913,13 +2926,12 @@ def test_selected_turn_route_survives_new_depth_without_a_plan_cache():
     scan.phase, scan.origin_set, scan.pose = "turn", True, (0., 0., .10)
     card._publish_view()
     snapshot = card._view_queue.get_nowait()
-    assert snapshot["detour"].points[1] == pytest.approx((.98007, .19867), abs=1e-5)
     assert snapshot["executing"] is None
 
     scan.phase = "idle"
     card._view_next_at = 0.
     card._publish_view()
-    assert card._view_queue.get_nowait()["detour"] is None
+    assert card._view_queue.get_nowait()["executing"] is None
 
 
 

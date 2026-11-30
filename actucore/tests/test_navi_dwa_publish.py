@@ -412,35 +412,99 @@ def test_original_depth_window_expires_before_a_replacement_plan(monkeypatch, fr
         assert not any(any(packet["values"]) for packet in packets[1:])
 
 
-def test_view_prefers_the_wire_route_over_the_latest_preview(monkeypatch):
-    card, packets, _, _, message = selected_card(monkeypatch, body=False, live_target=True)
+@pytest.mark.parametrize("after", ["stop", "expired", "new_depth", "new_rgb", "foreign_frame",
+                                   "unregistered_rgb", "stale_depth", "during_encode", "revised_pose"])
+def test_view_projects_only_the_live_wire_route_on_its_own_exposure(monkeypatch, after):
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
+    objects, depth, odom, receipt = snapshot[0]
+    ns = receipt * 10**6
+    if after == "revised_pose":
+        from plugins.navi.odom import PlanarPose
+
+        capture = PlanarPose(receipt - 10, ("map",), 0., 0., 0.)
+        current = PlanarPose(receipt, ("map",), .001, 0., .001)
+        ns = capture.stamp_ns
+        card._obstacle_poses.extend(((ns, capture), (current.stamp_ns, current)))
+        depth = dict(depth, capture_ms=capture.stamp_ms, obstacle_capture_pose=capture)
+        odom = dict(odom, obstacle_pose=current, motion_pose=current)
+    ground = np.zeros_like(depth["map"], dtype=bool)
+    ground[400:] = True
+    snapshot[0] = objects, dict(depth, source_stamp_ns=ns, ground=ground), odom, receipt
+    card._depth_vendor = dict(timestamp_semantics="source_capture_mapped",
+        clock_reference=dict(domain_id="test", clock_id="host_realtime", timestamp_basis="host_realtime"))
+    card._depth_map, card._depth_ground = depth["map"], ground
+    card._depth_ms, card._depth_source_ns = receipt, ns
+    card._depth_coordinate_frame = card._view_registered_frame = "front_optical"
+    card._ttl_ms = 32  # The published packet expires ahead of the plan and hardware watchdog.
+    image = SimpleNamespace(data=b"original RGB", header=SimpleNamespace(
+        frame_id="front_optical", stamp=SimpleNamespace(sec=ns // 10**9, nanosec=ns % 10**9)))
+    card._on_image(image)
+    message = card.next_command()
     assert card._stage_command(message, card._output_epoch)
-    assert len(packets) == 1
+    assert len(packets) == 1 and packets[0]["values"][0] > 0.
     original = card._wire_dwa_origin.acceptance.route_points
-    card._state.dwa_selected = False
     card._state.view_detour = local_path.Detour(None, ((0., 0.), (.3, -.2)), card._config.local_geometry)
-    card._view_queue = queue.Queue(maxsize=1)
-    card._view_hz = 10
+    card._view_queue, card._view_hz = queue.Queue(maxsize=1), 10
 
-    card._publish_view()
-    snapshot = card._view_queue.get_nowait()
-    assert snapshot["executing"].points == original
-    assert snapshot["detour"] is None
-    assert not snapshot["project_executing"]
+    def view():
+        card._view_next_at = 0.
+        card._publish_view()
+        return card._view_queue.get_nowait()
 
-    # A planner gap or a stop does not turn a rejected preview into the route.
-    card._scheduled_command = None
-    card._wire_moving = False
-    card._view_next_at = 0.
-    card._publish_view()
-    gap = card._view_queue.get_nowait()
-    assert gap["executing"].points == original
-    assert gap["detour"] is None
+    first = view()
+    assert first["jpeg"] == b"original RGB"
+    if after == "revised_pose":
+        # Rotating about the chassis also moves the front camera's grid origin.
+        lever = card._config.local_geometry.lens_front_offset
+        c, s = np.cos(current.yaw), np.sin(current.yaw)
+        expected = [(current.x + (lever + x) * c + y * s - lever, -(lever + x) * s + y * c)
+                    for x, y in original]
+        np.testing.assert_allclose(first["executing"].points, expected, atol=1e-10)
+        card._obstacle_poses[0] = ns, replace(capture, x=.1)
+        assert view()["executing"] is None
+        return
+    assert first["executing"].points == original
+    if after == "during_encode":
+        from plugins.navi import view as view_mod
 
-    card._last_decision = policy.Decision(None, policy.FAILED)
-    card._view_next_at = 0.
-    card._publish_view()
-    assert card._view_queue.get_nowait()["executing"] is None
+        rendered, emitted = [], []
+        card._view_stop = threading.Event()
+        card._view_publisher = SimpleNamespace(publish=emitted.append)
+        monkeypatch.setattr(view_mod, "render", lambda **kwargs: rendered.append(kwargs["executing"]))
+
+        def encode(_):
+            card._publish_command(card._command_message([0.]*6, clock[0]/1000, clock[0]))
+            card._view_stop.set()
+            return b"stale overlay"
+
+        monkeypatch.setattr(view_mod, "encode", encode)
+        card._view_queue.put(first)
+        card._view_worker()
+        assert len(rendered) == 1 and rendered[0].points == original
+        assert not emitted and not any(packets[-1]["values"])
+        return
+    if after == "stop":
+        card._publish_command(card._command_message([0.]*6, clock[0]/1000, clock[0]))
+        assert not any(packets[-1]["values"])
+    elif after == "expired":
+        clock[0] = packets[0]["stamp_ms"] + packets[0]["ttl_ms"]
+    elif after == "new_depth":
+        card._depth_source_ns += 1
+    elif after == "stale_depth":
+        card._depth_source_ns -= card._config.depth_age_limit_ms * 10**6
+    elif after == "unregistered_rgb":
+        card._view_registered_frame = None
+    else:
+        if after == "new_rgb":
+            image.header.stamp.nanosec += 1
+        else:
+            image.header.frame_id = "other_optical"
+        card._on_image(image)
+    after_view = view()
+    assert after_view["executing"] is None
+    assert after_view["jpeg"] == b"original RGB"
+    if after == "stale_depth":
+        assert after_view["corridor_input"] is None
 
 
 @pytest.mark.parametrize("blocked", [False, True])

@@ -217,26 +217,15 @@ def test_a_missing_depth_map_still_draws():
 # ── the corridor drawn is the corridor that decided ─────────────────────────
 
 @needs_cv2
-def test_the_corridor_narrows_in_the_image_as_the_clearance_grows():
-    """The single fact that took longest to become visible: the corridor is
-    metric, so the same half-width covers a different slice of the picture at
-    every range. A fixed pair of lines would misrepresent exactly the thing this
-    image exists to show."""
-    def edges(clearance):
-        frame = _render(clearance=clearance)
-        lit = np.where((frame[374:412] == V._CORRIDOR).all(axis=2).any(axis=0))[0]
-        return lit.min(), lit.max()
-
-    near_l, near_r = edges(0.8)
-    far_l, far_r = edges(4.0)
-    assert (far_r - far_l) < (near_r - near_l)
-
-
-@needs_cv2
-def test_a_blocked_corridor_is_drawn_in_the_warning_colour():
+def test_front_depth_label_reports_the_measured_strip_without_marking_a_route(monkeypatch):
+    labels = []
+    monkeypatch.setattr(V, "_text", lambda frame, text, org, colour, *args: labels.append((text, colour)))
     config = P.Config()
-    frame = _render(clearance=config.obstacle_stop_m - 0.1, config=config)
-    assert (frame == np.array(V._WARN)).all(axis=2).any()
+    frame = _render(clearance=config.obstacle_stop_m - .1, coverage=.97, config=config)
+    label, colour = next(item for item in labels if item[0].startswith("Front strip"))
+    assert f"depth limit {config.obstacle_stop_m - .1:.2f}m" in label and "valid 97%" in label
+    assert colour == V._WARN
+    assert np.array_equal(frame, _render(clearance=None, config=config))
 
 
 @needs_cv2
@@ -366,20 +355,7 @@ def test_both_numbers_are_drawn_when_a_measurement_exists():
 
 
 @needs_cv2
-def test_the_fallback_corridor_uses_dashed_guides_without_a_dimension_bar():
-    frame = _render(clearance=1.0)
-    left, right = V.corridor_edges(1.0, P.Config(), 640)
-    bar = int(480 * 0.30)
-
-    between = frame[bar, left + 8:right - 8]
-    assert not (between == V._CORRIDOR).all(axis=1).any()
-    guides = (frame[150:350] == V._CORRIDOR).all(axis=2).any(axis=1)
-    assert guides.any() and not guides.all()
-
-
-@needs_cv2
-@pytest.mark.parametrize("route_kind", ["detour", "executing"])
-def test_route_is_drawn_with_two_white_corridor_edges(route_kind):
+def test_published_route_is_drawn_with_two_ground_projected_edges():
     from plugins.navi.camera import HorizontalIntrinsics
     from plugins.navi.local_path import Detour, camera_square
 
@@ -390,7 +366,7 @@ def test_route_is_drawn_with_two_white_corridor_edges(route_kind):
     depth = np.broadcast_to(.4 / np.maximum(tangent[:, None], .01), (480, 640))
     ground = np.broadcast_to(tangent[:, None] > .05, depth.shape)
     route = Detour(None, ((.8, 0.), (1.05, 0.), (1.3, .2), (1.8, .2)), geometry)
-    frame = _render(depth_m=depth, ground=ground, clearance=None, config=config, **{route_kind: route})
+    frame = _render(depth_m=depth, ground=ground, clearance=None, config=config, executing=route)
     route_color = (frame == (255, 255, 255)).all(axis=2)
     # The horizontal focal length is twice the vertical focal length times
     # the floor height, so each row projects twice the half-width in pixels.
@@ -404,31 +380,27 @@ def test_route_is_drawn_with_two_white_corridor_edges(route_kind):
 
 
 @needs_cv2
-@pytest.mark.parametrize("route_kind", ["detour", "executing"])
-@pytest.mark.parametrize("project", [True, False], ids=["no-ground", "new-depth"])
-def test_unprojectable_route_stays_centered_in_the_main_view(route_kind, project):
+@pytest.mark.parametrize("invalid", ["missing-ground", "empty-ground", "missing-geometry", "behind-camera"])
+def test_unprojectable_route_adds_no_marks_to_the_main_view(invalid):
     from plugins.navi.camera import HorizontalIntrinsics
     from plugins.navi.local_path import Detour, camera_square
 
     geometry = camera_square(HorizontalIntrinsics(640, 320, 320), (480, 400, 240), .21)
     tangent = (np.arange(480) - 240) / 400
     depth = np.broadcast_to(.4 / np.maximum(tangent[:, None], .01), (480, 640))
-    ground = None if project else np.broadcast_to(tangent[:, None] > .05, depth.shape)
-    route = Detour(None, ((0., 0.), (.25, 0.), (.8, .3), (1.2, .24)), geometry)
-    config = P.Config(half_width_m=.25)
-    keep = config.half_width_m + config.clearance_margin_m
-    frame = _render(depth_m=depth, ground=ground, clearance=1., config=config,
-                    **{route_kind: route, f"project_{route_kind}": project})
-    baseline = _render(depth_m=depth, ground=ground, clearance=1.)
-
-    white = (frame == (255, 255, 255)).all(axis=2)
-    # The schematic uses the same half-width and perspective scale on both sides.
-    rows = np.arange(410, 435)
-    half_span = np.rint(640 * .5 * keep * (rows / 480 - .6) / .31).astype(int)
-    assert white[rows, 320 - half_span].all()
-    assert white[rows, 320 + half_span].all()
-    assert not white[rows, 320].any()
-    assert np.array_equal(frame[:145, 500:], baseline[:145, 500:])
+    ground = np.broadcast_to(tangent[:, None] > .05, depth.shape)
+    points = ((0., 0.), (.25, 0.), (.8, .3), (1.2, .24))
+    if invalid == "missing-ground":
+        ground = None
+    elif invalid == "empty-ground":
+        ground = np.zeros_like(ground)
+    elif invalid == "missing-geometry":
+        geometry = None
+    else:
+        points = ((-.8, 0.), (-1.2, .24))
+    route = Detour(None, points, geometry)
+    frame = _render(depth_m=depth, ground=ground, executing=route)
+    assert np.array_equal(frame, _render(depth_m=depth, ground=ground))
 
 
 @needs_cv2
@@ -487,40 +459,6 @@ def test_a_corrupt_jpeg_falls_back_to_the_depth_map():
     frame = _render(rgb_jpeg=b"not a jpeg", depth_m=_depth(1.0))
     assert frame.shape == (480, 640, 3)
 
-
-
-@needs_cv2
-def test_executing_segment_takes_precedence_over_candidate():
-    from plugins.navi.camera import HorizontalIntrinsics
-    from plugins.navi.local_path import Detour, camera_square
-
-    geometry = camera_square(HorizontalIntrinsics(640, 320, 320), (480, 400, 240), .21)
-    tangent = (np.arange(480) - 240) / 400
-    depth = np.broadcast_to(.4 / np.maximum(tangent[:, None], .01), (480, 640))
-    ground = np.broadcast_to(tangent[:, None] > .05, depth.shape)
-    candidate = Detour((.15, -.03), ((0., 0.), (.8, .3), (1.2, .3)), geometry)
-    active = Detour(None, ((0., 0.), (.8, -.15)), geometry)
-    preview = _render(depth_m=depth, ground=ground, detour=candidate)
-    executing = _render(depth_m=depth, ground=ground, detour=candidate, executing=active)
-    published_only = _render(depth_m=depth, ground=ground, executing=active)
-    assert not np.array_equal(executing, preview)
-    assert np.array_equal(executing, published_only)
-
-
-@needs_cv2
-def test_route_monitor_draws_selected_and_executing_routes_without_ground():
-    from plugins.navi.camera import HorizontalIntrinsics
-    from plugins.navi.local_path import Detour, camera_square
-
-    geometry = camera_square(HorizontalIntrinsics(8, 6, 4), (8, 6, 4), .21)
-    candidate = Detour(None, ((0., 0.), (.8, .3)), geometry)
-    active = Detour(None, ((0., 0.), (.8, -.3)), geometry)
-    baseline = _render(ground=None, clearance=None)
-    preview = _render(ground=None, clearance=None, detour=candidate)
-    executing = _render(ground=None, clearance=None, detour=candidate, executing=active)
-    assert not np.array_equal(preview, baseline)
-    assert np.array_equal(executing, _render(ground=None, clearance=None, detour=active))
-    assert np.array_equal(executing[:145, 500:], baseline[:145, 500:])
 
 
 @needs_cv2

@@ -844,7 +844,9 @@ def test_thin_near_post_bounds_corridor_with_a_broad_distant_wall():
     frame = np.full((480, 640), 3.)
     frame[430:470, 336:337] = .65
     config = policy.Config(local_geometry=geometry, depth_intrinsics=camera)
-    assert policy._clearance(dict(map=frame), config)[0] == pytest.approx(.65)
+    surface = D.classify_surface(frame, camera, vertical, geometry=geometry)
+    assert not len(surface.ground_planes) and surface.obstacle[430:470, 336].all()
+    assert policy._clearance(dict(map=frame, surface_evidence=surface), config)[0] == pytest.approx(.65)
     frame[:] = np.nan
     frame[430:432, 336] = .65
     evidence = D.classify_surface(frame, camera, vertical, geometry=geometry)
@@ -1060,3 +1062,20 @@ def test_pitched_camera_classifies_vertical_face_and_floor_in_body_coordinates()
     assert surface.obstacle[55:80, 14:25].all()
     assert not surface.obstacle[75:90, 87:97].any()
     assert surface.unknown[:40].all()
+
+
+@pytest.mark.parametrize("width", [1, 7], ids=["single_ray_column", "supported_top"])
+def test_raised_top_requires_adjacent_rays_on_the_same_surface(width):
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = HorizontalIntrinsics(640, 315, 337)
+    geometry = local_path.camera_square(camera, (480, 420, 243.2), .275)
+    floor = _floor_scene()
+    frame = floor.copy()
+    frame[388:403, 326:348] *= (.42 - .08) / .42
+    front = np.s_[394:397, 337-width//2:338+width//2]
+    frame[front] = floor[front] * ((.42 - .21) / .42)
+    evidence = D.classify_surface(frame, camera, geometry.vertical, geometry=geometry)
+    assert evidence.ground_support[395, 337] >= 0
+    assert bool(evidence.obstacle[395, 337]) == (width > 1)

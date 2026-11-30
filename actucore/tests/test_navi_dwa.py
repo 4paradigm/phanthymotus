@@ -1795,3 +1795,25 @@ def test_body_pursuit_refinement_keeps_steering_toward_shifted_published_path(si
                   floors=(0., 0., 0., 0.))
     assert choice is not None and choice.check.accepted and choice.trace.stopped
     assert choice.command[0] > 0. and choice.command[2]*side > 0.
+
+
+def test_committed_pursuit_returns_checked_motion_before_another_attempt_would_expire(monkeypatch):
+    remaining = .08
+    budget = dwa.CandidateBudget(64, time_left=lambda: remaining, early_return_s=.2)
+    ranked = []
+    pursuit_cost = dwa.pursuit_cost
+
+    def timed_cost(command, *args, **kwargs):
+        nonlocal remaining
+        ranked.append(command)
+        remaining -= .05
+        return pursuit_cost(command, *args, **kwargs)
+
+    monkeypatch.setattr(dwa, "pursuit_cost", timed_cost)
+    choice = _run(((0., 0.), (.25, -.55), (1.5, -.55)), target=None,
+                  grid=_grid(obstacles=[(.60, .30)]),
+                  measured=(.20, 0., 0.), previous=(.20, 0., 0.), follow_published=True,
+                  candidate_budget=budget)
+    assert len(ranked) == 1
+    assert choice is not None and choice.command == ranked[0]
+    assert choice.trace.stopped and choice.check.accepted and remaining > 0.
