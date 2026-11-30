@@ -1817,3 +1817,49 @@ def test_committed_pursuit_returns_checked_motion_before_another_attempt_would_e
     assert len(ranked) == 1
     assert choice is not None and choice.command == ranked[0]
     assert choice.trace.stopped and choice.check.accepted and remaining > 0.
+
+
+def test_route_containment_stops_after_first_covering_segment(monkeypatch):
+    points = ((0., 0.), (.7, 0.), (.7, .6), (1.5, .6))
+    segments = dwa._route_segments(points)
+    distances = []
+    hypot = math.hypot
+
+    def record_distance(x, y):
+        distances.append((x, y))
+        return hypot(x, y)
+
+    monkeypatch.setattr(dwa.math, "hypot", record_distance)
+    assert dwa.stays_on_route(points, ((.2, .30), (.4, -.30)), .25, segments=segments)
+    assert len(distances) == 2
+    assert not dwa.stays_on_route(points, ((.2, -.300001),), .25, segments=segments)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_front_camera_pursuit_looks_past_straight_entry_before_committed_bend(side):
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    geometry = local_path.camera_square(HorizontalIntrinsics(640, 320, 320), (480, 420, 240),
+                                        .20, half_length=.23, at_front=True)
+    route = ((0., 0.), (.30, 0.), (.45, side * .15), (1.45, side * .45))
+    choice = _run(route, geometry=geometry, grid=_grid(obstacles=[(1.2, -.10 * side)]),
+                  footprint=dwa.FootprintSpec(0., .46, .20, .05, "camera_approx"),
+                  follow_published=True, measured=(.09, 0., 0.), previous=(.09, 0., 0.),
+                  target=None, command_step=(.03, None, None), x_limit=(0., .30),
+                  yaw_limits=(-1., 1.), floors=(0., 0., .8, .8), horizon=2.)
+    assert choice is not None and choice.check.accepted and choice.trace.stopped
+    assert 0. < choice.command[0] <= .12 and choice.command[1] == 0.
+    assert choice.command[2] * side < 0.
+
+
+@pytest.mark.parametrize("right,accepted", [(.25, False), (.35, True)])
+def test_single_view_differential_direct_sweep_keeps_detour_clearance(right, accepted):
+    geometry = Geometry(None, None, np.eye(4), 0., .46, None)
+    config = policy.Config(half_width_m=.20, use_lateral=False, use_obstacle_history=False)
+    command = (.10, 0., 0.)
+    occupied = local_path.ObstacleSquares(np.array([(.05, right)]), 0.)
+    trace, footprint, check = policy.direct_stopping_sweep(
+        config, geometry, command, command, command, .10, occupied=(occupied,), remembered=())
+    assert trace.stopped
+    assert check.accepted is accepted
+    assert footprint.clearance_margin_m == local_path.RESOLUTION

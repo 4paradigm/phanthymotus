@@ -480,8 +480,19 @@ def _rolling_prefix(points, limits, previous):
 
 def stays_on_route(points, positions, half_width, *, segments=None):
     segments = _route_segments(points) if segments is None else segments
-    return bool(segments) and all(
-        _project_to_route(position, points, segments)[1] <= max(.30, half_width) for position in positions)
+    if not segments:
+        return False
+    limit = max(.30, half_width)
+    for x, y in positions:
+        for segment in segments:
+            fx, fy = segment.start
+            dx, dy = segment.delta
+            t = max(0., min(1., ((x-fx)*dx+(y-fy)*dy) / segment.length_squared))
+            if math.hypot(x-fx-t*dx, y-fy-t*dy) <= limit:
+                break
+        else:
+            return False
+    return True
 
 
 def view_yaw_limits(limits, bearing, half_fov, horizon, *, protect_person_view=False):
@@ -1308,6 +1319,14 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                        if footprint_mode == "camera_approx" else (0., 0.))
         lookahead = lookaheads[0]
         segments = _route_segments(points)
+        room = remaining_route_length(points, segments=segments)
+        if footprint_mode == "camera_approx" and not y_speed and lookahead < .45:
+            # A short lookahead can miss a bend or steer toward the previous leg.
+            near = _lookahead_point(segments, room, lookahead)[1] - body_origin[1]
+            ahead = _lookahead_point(segments, room, .45)[1] - body_origin[1]
+            half_cell = local_path.RESOLUTION / 2
+            if abs(ahead) >= half_cell and (abs(near) < half_cell or near * ahead < 0.):
+                lookahead = .45
         best = None
         best_rank = None
         swept_into_obstacle = skip_turn_samples = False
@@ -1328,7 +1347,6 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         room_excluded = set()
         diag["finite_room_exclusions"] = []
         pursuit_incomplete = False
-        room = remaining_route_length(points, segments=segments)
         options = list(pursuit_options(yaw_limit, scales, fallback_scales=fallback_scales)) if can_translate else []
         if separating is not None:
             options.insert(1, (None, 1.))

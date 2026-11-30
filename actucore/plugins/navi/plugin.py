@@ -4123,7 +4123,8 @@ class NaviPlugin:
                 return None
         if origin is not None and any(values):
             origin = replace(origin, forward_check=forward_check)
-            rejection = self._dwa_publish_rejection(message, origin, now_ms)
+            # _plan_window dates the packet after planning and the forward checks.
+            rejection = self._dwa_publish_rejection(message, origin, int(time.time() * 1000))
             if rejection is not None:
                 publication_veto = rejection
                 self._veto_dwa(origin, rejection)

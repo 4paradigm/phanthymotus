@@ -687,6 +687,36 @@ def test_veto_identifies_changed_values_or_limits(monkeypatch, change, detail):
     assert card._state.dwa_trace["veto_detail"] == detail
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_dwa_postcheck_uses_time_after_plan_window(monkeypatch, expired):
+    card, packets, clock, _ = observation_card(monkeypatch, body=False, live_target=True)
+    plan_window = card._plan_window
+    deadline = None
+
+    def later_window(message, *args, **kwargs):
+        nonlocal deadline
+        clock[0] += 2
+        window = plan_window(message, *args, **kwargs)
+        assert window is not None and message["stamp_ms"] == clock[0]
+        deadline = message["stamp_ms"] + message["ttl_ms"]
+        if expired:
+            clock[0] = deadline
+        return window
+
+    monkeypatch.setattr(card, "_plan_window", later_window)
+    message = card.next_command()
+    if expired:
+        assert not any(message["values"])
+        card._stage_command(message, card._output_epoch)
+        assert not any(any(packet["values"]) for packet in packets)
+        assert card._state.dwa_trace["veto_reason"] == "publish_expired"
+    else:
+        assert any(message["values"])
+        assert card._stage_command(message, card._output_epoch)
+        assert packets and packets[-1]["values"] == message["values"]
+        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] == deadline
+
+
 def test_planning_expiry_clears_acceptance_but_retains_real_attempts(monkeypatch):
     config, state, depth, odom = observation_case()
     card, packets = card_for_case(monkeypatch, config, state, depth, odom)
@@ -905,6 +935,48 @@ def test_pause_stops_direct_motion_before_an_in_progress_plan_finishes(monkeypat
         if pauser.ident is not None:
             pauser.join(2.)
     assert not planner.is_alive() and not pauser.is_alive()
+
+
+def test_command_timer_keeps_original_deadline_while_planning_is_blocked(monkeypatch):
+    card, packets, clock, _, message = selected_card(monkeypatch, body=False, live_target=True)
+    assert card._stage_command(message, card._output_epoch)
+    first, = packets
+    deadline = first["stamp_ms"] + first["ttl_ms"]
+    entered, release, dispatched = threading.Event(), threading.Event(), threading.Event()
+    step = policy.step
+
+    def blocked_step(**kwargs):
+        entered.set()
+        assert release.wait(2.)
+        return step(**kwargs)
+
+    def dispatch():
+        clock[0] = first["stamp_ms"] + 20
+        card._dispatch_command()
+        clock[0] = deadline
+        card._dispatch_command()
+        dispatched.set()
+
+    monkeypatch.setattr(policy, "step", blocked_step)
+    clock[0] += 1
+    planner = threading.Thread(target=card._tick)
+    publisher = threading.Thread(target=dispatch)
+    planner.start()
+    try:
+        assert entered.wait(2.)
+        publisher.start()
+        assert dispatched.wait(2.) and planner.is_alive()
+        repeated, = [packet for packet in packets[1:] if any(packet["values"])]
+        assert repeated["values"] == first["values"]
+        assert repeated["stamp_ms"] == first["stamp_ms"] + 20
+        assert repeated["stamp_ms"] + repeated["ttl_ms"] == deadline
+        assert card._scheduled_command is None
+    finally:
+        release.set()
+        planner.join(2.)
+        if publisher.ident is not None:
+            publisher.join(2.)
+    assert not planner.is_alive() and not publisher.is_alive()
 
 
 def test_real_tick_keeps_publish_error_through_cleanup(monkeypatch):

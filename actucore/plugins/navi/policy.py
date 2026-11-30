@@ -5031,6 +5031,10 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
                    and not any(ref.corridor_corner or ref.passage_exit is not None for ref in routes))
     lateral_detour = config.use_lateral and open_detour
     camera_detour = lateral_detour and mode == "camera_approx"
+    if branch == "direct":
+        margin = _direct_clearance_margin(config, geometry)
+        if margin > inputs.footprint.clearance_margin_m:
+            inputs = replace(inputs, footprint=replace(inputs.footprint, clearance_margin_m=margin))
     use_detour_margin = camera_detour
     if not config.use_obstacle_history and branch in ("route", "reachable_prefix", "prefix", "visual_probe"):
         # Apply the same turning-room threshold as the measured opening planner.
@@ -5169,12 +5173,20 @@ def _use_dwa(state, proposal, side):
     return (*proposal.command, AVOIDING, "局部规划：DWA沿已验证绕行轨迹运动")
 
 
+def _direct_clearance_margin(config, geometry):
+    margin = config.clearance_margin_m
+    if geometry.camera_approx and not config.use_lateral and not config.use_obstacle_history:
+        # A single front view needs the detour margin during straight handoff too.
+        return max(margin, local_path.RESOLUTION)
+    return margin
+
+
 def direct_stopping_sweep(config, geometry, measured, previous, command, admission, *, occupied, remembered,
                           initial_bounds=None):
     """Check a direct packet through its delivery, watchdog and complete brake tail."""
     mode = "camera_approx" if geometry.camera_approx else "body"
     footprint = motion_model.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
-                                           config.clearance_margin_m, mode)
+                                           _direct_clearance_margin(config, geometry), mode)
     trace = motion_model.predict_motion(measured, previous, command,
                                         hold_s=admission + (config.watchdog_ms + 50) / 1000,
                                         latency_s=admission, geometry=geometry, mode=mode,
