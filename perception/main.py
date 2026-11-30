@@ -233,6 +233,11 @@ class PerceptionBundle:
             self._plugins.append(MeasurePlugin(plugins_cfg["measure"], executor))
             log.info("MeasurePlugin loaded")
 
+        spatial_cfg = plugins_cfg.get("spatial_tracking", {})
+        if spatial_cfg.get("enabled", True):
+            from plugins.spatial_tracking import SpatialTrackingPlugin
+            self._plugins.append(SpatialTrackingPlugin(spatial_cfg, executor))
+
         if plugins_cfg.get("pose", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["pose"].get("namespace", "").strip()

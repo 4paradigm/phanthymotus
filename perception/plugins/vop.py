@@ -563,7 +563,7 @@ class _VOPNode(Node):
                 objects = self._extract_objects(boxes[visible], scores[visible], classes[visible], frame)
                 for obj, index in zip(objects, visible):
                     obj["track_id"] = tracks[index]
-                self._publish_objects(objects, started)
+                self._publish_objects(objects, started, image_msg.header)
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes[visible], objects, image_msg.header)
             except Exception as e:
@@ -675,7 +675,7 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None, source_header=None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -687,6 +687,12 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
+        if source_header is not None:
+            stamp = source_header.stamp
+            stamp_ns = getattr(stamp, "sec", 0) * 10**9 + getattr(stamp, "nanosec", 0)
+            if stamp_ns > 0:
+                payload["source_stamp_ns"] = str(stamp_ns)
+                payload["source_frame_id"] = getattr(source_header, "frame_id", "")
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long

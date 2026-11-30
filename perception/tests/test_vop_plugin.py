@@ -522,14 +522,17 @@ def test_stream_can_publish_tracking_preview_with_bboxes_disabled(
     )
     node = _node_with(plugin, executor)
     source = _FakeCompressedImage(frame_bytes(width, height))
-    source.header.stamp = 123456
+    source.header.stamp = SimpleNamespace(sec=1_795_749_942, nanosec=123456)
     source.header.frame_id = "camera_rgb_optical_frame"
     node._image_cb(source)
     json_pub, image_pub = node.publishers
     assert _wait_until(lambda: bool(image_pub.raw_messages))
-    assert image_pub.raw_messages[0].header.stamp == 123456
+    assert image_pub.raw_messages[0].header.stamp == source.header.stamp
     assert image_pub.raw_messages[0].header.frame_id == "camera_rgb_optical_frame"
-    detected = json.loads(json_pub.messages[0])["objects"][0]
+    result = json.loads(json_pub.messages[0])
+    assert result["source_stamp_ns"] == "1795749942000123456"
+    assert result["source_frame_id"] == "camera_rgb_optical_frame"
+    detected = result["objects"][0]
     assert detected["track_id"] == 1
     assert "bbox" not in detected
     assert image_pub.topic == json_pub.topic + "/overlay_img"
