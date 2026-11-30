@@ -3936,8 +3936,20 @@ class NaviPlugin:
         if (origin is None and not camera_arc and any(values) and self._config.local_planning
                 and depth is not None and depth.get("map") is not None
                 and (self._config.scan_geometry or self._config.local_geometry) is not None):
+            direct_ms = admission_ms or self._ttl_ms
+            track = self._state.tracker.track
+            fix = track.measured_point if track is not None else None
+            if (decision.status == policy_mod.APPROACHING and self._state.use_body_mount
+                    and policy_mod.planar_feedback(odom) is not None and previous_twist[0] > 0 and values[0] > 0
+                    and min(0., previous_twist[2]) <= values[5] <= max(0., previous_twist[2])
+                    and fix is not None and fix.state_deadline_ms is not None):
+                # Continued forward motion with steady or unwinding steering only needs
+                # its publishable target window plus the full stopping sweep.
+                admission_deadline = min(admission_deadline, fix.state_deadline_ms)
+                admission_tick_ms = snapshot_tick_ms + admission_deadline - snapshot_wall_ms
+                direct_ms = admission_deadline - planning_ms
             selected = policy_mod.select_direct_command(depth, odom, self._config, self._state,
-                decision, values, previous_twist, admission_ms=admission_ms or self._ttl_ms,
+                decision, values, previous_twist, admission_ms=direct_ms,
                 shape=lambda command: self._shape_command(command, previous_twist))
             if selected is None:
                 planning_blocked = True
@@ -4171,7 +4183,12 @@ class NaviPlugin:
                        (depth or {}).get("objects_received_tick_ms"))
             track = self._state.tracker.track
             fix = track.measured_point if track is not None else None
-            if fix is not None:
+            expired_probe_range = (self._state.use_body_mount and guard is not None and guard.probe_region
+                                   and guard.measured_target is None
+                                   and not coasting and track is not None and track.observed and objects is not None
+                                   and fix is not None and fix.state_deadline_ms is not None
+                                   and fix.state_deadline_ms <= guard.checked_ms)
+            if fix is not None and not expired_probe_range:
                 # Bearing-only detector updates can keep the identity visible
                 # while planning still consumes an older metric point.
                 depend(("metric", track.generation, fix.revision),

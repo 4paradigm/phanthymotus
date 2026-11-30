@@ -1422,6 +1422,67 @@ def test_normal_direct_tracking_is_not_no_reference(monkeypatch, body):
     assert card._state.dwa_totals.get("published_decisions", 0) == 0
 
 
+@pytest.mark.parametrize("feedback, registered", [(True, True), (True, False), (False, False)],
+                         ids=["registered", "camera-only", "command-only"])
+def test_direct_approach_sweeps_the_remaining_measured_target_window(monkeypatch, feedback, registered):
+    card, packets, clock = direct_tracking_card(monkeypatch, body=True)
+    if feedback:
+        card._binding["odom"] = "/test/odom"
+    else:
+        card._state.motion_source = "command"
+        card._state.commanded = (0., 0., 0.)
+    card._config.max_depth_age_ms = 300
+    snapshot = [card._observation_snapshot(with_capture_timing=True)]
+
+    if registered:
+        snapshot[0][1].update(body_mount_required=True, body_from_optical=card._config.scan_geometry.base_from_optical)
+
+    def observe(**kwargs):
+        objects, depth, odom, stamp = snapshot[0]
+        return objects, depth, odom if feedback else None, stamp
+
+    monkeypatch.setattr(card, "_observation_snapshot", observe)
+    assert card.next_command()["values"][0] > 0.
+    fix = card._state.tracker.track.measured_point
+    assert fix.state_deadline_ms == 1300
+    # Fresh obstacle depth and bearing, with the earlier metric target still in use.
+    advance_snapshot(snapshot, clock, 1240, record_speed=True)
+    objects, depth, odom, _ = snapshot[0]
+    depth.pop("target_observation")
+    snapshot[0] = dict(objects, timestamp=1.24), depth, odom, 1240
+
+    admissions, sweeps = [], []
+    select, sweep = policy.select_direct_command, policy.direct_stopping_sweep
+
+    def record_select(*args, **kwargs):
+        admissions.append(kwargs["admission_ms"])
+        return select(*args, **kwargs)
+
+    def record_sweep(*args, **kwargs):
+        checked = sweep(*args, **kwargs)
+        sweeps.append(checked)
+        return checked
+
+    monkeypatch.setattr(policy, "select_direct_command", record_select)
+    monkeypatch.setattr(policy, "direct_stopping_sweep", record_sweep)
+    message = card.next_command()
+    assert card._state.tracker.track.measured_point is fix
+    card._publish_command(message)
+    assert packets[-1]["values"] == message["values"]
+    assert any(trace.stopped and check.accepted for trace, _, check in sweeps)
+    admission, = admissions
+    remaining = fix.state_deadline_ms - clock[0]
+    if registered:
+        assert card._last_decision.status == policy.APPROACHING and packets[-1]["values"][0] > 0.
+        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= fix.state_deadline_ms
+        assert 0 < admission <= remaining
+    elif feedback:
+        assert admission > remaining and packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= fix.state_deadline_ms
+    else:
+        assert admission == card._config.depth_age_limit_ms
+        assert packets[-1]["values"] == [0.] * 6
+
+
 @pytest.mark.parametrize("feedback, late_feedback, expires, advances",
                          [(.35, None, False, True), (.40, None, False, False),
                           (0., .40, False, False), (.35, None, True, False)])

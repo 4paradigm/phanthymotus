@@ -347,3 +347,50 @@ def test_command_only_blind_cell_survives_turn_and_brake_until_observed_clear():
     clear[:] = True
     assert policy.command_near_cells(cells, local_path.DepthGrid(clear, empty, clear), geometry,
                                      config, 1600, logged) == (None, None)
+
+
+@pytest.mark.parametrize("limiting_input", ["detector", "depth", "speed", "unregistered"])
+def test_visual_probe_uses_current_evidence_after_its_old_metric_fix_expires(monkeypatch, limiting_input):
+    from navi_acquisition import acquired_scene, paired_step
+    from test_navi_dwa_publish import observation_card
+
+    registered = limiting_input != "unregistered"
+    card, packets, clock, snapshot = observation_card(monkeypatch, body=registered)
+    state, config = card._state, card._config
+    _, scene, feedback, _ = snapshot[0]
+    state.goal_anchor = None
+    config.depth_intrinsics = config.local_geometry.horizontal
+    config.max_depth_age_ms = config.max_obs_age_ms = 180
+    person = dict(name="person", confidence=.95, position=[0., -.6], bbox_norm=[.45, .10, .55, .30])
+    crop = scene["map"][48:145, 287:354]
+    crop[:] = 3.
+    for stamp in (600, 700, 800):
+        paired_step(state.tracker.step, detections=dict(timestamp=stamp / 1000, objects=[person]),
+                    depth=dict(scene, frame_id=stamp, capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp),
+                    target=state.target, config=config, ego=(0., 0., 0.), ego_measured=True, dt=.1)
+    fix = state.tracker.track.measured_point
+    assert fix.state_deadline_ms == 980 < clock[0]
+
+    # The detector still sees the same box. Its current crop has no range.
+    crop[:] = 0.
+    if registered:
+        scene = dict(scene, body_mount_required=True, body_from_optical=config.scan_geometry.base_from_optical)
+    stamp = 900 if limiting_input == "detector" else 1000
+    depth_stamp = 900 if limiting_input == "depth" else 1000
+    scene = dict(scene, frame_id=depth_stamp, capture_ms=depth_stamp, source_stamp_ns=depth_stamp)
+    if limiting_input == "speed":
+        feedback = dict(feedback, received_speed_ms=830)
+    snapshot[0] = acquired_scene(dict(timestamp=stamp / 1000, objects=[person]), scene, feedback, stamp)
+    message = card.next_command()
+    assert bool(state.use_body_mount) is registered
+    if not registered:
+        assert message is None and not packets
+        assert state.dwa_trace["veto_reason"] == "publish_expired"
+        return
+    assert message is not None and message["values"][0] > 0., card._last_decision.reason
+    guard = card._last_decision.dwa_acceptance.motion_guard
+    assert guard.probe_region and guard.measured_target is None and guard.trace.stopped
+    assert state.tracker.track.measured_point is fix
+    card._publish_command(message)
+    assert packets and packets[-1]["values"][0] > 0.
+    assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] == 1080
