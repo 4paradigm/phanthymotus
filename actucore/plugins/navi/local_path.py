@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import heapq
+import inspect
 import math
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache, partial
@@ -460,7 +461,7 @@ def _refine_incumbent(path, allowed, costs, model, initial_direction, initial_he
         if budget is not None:
             budget.remaining -= 1
     try:
-        if search.gi_frame is not None and search.gi_suspended:
+        if inspect.getgeneratorstate(search) == inspect.GEN_SUSPENDED:
             search.send(True)
     except StopIteration as result:
         if result.value is not None and result.value.score<=path.score:

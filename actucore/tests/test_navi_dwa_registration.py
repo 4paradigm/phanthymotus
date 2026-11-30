@@ -270,13 +270,19 @@ def test_short_velocity_gap_preserves_blind_hazard_and_expires_old_views_before_
     old_frame = scan.motion_frame
     # Persistent side obstacle outside the front camera. The gap could translate
     # the body 0.2 m and rotate it 0.275 rad relative to this one-metre lever arm.
-    scan.near_obstacles.frame = ("navi_relative", old_frame)
-    scan.near_obstacles.cells.add((0, 20))
+    memory = scan.near_obstacles = active_scan.ObservedObstacles(keep_blind_near=True)
+    face = np.isclose(local_path.FORWARD, 0.) & np.isclose(local_path.RIGHT, -1.)
+    unknown = np.zeros_like(face)
+    for stamp in (900, 1000, 1100):
+        pose = PlanarPose(stamp, ("navi_relative", old_frame), 0., 0., 0.)
+        memory.remember_view(pose, unknown, face, remember_occupied=face,
+                             physical_support=True, source_id=stamp)
+    assert (0, 20) in memory.cell_sources
     assert step(1375).values == [0.] * 6
     assert scan.motion_frame is not old_frame
     assert scan.near_obstacles.frame == ("navi_relative", scan.motion_frame)
     assert {(0, 20), (4, 20), (-4, 20)} <= scan.near_obstacles.cells
-    assert scan.near_obstacles.free_cells is None
+    assert scan.near_obstacles.free_cells is None or not scan.near_obstacles.free_cells.any()
     for stamp in range(1475, 3576, 100):
         assert step(stamp).values == [0.] * 6
     assert scan.near_obstacles.last_source == 3575
@@ -284,8 +290,11 @@ def test_short_velocity_gap_preserves_blind_hazard_and_expires_old_views_before_
     # cannot clear the carried side face or reopen the previous command.
     assert step(3675, capture=1360).values == [0.] * 6
     assert step(3775).values == [0.] * 6
-    assert step(3875).dwa_acceptance
-    assert (0, 20) in scan.near_obstacles.cells
+    restarted = step(3875)
+    assert any(restarted.values)
+    guard = restarted.dwa_acceptance.motion_guard
+    assert guard.trace.stopped and guard.remembered
+    assert {(0, 20), (4, 20), (-4, 20)} <= scan.near_obstacles.cells
 
     first_envelope = set(scan.near_obstacles.cells)
     assert step(4160).values == [0.] * 6
@@ -909,3 +918,32 @@ def test_late_conflicting_rate_retires_a_live_capture_after_32_newer_knots(monke
     assert card._motion_revision > 0
     assert original.revision in card._superseded_pair_revisions
     assert card._capture_pose_at(1050 * 10**6) is None
+
+
+def test_completing_the_current_exposure_preserves_earlier_absolute_registrations(monkeypatch):
+    from test_navi_timing import card_and_clock, depth_input, scene
+
+    card, clock = card_and_clock(monkeypatch)
+    def pose(stamp, x):
+        clock[0] = stamp + 5
+        payload = dict(schema="motus.odom/1", frame="body", stamp_ms=stamp,
+                       twist=[.1, 0., None, None, None, 0.], pose=dict(
+                           stamp_ms=stamp, frame_id="odom", child_frame_id="base_link",
+                           position=[x, 0., 0.], quaternion=[0., 0., 0., 1.]))
+        card._on_string("odom", SimpleNamespace(data=json.dumps(payload)))
+
+    pose(1000, 0.)
+    depth_input(card, 1000 * 10**6, 2200)
+    previous = scene(card)["obstacle_capture_pose"]
+    pose(1100, .01)
+    ns = 1100 * 10**6 + 128
+    depth_input(card, ns, 2100)
+    before = scene(card)
+    assert before.get("obstacle_capture_pose") is None
+    revision = card._motion_revision
+    pose(1150, .015)
+    after = scene(card)
+    assert after["obstacle_capture_pose"].stamp_ns == ns
+    assert card._capture_pose_at(1000 * 10**6) == previous
+    assert plugin._motion_inputs(None, before, None) != plugin._motion_inputs(None, after, None)
+    assert card._motion_revision == revision

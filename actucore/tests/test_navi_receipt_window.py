@@ -275,3 +275,75 @@ def test_receipt_geometry_bounds_only_continuous_measured_segments(case):
         assert bound.shift_error >= .13 and bound.turn_error >= .1
     else:
         assert bound.shift_error == bound.turn_error == pytest.approx(.4)
+
+
+@pytest.mark.parametrize("with_gap", [False, True])
+def test_driver_receipt_before_first_pose_uses_measured_motion_interval(with_gap):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    config = policy.Config(gap_speed_bounds=(1., 0., 1.))
+    rows = [(stamp, stamp, (.1, 0., 0.)) for stamp in range(1000, 1501, 50)]
+    if with_gap:
+        rows = [rows[0], *rows[-2:]]
+    current = odom.PlanarPose(1500, ("navi_relative", 1), 0., 0., 0.)
+    bound = policy.motion_registration(current, current, 1000, 1500, SimpleNamespace(camera_approx=False),
+        ((.1, 0., 0.), (0., 0., 0.), config.gap_speed_bounds), {"velocity_history": rows}, config,
+        {"obstacle_driver_ms": 1000, "frame_id": 1400})
+    assert bound.forward == bound.right == bound.yaw == 0.
+    if with_gap:
+        assert bound.shift_error >= .45 and bound.turn_error >= .45
+    else:
+        assert .05 <= bound.shift_error < .1 and 0. < bound.turn_error < .1
+
+
+@pytest.mark.parametrize("now,remaining", [(1250, 50), (1300, None)])
+def test_received_speed_transport_delay_consumes_its_motion_lease(monkeypatch, now, remaining):
+    from plugins.navi import plugin
+
+    card = plugin.NaviPlugin({}, executor=None)
+    card._descriptor = {"rate": {"max_obs_age_ms": 500}}
+    card._ttl_ms = 400
+    monkeypatch.setattr(plugin.time, "time", lambda: now / 1000)
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: (now + 1000) / 1000)
+    message = card._command_message([.1, 0., 0., 0., 0., 0.], now / 1000, 1006)
+    feedback = dict(received_speed_ms=1000, received_ms=1006, received_tick_ms=2006, source_sample_id=1000)
+    window = card._plan_window(message, (None, None, feedback, 0))
+    assert (window.ttl_ms if window else None) == remaining
+    if window:
+        assert window.obs_stamp_ms == 1006
+
+
+def test_command_only_blind_cell_survives_turn_and_brake_until_observed_clear():
+    import numpy as np
+    from plugins.navi import local_path, policy
+
+    empty = np.zeros(local_path.SHAPE, dtype=bool)
+    hits = empty.copy()
+    r, c = local_path.START
+    hits[r+12, c-6] = True  # 0.60 m forward, 0.30 m left.
+    hits[r+35, c+6] = True
+    geometry = local_path.Geometry(None, None, np.eye(4), .3, .3, None)
+    config = policy.Config(local_geometry=geometry, half_width_m=.3, odom_expected=False)
+    history = timing.PublishedCommandHistory()
+    history.record(1000, (.20, 0., .65), 1800)
+    logged = history.snapshot()
+    grid = local_path.DepthGrid(empty, hits, empty, hits)
+    cells = policy.command_near_cells((None, None), grid, geometry, config, 1000, logged)
+    assert cells[0] == pytest.approx((1000, .6, -.3)) and cells[1] is None
+    unknown = local_path.DepthGrid(empty, empty, empty)
+    assert policy.command_near_cells(cells, unknown, geometry, config, 1600, logged) == cells
+    layers = policy.dwa_front_flank_guard(dict(command_near_cells=cells, published_commands=logged), config, geometry, 1600)
+    assert layers[0].centers[0] == pytest.approx((.6, -.3))
+    assert layers[0].alignment_error > .12
+    for evidence, accepted in (((), True), (layers, False)):
+        trace, _, check = policy.direct_stopping_sweep(config, geometry, (.12, 0., .3), (.12, 0., .3),
+                                                        (.12, 0., .3), .05, occupied=evidence, remembered=())
+        assert trace.stopped and check.accepted is accepted
+    clear = np.ones_like(empty)
+    clear[r+12, c-6] = False  # A single unobserved part of the old cell keeps it.
+    assert policy.command_near_cells(cells, local_path.DepthGrid(clear, empty, clear), geometry,
+                                     config, 1600, logged) == cells
+    clear[:] = True
+    assert policy.command_near_cells(cells, local_path.DepthGrid(clear, empty, clear), geometry,
+                                     config, 1600, logged) == (None, None)

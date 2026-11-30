@@ -55,8 +55,9 @@ def observe_selector(monkeypatch):
 
 
 @pytest.mark.parametrize("use_lateral", [False, True])
-def test_open_camera_detour_checks_an_extra_footprint_margin(monkeypatch, use_lateral):
-    config, state, depth, odom = observation_case(body=False, attempted=False)
+@pytest.mark.parametrize("body", [False, True])
+def test_open_detour_checks_an_extra_footprint_margin(monkeypatch, use_lateral, body):
+    config, state, depth, odom = observation_case(body=body, attempted=False)
     config.use_lateral = use_lateral
     config.use_obstacle_history = False
     calls = observe_selector(monkeypatch)
@@ -172,20 +173,27 @@ def advance_case(*, body):
         odom, received_ms=1100, source_sample_id=1100)
 
 
-@pytest.mark.parametrize("branch, passage_width, corner, margin", [
-    ("route", .80, False, .02),
-    ("route", 1.15, True, .05),
-    ("route", None, True, .02),
-    ("prefix", None, False, .05),
-], ids=["narrow-door", "wide-turn", "unmeasured-turn", "short-detour"])
-def test_single_view_differential_route_uses_larger_margin_where_it_fits(branch, passage_width, corner, margin):
+@pytest.mark.parametrize("branch, passage_width, center, corner, margin", [
+    ("route", .80, (.8, 0.), False, .02),
+    ("route", .50, (2.6, 0.), False, .05),
+    ("route", .50, (.90, -1.1), False, .05),
+    ("route", 1.15, (.8, 0.), True, .05),
+    ("route", None, (.8, 0.), True, .02),
+    ("prefix", None, (.8, 0.), False, .05),
+    ("visual_probe", None, (.8, 0.), False, .05),
+], ids=["narrow-door", "distant-door", "offset-door", "wide-turn", "unmeasured-turn", "short-detour", "bearing-only-probe"])
+def test_single_view_differential_route_uses_larger_margin_where_it_fits(branch, passage_width, center, corner, margin):
     config, state, depth, odom = advance_case(body=False)
     scan, geometry = state.active_scan, config.local_geometry
     scan.retire_motion()
     scan.use_obstacle_history = config.use_obstacle_history = False
     state.dwa_odom = odom
     assert scan.update(depth, odom, geometry, receipt_only=True) is None
-    exit_line = None if passage_width is None else ((.8, -passage_width / 2), (.8, passage_width / 2))
+    if branch == "visual_probe":
+        state.tracker.track = Track(np.array([3., 0., 0., 0.]), np.eye(4), image_region=((0., 0.), ()))
+    forward, right = center
+    exit_line = None if passage_width is None else ((forward, right - passage_width / 2),
+                                                    (forward, right + passage_width / 2))
     route = local_path.Detour(None, ((0., 0.), (1., 0.)), geometry,
                               passage_exit=exit_line, corridor_corner=corner)
 
@@ -1434,3 +1442,19 @@ def test_differential_chassis_aligns_and_crosses_oblique_slot_through_its_rear()
         if position@axis - support > 2.025:
             break
     assert position@axis - support > 2.025
+
+
+def test_submillisecond_depth_keeps_body_mount_while_pose_bracket_arrives():
+    from plugins.navi.odom import PlanarPose
+
+    config, state, depth, _ = observation_case(body=True)
+    for stamp, bracketed in ((1000, True), (1100, False), (1200, True)):
+        pose = PlanarPose(stamp, ("odom",), .1, 0., 0.)
+        frame = dict(depth, frame_id=stamp, capture_ms=stamp, source_stamp_ns=stamp * 10**6 + 128,
+                     receipt_timed=False, control_ms=stamp, body_mount_required=True,
+                     body_from_optical=config.local_geometry.base_from_optical,
+                     obstacle_capture_pose=pose if bracketed else None)
+        feedback = dict(vx=.1, vy=0., wz=0., received_ms=stamp, obstacle_pose=pose, stamp_ms=stamp)
+        policy.step(target_observation=None, detections=None, depth=frame, odom=feedback, config=config, state=state, dt=.1)
+        assert state.use_body_mount
+        assert (frame["obstacle_capture_pose"] is not None) == bracketed

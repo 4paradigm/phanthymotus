@@ -125,7 +125,11 @@ class ObservedObstacles:
         FREE_TO_OCCUPIED_SAMPLES, OCCUPANCY_MEMORY_SAMPLES)), repr=False)
     observed_ms: dict = field(default_factory=dict, repr=False)
 
-    def _expire(self, now):
+    keep_blind_near: bool = False
+    blind_near_cells: set = field(default_factory=set, repr=False)
+
+    def _expire(self, pose):
+        now = pose.stamp_ms
         # Each cell's votes are a consecutive suffix of processed views:
         # remember_view zeros cells without supporting returns on every view.
         # The fresh suffix bounds each cell's admissible count, including
@@ -136,10 +140,18 @@ class ObservedObstacles:
             removed = True
         if removed and self.hit_votes is not None:
             np.minimum(self.hit_votes, len(self.vote_stamps), out=self.hit_votes)
-        expired = [cell for cell, stamp in self.observed_ms.items() if now - stamp > MAP_AGE_MS]
+        # A confirmed face can pass below a body-mounted camera while it
+        # remains beside the chassis. Only confirmed floor covering its square
+        # or leaving the bounded near field retires this local sweep evidence.
+        expired = [cell for cell, stamp in self.observed_ms.items()
+                   if now - stamp > MAP_AGE_MS and not (
+                       cell in self.blind_near_cells
+                       and math.hypot(cell[0]*RESOLUTION - pose.x, cell[1]*RESOLUTION - pose.y)
+                       <= CAMERA_OCCUPANCY_MEMORY_RANGE_M)]
         if not expired:
             return
         self.cells.difference_update(expired)
+        self.blind_near_cells.difference_update(expired)
         for cell in expired:
             del self.observed_ms[cell]
             self.cell_sources.pop(cell, None)
@@ -223,7 +235,7 @@ class ObservedObstacles:
                       clear=None, physical_support=False, source_id=None, ambiguous=None):
         if self.has_cells and self.frame != pose.frame:
             return
-        self._expire(pose.stamp_ms)
+        self._expire(pose)
         if physical_support and source_id is not None:
             if self.last_vote_source is not None and source_id <= self.last_vote_source:
                 return
@@ -290,13 +302,19 @@ class ObservedObstacles:
             remembered = np.where(nearby, OCCUPIED, UNKNOWN)
         window[tuple((confirmed_hits - origin).T)] = remembered
         retained = selected[self.hit_votes[tuple((selected-origin).T)] == OCCUPANCY_MEMORY_SAMPLES]
-        self.cells.update(map(tuple, retained))
+        confirmed_cells = set(map(tuple, retained))
+        self.cells.update(confirmed_cells)
         rolling = hits[window[tuple((hits - origin).T)] == OCCUPIED]
         refreshed = self.cells.intersection(map(tuple, hits))
         self.observed_ms.update(dict.fromkeys(refreshed, pose.stamp_ms))
         self.observed_ms.update(dict.fromkeys(map(tuple, rolling), pose.stamp_ms))
         if physical_support and source_id is not None:
-            for cell in self.cells.intersection(map(tuple, hits)):
+            # A reprojected outage envelope has no measured source position.
+            # Require the same independent votes before assigning one again.
+            measured = confirmed_cells | self.cell_sources.keys() & refreshed
+            if self.keep_blind_near:
+                self.blind_near_cells.update(measured)
+            for cell in measured:
                 last = self.cell_sources.get(cell)
                 if last is None or last[0] != source_id:
                     self.cell_sources[cell] = (source_id, pose, OCCUPANCY_MEMORY_SAMPLES if last is None else last[2] + 1)
@@ -309,15 +327,16 @@ class ObservedObstacles:
         window_center = np.rint(pivot).astype(int)
         window_origin = window_center - FREE_MEMORY_RADIUS_CELLS
         side = 2 * FREE_MEMORY_RADIUS_CELLS + 1
-        persistent = np.asarray(list(self.cells), dtype=int).reshape(-1, 2)
+        persistent = np.asarray(list(self.cells - self.blind_near_cells), dtype=int).reshape(-1, 2)
+        blind = np.asarray(list(self.blind_near_cells), dtype=int).reshape(-1, 2)
         rolling = (np.argwhere(self.free_cells == OCCUPIED) + self.free_center - FREE_MEMORY_RADIUS_CELLS
                    if self.free_cells is not None else np.empty((0, 2), dtype=int))
         groups = []
-        for cells, is_rolling in ((persistent, False), (rolling, True)):
+        for cells, is_rolling, is_blind in ((persistent, False, False), (blind, False, True), (rolling, True, False)):
             stamps = np.asarray([self.observed_ms.get(tuple(cell), -1) for cell in cells])
             for stamp in np.unique(stamps):
-                groups.append((cells[stamps == stamp], is_rolling, stamp))
-        for cells, is_rolling, stamp in groups:
+                groups.append((cells[stamps == stamp], is_rolling, is_blind, stamp))
+        for cells, is_rolling, is_blind, stamp in groups:
             if not len(cells):
                 continue
             offsets = cells - pivot
@@ -350,7 +369,12 @@ class ObservedObstacles:
                 result.free_cells[cover] = OCCUPIED
                 result.free_center = tuple(window_center)
             else:
-                result.cells.update(map(tuple, np.argwhere(cover) + window_origin))
+                covered = set(map(tuple, np.argwhere(cover) + window_origin))
+                result.cells.update(covered)
+                if is_blind:
+                    # Possible locations of an earlier confirmed face. No new
+                    # physical observation occurred at any of these squares.
+                    result.blind_near_cells.update(covered)
             if stamp >= 0:
                 for cell in map(tuple, np.argwhere(cover) + window_origin):
                     result.observed_ms[cell] = max(stamp, result.observed_ms.get(cell, -1))
@@ -359,7 +383,7 @@ class ObservedObstacles:
     def project_free(self, pose):
         if self.free_cells is None or pose is None or pose.frame != self.frame:
             return None
-        self._expire(pose.stamp_ms)
+        self._expire(pose)
         window, origin = self._free_window(pose)
         x, y = self._world_coordinates(pose, np.s_[:, :])
         cols, rows = np.rint(x).astype(int) - origin[0], np.rint(y).astype(int) - origin[1]
@@ -376,7 +400,7 @@ class ObservedObstacles:
     def project(self, pose, observed_free=None, *, observed_occupied=None, include_squares=False, full_clear=False):
         if not self.has_cells or pose is None or pose.frame != self.frame:
             return (None, None) if include_squares else None
-        self._expire(pose.stamp_ms)
+        self._expire(pose)
         cells = np.asarray(list(self.cells), dtype=int).reshape(-1, 2)
         window = None
         if self.free_cells is not None:
@@ -414,6 +438,7 @@ class ObservedObstacles:
         if cleared.any():
             cleared_cells = cells[cleared]
             self.cells.difference_update(map(tuple, cleared_cells))
+            self.blind_near_cells.difference_update(map(tuple, cleared_cells))
             for cell in cleared_cells:
                 self.cell_sources.pop(tuple(cell), None)
                 self.observed_ms.pop(tuple(cell), None)
@@ -1176,6 +1201,8 @@ class ActiveScan:
                 clear = evidence[0] if evidence else free
                 capture = self._footprint_origin(capture, geometry)
                 memory.last_source = self.current_frame
+                memory.keep_blind_near = (self.keep_physical_views and not geometry.camera_approx
+                                          and depth.get("body_from_optical") is not None and bool(depth.get("capture_ms")))
                 selected = None
                 if approaching:
                     front = occupied & (FORWARD > 0.) & (FORWARD <= lookahead) & (abs(RIGHT) <= half_width)

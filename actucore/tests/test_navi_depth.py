@@ -1036,3 +1036,27 @@ def test_rolled_camera_queries_the_shifted_drive_corridor_and_boundaries():
     assert corridor(.29)[0] is None, "one supported floor strip cannot certify the full width"
     ground[:] = True
     assert corridor(.29)[0] == pytest.approx(2.) and corridor(.29)[1] > .95
+
+
+def test_pitched_camera_classifies_vertical_face_and_floor_in_body_coordinates():
+    from plugins.navi import local_path
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = HorizontalIntrinsics(120, 100., 60.)
+    vertical = (100, 100., 50.)
+    angle = np.deg2rad(22)
+    c, s = np.cos(angle), np.sin(angle)
+    mount = np.array([[0., -s, c, 0.], [-1., 0., 0., 0.], [0., -c, -s, 1.1], [0., 0., 0., 1.]])
+    geometry = local_path.camera_square(camera, vertical, .25).mounted(mount)
+    v = (np.arange(100)[:, None] - 50.) / 100.
+    # A vertical plate at body x=1.2 m beside a patch of level floor.
+    frame = np.full((100, 120), np.nan, np.float32)
+    frame[45:90, 40:80] = (1.2 / (c - s*v))[45:90]
+    frame[70:95, 85:100] = (1.1 / (s + c*v))[70:95]
+    # A wall parallel to body X projects to constant Z down each column.
+    frame[45:90, 10:30] = -.4 / ((np.arange(10, 30) - 60.) / 100.)
+    surface = D.classify_surface(frame, camera, vertical, geometry=geometry)
+    assert surface.obstacle[55:80, 45:75].all()
+    assert surface.obstacle[55:80, 14:25].all()
+    assert not surface.obstacle[75:90, 87:97].any()
+    assert surface.unknown[:40].all()

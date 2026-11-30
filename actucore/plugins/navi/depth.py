@@ -705,7 +705,7 @@ class SurfaceEvidence:
                     object.__setattr__(self, name, frozen)
 
 
-def _vertical_structure(z, fy):
+def _vertical_structure(z, fy, u, v, up):
     """Contiguous, near-constant range along a vertical line at several baselines.
 
     The endpoints span at least a few centimetres at their measured range.
@@ -713,6 +713,7 @@ def _vertical_structure(z, fy):
     """
     rows = z.shape[0]
     hits = np.zeros(z.shape, bool)
+    tilted = abs(up[2]) > 1e-6 or abs(up[0]) > 1e-6
     # Geometric spacing bounds the work while giving both close walls and
     # distant slender posts a baseline appropriate to their angular size.
     for length in (4, 8, 16, 32, 64, 128):
@@ -721,8 +722,19 @@ def _vertical_structure(z, fy):
         first, last = z[:-length], z[length:]
         span = length * first / fy
         with np.errstate(invalid="ignore"):
-            line = ((span >= .018) & ((span < .036) | (length == 4))
-                    & (np.abs(last - first) <= .27 * span))
+            delta = last - first
+            vertical = abs(delta) <= .27 * span
+            if tilted:
+                # Measure the direction of the sampled 3-D segment against
+                # body up. A pitched camera sees changing Z on a vertical face.
+                dx = u * delta
+                dy = v[:-length] * delta + (length / fy) * last
+                rise = up[0]*dx + up[1]*dy + up[2]*delta
+                # An oblique side face may span a diagonal along the wall.
+                # Keep the optical face when it spans actual body height.
+                vertical &= abs(rise) >= .018
+                vertical |= dx*dx + dy*dy + delta*delta <= (1. + .27**2) * rise*rise
+            line = (span >= .018) & ((span < .036) | (length == 4)) & vertical
         if not line.any():
             continue
         # Inspect original rows, including intermediate holes. Processing only
@@ -920,13 +932,13 @@ def classify_surface(depth_m, horizontal, vertical, *, geometry, previous=None, 
     sigma = np.full(z.shape, np.inf, np.float32)
     ground = np.zeros(z.shape, bool)
     planes = []
-    vertical_face = _vertical_structure(z, fy)
+    up = geometry.base_from_optical[2, :3] if geometry is not None else np.array([0., -1., 0.])
+    vertical_face = _vertical_structure(z, fy, u, v, up)
     transform = capture_transform_for(geometry, pose, source_stamp_ns)
     pose_frame = pose.frame if transform is not None else None
     relative = _registered_transform(previous, transform, pose_frame, source_stamp_ns)
     reference, reference_stamps = _floor_reference(previous, relative, source_stamp_ns)
     seed = _floor_seed(z, horizontal, vertical)
-    up = geometry.base_from_optical[2, :3] if geometry is not None else np.array([0., -1., 0.])
     if seed is not None and seed[0][:3] @ up < .80:
         seed = None
     weak = np.zeros(z.shape, bool)

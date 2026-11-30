@@ -462,7 +462,7 @@ def test_plan_holds_after_loss_of_required_speed_feedback(monkeypatch, blocked):
     assert work.expires_ms == expiry
 
 
-def planned_camera_card(monkeypatch, *, target_missing=False):
+def planned_camera_card(monkeypatch, *, target_missing=False, mounted=False):
     card, packets, clock, snapshot = observation_card(monkeypatch, body=False, live_target=True)
     state, config = card._state, card._config
     state.motion_source = "command"
@@ -471,10 +471,17 @@ def planned_camera_card(monkeypatch, *, target_missing=False):
         objects = {"timestamp": .95, "objects": []}
         received = 950
     snapshot[0] = objects, depth, None, received
-    route = local_path.Detour(None, ((0., 0.), (.7, 0.), (1.2, .65)), config.local_geometry)
+    geometry = config.local_geometry
+    if mounted:
+        state.use_body_mount = True
+        matrix = geometry.base_from_optical.copy()
+        geometry = geometry.mounted(matrix)
+        snapshot[0] = objects, dict(depth, body_mount_required=True, body_from_optical=matrix,
+                                    mount_accuracy_validated=True), None, received
+    route = local_path.Detour(None, ((0., 0.), (.7, 0.), (1.2, .65)), geometry)
 
     def select_camera_arc(**kwargs):
-        state.active_scan.observe_single(kwargs["depth"], config.local_geometry,
+        state.active_scan.observe_single(kwargs["depth"], geometry,
                                          config.depth_age_limit_ms, clock[0])
         state.active_scan.observed_grid()
         _, _, _, status, reason = policy._use_camera_route(state, route, (.18, 0., -.08),
@@ -486,8 +493,9 @@ def planned_camera_card(monkeypatch, *, target_missing=False):
     return card, packets, clock, snapshot
 
 
-def test_camera_first_write_uses_configured_age_without_a_driver_declaration(monkeypatch):
-    card, packets, _, _ = planned_camera_card(monkeypatch)
+@pytest.mark.parametrize("mounted", [False, True])
+def test_camera_first_write_uses_configured_age_without_a_driver_declaration(monkeypatch, mounted):
+    card, packets, _, _ = planned_camera_card(monkeypatch, mounted=mounted)
     card._descriptor["rate"].pop("max_obs_age_ms")
     card._config.max_obs_age_ms = 150
     message = card.next_command()

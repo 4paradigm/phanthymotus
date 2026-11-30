@@ -47,9 +47,15 @@ def _start(case):
 
 
 @pytest.mark.parametrize("body", [True, False], ids=["body", "camera"])
-def test_offset_target_opening_reaches_native_dwa_without_retargeting(monkeypatch, body):
+@pytest.mark.parametrize("slow_distance, expected_margin", [
+    (1., .05),
+    (33 * local_path.RESOLUTION, .02),
+    (1.70, .02),
+], ids=["beyond-slow-distance", "at-slow-distance", "inside-slow-distance"])
+def test_offset_target_opening_reaches_native_dwa_without_retargeting(monkeypatch, body, slow_distance, expected_margin):
     case = _case(body, "dwa")
     config, state, depth, geometry, target = case
+    config.slow_distance_m = slow_distance
     anchor = state.goal_anchor
     before = (anchor.x, anchor.y)
     calls = _observe_selector(monkeypatch)
@@ -68,7 +74,12 @@ def test_offset_target_opening_reaches_native_dwa_without_retargeting(monkeypatc
     assert proposal.guard.trace.duration > proposal.guard.prediction_horizon_s
     assert proposal.guard.goal == pytest.approx(local_path.target_in_grid(geometry, *target))
     assert inputs["target"] == proposal.guard.goal
-    assert proposal.guard.footprint.clearance_margin_m == pytest.approx(.02)
+    # This measured slot straddles the forward ray and ends 33 cells ahead.
+    (left_f, left_r), (right_f, right_r) = proposal.reference.passage_exit
+    assert (left_f, right_f) == pytest.approx((1.65, 1.65))
+    assert left_r < 0. < right_r
+    assert inputs["footprint"].clearance_margin_m == pytest.approx(expected_margin)
+    assert proposal.guard.footprint.clearance_margin_m == pytest.approx(expected_margin)
     assert state.goal_anchor is anchor and (anchor.x, anchor.y) == before
     # This selected reference goes through the small measured opening rather
     # than pointing directly at the target on the other side of the wall.

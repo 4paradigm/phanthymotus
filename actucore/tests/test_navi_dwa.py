@@ -1774,3 +1774,24 @@ def test_nearly_aligned_finite_entry_cannot_credit_residual_slide_on_a_sideways_
                   target=None, horizon=.5, x_limit=(0., .05), max_candidates=1,
                   yaw_limits=(-.4, .4), floors=(.05, .08, .1, .5))
     assert choice is None
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_differential_pursuit_tracks_the_bend_beyond_its_front_edge(side):
+    # A one-cell kink under the chassis precedes the actual turn ahead.
+    route = ((0., 0.), (.09, .06*side), (.16, 0.), (.25, -.09*side), (.65, -.15*side), (1., -.15*side))
+    choice = _run(route, follow_published=True, target=None, command_step=(.03, 0., .1),
+                  floors=(0., 0., 0., 0.))
+    assert choice is not None and choice.check.accepted and choice.trace.stopped
+    assert choice.command[0] > 0. and choice.command[2]*side > 0.
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_body_pursuit_refinement_keeps_steering_toward_shifted_published_path(side):
+    route = ((-.55, -.07*side), (-.10, -.07*side), (.10, -.07*side), (.40, -.12*side),
+             (.90, -.30*side), (1.30, -.30*side))
+    choice = _run(route, follow_published=True, target=None, measured=(.125, 0., 0.),
+                  previous=(.125, 0., 0.), yaw_limits=(-1., 1.), command_step=(.03, 0., .1),
+                  floors=(0., 0., 0., 0.))
+    assert choice is not None and choice.check.accepted and choice.trace.stopped
+    assert choice.command[0] > 0. and choice.command[2]*side > 0.

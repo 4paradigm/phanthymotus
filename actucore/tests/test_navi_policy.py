@@ -4536,7 +4536,8 @@ def test_cold_approach_can_use_current_depth_without_ground():
     assert decision[:3] == (.3, 0., 0.)
 
 
-def test_dynamic_head_facing_sideways_does_not_authorize_forward_navigation():
+@pytest.mark.parametrize("speed_only", [False, True])
+def test_dynamic_head_facing_sideways_does_not_authorize_forward_navigation(speed_only):
     from plugins.navi import local_path
     from plugins.navi.camera import HorizontalIntrinsics
     from plugins.navi.odom import PlanarPose
@@ -4550,8 +4551,14 @@ def test_dynamic_head_facing_sideways_does_not_authorize_forward_navigation():
                  frame_id=1200, source_stamp_ns=1200, body_mount_required=True,
                  body_from_optical=lateral, obstacle_capture_pose=pose)
     feedback = dict(vx=0., vy=0., wz=0., received_ms=1200, obstacle_pose=pose)
+    if speed_only:
+        cfg.local_controller = "dwa"
+        depth["capture_ms"] = depth["frame_id"]
+        del feedback["obstacle_pose"], depth["obstacle_capture_pose"]
+    state = _state()
     result = paired_step(P.step, detections=_detections(_obj()), depth=depth, odom=feedback,
-                    state=_state(), config=cfg, dt=.1)
+                    state=state, config=cfg, dt=.1)
+    assert state.use_body_mount
     assert result.values == [0.] * 6 and "朝向" in result.reason
 
 

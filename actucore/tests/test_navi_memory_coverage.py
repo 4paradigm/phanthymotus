@@ -166,3 +166,62 @@ def test_low_obstacle_persists_in_a_blind_turn_then_expires_to_unknown():
     assert memory.project(past) is None
     original = replace(pose, stamp_ms=past.stamp_ms)
     assert not memory.project_free(original)[observed[1]].any()
+
+
+@pytest.mark.parametrize("release", ["observed_floor", "outside_near_field"])
+def test_confirmed_near_face_leaving_view_while_approaching_requires_clear_evidence(release):
+    geometry = local_path.camera_square(HorizontalIntrinsics(160, 100., 80.), (120, 100., 20.), .20)
+    scan = active_scan.ActiveScan()
+    scan.keep_physical_views = True
+    scan.receipt_only = True
+    clear = np.zeros(local_path.SHAPE, bool)
+    hit = np.isclose(local_path.FORWARD, .9) & np.isclose(local_path.RIGHT, 0.)
+    origin = PlanarPose(1000, ("odom",), 0., 0., 0.)
+
+    def view(i, x, occupied, floor):
+        pose = replace(origin, x=x, stamp_ms=1000 + 100*i)
+        depth = dict(frame_id=pose.stamp_ms, capture_ms=pose.stamp_ms,
+                     source_stamp_ns=pose.stamp_ms*10**6, obstacle_capture_pose=pose,
+                     body_from_optical=geometry.base_from_optical)
+        scan.current_frame = pose.stamp_ms
+        scan.source_frame = depth["source_stamp_ns"]
+        scan.views.append((pose.stamp_ms, (x, 0., 0.), floor, occupied, floor))
+        scan.update_near_obstacles(depth, geometry, pose, .2, 1., approaching=True, include_sides=False)
+
+    for i in range(3):
+        view(i, 0., hit, clear)
+    assert scan.near_squares is not None
+    for i in range(3, 36):
+        view(i, .01*i, clear, clear)
+    assert scan.near_squares is not None
+    if release == "observed_floor":
+        view(36, .35, clear, np.ones_like(clear))
+    else:
+        view(36, 2.5, clear, clear)
+    assert scan.near_squares is None
+
+
+def test_velocity_gap_envelope_needs_new_votes_to_assign_a_measured_location():
+    memory = active_scan.ObservedObstacles(keep_blind_near=True)
+    pose = PlanarPose(1000, ("before",), 0., 0., 0.)
+    hit = np.isclose(local_path.FORWARD, .9) & np.isclose(local_path.RIGHT, 0.)
+    unknown = np.zeros_like(hit)
+
+    def observe(store, origin, stamp):
+        store.remember_view(replace(origin, stamp_ms=stamp), unknown, hit, remember_occupied=hit,
+                            physical_support=True, source_id=stamp)
+
+    for stamp in (1000, 1100, 1200):
+        observe(memory, pose, stamp)
+    carried = memory.after_velocity_gap(("after",), (0., 0.), .08, .04)
+    assert len(carried.cells) > 1 and not carried.cell_sources
+    after = replace(pose, frame=("after",))
+    for stamp in (4000, 4100):
+        observe(carried, after, stamp)
+        assert not carried.cell_sources
+    observe(carried, after, 4200)
+    assert set(carried.cell_sources) == {(18, 0)}
+    floor = np.ones_like(hit)
+    carried.remember_view(replace(after, stamp_ms=4300), floor, unknown, clear=floor,
+                          physical_support=True, source_id=4300)
+    assert not carried.has_occupied

@@ -295,6 +295,8 @@ class TargetObservation:
             return None
         visibility_age_ms = age_ms if visibility_age_ms is None else visibility_age_ms
         end = min(self.metric_receipt_ms + age_ms, self.visibility_receipt_ms + visibility_age_ms)
+        if self.receipt_associated and self.depth.get("receipt_mount_start_ns") is not None:
+            end = min(end, self.depth_observation_ms + min(age_ms, visibility_age_ms))
         candidate = self.depth.get("compensation")
         return min(end, candidate.deadline_ms) if candidate is not None else end
 
@@ -307,6 +309,8 @@ class TargetObservation:
     def depth_observation_ms(self):
         """Date the sampled pixels at their mapped exposure or earliest established receipt."""
         if self.receipt_associated:
+            if self.depth.get("receipt_mount_start_ns") is not None:
+                return self.depth["source_stamp_ns"] // 10**6
             return self.metric_receipt_ms
         stamp = self.depth.get("capture_ms") or self.depth.get("obstacle_driver_ms")
         if (stamp is None and self.metric_receipt_ms is not None and self.detector_receipt_ms is not None
@@ -354,7 +358,9 @@ def paired_inputs(pair, config, now_ms=None):
     if depth.get("body_mount_required"):
         mount = depth.get("body_from_optical")
         geometry = config.local_geometry or config.scan_geometry
-        if pair.capture_ms is None or mount is None or depth.get("obstacle_capture_pose") is None or geometry is None:
+        if mount is None or geometry is None:
+            return None, config
+        if not pair.receipt_associated and (pair.capture_ms is None or depth.get("obstacle_capture_pose") is None):
             return None, config
         config = replace(config, scan_geometry=geometry.mounted(mount))
     return depth, config
@@ -595,6 +601,8 @@ class Track:
     frame: ObservationFrame | None = None
 
     def retire_range(self):
+        # Velocity inferred from revoked metric fixes cannot predict re-entry.
+        self.mean[2:] = 0.
         self.range_known = False
         self.front_reference = self.front_fix = self.measured_point = self.last_obs = None
         self.measured_range_m = None

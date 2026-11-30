@@ -1123,3 +1123,11 @@ def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkey
     assert not track.navigation_range_known and track.measured_point is None
     depth_input(card, 1100 * 10**6, 3900)
     assert observe() is track and track.hits == hits + 1 and track.measured_point.observation_ms > original.observation_ms
+
+
+def test_retired_range_cannot_extrapolate_target_velocity():
+    tracker = T.Tracker()
+    tracker.track = T.Track(mean=np.array([3., .9, .27, 1.45]), cov=np.eye(4), range_known=True)
+    tracker.track.retire_range()
+    tracker._predict(STILL, .5, _cfg())
+    assert tracker.track.position == pytest.approx((3., .9))

@@ -312,3 +312,188 @@ def test_fast_mount_feedback_keeps_live_registration_and_still_retires_correctio
 def test_malformed_distortion_cannot_crash_or_enable_dynamic_projection(monkeypatch, distortion):
     card, _, _ = _moving_camera(monkeypatch, distortion=distortion)
     assert scene(card).get("target_observation") is None
+
+
+@pytest.mark.parametrize("late_mount", [False, True])
+def test_unstamped_detector_uses_depth_mount_for_receipt_range_without_odom(monkeypatch, late_mount):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=False)
+    card._obstacle_poses.clear()
+    clock[0] = 1305
+    ns = 1300 * 10**6
+    if not late_mount:
+        mount(1300, 0.)
+    obj = dict(name="chair", confidence=.99, position=[0., 0.], bbox_norm=[.4, .4, .6, .6])
+    def detector(publication):
+        card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=publication, objects=[obj]))))
+    clock[0] = 1300
+    detector(1.300)
+    clock[0] = 1305
+    depth_input(card, ns, 2300)
+    clock[0] = 1310
+    detector(1.300)
+    assert policy.paired_inputs(scene(card)["target_observation"], card._config, clock[0])[0] is None
+    detector(1.310)
+    if late_mount:
+        pair = scene(card)["target_observation"]
+        assert policy.paired_inputs(pair, card._config, clock[0])[0] is None
+        clock[0] += 20
+        mount(1300, 0.)
+    pair = scene(card)["target_observation"]
+    sample, config = policy.paired_inputs(pair, card._config, clock[0])
+    assert sample is not None and sample["source_stamp_ns"] == ns
+    assert pair.receipt_associated and pair.capture_ms is None and pair.metric_receipt_ms == 1305
+    assert pair.depth_observation_ms == 1300 and pair.state_deadline_ms(500) == 1800
+    assert sample.get("obstacle_capture_pose") is None
+    crop = pair.crop_for(pair.confirmed_by["objects"][0])
+    assert policy.target_distance(crop, sample, config) == pytest.approx(2.3, abs=.01)
+    assert policy.paired_inputs(pair, config, 1305 + card._config.max_obs_age_ms)[0] is None
+    # A correction for those pixels invalidates an outstanding checked command.
+    packet = dict(card._depth_vendor["body_mount"], status="unavailable", stamp_ns=ns)
+    card._on_string("body_mount", SimpleNamespace(data=json.dumps(packet)))
+    assert pair.revision in card._superseded_pair_revisions
+    assert policy.paired_inputs(scene(card).get("target_observation"), config, clock[0])[0] is None
+
+
+@pytest.mark.parametrize("correction", [False, True], ids=["out-and-back", "late-intermediate-mount"])
+def test_moving_head_cannot_range_a_legacy_detection_on_the_background(monkeypatch, correction):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=True)
+    # Isolate head motion with a stationary body throughout both exposures.
+    card._published_commands.record(1300, (0., 0., 0.), 1600)
+    obj = dict(name="chair", confidence=.99, position=[0., 0.], bbox_norm=[.4, .4, .6, .6])
+    def detector():
+        card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=clock[0]/1000, objects=[obj]))))
+    clock[0] = 1305
+    mount(1300, 0.)
+    detector()
+    clock[0] = 1405
+    mount(1400, 0. if correction else .45)
+    depth_input(card, 1400 * 10**6, 4000)
+    assert policy.paired_inputs(scene(card)["target_observation"], card._config, clock[0])[0] is None
+    clock[0] = 1505
+    mount(1500, 0.)
+    detector()
+    pair = scene(card)["target_observation"]
+    if correction:
+        assert policy.paired_inputs(pair, card._config, clock[0])[0] is not None
+        mount(1375, .45)
+        assert pair.revision in card._superseded_pair_revisions
+    assert policy.paired_inputs(scene(card).get("target_observation"), card._config, clock[0])[0] is None
+
+
+@pytest.mark.parametrize("unmapped,future_ms", [(True, 0), (False, 1)])
+def test_legacy_mount_bracket_needs_mapped_capture_no_later_than_depth_receipt(monkeypatch, unmapped, future_ms):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=False)
+    if unmapped:
+        card._depth_vendor = dict(card._depth_vendor, timestamp_source="driver_receive")
+    obj = dict(name="chair", confidence=.99, position=[0., 0.], bbox_norm=[.4, .4, .6, .6])
+    clock[0] = 1305
+    mount(1300, 0.)
+    card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=1.305, objects=[obj]))))
+    source_ms = 1305 + future_ms
+    mount(source_ms, 0.)
+    depth_input(card, source_ms * 10**6, 2300)
+    clock[0] = 1310
+    card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=1.310, objects=[obj]))))
+    assert policy.paired_inputs(scene(card).get("target_observation"), card._config, clock[0])[0] is None
+
+@pytest.mark.parametrize("first,receipt", [(2000, 2010), (1290, 1810), (1306, 1310)])
+def test_legacy_mount_bracket_limits_native_pixels_and_first_detection(monkeypatch, first, receipt):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=False)
+    card._obstacle_poses.clear()
+    obj = dict(name="chair", confidence=.99, position=[0., 0.], bbox_norm=[.4, .4, .6, .6])
+    clock[0] = first
+    mount(1300, 0.)
+    card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=first/1000, objects=[obj]))))
+    clock[0] = receipt
+    depth_input(card, 1300 * 10**6, 4000)
+    clock[0] += 10
+    card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=clock[0]/1000, objects=[obj]))))
+    assert policy.paired_inputs(scene(card).get("target_observation"), card._config, clock[0])[0] is None
+
+
+@pytest.mark.parametrize("source, yaw, half_width, usable", [
+    ("absolute", .12, 12, False), ("absolute", .01, 12, True),
+    ("absolute", .12, 80, True), ("published", .12, 12, False),
+    ("published", .01, 12, True), ("velocity", .12, 12, False),
+    ("velocity", .01, 40, True), ("uncovered", 0., 12, False)])
+def test_receipt_range_requires_body_motion_to_fit_the_actual_crop(monkeypatch, source, yaw, half_width, usable):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=False)
+    card._obstacle_poses.clear()
+    obj = dict(name="chair", confidence=.99, position=[0., 0.],
+               bbox_norm=[.5-half_width/640, .3, .5+half_width/640, .7])
+
+    def observe(stamp, angle):
+        clock[0] = stamp
+        mount(stamp, 0.)
+        if source == "absolute":
+            pose = odom.PlanarPose(stamp, ("odom", "base_link"), 0., 0., angle)
+            card._obstacle_poses.append((stamp*10**6, pose))
+
+    def detect():
+        card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=clock[0]/1000, objects=[obj]))))
+
+    observe(1400, 0.)
+    detect()
+    if source == "published":
+        card._published_commands.record(1400, (0., 0., yaw/.15), 1700)
+    if source == "velocity":
+        card._velocity_history.extend((ms, ms, (0., 0., yaw/.15 if ms <= 1550 else -yaw/.15))
+                                      for ms in range(1400, 1701, 50))
+    observe(1550, yaw)
+    pixels = np.full((480, 640), 4., dtype=np.float32)
+    center = round(320 + 400*math.tan(yaw))
+    pixels[140:340, center-half_width:center+half_width+1] = 1.3*math.cos(yaw)
+    card._set_depth_map(pixels, source_stamp_ns=1550*10**6, source_frame="front_optical")
+    observe(1700, 0.)
+    detect()
+    pair = scene(card)["target_observation"]
+    sample, config = policy.paired_inputs(pair, card._config, clock[0])
+    assert (sample is not None) == usable
+    if usable:
+        assert policy.target_distance(pair.crop_for(pair.confirmed_by["objects"][0]), sample, config) == pytest.approx(
+            1.3, abs=.03)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_late_native_depth_uses_detections_already_received_around_exposure(monkeypatch, interrupted):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=False)
+    card._obstacle_poses.clear()
+    card._published_commands.record(1300, (0., 0., 0.), 1600)
+    obj = dict(name="chair", confidence=.99, position=[0., 0.], bbox_norm=[.4, .4, .6, .6])
+    for stamp in (1300, 1350, 1400, 1450):
+        clock[0] = stamp
+        mount(stamp, 0.)
+        if stamp != 1350:
+            detections = [] if interrupted and stamp == 1400 else [obj]
+            card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=stamp/1000, objects=detections))))
+    clock[0] = 1500
+    depth_input(card, 1350 * 10**6, 2300)
+    pair = scene(card).get("target_observation")
+    sample, config = policy.paired_inputs(pair, card._config, clock[0])
+    if interrupted:
+        assert sample is None
+    else:
+        assert sample is not None and pair.detector_receipt_ms == 1300 and pair.visibility_receipt_ms == 1450
+        assert pair.metric_receipt_ms == 1500 and pair.depth_observation_ms == 1350
+        assert policy.target_distance(pair.crop_for(pair.confirmed_by["objects"][0]), sample, config) == pytest.approx(2.3, abs=.01)
+
+
+def test_late_body_pose_correction_retires_a_receipt_range(monkeypatch):
+    card, clock, mount = _moving_camera(monkeypatch, head_motion=False)
+    times = (1400, 1550, 1700)
+    obj = dict(name="chair", confidence=.99, position=[0., 0.], bbox_norm=[.48, .4, .52, .6])
+    for stamp in times:
+        clock[0] = stamp
+        mount(stamp, 0.)
+        card._obstacle_poses.append((stamp*10**6, odom.PlanarPose(stamp, ("odom", "base_link"), 0., 0., 0.)))
+        if stamp == 1550:
+            depth_input(card, stamp*10**6, 4000)
+        else:
+            card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=stamp/1000, objects=[obj]))))
+    pair = scene(card)["target_observation"]
+    assert policy.paired_inputs(pair, card._config, clock[0])[0] is not None
+    card._obstacle_poses[-2] = (1550*10**6, odom.PlanarPose(1550, ("odom", "base_link"), 0., 0., .12))
+    card._retire_changed_target_captures()
+    card._refresh_paired_surface()
+    assert pair.revision in card._superseded_pair_revisions
+    assert policy.paired_inputs(scene(card).get("target_observation"), card._config, clock[0])[0] is None

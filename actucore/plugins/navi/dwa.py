@@ -1012,7 +1012,12 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             points = executable_prefix
             routes = references = (points,)
     profiles_by_route = tuple(build_reference(ref, capabilities) for ref in routes)
-    lookaheads = tuple(adaptive_lookahead(profile, speed_now) for profile in profiles_by_route)
+    # A body-origin differential pursuit point inside the footprint can chase
+    # a grid bend the nose has already reached. Follow the path ahead of it.
+    body_pursuit = follow_published and footprint_mode == "body" and not y_speed
+    nose = geometry.front if body_pursuit else 0.
+    lookaheads = tuple(max(adaptive_lookahead(profile, speed_now), min(nose, profile[-1].arc_length))
+                       if profile else 0. for profile in profiles_by_route)
     scoring_windows = tuple(min(horizon, max(latency_s + capabilities.control_dt,
                             horizon/(1.+.15*speed_now*max((abs(p.curvature) for p in profile
                                                        if p.arc_length <= distance),default=0.))))
@@ -1443,6 +1448,11 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             if stage is not None:
                 anchor_cost = min(anchor_cost, .6*anchor_cost + .4*stage[0])
             for raw in _neighbours(best.command, limits, floors, .06):
+                # Differential pursuit already picked the yaw toward the path.
+                # A coordinate perturbation can turn away while scoring well
+                # on the short translation. Keep its checked steering request.
+                if body_pursuit and raw[2] != best.command[2]:
+                    continue
                 command = packet_command(raw, previous, command_step)
                 if (diag["refined_candidates"] >= refine_slots or budget.expired()
                         or budget.remaining <= int(transition_slot) or diag["considered_candidates"] >= max_candidates):

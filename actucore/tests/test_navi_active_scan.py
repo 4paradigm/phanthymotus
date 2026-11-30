@@ -2002,3 +2002,36 @@ def test_registered_projection_tracks_native_exposures_in_the_same_millisecond(m
         assert look.views[-1] is view
         previous = current
     assert not look.matches_route_view(dict(previous, source_key=("depth", 2)))
+
+
+def test_timed_scan_can_publish_the_checked_turn_from_standstill(monkeypatch):
+    from plugins.navi import motion, policy
+
+    look, geometry, _, _ = _setup(monkeypatch)
+    look.observe_single(_depth(1000), geometry, 800, 1000)
+    assert look.begin((1.,))
+    state = policy.State(target="person", active_scan=look)
+    config = policy.Config(command_step=(.03, .03, .1))
+    for stamp in range(1100, 7500, 100):
+        look.observe_single(_depth(stamp), geometry, 800, stamp)
+        turn = policy._observation_command(look, geometry, config, state, None, .1, .1)
+        cmd = (0., 0., turn.yaw)
+        assert motion.packet_command(cmd, state.commanded, config.command_step) == cmd
+        state.commanded, state.command_dt_s = cmd, .1
+        if look.ready:
+            break
+    assert look.ready and look.timed_heading == pytest.approx(look.turn_angle, abs=scan.ANGLE_TOLERANCE)
+
+
+def test_no_odom_search_ramps_toward_last_seen_side_inside_checked_sweep(monkeypatch):
+    from plugins.navi import policy
+
+    look, geometry, _, _ = _setup(monkeypatch)
+    look.observe_single(_depth(1000), geometry, 800, 1000)
+    config = policy.Config(local_planning=True, local_geometry=geometry, command_step=(.03, .03, .1))
+    state = policy.State(target="person", active_scan=look, motion_source="command", missing_frames=20)
+    for rate in (.1, .2):
+        step = policy._search_for_target(dict(_depth(1000), map=np.full(scan.SHAPE, 3.)), config, state, .1, None)
+        assert state.search_sweep_checked and step.status == policy.SEARCHING
+        assert step.values[5] == pytest.approx(-rate)
+        state.commanded = (0., 0., step.values[5])

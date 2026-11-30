@@ -9,7 +9,7 @@ from plugins.navi.track import TargetObservation
 from test_navi_dwa_publish import acquired_scene, advance_snapshot, observation_card
 
 
-def repair_case(monkeypatch, *, moving=False, switch_side=False, body=True):
+def repair_case(monkeypatch, *, moving=False, switch_side=False, body=True, incumbent_failure="footprint_collision"):
     card, packets, clock, snapshot = observation_card(monkeypatch, body=body, live_target=True)
     snapshot[0][2]["velocity_timeline"] = VelocityTimeline().insert((1000, 1000, (.10, 0., 0.)), gap_ms=250)
     assert card._stage_command(card.next_command(), card._output_epoch)
@@ -30,7 +30,7 @@ def repair_case(monkeypatch, *, moving=False, switch_side=False, body=True):
         if incumbent or (switch_side and constraint is not None and constraint[-1] == basis.side):
             active.dwa_trace.setdefault("attempts", []).append(dict(
                 reason="no_admissible_candidates", committed_search_complete=True,
-                uncovered_families=[], rejected={"footprint_collision": 1}))
+                uncovered_families=[], rejected={incumbent_failure if incumbent else "footprint_collision": 1}))
             active.dwa_trace["fallback_reason"] = "no_admissible_candidates"
             return None
         return select(depth, config, active, route, *args, **kwargs)
@@ -63,6 +63,26 @@ def repair_case(monkeypatch, *, moving=False, switch_side=False, body=True):
         return card.next_command()
 
     return card, packets, clock, snapshot, basis, original, frame
+
+
+def test_no_progress_on_committed_route_replans_on_the_same_side(monkeypatch):
+    card, packets, _, _, basis, _, frame = repair_case(monkeypatch, incumbent_failure="insufficient_progress")
+    message = frame(1100)
+    acceptance = card._last_decision.dwa_acceptance
+    assert acceptance is not None and acceptance.repair_parent == basis.route_id
+    assert acceptance.repair_side == basis.side
+    assert acceptance.motion_guard.check.accepted and acceptance.motion_guard.trace.stopped
+    assert card._stage_command(message, card._output_epoch)
+    assert any(packets[-1]["values"])
+
+
+def test_no_progress_alone_cannot_change_the_committed_side(monkeypatch):
+    card, _, _, _, basis, _, frame = repair_case(monkeypatch, switch_side=True,
+                                                 incumbent_failure="insufficient_progress")
+    for stamp in (1100, 1200, 1300):
+        assert not any(frame(stamp)["values"])
+        assert card._state.route_commitment is basis
+        assert not card._state.same_side_failures.samples
 
 
 @pytest.mark.parametrize("period_ms", [100, 200, 250, 500], ids=["10Hz", "5Hz", "4Hz", "2Hz"])

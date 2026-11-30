@@ -115,7 +115,7 @@ def _motion_inputs(objects, depth, odom):
              local_path.array_revision(depth.get("body_from_optical")), depth.get("obstacle_capture_pose"),
              depth.get("source_stamp_ns", depth.get("frame_id")), depth.get("mount_accuracy_validated"),
              depth.get("capture_ms"), depth.get("capture_invalid"), depth.get("body_mount_required"),
-             depth.get("front_flank_ms"), depth.get("blind_passing_flank_ms"), depth.get("obstacle_driver_ms"),
+             depth.get("command_near_cells"), depth.get("front_flank_ms"), depth.get("blind_passing_flank_ms"), depth.get("obstacle_driver_ms"),
              depth.get("obstacle_driver_pose"), getattr(depth.get("surface_evidence"), "revision", None), depth.get("source_key"),
              depth.get("motion_revision", odom.get("motion_revision", 0))),
             (odom_mod.planar_feedback(odom), odom.get("source_sample_id", odom.get("received_ms")),
@@ -135,15 +135,16 @@ class _TargetCaptureDependency:
     mount_revision: tuple | None
     validated: bool | None
     ground_revision: tuple | None
-    detector_ns: int | None
+    receipt_mount_span: tuple | None
+    receipt_body: tuple = ()
     registrations: tuple = ()
 
     @classmethod
-    def from_sample(cls, sample, detector_ns=None, registrations=()):
+    def from_sample(cls, sample, receipt_mount_span=None, registrations=(), receipt_body=()):
         return cls(sample["source_stamp_ns"], bool(sample.get("body_mount_required")),
                    sample.get("obstacle_capture_pose"), local_path.array_revision(sample.get("body_from_optical")),
                    sample.get("mount_accuracy_validated"), local_path.array_revision(sample.get("ground")),
-                   detector_ns, registrations)
+                   receipt_mount_span, receipt_body, registrations)
 
 
 @dataclass
@@ -470,6 +471,7 @@ class NaviPlugin:
         self._receipt_depth = self._receipt_pair = None
         self._receipt_depth_seen = False
         self._receipt_depth_sequence = 0
+        self._legacy_detections = deque(maxlen=128)
         self._projection_attempt = None
         self._paired_depth_high_ns = 0
         self._detector_high_ns = None
@@ -515,6 +517,7 @@ class NaviPlugin:
         self._surface_mount = None
         self._registration_times = deque()
         self._depth_front_flank_ms = (None, None)
+        self._command_near_cells = (None, None)
         self._depth_passing_flanks = ((None, False), (None, False))
         self._depth_vertical = None
         self._depth_bands = {}
@@ -851,6 +854,7 @@ class NaviPlugin:
             self._receipt_depth = self._receipt_pair = None
             self._receipt_depth_seen = False
             self._receipt_depth_sequence = 0
+            self._legacy_detections.clear()
             self._pending_detections.clear()
             self._depth_history.clear()
             self._objects, self._objects_ms = None, 0
@@ -864,6 +868,7 @@ class NaviPlugin:
             self._depth_projection = None
             self._surface_previous = None
             self._depth_front_flank_ms = (None, None)
+            self._command_near_cells = (None, None)
             self._depth_passing_flanks = ((None, False), (None, False))
             self._depth_vertical = None
             self._depth_bands = {}
@@ -1988,9 +1993,12 @@ class NaviPlugin:
     def _install_target_pair(self, pair):
         """Publish under the observation lock; outstanding proofs hold only the small revision token."""
         self._target_observation = pair
-        if pair.capture_ms is not None:
-            capture = _TargetCaptureDependency.from_sample(pair.depth, pair.detections.get("source_stamp_ns"),
-                                                          pair.registrations)
+        if pair.capture_ms is not None or (pair.receipt_associated and pair.depth.get("body_from_optical") is not None):
+            span = ((pair.depth["receipt_mount_start_ns"], pair.visibility_receipt_ms * 10**6 + 999999)
+                    if pair.receipt_associated else None)
+            body = (self._receipt_body_intervals(pair.detector_receipt_ms, pair.depth["source_stamp_ns"], pair.visibility_receipt_ms)
+                    if span else ())
+            capture = _TargetCaptureDependency.from_sample(pair.depth, span, pair.registrations, body)
             if self._target_capture_changed(capture):
                 self._superseded_pair_revisions.add(pair.revision)
             else:
@@ -1998,7 +2006,7 @@ class NaviPlugin:
         else:
             self._target_capture_dependencies[pair.revision] = None
 
-    def _target_capture_changed(self, capture):
+    def _target_capture_changed(self, capture, changed_mount_ns=None):
         for ns, original_pose, original_mount, original_valid in capture.registrations:
             mounted = self._projection_mount(ns)
             if (self._capture_pose_at(ns) != original_pose or mounted is None
@@ -2006,16 +2014,22 @@ class NaviPlugin:
                 return True
         mount = self._mounts.get(capture.stamp_ns) if capture.mounted else None
         matrix, valid = mount if mount is not None else (None, None)
-        pose = self._capture_pose_at(capture.stamp_ns)
-        return (pose != capture.pose or valid != capture.validated
-                or local_path.array_revision(matrix) != capture.mount_revision
+        if valid != capture.validated or local_path.array_revision(matrix) != capture.mount_revision:
+            return True
+        if capture.receipt_mount_span is not None:
+            start, end = capture.receipt_mount_span
+            if changed_mount_ns is not None:
+                return start <= changed_mount_ns <= end and not self._same_receipt_mount(mount, self._mounts.get(changed_mount_ns))
+            return any(odom_mod.capture_registration(self._obstacle_poses, self._velocity_timeline, a, b) != registered
+                       for a, b, registered in capture.receipt_body)
+        return (self._capture_pose_at(capture.stamp_ns) != capture.pose
                 or (self._depth_source_ns == capture.stamp_ns
                     and local_path.array_revision(self._depth_ground) != capture.ground_revision))
 
-    def _retire_changed_target_captures(self):
+    def _retire_changed_target_captures(self, changed_mount_ns=None):
         """Called under the observation lock, including on the geometry writer's commit."""
         for revision, capture in tuple(self._target_capture_dependencies.items()):
-            if capture is not None and self._target_capture_changed(capture):
+            if capture is not None and self._target_capture_changed(capture, changed_mount_ns):
                 self._superseded_pair_revisions.add(revision)
                 del self._target_capture_dependencies[revision]
 
@@ -2041,6 +2055,7 @@ class NaviPlugin:
         self._receipt_depth = self._receipt_pair = None
         self._receipt_depth_seen = False
         self._receipt_depth_sequence = 0
+        self._legacy_detections.clear()
         self._projection_attempt = None
         self._pending_detections.clear()
         self._depth_history.clear()
@@ -2053,6 +2068,7 @@ class NaviPlugin:
         self._depth_high_ns = self._depth_source_ns = self._depth_coordinate_frame = None
         self._depth_map = self._depth_ground = self._depth_projection = self._surface_previous = None
         self._depth_front_flank_ms = (None, None)
+        self._command_near_cells = (None, None)
         self._depth_passing_flanks = ((None, False), (None, False))
         self._depth_bands = {}
         self._mounts.clear()
@@ -2082,6 +2098,91 @@ class NaviPlugin:
         for stamp, (_, receipt) in tuple(self._pending_detections.items()):
             if now - receipt >= retain_ms:
                 del self._pending_detections[stamp]
+
+    @staticmethod
+    def _same_receipt_mount(first, second):
+        # Allow 0.1 mm translation and rotation matrix noise of 1e-4.
+        return (first is not None and second is not None
+                and np.allclose(first[0], second[0], rtol=0., atol=1e-4))
+
+    def _receipt_target_mount(self, pair):
+        # The detector receipts bound corroborating image regions, not exposures.
+        # A moving head may put background at the old pixels and then turn back.
+        ns = pair.depth.get("source_stamp_ns")
+        if (not ns or not self._depth_capture_mapped()
+                or pair.detections.get("source_stamp_ns") or pair.confirmed_by.get("source_stamp_ns")
+                or not pair.detector_receipt_ms <= ns // 10**6 <= pair.metric_receipt_ms
+                or ns // 10**6 >= pair.visibility_receipt_ms
+                or pair.visibility_receipt_ms - ns // 10**6 >= min(self._config.depth_age_limit_ms, self._config.max_obs_age_ms)):
+            return None, None
+        earliest = pair.detector_receipt_ms * 10**6
+        start = max((t for t in self._mounts if t <= earliest), default=None)
+        if start is None or earliest - start > self._config.max_obs_age_ms * 10**6:
+            return None, None
+        end = pair.visibility_receipt_ms * 10**6 + 999999
+        mount = self._mounts.get(ns)
+        if (mount is None or any(not self._same_receipt_mount(mount, sample)
+                for t, sample in self._mounts.items() if start <= t <= end)):
+            return None, None
+        if not self._receipt_motion_fits_crops(pair, mount[0]):
+            return None, None
+        return mount, start
+
+    def _receipt_body_intervals(self, first_ms, native_ns, last_ms):
+        return tuple((a, b, odom_mod.capture_registration(self._obstacle_poses, self._velocity_timeline, a, b))
+                     for a, b in ((first_ms * 10**6, native_ns), (native_ns, last_ms * 10**6)))
+
+    def _receipt_motion_fits_crops(self, pair, mount):
+        """Bound how far the native camera ray could move inside its corroborated crop."""
+        image = pair.depth["map"]
+        geometry = self._config.scan_geometry or self._config.local_geometry
+        if (geometry is None or geometry.horizontal is None or geometry.vertical is None
+                or self._pair_projection_distortion is None or any(self._pair_projection_distortion)):
+            return False
+        first = pair.detector_receipt_ms
+        last = pair.visibility_receipt_ms
+        native = pair.depth["source_stamp_ns"]
+        commands = self._published_commands.snapshot()
+        config = self._config
+        limits = config.gap_speed_bounds or (config.vx_max, config.vy_max if config.use_lateral else 0., config.wz_max)
+        error = 0.
+        nearest = float(np.min(image, where=np.isfinite(image) & (image > 0.), initial=np.inf))
+        if not math.isfinite(nearest):
+            return False
+        offset = math.hypot(*mount[:2, 3])
+        for a, b, registered in self._receipt_body_intervals(first, native, last):
+            if registered is not None:
+                before, after, shift_error, turn_error = registered
+                dx, dy, yaw = after.relative_to(before)
+                travel, turn = math.hypot(dx, dy) + shift_error, abs(yaw) + turn_error
+            elif self._velocity_history:
+                feedback = dict(velocity_history=tuple(self._velocity_history), velocity_timeline=self._velocity_timeline)
+                travel, turn = policy_mod._receipt_motion_bounds(a // 10**6, (b + 999999) // 10**6,
+                                                                 feedback, config, commands)
+            else:
+                bound = commands.bounds(a // 10**6, (b + 999999) // 10**6, max_linear=math.hypot(*limits[:2]),
+                                        max_angular=limits[2], braking=(min(config.motion_braking[:2]), config.motion_braking[2]))
+                travel, turn = bound.distance_m, bound.turn_rad
+            error = max(error, turn + math.asin(min(1., (travel + offset * min(2., turn)) / nearest)))
+        fx, cx, fy, cy = local_path.intrinsics_for(geometry, *image.shape)
+        h, w = image.shape
+        for current, index in zip(pair.confirmed_by["objects"], pair.crop_indices):
+            if index is None:
+                continue
+            owner = pair.detections["objects"][index]
+            boxes = [obj.get("bbox_norm") or depth_mod.point_window(image.shape, obj.get("position"))
+                     for obj in (owner, current)]
+            left, top = max(box[0] for box in boxes), max(box[1] for box in boxes)
+            right, bottom = min(box[2] for box in boxes), min(box[3] for box in boxes)
+            x = ((boxes[0][0] + boxes[0][2]) * w / 2 - cx) / fx
+            y = ((boxes[0][1] + boxes[0][3]) * h / 2 - cy) / fy
+            # Angular distance from the owner's central ray to each common crop wall.
+            walls = ((x, (left*w-cx)/fx), (x, (right*w-cx)/fx),
+                     (y, (top*h-cy)/fy), (y, (bottom*h-cy)/fy))
+            sine = min(abs(center-edge)/math.hypot(1., edge) for center, edge in walls) / math.hypot(1., x, y)
+            if error >= math.asin(min(1., sine)):
+                return False
+        return True
 
     def _join_receipt_target(self, now):
         """Associate legacy inputs on arrival, keeping pixel ownership and original ages.
@@ -2117,10 +2218,18 @@ class NaviPlugin:
             if self._receipt_depth_seen:
                 return
             self._receipt_depth_seen = True
-            indices = corroborated_crops(objects, (objects,), sample["map"].shape, self._config.sustain_confidence)
+            owner_ms, owner, confirmations = self._objects_ms, objects, (objects,)
+            if sample.get("body_mount_required") and self._depth_capture_mapped() and sample.get("source_stamp_ns"):
+                # A native frame may arrive after both corroborating detections.
+                exposure = sample["source_stamp_ns"] // 10**6
+                before = next(((t, d) for t, d in reversed(self._legacy_detections) if t <= exposure), None)
+                if before is not None and exposure < self._objects_ms and before[1] != objects:
+                    owner_ms, owner = before
+                    confirmations = tuple(d for t, d in self._legacy_detections if t > owner_ms)
+            indices = corroborated_crops(owner, confirmations, sample["map"].shape, self._config.sustain_confidence)
             if not any(index is not None for index in indices):
                 return
-            pair = TargetObservation(objects, sample, None, self._pair_source, self._objects_ms,
+            pair = TargetObservation(owner, sample, None, self._pair_source, owner_ms,
                                      confirmed_by=objects, crop_indices=indices, confirmed_receipt_ms=self._objects_ms,
                                      visibility_receipt_tick_ms=self._objects_received_tick_ms, receipt_associated=True)
         elif previous.matches(objects):
@@ -2148,8 +2257,18 @@ class NaviPlugin:
                 self._receipt_pair = None
                 return
             pair = previous.corroborated_by(objects, indices, (), self._objects_ms, self._objects_received_tick_ms)
-        self._receipt_pair = pair
         detector_ns = objects.get("source_stamp_ns")
+        if sample.get("body_mount_required"):
+            # A legacy crop has no exposure pose. Use only the mount belonging
+            # to its native depth pixels. Stamped detectors use the capture join.
+            mount, start = self._receipt_target_mount(pair)
+            matrix, validated = mount if mount is not None else (None, None)
+            if (not np.array_equal(pair.depth.get("body_from_optical"), matrix)
+                    or pair.depth.get("mount_accuracy_validated") != validated):
+                self._superseded_pair_revisions.add(pair.revision)
+                pair = replace(pair, depth=dict(sample, body_from_optical=matrix, mount_accuracy_validated=validated,
+                                                receipt_mount_start_ns=start))
+        self._receipt_pair = pair
         if (self._pair_stamps_comparable and type(detector_ns) is int and detector_ns > 0
                 and sample.get("source_stamp_ns")):
             owned = self._target_observation
@@ -2414,6 +2533,12 @@ class NaviPlugin:
                 self._objects, self._objects_ms = objects, received
                 self._objects_received_tick_ms = received_tick_ms
                 self._recent.append(objects)
+                if self._target_mount_required and not stamped:
+                    while self._legacy_detections and received - self._legacy_detections[0][0] >= self._config.max_obs_age_ms:
+                        self._legacy_detections.popleft()
+                    self._legacy_detections.append((received, objects))
+                else:
+                    self._legacy_detections.clear()
                 previous, self._target_observation = self._target_observation, None
                 expected = self._pair_optical_frame
                 valid_frame = not (expected and objects.get("source_frame_id") and objects["source_frame_id"] != expected)
@@ -2463,10 +2588,13 @@ class NaviPlugin:
                     # burst; normal high-rate cameras retain their full time window.
                     while len(self._mounts) > 1024:
                         del self._mounts[min(self._mounts)]
+                    if (stamp == self._depth_source_ns and self._objects is not None
+                            and not self._objects.get("source_stamp_ns")):
+                        self._join_receipt_target(now)
             elif role == "odom":
                 self._ingest_odom(payload, now, received, received_tick_ms)
             if role in ("body_mount", "odom"):
-                self._retire_changed_target_captures()
+                self._retire_changed_target_captures(stamp if role == "body_mount" and type(stamp) is int else None)
 
         if role in ("body_mount", "odom"):
             self._refresh_paired_surface()
@@ -2552,6 +2680,13 @@ class NaviPlugin:
                 before = odom_mod.obstacle_pose_at(old_history, stamp)
                 after = odom_mod.obstacle_pose_at(history, stamp)
             else:
+                continue
+            if (measured and stamp == self._depth_source_ns and before is None and after is not None
+                    and old_history and old_history[-1][0] <= stamp
+                    and old_history[-1][1].stamp_ms == stamp // 10**6):
+                # The latest depth fell within the last pose's millisecond.
+                # Completing its first bracket changes this frame's wire proof,
+                # but does not correct any previously registered world cells.
                 continue
             if before != after:
                 self._motion_revision += 1
@@ -2812,6 +2947,19 @@ class NaviPlugin:
         self._refresh_obstacle_surface()
         self._refresh_target_geometry()
 
+    def _command_near_grid(self, projection, geometry, mount, source, receipt):
+        if (not self._config.local_planning or self._config.local_controller != "dwa" or self._config.odom_expected
+                or geometry is None or mount is None or not source or not self._depth_capture_mapped()
+                or source // 10**6 > receipt):
+            return None
+        return projection.grid_for(geometry, require_valid_depth=True, check_free_space=True)
+
+    def _update_command_near_cells(self, grid, geometry, source):
+        if grid is not None:
+            self._command_near_cells = policy_mod.command_near_cells(
+                self._command_near_cells, grid, geometry, self._config, source // 10**6,
+                self._published_commands.snapshot())
+
     def _refresh_obstacle_surface(self):
         # A mount or the second bracketing odometry sample can arrive after Z.
         # Replace this exposure's projection atomically without advancing its age.
@@ -2838,12 +2986,14 @@ class NaviPlugin:
                                               source_stamp_ns=stamp)
         ground = evidence.ground if evidence.ground.any() else None
         projection = local_path.DepthProjection.received(before.frame, ground, evidence)
+        near_grid = self._command_near_grid(projection, geometry, mount, stamp, self._depth_ms)
         with self._obs_lock:
             _, current_pose = self._surface_pose(self._config.scan_geometry or self._config.local_geometry,
                                                  stamp, self._depth_ms)
             if (self._depth_projection is before and revision == self._motion_revision and current_pose == pose
                     and self._mounts.get(stamp) is mount):
                 self._depth_projection, self._depth_ground = projection, projection.ground
+                self._update_command_near_cells(near_grid, geometry, stamp)
                 self._surface_previous, self._surface_motion_revision = previous, revision
                 self._classified_pose, self._surface_mount = pose, mount
                 self._retire_changed_target_captures()
@@ -2949,6 +3099,7 @@ class NaviPlugin:
             ground = evidence.ground if evidence is not None and evidence.ground.any() else None
             bands = depth_mod.nearest_by_band(depth)
             projection = local_path.DepthProjection.received(depth, ground, evidence)
+            near_grid = self._command_near_grid(projection, geometry, mount, source, received_ms)
             flanks = passing = visible = (False, False)
             if (config.local_controller == "dwa" and not config.use_obstacle_history
                     and geometry is not None and geometry.camera_approx and not self._binding.get("body_mount")):
@@ -2976,6 +3127,7 @@ class NaviPlugin:
                 self._surface_previous, self._surface_motion_revision = previous, revision
                 self._classified_pose, self._surface_mount = pose, mount
                 self._depth_projection = projection
+                self._update_command_near_cells(near_grid, geometry, source)
                 observed = received_ms
                 self._depth_front_flank_ms = tuple(observed if hit else stamp
                                                    for hit, stamp in zip(flanks, self._depth_front_flank_ms))
@@ -3215,6 +3367,8 @@ class NaviPlugin:
                     depth["grid_projection"] = self._depth_projection
                     if self._depth_projection.evidence is not None:
                         depth["surface_evidence"] = self._depth_projection.evidence
+                if any(self._command_near_cells):
+                    depth["command_near_cells"] = self._command_near_cells
                 if any(stamp is not None for stamp in self._depth_front_flank_ms):
                     depth["front_flank_ms"] = self._depth_front_flank_ms
                 blind_flanks = tuple(None if seen else stamp for stamp, seen in self._depth_passing_flanks)
@@ -3336,9 +3490,12 @@ class NaviPlugin:
         mount_frame = None
         if state.use_body_mount:
             capture_pose = depth.get("obstacle_capture_pose")
-            if capture_pose is None or depth.get("body_from_optical") is None:
+            mount = depth.get("body_from_optical")
+            if mount is None:
                 return None
-            mount_frame = capture_pose.frame
+            geometry = replace(config.local_geometry.mounted(mount),
+                               free_space_validated=depth.get("mount_accuracy_validated") is True)
+            mount_frame = capture_pose.frame if capture_pose is not None else None
         elif depth.get("body_mount_required") and state.use_body_mount is not False:
             return None
         acceptance = decision.dwa_acceptance
@@ -3365,8 +3522,11 @@ class NaviPlugin:
         if scan.near_hits is not None and scan.near_revision:
             memory_ms = min(memory_ms, scan.near_revision)
         occupied = None
+        mounted_arc = (state.use_body_mount and state.camera_arc_selected and scan.command_only
+                       and route is not None and not route.geometry.camera_approx
+                       and np.array_equal(route.geometry.base_from_optical, mount))
         if (mount_frame is None and scan.receipt_only and scan.views and
-                geometry is config.local_geometry and scan.views[-1][0] == depth["frame_id"]
+                (geometry is config.local_geometry or mounted_arc) and scan.views[-1][0] == depth["frame_id"]
                 and scan.matches_route_view(depth)):
             occupied = scan.views[-1][3]
         if straight_distance or probe or (motion_guard is not None and target_source is None):
@@ -4023,8 +4183,13 @@ class NaviPlugin:
                 if fix.state_deadline_ms is not None:
                     fixed_ends = (*fixed_ends, fix.state_deadline_ms)
         if odom is not None:
-            depend(("motion", odom.get("source_sample_id")), odom.get("received_ms"),
-                   min(self._odom_max_age_ms, config.max_feedback_gap_ms), odom.get("received_tick_ms"))
+            receipt = odom.get("received_ms")
+            budget = min(self._odom_max_age_ms, config.max_feedback_gap_ms)
+            speed_ms = odom.get("received_speed_ms")
+            if type(speed_ms) is int and receipt is not None:
+                # The transport delay counts toward the lifetime of this unique speed sample.
+                budget = min(budget, policy_mod.SPEED_SAMPLE_MAX_AGE_MS) - max(0, receipt - speed_ms)
+            depend(("motion", odom.get("source_sample_id")), receipt, budget, odom.get("received_tick_ms"))
         if not dependencies:
             depend(("observation", message["obs_stamp_ms"]), message["obs_stamp_ms"], max_age)
         end = min(message["stamp_ms"] + message["ttl_ms"],
