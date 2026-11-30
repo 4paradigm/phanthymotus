@@ -176,6 +176,7 @@ class AssociationSnapshot:
     latest_source: float | None
     image_region: tuple | None
     frame: ObservationFrame | None
+    person_scale: float | None = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +244,8 @@ class Track:
     image_region: tuple | None = None
     frame: ObservationFrame | None = None
 
+    person_scale: float | None = None
+
     def record_range(self, range_m, point, depth, *, standoff_point=None):
         self.measured_range_m = range_m
         self.measured_point = MeasuredPoint(
@@ -256,7 +259,7 @@ class Track:
             self.name, self.hue, self.state, self.since_obs_s, self.range_known, self.front_required,
             tuple(self.front_reference) if self.front_reference is not None else None,
             self.front_age_s, self.front_frame_id, self.front_fix is not None, self.source,
-            self.latest_source, self.image_region, self.frame)
+            self.latest_source, self.image_region, self.frame, self.person_scale)
 
     @property
     def drivable(self) -> bool:
@@ -403,7 +406,7 @@ def target_objects(detections, target, config):
             yield obj
 
 
-def _candidates(detections, depth, target: str, config, position) -> list:
+def _candidates(detections, depth, target: str, config, position, person_scale=None) -> list:
     """Detections that could be our target, each as a body-frame point.
 
     The name/key matching is the same as it always was; what is new is that
@@ -412,6 +415,7 @@ def _candidates(detections, depth, target: str, config, position) -> list:
     from . import policy as policy_mod
 
     out = []
+    has_size_match = False
     for obj in target_objects(detections, target, config):
         bearing_rad = policy_mod._bearing(obj) * config.half_fov_rad
         range_m = policy_mod.target_distance(obj, depth, config)
@@ -424,7 +428,18 @@ def _candidates(detections, depth, target: str, config, position) -> list:
             # must not be allowed to claim anything about how far.
             range_m = (polar_of(position)[0] if position is not None
                        else config.assumed_range_m)
+        # With fixed intrinsics, box height times optical depth is proportional
+        # to physical height. A clipped box gives only a lower bound.
+        box = obj.get("bbox_norm")
+        scale = None
+        if measured and depth.get("map") is not None and (obj.get("name") or "").lower() == "person" and box:
+            visible = (min(1., box[3]) - max(0., box[1])) * range_m
+            if person_scale is not None and visible >= .5 * person_scale:
+                has_size_match = True
+            if 0. < box[1] < box[3] < 1.:
+                scale = visible
         out.append({
+            "person_scale": scale,
             "obj": obj,
             "point": point_of(range_m, bearing_rad),
             "confidence": float(obj.get("confidence") or 0),
@@ -433,6 +448,8 @@ def _candidates(detections, depth, target: str, config, position) -> list:
             "range_measured": measured,
             "range_m": range_m,
         })
+    if has_size_match and len(out) > 1:
+        return [c for c in out if c["person_scale"] is None or c["person_scale"] >= .5 * person_scale]
     return out
 
 
@@ -571,7 +588,7 @@ def match_observation(snapshot, detections, depth, *, ego_motion, elapsed_s, tar
     rotation, translation = observation_transform(ego_motion, frame, snapshot.frame)
     mean, cov = _prediction(np.asarray(snapshot.mean), np.asarray(snapshot.cov), rotation, translation,
                             elapsed_s, config, True)
-    candidates = _candidates(detections, depth, target, config, mean[:2])
+    candidates = _candidates(detections, depth, target, config, mean[:2], snapshot.person_scale)
     source = observation_source(detections)
     if source is None:
         # A fixed-window caller can identify an unstamped detector receipt
@@ -616,6 +633,7 @@ class Tracker:
     def __init__(self):
         self.track: Track | None = None
         self._generation = 0
+        self.person_scale = None
         self.matched_detections = None  # includes gated, not-yet-confirmed matches
         # Keep recent stamps across blind ticks and out-of-order delivery.
         self._detection_stamps = deque(maxlen=64)
@@ -687,7 +705,7 @@ class Tracker:
 
         track = self.track
         position = track.position if track is not None else None
-        candidates = _candidates(detections, depth, target, config, position)
+        candidates = _candidates(detections, depth, target, config, position, self.person_scale)
         matched = (_associate(candidates, config, position, track.cov, track.since_obs_s, track.hue)
                    if track is not None else _associate(candidates, config, None))
 
@@ -695,6 +713,9 @@ class Tracker:
         if matched is not None:
             self._hit(matched, config)
             if self.track.accepted_detection:
+                if self.person_scale is None and self.track.observed:
+                    self.person_scale = matched.get("person_scale")
+                self.track.person_scale = self.person_scale
                 self.track.source = observation_source(detections)
                 if self.track.source is not None:
                     self.track.latest_source = self.track.source

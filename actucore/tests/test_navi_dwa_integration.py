@@ -686,6 +686,31 @@ def test_parking_yaw_checks_the_actual_body_motion(contact):
         assert decision.dwa_acceptance.motion_guard.check.accepted
 
 
+def test_opening_crossing_the_goal_circle_is_a_complete_route(monkeypatch):
+    config, state, depth, _ = prepared_reference_case(body=True)
+    config.stop_distance_m = .6
+    geometry = config.local_geometry
+    target = (2.5, -.35)
+    jambs = ((2.55, -.65), (2.55, .10))
+    points = tuple((f, -.275 * min(1., f / 1.7)) for f in np.arange(0., 2.551, .05))
+    opening = local_path.Detour(None, points, geometry, passage_exit=jambs)
+    monkeypatch.setattr(local_path, "opening_route", lambda *args: opening if len(args) > 6 else None)
+    references = []
+
+    def observe(depth, config, state, reference, *args, **kwargs):
+        references.append((reference, kwargs.get("branch", "route")))
+        return None
+
+    monkeypatch.setattr(policy, "_dwa_detour", observe)
+    policy._start_detour_segment(depth, config, state, geometry, 1.7, (-1., 1.),
+                                 math.hypot(*target), math.atan2(target[1], target[0]))
+    route, branch = references[0]
+    assert branch == "route" and not route.reachable_prefix
+    assert route.passage_exit == jambs
+    assert config.stop_distance_m <= math.dist(route.points[-1], target) <= config.stop_distance_m + .05
+    assert all(math.dist(point, target) >= config.stop_distance_m for point in route.points)
+
+
 def test_policy_keeps_complete_adopted_width_route_through_slot(monkeypatch):
     config, state, depth, odom = observation_case(attempted=False)
     camera = local_path.camera_square(config.local_geometry.horizontal, config.local_geometry.vertical, .23)
@@ -954,3 +979,156 @@ def test_default_latest_depth_only_executes_a_visible_detour(monkeypatch):
     assert all(not inputs["remembered"] for inputs, _ in calls)
     assert state.view_detour is not None
     assert packets[-1]["values"][0] > 0.
+
+
+@pytest.mark.parametrize('point,predicted,fresh,odom_expected,renewed', [
+    ((4.8, .1), 1.2, True, False, True),
+    ((3.8, -.4), 1.2, True, False, False),
+    ((4.8, .1), .9, True, False, False),
+    ((4.8, .1), 1.2, False, False, False),
+    ((4.8, .1), 1.2, True, True, False),
+])
+def test_new_fix_checks_an_exhausted_command_only_goal(
+        point, predicted, fresh, odom_expected, renewed):
+    config, state, depth, odom = observation_case(body=False)
+    person = {'name': 'person', 'position': [0., -.6], 'confidence': .9}
+    for stamp in (700, 800, 900):
+        state.tracker.step(detections={'timestamp': stamp, 'objects': [person]},
+                           depth=dict(depth, frame_id=stamp, source_frame_id=stamp),
+                           ego=(0., 0., 0.), dt=.1, config=config, target='person')
+    state.motion_source = 'measured' if odom_expected else 'command'
+    state.commanded = (0., 0., 0.)
+    config.odom_expected = odom_expected
+    odom = dict(odom, vx=0., velocity_history=((1000, 1000, (0., 0., 0.)),)) if odom_expected else None
+    track = state.tracker.track
+    anchor = state.goal_anchor = policy.DetourGoal(*point, track=track, generation=track.generation,
+                                                   predicted_rad=predicted)
+    result = policy.step(detections={'timestamp': 1000, 'objects': [person] if fresh else []},
+                         depth=depth, odom=odom, config=config, state=state, dt=.1)
+    assert (anchor.x, anchor.y) == pytest.approx(point)
+    assert anchor.predicted_rad == pytest.approx(0. if renewed else predicted)
+    if point == (3.8, -.4):
+        assert state.goal_anchor is not anchor
+    if not fresh:
+        assert result.values == [0.] * 6
+        assert '无反馈推算已达上限' in result.reason
+
+
+@pytest.mark.parametrize("mount_yaw", [-.12, 0., .12])
+def test_command_only_steers_to_live_person_in_chassis_frame(mount_yaw):
+    config, state, depth, _ = observation_case(body=False, attempted=False)
+    config.odom_expected = False
+    state.motion_source = "command"
+    state.commanded = (0., 0., 0.)
+    state.goal_anchor = None
+    depth["map"].fill(4.)
+    axes = config.local_geometry.base_from_optical.copy()
+    c, s = math.cos(mount_yaw), math.sin(mount_yaw)
+    axes[:2] = np.array([[c, -s], [s, c]]) @ axes[:2]
+    if mount_yaw:
+        depth["body_from_optical"] = axes
+    person = {"name": "person", "position": [0., -.6], "confidence": .9}
+    for stamp in (800, 900, 1000):
+        decision = policy.step(detections={"timestamp": stamp, "objects": [person]},
+                               depth=dict(depth, frame_id=stamp, source_frame_id=stamp,
+                                          capture_ms=stamp, control_ms=stamp),
+                               odom=None, config=config, state=state, dt=.1)
+    assert decision.values[0] > 0.
+    if mount_yaw:
+        assert decision.values[5] * mount_yaw > 0.
+    else:
+        assert decision.values[5] == 0.
+
+
+@pytest.mark.parametrize("old_point,gate,release", [
+    ((1.21, -.345), ((2.9, -.55), (2.9, .20)), True),
+    ((1.21, .12), ((2.9, -.55), (2.9, .20)), False),
+    ((1., -.08), ((2.9, -.55), (2.9, .20)), False),
+    ((1.21, -.345), None, False),
+    ((2.98, -.22), ((2.9, -.55), (2.9, .20)), False),
+])
+def test_camera_passage_hands_off_only_an_incompatible_old_goal(monkeypatch, old_point, gate, release):
+    config, state, depth, _ = observation_case(body=False)
+    state.motion_source = "command"
+    state.commanded = (0., 0., 0.)
+    state.active_scan.command_only = True
+    anchor = state.goal_anchor = policy.DetourGoal(*old_point, generation=6)
+    person = np.array([2.986, .307])
+    track = policy.Track(mean=np.r_[person, 0., 0.], cov=np.eye(4), generation=6,
+                         name="person", state="confirmed", range_known=True,
+                         front_fix=person, measured_range_m=float(np.linalg.norm(person)))
+    state.tracker.track = track
+    monkeypatch.setattr(state.tracker, "step", lambda **kw: track)
+    route = local_path.Detour(None, ((0., 0.), (2.9, -.175)), config.local_geometry, passage_exit=gate)
+
+    # The jambs are at 2.34 m. Its exit line is farther away so the
+    # body can finish passing. The 0.08-rad ray is inside only at the jambs.
+    monkeypatch.setattr(policy, "_target_path_obstacle", lambda *a: 2.34)
+    monkeypatch.setattr(policy, "projected_forward_clearance", lambda *a: 2.34)
+    monkeypatch.setattr(local_path, "corridor_corner_route", lambda *a: route)
+    monkeypatch.setattr(local_path, "opening_route", lambda *a: route if gate is not None else None)
+    monkeypatch.setattr(policy, "camera_route_command", lambda *a, **kw: (.3, 0., .12))
+    result = policy.step(detections=[], depth=depth, odom=None, config=config, state=state,
+                         dt=.1, control_period_s=.1, dwa_admission_ms=0)
+    assert result.values[0] > 0. and result.values[5] > 0., result.reason
+    assert state.view_detour is route
+    assert (state.goal_anchor is None) == release
+    if not release:
+        assert state.goal_anchor is anchor
+
+
+@pytest.mark.parametrize("clear,measured,gate,release", [
+    (True, True, False, True),
+    (False, True, False, False),
+    (True, False, False, False),
+    (True, True, True, False),
+])
+def test_camera_rechecks_clear_approach_to_confirmed_moving_person(monkeypatch, clear, measured, gate, release):
+    config, state, depth, _ = observation_case(body=False)
+    config.odom_expected = False
+    state.motion_source = "command"
+    state.commanded = (0., 0., 0.)
+    state.active_scan.command_only = True
+    old = state.goal_anchor = policy.DetourGoal(1.17, .11, generation=6)
+    point = np.array([2.07, -.02])
+    person = policy.Track(mean=np.r_[point, 0., 0.], cov=np.eye(4), name="person",
+                          state="confirmed", generation=6, range_known=True,
+                          front_fix=point, accepted_detection=measured,
+                          measured_range_m=float(np.linalg.norm(point)) if measured else None)
+    state.tracker.track = person
+    monkeypatch.setattr(state.tracker, "step", lambda **kw: person)
+    monkeypatch.setattr(policy, "_preview_corridor_corner", lambda *args: None)
+    monkeypatch.setattr(policy, "_target_corridor_clear", lambda *args: clear)
+    if gate:
+        route = local_path.Detour(None, ((0., 0.), (2., 0.)), config.local_geometry,
+                                  passage_exit=((2., -.45), (2., .35)))
+        state.published_camera_passage = policy.CameraPassage(
+            route, np.zeros(local_path.SHAPE, dtype=bool), 1000, person.generation)
+    policy.step(detections=[], depth=depth, odom=None, config=config, state=state, dt=.1)
+    assert (state.goal_anchor is None) == release
+    if not release:
+        assert state.goal_anchor is old
+
+
+def test_command_only_scan_advance_preserves_its_foreground_stopping_room(monkeypatch):
+    config, state, depth, _ = advance_case(body=False)
+    config.odom_expected = False
+    config.obstacle_stop_m, config.max_depth_age_ms, config.watchdog_ms = .50, 1200, 500
+    scan = state.active_scan
+    scan.command_only = True
+    scan.advance_origin = scan.pose
+    state.command_tail = state.commanded = (0., 0., 0.)
+    monkeypatch.setattr(policy, "_clearance", lambda frame, _: (frame["ahead"], 1.))
+
+    def advance(frame):
+        output = policy._avoid(.2, 0., 0., frame, config, policy.AVOIDING, "", state,
+                               target_distance=2.4, dt=.1)
+        state.command_tail = state.commanded = output[:3]
+        return output[0]
+
+    frame = dict(depth, ahead=.70)
+    first = advance(frame)
+    assert first > 0.
+    assert advance(frame) == pytest.approx(first)
+    assert advance(dict(frame, frame_id=1200, source_frame_id=1200, ahead=.51)) == 0.
+    assert advance(dict(frame, frame_id=1300, source_frame_id=1300, ahead=.50)) == 0.

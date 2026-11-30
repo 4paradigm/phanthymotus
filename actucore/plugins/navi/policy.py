@@ -773,6 +773,7 @@ class State:
     dwa_association: tuple[AssociationSnapshot, PlanarPose] | None = None
     dwa_target_receipt: tuple[int, int] | None = None
     dwa_admission_ms: int = 0
+    camera_period_ms: int = 0
     dwa_odom: dict | None = None
     dwa_projection: local_path.DepthProjection | None = None
     dwa_guidance: DwaGuidance | None = None
@@ -865,6 +866,17 @@ class DwaMotionGuard(DwaMotionInputs):
     probe_region: tuple | None = None
     corner_only: bool = False
     route_error: float = 0.
+
+    def belongs_to_previous_target(self, state):
+        anchor = self.target_revision[0]
+        if anchor is None:
+            return False
+        track = state.tracker.track
+        if track is not None and track.observed and track.measured_point is not None and track.navigation_range_known:
+            return anchor[4] != track.generation
+        # Once the controller accepts a ranged target, a miss cannot undo the handoff.
+        receipt = state.dwa_target_receipt
+        return receipt is not None and anchor[4] != receipt[0]
 
 
 @dataclass(frozen=True)
@@ -1361,6 +1373,7 @@ def step(*, detections, depth, odom, config: Config, state: State,
          dwa_time_left=None) -> Decision:
     depth, odom = camera_odometry_inputs(config, state, depth, odom)
     state.dwa_admission_ms = dwa_admission_ms
+    state.camera_period_ms = math.ceil(1000 * control_period_s) if control_period_s else 0
     state.dwa_odom = odom if config.local_controller == "dwa" else None
     if config.local_controller == "dwa":
         _latch_progress_feedback(state, config, odom)
@@ -1435,7 +1448,9 @@ def step(*, detections, depth, odom, config: Config, state: State,
         vx, vy, yaw = decision.values[0], decision.values[1], decision.values[5]
         transitioning = (
             (math.hypot(last_x, last_y) > STILL_LINEAR and yaw and not (vx or vy))
-            or (abs(last_yaw) > STILL_YAW and not (last_x or last_y) and (vx or vy))
+            or (abs(last_yaw) > STILL_YAW and not (last_x or last_y) and (vx or vy)
+                and not (config.local_controller == "dwa" and state.camera_arc_selected and vx > 0.
+                         and last_yaw * yaw > 0.))
             or (abs(last_x) > STILL_LINEAR and last_x * vx < 0.)
             or (abs(last_y) > STILL_LINEAR and last_y * vy < 0.)
             or (abs(last_yaw) > STILL_YAW and last_yaw * yaw < 0. and not (vx or vy))
@@ -1955,6 +1970,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         track = None
     target_fix = None
     refresh_target = reobserved_target = False
+    replace_command_goal = False
     freeze_goal = config.local_controller == "dwa"
     if anchor is not None:
         approach_command = state.commanded[:2]
@@ -1965,21 +1981,30 @@ def _decide(detections, depth, odom, config: Config, state: State,
         target_fix = _fresh_detour_fix(anchor, track, config, depth)
         if track is None or not track.observed or (freeze_goal and track.generation != anchor.generation):
             anchor.target_missing = True
+        prediction_exhausted = (anchor.predicted_m > MAX_PREDICTED_DETOUR_TRAVEL_M
+                                or anchor.predicted_rad > math.pi / 3 + 1e-9)
         if target_fix is not None:
             reobserved_target = anchor.target_missing
             anchor.target_missing = False
-            if not freeze_goal:
+            if not freeze_goal or (prediction_exhausted and not config.odom_expected
+                                   and current_target_observed(state)):
                 moved = math.hypot(target_fix[2] - anchor.x, target_fix[3] - anchor.y)
-                refresh_target = moved > max(3 * config.range_std_m, 3 * local_path.RESOLUTION)
-                anchor.x, anchor.y = target_fix[2:]
-                anchor.track = track
-                anchor.predicted_m = anchor.predicted_rad = 0.
+                differs = moved > max(3 * config.range_std_m, 3 * local_path.RESOLUTION)
+                if freeze_goal:
+                    # A point confirmed in the current camera frame renews its
+                    # prediction budget. A different point requires a new goal.
+                    replace_command_goal = differs
+                else:
+                    refresh_target = differs
+                    anchor.x, anchor.y = target_fix[2:]
+                    anchor.track = track
+                if not replace_command_goal:
+                    anchor.predicted_m = anchor.predicted_rad = 0.
         anchor.verified_range_m = target_fix[0] if target_fix is not None else None
         if anchor.verified_range_m is not None:
             best = anchor.best_verified_distance_m
             anchor.best_verified_distance_m = min(best, anchor.verified_range_m) if best is not None else anchor.verified_range_m
-        if (target_fix is None and (anchor.predicted_m > MAX_PREDICTED_DETOUR_TRAVEL_M
-                                    or anchor.predicted_rad > math.pi / 3 + 1e-9)):
+        if target_fix is None and prediction_exhausted:
             return Decision(_twist(0., 0., 0.), AVOIDING, "绕行目标的无反馈推算已达上限，停车")
 
         if math.hypot(anchor.x, anchor.y) <= config.arrival_distance_m + 1e-6:
@@ -2191,7 +2216,12 @@ def _decide(detections, depth, odom, config: Config, state: State,
                     return Decision(_twist(vx, vy, wz), status, reason, distance_m=distance)
         if needs_probe:
             return _visual_approach(depth, config, state, geometry, track, feedback, objects_ms, detections)
-        reviewing_observation = (target_fix is not None and feedback is not None
+        camera_direct = (freeze_goal and state.target == "person" and not config.odom_expected
+                         and scan.command_only and not scan.active and not corner
+                         and (camera_passage is None or camera_passage.route.passage_exit is None)
+                         and target_fix is not None and current_target_observed(state)
+                         and math.dist((anchor.x, anchor.y), target_fix[2:]) > config.arrival_distance_m)
+        reviewing_observation = (target_fix is not None and (feedback is not None or camera_direct)
                                  and geometry is not None and geometry.horizontal is not None
                                  and ((freeze_goal and not (scan.active and scan.route_segment)) or reobserved_target or (
                                      scan.phase in ("brake", "turn", "return") and not scan.route_segment)))
@@ -2276,6 +2306,13 @@ def _decide(detections, depth, odom, config: Config, state: State,
             and not (state.escape_side or scan.active or scan.result_frame or scan.exhausted)):
         anchor = state.goal_anchor = None
 
+    # A fresh range can put the same target beyond the stored detour goal.
+    # Retire the old goal at its stopping circle.
+    if replace_command_goal or (freeze_goal and anchor is not None and target_fix is not None and current_target_observed(state)
+            and math.hypot(anchor.x, anchor.y) <= config.arrival_distance_m
+            and target_fix[0] > config.arrival_distance_m + config.stop_tolerance_m):
+        anchor = state.goal_anchor = None
+
     person_approach = (config.local_planning and config.local_geometry is not None
                        and config.local_controller == "dwa" and state.target == "person")
     missing_person = person_approach and not (track is not None and track.observed)
@@ -2326,7 +2363,14 @@ def _decide(detections, depth, odom, config: Config, state: State,
     # Pure proportional steering. odom.wz remains an observation for
     # ego-motion tracking, but is never fed back into the command as a hidden
     # D-like term.
-    raw_wz = _clamp(-yaw_gain * bearing, config.wz_max)
+    steering_bearing = bearing
+    if (person_approach and not config.odom_expected and state.motion_source == "command"
+            and live and distance is not None and depth.get("body_from_optical") is not None):
+        # The target bearing is optical, while the command turns about the chassis.
+        f, left = depth["body_from_optical"][:2] @ (
+            distance * math.sin(bearing_rad), 0., distance * math.cos(bearing_rad), 1.)
+        steering_bearing = _clamp(math.atan2(-left, f) / max(1e-6, config.half_fov_rad), 1.)
+    raw_wz = _clamp(-yaw_gain * steering_bearing, config.wz_max)
 
     within = distance is not None and distance <= config.arrival_distance_m + 1e-6
     if freeze_goal and target_fix is not None and target_fix[0] <= config.arrival_distance_m + 1e-6:
@@ -3222,7 +3266,7 @@ class DwaSceneSources:
 
 def _cell_revision(cells):
     if isinstance(cells, local_path.ObstacleSquares):
-        return cells.yaw, cells.alignment_error, local_path.array_revision(cells.centers)
+        return cells.yaw, cells.error_key, local_path.array_revision(cells.centers)
     return local_path.array_revision(cells)
 
 
@@ -3416,9 +3460,9 @@ def _retire_confirmed(layer, origin, clear, occupied, reference=None):
         return layer
     if retire.all():
         return None
-    centers = squares.centers[~retire]
-    centers.setflags(write=False)
-    return stamp, original, local_path.ObstacleSquares(centers, squares.yaw, squares.alignment_error)
+    remaining = squares.subset(~retire)
+    remaining.centers.setflags(write=False)
+    return stamp, original, remaining
 
 
 def _rolling_layers(scan, sources, geometry):
@@ -3566,7 +3610,7 @@ def _dwa_context(inputs, geometry, config, motion_frame):
     return dwa.MotionContext(
         inputs.measured, inputs.previous, inputs.prediction_horizon_s,
         (inputs.deadline_ms - inputs.checked_ms) / 1000, geometry, inputs.footprint,
-        (), (), local_path.SUPPORTED_REGION, inputs.goal, 0.,
+        inputs.observed, inputs.remembered, local_path.SUPPORTED_REGION, inputs.goal, 0.,
         acceleration=config.motion_acceleration, braking=config.motion_braking,
         frame=(motion_frame, inputs.pose))
 
@@ -3708,6 +3752,9 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
     (floor_x, limit_x), _ = _local_velocity_limits(config, 1.)
     floor_y, left_vy = _local_velocity_limits(config, -1.)[1]
     right_vy = _local_velocity_limits(config, 1.)[1][1]
+    # A moving yaw floor can turn a small lookahead change into a full
+    # opposite turn. Keep the pursuit point stable on the committed bend.
+    pursuit_speed = limit_x if follow_published and speed_limit is not None and config.floor_wz_moving else None
     if speed_limit is not None:
         limit_x = min(limit_x, speed_limit)
     motion = scan.motion if motion is None else motion
@@ -3743,7 +3790,7 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
     trace["select_calls"] += 1
     proposed = dwa.select(
         route=route.points, grid=grid, geometry=geometry, footprint=inputs.footprint,
-        occupied=(), supported_region=local_path.SUPPORTED_REGION,
+        occupied=inputs.observed, remembered=inputs.remembered, supported_region=local_path.SUPPORTED_REGION,
         latency_s=(inputs.deadline_ms - inputs.checked_ms) / 1000,
         measured=inputs.measured, previous=inputs.previous, x_limit=(0., max(0., limit_x)),
         y_limit=(0., 0.) if branch == "direct" else (-right_vy, left_vy),
@@ -3755,7 +3802,8 @@ def _dwa_detour(depth, config, state, route, target_distance, target_bearing, *,
         candidate_commands=candidate_commands, validate_candidate=visible if shadow is not None else None,
         diagnostics=diagnostics, alternate_routes=tuple(ref.points for ref in alternates),
         candidate_budget=state.dwa_budget, motion_frame=(scan.motion_frame, inputs.pose), guidance=guidance,
-        follow_published=follow_published, route_error=route_error,
+        follow_published=follow_published, passage=route.passage_exit is not None,
+        route_error=route_error, pursuit_speed=pursuit_speed,
         handoff_yaw_step=state.dwa_handoff_yaw_step if not visual else 0.,
         retry_from_rest=(recovery and scan.dwa_failures > 0 and not any(inputs.previous)
                          and math.hypot(*inputs.measured[:2]) <= config.scan_odom_linear_tolerance_mps))
@@ -3812,7 +3860,7 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
     now = depth.get("control_ms") or scan.control_ms or scan.current_frame
     current = dwa_grid_pose(scan, geometry, now, state.dwa_odom)
     generation_matches = corner_only or guard.generation == (track.generation if track is not None else None)
-    if (guard.target_name != state.target or not generation_matches
+    if (guard.target_name != state.target or not generation_matches or guard.belongs_to_previous_target(state)
             or current is None or not 0 <= now - current.stamp_ms < config.max_feedback_gap_ms
             or (guard.footprint.front, guard.footprint.rear) != (geometry.front, geometry.rear)):
         return None
@@ -3829,6 +3877,25 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         return None
     route = Detour(None, tuple(map(tuple, transform.points(previous.route_points))), geometry,
                    passage_exit=exit_line, corridor_corner=previous.corridor_corner)
+    # Recenter a retained passage from two currently measured jambs. Their
+    # usable widths must overlap, so an adjacent opening cannot take ownership.
+    if (local_path.passage_ahead(exit_line) and not previous.corridor_corner
+            and distance is not None and bearing is not None and scan.matches_route_view(depth)):
+        occupied = scan.observed_grid()[1]
+        ahead = projected_forward_clearance(occupied, geometry, config)
+        if ahead is not None:
+            plane = ahead * geometry.base_from_optical[0, 2] + geometry.base_from_optical[0, 3]
+            target = local_path.target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
+            width = _keepout_m(config)
+            opening = local_path.opening_route(depth["map"], occupied, geometry, width, plane, target)
+            if opening is not None:
+                lo, hi = sorted(p[1] for p in exit_line)
+                a, b = opening.passage_exit
+                longitudinal_error = transform.error(math.hypot(*previous.route_points[-1])) + 2 * local_path.RESOLUTION
+                near, far = sorted(p[0] for p in exit_line)
+                if (near - longitudinal_error <= a[0] <= far + longitudinal_error
+                        and min(hi, b[1]) - max(lo, a[1]) >= 2 * width):
+                    route = opening
     # Once the target enters the full-speed stopping envelope, carry the
     # normal approach speed into the route and its publisher-side pursuit.
     speed_limit = None
@@ -3837,11 +3904,20 @@ def _follow_published_route(depth, config, state, geometry, distance, bearing, *
         (floor, limit), _ = _local_velocity_limits(config, 1.)
         travel = limit * (guard.prediction_horizon_s + limit / (2 * config.motion_braking[0]))
         if math.hypot(*point) - error <= config.stop_distance_m + travel:
+            if (not foreground and not local_path.passage_ahead(exit_line)
+                    and current_target_observed(state) and distance is not None and bearing is not None
+                    and _target_path_obstacle(scan.grid()[1], geometry, config,
+                                              local_path.target_in_grid(geometry, distance * math.cos(bearing),
+                                                                        distance * math.sin(bearing)),
+                                              config.stop_distance_m) is None):
+                return None
             speed_limit = max(floor, approach_speed)
     proposal = _dwa_detour(depth, config, state, route, distance, bearing, speed_limit=speed_limit,
                            follow_published=True, route_error=transform.error(math.hypot(*previous.route_points[-1])),
                            corner_only=corner_only)
     if proposal is None:
+        if local_path.passage_ahead(exit_line) and state.dwa_trace.get("fallback_reason") == "no_admissible_candidates":
+            state.dwa_trace["retry_committed_passage"] = True
         if (dwa.remaining_route_length(route.points) > 2 * local_path.RESOLUTION
                 and state.dwa_trace.get("fallback_reason") == "search_deadline"):
             state.dwa_trace["wait_for_committed_route"] = True
@@ -3926,12 +4002,22 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
     travel_limits = _route_travel_limits(config)
     detour_opening = (local_path.opening_route(depth["map"], occupied, geometry, keep, plane, target, True, travel_limits, state.commanded)
                       if config.local_controller == "dwa" and (not closest or dwa_only) else None)
+    opening_prefix = None
     if detour_opening is not None:
         joined = local_path.extend_passage(detour_opening, grid, keep, target, config.stop_distance_m)
-        if joined is not detour_opening:
-            visible = local_path.visible_prefix(joined.points, shadow) if shadow is not None else len(joined.points)
-            if visible > len(detour_opening.points):
-                branch, ref = _dwa_route_reference(joined, visible, target, config.stop_distance_m, config.stop_tolerance_m)
+        if joined is detour_opening and math.dist(joined.points[-1], target) < config.stop_distance_m:
+            # This measured lane already reaches the requested stopping circle.
+            # End before entering it so its safe centerline can compete as a complete route.
+            stop_index = next(i for i, point in enumerate(joined.points)
+                              if math.dist(point, target) < config.stop_distance_m)
+            if stop_index > 1:
+                joined = detour_opening = replace(joined, points=joined.points[:stop_index])
+        visible = local_path.visible_prefix(joined.points, shadow) if shadow is not None else len(joined.points)
+        if visible >= len(detour_opening.points) and visible > 1:
+            branch, ref = _dwa_route_reference(joined, visible, target, config.stop_distance_m, config.stop_tolerance_m)
+            if joined is detour_opening and ref.reachable_prefix:
+                opening_prefix = ref
+            else:
                 proposal = _dwa_detour(depth, config, state, ref, target_distance, target_bearing,
                                        branch=branch, shadow=shadow, recovery=dwa_only, guidance=True,
                                        follow_published=True)
@@ -4039,6 +4125,13 @@ def _start_detour_segment(depth, config, state, geometry, ahead, directions, tar
                     ref = Detour(None, plan.points[:visible], geometry, plan.points if visible < len(plan.points) else ())
                 groups[branch].append(ref)
         for branch, references in groups.items():
+            if branch == "reachable_prefix" and opening_prefix is not None:
+                # Prefer the measured opening once no complete route can be driven.
+                proposal = _dwa_detour(depth, config, state, opening_prefix, target_distance, target_bearing,
+                                       branch=branch, shadow=shadow, recovery=dwa_only, guidance=True,
+                                       follow_published=True)
+                if proposal is not None:
+                    return _use_dwa(state, proposal, math.copysign(1., opening_prefix.points[-1][1]))
             if not references:
                 continue
             proposal = _dwa_detour(
@@ -4266,18 +4359,21 @@ def _near_sweep_hits(config, scan, odom, state, twist):
 
 
 def camera_arc_clear(geometry, config, command, previous, residual, admission_s, *,
-                     route_room=None):
+                     occupied, route_room=None, measured=None, remaining_hold_s=None, initial_rates=()):
     """Check the predicted command stays within the available route and grid."""
     mode = "camera_approx" if geometry.front == 0. else "body"
     footprint = motion_model.FootprintSpec(geometry.front, geometry.rear, config.half_width_m,
                                            config.clearance_margin_m, mode)
-    bounds = tuple(tuple(bound(0., p, r) for p, r in zip(previous, residual)) for bound in (min, max))
+    starts = ((previous, residual) if remaining_hold_s is None else (previous, residual, command))
+    bounds = (tuple(tuple(bound(0., *axis) for axis in zip(*starts, *initial_rates)) for bound in (min, max))
+              if measured is None else None)
+    hold = admission_s + (config.watchdog_ms + 50) / 1000 if remaining_hold_s is None else remaining_hold_s
     trace = motion_model.predict_motion(
-        previous, previous, command, hold_s=admission_s + (config.watchdog_ms + 50) / 1000,
+        measured or previous, previous, command, hold_s=hold,
         latency_s=admission_s, acceleration=config.motion_acceleration, braking=config.motion_braking,
         geometry=geometry, mode=mode, initial_bounds=bounds)
     check = motion_model.evaluate_motion(
-        trace, footprint=footprint, occupied=(), remembered=(),
+        trace, footprint=footprint, occupied=occupied, remembered=(),
         supported_region=local_path.SUPPORTED_REGION, original_goal=None, stop_distance_m=0.,
         terminal_boundary=motion_model.TravelBudget(route_room) if route_room is not None else None)
     return check.accepted
@@ -4303,7 +4399,9 @@ class CameraPassage:
         delta = capture_ms - stamp
         if (capture_ms < self.capture_ms or not 0 <= delta <= max_age_ms
                 or (geometry.front, geometry.rear) != (source.geometry.front, source.geometry.rear)
-                or not np.array_equal(geometry.base_from_optical, source.geometry.base_from_optical)):
+                or geometry.paired_front_grid != source.geometry.paired_front_grid
+                or (not geometry.paired_front_grid
+                    and not np.array_equal(geometry.base_from_optical, source.geometry.base_from_optical))):
             return None
         if delta == 0:
             return source
@@ -4335,7 +4433,7 @@ class CameraPassage:
 
 
 def camera_route_command(route, config, target, nominal, previous, residual, admission,
-                         *, require_turn):
+                         *, require_turn, occupied):
     geometry = route.geometry
     (floor_x, max_x), _ = _local_velocity_limits(config, 1.)
     yaw_limits = (-_scan_yaw_rate(config, 1.), _scan_yaw_rate(config, -1.))
@@ -4354,9 +4452,21 @@ def camera_route_command(route, config, target, nominal, previous, residual, adm
                 or (yaw and not yaw_limits[0] <= yaw <= yaw_limits[1]) or (require_turn and not (cy or yaw))):
             continue
         if camera_arc_clear(geometry, config, command, previous, residual, admission,
-                            route_room=room if target is None else None):
+                            route_room=room if target is None else None, occupied=occupied):
             return command
     return None
+
+
+def camera_route_packet(route, config, target, speed, previous, tail, admission_ms, period_ms,
+                        *, require_turn, occupied):
+    command = camera_route_command(route, config, target, speed, previous, tail, admission_ms / 1000,
+                                   require_turn=require_turn, occupied=occupied)
+    if (command is None and route.geometry.paired_front_grid and route.passage_exit is not None
+            and 0 < period_ms < admission_ms):
+        admission_ms = period_ms
+        command = camera_route_command(route, config, target, speed, previous, tail, admission_ms / 1000,
+                                       require_turn=require_turn, occupied=occupied)
+    return command, admission_ms
 
 
 def _use_camera_route(state, route, command, *, retained=False, corner_only=False):
@@ -4377,11 +4487,21 @@ def _preview_corridor_corner(depth, config, state, geometry, distance, bearing):
         return None
     grid = scan.observed_grid()
     target = local_path.target_in_grid(geometry, distance * math.cos(bearing), distance * math.sin(bearing))
+    keep = _keepout_m(config)
     if _target_path_obstacle(grid[1], geometry, config, target, config.stop_distance_m) is None:
         return None
-    route = local_path.corridor_corner_route(grid, geometry, _keepout_m(config), target)
+    route = local_path.corridor_corner_route(grid, geometry, keep, target)
     if route is None:
         return None
+    # A wall beside a doorway can also resemble a corridor corner. Prefer
+    # the observed opening when it contains the line to the measured target.
+    ahead = projected_forward_clearance(grid[1], geometry, config)
+    opening = None
+    if ahead is not None:
+        plane = ahead * geometry.base_from_optical[0, 2] + geometry.base_from_optical[0, 3]
+        opening = local_path.opening_route(depth["map"], grid[1], geometry, keep, plane, target)
+        if opening is not None:
+            route = opening
     if scan.command_only:
         if config.odom_expected or state.dwa_progress.requires_feedback:
             return None
@@ -4389,8 +4509,19 @@ def _preview_corridor_corner(depth, config, state, geometry, distance, bearing):
         if not 0 <= control_ms - observation_ms(depth, scan.current_frame) < config.depth_age_limit_ms:
             return None
         command = camera_route_command(route, config, target, config.vx_max, state.commanded,
-                                       state.command_tail, state.dwa_admission_ms / 1000, require_turn=False)
-        return _use_camera_route(state, route, command) if command is not None else None
+                                       state.command_tail, state.dwa_admission_ms / 1000, require_turn=False, occupied=grid[1])
+        if command is None:
+            return None
+        anchor = state.goal_anchor
+        fix = _fresh_detour_fix(anchor, state.tracker.track, config, depth) if opening is not None else None
+        if fix is not None and math.dist((anchor.x, anchor.y), fix[2:]) > config.arrival_distance_m:
+            # opening_route checked the current target ray between these jambs.
+            # Retire the old goal only when its ray misses that measured opening.
+            forward, right = local_path.target_in_grid(geometry, anchor.x, -anchor.y)
+            lo, hi = (edge[1] for edge in opening.passage_exit)
+            if forward <= 0. or not lo <= plane * right / forward <= hi:
+                state.goal_anchor = None
+        return _use_camera_route(state, route, command)
     proposal = _dwa_detour(depth, config, state, route, distance, bearing, recovery=True, follow_published=True)
     return _use_dwa(state, proposal, math.copysign(1., route.points[-1][1])) if proposal is not None else None
 
@@ -4412,38 +4543,73 @@ def _camera_detour(depth, config, state, geometry, vx, distance, bearing, *,
     keep = state.published_camera_passage
     track = state.tracker.track
     generation = track.generation if track else None
+    paired_opening = None
+    paired = local_path.measured_front_geometry(geometry, depth) if not geometry.paired_front_grid else None
+    if paired is not None and not corner_only and (ahead is not None or keep is not None):
+        physical = local_path.project_observation(depth, paired, require_valid_depth=True, check_free_space=False)
+        if physical is not None:
+            paired_target = local_path.target_in_grid(paired, distance * math.cos(bearing), distance * math.sin(bearing))
+            paired_ahead = projected_forward_clearance(physical[1], paired, config)
+            if paired_ahead is not None:
+                mount = paired.base_from_optical
+                plane = paired_ahead * mount[0, 2] + mount[0, 3]
+                paired_opening = local_path.opening_route(
+                    depth["map"], physical[1], paired, _keepout_m(config), plane, paired_target, True,
+                    _route_travel_limits(config), state.commanded)
+            if paired_opening is not None or (keep is not None and keep.route.geometry.paired_front_grid):
+                geometry, grid, target = paired, physical, paired_target
     route = (keep.register(config, geometry, grid[1], capture_ms,
                            previous=state.commanded, residual=state.command_tail)
              if keep and (keep.generation == generation or corner_only) else None)
+    if (route is None and keep is not None and keep.generation == generation and not corner_only
+            and keep.route.geometry.paired_front_grid and keep.route.passage_exit is not None and local_path.passage_ahead(keep.route.passage_exit)
+            and depth.get("body_from_optical") is None and track is not None and track.observed
+            and 0 < capture_ms - keep.capture_ms <= config.max_feedback_gap_ms
+            and state.commanded[0] > 0. and state.camera_period_ms > 0):
+        # Only the old wire's twist is a candidate. Neither the old grid nor its
+        # endpoints are coordinates in the current uncalibrated exposure.
+        command = state.commanded
+        limit = min(state.camera_period_ms, keep.capture_ms + config.depth_age_limit_ms - control_ms)
+        if limit > 0 and camera_arc_clear(geometry, config, command, command, state.command_tail,
+                                          limit / 1000, occupied=(grid[1],)):
+            state.dwa_admission_ms = limit
+            state.dwa_trace["unregistered_opening"] = True
+            return _use_camera_route(state, Detour(None, ((0., 0.),), geometry), command)
     if corner_only and (keep is None or not keep.corridor_corner or route is None):
         return None
-    if (not corner_only and ahead is None
+    if (not corner_only and ahead is None and paired_opening is None
             and (route is None or not (keep.corridor_corner or local_path.passage_ahead(route.passage_exit)))):
         return None
-    command = (camera_route_command(route, config, target, vx, state.commanded,
-                                    state.command_tail, admission, require_turn=False) if route else None)
+    command, selected_ms = None, state.dwa_admission_ms
+    if route is not None:
+        command, selected_ms = camera_route_packet(route, config, target, vx, state.commanded, state.command_tail,
+                                                  state.dwa_admission_ms, state.camera_period_ms,
+                                                  require_turn=False, occupied=grid[1])
     retained = command is not None
-    if not retained and (corner_only or ahead is None or retain_only):
+    if not retained and (corner_only or (paired_opening is None and (ahead is None or retain_only))):
         return None
     if command is None:
         width = _keepout_m(config)
         offset = geometry.base_from_optical
         travel_limits = _route_travel_limits(config)
-        opening = (local_path.opening_route(depth["map"], grid[1], geometry, width,
+        opening = paired_opening or (local_path.opening_route(depth["map"], grid[1], geometry, width,
                                             ahead * offset[0, 2] + offset[0, 3], target, True, travel_limits, state.commanded)
                    if ahead is not None else None)
         if opening is not None:
             route = local_path.extend_passage(opening, grid, width, target, config.stop_distance_m)
-            command = camera_route_command(route, config, target, vx, state.commanded,
-                                           state.command_tail, admission, require_turn=False)
+            command, selected_ms = camera_route_packet(route, config, target, vx, state.commanded, state.command_tail,
+                                                      state.dwa_admission_ms, state.camera_period_ms,
+                                                      require_turn=False, occupied=grid[1])
         if command is None:
+            selected_ms = state.dwa_admission_ms
             route = local_path.clearance_route(grid, geometry, width, target, config.stop_distance_m,
                                                (0., 0.), body_half_width=config.half_width_m)
             if route is not None:
                 command = camera_route_command(route, config, target, vx, state.commanded,
-                                               state.command_tail, admission, require_turn=True)
+                                               state.command_tail, admission, require_turn=True, occupied=grid[1])
         if command is None:
             return None
+    state.dwa_admission_ms = selected_ms
     return _use_camera_route(state, route, command, retained=retained, corner_only=corner_only)
 
 
@@ -4551,7 +4717,7 @@ def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None,
             return arc
     if scan is not None and scan.ready and scan.advance_m is not None:
         return _advance_after_scan(depth, config, state, odom, ahead, stop, target_distance, dt,
-                                   target_bearing=target_bearing if may_scan else None)
+                                   target_bearing=target_bearing if may_scan else None, foreground=foreground)
     if scan is not None and state.detour_leg is not None:
         leg = state.detour_leg
         current_geometry = (geometry if state.use_body_mount or leg.geometry is geometry
@@ -5088,7 +5254,7 @@ def _checked_forward_prefix(scan, geometry, config, state, odom, motion, vx, hor
 
 
 def _advance_after_scan(depth, config, state, odom, ahead, stop, target_distance, dt, *,
-                        target_bearing=None):
+                        target_bearing=None, foreground=False):
     scan = state.active_scan
     geometry = (config.scan_geometry or config.local_geometry
                 if scan.receipt_only else config.scan_geometry)
@@ -5107,6 +5273,12 @@ def _advance_after_scan(depth, config, state, odom, ahead, stop, target_distance
     obstacle_room = ahead - stop if ahead is not None else math.inf
     room = min(target_room, obstacle_room)
     speed = min(config.vx_max, max(floor, LOCAL_BLOCKED_APPROACH_MAX_MPS), room / horizon)
+    if foreground and ahead is not None and scan.command_only and config.local_controller == "dwa":
+        # The next tick uses this issued speed to extend its foreground stop line.
+        depth_age = config.depth_age_limit_ms / 1000
+        speed = min(speed, max((ahead - config.obstacle_stop_m) / (horizon + depth_age),
+                               (ahead - config.approach_check_distance_m) / horizon))
+        room += 1e-9  # Allow equality after recomputing the stop line.
     usable_speed = speed > 0. and speed >= floor
     remaining = scan.advance_m
     if config.local_controller == "dwa" and target_bearing is not None:

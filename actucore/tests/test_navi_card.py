@@ -2691,13 +2691,27 @@ def test_dynamic_body_mount_is_bound_to_the_depth_camera_and_exact_capture(monke
     assert observation()["body_mount_required"]
     assert observation()["source_stamp_ns"] == stamp
     assert "body_from_optical" not in observation()
+    geometry = navi_plugin.local_path.camera_square(
+        card._config.depth_intrinsics, card._depth_vertical, .25, half_length=.30, at_front=True)
+
+    def paired_geometry():
+        return navi_plugin.local_path.measured_front_geometry(geometry, observation())
+
+    assert paired_geometry() is None
     for change in (dict(stamp_ns=stamp+1), dict(clock_id="other"), dict(version="v2"),
                    dict(epoch="s2"), dict(child_frame="another_camera"), dict(parent_frame="map"),
                    dict(transform_direction="camera_from_body"), dict(stamp_source="received"),
                    dict(status="unavailable"), dict(matrix=np.zeros((4, 4)).tolist())):
         deliver(**change)
         assert "body_from_optical" not in observation(), change
+        assert paired_geometry() is None
     deliver()
+    paired = paired_geometry()
+    np.testing.assert_allclose(paired.base_from_optical[:3, 3], [-.23, 0., 1.44])
+    check = SimpleNamespace(geometry=paired)
+    successor_geometry = navi_plugin._ForwardCheck.geometry_for
+    assert successor_geometry(check, {}) is None
+    np.testing.assert_allclose(successor_geometry(check, observation()).base_from_optical, paired.base_from_optical)
     np.testing.assert_array_equal(observation()["body_from_optical"], matrix)
     assert observation()["mount_accuracy_validated"] is False
     card._config.local_geometry = navi_plugin.local_path.camera_square(

@@ -162,6 +162,18 @@ def test_remembered_square_orientation_decides_corner_contact():
     assert result.min_clearance_m == pytest.approx(.02 * math.sqrt(2.) - .025)
 
 
+@pytest.mark.parametrize("side,clear", [(.31, True), (.26, False)])
+@pytest.mark.parametrize("evaluator", ["selector", "publisher", "full"])
+def test_far_returns_do_not_inflate_near_cell_rotation_error(side, clear, evaluator):
+    # The .22 m footprint and .025 m cell half-width leave .065 or .015 m
+    # nominal clearance. At the near cell a .1 rad turn costs at most .035 m.
+    source = local_path.ObstacleSquares(np.array([[0., side], [3., 0.]]), 0.)
+    scene = local_path.GridTransform(turn_error=.1).squares(source)
+    layers = local_path.PreparedObstacleLayers(scene, ()) if evaluator == "selector" else None
+    result = check(predict(ZERO), occupied=scene, prepared_layers=layers, cull_obstacles=evaluator == "publisher")
+    assert result.accepted is clear
+
+
 def test_body_travel_counts_both_legs_of_a_reversal():
     trace = predict((-.15, 0., 0.), measured=(.15, 0., 0.), hold=2/3)
     # +.025 m while braking to zero, then -.0275 m during hold and -.025 m braking.
@@ -355,3 +367,17 @@ def test_dense_uniform_heading_layers_keep_the_packed_clearance_check(monkeypatc
     monkeypatch.setattr(local_path, "rectangle_clearance", unexpected)
     actual = check(trace, **options, prepared_layers=local_path.PreparedObstacleLayers(observed, None))
     assert actual == expected
+
+
+def test_front_camera_turn_reversal_bounds_each_interval_through_braking():
+    from plugins.navi.motion import predict_motion
+    geometry = local_path.Geometry(None, None, np.eye(4), 0., .46, None)
+    trace = predict_motion((.30, 0., -.62), (.30, 0., -.80), (.30, 0., .80),
+                           hold_s=2.25, latency_s=.30, acceleration=(.30, .50, 1.55),
+                           braking=(.30, .45, 1.55), geometry=geometry, mode="camera_approx")
+    scene = dict(geometry=geometry, mode="camera_approx", supported_region=local_path.SUPPORTED_REGION)
+    assert trace.stopped and check(trace, **scene).accepted
+    # Tightening the rear boundary must still reject the uncertain swept footprint.
+    assert check(trace, **{**scene, "supported_region": ((-.50, -1.425), (3.325, 1.425))}).reason == "outside_grid"
+    obstacle = np.isclose(local_path.FORWARD, .30) & np.isclose(local_path.RIGHT, .0)
+    assert check(trace, occupied=obstacle, cull_obstacles=True, **scene).reason == "footprint_collision"

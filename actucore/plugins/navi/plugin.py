@@ -312,7 +312,9 @@ class _ForwardCheck:
     target_source_ms: int | None = None
 
     def geometry_for(self, depth):
-        return depth.get("relative_camera_geometry") if self.geometry.paired_front_grid else self.geometry
+        if not self.geometry.paired_front_grid:
+            return self.geometry
+        return depth.get("relative_camera_geometry") or local_path.measured_front_geometry(self.geometry, depth)
 
     def matches_target_receipt(self, receipt_ms):
         return (self.planning_guard.association is None or self.target_source is not None
@@ -367,9 +369,12 @@ class _ScheduledCommand:
     previous_motion: tuple = (0., 0.)
     forward_check: _ForwardCheck | None = None
     command_only: bool = False
+    direct_inputs: tuple | None = None
     camera_arc_end_ms: int | None = None
     successor: _ScheduledCommand | None = None
     camera_successor_frame: int = 0
+    search_prior: tuple | None = None
+    camera_sweep: tuple | None = None
     dwa_origin: _DwaOrigin | None = None
     diagnostic: _DecisionIdentity | None = None
     stop_reason: str | None = None
@@ -517,6 +522,7 @@ class NaviPlugin:
         self._wire_seq = 0
         self._can_replan_search = False
         self._wire_moving = False
+        self._wire_history = deque()
         self._wire_twist = None
 
         self._config = policy_mod.Config(**{
@@ -960,6 +966,7 @@ class NaviPlugin:
                 with self._output_lock:
                     self._output_blocked = self._wire_moving = False
                     self._wire_twist = None
+                    self._wire_history.clear()
                     self._wire_seq = 0
                     self._command_timer = self._node.create_timer(
                         1.0 / rate, self._dispatch_command, callback_group=MutuallyExclusiveCallbackGroup())
@@ -2191,12 +2198,7 @@ class NaviPlugin:
         if (depth is not None and depth.get("body_from_optical") is not None
                 and self._config.scan_geometry is None and self._config.local_geometry is not None
                 and odom and odom.get("velocity_history") and odom_mod.planar_feedback(odom) is not None):
-            geometry = self._config.local_geometry
-            mount = depth["body_from_optical"].copy()
-            mount[0, 3] += (geometry.front - geometry.rear) / 2
-            depth["relative_camera_geometry"] = replace(
-                geometry, base_from_optical=mount, paired_front_grid=True,
-                free_space_validated=depth.get("mount_accuracy_validated") is True)
+            depth["relative_camera_geometry"] = local_path.measured_front_geometry(self._config.local_geometry, depth)
         depth, odom = policy_mod.camera_odometry_inputs(self._config, self._state, depth, odom)
         return objects, depth, odom, objects_ms
 
@@ -2260,6 +2262,11 @@ class NaviPlugin:
                 geometry is config.local_geometry and scan.views[-1][0] == depth["frame_id"]
                 and scan.matches_route_view(depth)):
             occupied = scan.views[-1][3]
+        elif state.camera_arc_selected and geometry.paired_front_grid:
+            grid = local_path.project_observation(depth, geometry, require_valid_depth=True, check_free_space=False)
+            if grid is None:
+                return None
+            occupied = grid[1]
         if probe or (motion_guard is not None and target_source is None):
             renewable = False
         depth_ms = depth_mod.observation_ms(depth)
@@ -2297,7 +2304,9 @@ class NaviPlugin:
         if state.camera_arc_selected and state.view_detour is not None and occupied is not None:
             capture = depth.get("capture_ms") or depth_ms
             previous_passage = state.published_camera_passage
-            if (previous_passage is not None and previous_passage.corridor_corner
+            if state.dwa_trace.get("unregistered_opening"):
+                passage = previous_passage
+            elif (previous_passage is not None and previous_passage.corridor_corner
                     and state.dwa_trace.get("retained_route")):
                 passage = previous_passage.advance(config, state.view_detour, occupied, capture,
                                                    corner_only=bool(state.dwa_trace.get("corner_only")))
@@ -2717,9 +2726,9 @@ class NaviPlugin:
             point = local_path.target_in_grid(geometry, *live_point)
             front_constraint = tuple(view.points(point)), view.error(math.hypot(*point))
         result = motion.evaluate_motion(
-            prediction, terminal_boundary=boundary, footprint=guard.footprint, occupied=(),
-            remembered=(), supported_region=local_path.SUPPORTED_REGION, original_goal=None,
-            stop_distance_m=0.)
+            prediction, terminal_boundary=boundary, footprint=guard.footprint, occupied=occupied,
+            remembered=remembered, supported_region=local_path.SUPPORTED_REGION, original_goal=None,
+            stop_distance_m=0., cull_obstacles=True)
         if result.accepted and memory_first_send:
             # Reappearing detections still need a front measurement for association.
             for person in target_objects(objects, "person", config):
@@ -2885,19 +2894,182 @@ class NaviPlugin:
             if grid is None:
                 return None
             occupied = grid[1]
-        clear = True
-        if command_only:
-            command_vx = check.direct_vx if check.direct_vx is not None else values[0]
-            speeds = (measured, check.previous_twist, (command_vx, values[1], values[5]))
-            if self._wire_twist is not None:
-                speeds += (self._wire_twist,)
-            speed = max(math.hypot(vx, vy) for vx, vy, _ in speeds)
-            ahead = policy_mod.projected_forward_clearance(occupied, geometry, config)
-            clear = not (ahead is not None and ahead + policy_mod.FORWARD_CLEARANCE_MARGIN_M < check.distance_m
-                         and ahead <= policy_mod.forward_stop_line(config, speed))
+        command_vx = check.direct_vx if check.direct_vx is not None else values[0]
+        speeds = (measured, check.previous_twist, (command_vx, values[1], values[5]))
+        if self._wire_twist is not None:
+            speeds += (self._wire_twist,)
+        speed = max(math.hypot(vx, vy) for vx, vy, _ in speeds)
+        ahead = policy_mod.projected_forward_clearance(occupied, geometry, config)
+        clear = not (ahead is not None and ahead + policy_mod.FORWARD_CLEARANCE_MARGIN_M < check.distance_m
+                     and ahead <= policy_mod.forward_stop_line(config, speed))
         newer = replace(check, geometry=geometry, frame_id=depth["frame_id"], source_id=depth.get("source_frame_id"),
                         feedback_source=feedback_source, feedback_ms=odom_ms, occupied=occupied)
         return obs_ms, deadline, clear, newer
+
+    def _registration_rates(self, observation_ms, now_ms, odom):
+        """Bound motion since the observation using measured speeds and commands already sent."""
+        rates = []
+        feedback = odom_mod.planar_feedback(odom)
+        if feedback is not None:
+            previous = None
+            for received, _, twist in odom.get("velocity_history", ()):
+                if twist is None or received > now_ms:
+                    continue
+                if received <= observation_ms:
+                    previous = (received, twist)
+                else:
+                    rates.append(twist)
+            if previous is not None and observation_ms - previous[0] < self._config.max_feedback_gap_ms:
+                rates.append(previous[1])
+            # The direct admission gate separately checks real speed freshness.
+            rates.append(feedback)
+        if not self._wire_history:
+            return (*rates, self._wire_twist or (0., 0., 0.))
+        for written, hold_end, stopped, command in self._wire_history:
+            if written <= now_ms and stopped >= observation_ms:
+                brake = max(0., (observation_ms - hold_end) / 1000)
+                rates.append(tuple(math.copysign(max(0., abs(v) - brake * decel), v)
+                                   for v, decel in zip(command, self._config.motion_braking)))
+        return rates or ((0., 0., 0.),)
+
+    def _unmeasured_sweep_grid(self, depth, geometry, grid, view, rates, elapsed_s):
+        """Use this exposure's physical chassis frame whenever its mount is known."""
+        original = geometry, (view.squares(grid[1]),)
+        chassis = (geometry if geometry.paired_front_grid or geometry.front else
+                   local_path.measured_front_geometry(geometry, depth))
+        if chassis is None:
+            return *original, None
+        physical = (grid if chassis is geometry else
+                    local_path.project_observation(depth, chassis, require_valid_depth=True, check_free_space=False))
+        if physical is None:
+            return None
+        registered = view.axial_squares(physical[1], rates, elapsed_s)
+        if registered is None and chassis is geometry:
+            return *original, None
+        return chassis, (registered if registered is not None else view.squares(physical[1]),), original
+
+    def _direct_sweep(self, message, check, snapshot, now_ms, *, held_prior=None):
+        """Select an immediately executable direct packet through braking."""
+        _, depth, odom, _ = snapshot
+        config = self._config
+        if depth is None or depth.get("map") is None or depth.get("capture_invalid"):
+            return None
+        stamp = depth_mod.observation_ms(depth)
+        freshness = stamp + config.depth_age_limit_ms
+        deadline = min(message["stamp_ms"] + message["ttl_ms"], freshness)
+        geometry = (check.geometry_for(depth) if check is not None else
+                    depth.get("relative_camera_geometry") or config.scan_geometry or config.local_geometry)
+        if geometry is None:
+            return None
+        if self._state.use_body_mount:
+            mount = depth.get("body_from_optical")
+            if mount is None or mount[0, 2] < .75:
+                return None
+            geometry = replace(geometry, base_from_optical=mount)
+        previous, tail = self._wire_twist or (0., 0., 0.), self._state.command_tail
+        measured = odom_mod.planar_feedback(odom)
+        if measured is not None:
+            if self._route_feedback_missing(odom, now_ms):
+                return None
+            received = odom["received_ms"]
+            feedback_ms = min(received, odom.get("stamp_ms", received))
+            if "received_speed_ms" in odom:
+                speed_ms = odom.get("component_speed_ms")
+                if type(speed_ms) is not int or speed_ms != odom["received_speed_ms"]:
+                    return None
+                feedback_ms = min(feedback_ms, speed_ms)
+            if max(received, odom.get("stamp_ms", received)) > now_ms:
+                return None
+            freshness = min(freshness, feedback_ms + min(self._odom_max_age_ms, config.max_feedback_gap_ms))
+        elif self._state.motion_source != "command" or config.odom_expected:
+            return None
+        if not stamp <= now_ms < min(deadline, freshness):
+            return None
+        grid = local_path.project_observation(depth, geometry, require_valid_depth=True, check_free_space=False)
+        if grid is None:
+            return None
+        scan = self._state.active_scan
+        source = current = None
+        if measured is not None:
+            source = policy_mod.dwa_grid_pose(scan, geometry, stamp, odom, capture=depth.get("obstacle_capture_pose"))
+            current = policy_mod.dwa_grid_pose(scan, geometry, now_ms, odom)
+        values = message["values"]
+        rates = self._registration_rates(stamp, now_ms, odom)
+        try:
+            view = policy_mod.dwa_registration(source, current, stamp, now_ms, geometry, rates,
+                                               reference=policy_mod.dwa_pose_reference(scan, odom))
+        except policy_mod.DwaFrameMismatch:
+            return None
+        old_input = fallback = None
+        if measured is None:
+            projected = self._unmeasured_sweep_grid(depth, geometry, grid, view, rates, (now_ms - stamp) / 1000)
+            if projected is None:
+                return None
+            geometry, occupied, old_input = projected
+        else:
+            occupied = (view.squares(grid[1]),)
+        initial_rates = self._registration_rates(now_ms, now_ms, None) if measured is None else ()
+        # Shortening wire admission costs no control tick. Keep the driver's
+        # full receive watchdog and the subsequent braking sweep either way.
+        ends = dict.fromkeys((deadline, min(deadline, now_ms + math.ceil(1000 / self._rate_hz))))
+        if held_prior is not None:
+            remaining = (message["stamp_ms"] + message["ttl_ms"] - now_ms) / 1000
+            return ((message, freshness) if policy_mod.camera_arc_clear(
+                geometry, config, tuple(values[i] for i in (0, 1, 5)), held_prior, tail, remaining,
+                occupied=occupied, measured=measured, initial_rates=initial_rates,
+                remaining_hold_s=remaining + (config.watchdog_ms + 50) / 1000) else None)
+        for scale in (1., .75, .5, .25):
+            candidate = list(values) if scale == 1. else [value * scale for value in values]
+            if policy_mod.apply_deadband(candidate, self._deadband_for(candidate)) != candidate:
+                continue
+            twist = tuple(candidate[i] for i in (0, 1, 5))
+            for end in ends:
+                if policy_mod.camera_arc_clear(geometry, config, twist, previous, tail, (end - now_ms) / 1000,
+                                               occupied=occupied, measured=measured, initial_rates=initial_rates):
+                    result = dict(message, values=candidate, ttl_ms=end - message["stamp_ms"]), freshness
+                    if old_input is None or policy_mod.camera_arc_clear(
+                            old_input[0], config, twist, previous, tail, (end - now_ms) / 1000,
+                            occupied=old_input[1], measured=measured, initial_rates=initial_rates):
+                        return result
+                    if fallback is None:
+                        fallback = result
+        return fallback
+
+    def _search_packet_clear(self, work, snapshot, now_ms):
+        revision = _motion_inputs(None, snapshot[1], None)[0]
+        if work.camera_sweep is not None and work.camera_sweep[0] == revision:
+            return work.camera_sweep[1]
+        # The already-written turn can only be consumed before its original
+        # deadline; a fresh plan would start a different watchdog interval.
+        safe = self._direct_sweep(work.message, None, snapshot, now_ms, held_prior=work.search_prior) is not None
+        work.camera_sweep = revision, safe
+        return safe
+
+    def _retain_direct_packet(self, work, snapshot, now_ms):
+        """Let the original wire lease finish when the same scene still supports it."""
+        if (work is None or work.direct_inputs is None or not work.sent or not self._wire_moving
+                or self._wire_twist != tuple(work.message["values"][i] for i in (0, 1, 5))):
+            return False
+        remaining = min(work.expires_ms - now_ms, round((work.expires_at - time.monotonic()) * 1000))
+        before, constraints, generation, window = work.direct_inputs
+        revision = _motion_inputs(*snapshot[:3])
+        track = self._state.tracker.track
+        if (remaining <= 0 or time.monotonic() >= window[1] or constraints != self._dwa_constraints()
+                or generation != (track.generation if track else None)
+                or before[0] != revision[0] or before[2] != revision[2]):
+            return False
+        if not (work.command_only and before == revision):
+            packet = dict(work.message, stamp_ms=now_ms, ttl_ms=remaining)
+            swept = self._direct_sweep(packet, work.forward_check, snapshot, now_ms)
+            if (swept is None or swept[0]["values"] != packet["values"] or swept[0]["ttl_ms"] != remaining
+                    or int(time.time() * 1000) >= min(swept[1], work.expires_ms)
+                    or time.monotonic() >= work.expires_at):
+                return False
+        self._scheduled_command = work
+        self._state.commanded = self._wire_twist
+        self._state.commanded_vx = self._wire_twist[0]
+        self._command_window = window
+        return True
 
     def _plan_camera_successor(self, check, values, max_age, now_ms, *, snapshot=None):
         """Plan a new camera arc when the earlier snapshot has already expired."""
@@ -2948,9 +3120,9 @@ class NaviPlugin:
             route = passage.register(config, geometry, grid[1], capture,
                                      previous=previous, residual=self._state.command_tail)
             if route is not None:
-                command = policy_mod.camera_route_command(
+                command, selected_ms = policy_mod.camera_route_packet(
                     route, config, goal, config.vx_max, previous, self._state.command_tail,
-                    (deadline - now_ms) / 1000, require_turn=False)
+                    deadline - now_ms, math.ceil(1000 / self._rate_hz), require_turn=False, occupied=grid[1])
                 if command is not None:
                     vx, vy, wz = command
                     candidate = [vx, vy, 0., 0., 0., wz]
@@ -2960,8 +3132,9 @@ class NaviPlugin:
                                                                        corner_only=corner_only)
                                                         if passage.corridor_corner else
                                                         replace(passage, route=route, occupied=grid[1], capture_ms=capture)))
-                        return obs_ms, deadline, proof, candidate
-        if corner_only:
+                        return obs_ms, min(deadline, now_ms + selected_ms), proof, candidate
+        if corner_only or (passage is not None and passage.route.geometry.paired_front_grid
+                           and not check.geometry.paired_front_grid and passage.route.passage_exit is not None):
             return None
         for scale in (1., .75):
             candidate = [value * scale for value in values]
@@ -2969,7 +3142,7 @@ class NaviPlugin:
                 continue
             command = tuple(candidate[i] for i in (0, 1, 5))
             if policy_mod.camera_arc_clear(geometry, config, command, previous,
-                                           self._state.command_tail, (deadline - now_ms) / 1000):
+                                           self._state.command_tail, (deadline - now_ms) / 1000, occupied=grid[1]):
                 return obs_ms, deadline, proof, candidate
         return None
 
@@ -3001,8 +3174,11 @@ class NaviPlugin:
                 if accepted.route_points and accepted.motion_guard.pose is not None:
                     self._state.published_dwa_route = accepted
             committed = self._state.committed_route
+            trace = self._state.dwa_trace
             if (self._state.published_dwa_route is None and committed is not None
-                    and self._state.dwa_trace.get("wait_for_committed_route")):
+                    and ((committed.passage_exit is not None and trace.get("veto_reason") == "footprint_collision")
+                         or trace.get("retry_committed_passage")
+                         or trace.get("wait_for_committed_route"))):
                 self._state.published_dwa_route = committed
             if self._config.local_controller == "dwa" and self._wire_twist is not None:
                 # A preview or an expired candidate did not change the chassis
@@ -3191,7 +3367,7 @@ class NaviPlugin:
             forward_check = replace(forward_check, target_receipt_ms=objects_ms)
         selected_arc = camera_arc or (origin is not None and bool(origin.acceptance.route_points))
         if camera_arc and any(values):
-            prefix_deadline = planning_ms + admission_ms
+            prefix_deadline = planning_ms + min(admission_ms, self._state.dwa_admission_ms or admission_ms)
             if forward_check is not None and forward_check.target_capture_ms is not None:
                 prefix_deadline = min(prefix_deadline, forward_check.target_capture_ms + self._config.depth_age_limit_ms)
         # An expired candidate has no executable arc. The planner can try
@@ -3580,6 +3756,7 @@ class NaviPlugin:
         track = self._state.tracker.track
         if (origin.epoch != self._output_epoch or origin.state_id != id(self._state)
                 or origin.target != self._state.target or origin.action_id != self._acp_action_id
+                or origin.acceptance.motion_guard.belongs_to_previous_target(self._state)
                 or (origin.generation != (track.generation if track else None)
                     and not (track is None and (origin.acceptance.motion_guard.corner_only
                                                 or sent and self._continuing_dwa_output(origin))))
@@ -4221,7 +4398,11 @@ class NaviPlugin:
             active = self._scheduled_command
             decision = self._last_decision
             track = self._state.tracker.track
-            if (active is not None and self._config.local_controller == "dwa"
+            blocked_camera = self._camera_wire_blocked(active)
+            if blocked_camera and (message is None or not any(message["values"])):
+                self._dispatch_command()
+                return True
+            if (not blocked_camera and active is not None and self._config.local_controller == "dwa"
                     and self._state.target == "person" and decision is not None
                     and decision.status in (policy_mod.SEARCHING, policy_mod.ALIGNING, policy_mod.AVOIDING,
                                             policy_mod.BLIND, policy_mod.APPROACHING)
@@ -4229,8 +4410,8 @@ class NaviPlugin:
                          (track.front_required and track.front_fix is None))
                     and self._continue_without_target(active, now_ms)):
                 return True
-            finish_ms = None
-            if (message is not None and any(message["values"])
+            finish_ms = now_ms if blocked_camera else None
+            if (not blocked_camera and message is not None and any(message["values"])
                     and now_ms < message["stamp_ms"] + message["ttl_ms"]
                     and self._arc_in_progress(active, now_ms) and self._fixed_arc(active)):
                 # The next arc can wait for this one, while the actual wire
@@ -4319,8 +4500,16 @@ class NaviPlugin:
             origin = self._dwa_for_message(message)
             camera_arc = command_only and self._state.camera_arc_selected
             if finish_ms is not None:
-                if not (camera_arc or (origin is not None and origin.acceptance.route_points)):
-                    return True
+                if not (camera_arc or (origin is not None and (blocked_camera or origin.acceptance.route_points))):
+                    if not blocked_camera:
+                        return True
+                    # A forward direct successor gets a full stopping sweep on write.
+                    checked_twist = message["values"][0] > 0. or (command_only and
+                                    message["values"][5] and not any(message["values"][:5]))
+                    if not (checked_twist and self._config.local_controller == "dwa"
+                            and self._config.local_planning and self._config.local_geometry is not None):
+                        self._dispatch_command()
+                        return True
             else:
                 origin = self._claim_dwa_output(message, origin)
             if (finish_ms is None and origin is not None and previous is not None and previous.repeat_until is not None
@@ -4374,6 +4563,8 @@ class NaviPlugin:
             if finish_ms is not None:
                 if turn is None and leg is None and expires_ms > finish_ms:
                     active.successor = work
+                if blocked_camera:
+                    self._dispatch_command()
                 return True
             self._scheduled_command = work
             if turn is None:
@@ -4381,6 +4572,10 @@ class NaviPlugin:
                 # can repeat the checked prefix while the next search runs.
                 if (previous is not None and previous.repeat_until is not None and origin is not None
                         and (origin.acceptance.route_points or origin.acceptance.motion_guard.probe_region)):
+                    work.previous_route = previous
+                if (previous is not None and (previous.direct_inputs is not None or previous.search_prior is not None)
+                        and origin is None
+                        and not camera_arc and work.turn is None and work.leg is None):
                     work.previous_route = previous
                 try:
                     self._dispatch_command()
@@ -4635,8 +4830,9 @@ class NaviPlugin:
             odom = latest[2] or {}
             retries += 1
         reason = diagnostics.get("reason")
+        blocked_arc = reason in ("footprint_collision", "remembered_obstacle")
         if (not fixed_arc and (fresh_feedback or target_refresh) and (checked is None or not checked[2])
-                and reason in ("target_range_unavailable", "target_standoff")):
+                and (blocked_arc or reason in ("target_range_unavailable", "target_standoff"))):
             now_ms = int(time.time() * 1000)
             if now_ms < cutoff and time.monotonic() < cutoff_at:
                 if (reason == "target_range_unavailable"
@@ -4648,14 +4844,15 @@ class NaviPlugin:
                 # Check the actual packet's complete stop without renewing it.
                 outgoing = self._recheck_dwa_motion(
                     check, work.message["values"], max_age, now_ms, snapshot, renew=False,
-                    diagnostics=diagnostics, scan=copy(self._state.active_scan),
+                    diagnostics={} if blocked_arc else diagnostics, scan=copy(self._state.active_scan),
                     packet_deadline_ms=work.message["stamp_ms"] + work.message["ttl_ms"], check_outgoing=True)
                 latest = self._observation_snapshot(with_capture_timing=True)
                 if (outgoing is not None and outgoing[2] and latest[3] == snapshot[3]
                         and _motion_inputs(*latest[:3]) == revision
                         and time.monotonic() < cutoff_at):
                     return
-                checked = None if outgoing is not None and outgoing[2] else outgoing
+                if not blocked_arc:
+                    checked = None if outgoing is not None and outgoing[2] else outgoing
         with self._output_lock:
             if (self._scheduled_command is not work or work.dwa_origin is not origin
                     or not self._continuing_dwa_output(origin)):
@@ -4796,6 +4993,48 @@ class NaviPlugin:
                 self._veto_dwa(origin, "stale_observation")
             return False
 
+    def _camera_wire_blocked(self, work):
+        """Check new camera evidence against the original packet's remaining physical hold."""
+        if (work is None or work.camera_arc_end_ms is None or not work.sent
+                or not self._wire_moving or self._wire_twist is None or work.forward_check is None):
+            return False
+        # A new observation can invalidate the outgoing arc even when planning
+        # found no successor. Never renew the driver's watchdog while checking it.
+        with self._obs_lock:
+            _, depth, _, _ = self._observation_snapshot(with_capture_timing=True)
+            if depth is None or depth.get("capture_invalid") or depth.get("map") is None:
+                return False
+            check = work.forward_check
+            revision = _motion_inputs(None, depth, None)[0]
+            if check.input_revision is not None and revision == check.input_revision[0]:
+                return False
+            if work.camera_sweep is not None and work.camera_sweep[0] == revision:
+                return work.camera_sweep[1]
+            now_ms = int(time.time() * 1000)
+            stamp, geometry = depth_mod.observation_ms(depth), check.geometry_for(depth)
+            if geometry is None and check.geometry.paired_front_grid and stamp <= now_ms < stamp + self._config.depth_age_limit_ms:
+                return True
+            if geometry is None or not stamp <= now_ms < stamp + self._config.depth_age_limit_ms:
+                return False
+            grid = local_path.project_observation(depth, geometry, require_valid_depth=True, check_free_space=False)
+            if grid is None:
+                return False
+            prior, wire, tail = check.previous_twist, self._wire_twist, self._state.command_tail
+            rates = self._registration_rates(stamp, now_ms, None)
+            view = policy_mod.dwa_registration(None, None, stamp, now_ms, geometry, rates)
+            projected = self._unmeasured_sweep_grid(depth, geometry, grid, view, rates, (now_ms - stamp) / 1000)
+            if projected is None:
+                return True
+            geometry, occupied, _ = projected
+            left = (work.camera_arc_end_ms - now_ms) / 1000
+            hold = max(0., left + (self._config.watchdog_ms + 50) / 1000)
+            blocked = not policy_mod.camera_arc_clear(
+                geometry, self._config, wire, prior, tail, max(0., left),
+                occupied=occupied, remaining_hold_s=hold,
+                initial_rates=self._registration_rates(now_ms, now_ms, None))
+            work.camera_sweep = revision, blocked
+            return blocked
+
     def _prepare_camera_arc(self, work, now_ms):
         snapshot = self._observation_snapshot(with_capture_timing=True)
         depth = snapshot[1]
@@ -4828,25 +5067,55 @@ class NaviPlugin:
                 command_only=True, camera_arc_end_ms=deadline, diagnostic=work.diagnostic)
             return True
 
+    def _recheck_camera_successor(self, active, work, now_ms, remaining):
+        # The queued arc lost its depth proof before dispatch. A newer target
+        # belongs to planning; only its original, still-live receipt can be reused.
+        check, prior = work.forward_check, active.forward_check
+        if (check is None or prior is None or check.direct_association is None or prior.direct_association is None
+                or check.direct_association[0].generation != prior.direct_association[0].generation):
+            return
+        snapshot = self._observation_snapshot(with_capture_timing=True)
+        revision = _motion_inputs(*snapshot[:3])
+        if (snapshot[1] is None or snapshot[1]["frame_id"] <= check.frame_id
+                or check.input_revision is None or check.input_revision[0] == revision[0]
+                or check.input_revision[1:] != revision[1:] or check.target_receipt_ms != snapshot[3]):
+            return
+        age = (self._descriptor.get("rate") or {}).get("max_obs_age_ms") or self._config.max_obs_age_ms
+        candidate = self._plan_camera_successor(prior, work.message["values"], age, now_ms,
+                                                 snapshot=snapshot)
+        if candidate is None:
+            return
+        obs_ms, cutoff, proof, values = candidate
+        cutoff = min(cutoff, now_ms + remaining, work.camera_arc_end_ms)
+        work.message = dict(work.message, stamp_ms=now_ms, obs_stamp_ms=obs_ms, ttl_ms=cutoff - now_ms, values=values)
+        work.forward_check = proof
+        work.camera_successor_frame = proof.frame_id
+        work.expires_at -= (work.expires_ms - cutoff) / 1000
+        work.expires_ms = work.camera_arc_end_ms = cutoff
+
     def _dispatch_command(self):
         camera_to_prepare = None
         with self._output_lock:
             active = self._scheduled_command
             now_ms = int(time.time() * 1000)
             executing = self._arc_in_progress(active, now_ms)
-            if (active is not None and active.camera_arc_end_ms is not None and active.sent
+            blocked_camera = self._camera_wire_blocked(active)
+            if (not blocked_camera and active is not None and active.camera_arc_end_ms is not None and active.sent
                     and active.successor is None and active.forward_check is not None
                     and self._running and self._publisher is not None and not self._output_blocked and not self._paused
                     and self._wire_moving and now_ms < active.expires_ms and time.monotonic() < active.expires_at
                     and active.camera_arc_end_ms - now_ms <= 1000 / self._rate_hz):
                 camera_to_prepare = active
-            elif not executing and active is not None and active.successor is not None:
+            elif (blocked_camera or not executing) and active is not None and active.successor is not None:
                 work, active.successor = active.successor, None
                 remaining = min(work.expires_ms - now_ms, round((work.expires_at - time.monotonic()) * 1000))
                 if (remaining > 0 and not self._output_blocked and not self._paused
                         and self._running and self._publisher is not None
                         and (work.dwa_origin is None or self._dwa_publish_rejection(
                             work.message, work.dwa_origin, now_ms) is None)):
+                    if blocked_camera and work.camera_arc_end_ms is not None:
+                        self._recheck_camera_successor(active, work, now_ms, remaining)
+                        remaining = min(remaining, work.expires_ms - now_ms)
                     self._scheduled_command = work
                     work.previous_route = active
                     published = self._published
@@ -4858,6 +5127,11 @@ class NaviPlugin:
                         return
                     if self._scheduled_command is work:
                         self._scheduled_command = active
+            if blocked_camera:
+                if self._scheduled_command is None or self._scheduled_command.stop_reason is None:
+                    self._cancel_scheduled_motion(stop=(now_ms, "相机弧：新深度阻挡当前运动", True),
+                                                  dwa_reason="footprint_collision")
+                return
             if (active is not None and active.dwa_origin is None and active.expiry_stop_reason == "target_missing"
                     and self._last_decision is not None and self._last_decision.target_pending
                     and self._continue_without_target(active, now_ms)):
@@ -4908,6 +5182,11 @@ class NaviPlugin:
             if self._output_blocked or self._paused:
                 return
             remaining_ms = min(work.expires_ms - now_ms, round((work.expires_at - time.monotonic()) * 1000))
+            if (work.sent and work.search_prior is not None and remaining_ms > 0
+                    and not self._search_packet_clear(work, self._observation_snapshot(with_capture_timing=True), now_ms)):
+                self._cancel_scheduled_motion(stop=(now_ms, "局部规划：搜索转向扫掠触发停车", True),
+                                              dwa_reason="footprint_collision")
+                return
             if work.command_only and work.turn is None and work.leg is None:
                 if remaining_ms <= 0 or now_ms < work.message["stamp_ms"]:
                     self._scheduled_command = None
@@ -5004,6 +5283,10 @@ class NaviPlugin:
                 if checked is not None and checked[0] <= now_ms < checked[1]:
                     obs_ms, deadline, clear, newer = checked
                     if not clear:
+                        with self._obs_lock:
+                            if self._retain_direct_packet(
+                                    work, self._observation_snapshot(with_capture_timing=True), now_ms):
+                                return
                         stop = ("局部规划：续发前扫掠复检发现障碍", True)
                         recheck_diagnostics.setdefault("reason", "footprint_collision")
                     elif min(now_ms + self._ttl_ms, deadline) > now_ms + remaining_ms:
@@ -5277,14 +5560,35 @@ class NaviPlugin:
                 self._scheduled_command = None
             if work is None or work.stop_reason is None:
                 return False
+        work = self._scheduled_command
+        direct = (origin is None and prediction is None and message["values"][0] > 0.
+                  and self._config.local_controller == "dwa" and self._config.local_planning
+                  and self._config.local_geometry is not None
+                  and (work is None or work.turn is None and work.leg is None and work.camera_arc_end_ms is None)
+                  and (work is not None or not self._state.camera_arc_selected))
+        camera_write = any(message["values"]) and work is not None and work.camera_arc_end_ms is not None
+        search_write = (origin is None and prediction is None and work is not None and work.command_only
+                        and work.turn is None and work.leg is None and work.camera_arc_end_ms is None
+                        and message["values"][5] and not any(message["values"][:5])
+                        and self._config.local_controller == "dwa" and self._config.local_planning
+                        and self._config.local_geometry is not None)
+        sweep_wire = direct or camera_write or search_write
+        if sweep_wire:
+            staged = self._staged_forward_check
+            check = (work.forward_check if work is not None else
+                     staged[1] if staged is not None and staged[0] == message["seq"] else None)
         if self._command_timer is None:
             # Direct plans and their timer-dispatched stop retries share this
             # sequence. Resolve plan-sequence-specific proof before renumbering.
             message = dict(message, seq=self._next_wire_seq(message["seq"]))
+        if sweep_wire:
+            snapshot = self._observation_snapshot(with_capture_timing=True)
+            revision = _motion_inputs(*snapshot[:3])
+            swept = self._direct_sweep(message, check, snapshot, int(time.time() * 1000))
         payload = String()
-        payload.data = json.dumps(message, ensure_ascii=False)
+        if not sweep_wire:
+            payload.data = json.dumps(message, ensure_ascii=False)
         write_ms, write_tick = int(time.time() * 1000), time.monotonic()
-        work = self._scheduled_command
         moving = any(message["values"])
         if origin is not None and moving and origin.acceptance.route_points and not (
                 message["stamp_ms"] <= write_ms < message["stamp_ms"] + message["ttl_ms"]):
@@ -5303,17 +5607,14 @@ class NaviPlugin:
             if (write_ms >= write_before or write_tick >= write_before_at or not message["stamp_ms"] <= write_ms
                     < message["stamp_ms"] + message["ttl_ms"]):
                 return self._wire_moving
-        camera_write = moving and work is not None and work.camera_arc_end_ms is not None
         try:
-            with self._obs_lock if camera_write or prediction is not None else nullcontext():
-                if prediction is not None and not self._prediction_inputs_current(prediction):
-                    return self._wire_moving
+            with self._obs_lock if sweep_wire or prediction is not None else nullcontext():
                 if camera_write:
                     check = work.forward_check
-                    snapshot = self._observation_snapshot(with_capture_timing=True)
+                    current = self._observation_snapshot(with_capture_timing=True)
                     if (check is None or self._wire_twist not in (None, check.previous_twist)
-                            or snapshot[3] != check.target_receipt_ms
-                            or _motion_inputs(*snapshot[:3]) != check.input_revision):
+                            or current[3] != check.target_receipt_ms
+                            or _motion_inputs(*current[:3]) != check.input_revision):
                         if diagnostic is not None:
                             self._dwa_event(diagnostic, "veto", "stale_observation")
                         return self._wire_moving
@@ -5323,6 +5624,42 @@ class NaviPlugin:
                         if diagnostic is not None:
                             self._dwa_event(diagnostic, "veto", "publish_expired")
                         return self._wire_moving
+                if sweep_wire:
+                    latest = self._observation_snapshot(with_capture_timing=True)
+                    speed_keys = ("received_ms", "component_speed_ms", "received_speed_ms")
+                    if (_motion_inputs(*latest[:3]) != revision or any(
+                            (latest[2] or {}).get(key) != (snapshot[2] or {}).get(key) for key in speed_keys)):
+                        swept = self._direct_sweep(message, check, latest, int(time.time() * 1000))
+                    write_ms, write_tick = int(time.time() * 1000), time.monotonic()
+                    if swept is None:
+                        prior = work if work is None or work.sent else work.previous_route
+                        if (camera_write and prior is not None and prior.sent and prior.camera_arc_end_ms is not None
+                                and not self._camera_wire_blocked(prior) and prior.expires_ms > write_ms):
+                            self._scheduled_command = prior
+                            return self._wire_moving
+                        if (search_write and prior is not None and prior.search_prior is not None and prior.sent
+                                and prior.message["values"][5] * message["values"][5] > 0.
+                                and write_ms < prior.expires_ms and write_tick < prior.expires_at
+                                and self._search_packet_clear(prior, latest, write_ms)):
+                            self._scheduled_command = prior
+                            return self._wire_moving
+                        if self._retain_direct_packet(prior, latest, write_ms):
+                            return self._wire_moving
+                        self._scheduled_command = None
+                        if not self._wire_moving:
+                            return False
+                        moving, stop_reason = False, "footprint_collision"
+                        message = dict(message, values=[0.] * ACTION_DIM, stamp_ms=write_ms,
+                                       obs_stamp_ms=write_ms, ttl_ms=self._ttl_ms)
+                    else:
+                        message, freshness = swept
+                    payload.data = json.dumps(message, ensure_ascii=False)
+                    write_ms, write_tick = int(time.time() * 1000), time.monotonic()
+                    if moving and (write_ms >= min(message["stamp_ms"] + message["ttl_ms"], freshness)
+                                   or work is not None and write_tick >= work.expires_at):
+                        return self._wire_moving
+                if prediction is not None and not self._prediction_inputs_current(prediction):
+                    return self._wire_moving
                 self._publisher.publish(payload)
         except Exception:
             if origin is not None:
@@ -5343,11 +5680,27 @@ class NaviPlugin:
             self._command_window = (write_tick, write_tick + min(remaining, self._config.watchdog_ms) / 1000)
         work = self._scheduled_command
         if moving and work is not None and work.camera_arc_end_ms is not None:
+            work.message = message
+            work.camera_arc_end_ms = message["stamp_ms"] + message["ttl_ms"]
             watchdog = (self._descriptor.get("rate") or {}).get("watchdog_ms")
             if watchdog == self._config.watchdog_ms:
                 work.expires_ms = write_ms + watchdog
                 work.expires_at = write_tick + watchdog / 1000
                 self._command_window = (write_tick, work.expires_at)
+        if (direct or search_write) and moving:
+            remaining = message["stamp_ms"] + message["ttl_ms"] - write_ms
+            self._command_window = write_tick, write_tick + min(remaining, self._config.watchdog_ms) / 1000
+            if work is not None:
+                if direct:
+                    track = self._state.tracker.track
+                    work.direct_inputs = (_motion_inputs(*latest[:3]), self._dwa_constraints(),
+                                          track.generation if track else None, self._command_window)
+                if search_write:
+                    work.search_prior = self._wire_twist or (0., 0., 0.)
+                    work.camera_sweep = _motion_inputs(None, latest[1], None)[0], True
+                work.message = (message if search_write else dict(work.message, values=message["values"]))
+                work.expires_ms = min(work.expires_ms, write_ms + remaining)
+                work.expires_at = min(work.expires_at, write_tick + remaining / 1000)
         if moving and prediction is not None:
             remaining = message["stamp_ms"] + message["ttl_ms"] - write_ms
             watchdog = (self._descriptor.get("rate") or {}).get("watchdog_ms")
@@ -5397,6 +5750,13 @@ class NaviPlugin:
                 work.expires_at = min(work.expires_at, write_tick + (work.expires_ms - write_ms) / 1000)
         self._wire_moving = moving
         self._wire_twist = tuple(message["values"][i] for i in (0, 1, 5))
+        if self._config.local_controller == "dwa" and self._config.local_planning:
+            while self._wire_history and self._wire_history[0][2] < write_ms - self._config.depth_age_limit_ms:
+                self._wire_history.popleft()
+            if moving:
+                hold_end = message["stamp_ms"] + message["ttl_ms"] + self._config.watchdog_ms + 50
+                brake_s = max(abs(v) / limit for v, limit in zip(self._wire_twist, self._config.motion_braking))
+                self._wire_history.append((write_ms, hold_end, hold_end + math.ceil(1000 * brake_s), self._wire_twist))
         self._wire_dwa_origin = origin if moving else None
         self._wire_diagnostic = diagnostic if moving else None
         if moving:

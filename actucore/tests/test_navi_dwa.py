@@ -47,6 +47,19 @@ def _run(route, *, grid=None, measured=(.1, 0., 0.), previous=(.1, 0., 0.), late
     return dwa.select(**options)
 
 
+def test_door_pursuit_uses_its_predicted_overshoot_to_size_the_next_speed():
+    route = ((0., 0.), (.5, 0.))
+    options = dict(measured=(.3, 0., 0.), previous=(.3, 0., 0.), latency_s=.3,
+                   target=None, follow_published=True)
+    ordinary = _run(route, **options)
+    doorway = _run(route, passage=True, **options)
+    assert ordinary.command[0] == .25
+    assert .3 < doorway.command[0] < .375
+    assert doorway.check.accepted and doorway.trace.stopped
+    assert doorway.trace.body_travel_m + doorway.trace.delay_travel_error <= .5
+    assert _run(route, passage=True, grid=_grid(obstacles=[(.35, 0.)]), **options) is None
+
+
 def test_non_lateral_never_issues_vy():
     choice = _run(((0.,0.),(.2,.2),(.6,.4)), lateral=False)
     assert choice is not None
@@ -1029,3 +1042,179 @@ def test_compact_detour_exit_follows_the_tangent_toward_the_target():
     exit_leg = [(forward, right) for forward, right in route.topology if forward >= 2.5]
     assert len(exit_leg) >= 4
     assert all(abs(abs(right) - (goal-forward)*slope) <= .1 for forward, right in exit_leg)
+
+
+def test_camera_only_route_rejects_a_cell_in_its_braking_sweep():
+    geometry = _geometry()
+    route = local_path.Detour(None, ((0., 0.), (1.8, 0.)), geometry)
+    config = policy.Config(local_geometry=geometry, half_width_m=.26)
+    args = (route, config, (2., 0.), .30, (.30, 0., 0.), (.30, 0., 0.), .20)
+    assert policy.camera_route_command(*args, require_turn=False, occupied=_grid()[1]) is not None
+    obstacle = _grid(obstacles=[(.35, 0.)])[1]
+    assert policy.camera_route_command(*args, require_turn=False, occupied=obstacle) is None
+
+
+def test_slowdown_keeps_pursuit_point_on_the_same_bend():
+    route = ((0., 0.), (.3, -.09), (.65, .1), (1.8, .25))
+    params = dict(follow_published=True, horizon=2.25, previous=(.3, 0., 0.), measured=(.3, 0., 0.))
+    normal = _run(route, x_limit=(0., .30), **params)
+    limited = _run(route, x_limit=(0., .135), pursuit_speed=.30, **params)
+    assert normal is not None and limited is not None
+    assert normal.command[2] < 0. and limited.command[2] < 0.
+    assert limited.command[0] == pytest.approx(.135)
+
+
+def test_floor_limited_pursuit_can_finish_a_small_correction_while_braking():
+    route = ((0., 0.), (1., .05))
+    args = dict(body_origin=(0., 0.), lateral=False, lookahead_m=.675, yaw_floor=.80)
+    starting, _ = dwa.track_route(route, .30, 2.25, (-.8, .8), **args)
+    stopping_yaw = -.465 ** 2 / (2. * 1.55)
+    coasting, _ = dwa.track_route(route, .30, 2.25, (-.8, .8), stopping_yaw=stopping_yaw, **args)
+    assert starting == pytest.approx((.30, 0., -.80))
+    assert coasting == pytest.approx((.30, 0., 0.))
+
+@pytest.mark.parametrize("obstacle_m,can_advance", [(.40, False), (.60, True)])
+def test_pursuit_budgets_a_slower_braking_arc_from_the_first_blocked_cell(obstacle_m, can_advance):
+    grid = _grid(obstacles=[(obstacle_m, 0.)])
+    choice = _run(((0., 0.), (2., 0.)), grid=grid, occupied=local_path.occupied_squares(grid[1]),
+                  previous=(.1, 0., 0.), measured=(.1, 0., 0.), horizon=1.2, follow_published=True)
+    if can_advance:
+        assert choice is not None and choice.check.accepted and choice.trace.stopped
+        assert 0. < choice.command[0] < .25
+    else:
+        assert choice is None
+
+
+@pytest.mark.parametrize("offset", [-.25, .25])
+def test_camera_opening_uses_the_plane_and_jambs_in_the_same_front_grid(monkeypatch, offset):
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = local_path.camera_square(HorizontalIntrinsics(160, 85., 80.), (120, 85., 60.),
+                                      .25, half_length=.3, at_front=True)
+    config = policy.Config(local_geometry=camera, half_width_m=.25, vx_max=.3)
+    state = policy.State(target="person")
+    state.dwa_admission_ms = 100
+    state.active_scan.command_only = True
+    state.active_scan.current_frame = 1000
+    monkeypatch.setattr(state.active_scan, "matches_route_view", lambda _: True)
+    raw = _grid(obstacles=[(2., -.1), (2., .1)])
+    paired = _grid(obstacles=[(1., offset - .4), (1., offset + .4)])
+    monkeypatch.setattr(state.active_scan, "observed_grid", lambda: raw)
+    monkeypatch.setattr(local_path, "project_observation", lambda *_args, **_kwargs: paired)
+    monkeypatch.setattr(local_path, "clearance_route", lambda *_args, **_kwargs: None)
+    depth = dict(map=np.full((120, 160), 4.), frame_id=1000, capture_ms=1000, control_ms=1000)
+
+    def plan():
+        return policy._camera_detour(depth, config, state, camera, .3, 3., 0., ahead=2.)
+
+    assert plan() is None
+    head_yaw = .08
+    c, s = math.cos(head_yaw), math.sin(head_yaw)
+    mount = camera.base_from_optical.copy()
+    mount[:2] = np.array([[c, -s], [s, c]]) @ mount[:2]
+    mount[0, 3] = .08
+    depth["body_from_optical"] = mount
+    result = plan()
+    assert result is not None and result[0] > 0. and result[2] * offset < 0.
+    route = state.view_detour
+    assert route.geometry.paired_front_grid
+    assert (route.passage_exit[0][1] + route.passage_exit[1][1]) / 2 == pytest.approx(offset)
+    assert route.geometry.base_from_optical[0, 3] == pytest.approx(-.22)
+
+    # A single post no longer measures an opening. Ordinary avoidance keeps its original grid.
+    paired[1][:] = _grid(obstacles=[(1., offset - .4)])[1]
+    assert plan() is None
+
+
+
+def test_paired_door_arc_retries_its_curvature_with_a_real_shorter_admission():
+    from dataclasses import replace
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = local_path.camera_square(HorizontalIntrinsics(160, 85., 80.), (120, 85., 60.),
+                                      .30, at_front=True)
+    geometry = replace(camera, paired_front_grid=True)
+    route = local_path.Detour(None, ((0., 0.), (1.65, -.10), (2.55, -.10)), geometry,
+                              passage_exit=((2.55, -.50), (2.55, .30)))
+    config = policy.Config(local_geometry=camera, half_width_m=.30, vx_max=.50, use_lateral=False,
+                           motion_acceleration=(.3, .5, 1.), motion_braking=(.3, .45, 1.),
+                           watchdog_ms=500, wz_max=1.)
+    previous = (.5, 0., .064)
+    args = (route, config, (2.55, -.69), .2658, previous, previous)
+    grid = _grid(obstacles=[(.85, -.40), (.90, -.40)])[1]
+    assert policy.camera_route_command(*args, .4, require_turn=False, occupied=grid) is None
+    command, admitted = policy.camera_route_packet(*args, 400, 100, require_turn=False, occupied=grid)
+    assert command is not None and command[0] > 0 and command[2] > 0
+    assert admitted == 100
+    assert policy.camera_arc_clear(geometry, config, command, previous, previous,
+                                   admitted / 1000, occupied=grid)
+    assert not policy.camera_arc_clear(geometry, config, command, previous, previous, .4, occupied=grid)
+    grid[:] = False
+    command, admitted = policy.camera_route_packet(*args, 400, 100, require_turn=False, occupied=grid)
+    assert command is not None and admitted == 400
+
+
+@pytest.mark.parametrize("direction", [-1., 1.])
+def test_axial_registration_covers_each_shift_and_turn_about_the_front_grid(direction):
+    geometry = local_path.Geometry(None, None, np.eye(4), 0., .60, None)
+    points = [(1.10, -.40), (.55, .35), (1.70, .15)]
+    grid = _grid(obstacles=points)[1]
+    rates = ((-.10, 0., -.12), (.50, 0., .12))
+    view = policy.dwa_registration(None, None, 1000, 1200, geometry, rates)
+    grown = view.axial_squares(grid, rates, .2)
+    assert grown is not None
+    half = local_path.RESOLUTION / 2
+    for speed in (-.10, 0., .30, .50):
+        for elapsed in np.linspace(0., .2, 11):
+            yaw = direction * .12 * elapsed
+            c, s = math.cos(yaw), math.sin(yaw)
+            rotation = np.array(((c, -s), (s, c)))
+            # Integrate the actual constant-twist chassis arc and transform each
+            # original cell corner into the new front-edge coordinates.
+            travel = np.array((speed * s, speed * (1 - c))) / (direction * .12)
+            for f, lateral in points:
+                for dx, dy in ((-half, -half), (-half, half), (half, -half), (half, half), (0., 0.)):
+                    actual = (np.array((f + dx + .30, lateral + dy)) - travel) @ rotation - (.30, 0.)
+                    gap = np.linalg.norm(np.maximum(abs(grown.centers - actual) - half, 0.), axis=1)
+                    assert np.any(gap <= grown.alignment_error + 1e-10)
+
+    # Grid-axis tiling only applies to raw cells with known orientation,
+    # bounded heading change, and an exclusively longitudinal rate history.
+    assert view.axial_squares(grid, ((.50, .03, 0.),), .20) is None
+    assert view.axial_squares(local_path.ObstacleSquares(np.array(points), .30), rates, .20) is None
+
+
+@pytest.mark.parametrize("change", ["clear", "blocked", "wrong_person", "lost_person", "unpaired_source", "expired", "same_frame"])
+def test_unregistered_opening_requires_a_new_clear_frame_and_matching_measured_opening(monkeypatch, change):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    camera = local_path.camera_square(HorizontalIntrinsics(160, 85., 80.), (120, 85., 60.),
+                                      .25, half_length=.3, at_front=True)
+    config = policy.Config(local_geometry=camera, half_width_m=.25, vx_max=.3)
+    state = policy.State(target="person")
+    state.commanded = (.2, 0., -.07)
+    state.camera_period_ms, state.dwa_admission_ms = 100, 400
+    state.active_scan.command_only = True
+    state.active_scan.current_frame = 1200
+    monkeypatch.setattr(state.active_scan, "matches_route_view", lambda _: True)
+    obstacles = [(0., 0.)] if change == "blocked" else []
+    raw = _grid(obstacles=obstacles)
+    monkeypatch.setattr(state.active_scan, "observed_grid", lambda: raw)
+    state.tracker.track = SimpleNamespace(generation=2 if change == "wrong_person" else 1,
+                                          observed=change != "lost_person")
+    previous = replace(camera, paired_front_grid=change != "unpaired_source")
+    route = local_path.Detour(None, ((0., 0.), (1., 0.)), previous, passage_exit=((1., -.4), (1., .4)))
+    old = policy.CameraPassage(route, _grid(obstacles=[(.7, -.4), (.7, .4)])[1], 1000, 1)
+    state.published_camera_passage = old
+    stamp = {"expired": 1301, "same_frame": 1000}.get(change, 1200)
+    depth = dict(map=np.full((120, 160), 4.), frame_id=stamp, capture_ms=stamp, control_ms=stamp)
+    result = policy._camera_detour(depth, config, state, camera, .3, 3., 0.)
+    if change == "clear":
+        assert result[:3] == state.commanded
+        assert state.dwa_admission_ms == 100
+        assert state.view_detour.geometry is camera and state.view_detour.passage_exit is None
+        assert state.published_camera_passage is old
+    else:
+        assert result is None

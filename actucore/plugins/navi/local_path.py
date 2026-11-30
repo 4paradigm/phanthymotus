@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from struct import pack
 from threading import Lock
@@ -518,6 +518,17 @@ def camera_square(horizontal, vertical, half_width, *, half_length=None, at_fron
     return Geometry(horizontal, vertical, axes, front, rear, None)
 
 
+def measured_front_geometry(geometry, depth):
+    """Place this exposure's measured optical transform at the chassis front edge."""
+    mount = depth.get("body_from_optical")
+    if geometry.front != 0. or mount is None:
+        return None
+    transform = mount.copy()
+    transform[0, 3] -= geometry.half_length
+    return replace(geometry, base_from_optical=transform, paired_front_grid=True,
+                   free_space_validated=depth.get("mount_accuracy_validated") is True)
+
+
 def body_square(geometry, vendor):
     """A yaw sweep needs a declared transform about the odometry body origin."""
     if geometry is None or not isinstance(vendor, dict):
@@ -707,7 +718,13 @@ def front_corner_sweep_grid(frame, geometry, half_width, occupied, *, guard_blin
     if guard_blind_sides:
         reach = math.hypot(geometry.half_length, half_width) + RESOLUTION
         near_front = (FORWARD >= 0.) & (FORWARD**2 + RIGHT**2 <= reach**2)
-        if (occupied & near_front).any():
+        # Only a measured close face at the image edge can occlude the corner.
+        # Allow half a cell along each axis when locating it on the limiting ray.
+        f, r = FORWARD[occupied & near_front], RIGHT[occupied & near_front]
+        left_slope, right_slope = -cx / fx, (width - 1 - cx) / fx
+        near_left = (r <= f * left_slope + RESOLUTION / 2 * (1 - left_slope)).any()
+        near_right = (r >= f * right_slope - RESOLUTION / 2 * (1 + right_slope)).any()
+        if near_left or near_right:
             # A close face can move across the edge of the image during a
             # turn. The opposite side is already blind. Limit expansion of
             # the current chassis corridor until the near front reopens.
@@ -967,7 +984,16 @@ class ObstacleSquares:
 
     centers: np.ndarray
     yaw: float
-    alignment_error: float = 0.
+    alignment_error: float | np.ndarray = 0.
+
+    @property
+    def error_key(self):
+        error = self.alignment_error
+        return error.tobytes() if isinstance(error, np.ndarray) else error
+
+    def subset(self, mask):
+        error = self.alignment_error
+        return ObstacleSquares(self.centers[mask], self.yaw, error[mask] if isinstance(error, np.ndarray) else error)
 
 
 @dataclass(frozen=True)
@@ -996,9 +1022,34 @@ class GridTransform:
         cells = occupied_squares(cells)
         if cells is None or not cells.centers.size:
             return None
-        radius = np.linalg.norm(cells.centers, axis=1).max() + RESOLUTION / math.sqrt(2)
+        # Rotation displaces each square by its own radius, including the outer corner.
+        radius = np.linalg.norm(cells.centers, axis=1) + RESOLUTION / math.sqrt(2) if self.turn_error else 0.
         return ObstacleSquares(self.points(cells.centers), cells.yaw + self.yaw,
                                cells.alignment_error + self.error(radius))
+
+    def axial_squares(self, occupied, rates, elapsed_s):
+        """Bound an unmeasured translation in a known chassis frame through this exposure."""
+        if (not rates or elapsed_s <= 0. or self.yaw or self.forward or self.right
+                or any(vy for _, vy, _ in rates) or self.turn_error >= math.pi / 2):
+            return None
+        forward = max(0., *(vx for vx, _, _ in rates)) * elapsed_s
+        reverse = max(0., *(-vx for vx, _, _ in rates)) * elapsed_s
+        travel = max(forward, reverse)
+        across = travel * math.sin(self.turn_error)
+        if not travel or across >= RESOLUTION / 2:
+            return None
+        cells = occupied_squares(occupied)
+        if cells is None or cells.yaw or not len(cells.centers):
+            return None
+        # A stationary obstacle shifts backward as the chassis moves forward. Neighbouring
+        # equal squares overlap on their longitudinal axis and cover every intermediate shift.
+        count = math.ceil((forward + reverse) / RESOLUTION) + 1
+        offsets = np.linspace(-forward, reverse, count)
+        centers = np.tile(cells.centers, (count, 1))
+        centers[:, 0] += np.repeat(offsets, len(cells.centers))
+        radius = np.linalg.norm(cells.centers, axis=1) + RESOLUTION / math.sqrt(2)
+        error = cells.alignment_error + max(0., self.shift_error - travel) + across + radius * min(2., self.turn_error)
+        return ObstacleSquares(centers, cells.yaw, np.tile(error, count))
 
 
 
@@ -1037,7 +1088,8 @@ def rectangle_clearance(poses, squares, front, rear, width, *, padding=0., cell_
     """
     if not len(poses) or squares is None or not squares.centers.size:
         return math.inf, None
-    padding = np.broadcast_to(padding, (len(poses),)) + squares.alignment_error
+    padding = np.broadcast_to(padding, (len(poses),))
+    cell_error = np.broadcast_to(squares.alignment_error, (len(squares.centers),))
     f, r, yaw = np.asarray(poses).T
     length, shift = (front + rear) / 2, (front - rear) / 2
     f, r = f + shift * np.cos(yaw), r + shift * np.sin(yaw)
@@ -1054,12 +1106,12 @@ def rectangle_clearance(poses, squares, front, rear, width, *, padding=0., cell_
         dx, dy = ox - x[0], oy - y[0]
         u = np.maximum(abs(c[0]*dx + s[0]*dy) - length, 0.)
         v = np.maximum(abs(-s[0]*dx + c[0]*dy) - width, 0.)
-        cutoff = max(float(np.hypot(u, v).min()) - padding[0], 0.) + padding.max() + 1e-10
+        cutoff = max(float((np.hypot(u, v) - cell_error).min()) - padding[0], 0.) + padding.max() + cell_error + 1e-10
         ex, ey = length*abs(c) + width*abs(s) + half, length*abs(s) + width*abs(c) + half
         gap_x = np.maximum(0., np.maximum((x-ex).min() - ox, ox - (x+ex).max()))
         gap_y = np.maximum(0., np.maximum((y-ey).min() - oy, oy - (y+ey).max()))
         near = gap_x*gap_x + gap_y*gap_y <= cutoff*cutoff
-        ox, oy = ox[near], oy[near]
+        ox, oy, cell_error = ox[near], oy[near], cell_error[near]
     minimum = math.inf
     batch = max(1, 32768 // len(ox))
     start, end = 0, 1
@@ -1086,7 +1138,7 @@ def rectangle_clearance(poses, squares, front, rear, width, *, padding=0., cell_
                 py = np.maximum(abs(dy - i * length * b - j * width * a) - half, 0.)
                 distance2 = np.minimum(distance2, np.minimum(du*du + dv*dv, px*px + py*py))
             distance = np.sqrt(np.where(overlap, 0., distance2))
-        nearest = distance.min(axis=1) - padding[start:end]
+        nearest = (distance - (padding[start:end, None] + cell_error)).min(axis=1)
         hits = np.flatnonzero(nearest <= 1e-10)
         if hits.size:
             return 0., start + int(hits[0])
@@ -1121,13 +1173,14 @@ class PreparedObstacleLayers:
         self.grid_f, self.grid_r = sx, sy
         self.ox = self.cos_yaws[ids] * sx + self.sin_yaws[ids] * sy
         self.oy = -self.sin_yaws[ids] * sx + self.cos_yaws[ids] * sy
-        self.error = np.asarray([square.alignment_error for square, _ in self.layers])
+        self.error = np.concatenate([np.broadcast_to(square.alignment_error, (len(square.centers),))
+                                     for square, _ in self.layers])
         self.native_shapes = (np.isfinite(self.error).all() and np.isfinite(sx).all() and np.isfinite(sy).all()
                               and all(square.centers.dtype == np.float64 for square, _ in self.layers))
 
     def axis_clearance(self, f, r, extent_f, extent_r, first_hit):
         """Prove separation using grid-axis bounds, including each source's cell size and registration."""
-        cell = ((abs(self.cos_yaws) + abs(self.sin_yaws)) * (RESOLUTION / 2) + self.error)[self.layer_index]
+        cell = (abs(self.cos_yaws) + abs(self.sin_yaws))[self.layer_index] * (RESOLUTION / 2) + self.error
         df = abs(f[first_hit] - self.grid_f) - extent_f[first_hit] - cell
         dr = abs(r[first_hit] - self.grid_r) - extent_r[first_hit] - cell
         if np.any((df <= _CONTACT_EPS) & (dr <= _CONTACT_EPS)):
@@ -1175,7 +1228,7 @@ class PreparedObstacleLayers:
         length, half = (front + rear) / 2, RESOLUTION / 2
         ids = self.layer_index
         padding = np.broadcast_to(padding, (len(f),))
-        cell_error = self.error[ids]
+        cell_error = self.error
         cell_pad = padding.max() + cell_error
         # Include the actual broadcast operands so cache reuse preserves
         # even a numerical kernel's last-bit differences across trace shapes.

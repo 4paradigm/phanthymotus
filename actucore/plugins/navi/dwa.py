@@ -71,7 +71,7 @@ def _obstacle_key(layer):
     if layer is None:
         return None
     if isinstance(layer, local_path.ObstacleSquares):
-        return layer.yaw, layer.alignment_error, _array_key(layer.centers)
+        return layer.yaw, layer.error_key, _array_key(layer.centers)
     return _array_key(layer)
 
 
@@ -418,7 +418,7 @@ def stays_on_route(points, positions, half_width):
 
 
 def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lookahead_m=None,
-                yaw_floor=0., project_body_offset=False):
+                yaw_floor=0., project_body_offset=False, stopping_yaw=0.):
     """Track the finite visible polyline in the current forward/right grid."""
     segments = _route_segments(points)
     remaining = remaining_route_length(points, segments=segments)
@@ -452,6 +452,8 @@ def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lo
         speed = min(speed, yaw_cap * (f * f + r * r) / (2. * abs(r)))
     vx, vy, wz = _preferred_command(((0., 0.), (f, r)), speed, horizon, yaw_limit, differential=not lateral)
     if 0. < abs(wz) < yaw_floor:
+        if wz * stopping_yaw > 0. and abs(math.atan2(r, f)) <= abs(stopping_yaw):
+            return (vx, vy, 0.), remaining
         # A lateral offset resolved by the grid needs steering, even at low speed.
         minimum = math.copysign(yaw_floor, wz)
         turn = abs(r) >= local_path.RESOLUTION / 2 or abs(wz) >= yaw_floor / 2
@@ -520,14 +522,14 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
            x_limit, y_limit, yaw_limit, floors, target=None, stop_distance=0.,
            horizon=1.2, max_candidates=MAX_SEARCH_CANDIDATES, allow_yaw=True,
            acceleration=_DEFAULT_ACCELERATION, braking=_DEFAULT_BRAKING,
-           candidate_commands: tuple[Twist, ...] = (), straight_handoff_limit=None,
+           candidate_commands: tuple[Twist, ...] = (), straight_handoff_limit=None, pursuit_speed=None,
            validate_candidate: Callable[[Twist, tuple[Pose, ...], float], CandidateCheck] | None = None,
            footprint_mode: Literal["body", "camera_approx"] = "body",
            rotation_center: tuple[float, float] | None = None, diagnostics: dict | None = None,
            footprint: FootprintSpec | None = None, latency_s=0., remembered=None,
            supported_region=None, terminal_boundary=None, occupied=None, alternate_routes=(),
            candidate_budget: CandidateBudget | None = None, motion_frame=(), measured_target=None,
-           guidance=False, follow_published=False, route_error=0., handoff_yaw_step=0., retry_from_rest=False) -> Choice | None:
+           guidance=False, follow_published=False, passage=False, route_error=0., handoff_yaw_step=0., retry_from_rest=False) -> Choice | None:
     """Select a legal target velocity whose complete predicted stop is admissible.
 
     Routes, occupied cells and targets share the current grid frame. Each
@@ -678,14 +680,16 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         # it, and each still needs a fresh complete sweep through braking.
         body_origin = (rotation_center or ((geometry.front - geometry.rear) / 2, 0.)
                        if footprint_mode == "camera_approx" else (0., 0.))
-        lookahead = max(.45, x_speed * horizon)
+        lookahead = max(.45, (pursuit_speed if pursuit_speed is not None else x_speed) * horizon)
         segments = _route_segments(points)
-        for scale in (1., .75, .5)[:min(slots, 3 - int(transition_slot))]:
+        speeds = [x_speed * scale for scale in (1., .75, .5)[:min(slots, 3 - int(transition_slot))]]
+        for index, nominal in enumerate(speeds):
             if budget.expired():
                 break
-            tracked = track_route(points, x_speed * scale, horizon, yaw_limit,
+            tracked = track_route(points, nominal, horizon, yaw_limit,
                                   body_origin=body_origin, lateral=bool(y_speed), lookahead_m=lookahead,
-                                  project_body_offset=geometry.paired_front_grid, yaw_floor=floors[3])
+                                  project_body_offset=geometry.paired_front_grid, yaw_floor=floors[3],
+                                  stopping_yaw=measured[2] * abs(measured[2]) / (2 * braking[2]))
             if tracked is None:
                 break
             command, room = tracked
@@ -695,7 +699,12 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             diag["sampled_candidates"] += 1
             diag["considered_candidates"] += 1
             prediction = context.predict(command)
-            if prediction.body_travel_m + prediction.delay_travel_error > room - route_error:
+            excess = prediction.body_travel_m + prediction.delay_travel_error - (room - route_error)
+            if excess > 0.:
+                if passage and index + 1 < len(speeds):
+                    # Size the next probe from the predicted stopping overshoot.
+                    slow = nominal - (excess + local_path.RESOLUTION / 2) / horizon
+                    speeds[index + 1] = max(speeds[index + 1], slow)
                 rejected["insufficient_room"] = rejected.get("insufficient_room", 0) + 1
                 continue
             if budget.expired():
@@ -703,6 +712,14 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             diag["physical_evaluations"] += 1
             check = context.evaluate(prediction)
             if not check.accepted:
+                if (nominal == speeds[-1] and len(speeds) == 3 and len(speeds) < slots
+                        and check.first_hit is not None and check.first_hit > 0):
+                    # Bound a fourth pursuit arc by travel to the first occupied
+                    # cell. Its full footprint and braking tail are checked below.
+                    room = math.dist(prediction.body_poses[0][:2], prediction.body_poses[check.first_hit - 1][:2])
+                    slow = (room - local_path.RESOLUTION) / (horizon + latency_s + nominal / (2 * braking[0]))
+                    if max(0., floors[0]) < slow < nominal:
+                        speeds.append(slow)
                 rejected[check.reason] = rejected.get(check.reason, 0) + 1
                 continue
             poses = prediction.camera_poses if footprint_mode == "camera_approx" else prediction.body_poses

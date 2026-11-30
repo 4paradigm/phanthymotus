@@ -730,7 +730,7 @@ def test_opening_handoff_tracker_keeps_positive_drive():
     route = replay.Detour(None, ((-.1, 0.), (.5, 0.), (.9, .20), (1., .55)), geometry)
     motion = (0., 0., 0.)
     command = policy.camera_route_command(route, config, (2., .65), .30, motion, motion, .08,
-                                          require_turn=False)
+                                          require_turn=False, occupied=())
     assert command is not None and command[0] > 0.
 
 
@@ -746,8 +746,8 @@ def test_corner_with_no_target_still_bounds_the_complete_stop_to_the_route():
     geometry = replay.Geometry(None, None, np.eye(4), .25, .25, None)
     config = policy.Config(half_width_m=.20)
     args = geometry, config, (.2, 0., 0.), (.2, 0., 0.), (.2, 0., 0.), .1
-    assert policy.camera_arc_clear(*args, route_room=.8)
-    assert not policy.camera_arc_clear(*args, route_room=.04)
+    assert policy.camera_arc_clear(*args, route_room=.8, occupied=())
+    assert not policy.camera_arc_clear(*args, route_room=.04, occupied=())
 
 
 def test_corridor_corner_previews_the_observed_exit_around_a_wall():
@@ -760,3 +760,23 @@ def test_corridor_corner_previews_the_observed_exit_around_a_wall():
     assert route.points[-1][1] > .6
     assert all(a[0] <= b[0] for a, b in zip(route.points, route.points[1:]))
     assert replay.corridor_corner_route((~side_wall, side_wall), geometry, .30, (.80, 1.02)) is None
+
+
+def test_measured_target_opening_takes_priority_over_a_side_corridor(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    geometry = replay.camera_square(HorizontalIntrinsics(640, 493., 319.), (480, 493., 229.), .30, at_front=True)
+    jambs = (abs(replay.FORWARD - 2.05) <= .04) & ((replay.RIGHT <= -.55) | (replay.RIGHT >= .20))
+    occupied = jambs | ((abs(replay.RIGHT + .48) <= .05) & (replay.FORWARD > .9) & (replay.FORWARD < 1.5))
+    depth = dict(map=np.full((480, 640), 4.), control_ms=1000, capture_ms=1000)
+    scan = SimpleNamespace(current_frame=1000, matches_route_view=lambda _: True,
+                           observed_grid=lambda: (~occupied, occupied), command_only=True, active=False, result_frame=False)
+    state = policy.State(active_scan=scan)
+    config = policy.Config(half_width_m=.30, stop_distance_m=.60)
+    corner = replay.Detour(None, ((0., 0.), (1.9, 0.), (1.9, .99)), geometry, corridor_corner=True)
+    monkeypatch.setattr(replay, "corridor_corner_route", lambda *args: corner)
+
+    assert policy._preview_corridor_corner(depth, config, state, geometry, 3., -.10) is not None
+    assert state.view_detour.passage_exit is not None
+    assert state.view_detour.points[-1][1] < 0.

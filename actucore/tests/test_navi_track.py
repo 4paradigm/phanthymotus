@@ -63,6 +63,22 @@ def _feed(tracker, detections, *, config, depth=None, ticks=1, ego=STILL,
     return out
 
 
+@pytest.mark.parametrize("image_depth,competing,expected", [
+    (True, True, .12), (True, False, 0.), (False, True, 0.)])
+def test_competing_person_sizes_need_box_specific_depth(image_depth, competing, expected):
+    config = _cfg()
+    tracker = T.Tracker()
+    person = dict(_obj("person"), bbox_norm=(.4, .1, .6, .9))
+    small = dict(person, bbox_norm=(.47, .4, .53, .6))
+    other = dict(person, position=[.12, 0.], bbox_norm=(.46, .1, .66, .9))
+    depth = _depth(2.) if image_depth else {"bands": {"center": 2.}}
+    for stamp in range(3):
+        _feed(tracker, dict(_detections(person), timestamp=stamp), config=config, depth=depth, target="person")
+    objects = [small, other] if competing else [small]
+    track = _feed(tracker, dict(_detections(*objects), timestamp=3), config=config, depth=depth, target="person")
+    assert track.image_region[0][0] == expected
+
+
 # ── lifecycle: the asymmetry that used to point the wrong way ────────────────
 
 def test_one_frame_does_not_move_a_robot():
@@ -837,3 +853,18 @@ def test_readonly_person_match_requires_a_continuous_front_return(near_patch):
         assert match.range_m == live.measured_range_m
         assert T.match_observation(snapshot, observed, dict(depth, source_frame_id=299),
                                    ego_motion=STILL, elapsed_s=.1, target="person", config=config) is None
+
+
+@pytest.mark.parametrize(("height", "distance", "expected"), [
+    ((.3, .6), 3., [1]),
+    ((0., .6), 3., [1]),
+    ((.3, .6), 1., [0, 1]),
+    ((0., .6), 0., [0, 1]),
+])
+def test_person_size_rejection_needs_a_measured_alternative(height, distance, expected):
+    close = dict(_obj("person", -.4, .85), bbox_norm=[.1, .001, .5, .999])
+    other = dict(_obj("person", .6, .81), bbox_norm=[.7, height[0], .9, height[1]])
+    depth = _depth(.58)
+    depth["map"][:, 410:] = distance
+    candidates = T._candidates(_detections(close, other), depth, "person", _cfg(), None, person_scale=1.2)
+    assert [c["obj"] for c in candidates] == [[close, other][i] for i in expected]

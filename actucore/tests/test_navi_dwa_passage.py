@@ -144,3 +144,17 @@ def test_fresh_close_jamb_constrains_motion_into_the_opposite_blind_side():
     assert context.check((0., 0., 0.))[1].accepted
     assert not grid[local_path.START[0], local_path.START[1] - 5]
     assert guarded[local_path.START[0], local_path.START[1] - 5]
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_obstacle_inside_front_view_does_not_occlude_a_blind_side(side):
+    from plugins.navi.camera import HorizontalIntrinsics
+
+    geometry = local_path.camera_square(HorizontalIntrinsics(640, 315., 337.),
+                                        (480, 420., 243.), .20, at_front=True, half_length=.23)
+    frame = np.full((480, 640), 3., dtype=np.float32)
+    frame[:, 337 + side * 157:337 + side * 157 + 3] = .30
+    occupied = np.zeros(local_path.SHAPE, dtype=bool)
+    occupied[local_path.START[0] + 6, local_path.START[1] + side * 3] = True
+    guarded = local_path.front_corner_sweep_grid(frame, geometry, .22, occupied, guard_blind_sides=True)
+    np.testing.assert_array_equal(guarded, occupied)

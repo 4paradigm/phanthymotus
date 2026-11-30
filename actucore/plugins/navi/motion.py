@@ -347,7 +347,7 @@ def _layers_in_sweep(evidence, bounds):
         mask = ((lo_f - extent <= f) & (f <= hi_f + extent)
                 & (lo_r - extent <= r) & (r <= hi_r + extent))
         if mask.any():
-            close.append(layer if mask.all() else replace(layer, centers=layer.centers[mask]))
+            close.append(layer if mask.all() else layer.subset(mask))
     return tuple(close)
 
 
@@ -370,9 +370,6 @@ def evaluate_motion(trace, *, footprint, occupied, remembered, supported_region,
     # The pivot stays at the body centre when the initial grid origin is the camera.
     ox, oy = trace.camera_offset if camera_mode else (0., 0.)
     radius = math.hypot(max(abs(ox+front), abs(ox-rear)), abs(oy)+width)
-    linear_error = trace.position_error + trace.half_travel + trace.delay_position_error
-    angular_error = trace.half_turn + trace.delay_yaw_error
-    padding = linear_error + radius * min(2., angular_error)
     # Each endpoint covers its half of both adjacent intervals. Use the
     # end-of-interval error to bound every delivery time within that interval.
     intervals = np.asarray([linear + radius * min(2., angular)
@@ -384,7 +381,7 @@ def evaluate_motion(trace, *, footprint, occupied, remembered, supported_region,
     f, r = f + shift*c, r + shift*s
 
     def support(nx, ny):
-        return (nx*f + ny*r + length*abs(nx*c + ny*s) + width*abs(-nx*s + ny*c)).max() + padding
+        return (nx*f + ny*r + length*abs(nx*c + ny*s) + width*abs(-nx*s + ny*c) + sweep_padding).max()
 
     bounds = ((-float(support(-1., 0.)), -float(support(0., -1.))),
               (float(support(1., 0.)), float(support(0., 1.))))
