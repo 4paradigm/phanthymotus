@@ -44,6 +44,8 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 
+import numpy as np
+
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
 from . import dwa
@@ -308,6 +310,9 @@ class _ForwardCheck:
     bearing_only: bool = False
     camera_passage: policy_mod.CameraPassage | None = None
     target_source_ms: int | None = None
+
+    def geometry_for(self, depth):
+        return depth.get("relative_camera_geometry") if self.geometry.paired_front_grid else self.geometry
 
     def matches_target_receipt(self, receipt_ms):
         return (self.planning_guard.association is None or self.target_source is not None
@@ -2181,6 +2186,17 @@ class NaviPlugin:
                         odom["velocity_history"] = tuple(self._velocity_history)
                 if self._odom_stamp_verified and odom_age <= policy_mod.ODOM_GAP_MS:
                     odom = {**odom, "stamp_ms": self._odom_ms}
+        # A paired camera transform locates the depth frame on the chassis
+        # even when only velocity is available for inter-frame registration.
+        if (depth is not None and depth.get("body_from_optical") is not None
+                and self._config.scan_geometry is None and self._config.local_geometry is not None
+                and odom and odom.get("velocity_history") and odom_mod.planar_feedback(odom) is not None):
+            geometry = self._config.local_geometry
+            mount = depth["body_from_optical"].copy()
+            mount[0, 3] += (geometry.front - geometry.rear) / 2
+            depth["relative_camera_geometry"] = replace(
+                geometry, base_from_optical=mount, paired_front_grid=True,
+                free_space_validated=depth.get("mount_accuracy_validated") is True)
         depth, odom = policy_mod.camera_odometry_inputs(self._config, self._state, depth, odom)
         return objects, depth, odom, objects_ms
 
@@ -2204,7 +2220,9 @@ class NaviPlugin:
                     and not (decision.status == policy_mod.AVOIDING and state.avoidance_yaw_override
                              and route is not None))):
             return None
-        geometry = (route.geometry if route is not None else config.scan_geometry or config.local_geometry)
+        relative_geometry = depth.get("relative_camera_geometry") if state.use_body_mount is False else None
+        geometry = (route.geometry if route is not None else
+                    relative_geometry or config.scan_geometry or config.local_geometry)
         if geometry is None:
             return None
         mount_frame = None
@@ -2534,7 +2552,9 @@ class NaviPlugin:
                 and previous in (guard.previous, command)):
             return obs_ms, deadline, guard.check.accepted, check
 
-        geometry = check.geometry
+        geometry = check.geometry_for(depth)
+        if geometry is None:
+            return reject("geometry_mismatch")
         mount = depth.get("body_from_optical")
         capture_pose = depth.get("obstacle_capture_pose")
         if mount is not None and mount[0, 2] < .75:
@@ -2545,9 +2565,7 @@ class NaviPlugin:
                     or capture_pose.frame != check.mount_frame or pose.frame != check.mount_frame):
                 return reject("geometry_mismatch")
             calibrated = depth.get("mount_accuracy_validated") is True
-            geometry = replace(geometry, base_from_optical=mount, free_space_validated=calibrated,
-                               min_obstacle_height=(local_path.MIN_OBSTACLE_HEIGHT_M if calibrated else
-                                                    self._config.local_geometry.min_obstacle_height))
+            geometry = replace(geometry, base_from_optical=mount, free_space_validated=calibrated)
         front_required = bool(not guard.corner_only and track is not None and track.front_required)
         live_point = None
         target_pending = False
@@ -2784,7 +2802,9 @@ class NaviPlugin:
         if (not same_depth and (depth["frame_id"] <= check.frame_id
                                 or (check.source_id is not None and (source or 0) <= check.source_id))):
             return None
-        geometry = check.geometry
+        geometry = check.geometry_for(depth)
+        if geometry is None:
+            return None
         mount = depth.get("body_from_optical")
         if mount is not None and mount[0, 2] < .75:
             return None
@@ -2896,7 +2916,9 @@ class NaviPlugin:
             return None
         config = self._config
         capture = depth.get("capture_ms") or depth["frame_id"]
-        geometry = check.geometry
+        geometry = check.geometry_for(depth)
+        if geometry is None:
+            return None
         match = None
         if (check.direct_association is not None and check.target_receipt_ms < receipt <= now_ms
                 and (check.target_source is None or (source is not None and source > check.target_source))):
@@ -3528,7 +3550,7 @@ class NaviPlugin:
         geometry = config.scan_geometry or config.local_geometry
         footprint = (None if geometry is None else
                      (geometry.front, geometry.rear, geometry.height,
-                      geometry.horizontal, geometry.vertical, geometry.min_obstacle_height,
+                      geometry.horizontal, geometry.vertical,
                       geometry.free_space_validated, tuple(geometry.base_from_optical.flat)))
         fields = ("local_controller", "local_planning", "vx_max", "vy_max", "wz_max", "use_lateral",
                   "floor_vx", "floor_vy", "floor_wz", "floor_vx_moving", "floor_vy_moving",
@@ -3891,7 +3913,10 @@ class NaviPlugin:
                 or state.arrived or state.failed_reason or work.turn is not None or work.leg is not None
                 or work.camera_arc_end_ms is not None or work.stop_reason is not None):
             return None
-        guard, geometry = check.motion_guard, check.geometry
+        guard, geometry = check.motion_guard, check.geometry_for(depth)
+        if geometry is None or (check.geometry.paired_front_grid and not np.array_equal(
+                geometry.base_from_optical, check.geometry.base_from_optical)):
+            return None
         direct = origin is None
         if direct:
             diagnostic = work.diagnostic
@@ -4015,8 +4040,10 @@ class NaviPlugin:
             positions = pose.points([point[:2] for point in future_path[:prediction.moving_count]])
             if not dwa.stays_on_route(route, positions, guard.footprint.half_width):
                 return None
+        cells = local_path.front_corner_sweep_grid(
+            projection.frame, geometry, policy_mod._keepout_m(config), grid[1], guard_blind_sides=True)
         result = motion.evaluate_motion(
-            prediction, footprint=guard.footprint, occupied=(), remembered=(),
+            prediction, footprint=guard.footprint, occupied=(registration.squares(cells),), remembered=(),
             supported_region=local_path.SUPPORTED_REGION, original_goal=None,
             stop_distance_m=0., terminal_boundary=motion.TravelBudget(room))
         if not result.accepted:
@@ -4086,6 +4113,12 @@ class NaviPlugin:
         if work is None or not self._continue_predicted_route(
                 work, self._observation_snapshot(with_capture_timing=True), now_ms, target_pending=True):
             return False
+        receipt = self._state.dwa_target_receipt
+        # Count the missed control periods only for the person whose checked
+        # route was actually continued. Timer retries must not add extra votes.
+        if receipt and work.dwa_origin is not None and receipt[0] == work.dwa_origin.generation:
+            missed = int((now_ms - receipt[1]) * self._rate_hz / 1000)
+            self._state.missing_frames = max(self._state.missing_frames, min(missed, self._config.lost_frames))
         self._state.commanded = self._wire_twist
         self._state.commanded_vx = self._wire_twist[0]
         decision = self._last_decision
@@ -4441,6 +4474,7 @@ class NaviPlugin:
                 transform.points(origin.acceptance.route_points), math.hypot(*origin.acceptance.command[:2]),
                 original.prediction_horizon_s, (-policy_mod._scan_yaw_rate(cfg, 1.), policy_mod._scan_yaw_rate(cfg, -1.)),
                 body_origin=original.trace.body_poses[0][:2], lateral=cfg.use_lateral,
+                project_body_offset=check.geometry.paired_front_grid,
                 yaw_floor=cfg.floor_wz_moving)
         values = checked = None
         if tracked is None:

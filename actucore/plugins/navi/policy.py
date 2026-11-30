@@ -1411,11 +1411,11 @@ def step(*, detections, depth, odom, config: Config, state: State,
             calibrated = depth.get("mount_accuracy_validated") is True
             half_length = config.local_geometry.half_length
             geometry = replace(config.local_geometry, base_from_optical=depth["body_from_optical"],
-                               front=half_length, rear=half_length, free_space_validated=calibrated,
-                               min_obstacle_height=(local_path.MIN_OBSTACLE_HEIGHT_M if calibrated
-                                                    else config.local_geometry.min_obstacle_height))
+                               front=half_length, rear=half_length, free_space_validated=calibrated)
             config = replace(config, scan_geometry=geometry, local_geometry=geometry)
         else:
+            if depth.get("relative_camera_geometry") is not None:
+                config = replace(config, local_geometry=depth["relative_camera_geometry"])
             depth = dict(depth, body_mount_required=False)
     scan_before, phase_before = state.active_scan, state.active_scan.phase
     decision = _decide(detections, depth, odom, config, state, dt, control_period_s=control_period_s, objects_ms=objects_ms)
@@ -2393,6 +2393,13 @@ def _decide(detections, depth, odom, config: Config, state: State,
 
     vx, vy = _approach(speed if driving else 0.0, bearing, depth, config,
                        state, dt, odom=odom)
+    geometry = config.scan_geometry or config.local_geometry
+    if vx > 0. and live and distance is not None and geometry is not None and (
+            state.use_body_mount or geometry.paired_front_grid):
+        forward, right = local_path.target_in_grid(geometry, distance * math.cos(bearing_rad),
+                                                   distance * math.sin(bearing_rad))
+        heading = math.atan2(right, forward - (geometry.front - geometry.rear) / 2)
+        raw_wz = _clamp(-yaw_gain * _clamp(heading / max(1e-6, config.half_fov_rad), 1.), config.wz_max)
     tracking_wz = raw_wz
     state.avoidance_yaw_override = False
     vx, vy, raw_wz, status, reason = _avoid(

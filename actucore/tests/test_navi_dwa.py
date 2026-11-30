@@ -8,6 +8,20 @@ from plugins.navi import dwa, local_path, policy
 from plugins.navi.local_path import Geometry
 
 
+def test_straight_front_grid_path_keeps_offset_chassis_parallel():
+    command, _ = dwa.track_route(((0., 0.), (2., 0.)), .2, 1., (-.7, .7),
+                                 body_origin=(-.3, .1), lateral=False, project_body_offset=True)
+    assert command == pytest.approx((.2, 0., 0.))
+
+
+def test_front_grid_pivot_tracks_across_a_single_lateral_grid_step():
+    route = ((0., 0.), (.40, 0.), (.40, .05), (.40, 0.), (.85, 0.))
+    command, _ = dwa.track_route(route, .2, 1., (-.7, .7), body_origin=(-.3, 0.),
+                                 lateral=False, lookahead_m=.45, project_body_offset=True)
+    # The chassis should turn gently toward the waypoint despite its vertical grid edge.
+    assert -.2 < command[2] < 0.
+
+
 def _geometry():
     return Geometry(None, None, np.eye(4), .30, .30, None)
 

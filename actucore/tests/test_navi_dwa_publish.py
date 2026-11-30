@@ -3710,7 +3710,9 @@ def test_duplicate_detection_keeps_evidence_for_an_association_miss(monkeypatch)
     _, depth, odom, _ = snapshot[0]
     snapshot[0] = {"timestamp": 1.18, "objects": []}, depth, odom, 1180
 
+    card._state.dwa_target_receipt = (work.dwa_origin.generation, 850)
     assert card._continue_without_target(work, 1180)
+    assert card._state.missing_frames == 3
     assert card._scheduled_command is work
     assert packets[-1]["seq"] > retained["seq"]
     assert packets[-1]["values"] == retained["values"]

@@ -114,7 +114,7 @@ class MotionContext:
         g = self.geometry
         mount = _array_key(g.base_from_optical) if g.base_from_optical is not None else None
         geometry = (g.horizontal, g.vertical, g.front, g.rear, g.height, g.free_space_validated,
-                    g.min_obstacle_height, mount)
+                    mount)
         return (tuple(self.measured), tuple(self.previous), self.horizon, self.latency, geometry,
                 self.footprint, _obstacle_key(self.occupied), _obstacle_key(self.remembered),
                 tuple(map(tuple, self.supported_region)) if self.supported_region is not None else None,
@@ -417,7 +417,8 @@ def stays_on_route(points, positions, half_width):
         _project_to_route(position, points, segments)[1] <= max(.30, half_width) for position in positions)
 
 
-def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lookahead_m=None, yaw_floor=0.):
+def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lookahead_m=None,
+                yaw_floor=0., project_body_offset=False):
     """Track the finite visible polyline in the current forward/right grid."""
     segments = _route_segments(points)
     remaining = remaining_route_length(points, segments=segments)
@@ -427,9 +428,21 @@ def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lo
     if lookahead_m is None:
         lookahead_m = max(.45, nominal * horizon)
     lookahead = min(end, end - remaining + lookahead_m)
-    segment = next((s for s in segments if s.walked + s.length >= lookahead), segments[-1])
-    f, r = (start + (lookahead - segment.walked) * axis - pivot
-            for start, axis, pivot in zip(segment.start, segment.tangent, body_origin))
+
+    def route_point(distance):
+        segment = next(s for s in segments if s.walked + s.length >= distance)
+        return tuple(x + (distance - segment.walked) * axis for x, axis in zip(segment.start, segment.tangent))
+
+    target_f, target_r = route_point(lookahead)
+    f, r = target_f - body_origin[0], target_r - body_origin[1]
+    if project_body_offset:
+        # The route tracks the front grid origin. Estimate the chassis heading
+        # across the lookahead point so individual grid edges don't flip the yaw.
+        far_f, far_r = route_point(min(end, lookahead + lookahead_m))
+        heading = math.atan2(far_r, far_f)
+        along, across = math.cos(heading), math.sin(heading)
+        f += along * body_origin[0] - across * body_origin[1]
+        r += across * body_origin[0] + along * body_origin[1]
     if f <= 0. and (not lateral or abs(r) <= abs(f)):
         return None
     speed = min(nominal, remaining / horizon)
@@ -618,7 +631,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             body_origin = ((rotation_center or ((geometry.front - geometry.rear) / 2, 0.))
                            if footprint_mode == "camera_approx" else (0., 0.))
             tracked = track_route(routes[choice.reference_index], vx, horizon, yaw_limit,
-                                  body_origin=body_origin, lateral=False,
+                                  body_origin=body_origin, lateral=False, project_body_offset=geometry.paired_front_grid,
                                   lookahead_m=max(.45, x_speed * horizon), yaw_floor=floors[3])
             route_yaw = tracked[0][2] if tracked is not None else 0.
             if wz * route_yaw >= 0. and abs(wz) < abs(route_yaw):
@@ -672,7 +685,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 break
             tracked = track_route(points, x_speed * scale, horizon, yaw_limit,
                                   body_origin=body_origin, lateral=bool(y_speed), lookahead_m=lookahead,
-                                  yaw_floor=floors[3])
+                                  project_body_offset=geometry.paired_front_grid, yaw_floor=floors[3])
             if tracked is None:
                 break
             command, room = tracked

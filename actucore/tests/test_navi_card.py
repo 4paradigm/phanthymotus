@@ -2668,7 +2668,8 @@ def test_dynamic_body_mount_is_bound_to_the_depth_camera_and_exact_capture(monke
                   timestamp_semantics="source_capture_mapped",
                   clock_reference=dict(clock_id="host_realtime", timestamp_basis="host_realtime",
                                        domain_id="boot1"))
-    declarations = {_DEPTH_TOPIC: _decl(_DEPTH_TOPIC, format="image/depth-zlib", vendor=vendor)}
+    declarations = {_DEPTH_TOPIC: _decl(_DEPTH_TOPIC, format="image/depth-zlib", vendor=vendor,
+                                       distortion_model="pinhole", K=[320., 0., 319.5, 0., 320., 239.5, 0., 0., 1.])}
     binding, error = card._bind_inputs(node, [_DEPTH_TOPIC, _OBJECTS_TOPIC], declarations)
     assert not error
     assert card._adopt_camera(declarations, binding) == ""
@@ -2699,7 +2700,18 @@ def test_dynamic_body_mount_is_bound_to_the_depth_camera_and_exact_capture(monke
     deliver()
     np.testing.assert_array_equal(observation()["body_from_optical"], matrix)
     assert observation()["mount_accuracy_validated"] is False
+    card._config.local_geometry = navi_plugin.local_path.camera_square(
+        card._config.depth_intrinsics, card._depth_vertical, .25, half_length=.30, at_front=True)
+    card._on_string("odom", SimpleNamespace(data=json.dumps(dict(
+        schema="motus.odom/1", frame="body", units={"linear": "m/s", "angular": "rad/s"},
+        stamp_ms=123100, twist=[.1, 0., None, None, None, 0.]))))
+    paired = observation()["relative_camera_geometry"]
+    assert "obstacle_capture_pose" not in observation()
+    np.testing.assert_allclose(paired.base_from_optical[:3, 3], [-.23, 0., 1.44])
+    np.testing.assert_array_equal(paired.base_from_optical[:3, :3], np.asarray(matrix)[:3, :3])
+    assert not paired.free_space_validated
     deliver(status="unavailable")
+    assert "relative_camera_geometry" not in observation()
     assert "body_from_optical" not in observation()
     deliver()
     message.header.frame_id = "other_camera"
