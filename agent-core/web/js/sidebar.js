@@ -1028,7 +1028,8 @@ function draftConfigSchema(schema) {
     if (['audio-input-device', 'video-input-device', 'channel-select'].includes(safe.format)) delete safe.format;
     properties[key] = safe;
   }
-  return { ...schema, properties };
+  const required = (schema?.required || []).filter(key => Object.hasOwn(properties, key));
+  return { ...schema, properties, required };
 }
 
 export async function openToolConfigModal(mcpId, toolName, configSchema) {

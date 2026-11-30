@@ -31,8 +31,9 @@ os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 from api import canvas  # noqa: E402
 
-HOLDER = 'sess-holder'
-OTHER = 'sess-other'
+HOLDER = 'a' * 32
+OTHER = 'b' * 32
+CREDENTIALS = {HOLDER: HOLDER + '.' + 'c' * 64, OTHER: OTHER + '.' + 'd' * 64}
 
 
 class Clock:
@@ -80,12 +81,12 @@ def reasons(events):
 
 
 def claim(session_id):
-    return asyncio.run(canvas.claim_edit({'session_id': session_id}))
+    return asyncio.run(canvas.claim_edit({'session_id': CREDENTIALS[session_id]}))
 
 
 def keep(session_id, lease):
     return asyncio.run(canvas.keep_edit({
-        'session_id': session_id,
+        'session_id': CREDENTIALS[session_id],
         'editor_generation': lease['editor_generation'],
         'editor_instance': lease['editor_instance'],
     }))
@@ -99,15 +100,15 @@ def test_idle_holder_with_live_ws_expires(env):
     """The actual bug: an open tab is not an active editor."""
     clock, events = env
     claim(HOLDER)
-    canvas.session_connected(HOLDER)        # tab is open, WS is up
+    canvas.session_connected(CREDENTIALS[HOLDER])  # tab is open, WS is up
     assert canvas.current_editor() == HOLDER
 
     clock.advance(61)
 
-    assert canvas.current_editor() is None
+    assert status()['editor'] is None
     assert 'idle' in reasons(events)
     # The tab is still connected — liveness must not have been used to veto expiry.
-    assert canvas._live_sessions.get(HOLDER) == 1
+    assert canvas._live_sessions.get(CREDENTIALS[HOLDER]) == 1
 
 
 def test_status_poll_does_not_renew(env):
@@ -120,7 +121,7 @@ def test_status_poll_does_not_renew(env):
         assert status(HOLDER)['editor'] == HOLDER
 
     clock.advance(7)                        # 61s since the claim, zero real actions
-    assert canvas.current_editor() is None
+    assert status()['editor'] is None
 
 
 def test_keep_edit_renews(env):
@@ -135,7 +136,7 @@ def test_keep_edit_renews(env):
     assert canvas.current_editor() == HOLDER   # 90s elapsed, still editing
 
     clock.advance(61)                          # stop interacting
-    assert canvas.current_editor() is None
+    assert status()['editor'] is None
 
 
 def test_keep_edit_from_non_holder_is_rejected(env):
@@ -146,10 +147,10 @@ def test_keep_edit_from_non_holder_is_rejected(env):
 
     resp = keep(OTHER, lease)
     assert resp.status_code == 409
-    assert canvas._editor_session == HOLDER
+    assert canvas.current_editor() == HOLDER
 
     clock.advance(21)                       # 61s since HOLDER's last real action
-    assert canvas.current_editor() is None   # OTHER's ping did not renew it
+    assert status()['editor'] is None        # OTHER's ping did not renew it
 
 
 def test_expired_holder_cannot_ping_its_way_back(env):
@@ -182,13 +183,13 @@ def test_disconnect_grace_release_still_works(env, monkeypatch):
     monkeypatch.setattr(canvas, '_DISCONNECT_GRACE', 0.05)
 
     async def scenario():
-        await canvas.claim_edit({'session_id': HOLDER})
-        canvas.session_connected(HOLDER)
-        canvas.session_disconnected(HOLDER)
+        await canvas.claim_edit({'session_id': CREDENTIALS[HOLDER]})
+        canvas.session_connected(CREDENTIALS[HOLDER])
+        canvas.session_disconnected(CREDENTIALS[HOLDER])
         await asyncio.sleep(0)              # let _grace_release start
-        assert canvas._editor_session == HOLDER   # still held inside the grace window
+        assert canvas.current_editor() == HOLDER   # still held inside the grace window
         await asyncio.sleep(0.15)
-        return canvas._editor_session
+        return canvas.current_editor()
 
     assert asyncio.run(scenario()) is None
     assert 'disconnect' in reasons(events)
@@ -200,12 +201,12 @@ def test_reconnect_within_grace_keeps_the_lock(env, monkeypatch):
     monkeypatch.setattr(canvas, '_DISCONNECT_GRACE', 0.05)
 
     async def scenario():
-        await canvas.claim_edit({'session_id': HOLDER})
-        canvas.session_connected(HOLDER)
-        canvas.session_disconnected(HOLDER)
-        canvas.session_connected(HOLDER)    # reconnected immediately
+        await canvas.claim_edit({'session_id': CREDENTIALS[HOLDER]})
+        canvas.session_connected(CREDENTIALS[HOLDER])
+        canvas.session_disconnected(CREDENTIALS[HOLDER])
+        canvas.session_connected(CREDENTIALS[HOLDER])  # reconnected immediately
         await asyncio.sleep(0.15)
-        return canvas._editor_session
+        return canvas.current_editor()
 
     assert asyncio.run(scenario()) == HOLDER
     assert 'disconnect' not in reasons(events)

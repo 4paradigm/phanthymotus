@@ -1,3 +1,5 @@
+const MAX_BACKUPS = 2;
+
 export function canvasDrafts(storage, robotId) {
   const prefix = `canvas-draft:${robotId}:`;
   const legacyKey = `canvas-personal-layout:${robotId}`;
@@ -20,6 +22,10 @@ export function canvasDrafts(storage, robotId) {
   function save(id, layout, initial = false) {
     const key = prefix + id;
     if (initial && storage.getItem(key) !== null) return;
+    const backups = list().filter(draft => draft.id && draft.id !== 'working' && draft.id !== id);
+    for (const draft of backups.slice(id === 'working' ? MAX_BACKUPS : MAX_BACKUPS - 1)) {
+      storage.removeItem(prefix + draft.id);
+    }
     storage.setItem(key, JSON.stringify({ updatedAt: Date.now(), layout }));
   }
 

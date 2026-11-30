@@ -13,7 +13,7 @@
 import { openInstanceConfigModal, openToolConfigModal } from './sidebar.js';
 import { reloadFromServer } from './canvas.js';
 import { isRcLoggedIn, rcHeaders, rcFetch, showAccount, refreshAccount } from './account.js';
-import { sessionId } from './session.js';
+import { sessionCredential } from './session.js';
 import { startDeploy } from './deploy-progress.js';
 
 // 与 resource-center/lib/solution.ts 的 INDUSTRIES 保持一致
@@ -269,12 +269,10 @@ async function _loadMarket() {
 
 // 与画布共用同一个 per-tab session id（见 session.js），否则 preflight 会把自己
 // 持有的编辑锁误判成"别人正在编辑"
-function _sessionId() { return sessionId(); }
-
 async function _preflight(slug) {
   const res = await fetch('/api/solutions/preflight', {
     method: 'POST', headers: rcHeaders(),
-    body: JSON.stringify({ slug, session_id: _sessionId() }),
+    body: JSON.stringify({ slug, session_id: sessionCredential() }),
   });
   return res.json();
 }
@@ -515,7 +513,7 @@ async function _confirmLoad() {
     const res = await fetch('/api/solutions/apply', {
       method: 'POST', headers: rcHeaders(),
       body: JSON.stringify({
-        slug: _loadTarget.slug, confirm: true, session_id: _sessionId(),
+        slug: _loadTarget.slug, confirm: true, session_id: sessionCredential(),
         align_versions: _alignVersions,
       }),
     });

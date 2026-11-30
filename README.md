@@ -532,7 +532,8 @@ Add sensors and actuators you need onto the canvas, connect them to the core Age
 
 ![Canvas](docs/images/home.png)
 
-One browser session edits the shared canvas at a time. When asked to hand over,
+One browser session edits the shared canvas at a time. A private tab credential
+proves ownership of the edit lease. When asked to hand over,
 the editor can save current changes and hand over in one click, or decline.
 With no reply, edit access passes to the requester after 15 seconds.
 
@@ -540,9 +541,10 @@ With no reply, edit access passes to the requester after 15 seconds.
 Card positions, links and non-sensitive settings autosave locally. **Apply to
 shared canvas** saves and opens the applied layout when the shared canvas is
 available and intelligent control is stopped. **Return to shared canvas** keeps
-the draft locally and opens the current shared canvas. The draft toolbar shows
-the shared canvas status and lets you release your shared edit access while you
-stay in the draft.
+the draft locally and opens the current shared canvas. The browser keeps the
+working draft and the two most recent edit backups per robot. The draft toolbar
+shows the shared canvas status and lets you release your shared edit access
+while you stay in the draft.
 
 ### Real-Time Monitoring
 

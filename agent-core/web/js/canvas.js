@@ -19,7 +19,7 @@ import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceCon
 import { startMicStream, stopMicStream, isMicActive, isMicSuspended } from './mic-stream.js';
 import { startCameraStream, stopCameraStream, isCameraActive, warmPermission } from './camera-stream.js';
 import { fetchInstanceConfig, micOptions, cameraOptions, describeMediaError } from './browser-source.js';
-import { sessionId } from './session.js';
+import { sessionCredential, sessionId } from './session.js';
 import { getToken } from './auth.js';
 // Shared with the monitor dashboard so both sides shape the `info` call the
 // same way, and with api/config.py's _start_and_resolve so the canvas and the
@@ -56,6 +56,7 @@ let _allMcps    = [];
 // input. Nothing else may renew — a poll that renewed would make an open tab
 // immortal, which is the bug this replaces.
 const _sessionId = sessionId();
+const _sessionCredential = sessionCredential();
 let _isEditor = false;
 let _currentEditor = null;  // session_id of current editor (null = no one)
 let _editorInstance = null;
@@ -98,7 +99,7 @@ async function _ensureEdit({ forClear = false } = {}) {
   try {
     const resp = await fetch('/api/canvas/claim-edit', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: _sessionId }),
+      body: JSON.stringify({ session_id: _sessionCredential }),
     });
     const data = await resp.json();
     if (resp.ok) {
@@ -3456,13 +3457,13 @@ function _updateTakeoverCountdown() {
 }
 
 function _editorLease() {
-  return { session_id: _sessionId, editor_generation: _editorGeneration, editor_instance: _editorInstance };
+  return { session_id: _sessionCredential, editor_generation: _editorGeneration, editor_instance: _editorInstance };
 }
 
 async function _editorPost(path, fields) {
   const response = await fetch('/api/canvas/' + path, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: _sessionId, ...fields }),
+    body: JSON.stringify({ session_id: _sessionCredential, ...fields }),
   });
   const data = await response.json();
   if ('editor' in data) _applyEditorState(data);
@@ -3772,6 +3773,7 @@ function _applyEditorState(data, { layoutLoaded = false, announce = true } = {})
       if (_isEditor && generation === _editorGeneration) {
         const personal = reason === 'takeover_personal' || result?.layout_source === 'personal';
         _showToast(reason === 'draft_restored' ? '已恢复草稿，可以继续编辑'
+          : reason === 'solution_applied' ? '已加载方案画布'
           : personal ? '已接管画布，正在使用我的草稿' : '已接管画布，可以开始编辑');
       }
     }).finally(() => { _handoffLoad = null; });
@@ -3798,7 +3800,7 @@ function _scheduleReload(silent = false) {
 
 async function _checkEditStatus() {
   try {
-    const resp = await fetch(`/api/canvas/edit-status?session_id=${encodeURIComponent(_sessionId)}`);
+    const resp = await fetch('/api/canvas/edit-status');
     const data = await resp.json();
     if (resp.ok) _applyEditorState(data);
   } catch { /* silent */ }
