@@ -4088,8 +4088,16 @@ def dwa_grid_pose(scan, geometry, stamp, odom, *, capture=None):
     return ActiveScan._footprint_origin(pose, geometry) if pose is not None else None
 
 
-def receipt_motion_view(stamp, now, odom, config, geometry):
+def receipt_motion_view(stamp, now, odom, config, geometry, *, published_commands=None):
     """Bound travel after an image receipt without assigning its pixels a measured pose."""
+    shift, turn = _receipt_motion_bounds(stamp, now, odom, config, published_commands)
+    if geometry.camera_approx:
+        shift += geometry.lens_front_offset * min(2., turn)
+    return local_path.GridTransform(shift_error=shift, turn_error=turn)
+
+
+def _receipt_motion_bounds(stamp, now, odom, config, published_commands):
+    """Body-origin travel bounds, preserving measured knots around missing intervals."""
     maximum = config.gap_speed_bounds or (config.vx_max, config.vy_max if config.use_lateral else 0., config.wz_max)
     limit = math.hypot(*maximum[:2]), maximum[2]
     remaining = max(0, now - stamp) / 1000
@@ -4098,6 +4106,7 @@ def receipt_motion_view(stamp, now, odom, config, geometry):
     mapped = (odom or {}).get("velocity_timeline") is not None
     acceleration = tuple(max(a, b) for a, b in zip(config.motion_acceleration, config.motion_braking))
     linear_acceleration = math.hypot(*acceleration[:2])
+    measured_intervals = []
     for first, second in zip(rows, rows[1:]):
         a, b = (first[1], second[1]) if mapped else (first[0], second[0])
         if b <= stamp or a >= now:
@@ -4115,11 +4124,81 @@ def receipt_motion_view(stamp, now, odom, config, geometry):
         shift += linear * covered
         turn += angular * covered
         remaining -= covered
-    shift += max(0., remaining) * limit[0]
-    turn += max(0., remaining) * limit[1]
-    if geometry.camera_approx:
-        shift += geometry.lens_front_offset * min(2., turn)
-    return local_path.GridTransform(shift_error=shift, turn_error=turn)
+        measured_intervals.append((max(a, stamp), min(b, now)))
+    if published_commands is None:
+        shift += max(0., remaining) * limit[0]
+        turn += max(0., remaining) * limit[1]
+    else:
+        knots = sorted((row[1] if mapped else row[0], row[2]) for row in rows
+                       if type(row[1] if mapped else row[0]) is int and row[2] is not None)
+
+        def gap(first, last):
+            distance = angle = 0.
+            edges = [first, *(t for t, _ in knots if first < t < last), last]
+            for a, b in zip(edges, edges[1:]):
+                seconds = (b - a) / 1000
+                command = published_commands.bounds(a, b, max_linear=limit[0], max_angular=limit[1],
+                    braking=(min(config.motion_braking[:2]), config.motion_braking[2]))
+                before = next(((t, v) for t, v in reversed(knots) if t <= a), None)
+                after = next(((t, v) for t, v in knots if t >= b), None)
+                endpoints = tuple(row for row in (before, after) if row is not None)
+                if endpoints:
+                    # Preserve measured motion even when the last written
+                    # command is zero or smaller. Use the entire gap between
+                    # its measured endpoints, including a clipped exposure.
+                    duration = ((after[0] if after else b) - (before[0] if before else a)) / 1000
+                    excursion = duration / 2 if before and after else duration
+                    linear = max(math.hypot(*v[:2]) for _, v in endpoints) + linear_acceleration * excursion
+                    angular = max(abs(v[2]) for _, v in endpoints) + acceleration[2] * excursion
+                else:
+                    linear, angular = limit
+                distance += max(command.distance_m, linear * seconds)
+                angle += max(command.turn_rad, angular * seconds)
+            return distance, angle
+
+        cursor = stamp
+        for first, last in sorted(measured_intervals):
+            if cursor < first:
+                distance, angle = gap(cursor, first)
+                shift, turn = shift + distance, turn + angle
+            cursor = max(cursor, last)
+        if cursor < now:
+            distance, angle = gap(cursor, now)
+            shift, turn = shift + distance, turn + angle
+    return shift, turn
+
+
+def bounded_velocity_view(stamp, now, odom, config, geometry, *, published_commands=None):
+    """Compose measured relative segments and bounded gaps without creating a measured pose."""
+    timeline = odom["velocity_timeline"]
+    view = local_path.GridTransform()
+
+    def gap(before, first, last):
+        distance, angle = _receipt_motion_bounds(first, last, odom, config, published_commands)
+        # A gap may rotate the already registered source-to-current offset.
+        # Later measured transforms only rotate this uncertainty disk.
+        return replace(before, shift_error=before.shift_error + distance
+                       + math.hypot(before.forward, before.right) * min(2., angle),
+                       turn_error=before.turn_error + angle)
+
+    cursor = stamp
+    for first, second in zip(timeline.rows, timeline.rows[1:]):
+        start, end = max(stamp, first[1]), min(now, second[1])
+        if start >= end:
+            continue
+        before, after = timeline.at(start), timeline.at(end)
+        if before is None or after is None or before.frame != after.frame:
+            continue
+        if cursor < start:
+            view = gap(view, cursor, start)
+        forward, left, yaw = before.relative_to(after)
+        step = local_path.GridTransform(forward, -left, -yaw)
+        translated = step.points((view.forward, view.right))
+        view = replace(view, forward=float(translated[0]), right=float(translated[1]), yaw=view.yaw + step.yaw)
+        cursor = end
+    if cursor < now:
+        view = gap(view, cursor, now)
+    return view.at_pivot((geometry.lens_front_offset, 0.)) if geometry.camera_approx else view
 
 
 def dwa_registration(source, current, source_ms, now_ms, geometry, velocities, *, reference=None):
@@ -4960,6 +5039,21 @@ def select_direct_command(depth, odom, config, state, decision, values, previous
             return receipt_motion_view(stamp, now, odom, config, geometry)
         unregistered = receipt_only or (depth.get("pose_epoch_mismatch") and stamp <= source)
         pose = None if unregistered else grid_pose or dwa_grid_pose(scan, geometry, stamp, odom, capture=capture)
+        timeline = (odom or {}).get("velocity_timeline")
+        if (timeline is not None and reference is None and depth.get("capture_ms") is not None
+                and not depth.get("pose_epoch_mismatch") and not depth.get("capture_invalid")):
+            def same_stream(value):
+                frame = value.frame if value is not None else ()
+                return (len(frame) == 2 and frame[0] == "navi_relative"
+                        and isinstance(frame[1], tuple) and len(frame[1]) == 2
+                        and frame[1][0] is timeline.stream)
+
+            if same_stream(current) and (pose is None or same_stream(pose) and pose.frame != current.frame):
+                # A missing speed interval splits relative integration, not
+                # the sensor clock. Bound that interval without inventing a
+                # rigid pose relation or discarding the measured portions.
+                return bounded_velocity_view(stamp, now, odom, config, geometry,
+                                             published_commands=depth.get("published_commands"))
         return dwa_registration(pose, current, stamp, now, geometry, rates, reference=reference)
 
     track = state.tracker.track

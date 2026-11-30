@@ -41,14 +41,16 @@ def delayed_card(monkeypatch, *, center_mount=False, wide=True):
     return card, packets, clock, floor
 
 
-def tick(card, clock, floor, stamp, capture=None, *, speed=.28, blocker=None, plan=True, pose=None, target=True, wall_m=7.5):
+def tick(card, clock, floor, stamp, capture=None, *, speed=.28, blocker=None, plan=True, pose=None, target=True,
+         wall_m=7.5, feedback=True):
     clock[0] = stamp
     velocity = dict(schema="motus.odom/1", stamp_ms=stamp, frame="body",
                     twist=[speed, 0., None, None, None, 0.])
     if pose is not None:
         velocity["pose"] = dict(stamp_ms=stamp, frame_id="map", child_frame_id="body",
                                 position=[pose, 0., 0.], quaternion=[0., 0., 0., 1.])
-    card._on_string("odom", SimpleNamespace(data=json.dumps(velocity)))
+    if feedback:
+        card._on_string("odom", SimpleNamespace(data=json.dumps(velocity)))
     if capture is None:
         return
     # A stationary front wall approaches the camera at the measured speed.
@@ -196,3 +198,121 @@ def test_delayed_route_coast_retains_last_target_capture(monkeypatch, keep_plann
             for packet in moving:
                 assert packet["obs_stamp_ms"] == last_fix.observation_ms
                 assert now < packet["stamp_ms"] + packet["ttl_ms"] <= original_end
+
+
+@pytest.mark.parametrize("speed", [0., .2])
+@pytest.mark.parametrize("wide_base", [False, True])
+def test_delayed_direct_motion_does_not_stop_when_short_feedback_gap_recovers(monkeypatch, speed, wide_base):
+    card, packets, clock, floor = delayed_card(monkeypatch, center_mount=True)
+    geometry = replace(card._config.local_geometry, front=.45, rear=.02)
+    card._config.local_geometry = geometry
+    if wide_base:
+        card._descriptor = dict(
+            control_interface="motus.control/1", mode="twist", dof=6,
+            limits=dict(lower=[-.3, 0., 0., 0., 0., -1.], upper=[.3, 0., 0., 0., 0., 1.],
+                        min_magnitude=[0.] * 6, max_delta_per_step=[.03, 1e-6, 1e-6, 1e-6, 1e-6, .2],
+                        zero_immediate=True),
+            rate=dict(max_hz=20, expected_hz=10., watchdog_ms=500, max_obs_age_ms=500, cancel_after_ms=1000),
+            footprint=dict(half_width=.39, source="estimate"))
+        policy.adopt_limits(card._config, card._descriptor)
+        card._ttl_ms = 150
+    for now in range(900, 4201, 100):
+        before = len(packets)
+        tick(card, clock, floor, now, now - 800 if now >= 1800 else None,
+             speed=speed, feedback=now not in (3000, 3100))
+        if now >= 1800 and now not in (3000, 3100):
+            emitted = packets[before:]
+            assert emitted and all(any(packet["values"]) for packet in emitted), (now, card._last_decision.reason)
+
+
+@pytest.mark.parametrize("event", ["near_obstacle", "turn", "sideways", "map_reset", "source_epoch"])
+def test_feedback_gap_recovery_keeps_physical_motion_and_frame_constraints(monkeypatch, event):
+    card, packets, clock, floor = delayed_card(monkeypatch, center_mount=True)
+    card._config.local_geometry = replace(card._config.local_geometry, front=.45, rear=.02)
+    for now in range(900, 3201, 100):
+        clock[0] = now
+        if now not in (3000, 3100):
+            twist = [0., .8 if event == "sideways" and now == 3200 else 0., None, None, None,
+                     1.2 if event == "turn" and now == 3200 else 0.]
+            motion = dict(schema="motus.odom/1", stamp_ms=now, frame="body", twist=twist)
+            if event == "source_epoch":
+                motion["vendor"] = dict(clock_epoch="a" if now < 3200 else "b")
+            if event == "map_reset":
+                motion["pose"] = dict(stamp_ms=now, frame_id="map-a" if now < 3200 else "map-b",
+                                      child_frame_id="body", position=[0., 0., 0.], quaternion=[0., 0., 0., 1.])
+            card._on_string("odom", SimpleNamespace(data=json.dumps(motion)))
+        before = len(packets)
+        tick(card, clock, floor, now, now - 800 if now >= 1800 else None, speed=0., feedback=False,
+             blocker=.3 if event == "near_obstacle" and now == 3200 else None)
+        if now == 2900:
+            assert any(any(packet["values"]) for packet in packets[before:])
+    assert packets[before:] and all(not any(packet["values"]) for packet in packets[before:])
+
+
+def gap_observation(rows, *, history_kind="complete"):
+    from plugins.navi import odom, timing
+
+    timeline = odom.VelocityTimeline()
+    for stamp, twist in rows:
+        timeline = timeline.insert((stamp, stamp, twist), gap_ms=250)
+    history = timing.PublishedCommandHistory(max_commands=1 if history_kind == "evicted" else 4096)
+    if history_kind != "absent":
+        history.record(rows[0][0], (0., 0., 0.), rows[-1][0] + 500)
+    if history_kind == "evicted":
+        history.record(rows[0][0] + 50, (0., 0., 0.), rows[-1][0] + 500)
+    feedback = dict(velocity_timeline=timeline, velocity_history=timeline.rows)
+    return feedback, history.snapshot()
+
+
+def test_clipped_feedback_gap_keeps_the_full_endpoint_acceleration_bound():
+    feedback, history = gap_observation([(1000, (0., 0., 0.)), (1400, (0., 0., 0.))])
+    config = policy.Config(gap_speed_bounds=(1., 0., 1.))
+    view = policy.bounded_velocity_view(1300, 1400, feedback, config,
+                                       SimpleNamespace(camera_approx=False), published_commands=history)
+    # Both zero-yaw measurements are 400 ms apart. With 1 rad/s² the
+    # possible peak is .2 rad/s, also for the last 100 ms of that interval.
+    assert view.turn_error == pytest.approx(.02)
+    assert view.shift_error == pytest.approx(.014142135623730952)
+
+
+@pytest.mark.parametrize("twist, minimum_distance, minimum_turn", [
+    ((1.2, 0., 0.), .48, 0.), ((0., 1.2, 0.), .48, 0.), ((0., 0., 2.), 0., .8)])
+def test_zero_command_does_not_erase_measured_motion_at_feedback_gap_edges(twist, minimum_distance, minimum_turn):
+    feedback, history = gap_observation([(1000, twist), (1400, twist)])
+    view = policy.bounded_velocity_view(1000, 1400, feedback, policy.Config(),
+                                       SimpleNamespace(camera_approx=False), published_commands=history)
+    assert view.shift_error >= minimum_distance
+    assert view.turn_error >= minimum_turn
+
+
+@pytest.mark.parametrize("history_kind", ["absent", "evicted"])
+def test_feedback_gap_without_retained_command_coverage_keeps_chassis_limits(history_kind):
+    feedback, history = gap_observation([(1000, (0., 0., 0.)), (1400, (0., 0., 0.))], history_kind=history_kind)
+    view = policy.bounded_velocity_view(1000, 1400, feedback, policy.Config(gap_speed_bounds=(1., 0., 1.)),
+                                       SimpleNamespace(camera_approx=False), published_commands=history)
+    assert view.shift_error >= .4 and view.turn_error >= .4
+
+
+@pytest.mark.parametrize("camera_offset", [0., .25])
+def test_partial_registration_contains_gap_rotation_of_measured_prefix(camera_offset):
+    rows = [(stamp, (1., 0., 0.)) for stamp in range(1000, 1501, 100)]
+    rows.extend([(1900, (0., 0., 1.)), (2000, (0., 0., 1.))])
+    feedback, history = gap_observation(rows)
+    geometry = SimpleNamespace(camera_approx=bool(camera_offset), lens_front_offset=camera_offset)
+    view = policy.bounded_velocity_view(1000, 2000, feedback, policy.Config(), geometry,
+                                       published_commands=history)
+    # .5 m measured translation, a 400 ms unmeasured interval, then a
+    # measured .1 rad turn. The gap's endpoint acceleration bounds are
+    # .45656854 m and .48 rad; they must rotate the earlier translation.
+    distance, angle = .4565685424949238, .48
+    prefix = np.array([-.5, 0.])
+    def rotate(point, yaw):
+        c, s = math.cos(yaw), math.sin(yaw)
+        return np.array([c * point[0] - s * point[1], s * point[0] + c * point[1]])
+    for yaw in (-angle, angle):
+        rotation_error = rotate(prefix, yaw) - prefix
+        displacement = distance * rotation_error / np.linalg.norm(rotation_error)
+        for point in ((0., 0.), (1., .3), (-.2, -.4)):
+            source = np.asarray(point) + (camera_offset, 0.)
+            actual = rotate(rotate(source + prefix, yaw) + displacement, .1) - (camera_offset, 0.)
+            assert np.linalg.norm(actual - view.points(point)) <= view.error(math.hypot(*point)) + 1e-12
