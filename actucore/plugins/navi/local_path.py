@@ -4,9 +4,10 @@ from __future__ import annotations
 import heapq
 import math
 from dataclasses import dataclass, field, replace
-from functools import cached_property, partial
+from functools import cached_property, lru_cache, partial
 from struct import pack
 from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -176,8 +177,383 @@ def _clearance_shortfall(gap, desired):
     return np.square(np.maximum(0., 1. - gap / max(RESOLUTION, desired)))
 
 
+class SearchBudget:
+    """Expansion allowance and resumable frontier for one planning request."""
+
+    _unchanged = object()
+
+    def __init__(self, max_expansions, time_left=None):
+        self.frontiers = {}
+        self.time_left = time_left
+        self.incumbents = {}
+        self.refill(max_expansions)
+
+    def refill(self, max_expansions, time_left=_unchanged):
+        if time_left is not self._unchanged:
+            self.time_left = time_left
+        self.remaining = max(0, int(max_expansions))
+        self.exhausted = False
+
+
+@lru_cache(maxsize=8192)
+def _grid_chord(dr, dc):
+    """Intersect a centre-to-centre chord with grid cells; include touched corners."""
+    times = {0., 1.}
+    for delta in (abs(dr), abs(dc)):
+        times.update((i + .5) / delta for i in range(delta))
+    times = sorted(times)
+    weighted, touched = [], set()
+    for a, b in zip(times, times[1:]):
+        t = (a + b) / 2
+        cell = (round(dr*t), round(dc*t))
+        weighted.append((*cell, b-a))
+        touched.add(cell)
+    for t in times[1:-1]:
+        f, r = dr*t, dc*t
+        if abs(abs(f-round(f))-.5) < 1e-9 and abs(abs(r-round(r))-.5) < 1e-9:
+            touched.update((x, y) for x in (math.floor(f), math.ceil(f)) for y in (math.floor(r), math.ceil(r)))
+    return tuple(weighted), tuple(touched)
+
+
+def _directional_search(allowed, start, goals, steps, costs, ranks, initial, any_angle, primitive, initial_heading,
+                        links=None, guide=None):
+    rows, cols = allowed.shape
+    rr, cc = np.nonzero(goals & allowed)
+    if not len(rr) or not allowed[start]:
+        return None
+    best_rank = 0. if ranks is None else ranks[rr, cc].min()
+    best_targets = goals if ranks is None else goals & (ranks == best_rank)
+    tr, tc = np.nonzero(best_targets & allowed)
+    r, c = np.ogrid[:rows, :cols]
+    dr = np.maximum(0, np.maximum(tr.min()-r, r-tr.max()))
+    dc = np.maximum(0, np.maximum(tc.min()-c, c-tc.max()))
+    heuristic = (np.hypot(dr, dc) if any_angle else
+                 np.maximum(dr, dc) + (math.sqrt(2)-1)*np.minimum(dr, dc))
+    # Heading and incoming translation are distinct for lateral motion. The
+    # primitive returns a body heading; store it alongside the translation bin.
+    bins = 8
+    heading_count = bins if primitive else 1
+    cells = tuple(links) if links is not None else ()
+    indices = {cell:i for i,cell in enumerate(cells)}
+    states = (len(cells) if links is not None else rows*cols)*bins*heading_count
+    distance = np.full(states, np.inf)
+    parents = np.full(states, -1, dtype=np.int32)
+    settled = np.zeros(states,dtype=bool)
+    angles = np.zeros(states)
+    body_angles = np.zeros(states)
+    def sector(a):
+        return round(a*bins/math.tau) % bins
+    def state_id(cell, angle, heading):
+        index = indices[cell] if links is not None else cell[0]*cols+cell[1]
+        return (index*bins+sector(angle))*heading_count + (sector(heading) if primitive else 0)
+    def cell_of(key):
+        index = key//(bins*heading_count)
+        return cells[index] if links is not None else divmod(index,cols)
+    initial_angle = math.atan2(initial[1], initial[0]) if initial is not None and any(initial) else None
+    origin = state_id(start, initial_angle or 0., initial_heading)
+    body_angles[origin] = initial_heading
+    distance[origin] = 0.
+    angles[origin] = initial_angle or 0.
+    queue = [(heuristic[start], 0., origin)]
+    alternative, alternative_rank = None, (math.inf, math.inf)
+    sparse_goal = None
+    edge_cache = {}
+    def edge(a, b):
+        key = (a, b)
+        if key not in edge_cache:
+            df, dx = b[0]-a[0], b[1]-a[1]
+            samples, touched = _grid_chord(df, dx)
+            value = math.inf
+            if all(allowed[a[0]+f, a[1]+r] for f, r in touched):
+                extra = sum(w*costs[a[0]+f, a[1]+r] for f, r, w in samples) if costs is not None else 0.
+                value = math.hypot(df, dx)*(1.+extra)
+            edge_cache[key] = value
+        return edge_cache[key]
+
+    def relax(parent, endpoint):
+        nonlocal sparse_goal
+        a = cell_of(parent)
+        df, dx = endpoint[0]-a[0], endpoint[1]-a[1]
+        if not (df or dx):
+            return
+        base = edge(a, endpoint)
+        if not math.isfinite(base):
+            return
+        angle = math.atan2(dx, df)
+        turn = (0. if parent == origin and initial_angle is None else
+                abs(math.remainder(angle-angles[parent], math.tau)))
+        score = distance[parent]+base+2.5*(turn/math.pi)**2
+        for heading, effort in (primitive(a, endpoint, body_angles[parent], angle)
+                                if primitive else ((0., 0.),)):
+            key = state_id(endpoint, angle, heading)
+            transition = (primitive.velocity_change(angles[parent],body_angles[parent],angle,heading,parent==origin)
+                          if primitive is not None else 0.)
+            candidate = score + effort + transition
+            if not settled[key] and candidate < distance[key]-1e-9:
+                distance[key], parents[key] = candidate, parent
+                angles[key], body_angles[key] = angle, heading
+                if links is not None and best_targets[endpoint] and (sparse_goal is None or candidate<distance[sparse_goal]):
+                    sparse_goal = key
+                priority = guide[endpoint] if guide is not None else heuristic[endpoint]
+                heapq.heappush(queue, (candidate+priority, candidate, key))
+
+    while queue:
+        _, walked, key = heapq.heappop(queue)
+        if walked != distance[key] or settled[key]:
+            continue
+        settled[key] = True
+        cell = cell_of(key)
+        if goals[cell]:
+            rank = (ranks[cell] if ranks is not None else 0., walked)
+            if rank < alternative_rank:
+                alternative_rank, alternative = rank, key
+            if best_targets[cell]:
+                break
+        early_end = yield
+        if early_end and sparse_goal is not None:
+            alternative = sparse_goal
+            break
+        neighbors = (links[cell] if links is not None else
+                     ((cell[0]+df,cell[1]+dx) for df,dx in steps))
+        for nxt in neighbors:
+            if 0 <= nxt[0] < rows and 0 <= nxt[1] < cols and allowed[nxt]:
+                relax(key, nxt)
+                if any_angle and parents[key] >= 0:
+                    relax(int(parents[key]), nxt)
+    if alternative is None:
+        return None
+    path = []
+    alternative_key = alternative
+    while alternative >= 0:
+        path.append(cell_of(alternative))
+        alternative = parents[alternative]
+    path.reverse()
+    if primitive is not None:
+        result = _PrimitivePath(path)
+        result.score = distance[alternative_key]
+        # Recover the continuous primitive connecting each pair of chosen cells.
+        key = alternative_key
+        chain = []
+        while parents[key] >= 0:
+            parent = int(parents[key])
+            chain.append((cell_of(parent), cell_of(key), body_angles[parent], body_angles[key]))
+            key = parent
+        result.points = [primitive.position(start)]
+        for a,b,heading,arriving in reversed(chain):
+            result.points.extend(primitive.describe(a,b,heading,arriving)[0][1:])
+        return result
+    return path
+
+
+class _PrimitivePath(list):
+    points: list
+
+
+def _first_feasible(allowed,start,goals,steps,costs,ranks,model,has_time,initial_heading, *, turning_room=False):
+    """Obtain an incumbent on the inexpensive grid before refining direction states."""
+    if not has_time():
+        return None
+    if model.motion.can_lateral and not turning_room:
+        steps = tuple((f,r) for f,r in steps if _signed_speed((f,-model.mirror*r),model.motion.limits,model.motion.floors))
+    coarse = model.clearance>model.radius+RESOLUTION if turning_room else model.coarse
+    grid = _grid_shortest_path(allowed & coarse,start,start,target_cells=goals,steps=steps,
+                               cell_cost=costs,target_cost=ranks,has_time=has_time)
+    if not grid or len(grid)<2:
+        return None
+    cumulative = [0.]
+    for a,b in zip(grid,grid[1:]):
+        extra = (costs[a]+costs[b])/2 if costs is not None else 0.
+        cumulative.append(cumulative[-1]+math.dist(a,b)*(1.+extra))
+    result = _PrimitivePath([start])
+    result.points = [model.position(start)]
+    result.supports = [start]
+    result.score = 0.
+    incoming = math.atan2(model.motion.initial_direction[1],model.motion.initial_direction[0])
+    i,heading = 0,initial_heading
+    while i<len(grid)-1:
+        if not has_time():
+            return None
+        a = grid[i]
+        # Try sparse, long cost-aware chords first, then adjacent grid edges.
+        for j in range(len(grid)-1,i,-1):
+            b = grid[j]
+            df,dr = b[0]-a[0],b[1]-a[1]
+            samples,touched = _grid_chord(df,dr)
+            if not all(allowed[a[0]+r,a[1]+c] for r,c in touched):
+                continue
+            integral = math.hypot(df,dr)*(1.+(sum(w*costs[a[0]+r,a[1]+c] for r,c,w in samples)
+                                               if costs is not None else 0.))
+            if j>i+1 and integral>1.02*(cumulative[j]-cumulative[i]):
+                continue
+            opts = model(a,b,heading,math.atan2(dr,df))
+            if opts:
+                angle = math.atan2(dr,df)
+                arriving,effort = min(opts,key=lambda option:option[1])
+                turn = (0. if i==0 and not any(model.motion.initial_direction)
+                        else abs(math.remainder(angle-incoming,math.tau)))
+                result.score += (integral+effort+2.5*(turn/math.pi)**2
+                                 +model.velocity_change(incoming,heading,angle,arriving,i==0))
+                incoming = angle
+                segment,_ = model.describe(a,b,heading,arriving)
+                result.supports.append(b)
+                result.extend(grid[i+1:j+1])
+                result.points.extend(segment[1:])
+                i,heading = j,arriving
+                break
+        else:
+            return None
+    return result
+
+
+def _refine_incumbent(path, allowed, costs, model, initial_direction, initial_heading, budget):
+    """Search a sparse heading-state graph through and beside the incumbent.
+
+    Every accepted original chord is included. Alternate supports allow actual
+    motion and turn costs to change both the route and its entry heading even
+    when the next camera exposure invalidates the full-grid frontier.
+    """
+    count = len(path)
+    indices = {0,count-1}
+    indices.update(path.index(cell) for cell in path.supports)
+    if len(indices)==2 and count>6:
+        indices.add(count//2)
+    if len(indices)>20:
+        return path
+    # Use the incumbent's integrated remaining cost to visit its promising
+    # supports first. The full grid search retains its Euclidean lower bound.
+    lengths = np.asarray([math.dist(a,b)*(1.+((costs[a]+costs[b])/2 if costs is not None else 0.))
+                          for a,b in zip(path,path[1:])])
+    cost_to_go = np.r_[np.cumsum(lengths[::-1])[::-1],0.]
+    layers,guide = [],{}
+    for i in sorted(indices):
+        row,col = path[i]
+        layer = [(row,col)]
+        if 0<i<count-1:
+            dr,dc = np.sign(np.subtract(path[min(i+1,count-1)],path[max(0,i-1)]))
+            for offset in (-2,2):
+                cell = row+int(dc)*offset,col-int(dr)*offset
+                if 0<=cell[0]<allowed.shape[0] and 0<=cell[1]<allowed.shape[1] and allowed[cell]:
+                    layer.append(cell)
+        layers.append(layer)
+        guide.update((cell,1.1*cost_to_go[i]*path.score/max(1.,cost_to_go[0])) for cell in layer)
+    links = {cell:[] for layer in layers for cell in layer}
+    for i,layer in enumerate(layers[:-1]):
+        choices = [p for future in layers[i+1:i+3] for p in future]
+        for cell in layer:
+            links[cell].extend(choices)
+    for a,b in zip(path.supports,path.supports[1:]):
+        links[a].append(b)
+    goals = np.zeros_like(allowed)
+    goals[path[-1]] = True
+    search = _directional_search(allowed,path[0],goals,STEPS,costs,None,initial_direction,True,
+                                 model,initial_heading,links,guide)
+    remaining = budget.remaining if budget is not None else 512
+    seconds = .018 if budget is None or budget.time_left is None else min(.018,max(0.,budget.time_left())*.25)
+    deadline = monotonic()+seconds
+    for _ in range(min(96,remaining//3)):
+        if monotonic() >= deadline:
+            break
+        try:
+            next(search)
+        except StopIteration as result:
+            return result.value if result.value is not None and result.value.score <= path.score else path
+        if budget is not None:
+            budget.remaining -= 1
+    try:
+        if search.gi_frame is not None and search.gi_suspended:
+            search.send(True)
+    except StopIteration as result:
+        if result.value is not None and result.value.score<=path.score:
+            return result.value
+    return path
+
+
 def shortest_path(allowed, start, goal, *, later_goal=False, last_goal_col=None, steps=STEPS,
-                  target_cells=None, target_cost=None, cell_cost=None):
+                  target_cells=None, target_cost=None, cell_cost=None, initial_direction=None,
+                  any_angle=False, search_budget=None, primitive=None, context=None, initial_heading=0., incumbent_goals=None):
+    if not (any_angle or initial_direction is not None or primitive or search_budget is not None):
+        return _grid_shortest_path(allowed, start, goal, later_goal=later_goal, last_goal_col=last_goal_col,
+                                   steps=steps, target_cells=target_cells, target_cost=target_cost, cell_cost=cell_cost)
+    if target_cells is None:
+        target_cells = np.zeros_like(allowed)
+        target_cells[goal[0]:None if later_goal else goal[0]+1,
+                     goal[1]:(last_goal_col if last_goal_col is not None else goal[1])+1] = True
+    def new_search():
+        return _directional_search(allowed, start, target_cells, steps, cell_cost, target_cost,
+                                   initial_direction, any_angle, primitive, initial_heading)
+    def has_time():
+        return search_budget is None or (search_budget.remaining>0 and
+                                        (search_budget.time_left is None or search_budget.time_left()>0.))
+    def first_route():
+        if primitive is not None:
+            path = _first_feasible(allowed,start,target_cells,steps,cell_cost,target_cost,primitive,has_time,initial_heading)
+            if path is None and has_time():
+                path = _first_feasible(allowed,start,target_cells,steps,cell_cost,target_cost,primitive,has_time,
+                                       initial_heading,turning_room=True)
+            if path is None and incumbent_goals is not None and has_time():
+                path = _first_feasible(allowed,start,incumbent_goals,steps,cell_cost,None,primitive,has_time,
+                                       initial_heading,turning_room=True)
+            return (_refine_incumbent(path,allowed,cell_cost,primitive,initial_direction,initial_heading,search_budget)
+                    if path is not None else None)
+        if context is not None and not any_angle and has_time():
+            # A fixed-heading translation search already includes its entire
+            # footprint in allowed; it can publish the first checked grid path.
+            return _grid_shortest_path(allowed,start,goal,steps=steps,cell_cost=cell_cost,target_cells=target_cells,
+                                       target_cost=target_cost,has_time=has_time)
+        return None
+    incumbent = None
+    if search_budget is None:
+        frontier = new_search()
+        incumbent = first_route()
+    else:
+        signature = (array_revision(allowed), tuple(start), array_revision(target_cells), array_revision(target_cost),
+                     array_revision(cell_cost), tuple(steps), initial_direction, initial_heading, any_angle, context,array_revision(incumbent_goals))
+        frontier = search_budget.frontiers.get(signature)
+        if frontier is None:
+            if len(search_budget.frontiers)>=6:
+                oldest = next(iter(search_budget.frontiers))
+                search_budget.frontiers.pop(oldest)
+                search_budget.incumbents.pop(oldest,None)
+            frontier = search_budget.frontiers[signature] = new_search()
+            if search_budget.remaining>=8:
+                incumbent = first_route()
+                if incumbent is not None:
+                    search_budget.incumbents[signature] = incumbent
+        else:
+            incumbent = search_budget.incumbents.get(signature)
+    if primitive is None and context is not None and not any_angle and incumbent is None and has_time():
+        # Every directional edge is also a fixed-heading grid edge here. The
+        # complete coarse search proves the same geometric disconnection.
+        if search_budget is None or search_budget.remaining >= 8:
+            if search_budget is not None:
+                search_budget.frontiers.pop(signature,None)
+            return None
+    refinement = math.inf
+    deadline = math.inf
+    if incumbent is not None:
+        remaining = search_budget.remaining if search_budget is not None else 512
+        refinement = max(1,min(128,remaining//8))
+        available = (search_budget.time_left() if search_budget is not None and search_budget.time_left is not None
+                     else .05)
+        deadline = monotonic() + min(.008,max(0.,available)*.15)
+    while has_time() and refinement>0 and monotonic()<deadline:
+        try:
+            next(frontier)
+        except StopIteration as result:
+            if search_budget is not None:
+                search_budget.frontiers.pop(signature,None)
+                search_budget.incumbents.pop(signature,None)
+            return result.value if result.value is not None else incumbent
+        refinement -= 1
+        if search_budget is not None:
+            search_budget.remaining -= 1
+    if incumbent is None and search_budget is not None:
+        search_budget.exhausted = True
+    return incumbent
+
+
+def _grid_shortest_path(allowed, start, goal, *, later_goal=False, last_goal_col=None, steps=STEPS,
+                  target_cells=None, target_cost=None, cell_cost=None, has_time=None):
     if not allowed[start]:
         return None
     if target_cells is None:
@@ -247,7 +623,11 @@ def shortest_path(allowed, start, goal, *, later_goal=False, last_goal_col=None,
         return path[::-1]
 
     offsets = [(dr * stride + dc, dr * stride, dc, math.hypot(dr, dc)) for dr, dc in moves]
+    expansions = 0
     while queue:
+        if has_time is not None and expansions%128 == 0 and not has_time():
+            return None
+        expansions += 1
         _, walked, current = heapq.heappop(queue)
         if walked > cost[current]:
             continue
@@ -988,11 +1368,13 @@ class PlanCache:
                allow_forward, allow_return, velocity_limits, observation.get("stop_target"),
                observation.get("body_half_width"), observation.get("closest"),
                observation.get("preferred_heading"), observation.get("allow_unknown", False),
-               observation.get("preview_occluded", False), observation.get("finite_turn", False))
+               observation.get("preview_occluded", False), observation.get("finite_turn", False),
+               observation.get("motion"), observation.get("search_budget"))
         if self.key != key:
             self.key = key
             self.plans.clear()
-        if side not in self.plans:
+        budget = observation.get("search_budget")
+        if side not in self.plans or (budget is not None and self.plans[side] is None):
             scan_grid = observation.get("scan_grid")
             self.plans[side] = _checked_translation(
                 observation["map"], ground, geometry, half_width, ahead, side, max_age_ms,
@@ -1001,6 +1383,7 @@ class PlanCache:
                 projected_grid=self.grid_for(observation, geometry),
                 body_half_width=observation.get("body_half_width"),
                 closest=observation.get("closest", False), finite_turn=observation.get("finite_turn", False),
+                motion=observation.get("motion"), search_budget=budget,
                 preferred_heading=observation.get("preferred_heading"),
                 allow_unknown=observation.get("allow_unknown", False),
                 require_observed_endpoint=(observation.get("ground") is not None and geometry.free_space_validated
@@ -1709,7 +2092,7 @@ def _connected_occupancy(occupied, seeds):
 def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, body_half_width, start, target, allow_lateral):
     """Weight the measured corridor midpoint or the tangents of a compact blocker."""
     opening, midline_cost = _measured_passage_cost(occupied, half_width)
-    cost = np.where(opening, midline_cost, cost)
+    cost = cost + np.where(opening, midline_cost, 0.)
     if not len(blockers[0]):
         return cost, None, None
     body_midpoint = (geometry.front - geometry.rear) / 2
@@ -1759,7 +2142,7 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
         # Keep the tangent influential during the approach in the camera frame.
         entry_length = max(entry_length, 2 * (forward - span[0] / 2 - radius))
     weight = np.clip((entry_length + RESOLUTION - travel) / RESOLUTION, 0., 1.)
-    cost = np.where(opening, cost, (1. - weight) * cost + weight * 8. * error)
+    cost += np.where(opening, 0., weight * 8. * error)
 
     to_target = np.asarray(target) - center
     target_range = math.hypot(*to_target)
@@ -1780,17 +2163,20 @@ def _detour_shape_cost(cost, free, occupied, blockers, geometry, half_width, bod
     tangent_offset = (target_range - along) * slope
     desired = passing_offset + blend * (tangent_offset - passing_offset)
     exit_error = abs(across - desired)
-    cost = np.where((along >= 0.) & (along <= target_range) & ~opening,
-                    8. * np.square(exit_error / half_width), cost)
+    cost += np.where((along >= 0.) & (along <= target_range) & ~opening,
+                    8. * np.square(exit_error / half_width), 0.)
     exit_region = (along >= rear_clear) & (along <= target_range) & ~opening
     exit_point = center + rear_clear * direction - geometry.pivot
     exit_line = tuple(exit_point - normal), tuple(exit_point + normal)
     return cost, exit_region & (exit_error <= RESOLUTION), exit_line
 
 
-def _route_splice_clear(points, heading, geometry, squares, half_width, margin, allow_lateral):
+def _route_splice_clear(points, heading, geometry, squares, half_width, margin, allow_lateral, *, body_headings=None):
     """Check straight chords and their heading changes about the drive pivot."""
-    if not squares.centers.size:
+    if isinstance(squares, PreparedObstacleLayers):
+        if not squares.layers:
+            return True
+    elif not squares.centers.size:
         return True
     pivot_f, pivot_r = geometry.pivot
     front, rear = geometry.front + margin, geometry.rear + margin
@@ -1798,10 +2184,13 @@ def _route_splice_clear(points, heading, geometry, squares, half_width, margin, 
                                half_width + abs(pivot_r))
     spacing = RESOLUTION / 10
     poses, padding = [], []
-    for start, end in zip(points, points[1:]):
+    for i,(start,end) in enumerate(zip(points,points[1:])):
         df, dr = end - start
-        if not allow_lateral:
-            turn = math.remainder(math.atan2(dr, df) - heading, math.tau)
+        if math.hypot(df,dr)<1e-10:
+            continue
+        if body_headings is not None or not allow_lateral:
+            wanted = body_headings[i] if body_headings is not None else math.atan2(dr,df)
+            turn = math.remainder(wanted-heading, math.tau)
             corner_travel = corner_radius * abs(turn)
             steps = max(1, math.ceil(corner_travel / spacing))
             poses.extend((*start, yaw) for yaw in np.linspace(heading, heading + turn, steps + 1))
@@ -1814,15 +2203,19 @@ def _route_splice_clear(points, heading, geometry, squares, half_width, margin, 
 
     # Each chord/turn includes both endpoints, each padded for half its own
     # sample interval. Rotate the footprint origin around the displaced pivot.
+    if not poses:
+        return True
     f, r, yaw = np.asarray(poses).T
     c, s = np.cos(yaw), np.sin(yaw)
     reference = np.column_stack((f + pivot_f * (1 - c) + pivot_r * s,
                                  r + pivot_r * (1 - c) - pivot_f * s, yaw))
+    if isinstance(squares, PreparedObstacleLayers):
+        return bool(np.all(squares.row_clearance(reference, front, rear, half_width, np.asarray(padding), .001) > _CONTACT_EPS))
     _, hit = rectangle_clearance(reference, squares, front, rear, half_width, padding=padding)
     return hit is None
 
 
-def _round_grid_route(points, allowed, geometry, occupied, half_width, *, margin=0., allow_lateral=False):
+def _round_recorded_route(points, allowed, geometry, occupied, half_width, *, margin=0., allow_lateral=False):
     """Compress straight runs and round only physically clear splices."""
     points = np.asarray(points, dtype=float)
     steps = np.diff(points, axis=0)
@@ -1860,6 +2253,264 @@ def _round_grid_route(points, allowed, geometry, occupied, half_width, *, margin
     return (*rounded, tuple(vertices[-1]))
 
 
+def _round_grid_route(points, allowed, geometry, occupied, half_width, *, margin=0., allow_lateral=False,
+                      motion=None, cell_cost=None):
+    """Relax each corner between fixed supports, keeping the original if clearance fails."""
+    points = np.asarray(points, dtype=float)
+    steps = np.diff(points, axis=0)
+    points = points[np.r_[True, np.linalg.norm(steps, axis=1) > 1e-8]]
+    if len(points) <= 2:
+        return tuple(map(tuple, points))
+    steps = np.diff(points, axis=0)
+    directions = steps / np.linalg.norm(steps, axis=1)[:, None]
+    vertices = points[np.r_[True, np.linalg.norm(np.diff(directions, axis=0), axis=1) > 1e-6, True]]
+    if len(vertices) < 3:
+        return tuple(map(tuple, vertices))
+    # Older callers whose recorded route has an explicit entry support retain
+    # it. A live motion context supplies the actual entry translation direction.
+    if motion is None and len(vertices) > 3:
+        return _round_recorded_route(points, allowed, geometry, occupied, half_width, margin=margin,
+                                     allow_lateral=allow_lateral)
+    first = 1
+    rounded = list(map(tuple, vertices[:first]))
+    squares = occupied if isinstance(occupied, PreparedObstacleLayers) else PreparedObstacleLayers(occupied, None)
+    for i in range(first, len(vertices)-1):
+        a, b, c = vertices[i-1:i+2]
+        before, after = np.linalg.norm(b-a), np.linalg.norm(c-b)
+        # Dense supports sampled from a lattice arc already have continuous
+        # tangents; solving a second band around each such point adds jitter.
+        if min(before,after)<RESOLUTION*.6:
+            rounded.append(tuple(b))
+            continue
+        span = min(.45*before, .45*after, max(.15, half_width))
+        replacements = None
+        for scale in (1., .55, .25):
+            reach = scale*span
+            n = max(3, math.ceil(reach/(RESOLUTION*.5)))
+            start = b-(b-a)*reach/before
+            end = b+(c-b)*reach/after
+            anchor = np.vstack((np.linspace(start,b,n+1),np.linspace(b,end,n+1)[1:]))
+            band = anchor.copy()
+            for _ in range(12):
+                force = .44*(band[:-2]+band[2:]-2*band[1:-1]) + .035*(anchor[1:-1]-band[1:-1])
+                if cell_cost is not None:
+                    rc = np.rint((band[1:-1]+geometry.pivot)/RESOLUTION).astype(int)+START
+                    rows, cols = np.clip(rc, (1,1), np.array(allowed.shape)-2).T
+                    gradient = np.column_stack((cell_cost[rows+1,cols]-cell_cost[rows-1,cols],
+                                                cell_cost[rows,cols+1]-cell_cost[rows,cols-1]))
+                    force -= .002*np.clip(gradient,-1.,1.)
+                band[1:-1] += force
+            splice = np.vstack((rounded[-1], band, c))
+            cells = np.rint((splice + geometry.pivot)/RESOLUTION).astype(int)+START
+            if np.any(cells<0) or np.any(cells>=allowed.shape):
+                continue
+            if not all(allowed[r+dr,col+dc] for (r,col), delta in zip(cells,np.diff(cells,axis=0))
+                       for dr,dc in _grid_chord(*delta)[1]):
+                continue
+            heading = 0.
+            if len(rounded)>1 and not allow_lateral:
+                df, dr = np.subtract(rounded[-1],rounded[-2])
+                heading = math.atan2(dr,df)
+            if _route_splice_clear(splice,heading,geometry,squares,half_width,margin,allow_lateral):
+                replacements = list(map(tuple,band))
+                break
+        rounded.extend(replacements or [tuple(b)])
+    return (*rounded,tuple(vertices[-1]))
+
+
+@lru_cache(maxsize=8)
+def _distance_field(shape, bits):
+    occupied = np.frombuffer(bits, dtype=np.bool_).reshape(shape)
+    rows, cols = shape
+    columns = np.arange(cols)
+    low = np.maximum.accumulate(np.where(occupied, columns, -rows-cols), axis=1)
+    high = np.minimum.accumulate(np.where(occupied, columns, rows+cols)[:, ::-1], axis=1)[:, ::-1]
+    lateral = np.minimum(columns-low, high-columns)
+    row_dist = np.subtract.outer(np.arange(rows),np.arange(rows))**2
+    result = np.sqrt((row_dist[:,:,None]+lateral[None,:,:]**2).min(axis=1))*RESOLUTION
+    result.setflags(write=False)
+    return result
+
+
+def _signed_speed(direction, limits, floors):
+    """Largest executable scalar speed along a body-frame unit vector."""
+    capacity, floor = math.inf, 0.
+    for unit, (negative, positive), minimum in zip(direction, limits, floors):
+        if abs(unit) < 1e-8:
+            continue
+        capacity = min(capacity, (positive if unit > 0. else -negative)/abs(unit))
+        floor = max(floor, minimum/abs(unit))
+    return capacity if capacity > 0. and capacity >= floor else 0.
+
+
+class _RoutePrimitives:
+    """Motion edges share one occupancy snapshot; cache swept edge results within its search."""
+
+    def __init__(self, occupied, geometry, width, margin, motion, start, *, mirror=1.):
+        self.layers = PreparedObstacleLayers(occupied,None)
+        self.clearance = _distance_field(occupied.shape,occupied.tobytes())
+        self.geometry, self.width, self.margin, self.motion = geometry,width,margin,motion
+        self.start, self.mirror = tuple(start),mirror
+        pf, pr = geometry.pivot
+        self.radius = math.hypot(max(abs(geometry.front+margin-pf),abs(geometry.rear+margin+pf)),
+                                 width+abs(pr))
+        # For the cheap incumbent, use the full fixed-heading footprint and
+        # account for its asymmetry about the pivot. The directional graph
+        # still checks oriented poses in tighter passages.
+        front = max(0,math.ceil((geometry.front+margin-pf)/RESOLUTION))
+        rear = max(0,math.ceil((geometry.rear+margin+pf)/RESOLUTION))
+        width_cells = max(0,math.ceil((width+abs(pr))/RESOLUTION))
+        grid = np.where(occupied,OCCUPIED,FREE)
+        self.coarse = allowed_centers(grid,start,(front,width_cells,rear),allow_unknown=True)
+        self.cache = {}
+        self.allowed = None
+        self.costs = None
+
+    def velocity_change(self, incoming, old_body, outgoing, body, first):
+        """Equivalent travel length spent accelerating into the next translation."""
+        def twist(angle,heading):
+            direction = (math.cos(angle-heading),-math.sin(angle-heading))
+            speed = _signed_speed(direction,self.motion.limits,self.motion.floors)
+            return tuple(unit*speed for unit in direction)
+        old = ((self.motion.measured if self.motion.measured is not None else self.motion.previous)[:2]
+               if first else twist(incoming,old_body))
+        wanted = twist(outgoing,body)
+        seconds = 0.
+        for i,(before,after) in enumerate(zip(old,wanted)):
+            rate = self.motion.acceleration[i] if abs(after)>abs(before) else self.motion.braking[i]
+            if self.motion.command_step is not None and self.motion.command_step[i] is not None:
+                rate = min(rate,self.motion.command_step[i]/max(self.motion.control_dt,1e-4))
+            seconds = max(seconds,abs(after-before)/max(rate,1e-3))
+        return .12*seconds/RESOLUTION
+
+    def arc_cost(self, points):
+        """Check centre constraints and integrate the actual arc, including its swept corner cells."""
+        if self.allowed is None:
+            return 0.
+        cells = np.rint((np.asarray(points)+self.geometry.pivot)/RESOLUTION).astype(int)+START
+        if np.any(cells<0) or np.any(cells>=self.allowed.shape):
+            return math.inf
+        charge = 0.
+        for i,((row,col),(dr,dc)) in enumerate(zip(cells,np.diff(cells,axis=0))):
+            weights,touched = _grid_chord(dr,dc)
+            if not all(self.allowed[row+r,col+c] for r,c in touched):
+                return math.inf
+            if self.costs is not None:
+                extra = sum(w*self.costs[row+r,col+c] for r,c,w in weights)
+                charge += math.dist(points[i],points[i+1])*(1.+extra)/RESOLUTION
+        return charge
+
+    def position(self, cell):
+        if cell == self.start:
+            return (0.,0.)
+        return ((cell[0]-START[0])*RESOLUTION-self.geometry.pivot[0],
+                self.mirror*(cell[1]-START[1])*RESOLUTION-self.geometry.pivot[1])
+
+    def describe(self, a, b, heading, arriving):
+        p, q = self.position(a), self.position(b)
+        df, dr = q[0]-p[0],q[1]-p[1]
+        chord = math.atan2(dr,df)
+        length = math.hypot(df,dr)
+        bend = math.remainder(arriving-heading,math.tau)
+        if (self.motion.can_lateral or abs(bend)<1e-8 or abs(math.sin(chord-arriving))<1e-7):
+            return (p,q), (heading,arriving)
+        # Geometry of a constant-curvature arc joining two centres.
+        sine = math.sin(bend/2)
+        if abs(sine)<1e-8:
+            return (p,q),(heading,arriving)
+        radius = length/(2*sine)
+        steps = max(2,math.ceil(abs(radius*bend)/(RESOLUTION*.5)),
+                    math.ceil(abs(bend)*self.radius/(RESOLUTION*.5)))
+        angles = np.linspace(heading,heading+bend,steps+1)
+        pts = [(p[0]+radius*(math.sin(a)-math.sin(heading)),
+                p[1]-radius*(math.cos(a)-math.cos(heading))) for a in angles]
+        pts[-1] = q
+        return pts, angles
+
+    def clear(self, a, b, heading, arriving):
+        # Distance to obstacle centres is 1-Lipschitz. The starting pivot may
+        # fall off its raster centre; include that error and original square size.
+        length = math.dist(self.position(a),self.position(b))
+        if self.clearance[a] > self.radius + length*1.6 + RESOLUTION*math.sqrt(2):
+            return True
+        points, headings = self.describe(a,b,heading,arriving)
+        if len(points)==2:
+            return _route_splice_clear(np.asarray(points),heading,self.geometry,self.layers,self.width,
+                                       self.margin,self.motion.can_lateral,body_headings=(arriving,))
+        # Each arc interval is enclosed by the endpoint footprint enlarged by
+        # half its pivot travel and half its maximum corner rotation travel.
+        yaw = np.asarray(headings)
+        angle_step = abs(yaw[1]-yaw[0])
+        pad = .5*(length*1.6/(len(points)-1)+self.radius*angle_step)
+        f,r = np.asarray(points).T
+        pf,pr = self.geometry.pivot
+        cc,ss = np.cos(yaw),np.sin(yaw)
+        poses = np.column_stack((f+pf*(1-cc)+pr*ss, r+pr*(1-cc)-pf*ss,yaw))
+        gaps = self.layers.row_clearance(poses,self.geometry.front+self.margin,self.geometry.rear+self.margin,
+                                         self.width,np.full(len(poses),pad),.001)
+        return bool(np.all(gaps>_CONTACT_EPS))
+
+    def __call__(self, a, b, heading, angle):
+        signature = a,b,heading
+        if signature in self.cache:
+            return self.cache[signature]
+        motion = self.motion
+        p, q = self.position(a), self.position(b)
+        f,r = q[0]-p[0],q[1]-p[1]
+        angle = math.atan2(r,f)
+        length = math.hypot(f,r)
+        turn = math.remainder(angle-heading,math.tau)
+        direction = (math.cos(turn),-math.sin(turn))
+        speed = _signed_speed(direction,motion.limits,motion.floors)
+        options = []
+        if motion.can_lateral:
+            if speed and self.clear(a,b,heading,heading):
+                options.append((heading,.15*length/(RESOLUTION*speed)))
+            if not speed or speed < .7*motion.limits[0][1]:
+                for drive,body in ((1.,angle),(-1.,math.remainder(angle+math.pi,math.tau))):
+                    cap = _signed_speed((drive,0.),motion.limits,motion.floors)
+                    delta = math.remainder(body-heading,math.tau)
+                    yaw = motion.limits[2][1] if delta<0. else -motion.limits[2][0]
+                    if (cap and abs(delta)>1e-7 and yaw>0. and yaw>=motion.floors[2]
+                            and self.clear(a,b,heading,body)):
+                        options.append((body,.15*length/(RESOLUTION*cap)+abs(delta)/yaw*.45/RESOLUTION))
+        else:
+            forward = _signed_speed((1.,0.),motion.limits,motion.floors)
+            yaw_cap = motion.limits[2][1] if turn<0. else -motion.limits[2][0]
+            if forward:
+                if abs(turn) < 1e-7:
+                    if self.clear(a,b,heading,heading):
+                        options.append((heading,0.))
+                elif yaw_cap>0.:
+                    if abs(turn)<=math.pi/3:
+                        curvature = 2*math.sin(turn)/length
+                        arc_speed = min(forward,yaw_cap/abs(curvature))
+                        arriving = math.remainder(heading+2*turn,math.tau)
+                        source = motion.measured if motion.measured is not None else motion.previous
+                        entry_speed = math.hypot(*source[:2]) if a==self.start else 0.
+                        arc_length = abs(2*turn/curvature)
+                        feasible_entry = entry_speed**2 <= arc_speed**2 + 2*motion.braking[0]*arc_length
+                        if (feasible_entry and arc_speed >= motion.floors[0] and arc_speed*abs(curvature)>=motion.floors[3]
+                                and self.clear(a,b,heading,arriving)):
+                            points,_ = self.describe(a,b,heading,arriving)
+                            actual = self.arc_cost(points)
+                            if math.isfinite(actual):
+                                chord = self.arc_cost((p,q))
+                                excess = max(0.,actual-chord)
+                                options.append((arriving,excess+.15*length/RESOLUTION*(forward/arc_speed-1.)))
+                    if yaw_cap>=motion.floors[2] and self.clear(a,b,heading,angle):
+                        options.append((angle,abs(turn)/yaw_cap*.45/RESOLUTION))
+            reverse = _signed_speed((-1.,0.),motion.limits,motion.floors)
+            if reverse:
+                body = math.remainder(angle+math.pi,math.tau)
+                delta = math.remainder(body-heading,math.tau)
+                yaw = motion.limits[2][1] if delta<0. else -motion.limits[2][0]
+                if (abs(delta)<1e-7 or (yaw>0. and yaw>=motion.floors[2])) and self.clear(a,b,heading,body):
+                    options.append((body,.25*length/(RESOLUTION*reverse)+abs(delta)/max(yaw,1e-8)))
+        self.cache[signature] = tuple(options)
+        return self.cache[signature]
+
+
 def route_side_offset(forward, right, constraint):
     """Signed distance from an oriented goal axis in the current route coordinates."""
     f, r, df, dr, side = constraint
@@ -1886,7 +2537,8 @@ def on_route_side(points, constraint, *, require_entry=True):
 
 
 def clearance_route(grid, geometry, half_width, target, stop, approach_origin, previous=(), *,
-                    body_half_width=None, allow_lateral=False, side_constraint: tuple | None = None, search_status=None):
+                    body_half_width=None, allow_lateral=False, side_constraint: tuple | None = None, search_status=None,
+                    motion=None, search_budget=None):
     """Find a reference; an optional side is (origin_f, origin_r, axis_f, axis_r, sign), pivot-relative."""
     if search_status is not None:
         search_status["complete"] = False
@@ -1907,18 +2559,11 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         edge = FORWARD[-1, 0]
         end = edge - geometry.front - RESOLUTION
         angle = math.atan2(target[1], target[0])
-        if target[0] - stop <= edge or segment_clear(occupied, geometry, half_width, angle, end):
+        if motion is None and (target[0] - stop <= edge or segment_clear(occupied, geometry, half_width, angle, end)):
             return None
         goal = abs(FORWARD - end) <= RESOLUTION / 2
     rows, cols = occupied.shape
-    columns = np.arange(cols)
-    # Squared Euclidean distance to the nearest occupied centre, by two
-    # separable one-dimensional minima on this bounded grid.
-    low = np.maximum.accumulate(np.where(occupied, columns, -rows-cols), axis=1)
-    high = np.minimum.accumulate(np.where(occupied, columns, rows+cols)[:, ::-1], axis=1)[:, ::-1]
-    lateral = np.minimum(columns - low, high - columns)
-    row_dist = np.subtract.outer(np.arange(rows), np.arange(rows)) ** 2
-    clearance = np.sqrt((row_dist[:, :, None] + lateral[None, :, :] ** 2).min(axis=1)) * RESOLUTION
+    clearance = _distance_field(occupied.shape, occupied.tobytes())
     start = (START[0] + round(pivot_f / RESOLUTION), START[1] + round(pivot_r / RESOLUTION))
     radius = math.ceil(half_width / RESOLUTION)
     if not (0 <= start[0] < rows and 0 <= start[1] < cols) or 2*radius >= min(rows, cols):
@@ -1948,6 +2593,14 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
     if tangent_goal is not None:
         # Keep charging for nearby cells along a compact obstacle's tangents.
         cost += 2. * _clearance_shortfall(gap, .30)
+    if motion is not None and any(motion.initial_direction):
+        forward,right = motion.initial_direction
+        f,r = FORWARD-pivot_f, RIGHT-pivot_r
+        travel = np.hypot(f,r)
+        alignment = (f*forward+r*right)/np.maximum(RESOLUTION,travel)
+        speed = math.hypot(*(motion.measured if motion.measured is not None else motion.previous)[:2])
+        effort = min(2.,speed/max(.05,min(motion.acceleration[:2])))
+        cost += effort*np.clip(1.-travel/max(.2,geometry.front+geometry.rear),0.,1.)*(1.-alignment)
     if previous:
         distance = np.full_like(clearance, np.inf)
         for f, r in previous:
@@ -1967,23 +2620,137 @@ def clearance_route(grid, geometry, half_width, target, stop, approach_origin, p
         # The graph includes unobserved cells at a cost. Disconnection by
         # the measured occupied geometry is a completed bounded graph search.
         search_status["complete"] = True
-    if not (goal & allowed).any():
-        return None
-    path = shortest_path(allowed, start, start, target_cells=preferred, cell_cost=cost) if preferred.any() else None
+    margin = max(0.,half_width-body_half_width) if body_half_width is not None else 0.
+    model = (_RoutePrimitives(occupied,geometry,half_width,margin,motion,start) if motion is not None else None)
+    if model is not None:
+        allow_lateral = motion.can_lateral
+        # A four-connected centre mask is a necessary condition for these
+        # no-corner-cutting edges. Prove disconnected goals before spending
+        # heading-state expansions, then search the observed wall frontier.
+        connected = np.zeros_like(allowed)
+        connected[start] = allowed[start]
+        for _ in range(allowed.size):
+            expanded = connected.copy()
+            expanded[1:] |= connected[:-1]
+            expanded[:-1] |= connected[1:]
+            expanded[:,1:] |= connected[:,:-1]
+            expanded[:,:-1] |= connected[:,1:]
+            expanded &= allowed
+            if np.array_equal(expanded,connected):
+                break
+            connected = expanded
+        allowed &= connected
+        model.allowed,model.costs = allowed,cost
+    context = (geometry.pivot,geometry.front,geometry.rear,half_width,margin,motion,array_revision(occupied))
+    def find(targets, source=start, direction=None, initial_heading=0., alternative=None):
+        targets = targets & allowed
+        if not targets.any():
+            return None
+        return shortest_path(allowed,source,source,target_cells=targets,cell_cost=cost,
+                             initial_direction=(direction if direction is not None else motion.initial_direction if motion is not None else None),
+                             initial_heading=initial_heading,incumbent_goals=alternative,
+                             any_angle=model is not None,primitive=model,search_budget=search_budget,context=context)
+
+    def incomplete():
+        if search_budget is None or not search_budget.exhausted:
+            return False
+        if search_status is not None:
+            search_status.update(complete=False,reason="budget")
+        return True
+
+    path, prefix, suffix = None, (), ()
+    if model is not None and len(previous)>2:
+        old = tuple(tuple(p) for p in previous)
+        if math.dist(old[0],(0.,0.))>1e-7:
+            old = ((0.,0.),*old)
+        cells = np.rint((np.asarray(old)+geometry.pivot)/RESOLUTION).astype(int)+START
+        inside = np.all((cells>=0)&(cells<allowed.shape),axis=1)
+        if inside.all() and (goal[tuple(cells[-1])] or reachable_prefix):
+            invalid = []
+            tangents = [0.]
+            for index,(a,b) in enumerate(zip(old,old[1:])):
+                df,dr = b[0]-a[0],b[1]-a[1]
+                angle = math.atan2(dr,df)
+                tangents.append(angle)
+                ra,ca = cells[index]
+                crossed = _grid_chord(*(cells[index+1]-cells[index]))[1]
+                if (not all(allowed[ra+r,ca+c] for r,c in crossed) or
+                        not _route_splice_clear(np.asarray((a,b)),0. if allow_lateral else tangents[index],
+                                                geometry,model.layers,half_width,margin,allow_lateral)):
+                    invalid.append(index)
+            if invalid:
+                # Keep one support on either side when possible. Move the
+                # joins outward if a changed obstacle covers a support itself.
+                left = invalid[0]
+                right = invalid[-1]+1
+                while left>0 and not allowed[tuple(cells[left])]:
+                    left -= 1
+                while right<len(old)-1 and not allowed[tuple(cells[right])]:
+                    right += 1
+                reconnect = np.zeros_like(allowed)
+                reconnect[tuple(cells[right])] = True
+                direction = motion.initial_direction if left==0 else (math.cos(tangents[left]),math.sin(tangents[left]))
+                entry_heading = 0. if allow_lateral else tangents[left]
+                candidate = find(reconnect,tuple(cells[left]),direction,entry_heading)
+                if incomplete():
+                    return None
+                if candidate and len(candidate)>1:
+                    pts = candidate.points
+                    heading = 0. if allow_lateral else math.atan2(pts[-1][1]-pts[-2][1],pts[-1][0]-pts[-2][0])
+                    tail = np.asarray((pts[-1],*old[right:]))
+                    join = np.asarray((old[left],pts[0],pts[1]))
+                    if (_route_splice_clear(join,entry_heading,geometry,model.layers,half_width,margin,allow_lateral)
+                            and _route_splice_clear(tail,heading,geometry,model.layers,half_width,margin,allow_lateral)):
+                        path,prefix,suffix = candidate,old[:left+1],old[right:]
     if path is None:
-        path = shortest_path(allowed, start, start, target_cells=goal, cell_cost=cost)
-    if not path or len(path) < 2:
+        path = find(preferred,alternative=goal & allowed)
+    if incomplete():
         return None
-    topology = tuple((FORWARD[cell], RIGHT[cell]) for cell in path)
-    # The first raster cell represents the current pose. Leave it in the
-    # topology and connect the exact pivot to the next support in the reference.
-    points = ((0., 0.), *((f - pivot_f, r - pivot_r) for f, r in topology[1:]))
-    # Use the preexisting keepout plus two cells of room on any rounded
-    # segment. A tight bypass continues to use its support waypoints.
-    margin = max(0., half_width - body_half_width) if body_half_width is not None else 0.
+    if path is None and not np.array_equal(goal & allowed,preferred):
+        path = find(goal & allowed)
+    if incomplete():
+        return None
+    if not path and model is not None:
+        # A local prefix can end at any observed map boundary or observation
+        # boundary. This includes a side passage initially leading away from the goal.
+        observed = free & allowed
+        boundary = np.zeros_like(observed)
+        inset = max(1,math.ceil(model.radius/RESOLUTION))
+        if 2*inset+1 < min(allowed.shape):
+            boundary[inset:-inset,inset] = boundary[inset:-inset,-inset-1] = True
+            boundary[-inset-1,inset:-inset] = True
+        unknown = ~(free|occupied)
+        for dr,dc in CARDINAL_STEPS:
+            boundary |= np.roll(unknown,(dr,dc),axis=(0,1))
+        frontier = observed & boundary & (np.hypot(FORWARD-pivot_f,RIGHT-pivot_r)>max(.3,half_width))
+        if frontier.any():
+            # Keep the observed endpoints that recover the most progress
+            # toward the unchanged standoff ring after traversing the wall.
+            frontier &= remaining < np.min(remaining[frontier])+max(.15,half_width)
+        if previous:
+            f,r = previous[-1]
+            nearest = np.hypot(FORWARD-pivot_f-f,RIGHT-pivot_r-r)
+            preferred_front = frontier & (nearest<=max(.5,half_width*3))
+            path = find(preferred_front)
+        if not path and not incomplete():
+            path = find(frontier)
+        reachable_prefix = bool(path)
+    if incomplete() or not path or len(path)<2:
+        return None
+    topology = tuple((FORWARD[cell],RIGHT[cell]) for cell in path)
+    points = (tuple(path.points) if isinstance(path,_PrimitivePath)
+              else ((0.,0.),*((f-pivot_f,r-pivot_r) for f,r in topology[1:])))
     squares = occupied_squares(occupied)
-    points = _round_grid_route(points, allowed & (clearance >= half_width + 2 * RESOLUTION),
-                               geometry, squares, half_width, margin=margin, allow_lateral=allow_lateral)
+    points = _round_grid_route(points, allowed, geometry, squares, half_width, margin=margin,
+                               allow_lateral=allow_lateral, motion=motion, cell_cost=cost)
+    if suffix:
+        inner = list(points)
+        if math.dist(prefix[-1],inner[0])<1e-8:
+            inner.pop(0)
+        if inner and math.dist(inner[-1],suffix[0])<1e-8:
+            inner.pop()
+        points = (*prefix,*inner,*suffix)
+        topology = tuple((f+pivot_f,r+pivot_r) for f,r in points)
     if math.dist(topology[0], geometry.pivot) > 1e-8 and not _route_splice_clear(
             np.asarray(points[:2]), 0., geometry, squares, half_width, margin, allow_lateral):
         if search_status is not None:
@@ -2168,7 +2935,8 @@ def _turnable_endpoints(cells, occupied, geometry, half_width):
 def _checked_translation(frame, ground, geometry, half_width, ahead, side, max_age_ms,
                          watchdog_ms=300, *, velocity_limits, observed_grid=None, allow_forward=True, allow_return=True,
                          target=None, projected_grid=None, body_half_width=None, closest=False,
-                         preferred_heading=None, allow_unknown=False, require_observed_endpoint=True, finite_turn=False):
+                         preferred_heading=None, allow_unknown=False, require_observed_endpoint=True, finite_turn=False,
+                         motion=None, search_budget=None):
     if velocity_limits is not None:
         (floor_vx, max_vx), (floor_vy, max_vy) = velocity_limits
         if not (max_vx > 0 and max_vy > 0 and floor_vx <= max_vx and floor_vy <= max_vy):
@@ -2223,7 +2991,13 @@ def _checked_translation(frame, ground, geometry, half_width, ahead, side, max_a
     if finite_turn and body_half_width is not None:
         _, midline_cost = _measured_passage_cost(occupied, half_width)
         cell_cost = .25 * midline_cost if cell_cost is None else cell_cost + .25 * midline_cost
-    find_path = partial(shortest_path, cell_cost=cell_cost)
+    direction = None
+    if motion is not None:
+        df, dr = motion.initial_direction
+        direction = (df, side*dr)
+    find_path = partial(shortest_path, cell_cost=cell_cost,initial_direction=direction,search_budget=search_budget,
+                        context=(motion,side,geometry.pivot,half_width))
+
     allowed = footprint_clear.copy()
     allowed[:row_zero, :] = False
     allowed[:, :col_zero] = False
@@ -2237,6 +3011,13 @@ def _checked_translation(frame, ground, geometry, half_width, ahead, side, max_a
     steps = cardinal_steps
     if velocity_limits is None or max(floor_vx, floor_vy) <= min(max_vx, max_vy):
         steps = STEPS if allow_return else tuple(step for step in STEPS if step[1] >= 0)
+    if motion is not None and (velocity_limits is not None or motion.can_lateral or not any(motion.limits[2])):
+        def executable(step):
+            length = math.hypot(*step)
+            direction = (step[0]/length,-side*step[1]/length)
+            return bool(_signed_speed(direction,motion.limits,motion.floors))
+        steps = tuple(step for step in steps if executable(step))
+        cardinal_steps = tuple(step for step in cardinal_steps if executable(step))
     path, target_cells = None, None
     reachable_prefix = False
     if target is not None:
@@ -2308,6 +3089,8 @@ def _checked_translation(frame, ground, geometry, half_width, ahead, side, max_a
         # alternate search aimed at the same observed endpoint.
         target_cells = np.zeros_like(allowed)
         target_cells[path[-1]] = True
+    if search_budget is not None and search_budget.exhausted:
+        return None
     reposition = path is None
     if reposition:
         # A reachable lateral position with more room lets the next frame replan.

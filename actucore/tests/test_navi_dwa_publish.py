@@ -112,7 +112,8 @@ def test_source_switch_shortens_hold_only_after_measured_stop(monkeypatch, first
     state = card._state
     state.motion_source = "command"
     state.commanded = (.15, 0., 0.)
-    card.next_command()
+    # The guard brackets a real stop write; a preview cannot stop the chassis.
+    card._publish_command(card.next_command())
     assert "等待底盘停稳" in card._last_decision.reason
     advance_snapshot(snapshot, clock, 1010, vx=0.)
     odom = snapshot[0][2]
@@ -135,7 +136,7 @@ def test_received_speed_recovery_uses_driver_speed_updates(monkeypatch, samples,
     state = card._state
     state.motion_source = "command"
     state.commanded = (.15, 0., 0.)
-    card.next_command()
+    card._publish_command(card.next_command())
     assert "等待底盘停稳" in card._last_decision.reason
     if timing == "declared_receipt":
         card._odom_interface = {"timing": {"stamp_source": "received"}}

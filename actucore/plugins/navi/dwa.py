@@ -7,6 +7,7 @@ this module only selects a short executable command. No ROS or robot IDs.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections import OrderedDict
 from struct import pack
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from typing import Literal
 import numpy as np
 
 from . import local_path
+from .kinematics import MotionCapabilities, adaptive_lookahead, build_reference, reference_speed
 from .active_scan import STILL_YAW
 from .motion import (FootprintSpec, MotionCheck, MotionTrace, Pose, Twist, _DEFAULT_ACCELERATION, _DEFAULT_BRAKING, _sample_allowance,
                      evaluate_motion, minimum_target_distance, packet_command, predict_motion, stopping_clearance_profile, stopping_horizon)
@@ -46,13 +48,16 @@ class CandidateScore:
     route_change: float = 0.
     route_clearance: float = 0.
 
+    acceleration: float = 0.
+    jerk: float = 0.
+
     @property
     def route_cost(self):
         return self.route_change + self.route_clearance
 
     @property
     def total(self):
-        return self.path + self.progress + self.obstacle + self.smooth + self.heading + self.goal + self.route_cost
+        return self.path + self.progress + self.obstacle + self.smooth + self.heading + self.goal + self.route_cost + self.acceleration + self.jerk
 
 
 @dataclass(frozen=True)
@@ -156,11 +161,11 @@ class MotionContext:
     def prepared_layers(self):
         return local_path.PreparedObstacleLayers(self.occupied, self.remembered)
 
-    def predict(self, command):
+    def predict(self, command, second_stage=None):
         return predict_motion(
             self.measured, self.previous, command, hold_s=self.horizon, latency_s=self.latency,
             acceleration=self.acceleration, braking=self.braking, geometry=self.geometry,
-            mode=self.footprint.mode, rotation_center=self.rotation_center)
+            mode=self.footprint.mode, rotation_center=self.rotation_center, second_stage=second_stage)
 
     def evaluate(self, prediction):
         checked = evaluate_motion(
@@ -187,16 +192,19 @@ class PredictionCache:
     def __init__(self):
         self.traces = OrderedDict()
 
-    def get(self, context, command):
+    def get(self, context, command, second_stage=None):
         signature = context.response_key
-        if signature is None or not all(type(x) in (float, np.float64) and math.isfinite(x) for x in command):
-            return context.predict(command), False
-        key = signature, tuple(map(type, command)), pack("!3d", *command)
+        values = command if second_stage is None else (*command, second_stage[0], *second_stage[1])
+        def predict():
+            return context.predict(command) if second_stage is None else context.predict(command, second_stage)
+        if signature is None or not all(type(x) in (float, np.float64) and math.isfinite(x) for x in values):
+            return predict(), False
+        key = signature, tuple(map(type, values)), pack(f"!{len(values)}d", *values)
         cached = self.traces.pop(key, None)
         if cached is not None:
             self.traces[key] = cached
             return cached, True
-        trace = context.predict(command)
+        trace = predict()
         self.traces[key] = trace
         if len(self.traces) > MAX_SEARCH_CANDIDATES:
             self.traces.popitem(last=False)
@@ -314,6 +322,17 @@ def _legal_command(cmd, limits, floors):
             and _valid_axis(wz, *wl, floors[3] if vx or vy else floors[2]))
 
 
+def _neighbours(center, limits, floors, fraction):
+    """Coordinate perturbations retain narrow signed axes and driver deadbands."""
+    for axis, (lo, hi) in enumerate(limits):
+        for sign in (-1., 1.):
+            values = list(center)
+            values[axis] = max(lo, min(hi, center[axis] + sign*fraction*(hi-lo)))
+            cmd = tuple(values)
+            if cmd != center and _legal_command(cmd, limits, floors):
+                yield cmd
+
+
 def _commands(previous, measured, preferred, limits, floors, extra, budget, *, recovery_speed=0., requested=None):
     xl, yl, wl = limits
 
@@ -357,6 +376,9 @@ def _commands(previous, measured, preferred, limits, floors, extra, budget, *, r
     ordered = dict.fromkeys(tuple(cmd) for cmd in
                             (previous, *extra[:1], *routes[:2], *(cmd for _, cmd in families),
                              *routes[2:], *extra) if legal(cmd))
+    if budget >= 24:
+        for center in (previous, *routes[:2]):
+            ordered.update(dict.fromkeys(_neighbours(center, limits, floors, .12)))
     sampled = list(ordered)[:budget]
     slots = budget - len(sampled)
     if slots:
@@ -674,6 +696,9 @@ def _route_recovery_commands(points, segments, limits, floors, previous, command
     lateral = abs(yl[0] if sign < 0. else yl[1])
     seeds = [('low_straight', (low, 0., 0.))]
     if abs(r) > 1e-8:
+        if any(previous[:2]) and previous[2]*sign > 0.:
+            seeds.extend((("previous_arc", previous),
+                          ("release_arc", (previous[0], previous[1], previous[2]/2.))))
         seeds.extend((('low_arc', (low, 0., sign * max(floors[3], yaw / 2))),
                       ('standing_turn', (0., 0., sign * max(floors[2], yaw / 4))),
                       ('lateral', (0., sign * (floors[1] or lateral / 2), 0.)),
@@ -700,18 +725,26 @@ def _route_recovery_commands(points, segments, limits, floors, previous, command
 
 def track_route(points, nominal, horizon, yaw_limit, *, body_origin, lateral, lookahead_m=None, yaw_floor=0.,
                 lateral_floor=0., view_bearing=None, steering_horizon=None, hold_heading=False,
-                ramping_lateral=0., lateral_step=0., previous_yaw=0., measured_yaw=0., yaw_step=0.):
+                ramping_lateral=0., lateral_step=0., previous_yaw=0., measured_yaw=0., yaw_step=0., motion=None, reference=None):
     """Track the finite visible polyline in the current forward/right grid."""
     segments = _route_segments(points)
     remaining = remaining_route_length(points, segments=segments)
     if remaining <= 1e-8:
         return None
-    lookahead = max(.45, nominal * horizon) if lookahead_m is None else lookahead_m
+    if reference is None and (motion is not None or lookahead_m is None):
+        capabilities = motion or MotionCapabilities(limits=((0., nominal), (-nominal, nominal) if lateral else (0., 0.), yaw_limit))
+        reference = build_reference(points, capabilities)
+    lookahead = adaptive_lookahead(reference, nominal, remaining) if lookahead_m is None else lookahead_m
     point = _lookahead_point(segments, remaining, lookahead)
     f, r = (v - pivot for v, pivot in zip(point, body_origin))
     if f <= 0. and (not lateral or abs(r) <= abs(f)):
         return None
     speed = min(nominal, remaining / horizon)
+    if motion is not None and reference:
+        arc = segments[-1].walked + segments[-1].length - remaining + lookahead
+        ref_speed = reference_speed(reference, arc, motion)
+        if ref_speed:
+            speed = min(speed, ref_speed)
     if not lateral and r and not hold_heading:
         # Preserve the requested curvature at a tight bend when yaw saturates.
         yaw_cap = -yaw_limit[0] if r > 0. else yaw_limit[1]
@@ -804,14 +837,16 @@ def pursuit_options(yaw_limit, scales=ROUTE_SPEED_SCALES, *, fallback_scales=())
 
 
 def score_candidate(command, trace, check, reference, previous, *, half_width, limits,
-                    progress_scale, target, segments=None, initial_position=None, guidance=False, standing_bearing=None):
+                    progress_scale, target, segments=None, initial_position=None, guidance=False, standing_bearing=None,
+                    previous_acceleration=None, control_dt=.1, acceleration=_DEFAULT_ACCELERATION, scoring_horizon=None):
     """Score the held part of a physically admissible trace on one reference."""
     poses = trace.camera_poses if trace.mode == "camera_approx" else trace.body_poses
     if segments is None:
         segments = _route_segments(reference)
-    end_pose = poses[trace.moving_count - 1]
+    count = trace.moving_count if scoring_horizon is None else min(trace.moving_count, max(2,bisect_right(trace.times,scoring_horizon)))
+    end_pose = poses[count - 1]
     end_position, error, tangent = _project_to_route(end_pose[:2], reference, segments)
-    start_body, end_body = trace.body_poses[0], trace.body_poses[trace.moving_count - 1]
+    start_body, end_body = trace.body_poses[0], trace.body_poses[count - 1]
     if trace.mode == "camera_approx":
         end_position = _project_to_route(end_body[:2], reference, segments)[0]
     if initial_position is None:
@@ -832,20 +867,19 @@ def score_candidate(command, trace, check, reference, previous, *, half_width, l
     initial_error = abs(math.remainder(poses[0][2] - desired_heading, math.tau))
     if standing and not _aligns_requested_yaw(command[2], poses[0][2], end_pose[2], desired_heading):
         return None, progress, "insufficient_progress"
-    # A creeping entry arc may gain heading before gaining half a grid cell.
-    # It still has to stay on the route and pass the complete braking sweep.
-    entering_turn = (command[0] > 0. and command[2] != 0. and progress > 0.
-                     and math.dist(start_body[:2], end_body[:2]) <= local_path.RESOLUTION
-                     and initial_error - heading_error >= .05)
-    if progress < .025 and not (standing or entering_turn):
+    if not standing and (progress <= 1e-8 or
+                         (command[2] and heading_error > initial_error + .05 and
+                          progress < .2*progress_scale)):
         return None, progress, "insufficient_progress"
-    errors = [_project_to_route(p[:2], reference, segments)[1] for p in poses[:trace.moving_count:4]]
-    # A front camera traces an arc while the chassis turns toward the route.
-    # Keep that deviation as a score; the complete footprint still checks the turn.
-    if not standing and (error > max(.24, .75 * half_width)
-                                  or max(errors, default=0.) > max(.30, half_width)):
+    errors = [_project_to_route(p[:2], reference, segments)[1] for p in poses[:count:4]]
+    # A reference approximates the free channel to grid resolution. Small
+    # offsets remain soft. Sustained departures beyond a body half-width plus
+    # one map cell leave this channel even when the footprint itself is clear.
+    channel = max(local_path.RESOLUTION, half_width) + local_path.RESOLUTION
+    full_end_error = (error if count == trace.moving_count else
+                      _project_to_route(poses[trace.moving_count-1][:2], reference, segments)[1])
+    if not standing and max(full_end_error, error, *errors) > channel:
         return None, progress, "off_route"
-
     path = 3.0 * (sum(errors) / len(errors)) / max(.15, half_width)
     along_route = -2.0 * progress / progress_scale
     obstacle = 0. if check is None else _obstacle_score(check)
@@ -859,7 +893,20 @@ def score_candidate(command, trace, check, reference, previous, *, half_width, l
         initial_range = math.dist(start_body[:2], target)
         end_range = math.dist(end_body[:2], target)
         goal = .10 * (end_range - initial_range) / max(1., initial_range)
-    return CandidateScore(path, along_route, obstacle, smooth, heading, goal), progress, None
+    effort, jerk = _rate_cost(command, previous, acceleration, control_dt, previous_acceleration)
+    return CandidateScore(path, along_route, obstacle, smooth, heading, goal, acceleration=effort, jerk=jerk), progress, None
+
+
+def _rate_cost(command, previous, acceleration, dt, previous_acceleration):
+    rates = tuple((v-old)/max(.001,dt) for v,old in zip(command,previous))
+    effort = sum(min(1.,abs(a)/limit) for a,limit in zip(rates,acceleration))/3.
+    jerk = (sum(min(1.,abs(a-old)/limit) for a,old,limit in zip(rates,previous_acceleration,acceleration))/3.
+            if previous_acceleration is not None else 0.)
+    # Additional acceleration while already translating consumes braking room.
+    # Preserve the ability to start from rest or steer into a bend.
+    accelerating = sum(min(1., abs(rate)/limit) for rate,old,limit in
+                       zip(rates[:2], previous[:2], acceleration[:2]) if rate*old > 0.) / 3.
+    return .15*effort + .3*accelerating, .45*jerk
 
 
 def select(*, route, grid, geometry, half_width=None, measured, previous,
@@ -875,7 +922,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
            candidate_budget: CandidateBudget | None = None, motion_frame=(), measured_target=None,
            measured_standoff_m=None, preferred_standoff_m=None, view_bearing=None,
            guidance=False, follow_published=False, route_error=0., handoff_yaw_step=0., retry_from_rest=False,
-           steering_horizon=None, lateral_step=0., clearance_evidence=None, goal_approach=False, stop_validator=None) -> Choice | None:
+           steering_horizon=None, lateral_step=0., clearance_evidence=None, goal_approach=False, stop_validator=None,
+           motion=None, previous_acceleration=None) -> Choice | None:
     """Select a legal target velocity whose complete predicted stop is admissible.
 
     Routes, occupied cells and targets share the current grid frame. Each
@@ -891,7 +939,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     rejected = {}
     diag.update(sampled_candidates=0, admissible_candidates=0, physical_evaluations=0, bound_skips=0, response_reuse=0, rejected=rejected,
                 reason="invalid_inputs", uncovered_families=[], considered_candidates=0,
-                cached_candidates=0, reference_scores=0, scores_by_reference=[])
+                cached_candidates=0, reference_scores=0, scores_by_reference=[], refined_candidates=0, two_stage_evaluations=0)
     if (route is None or len(route) < 2 or grid is None or geometry is None
             or measured is None or max_candidates < 1 or not 0.1 <= horizon <= 3.
             or not 0. <= latency_s <= horizon or len(measured) != 3 or len(previous) != 3
@@ -929,6 +977,10 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     if not allow_yaw:
         yaw_limit = (0., 0.)
     limits = (x_limit, y_limit, yaw_limit)
+    # Branch restrictions (such as direct approach with no lateral motion)
+    # narrow the negotiated chassis capabilities for this decision.
+    capabilities = MotionCapabilities(limits, floors, acceleration, braking, previous, measured, command_step,
+                                      motion.control_dt if motion is not None else .1)
     travel_limits = local_path.executable_limits(limits, (floors[0], floors[1], floors[3]))
     # A route may stop, change heading, and drive the next leg. Each
     # required signed turn still needs either legal standing or rolling yaw.
@@ -944,8 +996,10 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
     references = routes if follow_published else tuple(_score_route(ref, coverage) for ref in routes)
     if any(ref is None for ref in references):
         return None
+    speed_now = math.hypot(*measured[:2])
     translation_speed = math.hypot(x_speed, y_speed)
-    progress_scale = max(.2, min(1.0, translation_speed * horizon))
+    reachable = speed_now*horizon + .5*math.hypot(*acceleration[:2])*horizon*horizon
+    progress_scale = max(.001, min(translation_speed*horizon, reachable))
     budget = candidate_budget if candidate_budget is not None else CandidateBudget(max_candidates)
     if budget.expired():
         diag["reason"] = "search_deadline"
@@ -957,6 +1011,12 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if can_translate:
             points = executable_prefix
             routes = references = (points,)
+    profiles_by_route = tuple(build_reference(ref, capabilities) for ref in routes)
+    lookaheads = tuple(adaptive_lookahead(profile, speed_now) for profile in profiles_by_route)
+    scoring_windows = tuple(min(horizon, max(latency_s + capabilities.control_dt,
+                            horizon/(1.+.15*speed_now*max((abs(p.curvature) for p in profile
+                                                       if p.arc_length <= distance),default=0.))))
+                            for profile,distance in zip(profiles_by_route,lookaheads))
     motion_costs = tuple(local_path.route_motion_costs(ref, *topology_limits, previous) for ref in routes)
     turn_then_drive = tuple(topology_limits != travel_limits and math.isfinite(min(cost))
                             and not math.isfinite(local_path.route_velocity_change(ref, *travel_limits, previous))
@@ -1022,7 +1082,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 margin=footprint.clearance_margin_m, measured_faces=measured_faces, unknown=survey))
     else:
         clearance_costs = (0.,)
-    lookahead = max(.45, x_speed*horizon)
+    lookahead = lookaheads[0]
     def separating_on(ref, cost):
         segments = _route_segments(ref)
         if not segments or not math.isfinite(cost):
@@ -1090,8 +1150,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                     for ref, required, full in zip(routes, turn_then_drive, whole))
     finite_checks = {}
 
-    def reference_rejection(prediction, index):
-        identity = prediction.command, index
+    def reference_rejection(prediction, index, stage=None):
+        identity = prediction.command, index, stage
         if identity not in finite_checks:
             ref, segments, room, straight_entry = (rolling if any(prediction.command[:2]) else whole)[index]
             if not ref:
@@ -1105,6 +1165,60 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 reason = None
             finite_checks[identity] = reason
         return finite_checks[identity]
+
+    refine_slots = min(12, slots//4) if slots >= 24 else 0
+    # A committed route can extend behind the robot and beyond the current
+    # motion window. Only nearby bends justify a staged or refined request.
+    def nearby_bend(index, profile):
+        remaining = whole[index][2] + route_error
+        start = profile[-1].arc_length - remaining
+        end = start + max(lookaheads[index], min(reachable, speed*scoring_windows[index]))
+        return any(start <= sample.arc_length <= end and abs(sample.curvature) > .08
+                   for sample in profile[1:-1])
+
+    bend = any(nearby_bend(i, profile) for i, profile in enumerate(profiles_by_route))
+    stage_slots = min(3, refine_slots//3) if bend and latency_s < .6*horizon else 0
+
+    def route_score(command, trace, check, index, *, future=False):
+        return score_candidate(
+            command, trace, check, references[index], previous, half_width=half_width,
+            limits=limits, progress_scale=progress_scale, target=target,
+            segments=score_segments[index], guidance=guidance, standing_bearing=standing_bearings[index],
+            previous_acceleration=previous_acceleration, control_dt=capabilities.control_dt,
+            acceleration=acceleration, scoring_horizon=None if future else scoring_windows[index])
+
+    score_segments = tuple(_route_segments(ref) for ref in references)
+
+    def stage_cost(cmd, index):
+        if (diag["two_stage_evaluations"] >= stage_slots or budget.expired()
+                or budget.remaining <= 0 or diag["considered_candidates"] >= max_candidates
+                or not cmd[2] or not any(cmd[:2])):
+            return None
+        continuation = packet_command((cmd[0], cmd[1], 0.), cmd, command_step)
+        if continuation == cmd or not _legal_command(continuation, limits, floors):
+            return None
+        stage = (.6*horizon, continuation)
+        if budget.predictions is None:
+            trace = context.predict(cmd, stage)
+        else:
+            trace, reused = budget.predictions.get(context, cmd, stage)
+            diag["response_reuse"] += int(reused)
+        budget.remaining -= 1
+        diag["sampled_candidates"] += 1
+        diag["considered_candidates"] += 1
+        diag["two_stage_evaluations"] += 1
+        diag["physical_evaluations"] += 1
+        physical = context.evaluate(trace)
+        if not physical.accepted or (finite_route and reference_rejection(trace, index, stage)):
+            return None
+        poses = trace.camera_poses if footprint_mode == "camera_approx" else trace.body_poses
+        if validate_candidate is not None and not validate_candidate(cmd, poses, trace.duration).accepted:
+            return None
+        future, _, _ = route_score(cmd, trace, physical, index, future=True)
+        if future is None:
+            return None
+        profile = stopping_clearance_profile(trace, footprint, context.prepared_layers, PREFERRED_CLEARANCE_M, survey)
+        return replace(future, obstacle=_obstacle_score(physical, profile)).total, continuation
 
     def record(choice):
         if choice is not None:
@@ -1139,7 +1253,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                            if footprint_mode == "camera_approx" else (0., 0.))
             tracked = track_route(routes[choice.reference_index], vx, horizon, yaw_limit,
                                   body_origin=body_origin, lateral=False,
-                                  lookahead_m=max(.45, x_speed * horizon), yaw_floor=floors[3])
+                                  lookahead_m=lookaheads[choice.reference_index], yaw_floor=floors[3])
             route_yaw = tracked[0][2] if tracked is not None else 0.
             if wz * route_yaw >= 0. and abs(wz) < abs(route_yaw):
                 entry_yaw = route_yaw
@@ -1187,7 +1301,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         # Pursuit has priority. Recovery stays on this exact finite reference.
         body_origin = ((rotation_center or (-geometry.lens_front_offset, 0.))
                        if footprint_mode == "camera_approx" else (0., 0.))
-        lookahead = max(.45, x_speed * horizon)
+        lookahead = lookaheads[0]
         segments = _route_segments(points)
         best = None
         best_rank = None
@@ -1234,7 +1348,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                                       body_origin=body_origin, lateral=bool(y_speed), lookahead_m=lookahead,
                                       yaw_floor=floors[3], lateral_floor=floors[1],
                                       view_bearing=view_bearing, steering_horizon=steering_horizon,
-                                      hold_heading=hold_heading,
+                                      hold_heading=hold_heading, motion=motion, reference=profiles_by_route[0],
                                       ramping_lateral=ramping_lateral, lateral_step=lateral_step,
                                       previous_yaw=previous[2], measured_yaw=measured[2], yaw_step=handoff_yaw_step)
                 if tracked is None:
@@ -1297,6 +1411,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             near_limit = (preferred_standoff_m is not None and measured_target is not None
                           and minimum_target_distance(prediction, measured_target[0])
                           < preferred_standoff_m + measured_target[1])
+            cost += sum(_rate_cost(command, previous, acceleration, capabilities.control_dt, previous_acceleration))
             rank = near_limit, cost
             if best_rank is None or rank < best_rank:
                 best_rank = rank
@@ -1317,6 +1432,50 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 if not try_sidestep and (separating is None or separate):
                     break
                 skip_turn_samples = True
+        if (best is not None and refine_slots and not best.route_recovery and bend
+                and not (swept_into_obstacle and not best.command[2])):
+            # The committed channel remains fixed. Compare nearby requests
+            # with the same held/stopping footprint and publisher constraints.
+            anchor_score, _, _ = route_score(best.command, best.trace, best.check, 0)
+            anchor_cost = (replace(anchor_score, obstacle=_obstacle_score(best.check, profile_for(best.trace, best.check))).total
+                           if anchor_score is not None else math.inf)
+            stage = stage_cost(best.command, 0)
+            if stage is not None:
+                anchor_cost = min(anchor_cost, .6*anchor_cost + .4*stage[0])
+            for raw in _neighbours(best.command, limits, floors, .06):
+                command = packet_command(raw, previous, command_step)
+                if (diag["refined_candidates"] >= refine_slots or budget.expired()
+                        or budget.remaining <= int(transition_slot) or diag["considered_candidates"] >= max_candidates):
+                    break
+                if command in tried or not _legal_command(command, limits, floors) or not any(command[:2]):
+                    continue
+                tried.add(command)
+                diag["refined_candidates"] += 1
+                trace = prediction_for(command, True)
+                if trace is None or reference_rejection(trace, 0) is not None:
+                    continue
+                check = physical_check(command, trace)
+                if check is None or not check.accepted:
+                    continue
+                poses = trace.camera_poses if footprint_mode == "camera_approx" else trace.body_poses
+                if validate_candidate and not validate_candidate(command, poses, trace.duration).accepted:
+                    continue
+                components, progress, _ = route_score(command, trace, check, 0)
+                if components is None:
+                    continue
+                components = replace(components, obstacle=_obstacle_score(check, profile_for(trace,check)))
+                cost = components.total
+                stage = stage_cost(command, 0)
+                if stage is not None:
+                    cost = min(cost, .6*cost + .4*stage[0])
+                near_limit = (preferred_standoff_m is not None and measured_target is not None
+                              and minimum_target_distance(trace, measured_target[0]) < preferred_standoff_m + measured_target[1])
+                if (near_limit, cost) < (best_rank[0], anchor_cost):
+                    anchor_cost = cost
+                    best_rank = (near_limit, cost)
+                    best = Choice(command, poses[:trace.moving_count], components.total, progress,
+                                  check.min_clearance_m, trace, check, components)
+                diag["admissible_candidates"] += 1
         if best is not None:
             diag.update(reference_scores=diag["admissible_candidates"],
                         scores_by_reference=[diag["admissible_candidates"]], reason=None)
@@ -1413,7 +1572,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                    and previous[0] >= floors[0] and not previous[1] and straight_reference and slots > 1
                    and all(f >= 0. and abs(r) <= local_path.RESOLUTION / 2 for f, r in route))
 
+    slots -= stage_slots
     family_commands = []
+    family_packets = set()
     def commands():
         # The legal previous twist is normally the first seed. Build the rest
         # only if its full current-view check or the straight preference fails.
@@ -1424,15 +1585,41 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         if first:
             yield previous
         recovery_speed = local_path.RESOLUTION / horizon if retry_from_rest else 0.
+        twist_seeds = tuple(min(ref, key=lambda p: abs(p.arc_length-distance)).reference_twist
+                            for ref,distance in zip(profiles_by_route,lookaheads) if ref)
         extra = (*separating_commands, *candidate_commands)
-        distinct, missing = _commands(previous, measured, preferred, limits, floors, extra,
-                                      max_candidates, recovery_speed=recovery_speed, requested=family_commands)
+        distinct, missing = _commands(previous, measured, (*preferred, *twist_seeds), limits, floors, extra,
+                                      max_candidates-refine_slots-stage_slots, recovery_speed=recovery_speed, requested=family_commands)
+        family_packets.update(packet_command(cmd, previous, command_step) for _,cmd in family_commands)
         diag["uncovered_families"] = missing
         cached = (cmd for cmd in outcomes if _legal_command(cmd, limits, floors))
         shaped = (packet_command(cmd, previous, command_step) for cmd in (*distinct, *cached))
-        for cmd in dict.fromkeys(shaped):
+        seen = dict.fromkeys(shaped)
+        for cmd in seen:
             if (not first or cmd != previous) and _legal_command(cmd, limits, floors):
                 yield cmd
+
+        if refine_slots and entries and not budget.expired() and slots:
+            # Anchor refinement on the best checked coarse sample; a blocked
+            # coarse search spends the reserve on broader exploration.
+            anchor = None
+            for _, _, cmd, scores, _ in sorted(entries, key=lambda entry: entry[0]):
+                if scores and admissible(cmd) is not None:
+                    anchor = cmd
+                    break
+            centers = (anchor,) if anchor is not None else (*preferred, previous)
+            added = 0
+            for fraction in ((.06, .03, .12) if anchor is not None else (.3,.5)):
+                for center in centers:
+                    for raw in _neighbours(center, limits, floors, fraction):
+                        cmd = packet_command(raw, previous, command_step)
+                        if cmd not in seen and _legal_command(cmd, limits, floors):
+                            seen[cmd] = None
+                            added += 1
+                            diag["refined_candidates"] += 1
+                            yield cmd
+                            if added >= refine_slots:
+                                return
 
     def reject(reason):
         rejected[reason] = rejected.get(reason, 0) + 1
@@ -1465,7 +1652,7 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
 
     best = None
     scores_by_reference = [0] * len(references)
-    segments_by_reference = tuple(_route_segments(ref) for ref in references)
+    segments_by_reference = score_segments
     initial_positions = None
     bounded = candidate_budget is not None
     entries = []
@@ -1532,7 +1719,9 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
             components, progress, reason = score_candidate(
                 cmd, prediction, None, reference, previous, half_width=half_width, limits=limits,
                 progress_scale=progress_scale, target=target, segments=segments_by_reference[index],
-                initial_position=initial_positions[index], guidance=guidance, standing_bearing=standing_bearings[index])
+                initial_position=initial_positions[index], guidance=guidance, standing_bearing=standing_bearings[index],
+                previous_acceleration=previous_acceleration, control_dt=capabilities.control_dt, acceleration=acceleration,
+                scoring_horizon=scoring_windows[index])
             if components is not None:
                 if finite_route:
                     # A sole finite leg can still accept a short axial entry.
@@ -1554,6 +1743,12 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 rejection = reason
         witness = direction(cmd) in pending and any(cmd[:2])
         if bounded and not scores:
+            # After the first physical obstruction, cover each legal family
+            # through its stop even if route scoring alone rules it out.
+            # This distinguishes exhausted physical alternatives from timeout.
+            if (cmd in family_packets and diag["physical_evaluations"] and
+                    rejection in ("insufficient_progress", "off_route") and admissible(cmd) is None):
+                continue
             reject(rejection)
             continue
         retaining_speed = try_handoff and cmd == handoff
@@ -1564,7 +1759,8 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
         # ranking alternatives. Its braking and visibility checks still apply.
         seed = budget.time_left is not None and first_checked is None and any(cmd[:2]) and not retaining_speed
         preferred_check = (retaining_speed or capped_straight) and bool(scores) and scores[0][2] == 0
-        if scores and (preferred_check or early_translation or seed or witness and bounded):
+        representative = bounded and cmd in family_packets and not budget.short_window()
+        if scores and (preferred_check or early_translation or seed or representative or witness and bounded):
             checked = admissible(cmd)
             if witness and outcomes[cmd][1] is not None:
                 pending.discard(direction(cmd))
@@ -1647,6 +1843,42 @@ def select(*, route, grid, geometry, half_width=None, measured, previous,
                 best_key = key
                 best = Choice(cmd, poses[:prediction.moving_count], components.total, progress,
                               check.min_clearance_m, prediction, check, components, index)
+    if best is not None and stage_slots and not budget.expired():
+        # Every alternative first packet already has an independent complete
+        # stop. A future packet can improve ranking only after its own sweep.
+        alternatives = [(best.command,best.reference_index,best.components)]
+        for _, _, cmd, scores, _ in sorted(entries,key=lambda entry: entry[0]):
+            if cmd == best.command or not scores or not cmd[2] or not any(cmd[:2]):
+                continue
+            alternatives.append((cmd,scores[0][2],scores[0][0]))
+            if len(alternatives) >= stage_slots+1:
+                break
+        ranked_cost = best.score
+        for cmd, index, base in alternatives:
+            if not cmd[2] or not any(cmd[:2]) or budget.expired() or budget.remaining <= 0:
+                continue
+            if diag["two_stage_evaluations"] >= stage_slots or diag["sampled_candidates"] >= max_candidates:
+                break
+            checked = admissible(cmd)
+            if checked is None:
+                continue
+            stage = stage_cost(cmd, index)
+            if stage is None:
+                continue
+            future_cost, continuation = stage
+            first, check, first_poses = checked
+            original, progress, _ = route_score(cmd, first, check, index)
+            if original is None:
+                continue
+            original = replace(original, obstacle=_obstacle_score(check, profile_for(first, check)),
+                               route_change=base.route_change, route_clearance=base.route_clearance)
+            joint = .6*original.total + .4*(future_cost + original.route_cost)
+            if joint < ranked_cost:
+                ranked_cost = joint
+                best = Choice(cmd,first_poses[:first.moving_count],original.total,progress,
+                              check.min_clearance_m,first,check,original,index)
+                diag["predicted_continuation"] = continuation
+
     if (retained is not None and best is not None and retained.reference_index == best.reference_index
             and math.dist(retained.trajectory[-1][:2], best.trajectory[-1][:2])
                 + half_width * abs(retained.trajectory[-1][2] - best.trajectory[-1][2]) <= local_path.RESOLUTION / 2

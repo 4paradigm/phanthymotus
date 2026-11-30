@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +42,13 @@ def _descriptor(mode="twist", dof=6, **over):
 
 def _card(**cfg):
     return NaviPlugin(cfg, executor=None)
+
+
+def _record_wire_commands(card):
+    packets = []
+    card._running = True
+    card._publisher = SimpleNamespace(publish=lambda message: packets.append(json.loads(message.data)))
+    return packets
 
 
 def test_runtime_driver_declaration_updates_yaw_without_restarting(monkeypatch):
@@ -420,6 +428,8 @@ def test_silent_policy_stops_previous_motion_on_failure_with_long_watchdog(monke
     card._config.watchdog_ms = 600
     card._state.commanded = (.10, 0., 0.)
     monkeypatch.setattr(navi_plugin.time, "time", lambda: 123.0)
+    _record_wire_commands(card)
+    card._publish_command(card._command_message([.10] + [0.] * 5, 123., 123_000))
 
     def step(**kwargs):
         kwargs["state"].commanded = (0., 0., 0.)
@@ -430,6 +440,7 @@ def test_silent_policy_stops_previous_motion_on_failure_with_long_watchdog(monke
     if status == policy.FAILED:
         assert stop["values"] == [0.0] * 6
         assert stop["obs_stamp_ms"] == stop["stamp_ms"] == 123_000
+        card._publish_command(stop)
     else:
         assert stop is None
     assert card.next_command() is None
@@ -441,6 +452,7 @@ def test_bumi_search_checks_depth_and_stops_immediately_when_it_expires(monkeypa
     from plugins.navi.local_path import camera_square
 
     card = _card(lost_frames=1)
+    _record_wire_commands(card)
     cfg = card._config
     cfg.local_planning, cfg.half_width_m, cfg.watchdog_ms = True, .21, 300
     cfg.depth_intrinsics = HorizontalIntrinsics(640, 600, 320)
@@ -464,7 +476,10 @@ def test_bumi_search_checks_depth_and_stops_immediately_when_it_expires(monkeypa
         card._objects_ms = stamp
         card._odom = {"vx": 0., "vy": 0., "wz": 0.}
         card._odom_ms = stamp
-        return card.next_command()
+        command = card.next_command()
+        if command is not None:
+            card._publish_command(command)
+        return command
 
     assert tick(100_000, .25)["values"] == [0.] * 6
     search = tick(100_100, .60)
@@ -716,11 +731,14 @@ def test_legacy_card_can_scan_with_existing_depth_and_odom_without_capture_metad
 def test_card_retains_the_outbound_twist_for_unmeasured_ego_prediction(monkeypatch):
     policy = navi_plugin.policy_mod
     card = _card()
+    _record_wire_commands(card)
     card._descriptor = {"limits": {"min_magnitude": [.2, 0., 0., 0., 0., 0.]}}
     monkeypatch.setattr(policy, "step", lambda **kwargs:
                         policy.Decision([.11, 0., 0., 0., 0., 0.], policy.APPROACHING))
     message = card.next_command()
     assert message["values"][0] == .2
+    assert card._state.commanded == (0., 0., 0.)
+    card._publish_command(message)
     assert card._state.commanded == (.2, 0., 0.)
 
 
@@ -2685,11 +2703,15 @@ def test_legacy_local_planner_connects_to_the_navi_command_stream(monkeypatch, d
     assert all(attempt[1:] == (.253, expected_limit, 600) for attempt in attempted)
     assert command["obs_stamp_ms"] == depth_stamp
     assert card._state.view_detour.points == ((0., 0.), (.2, .3))
+    # This stop/recovery scenario begins after the leg reaches the wire.
+    _record_wire_commands(card)
+    card._publish_command(command)
     card._depth_ms = 0
     stop = card.next_command()
     assert stop["values"] == [0.0] * 6
     assert stop["obs_stamp_ms"] == stop["stamp_ms"] == 123_000
     assert card._state.view_detour is None
+    card._publish_command(stop)
     assert card.next_command() is None
     if with_odom:
         card._depth_ms = depth_stamp

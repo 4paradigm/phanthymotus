@@ -1310,7 +1310,8 @@ class NaviPlugin:
             if halted:
                 self._publish_stop_if_moving()
                 self._state.active_scan.invalidate()
-                self._state.commanded = (0., 0., 0.)
+                self._state.commanded = self._wire_twist or (0., 0., 0.)
+                self._state.commanded_vx = self._state.commanded[0]
             if self._paused != bool(halted):
                 self._last_tick = 0.
                 self._command_window = (0., 0.)
@@ -3318,7 +3319,41 @@ class NaviPlugin:
         return min(deadlines, default=stamp + age)
 
 
+    def _published_acceleration(self, now_ms, history=None):
+        """Last request change from successful writes, without crossing a watchdog gap."""
+        history = history if history is not None else self._published_commands.snapshot()
+        rows = history.rows
+        if len(rows) < 2:
+            return None
+        stamp, command, until = rows[-1]
+        if not stamp <= now_ms < until:
+            return None
+        for before, previous, held_until in reversed(rows[:-1]):
+            if before < stamp:
+                if held_until < stamp or before < history.unknown_until_ms:
+                    return None
+                dt = (stamp - before) / 1000
+                return tuple((value - old) / dt for value, old in zip(command, previous))
+        return None
+
+
     def next_command(self):
+        """Plan a proposal while keeping execution state tied to the actual writer."""
+        state = self._state
+        previous = state.commanded
+        try:
+            return self._plan_next_command()
+        finally:
+            # Planning may propose a stop, time out, or be superseded. None
+            # changes the chassis request until a write succeeds. This also
+            # observes a newer timer write that happened during planning.
+            with self._output_lock:
+                if self._state is state:
+                    state.commanded = self._wire_twist if self._wire_twist is not None else previous
+                    state.commanded_vx = state.commanded[0]
+
+
+    def _plan_next_command(self):
         """One tick of the policy, as a message or None.
 
         Public and ROS-free so the whole decision path — including the sequence
@@ -3358,7 +3393,7 @@ class NaviPlugin:
                              and (not track.observed or not track.navigation_range_known)
                              and committed.motion_guard is not None and track.generation == committed.motion_guard.generation))):
                 self._state.published_dwa_route = committed
-            if self._config.local_controller == "dwa" and self._wire_twist is not None:
+            if self._wire_twist is not None:
                 # A preview or an expired candidate did not change the chassis
                 # request. Sweep handoff from what was actually published.
                 self._state.commanded = self._wire_twist
@@ -3372,7 +3407,14 @@ class NaviPlugin:
             with_capture_timing=self._config.local_planning or self._config.local_controller == "dwa")
         snapshot_wall_ms = int(time.time() * 1000)
         snapshot_tick_ms = int(time.monotonic() * 1000)
+        history = (depth or {}).get("published_commands") or self._published_commands.snapshot()
+        if depth is not None:
+            depth = dict(depth, previous_acceleration=self._published_acceleration(snapshot_wall_ms, history))
         planning_ms = (depth or {}).get("control_ms") or snapshot_wall_ms
+        if odom is not None:
+            # Startup response follows actual writes in every controller,
+            # independently of depth and capture-timing availability.
+            odom = dict(odom, control_ms=planning_ms, published_commands=history)
         admission_deadline = planning_ms + self._ttl_ms
         max_age = ((self._descriptor or {}).get("rate") or {}).get("max_obs_age_ms")
         bounded_age = type(max_age) in (int, float) and 0 < max_age < math.inf
@@ -3483,7 +3525,6 @@ class NaviPlugin:
                 if deadline > tick:
                     self._state.commanded = previous_twist
                 return None
-            self._command_window = (0., 0.)
             decision.values = [0.0] * ACTION_DIM
             message = self._command_message(decision.values, now, int(now * 1000))
             self._remember_decision(message, epoch, action_id)
@@ -3918,6 +3959,7 @@ class NaviPlugin:
             if self._publisher is None or not self._running or self._paused or self._starting:
                 return
             publishing = False
+            epoch = None
             try:
                 with self._output_lock:
                     epoch = self._output_epoch
@@ -3964,11 +4006,20 @@ class NaviPlugin:
                              interval * 1000, (started - entered) * 1000, (decided - started) * 1000,
                              (finished - decided) * 1000, message["seq"] if message is not None else None)
             except Exception as error:                        # noqa: BLE001
-                if self._scheduled_command is None or self._scheduled_command.stop_reason is None:
-                    self._cancel_scheduled_motion(dwa_reason="publish_error" if publishing else "planning_error")
-                self._command_window = (0., 0.)
-                self._state.moving_for_s = 0.
-                self._state.detour_leg = self._state.executing_leg = None
+                with self._output_lock:
+                    work = self._scheduled_command
+                    retained = (not publishing and epoch == self._output_epoch
+                                and not self._paused and not self._output_blocked and self._running
+                                and self._wire_moving and work is not None and work.sent
+                                and work is self._wire_work and work.stop_reason is None
+                                and int(time.time() * 1000) < work.expires_ms
+                                and time.monotonic() < work.expires_at)
+                    if not retained:
+                        if work is None or work.stop_reason is None:
+                            self._cancel_scheduled_motion(dwa_reason="publish_error" if publishing else "planning_error")
+                        self._command_window = (0., 0.)
+                        self._state.moving_for_s = 0.
+                        self._state.detour_leg = self._state.executing_leg = None
                 self._last_error = f"{type(error).__name__}: {error}"
                 log.warning("navi tick failed: %s", error)
                 return
@@ -4124,8 +4175,8 @@ class NaviPlugin:
             state.dwa_totals["accepted_ticks"] = max(0, state.dwa_totals.get("accepted_ticks", 0) - 1)
         trace.update(accepted_twist=None, controller_used="stop", veto_reason=reason)
         state.dwa_selected = state.checked_prefix = False
-        state.commanded = (0., 0., 0.)
-        state.commanded_vx = 0.
+        state.commanded = self._wire_twist or (0., 0., 0.)
+        state.commanded_vx = state.commanded[0]
         if self._last_decision is not None:
             self._last_decision.dwa_acceptance = None
             if self._last_decision.values and any(self._last_decision.values):
@@ -4415,8 +4466,10 @@ class NaviPlugin:
                 if hasattr(self, "_published_commands"):
                     self._published_commands.record(write_ms, self._wire_twist, write_ms+self._config.watchdog_ms)
             state = self._state
+            state.commanded, state.commanded_vx = self._wire_twist, self._wire_twist[0]
+            if not moving:
+                state.moving_for_s = 0.
             if moving:
-                state.commanded, state.commanded_vx = self._wire_twist, self._wire_twist[0]
                 if origin is not None and origin.acceptance.route_points:
                     geometry = origin.forward_check.geometry if origin.forward_check is not None else (
                         self._config.scan_geometry or self._config.local_geometry)
@@ -4468,8 +4521,8 @@ class NaviPlugin:
         if (self._command_timer is not None or self._staged_dwa_command is not None
                 or self._wire_dwa_origin is not None):
             self._cancel_scheduled_motion()
-            self._state.commanded = (0., 0., 0.)
-            self._state.commanded_vx = 0.
+            self._state.commanded = self._wire_twist or (0., 0., 0.)
+            self._state.commanded_vx = self._state.commanded[0]
             return
         scan = self._state.active_scan
         if ((self._config.watchdog_ms <= 300 and not (scan.active or scan.result_frame))

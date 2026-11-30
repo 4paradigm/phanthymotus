@@ -248,7 +248,7 @@ def _travel(start, end, integrals, target, acceleration, braking, dt):
 
 
 def predict_motion(measured, previous, command, *, hold_s, latency_s, acceleration, braking,
-                   geometry, mode, dt=.04, rotation_center=None, stop=True, initial_bounds=None):
+                   geometry, mode, dt=.04, rotation_center=None, stop=True, initial_bounds=None, second_stage=None):
     """Hold includes the uncertain old-command interval. Then brake all axes to zero.
 
     The nominal switch is at the latest possible arrival. For each scalar
@@ -261,6 +261,11 @@ def predict_motion(measured, previous, command, *, hold_s, latency_s, accelerati
                                                    *acceleration, *braking, hold_s, dt))
             or min(*acceleration, *braking, dt) <= 0.):
         raise ValueError("invalid motion response inputs")
+    if second_stage is not None:
+        switch, continuation = second_stage
+        if (not latency_s <= switch < hold_s or len(continuation) != 3
+                or not all(map(math.isfinite, continuation))):
+            raise ValueError("invalid prediction stage")
     body_bounds = initial_bounds
     physical_pivot = geometry.rotation_center if geometry is not None else None
     body_offset = tuple(-x for x in physical_pivot) if physical_pivot else (0., 0.)
@@ -402,7 +407,12 @@ def predict_motion(measured, previous, command, *, hold_s, latency_s, accelerati
                                     delay_yaw + angular_gap))
 
     integrate(previous, command, latency_s, include_rest=starting)
-    integrate(command, command, hold_s - latency_s)
+    if second_stage is None:
+        integrate(command, command, hold_s - latency_s)
+    else:
+        switch = max(latency_s, switch)
+        integrate(command, command, switch - latency_s)
+        integrate(continuation, continuation, hold_s - switch)
     moving_count = len(times)
     terminal = velocities[-1]
     if initial_bounds is not None:
@@ -425,6 +435,8 @@ def predict_motion(measured, previous, command, *, hold_s, latency_s, accelerati
         body_travel += math.hypot(*body_offset) * heading_span
         delay_travel += math.hypot(*body_offset) * delay_yaw
     inputs = (measured, command, previous) if latency_s > 0. else (measured, command)
+    if second_stage is not None:
+        inputs += (continuation,)
     if initial_bounds is not None:
         inputs += initial_bounds
     # A fixed-heading single-axis path is a segment only without reversals.

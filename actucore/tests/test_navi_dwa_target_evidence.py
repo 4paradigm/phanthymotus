@@ -253,7 +253,9 @@ def test_detour_sweeps_the_nearer_person_surface_before_selecting_a_speed(monkey
     from dataclasses import replace
     from plugins.navi import dwa, policy
 
-    card, packets, _, snapshot, _ = selected_card(monkeypatch, body=False, live_target=True)
+    card, packets, _, snapshot, initial = selected_card(monkeypatch, body=False, live_target=True)
+    # The next sweep starts with the previously transmitted approach speed.
+    assert card._publish_command(initial)
     state, config = card._state, card._config
     track = state.tracker.track
     track.measured_point = replace(track.measured_point, standoff_point=(front, 0.))
