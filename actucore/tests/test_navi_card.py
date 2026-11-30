@@ -287,221 +287,130 @@ def test_lifecycle_stops_previous_motion_with_long_watchdog(monkeypatch, action)
     assert not any(card._state.commanded)
 
 
-@pytest.mark.parametrize("stop", [
-    "first_short", "expiry", "gap", "duplicate", "angle", "translation", "obstacle",
-    "rolling_obstacle", "depth", "pause",
-])
-def test_velocity_timer_can_finish_a_checked_turn_while_planner_is_busy(monkeypatch, stop):
-    import numpy as np
-    from plugins.navi.active_scan import CheckedTurnSweep, SHAPE, START
-    from plugins.navi.local_path import Geometry
+
+def _timer_card(monkeypatch, *, age_ms=500, ttl_ms=400):
+    from types import SimpleNamespace
 
     card = _card()
+    clock = [1000]
+    packets = []
     card._running = True
-    card._publisher = object()
     card._command_timer = object()
-    card._config.watchdog_ms = 600
-    card._ttl_ms = 400
-    now = 1000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    published = []
-    stopped = threading.Event()
+    card._ttl_ms = ttl_ms
+    card._descriptor = {"rate": {"max_obs_age_ms": age_ms}}
+    card._publisher = SimpleNamespace(publish=lambda message: packets.append(json.loads(message.data)))
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: (clock[0] + .01) / 1000)
+    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: (clock[0] + .01) / 1000)
+    return card, clock, packets
 
-    def publish(packet):
-        published.append(packet)
-        if not any(packet["values"]):
-            stopped.set()
 
-    monkeypatch.setattr(card, "_publish_command", publish)
-    card._depth_ms, card._depth_map = 1000, np.ones((4, 4))
+@pytest.mark.parametrize("event", ["expiry", "pause", "short_window"])
+def test_velocity_timer_can_finish_a_planned_turn_while_planner_is_busy(monkeypatch, event):
+    import numpy as np
+
+    card, clock, packets = _timer_card(monkeypatch, age_ms=155 if event == "short_window" else 500)
     scan = card._state.active_scan
-    card._config.max_feedback_gap_ms = scan.max_feedback_gap_ms = 250
-    scan.receipt_only = scan.buffered_odom = scan.issued_yaw = True
-    scan.phase, scan.advance_m, scan.directions = "turn", 1., (-1.,)
-    scan.turn_angle, scan.turn_yaw = .25, .6
-    scan.poses.append((1000, scan.pose, 0.))
-    scan.odom_source = 1000
-    occupied = np.zeros(SHAPE, dtype=bool)
-    if stop == "obstacle":
-        occupied[START[0] + 12, START[1]] = True
-    elif stop == "rolling_obstacle":
-        occupied[START[0] + 14, START[1]] = True
-    geometry = Geometry(None, None, np.eye(4), .23, .23, None)
-    vx = .15 if stop == "rolling_obstacle" else 0.
-    twist = (vx, 0., .6)
-    scan.turn_sweep = CheckedTurnSweep(geometry, .33, 1.15, occupied, scan.pose,
-                                       (twist,) if vx else None, scan.pose)
-    card._state.commanded = twist
-    card._velocity_history.append((1000, 1000, (vx, 0., 0.)))
-    if stop == "first_short":
-        card._descriptor = {"rate": {"max_obs_age_ms": 155}}
-    entered = threading.Event()
-    release = threading.Event()
-
+    scan.receipt_only = scan.buffered_odom = True
+    scan.phase, scan.advance_m, scan.turn_until_ms = "turn", 1., 1400
+    values = [.15, 0., 0., 0., 0., .6]
+    request = card._command_message(values, 1., 950)
+    assert card._stage_command(request, card._output_epoch)
+    end = 1105 if event == "short_window" else 1400
+    assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] == end
+    entered, release = threading.Event(), threading.Event()
     def plan():
-        if now > 1000:
-            entered.set()
-            assert release.wait(2)
-        return card._command_message([vx, 0., 0., 0., 0., .6], now / 1000, 950)
-
+        entered.set()
+        assert release.wait(3)
     monkeypatch.setattr(card, "next_command", plan)
-    card._tick()
-    if vx:
-        assert card._scheduled_command.turn is not None and not published
-    if stop == "first_short":
-        now = 1025  # The cadence delay leaves the same 80 ms as the field packet.
-        card._dispatch_command()
-        assert not published
-        assert card._scheduled_command is None
-        assert "控制周期" in card._output_stop[1]
-        monkeypatch.setattr(card, "next_command", lambda: None)
-        card._tick()
-        assert scan.turn_until_ms == 0 and scan.turn_stop_ms is None
-        return
-    card._dispatch_command()
-    assert published[-1]["values"][0] == vx and published[-1]["values"][5] == .6
-    now = 1100
-    card._velocity_history.append((now, now, (vx, 0., .4)))
     planner = threading.Thread(target=card._tick)
-    planner.start()
     pauser = None
+    planner.start()
     try:
-        assert entered.wait(1)
+        assert entered.wait(2)
+        # A new exposure or speed update belongs to the next planning tick.
+        clock[0] = 1100
+        card._depth_ms, card._depth_map = 1100, np.full((4, 4), .2)
+        card._velocity_history.append((1100, 1100, (.15, 0., .6)))
         card._dispatch_command()
-        assert [m["values"][5] for m in published] == [.6, .6]
-        assert published[-1]["stamp_ms"] + published[-1]["ttl_ms"] == 1400
-        assert all(m["obs_stamp_ms"] == 950 for m in published)
-        assert published[1]["seq"] > published[0]["seq"]
-        if stop == "pause":
+        assert planner.is_alive()
+        assert packets[-1]["values"] == values
+        assert packets[-1]["obs_stamp_ms"] == 950
+        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] == end
+        assert packets[-1]["seq"] > packets[0]["seq"]
+        if event == "pause":
+            stopped = threading.Event()
+            publish = card._publisher.publish
+            def publish_and_signal(message):
+                publish(message)
+                if packets[-1]["values"] == [0.] * 6:
+                    stopped.set()
+            card._publisher.publish = publish_and_signal
             pauser = threading.Thread(target=card._halt, args=(True,))
             pauser.start()
-            assert stopped.wait(1)
+            assert stopped.wait(2)
+            assert planner.is_alive()
         else:
-            if stop == "expiry":
-                now = 1350
-                card._velocity_history.append((now, now, (0., 0., .4)))
-                card._dispatch_command()
-                assert published[-1]["values"][5] == .6
-                assert published[-1]["ttl_ms"] == 50
-            now = {"expiry": 1400, "gap": 1360, "duplicate": 1360,
-                   "angle": 1320, "translation": 1200, "obstacle": 1200,
-                   "rolling_obstacle": 1200, "depth": 1200}[stop]
-            if stop == "angle":
-                card._velocity_history.append((now, now, (0., 0., 1.)))
-            elif stop in ("translation", "obstacle", "rolling_obstacle"):
-                card._velocity_history.append((now, now, (.30, 0., .4)))
-            elif stop == "duplicate":
-                card._velocity_history.append((now, 1100, (0., 0., .4)))
-            elif stop == "depth":
-                card._depth_map = np.full((4, 4), np.nan)
+            clock[0] = end
             card._dispatch_command()
-        if stop == "translation":
-            assert published[-1]["values"][5] == .6
-            assert published[-1]["stamp_ms"] + published[-1]["ttl_ms"] == 1400
-            now = 1400
-            card._dispatch_command()
-        expected = 4 if stop in ("translation", "expiry") else 3
-        assert len(published) == expected and published[-1]["values"] == [0.] * 6
-        if stop in ("obstacle", "rolling_obstacle"):
-            assert "扫掠区有障碍" in card._output_stop[1]
+        assert packets[-1]["values"] == [0.] * 6
+        count = len(packets)
+        card._dispatch_command()
+        assert len(packets) == count
     finally:
         release.set()
-        planner.join(2)
+        planner.join(3)
         if pauser is not None:
-            pauser.join(2)
-    card._dispatch_command()
-    assert len(published) == expected
+            pauser.join(3)
+            assert not pauser.is_alive()
+    assert not planner.is_alive()
 
 
 @pytest.mark.parametrize("explicit_stop", [False, True])
-def test_velocity_timer_does_not_repeat_a_translation_or_extend_its_observations(monkeypatch, explicit_stop):
-    card = _card()
-    card._running = True
-    card._publisher = object()
-    card._command_timer = object()
-    card._descriptor = {"rate": {"max_obs_age_ms": 400}}
-    card._ttl_ms = 400
-    now = 1000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    published = []
-    monkeypatch.setattr(card, "_publish_command", published.append)
+def test_repeated_translation_retains_its_original_receipt_and_deadline(monkeypatch, explicit_stop):
+    card, clock, packets = _timer_card(monkeypatch, age_ms=400)
     motion = card._command_message([.15] + [0.] * 5, 1., 850)
-    card._stage_command(motion, card._output_epoch)
-    assert len(published) == 1
-    now = 1050
-    card._dispatch_command()
-    assert published[0]["values"][0] == .15
-    assert published[0]["obs_stamp_ms"] == 850
-    assert published[0]["stamp_ms"] + published[0]["ttl_ms"] == 1250
-    now = 1150
-    card._dispatch_command()
-    assert len(published) == 1
+    assert card._stage_command(motion, card._output_epoch)
+    for clock[0] in (1050, 1150):
+        card._dispatch_command()
+    assert len(packets) == 3
+    assert all(packet["values"] == motion["values"] and packet["obs_stamp_ms"] == 850
+               and packet["stamp_ms"] + packet["ttl_ms"] == 1250 for packet in packets)
+    assert [packet["seq"] for packet in packets] == sorted({packet["seq"] for packet in packets})
     if explicit_stop:
-        card._stage_command(card._command_message([0.] * 6, now / 1000, now), card._output_epoch)
-        assert len(published) == 2 and published[-1]["values"] == [0.] * 6
-    now = 1250
+        assert card._stage_command(card._command_message([0.] * 6, 1.15, 1150), card._output_epoch)
+        assert packets[-1]["values"] == [0.] * 6
+    count = len(packets)
+    clock[0] = 1250
     card._dispatch_command()
-    assert len(published) == (2 if explicit_stop else 1)
-    assert published[0]["stamp_ms"] + published[0]["ttl_ms"] == 1250
+    assert len(packets) == count and card._scheduled_command is None
 
 
-@pytest.mark.parametrize("case", [
-    "clear", "unknown", "obstacle", "duplicate", "old_target", "old_odom", "invalid_depth",
-    "expires_again",
-])
+@pytest.mark.parametrize("age_ms", [100, 900])
 @pytest.mark.parametrize("arc", [False, True])
-def test_late_local_translation_rechecks_new_depth_without_restamping_target(monkeypatch, case, arc):
+def test_late_local_translation_uses_only_its_original_scene(monkeypatch, arc, age_ms):
     import numpy as np
-    from plugins.navi import local_path, policy
+    from plugins.navi import policy
 
-    card = _card(local_planning=True, max_depth_age_ms=800, watchdog_ms=600, max_feedback_gap_ms=250)
-    card._config.local_geometry = local_path.Geometry(None, None, np.eye(4), .23, .23, None)
-    card._descriptor = {"rate": {"max_obs_age_ms": 800}}
-    card._ttl_ms = 400
-    card._state.avoidance_yaw_override = True
-    card._state.view_detour = local_path.Detour((.25, -.05), (), card._config.local_geometry)
-    card._state.checked_prefix = arc
-    card._state.active_scan.receipt_only = card._state.active_scan.buffered_odom = True
-    now = 100_000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    ground = np.ones((4, 4), dtype=bool)
-    old = dict(map=ground, ground=ground, frame_id=99_100, source_stamp_ns=100)
-    new = dict(old, frame_id=99_920, source_stamp_ns=100 if case == "duplicate" else 101)
-    odom = dict(vx=0., vy=0., wz=0., received_ms=99_980)
-    if case == "old_odom":
-        odom["stamp_ms"] = 99_740
-    target_ms = 99_450 if case == "old_target" else 99_850
-    snapshots = iter([({"objects": []}, old, odom, target_ms), ({"objects": []}, new, odom, 99_990)])
-    monkeypatch.setattr(card, "_observation_snapshot", lambda **kwargs: next(snapshots))
+    card, clock, _ = _timer_card(monkeypatch, age_ms=800)
+    now = clock[0] = 100000
+    card._config.local_planning = True
+    card._config.max_depth_age_ms = 800
     values = [.25, 0., 0., 0., 0., .20] if arc else [.25, -.05, 0., 0., 0., 0.]
-    candidate = policy.Decision(values, policy.AVOIDING, "局部规划：沿避障路线行进", distance_m=2.)
-    monkeypatch.setattr(policy, "step", lambda **kwargs: candidate)
-
-    def observe(*args, require_valid_depth, check_free_space):
-        nonlocal now
-        assert require_valid_depth and not check_free_space
-        if case == "invalid_depth":
-            return None
-        occupied = np.zeros(local_path.SHAPE, dtype=bool)
-        if case == "obstacle":
-            occupied[local_path.START[0] + 7, local_path.START[1]] = True
-        if case == "expires_again":
-            now += 300
-        return occupied.copy() if case == "unknown" else ~occupied, occupied
-
-    monkeypatch.setattr(local_path, "observe", observe)
+    calls = []
+    def snapshot(**_):
+        calls.append(True)
+        # A newer frame became available while the first plan was running.
+        receipt = now if len(calls) > 1 else now - age_ms
+        return {}, dict(map=np.ones((4, 4)), frame_id=receipt, received_tick_ms=receipt), None, now - 150
+    monkeypatch.setattr(card, "_observation_snapshot", snapshot)
+    monkeypatch.setattr(policy, "step", lambda **kw: policy.Decision(values.copy(), policy.AVOIDING, distance_m=2.))
     command = card.next_command()
-    if case in ("clear", "unknown"):
-        assert command["values"] == candidate.values
-        assert command["obs_stamp_ms"] == target_ms
-        assert command["stamp_ms"] + command["ttl_ms"] == 100_230
+    assert len(calls) == 1
+    if age_ms < 800:
+        assert command["values"][0] > 0.
+        assert command["obs_stamp_ms"] == now - 150
     else:
-        assert command["values"] == [0.] * 6
-        if case == "obstacle":
-            assert "新深度复检发现扫掠区有障碍" in card._last_decision.reason
+        assert command is None or command["values"] == [0.] * 6
 
 
 @pytest.mark.parametrize("status", ["searching", "failed"])
@@ -597,8 +506,10 @@ def test_legacy_card_scans_the_clearer_side_then_replans_with_the_current_view(m
         2.6 if card._state.active_scan.pose[2] < -.30 else .90, 1.0))
     free = np.ones(local_path.SHAPE, dtype=bool)
     obstacle = np.isclose(local_path.FORWARD, .90) & np.isclose(local_path.RIGHT, .25)
-    monkeypatch.setattr(active_scan, "observe", lambda *args: (
-        (~free, obstacle) if now[0] == 100_000 else (free, ~free)))
+    def visible_space(*args, **kwargs):
+        return (~free, obstacle) if now[0] == 100_000 else (free, ~free)
+    monkeypatch.setattr(active_scan, "observe", visible_space)
+    monkeypatch.setattr(local_path, "observe", visible_space)
     def tick(stamp, yaw_odometry=0, fresh=True):
         now[0] = stamp
         card._objects = {"objects": []}
@@ -636,10 +547,10 @@ def test_legacy_card_scans_the_clearer_side_then_replans_with_the_current_view(m
         command = tick(stamp, .25)
     assert command["values"] == [0.] * 6
     assert tick(101_550, fresh=False)["values"] == [0.] * 6
+    # The older person view cannot clear a forward sweep through the full hold.
     command = tick(101_700, fresh=False)
-    assert command["values"][0] > 0.
-    assert command["values"][1:] == [0.] * 5
-    assert command["obs_stamp_ms"] == 101_450
+    assert command["values"] == [0.] * 6
+    assert card._last_decision.status == policy.AVOIDING
     card._odom_stamp_verified = False
     fresh = tick(101_800)
     assert fresh["values"][0] > 0.
@@ -874,7 +785,7 @@ def test_local_avoidance_accepts_only_recent_continuous_pose_without_twist(monke
     now = [100_200]
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now[0] / 1000)
     occupied = np.isclose(local_path.FORWARD, .9) & np.isclose(local_path.RIGHT, 0.)
-    monkeypatch.setattr(local_path, "observe", lambda *args: (~occupied, occupied))
+    monkeypatch.setattr(local_path, "observe", lambda *args, **kwargs: (~occupied, occupied))
     depth = {"frame_id": now[0], "map": occupied, "ground": ~occupied}
 
     def feed(stamp, segment="a"):
@@ -1096,75 +1007,27 @@ def test_local_geometry_starts_separate_planning_and_velocity_timers(monkeypatch
     assert node.destroyed and card._command_timer is None
 
 
-@pytest.mark.parametrize("event", ["clear", "obstacle", "standoff", "unchecked", "late"])
-def test_no_odom_timer_only_repeats_checked_forward_motion_within_original_deadline(monkeypatch, event):
-    from types import SimpleNamespace
 
+@pytest.mark.parametrize("new_depth", [None, .3, 4.])
+def test_no_odom_timer_repeats_only_within_the_original_camera_window(monkeypatch, new_depth):
     import numpy as np
-    from plugins.navi import local_path, policy
-    from plugins.navi.camera import HorizontalIntrinsics
 
-    card = _card()
-    card._running = True
-    card._command_timer = object()
-    card._descriptor = {"rate": {"max_obs_age_ms": 500}}
-    card._ttl_ms = 400
-    card._config.local_planning = True
-    card._config.stop_distance_m = 1.1
-    card._config.local_geometry = local_path.camera_square(
-        HorizontalIntrinsics(640, 315, 337), (480, 420, 243), .20)
+    card, clock, packets = _timer_card(monkeypatch)
     card._state.motion_source = "command"
-    now = 1000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    wire = []
-    card._publisher = SimpleNamespace(publish=lambda payload: wire.append(json.loads(payload.data)))
-    occupied = np.zeros(local_path.SHAPE, dtype=bool)
-    monkeypatch.setattr(local_path, "project_observation", lambda *args, **kwargs: (~occupied, occupied))
-    card._depth_map = np.ones((4, 4))
-    card._depth_ms = card._objects_ms = 1000
-    card._depth_source_ns = 1_000_000_000
-    card._objects = {"objects": [{"name": "person"}]}
-    values = [.20, 0., 0., 0., 0., 0.]
-    decision = policy.Decision(values, policy.APPROACHING, distance_m=1.15 if event == "standoff" else 2.)
-    request = card._command_message(values, 1., 1000)
-    if event != "unchecked":
-        check = card._forward_check(decision, (0., 0., 0.), card.observation(with_capture_timing=True)[1], None, 1000)
-        card._staged_forward_check = (request["seq"], check)
+    request = card._command_message([.20, 0., 0., 0., 0., 0.], 1., 950)
     assert card._stage_command(request, card._output_epoch)
-    assert len(wire) == 1 and wire[0]["values"] == values
-
-    now = card._depth_ms = 1100
+    clock[0] = 1200
+    if new_depth is not None:
+        card._set_depth_map(np.full((4, 4), new_depth), received_ms=1200)
+    # The publisher can repeat only the plan it already owns.
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: pytest.fail("timer sampled new geometry"))
     card._dispatch_command()
-    assert len(wire) == 1
-    now = card._depth_ms = 1200
-    card._depth_source_ns = 1_200_000_000
-    if event == "obstacle":
-        occupied[local_path.START[0] + 3, local_path.START[1]] = True
-    elif event == "late":
-        original_publish = card._publish_command
-
-        def late_publish(*args, **kwargs):
-            nonlocal now
-            now = 1400
-            return original_publish(*args, **kwargs)
-
-        monkeypatch.setattr(card, "_publish_command", late_publish)
+    assert len(packets) == 2 and all(p["values"] == request["values"] for p in packets)
+    assert packets[-1]["obs_stamp_ms"] == 950
+    assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] == 1400
+    clock[0] = 1400
     card._dispatch_command()
-    expected = 1 if event in ("unchecked", "late") else 2
-    assert len(wire) == expected
-    if event == "clear":
-        assert wire[1]["values"] == values
-        assert wire[1]["stamp_ms"] + wire[1]["ttl_ms"] == 1400
-        assert wire[1]["obs_stamp_ms"] == 1000
-    elif event in ("obstacle", "standoff"):
-        assert wire[1]["values"] == [0.] * 6
-    now = max(now, 1300)
-    card._dispatch_command()
-    now = card._depth_ms = 1410
-    card._depth_source_ns = 1_410_000_000
-    card._dispatch_command()
-    assert len(wire) == expected
+    assert card._scheduled_command is None and len(packets) == 2
 
 
 def _bind(topics, graph=None):
@@ -1905,26 +1768,29 @@ def test_visual_observation_freshness_boundary(monkeypatch, age_ms, role):
 def test_visual_age_controls_publication_without_rewriting_stamp(monkeypatch, age_ms):
     now_ms = 123_456
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now_ms / 1000)
+    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now_ms / 1000)
     card = _card()
     assert _first_command(card) is not None
     card._config.max_obs_age_ms = 1000
     card._objects_ms = card._depth_ms = now_ms - age_ms
 
     message = card.next_command()
-    if age_ms > 1000:
+    if age_ms >= 1000:
         assert message is None
-        assert card._last_decision.status == navi_plugin.policy_mod.BLIND
+        if age_ms > 1000:
+            assert card._last_decision.status == navi_plugin.policy_mod.BLIND
     else:
         assert message is not None
         assert message["stamp_ms"] == now_ms
         assert message["obs_stamp_ms"] == now_ms - age_ms
-        assert message["ttl_ms"] == card._ttl_ms == 300
+        assert message["ttl_ms"] == 1000 - age_ms
 
 
 def test_slow_planning_stamps_the_command_at_emission_and_keeps_used_observation(monkeypatch):
     card = _card()
     now_ms = [123_456]
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now_ms[0] / 1000)
+    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now_ms[0] / 1000)
     assert _first_command(card) is not None
     card._objects_ms = 123_400
     card._depth_ms = 123_420
@@ -1933,16 +1799,16 @@ def test_slow_planning_stamps_the_command_at_emission_and_keeps_used_observation
 
     def slow_step(**kwargs):
         decision = step(**kwargs)
-        now_ms[0] += 250
+        now_ms[0] += 100
         card._objects_ms = now_ms[0]
         return decision
 
     monkeypatch.setattr(navi_plugin.policy_mod, "step", slow_step)
     command = card.next_command()
 
-    assert command["stamp_ms"] == 123_706
+    assert command["stamp_ms"] == 123_556
     assert command["obs_stamp_ms"] == 123_400
-    assert command["ttl_ms"] == 200
+    assert command["ttl_ms"] == 100
 
 
 @pytest.mark.parametrize("planning_ms", [200, 201])
@@ -2770,6 +2636,7 @@ def test_legacy_local_planner_connects_to_the_navi_command_stream(monkeypatch, d
     assert card._config.local_geometry.rear == .50
 
     monkeypatch.setattr(navi_plugin.time, "time", lambda: 123.0)
+    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: 123.0)
     card._state = policy.State(target="person")
     card._objects = {"timestamp": 123.0, "objects": [
         {"name": "person", "position": [0, 0], "confidence": .9}]}
@@ -2779,8 +2646,13 @@ def test_legacy_local_planner_connects_to_the_navi_command_stream(monkeypatch, d
     depth_stamp = 123_000 - depth_age_ms
     card._depth_ms = depth_stamp
     if with_odom:
+        # Register the entire older depth interval in the same stationary frame.
+        from plugins.navi.odom import PlanarPose
+        for stamp in range(122_200, 123_001, 50):
+            card._obstacle_poses.append((stamp * 10**6, PlanarPose(stamp, ("odom",), 0., 0., 0.)))
+            card._velocity_history.append((stamp, stamp, (0., 0., 0.)))
         card._odom = {"vx": 0.0, "vy": 0.0, "wz": 0.0}
-        card._odom_ms = 123_000
+        card._odom_ms = card._odom_received_ms = 123_000
     monkeypatch.setattr(
         policy, "_clearance",
         lambda depth, config, lateral_offset_m=0: (
@@ -2793,7 +2665,7 @@ def test_legacy_local_planner_connects_to_the_navi_command_stream(monkeypatch, d
 
     monkeypatch.setattr(local_path, "_checked_translation", plan)
     occupied = (abs(local_path.RIGHT) < .05) & np.isclose(local_path.FORWARD, .80)
-    monkeypatch.setattr(local_path, "observe", lambda *args: (~occupied, occupied))
+    monkeypatch.setattr(local_path, "observe", lambda *args, **kwargs: (~occupied, occupied))
     monkeypatch.setattr(active_scan, "observe", local_path.observe)
     for index in range(6):
         card._objects = dict(card._objects, timestamp=122.9 + .02 * index)
@@ -2804,8 +2676,11 @@ def test_legacy_local_planner_connects_to_the_navi_command_stream(monkeypatch, d
     if bumi_mount:
         assert "body_mount" not in reply["inputs"]
         assert "body_mount_required" not in card.observation(with_capture_timing=True)[1]
-    assert command["ttl_ms"] == expected_ttl
     expected_limit = depth_limit_ms or 500
+    allowed = min(expected_ttl, expected_limit - depth_age_ms)
+    if with_odom:
+        allowed = min(allowed, card._config.max_feedback_gap_ms)
+    assert command["ttl_ms"] == allowed
     assert attempted[:2] == [(-1.0, .253, expected_limit, 600), (1.0, .253, expected_limit, 600)]
     assert all(attempt[1:] == (.253, expected_limit, 600) for attempt in attempted)
     assert command["obs_stamp_ms"] == depth_stamp
@@ -2819,6 +2694,10 @@ def test_legacy_local_planner_connects_to_the_navi_command_stream(monkeypatch, d
     if with_odom:
         card._depth_ms = depth_stamp
         card._odom_ms = 0
+        # A plan that depended on measured motion waits for feedback to resume.
+        missing_feedback = card.next_command()
+        assert missing_feedback is None or missing_feedback["values"] == [0.] * 6
+        card._odom_ms = card._odom_received_ms = 123_000
         resumed = card.next_command()
         assert resumed["values"] == [.04, 0., 0.0, 0.0, 0.0, 0.0]
         assert resumed["obs_stamp_ms"] == depth_stamp
@@ -2921,86 +2800,29 @@ def test_obstacle_pose_pairs_on_both_sides_of_depth_receipt(monkeypatch):
 
 
 
-@pytest.mark.parametrize("event", ["plan_slow", "new_obstacle", "feedback_gap", "expiry"])
-def test_checked_local_leg_uses_independent_command_timer(monkeypatch, event):
-    import threading
+
+def test_checked_local_leg_uses_its_independent_timer_and_fixed_end(monkeypatch):
     import numpy as np
     from plugins.navi import local_path, policy
     from plugins.navi.camera import HorizontalIntrinsics
 
-    card = _card()
-    card._running = True
-    card._publisher = card._command_timer = object()
-    card._descriptor = {"rate": {"max_obs_age_ms": 500}}
-    card._ttl_ms = 400
+    card, clock, packets = _timer_card(monkeypatch)
     geometry = local_path.camera_square(HorizontalIntrinsics(640, 315, 337), (480, 420, 243), .20)
     card._config.local_geometry = geometry
-    scan = card._state.active_scan
-    scan.receipt_only = scan.buffered_odom = True
-    scan.poses.append((1000, scan.pose, 0.))
-    scan.odom_source = 1000
-    card._state.motion_source = "measured"
-    card._state.executing_leg = policy.PathLeg(geometry, (0., .6), scan.pose)
-    now = 1000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    published = []
-    monkeypatch.setattr(card, "_publish_command", published.append)
-    frame = np.ones((4, 4))
-    occupied = np.zeros(local_path.SHAPE, dtype=bool)
-    monkeypatch.setattr(local_path, "observe", lambda *args, **kwargs: (~occupied, occupied))
-    card._depth_map = card._depth_ground = frame
-    card._depth_ms = card._odom_ms = 1000
-    card._velocity_history.append((1000, 1000, (0., 0., 0.)))
-    old_epoch = card._output_epoch
+    card._state.executing_leg = policy.PathLeg(geometry, (0., .6), card._state.active_scan.pose)
+    before = card._output_epoch
     request = card._command_message([0., -.10, 0., 0., 0., 0.], 1., 900)
-    assert card._stage_command(request, old_epoch)
-    assert published[-1]["values"][1] == -.10
-
-    if event == "feedback_gap":
-        now = 1310
-        card._velocity_history.append((now, now, (0., -.10, 0.)))
-    elif event == "expiry":
-        now = 1400
-        for stamp in (1100, 1200, 1300, 1400):
-            card._velocity_history.append((stamp, stamp, (0., -.10, 0.)))
-    else:
-        now = 1100
-        card._velocity_history.append((now, now, (0., -.10, 0.)))
-        if event == "new_obstacle":
-            card._depth_ms = 1100
-            occupied[local_path.START[0], local_path.START[1] + 6] = True
-    card._odom_ms = now
-    if event == "plan_slow":
-        entered, finish = threading.Event(), threading.Event()
-
-        def slow_plan():
-            entered.set()
-            assert finish.wait(2.)
-            return None
-
-        monkeypatch.setattr(card, "next_command", slow_plan)
-        planner = threading.Thread(target=card._tick)
-        planner.start()
-        try:
-            assert entered.wait(2.)
-            card._dispatch_command()
-            assert planner.is_alive()
-            assert len(published) == 2
-        finally:
-            finish.set()
-            planner.join(2.)
-        assert not planner.is_alive()
-    else:
-        card._dispatch_command()
-        assert len(published) == 2
-    if event == "plan_slow":
-        assert published[1]["values"] == published[0]["values"]
-        assert published[1]["obs_stamp_ms"] == 900
-        assert published[1]["stamp_ms"] + published[1]["ttl_ms"] == 1400
-    else:
-        assert published[1]["values"] == [0.] * 6
-        assert not card._stage_command(request, old_epoch)
+    assert card._stage_command(request, before)
+    assert packets[-1]["values"] == request["values"]
+    card._depth_ms, card._depth_map = 1100, np.full((4, 4), .25)
+    clock[0] = 1100
+    card._dispatch_command()
+    assert packets[-1]["obs_stamp_ms"] == 900 and packets[-1]["ttl_ms"] == 300
+    assert packets[-1]["values"] == request["values"]
+    clock[0] = 1400
+    card._dispatch_command()
+    assert packets[-1]["values"] == [0.] * 6
+    assert not card._stage_command(request, before)
 
 
 @pytest.mark.parametrize(("branch", "expected"), [
@@ -3078,179 +2900,75 @@ def test_selected_turn_route_survives_new_depth_without_a_plan_cache():
     assert card._view_queue.get_nowait()["detour"] is None
 
 
-@pytest.mark.parametrize("next_frame", [
-    "clear", "duplicate", "blocked", "feedback_gap", "duplicate_feedback", "old_target", "check_crosses_expiry", "refresh_also_expires",
-])
-@pytest.mark.parametrize("checked_prefix", [False, True])
-def test_forward_timer_refreshes_a_short_window_only_after_a_new_clear_observation(
-        monkeypatch, next_frame, checked_prefix):
-    import numpy as np
-    from plugins.navi import local_path, policy
 
-    card = _card(local_planning=True, max_depth_age_ms=800, max_feedback_gap_ms=350)
-    card._running = True
-    card._publisher = card._command_timer = object()
-    card._descriptor = {"rate": {"max_obs_age_ms": 800}}
-    card._config.local_geometry = local_path.Geometry(None, None, np.eye(4), .23, .23, None)
-    state = card._state
-    state.checked_prefix = checked_prefix
-    state.avoidance_yaw_override = checked_prefix
-    if checked_prefix:
-        state.view_detour = local_path.Detour(None, ((0., 0.), (.15, 0.)), card._config.local_geometry)
-    state.active_scan.receipt_only = state.active_scan.buffered_odom = True
-    card._ttl_ms = 400
-    now = 1000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    frame = np.ones((4, 4))
-    old = dict(map=frame, frame_id=950, capture_ms=350, source_stamp_ns=350)
-    new = dict(map=frame, frame_id=1090, capture_ms=900, source_stamp_ns=900)
-    if next_frame == "duplicate":
-        new["source_stamp_ns"] = old["source_stamp_ns"]
-    sample_ms = 740 if next_frame == "duplicate_feedback" else 995
-    odom = dict(vx=.1, vy=0., wz=0., received_ms=sample_ms, source_sample_id=sample_ms)
-    objects_ms = 600 if next_frame == "old_target" else 970
+@pytest.mark.parametrize("blocked", [False, True])
+def test_only_a_new_plan_can_use_new_depth_for_motion(monkeypatch, blocked):
+    from test_navi_compensated_motion import delayed_card, tick
 
-    def observe(*_, **__):
-        nonlocal now
-        if next_frame == "check_crosses_expiry":
-            now += 55
-        if next_frame == "refresh_also_expires":
-            now += 350
-        grid = np.zeros(local_path.SHAPE, dtype=bool)
-        if next_frame == "blocked":
-            grid[local_path.START[0] + 5, local_path.START[1]] = True
-        return ~grid, grid
-
-    def snapshot(**kwargs):
-        if now == 1000:
-            return {"objects": []}, old, odom, objects_ms
-        latest_source = sample_ms if next_frame == "duplicate_feedback" else 1095
-        latest_odom = dict(odom, received_ms=1095, source_sample_id=latest_source)
-        return {"objects": []}, new, latest_odom if next_frame != "feedback_gap" else None, 1095
-
-    monkeypatch.setattr(card, "_observation_snapshot", snapshot)
-    monkeypatch.setattr(local_path, "observe", observe)
-    monkeypatch.setattr(policy, "step", lambda **kwargs: policy.Decision(
-        [.15, 0., 0., 0., 0., .10], policy.AVOIDING if checked_prefix else policy.APPROACHING,
-        "checked motion", distance_m=3.))
-    published = []
-    monkeypatch.setattr(card, "_publish_command", lambda message, **_: published.append(message))
-    assert card._stage_command(card.next_command(), card._output_epoch)
-    initial_ttl = 90 if checked_prefix and next_frame == "duplicate_feedback" else 150
-    assert published[-1]["ttl_ms"] == initial_ttl
-    now = 1100
-    card._dispatch_command()
-    if next_frame in ("clear", "check_crosses_expiry"):
-        assert len(published) == 2 and published[-1]["values"][0] == .15
-        assert published[-1]["obs_stamp_ms"] == 900
-        assert published[-1]["stamp_ms"] + published[-1]["ttl_ms"] <= 1445
-    elif next_frame == "blocked":
-        assert len(published) == 2 and published[-1]["values"] == [0.] * 6
+    card, packets, clock, floor = delayed_card(monkeypatch, center_mount=True)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp)
+    tick(card, clock, floor, 1800, 1000)
+    original = packets[-1]
+    assert original["values"][0] > 0
+    tick(card, clock, floor, 1900, 1100, plan=False, blocker=.25 if blocked else None)
+    repeat = packets[-1]
+    assert repeat["values"] == original["values"]
+    assert repeat["obs_stamp_ms"] == original["obs_stamp_ms"] == 1800
+    assert repeat["stamp_ms"] + repeat["ttl_ms"] == original["stamp_ms"] + original["ttl_ms"]
+    card._tick()
+    if blocked:
+        assert card._last_decision.values[0] == 0
     else:
-        now = max(now, 1150)
-        card._dispatch_command()
-        assert len(published) == 1
-        assert published[0]["stamp_ms"] + published[0]["ttl_ms"] == 1000 + initial_ttl
+        assert packets[-1]["values"][0] > 0 and packets[-1]["obs_stamp_ms"] == 1900
 
 
-@pytest.mark.parametrize("new_feedback", [False, True])
-def test_forward_timer_can_recheck_same_unexpired_depth_with_new_feedback(monkeypatch, new_feedback):
-    import numpy as np
-    from plugins.navi import local_path, policy
-
-    card = _card(local_planning=True, max_depth_age_ms=1200, max_feedback_gap_ms=350)
-    card._running = True
-    card._publisher = card._command_timer = object()
-    card._descriptor = {"rate": {"max_obs_age_ms": 1200}}
-    card._config.local_geometry = local_path.Geometry(None, None, np.eye(4), .23, .23, None)
-    card._ttl_ms = 250
-    now = 1000
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: now / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: now / 1000)
-    depth = dict(map=np.ones((4, 4)), frame_id=950, capture_ms=700, source_stamp_ns=700)
-
-    def snapshot(**kwargs):
-        source = now - 5 if new_feedback else 995
-        return {"objects": []}, depth, dict(vx=.1, vy=0., wz=0., received_ms=now - 5,
-                                            source_sample_id=source), 970
-
-    occupied = np.zeros(local_path.SHAPE, dtype=bool)
-    scan = card._state.active_scan
-    scan.receipt_only, scan.current_frame, scan.source_frame = True, 950, 700
-    scan.views.append((950, scan.pose, ~occupied, occupied))
-    projections = []
-    def project(*args, **kwargs):
-        projections.append(True)
-        return ~occupied, occupied
-    monkeypatch.setattr(local_path, "observe", project)
-    monkeypatch.setattr(card, "_observation_snapshot", snapshot)
-    monkeypatch.setattr(policy, "step", lambda **kwargs: policy.Decision(
-        [.15, 0., 0., 0., 0., 0.], policy.APPROACHING, "target at 3 m", distance_m=3.))
-    published = []
-    monkeypatch.setattr(card, "_publish_command", lambda message, **_: published.append(message))
-
-    assert card._stage_command(card.next_command(), card._output_epoch)
-    assert published[-1]["ttl_ms"] == 250
-    now = 1100  # Early enough to recheck before the old command expires.
+@pytest.mark.parametrize("refresh_feedback", [False, True])
+def test_feedback_cannot_extend_a_completed_forward_plan(monkeypatch, refresh_feedback):
+    card, clock, packets = _timer_card(monkeypatch, age_ms=1200, ttl_ms=250)
+    request = card._command_message([.15, 0., 0., 0., 0., 0.], 1., 950)
+    assert card._stage_command(request, card._output_epoch)
+    clock[0] = 1100
+    if refresh_feedback:
+        card._odom_ms = 1095
+        card._velocity_history.append((1095, 1090, (.1, 0., 0.)))
     card._dispatch_command()
-    assert len(published) == (2 if new_feedback else 1)
-    assert not projections
-    if new_feedback:
-        assert published[-1]["obs_stamp_ms"] == 700
-        assert published[-1]["stamp_ms"] + published[-1]["ttl_ms"] == 1350
-    now = 1350 if new_feedback else 1250
+    assert len(packets) == 2
+    assert packets[-1]["obs_stamp_ms"] == 950 and packets[-1]["ttl_ms"] == 150
+    clock[0] = 1250
     card._dispatch_command()
-    assert len(published) == (2 if new_feedback else 1)
-    assert published[-1]["stamp_ms"] + published[-1]["ttl_ms"] == now
+    assert len(packets) == 2 and card._scheduled_command is None
 
 
-@pytest.mark.parametrize("scan_result", [0, 950])
-@pytest.mark.parametrize("new_feedback", [False, True])
-def test_delayed_prefix_uses_new_feedback_before_publishing_short_window(
-        monkeypatch, scan_result, new_feedback):
+@pytest.mark.parametrize("finish_ms", [1100, 1205])
+@pytest.mark.parametrize("refresh_feedback", [False, True])
+def test_delayed_plan_uses_only_its_original_feedback_budget(monkeypatch, refresh_feedback, finish_ms):
     import numpy as np
-    from plugins.navi import local_path, policy
+    from plugins.navi import policy
 
-    card = _card(local_planning=True, max_depth_age_ms=1200, max_feedback_gap_ms=350)
-    geometry = local_path.Geometry(None, None, np.eye(4), .275, .275, None)
-    card._config.local_geometry = geometry
-    card._descriptor = {"rate": {"max_obs_age_ms": 1200}}
-    card._ttl_ms = 400
-    state = card._state
-    scan = state.active_scan
-    scan.receipt_only = True
-    scan.result_frame = scan_result
-    scan.current_frame, scan.source_frame = 950, 700
-    occupied = np.zeros(local_path.SHAPE, dtype=bool)
-    scan.views.append((950, scan.pose, ~occupied, occupied))
-    depth = dict(map=np.ones((4, 4)), frame_id=950, capture_ms=700, source_stamp_ns=700)
-    snapshots = iter(
-        ({"objects": []}, depth, dict(vx=.15, vy=0., wz=0., received_ms=t, source_sample_id=t), 960)
-        for t in (850, 1150 if new_feedback else 850)
-    )
-    clock = 1000
-
+    card, clock, _ = _timer_card(monkeypatch, age_ms=1200)
+    card._config.local_planning = True
+    card._config.max_feedback_gap_ms = 350
+    calls = []
+    def snapshot(**_):
+        calls.append(True)
+        receipt = 1150 if refresh_feedback and len(calls) > 1 else 850
+        return ({"objects": []}, dict(map=np.ones((4, 4)), frame_id=950, received_tick_ms=950),
+                dict(vx=.15, vy=0., wz=0., received_ms=receipt, received_tick_ms=receipt), 960)
     def plan(**_):
-        nonlocal clock
-        clock = 1205  # Planning consumed the original feedback window.
-        state.checked_prefix = state.avoidance_yaw_override = True
-        state.view_detour = local_path.Detour(None, ((0., 0.), (.15, 0.)), geometry)
-        return policy.Decision([.15, 0., 0., 0., 0., 0.], policy.AVOIDING, "checked", distance_m=3.)
-
-    monkeypatch.setattr(navi_plugin.time, "time", lambda: clock / 1000)
-    monkeypatch.setattr(navi_plugin.time, "monotonic", lambda: clock / 1000)
-    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: next(snapshots))
+        clock[0] = finish_ms
+        return policy.Decision([.15, 0., 0., 0., 0., 0.], policy.APPROACHING, distance_m=3.)
+    monkeypatch.setattr(card, "_observation_snapshot", snapshot)
     monkeypatch.setattr(policy, "step", plan)
-
     command = card.next_command()
-    if new_feedback:
-        assert command["values"][0] == .15
-        assert command["obs_stamp_ms"] == 700
-        assert command["ttl_ms"] == 255  # The original target observation still expires at 1460.
+    assert len(calls) == 1
+    if finish_ms < 1200:
+        assert command["values"][0] > 0.
+        assert command["obs_stamp_ms"] == 850
+        assert command["stamp_ms"] + command["ttl_ms"] == 1200
     else:
-        assert command["values"] == [0.] * 6
-        assert "运动反馈已到期" in card._last_decision.reason
+        assert command is None or command["values"] == [0.] * 6
+
 
 @pytest.mark.parametrize("saved_controller", [None, "legacy", "dwa"])
 def test_all_cards_use_dwa_without_a_controller_selector(saved_controller):

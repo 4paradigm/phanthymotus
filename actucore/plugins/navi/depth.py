@@ -65,26 +65,43 @@ class DepthError(ValueError):
 
 
 def observation_ms(depth, fallback=None):
-    """Return the mapped capture clock, or the original explicit receipt approximation."""
-    if depth is None:
-        return fallback
-    if depth.get("receipt_timed"):
-        return depth.get("frame_id", fallback)
-    return depth.get("capture_ms") or (depth.get("frame_id") if fallback is None else fallback)
+    """First receipt of the pixels used by this observation."""
+    return (depth or {}).get("frame_id", fallback)
+
+
+def geometry_ms(depth, fallback=None):
+    """Best available host-time reference for the original image geometry."""
+    depth = depth or {}
+    return depth.get("capture_ms") or depth.get("obstacle_driver_ms") or observation_ms(depth, fallback)
+
+
+def image_time_bound_ms(depth, fallback=None):
+    """The image existed by this host time, even when its source clock is unmapped."""
+    stamp = geometry_ms(depth, fallback)
+    if not depth or depth.get("capture_ms") or depth.get("obstacle_driver_ms"):
+        return stamp
+    pair = depth.get("target_observation")
+    if (pair is not None and depth.get("source_key") is not None and depth["source_key"] == pair.source_key
+            and depth.get("source_stamp_ns") is not None
+            and depth["source_stamp_ns"] == pair.depth.get("source_stamp_ns") == pair.detections.get("source_stamp_ns")
+            and pair.detector_receipt_ms is not None and stamp is not None):
+        return min(stamp, pair.detector_receipt_ms)
+    return stamp
 
 
 def state_ms(depth, fallback=None):
     """Time of the measured state to which these pixels can be registered."""
     candidate = (depth or {}).get("compensation")
-    return candidate.reference_ms if candidate is not None else observation_ms(depth, fallback)
+    return candidate.reference_ms if candidate is not None else geometry_ms(depth, fallback)
 
 
 def state_deadline_ms(depth, age_ms, fallback=None):
     candidate = (depth or {}).get("compensation")
-    if candidate is not None:
-        return min(candidate.deadline_ms, candidate.reference_ms + age_ms)
     stamp = observation_ms(depth, fallback)
-    return stamp + age_ms if stamp is not None else None
+    if stamp is None:
+        return None
+    deadline = stamp + age_ms
+    return min(deadline, candidate.deadline_ms) if candidate is not None else deadline
 
 
 def opening_lateral_shift(before, after, fx, cx, cy):

@@ -135,8 +135,8 @@ def test_dynamic_mount_projects_owned_pixels_without_sampling_the_rectangular_su
     assert np.linalg.norm(policy._target_measurement(unmasked, sample, config, person=True).surface) < 1.
     assert pair.depth["map"][205, 350] == pytest.approx(.6)
     assert pair.detections["source_stamp_ns"] == 1000 * 10**6
-    assert pair.depth["source_stamp_ns"] == 1100 * 10**6 and pair.observation_ms == 1000
-    clock[0] = 1510
+    assert pair.depth["source_stamp_ns"] == 1100 * 10**6 and pair.observation_ms == 1105 and pair.capture_ms == 1000
+    clock[0] = 1605
     assert (scene(card) or {}).get("target_observation") is None
 
 
@@ -178,7 +178,7 @@ def test_late_capture_mount_completes_the_original_asynchronous_range(monkeypatc
     clock[0] = 1260
     mount(stamp, 0. if stamp == 1100 else math.pi/4)
     pair = scene(card).get("target_observation")
-    assert pair is not None and pair.observation_ms == 1000
+    assert pair is not None and pair.observation_ms == 1105 and pair.capture_ms == 1000
     assert pair.depth["source_stamp_ns"] == 1100 * 10**6
     assert pair.depth["frame_id"] == 1105
 
@@ -226,6 +226,14 @@ def test_dynamic_async_range_reaches_the_wire(monkeypatch, scheduled, scene_kind
     card._on_string("odom", SimpleNamespace(data=json.dumps(dict(schema="motus.odom/1",
         stamp_ms=1205, frame="body", twist=[0., 0., 0., 0., 0., 0.]))))
     card._tick()
+    if scene_kind == "small_foreground":
+        fix = card._state.tracker.track.measured_point
+        assert card._last_decision.distance_m == pytest.approx(3.)
+        assert np.linalg.norm(fix.standoff_point) == pytest.approx(.6)
+        assert card._last_decision.status == policy.AVOIDING
+        assert card._last_decision.values == [0.] * 6
+        assert not any(any(packet["values"]) for packet in packets)
+        return
     if scene_kind == "near_person":
         assert card._last_decision.distance_m < .61
         assert card._last_decision.status == policy.AVOIDING
@@ -234,8 +242,8 @@ def test_dynamic_async_range_reaches_the_wire(monkeypatch, scheduled, scene_kind
         return
     first, = packets
     assert first["values"][0] > 0.
-    assert first["obs_stamp_ms"] == 1000
-    assert first["stamp_ms"] + first["ttl_ms"] <= 1500
+    assert first["obs_stamp_ms"] == 1105
+    assert first["stamp_ms"] + first["ttl_ms"] <= 1605
 
 
 def test_projected_crop_keeps_disappeared_identities_in_the_ambiguity_check():
@@ -263,12 +271,14 @@ def test_late_projection_correction_cannot_rebuild_an_expired_detector_bracket(m
     card._on_string("objects", SimpleNamespace(data=json.dumps(dict(source_stamp_ns=1300*10**6,
         source_frame_id="front_optical", objects=[obj]))))
     assert scene(card)["target_observation"].revision is old.revision
-    clock[0] = 1510
-    assert scene(card).get("target_observation") is None
+    clock[0] = 1605
+    assert (scene(card) or {}).get("target_observation") is None
+    clock[0] = 3505
+    scene(card)
     assert 1000 * 10**6 not in card._pending_detections
     mount(1000, math.pi/4 + .01)
     assert old.revision in card._superseded_pair_revisions
-    assert scene(card).get("target_observation") is None
+    assert (scene(card) or {}).get("target_observation") is None
 
 
 def test_fast_mount_feedback_keeps_live_registration_and_still_retires_corrections(monkeypatch):
@@ -277,17 +287,21 @@ def test_fast_mount_feedback_keeps_live_registration_and_still_retires_correctio
     for stamp in range(1208, 1473, 8):
         clock[0] = stamp
         mount(stamp, math.pi/4)
-    assert clock[0] - original.observation_ms == 472
+    assert clock[0] - original.capture_ms == 472
+    assert clock[0] - original.observation_ms == 367
     assert len(card._mounts) > 32
     assert scene(card)["target_observation"].revision is original.revision
     mount(1000, math.pi/4 + .01)
     assert original.revision in card._superseded_pair_revisions
     corrected = scene(card)["target_observation"]
-    assert corrected.revision is not original.revision and corrected.observation_ms == 1000
+    assert corrected.revision is not original.revision and corrected.observation_ms == original.observation_ms == 1105
     clock[0] = 1510
     mount(1510, math.pi/4)
+    assert 1000 * 10**6 in card._mounts
+    clock[0] = 3510
+    mount(3510, math.pi/4)
     assert 1000 * 10**6 not in card._mounts
-    assert scene(card).get("target_observation") is None
+    assert (scene(card) or {}).get("target_observation") is None
 
 
 @pytest.mark.parametrize("distortion", [0., 1., "invalid", [float("nan")], [float("inf")], ["invalid"], [True]])

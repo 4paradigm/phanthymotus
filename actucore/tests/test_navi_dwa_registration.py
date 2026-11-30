@@ -104,7 +104,7 @@ def test_uncovered_absolute_time_cannot_register_old_relative_obstacles(offset_m
 
 @pytest.mark.parametrize("timer", [False, True], ids=["direct", "timer"])
 @pytest.mark.parametrize("blocked", [False, True])
-def test_first_send_registers_new_pose_and_rechecks_current_obstacle(monkeypatch, timer, blocked):
+def test_next_plan_registers_the_new_pose_and_obstacle(monkeypatch, timer, blocked):
     config, state, sample, _ = measured_case()
     initial_depth, initial_odom = sample(0)
     clock = [1.]
@@ -132,11 +132,13 @@ def test_first_send_registers_new_pose_and_rechecks_current_obstacle(monkeypatch
     else:
         card._publish_command(message)
     assert len(packets) == 1
+    assert packets[0]['values'] == message['values']
+    assert packets[0]['stamp_ms'] + packets[0]['ttl_ms'] <= original_deadline
+    refreshed = card.next_command()
     if blocked:
-        assert packets[0]['values'] == [0.] * 6
+        assert refreshed is None or refreshed['values'][0] == 0.
     else:
-        assert packets[0]['values'] == message['values']
-        assert packets[0]['stamp_ms'] + packets[0]['ttl_ms'] <= original_deadline
+        assert refreshed is not None and refreshed['values'][0] > 0.
 
 
 def test_registered_camera_front_offset_is_applied_once():
@@ -461,15 +463,15 @@ def test_missing_feedback_caps_wire_ttl_even_with_fresh_depth(timed_feedback_car
     assert not any(p["stamp_ms"] >= deadline and any(p["values"]) for p in packets)
 
 
-def test_mapped_capture_keeps_original_age_without_a_pose(monkeypatch):
-    from plugins.navi.depth import observation_ms
+def test_mapped_capture_preserves_geometry_and_receipt_without_a_pose(monkeypatch):
+    from plugins.navi.depth import geometry_ms, observation_ms
     from test_navi_timing import card_and_clock, depth_input, scene
     card, clock = card_and_clock(monkeypatch)
     clock[0] = 1170
     depth_input(card, 1000000000, 3100)
     measured = scene(card)
-    assert observation_ms(measured) == 1000
-    assert measured["frame_id"] == 1170 and measured.get("obstacle_capture_pose") is None
+    assert geometry_ms(measured) == 1000
+    assert observation_ms(measured) == 1170 and measured.get("obstacle_capture_pose") is None
 
 
 def _robot_velocity(card, receipt, source, vx, *, vendor=None, vy=0., wz=0.):
@@ -482,7 +484,7 @@ def _robot_velocity(card, receipt, source, vx, *, vendor=None, vy=0., wz=0.):
 
 
 @pytest.mark.parametrize("when", ["before_publish", "during_serialization"])
-def test_motion_only_historical_edit_blocks_previously_checked_packet(monkeypatch, when):
+def test_historical_edit_preserves_the_original_plan_window(monkeypatch, when):
     import json
     from test_navi_dwa_publish import direct_tracking_card
     card, packets, clock = direct_tracking_card(monkeypatch, body=False)
@@ -493,6 +495,7 @@ def test_motion_only_historical_edit_blocks_previously_checked_packet(monkeypatc
     assert msg["values"][0] > 0
     # Correct only the speed trajectory on the observation writer. The visual
     # snapshot fixture deliberately retains the exact admitted target and depth.
+    revision = card._motion_revision
     if when == "before_publish":
         _robot_velocity(card, 1000, 900, .5)
     else:
@@ -503,7 +506,10 @@ def test_motion_only_historical_edit_blocks_previously_checked_packet(monkeypatc
             return dumps(payload, *args, **kwargs)
         monkeypatch.setattr(json, "dumps", correct)
     card._stage_command(msg, card._output_epoch)
-    assert not any(any(p["values"]) for p in packets)
+    assert card._motion_revision > revision
+    assert packets[-1]["values"] == msg["values"]
+    assert packets[-1]["obs_stamp_ms"] == msg["obs_stamp_ms"]
+    assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= msg["stamp_ms"] + msg["ttl_ms"]
 
 
 def test_historical_velocity_revises_goal_from_original_point_without_extra_progress(monkeypatch):
@@ -602,7 +608,7 @@ def test_late_speed_does_not_release_a_blind_hazard_through_direct_policy(monkey
         assert not any(result.values or ()) and look.correction_hold_until >= 1170 + MAP_AGE_MS
 
 
-def test_delayed_robot_speed_caps_the_actual_direct_packet(monkeypatch):
+def test_delayed_speed_retains_source_geometry_and_dates_the_packet_from_receipt(monkeypatch):
     from test_navi_dwa_publish import direct_tracking_card
     card, packets, clock = direct_tracking_card(monkeypatch, body=False)
     before = card._observation_snapshot(with_capture_timing=True)
@@ -618,7 +624,9 @@ def test_delayed_robot_speed_caps_the_actual_direct_packet(monkeypatch):
     assert msg["values"][0] > 0
     card._stage_command(msg, card._output_epoch)
     assert len(packets) == 1 and packets[0]["values"][0] > 0
-    assert packets[0]["stamp_ms"] + packets[0]["ttl_ms"] <= source + gap
+    assert raw["speed_observation_ms"] == source
+    assert packets[0]["obs_stamp_ms"] == raw["received_ms"]
+    assert packets[0]["stamp_ms"] + packets[0]["ttl_ms"] <= raw["received_ms"] + gap
 
 
 def test_repeated_driver_speed_cannot_retime_the_receipt_approximation(monkeypatch):
@@ -699,8 +707,8 @@ def test_unmapped_speed_identity_replay_preserves_first_receipt(monkeypatch):
     assert replay["vx"] == .1 and "stamp_ms" not in replay and "velocity_timeline" not in replay
 
 
-@pytest.mark.parametrize("at_wire", [1044, 1045, 1046])
-def test_direct_wire_rechecks_clock_after_serialization(monkeypatch, at_wire):
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_direct_wire_checks_final_receipt_deadline_after_serialization(monkeypatch, offset):
     from test_navi_dwa_publish import direct_tracking_card
     card, packets, clock = direct_tracking_card(monkeypatch, body=False)
     objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
@@ -711,18 +719,19 @@ def test_direct_wire_rechecks_clock_after_serialization(monkeypatch, at_wire):
     monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (objects, depth, speed, receipt))
     msg = card.next_command()
     assert msg["values"][0] > 0
+    end = msg["stamp_ms"] + msg["ttl_ms"]
     dumps = json.dumps
 
     def advance_clock(payload, **kwargs):
         encoded = dumps(payload, **kwargs)
         if payload.get("schema") == "motus.control/1" and any(payload["values"]):
-            assert payload["stamp_ms"] + payload["ttl_ms"] == 1045
-            clock[0] = at_wire
+            assert payload["stamp_ms"] + payload["ttl_ms"] == end
+            clock[0] = end + offset
         return encoded
 
     monkeypatch.setattr(json, "dumps", advance_clock)
     card._stage_command(msg, card._output_epoch)
-    assert any(any(p["values"]) for p in packets) == (at_wire < 1045)
+    assert any(any(p["values"]) for p in packets) == (offset < 0)
 
 
 def test_reader_cannot_use_previous_floor_during_historical_reclassification(monkeypatch):

@@ -1,11 +1,11 @@
-"""Finite recovery paths retain their proof under bounded measured feedback."""
+"""Finite recovery plans keep their stopped trajectory, route side, and original window."""
 
 from dataclasses import replace
 import math
 
 import pytest
 
-from plugins.navi import dwa, local_path, motion, plugin, policy
+from plugins.navi import dwa, local_path, motion, policy
 from test_navi_motion import GEOMETRY
 from test_navi_dwa_publish import (
     _committed_recovery_turn_card, acquired_scene, advance_snapshot, observation_card, tracked_route_card,
@@ -27,33 +27,12 @@ def test_measured_stationary_pivot_turn_renews_with_linear_readout_noise(monkeyp
     rates[index] = .001
     odom[axis] = .001
     odom["velocity_history"] = (*odom["velocity_history"][:-1], (1100, 1100, tuple(rates)))
-    recheck = card._recheck_dwa_motion
-
-    def receive_during_check(*args, **kwargs):
-        result = recheck(*args, **kwargs)
-        stamp = clock[0] + 10
-        clock[0] = stamp
-        objects, depth, odom, receipt = snapshot[0]
-        yaw = odom["wz"] - .001
-        rates = [odom["vx"], odom["vy"], yaw]
-        rates[index] *= -1
-        # Independent absolute XY remains stationary, with exactly integrated
-        # yaw. Only the measured linear component fluctuates around zero.
-        pose = replace(odom["motion_pose"], stamp_ms=stamp,
-                       yaw=odom["motion_pose"].yaw + (odom["wz"] + yaw) * .01 / 2)
-        updated = dict(odom, vx=rates[0], vy=rates[1], wz=yaw, received_ms=stamp, source_sample_id=stamp,
-                       motion_pose=pose, obstacle_pose=pose,
-                       velocity_history=(*odom["velocity_history"], (stamp, stamp, tuple(rates))))
-        snapshot[0] = objects, depth, updated, receipt
-        return result
-
-    monkeypatch.setattr(card, "_recheck_dwa_motion", receive_during_check)
     card._dispatch_command()
     assert packets[-1]["seq"] > first["seq"]
     assert tuple(packets[-1]["values"][i] for i in (0, 1, 5)) == accepted.command
     assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= deadline
     assert card._wire_forward_check.motion_guard.trace.stopped
-    assert card._wire_forward_check.motion_guard.trace.initial_body_bounds is not None
+    assert packets[-1]["obs_stamp_ms"] == first["obs_stamp_ms"]
 
 
 @pytest.mark.parametrize("axis", ["vx", "vy", "wz"])
@@ -80,8 +59,8 @@ def test_same_side_finite_repair_renews_across_readout_sign_changes(monkeypatch,
     assert accepted.motion_guard.recovery_points and not accepted.motion_guard.straight_entry
     monkeypatch.setattr(policy, "_dwa_detour", select)
     assert card._stage_command(message, card._output_epoch)
+    assert card._wire_dwa_origin.acceptance is accepted
     deadline = card._scheduled_command.expires_ms
-    recheck = card._recheck_dwa_motion
     sign = .001
 
     def feed(stamp, *, refresh=False):
@@ -93,16 +72,8 @@ def test_same_side_finite_repair_renews_across_readout_sign_changes(monkeypatch,
         odom[axis] = rates[index]
         odom["velocity_history"] = (*odom["velocity_history"][:-1], (stamp, stamp, tuple(rates)))
 
-    def receive_during_check(*args, **kwargs):
-        nonlocal sign
-        result = recheck(*args, **kwargs)
+    for stamp in (1101, (1100 + deadline) // 2, deadline-1):
         sign *= -1
-        feed(clock[0] + 10)
-        return result
-
-    monkeypatch.setattr(card, "_recheck_dwa_motion", receive_during_check)
-    for stamp in (1200, 1300, 1400, 1500):
-        sign = .001
         feed(stamp, refresh=True)
         card._dispatch_command()
         assert packets[-1]["stamp_ms"] >= stamp
@@ -189,8 +160,8 @@ def test_common_origin_error_cannot_turn_nominal_heading_improvement_into_oversh
     assert dwa.recovery_progress(points, trace, .2, bounded=True, origin_error=padding) is None
 
 
-@pytest.mark.parametrize("feedback", ["clean", "noise", "slower_retry"])
-def test_low_speed_repair_reserves_only_its_bounded_check_to_wire_motion(monkeypatch, feedback):
+@pytest.mark.parametrize("feedback", ["clean", "noise"])
+def test_low_speed_repair_keeps_original_rate_and_expiry(monkeypatch, feedback):
     card, packets, clock, snapshot = observation_card(monkeypatch, body=True, live_target=True)
     card._config.vx_max = .01
     card._config.floor_vx = card._config.floor_vx_moving = .005
@@ -221,48 +192,19 @@ def test_low_speed_repair_reserves_only_its_bounded_check_to_wire_motion(monkeyp
     assert card._stage_command(message, card._output_epoch)
     monkeypatch.setattr(policy, "_dwa_detour", select)
     original_end = card._scheduled_command.expires_ms
-    original = card._recheck_dwa_motion
-    noise = 0. if feedback == "clean" else .001
-    checks = []
-
-    def feed(stamp, *, refresh=False):
-        if refresh:
-            advance_snapshot(snapshot, clock, stamp, vx=.01, record_speed=True)
-        objects, depth, odom, receipt = snapshot[0]
-        rate = (.01, noise, 0.)
-        history = tuple(row for row in odom["velocity_history"] if row[1] < stamp)
-        odom = dict(odom, vx=rate[0], vy=rate[1], wz=rate[2], received_ms=stamp, source_sample_id=stamp,
-                    velocity_history=(*history, (stamp, stamp, rate)))
-        snapshot[0] = objects, depth, odom, receipt
-        clock[0] = stamp
-
-    def during(*args, **kwargs):
-        nonlocal noise
-        checked = original(*args, **kwargs)
-        checks.append(checked)
-        noise *= -1
-        duration = 60 if feedback == "slower_retry" and len(checks) % 2 == 0 else 10
-        feed(clock[0] + duration)
-        return checked
-
-    monkeypatch.setattr(card, "_recheck_dwa_motion", during)
-    for stamp in (1200, 1300, 1400, 1500):
-        noise = 0. if feedback == "clean" else .001
-        feed(stamp, refresh=True)
-        previous_checks = len(checks)
+    for stamp in (1101, (1100 + original_end) // 2, original_end - 1):
+        advance_snapshot(snapshot, clock, stamp, vx=.01, record_speed=True)
+        odom = snapshot[0][2]
+        noise = 0. if feedback == "clean" else .001 * (-1 if stamp % 2 else 1)
+        odom.update(vy=noise, velocity_history=(*odom["velocity_history"][:-1], (stamp, stamp, (.01, noise, 0.))))
         card._dispatch_command()
-        assert len(checks)-previous_checks <= 2
-        if stamp >= 1300 or feedback != "slower_retry":
-            assert packets[-1]["stamp_ms"] >= stamp
-            assert tuple(packets[-1]["values"][i] for i in (0, 1, 5)) == accepted.command
-            proof = card._wire_forward_check
-            assert proof.motion_guard.trace.stopped
-            if feedback != "clean":
-                assert 0. < proof.forward_feedback_room_m < local_path.RESOLUTION / 2
-                assert proof.motion_guard.trace.initial_body_bounds is not None
-        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= original_end
-    assert all(any(packet["values"]) for packet in packets)
-    assert max(b["stamp_ms"]-a["stamp_ms"] for a, b in zip(packets, packets[1:])) < card._config.watchdog_ms
+        packet = packets[-1]
+        assert packet["stamp_ms"] == stamp
+        assert tuple(packet["values"][i] for i in (0, 1, 5)) == accepted.command
+        assert packet["stamp_ms"] + packet["ttl_ms"] <= original_end
+    clock[0] = original_end
+    card._dispatch_command()
+    assert not any(any(p["values"]) for p in packets if p["stamp_ms"] >= original_end)
 
 
 @pytest.mark.parametrize("points,offset", [
@@ -283,35 +225,3 @@ def test_common_origin_cannot_cancel_clipping_corners_or_opposed_route_segments(
     assert actual_end <= actual_start
     assert dwa.recovery_progress(points, trace, .2, bounded=True,
         origin_error=padding, origin_translation_error=padding) is None
-
-
-def test_speed_only_origin_budget_covers_mixed_velocity_interval_corners():
-    command = (.01, -.01, 0.)
-    bounds = ((.005, -.015, 0.), (.015, -.005, 0.))
-    trace = _trace(command, bounds=bounds, hold=.01)
-    footprint = motion.FootprintSpec(.2, .2, .2, .02, "body")
-    linear, angular = plugin._sweep_shift_rates(trace, footprint, (command, *bounds))
-    # This legitimate mixed corner decelerates toward the common request.
-    # Its actual integrated displacement exceeds the old two-corner budget.
-    actual = _trace(command, measured=(.015, -.015, 0.), hold=.01)
-    held = actual.body_poses[actual.moving_count-1]
-    old_budget = max(math.hypot(*rate[:2]) for rate in (command, *bounds)) * .01
-    assert old_budget < math.hypot(*held[:2]) <= linear * .01
-    assert angular == 0.
-    assert plugin._sweep_translation_room(trace, footprint, (command, *bounds), .025) == pytest.approx(.025)
-
-
-def test_affine_progress_keeps_angular_origin_allowance_independent():
-    command = (.01, 0., .1)
-    trace = _trace(command)
-    footprint = motion.FootprintSpec(.2, .2, .2, .02, "body")
-    padding = .025
-    common = plugin._sweep_translation_room(trace, footprint, (command,), padding)
-    assert 0. < common < padding
-    trace = replace(trace, position_error=trace.position_error+padding,
-                    interval_errors=tuple((linear+padding, angular) for linear, angular in trace.interval_errors))
-    points = ((0., 0.), (1., 0.))
-    assert dwa.recovery_progress(points, trace, .2, bounded=True,
-        origin_error=padding, origin_translation_error=padding) > 0.
-    assert dwa.recovery_progress(points, trace, .2, bounded=True,
-        origin_error=padding, origin_translation_error=common) is None

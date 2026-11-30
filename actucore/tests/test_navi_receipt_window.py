@@ -1,0 +1,261 @@
+from collections import deque
+
+import pytest
+
+from plugins.navi import depth, odom, timing
+
+
+def wire(*dependencies, now=1850, tick=550, ends=()):
+    return timing.legacy_wire_window(dependencies, now_ms=now, now_tick_ms=tick,
+                                     driver_age_ms=500, admission_end_ms=3000,
+                                     admission_end_tick_ms=1700, ttl_cap_ms=150, fixed_ends=ends)
+
+
+def test_wire_uses_original_receipt_and_old_driver_limits():
+    dep = timing.ReceiptDependency(("depth", 1000), 1800, 500, 600)
+    window = wire(dep)
+    assert window == timing.WireWindow(1800, 1850, 150, 2000, 700)
+    assert wire(dep, now=2290, tick=990).ttl_ms == 10
+    assert wire(dep, now=2300, tick=1000) is None
+
+
+def test_wire_intersects_both_clocks_and_every_input_without_refreshing_duplicates():
+    depth_receipt = timing.ReceiptDependency("depth", 1800, 500, 600)
+    target = timing.ReceiptDependency("target", 1750, 440, 300)
+    duplicate = timing.ReceiptDependency("depth", 1840, 540, 600)
+    assert wire(depth_receipt, duplicate).obs_stamp_ms == 1800
+    assert wire(depth_receipt, target, ends=[(1990, 565)]).ttl_ms == 15
+    assert wire(depth_receipt, target, now=1790) is None
+    assert wire(depth_receipt, target, tick=490) is None
+    assert wire(depth_receipt, now=1870, tick=992).ttl_ms == 8
+    assert wire() is None
+
+
+def test_source_receipt_and_reference_have_separate_clocks():
+    frame = dict(capture_ms=1000, frame_id=1800)
+    assert depth.observation_ms(frame, 1900) == 1800
+    assert depth.geometry_ms(frame) == depth.state_ms(frame) == 1000
+    assert depth.state_deadline_ms(frame, 500) == 2300
+    estimate = timing.CompensatedObservation(1000, 1810, 2200, (), 1, None, None)
+    assert depth.state_ms(dict(frame, compensation=estimate)) == 1810
+    assert depth.observation_ms(dict(frame, compensation=estimate)) == 1800
+
+
+def test_historical_turns_and_unknown_intervals_contribute_to_bounds():
+    history = timing.PublishedCommandHistory()
+    history.record(1000, (.2, 0., 1.), 1600)
+    history.record(1500, (0., 0., 0.), 1700)
+    capture = history.snapshot()
+    history.record(1750, (0., 0., .2), 1900)
+    displacement = capture.bounds(1000, 1800, max_linear=.5, max_angular=2)
+    assert displacement.distance_m == pytest.approx(.17)
+    assert displacement.turn_rad == pytest.approx(.8)
+    assert displacement.unknown_ms == 100
+
+
+@pytest.mark.parametrize("hz", [60, 100])
+def test_high_rate_rows_cover_delayed_capture(hz):
+    rows = deque((round(i * 1000 / hz), None, (.2, 0., 0.)) for i in range(3 * hz))
+    end = rows[-1][0]
+    odom.trim_velocity_history(rows, end - 2500)
+    assert rows[0][0] <= end - 2500 < rows[1][0]
+    assert any(0 <= end - 800 - row[0] <= 1000 / hz for row in rows)
+
+
+def test_geometry_registers_800ms_of_measured_travel_instead_of_receipt():
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    capture = odom.PlanarPose(1000, ("map",), 0., 0., 0.)
+    current = odom.PlanarPose(1800, ("map",), .16, 0., 0.)
+    frame = dict(frame_id=1800, capture_ms=1000, obstacle_capture_pose=capture)
+    source, pose = policy.dwa_depth_origin(frame, depth.observation_ms(frame))
+    view = policy.dwa_registration(pose, current, source, 1800, SimpleNamespace(camera_approx=False),
+                                   ((.2, 0., 0.),))
+    assert view.points((1., 0.)) == pytest.approx((.84, 0.))
+    assert view.shift_error == 0.
+
+
+def test_command_only_exposure_reserves_turn_that_ended_before_latest_command():
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    history = timing.PublishedCommandHistory()
+    history.record(1000, (.2, 0., .8), 1400)
+    history.record(1400, (0., 0., 0.), 1850)
+    frame = dict(frame_id=1800, capture_ms=1000, published_commands=history.snapshot())
+    view = policy.command_history_view(frame, policy.Config(), SimpleNamespace(camera_approx=False), 1800)
+    assert (view.forward, view.right, view.yaw) == (0., 0., 0.)
+    assert view.shift_error >= .08
+    assert view.turn_error >= .32
+
+
+@pytest.mark.parametrize("wide, expected", [(True, True), (False, False)])
+def test_direct_plan_checks_delayed_stopping_space_before_selecting_speed(monkeypatch, wide, expected):
+    from plugins.navi import policy
+    from test_navi_compensated_motion import delayed_card, tick
+
+    card, _, clock, floor = delayed_card(monkeypatch, wide=wide)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp)
+    tick(card, clock, floor, 1800, 1000, plan=False)
+    objects, scene, feedback, received = card._observation_snapshot(with_capture_timing=True)
+    decision = policy.step(detections=objects, depth=scene, target_observation=scene["target_observation"],
+                           odom=feedback, config=card._config, state=card._state, dt=.1,
+                           dwa_admission_ms=150, objects_ms=received)
+    values = [.2, 0., 0., 0., 0., 0.]
+    selected = policy.select_direct_command(scene, feedback, card._config, card._state, decision, values,
+                                            (0., 0., 0.), admission_ms=150, shape=lambda v: v)
+    assert bool(selected) is expected
+    if expected:
+        assert 0 < selected[0] <= values[0]
+
+
+def test_duplicate_acquisition_cannot_apply_a_shorter_budget_to_a_later_receipt():
+    earlier = timing.ReceiptDependency(("depth", 1000), 1750, 450, 500)
+    replay = timing.ReceiptDependency(("depth", 1000), 1830, 530, 120)
+    assert wire(earlier, replay).ttl_ms == 20
+
+
+def test_command_history_eviction_cannot_erase_an_overlapping_braking_turn():
+    history = timing.PublishedCommandHistory(max_commands=1)
+    history.record(1000, (0., 0., 1.), 1050)
+    history.record(1100, (0., 0., 0.), 2000)
+    envelope = history.snapshot().bounds(1200, 1300, max_linear=.3, max_angular=1.5, braking=(.5, 1.))
+    assert envelope.unknown_ms == 100
+    assert envelope.turn_rad == pytest.approx(.15)
+
+
+@pytest.mark.parametrize("wide, expected", [(True, True), (False, False)])
+def test_no_odom_uses_confirmed_space_and_command_bounds_for_delayed_frame(monkeypatch, wide, expected):
+    from dataclasses import replace
+    from plugins.navi import policy
+    from test_navi_compensated_motion import delayed_card, tick
+
+    card, _, clock, floor = delayed_card(monkeypatch, wide=wide, center_mount=True)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp)
+    tick(card, clock, floor, 1800, 1000, plan=False)
+    _, scene, _, _ = card._observation_snapshot(with_capture_timing=True)
+    scene = {k: v for k, v in scene.items() if k not in ("compensation", "obstacle_capture_pose", "target_observation")}
+    history = timing.PublishedCommandHistory()
+    history.record(1000, (0., 0., 0.), 1850)
+    scene["published_commands"] = history.snapshot()
+    geometry = replace(card._config.local_geometry, front=.45, rear=.02)
+    config = replace(card._config, scan_geometry=geometry, local_geometry=geometry, odom_expected=False)
+    state = policy.State(target="chair", motion_source="command")
+    values = [.15, 0., 0., 0., 0., 0.]
+    decision = policy.Decision(values, policy.APPROACHING, "direct", distance_m=7., bearing=0.)
+    selected = policy.select_direct_command(scene, None, config, state, decision, values, (0., 0., 0.),
+                                            admission_ms=150, shape=lambda v: v)
+    assert bool(selected) is expected
+
+
+def test_delayed_direct_plan_selects_slower_command_that_can_stop_before_blocker(monkeypatch):
+    from dataclasses import replace
+    from plugins.navi import policy
+    from test_navi_compensated_motion import delayed_card, tick
+
+    card, _, clock, floor = delayed_card(monkeypatch, center_mount=True)
+    for stamp in range(900, 1800, 100):
+        tick(card, clock, floor, stamp, speed=0.)
+    tick(card, clock, floor, 1800, 1000, speed=0., plan=False, blocker=.55)
+    _, scene, feedback, _ = card._observation_snapshot(with_capture_timing=True)
+    scene.pop("target_observation", None)
+    geometry = replace(card._config.local_geometry, front=.4, rear=.02)
+    config = replace(card._config, scan_geometry=geometry, local_geometry=geometry)
+    state = policy.State(target="chair", motion_source="measured")
+    values = [.5, 0., 0., 0., 0., 0.]
+    decision = policy.Decision(values, policy.APPROACHING, "direct", distance_m=6.)
+    selected = policy.select_direct_command(scene, feedback, config, state, decision, values, (0., 0., 0.),
+                                            admission_ms=150, shape=lambda v: v)
+    assert selected is not None and 0 < selected[0] < values[0]
+
+
+def test_earlier_same_image_detector_receipt_bounds_unmapped_motion_without_supplying_a_pose():
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    key = (1, "jpeg", "/front")
+    pair = SimpleNamespace(depth={"source_stamp_ns": 4321}, source_key=key,
+                           detections={"source_stamp_ns": 4321}, detector_receipt_ms=1100)
+    scene = dict(frame_id=1800, source_stamp_ns=4321, source_key=key, target_observation=pair)
+    assert depth.geometry_ms(scene) == depth.observation_ms(scene) == 1800
+    assert depth.image_time_bound_ms(scene) == 1100
+    view = policy.command_history_view(scene, policy.Config(), SimpleNamespace(camera_approx=False), 1800)
+    assert view.forward == view.yaw == 0.
+    assert view.shift_error > 0. and view.turn_error > 0.
+    assert depth.image_time_bound_ms(dict(scene, source_stamp_ns=4322)) == 1800
+    assert depth.image_time_bound_ms(dict(scene, source_key=(2, "jpeg", "/front"))) == 1800
+
+
+def test_range_standoff_registers_driver_entrance_without_relabeling_it_as_capture():
+    from types import SimpleNamespace
+    from plugins.navi import policy
+    from plugins.navi.track import MeasuredPoint
+    from test_navi_motion import GEOMETRY
+
+    entrance = odom.PlanarPose(1000, ("body",), 0., 0., 0.)
+    current = odom.PlanarPose(1800, ("body",), .16, 0., 0.)
+    point = MeasuredPoint((3., 0.), None, None, None, received_ms=1800,
+                          driver_entrance_ms=1000, driver_entrance_pose=entrance)
+    track = SimpleNamespace(measured_point=point, front_required=False)
+    def register(stamp, pose, *, receipt_only=False):
+        assert stamp == 1000 and pose is entrance and not receipt_only
+        return policy.dwa_registration(pose, current, stamp, 1800, GEOMETRY, ((.2, 0., 0.),))
+    target, uncertainty = policy.dwa_measured_target(track, GEOMETRY, 1800, 500, register, track_ms=1800)
+    unshifted = policy.local_path.horizontal_target_in_grid(GEOMETRY, 3., 0.)
+    assert target[0] == pytest.approx(unshifted[0] - .16)
+    assert uncertainty == 0. and point.capture_ms is None and point.observation_ms == 1800
+
+
+def test_unrelated_pair_does_not_redate_an_active_direct_target(monkeypatch):
+    from dataclasses import replace
+    from plugins.navi import policy
+    from test_navi_compensated_motion import delayed_card, tick
+
+    card, _, clock, floor = delayed_card(monkeypatch, center_mount=True)
+    for stamp in range(900, 2100, 100):
+        tick(card, clock, floor, stamp, stamp - 800 if stamp >= 1800 else None)
+    objects, scene, feedback, receipt = card._observation_snapshot(with_capture_timing=True)
+    old_pair = scene["target_observation"]
+    track = card._state.tracker.track
+    assert track.measured_point.revision is old_pair.revision
+    assert track.measured_point.geometry_ms == 1200
+    unrelated = replace(old_pair, depth=dict(old_pair.depth, capture_ms=2000))
+    scene = dict(scene, target_observation=unrelated)
+    ages = []
+    check = policy.dwa_moving_target_clear
+    def record(trace, point, age, config):
+        ages.append(age)
+        return check(trace, point, age, config)
+    monkeypatch.setattr(policy, "dwa_moving_target_clear", record)
+    selected = policy.select_direct_command(
+        scene, feedback, card._config, card._state, card._last_decision, [.15, 0., 0., 0., 0., 0.],
+        (0., 0., 0.), admission_ms=150, shape=lambda v: v)
+    assert selected and ages == [pytest.approx(.8)]
+
+
+
+@pytest.mark.parametrize("case", ["measured", "gap", "conflicting", "replayed"])
+def test_receipt_geometry_bounds_only_continuous_measured_segments(case):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    config = policy.Config(gap_speed_bounds=(1., 0., 1.))
+    rows = [(stamp, stamp, (.1, 0., 0.)) for stamp in range(1000, 1401, 50)]
+    if case == "gap":
+        rows = [rows[0], rows[-1]]
+    elif case == "conflicting":
+        rows[4] = 1200, 1200, None
+    elif case == "replayed":
+        rows = [(receipt, 1000, twist) for receipt, _, twist in rows]
+    bound = policy.receipt_motion_view(1000, 1400, {"velocity_history": rows}, config,
+                                       SimpleNamespace(camera_approx=False))
+    assert bound.forward == bound.right == bound.yaw == 0.
+    if case == "measured":
+        assert .04 <= bound.shift_error < .10 and 0. < bound.turn_error < .1
+    elif case == "conflicting":
+        assert bound.shift_error >= .13 and bound.turn_error >= .1
+    else:
+        assert bound.shift_error == bound.turn_error == pytest.approx(.4)

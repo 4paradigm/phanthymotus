@@ -13,6 +13,7 @@ def card_and_clock(monkeypatch, *, mapped=True, depth_topic="/front/jpeg/visual_
     card = plugin.NaviPlugin({}, executor=None)
     clock = [1005]
     monkeypatch.setattr(plugin.time, "time", lambda: (clock[0] + .01) / 1000)
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: (clock[0] + .01) / 1000)
     binding = {"objects": "/front/jpeg/objects", "depth_map": depth_topic}
     vendor = {"frame_id": "front_optical"}
     if mapped:
@@ -144,9 +145,9 @@ def test_bearing_then_late_pair_measures_once_at_original_age(monkeypatch):
     assert track is not None and track.hits == 1 and not track.range_known
     depth_input(card, a, 3200)
     assert observe() is track
-    assert track.hits == 1 and track.measured_point.observation_ms == 1000
+    assert track.hits == 1 and track.measured_point.observation_ms == 1005
     assert track.measured_range_m == pytest.approx(3.2)
-    assert track.since_obs_s >= .105
+    assert track.since_obs_s == pytest.approx(.100)
     clock[0] = 1150
     detector_input(card, a, publication=1.15)
     assert observe().measured_range_m is None and track.hits == 1
@@ -177,7 +178,7 @@ def test_inventory_uses_paired_distance_not_latest_obstacle(monkeypatch):
     detector_input(card, 1050000000)
     assert scene(card)["target_observation"].depth["source_stamp_ns"] == 1000000000
     assert card._list_visible_objects()["objects"][0]["distance_m"] == pytest.approx(3.2, abs=.02)
-    clock[0] = 1500
+    clock[0] = 1505
     assert card._list_visible_objects()["objects"][0]["distance_m"] is None
 
 
@@ -200,7 +201,7 @@ def test_new_visual_without_depth_does_not_renew_metric_range(monkeypatch):
         detector_input(card, stamp*10**6)
         assert update() is track and track.measured_range_m is None
     assert not track.navigation_range_known
-    assert track.measured_point.observation_ms == 1000
+    assert track.measured_point.observation_ms == 1005
 
 
 def test_late_pose_revises_historical_pair_at_its_own_capture(monkeypatch):
@@ -272,7 +273,7 @@ def test_tracker_retains_capture_point_and_transports_delayed_range(monkeypatch)
                          config=card._config, state=state, dt=.1, objects_ms=receipt)
     track = state.tracker.track
     assert track.measured_point.point == pytest.approx((5., 0.))
-    assert track.measured_point.capture_pose == first and track.measured_point.observation_ms == 1000
+    assert track.measured_point.capture_pose == first and track.measured_point.observation_ms == 1005
     assert track.position == pytest.approx((4.8, 0.))
 
 
@@ -301,7 +302,7 @@ def test_separate_registered_streams_use_only_the_configured_clock_skew(monkeypa
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_pending_target_pair_does_not_block_obstacle_or_publish(monkeypatch, blocked):
+def test_pending_target_pair_does_not_block_publisher_or_next_planning_tick(monkeypatch, blocked):
     from test_navi_dwa_publish import direct_tracking_card
     card, packets, clock = direct_tracking_card(monkeypatch, body=False)
     objects, depth, odom, _ = card._observation_snapshot(with_capture_timing=True)
@@ -334,6 +335,11 @@ def test_pending_target_pair_does_not_block_obstacle_or_publish(monkeypatch, blo
     first, = packets
     work = card._scheduled_command
     assert first["values"][0] > 0 and work.forward_check.direct_association is not None
+    # Keep the independent motion stream continuous while the detector waits
+    # for range; a feedback gap is a separate planning constraint.
+    for stamp in (1100, 1200):
+        clock[0] = stamp
+        speed_at(stamp, .1)
     clock[0] = 1300
     card._on_string("objects", SimpleNamespace(data=json.dumps(dict(payload, source_stamp_ns=1_290_000_000))))
     speed_at(1300, .3)
@@ -346,17 +352,29 @@ def test_pending_target_pair_does_not_block_obstacle_or_publish(monkeypatch, blo
     assert retained.observation_ms == original_pair.observation_ms
     assert retained.depth["source_stamp_ns"] == 1_000_000_000
     assert current_scene["source_stamp_ns"] == 1_300_000_000
-    old_deadline = work.forward_check.target_ms + card._config.max_obs_age_ms
+    original_end = work.expires_ms
     import threading
     worker = threading.Thread(target=card._dispatch_command, daemon=True)
     worker.start()
     worker.join(timeout=2.)
     assert not worker.is_alive()
+    assert original_end <= clock[0]
+    assert len(packets) == 1 and card._scheduled_command is None
+    card._tick()
     assert len(packets) == 2
     if blocked:
         assert not any(packets[-1]["values"])
     else:
-        assert packets[-1]["values"][0] > 0 and packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] <= old_deadline
+        assert packets[-1]["values"][0] > 0
+        # The associated detector refreshes visibility, while the range still
+        # owns its first metric receipt. Both dependencies bound the new plan.
+        fix = card._state.tracker.track.measured_point
+        assert fix.metric_receipt_ms == original_pair.depth["frame_id"] == 1000
+        assert fix.visibility_receipt_ms == 1300
+        end = packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"]
+        assert end <= fix.metric_receipt_ms + card._config.depth_age_limit_ms
+        assert end <= fix.visibility_receipt_ms + card._config.max_obs_age_ms
+        assert packets[-1]["obs_stamp_ms"] == 1000
 
 
 def test_capture_clock_rollback_cannot_join_a_pre_reset_pending_sample(monkeypatch):
@@ -441,7 +459,7 @@ def test_diagnostic_records_unmatched_ingress_for_capacity_measurement(monkeypat
     assert rows[-1]["detector_publication_s"] == 1.12
 
 
-def test_pair_correction_during_serialization_defers_the_wire_packet(monkeypatch):
+def test_pair_correction_during_serialization_does_not_recheck_the_selected_packet(monkeypatch):
     from dataclasses import replace
     from test_navi_dwa_publish import direct_tracking_card
 
@@ -464,7 +482,11 @@ def test_pair_correction_during_serialization_defers_the_wire_packet(monkeypatch
 
     monkeypatch.setattr(json, "dumps", correct_capture_geometry)
     card._stage_command(message, card._output_epoch)
-    assert card._target_observation is not before and not packets
+    assert card._target_observation is not before
+    packet, = packets
+    assert packet["values"] == message["values"]
+    assert packet["obs_stamp_ms"] == message["obs_stamp_ms"]
+    assert packet["stamp_ms"] + packet["ttl_ms"] == message["stamp_ms"] + message["ttl_ms"]
 
 
 def test_unstamped_cached_bearing_counts_only_its_first_receipt(monkeypatch):
@@ -482,23 +504,26 @@ def test_unstamped_cached_bearing_counts_only_its_first_receipt(monkeypatch):
     assert state.tracker.track.hits == 1 and not state.tracker.track.range_known
 
 
-def test_late_pair_checks_person_front_at_unchanged_visual_receipt(monkeypatch):
-    from dataclasses import replace
+def test_late_pair_checks_person_front_on_the_next_plan_at_unchanged_visual_receipt(monkeypatch):
     from navi_acquisition import acquired_scene
     from test_navi_dwa_publish import direct_tracking_card
 
     card, _, _ = direct_tracking_card(monkeypatch, body=False)
     objects, depth, odom, receipt = card._observation_snapshot(with_capture_timing=True)
-    card.next_command()
-    check = card._staged_forward_check[1]
     person = dict(objects["objects"][0], bbox_norm=(.48, .12, .52, .26))
     objects = dict(objects, objects=[person])
-    unpaired = dict(depth, target_observation=None)
-    check = replace(check, input_revision=plugin._motion_inputs(objects, unpaired, odom))
+    # The detector's first receipt precedes its range. The old depth image
+    # cannot be silently changed while retaining an already-consumed pair.
+    previous = dict(depth, frame_id=900, capture_ms=900, source_stamp_ns=900, target_observation=None)
+    snapshot = [(objects, previous, odom, receipt)]
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: snapshot[0])
+    card.next_command()
     near = dict(depth, map=np.full(depth["map"].shape, .65), ground=None)
-    _, latest, _, _ = acquired_scene(objects, near, odom, receipt)
-    fronts = card._new_person_fronts(check, objects, latest, receipt, receipt, check.geometry)
-    assert len(fronts) == 1 and fronts[0][0] == pytest.approx(.65, abs=.04)
+    latest = acquired_scene(objects, near, odom, receipt)
+    snapshot[0] = latest
+    message = card.next_command()
+    assert latest[1]["target_observation"].observation_ms == receipt
+    assert message is not None and not any(message["values"][:2])
 
 
 def test_blocked_newer_exposure_finishing_after_delayed_clear_wins(monkeypatch):
@@ -620,7 +645,7 @@ def test_pending_detector_keeps_revocation_live_without_retaining_source_pixels(
     card._on_string("odom", SimpleNamespace(data=json.dumps(dict(schema="motus.odom/1", stamp_ms=1000, pose=pose))))
     latest, = observed
     assert token in latest["superseded_target_revisions"] and latest.get("target_observation") is None
-    assert latest["source_stamp_ns"] == 1090 * 10**6 and track.measured_point.observation_ms == 1000
+    assert latest["source_stamp_ns"] == 1090 * 10**6 and track.measured_point.observation_ms == 1005
 
 
 def test_late_detector_cannot_publish_a_range_from_already_corrected_capture_geometry(monkeypatch):
@@ -702,9 +727,9 @@ def test_staggered_same_camera_inputs_supply_current_control_range(monkeypatch, 
                            state=card._state, config=card._config, dt=.1, objects_ms=received)
     assert decision.distance_m == pytest.approx(.8), (decision, card._state.tracker.track)
     assert card._state.tracker.track.latest_source == objects["source_stamp_ns"]
-    assert card._state.tracker.track.measured_point.observation_ms == (1000 if mapped else 1005)
+    assert card._state.tracker.track.measured_point.observation_ms == min(depth_receipt, 1210)
     assert card._state.tracker.track.measured_range_m == pytest.approx(.8)
-    clock[0] = 1510
+    clock[0] = min(depth_receipt, 1210) + 500
     assert (scene(card) or {}).get("target_observation") is None
 
 
@@ -786,10 +811,12 @@ def test_receipt_timed_pair_drives_scheduled_publisher(receipt_camera_publisher,
             assert packets and packets[-1]["stamp_ms"] == stamp and packets[-1]["values"][0] > 0.
             assert packets[-1]["ttl_ms"] + stamp <= pair.observation_ms + card._config.max_obs_age_ms
 
-    # A closer person above the obstacle grid independently vetoes the
-    # outstanding translating packet, even on the receipt-timed path.
+    # A closer person above the obstacle grid is consumed by the next plan.
+    # The transport timer keeps the original command and original window.
     check = card._scheduled_command.forward_check
     assert check is not None
+    first = packets[-1]
+    original_end = card._scheduled_command.expires_ms
     clock[0] = 1410
     pixels[55:126, 300:343] = 400
     header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=410_000_000), frame_id="front_optical")
@@ -797,14 +824,17 @@ def test_receipt_timed_pair_drives_scheduled_publisher(receipt_camera_publisher,
     person = dict(objects["objects"][0], bbox_norm=[.48, .12, .52, .25])
     payload = dict(objects, source_stamp_ns=1410 * 10**6, source_frame_id="front_optical", objects=[person])
     card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
-    snapshot = card._observation_snapshot(with_capture_timing=True)
-    assert card._outgoing_person_standoff(check, packets[-1]["values"], 1410, 1510, snapshot)
     count = len(packets)
     card._dispatch_command()
-    assert all(not any(packet["values"]) for packet in packets[count:])
+    packet, = packets[count:]
+    assert packet["values"] == first["values"]
+    assert packet["obs_stamp_ms"] == first["obs_stamp_ms"]
+    assert packet["stamp_ms"] + packet["ttl_ms"] == original_end
+    card._tick()
+    assert not any(packets[-1]["values"][:2])
 
 
-def test_late_person_depth_uses_original_receipt_for_wire_standoff(receipt_camera_publisher):
+def test_late_person_depth_uses_original_receipt_for_planning_standoff(receipt_camera_publisher):
     card, packets, clock, objects, pixels = receipt_camera_publisher
 
     def speed(stamp, vx):
@@ -838,8 +868,11 @@ def test_late_person_depth_uses_original_receipt_for_wire_standoff(receipt_camer
     pair = scene(card)["target_observation"]
     assert pair.capture_ms is None and pair.observation_ms == 1100 and pair.depth["frame_id"] == 1360
     card._dispatch_command()
+    assert packets == [first] and card._scheduled_command is None
+    card._tick()
     first, stopped = packets
-    assert stopped["values"] == [0.] * 6 and card._dwa_publication["reason"] == "target_standoff"
+    assert stopped["values"] == [0.] * 6
+    assert pair.observation_ms == 1100 and pair.depth["frame_id"] == 1360
 
 
 @pytest.mark.parametrize("with_box", [True, False])
@@ -871,7 +904,8 @@ def test_only_continuously_corroborated_regions_supply_async_range(monkeypatch, 
     if change != "unrelated":
         assert pair is None
         return
-    assert pair is not None and pair.observation_ms == 1010
+    assert pair is not None and pair.observation_ms == 1260
+    assert pair.detector_receipt_ms == 1010 and pair.visibility_receipt_ms == 1410
     for obj, expected in [("chair", 2.3), ("plant", None)]:
         track = Tracker().step(detections=objects, depth=depth, target_observation=pair, target=obj,
                                config=card._config, ego=(0., 0., 0.), dt=.1, receipt_ms=receipt)
@@ -880,7 +914,7 @@ def test_only_continuously_corroborated_regions_supply_async_range(monkeypatch, 
             assert not track.range_known and track.measured_point is None
         else:
             assert track.range_m == pytest.approx(expected)
-            assert track.measured_point.capture_ms is None and track.measured_point.observation_ms == 1010
+            assert track.measured_point.capture_ms is None and track.measured_point.observation_ms == 1260
 
 
 def test_partial_complete_transitions_keep_component_floor_and_break_coverage(monkeypatch):

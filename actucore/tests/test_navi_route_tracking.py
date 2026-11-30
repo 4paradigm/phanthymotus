@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from navi_acquisition import acquired_scene, paired_step
-from plugins.navi import dwa, policy
+from plugins.navi import plugin, policy
 from plugins.navi.odom import PlanarPose
 from test_navi_dwa_integration import card_for_case, observation_case
 from test_navi_dwa_publish import advance_snapshot, observation_card
@@ -37,14 +37,15 @@ def route_card(monkeypatch, *, advance=True):
 def test_operator_interrupts_inflight_route_tracking(monkeypatch, action):
     card, packets, _, _ = route_card(monkeypatch)
     entered, resume = Event(), Event()
-    calculate = dwa.track_route
+    serialize = plugin.json.dumps
 
-    def slow_track(*args, **kwargs):
-        entered.set()
-        assert resume.wait(5)
-        return calculate(*args, **kwargs)
+    def slow_serialize(message, *args, **kwargs):
+        if message.get("schema") == "motus.control/1" and any(message["values"]):
+            entered.set()
+            assert resume.wait(5)
+        return serialize(message, *args, **kwargs)
 
-    monkeypatch.setattr(dwa, "track_route", slow_track)
+    monkeypatch.setattr(plugin.json, "dumps", slow_serialize)
     with ThreadPoolExecutor(max_workers=2) as pool:
         tracking = pool.submit(card._dispatch_command)
         try:
@@ -59,7 +60,7 @@ def test_operator_interrupts_inflight_route_tracking(monkeypatch, action):
 
 
 @pytest.mark.parametrize("change", ["frame_reset", "feedback_lost", "unbridged_feedback"])
-def test_unregistered_or_interrupted_route_cannot_move_the_wire(monkeypatch, change):
+def test_sensor_changes_do_not_replan_the_original_route_on_a_publisher_tick(monkeypatch, change):
     card, packets, clock, snapshot = route_card(monkeypatch)
     objects, depth, odom, receipt = snapshot[0]
     if change == "frame_reset":
@@ -76,10 +77,21 @@ def test_unregistered_or_interrupted_route_cannot_move_the_wire(monkeypatch, cha
         snapshot[0] = acquired_scene(dict(objects, timestamp=1.4), depth, odom, 1400)
     else:
         snapshot[0] = objects, depth, None, receipt
+    original = card._scheduled_command
+    first = packets[0]
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: pytest.fail("publisher read sensors"))
     card._dispatch_command()
+    if clock[0] < original.expires_ms:
+        assert packets[-1]["values"] == first["values"]
+        assert packets[-1]["obs_stamp_ms"] == first["obs_stamp_ms"]
+        assert packets[-1]["stamp_ms"] + packets[-1]["ttl_ms"] == original.expires_ms
+        assert len(packets) == 2
+    else:
+        assert len(packets) == 1
+    count = len(packets)
     clock[0] = 1500
     card._dispatch_command()
-    assert len(packets) == 1
+    assert len(packets) == count
     assert card._scheduled_command is None
 
 
@@ -89,11 +101,8 @@ def test_expired_new_plan_leaves_current_route_with_controller(monkeypatch):
     proposal = card.next_command()
     assert any(proposal["values"])
     proposal["ttl_ms"] = 0
-    assert card._stage_command(proposal, card._output_epoch)
+    assert not card._stage_command(proposal, card._output_epoch)
     assert card._scheduled_command is active
-    assert "上一条路线" in card._last_decision.reason
-    assert card._state.commanded == card._wire_twist
-    assert card._state.commanded_vx == packets[-1]["values"][0]
     assert len(packets) == 1
     # An explicit stop from the planner still interrupts this same route.
     stop = card._command_message([0.] * 6, clock[0] / 1000, clock[0])
@@ -101,14 +110,18 @@ def test_expired_new_plan_leaves_current_route_with_controller(monkeypatch):
     assert not any(packets[-1]["values"])
 
 
-@pytest.mark.parametrize("reason", ["publish_expired", "stale_observation", "no_feedback", "superseded"])
+@pytest.mark.parametrize("reason", ["expired", "old_epoch"])
 def test_rejected_replacement_does_not_zero_the_active_route(monkeypatch, reason):
     card, packets, _, _ = route_card(monkeypatch, advance=False)
     current = card._scheduled_command
     proposal = card.next_command()
     assert any(proposal["values"])
-    monkeypatch.setattr(card, "_recheck_dwa_inputs", lambda *args: (reason, None))
-    assert card._stage_command(proposal, card._output_epoch)
+    epoch = card._output_epoch
+    if reason == "expired":
+        proposal["ttl_ms"] = 0
+    else:
+        epoch -= 1
+    assert not card._stage_command(proposal, epoch)
     assert card._scheduled_command is current
     assert len(packets) == 1
 
@@ -123,9 +136,8 @@ def test_route_expiry_does_not_emit_a_zero_or_renew_the_packet(monkeypatch):
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_planner_search_deadline_rechecks_the_executing_route(monkeypatch, blocked):
+def test_explicit_planner_hold_interrupts_the_executing_route(monkeypatch, blocked):
     card, packets, clock, snapshot = route_card(monkeypatch, advance=False)
-    active = card._scheduled_command
     if blocked:
         advance_snapshot(snapshot, clock, 1050, obstacle=True)
     card._state.decision_id += 1
@@ -134,10 +146,8 @@ def test_planner_search_deadline_rechecks_the_executing_route(monkeypatch, block
     stop = card._command_message([0.] * 6, clock[0] / 1000, clock[0])
     card._remember_decision(stop, card._output_epoch, card._acp_action_id)
     assert card._stage_command(stop, card._output_epoch)
-    if blocked:
-        assert not any(packets[-1]["values"])
-    else:
-        assert card._scheduled_command is active and len(packets) == 1
+    assert not any(packets[-1]["values"])
+    assert card._scheduled_command is None
 
 
 def test_no_planner_result_leaves_the_valid_route_with_the_controller(monkeypatch):
@@ -168,46 +178,38 @@ def test_confirmed_measured_track_replaces_an_old_detour_goal(monkeypatch):
     assert card._last_decision.dwa_acceptance.target_observed
     assert card._stage_command(message, card._output_epoch)
     assert len(packets) == 1 and packets[0]["values"][0] > 0
-    assert card._scheduled_command.repeat_until is not None
+    assert card._scheduled_command.expires_ms == message["stamp_ms"] + message["ttl_ms"]
 
 
-def test_expiry_during_new_plan_wire_check_does_not_evict_live_route(monkeypatch):
+def test_expiry_during_new_plan_serialization_does_not_evict_live_route(monkeypatch):
     card, packets, clock, _ = route_card(monkeypatch)
     active = card._scheduled_command
     proposal = card.next_command()
     assert any(proposal["values"])
-    check = card._recheck_dwa_inputs
+    proposal["ttl_ms"] = 10
+    serialize = plugin.json.dumps
 
-    def slow_admission(*args, **kwargs):
-        checked = check(*args, **kwargs)
-        clock[0] = proposal["stamp_ms"] + proposal["ttl_ms"]
-        return checked
+    def slow_serialization(message, *args, **kwargs):
+        if message.get("schema") == "motus.control/1" and any(message["values"]):
+            clock[0] = proposal["stamp_ms"] + proposal["ttl_ms"]
+        return serialize(message, *args, **kwargs)
 
-    monkeypatch.setattr(card, "_recheck_dwa_inputs", slow_admission)
+    monkeypatch.setattr(plugin.json, "dumps", slow_serialization)
     assert card._stage_command(proposal, card._output_epoch)
     assert clock[0] < active.expires_ms
     assert card._scheduled_command is active
-    assert "上一条路线" in card._last_decision.reason
-    assert card._state.commanded == card._wire_twist
-    assert card._state.commanded_vx == packets[-1]["values"][0]
     assert len(packets) == 1
 
 
-def test_collision_found_while_proposal_expires_stops_previous_route(monkeypatch):
+def test_next_planning_tick_consumes_new_obstacle_before_replacing_route(monkeypatch):
     card, packets, clock, observations = route_card(monkeypatch)
+    advance_snapshot(observations, clock, clock[0] + 5, obstacle=True)
+    observations[0][1]["map"][:] = .06
     proposal = card.next_command()
-    assert any(proposal["values"])
-
-    def late_collision(check, values, max_age, now_ms, snapshot, **kwargs):
-        # The same new scene really intersects the incumbent's cached stopped path.
-        advance_snapshot(observations, clock, clock[0] + 5, obstacle=True)
-        kwargs["diagnostics"]["reason"] = "footprint_collision"
-        return now_ms - 10, now_ms + 3, False, check
-
-    monkeypatch.setattr(card, "_recheck_dwa_motion", late_collision)
+    assert proposal is not None and not any(proposal["values"])
     assert card._stage_command(proposal, card._output_epoch)
     assert not any(packets[-1]["values"])
-    assert card._state.dwa_totals["stop_reasons"]["footprint_collision"]
+    assert card._scheduled_command is None
 
 
 def test_background_plan_starts_from_current_controller_twist(monkeypatch):
@@ -220,7 +222,7 @@ def test_background_plan_starts_from_current_controller_twist(monkeypatch):
     odom.update(motion_pose=pose, obstacle_pose=pose)
     card._dispatch_command()
     applied = tuple(packets[-1]["values"][i] for i in (0, 1, 5))
-    assert applied[2] != packets[0]["values"][5]
+    assert applied == tuple(packets[0]["values"][i] for i in (0, 1, 5))
     start = []
     step = policy.step
 
@@ -278,7 +280,7 @@ def test_far_anchored_target_keeps_direct_control_when_the_corridor_clears(monke
 
 
 @pytest.mark.parametrize("now,delay,admitted", [(1320, 0, False), (1240, 0, True), (1240, 11, False)])
-def test_route_uses_speed_measurement_age_through_write(monkeypatch, now, delay, admitted):
+def test_route_keeps_its_original_feedback_window_through_serialization(monkeypatch, now, delay, admitted):
     card, packets, clock, snapshot = route_card(monkeypatch, advance=False)
     card._descriptor["rate"]["max_obs_age_ms"] = card._config.max_obs_age_ms = 1000
     objects, depth, odom, receipt = snapshot[0]
@@ -290,21 +292,22 @@ def test_route_uses_speed_measurement_age_through_write(monkeypatch, now, delay,
                 received_speed_ms=speed_ms, component_speed_ms=speed_ms)
     snapshot[0] = objects, depth, odom, receipt
     clock[0] = now
-    check = card._recheck_dwa_motion
+    original_end = card._scheduled_command.expires_ms
+    serialize = plugin.json.dumps
 
-    def delayed_check(*args, **kwargs):
-        result = check(*args, **kwargs)
-        clock[0] += delay
-        return result
+    def delayed_serialization(message, *args, **kwargs):
+        if message.get("schema") == "motus.control/1" and any(message["values"]):
+            clock[0] += delay
+        return serialize(message, *args, **kwargs)
 
-    monkeypatch.setattr(card, "_recheck_dwa_motion", delayed_check)
+    monkeypatch.setattr(plugin.json, "dumps", delayed_serialization)
     card._dispatch_command()
     moving = [p for p in packets[1:] if any(p["values"])]
     assert bool(moving) == admitted
     if admitted:
         packet, = moving
         assert packet["obs_stamp_ms"] <= speed_ms
-        assert packet["stamp_ms"] + packet["ttl_ms"] <= speed_ms + card._config.max_feedback_gap_ms
+        assert packet["stamp_ms"] + packet["ttl_ms"] == original_end
     else:
         clock[0] = 1500
         card._dispatch_command()

@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 from plugins.navi import plugin, policy
-from plugins.control_stream.message import STATE_EVIDENCE_SCHEMA
 from test_navi_dwa_publish import direct_tracking_card
 
 
@@ -19,8 +18,7 @@ def delayed_card(monkeypatch, *, center_mount=False, wide=True):
     card._config.max_obs_age_ms = 500
     card._config.max_depth_age_ms = None
     card._config.watchdog_ms = 300
-    card._descriptor = {"rate": {"max_obs_age_ms": 500, "watchdog_ms": 300},
-                        "state_evidence_schema": STATE_EVIDENCE_SCHEMA}
+    card._descriptor = {"rate": {"max_obs_age_ms": 500, "watchdog_ms": 300}}
     policy.adopt_limits(card._config, card._descriptor)
     card._state = policy.State(target="chair", motion_source="measured")
     card._ttl_ms = 200
@@ -82,12 +80,14 @@ def test_advancing_delayed_exposures_publish_checked_motion(monkeypatch, delays,
         tick(card, clock, floor, now, now - delay)
         moving = [packet for packet in packets[start:] if any(packet["values"])]
         assert moving
+        depth = card._observation_snapshot(with_capture_timing=True)[1]
+        assert depth["compensation"].capture_ms == now - delay
+        assert depth["compensation"].reference_ms == now
         for packet in moving:
-            witness = packet["state_evidence"]
-            assert witness["capture_stamp_ms"] == packet["obs_stamp_ms"] == now - delay
-            assert witness["estimate_stamp_ms"] == now
-            assert witness["valid_until_ms"] == packet["stamp_ms"] + packet["ttl_ms"]
-            assert witness["valid_until_ms"] <= now + card._ttl_ms
+            assert "state_evidence" not in packet
+            assert packet["obs_stamp_ms"] == depth["frame_id"] == now
+            assert 0 < packet["ttl_ms"] <= card._ttl_ms
+            assert packet["stamp_ms"] + packet["ttl_ms"] <= now + card._config.max_obs_age_ms
     # Continual measured feedback alone cannot buy another camera window.
     last_receipt = now
     for now in range(2600, 3401, 100):
@@ -96,6 +96,38 @@ def test_advancing_delayed_exposures_publish_checked_motion(monkeypatch, delays,
         card._dispatch_command()
     assert not any(any(p["values"]) and p["stamp_ms"] >= last_receipt + card._config.max_obs_age_ms for p in packets)
     assert all("state_evidence" not in p for p in packets if not any(p["values"]))
+
+
+@pytest.mark.parametrize("delay_ms", [0, 200, 800, 1200])
+@pytest.mark.parametrize("interval_ms", [100, 200, 800])
+def test_capture_delay_and_input_interval_have_independent_command_budgets(monkeypatch, delay_ms, interval_ms):
+    card, packets, clock, floor = delayed_card(monkeypatch)
+    first_receipt = 2100
+    receipts = set(range(first_receipt, first_receipt + 4 * interval_ms, interval_ms))
+    last_receipt = max(receipts)
+    for stamp in range(900, last_receipt + interval_ms, 100):
+        before = len(packets)
+        if stamp in receipts:
+            tick(card, clock, floor, stamp, stamp - delay_ms)
+        else:
+            tick(card, clock, floor, stamp)
+            if stamp >= first_receipt:
+                card._tick()
+                card._dispatch_command()
+        emitted = packets[before:]
+        if stamp >= first_receipt and interval_ms <= 200:
+            assert any(any(packet["values"]) for packet in emitted), (delay_ms, interval_ms, stamp)
+            assert all(any(packet["values"]) for packet in emitted)
+        if stamp >= first_receipt:
+            receipt = max(value for value in receipts if value <= stamp)
+            if stamp >= receipt + card._config.max_obs_age_ms:
+                assert not any(any(packet["values"]) for packet in emitted)
+    moving = [packet for packet in packets if any(packet["values"])]
+    assert moving
+    for packet in moving:
+        assert packet["obs_stamp_ms"] in receipts
+        assert packet["stamp_ms"] + packet["ttl_ms"] <= packet["obs_stamp_ms"] + card._config.max_obs_age_ms
+        assert "state_evidence" not in packet
 
 
 def test_unseen_new_front_strip_cannot_authorize_motion(monkeypatch):
@@ -121,7 +153,11 @@ def test_delayed_route_keeps_checked_side_and_renews_between_plans(monkeypatch):
         [packet] = packets[start:]
         assert card._last_decision.dwa_acceptance.route_points
         assert packet["values"][0] > 0. and packet["values"][5] < 0.
-        assert packet["state_evidence"]["capture_stamp_ms"] == packet["obs_stamp_ms"] == capture
+        latest = card._observation_snapshot(with_capture_timing=True)[1]
+        assert latest["capture_ms"] == capture
+        plan_receipt = now - now % 200
+        assert packet["obs_stamp_ms"] == plan_receipt
+        assert packet["stamp_ms"] + packet["ttl_ms"] <= plan_receipt + card._ttl_ms
 
 
 @pytest.mark.parametrize("error,admitted", [(.001, True), (5., False)])
@@ -154,10 +190,9 @@ def test_delayed_route_coast_retains_last_target_capture(monkeypatch, keep_plann
         if now == 2000:
             last_fix = card._state.tracker.track.measured_point
             original_end = last_fix.state_deadline_ms
-            assert last_fix.observation_ms == 1200 and original_end == 2250
+            assert last_fix.capture_ms == 1200
+            assert last_fix.observation_ms == 2000 and original_end == 2250
         if now > 2000:
             for packet in moving:
-                witness = packet["state_evidence"]
-                assert packet["obs_stamp_ms"] == witness["capture_stamp_ms"] == 1200
-                assert witness["valid_until_ms"] == now + packet["ttl_ms"] <= original_end
-                assert witness["estimate_stamp_ms"] == now
+                assert packet["obs_stamp_ms"] == last_fix.observation_ms
+                assert now < packet["stamp_ms"] + packet["ttl_ms"] <= original_end

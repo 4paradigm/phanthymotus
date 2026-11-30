@@ -18,7 +18,8 @@ def acquisition(objects, depth, receipt=None):
     if ns is None:
         ns = stamp * 10**6 if ("frame_id" in sample or receipt) else next(_sequence)
     sample.update(capture_ms=stamp, source_stamp_ns=ns)
-    return TargetObservation(objects, sample, stamp, ("synthetic-camera", 1))
+    sample.setdefault("frame_id", receipt or stamp)
+    return TargetObservation(objects, sample, stamp, ("synthetic-camera", 1), receipt or sample["frame_id"])
 
 
 def paired_step(step, *, detections, depth, **kwargs):

@@ -40,17 +40,22 @@ def _tick(lookout, geometry, stamp, wz=0, capture=True):
     return lookout.command(geometry, .33, .25, 600)
 
 
-def _legacy_buffered_turn_card(config):
+def _legacy_buffered_turn_card(config, monkeypatch):
     """Test the segmented fallback's hand-built burst state and deadlines.
 
     These fixtures call ActiveScan.begin directly without a tracked DWA goal
     or accepted motion proposal. Public card startup uses DWA; only the legacy
     contract tests below select this internal fallback explicitly.
     """
-    from plugins.navi import plugin
+    from plugins.navi import plugin, policy
 
     card = plugin.NaviPlugin(config, executor=None)
     card._config.local_controller = "legacy"
+    # These timing tests supply grid masks and an uncalibrated identity mount.
+    # ActiveScan owns their synthetic geometry; the production calibrated
+    # direct-motion selector is covered by the native card tests.
+    monkeypatch.setattr(policy, "select_direct_command",
+                        lambda _depth, _odom, _config, _state, _decision, values, _previous, **_: values)
     return card
 
 
@@ -296,7 +301,7 @@ def test_legacy_card_renews_a_short_turn_with_continuous_velocity_feedback(monke
     from plugins.navi import plugin
 
     look, geometry, _, _ = _setup(monkeypatch)
-    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.})
+    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.}, monkeypatch)
     card._config.local_geometry = geometry
     card._descriptor = {"rate": {"max_obs_age_ms": 600}}
     card._rate_hz = rate_hz
@@ -335,11 +340,12 @@ def test_legacy_card_renews_a_short_turn_with_continuous_velocity_feedback(monke
         assert first["values"] == [0.] * 6
         return
 
-    assert first["values"][5] > 0. and first["ttl_ms"] == 400
-    assert look.turn_until_ms == 100_950
+    feedback_budget = min(card._odom_max_age_ms, card._config.max_feedback_gap_ms)
+    assert first["values"][5] > 0. and first["ttl_ms"] == min(400, feedback_budget)
+    assert look.turn_until_ms == first["stamp_ms"] + first["ttl_ms"]
     # A slow planner can still renew the command using buffered fresh feedback.
     next_message = tick(100_800)
-    assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 400
+    assert next_message["values"][5] > 0. and next_message["ttl_ms"] == min(400, feedback_budget)
     if expiry == "observation":
         # A still-valid frame can expire before the normal command lease.
         next_message = tick(101_050, depth_stamp=100_600)
@@ -347,7 +353,7 @@ def test_legacy_card_renews_a_short_turn_with_continuous_velocity_feedback(monke
         stop = tick(101_250)
     else:
         next_message = tick(101_050)
-        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 400
+        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == min(400, feedback_budget)
         stop = tick(101_300, lag=200) if expiry == "publication" else tick(101_500)
     assert stop["values"] == [0.] * 6
     assert look.turn_stop_ms == stop["stamp_ms"] and look.turn_until_ms == 0
@@ -503,12 +509,12 @@ def test_buffered_odom_keeps_its_frame_when_two_new_samples_share_a_receipt_ms()
     assert [stamp for stamp, _, _ in look.poses] == [1000, 1100]
 
 
-@pytest.mark.parametrize("planning_ms,expected_ttl", [(282, 242), (399, 125), (400, 0)])
-def test_legacy_slow_first_buffered_turn_uses_unspent_observation_budget(monkeypatch, planning_ms, expected_ttl):
+@pytest.mark.parametrize("planning_ms,expected_ttl", [(282, 18), (399, 0), (400, 0)])
+def test_legacy_slow_first_buffered_turn_uses_original_feedback_and_observation_budgets(monkeypatch, planning_ms, expected_ttl):
     from plugins.navi import plugin
 
     look, geometry, _, _ = _setup(monkeypatch)
-    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1., "max_depth_age_ms": 800})
+    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1., "max_depth_age_ms": 800}, monkeypatch)
     card._config.local_geometry = geometry
     card._descriptor = {"rate": {"max_obs_age_ms": 800}}
     card._ttl_ms = 400
@@ -539,7 +545,8 @@ def test_legacy_slow_first_buffered_turn_uses_unspent_observation_budget(monkeyp
         assert message["values"][5] > 0.
         assert message["obs_stamp_ms"] == depth_stamp
         assert message["ttl_ms"] == expected_ttl
-        assert message["stamp_ms"] + message["ttl_ms"] == depth_stamp + 800
+        assert message["stamp_ms"] + message["ttl_ms"] == stamp + min(
+            card._odom_max_age_ms, card._config.max_feedback_gap_ms)
     else:
         assert not any(message["values"])
         assert not look.issued_yaw
@@ -550,7 +557,7 @@ def test_legacy_card_finishing_a_turn_command_after_its_deadline_sends_stop(monk
     from plugins.navi import plugin
 
     look, geometry, _, _ = _setup(monkeypatch)
-    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.})
+    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.}, monkeypatch)
     card._config.local_geometry = geometry
     card._config.watchdog_ms = 500
     card._descriptor = {"rate": {"max_obs_age_ms": 600}}
@@ -587,12 +594,18 @@ def test_legacy_card_finishing_a_turn_command_after_its_deadline_sends_stop(monk
     stop = card.next_command()
     assert stop["values"] == [0.] * 6
     assert stop["obs_stamp_ms"] == stop["stamp_ms"] == 100_650
-    assert look.turn_stop_ms == stop["stamp_ms"] and look.turn_until_ms == 0
+    stopped_at = None if expiry == "first_yaw" else stop["stamp_ms"]
+    assert look.turn_stop_ms == stopped_at and look.turn_until_ms == 0
     assert look.issued_yaw == (expiry != "first_yaw")
     assert not any(card._state.commanded)
-    # A later clock with the same velocity sample cannot reopen the burst.
-    assert look.command(geometry, .375, 1., 500, 800, now_ms=101_200).yaw == 0.
-    assert look.turn_stop_ms == stop["stamp_ms"]
+    # A later planning tick with the same velocity sample cannot reopen the
+    # burst. ActiveScan.command alone does not own sensor freshness admission.
+    objects, old_depth, old_odom, receipt = snapshot()
+    now, lag = 101_200, 0
+    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (
+        objects, dict(old_depth, control_ms=now), old_odom, receipt))
+    later = card.next_command()
+    assert later is None or not any(later["values"])
 
 
 def test_active_scan_waits_for_new_odom_then_can_replan(monkeypatch):

@@ -28,7 +28,7 @@ import weakref
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from plugins.navi import camera, depth, motion  # noqa: E402
+from plugins.navi import camera, depth, dwa, motion  # noqa: E402
 from plugins.navi.local_path import (  # noqa: E402
     FREE, OCCUPIED, UNKNOWN, Geometry, footprint_region, observe, plan_right,
 )
@@ -250,22 +250,26 @@ def written_guard(card, wire, *, elapsed_s=None, points=()):
             return None
         covered = None if elapsed_s is None else motion.measured_points_covered(trace, guard.footprint, elapsed_s, points)
         commitment = card._state.route_commitment
-        revision = check.sweep_evidence.checked_revision if check.sweep_evidence else None
-        limits = [check.admission_deadline_at]
-        if check.sweep_evidence:
-            limits.append(check.sweep_evidence.deadline_at)
-        cutoff = min(limits)
+        # Publication retains the original planning proof. It does not register
+        # another scene or revise the predicted path. Measurements below remain
+        # in that proof's prediction frame and use its original time origin.
+        window = getattr(card, "_wire_plan_window", None)
+        work = card._wire_work
+        cutoff = min(check.admission_deadline_at,
+                     window.expires_tick_ms / 1000 if window is not None else math.inf,
+                     work.expires_at if work is not None else math.inf)
+        deadline = min(guard.deadline_ms, wire["stamp_ms"] + wire["ttl_ms"],
+                       window.expires_ms if window is not None else math.inf)
         return dict(session=card._wire_session, seq=card._last_wire_seq,
-                    checked_ms=guard.checked_ms, deadline_ms=guard.deadline_ms,
+                    checked_ms=guard.checked_ms, deadline_ms=deadline,
                     admission_deadline_monotonic_s=cutoff if math.isfinite(cutoff) else None,
                     trace=asdict(trace), footprint=asdict(guard.footprint),
-                    reconciled_mapped_depth_ms=revision[0][6] if revision else None,
-                    reconciled_driver_entrance_ms=revision[0][11] if revision else None,
+                    reconciled_mapped_depth_ms=None, reconciled_driver_entrance_ms=None,
                     prior_range_deadline_ms=check.prior_range_deadline_ms,
                     depth_receipt_ms=check.frame_id,
                     depth_source_stamp_ns=check.source_id, depth_observation_ms=check.depth_ms,
                     feedback_ms=check.feedback_ms, target_observation_ms=check.target_capture_ms, target_source_ms=check.target_source_ms,
-                    target_receipt_ms=check.target_receipt_ms, remaining_ms=guard.deadline_ms-wire["write_ms"],
+                    target_receipt_ms=check.target_receipt_ms, remaining_ms=deadline-wire["write_ms"],
                     goal=guard.goal, target_generation=guard.generation,
                     original_goal_generation=commitment.generation if commitment else None,
                     anchor_reference_ms=commitment.anchor.reference_ms if commitment and commitment.anchor else None,
@@ -305,7 +309,6 @@ def simulate(sources, schedule, setup):
     counters = Counter()
     callbacks = []
     clock_ns = 0
-    reconciling = 0
 
     class Clock:
         def time(self):
@@ -349,19 +352,6 @@ def simulate(sources, schedule, setup):
                                       repair_searches=deepcopy(trace.get("repair_searches", []))))
             return message
 
-        def _recheck_dwa_motion(self, *args, **kwargs):
-            counters["full_recheck_calls"] += 1
-            return super()._recheck_dwa_motion(*args, **kwargs)
-
-        def _reconcile_motion_proof(self, *args, **kwargs):
-            nonlocal reconciling
-            counters["reconciliation_calls"] += 1
-            reconciling += 1
-            try:
-                return super()._reconcile_motion_proof(*args, **kwargs)
-            finally:
-                reconciling -= 1
-
     card = OfflineCard(setup["config"], executor=None)
 
     class Capture(logging.Handler):
@@ -375,8 +365,7 @@ def simulate(sources, schedule, setup):
                     if row["guard"] is not None:
                         guard = check.motion_guard
                         match = selections.get(id(guard))
-                        revision = check.sweep_evidence.checked_revision if check.sweep_evidence else None
-                        if match and match[0]() is guard and revision in (None, check.input_revision):
+                        if match and match[0]() is guard:
                             row["matched_selection"] = match[1]
                     writes.append(row)
             elif record.msg == "navi dwa publication: %s":
@@ -418,7 +407,8 @@ def simulate(sources, schedule, setup):
         row = dict(stream=stream, at_ns=event["at_ns"], host_duration_ms=event["host_duration_ms"],
                    write_seqs=[item["seq"] for item in writes[current["wire_start"]:]])
         if stream in ("control", "publisher"):
-            row.update({k: counters[k]-current["counts"][k] for k in ("full_recheck_calls", "reconciliation_calls", "incremental_collision_checks")})
+            row.update({k: counters[k]-current["counts"][k] for k in (
+                "motion_evaluations", "full_recheck_calls", "reconciliation_calls", "incremental_collision_checks")})
         emitted = decisions[current["decision_start"]:]
         if emitted:
             row["decision_ids"] = [decision["decision_id"] for decision in emitted]
@@ -441,9 +431,9 @@ def simulate(sources, schedule, setup):
 
     handler = Capture()
     logger = plugin.log
+
     def count_evaluation(*args, **kwargs):
-        if reconciling:
-            counters["incremental_collision_checks"] += 1
+        counters["motion_evaluations"] += 1
         return evaluate(*args, **kwargs)
 
     with _SIMULATION_LOCK, patch.object(plugin, "time", Clock()):
@@ -464,7 +454,9 @@ def simulate(sources, schedule, setup):
         logger.addHandler(handler)
         logger.setLevel(logging.DEBUG)
         try:
-            with patch.object(motion, "evaluate_motion", count_evaluation), patch.object(plugin.policy_mod, "_dwa_detour", observe_selection):
+            with (patch.object(motion, "evaluate_motion", count_evaluation),
+                  patch.object(dwa, "evaluate_motion", count_evaluation),
+                  patch.object(plugin.policy_mod, "_dwa_detour", observe_selection)):
                 applied = replay_schedule(sources, schedule, card=card, set_clock=advance, before=before, after=after)
         finally:
             logger.removeHandler(handler)

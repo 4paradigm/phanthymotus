@@ -121,8 +121,8 @@ def test_side_change_uses_distinct_failures_without_expiring_their_history(monke
             assert card._state.goal_anchor is basis.anchor
 
 
-@pytest.mark.parametrize("changed", ["obstacle", "expiry", "target", "goal", "cancel", "side", "retired"])
-def test_immediate_repair_rechecks_physical_scene_and_ownership_at_the_wire(monkeypatch, changed):
+@pytest.mark.parametrize("changed", ["obstacle", "expiry", "target", "goal", "cancel", "retired"])
+def test_selected_repair_keeps_geometry_until_next_plan_but_obeys_transport_ownership(monkeypatch, changed):
     card, packets, clock, snapshot, basis, original, frame = repair_case(monkeypatch, moving=True)
     message = frame(1100)
     acceptance = card._last_decision.dwa_acceptance
@@ -145,19 +145,30 @@ def test_immediate_repair_rechecks_physical_scene_and_ownership_at_the_wire(monk
         card._state.goal_anchor = replace(basis.anchor, x=basis.anchor.x + 1.)
     elif changed == "cancel":
         card._halt(True)
-    elif changed == "side":
-        origin = card._staged_dwa_command[1]
-        card._staged_dwa_command = message["seq"], replace(
-            origin, acceptance=replace(acceptance, repair_side=-basis.side))
     elif changed == "retired":
         card._superseded_pair_revisions.add(card._state.tracker.track.measured_point.revision)
 
     card._stage_command(message, epoch)
 
-    assert not any(any(packet["values"]) for packet in packets[before:])
-    if changed != "cancel":
+    if changed in ("expiry", "cancel", "goal"):
+        assert not any(any(packet["values"]) for packet in packets[before:])
+    else:
+        packet, = packets[before:]
+        assert packet["values"] == message["values"]
+        assert packet["obs_stamp_ms"] == message["obs_stamp_ms"]
+        assert packet["stamp_ms"] + packet["ttl_ms"] <= message["stamp_ms"] + message["ttl_ms"]
+        assert card._state.route_commitment.lineage == basis.lineage
+        assert card._state.route_commitment.side == basis.side
+    if changed in ("expiry", "goal"):
         assert card._state.committed_route is original
         assert card._state.route_commitment is basis
+    if changed == "obstacle":
+        # Sensor callbacks cannot rewrite an accepted command. The next
+        # planning tick consumes the obstacle and selects a hold.
+        following = card.next_command()
+        assert following is not None and not any(following["values"])
+        card._stage_command(following, card._output_epoch)
+        assert not any(packets[-1]["values"])
 
 
 @pytest.mark.parametrize("invalid", ["expired", "dynamic_mount"])

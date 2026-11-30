@@ -833,7 +833,7 @@ def test_local_front_range_retains_only_the_remaining_depth_freshness_window():
     seen = feed(1150, .15)
     assert seen.observed and seen.front_fix is not None
     assert seen.measured_range_m is None
-    expired = feed(1250, .1)
+    expired = feed(1501, .351)
     assert expired.observed and expired.front_fix is None
 
 
@@ -1073,7 +1073,7 @@ def test_consumed_historical_pair_correction_cannot_steer_on_original_geometry(m
     card._refresh_paired_surface()
     assert observe() is track and track.hits == hits and track.generation == generation and track.since_obs_s >= age
     if track.navigation_range_known:
-        assert track.measured_point.capture_pose == capture and track.measured_point.observation_ms == 1000
+        assert track.measured_point.capture_pose == capture and track.measured_point.observation_ms == 1150
         assert track.position == pytest.approx((4.8, 0.))
     else:
         assert track.measured_point is None and track.measured_range_m is None
@@ -1115,7 +1115,7 @@ def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkey
 
     for event in ((pending, correct) if pending_first else (correct, pending)):
         event()
-    assert original.observation_ms == 1000
+    assert original.capture_ms == 1000 and original.observation_ms == 1005
     assert observe() is track and track.generation == 1
     assert track.hits == hits + 1 and not track.navigation_range_known and track.measured_point is None
     depth_input(card, 1100 * 10**6, 3900)

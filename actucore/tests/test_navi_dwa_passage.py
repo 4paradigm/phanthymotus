@@ -175,8 +175,6 @@ def test_fresh_close_jamb_constrains_motion_into_the_opposite_blind_side():
 @pytest.mark.parametrize("side", [-1, 1])
 @pytest.mark.parametrize("face_range", [.24, .50])
 def test_missing_jamb_depth_keeps_the_checked_sweep_off_that_side(monkeypatch, side, face_range):
-    from types import SimpleNamespace
-
     from plugins.navi import dwa, plugin
     from plugins.navi.camera import HorizontalIntrinsics
 
@@ -207,26 +205,18 @@ def test_missing_jamb_depth_keeps_the_checked_sweep_off_that_side(monkeypatch, s
         inputs, _ = policy._dwa_motion_inputs(
             observation, config, state, geometry, (2., 0.), (0., 0., 0.))
         assert inputs is not None and not inputs.remembered
-        guard = policy.DwaMotionGuard(**vars(inputs), trace=None, check=None)
-        check = SimpleNamespace(motion_guard=guard, planning_guard=guard)
-        scan = state.active_scan
-        scene = card._registered_dwa_scene(
-            check, observation, None, stamp + 1, stamp, geometry, ((0., 0., 0.),),
-            scan=scan, sources=policy.dwa_scene_sources(scan, stamp + 1), anchor_changed=False)
-        return [dwa.MotionContext((0., 0., 0.), (0., 0., 0.), 1., 0., geometry, inputs.footprint,
-                                  occupied, (), None, None, 0.) for occupied in (inputs.observed, scene[2])]
+        return dwa.MotionContext((0., 0., 0.), (0., 0., 0.), 1., 0., geometry, inputs.footprint,
+                                 inputs.observed, (), None, None, 0.)
 
     toward_jamb = (.074, -side * .023, -side * .2) if face_range < .4 else (.225, -side * .14, -side * .2)
-    for context in contexts(1300):
-        assert context.check(toward_jamb)[1].reason == "footprint_collision"
-        assert context.check((.074, 0., 0.))[1].accepted
-    for context in contexts(1000 + config.depth_age_limit_ms + config.watchdog_ms):
-        assert context.check(toward_jamb)[1].accepted
+    context = contexts(1300)
+    assert context.check(toward_jamb)[1].reason == "footprint_collision"
+    assert context.check((.074, 0., 0.))[1].accepted
+    expired = contexts(1000 + config.depth_age_limit_ms + config.watchdog_ms)
+    assert expired.check(toward_jamb)[1].accepted
 
 
 def test_delayed_driver_depth_is_registered_before_the_robot_covered_the_gap(monkeypatch):
-    from types import SimpleNamespace
-
     from plugins.navi import dwa, plugin
     from plugins.navi.camera import HorizontalIntrinsics
 
@@ -256,15 +246,9 @@ def test_delayed_driver_depth_is_registered_before_the_robot_covered_the_gap(mon
         state.dwa_projection = observation["grid_projection"]
         inputs, _ = policy._dwa_motion_inputs(observation, config, state, geometry, (2., 0.), rates)
         assert inputs is not None
-        guard = policy.DwaMotionGuard(**vars(inputs), trace=None, check=None)
-        check = SimpleNamespace(motion_guard=guard, planning_guard=guard)
-        scene = card._registered_dwa_scene(
-            check, observation, None, now, now, geometry, (rates,), scan=scan,
-            sources=policy.dwa_scene_sources(scan, now), anchor_changed=False)
-        for occupied in (inputs.observed, scene[2]):
-            context = dwa.MotionContext(rates, state.commanded, 2.5, 0., geometry, inputs.footprint,
-                                        occupied, (), None, None, 0.)
-            assert context.check((.075, 0., 0.))[1].accepted is expected
+        context = dwa.MotionContext(rates, state.commanded, 2.5, 0., geometry, inputs.footprint,
+                                    inputs.observed, (), None, None, 0.)
+        assert context.check((.075, 0., 0.))[1].accepted is expected
 
 
 @pytest.mark.parametrize("side", [-1, 1])
@@ -350,7 +334,9 @@ def test_short_opening_tail_can_continue_forward_through_the_same_opening(restri
     result = policy._follow_published_route(depth, config, state, geometry, 3., 0., foreground=True)
 
     assert state.committed_route is state.published_dwa_route is committed
-    assert set(state.dwa_trace["rejected"]) == {"insufficient_room"}
+    assert "insufficient_room" in state.dwa_trace["rejected"]
+    if restriction != "stale":
+        assert set(state.dwa_trace["rejected"]) == {"insufficient_room"}
     if restriction:
         assert result is None
         return

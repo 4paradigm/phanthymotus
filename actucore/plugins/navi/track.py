@@ -152,10 +152,30 @@ class MeasuredPoint:
     optical_z: float | None = None
     revision: object = None
     state_deadline_ms: int | None = None
+    metric_receipt_ms: int | None = None
+    metric_receipt_tick_ms: int | None = None
+    visibility_receipt_ms: int | None = None
+    visibility_receipt_tick_ms: int | None = None
+    crop_index: int | None = None
+    driver_entrance_ms: int | None = None
+    driver_entrance_pose: PlanarPose | None = None
+    image_bound_ms: int | None = None
+
+    @property
+    def geometry_ms(self):
+        return self.capture_ms or self.driver_entrance_ms or self.image_bound_ms or self.metric_receipt_ms or self.received_ms
+
+    @property
+    def geometry_pose(self):
+        return self.capture_pose if self.capture_ms is not None else self.driver_entrance_pose
+
+    @property
+    def geometry_receipt_only(self):
+        return self.capture_ms is None and self.driver_entrance_ms is None
 
     @property
     def observation_ms(self):
-        return self.received_ms if self.received_ms is not None else self.capture_ms
+        return self.received_ms
 
 
 @dataclass(frozen=True)
@@ -212,42 +232,58 @@ class TargetObservation:
     sample_crops: tuple = ()
     # Capture registrations used to associate those pixels, including detector views.
     registrations: tuple = ()
+    confirmed_receipt_ms: int | None = None
+    visibility_receipt_tick_ms: int | None = None
     revision: object = field(default_factory=_PairRevision, init=False, repr=False)
 
     def matches(self, objects):
         current = self.detections if self.confirmed_by is None else self.confirmed_by
         return current is objects or (objects is not None and current == freeze(objects))
 
-    def crop_for(self, obj):
+    def crop_index_for(self, obj):
         current = self.detections if self.confirmed_by is None else self.confirmed_by
         obj = freeze(obj)
         for i, candidate in enumerate(current.get("objects") or ()):
             if candidate is obj or candidate == obj:
-                if self.confirmed_by is None:
-                    return self.sample_crops[i] if self.sample_crops else candidate
-                index = self.crop_indices[i]
-                return ((self.sample_crops or self.detections["objects"])[index]
-                        if index is not None else None)
+                return i if self.confirmed_by is None else self.crop_indices[i]
+        return None
+
+    def crop_for(self, obj):
+        index = self.crop_index_for(obj)
+        if index is not None:
+            return (self.sample_crops or self.detections["objects"])[index]
         return None
 
     @property
+    def metric_receipt_ms(self):
+        return self.depth.get("frame_id")
+
+    @property
+    def metric_receipt_tick_ms(self):
+        return self.depth.get("received_tick_ms")
+
+    @property
+    def visibility_receipt_ms(self):
+        return self.confirmed_receipt_ms if self.confirmed_by is not None else self.detector_receipt_ms
+
+    @property
     def observation_ms(self):
-        if self.capture_ms is not None:
-            return self.capture_ms
-        if self.depth.get("receipt_timed") and self.detector_receipt_ms is not None:
-            return min(self.detector_receipt_ms, self.depth["frame_id"])
+        if self.metric_receipt_ms is not None and self.visibility_receipt_ms is not None:
+            return min(self.metric_receipt_ms, self.visibility_receipt_ms)
         return None
 
     @property
     def state_ms(self):
         candidate = self.depth.get("compensation")
-        return candidate.reference_ms if candidate is not None else self.observation_ms
+        return candidate.reference_ms if candidate is not None else self.depth_observation_ms
 
-    def state_deadline_ms(self, age_ms):
+    def state_deadline_ms(self, age_ms, *, visibility_age_ms=None):
+        if self.observation_ms is None:
+            return None
+        visibility_age_ms = age_ms if visibility_age_ms is None else visibility_age_ms
+        end = min(self.metric_receipt_ms + age_ms, self.visibility_receipt_ms + visibility_age_ms)
         candidate = self.depth.get("compensation")
-        if candidate is not None:
-            return min(candidate.deadline_ms, candidate.reference_ms + age_ms)
-        return self.observation_ms + age_ms if self.observation_ms is not None else None
+        return min(end, candidate.deadline_ms) if candidate is not None else end
 
     def with_compensation(self, candidate):
         result = replace(self, depth={**self.depth, "compensation": candidate})
@@ -257,20 +293,28 @@ class TargetObservation:
     @property
     def depth_observation_ms(self):
         """Date the sampled pixels at their mapped exposure or earliest established receipt."""
-        return self.depth.get("capture_ms") or self.observation_ms
+        stamp = self.depth.get("capture_ms") or self.depth.get("obstacle_driver_ms")
+        if (stamp is None and self.metric_receipt_ms is not None and self.detector_receipt_ms is not None
+                and self.depth.get("source_stamp_ns") is not None
+                and self.depth["source_stamp_ns"] == self.detections.get("source_stamp_ns")):
+            # An earlier receipt of this exact image bounds its age even on
+            # an unmapped clock. A preceding detector frame cannot do that.
+            return min(self.metric_receipt_ms, self.detector_receipt_ms)
+        return stamp if stamp is not None else self.metric_receipt_ms
 
-    def corroborated_by(self, current, indices, registrations=None):
+    def corroborated_by(self, current, indices, registrations, receipt_ms, received_tick_ms):
         # Same immutable pixels, calibration and measurement age. Corroboration
         # changes which current objects can refer to this existing acquisition.
         result = replace(self, confirmed_by=current, crop_indices=indices,
-                         registrations=self.registrations if registrations is None else registrations)
+                         registrations=registrations, confirmed_receipt_ms=receipt_ms,
+                         visibility_receipt_tick_ms=received_tick_ms)
         object.__setattr__(result, "revision", self.revision)
         return result
 
     def metric_geometry(self):
         from .local_path import array_revision
 
-        fields = ("capture_ms", "capture_invalid", "obstacle_capture_pose", "body_mount_required",
+        fields = ("capture_ms", "capture_invalid", "pose_epoch_mismatch", "obstacle_capture_pose", "body_mount_required",
                   "mount_accuracy_validated")
         return (tuple(self.depth.get(k) for k in fields),
                 tuple(array_revision(self.depth.get(k)) for k in ("map", "ground", "body_from_optical")))
@@ -289,7 +333,8 @@ def paired_inputs(pair, config, now_ms=None):
         return None, config
     depth = pair.depth
     if (depth.get("capture_invalid") or (now_ms is not None and
-            not pair.state_ms <= now_ms < pair.state_deadline_ms(min(config.max_obs_age_ms, config.depth_age_limit_ms)))):
+            not max(pair.metric_receipt_ms, pair.visibility_receipt_ms) <= now_ms <
+            pair.state_deadline_ms(config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))):
         return None, config
     if depth.get("body_mount_required"):
         mount = depth.get("body_from_optical")
@@ -522,15 +567,20 @@ class Track:
         self.measured_range_m = None
 
     def record_range(self, range_m, point, depth, *, standoff_point=None, optical_z=None, frame=None,
-                     observation_ms=None, revision=None, box=None, state_deadline_ms=None):
+                     observation_ms=None, revision=None, box=None, state_deadline_ms=None, pair=None, crop_index=None):
         capture_ms = depth.get("capture_ms")
-        if capture_ms is None and not depth.get("receipt_timed"):
-            capture_ms = depth.get("frame_id") or depth.get("control_ms")
+        if observation_ms is None:
+            observation_ms = depth.get("frame_id")
         self.measured_range_m = range_m
         self.measured_point = MeasuredPoint(
             tuple(point), frame or self.frame, capture_ms,
-            depth.get("obstacle_capture_pose"), standoff_point, box or self.front_box,
-            observation_ms, optical_z, revision, state_deadline_ms)
+            depth.get("obstacle_capture_pose") if capture_ms is not None else None, standoff_point, box or self.front_box,
+            observation_ms, optical_z, revision, state_deadline_ms,
+            metric_receipt_ms=depth.get("frame_id"), metric_receipt_tick_ms=depth.get("received_tick_ms"),
+            visibility_receipt_ms=pair.visibility_receipt_ms if pair is not None else None,
+            visibility_receipt_tick_ms=pair.visibility_receipt_tick_ms if pair is not None else None, crop_index=crop_index,
+            driver_entrance_ms=depth.get("obstacle_driver_ms"), driver_entrance_pose=depth.get("obstacle_driver_pose"),
+            image_bound_ms=pair.depth_observation_ms if pair is not None else depth.get("frame_id"))
 
     def snapshot(self, reference_ms):
         return AssociationSnapshot(
@@ -971,10 +1021,14 @@ class Tracker:
         capture_frame = ObservationFrame.from_geometry(capture_config.scan_geometry or capture_config.local_geometry)
         current_frame = ObservationFrame.from_geometry(config.scan_geometry or config.local_geometry)
         delta = (0., 0., 0.)
-        capture_ms = depth.get("capture_ms") if depth is not None else None
-        if capture_ms is not None and now_ms is not None and capture_ms < now_ms and odom:
+        capture_ms = (depth.get("capture_ms") or depth.get("obstacle_driver_ms")) if depth is not None else None
+        if depth is not None and depth.get("pose_epoch_mismatch") and odom:
+            self.capture_frame_mismatch = True
+            depth = None
+        elif capture_ms is not None and now_ms is not None and capture_ms < now_ms and odom:
             from . import policy as policy_mod
-            capture = depth.get("obstacle_capture_pose")
+            capture = (depth.get("obstacle_capture_pose") if depth.get("capture_ms") is not None
+                       else depth.get("obstacle_driver_pose"))
             current = policy_mod.target_body_pose(now_ms, odom, ego)
             if capture and current and capture.frame != current.frame:
                 self.capture_frame_mismatch = True
@@ -1124,7 +1178,7 @@ class Tracker:
             if previously_seen:
                 self.track.hits -= 1
             if matched["range_measured"] and now_ms is not None:
-                self.track.since_obs_s = max(0., (now_ms - target_observation.state_ms)/1000)
+                self.track.since_obs_s = max(0., (now_ms - target_observation.visibility_receipt_ms)/1000)
             if self.track.accepted_detection:
                 self.track.source = observation_source(detections)
                 if self.track.source is not None:
@@ -1135,7 +1189,20 @@ class Tracker:
                     self.track.front_required = True
                 self.track.front_box = tuple(box) if self.track.front_required and box else None
                 self._update_front(depth if matched["range_measured"] else None, config, dt, matched["measurement"], matched["capture_measurement"], capture_frame, now_ms,
-                                   target_observation, matched["crop"])
+                                   target_observation, matched["crop"], matched["obj"])
+                fix = self.track.measured_point
+                if (not matched["range_measured"] and fix is not None and target_observation is not None
+                        and target_observation.confirmed_by is not None and target_observation.matches(detections)
+                        and fix.revision is target_observation.revision and fix.crop_index is not None
+                        and target_observation.crop_index_for(matched["obj"]) == fix.crop_index):
+                    # This detector still identifies the original sampled region.
+                    # Update visibility without applying the same range twice.
+                    self.track.measured_point = replace(fix, received_ms=target_observation.observation_ms,
+                        visibility_receipt_ms=target_observation.visibility_receipt_ms,
+                        visibility_receipt_tick_ms=target_observation.visibility_receipt_tick_ms,
+                        state_deadline_ms=target_observation.state_deadline_ms(
+                            config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))
+
             if (self.track.accepted_detection and not self.track.front_required and matched["range_measured"]
                     and depth is not None and depth.get("map") is not None
                     and not depth.get("capture_invalid")):
@@ -1144,8 +1211,9 @@ class Tracker:
                     original = matched["capture_measurement"]
                     self.track.record_range(original.range_m, original.point, depth, optical_z=original.optical_z,
                                             frame=capture_frame, observation_ms=target_observation.observation_ms,
-                                            revision=target_observation.revision,
-                                            state_deadline_ms=target_observation.state_deadline_ms(min(config.depth_age_limit_ms, config.max_obs_age_ms)))
+                                            revision=target_observation.revision, pair=target_observation,
+                                            crop_index=target_observation.crop_index_for(matched["obj"]),
+                                            state_deadline_ms=target_observation.state_deadline_ms(config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))
                     if depth_id is not None:
                         self._range_frames.append(depth_id)
         elif not expired:
@@ -1153,7 +1221,7 @@ class Tracker:
 
         return self.track if (self.track and self.track.drivable) else None
 
-    def _update_front(self, depth, config, dt, measurement, original, capture_frame, now, pair, crop):
+    def _update_front(self, depth, config, dt, measurement, original, capture_frame, now, pair, crop, obj):
         """Measure the associated person in the newest usable depth image."""
         track = self.track
         box = track.front_box
@@ -1166,7 +1234,7 @@ class Tracker:
                 track.front_frame_id is not None and frame <= track.front_frame_id):
             return
         track.front_frame_id = frame
-        depth_age_ms = now - pair.state_ms if type(now) is int and type(pair.state_ms) is int else 0
+        depth_age_ms = now - pair.metric_receipt_ms if type(now) is int and type(pair.metric_receipt_ms) is int else 0
         range_m, surface = measurement.range_m, measurement.surface
         point = _front_point(surface, config, track.front_reference, track.front_fix is not None,
                              track.range_known, track.position, dt)
@@ -1178,8 +1246,9 @@ class Tracker:
         # the depth budget. Reading this frame again cannot renew it.
         track.front_age_s = max(0, depth_age_ms) / 1000
         track.record_range(original.range_m, original.point, depth, standoff_point=tuple(original.surface),
-                           optical_z=original.optical_z, frame=capture_frame, observation_ms=measured_ms, revision=pair.revision,
-                           box=tuple(crop["bbox_norm"]), state_deadline_ms=pair.state_deadline_ms(min(config.depth_age_limit_ms, config.max_obs_age_ms)))
+                           optical_z=original.optical_z, frame=capture_frame, observation_ms=measured_ms, revision=pair.revision, pair=pair,
+                           crop_index=pair.crop_index_for(obj),
+                           box=tuple(crop["bbox_norm"]), state_deadline_ms=pair.state_deadline_ms(config.depth_age_limit_ms, visibility_age_ms=config.max_obs_age_ms))
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 

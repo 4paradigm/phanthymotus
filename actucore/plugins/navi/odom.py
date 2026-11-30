@@ -299,6 +299,12 @@ def _integrate_interval(pose, a, b, stamp, max_gap_ms, lateral_bias):
                       pose.y + dt * (vx * math.sin(mid) + vy * math.cos(mid)), pose.yaw + wz * dt)
 
 
+def trim_velocity_history(rows, cutoff_ms):
+    """Keep the receipt-time window and the adjacent left interpolation knot."""
+    while len(rows) > 1 and rows[1][0] <= cutoff_ms:
+        rows.popleft()
+
+
 def integrate_velocity_history(pose: PlanarPose, stamp_ms: int, history: tuple, *,
                                max_gap_ms: int, lateral_bias: float = 0.0) -> PlanarPose:
     """Integrate contiguous instantaneous body-origin speeds on their mapped source clock."""

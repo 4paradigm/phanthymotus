@@ -59,7 +59,7 @@ def test_default_and_saved_cards_publish_native_dwa_after_start_and_restart(
             assert state.dwa_selected, (card._last_decision, state.dwa_trace)
             twist = tuple(message["values"][i] for i in (0, 1, 5))
             assert twist == accepted[-1].command and twist[0] > 0.
-            card._publish_command(message)
+            assert card._stage_command(message, card._output_epoch)
             assert len(packets) == 1
             assert tuple(packets[0]["values"][i] for i in (0, 1, 5)) == twist
             assert card._info()["config"]["local_controller"] == "dwa"

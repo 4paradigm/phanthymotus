@@ -82,9 +82,15 @@ def test_unpaired_depth_cannot_start_a_new_last_seen_person_approach(monkeypatch
 @pytest.mark.parametrize("stamped", [True, False], ids=["source-stamp", "receipt-only"])
 def test_search_resumes_on_the_first_associated_person_with_depth(monkeypatch, stamped):
     card, packets, clock, snapshot = observation_card(monkeypatch, live_target=True, detector_timestamp=stamped)
-    motion = card.next_command()
+    card.next_command()
     assert card._last_decision.dwa_acceptance is not None
     original = snapshot[0][0]["objects"]
+    # Start with a search already selected by planning. Publication no longer
+    # changes tracker state when a detector frame arrives between ticks.
+    generation = card._state.tracker.track.generation
+    card._state.reacquire_generation = generation
+    card._state.reacquire_receipt_ms = 1000
+    card._state.reacquire_source = 1. if stamped else None
 
     def observe(stamp, objects):
         advance_snapshot(snapshot, clock, stamp, vx=0.)
@@ -95,10 +101,8 @@ def test_search_resumes_on_the_first_associated_person_with_depth(monkeypatch, s
         snapshot[0] = acquired_scene(frame, depth, odom, stamp)
 
     observe(1010, [])
-    card._publish_command(motion)
-    generation = card._state.tracker.track.generation
-    assert card._state.reacquire_generation == generation
     assert card.next_command()["values"][5] != 0.
+    assert card._state.reacquire_generation == generation
 
     # Same label and almost the same bearing, but on the foreground obstacle at 2 m.
     observe(1050, [dict(original[0], position=[0., .1])])
@@ -175,16 +179,17 @@ def test_confirmed_person_cannot_be_replaced_during_parking_alignment(monkeypatc
 @pytest.mark.parametrize("stale_stamp,stale_receipt", [(1.04, 1060), (1.06, 1040)])
 def test_out_of_order_detection_cannot_restore_tracking(monkeypatch, stale_stamp, stale_receipt):
     card, _, clock, snapshot = observation_card(monkeypatch, live_target=True)
-    motion = card.next_command()
+    card.next_command()
     original = snapshot[0][0]["objects"]
+    card._state.reacquire_generation = card._state.tracker.track.generation
+    card._state.reacquire_receipt_ms = 1000
+    card._state.reacquire_source = 1.
     for now, source, receipt, objects in (
             (1010, 1.01, 1010, []), (1050, 1.05, 1050, []),
             (1060, stale_stamp, stale_receipt, original), (1100, 1.1, 1100, original)):
         advance_snapshot(snapshot, clock, now, vx=0.)
         _, depth, odom, _ = snapshot[0]
         snapshot[0] = acquired_scene({"timestamp": source, "objects": objects}, depth, odom, receipt)
-        if now == 1010:
-            card._publish_command(motion)
         command = card.next_command()
         if now == 1060:
             assert card._state.reacquire_generation is not None

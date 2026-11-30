@@ -34,7 +34,8 @@ def test_delayed_snapshot_preserves_raw_range_and_registers_to_measured_referenc
     assert observed is not None
     candidate = observed["compensation"]
     pair = observed["target_observation"]
-    assert candidate.capture_ms == pair.observation_ms == depth.observation_ms(observed) == 1000
+    assert candidate.capture_ms == pair.capture_ms == depth.geometry_ms(observed) == 1000
+    assert pair.observation_ms == depth.observation_ms(observed) == 1800
     assert candidate.reference_ms == depth.state_ms(observed) == pair.state_ms == 1800
     assert candidate.reference_pose.x - candidate.capture_pose.x == pytest.approx(.16)
     assert pair.revision is card._target_observation.revision
@@ -45,6 +46,8 @@ def test_delayed_snapshot_preserves_raw_range_and_registers_to_measured_referenc
         velocity(card, clock, stamp)
         depth_input(card, ns, 100)
         detector_input(card, ns)
+    assert (scene(card) or {}).get("target_observation") is None
+    clock[0] += 1
     assert scene(card) is None
 
 
@@ -63,7 +66,11 @@ def test_delayed_candidate_requires_connected_registered_inputs(monkeypatch, rea
     ns = (1900 if reason == "future" else 1000) * 10**6
     depth_input(card, ns, 3000)
     detector_input(card, ns)
-    assert (scene(card) or {}).get("compensation") is None
+    candidate = (scene(card) or {}).get("compensation")
+    if reason == "legacy":
+        assert candidate is not None and candidate.capture_ms == 1000
+    else:
+        assert candidate is None
     if reason == "axis":
         assert card._odom["vy"] is None
 
@@ -83,7 +90,9 @@ def test_byte_eviction_removes_delayed_registration(monkeypatch):
     depth_input(card, 1000 * 10**6, 3000)
     detector_input(card, 1000 * 10**6)
     assert card._depth_history.bytes_used == 0
-    assert scene(card) is None
+    latest = scene(card)
+    assert latest["frame_id"] == 1800 and latest["map"][0, 0] == 3.
+    assert "target_observation" not in latest and "compensation" not in latest
 
 
 def test_fresh_depth_cannot_renew_a_silent_detector(monkeypatch):
@@ -135,7 +144,10 @@ def test_pose_frame_restart_cannot_backdate_the_new_map(monkeypatch):
     ns = 1000 * 10**6
     depth_input(card, ns, 3000)
     detector_input(card, ns)
-    assert scene(card) is None
+    latest = scene(card)
+    assert latest["frame_id"] == 1800 and "compensation" not in latest
+    assert latest["pose_epoch_mismatch"] and latest.get("obstacle_capture_pose") is None
+    assert latest["target_observation"].depth["pose_epoch_mismatch"]
 
 
 def test_velocity_cannot_certify_conflicting_fixes_after_a_pose_dropout():
@@ -230,7 +242,9 @@ def run_sparse_fixes(card, clock, *, invalid_at=(), residual=0., yaw=0., all_pos
 @pytest.mark.parametrize("invalid", [(1300,), (1800,), tuple(range(900, 1801, 50))])
 def test_invalid_absolute_measurement_cannot_register_delayed_capture(monkeypatch, invalid):
     card, clock = prepared(monkeypatch)
-    assert run_sparse_fixes(card, clock, invalid_at=invalid, all_poses=True) is None
+    latest = run_sparse_fixes(card, clock, invalid_at=invalid, all_poses=True)
+    assert latest["frame_id"] == 1809 and "compensation" not in latest
+    assert "compensation" not in latest["target_observation"].depth
     if 1800 in invalid:
         assert all(card._odom[axis] is None for axis in ("vx", "vy", "wz"))
 
@@ -297,6 +311,8 @@ def test_fast_detector_corroborates_delayed_native_pixels(monkeypatch, broken_as
             assert pair.capture_ms == capture and pair.detector_receipt_ms == capture + 100
             assert pair.confirmed_by["source_stamp_ns"] == (stamp - 100) * 10**6
             assert pair.depth["frame_id"] == stamp
+    assert (scene(card) or {}).get("target_observation") is None
+    clock[0] += 1
     assert scene(card) is None
 
 

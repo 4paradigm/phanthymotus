@@ -1,4 +1,4 @@
-"""Planner proposals and timer renewals share one measured-check duration hint."""
+"""Successive registered DWA plans retain progress across noisy feedback."""
 import pytest
 
 from test_navi_dwa_publish import acquired_scene, tracked_route_card
@@ -8,9 +8,8 @@ from test_navi_dwa_publish import acquired_scene, tracked_route_card
 def test_fresh_plans_handoff_before_the_incumbent_route_ends(monkeypatch, noisy):
     card, packets, clock, snapshot, raw_feed = tracked_route_card(monkeypatch)
     original = card._scheduled_command
-    route_end = original.repeat_until[0]
+    route_end = original.expires_ms
     original_map = snapshot[0][1]["map"].copy()
-    recheck = card._recheck_dwa_motion
     noise = .001 if noisy else 0.
 
     def feed(stamp, *, fresh=False):
@@ -24,16 +23,8 @@ def test_fresh_plans_handoff_before_the_incumbent_route_ends(monkeypatch, noisy)
         if fresh:
             snapshot[0] = acquired_scene(dict(objects, timestamp=stamp / 1000), depth, odom, stamp)
 
-    def feedback_during_check(*args, **kwargs):
-        nonlocal noise
-        result = recheck(*args, **kwargs)
-        noise *= -1
-        feed(clock[0] + 10)
-        return result
-
-    monkeypatch.setattr(card, "_recheck_dwa_motion", feedback_during_check)
     for stamp in range(1100, 3201, 100):
-        noise = .001 if noisy else 0.
+        noise = .001 * (-1 if stamp % 200 else 1) if noisy else 0.
         feed(stamp, fresh=True)
         message = card.next_command()
         if message is not None:

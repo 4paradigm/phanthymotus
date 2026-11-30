@@ -8,11 +8,11 @@ import math
 
 import numpy as np
 
-from .depth import has_valid_returns, observation_ms
+from .depth import geometry_ms, has_valid_returns, observation_ms, state_deadline_ms
 from .local_path import (FORWARD, FREE, OCCUPIED, RESOLUTION, RIGHT, SHAPE, START, UNKNOWN,
                          DepthGrid, Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
                          occluded_cells, project_observation, visible_prefix)
-from .odom import PlanarPose, VelocityTimeline, capture_pose_at, planar_feedback
+from .odom import PlanarPose, VelocityTimeline, capture_pose_at, planar_feedback, trim_velocity_history
 
 ANGLE = math.radians(20)
 ANGLE_TOLERANCE = math.radians(2)
@@ -479,7 +479,7 @@ class ActiveScan:
     motion: tuple = (0., 0., 0.)
     odom_linear_tolerance_mps: float = SCAN_ODOM_LINEAR_TOLERANCE_MPS
     max_feedback_gap_ms: int = DEFAULT_FEEDBACK_GAP_MS
-    poses: deque = field(default_factory=lambda: deque(maxlen=32))
+    poses: deque = field(default_factory=deque)
     views: deque = field(default_factory=lambda: deque(maxlen=40))
     observed_vantages: deque = field(default_factory=lambda: deque(maxlen=32))
     observed_world: deque[PlanarPose] = field(default_factory=lambda: deque(maxlen=32))
@@ -588,10 +588,12 @@ class ActiveScan:
 
     @staticmethod
     def _depth_usable(depth, capture, reference, age):
-        candidate = (depth or {}).get("compensation")
-        if candidate is not None:
-            return candidate.capture_ms == capture and capture <= reference < candidate.deadline_ms
-        return abs(reference - capture) <= age
+        receipt = observation_ms(depth, capture)
+        if receipt is None:
+            return False
+        # The newest odometry knot may precede the camera callback. The
+        # receipt determines availability, while capture locates the pixels.
+        return abs(reference - receipt) <= age and reference < state_deadline_ms(depth, age, capture)
 
     def update(self, depth, odom, geometry, *, receipt_only=False, max_depth_age_ms=500, follow_leg=False,
                gap_speed_bounds=None):
@@ -666,6 +668,8 @@ class ActiveScan:
             self.pose_feedback_since_ms = odom["pose_feedback_since_ms"]
         if not self.poses or stamp > self.poses[-1][0]:
             self.poses.append((stamp, self.pose, motion[2]))
+        cutoff = min(stamp - MAP_AGE_MS - max_depth_age_ms, history[0][0]) if history else stamp - MAP_AGE_MS - max_depth_age_ms
+        trim_velocity_history(self.poses, cutoff)
         self.odom_source = source
         self.motion = motion
         if self.keep_physical_views and self.receipt_only and self.pose_origin is None:
@@ -835,7 +839,7 @@ class ActiveScan:
         self.velocity_timeline = timeline
         self.poses = deque(((p.stamp_ms, (p.x, -p.y, -p.yaw), row[2][2])
                             for p, row in zip(timeline.poses, timeline.rows)
-                            if p.frame == end.frame and row[2] is not None), maxlen=32)
+                            if p.frame == end.frame and row[2] is not None))
         self.odom_source, self.motion = timeline.rows[-1][1:]
         if not self.poses or self.motion is None:
             return self._hold_for_feedback_gap()
@@ -1012,8 +1016,8 @@ class ActiveScan:
         self.turn_until_ms = 0
 
     def _update_latest(self, depth, geometry, stamp, max_depth_age_ms, anchor=None):
-        # Mapped captures retain their measurement time even in camera-only planning.
-        frame = observation_ms(depth)
+        # Keep callback identity separate from the time of the camera geometry.
+        frame = observation_ms(depth, geometry_ms(depth))
         source = (depth or {}).get("source_stamp_ns")
         if type(source) is not int or source <= 0:
             source = None
@@ -1058,7 +1062,7 @@ class ActiveScan:
                 self.registered_history = tuple(v for v in (*self.registered_history, previous)
                                                 if frame - v[5][0] <= MAP_AGE_MS)[-40:]
         self.views.clear()
-        coords = self._pose_at(frame) if self.velocity_timeline is not None else None
+        coords = self._pose_at(geometry_ms(depth, frame)) if self.velocity_timeline is not None else None
         self.views.append((frame, coords if coords is not None else self.pose, None, None))
 
     def observe_single(self, depth, geometry, max_depth_age_ms, now_ms):
@@ -1156,11 +1160,11 @@ class ActiveScan:
             return
         capture = (depth or {}).get("obstacle_capture_pose")
         if (self.views and self.current_frame > memory.last_source
-                and depth is not None and self.matches_route_view(depth)):
+                and depth is not None and not depth.get("pose_epoch_mismatch") and self.matches_route_view(depth)):
             if pose.frame == ("navi_relative", self.motion_frame):
                 # With velocity-only odometry, use capture time when it can
                 # be paired, or the same host receipt timeline as odometry.
-                stamp = depth.get("capture_ms") or self.current_frame
+                stamp = geometry_ms(depth, self.current_frame)
                 coords = self._pose_at(stamp)
                 capture = self._relative_near_pose(stamp, coords) if coords is not None else None
             source_id = depth.get("source_stamp_ns") or self.source_frame or depth.get("capture_ms")
@@ -1279,9 +1283,10 @@ class ActiveScan:
         grid = frozen_grid(grid)
         free, occupied = grid
         clear = grid.confirmed_free
-        capture_ms = observation_ms(depth, stamp)
-        capture = depth.get("obstacle_capture_pose")
-        if capture is None and self.keep_physical_views:
+        capture_ms = geometry_ms(depth, stamp)
+        capture = (depth.get("obstacle_driver_pose") if depth.get("obstacle_driver_ms") and not depth.get("capture_ms")
+                   else depth.get("obstacle_capture_pose"))
+        if capture is None and self.keep_physical_views and not depth.get("pose_epoch_mismatch"):
             if not self.receipt_only:
                 capture = self._body_pose_at(capture_ms, coords, self.pose_origin)
             elif not self.command_only and (depth.get("receipt_timed") or depth.get("capture_ms")):
