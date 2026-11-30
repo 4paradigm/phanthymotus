@@ -3604,7 +3604,8 @@ async function _leaveDraftCanvas({ applied = false, reveal = applied } = {}) {
 
 async function _openTakenOverCanvas() {
   if (_switchingCanvas) return;
-  if (await _leaveDraftCanvas({ reveal: true })) {
+  const configuringCard = document.querySelector('#tool-config-overlay:not(.hidden)');
+  if (!configuringCard && await _leaveDraftCanvas({ reveal: true })) {
     if (_isEditor) _showToast('已接管共享画布');
   } else if (_currentEditor === _sessionId) {
     _showToast('已获得共享编辑权，可以返回共享画布');
