@@ -5,10 +5,8 @@ was never added to a RENDERERS array fails silently and looks exactly like the
 feature not being written: the topic falls through to ActivityRenderer or the KV
 panel and shows a `values` array as one long line of numbers.
 
-Three views each keep their own array — detail-panel, dashboard,
-monitor-dashboard — and the one that gets forgotten is the one nobody had open
-while testing. This is a text check rather than a real DOM test because a text
-check is what catches that.
+Detail and monitor use the shared registry. The dashboard keeps its own list.
+Check the registration each view uses.
 
 The ordering assertion matters as much as the membership one: `RENDERERS.find`
 takes the first match, and TextRenderer answers to a broad enough hint that a
@@ -32,11 +30,19 @@ def _renderers_array(source: str) -> list:
 
 
 class ControlRendererRegistration(unittest.TestCase):
+    def _registration(self, view: str) -> tuple[str, str]:
+        source = (WEB / view).read_text(encoding='utf-8')
+        if view == 'dashboard.js':
+            return source, './renderers/control.js'
+        self.assertRegex(source, r"import\s*\{\s*RENDERERS\s*\}\s*from\s*['\"]\./renderers/registry\.js['\"]")
+        registry = (WEB / 'renderers' / 'registry.js').read_text(encoding='utf-8')
+        return registry, './control.js'
+
     def test_every_view_imports_and_lists_it(self):
         for view in VIEWS:
-            source = (WEB / view).read_text()
             with self.subTest(view=view):
-                self.assertIn('renderers/control.js', source,
+                source, control_module = self._registration(view)
+                self.assertIn(control_module, source,
                               f'{view} does not import ControlRenderer')
                 self.assertIn('ControlRenderer', _renderers_array(source),
                               f'{view} imports ControlRenderer but never lists it, '
@@ -45,8 +51,10 @@ class ControlRendererRegistration(unittest.TestCase):
     def test_it_is_tried_before_the_catch_all_renderers(self):
         """`find` takes the first match; a broad renderer ahead of it wins."""
         for view in VIEWS:
-            names = _renderers_array((WEB / view).read_text())
             with self.subTest(view=view):
+                source, _ = self._registration(view)
+                names = _renderers_array(source)
+                self.assertIn('ControlRenderer', names)
                 index = names.index('ControlRenderer')
                 for catch_all in ('TextRenderer', 'ActivityRenderer'):
                     if catch_all in names:
@@ -54,7 +62,7 @@ class ControlRendererRegistration(unittest.TestCase):
                                         f'{view}: ControlRenderer must precede {catch_all}')
 
     def test_it_claims_the_whole_control_family_and_nothing_else(self):
-        source = (WEB / 'renderers' / 'control.js').read_text()
+        source = (WEB / 'renderers' / 'control.js').read_text(encoding='utf-8')
         match = re.search(r"canRender:\s*\(hint\)\s*=>(.*)", source)
         self.assertIsNotNone(match, 'control.js has no canRender')
         predicate = match.group(1)

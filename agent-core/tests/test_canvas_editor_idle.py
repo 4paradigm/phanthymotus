@@ -63,8 +63,14 @@ def env(monkeypatch):
     monkeypatch.setattr(canvas, '_broadcast', lambda ev: events.append(ev))
     monkeypatch.setattr(canvas, '_editor_session', None)
     monkeypatch.setattr(canvas, '_editor_last_seen', 0.0)
-    monkeypatch.setattr(canvas, '_last_release_reason', '')
+    monkeypatch.setattr(canvas, '_editor_reason', '')
+    monkeypatch.setattr(canvas, '_editor_revision', 0)
+    monkeypatch.setattr(canvas, '_editor_generation', 0)
     monkeypatch.setattr(canvas, '_live_sessions', {})
+    monkeypatch.setattr(canvas, '_disconnect_tasks', {})
+    monkeypatch.setattr(canvas, '_takeover', None)
+    monkeypatch.setattr(canvas, '_takeover_result', None)
+    monkeypatch.setattr(canvas, '_layout_write', None)
 
     return clock, events
 
@@ -77,8 +83,12 @@ def claim(session_id):
     return asyncio.run(canvas.claim_edit({'session_id': session_id}))
 
 
-def keep(session_id):
-    return asyncio.run(canvas.keep_edit({'session_id': session_id}))
+def keep(session_id, lease):
+    return asyncio.run(canvas.keep_edit({
+        'session_id': session_id,
+        'editor_generation': lease['editor_generation'],
+        'editor_instance': lease['editor_instance'],
+    }))
 
 
 def status(session_id=''):
@@ -116,11 +126,11 @@ def test_status_poll_does_not_renew(env):
 def test_keep_edit_renews(env):
     """Real interaction holds the lock indefinitely."""
     clock, _ = env
-    claim(HOLDER)
+    lease = claim(HOLDER)
 
     for _ in range(3):
         clock.advance(30)
-        assert keep(HOLDER)['editor'] == HOLDER
+        assert keep(HOLDER, lease)['editor'] == HOLDER
 
     assert canvas.current_editor() == HOLDER   # 90s elapsed, still editing
 
@@ -131,10 +141,10 @@ def test_keep_edit_renews(env):
 def test_keep_edit_from_non_holder_is_rejected(env):
     """A ping cannot steal the lock, nor refresh someone else's."""
     clock, _ = env
-    claim(HOLDER)
+    lease = claim(HOLDER)
     clock.advance(40)
 
-    resp = keep(OTHER)
+    resp = keep(OTHER, lease)
     assert resp.status_code == 409
     assert canvas._editor_session == HOLDER
 
@@ -145,10 +155,10 @@ def test_keep_edit_from_non_holder_is_rejected(env):
 def test_expired_holder_cannot_ping_its_way_back(env):
     """After expiry the client must re-claim; a late ping must not resurrect it."""
     clock, _ = env
-    claim(HOLDER)
+    lease = claim(HOLDER)
     clock.advance(61)
 
-    resp = keep(HOLDER)
+    resp = keep(HOLDER, lease)
     assert resp.status_code == 409
     assert canvas._editor_session is None
 
