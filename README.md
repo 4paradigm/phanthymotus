@@ -544,7 +544,8 @@ available and intelligent control is stopped. **Return to shared canvas** keeps
 the draft locally and opens the current shared canvas. The browser keeps the
 working draft and the two most recent edit backups per robot. The draft toolbar
 shows the shared canvas status and lets you release your shared edit access
-while you stay in the draft.
+while you stay in the draft. When another session is editing, use the status
+menu to request the shared canvas. The working draft stays saved locally.
 
 ### Real-Time Monitoring
 
