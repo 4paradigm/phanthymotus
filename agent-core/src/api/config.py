@@ -211,7 +211,9 @@ async def _do_start_project():
     """
     global _start_project_task
     import asyncio as _aio
+    from api.canvas import wait_for_layout_write
 
+    await wait_for_layout_write()
     task = _start_project_task
     if task is not None and not task.done():
         print('[start-project] already in progress, ignoring concurrent call')
@@ -1242,9 +1244,12 @@ def teardown_running() -> bool:
     return task is not None and not task.done()
 
 
-def canvas_replacement_allowed() -> bool:
+async def canvas_replacement_allowed() -> bool:
+    import asyncio as _aio
+
+    core = await _aio.to_thread(config.main.get, 'core', {})
     starting = _start_project_task is not None and not _start_project_task.done()
-    return not (config.main.get('core', {}).get('project_running') or starting or teardown_running())
+    return not (core.get('project_running') or starting or teardown_running())
 
 
 async def _do_stop_project():
@@ -1362,6 +1367,10 @@ class ProjectRunningRequest(BaseModel):
 
 @router.put('/project-running')
 async def set_project_running(req: ProjectRunningRequest):
+    from api.canvas import wait_for_layout_write
+
+    if req.running:
+        await wait_for_layout_write()
     core = config.main.get('core', {})
     core['project_running'] = req.running
     config.main['core'] = core

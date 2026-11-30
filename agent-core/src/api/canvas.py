@@ -10,9 +10,11 @@ Includes editor lock: only one session can edit at a time.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import math
+import sqlite3
 import time
 from typing import Any, Optional
 from uuid import uuid4
@@ -26,6 +28,7 @@ import config
 router = fastapi.APIRouter(prefix='/canvas', tags=['canvas'])
 
 _TOOL_CONFIG_PREFIX = 'tool_config:'
+_STORAGE_BUSY_MESSAGE = 'Canvas storage is busy. Try again.'
 
 # ── Editor Lock State (in-memory, resets on restart) ─────────────────────────
 #
@@ -61,6 +64,7 @@ _editor_generation = 0
 _editor_instance = uuid4().hex
 
 _layout_rev = 0                         # bumped on every canvas_layout write
+_layout_write: tuple[str, asyncio.Task] | None = None
 
 
 @dataclass(frozen=True)
@@ -130,17 +134,22 @@ def _requester_present(request: _Takeover) -> bool:
     return request.requester not in _disconnect_tasks
 
 
-def _settle_takeover(outcome: str, *, grant: bool = False, release_reason: str = '') -> None:
-    global _takeover, _takeover_result
+def _settle_takeover(outcome: str, *, grant: bool = False, release_reason: str = '') -> asyncio.Task | None:
     request = _takeover
     if request is None:
         return
     if grant and request.layout is not None:
-        if _can_apply_personal_layout():
-            _apply_personal_layout(request.layout, request.requester)
-        else:
-            grant = False
-            outcome = 'takeover_layout_locked'
+        def finish(failure: str | None) -> None:
+            _finish_takeover(failure or outcome, failure is None, release_reason)
+
+        return _start_layout_write(request.layout, request.requester, replace=True, finish=finish)
+    _finish_takeover(outcome, grant, release_reason)
+
+
+def _finish_takeover(outcome: str, grant: bool, release_reason: str = '') -> None:
+    global _takeover, _takeover_result
+    request = _takeover
+    assert request is not None
     _takeover = None
     _takeover_result = {
         'id': request.id, 'requester': request.requester, 'outcome': outcome,
@@ -154,11 +163,11 @@ def _settle_takeover(outcome: str, *, grant: bool = False, release_reason: str =
         _broadcast_editor(outcome)
 
 
-def _release_editor(reason: str) -> None:
+def _release_editor(reason: str) -> asyncio.Task | None:
     if _takeover is None:
         _set_editor(None, reason)
     elif _requester_present(_takeover):
-        _settle_takeover('takeover_released', grant=True, release_reason=reason)
+        return _settle_takeover('takeover_released', grant=True, release_reason=reason)
     else:
         _settle_takeover('takeover_cancelled', release_reason=reason)
 
@@ -182,7 +191,7 @@ def _check_editor_expired():
     editor, and letting a live WS veto expiry is exactly what made the lock
     un-releasable. Only real actions push _editor_last_seen forward.
     """
-    if not _editor_session:
+    if not _editor_session or _layout_write is not None:
         return
     now = time.monotonic()
     if _takeover and now >= _takeover.deadline:
@@ -199,7 +208,19 @@ def _takeover_timeout(request_id: str) -> None:
         if (remaining := _takeover.deadline - time.monotonic()) > 0:
             asyncio.get_running_loop().call_later(remaining, _takeover_timeout, request_id)
         else:
-            _check_editor_expired()
+            asyncio.get_running_loop().create_task(_refresh_editor())
+
+
+async def wait_for_layout_write() -> None:
+    """Wait for the commit and its editor transition before changing the canvas."""
+    while _layout_write is not None:
+        await asyncio.wait((_layout_write[1],))
+
+
+async def _refresh_editor() -> None:
+    await wait_for_layout_write()
+    _check_editor_expired()
+    await wait_for_layout_write()
 
 
 async def _editor_sweeper() -> None:
@@ -211,7 +232,7 @@ async def _editor_sweeper() -> None:
     """
     while True:
         await asyncio.sleep(_SWEEP_INTERVAL)
-        _check_editor_expired()
+        await _refresh_editor()
 
 
 def start_editor_sweeper() -> None:
@@ -250,6 +271,7 @@ def session_disconnected(session_id: str) -> None:
 async def _grace_release(session_id: str) -> None:
     """Release `session_id`'s lock unless it reconnects within the grace period."""
     await asyncio.sleep(_DISCONNECT_GRACE)
+    await wait_for_layout_write()
     _disconnect_tasks.pop(session_id, None)
     if _live_sessions.get(session_id):
         return                          # reconnected — keep editing
@@ -266,8 +288,13 @@ def current_editor() -> Optional[str]:
     the lock's back, so it has to refuse while someone is editing — their next
     autosave would otherwise clobber the freshly loaded layout.
     """
-    _check_editor_expired()
-    return _editor_session
+    # Personal takeover writes are driven by the timer or an API request on the
+    # event loop. Callers such as QQ onboarding also query from worker threads.
+    takeover = _takeover
+    if takeover is None or takeover.layout is None:
+        _check_editor_expired()
+    pending = _layout_write
+    return _editor_session or (pending[0] if pending is not None else None)
 
 
 def apply_tool_config(mcp_id: str, tool_name: str, body: Any,
@@ -372,7 +399,7 @@ def _holds_editor(session_id: str | None, generation: int | None, instance: str 
 @router.post('/claim-edit')
 async def claim_edit(body: dict = fastapi.Body(...)):
     """Request edit permission. Returns 423 if someone else is editing."""
-    _check_editor_expired()
+    await _refresh_editor()
 
     session_id = body.get('session_id', '')
     if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
@@ -392,21 +419,39 @@ def _editor_conflict(message: str, code: int = 409):
     )
 
 
+def _is_storage_busy(error: sqlite3.OperationalError) -> bool:
+    return str(error).startswith(('database is locked', 'database table is locked',
+                                  'database schema is locked'))
+
+
 @router.post('/request-takeover')
 async def request_takeover(body: TakeoverRequest):
     global _takeover, _takeover_result
-    _check_editor_expired()
     session = body.session_id.strip()
     if not session or len(session) > 128:
         return _editor_conflict('Invalid canvas session.', 400)
+    allowed = True
+    if body.layout is not None:
+        try:
+            allowed = await _can_apply_personal_layout()
+        except sqlite3.OperationalError as error:
+            if not _is_storage_busy(error):
+                raise
+            return _editor_conflict(_STORAGE_BUSY_MESSAGE, 503)
+    await _refresh_editor()
     if _editor_session == session:
         return {'code': 200, **_editor_state()}
-    if body.layout is not None and not _can_apply_personal_layout():
+    if not allowed:
         return _editor_conflict('Stop intelligent control before applying a personal layout.')
     if _editor_session is None:
         if body.layout is not None:
-            _apply_personal_layout(body.layout, session)
-        _set_editor(session, 'takeover_personal' if body.layout is not None else 'claim')
+            def finish(failure: str | None) -> None:
+                if failure is None:
+                    _set_editor(session, 'takeover_personal')
+
+            task = _start_layout_write(body.layout, session, replace=True, finish=finish)
+            return await _layout_write_result(task)
+        _set_editor(session, 'claim')
         return {'code': 200, **_editor_state()}
     if _takeover:
         if _takeover.requester == session:
@@ -421,8 +466,7 @@ async def request_takeover(body: TakeoverRequest):
 
 @router.post('/respond-takeover')
 async def respond_takeover(body: TakeoverResponse):
-    _check_editor_expired()
-    old_cards = None
+    await _refresh_editor()
     request = _takeover
     if not request or request.id != body.request_id:
         return _editor_conflict('This takeover request has already closed.')
@@ -444,19 +488,19 @@ async def respond_takeover(body: TakeoverResponse):
                 ):
                     return _editor_conflict('Not the current editor.', 403)
                 if request.layout is None:
-                    old_cards = _store_layout(layout, body.session_id)
-            _settle_takeover('takeover_approved', grant=True)
-            if _editor_session != request.requester:
-                return _editor_conflict('Stop intelligent control before applying a personal layout.')
+                    def finish(failure: str | None) -> None:
+                        if failure is None:
+                            _finish_takeover('takeover_approved', True)
+
+                    task = _start_layout_write(layout, body.session_id, finish=finish)
+                    return await _layout_write_result(task, wait_for_teardown=True)
+            if task := _settle_takeover('takeover_approved', grant=True):
+                return await _layout_write_result(task)
         else:
             _settle_takeover('takeover_denied')
     else:
         return _editor_conflict('Unknown takeover response.', 400)
-    result = {'code': 200, **_editor_state()}
-    if old_cards is not None:
-        from api.config import stop_removed_cards
-        await stop_removed_cards(old_cards, body.layout.cards)
-    return result
+    return {'code': 200, **_editor_state()}
 
 
 @router.post('/release-edit')
@@ -475,12 +519,13 @@ async def release_edit(request: fastapi.Request):
     if not isinstance(body, dict):
         body = {}
     session_id = body.get('session_id', '')
-    _check_editor_expired()
+    await _refresh_editor()
 
     if not _holds_editor(session_id, body.get('editor_generation'), body.get('editor_instance')):
         return _editor_conflict('Not the current editor.')
 
-    _release_editor('release')
+    if task := _release_editor('release'):
+        return await _layout_write_result(task)
     return {'code': 200, **_editor_state()}
 
 
@@ -492,7 +537,7 @@ async def keep_edit(body: dict = fastapi.Body(...)):
     it is polled unconditionally and would keep any open tab's lock alive forever.
     """
     global _editor_last_seen
-    _check_editor_expired()
+    await _refresh_editor()
 
     session_id = body.get('session_id', '')
     if not _holds_editor(session_id, body.get('editor_generation'), body.get('editor_instance')):
@@ -507,7 +552,7 @@ async def keep_edit(body: dict = fastapi.Body(...)):
 @router.get('/edit-status')
 async def edit_status(session_id: str = ''):
     """Check who is currently editing. Pure query — does not renew the TTL."""
-    _check_editor_expired()
+    await _refresh_editor()
     return {'code': 200, **_editor_state()}
 
 
@@ -516,7 +561,7 @@ async def edit_status(session_id: str = ''):
 @router.get('/layout')
 async def get_layout():
     """Return the saved canvas layout + current editor info."""
-    _check_editor_expired()
+    await _refresh_editor()
     data = config.main.get('canvas_layout', {'cards': []})
     return {'code': 200, 'data': data, 'rev': _layout_rev, **_editor_state()}
 
@@ -525,7 +570,7 @@ async def get_layout():
 async def save_layout(layout: CanvasLayout):
     """Persist the canvas layout. Only the current editor can save."""
     global _editor_last_seen
-    _check_editor_expired()
+    await _refresh_editor()
 
     session_id = layout.session_id
     if not _holds_editor(session_id, layout.editor_generation, layout.editor_instance):
@@ -533,17 +578,14 @@ async def save_layout(layout: CanvasLayout):
 
     _editor_last_seen = time.monotonic()
 
-    old_cards = _store_layout(layout, session_id)
-    # An instance removed from the saved layout won't be found by stop-project.
-    from api.config import stop_removed_cards
-    await stop_removed_cards(old_cards, layout.cards)
-    return {'code': 200}
+    result = await _layout_write_result(_start_layout_write(layout, session_id), wait_for_teardown=True)
+    return {'code': 200} if isinstance(result, dict) else result
 
 
 @router.post('/restore-draft')
 async def restore_draft(layout: CanvasLayout):
     """Replace the live layout from a browser draft under the current edit lease."""
-    _check_editor_expired()
+    await _refresh_editor()
     session_id = layout.session_id
     if not session_id or len(session_id) > 128 or not session_id.strip():
         return _editor_conflict('Invalid canvas session.', 400)
@@ -553,30 +595,32 @@ async def restore_draft(layout: CanvasLayout):
         return _editor_conflict('Canvas edit state changed. Try again.', 409)
     if _takeover:
         return _editor_conflict('Resolve the current takeover request before restoring a draft.')
-    if not _can_apply_personal_layout():
-        return _editor_conflict('Stop intelligent control before restoring a draft.')
-    try:
-        settings = _draft_config_updates(layout)
-    except ValueError as error:
-        return _editor_conflict(str(error), 422)
-    _apply_personal_layout(layout, session_id, settings)
-    # A save sent before restoring the draft must not overwrite it afterwards.
-    _set_editor(session_id, 'draft_restored', renew=True)
-    return {'code': 200, **_editor_state()}
+
+    def finish(failure: str | None) -> None:
+        if failure is None:
+            # Fence saves sent with the lease from before the draft was restored.
+            _set_editor(session_id, 'draft_restored', renew=True)
+
+    task = _start_layout_write(layout, session_id, replace=True, draft_configs=layout.draft_configs, finish=finish)
+    return await _layout_write_result(task)
 
 
 _DraftConfigUpdates = dict[tuple[str, str, str], dict[str, Any]]
 
 
-def _draft_config_updates(layout: CanvasLayout) -> _DraftConfigUpdates:
+class _InvalidDraftConfig(ValueError):
+    pass
+
+
+def _draft_config_updates(cards: list, entries: list[DraftConfig]) -> _DraftConfigUpdates:
     from tool_config import find_tool
-    cards = {(card.get('mcpId'), card.get('toolName'), card.get('id')) for card in layout.cards}
-    tools = {(mcp_id, tool_name) for mcp_id, tool_name, _ in cards}
+    addresses = {(card.get('mcpId'), card.get('toolName'), card.get('id')) for card in cards}
+    tools = {(mcp_id, tool_name) for mcp_id, tool_name, _ in addresses}
     updates: _DraftConfigUpdates = {}
-    for entry in layout.draft_configs:
+    for entry in entries:
         tool = (entry.mcp_id, entry.tool_name)
         address = (*tool, entry.instance_id)
-        if not entry.values or tool not in tools or (entry.instance_id and address not in cards):
+        if not entry.values or tool not in tools or (entry.instance_id and address not in addresses):
             continue
         schema = find_tool(*tool).get('configSchema') or {}
         props = schema.get('properties') or {}
@@ -586,40 +630,81 @@ def _draft_config_updates(layout: CanvasLayout) -> _DraftConfigUpdates:
             if (field is None or field.get('x-sensitive', field.get('format') == 'password')
                     or (field.get('scope') == 'instance') != bool(entry.instance_id)
                     or next(validator.descend(value, field), None) is not None):
-                raise ValueError(f'Invalid draft setting {entry.tool_name}.{name}. Refresh the card settings.')
+                raise _InvalidDraftConfig(
+                    f'Invalid draft setting {entry.tool_name}.{name}. Refresh the card settings.'
+                )
         if address not in updates:
             updates[address] = dict(config.main.get(tool_config_key(*address)) or {})
         updates[address].update(entry.values)
     return updates
 
 
-def _store_layout(
-    layout: CanvasSnapshot, session_id: str, settings: _DraftConfigUpdates | None = None,
-) -> list:
+def _persist_layout(
+    layout: CanvasSnapshot, draft_configs: list[DraftConfig] | None,
+) -> tuple[list, _DraftConfigUpdates]:
     old_cards = (config.main.get('canvas_layout', {}) or {}).get('cards', [])
+    settings = _draft_config_updates(layout.cards, draft_configs) if draft_configs else {}
     snapshot = layout.model_dump(include=set(CanvasSnapshot.model_fields))
-    if settings:
-        rows = {tool_config_key(*address): values for address, values in settings.items()}
-        config.main.update({**rows, 'canvas_layout': snapshot})
-    else:
-        config.main['canvas_layout'] = snapshot
-    notify_layout_changed(session_id)
-    return old_cards
+    rows = {tool_config_key(*address): values for address, values in settings.items()}
+    config.main.update({**rows, 'canvas_layout': snapshot})
+    return old_cards, settings
 
 
-def _can_apply_personal_layout() -> bool:
+async def _can_apply_personal_layout() -> bool:
     from api.config import canvas_replacement_allowed
-    return canvas_replacement_allowed()
+    return await canvas_replacement_allowed()
 
 
-def _apply_personal_layout(
-    layout: CanvasSnapshot, requester: str, settings: _DraftConfigUpdates | None = None,
-) -> None:
-    from api.config import stop_removed_cards
-    old_cards = _store_layout(layout, requester, settings)
-    asyncio.get_running_loop().create_task(stop_removed_cards(old_cards, layout.cards))
-    for (mcp_id, tool_name, instance_id), values in (settings or {}).items():
-        apply_tool_config(mcp_id, tool_name, values, instance_id)
+def _start_layout_write(
+    layout: CanvasSnapshot, session_id: str, *, replace: bool = False,
+    draft_configs: list[DraftConfig] | None = None,
+    finish: Callable[[str | None], None] | None = None,
+) -> asyncio.Task:
+    """Reserve the edit state through the SQLite commit and publish on the event loop."""
+    global _layout_write
+
+    async def write():
+        global _layout_write
+        try:
+            from api.config import stop_removed_cards
+
+            try:
+                if replace and not await _can_apply_personal_layout():
+                    if finish is not None:
+                        finish('takeover_layout_locked')
+                    return _editor_conflict('Stop intelligent control before replacing the canvas.'), None
+                old_cards, settings = await asyncio.to_thread(_persist_layout, layout, draft_configs)
+            except _InvalidDraftConfig as error:
+                return _editor_conflict(str(error), 422), None
+            except sqlite3.OperationalError as error:
+                if not _is_storage_busy(error):
+                    raise
+                if finish is not None:
+                    finish('takeover_save_failed')
+                return _editor_conflict(_STORAGE_BUSY_MESSAGE, 503), None
+
+            notify_layout_changed(session_id)
+            if finish is not None:
+                finish(None)
+            # An instance removed from the saved layout won't be found by stop-project.
+            teardown = asyncio.create_task(stop_removed_cards(old_cards, layout.cards))
+            for (mcp_id, tool_name, instance_id), values in settings.items():
+                apply_tool_config(mcp_id, tool_name, values, instance_id)
+            return {'code': 200, **_editor_state()}, teardown
+        finally:
+            _layout_write = None
+
+    task = asyncio.create_task(write())
+    _layout_write = session_id, task
+    return task
+
+
+async def _layout_write_result(task: asyncio.Task, *, wait_for_teardown: bool = False):
+    # A disconnected caller must not cancel a commit already running in a thread.
+    result, teardown = await asyncio.shield(task)
+    if wait_for_teardown and teardown is not None:
+        await asyncio.shield(teardown)
+    return result
 
 
 # ── Per-tool config CRUD ─────────────────────────────────────────────────────
@@ -675,6 +760,7 @@ async def get_all_tool_configs():
 @router.put('/tool-config/{mcp_id}/{tool_name}')
 async def save_tool_config(mcp_id: str, tool_name: str, body: Any = fastapi.Body(...)):
     """Save config for a tool and apply it to the MCP plugin."""
+    await wait_for_layout_write()
     config.main[tool_config_key(mcp_id, tool_name)] = body
     apply_tool_config(mcp_id, tool_name, body)
     return {'code': 200}
@@ -683,6 +769,7 @@ async def save_tool_config(mcp_id: str, tool_name: str, body: Any = fastapi.Body
 @router.delete('/tool-config/{mcp_id}/{tool_name}')
 async def delete_tool_config(mcp_id: str, tool_name: str):
     """Delete config for a tool."""
+    await wait_for_layout_write()
     try:
         conn = config._get_conn()
         conn.execute("DELETE FROM config WHERE key = ?",
@@ -705,6 +792,7 @@ async def get_instance_config(mcp_id: str, tool_name: str, instance_id: str):
 @router.put('/tool-config/{mcp_id}/{tool_name}/{instance_id}')
 async def save_instance_config(mcp_id: str, tool_name: str, instance_id: str, body: Any = fastapi.Body(...)):
     """Save config for a specific tool instance and apply it."""
+    await wait_for_layout_write()
     config.main[tool_config_key(mcp_id, tool_name, instance_id)] = body
     apply_tool_config(mcp_id, tool_name, body, instance_id)
     return {'code': 200}
@@ -713,6 +801,7 @@ async def save_instance_config(mcp_id: str, tool_name: str, instance_id: str, bo
 @router.delete('/tool-config/{mcp_id}/{tool_name}/{instance_id}')
 async def delete_instance_config(mcp_id: str, tool_name: str, instance_id: str):
     """Delete config for a specific tool instance."""
+    await wait_for_layout_write()
     try:
         conn = config._get_conn()
         conn.execute("DELETE FROM config WHERE key = ?",

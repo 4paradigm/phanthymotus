@@ -1023,6 +1023,8 @@ async def apply(request: fastapi.Request, req: LoadRequest):
                     'misaligned': misaligned}
 
     # Recheck at the write boundary after the solution and device lookups.
+    from api.canvas import wait_for_layout_write
+    await wait_for_layout_write()
     conflict = _canvas_editor_conflict(req.session_id)
     if conflict:
         return {'code': 423,

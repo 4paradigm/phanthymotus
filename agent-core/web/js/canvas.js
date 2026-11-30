@@ -3382,9 +3382,9 @@ function _updateEditorUI() {
     bar.dataset.state = template;
     const countdown = '<span class="editor-countdown" aria-hidden="true"></span>';
     if (_draftEditing) {
-      bar.innerHTML = `<button class="editor-btn" id="canvas-back-shared">共享画布</button>
+      bar.innerHTML = `<button class="editor-btn" id="canvas-back-shared">返回共享画布</button>
         <span class="editor-label editor-label--active" aria-current="true">我的草稿</span>
-        <button class="editor-btn editor-btn--claim" id="canvas-apply-draft">应用草稿</button>
+        <button class="editor-btn editor-btn--claim" id="canvas-apply-draft">应用到共享画布</button>
         <span class="editor-label" role="status">共享画布 · ${sharedStatus}</span>
         ${ownsShared ? '<button class="editor-btn" id="canvas-release-btn">释放共享编辑权</button>' : ''}
         ${!_currentEditor ? '<button class="editor-btn" id="canvas-edit-shared">编辑共享画布</button>' : ''}
@@ -3466,6 +3466,7 @@ async function _editorPost(path, fields) {
   });
   const data = await response.json();
   if ('editor' in data) _applyEditorState(data);
+  if (response.status === 503) throw new Error('画布存储繁忙，请稍后重试', { cause: response.status });
   return response.ok;
 }
 
@@ -3551,8 +3552,9 @@ async function _showCanvasDrafts() {
   }
 }
 
-async function _leaveDraftCanvas() {
-  if (_switchingCanvas || !_draftEditing || _draggingCardId || _draggingConn || !_saveWorkingDraft()) return false;
+async function _leaveDraftCanvas({ applied = false } = {}) {
+  if (_switchingCanvas || !_draftEditing || _draggingCardId || _draggingConn) return false;
+  if (!applied && !_saveWorkingDraft()) return false;
   _switchingCanvas = true;
   _updateEditorUI();
   try {
@@ -3563,7 +3565,11 @@ async function _leaveDraftCanvas() {
     _draftEditing = null;
     _canvasEl.classList.remove('canvas-mode-draft');
     _renderCanvasLayout(data.data || {});
-    _setCanvasTransform(_loadViewport() || data.data?.transform);
+    _setCanvasTransform((!applied && _loadViewport()) || data.data?.transform);
+    if (applied) {
+      _revealHandoffCards();
+      _saveViewport();
+    }
     _applyEditorState(data, { layoutLoaded: true });
     void refreshToolConfigs();
     if (_projectRunning) _rearmBrowserSources();
@@ -3578,20 +3584,25 @@ async function _leaveDraftCanvas() {
 }
 
 async function _applyWorkingDraft() {
-  if (!_draftEditing || _canvasBusy() || _takeover || _projectEditLockReason()) return;
+  if (!_draftEditing || _canvasBusy() || _projectEditLockReason()) return;
   if (_draggingCardId || _draggingConn) return;
-  if ((_currentEditor && _currentEditor !== _sessionId) || !_saveWorkingDraft()) return;
   _takeoverBusy = true;
   _updateEditorUI();
   try {
+    await _checkEditStatus();
+    if (_takeover || (_currentEditor && _currentEditor !== _sessionId)) {
+      _showToast('共享画布暂不可用，草稿已保留');
+      return;
+    }
+    if (!_saveWorkingDraft()) return;
     const applied = await _editorPost('restore-draft', {
       ..._layoutSnapshot(), ..._editorLease(), draft_configs: _draftEditing,
     });
     if (!applied) _showToast('未能应用草稿，请检查卡片设置和共享画布状态');
-    else if (await _leaveDraftCanvas()) _showToast('草稿已应用到共享画布');
+    else if (await _leaveDraftCanvas({ applied: true })) _showToast('草稿已应用到共享画布');
     else _showToast('草稿已应用，返回共享画布时请重试');
-  } catch {
-    _showToast('未确认应用结果，请检查网络');
+  } catch (error) {
+    _showToast(error.cause === 503 ? error.message : '未确认应用结果，请检查网络');
   } finally {
     _takeoverBusy = false;
     _updateEditorUI();
@@ -3611,8 +3622,8 @@ async function _requestTakeover() {
   _updateEditorUI();
   try {
     if (!(await _editorPost('request-takeover'))) _showToast('暂时无法申请接管，请刷新状态后重试');
-  } catch {
-    _showToast('申请发送失败，请检查网络');
+  } catch (error) {
+    _showToast(error.cause === 503 ? error.message : '申请发送失败，请检查网络');
   } finally {
     _takeoverBusy = false;
     _updateEditorUI();
@@ -3656,8 +3667,8 @@ async function _respondTakeover(action) {
     if (!(await _editorPost('respond-takeover', response)) && _takeover?.id === requestId) {
       _showToast('未能交接画布，请检查状态后重试');
     }
-  } catch {
-    _showToast('回应未确认，请检查网络');
+  } catch (error) {
+    _showToast(error.cause === 503 ? error.message : '回应未确认，请检查网络');
   } finally {
     _takeoverBusy = false;
     _updateEditorUI();
@@ -3685,8 +3696,8 @@ async function _releaseEdit() {
     }
     const released = await _editorPost('release-edit', lease);
     if (fromDraft && released) _showToast('已释放共享编辑权');
-  } catch {
-    _showToast('释放未送达，请检查网络');
+  } catch (error) {
+    _showToast(error.cause === 503 ? error.message : '释放未送达，请检查网络');
   } finally {
     _takeoverBusy = false;
     _updateEditorUI();
@@ -3749,6 +3760,9 @@ function _applyEditorState(data, { layoutLoaded = false, announce = true } = {})
     if (announce && result.outcome === 'takeover_denied') _showToast('当前编辑者拒绝了接管申请');
     if (announce && result.outcome === 'takeover_layout_locked') {
       _showToast('智能控制正在运行或切换，停止后可以重新申请使用草稿');
+    }
+    if (announce && result.outcome === 'takeover_save_failed') {
+      _showToast('画布存储繁忙，请重新申请接管');
     }
   }
   if (!_draftEditing && _editorSyncing && !_handoffLoad) {
