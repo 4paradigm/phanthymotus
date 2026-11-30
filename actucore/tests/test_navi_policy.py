@@ -21,7 +21,6 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from navi_acquisition import paired_step
 from plugins.navi.active_scan import NearProjection  # noqa: E402
 from plugins.navi import depth as D  # noqa: E402
 from plugins.navi import policy as P  # noqa: E402
@@ -164,7 +163,7 @@ class Sim:
                 stamp = 1000 + round(self.elapsed_s * 1000)
                 measured = dict(zip(("vx", "vy", "wz"), self.last_motion),
                                 received_ms=stamp, source_sample_id=stamp)
-            decision = paired_step(P.step, detections=detections, depth=depth, odom=measured,
+            decision = P.step(detections=detections, depth=depth, odom=measured,
                               config=config, state=state, dt=dt)
             self.apply(decision.values, dt)
         return decision
@@ -188,7 +187,7 @@ def seed(state, detections, depth=None, config=None, frames=None, dt=0.1):
         # would make a fresh-looking single-tick test actually replay old data.
         history = (dict(detections, timestamp=detections["timestamp"] - (count - index) * dt)
                    if detections is not None and "timestamp" in detections else _next_frame(detections))
-        paired_step(state.tracker.step, detections=history, depth=depth,
+        state.tracker.step(detections=history, depth=depth,
                            target=state.target, config=config,
                            ego=(0.0, 0.0, 0.0), dt=dt)
     return state
@@ -203,7 +202,7 @@ def _step(detections=None, depth=None, odom=None, config=None, state=None,
         # it itself — seeding on every tick of a loop would keep resetting the
         # very lifecycle the loop is exercising.
         state = seed(_state(), detections, depth, config)
-    return paired_step(P.step, detections=detections, depth=depth, odom=odom,
+    return P.step(detections=detections, depth=depth, odom=odom,
                   config=config, state=state, dt=dt)
 
 
@@ -345,22 +344,6 @@ def test_arrival_tolerance_accepts_only_distances_within_the_parking_ring(distan
     if arrived:
         assert decision.values == [0.0] * 6
         assert "1.20 m ± 0.10 m tolerance" in decision.reason
-
-
-def test_blocked_parking_does_not_resume_translation_for_ring_jitter():
-    config = _cfg(stop_distance_m=.60, stop_tolerance_m=.05)
-    person = _obj(x=.5, bbox=(.6, .3, .9, .7))
-    depth = _depth(map_=_solid_depth(.64))
-    state = seed(_state(), _detections(person), depth, config)
-    state.parking_hold_generation = state.tracker.track.generation
-
-    slight_change = _step(detections=_detections(person), depth=_depth(map_=_solid_depth(.66)),
-                          state=state, config=config)
-    assert slight_change.status == P.ALIGNING and slight_change.values[:2] == [0., 0.]
-    assert not state.arrived
-
-    _step(detections=_detections(person), depth=_depth(map_=_solid_depth(.78)), state=state, config=config)
-    assert state.parking_hold_generation is None
 
 
 def test_default_tolerance_is_five_centimetres():
@@ -840,7 +823,7 @@ def test_tracker_fills_unavailable_speed_from_covered_command(monkeypatch, age, 
     observed = {}
     monkeypatch.setattr(state.tracker, "step", lambda **kw: observed.update(kw))
     odom = dict(vx=measured_vx, vy=None, wz=None, received_ms=1000, component_speed_ms=1000-age)
-    P.step(target_observation=None, detections=None, depth=dict(_depth(), control_ms=1000), odom=odom,
+    P.step(detections=None, depth=dict(_depth(), control_ms=1000), odom=odom,
            config=_cfg(), state=state, dt=.2, command_dt_s=.1)
     assert observed["ego"] == pytest.approx(expected)
     assert not observed["ego_measured"]
@@ -849,7 +832,7 @@ def test_tracker_fills_unavailable_speed_from_covered_command(monkeypatch, age, 
 def test_anchor_predicts_motion_only_until_the_previous_command_expires():
     anchor = P.DetourGoal(3., 0.)
     state = _state(goal_anchor=anchor, commanded=(0., 0., .5))
-    P.step(target_observation=None, detections=None, depth=None, odom=None, config=_cfg(watchdog_ms=300),
+    P.step(detections=None, depth=None, odom=None, config=_cfg(watchdog_ms=300),
            state=state, dt=3.1)
     assert anchor.predicted_rad == pytest.approx(.15)
 
@@ -875,7 +858,7 @@ def test_legacy_arrival_inside_an_active_drive_segment_requires_the_original_mea
     monkeypatch.setattr(active_scan, "observe", lambda *args: (free, ~free))
     frame = np.full((8, 8), 3.)
     depth = dict(map=frame, ground=frame.astype(bool), frame_id=1000)
-    decision = paired_step(P.step, detections=_detections(), depth=depth,
+    decision = P.step(detections=_detections(), depth=depth,
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000),
                       config=config, state=state, dt=.1)
     assert not scan.active and not scan.result_frame
@@ -883,7 +866,7 @@ def test_legacy_arrival_inside_an_active_drive_segment_requires_the_original_mea
     if association == "same_track":
         assert decision.status == P.ALIGNING and decision.values[5] < 0.
         target.bearing_rad = 0.
-        decision = paired_step(P.step, detections=_detections(), depth=dict(depth, frame_id=1100),
+        decision = P.step(detections=_detections(), depth=dict(depth, frame_id=1100),
                           odom=dict(vx=0., vy=0., wz=0., received_ms=1100),
                           config=config, state=state, dt=.1)
     assert (decision.status == P.ARRIVED) is (association != "different_position")
@@ -1552,7 +1535,7 @@ def test_the_last_stretch_is_actually_walked():
         # zero here would trip the stuck detector on a robot that is walking.
         odom = ({"vx": last[0], "vy": last[1], "wz": last[5]} if last
                 else {"vx": 0.0, "vy": 0.0, "wz": 0.0})
-        decision = paired_step(P.step, detections=detections, depth=depth, odom=odom,
+        decision = P.step(detections=detections, depth=depth, odom=odom,
                           config=config, state=state, dt=0.1)
         last = decision.values
         if state.arrived:
@@ -1585,7 +1568,7 @@ def test_the_yaw_axis_does_not_chatter_around_its_threshold():
     turning = []
     for _ in range(20):
         detections, depth = sim.observe()
-        decision = paired_step(P.step, detections=detections, depth=depth,
+        decision = P.step(detections=detections, depth=depth,
                           odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
                           config=config, state=state, dt=0.1)
         turning.append(state.yaw_gate.on)
@@ -1601,12 +1584,12 @@ def test_a_turn_ends_once_the_target_is_well_centred():
     config = _cfg(align_min_scale=0.0, use_lateral=False)
     P.adopt_limits(config, _R1_DESC)
     state = seed(_state(), _detections(_obj(x=0.5)), _depth(), config)
-    paired_step(P.step, detections=_detections(_obj(x=0.5)), depth=_depth(), odom=None,
+    P.step(detections=_detections(_obj(x=0.5)), depth=_depth(), odom=None,
            config=config, state=state, dt=0.1)
     assert state.yaw_gate.on
 
     for _ in range(10):
-        decision = paired_step(P.step, detections=_detections(_obj(x=0.0)), depth=_depth(),
+        decision = P.step(detections=_detections(_obj(x=0.0)), depth=_depth(),
                           odom=None, config=config, state=state, dt=0.1)
     assert decision.values[5] == 0.0
     assert state.yaw_gate.on is False
@@ -1680,7 +1663,7 @@ def test_an_obstacle_the_bands_call_left_now_stops_the_robot():
     depth = {"map": _obstacle_map(5.0, [(-0.22, 0.7, 0.1)], config=config),
              "bands": {"left": 0.7, "center": 5.0, "right": 5.0}}
     state = seed(_state(), _detections(_obj(x=0.0)), depth, config)
-    decision = paired_step(P.step, detections=_detections(_obj(x=0.0)), depth=depth,
+    decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
                       odom=None, config=config, state=state, dt=0.1)
     assert decision.status == P.AVOIDING
     assert decision.values[0] == 0.0
@@ -1696,7 +1679,7 @@ def test_a_corridor_it_cannot_measure_is_not_driven_into():
              "bands": {"left": 5.0, "center": 5.0, "right": 5.0}}
     state = seed(_state(), _detections(_obj(x=0.0)),
                  _depth(map_=_solid_depth(3.0)), config)
-    decision = paired_step(P.step, detections=_detections(_obj(x=0.0)), depth=depth,
+    decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
                       odom=None, config=config, state=state, dt=0.1)
     assert decision.status == P.AVOIDING
     assert decision.values[0] == 0.0
@@ -1755,7 +1738,7 @@ def test_local_search_waits_for_a_checkable_sweep_grid(distance, age_ms, status)
     depth = dict(_depth(map_=_solid_depth(distance)), frame_id=1000,
                  control_ms=1000 + age_ms)
     state = _state(missing_frames=cfg.lost_frames - 1)
-    decision = paired_step(P.step, detections=_detections(), depth=depth, odom=None,
+    decision = P.step(detections=_detections(), depth=depth, odom=None,
                       config=cfg, state=state, dt=.1)
 
     assert decision.status == status
@@ -1773,7 +1756,7 @@ def test_search_near_stop_keeps_clearance_reserve_after_target_reappears():
         stamp = 1000 + index * 100
         frame = np.full((48, 64), distance, dtype=np.float32)
         frame[1:15, 24:40] = .72
-        decision = paired_step(P.step, detections=_detections(target) if index else _detections(),
+        decision = P.step(detections=_detections(target) if index else _detections(),
                           depth=dict(map=frame, frame_id=stamp, control_ms=stamp),
                           odom=dict(vx=0., vy=0., wz=0., received_ms=stamp),
                           config=config, state=state, dt=.1)
@@ -1815,7 +1798,7 @@ def test_legacy_command_only_active_observation_uses_camera_geometry_without_ext
 
     def tick(stamp):
         depth = {"map": frame, "ground": frame.astype(bool), "frame_id": stamp}
-        return paired_step(P.step, detections={"objects": []}, depth=depth, odom=None,
+        return P.step(detections={"objects": []}, depth=depth, odom=None,
                       config=cfg, state=state, dt=.1)
 
     assert tick(1000).values == [0.] * 6
@@ -1915,7 +1898,7 @@ def test_a_coasted_position_cannot_be_called_an_arrival():
 
     # The target goes out of view. The track survives on its prediction, which
     # still says "right in front of us".
-    decision = paired_step(P.step, detections={"objects": []}, depth=depth, odom=None,
+    decision = P.step(detections={"objects": []}, depth=depth, odom=None,
                       config=config, state=state, dt=0.1)
     assert decision.status != P.ARRIVED
     assert not state.arrived
@@ -1923,7 +1906,7 @@ def test_a_coasted_position_cannot_be_called_an_arrival():
 
     # It comes back, and now the claim is supported.
     for _ in range(config.confirm_hits + 1):
-        decision = paired_step(P.step, detections=_detections(_obj(x=0.0)), depth=depth,
+        decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
                           odom=None, config=config, state=state, dt=0.1)
     assert decision.status == P.ARRIVED
 
@@ -1938,7 +1921,7 @@ def test_legacy_a_corridor_that_stays_blocked_fails_saying_so():
     state = seed(_state(), _detections(_obj(x=0.0)), depth, config)
 
     for _ in range(20):
-        decision = paired_step(P.step, detections=_detections(_obj(x=0.0)), depth=depth,
+        decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
                           odom=None, config=config, state=state, dt=0.1)
         if decision.status == P.FAILED:
             break
@@ -1956,7 +1939,7 @@ def test_legacy_a_corridor_that_clears_resets_the_blocked_clock():
 
     for _ in range(30):
         depth = blocked if _ % 10 < 8 else clear
-        decision = paired_step(P.step, detections=_detections(_obj(x=0.0)), depth=depth,
+        decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
                           odom=None, config=config, state=state, dt=0.1)
         assert decision.status != P.FAILED
 
@@ -1974,7 +1957,7 @@ def test_legacy_lateral_only_detour_uses_measured_progress_for_the_blockage_cloc
                         (0., -.30, 0., P.AVOIDING, "局部规划"))
     odom = {"vx": 0., "vy": feedback, "wz": 0.}
     for _ in range(3):
-        decision = paired_step(P.step, detections=_detections(), depth=_scene(2.5), odom=odom,
+        decision = P.step(detections=_detections(), depth=_scene(2.5), odom=odom,
                           config=cfg, state=state, dt=.1)
     assert (decision.status == P.FAILED) is fails
 
@@ -2004,7 +1987,7 @@ def test_legacy_local_avoidance_executes_lateral_candidates_with_progress(monkey
         depth = dict(scene, frame_id=stamp, ground=np.ones_like(scene["map"], dtype=bool))
         odom = {"vx": state.commanded[0], "vy": -.08 if moves_sideways else -.039,
                 "wz": 0., "received_ms": stamp}
-        decisions.append(paired_step(P.step, detections=_detections(), depth=depth, odom=odom,
+        decisions.append(P.step(detections=_detections(), depth=depth, odom=odom,
                                 config=cfg, state=state, dt=.2))
     assert decisions[0].values[:2] == [0., -.03]
     if moves_sideways:
@@ -2196,7 +2179,7 @@ def test_a_target_a_few_percent_off_centre_does_not_trigger_a_sidestep():
     assert config.floor_vy > 0, "前提：这台机器人有横移死区"
 
     state = seed(_state(), _detections(_obj(x=0.05)), _depth(), config)
-    decision = paired_step(P.step, detections=_detections(_obj(x=0.05)), depth=_depth(),
+    decision = P.step(detections=_detections(_obj(x=0.05)), depth=_depth(),
                       odom=None, config=config, state=state, dt=0.1)
 
     assert decision.values[1] == 0.0, "微小的方位差不该换来一次全速横移"
@@ -2217,7 +2200,7 @@ def test_a_target_well_off_to_one_side_still_gets_a_real_sidestep():
     config = _cfg()
     P.adopt_limits(config, dict(_R1_DESC, footprint=_R1_FOOTPRINT))
     state = seed(_state(), _detections(_obj(x=0.65)), _depth(), config)
-    decision = paired_step(P.step, detections=_detections(_obj(x=0.65)), depth=_depth(),
+    decision = P.step(detections=_detections(_obj(x=0.65)), depth=_depth(),
                       odom=None, config=config, state=state, dt=0.1)
     assert abs(decision.values[1]) >= config.floor_vy
 
@@ -2231,7 +2214,7 @@ def test_where_the_sidestep_starts_on_r1_is_pinned_rather_than_incidental():
     strafing = []
     for bearing in [b / 100 for b in range(0, 71, 5)]:
         state = seed(_state(), _detections(_obj(x=bearing)), _depth(), config)
-        values = paired_step(P.step, detections=_detections(_obj(x=bearing)), depth=_depth(),
+        values = P.step(detections=_detections(_obj(x=bearing)), depth=_depth(),
                         odom=None, config=config, state=state, dt=0.1).values
         strafing.append(values is not None and abs(values[1]) > 0)
     first = next((i for i, on in enumerate(strafing) if on), None)
@@ -2466,22 +2449,6 @@ def test_search_speed_does_not_use_the_target_bearing_gain(gain):
     assert decision.status == P.SEARCHING
     assert decision.k_yaw_effective is None
     assert decision.values[5] == pytest.approx(-0.3)
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_follow_leads_a_target_moving_toward_the_edge(side):
-    config = _cfg(vx_max=.5, wz_max=1., use_lateral=False, vy_max=0.)
-    sim = Sim(range_m=2.5, config=config)
-    state = _state()
-    sim.run(state, 6)
-    sim.velocity[:] = (.20, -side * 1.3)
-
-    peak_bearing = 0.
-    for _ in range(30):
-        decision = sim.run(state, 1)
-        peak_bearing = max(peak_bearing, abs(sim.relative()[1] / config.half_fov_rad))
-        assert decision.values[0] > 0.
-    assert peak_bearing < .48
 
 
 def test_obstacle_gap_turns_keep_their_nominal_gain_and_do_not_claim_tracking_gain(monkeypatch):
@@ -2810,7 +2777,7 @@ def test_shared_search_prefers_the_observed_open_side_if_forward_is_blocked(monk
     state = _state(last_seen_side=1.)
     monkeypatch.setattr(P, "_clearance", lambda _d, _c, lateral_offset_m=0.: (
         1.80 if lateral_offset_m < 0. else 1.39 if lateral_offset_m > 0. else 1.37, .51))
-    decision = paired_step(P.step, detections=_detections(), depth=_depth(map_=_solid_depth(1.37)),
+    decision = P.step(detections=_detections(), depth=_depth(map_=_solid_depth(1.37)),
                       odom=None, config=config, state=state, dt=.1)
     assert decision.status == P.SEARCHING
     assert decision.values[:5] == [0.] * 5 and decision.values[5] > 0.
@@ -2848,9 +2815,9 @@ def test_legacy_shared_avoidance_turns_and_settles_before_driving_straight(monke
     previous = [0.] * 6
     last_turn = None
     for stamp in range(1000, 9000, 100):
-        depth = dict(map=frame, frame_id=stamp, source_stamp_ns=stamp, ground=frame.astype(bool))
+        depth = dict(map=frame, frame_id=stamp, source_frame_id=stamp, ground=frame.astype(bool))
         feedback = dict(vx=previous[0], vy=0., wz=previous[5], received_ms=stamp)
-        decision = paired_step(P.step, detections=_detections(), depth=depth, odom=feedback,
+        decision = P.step(detections=_detections(), depth=depth, odom=feedback,
                           config=config, state=state, dt=.1)
         assert decision.values is not None
         previous = decision.values
@@ -2939,7 +2906,7 @@ def test_legacy_shared_avoidance_closed_loop_survives_gaps_and_reports_blocked_s
     seen = []
     recovery_turns = []
     for stamp in range(1000, 30000, 100):
-        depth = dict(map=frame, frame_id=stamp, source_stamp_ns=stamp, ground=frame.astype(bool))
+        depth = dict(map=frame, frame_id=stamp, source_frame_id=stamp, ground=frame.astype(bool))
         feedback = dict(vx=previous[0], vy=0., wz=previous[5], received_ms=stamp)
         if (straight_started is not None and gap is None and robot[0] >= .35
                 and (recovery_changes_scene or fault in ("depth_gap", "odom_gap"))):
@@ -2950,7 +2917,7 @@ def test_legacy_shared_avoidance_closed_loop_survives_gaps_and_reports_blocked_s
                 depth = None
             if fault != "depth_gap":
                 feedback = None
-        decision = paired_step(P.step, detections=_detections(), depth=depth, odom=feedback,
+        decision = P.step(detections=_detections(), depth=depth, odom=feedback,
                           config=config, state=state, dt=.1)
         seen.append(decision.reason)
         values = decision.values or [0.] * 6
@@ -3045,8 +3012,8 @@ def test_legacy_small_heading_can_align_a_narrow_opening_before_the_shared_strai
     previous = [0.] * 6
     last_turn = None
     for stamp in range(1000, 4000, 100):
-        decision = paired_step(P.step, detections=_detections(),
-                          depth=dict(map=frame, frame_id=stamp, source_stamp_ns=stamp, ground=frame.astype(bool)),
+        decision = P.step(detections=_detections(),
+                          depth=dict(map=frame, frame_id=stamp, source_frame_id=stamp, ground=frame.astype(bool)),
                           odom=dict(vx=previous[0], vy=0., wz=previous[5], received_ms=stamp),
                           config=config, state=state, dt=.1)
         previous = decision.values
@@ -3108,8 +3075,8 @@ def test_legacy_obstacle_route_supplies_a_turn_and_straight_waypoint_without_lat
         odom = dict(vx=last[0], vy=0., wz=last[5], received_ms=stamp)
         if camera_fallback:
             odom.update(source_sample_id=stamp, velocity_history=((stamp, stamp, (last[0], 0., last[5])),))
-        return paired_step(P.step, detections=_detections(),
-                      depth=dict(map=frame, frame_id=frame_id or stamp, source_stamp_ns=frame_id or stamp,
+        return P.step(detections=_detections(),
+                      depth=dict(map=frame, frame_id=frame_id or stamp, source_frame_id=frame_id or stamp,
                                  ground=frame.astype(bool)),
                       odom=odom,
                       config=config, state=state, dt=.1)
@@ -3235,7 +3202,7 @@ def test_post_turn_drive_checks_obstacles_without_requiring_coverage(monkeypatch
     config = _cfg(local_planning=True, local_geometry=geometry, half_width_m=.20)
     state = _state(motion_source="measured")
     scan = state.active_scan
-    view = dict(frame_id=1200, source_stamp_ns=1200, map=np.ones((4, 4)),
+    view = dict(frame_id=1200, source_frame_id=1200, map=np.ones((4, 4)),
                 ground=np.ones((4, 4), dtype=bool))
     scan.receipt_only, scan.current_frame, scan.side_frame = True, 1200, 1200
     scan.source_frame = 1200
@@ -3358,7 +3325,7 @@ def test_legacy_shortened_obstacle_braking_room_replans_from_the_current_depth(s
     frame = np.ones((4, 4))
 
     def update(stamp, source, vx):
-        obs = dict(map=frame, ground=frame.astype(bool), frame_id=stamp, source_stamp_ns=source)
+        obs = dict(map=frame, ground=frame.astype(bool), frame_id=stamp, source_frame_id=source)
         odom = dict(vx=vx, vy=0., wz=0., received_ms=stamp)
         scan.update(obs, odom, geometry, receipt_only=True, max_depth_age_ms=800)
         return obs, odom
@@ -3429,7 +3396,7 @@ def test_legacy_blocked_route_replans_once_from_current_heading(monkeypatch, ide
         obs = dict(map=frame, ground=frame.astype(bool), frame_id=stamp, control_ms=stamp)
         if (identity != "missing" and not (identity == "missing_midway" and stamp == 1100)
                 and not (identity == "missing_initial" and stamp == 1000)):
-            obs["source_stamp_ns"] = 900 if identity == "repeated" and stamp <= 1200 else stamp - 100
+            obs["source_frame_id"] = 900 if identity == "repeated" and stamp <= 1200 else stamp - 100
         odom = dict(vx=0., vy=0., wz=yaw, received_ms=stamp)
         scan.update(obs, odom, geometry, receipt_only=True)
         return obs, odom
@@ -3451,7 +3418,7 @@ def test_legacy_blocked_route_replans_once_from_current_heading(monkeypatch, ide
     assert avoid(obs, None)[:3] == (0., 0., 0.)
     assert scan.ready
     if identity == "mismatched":
-        obs = dict(obs, source_stamp_ns=99999)
+        obs = dict(obs, source_frame_id=99999)
     assert avoid(obs, odom)[:3] == (0., 0., 0.)
     if identity == "mismatched":
         assert scan.phase == "brake_for_replan"
@@ -3866,7 +3833,7 @@ def test_legacy_partial_outcome_requires_measured_progress_toward_the_original_t
     frame = np.ones((8, 8))
 
     def tick(stamp, vx):
-        return paired_step(P.step, detections=_detections(),
+        return P.step(detections=_detections(),
                       depth=dict(map=frame, ground=frame.astype(bool), frame_id=stamp),
                       odom=dict(vx=vx, vy=0., wz=0., received_ms=stamp),
                       config=config, state=state, dt=.1)
@@ -4043,7 +4010,7 @@ def test_ordinary_local_strafe_keeps_its_checked_heading(monkeypatch, yaw_feedba
     hit = np.isclose(local_path.FORWARD, .35) & np.isclose(local_path.RIGHT, .35)
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~hit, hit))
     frame = np.ones((8, 8))
-    decision = paired_step(P.step, detections=_detections(),
+    decision = P.step(detections=_detections(),
                       depth=dict(map=frame, ground=frame.astype(bool), frame_id=1000),
                       odom=dict(vx=0., vy=0., wz=yaw_feedback, received_ms=1000),
                       config=cfg, state=state, dt=.1)
@@ -4136,7 +4103,7 @@ def test_legacy_checked_straight_approach_keeps_tracking_a_moving_target(monkeyp
 
     def tick(stamp):
         depth = dict(_depth(map_=frame), ground=np.ones_like(frame, dtype=bool), frame_id=stamp)
-        return paired_step(P.step, detections=_detections(), depth=depth, odom=odom, config=cfg, state=state, dt=.1)
+        return P.step(detections=_detections(), depth=depth, odom=odom, config=cfg, state=state, dt=.1)
 
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (1.31, .99))
     assert tick(1000).values[0] > 0.
@@ -4165,7 +4132,7 @@ def test_legacy_scan_replan_updates_goal_only_with_a_fresh_range_from_the_origin
 
     def tick(stamp):
         frame = np.ones((4, 4))
-        return paired_step(P.step, detections=_detections(),
+        return P.step(detections=_detections(),
                       depth=dict(map=frame, frame_id=stamp, ground=frame.astype(bool)),
                       odom=dict(vx=0., vy=0., wz=0., received_ms=stamp),
                       config=config, state=state, dt=.1)
@@ -4212,7 +4179,7 @@ def test_legacy_local_detour_keeps_original_target_through_retarget_and_occlusio
     stamp = iter(range(1000, 3000, 100))
 
     def tick():
-        return paired_step(P.step, detections={"objects": []}, depth=dict(_scene(2.), frame_id=next(stamp)), odom=odom,
+        return P.step(detections={"objects": []}, depth=dict(_scene(2.), frame_id=next(stamp)), odom=odom,
                       config=cfg, state=state, dt=.1)
 
     assert tick().values[0] == .1
@@ -4251,7 +4218,7 @@ def test_legacy_remembered_goal_motion_checks_sweep_and_prediction_budget(
     frame = np.ones((4, 4))
     depth = dict(map=frame, ground=frame.astype(bool), frame_id=1000)
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (2.5, .1))
-    decision = P.step(target_observation=None, detections=None, depth=depth, odom=None, config=config, state=state, dt=.1)
+    decision = P.step(detections=None, depth=depth, odom=None, config=config, state=state, dt=.1)
 
     if blocked or predicted >= 3.:
         assert not any(decision.values)
@@ -4274,7 +4241,7 @@ def test_legacy_remembered_side_goal_aligns_without_search_and_waits_for_a_live_
     frame = np.ones((8, 8))
     yaw = 0.
     for stamp in range(1000, 7000, 100):
-        decision = P.step(target_observation=None, detections=None, depth=dict(map=frame, ground=frame.astype(bool), frame_id=stamp),
+        decision = P.step(detections=None, depth=dict(map=frame, ground=frame.astype(bool), frame_id=stamp),
                           odom=dict(vx=0., vy=0., wz=yaw, received_ms=stamp),
                           config=cfg, state=state, dt=.1)
         assert decision.values[:2] == [0., 0.] and not state.arrived
@@ -4312,12 +4279,12 @@ def test_command_only_scan_keeps_fresh_depth_when_detections_lapse(monkeypatch):
     scan.observe_single(depth(1000), geometry, 800, 1000)
     assert scan.begin((1., -1.))
     for stamp in range(1100, 2000, 100):
-        decision = paired_step(P.step, detections=_detections(), depth=depth(stamp), odom=None,
+        decision = P.step(detections=_detections(), depth=depth(stamp), odom=None,
                           config=config, state=state, dt=.1)
         if decision.values[5]:
             break
     assert scan.issued_yaw
-    decision = P.step(target_observation=None, detections=None, depth=depth(stamp + 100), odom=None,
+    decision = P.step(detections=None, depth=depth(stamp + 100), odom=None,
                       config=config, state=state, dt=.1)
     assert scan.current_frame == stamp + 100
     assert scan.active
@@ -4341,7 +4308,7 @@ def test_legacy_command_only_straight_segment_can_exceed_the_slowdown_distance(m
     frame = np.ones((4, 4))
 
     for stamp in range(1000, 18000, 100):
-        decision = P.step(target_observation=None, detections=None,
+        decision = P.step(detections=None,
                           depth=dict(map=frame, frame_id=stamp, ground=frame.astype(bool)),
                           odom=None, config=config, state=state, dt=.1)
         assert "推算已达上限" not in decision.reason
@@ -4366,7 +4333,7 @@ def test_command_only_stops_before_switching_from_turn_to_translation(monkeypatc
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (2.5, 1.))
 
     def tick(frame):
-        return paired_step(P.step, detections={"objects": []}, depth=dict(_scene(2.5), frame_id=frame),
+        return P.step(detections={"objects": []}, depth=dict(_scene(2.5), frame_id=frame),
                       odom=None, config=cfg, state=state, dt=.1)
 
     assert tick(1000).values == [0.] * 6
@@ -4389,8 +4356,8 @@ def test_lost_motion_feedback_only_brakes_and_reuses_unexpired_depth(monkeypatch
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (2.5, 1.))
 
     def tick(frame, source):
-        depth = dict(_scene(2.5), frame_id=1000, control_ms=frame, source_stamp_ns=source)
-        return paired_step(P.step, detections={"objects": []}, depth=depth,
+        depth = dict(_scene(2.5), frame_id=1000, control_ms=frame, source_frame_id=source)
+        return P.step(detections={"objects": []}, depth=depth,
                       odom=None, config=cfg, state=state, dt=.1)
 
     for frame in range(1000, 1400, 100):
@@ -4410,7 +4377,7 @@ def test_losing_feedback_during_a_turn_waits_for_valid_feedback(monkeypatch):
     state.active_scan.attempted = state.active_scan.issued_yaw = True
 
     def tick(frame):
-        return paired_step(P.step, detections={"objects": []}, depth=dict(_scene(2.5), frame_id=frame),
+        return P.step(detections={"objects": []}, depth=dict(_scene(2.5), frame_id=frame),
                       odom=None, config=cfg, state=state, dt=.1)
 
     for frame in range(1000, 1800, 100):
@@ -4441,9 +4408,9 @@ def test_legacy_interrupted_observation_replans_while_the_target_corridor_is_blo
     frame = np.ones((8, 8))
 
     def tick(now, received, wz=0., *, source=None, odom_received=None):
-        return paired_step(P.step, detections=_detections(),
+        return P.step(detections=_detections(),
                       depth=dict(map=frame, ground=frame.astype(bool), frame_id=received,
-                                 source_stamp_ns=received if source is None else source, control_ms=now),
+                                 source_frame_id=received if source is None else source, control_ms=now),
                       odom=dict(vx=0., vy=0., wz=wz,
                                 received_ms=now if odom_received is None else odom_received),
                       config=cfg, state=state, dt=.1)
@@ -4476,8 +4443,8 @@ def test_command_only_cannot_reuse_a_frozen_depth_frame(monkeypatch):
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (2.5, 1.))
 
     def tick(received, source):
-        depth = dict(_scene(2.5), frame_id=received, control_ms=received, source_stamp_ns=source)
-        return paired_step(P.step, detections={"objects": []}, depth=depth, odom=None,
+        depth = dict(_scene(2.5), frame_id=received, control_ms=received, source_frame_id=source)
+        return P.step(detections={"objects": []}, depth=depth, odom=None,
                       config=cfg, state=state, dt=.1)
 
     assert tick(1000, 100).values[0] > 0.
@@ -4508,7 +4475,7 @@ def test_legacy_visible_foreground_triggers_detour_before_slowdown_then_survives
     def tick(stamp, distance, x, frame="room"):
         pose = PlanarPose(stamp, (frame,), x, 0., 0.)
         odom = dict(vx=0., vy=0., wz=0., received_ms=stamp, obstacle_pose=pose)
-        obs = dict(map=image, ground=image.astype(bool), frame_id=stamp, source_stamp_ns=stamp,
+        obs = dict(map=image, ground=image.astype(bool), frame_id=stamp, source_frame_id=stamp,
                    ahead=distance, obstacle_capture_pose=pose)
         scan.update(obs, odom, geom, receipt_only=True)
         return P._avoid(.3, 0., 0., obs, cfg, P.APPROACHING, "target", state,
@@ -4536,8 +4503,7 @@ def test_cold_approach_can_use_current_depth_without_ground():
     assert decision[:3] == (.3, 0., 0.)
 
 
-@pytest.mark.parametrize("speed_only", [False, True])
-def test_dynamic_head_facing_sideways_does_not_authorize_forward_navigation(speed_only):
+def test_dynamic_head_facing_sideways_does_not_authorize_forward_navigation():
     from plugins.navi import local_path
     from plugins.navi.camera import HorizontalIntrinsics
     from plugins.navi.odom import PlanarPose
@@ -4548,17 +4514,11 @@ def test_dynamic_head_facing_sideways_does_not_authorize_forward_navigation(spee
     lateral = geo.base_from_optical.copy()
     lateral[:2] = np.array([[0., -1.], [1., 0.]]) @ lateral[:2]
     depth = dict(map=np.full((48,64), 3.), ground=np.ones((48,64), dtype=bool),
-                 frame_id=1200, source_stamp_ns=1200, body_mount_required=True,
+                 frame_id=1200, source_frame_id=1200, body_mount_required=True,
                  body_from_optical=lateral, obstacle_capture_pose=pose)
     feedback = dict(vx=0., vy=0., wz=0., received_ms=1200, obstacle_pose=pose)
-    if speed_only:
-        cfg.local_controller = "dwa"
-        depth["capture_ms"] = depth["frame_id"]
-        del feedback["obstacle_pose"], depth["obstacle_capture_pose"]
-    state = _state()
-    result = paired_step(P.step, detections=_detections(_obj()), depth=depth, odom=feedback,
-                    state=state, config=cfg, dt=.1)
-    assert state.use_body_mount
+    result = P.step(detections=_detections(_obj()), depth=depth, odom=feedback,
+                    state=_state(), config=cfg, dt=.1)
     assert result.values == [0.] * 6 and "朝向" in result.reason
 
 
@@ -4579,11 +4539,11 @@ def test_dynamic_mount_without_matching_pose_uses_camera_frame(monkeypatch, alig
         state.use_body_mount = True
         state.active_scan.phase = "turn"
         state.commanded = (.2, 0., 0.)
-        stop = paired_step(P.step, detections=_detections(_obj()), depth=depth, odom=motion,
+        stop = P.step(detections=_detections(_obj()), depth=depth, odom=motion,
                       state=state, config=cfg, dt=.1)
         assert stop.values == [0.] * 6 and not state.active_scan.active
     for _ in range(8):
-        result = paired_step(P.step, detections=_detections(_obj()), depth=depth, odom=motion,
+        result = P.step(detections=_detections(_obj()), depth=depth, odom=motion,
                         state=state, config=cfg, dt=.1)
     assert result.values is not None and result.values[0] > 0., result.reason
     assert seen[0] is geometry
@@ -4603,7 +4563,7 @@ def test_foreground_in_bottom_of_depth_image_is_remembered_before_it_disappears(
     img[-4:, 28:36] = 1.4
     ground = np.zeros_like(img, dtype=bool)
     ground[-5:, :24] = True
-    depth = dict(map=img, ground=ground, frame_id=1100, source_stamp_ns=1100, obstacle_capture_pose=pose)
+    depth = dict(map=img, ground=ground, frame_id=1100, source_frame_id=1100, obstacle_capture_pose=pose)
     feedback = dict(obstacle_pose=pose, received_ms=1100, vx=0., vy=0., wz=0.)
     scan.update(depth, feedback, geom, receipt_only=True)
     # Isolate the real control path after a confirmed full-frame projected hit.
@@ -4618,7 +4578,7 @@ def test_foreground_in_bottom_of_depth_image_is_remembered_before_it_disappears(
     assert decision[3] == P.AVOIDING and not scan.obstacles.cells
     for stamp in (1110, 1120):
         pose = PlanarPose(stamp, pose.frame, 0., 0., 0.)
-        depth.update(frame_id=stamp, source_stamp_ns=stamp, obstacle_capture_pose=pose)
+        depth.update(frame_id=stamp, source_frame_id=stamp, obstacle_capture_pose=pose)
         feedback.update(obstacle_pose=pose, received_ms=stamp)
         scan.update(depth, feedback, geom, receipt_only=True)
         decision = P._avoid(.3, 0., 0., depth, cfg, P.APPROACHING, "", state,
@@ -4778,7 +4738,7 @@ def test_legacy_local_plan_dispatches_a_checked_turn_on_the_first_tick_while_app
     odom = dict(vx=.12, vy=0., wz=0., received_ms=1000, source_sample_id=1000,
                 velocity_history=((1000, 1000, (.12, 0., 0.)),))
 
-    decision = P.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
+    decision = P.step(detections=None, depth=depth, odom=odom, config=config,
                       state=state, dt=.1, control_period_s=.1)
 
     assert state.active_scan.route_segment and state.active_scan.phase == "turn"
@@ -4945,7 +4905,7 @@ def test_legacy_reobserved_original_target_rechecks_direct_corridor_after_exhaus
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~table, table))
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (1.2, 1.))
     frame = np.ones((8, 8))
-    decision = paired_step(P.step, detections=_detections(), depth=dict(map=frame, ground=frame.astype(bool),
+    decision = P.step(detections=_detections(), depth=dict(map=frame, ground=frame.astype(bool),
                     frame_id=1000), odom=dict(vx=0., vy=0., wz=0., received_ms=1000),
                     config=config, state=state, dt=.1)
     assert decision.values[0] > 0.
@@ -4980,7 +4940,7 @@ def test_legacy_moved_original_target_updates_goal_during_active_detour(monkeypa
     if direct_blocked:
         monkeypatch.setattr(P, "_target_corridor_clear", lambda *args: False)
     frame = np.full((8, 8), 3.5)
-    decision = paired_step(P.step, detections=_detections(), depth=dict(map=frame, frame_id=1000),
+    decision = P.step(detections=_detections(), depth=dict(map=frame, frame_id=1000),
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000),
                       config=config, state=state, dt=.1)
 
@@ -5006,7 +4966,7 @@ def test_legacy_lost_detour_target_checks_motion_towards_remembered_goal(monkeyp
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~occupancy, occupancy))
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (.8, 1.))
     frame = np.ones((8, 8))
-    decision = P.step(target_observation=None, detections=None, depth=dict(map=frame, ground=frame.astype(bool), frame_id=1000),
+    decision = P.step(detections=None, depth=dict(map=frame, ground=frame.astype(bool), frame_id=1000),
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000),
                       config=config, state=state, dt=.1)
     if blocked:
@@ -5146,7 +5106,7 @@ def test_legacy_new_view_rechecks_the_target_corridor_before_continuing_an_obser
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~occupancy, occupancy))
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (1. if blocked else 2.5, 1.))
     frame = np.ones((8, 8))
-    decision = paired_step(P.step, detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
+    decision = P.step(detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000),
                       config=config, state=state, dt=.1)
     assert (decision.values[0] > 0.) == (not blocked)
@@ -5175,7 +5135,7 @@ def test_target_search_uses_a_directional_sweep_for_retained_obstacles(monkeypat
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~empty, empty))
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (None, .9))
     frame = np.ones((8, 8))
-    decision = paired_step(P.step, detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
+    decision = P.step(detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000), state=state, config=config, dt=.1)
     assert (decision.status == P.SEARCHING and abs(decision.values[5]) > 0) == expect_search
     assert decision.values[0] == 0.
@@ -5197,7 +5157,7 @@ def test_stationary_search_checks_the_requested_arc_inside_the_turn_circle(monke
     empty = np.zeros_like(hits)
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~empty, empty))
     frame = np.ones((8, 8))
-    decision = paired_step(P.step, detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
+    decision = P.step(detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000), state=state, config=config, dt=.1)
     assert bool(decision.values[5]) == can_turn
     if can_turn:
@@ -5243,7 +5203,7 @@ def test_legacy_view_received_during_interrupted_observation_is_remembered_witho
     empty = np.zeros(P.local_path.SHAPE, dtype=bool)
     monkeypatch.setattr(active_scan, "observe", lambda *args: (~empty, empty))
     frame = np.ones((8, 8))
-    paired_step(P.step, detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
+    P.step(detections=_detections(), depth=dict(map=frame, frame_id=1000, control_ms=1000),
            odom=dict(vx=0., vy=0., wz=0., received_ms=1000), state=state, config=config, dt=.1)
     assert scan.phase == "turn"
     scan.interrupt()
@@ -5290,37 +5250,14 @@ def test_person_arrival_uses_box_measurement_at_configured_standoff(person_range
     frame = np.full((60, 80), person_range, dtype=np.float32)
     frame[22:31, 36:44] = .599
 
-    decision = paired_step(P.step, detections=_detections(person), depth=dict(map=frame, frame_id=100),
+    decision = P.step(detections=_detections(person), depth=dict(map=frame, frame_id=100),
+                      odom=None, config=config, state=state, dt=.1)
+    assert decision.status != P.ARRIVED and not any(decision.values or ())
+    decision = P.step(detections=_detections(person), depth=dict(map=frame, frame_id=200),
                       odom=None, config=config, state=state, dt=.1)
     assert (decision.status == P.ARRIVED) == arrived
-    if arrived:
-        assert not any(decision.values)
+    assert not any(decision.values)
     assert decision.distance_m == pytest.approx(person_range, abs=.002)
-
-
-@pytest.mark.parametrize("range_m, frame_id, arrived", [
-    (.63, 200, True), (.63, 100, False), (.25, 200, False),
-])
-def test_person_arrival_requires_a_new_paired_person_range(range_m, frame_id, arrived):
-    from plugins.navi.camera import HorizontalIntrinsics
-
-    config = _cfg(stop_distance_m=.60, stop_tolerance_m=.05,
-                  depth_intrinsics=HorizontalIntrinsics(80, 65., 39.5))
-    state = P.State(target="person")
-    person = _obj("person", bbox=(.2, .1, .8, .9))
-    for index, stamp in enumerate((80, 90, 100)):
-        paired_step(P.step, detections=dict(_detections(person), timestamp=index + 1),
-               depth=dict(map=np.full((60, 80), .67), frame_id=stamp),
-               odom=None, config=config, state=state, dt=.1)
-
-    payload = _detections(person) if arrived else _detections()
-    decision = paired_step(P.step, detections=dict(payload, timestamp=4),
-                      depth=dict(map=np.full((60, 80), range_m), frame_id=frame_id),
-                      odom=None, config=config, state=state, dt=.1)
-    assert state.tracker.track.observed is arrived
-    assert (decision.status == P.ARRIVED) is arrived
-    if arrived:
-        assert decision.distance_m == pytest.approx(.63 * math.hypot(1., .5 / 65))
 
 
 def test_legacy_wheeled_box_corner_prefers_longer_checked_escape_to_the_open_side(monkeypatch):
@@ -5540,24 +5477,6 @@ def test_acceleration_lag_is_not_a_stop_reason(accelerates):
         assert decision.values == [0.] * 6
 
 
-@pytest.mark.parametrize("starts", [False, True])
-def test_declared_startup_delay_has_one_finite_progress_allowance(starts):
-    cfg = _cfg(local_controller="dwa", stuck_window_s=.2, idle_timeout_s=.4, startup_delay_s=.6)
-    scene = _depth(map_=_solid_depth(5.))
-    state = seed(_state(), _detections(_obj()), scene, cfg)
-    for i in range(16):
-        stamp = 1000 + 100 * i
-        vx = .25 if starts and i >= 6 else 0.
-        odom = dict(vx=vx, vy=0., wz=0., received_ms=stamp, source_sample_id=stamp)
-        decision = _step(_detections(_obj()), scene, odom, cfg, state)
-        if decision.status == P.FAILED:
-            break
-    if starts:
-        assert decision.status == P.APPROACHING
-    else:
-        assert decision.status == P.FAILED and .9 <= (i + 1) * .1 <= 1.2
-
-
 @pytest.mark.parametrize("feedback", ["outward", "stationary", "duplicate", "regressing", "oscillating", "camera_turn"])
 def test_detour_progress_requires_net_measured_body_displacement(monkeypatch, feedback):
     from plugins.navi.local_path import Detour
@@ -5607,20 +5526,18 @@ def test_turning_in_place_cannot_reset_progress_forever(monkeypatch):
     stamp = 0
     heading = 0.
 
-    def turn(_detections, depth, *args, **kwargs):
+    def turn(*args, **kwargs):
         scan.pose = (0., 0., heading)
         scan.poses.append((stamp, scan.pose, -.3))
-        scan.source_frame, scan.view_source_key = depth["source_stamp_ns"], depth["source_key"]
-        scan.side_frame = scan.current_frame = stamp
+        scan.source_frame = scan.side_frame = scan.current_frame = stamp
         scan.views.append((stamp, scan.pose, grid, ~grid))
         return P.Decision(P._twist(0., 0., -.3), P.AVOIDING, "evaluate view")
 
     monkeypatch.setattr(P, "_decide", turn)
     for i, heading in enumerate((0., 0., ANGLE, ANGLE, 2*ANGLE, ANGLE, 0., ANGLE, 2*ANGLE)):
         stamp = 1000 + 100*i
-        depth = dict(capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp * 1_000_000 + 125_000,
-                     source_key=(1, "jpeg", "/camera", "front"))
-        decision = P.step(target_observation=None, detections=None, depth=depth, odom=None, state=state, config=cfg, dt=.1)
+        depth = dict(capture_ms=stamp, control_ms=stamp)
+        decision = P.step(detections=None, depth=depth, odom=None, state=state, config=cfg, dt=.1)
         if i in (2, 4):
             assert state.idle_for_s == 0., "a newly evaluated heading earns one credit"
         if i == 3:
@@ -5672,11 +5589,11 @@ def _measured_target_search(*, feedback="turning", speed=.35, local_planning=Tru
             odom = None
         depth = dict(map=np.full((120, 160), 5., dtype=np.float32),
                      ground=np.ones((120, 160), dtype=bool), frame_id=stamp,
-                     source_stamp_ns=stamp, capture_ms=stamp, control_ms=stamp,
+                     source_frame_id=stamp, capture_ms=stamp, control_ms=stamp,
                      bands=dict(left=5., center=5., right=5.))
         objects = [_obj()] if seen_after is not None and index * .1 >= seen_after else []
         detections = dict(timestamp=stamp / 1000., count=len(objects), objects=objects)
-        result = paired_step(P.step, detections=detections, depth=depth, odom=odom,
+        result = P.step(detections=detections, depth=depth, odom=odom,
                         config=cfg, state=state, dt=.1)
         yield index * .1, result, state
         if result.status == P.FAILED:
@@ -5803,22 +5720,19 @@ def test_recovery_view_can_be_projected_after_its_measured_heading(monkeypatch):
     grid = np.ones((2, 2), dtype=bool)
     stamp = 0
 
-    def turn(_detections, depth, *args, **kwargs):
+    def turn(*args, **kwargs):
         scan.pose = (0., 0., 0. if stamp == 1000 else ANGLE)
         pose_ms = min(stamp, 1100)
         if not scan.poses or scan.poses[-1][0] < pose_ms:
             scan.poses.append((pose_ms, scan.pose, 0.))
-        scan.source_frame, scan.view_source_key = depth["source_stamp_ns"], depth["source_key"]
-        scan.current_frame = stamp
+        scan.source_frame = scan.current_frame = stamp
         scan.views.append((stamp, scan.pose, grid, ~grid))
         scan.side_frame = stamp if stamp >= 1150 else 0
         return P.Decision(P._twist(0., 0., -.3), P.AVOIDING, "observe")
 
     monkeypatch.setattr(P, "_decide", turn)
     for stamp in (1000, 1100, 1150, 1200):
-        depth = dict(capture_ms=stamp, control_ms=stamp, source_stamp_ns=stamp * 1_000_000 + 125_000,
-                     source_key=(1, "jpeg", "/camera", "front"))
-        P.step(target_observation=None, detections=None, depth=depth,
+        P.step(detections=None, depth=dict(control_ms=stamp, capture_ms=stamp),
                odom=None, state=state, config=cfg, dt=.05)
         if stamp == 1150:
             assert state.idle_for_s == 0.
@@ -5838,7 +5752,7 @@ def test_reverse_travel_during_a_hold_cancels_subcell_progress(monkeypatch):
     monkeypatch.setattr(P, "_decide", pulse)
     for i in range(6):
         pose = PlanarPose(1000 + i * 100, ("body",), .03 * (i % 2), 0., 0.)
-        decision = P.step(target_observation=None, detections=None, depth=None, odom={"motion_pose": pose},
+        decision = P.step(detections=None, depth=None, odom={"motion_pose": pose},
                           state=state, config=cfg, dt=.1)
     assert decision.status == P.FAILED
 
@@ -5864,8 +5778,8 @@ def test_unregistered_scan_restart_cannot_relabel_the_same_view(monkeypatch):
 
     monkeypatch.setattr(P, "_decide", observe)
     for stamp, heading in zip(range(1000, 1600, 100), (0., ANGLE, ANGLE, 0., ANGLE, ANGLE)):
-        depth = dict(capture_ms=stamp, source_stamp_ns=stamp, control_ms=stamp)
-        decision = P.step(target_observation=None, detections=None, depth=depth, odom=None, config=cfg, state=state, dt=.1)
+        depth = dict(capture_ms=stamp, source_frame_id=stamp, control_ms=stamp)
+        decision = P.step(detections=None, depth=depth, odom=None, config=cfg, state=state, dt=.1)
     assert decision.status == P.FAILED
 
 
@@ -6239,12 +6153,12 @@ def test_native_return_to_observed_target_on_a_previously_traversed_strip(monkey
         if return_motion == "replacement" and index == 16:
             # Lose the old track and genuinely confirm another chair. Its
             # measurements cannot extend the original target's return credit.
-            state.tracker.step(target_observation=None, detections=None, depth=None, target=state.target, config=cfg,
+            state.tracker.step(detections=None, depth=None, target=state.target, config=cfg,
                                ego=(0., 0., 0.), dt=cfg.max_coast_s + .01)
             scene.target[0] -= .125
             for _ in range(cfg.confirm_hits):
                 objects, depth = scene.observe()
-                paired_step(state.tracker.step, detections=objects, depth=depth, target=state.target, config=cfg,
+                state.tracker.step(detections=objects, depth=depth, target=state.target, config=cfg,
                                    ego=(0., 0., 0.), dt=.1)
             expected_track = state.tracker.track
             assert expected_track is not original and expected_track.generation == 2
@@ -6327,7 +6241,7 @@ def test_revisited_motion_needs_body_and_observed_target_closure(evidence):
         stamp += 100
         scene.pose[1] = left
         objects, depth = scene.observe()
-        paired_step(state.tracker.step, detections=objects, depth=depth, target=state.target, config=cfg,
+        state.tracker.step(detections=objects, depth=depth, target=state.target, config=cfg,
                            ego=(0., vy, 0.), dt=.1)
         assert state.tracker.track is original and P.current_target_observed(state)
         pose = PlanarPose(stamp, ("odom",), 0., left, 0.)
@@ -6379,9 +6293,9 @@ def test_checked_dwa_return_can_progress_through_a_previously_visited_corridor(a
         objects, _ = scene.observe()
         pose = PlanarPose(stamp, ("odom",), x, 0., 0.)
         depth = dict(map=np.full((120, 160), scene.relative()[0], dtype=np.float32),
-                     frame_id=stamp, source_stamp_ns=stamp * 10**6, capture_ms=stamp,
+                     frame_id=stamp, source_frame_id=stamp, capture_ms=stamp,
                      control_ms=stamp, obstacle_capture_pose=pose)
-        paired_step(state.tracker.step, detections=objects, depth=depth, target=state.target,
+        state.tracker.step(detections=objects, depth=depth, target=state.target,
                            config=cfg, ego=(vx, 0., 0.), dt=.1)
         assert state.tracker.track is original and P.current_target_observed(state)
         odom = dict(obstacle_pose=pose, vx=vx, vy=0., wz=0.,
@@ -6489,12 +6403,8 @@ def test_pose_only_return_uses_capture_paired_body_measurements(monkeypatch, pai
             _, capture = O.measured_obstacle_pose(payload, {})
         depth.update(frame_id=stamp, capture_ms=capture.stamp_ms, control_ms=receipt, obstacle_capture_pose=capture)
         result = _step(objects, depth, odom, cfg, state)
-        assert state.tracker.track is track and track.generation == 1
-        if pairing == "unregistered-capture" and return_index == 2:
-            assert not P.current_target_observed(state) and track.measured_range_m is None
-        else:
-            assert P.current_target_observed(state)
-            assert track.measured_range_m == pytest.approx(scene.relative()[0], abs=.001)
+        assert state.tracker.track is track and track.generation == 1 and P.current_target_observed(state)
+        assert track.measured_range_m == pytest.approx(scene.relative()[0], abs=.001)
         return result, capture
 
     with monkeypatch.context() as seam:
@@ -6555,7 +6465,7 @@ def test_person_approach_faces_the_last_visible_side_on_a_clear_floor(monkeypatc
                             bearing_rad=side * .28 * config.half_fov_rad)
     monkeypatch.setattr(state.tracker, "step", lambda **kw: track)
     depth = dict(_scene(3.), frame_id=1000, control_ms=1000)
-    decision = paired_step(P.step, detections=_detections(*([_obj("person", side * .28)] if observed else [])), depth=depth,
+    decision = P.step(detections=_detections(*([_obj("person", side * .28)] if observed else [])), depth=depth,
                       odom=dict(vx=0., vy=0., wz=0., received_ms=1000), config=config, state=state, dt=.1)
     if observed:
         assert side * decision.values[5] < 0. and decision.values[:2] == [0., 0.]
@@ -6608,14 +6518,3 @@ def test_visible_goal_with_clear_path_checks_an_alternative_to_blocked_sweep(mon
                       target_distance=2.4, target_bearing=.04, may_scan=True, desired_forward=.3)
     assert calls == [("direct", .3, 2.4, .04, True)]
     assert result[:3] == (checked[:3] if accepted else (0., 0., 0.))
-
-
-@pytest.mark.parametrize("survey_in_driver", [False, True])
-def test_longitudinal_representation_uses_the_most_reliable_source(survey_in_driver):
-    survey = {"half_length": .55, "source": "measured", "half_width": .22}
-    estimate = {"front": .16, "rear": .16, "source": "estimate"}
-    driver, startup = (survey, estimate) if survey_in_driver else (estimate, survey)
-    cfg = _cfg(footprint=startup)
-    P.adopt_limits(cfg, {"footprint": driver})
-    assert cfg.body_extents is None and cfg.body_half_length == .55
-    assert cfg.body_sources["half_length"] == "measured"

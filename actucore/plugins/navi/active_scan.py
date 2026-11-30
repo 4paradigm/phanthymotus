@@ -8,11 +8,11 @@ import math
 
 import numpy as np
 
-from .depth import geometry_ms, has_valid_returns, observation_ms, state_deadline_ms
+from .depth import has_valid_returns, observation_ms
 from .local_path import (FORWARD, FREE, OCCUPIED, RESOLUTION, RIGHT, SHAPE, START, UNKNOWN,
-                         DepthGrid, Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
+                         Geometry, ObstacleSquares, clearance_margin, confirmed_free, frozen_grid, frozen_mask, motion_sweep_hits, observe,
                          occluded_cells, project_observation, visible_prefix)
-from .odom import PlanarPose, VelocityTimeline, capture_pose_at, planar_feedback, trim_velocity_history
+from .odom import PlanarPose, planar_feedback
 
 ANGLE = math.radians(20)
 ANGLE_TOLERANCE = math.radians(2)
@@ -121,47 +121,6 @@ class ObservedObstacles:
     free_center: tuple[int, int] = (0, 0)
     hit_votes: np.ndarray | None = field(default=None, repr=False, compare=False)
 
-    vote_stamps: deque = field(default_factory=lambda: deque(maxlen=max(
-        FREE_TO_OCCUPIED_SAMPLES, OCCUPANCY_MEMORY_SAMPLES)), repr=False)
-    observed_ms: dict = field(default_factory=dict, repr=False)
-
-    keep_blind_near: bool = False
-    blind_near_cells: set = field(default_factory=set, repr=False)
-
-    def _expire(self, pose):
-        now = pose.stamp_ms
-        # Each cell's votes are a consecutive suffix of processed views:
-        # remember_view zeros cells without supporting returns on every view.
-        # The fresh suffix bounds each cell's admissible count, including
-        # cells which have never accumulated enough votes for observed_ms.
-        removed = False
-        while self.vote_stamps and now - self.vote_stamps[0] > MAP_AGE_MS:
-            self.vote_stamps.popleft()
-            removed = True
-        if removed and self.hit_votes is not None:
-            np.minimum(self.hit_votes, len(self.vote_stamps), out=self.hit_votes)
-        # A confirmed face can pass below a body-mounted camera while it
-        # remains beside the chassis. Only confirmed floor covering its square
-        # or leaving the bounded near field retires this local sweep evidence.
-        expired = [cell for cell, stamp in self.observed_ms.items()
-                   if now - stamp > MAP_AGE_MS and not (
-                       cell in self.blind_near_cells
-                       and math.hypot(cell[0]*RESOLUTION - pose.x, cell[1]*RESOLUTION - pose.y)
-                       <= CAMERA_OCCUPANCY_MEMORY_RANGE_M)]
-        if not expired:
-            return
-        self.cells.difference_update(expired)
-        self.blind_near_cells.difference_update(expired)
-        for cell in expired:
-            del self.observed_ms[cell]
-            self.cell_sources.pop(cell, None)
-        if self.free_cells is not None:
-            local = np.asarray(expired) - self.free_center + FREE_MEMORY_RADIUS_CELLS
-            inside = ((local >= 0) & (local < self.free_cells.shape)).all(axis=1)
-            index = tuple(local[inside].T)
-            self.free_cells[index] = np.where(self.free_cells[index] == OCCUPIED, UNKNOWN, self.free_cells[index])
-            self.hit_votes[index] = 0
-
     @property
     def has_cells(self):
         return bool(self.cells) or self.free_cells is not None
@@ -180,23 +139,6 @@ class ObservedObstacles:
     @staticmethod
     def _world_cells(pose, mask):
         return np.rint(ObservedObstacles._world_coordinates(pose, mask)).astype(int).T
-
-    @classmethod
-    def _overlapping_world_cells(cls, pose, mask):
-        """World cells with positive-area overlap with a measured grid square."""
-        x, y = cls._world_coordinates(pose, mask)
-        centers = np.rint(np.column_stack((x, y))).astype(int)
-        c, s = math.cos(pose.yaw), math.sin(pose.yaw)
-        limit = .5 * (1. + abs(c) + abs(s)) - 1e-10
-        touched = []
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                cells = centers + (dx, dy)
-                ex, ey = cells[:, 0] - x, cells[:, 1] - y
-                overlap = ((abs(ex) < limit) & (abs(ey) < limit)
-                           & (abs(c*ex + s*ey) < limit) & (abs(s*ex - c*ey) < limit))
-                touched.append(cells[overlap])
-        return np.concatenate(touched)
 
     def _free_window(self, pose):
         # Keep a fixed world-aligned window, recentering only after a metre
@@ -226,18 +168,16 @@ class ObservedObstacles:
         self.frame = pose.frame
         cells = self._world_cells(pose, occupied)
         self.cells.update(map(tuple, cells))
-        self.observed_ms.update(dict.fromkeys(map(tuple, cells), pose.stamp_ms))
         if self.free_cells is not None:
             window, origin = self._free_window(pose)
             window[tuple((cells - origin).T)] = UNKNOWN
 
     def remember_view(self, pose, free, occupied, *, remember_occupied=None, rolling_range=None,
-                      clear=None, physical_support=False, source_id=None, ambiguous=None):
+                      clear=None, physical_support=False, source_id=None):
         if self.has_cells and self.frame != pose.frame:
             return
-        self._expire(pose)
         if physical_support and source_id is not None:
-            if self.last_vote_source is not None and source_id <= self.last_vote_source:
+            if self.last_vote_source == source_id:
                 return
             self.last_vote_source = source_id
         confirmed = (free if clear is None else clear) & ~occupied
@@ -245,10 +185,7 @@ class ObservedObstacles:
             # A weak measurement can still overlap a cell that projects
             # between grid centers and conflict with adjacent clear evidence.
             conflicting = occupied | (free & ~confirmed)
-            if ambiguous is not None:
-                conflicting = conflicting | ambiguous
-            self.project(pose, observed_free=confirmed, observed_occupied=conflicting,
-                         full_clear=physical_support or ambiguous is not None)
+            self.project(pose, observed_free=confirmed, observed_occupied=conflicting, full_clear=physical_support)
         if self.free_cells is None and not confirmed.any() and remember_occupied is None:
             return
 
@@ -257,11 +194,6 @@ class ObservedObstacles:
         hits = self._world_cells(pose, occupied)
         free_indices = tuple((self._world_cells(pose, confirmed) - origin).T)
         window[free_indices] = np.where(window[free_indices] == OCCUPIED, OCCUPIED, FREE)
-        if ambiguous is not None and ambiguous.any():
-            # A measured unknown supersedes older floor. A subsequent hole
-            # has no measurement that could restore those world cells.
-            disputed = tuple((self._overlapping_world_cells(pose, ambiguous) - origin).T)
-            window[disputed] = np.where(window[disputed] == FREE, UNKNOWN, window[disputed])
         candidates = hits[window[tuple((hits - origin).T)] == FREE]
         if candidates.size:
             row, col = self._local_coordinates(pose, candidates)
@@ -285,10 +217,20 @@ class ObservedObstacles:
             # several exposures even as the nearest lattice centre changes.
             # Vote only on intersections of the two original squares. Only
             # a voxel selected by a real measured centre can be retained.
-            support = self._overlapping_world_cells(pose, remember_occupied)
+            x, y = self._world_coordinates(pose, remember_occupied)
+            c, s = math.cos(pose.yaw), math.sin(pose.yaw)
+            limit = .5 * (1. + abs(c) + abs(s))
+            votes = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    cells = selected + (dx, dy)
+                    ex, ey = cells[:, 0] - x, cells[:, 1] - y
+                    overlap = ((abs(ex) < limit) & (abs(ey) < limit)
+                               & (abs(c*ex + s*ey) < limit) & (abs(s*ex - c*ey) < limit))
+                    votes.append(cells[overlap])
+            support = np.concatenate(votes)
         long_term = tuple((support - origin).T)
         long_term_votes = np.minimum(self.hit_votes[long_term] + 1, OCCUPANCY_MEMORY_SAMPLES)
-        self.vote_stamps.append(pose.stamp_ms)
         self.hit_votes.fill(0)
         self.hit_votes[recent] = recent_votes
         self.hit_votes[long_term] = long_term_votes
@@ -302,19 +244,9 @@ class ObservedObstacles:
             remembered = np.where(nearby, OCCUPIED, UNKNOWN)
         window[tuple((confirmed_hits - origin).T)] = remembered
         retained = selected[self.hit_votes[tuple((selected-origin).T)] == OCCUPANCY_MEMORY_SAMPLES]
-        confirmed_cells = set(map(tuple, retained))
-        self.cells.update(confirmed_cells)
-        rolling = hits[window[tuple((hits - origin).T)] == OCCUPIED]
-        refreshed = self.cells.intersection(map(tuple, hits))
-        self.observed_ms.update(dict.fromkeys(refreshed, pose.stamp_ms))
-        self.observed_ms.update(dict.fromkeys(map(tuple, rolling), pose.stamp_ms))
+        self.cells.update(map(tuple, retained))
         if physical_support and source_id is not None:
-            # A reprojected outage envelope has no measured source position.
-            # Require the same independent votes before assigning one again.
-            measured = confirmed_cells | self.cell_sources.keys() & refreshed
-            if self.keep_blind_near:
-                self.blind_near_cells.update(measured)
-            for cell in measured:
+            for cell in self.cells.intersection(map(tuple, hits)):
                 last = self.cell_sources.get(cell)
                 if last is None or last[0] != source_id:
                     self.cell_sources[cell] = (source_id, pose, OCCUPANCY_MEMORY_SAMPLES if last is None else last[2] + 1)
@@ -327,16 +259,10 @@ class ObservedObstacles:
         window_center = np.rint(pivot).astype(int)
         window_origin = window_center - FREE_MEMORY_RADIUS_CELLS
         side = 2 * FREE_MEMORY_RADIUS_CELLS + 1
-        persistent = np.asarray(list(self.cells - self.blind_near_cells), dtype=int).reshape(-1, 2)
-        blind = np.asarray(list(self.blind_near_cells), dtype=int).reshape(-1, 2)
+        persistent = np.asarray(list(self.cells), dtype=int).reshape(-1, 2)
         rolling = (np.argwhere(self.free_cells == OCCUPIED) + self.free_center - FREE_MEMORY_RADIUS_CELLS
                    if self.free_cells is not None else np.empty((0, 2), dtype=int))
-        groups = []
-        for cells, is_rolling, is_blind in ((persistent, False, False), (blind, False, True), (rolling, True, False)):
-            stamps = np.asarray([self.observed_ms.get(tuple(cell), -1) for cell in cells])
-            for stamp in np.unique(stamps):
-                groups.append((cells[stamps == stamp], is_rolling, is_blind, stamp))
-        for cells, is_rolling, is_blind, stamp in groups:
+        for cells, is_rolling in ((persistent, False), (rolling, True)):
             if not len(cells):
                 continue
             offsets = cells - pivot
@@ -363,27 +289,16 @@ class ObservedObstacles:
                     np.add.at(counts, corner, sign)
             cover = counts.cumsum(axis=0).cumsum(axis=1)[:-1, :-1] > 0
             if is_rolling:
-                if result.free_cells is None:
-                    result.free_cells = np.zeros(cover.shape, np.uint8)
-                    result.hit_votes = np.zeros_like(result.free_cells)
-                result.free_cells[cover] = OCCUPIED
+                result.free_cells = np.where(cover, OCCUPIED, UNKNOWN).astype(np.uint8)
+                result.hit_votes = np.zeros_like(result.free_cells)
                 result.free_center = tuple(window_center)
             else:
-                covered = set(map(tuple, np.argwhere(cover) + window_origin))
-                result.cells.update(covered)
-                if is_blind:
-                    # Possible locations of an earlier confirmed face. No new
-                    # physical observation occurred at any of these squares.
-                    result.blind_near_cells.update(covered)
-            if stamp >= 0:
-                for cell in map(tuple, np.argwhere(cover) + window_origin):
-                    result.observed_ms[cell] = max(stamp, result.observed_ms.get(cell, -1))
+                result.cells.update(map(tuple, np.argwhere(cover) + window_origin))
         return result
 
     def project_free(self, pose):
         if self.free_cells is None or pose is None or pose.frame != self.frame:
             return None
-        self._expire(pose)
         window, origin = self._free_window(pose)
         x, y = self._world_coordinates(pose, np.s_[:, :])
         cols, rows = np.rint(x).astype(int) - origin[0], np.rint(y).astype(int) - origin[1]
@@ -400,7 +315,6 @@ class ObservedObstacles:
     def project(self, pose, observed_free=None, *, observed_occupied=None, include_squares=False, full_clear=False):
         if not self.has_cells or pose is None or pose.frame != self.frame:
             return (None, None) if include_squares else None
-        self._expire(pose)
         cells = np.asarray(list(self.cells), dtype=int).reshape(-1, 2)
         window = None
         if self.free_cells is not None:
@@ -438,10 +352,8 @@ class ObservedObstacles:
         if cleared.any():
             cleared_cells = cells[cleared]
             self.cells.difference_update(map(tuple, cleared_cells))
-            self.blind_near_cells.difference_update(map(tuple, cleared_cells))
             for cell in cleared_cells:
                 self.cell_sources.pop(tuple(cell), None)
-                self.observed_ms.pop(tuple(cell), None)
             if window is not None:
                 window[tuple((cleared_cells - origin).T)] = FREE
         hits = np.zeros(SHAPE, dtype=bool)
@@ -504,7 +416,7 @@ class ActiveScan:
     motion: tuple = (0., 0., 0.)
     odom_linear_tolerance_mps: float = SCAN_ODOM_LINEAR_TOLERANCE_MPS
     max_feedback_gap_ms: int = DEFAULT_FEEDBACK_GAP_MS
-    poses: deque = field(default_factory=deque)
+    poses: deque = field(default_factory=lambda: deque(maxlen=32))
     views: deque = field(default_factory=lambda: deque(maxlen=40))
     observed_vantages: deque = field(default_factory=lambda: deque(maxlen=32))
     observed_world: deque[PlanarPose] = field(default_factory=lambda: deque(maxlen=32))
@@ -512,7 +424,6 @@ class ActiveScan:
     current_frame: int = 0
     pending_depth: dict | None = None
     _pending_projection: tuple | None = None
-    _surface_revision: object | None = field(default=None, repr=False, compare=False)
     keep_physical_views: bool = False
     use_obstacle_history: bool = True
     registered_history: tuple = ()
@@ -530,11 +441,7 @@ class ActiveScan:
     result_frame: int = 0
     receipt_only: bool = False
     source_frame: int | None = None
-    view_source_key: tuple | None = None
     odom_source: int | None = None
-    velocity_timeline: VelocityTimeline | None = None
-    correction_hold_until: float = 0
-    unregistered_obstacles: tuple = field(default=(), repr=False, compare=False)
     buffered_odom: bool = False
     pose_origin: PlanarPose | None = None
     pose_registration: tuple[PlanarPose, PlanarPose] | None = None
@@ -611,15 +518,6 @@ class ActiveScan:
             depth.pop("obstacle_capture_pose")
         return depth, odom
 
-    @staticmethod
-    def _depth_usable(depth, capture, reference, age):
-        receipt = observation_ms(depth, capture)
-        if receipt is None:
-            return False
-        # The newest odometry knot may precede the camera callback. The
-        # receipt determines availability, while capture locates the pixels.
-        return abs(reference - receipt) <= age and reference < state_deadline_ms(depth, age, capture)
-
     def update(self, depth, odom, geometry, *, receipt_only=False, max_depth_age_ms=500, follow_leg=False,
                gap_speed_bounds=None):
         """Update measured motion and the latest usable depth observation."""
@@ -637,36 +535,23 @@ class ActiveScan:
                     return self._hold_for_feedback_gap("主动观察：运动反馈暂不可用，停车后重规划")
                 return self.hold_for_replan("主动观察：运动反馈暂不可用，停车后重规划")
             return self.invalidate()
-        timeline = odom.get("velocity_timeline")
         history = odom.get("velocity_history")
-        if timeline is not None:
-            stamp = timeline.rows[-1][1]
-        if history and self.control_ms - stamp > self.max_feedback_gap_ms:
-            return self._hold_for_feedback_gap()
         # Receipt-time turns and checked legs share this velocity history
         # with the publisher. Pose deltas only supply its missing axes.
         body_pose = None if receipt_only and history else odom.get("motion_pose")
-        lateral_bias = odom.get("lateral_pose_bias", 0.) if body_pose is None else 0.
         self.buffered_odom = bool(history)
-        if timeline is not None:
-            body_pose = None
         if self.poses and ((body_pose is None) != (self.pose_origin is None)
                            or (body_pose is not None and body_pose.frame != self.pose_origin.frame)):
             self.invalidate()
         source = (odom or {}).get("source_sample_id") if self.receipt_only else None
-        if timeline is not None:
-            hold = self._sync_source_motion(timeline)
-            source = self.odom_source
-            if hold:
-                return hold
-        elif self.poses:
+        if self.poses:
             previous = self.poses[-1][0]
             gap = self.max_feedback_gap_ms if self.receipt_only and body_pose is None else ODOM_GAP_MS
             if (self.receipt_only and (self.active or follow_leg or self.near_obstacles.has_cells
                                        or (self.keep_physical_views and not self.use_obstacle_history))
                     and body_pose is None and stamp > previous and history):
                 hold = self._integrate_receipt_motion(
-                    history, stamp, source, motion, lateral_bias=lateral_bias, gap_speed_bounds=gap_speed_bounds
+                    history, stamp, source, motion, gap_speed_bounds=gap_speed_bounds
                     if self.keep_physical_views and not (odom.get("motion_pose") or odom.get("obstacle_pose"))
                     and self.pose_registration is None else None)
                 if hold is not None:
@@ -685,7 +570,7 @@ class ActiveScan:
                         return self._hold_for_feedback_gap()
                     self.invalidate()
                 elif stamp > previous and body_pose is None:
-                    self._integrate_motion(motion, (stamp - previous) / 1000, lateral_bias)
+                    self._integrate_motion(motion, (stamp - previous) / 1000)
         if body_pose is not None:
             self.pose_origin = self.pose_origin or body_pose
             forward, left, yaw = body_pose.relative_to(self.pose_origin)
@@ -693,8 +578,6 @@ class ActiveScan:
             self.pose_feedback_since_ms = odom["pose_feedback_since_ms"]
         if not self.poses or stamp > self.poses[-1][0]:
             self.poses.append((stamp, self.pose, motion[2]))
-        cutoff = min(stamp - MAP_AGE_MS - max_depth_age_ms, history[0][0]) if history else stamp - MAP_AGE_MS - max_depth_age_ms
-        trim_velocity_history(self.poses, cutoff)
         self.odom_source = source
         self.motion = motion
         if self.keep_physical_views and self.receipt_only and self.pose_origin is None:
@@ -735,7 +618,7 @@ class ActiveScan:
         else:
             self.pending_depth = None
         ground = (depth or {}).get("ground")
-        if (type(capture) is not int or capture > stamp or not self._depth_usable(depth, capture, stamp, max_depth_age_ms)
+        if (type(capture) is not int or not 0 <= stamp - capture <= max_depth_age_ms
                 or (ground is None and (geometry.horizontal is None or geometry.vertical is None))
                 or not has_valid_returns((depth or {}).get("map"))):
             return self.interrupt()
@@ -743,153 +626,27 @@ class ActiveScan:
             # Reject out-of-order observations without replacing the map.
             return self.interrupt()
         self.current_frame = capture
-        revision = getattr(depth.get("surface_evidence"), "revision", None)
-        source, key = depth.get("source_stamp_ns"), depth.get("source_key")
         if self.views and capture == self.views[-1][0]:
-            if key == self.view_source_key and source is not None and self.source_frame is not None and source < self.source_frame:
-                return self.interrupt()
-            if ((source, key) != (self.source_frame, self.view_source_key)
-                    or revision is not None and revision is not self._surface_revision):
-                grid = self._project_view(depth, geometry)
-                self.views[-1] = self._source_view(capture, self.views[-1][1], grid, depth, geometry)
-                self.source_frame, self.view_source_key = source, key
-                self._surface_revision = revision
             return
-        self._surface_revision = revision
         pose = self._pose_at(capture)
-        candidate = depth.get("compensation")
-        if (pose is None and candidate is not None and self.pose_origin is not None
-                and candidate.capture_pose.frame == self.pose_origin.frame):
-            forward, left, yaw = candidate.capture_pose.relative_to(self.pose_origin)
-            pose = forward, -left, -yaw
         if pose is None:
             self.current_frame = 0
             return self.interrupt()
         grid = self._project_view(depth, geometry)
-        self.source_frame, self.view_source_key = source, key
+        self.source_frame = depth.get("source_frame_id")
         if not self.use_obstacle_history:
             self.views.clear()
         self.views.append(self._source_view(capture, pose, grid, depth, geometry))
 
-    def _repair_view(self, view, timeline, absolute_history):
-        if len(view) < 6 or view[5][1] is None or view[3] is None:
-            return None
-        stamp, origin = view[5]
-        ns = origin.stamp_ns
-        old_relative = self.velocity_timeline.at_ns(ns) if self.velocity_timeline else None
-        new_relative = timeline.at_ns(ns) if timeline else None
-        before = view[8] if len(view) > 8 else old_relative
-        after = (new_relative if old_relative is not None and old_relative.frame == origin.frame
-                 else capture_pose_at(absolute_history, timeline, ns))
-        if (before is None or before.frame != origin.frame or after is None or before.frame != after.frame
-                or (old_relative is not None and (new_relative is None or old_relative.frame != new_relative.frame))):
-            return None
-        coords = view[1] if new_relative is None else (new_relative.x, -new_relative.y, -new_relative.yaw)
-        if before == after and coords == view[1]:
-            return view
-        # Carry the physical grid origin (including any front-camera offset)
-        # with its body, without replaying a vote or advancing measurement age.
-        f, left, yaw = origin.relative_to(before)
-        c, s = math.cos(after.yaw), math.sin(after.yaw)
-        corrected = replace(after, x=after.x + c*f - s*left, y=after.y + s*f + c*left, yaw=after.yaw + yaw)
-        empty = frozen_mask(np.zeros_like(view[3]))
-        # Earlier floor/clearing votes cannot be transported after a change in
-        # registration. Preserve measured obstacles at their corrected origin.
-        return (view[0], coords, empty, view[3], empty, (stamp, corrected),
-                view[6] if len(view) > 6 else view[3], view[7] if len(view) > 7 else None, after)
-
-    def invalidate_registration(self, timeline=None, absolute_history=()):
-        retained = []
-
-        def repaired(views):
-            result = []
-            for view in views:
-                new = self._repair_view(view, timeline, absolute_history)
-                if new is not None:
-                    result.append(new)
-                elif view[3] is not None and view[3].any():
-                    retained.append(view[5][0] if len(view) > 5 else view[0])
-            return result
-
-        self.views = deque(repaired(self.views), maxlen=self.views.maxlen)
-        self.registered_history = tuple(repaired(self.registered_history))
-        # The projection time is when a fused blind cell was most recently
-        # displayed. Only its original observation can date an unresolved hit.
-        memories = self.near_obstacles, self.obstacles
-        for memory in memories:
-            occupied = set(memory.cells)
-            if memory.free_cells is not None:
-                rolling = np.argwhere(memory.free_cells == OCCUPIED) + memory.free_center - FREE_MEMORY_RADIUS_CELLS
-                occupied.update(map(tuple, rolling))
-            if not occupied.issubset(memory.observed_ms):
-                self.unregistered_obstacles += (memory,)
-                retained.append(math.inf)
-            retained.extend(memory.observed_ms[cell] for cell in occupied if cell in memory.observed_ms)
-        for pose, cells in self.historical_layers:
-            # project_history also carries the newest raw mask separately
-            # from the fused world-cell squares. Each has its own source age.
-            if isinstance(cells, ObstacleSquares):
-                if self.obstacles.has_occupied or not len(cells.centers):
-                    continue
-            elif not cells.any():
-                continue
-            retained.append(pose.stamp_ms if pose is not None else math.inf)
-        if not self.near_obstacles.has_occupied:
-            near = self.near_projection
-            if ((near.hits is not None and near.hits.any())
-                    or (near.squares is not None and len(near.squares.centers))):
-                retained.append(near.stamp_ms or math.inf)
-        if retained:
-            self.correction_hold_until = max(self.correction_hold_until, max(retained) + MAP_AGE_MS)
-        self.historical_layers = ()
-        self.observed_vantages = deque(maxlen=self.observed_vantages.maxlen)
-        self.observed_world = deque(maxlen=self.observed_world.maxlen)
-        self.near_obstacles, self.obstacles = ObservedObstacles(), ObservedObstacles()
-        self.near_projection = NearProjection()
-        self.historical_hits = self.near_free = self.historical_free = None
-        self._pending_projection = self._fused_view = self._physical_views = self._occlusion_view = None
-        self.pose_registration = self.observation_pose = self.turn_sweep = None
-        self.result_frame = self.current_frame = self.side_frame = 0
-        self.dwa_view = self.advance_origin = None
-
-    def _sync_source_motion(self, timeline, *, registration_changed=False, absolute_history=()):
-        """Install source-knot poses atomically, even if a consumed endpoint did not advance."""
-        old = self.velocity_timeline
-        end = timeline.poses[-1]
-        changed = old is not None and (old.revision != timeline.revision or old.epoch != timeline.epoch)
-        if changed or registration_changed:
-            self.invalidate_registration(timeline, absolute_history)
-        if self.motion_frame != end.frame[1]:
-            self.motion_frame = end.frame[1]
-        self.velocity_timeline = timeline
-        self.poses = deque(((p.stamp_ms, (p.x, -p.y, -p.yaw), row[2][2])
-                            for p, row in zip(timeline.poses, timeline.rows)
-                            if p.frame == end.frame and row[2] is not None))
-        self.odom_source, self.motion = timeline.rows[-1][1:]
-        if not self.poses or self.motion is None:
-            return self._hold_for_feedback_gap()
-        self.pose = self.poses[-1][1]
-        if changed and self.active:
-            return self.hold_for_replan("主动观察：位姿配准已更新，停车复检")
-        if self.correction_hold_until and self.control_ms <= self.correction_hold_until:
-            return self.hold_for_replan("主动观察：等待旧近障观测退出配准窗口")
-        if self.phase == "turn" and not self.issued_yaw and old is not None:
-            tolerance = self.odom_linear_tolerance_mps
-            rates = (row[2] for row in timeline.rows if row[2] is not None and row[1] > old.rows[-1][1])
-            if any((vx < -tolerance or abs(vy) > tolerance if self.advance_m is not None
-                    else math.hypot(vx, vy) > tolerance) for vx, vy, _ in rates):
-                return self.hold_for_replan("主动观察：检测到平移，停车后重规划", retry_scan=False)
-
-    def _integrate_motion(self, motion, dt, lateral_bias=0.):
+    def _integrate_motion(self, motion, dt):
         vx, vy, wz = motion
-        vy -= lateral_bias
         forward, right, heading = self.pose
         mid = heading - .5 * wz * dt
         self.pose = (forward + dt * (vx * math.cos(mid) + vy * math.sin(mid)),
                      right + dt * (vx * math.sin(mid) - vy * math.cos(mid)),
                      heading - dt * wz)
 
-    def _integrate_receipt_motion(self, history, stamp, source, motion, *, lateral_bias=0., gap_speed_bounds=None):
+    def _integrate_receipt_motion(self, history, stamp, source, motion, *, gap_speed_bounds=None):
         # The control timer may run late while odometry is still arriving.
         # Validate the entire sample sequence before integrating any of it.
         previous = self.poses[-1][0]
@@ -920,15 +677,13 @@ class ActiveScan:
                     if gap_speed_bounds is not None and received - last_stamp > self.max_feedback_gap_ms:
                         return self._hold_for_short_gap(samples, gap_speed_bounds)
                     return self._hold_for_feedback_gap()
-            if not 0 <= received - last_stamp <= self.max_feedback_gap_ms:
+            if not 0 < received - last_stamp <= self.max_feedback_gap_ms:
                 return self._hold_for_feedback_gap()
             intervals.append((received, velocity, (received - last_stamp) / 1000))
             last_stamp, last_source, last_motion = received, identity, velocity
         for received, velocity, dt in intervals:
-            # Two newer producer samples can share a millisecond of receipt.
-            if dt:
-                self._integrate_motion(velocity, dt, lateral_bias)
-                self.poses.append((received, self.pose, velocity[2]))
+            self._integrate_motion(velocity, dt)
+            self.poses.append((received, self.pose, velocity[2]))
         if intervals:
             self.odom_source, self.motion = last_source, last_motion
         tolerance = self.odom_linear_tolerance_mps
@@ -989,12 +744,6 @@ class ActiveScan:
 
     def sync_buffered_motion(self, history, now_ms):
         """Consume every feedback sample since the copied control pose."""
-        if isinstance(history, VelocityTimeline):
-            self.control_ms = now_ms
-            if not history.rows or not 0 <= now_ms - history.rows[-1][1] <= self.max_feedback_gap_ms:
-                return "主动观察：运动反馈间隔过长，停车后重规划", True
-            hold = self._sync_source_motion(history)
-            return (hold.reason, True) if hold is not None else None
         if not history or not 0 <= now_ms - history[-1][0] <= self.max_feedback_gap_ms:
             return "主动观察：运动反馈间隔过长，停车后重规划", True
         stamp, source, motion = history[-1]
@@ -1011,15 +760,12 @@ class ActiveScan:
 
     def check_turn_feedback(self, history, now_ms, max_yaw):
         """Check a copy of the approved turn from the velocity timer."""
-        consumed = self.poses[-1][0] if self.poses else 0
         stop = self.sync_buffered_motion(history, now_ms)
         if stop is not None:
             return stop
-        motion = self.motion if isinstance(history, VelocityTimeline) else history[-1][2]
+        motion = history[-1][2]
         error = self.origin[2] + self.directions[0] * self.turn_angle - self.pose[2]
-        rows = history.rows if isinstance(history, VelocityTimeline) else ()
-        if abs(motion[2]) > max_yaw + .10 or any(
-                abs(twist[2]) > max_yaw + .10 for _, t, twist in rows if t > consumed and twist is not None):
+        if abs(motion[2]) > max_yaw + .10:
             return TURN_SPEED_REDUCTION, False
         if abs(error) <= ANGLE_TOLERANCE or self.turn_yaw * error > 0:
             return "主动观察：达到转角，停车等待速度反馈", False
@@ -1041,13 +787,13 @@ class ActiveScan:
         self.turn_until_ms = 0
 
     def _update_latest(self, depth, geometry, stamp, max_depth_age_ms, anchor=None):
-        # Keep callback identity separate from the time of the camera geometry.
-        frame = observation_ms(depth, geometry_ms(depth))
-        source = (depth or {}).get("source_stamp_ns")
+        # Receipt times establish liveness.
+        # The original header, when present, only identifies repeated frames.
+        frame = (depth or {}).get("frame_id")
+        source = (depth or {}).get("source_frame_id")
         if type(source) is not int or source <= 0:
             source = None
-        key = (depth or {}).get("source_key")
-        if source is not None and self.source_frame is not None and key == self.view_source_key and self.views:
+        if source is not None and self.source_frame is not None and self.views:
             if source < self.source_frame:
                 return self.invalidate()
             if source == self.source_frame:
@@ -1055,7 +801,7 @@ class ActiveScan:
                     return self.interrupt("主动观察：收到过期的重复深度帧，停车")
                 frame = self.views[-1][0]
         ground = (depth or {}).get("ground")
-        if (type(frame) is not int or not self._depth_usable(depth, frame, stamp, max_depth_age_ms)
+        if (type(frame) is not int or abs(stamp - frame) > max_depth_age_ms
                 or (ground is None and (geometry.horizontal is None or geometry.vertical is None))
                 or not has_valid_returns((depth or {}).get("map"))):
             if self.active and not self.command_only:
@@ -1067,28 +813,19 @@ class ActiveScan:
                 return ScanCommand(reason=DEPTH_RECHECK_HOLD)
             self.turn_depth_paused = False
         self.current_frame = frame
-        revision = getattr(depth.get("surface_evidence"), "revision", None)
         if self.views and self.views[-1][0] == frame:
-            if ((source, key) != (self.source_frame, self.view_source_key)
-                    or revision is not None and revision is not self._surface_revision):
-                self._pending_projection = (depth, geometry, anchor)
-                self.views[-1] = (frame, self.views[-1][1], None, None)
-                self.source_frame, self.view_source_key = source, key
-                self._surface_revision = revision
             return
-        self._surface_revision = revision
         # Only the latest receipt-time view can contribute to the grid.
         # Project it when a turn or local plan needs it.
         self._pending_projection = (depth, geometry, anchor)
-        self.source_frame, self.view_source_key = source, key
+        self.source_frame = source
         if self.use_obstacle_history and self.keep_physical_views and self.views:
             previous = self.views[-1]
             if len(previous) > 5 and previous[5][1] is not None:
                 self.registered_history = tuple(v for v in (*self.registered_history, previous)
                                                 if frame - v[5][0] <= MAP_AGE_MS)[-40:]
         self.views.clear()
-        coords = self._pose_at(geometry_ms(depth, frame)) if self.velocity_timeline is not None else None
-        self.views.append((frame, coords if coords is not None else self.pose, None, None))
+        self.views.append((frame, self.pose, None, None))
 
     def observe_single(self, depth, geometry, max_depth_age_ms, now_ms):
         """Use the latest single view, preserving the receipt of repeated frames."""
@@ -1100,7 +837,7 @@ class ActiveScan:
         self.current_frame = 0
         self.single_depth_ms = 0
         frame = (depth or {}).get("frame_id")
-        source = (depth or {}).get("source_stamp_ns")
+        source = (depth or {}).get("source_frame_id")
         if type(source) is int and self.single_source_id is not None:
             if source < self.single_source_id:
                 return self.interrupt()
@@ -1114,11 +851,6 @@ class ActiveScan:
         return self._update_latest(dict(depth, frame_id=frame), geometry, now_ms, max_depth_age_ms)
 
     def _pose_at(self, stamp):
-        if self.velocity_timeline is not None:
-            pose = self.velocity_timeline.at(stamp)
-            if pose is None or pose.frame != ("navi_relative", self.motion_frame):
-                return None
-            return pose.x, -pose.y, -pose.yaw
         return relative_pose_at(self.poses, stamp)
 
     def _near_pose(self, pose):
@@ -1150,9 +882,9 @@ class ActiveScan:
     @staticmethod
     def _footprint_origin(pose, geometry):
         # Camera-relative cells start at the chassis front in fallback mode.
-        if not geometry.camera_approx:
+        if geometry.front != 0.:
             return pose
-        offset = geometry.lens_front_offset
+        offset = geometry.half_length
         return replace(pose, x=pose.x + offset * math.cos(pose.yaw),
                        y=pose.y + offset * math.sin(pose.yaw))
 
@@ -1172,7 +904,7 @@ class ActiveScan:
     def near_projection_pose(self):
         return self.near_projection.origin
 
-    def update_near_obstacles(self, depth, geometry, pose, half_width, lookahead, *, approaching, include_sides=True):
+    def update_near_obstacles(self, depth, geometry, pose, half_width, lookahead, *, approaching):
         memory = self.near_obstacles
         pose = self._near_pose(pose)
         if pose is None:
@@ -1185,43 +917,36 @@ class ActiveScan:
             return
         capture = (depth or {}).get("obstacle_capture_pose")
         if (self.views and self.current_frame > memory.last_source
-                and depth is not None and not depth.get("pose_epoch_mismatch") and self.matches_route_view(depth)):
+                and depth is not None and self.matches_route_view(depth)):
             if pose.frame == ("navi_relative", self.motion_frame):
                 # With velocity-only odometry, use capture time when it can
                 # be paired, or the same host receipt timeline as odometry.
-                stamp = geometry_ms(depth, self.current_frame)
+                stamp = depth.get("capture_ms") or self.current_frame
                 coords = self._pose_at(stamp)
                 capture = self._relative_near_pose(stamp, coords) if coords is not None else None
-            source_id = depth.get("source_stamp_ns") or self.source_frame or depth.get("capture_ms")
-            if (capture is not None and capture.frame == pose.frame
-                    and (source_id is not None or not self.keep_physical_views)):
+            if capture is not None and capture.frame == pose.frame:
                 if self._pending_projection is not None:
                     self.observed_grid()
                 _, _, free, occupied, *evidence = self.views[-1]
                 clear = evidence[0] if evidence else free
                 capture = self._footprint_origin(capture, geometry)
                 memory.last_source = self.current_frame
-                memory.keep_blind_near = (self.keep_physical_views and not geometry.camera_approx
-                                          and depth.get("body_from_optical") is not None and bool(depth.get("capture_ms")))
                 selected = None
                 if approaching:
                     front = occupied & (FORWARD > 0.) & (FORWARD <= lookahead) & (abs(RIGHT) <= half_width)
                     if front.any():
                         nearest = FORWARD[front].min()
                         selected = front & (FORWARD <= nearest + 2 * RESOLUTION)
-                if self.keep_physical_views and include_sides:
+                if self.keep_physical_views:
                     # Side faces leave the front field of view during a detour.
                     # Accumulate the same multi-exposure votes for nearby faces
                     # outside the straight corridor, with the existing clear rule.
                     nearby = occupied & (FORWARD**2 + RIGHT**2 <= CAMERA_OCCUPANCY_MEMORY_RANGE_M**2)
                     selected = nearby if selected is None else selected | nearby
-                if selected is not None and len(evidence) > 2 and evidence[2] is not None:
-                    selected = selected & evidence[2]
                 memory.remember_view(capture, free, occupied, remember_occupied=selected,
                                      rolling_range=CAMERA_OCCUPANCY_MEMORY_RANGE_M, clear=clear,
                                      physical_support=self.keep_physical_views,
-                                     ambiguous=evidence[3] if len(evidence) > 3 else None,
-                                     source_id=source_id)
+                                     source_id=self.source_frame if self.source_frame is not None else self.current_frame)
         origin = self._footprint_origin(pose, geometry)
         hits, squares = memory.project(origin, include_squares=True)
         self.near_free = memory.project_free(origin)
@@ -1237,9 +962,7 @@ class ActiveScan:
             return None
         cells = np.asarray(list(memory.cell_sources))
         rows, cols = memory._local_coordinates(pose, cells)
-        latest = (memory.last_vote_source if self.current_frame and memory.last_source == self.current_frame
-                  and memory.last_vote_source
-                  else self.source_frame if self.source_frame is not None else self.current_frame)
+        latest = self.source_frame if self.source_frame is not None else self.current_frame
         for i in np.argsort((rows - START[0])**2 + (cols - START[1])**2):
             forward, right = ((rows[i] - START[0]) * RESOLUTION, (cols[i] - START[1]) * RESOLUTION)
             if math.hypot(forward, right) > CAMERA_OCCUPANCY_MEMORY_RANGE_M:
@@ -1272,8 +995,7 @@ class ActiveScan:
         return self.historical_hits | self.near_hits
 
     def grid(self, *, include_near=True):
-        measured = self.observed_grid()
-        free, hits = measured
+        free, hits = self.observed_grid()
         remembered = self.remembered_hits if include_near else self.historical_hits
         if self.near_free is not None:
             free = free | self.near_free
@@ -1281,9 +1003,6 @@ class ActiveScan:
             free = free | self.historical_free
         if remembered is not None:
             hits = hits | remembered
-        ambiguous = getattr(measured, "ambiguous", None)
-        if ambiguous is not None:
-            free = free & ~ambiguous
         return free & ~hits, hits
 
     def near_motion_hits(self, geometry, half_width, horizon, velocities):
@@ -1304,16 +1023,15 @@ class ActiveScan:
     def _project_view(depth, geometry):
         if depth.get("grid_projection") is not None:
             return project_observation(depth, geometry)
-        return observe(depth["map"], geometry, RIGHT, FORWARD, RESOLUTION, depth.get("surface_evidence"))
+        return observe(depth["map"], geometry, RIGHT, FORWARD, RESOLUTION, depth.get("ground"))
 
     def _source_view(self, stamp, coords, grid, depth, geometry, anchor=None):
         grid = frozen_grid(grid)
         free, occupied = grid
         clear = grid.confirmed_free
-        capture_ms = geometry_ms(depth, stamp)
-        capture = (depth.get("obstacle_driver_pose") if depth.get("obstacle_driver_ms") and not depth.get("capture_ms")
-                   else depth.get("obstacle_capture_pose"))
-        if capture is None and self.keep_physical_views and not depth.get("pose_epoch_mismatch"):
+        capture_ms = observation_ms(depth, stamp)
+        capture = depth.get("obstacle_capture_pose")
+        if capture is None and self.keep_physical_views:
             if not self.receipt_only:
                 capture = self._body_pose_at(capture_ms, coords, self.pose_origin)
             elif not self.command_only and (depth.get("receipt_timed") or depth.get("capture_ms")):
@@ -1331,7 +1049,7 @@ class ActiveScan:
                             f, left, yaw = source.relative_to(baseline)
                             capture = self._body_pose_at(capture_ms, (f, -left, -yaw), anchor)
         origin = self._footprint_origin(capture, geometry) if capture is not None else None
-        return stamp, coords, free, occupied, clear, (capture_ms, origin), grid.rememberable, grid.ambiguous, capture
+        return stamp, coords, free, occupied, clear, (capture_ms, origin)
 
     def _body_pose_at(self, stamp, coords, origin):
         if origin is None:
@@ -1350,10 +1068,7 @@ class ActiveScan:
                 grid = self._project_view(depth, geometry)
                 self.views[-1] = self._source_view(frame, pose, grid, depth, geometry, anchor)
                 self._pending_projection = None
-            view = self.views[-1]
-            if len(view) > 7:
-                return DepthGrid(view[2], view[3], view[4], view[6], view[7])
-            return view[2:4]
+            return self.views[-1][2:4]
         stamp = self.poses[-1][0]
         latest = self.views[-1] if self.views else None
         if self._fused_view is not None:
@@ -1362,7 +1077,6 @@ class ActiveScan:
                 return grid
         free = np.zeros(SHAPE, dtype=bool)
         occupied = np.zeros_like(free)
-        ambiguous = np.zeros_like(free)
         expires = math.inf
         forward, right, yaw = self.pose
         for capture, (before_f, before_r, before_yaw), view_free, view_occupied, *evidence in self.views:
@@ -1377,15 +1091,13 @@ class ActiveScan:
             col = (FORWARD * math.sin(delta) + RIGHT * math.cos(delta) + offset_r) / RESOLUTION + START[1]
             row, col = np.round(row, 7), np.round(col, 7)
             view_clear = evidence[0] if evidence else view_free
-            # One lookup carries the projected evidence. Border cells are neither
+            # One lookup carries all three votes. Border cells are neither
             # confirmed nor visible and cannot contribute an occupied hit.
             votes = np.empty((SHAPE[0] + 1, SHAPE[1] + 1), dtype=np.uint8)
             votes[0] = votes[:, 0] = 3
             votes[1:, 1:] = ((~view_clear).astype(np.uint8)
                              | ((~view_free).astype(np.uint8) << 1)
                              | (view_occupied.astype(np.uint8) << 2))
-            if len(evidence) > 3 and evidence[3] is not None:
-                votes[1:, 1:] |= evidence[3].astype(np.uint8) << 3
 
             def neighbours(axis, size):
                 pair = np.array((np.floor(axis), np.ceil(axis)), dtype=int)
@@ -1398,11 +1110,8 @@ class ActiveScan:
             visible = (combined & 2) == 0
             projected_hits = (combined & 4) != 0
             occupied = (occupied & ~confirmed) | projected_hits
-            projected_ambiguous = (combined & 8) != 0
-            ambiguous = (ambiguous & ~visible & ~projected_hits) | projected_ambiguous
-            free = (free | visible) & ~projected_hits & ~ambiguous
-        free &= ~occupied
-        grid = DepthGrid(free, occupied, free, ambiguous=ambiguous)
+            free = (free | visible) & ~projected_hits
+        grid = free & ~occupied, occupied
         self._fused_view = (latest, self.pose, stamp, expires, grid)
         return grid
 
@@ -1421,13 +1130,11 @@ class ActiveScan:
         """Match the route's depth image to the projected observation."""
         if not self.current_frame:
             return False
-        source = depth.get("source_stamp_ns")
-        if (source, depth.get("source_key")) != (self.source_frame, self.view_source_key):
-            return False
         if not self.receipt_only:
             return self.current_frame == depth.get("capture_ms")
-        if source is not None:
-            return True
+        source = depth.get("source_frame_id")
+        if self.source_frame is not None:
+            return source == self.source_frame
         return self.current_frame == depth.get("frame_id")
 
     @staticmethod
@@ -1870,9 +1577,8 @@ class ActiveScan:
         self.pending_depth = None
         self._physical_views = self._pending_projection = self._fused_view = self._occlusion_view = None
         self.historical_free = self.near_free = None
-        self.source_frame = self.view_source_key = None
+        self.source_frame = None
         self.odom_source = None
-        self.velocity_timeline = None
         self.route_retry_frame = None
         self.poses.clear()
         self.views.clear()

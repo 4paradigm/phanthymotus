@@ -1,6 +1,12 @@
 """The tracker, behaviour by behaviour.
 
-The lifecycle tests cover immediate association and bounded prediction.
+Two groups of tests, and they answer different questions.
+
+The **lifecycle** ones are about a number that used to be wrong: navi took one
+frame to start chasing something and ten to give up. That asymmetry points the
+wrong way — starting is the direction that moves a robot — and it is what made a
+single false-positive frame walk a humanoid forward and then choose which way
+the subsequent search swept.
 
 The **occlusion** ones are about the thing this module exists for: a person
 walks in front of the target for half a second and the robot should not notice.
@@ -19,7 +25,6 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from navi_acquisition import paired_match, paired_step
 from plugins.navi import policy as P  # noqa: E402
 from plugins.navi import track as T  # noqa: E402
 
@@ -52,7 +57,7 @@ def _feed(tracker, detections, *, config, depth=None, ticks=1, ego=STILL,
           dt=0.1, target="chair", measured=True):
     out = None
     for _ in range(ticks):
-        out = paired_step(tracker.step, detections=detections, depth=depth or _depth(),
+        out = tracker.step(detections=detections, depth=depth or _depth(),
                            target=target, config=config, ego=ego, dt=dt,
                            ego_measured=measured)
     return out
@@ -60,24 +65,49 @@ def _feed(tracker, detections, *, config, depth=None, ticks=1, ego=STILL,
 
 # ── lifecycle: the asymmetry that used to point the wrong way ────────────────
 
-def test_first_confident_detection_supplies_a_target():
+def test_one_frame_does_not_move_a_robot():
+    """The bug this module was written for.
+
+    A single detection above the confidence bar used to be enough to start
+    driving, and the same frame set the direction the later search swept in. So
+    one false positive produced "turn left a bit, walk forward a bit, then scan
+    counter-clockwise" — which is exactly what it looked like on the robot, and
+    none of it was a coincidence.
+    """
     config = _cfg()
     tracker = T.Tracker()
-    track = _feed(tracker, _detections(_obj()), config=config)
-    assert track.observed and track.accepted_detection and track.hits == 1
+    assert _feed(tracker, _detections(_obj()), config=config) is None
+    assert tracker.track is not None, "it is remembered..."
+    assert tracker.track.state == T.TENTATIVE, "...but not acted on"
 
 
-def test_a_single_detection_still_expires_after_the_coast_budget():
-    config = _cfg(max_coast_s=.25)
+def test_three_of_five_confirms():
+    config = _cfg()
+    tracker = T.Tracker()
+    for _ in range(config.confirm_hits - 1):
+        assert _feed(tracker, _detections(_obj()), config=config) is None
+    assert _feed(tracker, _detections(_obj()), config=config) is not None
+    assert tracker.track.state == T.CONFIRMED
+
+
+def test_a_ghost_that_appears_once_is_dropped():
+    """And never drives anything on the way out."""
+    config = _cfg()
     tracker = T.Tracker()
     _feed(tracker, _detections(_obj()), config=config)
-    coast = _feed(tracker, _detections(), config=config)
-    assert coast.state == T.COASTING
-    assert _feed(tracker, _detections(), config=config, dt=.2) is None
+    for _ in range(config.confirm_window):
+        assert _feed(tracker, _detections(), config=config) is None
+        if tracker.track is None:
+            break
+    assert tracker.track is None
+    # Read at the moment of the drop: later ticks overwrite it with the ordinary
+    # "nothing in view", which says nothing about why the candidate went.
+    assert "没能在窗口内确认" in tracker.last_reason
 
 
-def test_a_flicker_does_not_replace_the_track():
-    """A short miss keeps the target generation."""
+def test_a_flicker_does_not_stop_confirmation():
+    """Requiring three *consecutive* frames would never confirm anything: a
+    chair that is really there shows up in seven frames out of ten."""
     config = _cfg()
     tracker = T.Tracker()
     for detections in (_detections(_obj()), _detections(),
@@ -146,41 +176,6 @@ def test_the_coast_expires_rather_than_running_for_ever():
             break
     assert track is None and tracker.track is None
     assert "外推已不可信" in tracker.last_reason
-
-
-def test_retained_target_can_reassociate_within_the_observation_motion_budget():
-    config = _cfg(max_obs_age_ms=500)
-    tracker = T.Tracker()
-    original = _feed(tracker, _detections(_obj(name="person")), target="person", config=config)
-
-    def feed(detections, dt):
-        return paired_step(tracker.step, detections=detections, depth=_depth(), target="person",
-                            config=config, ego=STILL, dt=dt, retain_identity=True)
-
-    assert feed(_detections(), 1.3) is None
-    # A two-metre sideways jump cannot consume the whole occlusion as a
-    # movement allowance. A smaller displacement from the same person can.
-    assert feed(_detections(_obj(name="person", bearing=1.)), .1) is None
-    assert feed(_detections(_obj(name="person", bearing=.5)), .1) is original
-    assert original.observed
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_retained_person_does_not_jump_across_the_camera_after_expiry(side):
-    config = _cfg(local_controller="dwa")
-    tracker = T.Tracker()
-
-    def feed(bearing, dt):
-        detections = _detections() if bearing is None else _detections(_obj(name="person", bearing=bearing))
-        return paired_step(tracker.step, detections=detections, depth=_depth(.85), target="person",
-                            config=config, ego=STILL, dt=dt, retain_identity=True)
-
-    original = feed(.9 * side, .1)
-    assert original.observed
-    assert feed(None, 1.3) is None
-    assert feed(-.8 * side, .1) is None
-    assert feed(.75 * side, .1) is original
-    assert original.observed
 
 
 def test_re_acquisition_rebuilds_velocity_from_the_two_observations():
@@ -279,64 +274,6 @@ def test_hue_is_a_tie_break_not_a_gate():
     assert cost_same < cost_other
 
 
-@pytest.mark.parametrize("check_publication", [False, True], ids=["track", "publication"])
-def test_person_next_to_target_cannot_supply_the_targets_depth(check_publication):
-    from plugins.navi.camera import HorizontalIntrinsics
-
-    config = _cfg(local_controller="dwa", half_fov_rad=.79,
-                  depth_intrinsics=HorizontalIntrinsics(640, 315., 337.))
-    tracker = T.Tracker()
-    first = dict(_obj("person", bearing=.085, colour="medium muted teal"),
-                 bbox_norm=(.476, .01, .609, .6))
-    target = dict(_obj("person", bearing=-.091, colour="medium vivid cyan"),
-                  bbox_norm=(.374, .0, .534, .61))
-    neighbour = dict(_obj("person", bearing=.179, colour="dark muted yellow"),
-                     bbox_norm=(.535, .0, .645, .70))
-    robot = dict(_obj("person", bearing=.4, colour="medium muted green"),
-                 bbox_norm=(.65, .05, .75, .50))
-    observation = _stamped(1.2, target, neighbour, robot)
-    original = _feed(tracker, _stamped(1., first), target="person", config=config,
-                     depth=dict(_depth(2.19), frame_id=1000))
-
-    # During the turn, the original is still visible. Sampling its new box
-    # on the delayed depth image reads the background instead.
-    delayed = dict(_depth(2.145), frame_id=1200)
-    delayed["map"][:, :342] = 3.037
-    if check_publication:
-        assert paired_match(T.match_observation, original.snapshot(1000), observation, delayed,
-                                   ego_motion=(0., 0., .08), elapsed_s=.2, target="person",
-                                   config=config) is None
-    else:
-        track = _feed(tracker, observation, target="person", config=config, depth=delayed,
-                      ego=(0., 0., .4), dt=.2)
-        assert track is original and track.state == T.COASTING
-        assert track.front_box == first["bbox_norm"]
-        assert track.measured_range_m is None
-        recovered = _feed(tracker, _stamped(1.4, target, neighbour), target="person",
-                          config=config, depth=dict(_depth(2.19), frame_id=1400), dt=.2)
-        assert recovered is original and recovered.observed
-        assert recovered.front_box == target["bbox_norm"]
-
-
-def test_low_confidence_colour_match_does_not_replace_the_confirmed_person():
-    from plugins.navi.camera import HorizontalIntrinsics
-
-    config = _cfg(local_controller="dwa", depth_intrinsics=HorizontalIntrinsics(640, 315., 337.))
-    tracker = T.Tracker()
-    person = dict(_obj("person", bearing=0., colour="medium muted teal"), confidence=.95,
-                  bbox_norm=(.40, .10, .54, .60))
-    track = _feed(tracker, _stamped(1., person), target="person", config=config,
-                  depth=dict(_depth(2.), frame_id=1000))
-    same_person = dict(person, color="medium muted azure")
-    neighbour = dict(_obj("person", bearing=.17, colour="medium muted green"), confidence=.20,
-                     bbox_norm=(.55, .10, .68, .59))
-    updated = _feed(tracker, _stamped(1.1, same_person, neighbour), target="person", config=config,
-                    depth=dict(_depth(2.), frame_id=1100))
-
-    assert updated is track and updated.observed
-    assert updated.front_box == same_person["bbox_norm"]
-
-
 # ── depth it never had ───────────────────────────────────────────────────────
 
 def test_a_target_with_no_depth_reading_is_tracked_but_reports_no_range():
@@ -412,14 +349,30 @@ def _stamped(stamp, *objects):
     return {"timestamp": stamp, "objects": list(objects)}
 
 
-def test_re_reading_one_payload_does_not_update_the_filter_again():
+def test_re_reading_one_payload_does_not_confirm_a_track():
+    """Measured on r1_sz: the policy ticks at 10 Hz and vop publishes at 3.6 Hz,
+    so the same payload is read on about three consecutive ticks.
+
+    Counting a hit each time turns "three of the last five frames" into "one
+    frame, read three times" — which confirms a track off a single false
+    positive, the exact failure this lifecycle exists to prevent.
+    """
     config = _cfg()
     tracker = T.Tracker()
     payload = _stamped(100.0, _obj())
-    assert _feed(tracker, payload, config=config).accepted_detection
-    for _ in range(5):
-        assert not _feed(tracker, payload, config=config).accepted_detection
+    for _ in range(6):
+        assert _feed(tracker, payload, config=config) is None, \
+            "one detection frame confirmed a track by being read repeatedly"
+    assert tracker.track.state == T.TENTATIVE
     assert tracker.track.hits == 1
+
+
+def test_three_distinct_payloads_confirm():
+    config = _cfg()
+    tracker = T.Tracker()
+    for index in range(config.confirm_hits):
+        drivable = _feed(tracker, _stamped(100.0 + index, _obj()), config=config)
+    assert drivable is not None
 
 
 def test_a_repeated_payload_still_advances_the_prediction():
@@ -463,11 +416,14 @@ def test_reacquisition_after_the_coast_budget_starts_a_new_track():
     for index in range(config.confirm_hits):
         _feed(tracker, _stamped(index, _obj()), config=config)
 
-    generation = tracker.track.generation
     _feed(tracker, _stamped(10), config=config)
-    track = _feed(tracker, _stamped(11, _obj()), config=config, dt=config.max_coast_s)
-    assert track.observed and track.hits == 1
-    assert track.generation != generation
+    _feed(tracker, _stamped(11, _obj()), config=config)
+    _feed(tracker, _stamped(12, _obj()), config=config)
+    assert tracker.track.state == T.REACQUIRING
+
+    assert _feed(tracker, _stamped(13, _obj()), config=config) is None
+    assert tracker.track.state == T.TENTATIVE
+    assert tracker.track.hits == 1
 
 
 def test_a_payload_is_still_a_duplicate_after_a_blind_tick():
@@ -512,15 +468,15 @@ def test_accepted_bearing_with_no_valid_target_range_has_no_range_evidence(depth
     assert track.measured_range_m is None
 
 
-@pytest.mark.parametrize("depth_id", ["frame_id", "source_stamp_ns"])
+@pytest.mark.parametrize("depth_id", ["frame_id", "source_frame_id"])
 def test_two_detections_do_not_reuse_the_same_depth_frame_as_evidence(depth_id):
     config = _cfg()
     tracker = T.Tracker()
-    def depth_frame(frame, receipt):
-        return {**_depth(), "frame_id": receipt, depth_id: frame * 10**6 if depth_id == "source_stamp_ns" else frame}
-
     for index in range(config.confirm_hits):
-        _feed(tracker, _stamped(index, _obj()), config=config, depth=depth_frame(index + 1, index + 1))
+        _feed(tracker, _stamped(index, _obj()), config=config)
+
+    def depth_frame(frame, receipt):
+        return {**_depth(), "frame_id": receipt, depth_id: frame}
 
     track = _feed(tracker, _stamped(10, _obj()), config=config,
                   depth=depth_frame(20, 30))
@@ -561,55 +517,42 @@ def test_a_payload_with_no_stamp_is_counted_every_time():
 
 # ── re-acquisition: reviving a track has the same consequences as starting one ──
 
-def test_first_matching_return_revives_a_coasted_track():
+def test_a_single_frame_cannot_revive_a_coasted_track():
+    """The asymmetry that stopped a navigation on the wrong object.
+
+    Creating a track took `confirm_hits` frames; resurrecting one took a single
+    frame — and it did so exactly when the gate was at its widest, because the
+    covariance had been growing for the whole coast. On r1_sz a track on a
+    person was re-acquired onto a traffic cone that vop had labelled `person`
+    for one frame, and the card reported that it had arrived.
+    """
     config = _cfg()
     tracker = T.Tracker()
-    original = _feed(tracker, _detections(_obj()), config=config)
+    _feed(tracker, _detections(_obj(bearing=0.0)), config=config,
+          ticks=config.confirm_hits)
     _feed(tracker, _detections(), config=config, ticks=3)
-    track = _feed(tracker, _detections(_obj(bearing=.05)), config=config)
-    assert track is original and track.observed and track.accepted_detection
+
+    track = _feed(tracker, _detections(_obj(bearing=0.05)), config=config)
+    assert track is not None and track.state == T.REACQUIRING
+    assert track.drivable, "the prediction is still good enough to keep walking"
+    assert not track.observed, "but not good enough to call it an arrival"
+
+    for _ in range(config.confirm_hits - 1):
+        track = _feed(tracker, _detections(_obj(bearing=0.05)), config=config)
+    assert track.state == T.CONFIRMED and track.observed
 
 
-@pytest.mark.parametrize("stamped", [True, False])
-def test_new_depth_can_associate_a_person_on_the_same_recovery_detection(stamped):
-    config = _cfg(local_controller="dwa", max_coast_s=.2)
+def test_one_missed_frame_restarts_the_re_acquisition_count():
+    """A flicker is not evidence. Only a run of consecutive matches is."""
+    config = _cfg()
     tracker = T.Tracker()
-    person = _obj("person", bearing=.15)
-
-    def observe(receipt, depth, *, paired=False, dt=.1):
-        frame = _detections(person)
-        if stamped:
-            frame["timestamp"] = receipt / 1000
-        inputs = dict(detections=frame, depth=depth, target="person", config=config,
-                      ego=STILL, dt=dt, receipt_ms=receipt, retain_identity=True)
-        if paired:
-            return paired_step(tracker.step, **inputs)
-        return tracker.step(target_observation=None, **inputs)
-
-    original = observe(1000, dict(_depth(), frame_id=1000), paired=True)
-    assert observe(1300, dict(_depth(.6), frame_id=1200), dt=.3) is None
-    assert observe(1300, dict(_depth(.6), frame_id=1400)) is None
-    recovered = observe(1300, dict(_depth(), frame_id=1420, capture_ms=1300), paired=True)
-    assert recovered is original and recovered.observed and recovered.accepted_detection
-    assert observe(1300, dict(_depth(), frame_id=1500)) is recovered
-    assert not recovered.accepted_detection
-
-
-def test_expired_person_associates_against_last_measured_front_after_prediction_drifts():
-    config = _cfg(local_controller="dwa", max_coast_s=.2)
-    tracker = T.Tracker()
-    person = _obj("person")
-    original = _feed(tracker, _stamped(1., person), config=config, target="person")
-    original.front_reference = np.array([3., 0.])
-    original.mean[:2] = [7., 0.]
-
-    def recover(stamp, distance, dt):
-        return paired_step(tracker.step, detections=_stamped(stamp, person), depth=_depth(distance), target="person",
-                            config=config, ego=STILL, dt=dt, retain_identity=True)
-
-    assert recover(1.3, 7., .3) is None
-    assert recover(1.4, 3., .1) is original
-    assert original.measured_range_m == pytest.approx(3.)
+    _feed(tracker, _detections(_obj(bearing=0.0)), config=config,
+          ticks=config.confirm_hits)
+    _feed(tracker, _detections(), config=config, ticks=2)
+    _feed(tracker, _detections(_obj(bearing=0.05)), config=config)
+    _feed(tracker, _detections(), config=config)
+    track = _feed(tracker, _detections(_obj(bearing=0.05)), config=config)
+    assert track.state == T.REACQUIRING and track.reacquire_hits == 1
 
 
 def test_reacquiring_a_static_target_after_ego_motion_preserves_zero_velocity():
@@ -643,7 +586,7 @@ def test_the_gate_cannot_open_wider_than_the_target_could_walk():
     assert track.state != T.CONFIRMED, "a 3.3 m jump was accepted as the target"
 
 
-def test_person_front_surface_uses_distinct_paired_depth_exposures():
+def test_person_front_surface_uses_latest_valid_depth_frame():
     from plugins.navi.camera import HorizontalIntrinsics
 
     config = _cfg(confirm_hits=1, depth_intrinsics=HorizontalIntrinsics(80, 60., 40.))
@@ -659,7 +602,7 @@ def test_person_front_surface_uses_distinct_paired_depth_exposures():
     def feed(stamp, source, frame=image):
         return _feed(tracker, {"timestamp": stamp, "objects": [person]}, config=config,
                      target="person", depth={"map": frame, "ground": ground, "frame_id": stamp,
-                                             "source_stamp_ns": source})
+                                             "source_frame_id": source})
 
     feed(100, 10)
     result = tracker.track
@@ -674,7 +617,7 @@ def test_person_front_surface_uses_distinct_paired_depth_exposures():
         result = feed(stamp, source, changed)
         assert result.range_m > 1.5
         assert result.measured_range_m is None
-    result = feed(301, 11, changed)  # A distinct detection measured this exposure.
+    result = feed(300, 11, changed)  # Still the same valid detection payload.
     assert result.range_m == pytest.approx(2.5)
     assert math.hypot(*result.measured_point.standoff_point) < 1.1
     assert result.measured_range_m == result.range_m
@@ -726,7 +669,7 @@ def test_person_arrival_ignores_bottom_foreground_connected_by_filled_depth():
     image[45:54, 32:36] = .62
     image[45:54, 36:72] = np.linspace(.62, 2., 36)
     for stamp in (100, 200, 300, 400):
-        decision = paired_step(P.step, detections=_stamped(stamp, person), depth=dict(map=image, frame_id=stamp),
+        decision = P.step(detections=_stamped(stamp, person), depth=dict(map=image, frame_id=stamp),
                           odom=dict(vx=0., vy=0., wz=0.), config=cfg, state=state, dt=.1)
     assert not state.arrived
     assert state.tracker.track.range_m == pytest.approx(2., abs=.02)
@@ -762,7 +705,7 @@ def test_person_foreground_patch_cannot_report_arrival_or_move_detour_goal(new_d
     image = np.full((60, 80), 3.)
 
     def step(stamp, frame):
-        return paired_step(P.step, detections=_stamped(stamp, person), depth=frame,
+        return P.step(detections=_stamped(stamp, person), depth=frame,
                       odom=dict(vx=0., vy=0., wz=0.), config=cfg, state=state, dt=.1)
 
     for stamp in (100, 200, 300):
@@ -807,10 +750,11 @@ def test_person_foreground_patch_does_not_become_evidence_after_last_fix_expires
         assert track.observed and track.measured_range_m is None
     assert track.front_fix is None
 
-    # A new paired acquisition restores the plausible feet below box centre.
+    # The first plausible fresh return (feet below the box centre) can be
+    # accepted immediately, even if the detector has not published again.
     image[22:29, 35:45] = 3.
     image[44:51, 35:45] = 2.8
-    track = _feed(tracker, _stamped(stamp + 100, person), config=cfg, target="person",
+    track = _feed(tracker, _stamped(stamp, person), config=cfg, target="person",
                   depth=dict(map=image, frame_id=stamp + 100))
     assert track.measured_range_m == pytest.approx(3.)
     assert math.hypot(*track.measured_point.standoff_point) == pytest.approx(2.8)
@@ -830,10 +774,10 @@ def test_local_front_range_retains_only_the_remaining_depth_freshness_window():
                      target="person", depth=dict(depth, control_ms=now), dt=dt)
 
     feed(1000, .1)
-    seen = feed(1150, .15)
+    seen = feed(1600, .6)
     assert seen.observed and seen.front_fix is not None
     assert seen.measured_range_m is None
-    expired = feed(1501, .351)
+    expired = feed(1910, .31)
     assert expired.observed and expired.front_fix is None
 
 
@@ -847,12 +791,12 @@ def test_readonly_match_does_not_advance_tracker():
     snapshot = tracker.track.snapshot(1000)
     observation = _stamped(1100, _obj(bearing=.01, confidence=.25))
     for _ in range(3):
-        match = paired_match(T.match_observation, snapshot, observation, dict(_depth(), frame_id=1100),
+        match = T.match_observation(snapshot, observation, dict(_depth(), frame_id=1100),
                                     ego_motion=(.01, .02, -.03), elapsed_s=.1, target="chair", config=config)
         assert match.generation == snapshot.generation and match.range_m == pytest.approx(3.)
         assert match.source == 1100
         assert pickle.dumps(tracker) == before
-    assert not paired_match(T.match_observation, snapshot, observation, {"bands": {"center": 3.}},
+    assert not T.match_observation(snapshot, observation, {"bands": {"center": 3.}},
                                    ego_motion=STILL, elapsed_s=.1, target="chair", config=config)
     old_mean, old_cov = snapshot.mean, snapshot.cov
     tracker.track.mean[:] = -25.
@@ -879,284 +823,17 @@ def test_readonly_person_match_requires_a_continuous_front_return(near_patch):
     observed = _stamped(400, person)
     depth = dict(map=image, frame_id=400)
     live = _feed(tracker, observed, config=config, target="person", depth=depth)
-    match = paired_match(T.match_observation, snapshot, observed, depth, ego_motion=STILL,
+    match = T.match_observation(snapshot, observed, depth, ego_motion=STILL,
                                 elapsed_s=.1, target="person", config=config)
     assert live.accepted_detection
     if near_patch:
         assert live.measured_range_m is None and match is None
-        bearing = paired_match(T.match_observation, snapshot, observed, depth, ego_motion=STILL,
+        bearing = T.match_observation(snapshot, observed, depth, ego_motion=STILL,
                                       elapsed_s=.1, target="person", config=config,
                                       allow_missing_surface=True)
         assert bearing is not None and bearing.generation == snapshot.generation
         assert bearing.point is None and bearing.range_m is None
     else:
         assert match.range_m == live.measured_range_m
-        assert paired_match(T.match_observation, snapshot, observed, dict(depth, source_stamp_ns=299),
+        assert T.match_observation(snapshot, observed, dict(depth, source_frame_id=299),
                                    ego_motion=STILL, elapsed_s=.1, target="person", config=config) is None
-
-
-@pytest.mark.parametrize("foreground", [True, False])
-def test_steering_range_and_physical_front_use_the_same_occluder_classification(foreground):
-    from plugins.navi.camera import HorizontalIntrinsics
-    from plugins.navi.depth import sample_box
-
-    cfg = _cfg(confirm_hits=1, depth_intrinsics=HorizontalIntrinsics(80, 60., 40.))
-    tracker = T.Tracker()
-    box = (.25, 0., .75, 1.)
-    person = dict(_obj("person"), bbox_norm=box)
-    image = np.full((60, 80), 3.0 if foreground else .53)
-    image[38:, :] = .53
-    assert sample_box(image, box) == pytest.approx(.53)
-    for source, stamp in ((1, 100), (2, 200), (3, 300)):
-        track = _feed(tracker, _stamped(source, person), config=cfg, target="person",
-                      depth={"map": image, "frame_id": stamp})
-    expected = 3.0 if foreground else .53
-    assert track.measured_range_m == pytest.approx(expected)
-    assert track.measured_point.standoff_point[0] == pytest.approx(expected)
-
-
-@pytest.mark.parametrize("case, expected", [("wide", .85), ("narrow", .55), ("foot", .62),
-                                           ("ground", .55), ("gap", .55), ("upper_person", .55),
-                                           ("left", .85), ("missing_near", .055)])
-def test_person_front_behind_a_wide_lower_occluder(case, expected):
-    from plugins.navi.camera import HorizontalIntrinsics
-    from plugins.navi.depth import person_box_measurement
-
-    depth = np.full((72, 160), 1.35)
-    # Intermediate depth on the left closes the global histogram gap.
-    depth[:, 42:50] = np.linspace(1.35, 2., 8)
-    depth[52:, 48:56] = np.repeat(np.linspace(.85, 1.35, 5), 4)[:, None]
-    depth[55:, 66:98 if case == "narrow" else 145] = .55
-    ground = np.zeros_like(depth, dtype=bool)
-    if case == "ground":
-        ground[55:, 101:] = True
-    if case == "gap":
-        depth[55:, 102:105] = np.nan
-    if case == "upper_person":
-        depth[10:22, 60:65] = .69
-    if case == "foot":
-        depth[57:70, 57:63] = .62
-    box = (.25, 0., .625, 1.)
-    if case == "left":
-        depth = depth[:, ::-1]
-        box = (1. - box[2], box[1], 1. - box[0], box[3])
-    if case == "missing_near":
-        depth[55:, 66:145] = .055
-        depth[55:, 102:105] = 0.
-        depth[45:, 48:56] = np.repeat(np.linspace(.35, 1.35, 9), 3)[:, None]
-    original = depth.copy()
-    _, surface = person_box_measurement(depth, box, HorizontalIntrinsics(160, 150., 80.), ground)
-    np.testing.assert_equal(depth, original)
-    assert surface[0] == pytest.approx(expected)
-
-
-def _projected_person(pitch=0., roll=0., *, at_front=False):
-    from plugins.navi.camera import HorizontalIntrinsics
-    from plugins.navi import local_path
-
-    horizontal = HorizontalIntrinsics(640, 492., 319.5)
-    geometry = local_path.camera_square(horizontal, (480, 480., 239.5), .2, at_front=at_front)
-    mount = geometry.base_from_optical.copy()
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cr, sr = math.cos(roll), math.sin(roll)
-    mount[:3, :3] = (np.array([[cp, 0., sp], [0., 1., 0.], [-sp, 0., cp]])
-                     @ np.array([[1., 0., 0.], [0., cr, -sr], [0., sr, cr]]) @ mount[:3, :3])
-    mount[:3, 3] = [.25, -.1, .45]
-    from dataclasses import replace
-    geometry = replace(geometry, base_from_optical=mount)
-    cfg = _cfg(local_geometry=geometry, depth_intrinsics=horizontal)
-    person = dict(_obj("person", bearing=.8), position=[.8, 119 / 240],
-                  bbox_norm=(550 / 640, 100 / 480, 602 / 640, 421 / 480))
-    image = np.full((480, 640), np.nan)
-    image[358:361, 575:578] = 3.
-    return cfg, person, dict(map=image, frame_id=100, capture_ms=85)
-
-
-def test_target_optical_z_uses_pinhole_ray():
-    cfg, person, depth = _projected_person()
-    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
-    assert track.last_obs == pytest.approx((3., -1.56402439))
-    assert track.measured_point.point == pytest.approx(track.last_obs)
-    assert track.range_m == pytest.approx(3.38321922)
-    assert track.measured_range_m == pytest.approx(track.range_m)
-
-
-@pytest.mark.parametrize("pitch,roll", [(.24, 0.), (.24, .45), (0., math.pi / 2)])
-def test_person_standoff_registers_the_selected_patch_row_at_exposure(pitch, roll):
-    from plugins.navi import local_path
-
-    cfg, person, depth = _projected_person(pitch, roll)
-    person["position"][1] = -.1  # The coherent patch lies well below the detector centre.
-    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
-    fix = track.measured_point
-    assert fix.capture_ms == 85
-    optical = np.array([1.5640243902439024, .746875, 3., 1.])
-    body = cfg.local_geometry.base_from_optical @ optical
-    registered, error = P.dwa_measured_target(
-        track, cfg.local_geometry, 105, 100, lambda stamp, pose: local_path.GridTransform(),
-        track_ms=100)
-    assert registered == pytest.approx((body[0], -body[1]))
-    assert error == 0.
-
-
-def test_bearing_only_target_uses_rolled_ray_without_range_evidence():
-    cfg, person, depth = _projected_person(roll=math.pi / 2)
-    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person",
-                  depth=dict(depth, map=np.zeros_like(depth["map"])))
-    assert track.bearing_rad == pytest.approx(-math.atan(.746875 / 3.))
-    assert not track.range_known and track.measured_point is None
-
-
-@pytest.mark.parametrize("z,arrived", [(1., False), (.90, True)])
-def test_parking_uses_horizontal_range_on_an_off_axis_ray(z, arrived):
-    from plugins.navi.camera import HorizontalIntrinsics
-
-    cfg = _cfg(stop_distance_m=1., stop_tolerance_m=.04, arrive_align_tol=1.,
-               depth_intrinsics=HorizontalIntrinsics(80, 60., 40.))
-    image = np.full((60, 80), z)
-    state = P.State(target="chair")
-    result = paired_step(P.step, detections=_stamped(1., _obj(bearing=.75)), depth=dict(map=image, frame_id=100),
-                    odom=dict(vx=0., vy=0., wz=0.), config=cfg, state=state, dt=.1)
-    assert (result.status == P.ARRIVED) == arrived
-    assert state.tracker.track.measured_range_m == pytest.approx(z * math.sqrt(1.25))
-
-
-def test_tracker_maps_detector_pixel_centres_from_the_declared_source_size():
-    from plugins.navi.camera import HorizontalIntrinsics
-    cfg = _cfg(depth_intrinsics=HorizontalIntrinsics(640, 400., 307.5))
-    # Source pixel 400 in a 1280-wide detection image maps to destination
-    # pixel 99.625 in a 320-wide depth map. Its scaled principal point is 153.5.
-    cfg.detector_size = (1280, 960)
-    chair = _obj(bearing=400 / 640 - 1)
-    track = _feed(T.Tracker(), _stamped(1., chair), config=cfg,
-                  depth=dict(map=np.full((240, 320), 2.), frame_id=100))
-    assert track.measured_point.point == pytest.approx((2., .53875))
-
-
-def test_vertical_optical_axis_keeps_both_horizontal_displacements():
-    from dataclasses import replace
-    cfg, person, depth = _projected_person()
-    geometry = cfg.local_geometry
-    # A moving camera can face straight down while motion admission is held.
-    # Its heading is undefined; the body axes still define a horizontal point.
-    mount = np.array([[0., -1., 0., .25], [-1., 0., 0., -.10],
-                      [0., 0., -1., .45], [0., 0., 0., 1.]])
-    cfg.local_geometry = replace(geometry, base_from_optical=mount)
-    track = _feed(T.Tracker(), _stamped(1., person), config=cfg, target="person", depth=depth)
-    assert track.frame.grid_point(track.measured_point.point, cfg.local_geometry) == pytest.approx(
-        (.25 - .746875, .1 + 1.56402439))
-
-
-def test_consumed_historical_pair_correction_cannot_steer_on_original_geometry(monkeypatch):
-    from plugins.navi.odom import PlanarPose
-    from test_navi_timing import card_and_clock, depth_input, detector_input
-
-    card, clock = card_and_clock(monkeypatch)
-    clock[0] = 1150
-    source = 1000 * 10**6
-    depth_input(card, source, 5000)
-    detector_input(card, source)
-    current = PlanarPose(1150, ("odom",), .2, 0., 0.)
-    capture = PlanarPose(1000, ("odom",), 0., 0., 0.)
-    tracker = T.Tracker()
-
-    def observe():
-        objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
-        return tracker.step(detections=objects, depth=depth, target_observation=depth["target_observation"],
-                            target="chair", config=card._config, ego=(0., 0., 0.), dt=.01, receipt_ms=receipt,
-                            odom=dict(vx=0., vy=0., wz=0., received_ms=1150, obstacle_pose=current))
-
-    track = observe()
-    assert track.navigation_range_known and track.measured_point.capture_pose is None
-    age, hits, generation = track.since_obs_s, track.hits, track.generation
-    card._obstacle_poses.extend([(source, capture), (1150 * 10**6, current)])
-    card._refresh_paired_surface()
-    assert observe() is track and track.hits == hits and track.generation == generation and track.since_obs_s >= age
-    if track.navigation_range_known:
-        assert track.measured_point.capture_pose == capture and track.measured_point.observation_ms == 1150
-        assert track.position == pytest.approx((4.8, 0.))
-    else:
-        assert track.measured_point is None and track.measured_range_m is None
-
-
-@pytest.mark.parametrize("pending_first", [True, False])
-@pytest.mark.parametrize("evicted", [True, False])
-def test_pending_visual_after_capture_correction_drops_the_retired_metric(monkeypatch, pending_first, evicted):
-    from plugins.navi.odom import PlanarPose
-    from test_navi_timing import card_and_clock, depth_input, detector_input
-
-    card, clock = card_and_clock(monkeypatch)
-    source = 1000 * 10**6
-    depth_input(card, source, 4000)
-    detector_input(card, source)
-    tracker = T.Tracker()
-
-    def observe():
-        objects, depth, _, receipt = card._observation_snapshot(with_capture_timing=True)
-        return tracker.step(detections=objects, depth=depth, target_observation=depth.get("target_observation"),
-                            target="chair", config=card._config, ego=(0., 0., 0.), dt=.01, receipt_ms=receipt)
-
-    track = observe()
-    assert track.navigation_range_known
-    original, hits = track.measured_point, track.hits
-    if evicted:
-        card._depth_history.max_frames = 1
-        clock[0] = 1095
-        depth_input(card, 1090 * 10**6, 2000)
-        assert card._depth_history.match(card._pair_source, source, max_delta_ns=0) is None
-
-    def correct():
-        card._obstacle_poses.append((source, PlanarPose(1000, ("odom",), .2, 0., 0.)))
-        card._refresh_paired_surface()
-
-    def pending():
-        clock[0] = 1105
-        detector_input(card, 1100 * 10**6)
-
-    for event in ((pending, correct) if pending_first else (correct, pending)):
-        event()
-    assert original.capture_ms == 1000 and original.observation_ms == 1005
-    assert observe() is track and track.generation == 1
-    # With the old image evicted, the newer weak range is outside this track's
-    # association gate. It cannot restore the revoked 4 m capture.
-    assert track.hits == hits + (not evicted)
-    assert not track.navigation_range_known and track.measured_point is None
-    depth_input(card, 1100 * 10**6, 3900)
-    assert observe() is track and track.hits == hits + 1 and track.measured_point.observation_ms > original.observation_ms
-
-
-def test_retired_range_cannot_extrapolate_target_velocity():
-    tracker = T.Tracker()
-    tracker.track = T.Track(mean=np.array([3., .9, .27, 1.45]), cov=np.eye(4), range_known=True)
-    tracker.track.retire_range()
-    tracker._predict(STILL, .5, _cfg())
-    assert tracker.track.position == pytest.approx((3., .9))
-
-
-@pytest.mark.parametrize("prior,near_box,other_box,angle,near_angle,other_angle,distance,variance,age,hue,confidence", [
-    ((.530, .103, .650, .653), (.492, .118, .612, .672), (.730, .363, .820, .584),
-     .267, .053, .468, 2.827, .071, .300, "green", .87),
-    ((.616, 0., .886, .951), (.613, 0., .879, .934), (.498, .368, .525, .420),
-     .368, .420, -.029, 1.032, .022, .276, "neutral", .60),
-])
-def test_recent_person_box_keeps_its_owner_across_a_bearing_only_frame(
-        prior, near_box, other_box, angle, near_angle, other_angle, distance, variance, age, hue, confidence):
-    # Two recorded layouts. The ongoing person changes hue in the second;
-    # the other person's box is much smaller and never overlaps the prior box.
-    config = _cfg(local_controller="dwa")
-
-    def bearing_candidate(box, bearing, color, confidence):
-        return dict(obj={"bbox_norm": box}, point=T.point_of(distance, bearing), range_m=distance,
-                    hue=color, confidence=confidence, range_measured=False)
-
-    same = bearing_candidate(near_box, near_angle, hue, .91)
-    other = bearing_candidate(other_box, other_angle, "green", confidence)
-
-    def match(since):
-        return T._associate([same, other], config, T.point_of(distance, angle),
-                            np.eye(4) * variance, since, "green", person_box=prior)
-
-    assert match(age) is same
-    assert match(config.max_obs_age_ms / 1000) is other
-    same["point"] = T.point_of(distance, near_angle + 1.5)
-    assert match(age) is None

@@ -40,22 +40,17 @@ def _tick(lookout, geometry, stamp, wz=0, capture=True):
     return lookout.command(geometry, .33, .25, 600)
 
 
-def _legacy_buffered_turn_card(config, monkeypatch):
+def _legacy_buffered_turn_card(config):
     """Test the segmented fallback's hand-built burst state and deadlines.
 
     These fixtures call ActiveScan.begin directly without a tracked DWA goal
     or accepted motion proposal. Public card startup uses DWA; only the legacy
     contract tests below select this internal fallback explicitly.
     """
-    from plugins.navi import plugin, policy
+    from plugins.navi import plugin
 
     card = plugin.NaviPlugin(config, executor=None)
     card._config.local_controller = "legacy"
-    # These timing tests supply grid masks and an uncalibrated identity mount.
-    # ActiveScan owns their synthetic geometry; the production calibrated
-    # direct-motion selector is covered by the native card tests.
-    monkeypatch.setattr(policy, "select_direct_command",
-                        lambda _depth, _odom, _config, _state, _decision, values, _previous, **_: values)
     return card
 
 
@@ -301,7 +296,7 @@ def test_legacy_card_renews_a_short_turn_with_continuous_velocity_feedback(monke
     from plugins.navi import plugin
 
     look, geometry, _, _ = _setup(monkeypatch)
-    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.}, monkeypatch)
+    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.})
     card._config.local_geometry = geometry
     card._descriptor = {"rate": {"max_obs_age_ms": 600}}
     card._rate_hz = rate_hz
@@ -340,20 +335,19 @@ def test_legacy_card_renews_a_short_turn_with_continuous_velocity_feedback(monke
         assert first["values"] == [0.] * 6
         return
 
-    feedback_budget = min(card._odom_max_age_ms, card._config.max_feedback_gap_ms)
-    assert first["values"][5] > 0. and first["ttl_ms"] == min(400, feedback_budget)
-    assert look.turn_until_ms == first["stamp_ms"] + first["ttl_ms"]
+    assert first["values"][5] > 0. and first["ttl_ms"] == 400
+    assert look.turn_until_ms == 100_950
     # A slow planner can still renew the command using buffered fresh feedback.
     next_message = tick(100_800)
-    assert next_message["values"][5] > 0. and next_message["ttl_ms"] == min(400, feedback_budget)
+    assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 400
     if expiry == "observation":
         # A still-valid frame can expire before the normal command lease.
         next_message = tick(101_050, depth_stamp=100_600)
-        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 50
+        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 150
         stop = tick(101_250)
     else:
         next_message = tick(101_050)
-        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == min(400, feedback_budget)
+        assert next_message["values"][5] > 0. and next_message["ttl_ms"] == 400
         stop = tick(101_300, lag=200) if expiry == "publication" else tick(101_500)
     assert stop["values"] == [0.] * 6
     assert look.turn_stop_ms == stop["stamp_ms"] and look.turn_until_ms == 0
@@ -388,7 +382,7 @@ def test_legacy_buffered_route_survives_a_depth_lapse_and_checks_the_new_view(mo
     look, geometry, _, blocked = _setup(monkeypatch)
 
     def tick(stamp, *, wz=0., source=None):
-        depth = None if source is None else dict(_depth(stamp), control_ms=stamp, source_stamp_ns=source)
+        depth = None if source is None else dict(_depth(stamp), control_ms=stamp, source_frame_id=source)
         odom = dict(_odom(stamp, wz), received_ms=stamp, source_sample_id=stamp,
                     velocity_history=((stamp, stamp, (0., 0., wz)),))
         update = look.update(depth, odom, geometry, receipt_only=True, max_depth_age_ms=600)
@@ -432,8 +426,8 @@ def test_legacy_buffered_route_survives_a_depth_lapse_and_checks_the_new_view(mo
                          goal_anchor=policy.DetourGoal(2., 0.))
     odom = dict(_odom(2700), received_ms=2700, source_sample_id=2700,
                 velocity_history=((2700, 2700, (0., 0., 0.)),))
-    depth = dict(_depth(2700), map=np.full(scan.SHAPE, 4.), control_ms=2700, source_stamp_ns=2650)
-    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config, state=state, dt=.1)
+    depth = dict(_depth(2700), map=np.full(scan.SHAPE, 4.), control_ms=2700, source_frame_id=2650)
+    decision = policy.step(detections=None, depth=depth, odom=odom, config=config, state=state, dt=.1)
     assert decision.values[0] > 0. and not any(decision.values[1:])
     assert decision.reason == "主动观察：转稳后直行"
 
@@ -441,7 +435,7 @@ def test_legacy_buffered_route_survives_a_depth_lapse_and_checks_the_new_view(mo
 @pytest.mark.parametrize("blocked_sweep", [False, True])
 def test_checked_turn_can_start_without_a_preceding_stop(monkeypatch, blocked_sweep):
     look, geometry, _, blocked = _setup(monkeypatch)
-    depth = dict(_depth(1000), control_ms=1000, source_stamp_ns=900)
+    depth = dict(_depth(1000), control_ms=1000, source_frame_id=900)
     odom = dict(_odom(1000), vx=.15, received_ms=1000, source_sample_id=1000,
                 velocity_history=((1000, 1000, (.15, 0., 0.)),))
     look.update(depth, odom, geometry, receipt_only=True)
@@ -464,7 +458,7 @@ def test_route_turn_checks_the_direction_of_measured_forward_motion(monkeypatch,
     look, geometry, _, hits = _setup(monkeypatch)
     at_forward, at_right = obstacle
     hits[:] = np.isclose(scan.FORWARD, at_forward) & np.isclose(scan.RIGHT, at_right)
-    depth = dict(_depth(1000), control_ms=1000, source_stamp_ns=900)
+    depth = dict(_depth(1000), control_ms=1000, source_frame_id=900)
     odom = dict(_odom(1000), vx=.15, received_ms=1000, source_sample_id=1000,
                 velocity_history=((1000, 1000, (.15, 0., 0.)),))
     look.update(depth, odom, geometry, receipt_only=True)
@@ -495,26 +489,12 @@ def test_tianyi_buffered_turn_tolerates_a_short_feedback_gap():
     assert look.sync_buffered_motion(history, 1681)[1]
 
 
-def test_buffered_odom_keeps_its_frame_when_two_new_samples_share_a_receipt_ms():
-    look = scan.ActiveScan(receipt_only=True, buffered_odom=True, keep_physical_views=True)
-    look.poses.append((1000, look.pose, 0.))
-    look.odom_source = 990
-    frame = look.motion_frame
-    history = [(1100, 1084, (.2, 0., 0.)), (1100, 1090, (.3, 0., 0.))]
-
-    assert look.sync_buffered_motion(history, 1100) is None
-    assert look.motion_frame is frame
-    assert look.pose == pytest.approx((.02, 0., 0.))
-    assert look.motion == (.3, 0., 0.) and look.odom_source == 1090
-    assert [stamp for stamp, _, _ in look.poses] == [1000, 1100]
-
-
-@pytest.mark.parametrize("planning_ms,expected_ttl", [(282, 18), (399, 0), (400, 0)])
-def test_legacy_slow_first_buffered_turn_uses_original_feedback_and_observation_budgets(monkeypatch, planning_ms, expected_ttl):
+@pytest.mark.parametrize("planning_ms,expected_ttl", [(282, 242), (399, 125), (400, 0)])
+def test_legacy_slow_first_buffered_turn_uses_unspent_observation_budget(monkeypatch, planning_ms, expected_ttl):
     from plugins.navi import plugin
 
     look, geometry, _, _ = _setup(monkeypatch)
-    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1., "max_depth_age_ms": 800}, monkeypatch)
+    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1., "max_depth_age_ms": 800})
     card._config.local_geometry = geometry
     card._descriptor = {"rate": {"max_obs_age_ms": 800}}
     card._ttl_ms = 400
@@ -545,8 +525,7 @@ def test_legacy_slow_first_buffered_turn_uses_original_feedback_and_observation_
         assert message["values"][5] > 0.
         assert message["obs_stamp_ms"] == depth_stamp
         assert message["ttl_ms"] == expected_ttl
-        assert message["stamp_ms"] + message["ttl_ms"] == stamp + min(
-            card._odom_max_age_ms, card._config.max_feedback_gap_ms)
+        assert message["stamp_ms"] + message["ttl_ms"] == depth_stamp + 800
     else:
         assert not any(message["values"])
         assert not look.issued_yaw
@@ -557,7 +536,7 @@ def test_legacy_card_finishing_a_turn_command_after_its_deadline_sends_stop(monk
     from plugins.navi import plugin
 
     look, geometry, _, _ = _setup(monkeypatch)
-    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.}, monkeypatch)
+    card = _legacy_buffered_turn_card({"local_planning": True, "wz_max": 1.})
     card._config.local_geometry = geometry
     card._config.watchdog_ms = 500
     card._descriptor = {"rate": {"max_obs_age_ms": 600}}
@@ -594,18 +573,12 @@ def test_legacy_card_finishing_a_turn_command_after_its_deadline_sends_stop(monk
     stop = card.next_command()
     assert stop["values"] == [0.] * 6
     assert stop["obs_stamp_ms"] == stop["stamp_ms"] == 100_650
-    stopped_at = None if expiry == "first_yaw" else stop["stamp_ms"]
-    assert look.turn_stop_ms == stopped_at and look.turn_until_ms == 0
+    assert look.turn_stop_ms == stop["stamp_ms"] and look.turn_until_ms == 0
     assert look.issued_yaw == (expiry != "first_yaw")
     assert not any(card._state.commanded)
-    # A later planning tick with the same velocity sample cannot reopen the
-    # burst. ActiveScan.command alone does not own sensor freshness admission.
-    objects, old_depth, old_odom, receipt = snapshot()
-    now, lag = 101_200, 0
-    monkeypatch.setattr(card, "_observation_snapshot", lambda **_: (
-        objects, dict(old_depth, control_ms=now), old_odom, receipt))
-    later = card.next_command()
-    assert later is None or not any(later["values"])
+    # A later clock with the same velocity sample cannot reopen the burst.
+    assert look.command(geometry, .375, 1., 500, 800, now_ms=101_200).yaw == 0.
+    assert look.turn_stop_ms == stop["stamp_ms"]
 
 
 def test_active_scan_waits_for_new_odom_then_can_replan(monkeypatch):
@@ -742,7 +715,7 @@ def test_drift_before_first_yaw_can_replan_with_the_current_depth(monkeypatch, a
     look, geometry, _, _ = _setup(monkeypatch)
 
     def tick(stamp, source, vx=0.):
-        look.update(dict(_depth(stamp), source_stamp_ns=source),
+        look.update(dict(_depth(stamp), source_frame_id=source),
                     {**_odom(stamp), "received_ms": stamp, "vx": vx},
                     geometry, receipt_only=True)
         return look.command(geometry, .375, 1., 500)
@@ -779,7 +752,7 @@ def test_interrupted_turn_can_replan_after_two_interruptions(monkeypatch, interr
     look, geometry, _, _ = _setup(monkeypatch)
 
     def tick(stamp, source, *, depth=True):
-        observation = dict(_depth(stamp), source_stamp_ns=source) if depth else None
+        observation = dict(_depth(stamp), source_frame_id=source) if depth else None
         hold = look.update(observation, dict(_odom(stamp), received_ms=stamp),
                            geometry, receipt_only=True)
         return hold or look.command(geometry, .33, 1., 600)
@@ -1152,7 +1125,7 @@ def test_sweep_stops_for_an_occupied_cell_that_straddles_the_footprint(monkeypat
 
 def test_receipt_only_scan_rejects_a_republished_depth_frame(monkeypatch):
     look, geometry, _, _ = _setup(monkeypatch)
-    view = {**_depth(1000), "source_stamp_ns": 80_000}
+    view = {**_depth(1000), "source_frame_id": 80_000}
     look.update(view, {**_odom(1000), "received_ms": 1000}, geometry, receipt_only=True)
     assert look.begin((1., -1.))
     for stamp in (1050, 1150, 1250, 1350, 1450):
@@ -1170,7 +1143,7 @@ def test_observed_turn_can_use_the_current_depth_after_turning(monkeypatch):
     look, geometry, _, _ = _setup(monkeypatch)
 
     def tick(stamp, source):
-        look.update(dict(_depth(stamp), source_stamp_ns=source),
+        look.update(dict(_depth(stamp), source_frame_id=source),
                     dict(_odom(stamp), received_ms=stamp), geometry, receipt_only=True)
         return look.command(geometry, .25, 1., 600)
 
@@ -1330,7 +1303,7 @@ def test_camera_near_obstacle_bootstraps_from_velocity_only_with_received_depth(
     free[:] = False
     hits[scan.START[0] + 16, scan.START[1]] = True
     for stamp in (980, 990, 1000):
-        frame = dict(_depth(stamp), source_stamp_ns=124_000 + stamp)
+        frame = dict(_depth(stamp), source_frame_id=124_000 + stamp)
         first_odom = dict(_odom(stamp), received_ms=stamp, vx=.25)
         look.update(frame, first_odom, geometry, receipt_only=True)
         look.update_near_obstacles(frame, geometry, None, .30, 1.5, approaching=True)
@@ -1339,7 +1312,7 @@ def test_camera_near_obstacle_bootstraps_from_velocity_only_with_received_depth(
     hits = hits.copy()
     hits[:] = False
     monkeypatch.setattr(scan, "observe", lambda *args: (free, hits))
-    new_frame = dict(_depth(1200), source_stamp_ns=125_200)
+    new_frame = dict(_depth(1200), source_frame_id=125_200)
     new_odom = dict(_odom(1200), received_ms=1200, vx=.25)
     look.update(new_frame, new_odom, geometry, receipt_only=True)
     look.update_near_obstacles(new_frame, geometry, None, .30, 1.5, approaching=True)
@@ -1353,7 +1326,7 @@ def test_camera_near_obstacle_bootstraps_from_velocity_only_with_received_depth(
     look.update_near_obstacles(repeat, geometry, None, .30, 1.5, approaching=True)
     assert look.near_obstacles.cells
 
-    newer = dict(_depth(1300), source_stamp_ns=125_300)
+    newer = dict(_depth(1300), source_frame_id=125_300)
     look.update(newer, dict(_odom(1300), received_ms=1300), geometry, receipt_only=True)
     look.update_near_obstacles(newer, geometry, None, .30, 1.5, approaching=True)
     assert not look.near_obstacles.cells
@@ -1463,7 +1436,7 @@ def test_projected_weak_depth_keeps_obstacle_until_supported_clearance(receipt_o
         assert view(stamp, obstacle)[1][center]
     assert look.near_obstacles.has_occupied
     free, occupied = view(1300, weak)
-    assert not look.views[-1][2][center]  # Ambiguous returns cannot establish free space.
+    assert look.views[-1][2][center]  # The planner can still see the measured cell.
     assert not look.views[-1][3][center]
     assert bool(look.observed_grid()[1][center]) is not receipt_only
     assert occupied[center] and not free[center]
@@ -1671,9 +1644,9 @@ def test_observation_checks_the_requested_finite_turn(monkeypatch, right, blocke
     scan.near_projection = NearProjection(squares=local_path.ObstacleSquares(np.array([[0., right]]), .01),
                                           stamp_ms=1000)
     # The same view already started the scan. Only its angular command is due.
-    depth.update(frame_id=1000, control_ms=1000, source_stamp_ns=1000)
+    depth.update(frame_id=1000, control_ms=1000, source_frame_id=1000)
     odom.update(received_ms=1000, source_sample_id=1000)
-    decision = policy.step(target_observation=None, detections=None, depth=depth, odom=odom, config=config,
+    decision = policy.step(detections=None, depth=depth, odom=odom, config=config,
                            state=state, dt=.1, dwa_admission_ms=100)
     assert (decision.values[5] == 0.) == blocked
     if not blocked:
@@ -1700,33 +1673,12 @@ def test_physical_memory_requires_three_views_and_complete_free_support():
     assert not memory.has_occupied
 
 
-def test_floorless_view_remembers_both_short_and_tall_measured_faces():
-    horizontal = HorizontalIntrinsics(640, 420., 320.)
-    geometry = camera_square(horizontal, (480, 420., 240.), .25, at_front=True)
-    image = np.zeros((480, 640))
-    image[445:475, 280:320] = .8
-    image[240:420, 340:380] = .8
-    active = scan.ActiveScan(receipt_only=True, keep_physical_views=True)
-
-    for stamp in (1000, 1100, 1200):
-        depth = dict(map=image, frame_id=stamp, source_stamp_ns=stamp, capture_ms=stamp)
-        odom = dict(_odom(stamp), received_ms=stamp, source_sample_id=stamp)
-        assert active.update(depth, odom, geometry, receipt_only=True) is None
-        active.update_near_obstacles(depth, geometry, None, .3, 1.5, approaching=True)
-
-    _, observed = active.observed_grid()
-    assert (observed & (scan.RIGHT < 0.)).any()
-    assert (observed & (scan.RIGHT > 0.)).any()
-    assert (active.near_hits & (scan.RIGHT < 0.)).any()
-    assert (active.near_hits & (scan.RIGHT > 0.)).any()
-
-
 @pytest.mark.parametrize("capture_time", [True, False])
 def test_retained_receipt_view_requires_a_registered_exposure(capture_time):
     look = scan.ActiveScan(receipt_only=True, keep_physical_views=True)
     geometry = camera_square(HorizontalIntrinsics(8, 6, 4), (8, 6, 4), .20, at_front=True)
     for stamp in (1000, 1100):
-        depth = dict(map=np.full((8, 8), .60), frame_id=stamp, source_stamp_ns=stamp, control_ms=stamp)
+        depth = dict(map=np.full((8, 8), .60), frame_id=stamp, source_frame_id=stamp, control_ms=stamp)
         if capture_time:
             depth["capture_ms"] = stamp
         odom = dict(vx=0., vy=0., wz=0., received_ms=stamp, source_sample_id=stamp)
@@ -1781,257 +1733,3 @@ def test_memory_recheck_uses_distinct_exposures_and_keeps_unseen_side():
     assert view["right_m"] == pytest.approx(.3)
     memory.remember_view(pose, occupied, empty, clear=occupied, physical_support=True, source_id=4)
     assert not memory.has_occupied and active.memory_recheck() is None
-
-
-def test_outage_reprojection_preserves_original_rolling_obstacle_expiry():
-    memory = scan.ObservedObstacles()
-    base = PlanarPose(1000, ("odom",), 0., 0., 0.)
-    cell = np.isclose(scan.FORWARD, .50) & np.isclose(scan.RIGHT, 0.)
-    empty = np.zeros_like(cell)
-    memory.remember_view(base, cell, empty, clear=cell, physical_support=True, source_id=1000)
-    for i in range(scan.FREE_TO_OCCUPIED_SAMPLES):
-        measured = replace(base, stamp_ms=1100 + 100*i)
-        memory.remember_view(measured, empty, cell, clear=empty, physical_support=True,
-                             source_id=measured.stamp_ms)
-    assert memory.has_occupied and not memory.cells
-    carried = memory.after_velocity_gap(("next",), (0., 0.), .05, .03)
-    fresh = replace(measured, frame=("next",), stamp_ms=measured.stamp_ms + scan.MAP_AGE_MS)
-    assert carried.project(fresh).any()
-    expired = replace(fresh, stamp_ms=fresh.stamp_ms+1)
-    assert carried.project(expired) is None
-    assert not carried.project_free(expired).any()
-
-
-@pytest.mark.parametrize("receipt_only", [True, False])
-def test_measured_ambiguity_vetoes_old_free_through_view_and_memory_fusion(receipt_only):
-    from plugins.navi import local_path
-
-    look = scan.ActiveScan(receipt_only=receipt_only)
-    all_free = np.ones(scan.SHAPE, bool)
-    empty = np.zeros_like(all_free)
-    ambiguous = empty.copy()
-    row, col = scan.START
-    ambiguous[row+12, col] = True
-    identity = (0., 0., 0.)
-    look.views.append((1000, identity, all_free, empty, all_free))
-    look.views.append((1100, identity, empty, empty, empty, None, None, ambiguous))
-    look.near_free = look.historical_free = all_free
-    look.pose = identity if receipt_only else (local_path.RESOLUTION, 0., 0.)
-    look.poses.append((1100, look.pose))
-    cell = row+(12 if receipt_only else 11), col
-    assert not look.observed_grid()[0][cell]
-    assert not look.grid()[0][cell]
-    assert look.grid()[0][cell[0], col+1]  # No measurement here vetoes historical floor.
-    look.views.append((1200, look.pose, all_free, empty, all_free, None, None, empty))
-    look.poses.append((1200, look.pose))
-    assert look.grid()[0][cell]
-
-
-@pytest.mark.parametrize("stamps,admitted", [
-    ((1000, 1100, 12000, 12050, 12100), (False, False, False, False, True)),
-    ((1000, 3400, 3600, 3650), (False, False, False, True)),
-])
-def test_pending_physical_votes_use_individual_capture_times(stamps, admitted):
-    memory = scan.ObservedObstacles()
-    empty = np.zeros(scan.SHAPE, bool)
-    hit = np.isclose(scan.FORWARD, .50) & np.isclose(scan.RIGHT, 0.)
-    for stamp, expected in zip(stamps, admitted):
-        pose = PlanarPose(stamp, ("odom",), 0., 0., 0.)
-        memory.remember_view(pose, empty, hit, remember_occupied=hit, clear=empty,
-                             physical_support=True, source_id=stamp*10**6)
-        assert memory.has_occupied == expected
-
-
-@pytest.mark.parametrize("yaw", [0., math.pi/2])
-def test_receipt_grid_keeps_disproved_free_unknown_until_floor_is_remeasured(yaw):
-    look = scan.ActiveScan(receipt_only=True)
-    pose = PlanarPose(1000, ("odom",), .10, -.15, yaw)
-    empty = np.zeros(scan.SHAPE, bool)
-    cell = scan.START[0]+12, scan.START[1]
-    neighbor = cell[0], cell[1]+1
-    occupied_cell = cell[0]+2, cell[1]
-    floor, ambiguous, obstacle = (empty.copy() for _ in range(3))
-    floor[cell] = floor[neighbor] = True
-    ambiguous[cell] = ambiguous[occupied_cell] = True
-    obstacle[occupied_cell] = True
-    look.near_obstacles.remember(pose, obstacle)
-    sequence = []
-    for stamp, positive, uncertain in ((1000, floor, empty), (1100, empty, ambiguous),
-                                       (1200, empty, empty), (1300, floor, empty)):
-        capture = replace(pose, stamp_ms=stamp)
-        look.views.clear()
-        look.views.append((stamp, (0., 0., 0.), positive, empty, positive, None, None, uncertain))
-        look.near_obstacles.remember_view(capture, positive, empty, clear=positive, ambiguous=uncertain,
-                                         physical_support=True, source_id=stamp*10**6)
-        look.near_free = look.near_obstacles.project_free(capture)
-        look.historical_hits = look.near_obstacles.project(capture)
-        available, hits = look.grid()
-        sequence.append(bool(available[cell]))
-        assert available[neighbor] and hits[occupied_cell] and not available[occupied_cell]
-    assert sequence == [True, False, False, True]
-
-
-@pytest.mark.parametrize("order", [(1100, 1200), (1200, 1100)])
-def test_source_knots_correct_consumed_scan_and_policy_pose(monkeypatch, order):
-    from plugins.navi import plugin, policy
-    from test_navi_timing import card_and_clock
-    card, clock = card_and_clock(monkeypatch)
-    card._adopt_odom_interface(dict(schema="motus.odom/1", topic="odom", rate_hz=10,
-                                    timing={"stamp_source": "robot"}), bound_topic="odom")
-    look, geometry, _, _ = _setup(monkeypatch)
-    for stamp in (1000, *order, 1200):
-        clock[0] = max(clock[0] + 1, stamp)
-        payload = dict(schema="motus.odom/1", frame="body", stamp_ms=stamp,
-                       twist=[float(stamp == 1100), 0., None, None, None, 0.])
-        card._on_string("odom", SimpleNamespace(data=json.dumps(payload)))
-        odom = card._observation_snapshot(with_capture_timing=True)[2]
-        look.update(dict(_depth(clock[0]), control_ms=clock[0]), odom, geometry, receipt_only=True)
-    assert look.pose == pytest.approx((.1, 0., 0.))
-    assert look.poses[-1][0] == 1200
-    assert odom["received_ms"] == 1200
-    assert odom["stamp_ms"] == 1200 and odom["vx"] == 0.
-    assert look._pose_at(1050)[0] == pytest.approx(.0125)
-    current = policy.dwa_body_pose(look, 1230, odom)
-    assert current.stamp_ms == 1200 and current.x == pytest.approx(.1)
-
-
-def test_turn_timer_detects_a_source_speed_excursion_that_ends_before_publication():
-    from plugins.navi.odom import VelocityTimeline
-    look = scan.ActiveScan(phase="turn", receipt_only=True, buffered_odom=True,
-                           directions=(1.,), turn_yaw=.7, turn_angle=.7)
-    timeline = VelocityTimeline().insert((1000, 1000, (0., 0., 0.)), gap_ms=200)
-    look._sync_source_motion(timeline)
-    for t, wz in [(1100, -1.4), (1200, -.2)]:
-        timeline = timeline.insert((1200, t, (0., 0., wz)), gap_ms=200)
-    assert look.check_turn_feedback(timeline, 1200, 1.) == (scan.TURN_SPEED_REDUCTION, False)
-
-
-@pytest.mark.parametrize("late_speed", [0., 1.])
-def test_late_knot_repairs_registered_view_without_a_phantom_hazard(late_speed):
-    from plugins.navi.odom import VelocityTimeline
-    timeline = VelocityTimeline()
-    for ms in (1000, 1200):
-        timeline = timeline.insert((ms, ms, (0., 0., 0.)), gap_ms=250, bias=0.)
-    look = scan.ActiveScan(keep_physical_views=True)
-    look._sync_source_motion(timeline)
-    clear = np.ones(scan.SHAPE, bool)
-    empty = np.zeros_like(clear)
-    view = (1150, (0., 0., 0.), clear, empty, clear, (1150, timeline.at(1150)), empty, empty)
-    look.views.append(view)
-    changed = timeline.insert((1210, 1100, (late_speed, 0., 0.)), gap_ms=250, bias=0.)
-    look._sync_source_motion(changed)
-    assert not look.correction_hold_until
-    if late_speed:
-        # Free votes made at a corrected pose cannot clear obstacles.
-        assert not look.views or not look.views[-1][2].any()
-    else:
-        assert look.views and look.views[-1][5] == view[5] and look.views[-1][2].all()
-
-
-def test_moved_registered_hit_keeps_its_exact_origin_and_can_be_cleared_by_a_new_view():
-    from plugins.navi import policy
-    from plugins.navi.odom import VelocityTimeline
-    from test_navi_dwa_registration import measured_case
-    geometry = measured_case(body=True)[0].scan_geometry
-    old = VelocityTimeline()
-    for ms in (1000, 1200):
-        old = old.insert((ms, ms, (0., 0., 0.)), gap_ms=250, bias=0.)
-    look = scan.ActiveScan(keep_physical_views=True)
-    look._sync_source_motion(old)
-    hit = np.zeros(scan.SHAPE, bool)
-    hit[scan.START[0]+3, scan.START[1]] = True
-    empty = np.zeros_like(hit)
-    ns = 1150100000
-    view = (1150, (0., 0., 0.), ~hit, hit, ~hit, (1150, old.at_ns(ns)), hit, empty)
-    look.registered_history = (view,)
-    corrected = old.insert((1210, 1100, (1., 0., 0.)), gap_ms=250, bias=0.)
-    look._sync_source_motion(corrected)
-    assert not look.correction_hold_until
-    corrected_view, = look.registered_history
-    assert corrected_view[5][1].x == pytest.approx(.08754995)
-    assert corrected_view[5][1].stamp_ns == ns
-    assert corrected_view[3][scan.START[0]+3, scan.START[1]]
-    assert not corrected_view[2].any() and not corrected_view[4].any()
-    sources = policy.dwa_scene_sources(look, 1210)
-    layers = policy._rolling_layers(look, sources, geometry)
-    assert len(layers) == 1 and layers[0][0] == 1150
-    fresh = (1200, (.1, 0., 0.), ~empty, empty, ~empty, (1200, corrected.at(1200)), empty, empty)
-    look.views.append(fresh)
-    assert not policy._rolling_layers(look, policy.dwa_scene_sources(look, 1210), geometry)
-
-
-def test_unrepairable_hit_hold_uses_cell_date_instead_of_new_projection_time():
-    look = scan.ActiveScan(keep_physical_views=True)
-    occupied = np.zeros(scan.SHAPE, bool)
-    occupied[scan.START[0]+3, scan.START[1]] = True
-    first = PlanarPose(1170, ("old",), 0., 0., 0.)
-    look.near_obstacles.remember(first, occupied)
-    look.near_projection = scan.NearProjection(occupied, None, replace(first, stamp_ms=1200), 1200)
-    look.invalidate_registration()
-    assert look.correction_hold_until == 1170 + scan.MAP_AGE_MS
-
-
-def test_separate_current_hit_outlives_older_unregistered_fused_cell():
-    look = scan.ActiveScan(keep_physical_views=True)
-    occupied = np.zeros(scan.SHAPE, bool)
-    occupied[scan.START[0]+3, scan.START[1]] = True
-    first = PlanarPose(1000, ("old",), 0., 0., 0.)
-    look.obstacles.remember(first, occupied)
-    current = replace(first, stamp_ms=1200)
-    look.project_history(current, current=occupied, capture_pose=current)
-    look.invalidate_registration()
-    assert look.correction_hold_until == 1200 + scan.MAP_AGE_MS
-
-
-def test_registered_projection_tracks_native_exposures_in_the_same_millisecond(monkeypatch):
-    look, geometry, _, blocked = _setup(monkeypatch)
-    first = dict(_depth(1000), source_stamp_ns=1000000000, source_key=("depth", 1))
-    blocked[30, 20] = True
-    look.update(first, _odom(1000), geometry)
-    assert look.observed_grid()[1][30, 20]
-    previous = first
-    for ns in (1000000001, 1000000002):
-        current = dict(first, source_stamp_ns=ns)
-        blocked[30, 20] = not blocked[30, 20]
-        assert not look.matches_route_view(current)
-        look.update(current, _odom(1000), geometry)
-        assert look.matches_route_view(current) and not look.matches_route_view(previous)
-        assert look.observed_grid()[1][30, 20] == blocked[30, 20]
-        view = look.views[-1]
-        look.update(current, _odom(1000), geometry)
-        assert look.views[-1] is view
-        previous = current
-    assert not look.matches_route_view(dict(previous, source_key=("depth", 2)))
-
-
-def test_timed_scan_can_publish_the_checked_turn_from_standstill(monkeypatch):
-    from plugins.navi import motion, policy
-
-    look, geometry, _, _ = _setup(monkeypatch)
-    look.observe_single(_depth(1000), geometry, 800, 1000)
-    assert look.begin((1.,))
-    state = policy.State(target="person", active_scan=look)
-    config = policy.Config(command_step=(.03, .03, .1))
-    for stamp in range(1100, 7500, 100):
-        look.observe_single(_depth(stamp), geometry, 800, stamp)
-        turn = policy._observation_command(look, geometry, config, state, None, .1, .1)
-        cmd = (0., 0., turn.yaw)
-        assert motion.packet_command(cmd, state.commanded, config.command_step) == cmd
-        state.commanded, state.command_dt_s = cmd, .1
-        if look.ready:
-            break
-    assert look.ready and look.timed_heading == pytest.approx(look.turn_angle, abs=scan.ANGLE_TOLERANCE)
-
-
-def test_no_odom_search_ramps_toward_last_seen_side_inside_checked_sweep(monkeypatch):
-    from plugins.navi import policy
-
-    look, geometry, _, _ = _setup(monkeypatch)
-    look.observe_single(_depth(1000), geometry, 800, 1000)
-    config = policy.Config(local_planning=True, local_geometry=geometry, command_step=(.03, .03, .1))
-    state = policy.State(target="person", active_scan=look, motion_source="command", missing_frames=20)
-    for rate in (.1, .2):
-        step = policy._search_for_target(dict(_depth(1000), map=np.full(scan.SHAPE, 3.)), config, state, .1, None)
-        assert state.search_sweep_checked and step.status == policy.SEARCHING
-        assert step.values[5] == pytest.approx(-rate)
-        state.commanded = (0., 0., step.values[5])

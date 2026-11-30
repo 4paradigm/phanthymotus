@@ -15,8 +15,9 @@ it was made from:
   distinction is load-bearing — a confident wrong reading and a missing one look
   identical in any colour ramp, and telling them apart is what the lens-barrel
   mask exists for. Grey is what that mask looks like when it is working.
-* **the active route**, projected on a measured ground plane when registered
-  to the displayed exposure. The forward depth strip has its own scalar readout.
+* **the corridor**, at the distance it currently clears to. This is the thing
+  that decides whether the robot moves, and until now its width was something
+  you could only infer from behaviour.
 * **the target**, its box and its range.
 * **the command**, as arrows whose length is the speed on that axis.
 
@@ -66,6 +67,7 @@ _DEPTH_NEAR_SHARE = 0.72
 
 _NO_READING = (70, 70, 70)
 _CORRIDOR = (255, 255, 255)
+_EXECUTING_ROUTE = (115, 230, 105)
 _TARGET = (80, 220, 255)
 _ARROW = (120, 255, 120)
 _WARN = (80, 120, 255)
@@ -303,11 +305,25 @@ def _line(frame, start, end, colour, thickness: int = 2):
     cv2.line(frame, start, end, colour, thickness, cv2.LINE_AA)
 
 
-def _route_stroke(frame, polylines):
+def _route_stroke(frame, polylines, colour):
     import cv2
 
     cv2.polylines(frame, polylines, False, _CASING, 6, cv2.LINE_AA)
-    cv2.polylines(frame, polylines, False, _CORRIDOR, 3, cv2.LINE_AA)
+    cv2.polylines(frame, polylines, False, colour, 3, cv2.LINE_AA)
+
+
+def _schematic_route(route, width, height, *, keep=0.):
+    """Draw the robot-relative route in the corridor area without a floor pose."""
+    if route is None or len(route.points) < 2:
+        return []
+    forward, right = np.asarray(route.points).T
+    scale = 1. / (1. + np.maximum(forward, 0.))
+    rows = height * (.60 + .31 * scale)
+    paths = []
+    for side in ((-keep, keep) if keep else (0.,)):
+        columns = width * (.5 + .5 * (right + side) * scale)
+        paths.append(np.rint(np.column_stack((columns, rows))).astype(np.int32))
+    return paths
 
 
 def _arrow(frame, origin, dx, dy, colour, label: str):
@@ -336,7 +352,7 @@ def _dashed_line(frame, a, b, colour):
 
 def render(*, depth_m, decision, track, box, clearance, coverage, config,
            measured=None, box_last_seen=False, rgb_jpeg=None, blend: float = 0.5,
-           ground=None, executing=None,
+           ground=None, detour=None, executing=None, project_detour=True, project_executing=True,
            width: int = 640, height: int = 480):
     """One frame. Every input may be absent — the overlay still draws.
 
@@ -369,20 +385,53 @@ def render(*, depth_m, decision, track, box, clearance, coverage, config,
                                interpolation=cv2.INTER_NEAREST)
 
     keep = getattr(config, "half_width_m", 0.35) + config.clearance_margin_m
-    projected = []
     if executing is not None:
-        for a, b, _ in route_lines(depth_m, ground, executing.geometry, executing.points, None, keep,
-                                   width, height, stop_distance_m=config.stop_distance_m):
+        detour = None
+    lines = (route_lines(depth_m, ground, detour.geometry, detour.points, None, keep,
+                         width, height, stop_distance_m=config.stop_distance_m)
+             if detour is not None and project_detour else ())
+    projected = []
+    for a, b, _ in lines:
+        visible, a, b = cv2.clipLine((0, 0, width, height), a, b)
+        if visible:
+            projected.append(np.asarray((a, b), dtype=np.int32))
+    execution_visible = False
+    if executing is not None:
+        execution_lines = (route_lines(depth_m, ground, executing.geometry, executing.points, None,
+                                       0., width, height, stop_distance_m=config.stop_distance_m)
+                           if project_executing else ())
+        for a, b, _ in execution_lines:
             visible, a, b = cv2.clipLine((0, 0, width, height), a, b)
             if visible:
-                projected.append(np.asarray((a, b), dtype=np.int32))
-    if projected:
-        _route_stroke(frame, projected)
-        _text(frame, "Active route", (8, 46), _CORRIDOR, 0.5)
-    if clearance is not None and math.isfinite(clearance):
+                _line(frame, a, b, _EXECUTING_ROUTE, thickness=3)
+                execution_visible = True
+        if not execution_visible:
+            executing_path = _schematic_route(executing, width, height)
+            if executing_path:
+                _route_stroke(frame, executing_path, _EXECUTING_ROUTE)
+    schematic = _schematic_route(detour, width, height, keep=keep) if not projected else []
+    if projected or schematic:
+        _route_stroke(frame, projected or schematic, _CORRIDOR)
+
+    # ── the corridor, at the distance it currently clears to ─────────────────
+    #
+    # Drawn at that distance rather than at a fixed one because the corridor is
+    # metric: the same half-width covers a different slice of the picture at
+    # every range, which is the single fact that took longest to become visible.
+    edges = corridor_edges(clearance, config, width)
+    if edges:
         colour = _WARN if clearance <= config.obstacle_stop_m else _CORRIDOR
-        _text(frame, f"Front strip {2 * keep:.2f}m  depth limit {clearance:.2f}m  valid {coverage * 100:.0f}%",
-              (8, 27), colour, 0.46)
+        if detour is None and executing is None:
+            for far, near in zip(edges, corridor_edges(clearance * .5, config, width)):
+                visible, a, b = cv2.clipLine((0, 0, width, height),
+                                            (far, int(height * .62)), (near, height - 1))
+                if visible:
+                    _dashed_line(frame, a, b, colour)
+        _text(frame, f"clear to {clearance:.2f}m   cov {coverage * 100:.0f}%",
+              (8, 24), colour, 0.55)
+    if edges or projected or schematic:
+        label = f"path {2 * keep:.2f}m wide" + (" (schematic)" if schematic else "")
+        _text(frame, label, (8, 46), _CORRIDOR, 0.5)
 
     # ── the target ───────────────────────────────────────────────────────────
     if box:

@@ -33,17 +33,6 @@ def _run(route, *, grid=None, measured=(.1, 0., 0.), previous=(.1, 0., 0.), late
     return dwa.select(**options)
 
 
-def test_delayed_depth_keeps_an_obstacle_that_enters_the_current_corridor():
-    _, occupied = _grid(obstacles=[(.70, .35)])
-    config = policy.Config(half_width_m=.20)
-    view = local_path.GridTransform(-.12, -.13)
-    receipt, registered = policy.dwa_depth_layers(
-        {"obstacle_driver_ms": 700}, occupied, 1000, view,
-        lambda *_: local_path.GridTransform(), config)
-    assert receipt.centers[0] == pytest.approx((.70, .35))
-    assert registered.centers[0] == pytest.approx((.58, .22))
-
-
 def test_non_lateral_never_issues_vy():
     choice = _run(((0.,0.),(.2,.2),(.6,.4)), lateral=False)
     assert choice is not None
@@ -57,67 +46,6 @@ def test_lateral_route_chooses_lateral_velocity_and_keeps_original_target():
     assert choice.command[1] > 0.
     assert choice.command[0] >= 0.
     assert choice.progress > 0.
-
-
-def test_route_turning_horizon_does_not_change_the_braking_room_limit():
-    route = ((0., 0.), (.4, .3))
-    settings = dict(body_origin=(0., 0.), lateral=True, lookahead_m=.45)
-    previous, room = dwa.track_route(route, .30, 2.4, (-.8, .8), **settings)
-    command, same_room = dwa.track_route(route, .30, 2.4, (-.8, .8),
-                                        steering_horizon=1.2, **settings)
-    assert same_room == room
-    assert command[:2] == pytest.approx(previous[:2])
-    assert command[2] == pytest.approx(2 * previous[2])
-
-
-@pytest.mark.parametrize("right", [-.13, .13])
-def test_route_pursuit_steers_when_its_sideways_component_is_below_the_floor(right):
-    choice = _run(((0., 0.), (1.6, right)), lateral=True, follow_published=True,
-                  floors=(.08, .12, .5, .20))
-    assert choice is not None and choice.check.accepted
-    vx, vy, yaw = choice.command
-    assert vx > 0. and vy == 0. and yaw * right < 0.
-
-
-@pytest.mark.parametrize("side", [-1., 1.], ids=["right", "left"])
-@pytest.mark.parametrize("previous,measured,expected", [
-    (.12, .03, .12),
-    (0., 0., 0.),
-    (-.12, -.03, 0.),
-    (.12, .12, 0.),
-])
-def test_pursuit_keeps_a_started_lateral_ramp_for_one_driver_step(side, previous, measured, expected):
-    choice = _run(((0., 0.), (1.6, -.32 * side)), lateral=True, follow_published=True,
-                  previous=(.5, previous * side, 0.), measured=(.5, measured * side, 0.),
-                  floors=(.08, .12, .5, .04), lateral_step=.03)
-
-    assert choice is not None and choice.check.accepted
-    assert choice.command[1] == pytest.approx(expected * side)
-
-
-@pytest.mark.parametrize("bearing", [-.44, .44])
-def test_lateral_detour_reserves_view_before_turning_away_from_person(bearing):
-    lower, upper = dwa.view_yaw_limits((-.6, .6), bearing, .8, 2.4, protect_person_view=True)
-    outward = upper if bearing > 0. else -lower
-    inward = -lower if bearing > 0. else upper
-    assert inward == .6
-    assert outward == pytest.approx(.1)
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-@pytest.mark.parametrize("follow_published", [False, True])
-def test_lateral_detour_keeps_steering_authority_toward_the_target(side, follow_published):
-    target_bearing = side * .60
-    yaw_limits = dwa.view_yaw_limits((-.7, .7), target_bearing, .80, 1.)
-    choice = _run(((0., 0.), (1.3, -side * .32)), lateral=True, follow_published=follow_published,
-                  target=(3., 3. * math.tan(target_bearing)), yaw_limits=yaw_limits,
-                  floors=(.08, .08, .4, .20), view_bearing=target_bearing)
-    assert choice is not None and choice.check.accepted
-    assert choice.command[0] > 0. and side * choice.command[1] > 0.
-    assert side * choice.command[2] <= 0.
-    if follow_published:
-        assert choice.command[2] == pytest.approx(-target_bearing / 2.)
-    assert yaw_limits[0 if side > 0. else 1] == -.7 * side
 
 
 def test_braking_sweep_rejects_an_obstacle_near_the_chassis():
@@ -153,104 +81,6 @@ def test_retained_route_sweeps_an_executable_yaw_when_pursuit_falls_below_the_fl
     assert choice.check.reason is None
 
 
-def test_retained_short_route_creeps_through_a_bend():
-    choice = _run(((0., 0.), (.23, .0805)), follow_published=True, lateral=False,
-                  measured=(.1, 0., 0.), previous=(.1, 0., 0.), target=None,
-                  floors=(.08, 0., .4, .06))
-
-    assert choice is not None and choice.check.accepted
-    assert 0. < choice.command[0] < .25 and choice.command[2] < 0.
-
-
-def test_retained_non_lateral_route_can_advance_when_turn_sweep_is_blocked():
-    diagnostics = {}
-    choice = _run(((0., 0.), (.4, .27), (1.2, .4)), grid=_grid(obstacles=[(.05, -.35)]),
-                  lateral=False, follow_published=True, target=None, diagnostics=diagnostics,
-                  floors=(.08, 0., .5, .5))
-
-    assert diagnostics["rejected"]["footprint_collision"] > 0
-    assert choice is not None and choice.check.accepted
-    assert choice.command[0] > 0. and choice.command[1:] == (0., 0.)
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-@pytest.mark.parametrize("front_blocked", [False, True])
-def test_retained_differential_route_checks_straight_after_blocked_turns(side, front_blocked):
-    obstacles = [(.35, side * .35)]
-    if front_blocked:
-        obstacles.append((.35, 0.))
-    diagnostics = {}
-    choice = _run(((0., 0.), (.4, side * .27), (1.2, side * .34)),
-                  grid=_grid(obstacles=obstacles), follow_published=True, target=None,
-                  floors=(.08, 0., .5, 0.), diagnostics=diagnostics)
-
-    assert diagnostics["rejected"]["footprint_collision"] > 0
-    if front_blocked:
-        assert choice is None
-    else:
-        assert choice is not None and choice.check.accepted and choice.trace.stopped
-        assert choice.command[0] > 0. and choice.command[1:] == (0., 0.)
-        assert choice.progress > 0.
-
-
-@pytest.mark.parametrize("obstacle, accepted", [(.15, True), (.10, False)])
-def test_front_camera_differential_route_checks_a_safe_crawl_after_blocked_turns(obstacle, accepted):
-    geometry = Geometry(None, None, np.eye(4), 0., .46, None)
-    footprint = dwa.FootprintSpec(0., .46, .21, .05, "camera_approx")
-    choice = _run(((0., 0.), (.5, .35), (1.6, .5)), grid=_grid(obstacles=[(obstacle, 0.)]),
-                  geometry=geometry, footprint=footprint, follow_published=True, target=None,
-                  previous=(.08, 0., 0.), measured=(.08, 0., 0.), x_limit=(0., .30),
-                  floors=(0., 0., .5, 0.), horizon=1.2)
-
-    if accepted:
-        assert choice is not None and choice.check.accepted and choice.trace.stopped
-        assert choice.command == (.30 * dwa.ROUTE_CRAWL_SCALE, 0., 0.)
-    else:
-        assert choice is None
-
-
-@pytest.mark.parametrize("horizon, obstacle, max_safe_speed", [
-    (1.5, .45, .075),
-    (2., .45, .0375),
-    (2., .30, None),
-])
-def test_retained_route_checks_low_speeds_when_an_intermediate_turn_is_unavailable(
-        horizon, obstacle, max_safe_speed):
-    choice = _run(((0., 0.), (1.6, -.24)), grid=_grid(obstacles=[(obstacle, 0.)]),
-                  lateral=True, follow_published=True, target=None,
-                  previous=(.18, 0., .8), measured=(.08, 0., .08), x_limit=(0., .3),
-                  floors=(0., .12, .8, .8), handoff_yaw_step=.155, yaw_limits=(-1., 1.),
-                  horizon=horizon)
-
-    if max_safe_speed is None:
-        assert choice is None
-    else:
-        assert choice is not None and choice.check.accepted and choice.trace.stopped
-        assert 0. < choice.command[0] <= max_safe_speed
-        assert choice.command[1:] == (0., 0.)
-        assert choice.progress > 0.
-
-
-def test_retained_route_prefers_a_slower_arc_with_more_braking_clearance():
-    choice = _run(((0., 0.), (1.6, .25)), grid=_grid(obstacles=[(.4, .4)]),
-                  follow_published=True, target=None, measured=(.35, 0., -.1), previous=(.35, 0., -.1))
-    assert choice is not None and choice.check.accepted
-    assert 0. < choice.command[0] < .5 and choice.command[2] < 0.
-    assert choice.clearance > .05
-
-
-def test_retained_lateral_camera_route_accelerates_with_equal_clearance():
-    geometry = Geometry(None, None, np.eye(4), 0., .46, None)
-    footprint = dwa.FootprintSpec(0., .46, .21, .05, "camera_approx")
-    grid = _grid(obstacles=[(x / 20, .45) for x in range(-12, 28)])
-    choice = _run(((0., 0.), (1.8, 0.)), grid=grid, geometry=geometry, footprint=footprint,
-                  measured=(.125, 0., 0.), previous=(.125, 0., 0.), lateral=True, follow_published=True)
-
-    assert choice is not None and choice.check.accepted
-    assert choice.command[0] == pytest.approx(.5)
-    assert choice.clearance > .15
-
-
 @pytest.mark.parametrize("side", [-1., 1.])
 @pytest.mark.parametrize("arc_clear", [False, True])
 def test_a_bent_route_sweeps_the_declared_turn_floor_before_sending(side, arc_clear):
@@ -264,9 +94,8 @@ def test_a_bent_route_sweeps_the_declared_turn_floor_before_sending(side, arc_cl
                   target=None, x_limit=(0., .12), floors=(.12, 0., .4, .2),
                   validate_candidate=visible)
     expected = (.12, 0., -side * .2)
-    assert swept[0] == expected and len(set(swept)) == len(swept)
+    assert swept == [expected]
     if arc_clear:
-        assert swept == [expected]
         assert choice.command == expected and choice.check.accepted
     else:
         assert choice is None
@@ -418,33 +247,6 @@ def test_moving_arc_handoff_sweeps_interpolated_yaw(follow_published, allow_tran
     assert -.4 in checked
     assert choice.command[2] == pytest.approx(-.4 if allow_transition else 0.)
     assert budget.remaining >= 0
-
-
-@pytest.mark.parametrize("turn_floor, previous_yaw, measured_yaw, expected", [
-    (.8, .8, .6, 0.),
-    (.8, 0., .3, 0.),
-    (.8, 0., .02, -.8),
-    (.04, .5, .3, .4),
-])
-def test_retained_route_brakes_opposite_yaw_while_translating(turn_floor, previous_yaw, measured_yaw, expected):
-    choice = _run(((0., 0.), (1.6, .55)), lateral=True, follow_published=True,
-                  target=None, yaw_limits=(-1., 1.), floors=(0., .12, turn_floor, turn_floor),
-                  previous=(.22, -.12, previous_yaw), measured=(.2, -.12, measured_yaw),
-                  handoff_yaw_step=.1, view_bearing=.5)
-    assert choice is not None and choice.check.accepted
-    assert choice.command[0] > 0.
-    assert choice.command[1] <= 0.
-    assert choice.command[2] == pytest.approx(expected)
-
-
-def test_retained_lateral_route_can_translate_at_the_driver_floor_and_hold_heading():
-    choice = _run(((0., 0.), (1.4, .42)), lateral=True, follow_published=True,
-                  target=None, yaw_limits=(-1., 1.), x_limit=(0., .3),
-                  previous=(.28, -.12, .8), measured=(.28, -.12, .02),
-                  floors=(0., .12, .8, .8), handoff_yaw_step=.155)
-    assert choice is not None and choice.check.accepted
-    assert choice.command[0] > 0.
-    assert choice.command[1:] == pytest.approx((-.12, 0.))
 
 
 def test_guard_rejects_fast_candidate_but_accepts_slow_candidate():
@@ -753,13 +555,8 @@ def test_reference_length_does_not_reward_wrong_straight_motion():
     left = (.22, 0., .18)
     options = dict(grid=grid, previous=straight, measured=straight, x_limit=(0., .22),
                    max_candidates=1)
-    # These are heading hints for approaching the independently protected goal.
-    short = _run(((0., 0.), (.08, 0.)), goal_approach=True, **options)
-    long = _run(((0., 0.), (1.2, 0.)), goal_approach=True, **options)
-    # The identical explicit finite leg must stop inside its own 8 cm.
-    assert _run(((0., 0.), (.08, 0.)), **options) is None
-    assert _run(((0., 0.), (.08, 0.)), goal_approach=True, target=None, stop_distance=0., **options) is None
-    assert _run(((0., 0.), (.08, 0.)), goal_approach=True, target=(.85,0.), stop_distance=.70, **options) is None
+    short = _run(((0., 0.), (.08, 0.)), **options)
+    long = _run(((0., 0.), (1.2, 0.)), **options)
     assert short is not None and long is not None
     assert short.progress == pytest.approx(long.progress)
     assert short.score == pytest.approx(long.score)
@@ -854,32 +651,6 @@ def test_soft_clearance_preserves_a_feasible_narrow_opening():
     assert path is not None and all(right == 0. for _, right in path.topology)
     choice = _run(((0., 0.), (.65, 0.), (1., 0.)), grid=grid)
     assert choice.command[0] > 0. and choice.components.obstacle > 0.
-
-
-def test_a_star_applies_short_range_clearance_after_detour_shape(monkeypatch):
-    f, r = local_path.FORWARD, local_path.RIGHT
-    occupied = (abs(f - 1.5) <= .11) & (abs(r) <= .11)
-    shape_cost = local_path._detour_shape_cost
-    shortest_path = local_path.shortest_path
-    scores = {}
-
-    def capture_shape(*args, **kwargs):
-        cost, goal, blocker_exit = shape_cost(*args, **kwargs)
-        scores["shape"] = cost.copy()
-        return cost, goal, blocker_exit
-
-    def capture_route(*args, **kwargs):
-        scores["route"] = kwargs["cell_cost"].copy()
-        return shortest_path(*args, **kwargs)
-
-    monkeypatch.setattr(local_path, "_detour_shape_cost", capture_shape)
-    monkeypatch.setattr(local_path, "shortest_path", capture_route)
-    assert local_path.clearance_route((~occupied, occupied), _geometry(), .27, (3., 0.), .60, (0., 0.))
-    extra = scores["route"] - scores["shape"]
-    assert extra[np.isclose(f, 1.5) & np.isclose(r, .45)].item() > 0.
-    # A cell 28 cm beyond the footprint still incurs the new shortfall.
-    assert extra[np.isclose(f, 1.5) & np.isclose(r, .65)].item() == pytest.approx(2. * (1. - .28 / .30) ** 2)
-    assert extra[np.isclose(f, 1.5) & np.isclose(r, .70)].item() == 0.
 
 
 def test_unused_prediction_can_be_checked_by_a_later_reference_after_budget_exhaustion():
@@ -1017,26 +788,6 @@ def test_guidance_penalizes_driving_parallel_to_an_offset_lane():
     assert heading(.10) > heading(0.)
 
 
-def test_local_score_prioritizes_route_progress_and_turn_continuity():
-    command = (.30, 0., .10)
-    trace = dwa._predict(command, command, horizon=1., dt=.05,
-                         acceleration=(1., 1., 1.), braking=(1., 1., 1.), stop=True)
-    route = ((0., 0.), (1., 0.))
-
-    def score(previous, target):
-        cost, progress, reason = dwa.score_candidate(
-            command, trace, None, route, previous, half_width=.26,
-            limits=((0., .5), (0., 0.), (-.5, .5)), progress_scale=.5, target=target)
-        assert reason is None and progress > .25
-        return cost
-
-    turn_change = score((.30, 0., 0.), (1., 0.))
-    speed_change = score((.20, 0., .10), (1., 0.))
-    away = score((.30, 0., 0.), (-1., 0.))
-    assert turn_change.smooth > 1.2 * speed_change.smooth
-    assert 0. < away.total - turn_change.total < .07
-
-
 def test_slow_entry_arc_can_gain_heading_before_half_a_cell_of_progress():
     cmd = (.015, 0., .30)
     trace = dwa._predict(cmd, cmd, horizon=.8, dt=.05, acceleration=(1., 1., 1.),
@@ -1093,11 +844,8 @@ def test_previous_clear_straight_is_checked_before_building_the_command_lattice(
 
 def test_clear_near_equivalent_arc_retains_checked_chassis_command():
     previous = (.5, 0., -.04)
-    short = ((0., 0.), (.45, -.03), (.75, -.03))
-    route = (*short, (1.15, -.03))
+    route = ((0., 0.), (.45, -.03), (.75, -.03))
     options = dict(previous=previous, measured=previous)
-    slower = _run(short, candidate_budget=dwa.CandidateBudget(64), **options)
-    assert slower and slower.command[0] < previous[0] and slower.trace.travel_bound_m <= dwa.remaining_route_length(short)
     choice = _run(route, candidate_budget=dwa.CandidateBudget(64), **options)
     assert choice.command == previous
     guarded = _run(route, candidate_budget=dwa.CandidateBudget(64), **options,
@@ -1209,95 +957,10 @@ def test_isolated_blocker_detour_enters_on_expanded_circle_tangent():
     box = (abs(f - 1.95) <= .201) & (abs(r) <= .251)
     route = local_path.clearance_route((~box, box), _geometry(), .30, (3.05, 0.), .60, (0., 0.),
                                        body_half_width=.25)
-    radius = math.hypot(.225, .275) + 4.5 * .25
+    radius = math.hypot(.225, .275) + 3 * .25
     angle = math.asin(radius / 1.95)
     forward, right = route.points[1]
     assert abs(math.atan2(right, forward)) == pytest.approx(angle, abs=.09)
-
-def test_grid_route_rounds_a_corner_only_with_clearance():
-    points = ((0., 0.), (.4, 0.), (.7, .3), (1.2, .3))
-    allowed = np.ones(local_path.SHAPE, dtype=bool)
-    geometry = _geometry()
-    occupied = np.zeros_like(allowed)
-    rounded = local_path._round_grid_route(points, allowed, geometry, occupied, .26)
-    assert rounded[:2] == points[:2] and rounded[-1] == points[-1]
-    assert len(rounded) > len(points)
-    steps = np.diff(rounded[1:], axis=0)
-    headings = np.arctan2(steps[:, 1], steps[:, 0])
-    assert np.max(abs(np.diff(np.unwrap(headings)))) < math.pi / 4 - 1e-3
-    assert local_path._round_grid_route(points, ~allowed, geometry, occupied, .26) == points
-
-
-def _sample_reference(points, pivot, lateral):
-    """Independent fine sampling of pivot turns and straight chords."""
-    poses = []
-    yaw = 0.
-
-    def pose(point, heading):
-        forward, right = point
-        pf, pr = pivot
-        c, s = math.cos(heading), math.sin(heading)
-        return forward + pf - c * pf + s * pr, right + pr - s * pf - c * pr, heading
-
-    for start, end in zip(points, points[1:]):
-        if not lateral:
-            df, dr = np.subtract(end, start)
-            turn = math.remainder(math.atan2(dr, df) - yaw, math.tau)
-            count = math.ceil(abs(turn) / .004) + 1
-            poses.extend(pose(start, heading) for heading in np.linspace(yaw, yaw + turn, count))
-            yaw += turn
-        count = math.ceil(math.dist(start, end) / .002) + 1
-        poses.extend(pose(point, yaw) for point in np.linspace(start, end, count))
-    return poses
-
-
-@pytest.mark.parametrize("lateral", [False, True], ids=["differential", "omni"])
-def test_grid_route_rounding_checks_asymmetric_footprint_about_offset_pivot(lateral):
-    points = ((0., 0.), (.40, 0.), (.70, .30), (1.20, .30))
-    geometry = Geometry(None, None, np.eye(4), .60, .44, None, rotation_center=(-.15, .10))
-    _, occupied = _grid(obstacles=[(1.45, .60)])
-    squares = local_path.occupied_squares(occupied)
-    distance = np.hypot(local_path.FORWARD - 1.45, local_path.RIGHT - .60)
-    allowed = distance >= .27
-
-    def contact(reference):
-        return local_path.rectangle_clearance(_sample_reference(reference, geometry.pivot, lateral),
-                                               squares, .62, .46, .17, padding=.0024)[1]
-
-    assert contact(points) is None
-    rounded = local_path._round_grid_route(points, allowed, geometry, occupied, .17,
-                                           margin=.02, allow_lateral=lateral)
-    assert contact(rounded) is None
-    if lateral:
-        assert len(rounded) > len(points)
-    else:
-        assert rounded == points
-
-
-@pytest.mark.parametrize("lateral, obstacle", [(True, (.40, .05)), (False, (.40, 0.))],
-                         ids=["omni-chord", "differential-turn"])
-def test_clearance_route_withholds_an_off_grid_entry_that_cannot_clear(lateral, obstacle, monkeypatch):
-    geometry = Geometry(None, None, np.eye(4), .30, .30, None, rotation_center=(.08, 0.))
-    _, occupied = _grid(obstacles=[obstacle])
-    squares = local_path.occupied_squares(occupied)
-    search = local_path.shortest_path
-    paths = []
-
-    def retain_path(*args, **kwargs):
-        path = search(*args, **kwargs)
-        if path is not None:
-            paths.append(path)
-        return path
-
-    monkeypatch.setattr(local_path, "shortest_path", retain_path)
-    route = local_path.clearance_route((~occupied, occupied), geometry, .25, (2.80, 0.), .50, (0., 0.),
-                                       body_half_width=.24, allow_lateral=lateral)
-    assert local_path.rectangle_clearance(((0., 0., 0.),), squares, .31, .31, .25)[1] is None
-    next_cell = paths[-1][1]
-    first_support = np.subtract((local_path.FORWARD[next_cell], local_path.RIGHT[next_cell]), geometry.pivot)
-    poses = _sample_reference(((0., 0.), tuple(first_support)), geometry.pivot, lateral)
-    assert local_path.rectangle_clearance(poses, squares, .31, .31, .25, padding=.0024)[1] is not None
-    assert route is None
 
 
 @pytest.mark.parametrize("jambs_only", [False, True])
@@ -1335,31 +998,9 @@ def test_box_detour_holds_passing_lane_until_the_rear_clears():
                                        (0., 0.), body_half_width=.25)
     assert route is not None
     clear_at = float(f[occupied].max()) + local_path.RESOLUTION / 2 + geometry.rear
-    start, end = route.blocker_exit
-    assert start[0] == pytest.approx(end[0]) and start[0] >= clear_at
     side = [abs(right) for forward, right in route.topology if 1.60 <= forward < clear_at]
     assert len(side) > 2
     assert all(after >= before - 1e-9 for before, after in zip(side, side[1:]))
-
-
-@pytest.mark.parametrize("pivot", [(0., -.10), (.10, -.10)])
-def test_oblique_blocker_exit_is_relative_to_the_same_pivot_as_the_route(pivot):
-    geometry = Geometry(None, None, np.eye(4), .30, .30, None, rotation_center=pivot)
-    obstacle, target = (1.45, .15), (2.80, .60)
-    _, occupied = _grid(obstacles=[obstacle])
-    half_width = .26
-    route = local_path.clearance_route((~occupied, occupied), geometry, half_width, target, .50, (0., 0.),
-                                       body_half_width=.24)
-    assert route is not None and route.blocker_exit is not None
-    assert route.points[-1] == pytest.approx(np.subtract(route.topology[-1], pivot))
-    axis = np.subtract(target, obstacle)
-    axis /= np.linalg.norm(axis)
-    extent = local_path.RESOLUTION / 2 * np.abs(axis).sum()
-    rear_clear = extent + math.hypot(geometry.rear, half_width)
-    crossing = np.asarray(obstacle) + rear_clear * axis - pivot
-    assert np.mean(route.blocker_exit, axis=0) == pytest.approx(crossing)
-    assert local_path.passage_ahead(route.blocker_exit, crossing - .01 * axis)
-    assert not local_path.passage_ahead(route.blocker_exit, crossing + .01 * axis)
 
 
 def test_compact_detour_exit_follows_the_tangent_toward_the_target():
@@ -1369,497 +1010,8 @@ def test_compact_detour_exit_follows_the_tangent_toward_the_target():
     route = local_path.clearance_route((~occupied, occupied), _geometry(), .30, (goal, 0.), .60,
                                        (0., 0.), body_half_width=.25)
     assert route is not None
-    # At this range the wider soft radius includes the start.
     radius = math.hypot(.325, .175) + 3 * .25
     slope = math.tan(math.asin(radius / (goal - box_center)))
     exit_leg = [(forward, right) for forward, right in route.topology if forward >= 2.5]
     assert len(exit_leg) >= 4
     assert all(abs(abs(right) - (goal-forward)*slope) <= .1 for forward, right in exit_leg)
-
-
-@pytest.mark.parametrize("visible_outside", [False, True])
-def test_compact_blocker_beside_an_opening_needs_visible_room_on_its_outer_side(visible_outside):
-    forward, right = local_path.FORWARD, local_path.RIGHT
-    face = np.isclose(forward, 1.5)
-    occupied = face & (((right >= -.10) & (right <= .30)) | ((right <= -.80) & (right >= -1.10)))
-    free = ~occupied
-    if not visible_outside:
-        free &= right < .30
-    route = local_path.clearance_route((free, occupied), _geometry(), .22, (3.0, 0.), .60,
-                                       (0., 0.), body_half_width=.20)
-    assert route is not None
-    assert (route.blocker_exit is not None) == visible_outside
-    if visible_outside:
-        passing = next(r for f, r in route.topology if f >= 1.5)
-        assert passing > .30 + .20
-
-@pytest.mark.parametrize("obstacle,route,standing", [
-    (None, ((0., 0.), (0., .50), (1., .50)), True),
-    ((.40, .15), ((0., 0.), (.40, .27), (1.20, .40)), True),
-    ((.45, .15), ((0., 0.), (.40, .27), (1.20, .40)), False),
-])
-def test_committed_reference_recovers_exact_stopped_motion(obstacle, route, standing):
-    def validate(command, poses, duration):
-        # A floor-speed entry arc is the supported translating family in the third case.
-        allowed = standing or (command[0] == .08 and command[2] < 0.)
-        return dwa.CandidateCheck(allowed, None if allowed else "test_family")
-
-    diag = {}
-    choice = _run(route, grid=_grid(obstacles=[obstacle] if obstacle else []),
-                  measured=(0., 0., 0.), previous=(0., 0., 0.), target=None,
-                  floors=(.08, .08, .20, .04), follow_published=True,
-                  footprint=dwa.FootprintSpec(.30, .30, .24, .02, "body"),
-                  diagnostics=diag, validate_candidate=validate)
-    assert choice is not None
-    assert choice.route_recovery and choice.trace.stopped and choice.check.accepted
-    assert choice.command == choice.trace.command
-    assert choice.command[1] == 0. and choice.command[2] < 0.
-    if obstacle is not None:
-        assert (choice.command[0] == 0.) == standing
-
-
-def test_committed_recovery_reports_budget_and_respects_finite_room():
-    route = ((0., 0.), (0., .12))
-    for budget, error, reason in ((dwa.CandidateBudget(0), 0., "candidate_budget"),
-                                  (dwa.CandidateBudget(2, time_left=lambda: 0.), 0., "search_deadline"),
-                                  (dwa.CandidateBudget(12), .13, "no_admissible_candidates")):
-        diag = {}
-        choice = _run(route, measured=(.2, 0., 0.), previous=(.2, 0., 0.), target=None,
-                      follow_published=True, candidate_budget=budget, route_error=error,
-                      diagnostics=diag, alternate_routes=(((0., 0.), (3., 0.)),))
-        assert choice is None and diag["reason"] == reason
-        assert budget.remaining >= 0
-
-
-def test_committed_recovery_reserves_calibrated_excess_at_finite_end():
-    from dataclasses import replace
-    from plugins.navi.motion import TrackingResidual
-
-    route = ((0., 0.), (0., .12))
-    kwargs = dict(measured=(0., 0., 0.), previous=(0., 0., 0.), target=None,
-                  follow_published=True, x_limit=(0., 0.), yaw_limits=(-.7, .7))
-    clear = _run(route, **kwargs)
-    assert clear is not None and clear.route_recovery and clear.trace.travel_bound_m < .12
-    geometry = replace(_geometry(), tracking_residual=TrackingResidual("test", excess_travel_m=.13))
-    diag = {}
-    assert _run(route, geometry=geometry, diagnostics=diag, **kwargs) is None
-    assert diag["rejected"]["insufficient_room"] > 0
-
-
-@pytest.mark.parametrize("allowed", [-1, 1])
-def test_registered_rear_axis_keeps_both_standing_turns(allowed):
-    route = local_path.GridTransform(yaw=math.pi).points(((0., 0.), (1., 0.)))
-    seen = []
-    def visible(command, poses, duration):
-        seen.append(command)
-        ok = command[2] * allowed > 0.
-        return dwa.CandidateCheck(ok, None if ok else "occluded_prefix")
-    choice = _run(tuple(map(tuple, route)), target=None, previous=(0.,)*3, measured=(0.,)*3,
-                  follow_published=True, validate_candidate=visible, floors=(.08, .08, .2, .04))
-    assert choice is not None and choice.trace.stopped
-    assert choice.command == (0., 0., allowed * .2)
-    assert choice.trace.travel_bound_m == 0.
-
-
-@pytest.mark.parametrize("blocked", [True, False])
-def test_finite_pursuit_and_recovery_share_only_stopped_physics(blocked):
-    grid = _grid(obstacles=[(.15, 0.)] if blocked else [])
-    budget = dwa.CandidateBudget(8)
-    calls = []
-    def reject(command, poses, duration):
-        calls.append(command)
-        return dwa.CandidateCheck(False, "occluded_prefix")
-    options = dict(grid=grid, target=None, previous=(0.,)*3, measured=(0.,)*3, max_candidates=8,
-                   candidate_budget=budget, follow_published=True)
-    first, second = {}, {}
-    assert _run(((0., 0.), (1., 0.)), diagnostics=first, validate_candidate=reject, **options) is None
-    remaining = budget.remaining
-    assert first["physical_evaluations"] > 0 and first["committed_search_complete"]
-    choice = _run(((0., 0.), (1.5, 0.)), diagnostics=second, **options)
-    assert second["physical_evaluations"] == 0 and budget.remaining == remaining
-    if blocked:
-        assert choice is None and second["committed_search_complete"]
-    else:
-        assert calls and choice is not None and choice.trace.stopped
-    budget.time_left = lambda: 0.
-    assert _run(((0., 0.), (1.5, 0.)), diagnostics=second, **options) is None
-    assert second["reason"] == "search_deadline"
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_longer_wider_reference_gets_a_checked_entry_in_positive_short_window(reverse):
-    f, r = local_path.FORWARD, local_path.RIGHT
-    wall = (f >= .55) & (f <= 1.40) & np.isclose(r, .40)
-    routes = [((0., 0.), (1.95, 0.)), ((0., 0.), (.50, -.20), (1.45, -.20), (1.95, 0.))]
-    if reverse:
-        routes.reverse()
-    seen = []
-    def visible(command, *args):
-        seen.append(command)
-        return dwa.CandidateCheck(True)
-    budget = dwa.CandidateBudget(64, time_left=lambda: .05, early_return_s=.1)
-    choice = _run(routes[0], grid=(~wall, wall), lateral=True, alternate_routes=routes[1:],
-                  candidate_budget=budget, validate_candidate=visible)
-    assert choice is not None and choice.trace.stopped and choice.check.accepted
-    assert routes[choice.reference_index][1][1] < 0.
-    assert choice.command[1] > 0. or choice.command[2] > 0.
-    assert choice.command in seen and (.1, 0., 0.) in seen
-
-
-@pytest.mark.parametrize("side", [-1, 1])
-def test_finite_route_checks_separating_translation_from_a_shared_wall(side):
-    wall = np.isclose(local_path.RIGHT, side * .35)
-    diag = {}
-    choice = _run(((0., 0.), (1.95, 0.)), grid=(~wall, wall), lateral=True,
-                  measured=(.2, 0., 0.), previous=(.2, 0., 0.), yaw_limits=(0., 0.),
-                  follow_published=True, candidate_budget=dwa.CandidateBudget(8), diagnostics=diag)
-    assert choice and choice.check.accepted and choice.trace.stopped and choice.progress > .1
-    assert choice.command[1] * side > 0.
-    assert choice.route_recovery and abs(choice.trace.body_poses[-1][1]) > .05
-    assert diag['physical_evaluations'] <= 8
-
-
-def test_profile_keeps_each_rows_nearest_square_and_directional_stop_allowance():
-    from plugins.navi import motion
-    near = local_path.ObstacleSquares(np.array([(0.,.245), (1.,.40), *((10.+i,9.) for i in range(40))]), 0.)
-    late = local_path.ObstacleSquares(np.array([[2., .475]]), np.pi/4, .01)
-    poses = np.array([(0.,0.,0.), (1.,0.,0.), (2.,0.,0.)])
-    prepared = local_path.PreparedObstacleLayers(near, late)
-    gaps = prepared.row_clearance(poses, .2, .2, .2, 0., .30)
-    assert gaps == pytest.approx([.02, .175, .475-.2-.025*np.sqrt(2)-.01])
-    zero = (0., 0., 0.)
-    trace = motion.predict_motion(zero, zero, (.5,0.,0.), hold_s=1.2, latency_s=.7,
-                                  acceleration=(1.,1.,1.), braking=(.5,.5,.5), geometry=_geometry(), mode="body")
-    square = local_path.ObstacleSquares(np.array([[trace.body_poses[-1][0],.35]]), 0.)
-    spec = motion.FootprintSpec(.2,.2,.2,0.)
-    proof = motion.evaluate_motion(trace, footprint=spec, occupied=(), remembered=square, supported_region=None,
-                                  original_goal=None, stop_distance_m=0.)
-    result = motion.stopping_clearance_profile(trace, spec, local_path.PreparedObstacleLayers((), square), .30)
-    assert proof.accepted and result.minimum == pytest.approx(proof.min_clearance_m)
-    assert 0. < result.low_distance <= trace.body_travel_m + 1e-9
-
-
-def test_lattice_uses_a_checked_separating_direction_before_spending_short_budget():
-    wall = np.isclose(local_path.RIGHT, .35)
-    options = dict(grid=(~wall, wall), lateral=True, measured=(.2,0.,0.), previous=(.2,0.,0.),
-                   yaw_limits=(0.,0.), x_limit=(0.,.35))
-    seen = []
-    def guard(cmd, *args):
-        seen.append(cmd)
-        return dwa.CandidateCheck(True)
-    diag = {}
-    choice = _run(((0.,0.), (1.95,0.)), **options, diagnostics=diag, validate_candidate=guard,
-                  candidate_budget=dwa.CandidateBudget(5, time_left=lambda: .03))
-    assert choice and choice.command[1] > 0. and choice.progress >= .15
-    assert choice.command in seen and (.2,0.,0.) in seen
-    assert (1,0) in diag["covered_directions"] and not diag["uncovered_directions"]
-
-
-def test_timeout_cannot_resurrect_faster_handoff_beyond_finite_straight():
-    remaining = [1.]
-    def visible(command, poses, duration):
-        remaining[0] = 0.
-        return dwa.CandidateCheck(True)
-    choice = _run(((0.,0.),(.15,0.)), previous=(.30,0.,.01), x_limit=(0.,.15),
-                  candidate_budget=dwa.CandidateBudget(64, time_left=lambda: remaining[0]),
-                  straight_handoff_limit=.30, validate_candidate=visible)
-    assert choice is None or choice.command[0] <= .15
-
-
-def test_unavailable_signed_drive_axes_cannot_win_a_wider_route():
-    f, r = local_path.FORWARD, local_path.RIGHT
-    wall = (f >= .55) & (f <= 1.4) & np.isclose(r,.40)
-    straight = ((0.,0.),(1.95,0.))
-    bent = ((0.,0.),(.5,-.2),(1.45,-.2),(1.95,0.))
-    for y_limits in ((0.,0.),(-.4,0.)):
-        choice = _run(straight, alternate_routes=(bent,), grid=(~wall,wall),
-                      y_limit=y_limits, yaw_limits=(0.,0.))
-        assert choice and choice.reference_index == 0 and choice.command[1:] == (0.,0.)
-
-
-@pytest.mark.parametrize("finite", [True, False])
-def test_action_quality_cannot_improve_when_a_wall_becomes_unknown(finite):
-    wall = np.isclose(local_path.RIGHT, .35)
-    empty = np.zeros_like(wall)
-    def select(grid):
-        return _run(((0.,0.),(1.95,0.)), grid=grid, y_limit=(0.,0.), yaw_limits=(0.,0.),
-                    x_limit=(0.,.2), previous=(.2,0.,0.), measured=(.2,0.,0.),
-                    follow_published=finite)
-    known = select((~wall,wall))
-    removed = select((~wall,empty))
-    unknown = select((empty,empty))
-    assert known and removed and unknown
-    assert removed.components.obstacle >= known.components.obstacle - 1e-10
-    assert unknown.components.obstacle >= removed.components.obstacle > 0.
-
-
-def test_reference_permutation_preserves_command_cost_and_support_quality():
-    wall = np.isclose(local_path.RIGHT, .35)
-    wide = ((0.,0.),(.5,-.2),(1.45,-.2),(1.95,0.))
-    straight = ((0.,0.),(1.95,0.))
-    winners = []
-    for budget in (None, 64):
-        for routes in ((straight,wide),(wide,straight)):
-            diag = {}
-            result = _run(routes[0], alternate_routes=routes[1:], grid=(~wall,wall), lateral=True,
-                          yaw_limits=(0.,0.), candidate_budget=dwa.CandidateBudget(budget) if budget else None,
-                          diagnostics=diag)
-            assert result and routes[result.reference_index] == wide
-            winners.append((result.command,result.score,diag['clearance_profile']['observed_support']))
-    assert all(winner == winners[0] for winner in winners)
-
-
-def test_vetoed_last_budget_slot_is_partial_and_finite_room_is_not_a_physical_attempt():
-    diag = {}
-    choice = _run(((0.,0.),(1.95,0.)), max_candidates=1, candidate_budget=dwa.CandidateBudget(1),
-                  diagnostics=diag, validate_candidate=lambda *_: dwa.CandidateCheck(False,"shadow"))
-    assert choice is None and diag['reason'] == 'candidate_budget' and diag['physical_evaluations'] == 1
-    wall = np.isclose(local_path.RIGHT, .35)
-    diag = {}
-    _run(((0.,0.),(.03,0.)), grid=(~wall,wall), follow_published=True, lateral=True, diagnostics=diag,
-         previous=(.2,0.,0.), measured=(.2,0.,0.))
-    assert 'separating' in diag['finite_room_exclusions']
-    assert 'separating' not in diag['covered_families']
-
-
-@pytest.mark.parametrize("sign", [-1, 1])
-def test_finite_reference_respects_signed_axis_and_stops_before_unavailable_corner(sign):
-    limits = (0.,.4) if sign > 0 else (-.4,0.)
-    right = sign*.4
-    kwargs = dict(y_limit=limits, yaw_limits=(0.,0.), follow_published=True, previous=(0.,)*3, measured=(0.,)*3)
-    assert _run(((0.,0.),(.5,right)), **kwargs) is None
-    available = _run(((0.,0.),(.5,-right)), **kwargs)
-    assert available is not None and available.command[1]*sign > 0.
-    short = _run(((0.,0.),(.3,0.),(.8,right)), **kwargs)
-    assert short and short.trace.travel_bound_m <= .30 and short.executable_prefix[-1] == (.3,0.)
-
-
-@pytest.mark.parametrize("y_limit,yaw_limits,offset", [
-    ((0., 0.), (0., .8), -.60),
-    ((-.025, .025), (0., 0.), -.20),
-    ((0., 0.), (-.02, .02), -.20),
-])
-def test_impossible_competitor_cannot_win_via_standing_turn_or_subfloor_axis(y_limit, yaw_limits, offset):
-    wall = (local_path.FORWARD > .50) & np.isclose(local_path.RIGHT, .40)
-    straight = ((0., 0.), (1.95, 0.))
-    bent = ((0., 0.), (.5, offset), (1.45, offset), (1.95, 0.))
-    floors = (.08, .08, .15, .04)
-    for refs in ((straight, bent), (bent, straight)):
-        choice = _run(refs[0], alternate_routes=refs[1:], grid=(~wall, wall), y_limit=y_limit,
-                      yaw_limits=yaw_limits, floors=floors, candidate_budget=dwa.CandidateBudget(64))
-        assert choice is not None and refs[choice.reference_index] == straight and choice.command[0] > 0.
-
-
-@pytest.mark.parametrize("side", [-1, 1])
-def test_fresh_sideways_reference_can_enter_by_legal_standing_turn(side):
-    zero = (0., 0., 0.)
-    route = ((0., 0.), (0., side * 1.2))
-    # The negotiated yaw range contains the standing floor but excludes the moving floor.
-    choice = _run(route, measured=zero, previous=zero, yaw_limits=(-.4,.4),
-                  floors=(.08,.08,.1,.5), guidance=True, candidate_budget=dwa.CandidateBudget(64))
-    assert choice and choice.command[:2] == (0.,0.) and side*choice.command[2] <= -.1
-    assert choice.trace.stopped and choice.check.accepted
-    assert choice.trace.travel_bound_m <= 1.2
-    assert dwa.recovery_progress(route, choice.trace, .26) is not None
-    aligned = local_path.GridTransform(yaw=-side * math.pi/2).points(route)
-    drive = _run(aligned, measured=zero, previous=zero, yaw_limits=(-.4,.4),
-                 floors=(.08,.08,.1,.5), follow_published=True)
-    assert drive and drive.command[0] > 0. and drive.command[1:] == (0.,0.) and drive.trace.stopped
-
-
-def test_pruning_preserves_pair_eligibility_near_the_finite_route_end():
-    route = ((0.,0.), (.32,.05))
-    wall = (local_path.FORWARD >= .60) & np.isclose(local_path.RIGHT,.30)
-    options = dict(grid=(~wall, wall), measured=(.35,0.,0.), previous=(.35,0.,0.), x_limit=(0.,.4), lateral=True)
-    choices, diagnostics = [], []
-    for budget in (None, dwa.CandidateBudget(64)):
-        diag = {}
-        choices.append(_run(route, candidate_budget=budget, diagnostics=diag, **options))
-        diagnostics.append(diag)
-    a, b = choices
-    assert all(c and c.check.accepted and c.trace.stopped for c in choices)
-    assert a.command == b.command and a.score == pytest.approx(b.score)
-    assert a.preserve_clearance_command and b.preserve_clearance_command
-    assert all(c.trace.travel_bound_m <= dwa.remaining_route_length(route) for c in choices)
-    assert diagnostics[1]["bound_skips"] > 0
-
-
-@pytest.mark.parametrize("side", [-1, 1])
-@pytest.mark.parametrize("follow", [False, True], ids=["ordinary", "retained"])
-def test_nearly_aligned_finite_leg_admits_a_stopped_forward_packet(side, follow):
-    angle = side * .001
-    route = ((0., 0.), (1.2 * math.cos(angle), 1.2 * math.sin(angle)))
-    choice = _run(route, previous=(0.,)*3, measured=(0.,)*3, target=None,
-                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5), follow_published=follow)
-    assert choice and choice.command[0] > 0. and choice.command[1:] == (0., 0.)
-    assert choice.check.accepted and choice.trace.stopped
-    assert choice.trace.velocities[-1] == pytest.approx((0., 0., 0.), abs=1e-10)
-    assert choice.progress > 0. and choice.trace.travel_bound_m <= 1.2
-    assert choice.executable_prefix[-1] == pytest.approx(route[-1])
-    assert all(abs(r * math.cos(angle) - f * math.sin(angle)) < .05 for f, r, _ in choice.trace.body_poses)
-
-
-@pytest.mark.parametrize("intercept,allowed", [(.04955, True), (.04965, False)])
-def test_nearly_aligned_finite_leg_checks_one_cell_through_braking(intercept, allowed):
-    # At 0.30 m/s the hold ends at 0.30 m and braking at 0.40 m. Both holds
-    # fit the 5 cm tube, only the first complete stop stays inside.
-    route = ((-.10, intercept - .00010), (1.20, intercept + .00120))
-    command = (.30, 0., 0.)
-    choice = _run(route, previous=command, measured=command, max_candidates=1, target=None,
-                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
-    if allowed:
-        assert choice and choice.command == command and choice.check.accepted and choice.trace.stopped
-        assert choice.trace.body_poses[-1][0] == pytest.approx(.40)
-    else:
-        assert choice is None
-
-
-def test_nearly_aligned_finite_leg_stops_before_the_first_required_turn():
-    route = ((0., 0.), (.205, .000205), (.205, 1.20))
-    def drive(speed):
-        command = (speed, 0., 0.)
-        return _run(route, previous=command, measured=command, max_candidates=1, target=None,
-                    yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
-
-    slow = drive(.12)
-    assert slow and slow.trace.stopped and slow.check.accepted
-    assert slow.executable_prefix[-1] == pytest.approx(route[1])
-    # The faster stop is 0.2444 m, still within one cell of the corner, but
-    # continuing straight would consume room belonging to the sideways leg.
-    assert drive(.20) is None
-
-
-def test_nearly_aligned_finite_leg_preserves_the_braking_footprint_veto():
-    route = ((0., 0.), (1.2, .0012))
-    command = (.30, 0., 0.)
-    options = dict(previous=command, measured=command, max_candidates=1, target=None,
-                   yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
-    clear = _run(route, **options)
-    assert clear and clear.check.accepted
-    # At the held endpoint the front is at x=0.60. Only the braking footprint
-    # hits this off-axis square, on the front right of the body.
-    diag = {}
-    assert _run(route, grid=_grid(obstacles=[(.70, .25)]), diagnostics=diag, **options) is None
-    assert diag["rejected"].get("footprint_collision") == 1
-
-
-def test_nearly_aligned_finite_camera_leg_uses_the_displaced_drive_pivot():
-    geometry = Geometry(None, None, np.eye(4), 0., .4, None, rotation_center=(.04, .09))
-    command = (.30, 0., 0.)
-    choice = _run(((0., 0.), (1.2, .0012)), geometry=geometry,
-                  footprint=dwa.FootprintSpec(0., .4, .24, .02, "camera_approx"),
-                  previous=command, measured=command, max_candidates=1, target=None,
-                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
-    assert choice and choice.command == command and choice.trace.stopped and choice.check.accepted
-    assert choice.trace.body_poses[0][:2] == pytest.approx((-.20, 0.))
-    assert choice.trace.travel_bound_m == pytest.approx(.40)
-
-
-def test_nearly_aligned_finite_leg_keeps_the_room_of_registered_collinear_cells():
-    # Transforming a sampled line can round its unit tangents differently at
-    # consecutive 5 cm cells. The first physical corner is still 1.20 m away.
-    cells = tuple((i * .05 - .07, 0.) for i in range(25))
-    registered = tuple(map(tuple, local_path.GridTransform(forward=.07, yaw=.001).points(cells)))
-    command = (.30, 0., 0.)
-    choice = _run(registered, previous=command, measured=command, max_candidates=1, target=None,
-                  yaw_limits=(-.4, .4), floors=(.08, .08, .1, .5))
-    assert choice and choice.command == command and choice.trace.stopped and choice.check.accepted
-    assert choice.executable_prefix[-1] == pytest.approx(registered[-1])
-
-
-def test_nearly_aligned_finite_entry_cannot_credit_residual_slide_on_a_sideways_leg():
-    # The 0.20 m/s incoming slide can contribute 4.44 cm along the sideways
-    # leg. The proposed forward packet itself has zero signed projection.
-    choice = _run(((0., 0.), (0., .8)), previous=(.05, 0., 0.), measured=(.05, -.20, 0.),
-                  target=None, horizon=.5, x_limit=(0., .05), max_candidates=1,
-                  yaw_limits=(-.4, .4), floors=(.05, .08, .1, .5))
-    assert choice is None
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_differential_pursuit_tracks_the_bend_beyond_its_front_edge(side):
-    # A one-cell kink under the chassis precedes the actual turn ahead.
-    route = ((0., 0.), (.09, .06*side), (.16, 0.), (.25, -.09*side), (.65, -.15*side), (1., -.15*side))
-    choice = _run(route, follow_published=True, target=None, command_step=(.03, 0., .1),
-                  floors=(0., 0., 0., 0.))
-    assert choice is not None and choice.check.accepted and choice.trace.stopped
-    assert choice.command[0] > 0. and choice.command[2]*side > 0.
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_body_pursuit_refinement_keeps_steering_toward_shifted_published_path(side):
-    route = ((-.55, -.07*side), (-.10, -.07*side), (.10, -.07*side), (.40, -.12*side),
-             (.90, -.30*side), (1.30, -.30*side))
-    choice = _run(route, follow_published=True, target=None, measured=(.125, 0., 0.),
-                  previous=(.125, 0., 0.), yaw_limits=(-1., 1.), command_step=(.03, 0., .1),
-                  floors=(0., 0., 0., 0.))
-    assert choice is not None and choice.check.accepted and choice.trace.stopped
-    assert choice.command[0] > 0. and choice.command[2]*side > 0.
-
-
-def test_committed_pursuit_returns_checked_motion_before_another_attempt_would_expire(monkeypatch):
-    remaining = .08
-    budget = dwa.CandidateBudget(64, time_left=lambda: remaining, early_return_s=.2)
-    ranked = []
-    pursuit_cost = dwa.pursuit_cost
-
-    def timed_cost(command, *args, **kwargs):
-        nonlocal remaining
-        ranked.append(command)
-        remaining -= .05
-        return pursuit_cost(command, *args, **kwargs)
-
-    monkeypatch.setattr(dwa, "pursuit_cost", timed_cost)
-    choice = _run(((0., 0.), (.25, -.55), (1.5, -.55)), target=None,
-                  grid=_grid(obstacles=[(.60, .30)]),
-                  measured=(.20, 0., 0.), previous=(.20, 0., 0.), follow_published=True,
-                  candidate_budget=budget)
-    assert len(ranked) == 1
-    assert choice is not None and choice.command == ranked[0]
-    assert choice.trace.stopped and choice.check.accepted and remaining > 0.
-
-
-def test_route_containment_stops_after_first_covering_segment(monkeypatch):
-    points = ((0., 0.), (.7, 0.), (.7, .6), (1.5, .6))
-    segments = dwa._route_segments(points)
-    distances = []
-    hypot = math.hypot
-
-    def record_distance(x, y):
-        distances.append((x, y))
-        return hypot(x, y)
-
-    monkeypatch.setattr(dwa.math, "hypot", record_distance)
-    assert dwa.stays_on_route(points, ((.2, .30), (.4, -.30)), .25, segments=segments)
-    assert len(distances) == 2
-    assert not dwa.stays_on_route(points, ((.2, -.300001),), .25, segments=segments)
-
-
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_front_camera_pursuit_looks_past_straight_entry_before_committed_bend(side):
-    from plugins.navi.camera import HorizontalIntrinsics
-
-    geometry = local_path.camera_square(HorizontalIntrinsics(640, 320, 320), (480, 420, 240),
-                                        .20, half_length=.23, at_front=True)
-    route = ((0., 0.), (.30, 0.), (.45, side * .15), (1.45, side * .45))
-    choice = _run(route, geometry=geometry, grid=_grid(obstacles=[(1.2, -.10 * side)]),
-                  footprint=dwa.FootprintSpec(0., .46, .20, .05, "camera_approx"),
-                  follow_published=True, measured=(.09, 0., 0.), previous=(.09, 0., 0.),
-                  target=None, command_step=(.03, None, None), x_limit=(0., .30),
-                  yaw_limits=(-1., 1.), floors=(0., 0., .8, .8), horizon=2.)
-    assert choice is not None and choice.check.accepted and choice.trace.stopped
-    assert 0. < choice.command[0] <= .12 and choice.command[1] == 0.
-    assert choice.command[2] * side < 0.
-
-
-@pytest.mark.parametrize("right,accepted", [(.25, False), (.35, True)])
-def test_single_view_differential_direct_sweep_keeps_detour_clearance(right, accepted):
-    geometry = Geometry(None, None, np.eye(4), 0., .46, None)
-    config = policy.Config(half_width_m=.20, use_lateral=False, use_obstacle_history=False)
-    command = (.10, 0., 0.)
-    occupied = local_path.ObstacleSquares(np.array([(.05, right)]), 0.)
-    trace, footprint, check = policy.direct_stopping_sweep(
-        config, geometry, command, command, command, .10, occupied=(occupied,), remembered=())
-    assert trace.stopped
-    assert check.accepted is accepted
-    assert footprint.clearance_margin_m == local_path.RESOLUTION

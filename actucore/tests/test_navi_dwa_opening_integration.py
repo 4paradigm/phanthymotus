@@ -19,7 +19,7 @@ def _case(body, controller):
     anchor = policy.DetourGoal(target[0], -target[1])
     state = policy.State(target="person", motion_source="measured", goal_anchor=anchor)
     depth = dict(map=frame, ground=depth_mod.ground_mask(frame, geometry.horizontal, geometry.vertical),
-                 frame_id=1000, source_stamp_ns=1000, capture_ms=1000, control_ms=1000)
+                 frame_id=1000, source_frame_id=1000, capture_ms=1000, control_ms=1000)
     odom = dict(vx=0., vy=0., wz=0., received_ms=1000, stamp_ms=1000, source_sample_id=1000)
     state.dwa_odom = odom
     state.dwa_projection = local_path.DepthProjection(frame, depth["ground"])
@@ -47,15 +47,9 @@ def _start(case):
 
 
 @pytest.mark.parametrize("body", [True, False], ids=["body", "camera"])
-@pytest.mark.parametrize("slow_distance, expected_margin", [
-    (1., .05),
-    (33 * local_path.RESOLUTION, .02),
-    (1.70, .02),
-], ids=["beyond-slow-distance", "at-slow-distance", "inside-slow-distance"])
-def test_offset_target_opening_reaches_native_dwa_without_retargeting(monkeypatch, body, slow_distance, expected_margin):
+def test_offset_target_opening_reaches_native_dwa_without_retargeting(monkeypatch, body):
     case = _case(body, "dwa")
     config, state, depth, geometry, target = case
-    config.slow_distance_m = slow_distance
     anchor = state.goal_anchor
     before = (anchor.x, anchor.y)
     calls = _observe_selector(monkeypatch)
@@ -74,12 +68,7 @@ def test_offset_target_opening_reaches_native_dwa_without_retargeting(monkeypatc
     assert proposal.guard.trace.duration > proposal.guard.prediction_horizon_s
     assert proposal.guard.goal == pytest.approx(local_path.target_in_grid(geometry, *target))
     assert inputs["target"] == proposal.guard.goal
-    # This measured slot straddles the forward ray and ends 33 cells ahead.
-    (left_f, left_r), (right_f, right_r) = proposal.reference.passage_exit
-    assert (left_f, right_f) == pytest.approx((1.65, 1.65))
-    assert left_r < 0. < right_r
-    assert inputs["footprint"].clearance_margin_m == pytest.approx(expected_margin)
-    assert proposal.guard.footprint.clearance_margin_m == pytest.approx(expected_margin)
+    assert proposal.guard.footprint.clearance_margin_m == pytest.approx(.02)
     assert state.goal_anchor is anchor and (anchor.x, anchor.y) == before
     # This selected reference goes through the small measured opening rather
     # than pointing directly at the target on the other side of the wall.

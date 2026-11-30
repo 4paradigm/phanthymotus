@@ -112,21 +112,6 @@ def test_turn_away_from_reference_is_not_admitted_as_alignment(side):
     assert components is None and reason == "insufficient_progress"
 
 
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_reversing_standing_request_cannot_claim_residual_heading_progress(side):
-    options = _case(side, yaw=1.)
-    command = (0., 0., -side)
-    trace, checked = _context(options).check(command)
-    bearing = math.atan2(options["route"][-1][1], options["route"][-1][0])
-    held_yaw = trace.body_poses[trace.moving_count - 1][2]
-    # The incoming yaw carries this opposite request closer to the route
-    # before it reverses. The full stopped physical sweep is clear.
-    assert checked.accepted and trace.stopped and abs(held_yaw - bearing) < abs(bearing)
-    components, _, reason = _score(options, command, trace, checked)
-    assert components is None and reason == "insufficient_progress"
-    assert dwa.recovery_progress(options["route"], trace, .3025) is None
-
-
 def test_translating_off_route_motion_keeps_its_existing_rejection():
     options = _case()
     free = np.ones(local_path.SHAPE, dtype=bool)
@@ -141,64 +126,3 @@ def test_translating_off_route_motion_keeps_its_existing_rejection():
     diagnostics = {}
     assert dwa.select(**options, diagnostics=diagnostics) is None
     assert diagnostics["rejected"] == {"off_route": 1}
-
-
-def test_body_origin_turn_uses_source_knots_and_charges_control_tail_once():
-    from dataclasses import replace
-    from plugins.navi import odom, policy
-    from plugins.navi.active_scan import ActiveScan
-    # Pivot is 20 cm ahead. A stationary pivot rotating CCW moves the measured
-    # body origin toward the right. The response model converts this exactly once.
-    geometry = replace(_case()["geometry"], rotation_center=(.2, 0.))
-    rate = (0., -.1, .5)
-    timeline = odom.VelocityTimeline()
-    for i in range(3):
-        t = 1000 + 100*i
-        timeline = timeline.insert((1250, t, rate), gap_ms=200)
-    sample = {"velocity_timeline": timeline}
-    look = ActiveScan()
-    start = policy.dwa_body_pose(look, 1000, sample)
-    end = policy.dwa_body_pose(look, 1300, sample)
-    assert end.y == pytest.approx(-.01997, abs=1e-5)
-    assert end.x == pytest.approx(.000999, abs=1e-5)
-    assert end.yaw == pytest.approx(.1) and end.stamp_ms == 1200
-    view = policy.dwa_registration(start, end, 1000, 1300, geometry, (rate,))
-    assert view.turn_error == pytest.approx(.05)
-    assert policy.dwa_body_pose(look, 1350, sample) == end
-
-
-def test_uncovered_source_segment_cannot_transport_old_target_with_a_command():
-    from plugins.navi import odom, policy
-    timeline = odom.VelocityTimeline()
-    for t in (1000, 1100, 1600):
-        timeline = timeline.insert((t, t, (.1, 0., 0.)), gap_ms=200)
-    feedback = {"velocity_timeline": timeline, "velocity_history": timeline.rows}
-    assert policy.target_body_delta(timeline.at(1100), 1100, 1600, feedback,
-                                    (.8, 0., 0.), timeline.at(1600)) is None
-
-
-def test_old_absolute_fix_cannot_masquerade_as_covered_target_delta():
-    from plugins.navi import odom, policy
-    timeline = odom.VelocityTimeline()
-    for t in (1000, 1100, 1600):
-        timeline = timeline.insert((t, t, (.1, 0., 0.)), gap_ms=200)
-    absolute = odom.PlanarPose(1100, ("map",), 1., 2., 0.)
-    feedback = {"velocity_timeline": timeline, "motion_pose": absolute}
-    end = policy.target_body_pose(1600, feedback, (1., 0., 0.))
-    assert end.stamp_ms == 1100
-    assert policy.target_body_delta(absolute, 1100, 1600, feedback, (1., 0., 0.), end) is None
-
-
-def test_dwa_grid_retains_two_exact_exposures_within_one_millisecond():
-    from plugins.navi import policy
-    from plugins.navi.active_scan import ActiveScan
-    from plugins.navi.odom import VelocityTimeline
-    from test_navi_dwa_registration import measured_case
-    geometry = measured_case(body=True)[0].scan_geometry
-    timeline = VelocityTimeline()
-    for ms in (1000, 1100):
-        timeline = timeline.insert((ms, ms, (1., 0., 0.)), gap_ms=250, bias=0.)
-    odom = {"velocity_timeline": timeline}
-    for ns, x in ((1050100000, .0501), (1050900000, .0509)):
-        pose = policy.dwa_grid_pose(ActiveScan(), geometry, 1050, odom, capture=timeline.at_ns(ns))
-        assert pose.stamp_ns == ns and pose.x == pytest.approx(x)

@@ -138,8 +138,7 @@ def test_depth_age_is_independent_of_other_observations(monkeypatch, receipt_age
         assert card._info()["config"]["max_obs_age_ms"] == 500
         assert (depth is not None) is fresh
         if fresh:
-            np.testing.assert_array_equal(depth["map"], frame)
-            assert not depth["map"].flags.writeable
+            assert depth["map"] is frame
             assert depth["frame_id"] == now_ms - receipt_age
             assert "capture_ms" not in depth and "capture_invalid" not in depth
         assert card._info()["config"]["max_depth_age_ms"] == 800

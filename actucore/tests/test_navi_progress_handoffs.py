@@ -8,7 +8,6 @@ after a feedback gap starts the return interval without inventing travel.
 import numpy as np
 import pytest
 
-from navi_acquisition import paired_step
 from plugins.navi import local_path, policy
 from plugins.navi.camera import HorizontalIntrinsics
 from plugins.navi.odom import PlanarPose
@@ -38,14 +37,14 @@ def _return_over_recorded_corridor(observation, *, local_planning=True, motion="
                     wz=feedback[5], pose_feedback_since_ms=stamp - 100)
         objects, depth = scene.observe()
         depth.update(map=np.full((120, 160), scene.relative()[0], dtype=np.float32),
-                     frame_id=stamp, source_stamp_ns=stamp * 10**6, capture_ms=stamp,
+                     frame_id=stamp, source_frame_id=stamp, capture_ms=stamp,
                      control_ms=stamp, obstacle_capture_pose=pose)
         if hold:
             if observation == "missing-depth":
                 depth = None
             elif observation == "invalid-depth":
                 depth["map"][:] = 0.
-        result = paired_step(policy.step, detections=objects, depth=depth, odom=odom,
+        result = policy.step(detections=objects, depth=depth, odom=odom,
                              config=config, state=state, dt=elapsed,
                              control_period_s=.1)
         assert state.tracker.track is original and original.generation == 1

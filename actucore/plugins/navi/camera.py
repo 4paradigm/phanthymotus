@@ -166,18 +166,14 @@ def camera_id(declaration: dict) -> str:
     return str(declaration.get("id") or "")
 
 
-def source_capture_clock(vendor):
-    """Whether a camera's capture stamps are mapped to the host pose timeline."""
-    clock = vendor.get("clock_reference")
-    return (isinstance(clock, dict) and bool(clock.get("domain_id"))
-            and clock.get("clock_id") == clock.get("timestamp_basis") == "host_realtime"
-            and vendor.get("timestamp_semantics") == "source_capture_mapped")
-
-
 def mount_topic(vendor):
     """Use a body mount only when its camera also declares a pose-pairing clock."""
     mount = vendor.get("body_mount")
-    if (not source_capture_clock(vendor)
+    clock = vendor.get("clock_reference")
+    if (not isinstance(clock, dict) or not clock.get("domain_id")
+            or clock.get("clock_id") != "host_realtime"
+            or clock.get("timestamp_basis") != "host_realtime"
+            or vendor.get("timestamp_semantics") != "source_capture_mapped"
             or not isinstance(mount, dict) or mount.get("schema") != "motus.camera_mount/1"
             or mount.get("mode") != "dynamic" or mount.get("length_unit") != "m"
             or mount.get("parent_frame") not in ("base_link", "base_footprint", "body")
@@ -213,87 +209,3 @@ def capture_mount(vendor, sample):
             or not math.isclose(np.linalg.det(mat[:3, :3]), 1., abs_tol=1e-5)):
         return None
     return mat, declared.get("accuracy_validated") is True and sample.get("accuracy_validated") is True
-
-
-def optical_distortion(declaration):
-    """A rectified pinhole image has no warp when optional D is omitted."""
-    values = declaration.get("D")
-    if declaration.get("distortion_model") == "pinhole" and (values is None or
-            isinstance(values, (list, tuple)) and all(value == 0 for value in values)):
-        return ()
-    return values
-
-
-def registered_target_source(binding, detector, depth):
-    """Identify a precise optical pairing or the existing receipt-time fallback."""
-    objects = binding.get("objects") or ""
-    metric = binding.get("depth_map") or binding.get("depth_summary") or ""
-    if not objects or not metric:
-        return None
-    root = objects.removesuffix("/objects")
-    common = objects.endswith("/objects") and bool(root) and metric in (
-        root + "/visual_depth", root + "/visual_depth_summary")
-    for name in ("id", "distortion_model"):
-        if detector.get(name) is not None and depth.get(name) is not None and detector[name] != depth[name]:
-            return None
-    detector_distortion, depth_distortion = map(optical_distortion, (detector, depth))
-    if (detector_distortion is not None and depth_distortion is not None
-            and detector_distortion != depth_distortion):
-        return None
-    if detector.get("half_fov_rad") is not None and depth.get("half_fov_rad") is not None:
-        try:
-            if not math.isclose(float(detector["half_fov_rad"]), float(depth["half_fov_rad"]), rel_tol=1e-6):
-                return None
-        except (ValueError, TypeError):
-            return None
-    vendors = [entry.get("vendor") or {} for entry in (detector, depth)]
-    # Clock metadata controls temporal association, not whether two pixels
-    # describe the same optical ray. Legacy drivers need no new declarations.
-    for name in ("frame_id", "body_mount"):
-        a, b = (vendor.get(name) for vendor in vendors)
-        if a and b and a != b:
-            return None
-    for entry, stage in ((detector, "perception/vop"), (depth, "perception/visual_depth")):
-        if common and entry.get("pipeline") and entry["pipeline"][-1] != stage:
-            return None
-        if any(entry.get(key) or (entry.get("vendor") or {}).get(key) for key in ("crop", "roi")):
-            return None
-    if common and detector.get("pipeline") and depth.get("pipeline") and detector["pipeline"][:-1] != depth["pipeline"][:-1]:
-        return None
-    if detector.get("K") and depth.get("K"):
-        try:
-            def normalized(entry, principal_offset):
-                k = entry["K"]
-                if len(k) != 9:
-                    raise ValueError("invalid K")
-                dimensions = [entry["width"]] * 3 + [entry["height"]] * 3 + [1] * 3
-                return [(float(v) + (principal_offset if index in (2, 5) else 0.)) / dimension
-                        for index, (v, dimension) in enumerate(zip(k, dimensions))]
-            # Retain direct-scaled declarations and the pixel-centre resize
-            # convention already used by HorizontalIntrinsics.for_width.
-            # Each convention must match the complete calibration matrix.
-            if not any(all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-8)
-                           for a, b in zip(normalized(detector, offset), normalized(depth, offset)))
-                       for offset in (0., .5)):
-                return None
-        except (KeyError, TypeError, ValueError, ZeroDivisionError):
-            return None
-    if common:
-        return ("jpeg" if binding.get("depth_map") else "summary"), root, camera_id(detector) or camera_id(depth)
-    # Matching camera names or timestamps alone do not identify the same rays.
-    # On one declared optical frame, matching normalized calibration identifies
-    # rays across full-frame resize, including the principal point and distortion.
-    if (camera_id(detector) and camera_id(detector) == camera_id(depth)
-            and detector.get("K") and depth.get("K") and detector.get("distortion_model") in ("pinhole", "plumb_bob")
-            and detector.get("distortion_model") == depth.get("distortion_model")
-            and detector_distortion is not None and detector_distortion == depth_distortion
-            and horizontal_intrinsics(detector) and horizontal_intrinsics(depth)
-            and vertical_intrinsics(detector) and vertical_intrinsics(depth)):
-        optical_frame = vendors[0].get("frame_id") or vendors[1].get("frame_id") or camera_id(detector)
-        return "registered", objects, metric, optical_frame
-    # Incomplete calibration is an existing degraded input tier, not a failed
-    # start. Preserve its image-centre/FOV range estimate without claiming that
-    # acquisition stamps or exact calibrated rays have been registered. Any
-    # explicit identity, calibration, crop or optical-frame conflict above still
-    # prevents association.
-    return "legacy", objects, metric, camera_id(detector) or camera_id(depth)

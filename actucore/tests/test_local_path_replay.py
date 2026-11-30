@@ -34,63 +34,38 @@ def test_near_ground_projection_distinguishes_floor_endpoints_from_missing_or_we
     assert not occupied[patched]
     if surface == "foreground":
         weak = replay.START[0] + 21, center_col
-        assert not free[weak] and not clear[weak]
+        assert free[weak] and not clear[weak] and not occupied[weak]
     # The floor at 0.55 m is below the image.
     blind = replay.START[0] + 11, center_col
     assert not free[blind] and not clear[blind] and not occupied[blind]
 
 
-@pytest.mark.parametrize("height", [.08, .199, .201])
-@pytest.mark.parametrize("calibrated", [False, True])
-def test_camera_grid_keeps_supported_raised_surfaces(height, calibrated):
+@pytest.mark.parametrize("height,calibrated,blocked", [
+    (.08, False, False), (.08, True, False), (.099, False, False), (.099, True, False),
+    (.101, False, True), (.101, True, True),
+])
+def test_camera_grid_distinguishes_near_floor_depth_noise_from_a_low_obstacle(height, calibrated, blocked):
     horizontal = HorizontalIntrinsics(640, 315, 337)
     vertical = (480, 420, 243)
     geometry = replay.camera_square(horizontal, vertical, .20)
     if calibrated:
         geometry = replay.body_square(geometry, {"body_from_optical": geometry.base_from_optical})
     tangent = (np.arange(480) - 243) / 420
-    camera_height = .65
-    floor = np.minimum(camera_height / np.maximum(tangent - .02, .001), 4.)
+    floor = np.minimum(.42 / np.maximum(tangent - .02, .001), 4.)
     frame = np.broadcast_to(floor[:, None], (480, 640)).copy()
-    patch = np.s_[427:439, 320:345]
-    frame[patch] *= (camera_height - height) / camera_height
+    patch = np.s_[411:423, 320:345]
+    frame[patch] *= (.42 - height) / .42
     ground = ground_mask(frame, horizontal, vertical)
     assert ground is not None and not ground[patch].any()
 
-    args = (frame, geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION, ground)
-    grid = replay.observe(*args)
+    grid = replay.observe(frame, geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION, ground)
     free, occupied = grid
-    _, safety_occupied = replay.observe(*args, check_free_space=False)
-    np.testing.assert_array_equal(safety_occupied, occupied)
-    center = ((abs(replay.RIGHT) <= .05) & (replay.FORWARD >= frame[patch].min() - .025)
-              & (replay.FORWARD <= frame[patch].max() + .025))
-    assert (occupied & center).any()
-    assert not (occupied & free).any()
-
-
-@pytest.mark.parametrize("height,row,col,calibrated,obstacle", [
-    (.199, 427, 337, False, False), (.201, 427, 337, False, True),
-    (.199, 427, 337, True, False), (.201, 427, 337, True, True),
-    (.08, 388, 337, False, True), (.08, 427, 450, False, True),
-    (.08, 427, 450, True, False),
-])
-def test_unsupported_top_height_uses_only_the_observed_floor_band(height, row, col, calibrated, obstacle):
-    from plugins.navi import depth
-
-    horizontal = HorizontalIntrinsics(640, 315, 337)
-    vertical = (480, 420, 243)
-    geometry = replay.camera_square(horizontal, vertical, .20, at_front=True)
-    if calibrated:
-        geometry = replay.body_square(geometry, {"body_from_optical": geometry.base_from_optical})
-    floor = np.minimum(.65 / np.maximum((np.arange(480) - 243) / 420 - .02, .001), 4.)
-    frame = np.broadcast_to(floor[:, None], (480, 640)).copy()
-    # The top is visible but the two holes prevent measuring its step edges.
-    frame[row:row+12, col-10:col+11] *= (.65 - height) / .65
-    frame[row:row+12, [col-11, col+11]] = np.nan
-    surface = depth.classify_surface(frame, horizontal, vertical, geometry=geometry)
-    pixel = row+5, col
-    assert surface.ground_support[pixel] >= 0 and not surface.ground[pixel]
-    assert bool(surface.obstacle[pixel]) == obstacle
+    center = (abs(replay.RIGHT) <= .05) & (replay.FORWARD > .75) & (replay.FORWARD < 1.12)
+    assert bool((occupied & center).any()) is blocked
+    if not blocked:
+        sample = frame[417, 332]
+        patch_cell = replay.START[0] + round(sample / replay.RESOLUTION), replay.START[1]
+        assert free[patch_cell] and not replay.confirmed_free(grid)[patch_cell]
 
 
 def test_grid_can_make_a_complete_right_detour_with_confirmed_space():
@@ -522,9 +497,9 @@ def test_pose_aligned_scan_uses_only_obstacles_at_the_current_pose(monkeypatch):
     ("low_pair", 0),
     ("low_strip", 0),
     ("thin_leg", 1),
-    ("near_single_row", 0),
+    ("near_obstacle", 1),
 ])
-def test_depth_grid_requires_spatial_support_and_preserves_thin_legs(case, occupied_cells):
+def test_depth_grid_drops_small_noise_and_low_patches(case, occupied_cells):
     horizontal = HorizontalIntrinsics(640, 420, 320)
     vertical = (480, 420, 240)
     geometry = replay.camera_square(horizontal, vertical, .20)
@@ -551,8 +526,8 @@ def test_depth_grid_requires_spatial_support_and_preserves_thin_legs(case, occup
                             replay.RESOLUTION, ground, check_free_space=False)
     assert np.array_equal(fast, occupied)
     if occupied_cells == 0:
-        patch_cell = replay.START[0] + (6 if case == "near_single_row" else 18), replay.START[1]
-        assert not free[patch_cell] and not replay.confirmed_free(grid)[patch_cell]
+        patch_cell = replay.START[0] + 18, replay.START[1]
+        assert free[patch_cell] and not replay.confirmed_free(grid)[patch_cell]
 
 
 def test_depth_without_floor_can_plan_around_a_visible_post():
@@ -592,7 +567,7 @@ def test_fresh_frames_without_floor_are_usable_for_active_scan():
 
 
 @pytest.mark.parametrize("case", ["floor_patch", "unknown_context", "low_edge", "tilted_edge", "thin_rod"])
-def test_camera_projection_distinguishes_two_row_patches_from_upright_edges(case):
+def test_camera_projection_drops_small_low_patches_but_keeps_the_taller_rod(case):
     horizontal = HorizontalIntrinsics(640, 480, 320)
     geometry = replay.camera_square(horizontal, (480, 480, 240), .275, at_front=True)
     tangent = (np.arange(480) - 240) / 480
@@ -609,7 +584,7 @@ def test_camera_projection_distinguishes_two_row_patches_from_upright_edges(case
             ground[280:351, cols] = False
         frame[rows, cols] = (.42 - .056) / tangent[rows, None]
     else:
-        obstacle_height = .28 if case == "thin_rod" else .058
+        obstacle_height = .16 if case == "thin_rod" else .058
         depth = 2.30 / (cs - sn * tangent)
         height = .42 - coefficient * depth
         visible = np.flatnonzero((height > .004) & (height <= obstacle_height))
@@ -621,25 +596,33 @@ def test_camera_projection_distinguishes_two_row_patches_from_upright_edges(case
     free, occupied = replay.observe(*args)
     _, fast = replay.observe(*args, check_free_space=False)
     assert np.array_equal(fast, occupied)
-    assert bool(occupied.any()) is (case in ("low_edge", "tilted_edge", "thin_rod"))
+    assert bool(occupied.any()) is (case == "thin_rod")
     if case == "floor_patch":
-        assert not free[replay.START[0] + 46, replay.START[1]]
+        assert free[replay.START[0] + 46, replay.START[1]]
 
 
-def test_rasterizer_preserves_classified_hits_and_unknown_voxels():
+@pytest.mark.parametrize("heights,remaining", [
+    ((.09,), 0), ((.09, .09, .09), 0), ((.09,) * 4, 0),
+    ((.09, .10, .09), 3), ((np.nextafter(.10, 0.),), 0), ((.10,), 1), (None, 3),
+])
+def test_small_low_components_with_or_without_tall_support(heights, remaining):
+    n = len(heights) if heights is not None else 3
     horizontal = HorizontalIntrinsics(640, 480, 320)
     geometry = replay.camera_square(horizontal, (480, 480, 240), .275, at_front=True)
-    depth = np.array([1., 1.05, 1.05, 1.1, 1.15])
-    x = np.zeros_like(depth)
-    hit = np.array([True, False, False, False, False])
-    floor = np.array([False, True, False, True, False])
-    args = geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION, x, x, depth, hit
-    grid = replay._project_observed(*args, floor_samples=floor, check_free_space=True)
-    fast = replay._project_observed(*args, floor_samples=floor, check_free_space=False)
-    assert np.array_equal(grid[1], fast[1])
-    assert grid[1].sum() == grid[0].sum() == 1
-    assert grid.ambiguous.sum() == 2
-    assert not fast[0].any()
+    depth = np.repeat(1.2 + np.arange(n) * .05, 8)
+    right = np.repeat(.10 + np.arange(n) * .05, 8)
+    raised = np.ones(len(depth), dtype=bool)
+    kwargs = {"heights": np.repeat(heights, 8) if heights is not None else None}
+
+    free, occupied = replay._project_observed(
+        geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
+        right, np.zeros_like(depth), depth, raised, check_free_space=True, **kwargs)
+    _, fast = replay._project_observed(
+        geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
+        right, np.zeros_like(depth), depth, raised, check_free_space=False, **kwargs)
+    assert occupied.sum() == remaining
+    assert np.array_equal(fast, occupied)
+    assert free.sum() == n - remaining
 
 
 def test_dwa_route_can_end_at_a_waypoint_with_limited_turning_space():
@@ -672,15 +655,81 @@ def test_clear_straight_goal_uses_its_grid_path_without_expanding_neighbors(monk
     assert path == [(r, 4) for r in range(2, 15)]
 
 
-def test_depth_cutoff_preserves_the_visible_edge_of_a_platform():
+@pytest.mark.parametrize("surface,remaining", [
+    ("small", 0), ("broad", 20), ("long", 10), ("boundary", 4), ("raised_leg", 5), ("overhead", 1),
+])
+def test_low_occupancy_uses_entire_metric_component(surface, remaining):
     geometry = replay.camera_square(HorizontalIntrinsics(640, 480, 320), (480, 480, 240), .275)
-    frame = np.broadcast_to(np.linspace(.95, 1.3, 640), (480, 640)).copy()
-    grid = replay.observe(frame, geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
-                          None, check_free_space=False, max_hit_depth=1.01)
-    assert grid[1].any()
-    assert replay.FORWARD[grid[1]].max() <= 1.025
+    shape = {"small": (4, 4), "broad": (4, 5), "long": (1, 10)}.get(surface, (2, 2))
+    rc = [(30+i, 20+j) for i in range(shape[0]) for j in range(shape[1])]
+    if surface == "boundary":
+        rc = [(i-30, j) for i, j in rc]
+    heights = [.09] * len(rc)
+    if surface in ("raised_leg", "overhead"):
+        rc.append((32, 22))
+        heights.append(.12 if surface == "raised_leg" else 1.50)
+    rows, cols = np.asarray(rc).T
+    f = np.repeat(replay.FORWARD[rows, cols], 8)
+    r = np.repeat(replay.RIGHT[rows, cols], 8)
+    grid = replay._project_observed(geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
+        r, np.zeros_like(f), f, np.ones(len(f), bool), check_free_space=True,
+        heights=np.repeat(heights, 8), pixel_samples=np.ones((len(rc), 8), bool))
+    assert int(grid[1].sum()) == remaining
+    mask = getattr(replay.frozen_grid(grid), "ignored_low_pixels", None)
+    if remaining < len(rc):
+        assert mask is not None and not mask.flags.writeable
+        assert mask[:len(rc)-remaining].all() and not mask[len(rc)-remaining:].any()
+    else:
+        assert mask is None
 
 
+def test_depth_cutoff_preserves_the_visible_edge_of_a_large_low_platform():
+    geometry = replay.camera_square(HorizontalIntrinsics(640, 480, 320), (480, 480, 240), .275)
+    rows, cols = np.indices((5, 5))
+    f = np.repeat(1. + rows.ravel() * .05, 8)
+    r = np.repeat(cols.ravel() * .05, 8)
+    grid = replay._project_observed(geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
+        r, np.zeros_like(f), f, np.ones(len(f), bool), check_free_space=False,
+        heights=np.full(len(f), .09), max_hit_depth=1.01)
+    assert grid[1].sum() == 5
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_pixel_corridor_classifies_below_camera_grid_height_by_physical_extent(wide):
+    from plugins.navi.depth import corridor
+
+    intrinsics = HorizontalIntrinsics(640, 315, 337)
+    vertical = (480, 420, 243.2)
+    geometry = replay.camera_square(intrinsics, vertical, .275)
+    tangent = (np.arange(480) - 243.2) / 420
+    floor = .42 / np.maximum(tangent - .02, .001)
+    frame = np.broadcast_to(np.minimum(floor, 4.)[:, None], (480, 640)).copy()
+    columns = slice(180, 480) if wide else slice(318, 350)
+    frame[:300] = np.nan
+    frame[400:407, columns] = 1.065  # 3–4.5 cm above floor.
+    ground = ground_mask(frame, intrinsics, vertical)
+    grid = replay.observe(frame, geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION, ground)
+    kwargs = dict(ground=ground, intrinsics=intrinsics, half_fov_rad=.55,
+                  half_width_m=.30, reference_m=.70)
+    raw, coverage = corridor(frame, **kwargs)
+    cleared, measured = corridor(frame, ignored_low_pixels=grid.ignored_low_pixels, **kwargs)
+    assert raw == pytest.approx(1.065) and measured == coverage
+    assert cleared == raw if wide else cleared > 1.5
+
+
+@pytest.mark.parametrize("cells,ignored", [(4, True), (12, False)])
+def test_pixel_corridor_keeps_extent_when_each_cell_has_only_two_returns(cells, ignored):
+    geometry = replay.camera_square(HorizontalIntrinsics(640, 480, 320), (480, 480, 240), .275)
+    r = np.repeat(np.arange(cells) * replay.RESOLUTION, 2)
+    f = np.ones_like(r)
+    grid = replay._project_observed(geometry, replay.RIGHT, replay.FORWARD, replay.RESOLUTION,
+        r, np.zeros_like(f), f, np.ones(len(f), bool), check_free_space=True,
+        heights=np.full(len(f), .08), pixel_samples=np.ones((cells, 2), bool))
+    assert not grid[1].any()
+    if ignored:
+        assert grid.ignored_low_pixels.all()
+    else:
+        assert grid.ignored_low_pixels is None
 def test_depth_passage_transfers_the_same_bend_to_the_next_view():
     before = np.zeros(replay.SHAPE, dtype=bool)
     row, col = replay.START
@@ -735,21 +784,6 @@ def test_opening_connects_to_visible_corridor_without_turning_inside_jambs():
     assert all(f >= through[-1][0] - 1e-8 for f, _ in joined.points[len(through):])
 
 
-@pytest.mark.parametrize("side", [-1., 1.])
-def test_bypass_centres_between_the_box_and_a_measured_opposite_wall(side):
-    geometry = replay.camera_square(HorizontalIntrinsics(640, 315, 337),
-                                    (480, 420, 243), .20, half_length=.23, at_front=True)
-    beside = (replay.FORWARD >= .8) & (replay.FORWARD <= 1.6)
-    occupied = beside & ((abs(replay.RIGHT) <= .11) | np.isclose(replay.RIGHT, side * .85))
-    route = replay._checked_translation(
-        None, None, geometry, .22, .8, side, 500, velocity_limits=None,
-        target=(2.6, 0., .60, .05), projected_grid=(~occupied, occupied),
-        body_half_width=.20, allow_unknown=True, finite_turn=True)
-
-    middle = [side * r for f, r in route.points if .95 <= f <= 1.25]
-    assert middle and min(middle) >= .425 and max(middle) <= .525
-
-
 def test_opening_handoff_tracker_keeps_positive_drive():
     from plugins.navi import policy
 
@@ -758,7 +792,7 @@ def test_opening_handoff_tracker_keeps_positive_drive():
     route = replay.Detour(None, ((-.1, 0.), (.5, 0.), (.9, .20), (1., .55)), geometry)
     motion = (0., 0., 0.)
     command = policy.camera_route_command(route, config, (2., .65), .30, motion, motion, .08,
-                                          occupied=(), require_turn=False)
+                                          require_turn=False)
     assert command is not None and command[0] > 0.
 
 
@@ -774,8 +808,8 @@ def test_corner_with_no_target_still_bounds_the_complete_stop_to_the_route():
     geometry = replay.Geometry(None, None, np.eye(4), .25, .25, None)
     config = policy.Config(half_width_m=.20)
     args = geometry, config, (.2, 0., 0.), (.2, 0., 0.), (.2, 0., 0.), .1
-    assert policy.camera_arc_clear(*args, occupied=(), route_room=.8)
-    assert not policy.camera_arc_clear(*args, occupied=(), route_room=.04)
+    assert policy.camera_arc_clear(*args, route_room=.8)
+    assert not policy.camera_arc_clear(*args, route_room=.04)
 
 
 def test_corridor_corner_previews_the_observed_exit_around_a_wall():
@@ -788,702 +822,3 @@ def test_corridor_corner_previews_the_observed_exit_around_a_wall():
     assert route.points[-1][1] > .6
     assert all(a[0] <= b[0] for a, b in zip(route.points, route.points[1:]))
     assert replay.corridor_corner_route((~side_wall, side_wall), geometry, .30, (.80, 1.02)) is None
-
-
-@pytest.mark.parametrize("side", [-1, 1])
-def test_corner_prefers_standoff_when_an_earlier_exit_is_clear(side):
-    geometry = replay.camera_square(HorizontalIntrinsics(640, 315., 337.), (480, 420., 243.),
-                                    .20, half_length=.23, at_front=True)
-    side_wall = (abs(replay.RIGHT + side * .55) < .026) & (replay.FORWARD > 0.)
-    box = (abs(replay.FORWARD - 1.70) < .026) & (abs(replay.RIGHT) <= .25)
-    occupied = side_wall | box
-    width = .22
-
-    def route_for(grid):
-        return replay.corridor_corner_route((~grid, grid), geometry, width, (3., side * .3))
-
-    route = route_for(occupied)
-    assert route is not None
-    # Measure the same turning footprint used by the corner preview.
-    radius = abs(route.points[-1][1]) - width
-    entry = route.points[-1][0] - radius
-    poses = [(f - geometry.half_length, r, side * np.arctan2(
-        np.clip((f - entry) / radius, 0., 1.), np.clip(1. - abs(r) / radius, 0., 1.)))
-             for f, r in route.points]
-    gap, hit = replay.rectangle_clearance(poses, replay.occupied_squares(occupied),
-                                          .23, .23, width, padding=replay.RESOLUTION / 2)
-    assert hit is None and gap >= width / 2
-
-    # A post in the earlier arc leaves the original, later turn usable.
-    exit_strip = abs(replay.RIGHT - side * .65) < .035
-    post = exit_strip & (abs(replay.FORWARD - .98) < .035)
-    later = route_for(occupied | post)
-    assert later is not None and later.points[-1][0] > route.points[-1][0]
-
-    blocked = exit_strip & (abs(replay.FORWARD - 1.) < .4)
-    assert route_for(occupied | blocked) is None
-
-
-def test_timeline_preserves_exposure_and_recorded_receipt_through_reordered_delivery(tmp_path, monkeypatch):
-    import json
-    import zlib
-    from test_navi_timing import card_and_clock
-    from tools import replay_local_path as timeline
-
-    card, clock = card_and_clock(monkeypatch)
-    a, b = 1000000001, 1100000002
-    for index, (stamp, mm) in enumerate(((a, 3100), (b, 800))):
-        name = f"{index}.z"
-        (tmp_path / name).write_bytes(zlib.compress(np.full((480, 640), mm, dtype="<u2").tobytes()))
-        row = dict(received_ns=stamp + 1000000, data=dict(file=name, source_stamp_ns=stamp, source_frame_id="front_optical"))
-        with (tmp_path / "depth.jsonl").open("a") as stream:
-            print(json.dumps(row), file=stream)
-    objects = dict(timestamp=1.11, source_stamp_ns=a, source_frame_id="front_optical", objects=[])
-    (tmp_path / "objects.jsonl").write_text(json.dumps(dict(received_ns=1110000000, data=objects)))
-    capture = timeline.read_sources(tmp_path)
-    schedule = [
-        dict(at_ns=1111000000, stream="depth", row=1),
-        dict(at_ns=1112000000, stream="objects", row=0),
-        dict(at_ns=1113000000, stream="depth", row=0),
-        dict(at_ns=1114000000, stream="objects", row=0)]
-    applied = timeline.replay_schedule(capture, schedule, card=card, set_clock=lambda ns: clock.__setitem__(0, ns // 1000000))
-    scene = card._observation_snapshot(with_capture_timing=True)[1]
-    assert scene["source_stamp_ns"] == b and scene["target_observation"].depth["source_stamp_ns"] == a
-    assert scene["map"][240, 320] == pytest.approx(.8)
-    assert scene["target_observation"].depth["map"][240, 320] == pytest.approx(3.1)
-    assert applied[-1]["received_ns"] == 1110000000 and applied[-1]["at_ns"] == 1114000000
-    assert applied[-1]["sha256"] == applied[1]["sha256"]
-    assert len({r["sha256"] for r in applied}) == 3
-
-
-def test_successful_write_gaps_ignore_proposals_and_respect_sequence_coverage():
-    from tools import replay_local_path as timeline
-
-    def packet(seq, ms, speed):
-        return dict(session="s", seq=seq, epoch=1, action_id="go", values=[speed, 0, 0, 0, 0, 0],
-                    write_ms=ms, write_monotonic_s=100 + ms / 1000, stamp_ms=ms-5, ttl_ms=55,
-                    obs_stamp_ms=ms-15, reason=None if speed else "operator_stop")
-    records = [packet(seq, ms, speed) for seq, ms, speed in
-               [(2, 1000, .1), (3, 1080, .1), (5, 1195, .1), (6, 1200, 0), (7, 1201, 0), (8, 1260, .2)]]
-    summary = timeline.wire_metrics(records, complete=True, watchdog_ms=100)
-    assert summary["moving_gap_ms"]["count"] == 2
-    assert summary["moving_gap_ms"]["max"] == pytest.approx(115)
-    assert summary["moving_gap_ms"]["p50"] == pytest.approx(97.5)
-    assert summary["stop_episodes"] == 1 and summary["zero_writes"] == 2
-    assert summary["restart_delay_ms"]["max"] == pytest.approx(60)
-    assert summary["watchdog_overruns"] == 1
-    assert summary["packet_admission_remaining_ms"]["p50"] == 50
-    incomplete = timeline.wire_metrics(records, complete=False)
-    assert incomplete["moving_gap_ms"]["count"] == 1
-    assert incomplete["sequence_holes"] == 1 and incomplete["failed_sends"] is None
-    assert timeline.wire_metrics([])["moving_gap_ms"]["max"] is None
-
-
-def _recorded_navigation(tmp_path, *, odom_hz=10, end_ms=1400, obstacle_ms=1300):
-    import json
-    import zlib
-    from test_navi_card import _descriptor
-
-    binding = dict(objects="/front/jpeg/objects", depth_map="/front/jpeg/visual_depth", odom="/driver/odom")
-    vendor = dict(frame_id="front_optical", timestamp_semantics="source_capture_mapped",
-                  clock_reference=dict(clock_id="host_realtime", timestamp_basis="host_realtime", domain_id="fixture"))
-    declarations = {binding[role]: dict(id="front", schema="motus.camera/1", distortion_model="pinhole", width=640, height=480,
-                    K=[420., 0, 320., 0, 420., 240., 0, 0, 1], vendor=vendor, half_fov_rad=.65,
-                    topic=binding[role], pipeline=["camera", stage]) for role, stage in
-                    (("objects", "perception/vop"), ("depth_map", "perception/visual_depth"))}
-    setup = dict(config=dict(use_obstacle_history=True), binding=binding, navigate_to=dict(target="chair"),
-                 start=dict(camera_info=declarations, control_interface=_descriptor(
-                     footprint=dict(half_width=.20, half_length=.30),
-                     rate=dict(max_hz=20, expected_hz=10, watchdog_ms=500)),
-                     odom_interface=dict(schema="motus.odom/1", topic=binding["odom"], rate_hz=10,
-                                         timing=dict(stamp_source="robot"))))
-    schedule = []
-    setup["start"]["odom_interface"]["rate_hz"] = odom_hz
-    for i, stamp in enumerate(range(700, end_ms + 1, 100)):
-        ns = stamp * 10**6
-        im = np.full((480, 640), 5000, dtype="<u2")
-        im[220:370, 302:338] = 100 if stamp >= obstacle_ms else 2000
-        name = f"view{i}.z"
-        (tmp_path / name).write_bytes(zlib.compress(im.tobytes()))
-        sensor = dict(odom=dict(schema="motus.odom/1", stamp_ms=stamp, frame="body",
-                                twist=[.1, 0., None, None, None, 0.]),
-                      depth=dict(file=name, source_stamp_ns=ns, source_frame_id="front_optical"),
-                      objects=dict(timestamp=stamp/1000, source_stamp_ns=ns, source_frame_id="front_optical",
-                                   objects=[dict(name="chair", confidence=.99, position=[0., -.6], bbox=[280, 22, 360, 120])]))
-        for stream, data in sensor.items():
-            with (tmp_path / f"{stream}.jsonl").open("a") as out:
-                print(json.dumps(dict(received_ns=ns+1000000, data=data)), file=out)
-            schedule.append(dict(at_ns=ns+2000000, stream=stream, row=i))
-        schedule.extend([dict(at_ns=ns+3000000, stream="control"), dict(at_ns=ns+5000000, stream="publisher")])
-    if odom_hz != 10:
-        schedule = [event for event in schedule if event["stream"] != "odom"]
-        with (tmp_path / "odom.jsonl").open("w") as out:
-            for i, stamp in enumerate(range(700, end_ms + 1, 1000 // odom_hz)):
-                ns = stamp * 10**6
-                data = dict(sensor["odom"], stamp_ms=stamp)
-                print(json.dumps(dict(received_ns=ns + 10**6, data=data)), file=out)
-                schedule.append(dict(at_ns=ns + 2 * 10**6, stream="odom", row=i))
-        schedule.sort(key=lambda event: (event["at_ns"], event["stream"] != "odom"))
-    return setup, schedule
-
-
-@pytest.mark.parametrize("hz", [10, 50])
-def test_speed_frequency_preserves_unobstructed_wire_progress(tmp_path, hz):
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path, odom_hz=hz, end_ms=2500, obstacle_ms=2600)
-    run = timeline.simulate(timeline.read_sources(tmp_path), schedule, setup)
-    moving = [event["write_ms"] for event in run["writes"] if any(event["values"])]
-    assert moving and moving[-1] >= 2400
-    assert max(b - a for a, b in zip(moving, moving[1:])) < 500
-
-
-def test_offline_timeline_cli_joins_actual_wire_and_guard_at_registered_owner(tmp_path):
-    import json
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    (tmp_path / "schedule.json").write_text(json.dumps(schedule))
-    (tmp_path / "config.json").write_text(json.dumps(setup))
-    output = tmp_path / "timeline.json"
-    timeline.timeline_main([str(tmp_path), "--schedule", str(tmp_path / "schedule.json"),
-                            "--run-config", str(tmp_path / "config.json"), "--report", str(output)])
-    report = json.loads(output.read_text())
-    run = report["simulation"]
-    moving = [row for row in run["writes"] if any(row["values"])]
-    assert len(moving) >= 2
-    assert run["metrics"]["moving_gap_ms"]["count"] >= 1
-    assert run["metrics"]["zero_writes"] >= 1
-    assert run["metrics"]["absolute_pair_skew_ms"]["max"] == 0.
-    assert run["metrics"]["depth_source_to_bound_callback_entry_ms"]["p50"] == 2.
-    assert run["metrics"]["depth_source_to_projection_completion_ms"]["count"] == 0
-    assert run["metrics"]["depth_host_duration_ms"]["count"] == 8
-    assert run["metrics"]["depth_host_duration_ms"]["max"] > 0
-    assert all(row["updated_current_depth_projection"] for row in run["callbacks"] if row["stream"] == "depth")
-    assert run["metrics"]["control_virtual_interval_ms"]["p50"] == 100.
-    assert any(row["motion_evaluations"] > 0 for row in run["callbacks"] if row["stream"] == "control")
-    assert all(row["motion_evaluations"] == 0 for row in run["callbacks"] if row["stream"] == "publisher")
-    assert all(row["guard"]["trace_command"] == [row["values"][i] for i in (0, 1, 5)] for row in moving)
-    assert all(row["guard"]["stopped"] and row["guard"]["remaining_ms"] > 0 for row in moving)
-    assert all(row["guard"]["measured_points_covered"] is None for row in moving)
-    assert any(not any(row["values"]) and row["write_ms"] >= 1300 for row in run["writes"])
-    assert report["recorded_write_metrics"] is None
-
-
-@pytest.mark.parametrize("height_cm", [0, 3, 5, 8, 12, 19, 21])
-def test_startup_height_override_and_longitudinal_stop_have_distinct_effects(height_cm, monkeypatch):
-    from pathlib import Path
-    from types import SimpleNamespace
-    import zlib
-    import yaml
-    from plugins.navi import plugin, policy
-    from test_navi_depth import _floor_scene
-
-    cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.yaml").read_text())["plugins"]["navi"]
-    optics = HorizontalIntrinsics(640, 315., 337.)
-    vertical = (480, 420., 243.2)
-    geometry = replay.camera_square(optics, vertical, .275)
-    frame = _floor_scene()
-    patch = np.s_[388:402, 318:350]
-    frame[patch] *= (.42-height_cm/100)/.42
-    frame[425:, :160] = 0  # explicit unmeasured area
-    raw = zlib.compress(np.rint(frame*1000).astype("<u2").tobytes())
-    header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=123), frame_id="fixture")
-    monkeypatch.setattr(plugin.time, "time", lambda: 1.005)
-    results = []
-    for settings in (cfg, dict(cfg, min_obstacle_height_m=.20), dict(cfg, obstacle_stop_m=.20)):
-        card = plugin.NaviPlugin(settings, executor=None)
-        card._config.local_geometry = geometry
-        card._config.depth_intrinsics = optics
-        card._depth_vertical = vertical
-        card._on_depth_map(SimpleNamespace(header=header, data=raw))
-        data = card._observation_snapshot(with_capture_timing=True)[1]
-        surface = data["surface_evidence"]
-        grid = replay.project_observation(data, geometry)
-        z = data["map"][patch]
-        c = np.indices(z.shape)[1] + 318
-        cells = (np.rint(z/replay.RESOLUTION).astype(int)+replay.START[0],
-                 np.rint((c-optics.cx)/optics.fx*z/replay.RESOLUTION).astype(int)+replay.START[1])
-        assert surface.unknown[425:, :160].all() and surface.ground[427:, 395:].all()
-        if height_cm:
-            assert grid[1][cells].any() and grid.rememberable[cells].any() and not grid[0][cells].any()
-            assert float(z.min())-.002 <= policy._clearance(data, card._config)[0] <= float(z.max())+.002
-        else:
-            assert not grid[1].any() and grid[0][cells].all()
-        assert card._config.obstacle_stop_m == settings["obstacle_stop_m"]
-        results.append((surface.ground, surface.obstacle, surface.unknown, grid[0], grid[1], grid.rememberable))
-    for first, second, third in zip(*results):
-        np.testing.assert_array_equal(first, second)
-        np.testing.assert_array_equal(first, third)
-
-
-def test_timeline_uses_independent_control_clock_over_delayed_and_repeated_rows(tmp_path):
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    inputs = timeline.read_sources(tmp_path)
-    delayed = []
-    for event in schedule:
-        change = dict(event)
-        if event["stream"] == "objects":
-            change["at_ns"] += 34_000_000
-        elif event["stream"] == "depth" and event["row"] == 2:
-            change["at_ns"] += 110_000_000
-        delayed.append(change)
-    duplicate = dict(delayed[2], at_ns=schedule[-1]["at_ns"] + 50_000_000)
-    delayed.append(duplicate)
-    delayed.sort(key=lambda event: event["at_ns"])
-    first = timeline.simulate(inputs, schedule, setup)
-    second = timeline.simulate(inputs, delayed, setup)
-    def source_set(run):
-        return {(r["stream"], r["row"], r["sha256"], r["received_ns"], r["source_stamp_ns"])
-                for r in run["deliveries"] if "row" in r}
-    assert source_set(first) == source_set(second)
-    assert first["metrics"]["publisher_virtual_interval_ms"] == second["metrics"]["publisher_virtual_interval_ms"]
-    assert first["metrics"]["successful_writes"] and second["metrics"]["successful_writes"]
-    assert second["deliveries"][-1]["sha256"] == first["deliveries"][2]["sha256"]
-    assert second["deliveries"][-1]["received_ns"] == first["deliveries"][2]["received_ns"]
-    assert all(row["guard"]["remaining_ms"] > 0 for row in second["writes"] if row.get("guard"))
-
-
-def test_timeline_measurements_match_original_packet_and_directional_outline(tmp_path):
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    run = timeline.simulate(timeline.read_sources(tmp_path), schedule, setup)
-    row = next(w for w in run["writes"] if w["guard"])
-    proof = row["guard"]
-    elapsed = proof["trace"]["times"][-1]
-    poses = proof["trace"]["camera_poses"] if proof["footprint"]["mode"] == "camera_approx" else proof["trace"]["body_poses"]
-    f, r, _ = poses[-1]
-    base = dict(kind="outline", condition="synthetic", session=row["session"], seq=row["seq"], elapsed_s=elapsed)
-    measurements = [dict(base, points=[(f, r)], clearance_m=.24), dict(base, points=[(f, r+5.)]),
-                    dict(base, elapsed_s=elapsed+2, points=[(f, r)]), dict(base, seq=0, points=[(f, r)])]
-    actual = timeline.measurement_report(run["writes"], measurements, [row])["conditions"]["synthetic"]
-    assert actual["outline_envelope"] == {"positive": 1, "observed": 2, "rate": .5}
-    assert actual["minimum_observed_clearance_m"] == .24
-    assert actual["stopping_distance_m"]["count"] == 0 and actual["detection"]["rate"] is None
-    assert timeline.measurement_report([], [])["observation_count"] == 0
-
-
-def test_unbound_and_differently_routed_inputs_remain_undelivered(tmp_path):
-    import json
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    del setup["binding"]["odom"]
-    schedule = schedule[:10]
-    (tmp_path / "body_mount.jsonl").write_text(json.dumps(dict(received_ns=701000000, data={"stamp_ns": 700000000})))
-    schedule.insert(0, dict(stream="body_mount", row=0, at_ns=schedule[0]["at_ns"]))
-    objects = tmp_path / "objects.jsonl"
-    rows = objects.read_text().splitlines()
-    rows[1] = json.dumps(dict(json.loads(rows[1]), topic="/rear/jpeg/objects"))
-    objects.write_text("\n".join(rows))
-    run = timeline.simulate(timeline.read_sources(tmp_path), schedule, setup)
-    skipped = [row for row in run["deliveries"] if row.get("delivered") is False]
-    assert [(r["stream"], r["delivery_reason"]) for r in skipped] == [
-        ("body_mount", "unbound_role"), ("odom", "unbound_role"),
-        ("odom", "unbound_role"), ("objects", "topic_mismatch")]
-    assert all(r["received_ns"] and r["sha256"] for r in skipped)
-    assert all(r["stream"] not in ("odom", "body_mount") for r in run["callbacks"])
-    omitted = [event for event, attempted in zip(schedule, run["deliveries"]) if attempted.get("delivered") is not False]
-    baseline = timeline.simulate(timeline.read_sources(tmp_path), omitted, setup)
-    assert [w["values"] for w in run["writes"]] == [w["values"] for w in baseline["writes"]]
-    assert all(w["guard"] is None or w["guard"]["feedback_ms"] is None for w in run["writes"])
-
-
-def test_control_dispatches_pending_stop_without_repeating_decision(tmp_path, monkeypatch):
-    from plugins.navi import plugin
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    from unittest.mock import patch
-    tick = plugin.NaviPlugin._tick
-
-    def request_stop_at_second_tick(card):
-        if card._wire_moving:
-            with patch.object(card._publisher, "publish", side_effect=RuntimeError("test sink unavailable")):
-                card._cancel_scheduled_motion(stop=(803, "temporary hold", False))
-            assert card._scheduled_command.stop_reason is not None
-        return tick(card)
-    monkeypatch.setattr(plugin.NaviPlugin, "_tick", request_stop_at_second_tick)
-    run = timeline.simulate(timeline.read_sources(tmp_path), schedule[:10], setup)
-    first, stop = [r for r in run["callbacks"] if r["stream"] == "control"]
-    assert [d["at_ns"] for d in run["decisions"]] == [first["at_ns"]]
-    preceding = [row for row in run["writes"] if row["write_ms"] < 803]
-    assert "decision_id" not in stop and stop["write_seqs"] == [preceding[-1]["seq"] + 2]
-    assert not any(run["writes"][-1]["values"])
-
-
-@pytest.fixture
-def recorded_owner(tmp_path):
-    from tools import replay_local_path as timeline
-    setup, schedule = _recorded_navigation(tmp_path)
-    run = timeline.simulate(timeline.read_sources(tmp_path), schedule[:5], setup)
-    wire = run["writes"][0]
-    trace = wire["guard"]["trace"]
-    outline = dict(condition="test", kind="outline", session=wire["session"], seq=wire["seq"],
-                   elapsed_s=trace["times"][-1], points=[trace["camera_poses"][-1][:2]], clearance_m=.17)
-    return wire, outline
-
-
-@pytest.mark.parametrize("corruption", [
-    "unsupported_axis", "trace_command", "wire_conflict", "guard_conflict", "owner", "missing_owner",
-    "packet_changed", "packet_expired", "guard_expired", "guard_future", "monotonic_expired",
-    "range_expired", "unstopped", "terminal_velocity", "footprint", "truncated_trace",
-])
-def test_imported_outline_proof_excludes_invalid_evidence(recorded_owner, corruption):
-    from copy import deepcopy
-    from tools import replay_local_path as timeline
-
-    wire, outline = recorded_owner
-    sidecar = deepcopy(wire)
-    guard = sidecar["guard"]
-    wires, guards = [wire], [sidecar]
-    if corruption == "unsupported_axis":
-        wire["values"][2] = sidecar["values"][2] = .2
-    elif corruption == "trace_command":
-        guard["trace"]["command"] = (.8, 0, 0)
-    elif corruption == "wire_conflict":
-        wires.append(dict(wire, obs_stamp_ms=wire["obs_stamp_ms"]-1))
-    elif corruption == "guard_conflict":
-        other = deepcopy(sidecar)
-        other["guard"]["footprint"]["rear"] += .1
-        guards.append(other)
-    elif corruption == "owner":
-        guard["session"] = "other"
-    elif corruption == "missing_owner":
-        wire["session"] = sidecar["session"] = outline["session"] = None
-    elif corruption == "packet_changed":
-        sidecar["ttl_ms"] += 1
-    elif corruption == "packet_expired":
-        wire["ttl_ms"] = sidecar["ttl_ms"] = 0
-    elif corruption == "guard_expired":
-        guard["deadline_ms"] = wire["write_ms"]
-    elif corruption == "guard_future":
-        guard["checked_ms"] = wire["write_ms"] + 1
-    elif corruption == "monotonic_expired":
-        guard["admission_deadline_monotonic_s"] = wire["write_monotonic_s"]
-    elif corruption == "range_expired":
-        guard["prior_range_deadline_ms"] = wire["write_ms"]
-    elif corruption == "unstopped":
-        guard["trace"]["stopped"] = False
-    elif corruption == "terminal_velocity":
-        guard["trace"]["velocities"] = [(.1, 0, 0)] * len(guard["trace"]["times"])
-    elif corruption == "footprint":
-        guard["footprint"]["mode"] = "body"
-    elif corruption == "truncated_trace":
-        guard["trace"]["camera_poses"] = []
-    result = timeline.measurement_report(wires, [outline], guards)["conditions"]["test"]
-    assert result["outline_envelope"]["observed"] == 0
-    assert result["outline_comparisons"][0]["covered"] is None
-    assert result["outline_comparisons"][0]["reason"]
-    assert result["outline_comparisons"][0]["observation"] == outline
-    assert result["minimum_observed_clearance_m"] == .17
-
-
-def test_imported_outline_after_packet_expiry_uses_original_braking_tail(recorded_owner):
-    from tools import replay_local_path as timeline
-
-    wire, outline = recorded_owner
-    assert wire["guard"]["checked_ms"] + 1000 * outline["elapsed_s"] > wire["stamp_ms"] + wire["ttl_ms"]
-    result = timeline.measurement_report([wire], [outline], [wire])["conditions"]["test"]
-    assert result["outline_envelope"]["observed"] == result["outline_envelope"]["positive"] == 1
-
-
-def test_conflicting_wire_log_retains_raw_outline_without_a_coverage_verdict(tmp_path, recorded_owner):
-    import json
-    from tools import replay_local_path as timeline
-
-    wire, outline = recorded_owner
-    native = {k: v for k, v in wire.items() if k not in ("guard", "matched_selection")}
-    log = tmp_path / "wire.log"
-    log.write_text("".join(timeline.WIRE_PREFIX + json.dumps(r) + "\n" for r in
-                           (native, dict(native, stamp_ms=native["stamp_ms"]-1))))
-    annotations = tmp_path / "measurements.jsonl"
-    annotations.write_text(json.dumps(outline))
-    output = tmp_path / "report.json"
-    timeline.timeline_main([str(tmp_path), "--report", str(output), "--wire-log", str(log),
-                            "--measurements", str(annotations)])
-    result = json.loads(output.read_text())
-    assert result["recorded_write_metrics"] is None and "conflicting" in result["recorded_write_metrics_error"]
-    comparison, = result["physical_measurements"]["conditions"]["test"]["outline_comparisons"]
-    assert comparison["reason"] == "conflicting_owner_records" and comparison["covered"] is None
-    assert comparison["observation"]["clearance_m"] == .17
-
-
-def test_virtual_callback_entry_and_host_runtime_have_separate_endpoints(tmp_path, monkeypatch):
-    from plugins.navi import plugin
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    host_ns = [0]
-    callback = plugin.NaviPlugin._on_depth_map
-
-    def timed_projection(card, message):
-        result = callback(card, message)
-        host_ns[0] += 17_000_000
-        return result
-
-    monkeypatch.setattr(timeline.time, "perf_counter_ns", lambda: host_ns[0])
-    monkeypatch.setattr(plugin.NaviPlugin, "_on_depth_map", timed_projection)
-    run = timeline.simulate(timeline.read_sources(tmp_path), schedule[:3], setup)
-    depth, = [row for row in run["callbacks"] if row["stream"] == "depth"]
-    assert depth["updated_current_depth_projection"] and depth["depth_source_to_bound_callback_entry_ms"] == 2
-    assert depth["host_duration_ms"] == 17
-    assert run["metrics"]["depth_source_to_projection_completion_ms"]["max"] is None
-
-
-def test_unmatched_driver_row_has_no_derived_result():
-    from tools import replay_local_path as timeline
-
-    driver = dict(kind="driver", condition="road", session="unknown", seq=2, accepted=True)
-    result = timeline.measurement_report([], [driver])
-    assert result["observation_count"] == 1 and result["results_available"] is False
-    assert result["conditions"]["road"]["driver_exclusions"] == [dict(observation=driver, reason="missing_write")]
-
-
-def test_timeline_recorded_log_requires_success_and_retains_optional_lineage(tmp_path):
-    import json
-    from tools import replay_local_path as timeline
-
-    row = dict(session="s", seq=11, values=[.3, 0, 0, 0, 0, 0], stamp_ms=1000, obs_stamp_ms=990,
-               write_ms=1010, write_monotonic_s=9., ttl_ms=100, route_id=4,
-               detour_lineage=["s", 2], logical_route_id=["s", 4], epoch=1, action_id="a")
-    trace = tmp_path / "navi.log"
-    trace.write_text('DEBUG navi dwa publication: {"event": "veto", "reason":"publish_error"}\n'
-                     + "DEBUG " + timeline.WIRE_PREFIX + json.dumps(row) + "\n")
-    output = tmp_path / "out.json"
-    timeline.timeline_main([str(tmp_path), "--wire-log", str(trace), "--report", str(output)])
-    report = json.loads(output.read_text())
-    assert report["recorded_writes"] == [row]
-    assert report["recorded_write_metrics"]["successful_writes"] == 1
-    assert report["recorded_write_metrics"]["moving_gap_ms"]["count"] == 0
-    assert report["recorded_write_metrics"]["failed_sends"] is None
-    assert report["physical_measurements"] == dict(observation_count=0, conditions={}, results_available=False)
-
-
-def test_written_route_lineage_across_a_held_zero_and_a_repair(monkeypatch, caplog):
-    import json
-    import logging
-    from dataclasses import replace
-    from test_navi_dwa_publish import selected_card, advance_snapshot
-    from navi_acquisition import acquired_scene
-    from plugins.navi import plugin
-    from tools import replay_local_path as timeline
-
-    caplog.set_level(logging.DEBUG, logger=plugin.log.name)
-    card, packets, clock, snapshot, first = selected_card(monkeypatch, body=True, live_target=True)
-    assert card._stage_command(first, card._output_epoch)
-    basis = card._state.route_commitment
-    card._cancel_scheduled_motion(stop=(1000, "temporary hold", False))
-    advance_snapshot(snapshot, clock, 1050, vx=0., record_speed=True)
-    obj, dep, odom, _ = snapshot[0]
-    snapshot[0] = acquired_scene(dict(obj, timestamp=1.05), dep, odom, 1050)
-    message = card.next_command()
-    origin = card._staged_dwa_command[1]
-    acceptance = replace(origin.acceptance, followed_route=False, repair_parent=basis.route_id, repair_side=basis.side)
-    card._staged_dwa_command = message["seq"], replace(origin, acceptance=acceptance)
-    card._stage_command(message, card._output_epoch)
-    written = [json.loads(r.getMessage().removeprefix(timeline.WIRE_PREFIX)) for r in caplog.records
-               if r.getMessage().startswith(timeline.WIRE_PREFIX)]
-    first, zero, repaired = written
-    assert [w["values"] for w in written] == [p["values"] for p in packets]
-    assert not any(zero["values"]) and any(repaired["values"])
-    assert first["detour_lineage"] == zero["detour_lineage"] == repaired["detour_lineage"]
-    assert first["logical_route_id"] == zero["logical_route_id"] == [first["session"], first["seq"]]
-    assert repaired["logical_route_id"] == [repaired["session"], repaired["seq"]]
-    assert zero["route_id"] == first["route_id"] != repaired["route_id"]
-    assert timeline.written_guard(card, first) is None
-    assert timeline.written_guard(card, repaired)["detour_side"] == basis.side
-
-
-def test_stationary_cli_keeps_report_and_npz_coordinates(tmp_path, monkeypatch):
-    import json
-    import sys
-    import zlib
-    from tools import replay_local_path as timeline
-
-    capture = tmp_path / "capture"
-    capture.mkdir()
-    intrinsics = dict(schema="motus.camera/1", distortion_model="pinhole", width=640, height=480,
-                      K=[420., 0, 320., 0, 420., 240., 0, 0, 1],
-                      vendor=dict(camera_optical_from_cloud=[[0, -1, 0, 0], [0, 0, -1, 0], [1, 0, 0, 0], [0, 0, 0, 1]]))
-    cards = [dict(tool="camera_front_depth", data=dict(camera_info=[intrinsics])),
-             dict(tool="loco_servo", data=dict(control_interface=dict(footprint=dict(half_width=.2))))]
-    (tmp_path / "cards-before.jsonl").write_text("".join(json.dumps(c)+"\n" for c in cards))
-    frame = np.full((480, 640), 2500, dtype="<u2")
-    (capture / "depth.z").write_bytes(zlib.compress(frame.tobytes()))
-    for name, n, payload in (("depth", 3, dict(file="depth.z")),
-                             ("odom", 10, dict(twist=[0]*6, vendor=dict(stamp_source="robot")))):
-        (capture / f"{name}.jsonl").write_text("".join(json.dumps(dict(
-            received_ns=10**9+i, first_after_subscription=False, data=payload))+"\n" for i in range(n)))
-    output = tmp_path / "stationary.json"
-    monkeypatch.setattr(sys, "argv", ["replay_local_path.py", str(capture), "--end-ns", str(10**9+10),
-                                      "--box-roi", "300", "100", "340", "140", "--report", str(output)])
-    timeline.main()
-    report = json.loads(output.read_text())
-    assert report["depth_frames"] == 3 and report["odom_samples"] == 10
-    assert report["odom_stamp_sources"] == ["robot"] and report["standing_length_estimate_m"] == .6
-    assert report["box_visible_face_optical_m"] == pytest.approx(2.5)
-    with np.load(output.with_suffix(".npz")) as grid:
-        assert set(grid.files) == {"grid", "right", "forward", "start", "via", "goal", "path", "geometry_only"}
-        assert grid["grid"].shape == (len(grid["forward"]), len(grid["right"]))
-        assert grid["right"][grid["start"][1]] == grid["forward"][grid["start"][0]] == 0.
-
-
-def test_recorded_watchdog_boundary_and_action_change_are_explicit():
-    from tools import replay_local_path as timeline
-
-    base = dict(session="s", seq=1, epoch=2, action_id="a", values=[.1, 0, 0, 0, 0, 0],
-                write_monotonic_s=8., stamp_ms=1000, write_ms=1001, obs_stamp_ms=995, ttl_ms=30)
-    rows = [base, dict(base, seq=2, action_id="b", write_monotonic_s=8.4)]
-    report = timeline.wire_metrics(rows, complete=True, watchdog_ms=100, observed_until={"s": 8.5})
-    assert report["moving_gap_ms"]["count"] == 0
-    assert report["watchdog_limit_reached"] == 1 and report["watchdog_overruns"] == 0
-    assert report["observed_tail_ms"]["s"] == pytest.approx(100)
-    partial = timeline.wire_metrics(rows, observed_until={"s": 8.5}, watchdog_ms=100)
-    assert partial["observed_tail_ms"]["s"] is None
-
-
-@pytest.mark.parametrize("change", ["equivalent", "blocked", "retired", "pause", "cancel", "wall-cutoff", "monotonic-cutoff"])
-def test_serialization_keeps_selected_geometry_but_rejects_expiry_and_owner_changes(tmp_path, monkeypatch, change):
-    import json
-    import zlib
-    from types import SimpleNamespace
-    from unittest.mock import patch
-    from plugins.navi import motion, plugin
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    sources = timeline.read_sources(tmp_path)
-    schedule = [event for event in schedule if event["at_ns"] < 804_000_000]
-    publish, dumps = plugin.NaviPlugin._publish_checked_command, json.dumps
-    selected, injected = [], []
-
-    def inject(card, message, *args, **kwargs):
-        if injected or int(plugin.time.time() * 1000) != 803 or not any(message["values"]):
-            return publish(card, message, *args, **kwargs)
-        work = card._scheduled_command
-        original_end = work.expires_ms, work.expires_at
-        selected.append(dict(message))
-
-        def encode(payload, *pos, **kw):
-            encoded = dumps(payload, *pos, **kw)
-            if injected or not isinstance(payload, dict) or payload.get("schema") != "motus.control/1":
-                return encoded
-            injected.append(change)
-            if change in ("equivalent", "blocked"):
-                pixels = np.frombuffer(zlib.decompress(sources["depth", 1].image), dtype="<u2").reshape(480, 640).copy()
-                if change == "blocked":
-                    pixels[:] = 60
-                image = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=801_000_000),
-                                         frame_id="front_optical"), data=zlib.compress(pixels.tobytes()))
-                card._on_depth_map(image)
-            elif change == "retired":
-                card._superseded_pair_revisions.add(card._usable_target_pair().revision)
-            elif change == "pause":
-                card._halt(True)
-            elif change == "cancel":
-                card._stop_navigation()
-            elif change == "wall-cutoff":
-                scoped.setattr(plugin.time, "time", lambda: work.expires_ms / 1000)
-            else:
-                scoped.setattr(plugin.time, "monotonic", lambda: work.expires_at)
-            return encoded
-
-        with monkeypatch.context() as scoped, patch.object(json, "dumps", encode), patch.object(
-                motion, "evaluate_motion", side_effect=AssertionError("publication recomputed geometry")):
-            result = publish(card, message, *args, **kwargs)
-        assert (work.expires_ms, work.expires_at) == original_end
-        return result
-
-    monkeypatch.setattr(plugin.NaviPlugin, "_publish_checked_command", inject)
-    run = timeline.simulate(sources, schedule, setup)
-    assert injected == [change] and len(selected) == 1
-    late = [row for row in run["writes"] if row["write_ms"] >= 803]
-    if change in ("equivalent", "blocked", "retired"):
-        written, = late
-        assert written["values"] == selected[0]["values"]
-        assert written["obs_stamp_ms"] == selected[0]["obs_stamp_ms"]
-        assert written["stamp_ms"] + written["ttl_ms"] <= selected[0]["stamp_ms"] + selected[0]["ttl_ms"]
-        assert written["guard"]["trace_command"] == tuple(written["values"][i] for i in (0, 1, 5))
-        assert written["guard"]["stopped"]
-    else:
-        assert not any(any(row["values"]) for row in late)
-        if change in ("pause", "cancel"):
-            assert late and not any(late[-1]["values"])
-
-
-@pytest.mark.parametrize("phase", ["complete", "pending"])
-@pytest.mark.parametrize("delta_ns", [500_000, 1_000_000])
-@pytest.mark.parametrize("blocked", [False, True], ids=["clear", "blocked"])
-def test_same_millisecond_inputs_wait_for_next_plan_without_extending_the_selected_window(
-        tmp_path, monkeypatch, phase, delta_ns, blocked):
-    import json
-    import zlib
-    from types import SimpleNamespace
-    from unittest.mock import patch
-    from plugins.navi import motion, plugin
-    from tools import replay_local_path as timeline
-
-    setup, schedule = _recorded_navigation(tmp_path)
-    sources = timeline.read_sources(tmp_path)
-    schedule = [event for event in schedule if event["at_ns"] < 806_000_000]
-    schedule += [dict(at_ns=850_000_000, stream="control"), dict(at_ns=855_000_000, stream="publisher")]
-    ns = 800_000_000 + delta_ns
-    objects = json.loads(sources["objects", 1].raw)["data"]
-    objects.update(source_stamp_ns=ns, timestamp=ns / 1e9)
-    pixels = np.frombuffer(zlib.decompress(sources["depth", 1].image), dtype="<u2").reshape(480, 640).copy()
-    if blocked:
-        pixels[:] = 60
-    image = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=ns),
-                             frame_id="front_optical"), data=zlib.compress(pixels.tobytes()))
-    publish, dumps = plugin.NaviPlugin._publish_checked_command, json.dumps
-    injected, selected = [], []
-
-    def inject(card, message, *args, **kwargs):
-        if injected or int(plugin.time.time() * 1000) != 803 or not any(message["values"]):
-            return publish(card, message, *args, **kwargs)
-        original = card._usable_target_pair()
-        work = card._scheduled_command
-        selected.append((tuple(message["values"]), message["obs_stamp_ms"], work.expires_ms, work.expires_at))
-
-        def encode(payload, *pos, **kw):
-            encoded = dumps(payload, *pos, **kw)
-            if injected or not isinstance(payload, dict) or payload.get("schema") != "motus.control/1":
-                return encoded
-            injected.append(phase)
-            if phase == "complete":
-                card._on_depth_map(image)
-            card._on_string("objects", SimpleNamespace(data=dumps(objects)))
-            if phase == "pending":
-                retained = card._usable_target_pair()
-                assert retained.revision is original.revision
-                assert retained.observation_ms == original.observation_ms
-            return encoded
-
-        with patch.object(json, "dumps", encode), patch.object(
-                motion, "evaluate_motion", side_effect=AssertionError("publication recomputed geometry")):
-            result = publish(card, message, *args, **kwargs)
-        assert (work.expires_ms, work.expires_at) == selected[0][2:]
-        if phase == "pending":
-            card._on_depth_map(image)
-        return result
-
-    monkeypatch.setattr(plugin.NaviPlugin, "_publish_checked_command", inject)
-    run = timeline.simulate(sources, schedule, setup)
-    assert injected == [phase]
-    moving = [row for row in run["writes"] if 803 <= row["write_ms"] <= 805]
-    assert [row["write_ms"] for row in moving] == [803, 805]
-    values, receipt, end_ms, _ = selected[0]
-    assert all(tuple(row["values"]) == values and row["obs_stamp_ms"] == receipt for row in moving)
-    assert all(row["stamp_ms"] + row["ttl_ms"] == end_ms for row in moving)
-    following = [row for row in run["writes"] if row["write_ms"] >= 850]
-    assert following
-    if blocked:
-        assert all(not any(row["values"]) for row in following)
-    else:
-        assert any(any(row["values"]) for row in following)
-    assert all(row["motion_evaluations"] == row["full_recheck_calls"] == row["reconciliation_calls"] == 0
-               for row in run["callbacks"] if row["stream"] == "publisher")
