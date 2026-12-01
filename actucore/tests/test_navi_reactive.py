@@ -280,3 +280,113 @@ def test_forward_stop_holds_through_clearance_jitter(monkeypatch):
         decision = policy.step(detections={}, depth={"map": depth},
                                odom=None, config=config, state=state, dt=.1)
         assert (decision.values[0] > 0.) == should_move
+
+
+@pytest.mark.parametrize(("gap", "can_pass"), [(.85, True), (.55, False)])
+def test_door_width_uses_passage_clearance_instead_of_general_obstacle_buffer(gap, can_pass):
+    obstacles = np.array([[.4, -gap / 2.], [.4, gap / 2.]])
+    vx, wz = reactive.command(obstacles, .4, 2., reactive.Avoidance(),
+                              front=0., rear=.6, half_width=.3, margin=.15,
+                              speed=.4, yaw_limit=.6, braking=.5, hold=.45,
+                              forward_floor=.08, yaw_floor=.04, yaw_gain=1.,
+                              measured=(0., 0., 0.), dt=.1, forward_stop=.5)
+    assert (vx > 0.) == can_pass
+    assert wz == 0.
+
+
+def test_mounted_depth_points_are_projected_in_body_axes():
+    from plugins.navi import depth
+
+    image = np.full((8, 4), np.nan)
+    image[4, 3] = 2.
+    mount = np.array([[0., 0., 1., .1], [-1., 0., 0., .2],
+                      [0., -1., 0., 1.], [0., 0., 0., 1.]])
+    points = depth.obstacle_columns(image, .7, (4, 4., 3.), body=(mount, (8, 4., 4.)))
+    assert points == pytest.approx(np.array([[2.1, -.2]]))
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_parallel_walls_keep_standoff_even_when_target_pulls_toward_nearer_wall(sign):
+    f = np.array([.25, .42, .62, .82, 1.02])
+    obstacles = np.column_stack((np.r_[f, f], sign * np.r_[np.full(5, .38), np.full(5, -.59)]))
+    vx, wz = reactive.command(obstacles, -sign * .24, 2., reactive.Avoidance(),
+                              front=0., rear=.6, half_width=.3, margin=.03,
+                              speed=.35, yaw_limit=.6, braking=.45, hold=.55,
+                              forward_floor=.03, yaw_floor=.01, yaw_gain=1.,
+                              measured=(0., 0., 0.), dt=.1, forward_stop=.5)
+    assert vx > 0.
+    assert wz * sign > 0.
+
+
+def test_late_mount_preserves_exact_depth_pair_for_newer_unpaired_frame(monkeypatch):
+    import json
+    from types import SimpleNamespace as NS
+    from plugins.navi import plugin
+
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    declared = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
+                    parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                    topic="/mount", epoch="epoch", version="v1")
+    vendor = dict(frame_id="optical", clock_id="camera", body_mount=declared,
+                  timestamp_semantics="source_capture_mapped",
+                  clock_reference=dict(clock_id="host_realtime", domain_id="host", timestamp_basis="host_realtime"))
+    camera = dict(schema="motus.camera/1", vendor=vendor, width=80, height=60,
+                  K=[40., 0., 40., 0., 40., 30., 0., 0., 1.])
+    assert not card._adopt_camera({"/depth": camera}, {"depth_map": "/depth"})
+    odom = NS(data=json.dumps(dict(schema="motus.odom/1", frame="body", twist=[.1, 0, 0, 0, 0, 0])))
+    card._on_string("odom", odom)
+    old = np.full((60, 80), 1.)
+    new = np.full((60, 80), 2.)
+    card._set_depth_map(old, source_ms=1000000, source_ns=1000000000000)
+    clock[0] += .1
+    card._on_string("odom", odom)
+    card._set_depth_map(new, source_ms=1000100, source_ns=1000100000000)
+    mount = dict(declared, status="available", stamp_source="measurement", clock_id="camera",
+                 stamp_ns=1000000000000, matrix=[[0,0,1,.1],[-1,0,0,0],[0,-1,0,1],[0,0,0,1]])
+    card._on_string("body_mount", NS(data=json.dumps(mount)))
+    _, depth, _ = card.observation()
+    assert depth["map"] is new and depth["paired_map"] is old
+    assert depth["paired_received_ms"] == 1000000
+    assert depth["planar_delta"] == pytest.approx((.01, 0., 0.))
+
+
+@pytest.mark.parametrize(("obstacle", "expected_yaw"), [(False, True), (True, False)])
+def test_target_reacquisition_never_drives_forward(monkeypatch, obstacle, expected_yaw):
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           reactive_vertical_intrinsics=(60, 40., 29.5))
+    state = policy.State(target="person")
+    state.reactive.body_projection = True
+    state.reactive.last_target_yaw = .2
+    state.last_seen_side = -1.
+    monkeypatch.setattr(state.tracker, "step", lambda **_: None)
+    image = np.full((60, 80), 3.)
+    if obstacle:
+        image[:, 30:50] = .3
+    mount = np.array([[0., 0., 1., .1], [-1., 0., 0., 0.],
+                      [0., -1., 0., 1.], [0., 0., 0., 1.]])
+    decision = policy.step(detections=None, depth={"map": image, "body_from_optical": mount},
+                           odom=None, config=config, state=state, dt=.1)
+    assert (decision.status == policy.SEARCHING) == expected_yaw
+    if expected_yaw:
+        assert decision.values[:5] == [0.] * 5
+        assert decision.values[5] > 0.
+    else:
+        assert decision.values is None
+
+
+def test_unpaired_frame_does_not_switch_the_active_body_reference(monkeypatch):
+    from plugins.navi import policy
+
+    state = policy.State(target="person")
+    state.reactive.body_projection = True
+    monkeypatch.setattr(state.tracker, "step", lambda **_: None)
+    decision = policy.step(detections={}, depth={"map": np.full((60, 80), 3.)},
+                           odom=None, config=policy.Config(reactive_experiment=True),
+                           state=state, dt=.1)
+    assert decision.values is None
+    assert state.reactive.body_projection

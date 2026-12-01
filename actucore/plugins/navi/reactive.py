@@ -16,6 +16,9 @@ class Avoidance:
     edge: tuple[float, float] | None = None
     target_room: float = 0.
     front_blocked: bool = False
+    opening_yaw: float = 0.
+    body_projection: bool = False
+    last_target_yaw: float | None = None
     opening: tuple[float, float, float] | None = None
 
 
@@ -31,6 +34,26 @@ def register_depth(obstacles, motion):
 def braking_speed(room, braking, hold):
     return max(0., math.sqrt((braking * hold) ** 2 + 2. * braking * max(room, 0.))
                - braking * hold)
+
+
+def passage_width(half_width):
+    # The general approach buffer also steers away from walls. A measured
+    # doorway uses the footprint with a dedicated side clearance.
+    return 1.1 * half_width
+
+
+def passage_obstacles(obstacles, state, half_width):
+    if state.opening is None:
+        return obstacles
+    gate, left, gap = state.opening
+    if gap < 2. * passage_width(half_width):
+        return obstacles
+    f, r = obstacles.T
+    c, s = math.cos(state.opening_yaw), math.sin(state.opening_yaw)
+    along = c * (f - gate) - s * (r + left)
+    across = s * (f - gate) + c * (r + left)
+    jamb = (abs(along) <= .22) & (abs(across) >= gap / 2. - .025)
+    return obstacles[~jamb]
 
 
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
@@ -51,8 +74,19 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     obstacle_ahead = obstacle_range <= nose + reach
     target_yaw = max(-.95, min(.95, target_yaw))
 
+    body_length = max(.35, front + rear)
+
     def push(gap):
-        return max(0., min(1., (width + .35 - gap) / .35))
+        # As in PR404, prefer clearance on the scale of the body length.
+        return max(0., min(1., (width + body_length - gap) / body_length)) ** 2
+
+    def wall_span(mask, side, gap):
+        longitudinal = f[mask & (abs(side - gap) <= .10)]
+        return float(np.ptp(longitudinal)) if len(longitudinal) >= 2 else 0.
+
+    corridor = (near_left + near_right < 2. * (width + body_length)
+                and wall_span(left, -r, near_left) >= body_length / 2.
+                and wall_span(right, r, near_right) >= body_length / 2.)
 
     travel = max(0., measured[0]) * dt
     yaw_step = measured[2] * dt
@@ -60,7 +94,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
 
     def advance(point):
         forward, lateral = point
-        return c * (forward - travel) + s * lateral, c * lateral - s * (forward - travel)
+        left = lateral - measured[1] * dt
+        return c * (forward - travel) + s * left, c * left - s * (forward - travel)
 
     if state.edge is not None:
         state.axis = math.remainder(state.axis - yaw_step, math.tau)
@@ -74,27 +109,44 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     # check for opposing edges at the same depth with enough room between them.
     left_f = float(np.min(f[left & (-r <= near_left + .07)], initial=math.inf))
     right_f = float(np.min(f[right & (r <= near_right + .07)], initial=math.inf))
-    paired = max(left_f, right_f) < math.inf and abs(left_f - right_f) < .32
+    paired = max(left_f, right_f) < math.inf and abs(left_f - right_f) <= .20
     gap = near_left + near_right
-    opening = paired and width < gap < 2. * width + .55 and not state.side
+    opening = paired and width < gap < 2. * width + .55 and not state.side and not corridor
     if state.opening is not None:
         gate, lateral, gap_estimate = state.opening
         estimate = (*advance((gate, lateral)), gap_estimate)
         state.opening = estimate if estimate[0] >= -rear - .16 else None
-    if opening and (state.opening is None or state.opening[0] > nose + .24):
+        state.opening_yaw -= yaw_step
+    if opening:
         center = (near_left - near_right) / 2.
         gate = (left_f + right_f) / 2.
-        state.opening = (gate, center, gap)
+        measured_gap = math.hypot(gap, left_f - right_f)
+        previous = state.opening
+        fits = measured_gap >= 2. * passage_width(half_width)
+        if previous is None or (previous[0] > nose + .24
+                and abs(gate - previous[0]) <= .20 and abs(center - previous[1]) <= .10
+                and (fits or previous[2] < 2. * passage_width(half_width))):
+            state.opening = gate, center, measured_gap
+            state.opening_yaw = math.atan2(right_f - left_f, gap)
     opening = state.opening is not None
     difference = push(near_right) - push(near_left)
     if abs(difference) < .06:
         difference = 0.
     heading = target_yaw + .55 * difference
+    if corridor and not obstacle_ahead:
+        center = (near_left - near_right) / 2.
+        heading = math.atan2(center, max(.45, body_length)) + .10 * target_yaw
     if opening:
         gate, center, gap = state.opening
-        heading = max(-.24, min(.24, math.atan2(center, max(.55, gate + .16))))
+        yaw = state.opening_yaw
+        cross = math.cos(yaw) * center - math.sin(yaw) * gate
+        if gate > .16:
+            heading = math.atan2(1.6 * center, max(.42, gate + .10))
+        else:
+            heading = yaw + math.atan2(cross, .65)
+        heading = max(-.35, min(.35, heading))
         state.remaining = max(0., gate + rear + .16)
-        obstacle_ahead = gap < 2. * width
+        obstacle_ahead = gap < 2. * passage_width(half_width)
     elif state.edge is None:
         state.remaining = 0.
 
@@ -116,6 +168,15 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     if opening and obstacle_ahead:
         vx, _ = proposed(0., gate - stop_line)
         return vx, 0.
+    if opening:
+        # Align while there is room to approach, then keep the jamb reference
+        # until the rear passes. The target cannot pull yaw away mid-passage.
+        fit = abs(center) + passage_width(half_width) <= gap / 2. * math.cos(state.opening_yaw)
+        speed = min(speed, .25)
+        if fit and gate <= .32:
+            vx, _ = proposed(0., math.inf)
+            return vx, 0.
+        return proposed(heading, math.inf if fit else gate - .16)
     if state.edge is not None:
         ef, el = state.edge
         along = math.cos(state.axis) * ef + math.sin(state.axis) * el

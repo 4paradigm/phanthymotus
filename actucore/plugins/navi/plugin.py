@@ -44,6 +44,7 @@ from dataclasses import replace
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
+from . import camera as camera_mod
 from . import depth as depth_mod
 from . import odom as odom_mod
 from . import policy as policy_mod
@@ -125,6 +126,9 @@ class NaviPlugin:
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
         self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1") == "1"
+        if self._cfg["reactive_experiment"]:
+            self._cfg.setdefault("obstacle_stop_m", .5)
+            self._cfg.setdefault("slow_distance_m", 1.)
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
@@ -195,6 +199,11 @@ class NaviPlugin:
         self._depth_ms = 0
         self._depth_source_ms = None
         self._depth_header_host_time = False
+        self._depth_source_ns = None
+        self._depth_vendor = {}
+        self._depth_mounts = {}
+        self._depth_frames = {}
+        self._paired_depth = None
         self._motion_samples = deque(maxlen=256)
         self._odom = None
         self._odom_ms = 0
@@ -620,6 +629,8 @@ class NaviPlugin:
         self._config.reactive_intrinsics = horizontal_intrinsics(depth_decl)
         vendor = depth_decl.get("vendor")
         vendor = vendor if isinstance(vendor, dict) else {}
+        self._depth_vendor = vendor
+        self._config.reactive_vertical_intrinsics = camera_mod.vertical_intrinsics(depth_decl)
         clock = vendor.get("clock_reference")
         self._depth_header_host_time = (
             (isinstance(clock, dict) and clock.get("timestamp_basis") == "host_realtime")
@@ -627,7 +638,10 @@ class NaviPlugin:
         )
         with self._obs_lock:
             self._motion_samples.clear()
-            self._depth_source_ms = None
+            self._depth_source_ms = self._depth_source_ns = None
+            self._depth_mounts.clear()
+            self._depth_frames.clear()
+            self._paired_depth = None
 
         objects_decl = for_topic(declarations, binding.get("objects"))
         self._objects_frame = (objects_decl.get("width") or 0,
@@ -1293,6 +1307,12 @@ class NaviPlugin:
                 self._depth_bind_topic = topic
                 self._depth_bind_deadline = time.monotonic() + _DEPTH_TYPE_WAIT_S
                 self._depth_bind_timer = node.create_timer(0.1, retry_depth)
+        if bound["depth_map"] and self._config.reactive_experiment:
+            vendor = camera_mod.for_topic(declarations, bound["depth_map"]).get("vendor")
+            mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
+            if mount:
+                bound["body_mount"] = mount
+                node.create_subscription(String, mount, lambda m: self._on_string("body_mount", m), qos)
         if bound["image"]:
             # Kept as bytes and decoded only when a frame is drawn: the camera
             # runs at 15 fps and the overlay at 5, so decoding on arrival would
@@ -1401,6 +1421,14 @@ class NaviPlugin:
             elif role == "depth_summary":
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
+            elif role == "body_mount":
+                stamp_ns = payload.get("stamp_ns")
+                pair = camera_mod.capture_mount(self._depth_vendor, payload)
+                if type(stamp_ns) is int and stamp_ns > 0 and pair is not None:
+                    self._depth_mounts[stamp_ns] = pair[0]
+                    self._pair_depth(stamp_ns)
+                    if len(self._depth_mounts) > 32:
+                        self._depth_mounts.pop(next(iter(self._depth_mounts)))
             elif role == "odom":
                 # All three axes the policy uses, not just `vx`. The stuck
                 # detector only ever wanted forward speed, but the tracker
@@ -1446,7 +1474,14 @@ class NaviPlugin:
             self._image_jpeg = bytes(message.data)
             self._image_ms = int(time.time() * 1000)
 
-    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None):
+    def _pair_depth(self, source_ns):
+        frame = self._depth_frames.get(source_ns)
+        mount = self._depth_mounts.get(source_ns)
+        if frame is not None and mount is not None and (
+                self._paired_depth is None or self._paired_depth[0] < source_ns):
+            self._paired_depth = source_ns, *frame, mount
+
+    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None):
         if received_ms is None:
             received_ms = int(time.time() * 1000)
         with self._obs_lock:
@@ -1457,6 +1492,12 @@ class NaviPlugin:
             self._depth_bands = depth_mod.nearest_by_band(depth)
             self._depth_ms = received_ms
             self._depth_source_ms = source_ms
+            self._depth_source_ns = source_ns
+            if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                self._depth_frames[source_ns] = (depth, received_ms)
+                if len(self._depth_frames) > 8:
+                    self._depth_frames.pop(next(iter(self._depth_frames)))
+                self._pair_depth(source_ns)
 
     def _on_depth_map(self, message):
         received_ms = int(time.time() * 1000)
@@ -1469,16 +1510,16 @@ class NaviPlugin:
             with self._lock:
                 self._last_error = f"深度图解码失败：{error}"
             return
-        source_ms = None
+        source_ms = source_ns = None
         if self._config.reactive_experiment and self._depth_header_host_time:
             stamp = getattr(getattr(message, "header", None), "stamp", None)
             sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
             if type(sec) is int and type(nsec) is int and 0 <= nsec < 10**9:
                 candidate = sec * 1000 + nsec // 10**6
                 if 0 < candidate <= received_ms:
-                    source_ms = candidate
+                    source_ms, source_ns = candidate, sec * 10**9 + nsec
         if self._config.reactive_experiment:
-            self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms)
+            self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns)
         else:
             self._set_depth_map(depth)
 
@@ -1515,7 +1556,9 @@ class NaviPlugin:
         max_age = self._config.max_obs_age_ms
         with self._obs_lock:
             objects = self._objects if now - self._objects_ms <= max_age else None
-            fresh_depth = now - self._depth_ms <= max_age
+            depth_age = (self._config.max_depth_age_ms or max_age
+                         if self._config.reactive_experiment else max_age)
+            fresh_depth = now - self._depth_ms <= depth_age
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                      if fresh_depth else None)
             if depth is not None and self._config.reactive_experiment:
@@ -1527,8 +1570,17 @@ class NaviPlugin:
                 else:
                     depth["received_ms"] = self._depth_ms
                     depth["source_ms"] = self._depth_source_ms
-                    depth["planar_delta"] = odom_mod.planar_delta(
-                        self._motion_samples, stamp, now, self._odom_max_age_ms)
+                    depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
+                    gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
+                    depth["planar_delta"] = odom_mod.planar_delta(self._motion_samples, stamp, now, gap)
+                    if depth["body_from_optical"] is None and self._paired_depth is not None:
+                        paired_ns, paired_map, paired_received, mount = self._paired_depth
+                        paired_ms = paired_ns // 10**6
+                        if now - paired_received <= depth_age and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS:
+                            delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, gap)
+                            if delta is not None:
+                                depth.update(paired_map=paired_map, body_from_optical=mount,
+                                             planar_delta=delta, paired_received_ms=paired_received)
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= self._odom_max_age_ms else None)
@@ -1568,7 +1620,18 @@ class NaviPlugin:
             # Deadband compensation must not raise a braking-limited speed.
             if values[0] > decision.values[0]:
                 values = [0.] * ACTION_DIM
-            obs_ms = min(obs_ms, depth.get("received_ms", obs_ms)) if any(values) and depth else int(now * 1000)
+            if any(values) and depth:
+                depth_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+                # A retained, measured doorway is the observation supporting
+                # its forward command when the person is temporarily occluded.
+                track = self._state.tracker.track
+                if (decision.status == policy_mod.SEARCHING
+                        or self._state.reactive.opening is not None and (track is None or not track.observed)):
+                    obs_ms = depth_ms
+                else:
+                    obs_ms = min(obs_ms, depth_ms)
+            else:
+                obs_ms = int(now * 1000)
         return self._command_message(values, now, obs_ms)
 
     def _command_message(self, values, now, obs_ms):

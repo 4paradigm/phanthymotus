@@ -183,16 +183,31 @@ def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics):
     return rows, (np.arange(width) - cx) * step, step
 
 
-def obstacle_columns(depth_m, half_fov_rad, intrinsics=None):
-    """Return near obstacle samples in camera-forward, camera-right metres."""
+def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None):
+    """Return near obstacle samples in forward, right metres."""
     rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
     valid = np.isfinite(rows) & (rows > 0.)
+    if body is not None:
+        mount, vertical = body
+        height = depth_m.shape[0]
+        calibration_height, fy, cy = vertical
+        scale = height / calibration_height
+        iy = np.arange(rows.shape[0]) + int(height * OBSTACLE_ROW_SPAN[0])
+        vertical_ray = (iy - ((cy + .5) * scale - .5)) / (fy * scale)
+        height_ray = (mount[2, 0] * tangent + mount[2, 1] * vertical_ray[:, None] + mount[2, 2])
+        valid &= rows * height_ray + mount[2, 3] > .20
     columns = valid.any(axis=0)
     if not columns.any():
         return np.empty((0, 2))
-    forward = np.nanpercentile(np.where(valid[:, columns], rows[:, columns], np.nan),
-                               OBSTACLE_PERCENTILE, axis=0)
-    return np.column_stack((forward, forward * tangent[columns]))
+    samples = np.where(valid[:, columns], rows[:, columns], np.nan)
+    forward = np.nanpercentile(samples, OBSTACLE_PERCENTILE, axis=0)
+    right = forward * tangent[columns]
+    if body is None:
+        return np.column_stack((forward, right))
+    pixel_y = np.nanargmin(abs(samples - forward), axis=0)
+    optical = np.column_stack((right, forward * vertical_ray[pixel_y], forward))
+    projected = optical @ mount[:3, :3].T + mount[:3, 3]
+    return projected[:, :2] * (1., -1.)
 
 
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,

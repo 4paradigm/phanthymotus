@@ -123,6 +123,7 @@ class Config:
     reactive_hold_s: float = .8
     reactive_rear_m: float | None = None
     reactive_intrinsics: tuple | None = None
+    reactive_vertical_intrinsics: tuple | None = None
     # Lateral offset that still allows full speed. **Not a gate** — past it the
     # speed is scaled down, reaching zero at align_full_stop. See
     # `_alignment_scale`.
@@ -228,6 +229,8 @@ class Config:
     search_sweep_rad: float = 6.4        # a bit over one full turn
     lost_frames: int = 10
     max_obs_age_ms: int = 500
+    max_depth_age_ms: int | None = None
+    max_feedback_gap_ms: int = 300
     stuck_window_s: float = 3.0
     stuck_speed_ratio: float = 0.2
     # Confidence needed to **start** following something. Below this a
@@ -961,13 +964,61 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     if depth_map is None:
         # Silence leaves the existing packet's original deadline in place.
         return Decision(None, BLIND, "反应式避障：等待有效深度")
+    mount = depth.get("body_from_optical")
+    use_body = mount is not None and config.reactive_intrinsics is not None and config.reactive_vertical_intrinsics is not None
+    if use_body and mount[0, 2] < .75:
+        return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
+    if state.reactive.body_projection != use_body:
+        if not use_body:
+            # Keep a single observation frame after a mounted view has been used.
+            return Decision(None, BLIND, "反应式避障：等待深度的配对外参")
+        state.reactive = reactive.Avoidance(body_projection=use_body,
+                                             last_target_yaw=state.reactive.last_target_yaw)
+    current_depth = depth_map
+    if use_body:
+        depth_map = depth.get("paired_map", depth_map)
+        depth = dict(depth, map=depth_map)
     state.last_clearance, state.last_coverage = _clearance(depth, config)
     if state.last_coverage < config.coverage_min:
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
 
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    body = (mount, config.reactive_vertical_intrinsics) if use_body else None
+    obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics, body=body)
+    motion = depth.get("planar_delta")
+    registered = motion is not None and any(motion)
+    if registered:
+        obstacles = reactive.register_depth(obstacles, motion)
+    forward_stop = config.obstacle_stop_m
+    if use_body:
+        obstacles[:, 0] -= rear / 2.
+        forward_stop = max(0., forward_stop + mount[0, 3] - rear / 2.)
+    if registered or use_body:
+        forward, right = obstacles.T
+        in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
+        state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
+
     available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
     live = available and track.observed
+    if live:
+        state.reactive.last_target_yaw = -track.bearing_rad
+        state.last_seen_side = math.copysign(1., track.bearing_rad)
+        state.searching_for_s = 0.
+    elif state.reactive.last_target_yaw is not None:
+        state.reactive.last_target_yaw -= ego[2] * dt
     if not available and (state.reactive.remaining <= 0. or state.reactive.target_room <= 0.):
+        angle = state.reactive.last_target_yaw
+        radius = math.hypot(rear / 2., _keepout_m(config))
+        front, right = obstacles.T
+        yaw_limit = min(config.search_rate, config.wz_max)
+        if (use_body and angle is not None and .08 < -angle * state.last_seen_side <= config.half_fov_rad
+                and state.searching_for_s < config.max_coast_s and len(obstacles)
+                and not ((front + rear / 2.) ** 2 + right ** 2 <= radius ** 2).any()
+                and yaw_limit > 0 and yaw_limit >= config.floor_wz):
+            state.searching_for_s += dt
+            yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
+            return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING,
+                            "反应式避障：近场清晰，朝最近目标方位复探")
         return Decision(None, BLIND, "反应式避障：等待目标")
     inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
     distance = track.range_m if available else state.reactive.target_room + inner
@@ -983,31 +1034,42 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     room = state.reactive.target_room
     gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
-    rear = config.reactive_rear_m or 2. * config.half_width_m
-    obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics)
-    motion = depth.get("planar_delta")
-    if motion is not None and any(motion):
-        obstacles = reactive.register_depth(obstacles, motion)
-        forward, right = obstacles.T
-        in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
-        state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
-        half_width=config.half_width_m, margin=config.clearance_margin_m,
+        half_width=config.half_width_m, margin=.10 * config.half_width_m,
         speed=min(config.vx_max, gain * room), yaw_limit=config.wz_max,
         braking=.45, hold=config.reactive_hold_s, forward_floor=config.floor_vx,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
-        forward_stop=config.obstacle_stop_m,
+        forward_stop=forward_stop,
     )
+    if state.reactive.opening is not None:
+        remaining = reactive.passage_obstacles(obstacles, state.reactive, config.half_width_m)
+        if len(remaining) != len(obstacles):
+            forward, right = remaining.T
+            in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
+            state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
+    if depth_map is not current_depth:
+        # A newer unpaired image cannot select the path. It can still veto
+        # forward travel when it has an obstacle in its central body strip.
+        latest_clearance, _ = depth_mod.corridor(
+            current_depth, half_width_m=config.half_width_m,
+            half_fov_rad=config.half_fov_rad, reference_m=config.obstacle_stop_m,
+            intrinsics=config.reactive_intrinsics,
+        )
+        if latest_clearance is not None and latest_clearance <= config.obstacle_stop_m:
+            vx = 0.
     # Once stopped, require room beyond the stop line before walking again.
     restart_margin = .03 if state.reactive.front_blocked else 0.
     state.reactive.front_blocked = (state.last_clearance is not None
-                                    and state.last_clearance <= config.obstacle_stop_m + restart_margin)
+                                    and state.last_clearance <= forward_stop + restart_margin)
     if state.reactive.front_blocked:
         vx = 0.
     status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
-    return Decision(_twist(vx, 0., wz), status, "反应式避障", distance_m=distance, bearing=bearing,
+    reason = "反应式避障"
+    if state.reactive.opening is not None:
+        reason = "反应式避障：沿门洞通过" if vx else "反应式避障：等待门洞对齐或净空"
+    return Decision(_twist(vx, 0., wz), status, reason, distance_m=distance, bearing=bearing,
                     k_fwd_effective=gain, k_yaw_effective=yaw_gain)
 
 
@@ -1322,6 +1384,8 @@ def _alignment_scale(bearing: float, config: Config) -> float:
 def _keepout_m(config: Config) -> float:
     """The half-width to keep clear: the declared box plus a margin for the
     parts of the robot the box does not describe."""
+    if config.reactive_experiment:
+        return reactive.passage_width(config.half_width_m)
     return config.half_width_m + config.clearance_margin_m
 
 
