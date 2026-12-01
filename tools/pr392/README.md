@@ -65,6 +65,15 @@ browser-full.log and evidence images are from the complete Core application.
 - Full Node: 262 passed / 36 failed. Latest-main baseline: 252 passed / 36 failed.
   Failure names are identical; failures-current.txt and failures-main.txt record them.
 - Related Core Python: 18 passed (pytest-related.log).
+- Full Core Python, complete repository snapshots: current 1766 passed / 4 failed
+  subtests / 35 subtests passed; main 1765 passed / 5 failed / 35 subtests passed.
+  The four shared failures are ControlRendererRegistration's two static-source
+  checks for detail-panel.js and monitor-dashboard.js: main uses a shared renderer
+  registry, while these tests still expect renderer names directly in each view.
+  Main also failed test_repeats_each_get_their_own_seed once. Sequential rechecks
+  with separate DB_PATH values passed that benchmark on both revisions and
+  reproduced exactly the four shared registration subtest failures. Original
+  failures and rechecks are retained; the full suites are not reported as green.
 - Browser: all assertions passed, 293 binary frames, 4 heartbeats, 0 page errors.
   Checks: initial wait, normal streaming, stop with heartbeats, corrupt frames,
   recovery, independent cards, refresh, automatic WebSocket reconnect, deactivate.
@@ -80,8 +89,21 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=src python3 -m pytest -p pytest_asyn
 
 The async plugin is explicitly loaded; ambient ROS launch plugins are excluded
 consistently for both revisions. No test assertions or thresholds were weakened.
-Main baseline is a `git archive origin/main agent-core` extracted independently,
-run with the same Python packages and plugin settings.
+Final Python runs use full `git archive HEAD` and `git archive origin/main`
+repository snapshots (not only agent-core), extracted into separate container
+folders, with the same Python packages and plugin settings. Initial partial-tree
+runs produced missing-file failures and are superseded by these complete runs.
+
+To reproduce a complete snapshot regression after run.sh, from PowerShell:
+
+```powershell
+git archive --format=tar --output=tools/pr392/current-repo.tar HEAD
+wsl -e docker cp /mnt/d/phanthymotus-pr392/tools/pr392/current-repo.tar motus-pr392-repro:/tmp/pr392/current-repo.tar
+wsl -e docker exec motus-pr392-repro bash -lc 'mkdir -p /tmp/pr392/check; tar -xf /tmp/pr392/current-repo.tar -C /tmp/pr392/check; cd /tmp/pr392/check/agent-core; DB_PATH=/tmp/pr392/check.db PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=src python3 -m pytest -p pytest_asyncio.plugin tests -q'
+```
+
+For main use origin/main instead of HEAD and separate archive/check/database paths.
+Log files have only trailing whitespace normalized for git diff checks.
 
 Remaining target-environment checks: target architecture/browser, camera and DDS
 rates, long-running memory/performance, real camera disconnect/recovery. Local
