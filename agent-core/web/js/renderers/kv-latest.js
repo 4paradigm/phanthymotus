@@ -33,7 +33,7 @@ export const KvLatestRenderer = {
       for (const key of Object.keys(this._cells)) {
         // An explicitly replaced parent also replaces its flattened children.
         const parent = key.split('.')[0];
-        if (key.includes('.') && Object.prototype.hasOwnProperty.call(decoded, parent)
+        if (Object.prototype.hasOwnProperty.call(decoded, parent)
             && !Object.prototype.hasOwnProperty.call(flat, key)) {
           this._cells[key].el.remove();
           delete this._cells[key];
