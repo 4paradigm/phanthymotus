@@ -156,10 +156,6 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
 
     body_length = max(.35, front + rear)
 
-    def push(gap):
-        # As in PR404, prefer clearance on the scale of the body length.
-        return max(0., min(1., (width + body_length - gap) / body_length)) ** 2
-
     def wall_span(mask, side, gap):
         longitudinal = f[mask & (abs(side - gap) <= .10)]
         return float(np.ptp(longitudinal)) if len(longitudinal) >= 2 else 0.
@@ -207,7 +203,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             state.opening = gate, center, measured_gap
             state.opening_yaw = yaw
     opening = state.opening is not None
-    difference = push(near_right) - push(near_left)
+    # Start steering away from visible surfaces before they enter the
+    # detour window. Keep the strongest influence on each side so repeated
+    # depth columns do not amplify a wall.
+    steer = (f >= -rear - margin) & (f <= nose + target_room)
+    steer_f, steer_r = f[steer], r[steer]
+    span = max(width, nose + reach)
+    lateral_weight = np.clip((width + body_length - abs(steer_r)) / body_length, 0., 1.)
+    pressure = (lateral_weight * (span / np.maximum(steer_f, span))) ** 2
+    difference = (float(np.max(pressure[steer_r >= 0.], initial=0.))
+                  - float(np.max(pressure[steer_r < 0.], initial=0.)))
     if abs(difference) < .06:
         difference = 0.
     heading = target_yaw + .55 * difference

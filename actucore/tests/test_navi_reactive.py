@@ -550,3 +550,25 @@ def test_detour_turn_uses_observed_contact_not_the_inferred_box_edge():
     vx, yaw = command_at_box([[.27, .18]], 0., state)
     assert vx == 0.
     assert yaw < 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_observed_obstacle_steers_early_without_locking_a_detour(side):
+    state = reactive.Avoidance()
+    vx, yaw = command_at_box([[1.60, side * .24]], 0., state)
+    assert vx > 0.
+    assert yaw * side > 0.
+    assert state.side == 0
+    assert state.edge is None
+
+
+def test_distant_obstacle_repulsion_weakens_and_stops_beyond_target():
+    def steer(distance):
+        return reactive.command(np.array([[distance, .24]]), 0., 3., reactive.Avoidance(),
+                                front=0., rear=.46, half_width=.20, margin=.02, speed=.30,
+                                yaw_limit=1., braking=.45, hold=1.25, forward_floor=0.,
+                                yaw_floor=.04, yaw_gain=1., measured=(0., 0., 0.), dt=.1,
+                                forward_stop=.60)[1]
+
+    assert steer(1.60) > steer(2.25) > 0.
+    assert steer(3.10) == 0.
