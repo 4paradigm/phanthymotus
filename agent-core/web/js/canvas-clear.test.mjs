@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 // Exercise the actual canvas handlers with a small DOM and controllable network.
-const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 // By function name, as config-topic-refresh.test.mjs does — slicing between
 // comment strings broke on unrelated comment edits.
 function code(name) {
