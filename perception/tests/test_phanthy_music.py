@@ -493,7 +493,8 @@ class MCPTests(unittest.TestCase):
         # below is asserted exactly.
         bundle = main.PerceptionBundle({'plugins': {'phanthy_music': {'enabled': True, 'catalogue_type': 'mock'},
                                                    'echo_cancellation': {'enabled': False},
-                                                   'audio_mixer': {'enabled': False}}}, _FakeExecutor())
+                                                   'audio_mixer': {'enabled': False},
+                                                   'spatial_tracking': {'enabled': False}}}, _FakeExecutor())
         captured = io.StringIO()
         handler = logging.StreamHandler(captured)
         main.log.addHandler(handler)

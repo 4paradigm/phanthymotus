@@ -679,6 +679,15 @@ plugins:
 
   spatial_tracking:
     enabled: true
+    # Set a continuous TF frame, e.g. odom, after the driver publishes the
+    # full stamped chain to the RGB optical frame. Leave empty for legacy mode.
+    tf_fixed_frame: ""
+    # Leave empty to use the RGB frame ID in the VOP message.
+    tf_optical_frame: ""
+    # Optional RGB-D pose correction anchored to the first valid TF frame.
+    # Requires a source-stamped TF chain and RGB/depth/VOP from the same capture.
+    # Short visual dropouts fall back to aligned TF for up to 0.5 seconds.
+    visual_pose_correction: false
     # Paste a camera-specific calibration and ground transform via the card settings.
     profile: ""
     # Set only for a demo where that class is known to sit on the fitted floor.
