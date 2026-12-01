@@ -122,6 +122,7 @@ class Config:
     reactive_experiment: bool = False
     reactive_hold_s: float = .8
     reactive_rear_m: float | None = None
+    reactive_intrinsics: tuple | None = None
     # Lateral offset that still allows full speed. **Not a gate** — past it the
     # speed is scaled down, reaching zero at align_full_stop. See
     # `_alignment_scale`.
@@ -981,9 +982,16 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     room = state.reactive.target_room
     gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics)
+    motion = depth.get("planar_delta")
+    if motion is not None and any(motion):
+        obstacles = reactive.register_depth(obstacles, motion)
+        forward, right = obstacles.T
+        in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
+        state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
     vx, wz = reactive.command(
-        depth_mod.obstacle_columns(depth_map, config.half_fov_rad),
-        angle, room, state.reactive, front=0., rear=config.reactive_rear_m or 2. * config.half_width_m,
+        obstacles, angle, room, state.reactive, front=0., rear=rear,
         half_width=config.half_width_m, margin=config.clearance_margin_m,
         speed=min(config.vx_max, gain * room), yaw_limit=config.wz_max,
         braking=.45, hold=config.reactive_hold_s, forward_floor=config.floor_vx,
@@ -1344,7 +1352,8 @@ def _clearance(depth, config: Config, lateral_offset_m: float = 0.0):
                               half_width_m=_keepout_m(config),
                               half_fov_rad=config.half_fov_rad,
                               reference_m=config.obstacle_stop_m,
-                              lateral_offset_m=lateral_offset_m)
+                              lateral_offset_m=lateral_offset_m,
+                              intrinsics=config.reactive_intrinsics if config.reactive_experiment else None)
 
 
 def _may_strafe(towards_right: bool, depth, config: Config) -> bool:

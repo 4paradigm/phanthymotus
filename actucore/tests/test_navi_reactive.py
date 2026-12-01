@@ -147,3 +147,73 @@ def test_main_reactive_keeps_forward_stop_line_when_target_is_close(monkeypatch)
         config=config, state=state, dt=.1,
     )
     assert decision.values[0] == 0.
+
+
+def test_calibrated_columns_use_principal_point_and_pixel_centres():
+    from plugins.navi import depth
+
+    image = np.full((8, 4), np.nan)
+    image[3:6, 3] = 2.
+    assert depth.obstacle_columns(image, .7, (8, 4., 6.5)) == pytest.approx(np.array([[2., 0.]]))
+
+
+def test_delayed_depth_registration_compensates_forward_and_yaw():
+    from plugins.navi import odom, reactive
+
+    samples = [(1000, (.4, 0., 0.)), (1100, (0., 0., math.pi / 2))]
+    correction = odom.planar_delta(samples, 1000, 1200, 100)
+    assert correction == pytest.approx((.04, 0., math.pi / 20))
+    registered = reactive.register_depth(np.array([[1.04, 0.]]), correction)
+    assert registered == pytest.approx(np.array([[math.cos(math.pi / 20), math.sin(math.pi / 20)]]))
+    assert odom.planar_delta(samples, 999, 1200, 100) is None
+    assert odom.planar_delta(samples, 1000, 1201, 100) is None
+
+
+def test_bound_depth_header_registers_once_and_cannot_refresh_on_repeat(monkeypatch):
+    import json
+    from types import SimpleNamespace as NS
+    from plugins.navi import plugin
+
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    monkeypatch.setattr(plugin.depth_mod, "decode", lambda _: np.full((60, 80), 1.))
+    card = plugin.NaviPlugin({}, executor=None)
+    declaration = {"schema": "motus.camera/1", "width": 80, "K": [40., 0., 42., 0., 40., 30., 0., 0., 1.],
+                   "vendor": {"timestamp_source": "driver_receive"}}
+    assert not card._adopt_camera({"/depth": declaration}, {"depth_map": "/depth"})
+    assert card._config.reactive_intrinsics == (80, 40., 42.)
+
+    sample = NS(data=json.dumps({"schema": "motus.odom/1", "frame": "body",
+                                "twist": [.4, None, None, None, None, 0.]}))
+    card._on_string("odom", sample)
+    clock[0] = 1000.25
+    card._on_string("odom", sample)
+    message = NS(data=b"depth", header=NS(stamp=NS(sec=1000, nanosec=0)))
+    card._on_depth_map(message)
+    _, depth, _ = card.observation()
+    assert depth["received_ms"] == 1000250
+    assert depth["source_ms"] == 1000000
+    assert depth["planar_delta"] == pytest.approx((.1, 0., 0.))
+
+    clock[0] = 1000.75
+    card._on_depth_map(message)
+    assert card.observation()[1]["received_ms"] == 1000250
+    clock[0] = 1000.76
+    assert card.observation()[1] is None
+
+
+def test_registered_obstacle_can_stop_before_unregistered_range_reaches_stop_line(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, obstacle_stop_m=.6)
+    target = SimpleNamespace(range_known=True, observed=True, range_m=3., bearing_rad=0., since_obs_s=0.)
+    depth = np.full((60, 80), 4.)
+    depth[:, 30:50] = .75
+    for translation, expect_motion in ((None, True), ((.20, 0., 0.), False)):
+        state = policy.State(target="person")
+        monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+        decision = policy.step(detections={}, depth={"map": depth, "planar_delta": translation},
+                               odom=None, config=config, state=state, dt=.1)
+        assert (decision.values[0] > 0.) == expect_motion

@@ -169,17 +169,23 @@ def bands_from_summary(summary: dict) -> dict:
 # ── the corridor: what the robot will actually drive through ─────────────────
 
 
-def _obstacle_rows_and_tangent(depth_m, half_fov_rad):
+def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics):
     height, width = depth_m.shape
     rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):int(height * OBSTACLE_ROW_SPAN[1])]
-    tangent = ((np.arange(width) - (width - 1) / 2.0)
-               * (2.0 * np.tan(half_fov_rad) / width))
-    return rows, tangent
+    if intrinsics is None:
+        cx = (width - 1) / 2.
+        step = 2. * np.tan(half_fov_rad) / width
+    else:
+        calibrated_width, fx, cx = intrinsics
+        scale = width / calibrated_width
+        cx = (cx + .5) * scale - .5
+        step = 1. / (fx * scale)
+    return rows, (np.arange(width) - cx) * step, step
 
 
-def obstacle_columns(depth_m, half_fov_rad):
+def obstacle_columns(depth_m, half_fov_rad, intrinsics=None):
     """Return near obstacle samples in camera-forward, camera-right metres."""
-    rows, tangent = _obstacle_rows_and_tangent(depth_m, half_fov_rad)
+    rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
     valid = np.isfinite(rows) & (rows > 0.)
     columns = valid.any(axis=0)
     if not columns.any():
@@ -190,7 +196,7 @@ def obstacle_columns(depth_m, half_fov_rad):
 
 
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
-             reference_m: float, lateral_offset_m: float = 0.0):
+             reference_m: float, lateral_offset_m: float = 0.0, intrinsics=None):
     """Nearest obstacle inside a metric corridor, and how much of it was measured.
 
     Returns `(clearance_m | None, coverage)`. `clearance_m` is None when nothing
@@ -235,8 +241,7 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     not whether the way ahead is clear but whether the way the robot is about to
     move into is.
     """
-    rows, tangent = _obstacle_rows_and_tangent(depth_m, half_fov_rad)
-    width = depth_m.shape[1]
+    rows, tangent, step = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
 
     lateral = tangent[None, :] * rows
     inside = np.abs(lateral - lateral_offset_m) <= half_width_m
@@ -257,7 +262,6 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     reference = max(1e-6, reference_m)
     low = (lateral_offset_m - half_width_m) / reference
     high = (lateral_offset_m + half_width_m) / reference
-    step = 2.0 * np.tan(half_fov_rad) / width
     wanted = max(1e-9, (high - low) / step)
 
     window = (tangent >= low) & (tangent <= high)

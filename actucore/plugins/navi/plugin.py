@@ -53,6 +53,8 @@ log = logging.getLogger(__name__)
 DEFAULT_TOPIC = "/actucore/navi/cmd"
 CONTROL_MODE = "twist"
 ACTION_DIM = 6
+REACTIVE_DEPTH_MAX_AGE_MS = 1200
+
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
 TOPIC_FORMAT = "control/velocity"
@@ -191,6 +193,9 @@ class NaviPlugin:
         self._depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
+        self._depth_source_ms = None
+        self._depth_header_host_time = False
+        self._motion_samples = deque(maxlen=256)
         self._odom = None
         self._odom_ms = 0
         self._odom_interface = {}
@@ -607,11 +612,22 @@ class NaviPlugin:
         depth has always been available and would produce confidently wrong
         distances. Now that both sides declare an `id`, it is a comparison.
         """
-        from .camera import camera_id, for_topic
+        from .camera import camera_id, for_topic, horizontal_intrinsics
 
         depth_topic = binding.get("depth_map") or binding.get("depth_summary")
         depth_decl = for_topic(declarations, depth_topic) if depth_topic else {}
         self._camera_notes = policy_mod._adopt_camera(self._config, depth_decl)
+        self._config.reactive_intrinsics = horizontal_intrinsics(depth_decl)
+        vendor = depth_decl.get("vendor")
+        vendor = vendor if isinstance(vendor, dict) else {}
+        clock = vendor.get("clock_reference")
+        self._depth_header_host_time = (
+            (isinstance(clock, dict) and clock.get("timestamp_basis") == "host_realtime")
+            or vendor.get("timestamp_source") == "driver_receive"
+        )
+        with self._obs_lock:
+            self._motion_samples.clear()
+            self._depth_source_ms = None
 
         objects_decl = for_topic(declarations, binding.get("objects"))
         self._objects_frame = (objects_decl.get("width") or 0,
@@ -1415,6 +1431,14 @@ class NaviPlugin:
                     # Backwards compatibility for old producers whose timing
                     # contract predates stamp_source.
                     self._odom_ms = now
+                if (self._config.reactive_experiment and 0 < self._odom_ms <= now
+                        and (not self._motion_samples or self._motion_samples[-1][0] < self._odom_ms)):
+                    vx, vy, wz = (self._odom[k] for k in ("vx", "vy", "wz"))
+                    # The experiment commands a differential body twist.
+                    twist = (vx, vy if vy is not None else 0., wz)
+                    if not all(v is not None and math.isfinite(v) for v in twist):
+                        twist = None
+                    self._motion_samples.append((self._odom_ms, twist))
 
     def _on_image(self, message):
         """The raw camera frame, kept compressed until something draws it."""
@@ -1422,13 +1446,20 @@ class NaviPlugin:
             self._image_jpeg = bytes(message.data)
             self._image_ms = int(time.time() * 1000)
 
-    def _set_depth_map(self, depth):
+    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None):
+        if received_ms is None:
+            received_ms = int(time.time() * 1000)
         with self._obs_lock:
+            if (source_ms is not None and self._depth_source_ms is not None
+                    and source_ms <= self._depth_source_ms):
+                return
             self._depth_map = depth
             self._depth_bands = depth_mod.nearest_by_band(depth)
-            self._depth_ms = int(time.time() * 1000)
+            self._depth_ms = received_ms
+            self._depth_source_ms = source_ms
 
     def _on_depth_map(self, message):
+        received_ms = int(time.time() * 1000)
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
             return
@@ -1438,7 +1469,18 @@ class NaviPlugin:
             with self._lock:
                 self._last_error = f"深度图解码失败：{error}"
             return
-        self._set_depth_map(depth)
+        source_ms = None
+        if self._config.reactive_experiment and self._depth_header_host_time:
+            stamp = getattr(getattr(message, "header", None), "stamp", None)
+            sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+            if type(sec) is int and type(nsec) is int and 0 <= nsec < 10**9:
+                candidate = sec * 1000 + nsec // 10**6
+                if 0 < candidate <= received_ms:
+                    source_ms = candidate
+        if self._config.reactive_experiment:
+            self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms)
+        else:
+            self._set_depth_map(depth)
 
     def _open_publisher(self):
         from rclpy.node import Node
@@ -1477,7 +1519,14 @@ class NaviPlugin:
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                      if fresh_depth else None)
             if depth is not None and self._config.reactive_experiment:
-                depth["received_ms"] = self._depth_ms
+                stamp = self._depth_source_ms or self._depth_ms
+                if now - stamp > REACTIVE_DEPTH_MAX_AGE_MS:
+                    depth = None
+                else:
+                    depth["received_ms"] = self._depth_ms
+                    depth["source_ms"] = self._depth_source_ms
+                    depth["planar_delta"] = odom_mod.planar_delta(
+                        self._motion_samples, stamp, now, self._odom_max_age_ms)
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= self._odom_max_age_ms else None)

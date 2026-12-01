@@ -18,6 +18,15 @@ class Avoidance:
     opening: tuple[float, float, float] | None = None
 
 
+def register_depth(obstacles, motion):
+    """Express prior camera points in the current planar camera frame."""
+    forward, left, yaw = motion
+    f = obstacles[:, 0] - forward
+    r = obstacles[:, 1] + left
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.column_stack((c * f - s * r, s * f + c * r))
+
+
 def braking_speed(room, braking, hold):
     return max(0., math.sqrt((braking * hold) ** 2 + 2. * braking * max(room, 0.))
                - braking * hold)

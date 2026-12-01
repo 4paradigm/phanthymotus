@@ -50,6 +50,19 @@ def for_topic(declarations, topic: str) -> dict:
     return {}
 
 
+def horizontal_intrinsics(declaration):
+    """Calibration width, focal length and principal point, in pixels."""
+    if declaration.get("schema") != SCHEMA:
+        return None
+    k = declaration.get("K")
+    if not isinstance(k, (list, tuple)) or len(k) != 9:
+        return None
+    width, fx, cx = declaration.get("width"), k[0], k[2]
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (width, fx, cx)):
+        return None
+    return (width, fx, cx) if width > 0 and fx > 0 and 0 <= cx < width else None
+
+
 def half_fov(declaration: dict) -> tuple:
     """`(half_fov_rad, source)` for the horizontal axis, or `(None, reason)`.
 
