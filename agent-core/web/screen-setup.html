@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>PC 隐形待机接入 · Motus 远程屏幕</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg: #080b12;
+      --bg-2: #0f172a;
+      --card: rgba(17, 24, 39, 0.84);
+      --card-inner: rgba(8, 12, 22, 0.72);
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.20);
+      --text: #f8fafc;
+      --text-soft: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #f59e0b;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI",
+                   "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, monospace;
+      --radius-lg: 20px;
+      --radius-md: 14px;
+      --radius-sm: 10px;
+    }
+
+    html, body {
+      min-height: 100%;
+      background: radial-gradient(ellipse at 50% 0%, #111c33 0%, var(--bg) 65%);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .page {
+      width: 100%;
+      max-width: 960px;
+      margin: 0 auto;
+      padding: clamp(24px, 4vw, 48px) clamp(16px, 3vw, 28px) 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .hero {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+    }
+
+    .badge-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+
+    .web-screen-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #e2e8f0;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      text-decoration: none;
+      transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+    }
+
+    .web-screen-cta:hover {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #fff;
+    }
+
+    h1 {
+      font-size: clamp(1.75rem, 3.6vw, 2.5rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      color: #fff;
+    }
+
+    .hero-sub {
+      color: var(--text-muted);
+      font-size: 15px;
+      max-width: 720px;
+    }
+
+    .steps-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .step-chip {
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #7dd3fc;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    .step-text {
+      font-size: 13px;
+      color: var(--text-soft);
+      line-height: 1.5;
+    }
+
+    .step-text strong {
+      display: block;
+      color: #fff;
+      font-size: 14px;
+      margin-bottom: 2px;
+    }
+
+    /* Status Notice Banner */
+    .notice {
+      padding: 14px 18px;
+      border-radius: var(--radius-md);
+      font-size: 14px;
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.72);
+      color: var(--text-soft);
+    }
+
+    .notice.is-ok {
+      background: rgba(16, 185, 129, 0.10);
+      border-color: rgba(52, 211, 153, 0.32);
+      color: #a7f3d0;
+    }
+
+    .notice.is-warn {
+      background: rgba(245, 158, 11, 0.11);
+      border-color: rgba(251, 191, 36, 0.38);
+      color: #fde68a;
+    }
+
+    .notice-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: currentColor;
+      margin-top: 7px;
+      flex-shrink: 0;
+    }
+
+    /* Cards */
+    .card {
+      padding: clamp(20px, 3vw, 28px);
+      border-radius: var(--radius-lg);
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(18px);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .card-title {
+      font-size: 17px;
+      font-weight: 700;
+      color: #fff;
+    }
+
+    .card-hint {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    /* Form Grid */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field.is-full {
+      grid-column: 1 / -1;
+    }
+
+    .field label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-soft);
+    }
+
+    .field input {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--card-inner);
+      color: #fff;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .field input.is-mono {
+      font-family: var(--font-mono);
+    }
+
+    .field input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+    }
+
+    .field input.is-highlight {
+      border-color: rgba(251, 191, 36, 0.65);
+      box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
+    }
+
+    .field-help {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Launcher Buttons */
+    .launcher-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .btn-launcher {
+      appearance: none;
+      border: 1px solid rgba(56, 189, 248, 0.36);
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.18) 0%, rgba(37, 99, 235, 0.14) 100%);
+      color: #fff;
+      padding: 16px 18px;
+      border-radius: var(--radius-md);
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: transform 0.12s ease, border-color 0.2s ease, background 0.2s ease;
+    }
+
+    .btn-launcher:hover {
+      border-color: rgba(56, 189, 248, 0.72);
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.28) 0%, rgba(37, 99, 235, 0.22) 100%);
+    }
+
+    .btn-launcher:active {
+      transform: scale(0.99);
+    }
+
+    .btn-launcher.is-unix {
+      border-color: rgba(52, 211, 153, 0.34);
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.16) 0%, rgba(6, 182, 212, 0.12) 100%);
+    }
+
+    .btn-launcher.is-unix:hover {
+      border-color: rgba(52, 211, 153, 0.72);
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.26) 0%, rgba(6, 182, 212, 0.20) 100%);
+    }
+
+    .btn-launcher-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #fff;
+    }
+
+    .btn-launcher-desc {
+      font-size: 12px;
+      color: var(--text-soft);
+    }
+
+    .direct-links {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: var(--text-muted);
+      padding-top: 2px;
+    }
+
+    .direct-links a {
+      color: #7dd3fc;
+      text-decoration: none;
+      border-bottom: 1px dashed rgba(125, 211, 252, 0.38);
+    }
+
+    .direct-links a:hover {
+      color: #e0f2fe;
+      border-bottom-color: #e0f2fe;
+    }
+
+    /* Command Blocks */
+    .cmd-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .cmd-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .cmd-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-soft);
+    }
+
+    .btn-copy {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-soft);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+    }
+
+    .btn-copy:hover {
+      background: rgba(56, 189, 248, 0.20);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #fff;
+    }
+
+    .btn-copy.is-copied {
+      background: rgba(16, 185, 129, 0.22);
+      border-color: rgba(52, 211, 153, 0.65);
+      color: #a7f3d0;
+    }
+
+    .cmd-pre {
+      padding: 13px 16px;
+      border-radius: var(--radius-sm);
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: #e2e8f0;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: all;
+    }
+
+    /* Online Screens List */
+    .screens-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .screen-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .screen-row-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .screen-row-name {
+      font-weight: 600;
+      color: #fff;
+    }
+
+    .screen-row-id {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .screen-tag {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .screen-tag.is-connected {
+      color: #6ee7b7;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(52, 211, 153, 0.32);
+    }
+
+    .screen-tag.is-standby {
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(251, 191, 36, 0.30);
+    }
+
+    /* Web Screen Card */
+    .web-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .btn-web-open {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid var(--border-strong);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: background 0.2s ease, border-color 0.2s ease;
+    }
+
+    .btn-web-open:hover {
+      background: rgba(56, 189, 248, 0.20);
+      border-color: rgba(56, 189, 248, 0.55);
+    }
+
+    @media (max-width: 720px) {
+      .steps-strip,
+      .form-grid,
+      .launcher-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div class="hero-top">
+        <span class="badge">
+          <span class="badge-dot"></span>
+          <span>Motus 远程屏幕 · PC 隐形待机接入</span>
+        </span>
+        <a id="top-web-link" class="web-screen-cta" href="/screen">直接打开网页大屏 →</a>
+      </div>
+      <h1>把任意电脑变成机器人专属大屏</h1>
+      <p class="hero-sub">
+        零依赖、免管理员权限、免配置 SSH。运行一次待机脚本后，电脑桌面保持完全干净；当机器人发起连接时自动弹出独立全屏窗口，断开后自动关闭并恢复桌面。
+      </p>
+    </header>
+
+    <section class="steps-strip" aria-label="接入步骤">
+      <div class="step-chip">
+        <span class="step-num">1</span>
+        <div class="step-text">
+          <strong>确认名称与配对码</strong>
+          自定义屏幕名称，若机器人开启访问保护则填入 6 位屏幕配对码。
+        </div>
+      </div>
+      <div class="step-chip">
+        <span class="step-num">2</span>
+        <div class="step-text">
+          <strong>一键下载或复制命令</strong>
+          下载启动器双击运行，或在终端执行下载并运行命令（零第三方依赖）。
+        </div>
+      </div>
+      <div class="step-chip">
+        <span class="step-num">3</span>
+        <div class="step-text">
+          <strong>隐形待机 · 按需全屏</strong>
+          平时不占桌面；机器人调用展示时自动全屏，断开后自动关闭窗口。
+        </div>
+      </div>
+    </section>
+
+    <div id="setup-notice" class="notice" role="status" aria-live="polite">
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span id="setup-notice-text">正在检测机器人配对配置…</span>
+    </div>
+
+    <!-- Step 1: Configuration -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">1. 配置接入参数</h2>
+        <span class="card-hint">修改以下任意字段，下方启动器与命令会实时更新</span>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="input-name">屏幕名称</label>
+          <input id="input-name" type="text" maxlength="60" value="会议室电脑" placeholder="例如：会议室电脑">
+          <span class="field-help">机器人将通过此名称识别这台电脑</span>
+        </div>
+
+        <div class="field">
+          <label for="input-code">屏幕配对码（可选）</label>
+          <input id="input-code" class="is-mono" type="text" maxlength="64" placeholder="6 位配对码（免密局域网可留空）" autocomplete="off" spellcheck="false">
+          <span class="field-help">仅限屏幕只读展示，不是机器人 ACCESS_TOKEN</span>
+        </div>
+
+        <div class="field is-full">
+          <label for="input-server">机器人服务地址</label>
+          <input id="input-server" class="is-mono" type="url" placeholder="http://192.168.1.100:15678">
+          <span class="field-help">已自动识别当前访问地址，若目标电脑通过其他局域网 IP 访问机器人可手动修改</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 2: One-Click Launcher Downloads -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">2. 一键下载运行启动器</h2>
+        <span class="card-hint">已预填上方地址、名称与配对码</span>
+      </div>
+
+      <div class="launcher-grid">
+        <button id="btn-dl-win" class="btn-launcher" type="button">
+          <span class="btn-launcher-title">下载 Windows 启动器 (.bat)</span>
+          <span class="btn-launcher-desc">双击运行 · 自动下载 agent.ps1 并通过 PowerShell 启动待机</span>
+        </button>
+
+        <button id="btn-dl-unix" class="btn-launcher is-unix" type="button">
+          <span class="btn-launcher-title">下载 macOS / Linux 启动器 (.sh)</span>
+          <span class="btn-launcher-desc">终端运行 bash motus-screen-agent.sh · 自动下载并启动 python3 代理</span>
+        </button>
+      </div>
+
+      <div class="direct-links">
+        <span>或直接下载原始脚本文件：</span>
+        <a id="link-raw-ps1" href="/screen/agent.ps1" download="motus_screen_agent.ps1">motus_screen_agent.ps1 (Windows)</a>
+        <a id="link-raw-py" href="/screen/agent.py" download="motus_screen_agent.py">motus_screen_agent.py (Python 3)</a>
+      </div>
+    </section>
+
+    <!-- Step 3: Transparent Copyable Terminal Commands -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">3. 或在终端一键复制执行</h2>
+        <span class="card-hint">先下载脚本到本地临时目录，再明文运行（不使用管道 eval）</span>
+      </div>
+
+      <div class="cmd-block">
+        <div class="cmd-header">
+          <span class="cmd-label">Windows PowerShell</span>
+          <button id="btn-copy-ps" class="btn-copy" type="button">复制命令</button>
+        </div>
+        <pre id="cmd-ps" class="cmd-pre"></pre>
+      </div>
+
+      <div class="cmd-block">
+        <div class="cmd-header">
+          <span class="cmd-label">macOS / Linux（Python 3）</span>
+          <button id="btn-copy-unix" class="btn-copy" type="button">复制命令</button>
+        </div>
+        <pre id="cmd-unix" class="cmd-pre"></pre>
+      </div>
+    </section>
+
+    <!-- Optional: Online Screens (shown when setup-info succeeds) -->
+    <section id="online-card" class="card hidden">
+      <div class="card-header">
+        <h2 class="card-title">当前在线屏幕</h2>
+        <span id="online-count" class="card-hint"></span>
+      </div>
+      <div id="screens-list" class="screens-list"></div>
+    </section>
+
+    <!-- Direct Web Screen Card -->
+    <section class="card">
+      <div class="web-card">
+        <div>
+          <h2 class="card-title">平板 / 电视 / 手机？直接打开网页大屏</h2>
+          <p class="card-hint">无需安装或运行任何脚本，浏览器打开即进入大屏待机界面并展示连接二维码。</p>
+        </div>
+        <a id="btn-open-web" class="btn-web-open" href="/screen">打开网页大屏 →</a>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    const dom = {
+      notice: document.getElementById('setup-notice'),
+      noticeText: document.getElementById('setup-notice-text'),
+      inputName: document.getElementById('input-name'),
+      inputCode: document.getElementById('input-code'),
+      inputServer: document.getElementById('input-server'),
+      btnDlWin: document.getElementById('btn-dl-win'),
+      btnDlUnix: document.getElementById('btn-dl-unix'),
+      linkRawPs1: document.getElementById('link-raw-ps1'),
+      linkRawPy: document.getElementById('link-raw-py'),
+      cmdPs: document.getElementById('cmd-ps'),
+      cmdUnix: document.getElementById('cmd-unix'),
+      btnCopyPs: document.getElementById('btn-copy-ps'),
+      btnCopyUnix: document.getElementById('btn-copy-unix'),
+      onlineCard: document.getElementById('online-card'),
+      onlineCount: document.getElementById('online-count'),
+      screensList: document.getElementById('screens-list'),
+      topWebLink: document.getElementById('top-web-link'),
+      btnOpenWeb: document.getElementById('btn-open-web'),
+    };
+
+    // Strip CR/LF control characters to keep generated commands and launchers clean.
+    function cleanLine(value) {
+      return String(value || '').replace(/[\r\n\t]+/g, ' ').trim();
+    }
+
+    function normalizeServerUrl(raw) {
+      const cleaned = cleanLine(raw).replace(/\/+$/, '');
+      if (!cleaned) return window.location.origin;
+      return cleaned;
+    }
+
+    function escapePosixSingle(value) {
+      return cleanLine(value).replace(/'/g, "'\\''");
+    }
+
+    function escapePsSingle(value) {
+      return cleanLine(value).replace(/'/g, "''");
+    }
+
+    function escapeBatDouble(value) {
+      // Escape percent signs and double quotes for cmd.exe double-quoted arguments.
+      return cleanLine(value).replace(/%/g, '%%').replace(/"/g, '\\"');
+    }
+
+    function getFormValues() {
+      const server = normalizeServerUrl(dom.inputServer.value);
+      const name = cleanLine(dom.inputName.value) || '会议室电脑';
+      const code = cleanLine(dom.inputCode.value);
+      const isHttps = server.toLowerCase().startsWith('https://');
+      return { server, name, code, isHttps };
+    }
+
+    function buildPowerShellCommand({ server, name, code, isHttps }) {
+      const psUrl = escapePsSingle(`${server}/screen/agent.ps1`);
+      const psServer = escapePsSingle(server);
+      const psName = escapePsSingle(name);
+      const codeArg = code ? ` -Code '${escapePsSingle(code)}'` : '';
+
+      const downloadPart = isHttps
+        ? `if (Get-Command curl.exe -ErrorAction SilentlyContinue) { & curl.exe -fsSLk '${psUrl}' -o $p } elseif ($PSVersionTable.PSVersion.Major -ge 7) { Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -SkipCertificateCheck } else { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Add-Type 'using System.Net.Security; using System.Security.Cryptography.X509Certificates; public static class MotusCert { public static bool Ok(object s, X509Certificate c, X509Chain ch, SslPolicyErrors e) { return true; } }'; [Net.ServicePointManager]::ServerCertificateValidationCallback = [Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback], [MotusCert].GetMethod('Ok')); Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing }`
+        : `Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing`;
+
+      return `$p = Join-Path $env:TEMP 'motus_screen_agent.ps1'; ${downloadPart}; & $p -Server '${psServer}' -Name '${psName}'${codeArg}`;
+    }
+
+    function buildUnixCommand({ server, name, code, isHttps }) {
+      const pyUrl = escapePosixSingle(`${server}/screen/agent.py`);
+      const shServer = escapePosixSingle(server);
+      const shName = escapePosixSingle(name);
+      const codeArg = code ? ` --code '${escapePosixSingle(code)}'` : '';
+      const curlFlags = isHttps ? '-fsSLk' : '-fsSL';
+      return `curl ${curlFlags} '${pyUrl}' -o /tmp/motus_screen_agent.py && python3 /tmp/motus_screen_agent.py --server '${shServer}' --name '${shName}'${codeArg}`;
+    }
+
+    function buildBatContent({ server, name, code, isHttps }) {
+      const psUrl = escapePsSingle(`${server}/screen/agent.ps1`).replace(/%/g, '%%');
+      const batServer = escapeBatDouble(server);
+      const batName = escapeBatDouble(name);
+      const batCodeArg = code ? ` -Code "${escapeBatDouble(code)}"` : '';
+
+      const downloadCmd = isHttps
+        ? `if (Get-Command curl.exe -ErrorAction SilentlyContinue) { & curl.exe -fsSLk '${psUrl}' -o $p } elseif ($PSVersionTable.PSVersion.Major -ge 7) { Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -SkipCertificateCheck } else { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; [Net.ServicePointManager]::ServerCertificateValidationCallback = {$true}; Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing }`
+        : `Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing`;
+
+      return [
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal',
+        'echo [Motus] 正在下载 PC 隐形待机脚本...',
+        `powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; $p = Join-Path $env:TEMP 'motus_screen_agent.ps1'; ${downloadCmd}"`,
+        'if errorlevel 1 (',
+        '  echo [Motus] 下载失败，请检查机器人服务地址和局域网连接。',
+        '  pause',
+        '  exit /b 1',
+        ')',
+        'echo [Motus] 正在启动 PC 隐形待机代理（可最小化本窗口，按 Ctrl+C 退出）...',
+        `powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\motus_screen_agent.ps1" -Server "${batServer}" -Name "${batName}"${batCodeArg}`,
+        'pause',
+        '',
+      ].join('\r\n');
+    }
+
+    function buildShContent({ server, name, code, isHttps }) {
+      const pyUrl = escapePosixSingle(`${server}/screen/agent.py`);
+      const shServer = escapePosixSingle(server);
+      const shName = escapePosixSingle(name);
+      const codeArg = code ? ` --code '${escapePosixSingle(code)}'` : '';
+      const curlFlags = isHttps ? '-fsSLk' : '-fsSL';
+
+      return [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'SCRIPT_PATH="/tmp/motus_screen_agent.py"',
+        'echo "[Motus] 正在下载 PC 隐形待机脚本..."',
+        `curl ${curlFlags} '${pyUrl}' -o "$SCRIPT_PATH"`,
+        'echo "[Motus] 正在启动 PC 隐形待机代理（按 Ctrl+C 退出）..."',
+        `exec python3 "$SCRIPT_PATH" --server '${shServer}' --name '${shName}'${codeArg}`,
+        '',
+      ].join('\n');
+    }
+
+    function buildWebScreenHref({ server, name, code }) {
+      const params = new URLSearchParams();
+      if (name) params.set('name', name);
+      if (code) params.set('code', code);
+      const qs = params.toString();
+      const base = server === window.location.origin ? '/screen' : `${server}/screen`;
+      return qs ? `${base}?${qs}` : base;
+    }
+
+    function refreshOutputs() {
+      const cfg = getFormValues();
+      dom.cmdPs.textContent = buildPowerShellCommand(cfg);
+      dom.cmdUnix.textContent = buildUnixCommand(cfg);
+
+      const rawBase = cfg.server === window.location.origin ? '' : cfg.server;
+      dom.linkRawPs1.href = `${rawBase}/screen/agent.ps1`;
+      dom.linkRawPy.href = `${rawBase}/screen/agent.py`;
+
+      const webHref = buildWebScreenHref(cfg);
+      dom.topWebLink.href = webHref;
+      dom.btnOpenWeb.href = webHref;
+    }
+
+    function triggerDownload(filename, content, mimeType) {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    async function copyText(text, buttonEl) {
+      let ok = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          ok = true;
+        }
+      } catch {
+        ok = false;
+      }
+
+      if (!ok) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.append(ta);
+        ta.select();
+        try {
+          ok = document.execCommand('copy');
+        } catch {
+          ok = false;
+        }
+        ta.remove();
+      }
+
+      const prevLabel = buttonEl.textContent;
+      buttonEl.textContent = ok ? '已复制 ✓' : '请手动复制';
+      if (ok) buttonEl.classList.add('is-copied');
+      setTimeout(() => {
+        buttonEl.textContent = prevLabel;
+        buttonEl.classList.remove('is-copied');
+      }, 1800);
+    }
+
+    function setNotice(kind, message) {
+      dom.notice.classList.remove('is-ok', 'is-warn');
+      if (kind === 'ok') dom.notice.classList.add('is-ok');
+      if (kind === 'warn') dom.notice.classList.add('is-warn');
+      dom.noticeText.textContent = message;
+    }
+
+    function renderOnlineScreens(screens) {
+      if (!Array.isArray(screens) || screens.length === 0) {
+        dom.onlineCard.classList.add('hidden');
+        return;
+      }
+      dom.onlineCard.classList.remove('hidden');
+      dom.onlineCount.textContent = `共 ${screens.length} 台`;
+
+      const rows = screens.map((s) => {
+        const row = document.createElement('div');
+        row.className = 'screen-row';
+
+        const left = document.createElement('div');
+        left.className = 'screen-row-left';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'screen-row-name';
+        nameEl.textContent = String(s.name || s.screen_id || '未命名屏幕');
+
+        const idEl = document.createElement('code');
+        idEl.className = 'screen-row-id';
+        idEl.textContent = String(s.screen_id || '');
+
+        left.append(nameEl, idEl);
+
+        const tag = document.createElement('span');
+        const connected = s.state === 'connected';
+        tag.className = `screen-tag ${connected ? 'is-connected' : 'is-standby'}`;
+        const modeText = s.mode === 'pc_agent' ? 'PC 代理' : '网页';
+        tag.textContent = `${modeText} · ${connected ? '已连接' : '待机中'}`;
+
+        row.append(left, tag);
+        return row;
+      });
+
+      dom.screensList.replaceChildren(...rows);
+    }
+
+    async function loadSetupInfo() {
+      try {
+        const resp = await fetch('/api/screen/setup-info', {
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+        });
+
+        if (resp.status === 401 || resp.status === 403) {
+          setNotice(
+            'warn',
+            '机器人已开启访问密码保护。请在机器人控制台的「远程屏幕」卡片设置中查看 6 位屏幕配对码，并填入下方「屏幕配对码」输入框。',
+          );
+          dom.inputCode.classList.add('is-highlight');
+          return;
+        }
+
+        if (!resp.ok) {
+          setNotice('warn', `暂无法自动读取配置（HTTP ${resp.status}），你仍可手动填写下方参数生成启动器。`);
+          return;
+        }
+
+        const body = await resp.json();
+        const data = body && body.data ? body.data : {};
+
+        if (data.pair_code && !dom.inputCode.value.trim()) {
+          dom.inputCode.value = String(data.pair_code);
+          refreshOutputs();
+        }
+
+        if (data.pair_code_required) {
+          setNotice(
+            'ok',
+            data.pair_code
+              ? `已自动读取生效屏幕配对码（${data.pair_code}），可直接下载启动器或复制下方命令运行。`
+              : '当前机器人已启用屏幕配对码，请填入 6 位配对码后运行启动器。',
+          );
+        } else {
+          setNotice('ok', '当前为同局域网免配对码模式，直接下载启动器或复制下方命令运行即可上线。');
+        }
+
+        renderOnlineScreens(data.screens);
+      } catch {
+        setNotice('warn', '未能自动连接机器人接口，请确认机器人服务地址正确后手动生成启动器。');
+      }
+    }
+
+    // Boot defaults from URL query params (if provided) + current origin
+    const qp = new URLSearchParams(window.location.search);
+    dom.inputServer.value = qp.get('server') || window.location.origin;
+    if (qp.get('name')) dom.inputName.value = qp.get('name');
+    if (qp.get('code')) dom.inputCode.value = qp.get('code');
+
+    dom.inputName.addEventListener('input', refreshOutputs);
+    dom.inputCode.addEventListener('input', () => {
+      dom.inputCode.classList.remove('is-highlight');
+      refreshOutputs();
+    });
+    dom.inputServer.addEventListener('input', refreshOutputs);
+
+    dom.btnDlWin.addEventListener('click', () => {
+      const cfg = getFormValues();
+      triggerDownload('motus-screen-agent.bat', buildBatContent(cfg), 'application/x-bat;charset=utf-8');
+    });
+
+    dom.btnDlUnix.addEventListener('click', () => {
+      const cfg = getFormValues();
+      triggerDownload('motus-screen-agent.sh', buildShContent(cfg), 'text/x-shellscript;charset=utf-8');
+    });
+
+    dom.btnCopyPs.addEventListener('click', () => {
+      copyText(dom.cmdPs.textContent, dom.btnCopyPs);
+    });
+
+    dom.btnCopyUnix.addEventListener('click', () => {
+      copyText(dom.cmdUnix.textContent, dom.btnCopyUnix);
+    });
+
+    refreshOutputs();
+    loadSetupInfo();
+  </script>
+</body>
+</html>

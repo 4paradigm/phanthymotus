@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Motus 大屏展示</title>
+  <link rel="stylesheet" href="/css/screen.css">
+</head>
+<body class="theme-dark" data-view="standby">
+  <div class="stage-bg" aria-hidden="true">
+    <div class="stage-bg-glow stage-bg-glow-a"></div>
+    <div class="stage-bg-glow stage-bg-glow-b"></div>
+    <div class="stage-bg-grid"></div>
+  </div>
+
+  <canvas id="confetti-canvas" class="confetti-canvas" aria-hidden="true"></canvas>
+
+  <!-- Brief glowing connection transition banner & ripple -->
+  <div id="connect-fx" class="connect-fx hidden" aria-live="polite">
+    <div class="connect-ripple"></div>
+    <div class="connect-banner">
+      <span class="connect-banner-dot"></span>
+      <span id="connect-banner-text">已连接 · 机器人已接管大屏</span>
+    </div>
+  </div>
+
+  <!-- Top utility chrome (discreet, auto-recedes on stage) -->
+  <header id="stage-topbar" class="stage-topbar">
+    <div class="topbar-left">
+      <span id="ws-indicator" class="ws-dot is-connecting" title="连接状态"></span>
+      <span id="topbar-name" class="topbar-name">正在连接…</span>
+      <span id="topbar-id" class="topbar-id hidden"></span>
+    </div>
+    <div class="topbar-right">
+      <span id="wakelock-badge" class="topbar-pill hidden" title="屏幕常亮已开启">常亮</span>
+      <a id="topbar-setup-link" class="topbar-btn" href="/screen/setup" title="PC 隐形待机接入">PC 接入</a>
+      <button id="btn-fullscreen" class="topbar-btn" type="button" title="切换全屏">全屏</button>
+    </div>
+  </header>
+
+  <!-- Standby View (Direct Web Mode) -->
+  <main id="view-standby" class="view view-standby">
+    <section class="standby-shell">
+      <div class="standby-info">
+        <div class="status-pill is-standby">
+          <span class="status-dot"></span>
+          <span id="standby-status-text">待机中 · 等待机器人连接</span>
+        </div>
+
+        <h1 class="standby-heading">
+          <span id="standby-display-name">网页大屏</span>
+        </h1>
+
+        <div class="standby-meta-row">
+          <span class="meta-label">屏幕 ID</span>
+          <code id="standby-screen-id" class="meta-code">---</code>
+        </div>
+
+        <form id="rename-form" class="rename-form" autocomplete="off">
+          <label class="sr-only" for="rename-input">修改屏幕名称</label>
+          <input
+            id="rename-input"
+            class="rename-input"
+            type="text"
+            maxlength="60"
+            placeholder="自定义屏幕名称（如：会议室电视）"
+          >
+          <button id="rename-submit" class="rename-btn" type="submit">保存名称</button>
+        </form>
+        <p id="rename-hint" class="rename-hint">机器人可通过屏幕名称、屏幕 ID 或扫描右侧二维码连接此屏幕。</p>
+
+        <div class="standby-footer-links">
+          <a id="standby-setup-link" class="setup-link" href="/screen/setup">
+            <span>PC 隐形待机接入（平时不占桌面）</span>
+            <span class="setup-link-arrow" aria-hidden="true">→</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="standby-qr-panel">
+        <div id="standby-qr" class="qr-frame" role="img" aria-label="屏幕配对二维码">
+          <div class="qr-placeholder">正在生成二维码…</div>
+        </div>
+        <div class="qr-caption">
+          <span class="qr-caption-title">扫码连接此大屏</span>
+          <code id="standby-qr-payload" class="qr-caption-code">motus-screen:---</code>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Connected Interactive Stage View -->
+  <main id="view-stage" class="view view-stage hidden" aria-live="polite">
+    <div id="stage-content" class="stage-content"></div>
+  </main>
+
+  <!-- Disconnected / Autoclose View -->
+  <main id="view-closing" class="view view-closing hidden" aria-live="assertive">
+    <div class="closing-card">
+      <div class="closing-ring" aria-hidden="true"></div>
+      <h1 class="closing-title">已断开连接，窗口正在关闭…</h1>
+      <p class="closing-sub">如果浏览器未自动关闭，可安全关闭此窗口返回桌面。</p>
+    </div>
+  </main>
+
+  <!-- Pairing Code Prompt Overlay (WS 4401) -->
+  <div id="overlay-pair" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pair-title">
+    <div class="pair-card">
+      <div class="pair-badge">需要显示配对码</div>
+      <h2 id="pair-title" class="pair-title">请输入 6 位屏幕配对码</h2>
+      <p class="pair-desc">
+        当前机器人已启用屏幕配对保护。请在机器人控制台的「远程屏幕」卡片设置中查看 6 位配对码（仅用于屏幕展示，并非访问密码）。
+      </p>
+      <form id="pair-form" class="pair-form" autocomplete="off">
+        <label class="sr-only" for="pair-code-input">屏幕配对码</label>
+        <input
+          id="pair-code-input"
+          class="pair-input"
+          type="text"
+          maxlength="32"
+          placeholder="例如：A7K9M2"
+          spellcheck="false"
+          required
+        >
+        <p id="pair-error" class="pair-error hidden" role="alert"></p>
+        <button id="pair-submit" class="pair-submit" type="submit">连接大屏</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Subtle transient reconnect toast -->
+  <div id="ws-toast" class="ws-toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/remote-screen.js"></script>
+</body>
+</html>

@@ -24,6 +24,7 @@ import scheduler
 import daily_summary
 import topic_subscriber
 import mcp_client
+import remote_screen
 from channel.manager import manager as channel_manager
 
 
@@ -268,7 +269,8 @@ def _register_core_mcp(silent=False):
                 },
                 'topic_out': [{'topic': '/remote_control/camera',
                                'format': 'image/jpeg'}],
-            }
+            },
+            remote_screen.tool_definition(),
         ],
         'topic_out': [{'topic': '/decision_core', 'format': 'data/json'}, {'topic': '/remote_control/mic', 'format': 'audio/pcm-16k'}, {'topic': '/remote_control/message', 'format': 'data/json'}, {'topic': '/remote_control/audio', 'format': 'audio/pcm-16k'}, {'topic': '/remote_control/image', 'format': 'image/jpeg'}, {'topic': '/remote_control/camera', 'format': 'image/jpeg'}],
         'topic_in': [{'format': 'data/json'}],
@@ -587,6 +589,10 @@ async def lifespan(app):
         finally:
             for t in tasks:
                 t.cancel()
+            try:
+                await remote_screen.hub.disconnect()
+            except Exception:
+                pass
             await channel_manager.stop()
             from peer.registry import registry as peer_registry
             await peer_registry.stop()
@@ -683,6 +689,9 @@ app_api.include_router(api.performance.router)
 import api.benchmark
 app_api.include_router(api.benchmark.router)
 
+import api.remote_screen
+app_api.include_router(api.remote_screen.api_router)
+
 app = fastapi.FastAPI(lifespan=lifespan)
 app.middleware('http')(auth.auth_middleware)
 app.mount('/api', app_api)
@@ -704,6 +713,7 @@ import api.motus_stream
 app.include_router(api.motus_stream.router)
 
 app.include_router(api.inspection.ws_router)
+app.include_router(api.remote_screen.page_router)
 
 # ── ACP: 异步动作完成回调接口 ─────────────────────────────────────────────────
 
@@ -1125,6 +1135,7 @@ if __name__ == '__main__':
         'GET /api/canvas/edit-status',
         'GET /api/deploying ',
         'GET /api/auth/verify ',
+        'GET /api/screen/agent/poll',
         'POST /api/mcp ',            # driver/perception registration heartbeat
         'POST /api/hooks/fire ',
     )

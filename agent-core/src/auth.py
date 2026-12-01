@@ -129,6 +129,13 @@ async def auth_middleware(request: Request, call_next):
     # /ws/mic stays open (internal browser mic)
     if path == '/ws/mic':
         return await call_next(request)
+    # Remote screen PC standby agent endpoints (/api/screen/agent/*) and display
+    # WebSocket (/ws/screen) authenticate with their own dedicated display-only
+    # pair_code / agent_token / display_token in remote_screen.hub — never with
+    # the robot's ACCESS_TOKEN. /api/screen/setup-info intentionally stays
+    # auth-protected so pair_code is not exposed to unauthenticated LAN callers.
+    if path.startswith('/api/screen/agent/') or path == '/ws/screen':
+        return await call_next(request)
     # Peer-facing endpoints — authenticated by Ed25519 signature, not ACCESS_TOKEN.
     # The list lives in peer/transport.py so it cannot drift from the routes;
     # a hardcoded '/api/peer/inbox/' prefix here previously 401'd the tool-proxy

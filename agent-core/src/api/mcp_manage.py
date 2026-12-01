@@ -1232,6 +1232,13 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             elif action == 'info':
                 return {'code': 200, 'data': {'state': 'running', 'topic_out': [{'topic': '/remote_control/image', 'format': 'image/jpeg'}]}}
             return {'code': 200, 'data': None}
+        if req.tool == 'remote_screen':
+            import remote_screen
+            result = await remote_screen.hub.dispatch(
+                req.arguments.get('action', 'info'),
+                req.arguments,
+            )
+            return {'code': 200, 'data': result}
         return await _handle_agentcore_call(req)
 
     # ── Handle internal channel MCP ──

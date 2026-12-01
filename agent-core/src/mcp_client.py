@@ -724,6 +724,7 @@ def _register_internal_mcps():
         tools = m.get('tools', [])
         schemas = {}
         input_schemas = {}
+        tool_meta = {}
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
@@ -737,11 +738,22 @@ def _register_internal_mcps():
             }
             schemas[full_name] = schema
             input_schemas[full_name] = tool.get('inputSchema', {})
+            tool_meta[full_name] = {
+                'type': tool.get('type', ''),
+                'action_enum': list(
+                    (tool.get('inputSchema') or {})
+                    .get('properties', {})
+                    .get('action', {})
+                    .get('enum')
+                    or []
+                ),
+            }
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
             'schemas': schemas,
             'input_schemas': input_schemas,
+            'tool_meta': tool_meta,
             'tool_groups': {},
             'split_map': {},
         }
@@ -1220,6 +1232,11 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
                 trusted_bot_id=args.get('trusted_bot_id', ''),
             )
         return f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".'
+
+    if tool_name == 'remote_screen':
+        import remote_screen
+        result = await remote_screen.hub.dispatch(args.get('action', ''), args)
+        return json.dumps(result, ensure_ascii=False)
 
     # Default: return info for other internal tools
     return json.dumps({'status': 'ok', 'tool': tool_name})
