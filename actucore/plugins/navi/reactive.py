@@ -14,15 +14,14 @@ class Avoidance:
     remaining: float = 0.
     axis: float = 0.
     edge: tuple[float, float] | None = None
-    obstacle_depth: float = 0.
-    edge_offset: float = 0.
-    side_blocked: bool = False
-    side_limited: bool = False
+    target_room: float = 0.
     target_heading: float | None = None
     target_hue: str = ""
-    target_room: float = 0.
-    front_blocked: bool = False
+    obstacle_depth: float = 0.
+    edge_offset: float = 0.
+    side_limited: bool = False
     near_front: tuple[float, float] | None = None
+    front_blocked: bool = False
     opening_yaw: float = 0.
     body_projection: bool = False
     last_target_yaw: float | None = None
@@ -79,7 +78,6 @@ def advance_detour(state, measured, dt, rear):
         state.near_front = advance(state.near_front)
     if state.target_heading is not None:
         state.target_heading = math.remainder(state.target_heading - turn, math.tau)
-        state.target_room = max(0., state.target_room - max(0., vx) * dt)
         state.axis = math.remainder(state.axis - turn, math.tau)
         if state.edge is not None:
             state.edge = advance(state.edge)
@@ -105,13 +103,13 @@ def return_tolerance(yaw_floor):
     return max(.08, .24 * yaw_floor)
 
 
-def detour_sides(f, r, obstacle_range, body_length, seed=0., view_tangent=None):
+def detour_sides(f, r, obstacle_range, body_length, view_tangent=None):
     """Find the front obstacle's edges and the space beside each edge."""
     layer = (f >= obstacle_range - .10) & (f <= obstacle_range + .15)
     cols = np.sort(r[layer])
     if len(cols) == 0:
         return []
-    central = np.argmin(abs(cols - seed))
+    central = np.argmin(abs(cols))
     separation = .08
     breaks = np.flatnonzero(np.diff(cols) > separation) + 1
     first = int(np.max(breaks[breaks <= central], initial=0))
@@ -119,9 +117,13 @@ def detour_sides(f, r, obstacle_range, body_length, seed=0., view_tangent=None):
     edges = -float(cols[first]), float(cols[end - 1])
     band = (f >= -body_length) & (f <= obstacle_range + body_length)
     visible = math.inf if view_tangent is None else max(0., obstacle_range * view_tangent)
-    return [(side, edge, float(np.min(lateral[band & (lateral > edge + separation)],
-                                     initial=visible)) - edge)
-            for side, edge, lateral in ((1, edges[0], -r), (-1, edges[1], r))]
+    choices = []
+    for side, edge, lateral in ((1, edges[0], -r), (-1, edges[1], r)):
+        boundary = float(np.min(lateral[band & (lateral > edge + separation)], initial=math.inf))
+        # Visible span admits a local turn, but is not a measured side boundary.
+        choices.append((side, edge, min(boundary, visible) - edge,
+                        math.isfinite(boundary) and boundary <= visible))
+    return choices
 
 
 def target_through_opening(gate, center, gap, yaw, distance, heading):
@@ -135,8 +137,8 @@ def target_through_opening(gate, center, gap, yaw, distance, heading):
 
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
-            dt, cell=0., standstill_floor=None, forward_stop=0., target_observed=True, view_tangent=None,
-            turn_obstacles=None, can_inspect=True):
+            dt, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
+            view_tangent=None, front_clearance=None, turn_obstacles=None):
     """Blend target attraction and bounded repulsion with forward braking."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -153,11 +155,6 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     target_yaw = max(-.95, min(.95, target_yaw))
 
     body_length = max(.35, front + rear)
-    state.side_limited = False
-
-    def push(gap):
-        # As in PR404, prefer clearance on the scale of the body length.
-        return max(0., min(1., (width + body_length - gap) / body_length)) ** 2
 
     def wall_span(mask, side, gap):
         longitudinal = f[mask & (abs(side - gap) <= .10)]
@@ -175,6 +172,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         forward, lateral = point
         left = lateral - measured[1] * dt
         return c * (forward - travel) + s * left, c * left - s * (forward - travel)
+
 
     # A door can put a jamb inside the current straight footprint. First
     # check for opposing edges at the same depth with enough room between them.
@@ -205,7 +203,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             state.opening = gate, center, measured_gap
             state.opening_yaw = yaw
     opening = state.opening is not None
-    difference = push(near_right) - push(near_left)
+    # Start steering away from visible surfaces before they enter the
+    # detour window. Keep the strongest influence on each side so repeated
+    # depth columns do not amplify a wall.
+    steer = (f >= -rear - margin) & (f <= nose + target_room)
+    steer_f, steer_r = f[steer], r[steer]
+    span = max(width, nose + reach)
+    lateral_weight = np.clip((width + body_length - abs(steer_r)) / body_length, 0., 1.)
+    pressure = (lateral_weight * (span / np.maximum(steer_f, span))) ** 2
+    difference = (float(np.max(pressure[steer_r >= 0.], initial=0.))
+                  - float(np.max(pressure[steer_r < 0.], initial=0.)))
     if abs(difference) < .06:
         difference = 0.
     heading = target_yaw + .55 * difference
@@ -232,7 +239,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         if abs(angle) > 1.05 or forward < forward_floor:
             forward = 0.
         correction = angle - .33 * measured[2]
-        if state.target_heading is not None and correction * angle <= 0.:
+        if state.edge is not None and correction * angle <= 0.:
             return forward, 0.
         yaw = min(yaw_limit, abs(yaw_gain * correction))
         floor = yaw_floor if forward or standstill_floor is None else standstill_floor
@@ -242,30 +249,6 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         elif yaw < floor:
             yaw = floor if floor <= yaw_limit else 0.
         return forward, math.copysign(yaw, correction)
-
-    def turn_to_original():
-        error = state.target_heading
-        floor = yaw_floor if standstill_floor is None else standstill_floor
-        if error is None or abs(error) <= return_tolerance(floor) or floor > yaw_limit:
-            return 0., 0.
-        yaw = min(yaw_limit, max(floor, yaw_gain * abs(error)))
-        return 0., math.copysign(yaw, error)
-
-    def inspect_original():
-        # A static circle encloses the chassis corners at any heading. Check
-        # raw near returns and previously observed points before turning in place.
-        points = obstacles if turn_obstacles is None else turn_obstacles
-        if not can_inspect or not len(points) or math.hypot(*measured[:2]) > .04:
-            return 0., 0.
-        center_offset = (rear - front) / 2.
-        radius = math.hypot((front + rear) / 2., half_width) + margin + cell
-        tf, tr = points.T
-        if np.any((tf + center_offset) ** 2 + tr ** 2 <= radius ** 2):
-            return 0., 0.
-        for point in (state.edge, state.near_front):
-            if point is not None and math.hypot(point[0] + center_offset, point[1]) <= radius:
-                return 0., 0.
-        return turn_to_original()
 
     if opening and obstacle_ahead:
         vx, _ = proposed(0., gate - stop_line)
@@ -279,96 +262,114 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             vx, _ = proposed(0., math.inf)
             return vx, 0.
         return proposed(heading, math.inf if fit else gate - .16)
-    lateral_gap = abs(r) - half_width
-    near_side = ((f >= -rear) & (f <= stop_line + max(speed, measured[0]) * hold)
-                 & (lateral_gap >= margin))
-    side_room = float(np.min((lateral_gap - margin + .15 * np.maximum(f - front, 0.))[near_side],
-                             initial=math.inf))
-    # A measured corridor already centres the chassis between its walls.
-    slow_side_room = .04 if corridor else .10
-    side_speed = speed * max(0., min(1., side_room / slow_side_room))
+    points = obstacles if turn_obstacles is None else turn_obstacles
+    tf, tr = points.T
+    if front_clearance is None:
+        front_clearance = float(np.min(tf[(tf >= -rear) & (abs(tr) <= width)], initial=math.inf))
+    early_choices = []
+    if not obstacle_ahead and state.target_heading is None and target_observed and not corridor:
+        # A connected face across the forward strip and a measured side
+        # boundary can justify choosing a side before normal detour entry.
+        distant = float(np.min(steer_f[(steer_f > nose + reach) & (abs(steer_r) < width)],
+                               initial=math.inf))
+        if math.isfinite(distant):
+            gaps = detour_sides(f, r, distant, body_length, view_tangent)
+            if gaps and all(edge > margin for _, edge, _, _ in gaps):
+                early_choices = [choice for choice in gaps if choice[3] and choice[2] >= 2. * width]
+            if early_choices:
+                obstacle_range = distant
+
+    remembered_stop = state.near_front is not None
+    room = min(obstacle_range, front_clearance) - stop_line
+    # Use measured side surfaces for slowing and keep normal yaw throughout.
+    lateral = abs(r) - width
+    close_side = ((f >= -rear) & (f <= stop_line + max(speed, measured[0]) * hold)
+                  & (lateral >= 0.))
+    side_room = float(np.min((lateral + .15 * np.maximum(f - front, 0.))[close_side], initial=math.inf))
+    side_speed = speed * min(1., side_room / (.04 if corridor else .10))
     state.side_limited = side_speed < speed
     speed = side_speed
 
-    room = obstacle_range - stop_line if obstacle_ahead else math.inf
-    turning_back = state.target_heading is not None and state.edge is None
+    def turning_clear():
+        centre = (rear - front) / 2.
+        radius = math.hypot((front + rear) / 2., half_width) + margin + cell
+        if not len(points) or np.any((tf + centre) ** 2 + tr ** 2 <= radius ** 2):
+            return False
+        # An extrapolated box edge guides the detour; the last measured
+        # close return can still veto a turn through a depth dropout.
+        return (state.near_front is None
+                or math.hypot(state.near_front[0] + centre, state.near_front[1]) > radius)
+
     if state.edge is not None:
         ef, el = state.edge
         c, s = math.cos(state.axis), math.sin(state.axis)
         along, across = c * ef + s * el, -s * ef + c * el
-        point_along, point_across = c * f - s * r, -s * f - c * r
-        flank = ((abs(point_across - across) <= .08)
-                 & (point_along >= along - .10)
-                 & (point_along <= along + state.obstacle_depth + .20))
+        sample_along, sample_across = c * f - s * r, -s * f - c * r
+        flank = ((abs(sample_across - across) <= .08) & (sample_along >= along - .10)
+                 & (sample_along <= along + max(body_length, state.obstacle_depth) + .20))
         state.obstacle_depth = max(state.obstacle_depth,
-                                   float(np.max(point_along[flank] - along, initial=0.)))
-        rear_projection = rear * max(0., c) + half_width * abs(s)
-        # Reserve the margin at both the observed edge and the tail.
-        state.remaining = max(0., along + state.obstacle_depth + rear_projection + 2. * margin)
+                                   float(np.max(sample_along[flank] - along, initial=0.)))
+        tail = rear * max(0., c) + half_width * abs(s)
+        state.remaining = max(0., along + state.obstacle_depth + tail + 2. * margin)
         if state.remaining == 0. and side_room >= .06:
             state.edge = None
             state.side = 0
-            state.side_blocked = False
-            turning_back = True
         else:
-            on_side = state.side * (point_across - across)
-            blocked = ((point_along >= along - body_length) & (point_along <= along + state.obstacle_depth)
-                       & (f >= -rear) & (f <= stop_line + max(speed, measured[0]) * hold)
-                       & (on_side >= width) & (on_side < 2. * width))
-            if blocked.any():
-                # Only consider changing sides once stopped, and while still
-                # far enough in front of the original obstacle to realign.
-                was_blocked = state.side_blocked
-                state.side_blocked = True
-                if not was_blocked or math.hypot(*measured[:2]) > .04 or along <= stop_line + margin:
-                    return inspect_original()
-                available_view = view_tangent
-                if available_view is not None:
-                    available_view = math.tan(max(0., math.atan(available_view) - abs(state.axis)))
-                choices = detour_sides(point_along, -point_across, along, body_length,
-                                       seed=-across + state.side * .04, view_tangent=available_view)
-                current_gap = next((gap for side, _, gap in choices if side == state.side), None)
-                opposite = next(((other, edge, gap) for other, edge, gap in choices
-                                 if other == -state.side and gap >= 2. * width), None)
-                if current_gap is None or current_gap >= 2. * width or opposite is None:
-                    return inspect_original()
-                state.side, edge, gap = opposite
-                across = state.side * edge
-                ef, el = c * along - s * across, s * along + c * across
-                state.edge = ef, el
-                state.edge_offset = min(width + .10, gap / 2.)
-            state.side_blocked = False
-            if ef >= -rear and state.side * el >= -width and obstacle_range > ef + .15:
-                # The last observed face is still across the forward strip.
-                room = min(room, ef - stop_line)
-            offset = state.side * across + state.edge_offset
-            turn = math.atan2(max(0., offset), max(.25, along - stop_line))
-            heading = state.axis + state.side * min(.74, turn)
-    elif obstacle_ahead and not turning_back:
+            if obstacle_ahead and along > stop_line and obstacle_range <= stop_line + max(speed, measured[0]) * hold:
+                # Recheck against the current foreground rather than the saved edge.
+                gaps = detour_sides(f, r, obstacle_range, body_length, view_tangent)
+                closed = any(side == state.side and bounded and gap < 2. * width
+                             for side, _, gap, bounded in gaps)
+                if closed:
+                    room = 0.
+                    alternative = next(((side, edge, gap) for side, edge, gap, _ in gaps
+                                        if side == -state.side and gap >= 2. * width), None)
+                    if alternative is not None and math.hypot(*measured[:2]) <= .04:
+                        state.side, edge, gap = alternative
+                        along, across = obstacle_range, state.side * edge
+                        state.edge = along, across
+                        state.axis = 0.
+                        state.edge_offset = min(width + .10, gap / 2.)
+                        state.obstacle_depth = 0.
+            offset = max(0., state.side * across + state.edge_offset)
+            heading = state.axis + state.side * min(.74, math.atan2(offset, max(.25, along - stop_line)))
+            if along >= 0. and state.side * heading < 0.:
+                heading = 0.
+            # A raw close return can be absent from the surface slice. Use
+            # the same veto in steering so braking doesn't strand the detour.
+            if room <= 0. or remembered_stop:
+                heading = state.side * max(state.side * heading, math.atan2(width, stop_line))
+                room = 0.
+    elif (obstacle_ahead or early_choices) and state.target_heading is None:
+        choices = early_choices or [
+            choice for choice in detour_sides(f, r, obstacle_range, body_length, view_tangent)
+            if choice[2] >= 2. * width
+        ]
+        if not choices:
+            return proposed(0., room)
+        measured_gaps = [gap for _, _, gap, bounded in choices if bounded]
+        best_measured = max(measured_gaps, default=0.)
         candidates = []
-        for side, edge, gap in detour_sides(f, r, obstacle_range, body_length, view_tangent=view_tangent):
-            if gap >= 2. * width:
-                offset = min(edge + width + .10, edge + gap / 2.)
-                turn = side * math.atan2(offset, max(.35, obstacle_range))
-                candidates.append((side, edge, gap, turn))
-        if not candidates:
-            vx, _ = proposed(0., obstacle_range - stop_line)
-            return vx, 0.
-        best_gap = max(gap for _, _, gap, _ in candidates)
-        comparable = [choice for choice in candidates if choice[2] >= best_gap - .10]
-        side, edge, gap, heading = min(comparable, key=lambda choice: (
-            abs(choice[3]) + .35 * abs(choice[3] - target_yaw)))
-        state.side = side
+        for side, edge, gap, bounded in choices:
+            if bounded and gap < best_measured - .10:
+                continue
+            offset = min(width + .10, gap / 2.)
+            turn = side * math.atan2(max(0., edge + offset), max(.35, obstacle_range))
+            candidates.append((abs(turn) + .35 * abs(turn - target_yaw), side, edge, offset, turn))
+        _, state.side, edge, state.edge_offset, heading = min(candidates, key=lambda row: row[0])
         state.axis = 0.
-        state.edge = obstacle_range, side * edge
-        state.obstacle_depth = .45
-        state.edge_offset = min(width + .10, gap / 2.)
-        state.remaining = obstacle_range + rear + state.obstacle_depth
+        state.edge = obstacle_range, state.side * edge
+        state.obstacle_depth = 0.
+        state.remaining = obstacle_range + rear + 2. * margin
         state.target_heading = target_yaw
-        heading = max(-.74, min(.74, heading))
+        heading = max(-.57, min(.57, heading))
 
-    if turning_back:
-        return turn_to_original()
-    if state.edge is not None and target_room <= 0.:
-        return inspect_original()
+    if state.target_heading is not None and state.edge is None:
+        floor = yaw_floor if standstill_floor is None else standstill_floor
+        error = state.target_heading
+        if abs(error) <= return_tolerance(floor) or floor > yaw_limit or not turning_clear():
+            return 0., 0.
+        return 0., math.copysign(min(yaw_limit, max(floor, yaw_gain * abs(error))), error)
+    if room <= 0. and not turning_clear():
+        return 0., 0.
     return proposed(heading, room)

@@ -132,7 +132,6 @@ class Track:
     # band with nothing in it — and the policy has to be able to tell, because
     # "assumed 3 m" must not be allowed to decide when the robot has arrived.
     range_known: bool = False
-    last_range_measured: bool = False
 
     # Matches accumulated since the track started coasting. Resurrecting a
     # track decides what the robot chases, exactly as creating one does, so it
@@ -218,7 +217,7 @@ class Tracker:
     # ── the tick ─────────────────────────────────────────────────────────────
 
     def step(self, *, detections, depth, target: str, config, ego, dt: float,
-             ego_measured: bool = True, target_hue: str = "", reacquire_yaw: float | None = None):
+             ego_measured: bool = True, reacquire_yaw=None, reacquire_hue=""):
         """Predict, associate, update. Returns the track if it may drive, else None.
 
         `ego` is our own twist as (vx, vy, wz) in the body frame. `ego_measured`
@@ -251,12 +250,15 @@ class Tracker:
         self._last_stamp = stamp
 
         candidates = self._candidates(detections, depth, target, config)
-        if target_hue:
-            candidates = [candidate for candidate in candidates if candidate["hue"] in ("", target_hue)]
         if self.track is None and reacquire_yaw is not None:
-            candidates = [candidate for candidate in candidates
-                          if abs(math.remainder(math.atan2(candidate["point"][1], candidate["point"][0])
-                                                - reacquire_yaw, math.tau)) <= .65 * config.half_fov_rad]
+            candidates = [
+                c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence
+                and abs(math.remainder(math.atan2(c["point"][1], c["point"][0]) - reacquire_yaw,
+                                       math.tau)) <= .65 * config.half_fov_rad
+            ]
+            if len(candidates) > 1:
+                matching_hue = [c for c in candidates if reacquire_hue and c["hue"] == reacquire_hue]
+                candidates = matching_hue if len(matching_hue) == 1 else []
         matched = self._associate(candidates, config)
 
         if matched is None:
@@ -503,8 +505,7 @@ class Tracker:
 
         _clamp_speed(track, config)
         track.hue = candidate["hue"] or track.hue
-        track.last_range_measured = candidate["range_measured"]
-        track.range_known = track.range_known or track.last_range_measured
+        track.range_known = track.range_known or candidate["range_measured"]
         track.hits += 1
         track.history.append(True)
         track.coast_s = 0.0
@@ -534,7 +535,6 @@ class Tracker:
             state=TENTATIVE,
             hits=1,
             range_known=candidate["range_measured"],
-            last_range_measured=candidate["range_measured"],
             last_obs=candidate["point"].copy(),
         )
         self.track.history.append(True)

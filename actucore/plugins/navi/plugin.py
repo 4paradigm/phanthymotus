@@ -1625,8 +1625,8 @@ class NaviPlugin:
                 values = [0.] * ACTION_DIM
             if any(values) and depth:
                 depth_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
-                # Local depth supports the retained detour and a measured
-                # doorway while the target is temporarily occluded.
+                # Local depth supports the detour or a retained doorway
+                # while the original target is temporarily occluded.
                 track = self._state.tracker.track
                 if (decision.status == policy_mod.SEARCHING
                         or self._state.reactive.target_heading is not None
