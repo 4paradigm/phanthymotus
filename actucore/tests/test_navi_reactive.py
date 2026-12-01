@@ -264,3 +264,19 @@ def test_depth_transport_and_receipt_age_have_separate_deadlines(monkeypatch):
 
     card._set_depth_map(image, source_ms=999050)
     assert card.observation()[1] is None
+
+
+def test_forward_stop_holds_through_clearance_jitter(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, obstacle_stop_m=.5)
+    target = SimpleNamespace(range_known=True, observed=True, range_m=3., bearing_rad=0., since_obs_s=0.)
+    state = policy.State(target="person")
+    monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+    for clearance, should_move in ((.49, False), (.515, False), (.54, True)):
+        depth = np.full((60, 80), 4.)
+        depth[:, 30:50] = clearance
+        decision = policy.step(detections={}, depth={"map": depth},
+                               odom=None, config=config, state=state, dt=.1)
+        assert (decision.values[0] > 0.) == should_move

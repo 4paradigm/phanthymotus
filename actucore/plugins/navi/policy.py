@@ -1000,7 +1000,11 @@ def _reactive_decision(depth, config, state, track, ego, dt):
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
         forward_stop=config.obstacle_stop_m,
     )
-    if state.last_clearance is not None and state.last_clearance <= config.obstacle_stop_m:
+    # Once stopped, require room beyond the stop line before walking again.
+    restart_margin = .03 if state.reactive.front_blocked else 0.
+    state.reactive.front_blocked = (state.last_clearance is not None
+                                    and state.last_clearance <= config.obstacle_stop_m + restart_margin)
+    if state.reactive.front_blocked:
         vx = 0.
     status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
     return Decision(_twist(vx, 0., wz), status, "反应式避障", distance_m=distance, bearing=bearing,

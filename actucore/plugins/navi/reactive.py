@@ -15,6 +15,7 @@ class Avoidance:
     axis: float = 0.
     edge: tuple[float, float] | None = None
     target_room: float = 0.
+    front_blocked: bool = False
     opening: tuple[float, float, float] | None = None
 
 
