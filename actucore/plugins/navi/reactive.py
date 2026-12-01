@@ -266,6 +266,19 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     tf, tr = points.T
     if front_clearance is None:
         front_clearance = float(np.min(tf[(tf >= -rear) & (abs(tr) <= width)], initial=math.inf))
+    early_choices = []
+    if not obstacle_ahead and state.target_heading is None and target_observed and not corridor:
+        # A connected face across the forward strip and a measured side
+        # boundary can justify choosing a side before normal detour entry.
+        distant = float(np.min(steer_f[(steer_f > nose + reach) & (abs(steer_r) < width)],
+                               initial=math.inf))
+        if math.isfinite(distant):
+            gaps = detour_sides(f, r, distant, body_length, view_tangent)
+            if gaps and all(edge > margin for _, edge, _, _ in gaps):
+                early_choices = [choice for choice in gaps if choice[3] and choice[2] >= 2. * width]
+            if early_choices:
+                obstacle_range = distant
+
     remembered_stop = state.near_front is not None
     room = min(obstacle_range, front_clearance) - stop_line
     # Use measured side surfaces for slowing and keep normal yaw throughout.
@@ -327,9 +340,11 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             if room <= 0. or remembered_stop:
                 heading = state.side * max(state.side * heading, math.atan2(width, stop_line))
                 room = 0.
-    elif obstacle_ahead and state.target_heading is None:
-        choices = [choice for choice in detour_sides(f, r, obstacle_range, body_length, view_tangent)
-                   if choice[2] >= 2. * width]
+    elif (obstacle_ahead or early_choices) and state.target_heading is None:
+        choices = early_choices or [
+            choice for choice in detour_sides(f, r, obstacle_range, body_length, view_tangent)
+            if choice[2] >= 2. * width
+        ]
         if not choices:
             return proposed(0., room)
         measured_gaps = [gap for _, _, gap, bounded in choices if bounded]

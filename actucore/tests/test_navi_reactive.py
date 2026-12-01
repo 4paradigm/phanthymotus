@@ -572,3 +572,23 @@ def test_distant_obstacle_repulsion_weakens_and_stops_beyond_target():
 
     assert steer(1.60) > steer(2.25) > 0.
     assert steer(3.10) == 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_detour_can_lock_early_with_a_measured_passable_side(side):
+    state = reactive.Avoidance()
+    points = [[1.80, side * r] for r in (-.79, -.16, -.08, 0., .08, .16, .44)]
+    vx, yaw = command_at_box(points, -.1 * side, state)
+    assert vx > 0. and yaw * side > 0.
+    assert state.side == side
+    assert state.edge is not None
+    assert state.edge[0] == pytest.approx(1.8)
+
+
+def test_distant_box_with_unknown_side_clearance_does_not_lock():
+    state = reactive.Avoidance()
+    box = [[1.8, r] for r in (-.16, -.08, 0., .08, .16)]
+    vx, _ = command_at_box(box, 0., state)
+    assert vx > 0.
+    assert state.side == 0
+    assert state.edge is None
