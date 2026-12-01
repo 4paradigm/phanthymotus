@@ -1,0 +1,36 @@
+a 403 reloads once and says the edit lock was lost, not the network
+a failed layout write keeps the cards visible and reports an uncertain result
+a pending autosave is flushed, not dropped, when the clear is then aborted
+a project that starts during clear preparation prevents the layout write
+a reload during the clear wait aborts instead of wiping the new layout
+a shared multi-output prefix is insufficient to distinguish instances
+a write that times out but did land is reported as cleared and stops browser sources
+actual renderer removes ports for an explicit empty output and updates format-only geometry
+an open modal follows live topic swaps without resetting instance status
+another editor prevents deletion
+cancel leaves the shared layout untouched and does not claim the edit lock
+clear saves one empty layout, removes all cards and stops browser sources
+clear waits for a previous autosave before writing the empty layout
+configuration update refetches every matching instance, updates ports and saves topics
+explicit empty outputs clear bindings and stay empty through metadata polling
+explicit empty outputs survive save/reload with offline driver
+explicit empty outputs survive save/reload with state-only info
+failed info refresh preserves previously verified topics and names
+format-only outputs remain authoritative when metadata forces a card rebuild
+legacy empty layouts without provenance still initialize from static declarations
+metadata poll cannot undo config-dependent info topics or downstream bindings
+missing or indistinguishable output names fall back to card IDs
+multi-output instance prefixes are generic and do not require camera channel names
+older in-flight info cannot overwrite a post-config refresh
+restored processors revalidate saved output provenance once per page
+same-tool rows derive distinct names from output topics without device configuration
+saves attempted during the clear are replayed once it ends
+single-instance cards keep the existing tool name
+state-only info allows a successful retry for the same input without force
+state-only info preserves output bindings without marking static topics as verified
+the clear button is disabled while read-only or running
+topic names are text rather than HTML
+topic-based naming works for other tools and skips shared outputs
+topic-derived names cannot collide with another instance ID
+unknown or running project state refuses to clear before confirmation
+unverified static declarations still follow the metadata poll

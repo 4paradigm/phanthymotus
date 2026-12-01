@@ -315,6 +315,15 @@ function _overlapsAny(c, others) {
 }
 
 function _createCard(topicPath, format, status, col, row, colSpan, rowSpan, savedMode) {
+  const previous = _cards.get(topicPath);
+  if (previous) {
+    _cards.delete(topicPath); // Invalidate callbacks before closing the socket.
+    clearTimeout(previous.staleTimer);
+    clearTimeout(previous.retryTimer);
+    previous.ws?.close();
+    previous.renderer?.unmount?.();
+    previous.el.remove();
+  }
   const el = document.createElement('div');
   el.className = 'monitor-card';
   el.dataset.topic = topicPath;

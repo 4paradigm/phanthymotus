@@ -1,0 +1,80 @@
+INFO:     Started server process [440]
+INFO:     Waiting for application startup.
+[auth] No ACCESS_TOKEN in .env — authentication disabled
+[startup] copied default: identity.md
+[startup] copied default: prompt_system.md
+[startup] copied default: prompt_memory_init.md
+[startup] initialized prompt_memory.md from init template
+[startup] host facets: acc_arch=none cpu_arch=amd64
+[ros2_bridge] started
+[dds] ⚠ 未配置 FASTRTPS_DEFAULT_PROFILES_FILE —— DDS 未隔离，同网段的其他机器人会收到本机的指令
+[startup] registered core MCP: agentcore
+[inspection] registered topic=/decision_core format=data/json mcp_id=agentcore
+[ros2_bridge] subscribed mcp_id=__primary__#/decision_core topic=/decision_core
+[inspection] started primary sub: /decision_core
+[inspection] registered topic=/perception/perf_spans format=data/json mcp_id=__perf__
+[ros2_bridge] subscribed mcp_id=__primary__#/perception/perf_spans topic=/perception/perf_spans
+[inspection] started primary sub: /perception/perf_spans
+[collector] started: dual-queue mode, bg_interval=1000ms, interrupt_mode=steer, barge_in=500ms
+[channel] manager started, 0 adapters running
+[peer] state sharing started (signed HTTPS)
+[peer] peer tool bridge started
+[daily_summary] next run at 2026-12-02 02:03, waiting 15.7h
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://0.0.0.0:15678 (Press CTRL+C to quit)
+[startup] auto-ping ok: agentcore
+[startup] auto-ping ok: channel
+[inspection] registered topic=/remote_control/mic format=audio/pcm-16k mcp_id=agentcore
+[ros2_bridge] unsupported format 'audio/pcm-16k' for topic /remote_control/mic
+[inspection] started primary sub: /remote_control/mic
+[inspection] registered topic=/remote_control/message format=data/json mcp_id=agentcore
+[ros2_bridge] subscribed mcp_id=__primary__#/remote_control/message topic=/remote_control/message
+[inspection] started primary sub: /remote_control/message
+[inspection] registered topic=/remote_control/audio format=audio/pcm-16k mcp_id=agentcore
+[ros2_bridge] unsupported format 'audio/pcm-16k' for topic /remote_control/audio
+[inspection] started primary sub: /remote_control/audio
+[inspection] registered topic=/remote_control/image format=image/jpeg mcp_id=agentcore
+[ros2_bridge] subscribed mcp_id=__primary__#/remote_control/image topic=/remote_control/image
+[inspection] started primary sub: /remote_control/image
+[inspection] registered topic=/remote_control/camera format=image/jpeg mcp_id=agentcore
+[ros2_bridge] subscribed mcp_id=__primary__#/remote_control/camera topic=/remote_control/camera
+[inspection] started primary sub: /remote_control/camera
+INFO:     172.17.0.1:47944 - "GET /control/a/stop HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47944 - "GET /control/b/start HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47952 - "GET / HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47960 - "GET /js/monitor-dashboard.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47952 - "GET /css/style.css HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47996 - "GET /js/topic-derive.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47966 - "GET /js/renderers/kv-latest.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47960 - "GET /js/renderers/activity.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47982 - "GET /js/renderers/camera.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:47966 - "GET /js/renderers/json-util.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:48006 - "WebSocket /ws/bus/pr392/a" [accepted]
+INFO:     connection open
+[ros2_bridge] subscribed mcp_id=__primary__#/pr392/a topic=/pr392/a
+[inspection] started primary sub: /pr392/a
+INFO:     172.17.0.1:48008 - "WebSocket /ws/bus/pr392/b" [accepted]
+INFO:     connection open
+[ros2_bridge] subscribed mcp_id=__primary__#/pr392/b topic=/pr392/b
+[inspection] started primary sub: /pr392/b
+INFO:     172.17.0.1:47966 - "GET /favicon.ico HTTP/1.1" 404 Not Found
+INFO:     172.17.0.1:36854 - "GET /control/a/start HTTP/1.1" 200 OK
+INFO:     172.17.0.1:36854 - "GET /control/a/stop HTTP/1.1" 200 OK
+INFO:     172.17.0.1:36296 - "GET /control/a/bad HTTP/1.1" 200 OK
+INFO:     172.17.0.1:36296 - "GET /control/a/start HTTP/1.1" 200 OK
+INFO:     172.17.0.1:36296 - "GET /control/a/bad HTTP/1.1" 200 OK
+INFO:     172.17.0.1:58582 - "GET /control/a/start HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38626 - "WebSocket /ws/bus/pr392/a" [accepted]
+INFO:     connection open
+INFO:     172.17.0.1:38642 - "GET / HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38656 - "GET /js/monitor-dashboard.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38642 - "GET /css/style.css HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38690 - "GET /js/topic-derive.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38668 - "GET /js/renderers/kv-latest.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38676 - "GET /js/renderers/camera.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38656 - "GET /js/renderers/activity.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38676 - "GET /js/renderers/json-util.js HTTP/1.1" 200 OK
+INFO:     172.17.0.1:38702 - "WebSocket /ws/bus/pr392/a" [accepted]
+INFO:     connection open
+INFO:     172.17.0.1:38706 - "WebSocket /ws/bus/pr392/b" [accepted]
+INFO:     connection open
