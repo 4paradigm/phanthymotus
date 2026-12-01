@@ -959,7 +959,8 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     stop = _twist(0., 0., 0.)
     depth_map = (depth or {}).get("map")
     if depth_map is None:
-        return Decision(stop, BLIND, "反应式避障：等待有效深度")
+        # Silence leaves the existing packet's original deadline in place.
+        return Decision(None, BLIND, "反应式避障：等待有效深度")
     state.last_clearance, state.last_coverage = _clearance(depth, config)
     if state.last_coverage < config.coverage_min:
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
@@ -967,7 +968,7 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
     live = available and track.observed
     if not available and (state.reactive.remaining <= 0. or state.reactive.target_room <= 0.):
-        return Decision(stop, BLIND, "反应式避障：等待目标")
+        return Decision(None, BLIND, "反应式避障：等待目标")
     inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
     distance = track.range_m if available else state.reactive.target_room + inner
     angle = -track.bearing_rad if available else 0.

@@ -217,3 +217,34 @@ def test_registered_obstacle_can_stop_before_unregistered_range_reaches_stop_lin
         decision = policy.step(detections={}, depth={"map": depth, "planar_delta": translation},
                                odom=None, config=config, state=state, dt=.1)
         assert (decision.values[0] > 0.) == expect_motion
+
+
+def test_depth_gap_does_not_replace_or_renew_a_moving_packet(monkeypatch):
+    from types import SimpleNamespace as NS
+    from plugins.navi import plugin, policy
+
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    card._state.target = "person"
+    target = NS(range_known=True, range_m=3., bearing_rad=0., observed=True, since_obs_s=0.)
+    monkeypatch.setattr(card._state.tracker, "step", lambda **_: target)
+    card._objects = {}
+    card._objects_ms = int(clock[0] * 1000)
+    card._set_depth_map(np.full((60, 80), 3.))
+    moving = card.next_command()
+    assert moving["values"][0] > 0.
+
+    clock[0] += .6
+    assert card.next_command() is None
+    assert card._last_decision.status == policy.BLIND
+    assert card._seq == moving["seq"]
+
+    card._objects_ms = int(clock[0] * 1000)
+    obstacle = np.full((60, 80), 3.)
+    obstacle[:, 30:50] = .5
+    card._set_depth_map(obstacle)
+    stop = card.next_command()
+    assert stop["values"][0] == 0.
+    assert stop["seq"] == moving["seq"] + 1
