@@ -4321,14 +4321,30 @@ at the form rather than the schema (`web/js/sidebar.js`):
 
 ## ArUco 定位 (`aruco`)
 
-Connect the camera's `image/jpeg` output to this card. The camera card must
-publish a calibrated `motus.camera/1` declaration for that stream and
-resolution. If its intrinsics are missing or invalid, startup raises an error
-identifying the stream. Report the camera card and stream to its developer
-so the driver can supply the calibration.
-An invalid rewire leaves a running card on its previously calibrated topic.
-If calibration is lost on the active topic, pose output stops until a valid
-start. Frame dimensions must match that calibration and fit within 36 megapixels.
+Connect any robot camera's `image/jpeg` output to this card. No robot model
+restriction or manual intrinsics configuration is required. The existing
+dictionary, marker side, processing rate and overlay settings are sufficient.
+Core automatically passes the wired camera's `motus.camera/1` metadata.
+
+The card selects geometry in this order:
+
+1. Valid `K` and supported distortion: use the supplied calibration.
+2. Valid `K` with missing or unsupported distortion: use `K`, assuming zero distortion.
+3. Available horizontal/vertical half-FOV: derive focal lengths from the actual
+   JPEG dimensions, assuming a centered principal point and zero distortion.
+   If only one angle is known, assume square pixels.
+4. No usable geometry: assume a **60° horizontal FOV**, square pixels, a
+   centered principal point and zero distortion, using the actual JPEG dimensions.
+
+Cases 2–4 report `pose_status: estimated` and a limited-accuracy warning in
+both `start`/`info` and every JSON frame. This is approximate localization;
+distance and rotation accuracy are not guaranteed. The assumed 60° is not a
+measurement of the lens. These assumptions stay local to ArUco and are never
+published as a camera calibration for other processors.
+Rewiring or restarting re-evaluates metadata; geometry from the old camera is
+never reused for a different topic. Supplied `K` requires matching frame
+dimensions. FOV-based estimates adapt to each JPEG's dimensions. All frames
+must fit within 36 megapixels.
 
 Connect the right-hand `data/json` port to a downstream `data/json` input,
 such as `decision_core`. The port is visible before the card starts. Wiring a
@@ -4354,7 +4370,9 @@ detail. [OpenCV dictionary selection guide](https://docs.opencv.org/4.x/d5/dae/t
 | `DICT_6X6_250` | Up to 250 IDs. Useful for a large inventory or many distinct stations where the tag image resolves the 6×6 grid. |
 | `DICT_7X7_50` | Up to 50 IDs. Use large or close-up tags when distinguishing similar-looking observations matters and the camera resolves the finer cells. |
 
-Each frame publishes one `poses` JSON message with `pose_status: calibrated`.
+Each frame publishes one `poses` JSON message with `pose_status: calibrated`
+or `estimated`, and `intrinsics_source` (`camera_info`, `estimated_from_K`,
+`estimated_from_fov`, or `assumed_60deg_horizontal_fov`).
 The `markers` array includes all successfully localized markers in the
 selected dictionary, sorted by ID. Each entry contains XYZ translation in
 meters, a Rodrigues rotation vector in radians and reprojection RMS in pixels.
@@ -4363,7 +4381,8 @@ The transform maps marker coordinates into the camera optical frame
 A single planar marker's rotation can be ambiguous near a frontal view.
 
 **Publish Monitor overlay** is on by default. It draws each marker's ID,
-outline and XYZ axes (red, green and blue) in a JPEG. Turn it off and restart
+outline and XYZ axes (red, green and blue) in a JPEG. Estimated poses also show
+`APPROXIMATE POSE - limited accuracy`. Turn it off and restart
 the card to publish only the same JSON poses, skipping annotation and JPEG
 encoding.
 

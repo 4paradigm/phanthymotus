@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from plugins.aruco import ArucoPlugin
-from plugins.aruco_runtime import Calibration, MarkerDetector
+from plugins.aruco_runtime import Calibration, CameraModel, MarkerDetector
 from vision_stubs import _FakeCompressedImage, _FakeExecutor, _wait_until
 
 
@@ -104,6 +104,7 @@ def test_bundle_advertises_tool_and_explains_missing_backend(monkeypatch):
         [tool] = bundle.get_all_tools()
         assert tool["name"] == "aruco" and tool["type"] == "processor"
         fields = tool["configSchema"]["properties"]
+        assert set(fields) == {"dictionary", "marker_size_m", "rate_hz", "publish_overlay"}
         assert "calibration" not in fields
         assert fields["publish_overlay"]["type"] == "boolean" and fields["publish_overlay"]["default"] is True
         assert fields["marker_size_m"]["default"] == 0.10 and "10 cm" in tool["description"]
@@ -238,40 +239,39 @@ def test_processor_publishes_matching_json_and_jpeg_then_clears_detection(detect
     {TOPIC: {**CAMERA, "schema": "other.camera/1"}},
     {TOPIC: {**CAMERA, "topic": "/another/color"}},
     {TOPIC: {**CAMERA, "format": "image/depth-zlib"}},
-    {TOPIC: {k: v for k, v in CAMERA.items() if k != "id"}},
-    {TOPIC: {**CAMERA, "id": ""}},
-    {TOPIC: {**CAMERA, "id": "   "}},
-    {TOPIC: {**CAMERA, "id": 17}},
     {TOPIC: {**CAMERA, "K": None}},
     {TOPIC: {**CAMERA, "K": []}},
     {TOPIC: {**CAMERA, "distortion_model": "unknown"}},
 ])
-def test_start_requires_intrinsics_from_the_wired_camera(camera_info):
+def test_start_estimates_missing_or_invalid_wired_intrinsics(detector, camera_info):
     executor = _FakeExecutor()
-    # A previously saved manual calibration must not mask a broken camera declaration.
+    # A legacy manual calibration must not replace the wired camera's geometry.
     plugin = ArucoPlugin({"calibration": CAMERA}, executor)
     try:
         plugin.dispatch("aruco", {"action": "config", "instance_id": "a", "calibration": CAMERA})
-        with pytest.raises(ValueError) as error:
-            plugin.dispatch("aruco", {"action": "start", "instance_id": "a",
-                                      "input_topic": TOPIC, "camera_info": camera_info})
-        assert TOPIC in str(error.value) and "相机卡片开发者" in str(error.value)
-        assert not executor.nodes
+        result = plugin.dispatch("aruco", {"action": "start", "instance_id": "a",
+                                           "input_topic": TOPIC, "camera_info": camera_info})
+        assert result["state"] == "running" and result["pose_status"] == "estimated"
+        assert "精度有限" in result["warning"]
+        [node] = executor.nodes
+        assert node.worker.is_alive()
     finally:
         plugin.shutdown()
 
 
-def test_failed_rewire_preserves_the_original_calibrated_camera(detector):
+def test_rewire_to_uncalibrated_camera_does_not_reuse_previous_intrinsics(detector):
     executor = _FakeExecutor()
     plugin = ArucoPlugin({}, executor)
     args = {"action": "start", "instance_id": "a", "input_topic": TOPIC, "camera_info": [CAMERA]}
     try:
-        info = plugin.dispatch("aruco", args)
+        plugin.dispatch("aruco", args)
         [original] = executor.nodes
-        with pytest.raises(ValueError, match="相机卡片开发者"):
-            plugin.dispatch("aruco", {**args, "input_topic": "/different/camera", "camera_info": {}})
-        assert plugin.dispatch("aruco", {"action": "info", "instance_id": "a"}) == info
-        assert executor.nodes == [original] and original.worker.is_alive()
+        result = plugin.dispatch("aruco", {**args, "input_topic": "/different/camera", "camera_info": {}})
+        assert result["state"] == "running" and result["pose_status"] == "estimated"
+        [replacement] = executor.nodes
+        assert original.destroyed and not original.worker.is_alive()
+        assert replacement.camera_model.calibration is None and replacement.camera_id == ""
+        assert replacement.input_topic == "/different/camera"
     finally:
         plugin.shutdown()
 
@@ -315,12 +315,12 @@ def test_saved_override_cannot_replace_camera_geometry(detector, camera_info):
         assert info["pose_status"] == "calibrated"
         [node] = executor.nodes
         assert node.camera_id == CAMERA["id"]
-        np.testing.assert_array_equal(node.calibration.matrix, np.array(K).reshape(3, 3))
+        np.testing.assert_array_equal(node.camera_model.calibration.matrix, np.array(K).reshape(3, 3))
     finally:
         plugin.shutdown()
 
 
-def test_overlay_is_per_instance_and_invalid_restart_stops_only_that_instance(detector):
+def test_overlay_and_estimated_restart_are_per_instance(detector):
     executor = _FakeExecutor()
     plugin = ArucoPlugin({}, executor)
     start = {"action": "start", "input_topic": TOPIC, "camera_info": {TOPIC: CAMERA}}
@@ -335,10 +335,11 @@ def test_overlay_is_per_instance_and_invalid_restart_stops_only_that_instance(de
         assert a["topic_out"][1]["topic"] == "" and b["topic_out"][1]["topic"].endswith("/overlay")
         assert a["topic_out"][0]["topic"] != b["topic_out"][0]["topic"]
         first, second = executor.nodes
-        with pytest.raises(ValueError, match="相机卡片开发者"):
-            plugin.dispatch("aruco", {**start, "instance_id": "a", "camera_info": {}})
+        result = plugin.dispatch("aruco", {**start, "instance_id": "a", "camera_info": {}})
+        assert result["pose_status"] == "estimated" and result["topic_out"][1]["topic"] == ""
         assert first.destroyed and not first.worker.is_alive()
-        assert executor.nodes == [second] and second.worker.is_alive()
+        assert len(executor.nodes) == 2 and second in executor.nodes and second.worker.is_alive()
+        assert plugin.dispatch("aruco", {"action": "info", "instance_id": "b"})["pose_status"] == "calibrated"
     finally:
         plugin.shutdown()
 
@@ -524,8 +525,7 @@ def test_same_topic_restart_applies_marker_size_and_calibration_changes(detector
 
     try:
         without_calibration = {**args, "camera_info": {TOPIC: {**CAMERA, "K": []}}}
-        with pytest.raises(ValueError, match="相机卡片开发者"):
-            plugin.dispatch("aruco", without_calibration)
+        assert plugin.dispatch("aruco", without_calibration)["pose_status"] == "estimated"
         assert plugin.dispatch("aruco", args)["pose_status"] == "calibrated"
         [first] = executor.nodes
         assert depth(first, 1) == pytest.approx(0.4, abs=0.006)
@@ -545,12 +545,101 @@ def test_same_topic_restart_applies_marker_size_and_calibration_changes(detector
         assert depth(third, 3) == pytest.approx(0.4, abs=0.006)
         assert plugin.dispatch("aruco", restart)["state"] == "running"
         assert executor.nodes == [third]
-        with pytest.raises(ValueError, match="相机卡片开发者"):
-            plugin.dispatch("aruco", without_calibration)
-        assert third.destroyed and not third.worker.is_alive() and not executor.nodes
+        assert plugin.dispatch("aruco", without_calibration)["pose_status"] == "estimated"
+        assert third.destroyed and not third.worker.is_alive()
         assert plugin.dispatch("aruco", restart)["state"] == "running"
         [recovered] = executor.nodes
         assert recovered.outputs == third.outputs
         assert depth(recovered, 4) == pytest.approx(0.4, abs=0.006)
+    finally:
+        plugin.shutdown()
+
+
+@pytest.mark.parametrize(("metadata", "source", "focal"), [
+    ({}, "assumed_60deg_horizontal_fov", (320 / np.tan(np.pi / 6),) * 2),
+    ({"half_fov_rad": 0.888}, "estimated_from_fov", (320 / np.tan(0.888),) * 2),
+    ({"half_fov_v_rad": 0.4}, "estimated_from_fov", (240 / np.tan(0.4),) * 2),
+    ({"half_fov_rad": 0.8, "half_fov_v_rad": 0.4}, "estimated_from_fov",
+     (320 / np.tan(0.8), 240 / np.tan(0.4))),
+])
+def test_estimates_use_available_fov_and_actual_jpeg_dimensions(metadata, source, focal):
+    # Driver metadata can be absent or describe a stale frame size.
+    model = CameraModel.from_declaration({"width": 1, "height": 1, **metadata})
+    assert model.status == "estimated" and model.source == source
+    calibration = model.for_frame(WIDTH, HEIGHT)
+    np.testing.assert_allclose(calibration.matrix,
+                               [[focal[0], 0, 320], [0, focal[1], 240], [0, 0, 1]])
+    resized = model.for_frame(WIDTH // 2, HEIGHT // 2)
+    np.testing.assert_allclose(resized.matrix[:2], calibration.matrix[:2] / 2)
+    assert resized.distortion is None
+
+
+@pytest.mark.parametrize("angle", [None, "bad", True, -1, 0, np.pi / 2, float("nan"), float("inf")])
+def test_unusable_fov_falls_back_to_explicit_assumption(angle):
+    model = CameraModel.from_declaration({"half_fov_rad": angle, "half_fov_v_rad": angle})
+    assert model.source == "assumed_60deg_horizontal_fov"
+    assert np.isfinite(model.for_frame(WIDTH, HEIGHT).matrix).all()
+
+
+def test_valid_k_takes_priority_and_unknown_distortion_is_labeled_estimated():
+    metadata = {**CAMERA, "half_fov_rad": 0.1}
+    calibrated = CameraModel.from_declaration(metadata)
+    assert calibrated.status == "calibrated" and "warning" not in calibrated.metadata()
+    estimated = CameraModel.from_declaration({**metadata, "distortion_model": "fisheye", "D": [0.1] * 4})
+    assert estimated.source == "estimated_from_K" and estimated.status == "estimated"
+    np.testing.assert_array_equal(estimated.for_frame(WIDTH, HEIGHT).matrix, np.array(K).reshape(3, 3))
+    assert estimated.for_frame(WIDTH, HEIGHT).distortion is None
+    assert not calibrated.matches(estimated)
+
+
+@pytest.mark.parametrize("publish_overlay", [True, False])
+@pytest.mark.parametrize("metadata_kind", ["absent", "fov", "unknown_distortion"])
+def test_estimated_pose_json_and_overlay_from_real_jpeg(detector, monkeypatch, publish_overlay, metadata_kind):
+    declaration = {**CAMERA, "K": None, "half_fov_rad": float(np.arctan(WIDTH / (2 * K[0])))}
+    if metadata_kind == "unknown_distortion":
+        declaration = {**CAMERA, "distortion_model": "unknown"}
+    executor = _FakeExecutor()
+    plugin = ArucoPlugin({"publish_overlay": publish_overlay}, executor)
+    args = {"action": "start", "instance_id": "any-robot", "input_topic": TOPIC}
+    if metadata_kind != "absent":
+        args["camera_info"] = [declaration]
+    image = render_marker(np.array([np.pi, 0, 0]), np.array([0.0, 0.0, 0.4]))
+    text_draws = []
+    put_text = cv2.putText
+
+    def capture_text(image, text, *args):
+        text_draws.append(text)
+        return put_text(image, text, *args)
+
+    monkeypatch.setattr(cv2, "putText", capture_text)
+    try:
+        started = plugin.dispatch("aruco", args)
+        assert started["state"] == "running" and started["pose_status"] == "estimated"
+        [node] = executor.nodes
+        assert plugin.dispatch("aruco", args) == started
+        assert executor.nodes == [node]  # Estimated starts are idempotent too.
+        node._process(_frame(image, 1))
+        result = json.loads(node.publishers[0].messages[-1])
+        assert result["pose_status"] == "estimated" and "精度有限" in result["warning"]
+        assert result["intrinsics_source"] == started["intrinsics_source"]
+        [marker] = result["markers"]
+        assert marker["id"] == 23 and len(marker["rotation_rvec_rad"]) == 3
+        # Unknown optics deliberately scale depth by the assumed focal length.
+        fx = WIDTH / (2 * np.tan(np.pi / 6)) if metadata_kind == "absent" else K[0]
+        assert marker["translation_m"][2] == pytest.approx(0.4 * fx / K[0], abs=0.006)
+        assert ("APPROXIMATE POSE - limited accuracy" in text_draws) == publish_overlay
+        if publish_overlay:
+            overlay = node.publishers[1].raw_messages[-1]
+            assert overlay.header.stamp.sec == 1
+            assert cv2.imdecode(np.frombuffer(overlay.data, np.uint8), cv2.IMREAD_COLOR) is not None
+        node._process(_frame(np.full((HEIGHT, WIDTH, 3), 255, np.uint8), 2))
+        blank = json.loads(node.publishers[0].messages[-1])
+        assert blank["markers"] == [] and blank["pose_status"] == "estimated"
+        assert "warning" in blank and "error" not in blank
+        if metadata_kind != "unknown_distortion":
+            node._process(_frame(cv2.resize(image, (WIDTH // 2, HEIGHT // 2)), 3))
+            resized = json.loads(node.publishers[0].messages[-1])
+            assert "error" not in resized and resized["markers"][0]["id"] == 23
+            assert resized["markers"][0]["translation_m"][2] == pytest.approx(marker["translation_m"][2], abs=0.012)
     finally:
         plugin.shutdown()

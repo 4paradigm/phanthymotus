@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -50,6 +51,71 @@ class Calibration:
                 or (model == "rational_polynomial" and distortion.size == 8)):
             return cls(width, height, matrix, distortion)
         raise ValueError("Calibration needs a pinhole, plumb_bob, or rational_polynomial model with matching D.")
+
+
+@dataclass(frozen=True)
+class CameraModel:
+    """Use camera metadata when available; keep approximations local to ArUco."""
+
+    calibration: Calibration | None
+    source: str
+    half_fov_h: float | None = None
+    half_fov_v: float | None = None
+
+    @property
+    def status(self):
+        return "calibrated" if self.source == "camera_info" else "estimated"
+
+    def metadata(self):
+        result = {"pose_status": self.status, "intrinsics_source": self.source}
+        if self.status == "estimated":
+            result["warning"] = (
+                "相机参数不完整，当前为近似位姿，精度有限。 "
+                "Approximate pose: camera intrinsics or distortion are estimated; metric accuracy is limited.")
+        return result
+
+    def matches(self, other):
+        return (self.source == other.source and self.half_fov_h == other.half_fov_h
+                and self.half_fov_v == other.half_fov_v
+                and (self.calibration.matches(other.calibration) if self.calibration is not None
+                     else other.calibration is None))
+
+    @classmethod
+    def from_declaration(cls, declaration):
+        try:
+            return cls(Calibration.from_declaration(declaration), "camera_info")
+        except ValueError:
+            pass
+        # An otherwise valid K remains useful when the distortion model is
+        # missing or unsupported, but zero distortion is explicitly an estimate.
+        try:
+            calibration = Calibration.from_declaration({**declaration, "distortion_model": "pinhole", "D": []})
+            return cls(calibration, "estimated_from_K")
+        except ValueError:
+            pass
+
+        def angle(key):
+            value = declaration.get(key)
+            return value if (type(value) in (int, float) and math.isfinite(value)
+                             and 0 < value < math.pi / 2) else None
+
+        horizontal, vertical = angle("half_fov_rad"), angle("half_fov_v_rad")
+        if horizontal is not None or vertical is not None:
+            return cls(None, "estimated_from_fov", horizontal, vertical)
+        # This is an explicit assumption, not a measured camera declaration.
+        return cls(None, "assumed_60deg_horizontal_fov", math.radians(30))
+
+    def for_frame(self, width, height):
+        if self.calibration is not None:
+            if (width, height) != (self.calibration.width, self.calibration.height):
+                raise ValueError("Camera JPEG dimensions differ from camera calibration.")
+            return self.calibration
+        fx = width / (2 * math.tan(self.half_fov_h)) if self.half_fov_h is not None else None
+        fy = height / (2 * math.tan(self.half_fov_v)) if self.half_fov_v is not None else None
+        # One known FOV assumes square pixels; two preserve independent axes.
+        matrix = np.array([[fx if fx is not None else fy, 0, width / 2],
+                           [0, fy if fy is not None else fx, height / 2], [0, 0, 1]], dtype=np.float64)
+        return Calibration(width, height, matrix, None)
 
 
 class MarkerDetector:

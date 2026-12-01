@@ -1,4 +1,4 @@
-"""Locate ArUco markers in a calibrated camera stream with an optional overlay."""
+"""Locate ArUco markers using camera metadata or explicitly estimated intrinsics."""
 
 import hashlib
 import itertools
@@ -15,7 +15,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 
-from plugins.aruco_runtime import Calibration, DEFAULT_DICTIONARY, DICTIONARIES, MarkerDetector
+from plugins.aruco_runtime import CameraModel, DEFAULT_DICTIONARY, DICTIONARIES, MarkerDetector
 from plugins.camera_info import SCHEMA, for_topic
 from utils.latest_frame import LatestFrame
 from utils.log_sampling import SampledLogGate, escape_log_text
@@ -52,7 +52,9 @@ TOOLS = [{
     "multiInstance": True,
     "description": "Locate multiple ArUco markers relative to the wired camera. The default black side is 10 cm "
                    "(0.10 m). If yours differs, set Marker side (m) to the measured value. "
-                   "同帧定位同一词典内的多个标记。默认黑框外边长为 10 cm（0.10 m），实际不同时请在配置中填写实测边长（米）。",
+                   "Camera intrinsics are automatic; incomplete metadata produces explicitly estimated poses. "
+                   "同帧定位同一词典内的多个标记。默认黑框外边长为 10 cm（0.10 m），实际不同时请在配置中填写实测边长（米）。"
+                   "自动使用相机参数；参数不完整时输出精度有限的近似位姿，无需手填内参。",
     "inputSchema": {
         "type": "object",
         "properties": {"action": {"type": "string", "enum": ["start", "stop", "info", "config"]},
@@ -61,7 +63,8 @@ TOOLS = [{
         # Core injects camera_info independently of the canvas's editable fields.
         "x-action-params": {
             "start": {"params": ["input_topic"],
-                      "description": "Requires the wired camera's calibrated motus.camera/1 declaration. "
+                      "description": "Automatically uses the wired camera's motus.camera/1 metadata when available. "
+                                     "Missing intrinsics are estimated and poses are marked approximate. "
                                      "Direct callers can supply camera_info keyed by topic or as a list."},
             "stop": {"params": []}, "info": {"params": []}, "config": {"params": []},
         },
@@ -101,27 +104,21 @@ def _validate_options(options):
         raise ValueError("publish_overlay must be a boolean.")
 
 
-def _wired_calibration(camera_info, topic):
+def _wired_camera_model(camera_info, topic):
     declarations = camera_info if isinstance(camera_info, (dict, list, tuple)) else None
     declaration = for_topic(declarations, topic)
-    message = ("左侧相机卡片未提供可用内参，请反馈给相机卡片开发者修复。 "
-               f"Report missing or invalid intrinsics for {topic} to the connected camera card's developer.")
     if (declaration.get("schema") != SCHEMA or declaration.get("topic") != topic
-            or declaration.get("format") not in (None, "", "image/jpeg") or declaration.get("K") is None):
-        raise ValueError(message)
+            or declaration.get("format") not in (None, "", "image/jpeg")):
+        declaration = {}
     camera_id = declaration.get("id")
     if not isinstance(camera_id, str) or not camera_id.strip():
-        raise ValueError(f"{message} Missing camera ID.")
-    try:
-        calibration = Calibration.from_declaration(declaration)
-    except ValueError as exc:
-        raise ValueError(f"{message} {exc}") from exc
-    return calibration, camera_id
+        camera_id = ""
+    return CameraModel.from_declaration(declaration), camera_id
 
 
 class _ArucoNode(Node):
-    def __init__(self, topic, key, options, calibration, detector, camera_id):
-        self.calibration = calibration
+    def __init__(self, topic, key, options, camera_model, detector, camera_id):
+        self.camera_model = camera_model
         suffix = _instance_suffix(key)
         # A retiring incarnation may still own its ROS name during a concurrent start.
         super().__init__(f"aruco_{suffix}_{next(_NODE_SEQUENCE)}")
@@ -181,7 +178,7 @@ class _ArucoNode(Node):
     def _frame_result(self, frame):
         stamp = frame.header.stamp
         return {"camera_id": self.camera_id, "frame_id": frame.header.frame_id,
-                "stamp": {"sec": stamp.sec, "nanosec": stamp.nanosec}, "pose_status": "calibrated",
+                "stamp": {"sec": stamp.sec, "nanosec": stamp.nanosec}, **self.camera_model.metadata(),
                 "coordinate_frame": "camera_optical", "dictionary": self.options["dictionary"],
                 "marker_size_m": self.options["marker_size_m"], "markers": []}
 
@@ -217,15 +214,17 @@ class _ArucoNode(Node):
                 raise ValueError("Could not decode camera JPEG header.") from exc
             if width * height > MAX_FRAME_PIXELS:
                 raise ValueError("Camera JPEG exceeds the decoded pixel limit.")
-            if (width, height) != (self.calibration.width, self.calibration.height):
-                raise ValueError("Camera JPEG dimensions differ from camera calibration.")
+            calibration = self.camera_model.for_frame(width, height)
             image = cv.imdecode(np.frombuffer(frame.data, dtype=np.uint8), cv.IMREAD_COLOR | cv.IMREAD_IGNORE_ORIENTATION)
             if image is None:
                 raise ValueError("Could not decode camera JPEG.")
-            result["markers"] = self.detector.estimate(image, self.calibration, self.options["marker_size_m"])
+            result["markers"] = self.detector.estimate(image, calibration, self.options["marker_size_m"])
         except (ValueError, cv.error) as exc:
             result["error"] = str(exc)
         if image is not None and self._overlay is not None:
+            if self.camera_model.status == "estimated":
+                cv.putText(image, "APPROXIMATE POSE - limited accuracy", (8, 22),
+                           cv.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
             ok, encoded = cv.imencode(".jpg", image)
             if not ok:
                 raise RuntimeError("Could not encode the ArUco overlay JPEG.")
@@ -283,7 +282,7 @@ class ArucoPlugin:
     @staticmethod
     def _node_info(node):
         info = {"state": "running", "topic_in": [{"topic": node.input_topic, "format": "image/jpeg"}],
-                "topic_out": node.outputs, "last_frame_error": node.last_error, "pose_status": "calibrated",
+                "topic_out": node.outputs, "last_frame_error": node.last_error, **node.camera_model.metadata(),
                 "publish_overlay": node.options["publish_overlay"]}
         if not node.worker.is_alive():
             info.update(state="error", error="ArUco frame worker stopped. Restart the card.")
@@ -332,7 +331,6 @@ class ArucoPlugin:
         if not _is_camera_topic(topic):
             return {"state": "error", "error": "Connect a camera or provide an absolute camera JPEG topic."}
         key = instance or topic
-        calibration_error = None
         with self._lock:
             if self._closed or self._executor is None:
                 return {"state": "error", "error": "ArUco ROS executor is unavailable."}
@@ -342,30 +340,17 @@ class ArucoPlugin:
                 _validate_options(options)
             except (ValueError, OverflowError) as exc:
                 return {"state": "error", "error": str(exc)}
-            try:
-                calibration, camera_id = _wired_calibration(camera_info, topic)
-            except ValueError as exc:
-                # A failed rewire to another topic cannot invalidate the still-calibrated source.
-                if previous is not None and previous.input_topic != topic:
-                    raise
-                # For the active topic, stop emitting measurements as soon as it loses its calibration.
-                calibration_error = exc
-                self._pending_starts.pop(key, None)
-            else:
-                if (previous is not None and previous.input_topic == topic and previous.worker.is_alive()
-                        and previous.camera_id == camera_id and previous.calibration.matches(calibration)
-                        and previous.options == options):
-                    return self._node_info(previous)
-                ticket = object()
-                self._pending_starts[key] = ticket
+            camera_model, camera_id = _wired_camera_model(camera_info, topic)
+            if (previous is not None and previous.input_topic == topic and previous.worker.is_alive()
+                    and previous.camera_id == camera_id and previous.camera_model.matches(camera_model)
+                    and previous.options == options):
+                return self._node_info(previous)
+            ticket = object()
+            self._pending_starts[key] = ticket
             self._nodes.pop(key, None)
             if previous is not None:
                 previous.request_stop()
 
-        if calibration_error is not None:
-            if previous is not None:
-                self._dispose(previous)
-            raise calibration_error
         node = None
         registered = False
         try:
@@ -375,7 +360,7 @@ class ArucoPlugin:
             with self._lock:
                 if self._pending_starts.get(key) is not ticket:
                     return {"state": "idle"}
-                node = _ArucoNode(topic, key, options, calibration, detector, camera_id)
+                node = _ArucoNode(topic, key, options, camera_model, detector, camera_id)
                 if self._executor.add_node(node) is False:
                     raise RuntimeError("Could not register the ArUco node in the ROS executor.")
                 self._nodes[key] = node
