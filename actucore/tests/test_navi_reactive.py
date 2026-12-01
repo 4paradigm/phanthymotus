@@ -248,3 +248,19 @@ def test_depth_gap_does_not_replace_or_renew_a_moving_packet(monkeypatch):
     stop = card.next_command()
     assert stop["values"][0] == 0.
     assert stop["seq"] == moving["seq"] + 1
+
+
+def test_depth_transport_and_receipt_age_have_separate_deadlines(monkeypatch):
+    from plugins.navi import plugin
+
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    image = np.full((60, 80), 3.)
+    card._set_depth_map(image, source_ms=999000)
+    clock[0] = 1000.3
+    assert card.observation()[1]["source_ms"] == 999000
+
+    card._set_depth_map(image, source_ms=999050)
+    assert card.observation()[1] is None

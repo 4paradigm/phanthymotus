@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 DEFAULT_TOPIC = "/actucore/navi/cmd"
 CONTROL_MODE = "twist"
 ACTION_DIM = 6
-REACTIVE_DEPTH_MAX_AGE_MS = 1200
+REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
@@ -1520,7 +1520,9 @@ class NaviPlugin:
                      if fresh_depth else None)
             if depth is not None and self._config.reactive_experiment:
                 stamp = self._depth_source_ms or self._depth_ms
-                if now - stamp > REACTIVE_DEPTH_MAX_AGE_MS:
+                # Receipt freshness is checked above. Check transport age
+                # when the frame arrived, so timely frames keep that window.
+                if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
                     depth = None
                 else:
                     depth["received_ms"] = self._depth_ms
