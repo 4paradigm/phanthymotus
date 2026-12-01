@@ -5,14 +5,9 @@ was never added to a RENDERERS array fails silently and looks exactly like the
 feature not being written: the topic falls through to ActivityRenderer or the KV
 panel and shows a `values` array as one long line of numbers.
 
-Three views each keep their own array — detail-panel, dashboard,
-monitor-dashboard — and the one that gets forgotten is the one nobody had open
-while testing. This is a text check rather than a real DOM test because a text
-check is what catches that.
-
-The ordering assertion matters as much as the membership one: `RENDERERS.find`
-takes the first match, and TextRenderer answers to a broad enough hint that a
-ControlRenderer placed after it would never be reached.
+Views may keep a local renderer list or import the shared registry. Check the
+actual source of the list and require shared consumers to use RENDERERS.find.
+Membership and ordering before catch-all renderers remain mandatory.
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_renderer_registered.py
 """
@@ -31,10 +26,22 @@ def _renderers_array(source: str) -> list:
     return [name.strip() for name in match.group(1).split(',') if name.strip()]
 
 
+def _effective_source(view: str) -> str:
+    source = (WEB / view).read_text()
+    if "import { RENDERERS }" in source:
+        # Require the production consumer to select from the shared registry.
+        assert "from './renderers/registry.js'" in source
+        assert 'RENDERERS.find(' in source
+        registry = (WEB / 'renderers' / 'registry.js').read_text()
+        assert "from './control.js'" in registry
+        return registry.replace("'./control.js'", "'./renderers/control.js'").replace('export const RENDERERS', 'const RENDERERS')
+    return source
+
+
 class ControlRendererRegistration(unittest.TestCase):
     def test_every_view_imports_and_lists_it(self):
         for view in VIEWS:
-            source = (WEB / view).read_text()
+            source = _effective_source(view)
             with self.subTest(view=view):
                 self.assertIn('renderers/control.js', source,
                               f'{view} does not import ControlRenderer')
@@ -45,7 +52,7 @@ class ControlRendererRegistration(unittest.TestCase):
     def test_it_is_tried_before_the_catch_all_renderers(self):
         """`find` takes the first match; a broad renderer ahead of it wins."""
         for view in VIEWS:
-            names = _renderers_array((WEB / view).read_text())
+            names = _renderers_array(_effective_source(view))
             with self.subTest(view=view):
                 index = names.index('ControlRenderer')
                 for catch_all in ('TextRenderer', 'ActivityRenderer'):
