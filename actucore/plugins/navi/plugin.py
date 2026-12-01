@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -121,6 +122,7 @@ class NaviPlugin:
 
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
+        self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT") == "1"
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
@@ -465,6 +467,13 @@ class NaviPlugin:
             self._descriptor = descriptor
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
+            if self._config.reactive_experiment:
+                watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
+                if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
+                    self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+                length = (descriptor.get("footprint") or {}).get("half_length")
+                if type(length) in (int, float) and math.isfinite(length) and length > 0.:
+                    self._config.reactive_rear_m = 2. * length
             self._seq = 0
             self._published = 0
             self._paused = False
@@ -1467,6 +1476,8 @@ class NaviPlugin:
             fresh_depth = now - self._depth_ms <= max_age
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                      if fresh_depth else None)
+            if depth is not None and self._config.reactive_experiment:
+                depth["received_ms"] = self._depth_ms
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= self._odom_max_age_ms else None)
@@ -1502,6 +1513,11 @@ class NaviPlugin:
                                            self._deadband_for(decision.values))
 
         obs_ms = self._objects_ms or int(now * 1000)
+        if self._config.reactive_experiment:
+            # Deadband compensation must not raise a braking-limited speed.
+            if values[0] > decision.values[0]:
+                values = [0.] * ACTION_DIM
+            obs_ms = min(obs_ms, depth.get("received_ms", obs_ms)) if any(values) and depth else int(now * 1000)
         return self._command_message(values, now, obs_ms)
 
     def _command_message(self, values, now, obs_ms):

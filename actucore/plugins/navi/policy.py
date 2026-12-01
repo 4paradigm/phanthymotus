@@ -67,6 +67,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from . import depth as depth_mod, reactive
 from .camera import half_fov as _resolve_half_fov
 from .track import Tracker
 
@@ -118,6 +119,9 @@ class Config:
     stop_tolerance_m: float = 0.05
     slow_distance_m: float = 1.5
     obstacle_stop_m: float = 0.6
+    reactive_experiment: bool = False
+    reactive_hold_s: float = .8
+    reactive_rear_m: float | None = None
     # Lateral offset that still allows full speed. **Not a gate** — past it the
     # speed is scaled down, reaching zero at align_full_stop. See
     # `_alignment_scale`.
@@ -429,6 +433,7 @@ class State:
     last_clearance: float = None
     last_coverage: float = 1.0
     tracker: Tracker = field(default_factory=Tracker)
+    reactive: reactive.Avoidance = field(default_factory=reactive.Avoidance)
     # What we last asked the chassis to do. Stands in for odometry when none is
     # wired: with a deadband the robot either does roughly the commanded speed
     # or nothing at all, so the command is a serviceable proxy — much better
@@ -949,6 +954,47 @@ def _ego_twist(odom, state: State):
     return tuple(out), measured
 
 
+def _reactive_decision(depth, config, state, track, ego, dt):
+    stop = _twist(0., 0., 0.)
+    depth_map = (depth or {}).get("map")
+    if depth_map is None:
+        return Decision(stop, BLIND, "反应式避障：等待有效深度")
+    state.last_clearance, state.last_coverage = _clearance(depth, config)
+    if state.last_coverage < config.coverage_min:
+        return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
+
+    available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
+    live = available and track.observed
+    if not available and (state.reactive.remaining <= 0. or state.reactive.target_room <= 0.):
+        return Decision(stop, BLIND, "反应式避障：等待目标")
+    inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
+    distance = track.range_m if available else state.reactive.target_room + inner
+    angle = -track.bearing_rad if available else 0.
+    bearing = _clamp(-angle / max(1e-6, config.half_fov_rad), 1.)
+    if live and inner <= distance <= config.arrival_distance_m and abs(bearing) <= config.arrive_align_tol:
+        state.arrived = True
+        return Decision(stop, ARRIVED, "目标距离和朝向已达标", distance_m=distance, bearing=bearing)
+
+    room = max(0., distance - inner)
+    state.reactive.target_room = (room if live else
+                                  max(0., min(room, state.reactive.target_room - max(0., ego[0]) * dt)))
+    room = state.reactive.target_room
+    gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
+    yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
+    vx, wz = reactive.command(
+        depth_mod.obstacle_columns(depth_map, config.half_fov_rad),
+        angle, room, state.reactive, front=0., rear=config.reactive_rear_m or 2. * config.half_width_m,
+        half_width=config.half_width_m, margin=config.clearance_margin_m,
+        speed=min(config.vx_max, gain * room), yaw_limit=config.wz_max,
+        braking=.45, hold=config.reactive_hold_s, forward_floor=config.floor_vx,
+        yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
+        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
+        forward_stop=config.obstacle_stop_m,
+    )
+    status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
+    return Decision(_twist(vx, 0., wz), status, "反应式避障", distance_m=distance, bearing=bearing)
+
+
 def _decide(detections, depth, odom, config: Config, state: State,
             dt: float) -> Decision:
     """One tick.
@@ -980,6 +1026,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
     track = state.tracker.step(detections=detections, depth=depth,
                                target=state.target, config=config,
                                ego=ego, ego_measured=ego_measured, dt=dt)
+
+    if config.reactive_experiment:
+        return _reactive_decision(depth, config, state, track, ego, dt)
 
     # No usable observation is not the same as "nothing is there". Emitting
     # nothing lets the watchdog stop the robot, which is the right resting

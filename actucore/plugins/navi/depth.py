@@ -169,6 +169,26 @@ def bands_from_summary(summary: dict) -> dict:
 # ── the corridor: what the robot will actually drive through ─────────────────
 
 
+def _obstacle_rows_and_tangent(depth_m, half_fov_rad):
+    height, width = depth_m.shape
+    rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):int(height * OBSTACLE_ROW_SPAN[1])]
+    tangent = ((np.arange(width) - (width - 1) / 2.0)
+               * (2.0 * np.tan(half_fov_rad) / width))
+    return rows, tangent
+
+
+def obstacle_columns(depth_m, half_fov_rad):
+    """Return near obstacle samples in camera-forward, camera-right metres."""
+    rows, tangent = _obstacle_rows_and_tangent(depth_m, half_fov_rad)
+    valid = np.isfinite(rows) & (rows > 0.)
+    columns = valid.any(axis=0)
+    if not columns.any():
+        return np.empty((0, 2))
+    forward = np.nanpercentile(np.where(valid[:, columns], rows[:, columns], np.nan),
+                               OBSTACLE_PERCENTILE, axis=0)
+    return np.column_stack((forward, forward * tangent[columns]))
+
+
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
              reference_m: float, lateral_offset_m: float = 0.0):
     """Nearest obstacle inside a metric corridor, and how much of it was measured.
@@ -215,18 +235,8 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     not whether the way ahead is clear but whether the way the robot is about to
     move into is.
     """
-    height, width = depth_m.shape
-
-    top = int(height * OBSTACLE_ROW_SPAN[0])
-    bottom = int(height * OBSTACLE_ROW_SPAN[1])
-    rows = depth_m[top:bottom, :]
-
-    # Tangent of the horizontal angle for each column, right-positive. Derived
-    # from the half-FOV rather than from intrinsics because **nothing in this
-    # project publishes intrinsics** — see the card's degradations. It is the
-    # one number here that is a configuration rather than a measurement.
-    tangent = ((np.arange(width) - (width - 1) / 2.0)
-               * (2.0 * np.tan(half_fov_rad) / width))
+    rows, tangent = _obstacle_rows_and_tangent(depth_m, half_fov_rad)
+    width = depth_m.shape[1]
 
     lateral = tangent[None, :] * rows
     inside = np.abs(lateral - lateral_offset_m) <= half_width_m
