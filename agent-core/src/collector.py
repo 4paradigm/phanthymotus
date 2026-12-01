@@ -623,6 +623,17 @@ _CHANNEL_IMAGE_FOLLOWUP_INSTRUCTIONS = (
 )
 
 
+def format_event_text(ev: dict, *, slim: bool = False) -> str:
+    """新轮次与 steering 共用补图协议，原始事件保留给权限和路由判断。"""
+    text = ev.get('text', '')
+    if slim:
+        text = _slim_event_text(text)
+    if any(isinstance(payload.get('related_request'), dict) and payload['related_request']
+           for payload in _channel_payloads([ev])):
+        text = _CHANNEL_IMAGE_FOLLOWUP_INSTRUCTIONS + '\n' + text
+    return text
+
+
 def _format_priority_batch(events: list[dict]) -> str:
     """格式化 P>0 事件为 XML（精简 perf 字段后的文本）。"""
     parts = []
@@ -632,10 +643,7 @@ def _format_priority_batch(events: list[dict]) -> str:
         ts = prompt.format_ts(ev['ts'])
         channel = _infer_channel(ev)
         source = ev.get('source', '')
-        text = _slim_event_text(ev.get('text', ''))
-        if any(isinstance(payload.get('related_request'), dict) and payload['related_request']
-               for payload in _channel_payloads([ev])):
-            text = _CHANNEL_IMAGE_FOLLOWUP_INSTRUCTIONS + '\n' + text
+        text = format_event_text(ev, slim=True)
         parts.append(f'<event source="{source}" channel="{channel}" ts="{ts}">\n{text}\n</event>')
     return '\n'.join(parts)
 

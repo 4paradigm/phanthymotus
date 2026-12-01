@@ -645,6 +645,8 @@ class FeishuAdapter(ChannelAdapter):
                 if not all(key) or not raw['message_id']:
                     return
                 if not mentions_self:
+                    if raw.get('mentions'):
+                        return  # 明确 @ 其他对象的消息不是发给本机器人的补图。
                     request = self._image_requests.get(key)
                     if not request or not request['text'] or not _has_image(raw, content):
                         return  # 全量群消息权限下，无关消息在下载附件之前过滤。
