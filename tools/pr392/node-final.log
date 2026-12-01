@@ -1,0 +1,981 @@
+✔ 背景语音带上说话人、语种和情绪 (3.8334ms)
+✔ 背景语音没有附加字段时只有那句话 (0.3968ms)
+✔ 空的说话人字段不占一行日志的宽度 (0.1945ms)
+✔ 背景语音和前台识别结果是两种行 (0.3564ms)
+✔ 缺 payload 不抛 (0.3803ms)
+✔ 未知类型回落到截断后的 JSON (0.5506ms)
+✔ 截断是从中间切的，两头都留着 (0.4201ms)
+✔ the marker is recognised (1.9038ms)
+✔ real audio of the same length is not the marker (0.4161ms)
+✔ a normal TTS chunk is not the marker (0.2241ms)
+✔ a prefix or a longer frame carrying the same bytes is not the marker (0.1896ms)
+✔ empty and missing buffers are safe (0.6739ms)
+[audio] play start { state: 'running', sampleRate: 48000, currentTime: 0 }
+[audio] play start { state: 'running', sampleRate: 48000, currentTime: 0 }
+[audio] play start { state: 'running', sampleRate: 48000, currentTime: 0 }
+✔ a looping source starts inside the gesture and keeps the output rendering (4.4232ms)
+✔ the keep-alive stops when playback is paused (1.1949ms)
+✔ the context is resumed as well (0.7106ms)
+✔ 查询串里的 token 被收下，并从地址栏抹掉 (3.5139ms)
+✔ 抹掉走 replaceState —— 不能给这个 token 留一条历史记录 (0.4067ms)
+✔ 只删 token，同行的其它参数留着 (0.31ms)
+✔ fragment 形式也认 —— 有些扫码器会把查询串洗掉 (0.2619ms)
+✔ token 里的特殊字符按百分号编码还原 (0.2274ms)
+✔ 没有 token 时什么都不做 —— 不清掉已经存着的那个 (0.4865ms)
+✔ URL 里的 token 覆盖旧的 —— 换了机器扫码要能顶掉上一台的 (0.3447ms)
+✔ clearToken 之后确实没有了 (0.3087ms)
+✔ 依赖齐了就没有任何一条拦路的 (4.5786ms)
+✔ 缺驱动排在缺地图前面 —— 顺序就是修复顺序 (0.6518ms)
+✔ 缺什么就说是什么名字，不是说「依赖不全」 (0.2432ms)
+✔ 用例本身写坏了和缺东西是两回事，分开说 (0.4961ms)
+✔ 问不到仿真器不说成「缺地图」 (0.3433ms)
+✔ 名字里的尖括号不会变成标签 (0.2101ms)
+✔ 画布上有真设备时，说清楚是哪台的哪张卡 (0.2835ms)
+✔ 多张真卡片都点出来，不是只说第一张 (0.1788ms)
+✔ 画布上有真设备时，挑用例之前就提示 (0.2775ms)
+✔ 纯仿真的画布不挂这条提示 (0.5032ms)
+✔ 确认清单里的身份用 mcpId，不用设备名 (0.2324ms)
+✔ 开场指令和每一条插话都念出来 (0.5194ms)
+✔ 没有插话的用例只念开场那一句 (0.1316ms)
+✔ 读不到用例就给空清单，不编一句出来 (0.0641ms)
+✔ 画布在确认之后变了，说的是重新确认而不是报错 (0.0725ms)
+✔ 纯文本的拒绝理由原样说出来 (0.0576ms)
+✔ 结构化的理由不会退化成 [object Object] (0.053ms)
+✔ 一条插话只留一个触发方式 (0.2017ms)
+✔ 第 0 个动作不存在，按第 1 个算 (0.0659ms)
+✔ 插话的延时空着按 0 算，不是 NaN (0.0527ms)
+✔ 每一段静默都画出来，不只是最长的那段 (0.2327ms)
+✔ 长静默和短停顿画得不一样 (0.1291ms)
+✔ 1.5 秒以下当作连续 (0.0872ms)
+✔ 时间不详的行不参与静默计算 (0.0673ms)
+✔ 第一条事件前面不算静默 (0.049ms)
+✔ 一次 repeat 都还没跑完，也要显示它在跑 (0.1105ms)
+✔ 空闲且没有结果时才说没有跑动 (0.0602ms)
+✔ 跑完了还留在面板上，不立刻清空 (0.0639ms)
+✔ 排队中的 repeat 不算已完成 (0.0496ms)
+✔ 两侧按时间合成一条流 (0.8143ms)
+✔ 同一秒里各自原有的先后不被打乱 (0.2552ms)
+✔ 时间不详的条目不跨侧去借时刻 (0.118ms)
+✔ 时间不详的条目跟着**自己这一侧**的上一条 (0.1553ms)
+✔ 调用自带的时刻优先于所属轮次的时刻 (0.1553ms)
+✔ 不显著时不给方向 (0.5046ms)
+✔ 不显著时也不着色 (0.2358ms)
+✔ 显著变好才说更好，并且带上样本量 (0.1815ms)
+✔ 样本不够时把理由说出来，不是静默省略 (0.126ms)
+✔ 每一项都说清楚是算出来的还是判出来的 (0.276ms)
+✔ 判不了既不是通过也不是失败 (0.1123ms)
+✔ 参考流程逐步展开，偏离的那步标出来 (0.1475ms)
+✔ 一条要求都没判不了的原则，分数写「判不了」而不是 0 (0.3585ms)
+✔ 原则分按权重算，和后端一致 (0.1691ms)
+✔ 指标用人能读的名字，不是原始键名 (0.2938ms)
+✔ 带单位的指标把单位显示出来 (0.1638ms)
+✔ 老记录没有 results 时退回原来那行，不是空白 (0.1108ms)
+✔ 没算成的那一项不许写「算出来的」 (0.1004ms)
+✔ 比例型显示分数本身，不是对勾 (0.4217ms)
+✔ 判定排成表：结论、项目、来源、权重各占一列 (0.2555ms)
+✔ 刷新同一条运行，tab 停在原处 (0.2148ms)
+✔ 换一条运行看，从打分细节开始 (0.064ms)
+✔ 关掉之后重新打开也从打分细节开始 (0.0424ms)
+✔ a saved device becomes an exact constraint, not a preference (8.3413ms)
+✔ no saved device keeps the browser default (0.9929ms)
+✔ the mic constraint keeps its processing switches alongside the device (0.3329ms)
+✔ the camera card passes its device, fps and width — all three were dropped (0.3575ms)
+✔ unset camera numbers are left out so the streamer defaults apply (0.8152ms)
+✔ the config is read per instance and bypasses the HTTP cache (1.0636ms)
+✔ nothing saved reads as an empty config (0.4051ms)
+✔ a failed read is an error, never "no device chosen" (1.6652ms)
+✔ a chosen device that is gone asks for it to be re-picked (0.6195ms)
+✔ permission, absence and a busy device are told apart (0.258ms)
+[mic-stream] Failed to start: Error: 读取 remote_mic 配置失败（HTTP 401）
+    at file:///D:/phanthymotus-pr392/agent-core/web/js/browser-source.test.mjs:253:11
+    at _start (file:///D:/phanthymotus-pr392/agent-core/web/js/mic-stream.js:95:38)
+    at Module.startMicStream (file:///D:/phanthymotus-pr392/agent-core/web/js/mic-stream.js:54:15)
+    at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/browser-source.test.mjs:252:19)
+    at Test.runInAsyncScope (node:async_hooks:227:14)
+    at Test.run (node:internal/test_runner/test:1402:25)
+    at async Test.processPendingSubtests (node:internal/test_runner/test:974:7)
+[mic-stream] Failed to start: Error [OverconstrainedError]: OverconstrainedError
+    at named (file:///D:/phanthymotus-pr392/agent-core/web/js/browser-source.test.mjs:188:50)
+    at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/browser-source.test.mjs:263:32)
+    at async Test.run (node:internal/test_runner/test:1409:7)
+    at async Test.processPendingSubtests (node:internal/test_runner/test:974:7)
+[mic] capturing: Mic B (selected device)
+✔ the saved device reaches getUserMedia (8.444ms)
+[mic] capturing: Mic B (browser default)
+✔ two starts at once open one stream, not two (2.3016ms)
+✔ a stop during getUserMedia cancels the start and releases the device (2.9386ms)
+✔ a stop while the config is still being read cancels before any device opens (0.4174ms)
+✔ a config read failure does not open the default microphone (1.5896ms)
+✔ a device that is gone fails loudly instead of falling back (4.815ms)
+[mic] capturing: B (selected device)
+[mic] capturing: C (selected device)
+✔ stop, change the device, start again: the new device is used (6.0907ms)
+[mic] capturing: Mic B (browser default)
+✔ a running stream still converts 48 kHz to 16 kHz Int16 and sends it (4.285ms)
+[mic] capturing: Mic B (browser default)
+✔ a mic started without a gesture says so, and the first click unlocks it (3.5202ms)
+[mic] capturing: Mic B (browser default)
+✔ a mic started by a click is not reported as suspended (3.7367ms)
+[mic] capturing: Mic B (browser default)
+✔ stop releases the track, the audio context and the socket (4.0585ms)
+✔ the legacy toggle still stops a start that is in flight (0.6441ms)
+[camera] capturing: Cam B (selected device)
+✔ the camera card's device reaches getUserMedia, and its width sizes the frame (2.5437ms)
+✔ a camera stop during getUserMedia cancels the start and releases the device (3.1885ms)
+✔ slow A finishes despite B C D; only D starts next (7.0439ms)
+✔ error retains good frame and advances only latest pending (3.9614ms)
+✔ unmount cancels load and queued frame; saved late callbacks do nothing (2.2993ms)
+✔ obsolete connection callback cannot swap image (2.2143ms)
+✔ the default frame rate matches what the pose card expects (1.3103ms)
+✔ the frame rate is clamped to what a browser can sustain (0.252ms)
+✔ a missing or unusable frame rate falls back to the default (0.2684ms)
+✔ capture preserves the camera aspect ratio rather than forcing 4:3 (0.2169ms)
+✔ capture dimensions are even, which JPEG chroma subsampling wants (0.2335ms)
+✔ a camera that reports no dimensions yet gets the defaults (1.9487ms)
+✔ the long edge is what gets scaled, whichever it is (0.2925ms)
+✔ the achieved rate is zero while nothing is streaming (0.2543ms)
+✖ cancel leaves the shared layout untouched and does not claim the edit lock (4.2052ms)
+✖ clear saves one empty layout, removes all cards and stops browser sources (1.6102ms)
+✖ unknown or running project state refuses to clear before confirmation (1.5668ms)
+✖ another editor prevents deletion (1.5253ms)
+✖ a failed layout write keeps the cards visible and reports an uncertain result (1.233ms)
+✖ clear waits for a previous autosave before writing the empty layout (1.254ms)
+✖ a project that starts during clear preparation prevents the layout write (1.5122ms)
+✖ a write that times out but did land is reported as cleared and stops browser sources (3.1314ms)
+✖ a 403 reloads once and says the edit lock was lost, not the network (1.6719ms)
+✖ a pending autosave is flushed, not dropped, when the clear is then aborted (1.6967ms)
+✖ saves attempted during the clear are replayed once it ends (1.4496ms)
+✖ a reload during the clear wait aborts instead of wiping the new layout (1.3386ms)
+✖ the clear button is disabled while read-only or running (1.1462ms)
+✔ a reply arrives as MCP text content and is parsed (3.9378ms)
+✔ text that is not JSON becomes the message, not an exception (0.8435ms)
+✔ the current pick survives new choices only while it is still offered (1.884ms)
+✔ a failed call shows its reason under the field that was asked about (0.2619ms)
+✖ configuration update refetches every matching instance, updates ports and saves topics (5.9234ms)
+✖ older in-flight info cannot overwrite a post-config refresh (3.0204ms)
+✖ failed info refresh preserves previously verified topics and names (3.247ms)
+✖ state-only info preserves output bindings without marking static topics as verified (2.9476ms)
+✖ metadata poll cannot undo config-dependent info topics or downstream bindings (2.9535ms)
+✖ explicit empty outputs clear bindings and stay empty through metadata polling (4.6625ms)
+✖ unverified static declarations still follow the metadata poll (2.9544ms)
+✖ state-only info allows a successful retry for the same input without force (2.4475ms)
+✖ actual renderer removes ports for an explicit empty output and updates format-only geometry (3.5068ms)
+✖ explicit empty outputs survive save/reload with state-only info (3.5776ms)
+✖ explicit empty outputs survive save/reload with offline driver (2.8978ms)
+✖ format-only outputs remain authoritative when metadata forces a card rebuild (3.6134ms)
+✖ legacy empty layouts without provenance still initialize from static declarations (2.8252ms)
+✖ restored processors revalidate saved output provenance once per page (3.5093ms)
+✔ 零值在有符号量程里画不出条 (3.208ms)
+✔ 正值从零位向右 (0.3042ms)
+✔ 负值从零位向左，长度相同 (0.189ms)
+✔ 量程不含负数时零位就在左端 (0.249ms)
+✔ 没有量程时不画条，但会说明是没量程而不是零 (0.7338ms)
+✔ 真的是零时不要谎称没量程 (0.283ms)
+✔ point-cloud details hand binary frames to the point-cloud renderer, not the JSON log (6.9363ms)
+✔ the renderer is mounted with the owning device, so per-device settings apply (3.1129ms)
+✔ mapping topics get the mapping renderer, as on the monitor page (4.3522ms)
+✔ the monitor page and the detail panel share one renderer list (3.1351ms)
+✔ switching and closing point-cloud details release the old renderer and subscription (4.0358ms)
+✔ unrecognized sensor formats still use the activity renderer (4.5442ms)
+✔ a field holding a JSON string is decoded into the value it encodes (3.6806ms)
+✔ escaped non-ASCII comes back as the characters it stands for (0.3043ms)
+✔ values that merely look convertible are left alone (0.2178ms)
+✔ structural depth does not consume the unwrapping budget (0.207ms)
+✔ a chain of strings encoding strings still terminates (0.3253ms)
+✔ malformed JSON stays as the text that was actually published (0.1457ms)
+✔ arrays and nested objects are walked too (0.2072ms)
+✔ plainValue renders decoded data without quotes or escapes (0.3662ms)
+✔ escapeHtml neutralises publisher-controlled markup (0.5404ms)
+✔ same-topic replacement disposes old resources before building its successor (6.1521ms)
+✔ no timer before first valid frame; nonframes and bad images ignored (3.7623ms)
+✔ cards expire independently; valid recovery only resets its own notice (1.4873ms)
+✔ old socket cannot update replacement card (1.2973ms)
+✔ in-flight decode cannot update a removed card (1.3897ms)
+✔ renderer rebuild invalidates in-flight decode (1.606ms)
+✔ the renderer claims sensor/pose2d and nothing else (1.5912ms)
+✔ the bone table is the 19 COCO edges and references real joints (0.4057ms)
+✔ a pose payload is normalised into persons with keypoint objects (1.9612ms)
+✔ an empty frame is a frame, not a parse failure (0.3931ms)
+✔ a message that is not a pose payload is refused (0.334ms)
+✔ a compact payload without visibilities counts as fully visible (0.3132ms)
+✔ a payload carrying its own skeleton overrides the built-in table (0.3409ms)
+✔ an absent skeleton falls back to the built-in table (0.2128ms)
+✔ a frame with no image_size falls back to the extent of its contents (1.6767ms)
+✔ a frame with neither a size nor any content has no size to invent (0.4489ms)
+✔ the source frame is letterboxed, not stretched (0.3871ms)
+✔ a centre pixel maps to the centre of the canvas (0.1669ms)
+✔ an unusable size or canvas yields no transform rather than NaN (0.1776ms)
+✔ only bones with both ends visible are drawn (0.7427ms)
+✔ invisible joints are skipped rather than drawn at the origin (0.423ms)
+✔ raising the threshold drops joints the model was unsure about (0.2416ms)
+✔ a bone index outside the keypoint list is skipped, not fatal (0.1532ms)
+✔ non-finite coordinates are skipped (0.2926ms)
+✔ two tracks get two colours and keep them (0.1327ms)
+✔ a person on the ground is drawn in the alert colour whatever their id (0.1113ms)
+✔ an id that is not a number still picks a colour (0.1045ms)
+✔ the label shows both channels when both are there (0.1414ms)
+✔ an activity with no posture is still shown (0.0558ms)
+✔ with no activity the posture is drawn, with its confidence (0.0635ms)
+✔ a person with neither is labelled unknown rather than blank (0.0426ms)
+✔ selecting QQ starts QR, polls and distinguishes saved from ready (8.7952ms)
+✔ cancel during start cancels the late session (2.5664ms)
+✔ refresh and opening Channels do not open the scanner (6.243ms)
+✔ 四个占位符都被替换 (2.1814ms)
+✔ {origin} 拼的是网卡地址，不是 location.origin (0.434ms)
+✔ 一条模板里多个占位符各自替换 (0.3095ms)
+✔ 不认识的占位符原样留着 —— 吞掉它只会让驱动作者以为自己写对了 (0.262ms)
+✔ 没有占位符的固定外链原样返回 (0.4054ms)
+✔ 端口为空时 {origin} 不留下一个光杆冒号 (0.4841ms)
+✔ 地址还没拿到时不产出半截 URL (0.3842ms)
+✔ 空模板不炸 (0.2531ms)
+✔ referencesHost 只对用到本机地址的模板为真 (0.5121ms)
+✔ requestsToken 认出 {token}，大小写都算 (0.6658ms)
+✔ token 不在可替换的占位符里 —— 就算绕过拒绝也拼不出真值 (0.4354ms)
+✔ qrOptions 读出声明的选项 (1.7809ms)
+✔ 写坏的选项被丢掉，而不是让整个弹窗白屏 (0.1591ms)
+✔ 没声明或声明成非数组时返回空数组 (0.2556ms)
+✔ 缺 label 的选项有个兜底名字，不是 undefined (0.3484ms)
+✔ isDisplayOnly 只认 format: qr (0.5441ms)
+✔ 只声明二维码的工具不算「待配置」—— 否则永久挂着警告三角 (0.3142ms)
+✔ 二维码旁边还有真输入项时，仍然算待配置 (0.3807ms)
+✔ 只有 instance 字段时侧栏这一层不算待配置 (0.2269ms)
+✔ 真实的接入链接都能解回原文，且纠错码自洽 (29.0208ms)
+✔ 每个版本都能解回原文 —— 覆盖 v10 的长度指示符变宽与 v7 的版本信息块 (140.6519ms)
+✔ UTF-8 原样进出 (1.0777ms)
+✔ 尺寸与版本选择 (18.3263ms)
+✔ 功能图案在该在的位置 (1.3452ms)
+✔ 内容超出容量时抛出，而不是悄悄截断 (0.8025ms)
+✔ qrSvg 画出能用的 SVG，静区留够 4 格 (1.3807ms)
+✔ the Canvas opens live and cached joint streams with their own driver model (14.6579ms)
+✔ a missing model is reported and a response after unmount is discarded (3.0814ms)
+✔ successive lift readings replace the upper-body offset without moving its base (2.0248ms)
+✔ base primitives render the box edges and a vertical rail at their URDF origins (1.9623ms)
+✔ only shared-scope keys are shown as context (4.8935ms)
+✔ a saved shared value wins over the schema default (0.3938ms)
+✔ unset and empty-string are distinguishable (0.2265ms)
+✔ a tool with no shared fields renders no context box (0.5298ms)
+✔ a key with no explicit scope counts as shared, matching the schema default (0.3438ms)
+✔ false and 0 are rendered, not treated as unset (0.2979ms)
+✔ each saved row receives only the keys it owns (0.5009ms)
+✔ a tool with no shared fields never writes the tool-level row (0.326ms)
+✔ an unknown key defaults to the instance row rather than the shared one (0.3446ms)
+✔ the sidebar steps aside once the tool has a card (0.48ms)
+✔ with no card the sidebar is still the only way in (0.258ms)
+✔ a tool with only instance fields never offers sidebar config (0.191ms)
+✔ a shared-only tool keeps its sidebar config even with a card (0.2646ms)
+✔ a tool with both scopes still hands over once it has a card (0.1256ms)
+✔ the monitor dashboard hands the panel topic to the renderer (1.1446ms)
+✔ the skeleton renderer passes the topic on to the model loader (0.3265ms)
+✔ the model request carries the panel topic (3.8511ms)
+✔ without a topic the model request keeps the old empty arguments (1.3187ms)
+✔ startup rows retain the corresponding canvas card identity (7.9509ms)
+✖ same-tool rows derive distinct names from output topics without device configuration (2.216ms)
+✖ topic-based naming works for other tools and skips shared outputs (1.339ms)
+✖ missing or indistinguishable output names fall back to card IDs (1.1494ms)
+✖ topic-derived names cannot collide with another instance ID (1.0863ms)
+✖ topic names are text rather than HTML (0.9829ms)
+✖ single-instance cards keep the existing tool name (0.934ms)
+✔ two instances of one tool update their own modal rows (1.5998ms)
+✔ one ready instance cannot clear another instance still loading (3.5539ms)
+✔ error belongs to its instance rather than the last same-tool row (1.2563ms)
+✔ cancelled belongs to its instance rather than the last same-tool row (1.0725ms)
+✖ an open modal follows live topic swaps without resetting instance status (1.313ms)
+✖ multi-output instance prefixes are generic and do not require camera channel names (1.1481ms)
+✖ a shared multi-output prefix is insufficient to distinguish instances (1.0504ms)
+✔ sensor/tactile accepts valid zeros and rejects stale or malformed readings (1.8066ms)
+✔ tactile panel draws data and marks a missing finger instead of inventing zero (2.5057ms)
+✔ 刚开始时说的是进度，不是完成 (4.2408ms)
+✔ 逐项标掉后进度前进 (0.3284ms)
+✔ 全停完：说已收尾，并且可以自己消失 (0.3114ms)
+✔ 有失败：说的是「几台未停止」而不是完成率，而且不自动消失 (0.2604ms)
+✔ done 时还没回话的项按失败算 (0.3905ms)
+✔ 没有 card_id 时退回 tool+mcp_id 配对 (0.2855ms)
+✔ 不认识的项被忽略，不会凭空多出一行 (0.166ms)
+✔ 失败项排最前，并且只有它带重试按钮 (0.7193ms)
+✔ 工具名里的尖括号被转义 —— 它来自网络 (0.3278ms)
+✔ 空卡片列表不炸 (0.2974ms)
+✔ a chain resolves end to end, so both panels exist (2.5233ms)
+✔ the source card is left alone — its topic is static, not derived (1.4462ms)
+✔ an empty persisted fromTopic does not stop the downstream card (0.3659ms)
+✔ a static card already carrying a topic is not re-asked (0.2685ms)
+✔ a connected derived card is re-asked even when it has a topic (1.7725ms)
+✔ a derived card waits for an unresolved input before being asked (0.5137ms)
+✔ a disconnected card is not asked — there is nothing to derive from (0.2932ms)
+✔ an offline driver costs one round, not maxRounds (0.7684ms)
+✔ a driver that cannot infer is not retried forever (0.601ms)
+✔ MCP content-item replies are parsed too (0.6991ms)
+✔ malformed replies leave the layout untouched (0.3171ms)
+✔ it asks with the resolved input topic, not the stale one (0.321ms)
+✔ inputTopicOf and topicOfPort read the port that the connection names (0.302ms)
+✔ an unresolved port does not borrow another port's topic (0.1224ms)
+✔ an out-of-range port still resolves on a single-output card (0.0742ms)
+✔ a card with one port still unresolved keeps being asked (0.274ms)
+✔ a card fed by several links is asked about all of them (0.3309ms)
+✔ a card waits until every one of its inputs has resolved (0.15ms)
+✔ two links carrying the same topic are asked about once (0.0823ms)
+✔ a source that is not on the canvas falls back to the persisted topic (0.1424ms)
+✔ an input-less card with a stale derived topic gets corrected (0.3954ms)
+✔ a card whose source has not resolved yet is not asked prematurely (0.327ms)
+✔ a connected card still derives from its source (0.193ms)
+✔ re-confirming an already-correct topic does not loop (0.166ms)
+✔ hasInboundConnection distinguishes the two empty-input cases (0.1276ms)
+✔ a connection stops advertising its source's old topic (0.1878ms)
+✔ an unresolved source leaves the persisted value alone (0.0897ms)
+ℹ tests 298
+ℹ suites 0
+ℹ pass 262
+ℹ fail 36
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 879.2294
+
+✖ failing tests:
+
+test at agent-core\web\js\canvas-clear.test.mjs:58:1
+✖ cancel leaves the shared layout untouched and does not claim the edit lock (4.2052ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:59:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.start (node:internal/test_runner/test:1262:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17)
+
+test at agent-core\web\js\canvas-clear.test.mjs:67:1
+✖ clear saves one empty layout, removes all cards and stops browser sources (1.6102ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:68:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:85:1
+✖ unknown or running project state refuses to clear before confirmation (1.5668ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:87:15)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:96:1
+✖ another editor prevents deletion (1.5253ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:97:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:110:1
+✖ a failed layout write keeps the cards visible and reports an uncertain result (1.233ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:111:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:121:1
+✖ clear waits for a previous autosave before writing the empty layout (1.254ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:122:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:142:1
+✖ a project that starts during clear preparation prevents the layout write (1.5122ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:143:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:151:1
+✖ a write that times out but did land is reported as cleared and stops browser sources (3.1314ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:152:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:166:1
+✖ a 403 reloads once and says the edit lock was lost, not the network (1.6719ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:167:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:178:1
+✖ a pending autosave is flushed, not dropped, when the clear is then aborted (1.6967ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:179:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:188:1
+✖ saves attempted during the clear are replayed once it ends (1.4496ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:189:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:202:1
+✖ a reload during the clear wait aborts instead of wiping the new layout (1.3386ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:203:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\canvas-clear.test.mjs:211:1
+✖ the clear button is disabled while read-only or running (1.1462ms)
+  evalmachine.<anonymous>:12
+  ({ _clearCanvas, _saveLayout, _ensureEdit, _debouncedSave, _syncEmptyState })
+     ^
+
+  ReferenceError: _clearCanvas is not defined
+      at evalmachine.<anonymous>:12:4
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at fixture (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:53:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/canvas-clear.test.mjs:214:15)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:103:1
+✖ configuration update refetches every matching instance, updates ports and saves topics (5.9234ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:106:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.start (node:internal/test_runner/test:1262:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:121:1
+✖ older in-flight info cannot overwrite a post-config refresh (3.0204ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:125:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:138:1
+✖ failed info refresh preserves previously verified topics and names (3.247ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:141:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:147:1
+✖ state-only info preserves output bindings without marking static topics as verified (2.9476ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:150:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:164:1
+✖ metadata poll cannot undo config-dependent info topics or downstream bindings (2.9535ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:167:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:176:1
+✖ explicit empty outputs clear bindings and stay empty through metadata polling (4.6625ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:178:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:186:1
+✖ unverified static declarations still follow the metadata poll (2.9544ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:189:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:197:1
+✖ state-only info allows a successful retry for the same input without force (2.4475ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:200:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:220:1
+✖ actual renderer removes ports for an explicit empty output and updates format-only geometry (3.5068ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at domHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:213:13)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:221:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:239:3
+✖ explicit empty outputs survive save/reload with state-only info (3.5776ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at domHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:213:13)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:240:15)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:239:3
+✖ explicit empty outputs survive save/reload with offline driver (2.8978ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at domHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:213:13)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:240:15)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:255:1
+✖ format-only outputs remain authoritative when metadata forces a card rebuild (3.6134ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at domHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:213:13)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:256:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:264:1
+✖ legacy empty layouts without provenance still initialize from static declarations (2.8252ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:266:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\config-topic-refresh.test.mjs:274:1
+✖ restored processors revalidate saved output provenance once per page (3.5093ms)
+  evalmachine.<anonymous>:2
+  ({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+              ^
+
+  ReferenceError: _refreshConfiguredTopics is not defined
+      at evalmachine.<anonymous>:2:13
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at refreshHarness (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:83:15)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/config-topic-refresh.test.mjs:278:13)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\startup-progress.test.mjs:93:1
+✖ same-tool rows derive distinct names from output topics without device configuration (2.216ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:100:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:103:1
+✖ topic-based naming works for other tools and skips shared outputs (1.339ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:104:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:110:1
+✖ missing or indistinguishable output names fall back to card IDs (1.1494ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:111:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:119:1
+✖ topic-derived names cannot collide with another instance ID (1.0863ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:120:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:126:1
+✖ topic names are text rather than HTML (0.9829ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:127:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:133:1
+✖ single-instance cards keep the existing tool name (0.934ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:134:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:176:1
+✖ an open modal follows live topic swaps without resetting instance status (1.313ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:179:17)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+
+test at agent-core\web\js\startup-progress.test.mjs:191:1
+✖ multi-output instance prefixes are generic and do not require camera channel names (1.1481ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:192:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+
+test at agent-core\web\js\startup-progress.test.mjs:198:1
+✖ a shared multi-output prefix is insufficient to distinguish instances (1.0504ms)
+  evalmachine.<anonymous>:2
+  _showStartupModal;
+  ^
+
+  ReferenceError: _showStartupModal is not defined
+      at evalmachine.<anonymous>:2:1
+      at Script.runInContext (node:vm:149:12)
+      at Script.runInNewContext (node:vm:154:17)
+      at runInNewContext (node:vm:310:38)
+      at startupModal (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:82:16)
+      at modalNames (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:91:42)
+      at TestContext.<anonymous> (file:///D:/phanthymotus-pr392/agent-core/web/js/startup-progress.test.mjs:199:20)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)

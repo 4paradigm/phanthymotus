@@ -1,0 +1,6 @@
+{
+  "page_errors": [],
+  "binary_frames": 293,
+  "heartbeats": 4,
+  "checks": "waiting normal stop heartbeat corrupt recovery multicard refresh reconnect deactivate"
+}
