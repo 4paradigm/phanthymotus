@@ -7,7 +7,7 @@ channel/adapters/feishu.py — Feishu (Lark) adapter。
 便于统一处理错误码，也无需为每个调用开线程池。
 
 Requires: pip install lark-oapi
-Config: {app_id, app_secret, domain?, bot_to_bot_enabled?}
+Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, context_message_limit?}
 
 Required Feishu permissions:
 - im:message                — 接收消息
@@ -15,7 +15,7 @@ Required Feishu permissions:
 - im:message.group_at_msg.include_bot:readonly
                             — 接收群内其他机器人明确 @ 当前机器人（Bot @ Bot 时必需）
 - im:message:readonly       — 下载消息中的图片与文件
-- im:message.group_msg      — 接收用户后续单独发送的群聊图片（图片补充功能需要）
+- im:message.group_msg      — 读取群聊上文（先发图片、再 @ 下指令时需要）
 - im:resource               — 上传图片与文件（发送附件必需；仅上传也可用
                               im:resource:upload。缺它时文本能发出去、附件一律 99991672）
 - im:chat:readonly          — 列出会话（可选）
@@ -63,10 +63,6 @@ _BOT_ID_LOG_INTERVAL = 60
 
 # 去重窗口：飞书可能重投递同一事件
 _DEDUP_MAX = 512
-
-# 图片是可选补充；这里只保留最近 @ 的上下文，不延迟文字消息。
-_IMAGE_FOLLOWUP_TTL = 60.0
-_IMAGE_FOLLOWUP_MAX = 256
 
 _BOT_REQUEST_LABEL = '【机器人协作请求·需要回复】'
 _BOT_FINAL_LABEL = '【机器人协作答复·无需回复】'
@@ -136,7 +132,6 @@ class FeishuAdapter(ChannelAdapter):
         self._bot_open_id = ''
         self._missing_bot_id_drops = 0
         self._missing_bot_id_log_ts = 0.0
-        self._image_requests: dict[tuple[str, str], dict] = {}
 
     # ── 基础设施：token / REST ────────────────────────────────────────────────
 
@@ -283,7 +278,6 @@ class FeishuAdapter(ChannelAdapter):
 
     async def stop(self) -> None:
         self._running = False
-        self._image_requests.clear()
 
         # 停自己的 SDK loop 以打断 _select()
         if self._sdk_loop and self._sdk_loop.is_running():
@@ -306,7 +300,7 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        群聊过滤和补图关联都依赖 bot.open_id，无法获取身份时不能报告健康。
+        群聊过滤依赖 bot.open_id，无法获取身份时不能报告健康。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
             return self._probe_ok, self._probe_err
@@ -557,6 +551,7 @@ class FeishuAdapter(ChannelAdapter):
             raw = {
                 'message_id': getattr(message, 'message_id', '') or '',
                 'message_type': getattr(message, 'message_type', '') or '',
+                'create_time': getattr(message, 'create_time', '') or '',
                 'content': getattr(message, 'content', '') or '',
                 'chat_id': getattr(message, 'chat_id', '') or '',
                 'chat_type': getattr(message, 'chat_type', '') or '',
@@ -634,38 +629,8 @@ class FeishuAdapter(ChannelAdapter):
                 mention.get('open_id') == self._bot_open_id
                 for mention in raw.get('mentions', [])
             )
-            related_request = {}
-            if human_group:
-                now = time.monotonic()
-                self._image_requests = {
-                    key: request for key, request in self._image_requests.items()
-                    if request['expires_at'] > now
-                }
-                key = (raw.get('chat_id', ''), raw.get('sender_id', ''))
-                if not all(key) or not raw['message_id']:
-                    return
-                if not mentions_self:
-                    if raw.get('mentions'):
-                        return  # 明确 @ 其他对象的消息不是发给本机器人的补图。
-                    request = self._image_requests.get(key)
-                    if not request or not request['text'] or not _has_image(raw, content):
-                        return  # 全量群消息权限下，无关消息在下载附件之前过滤。
-                    # 在下载之前取快照，避免下载期间新的 @ 改写本张图的上下文。
-                    related_request = {
-                        'message_id': request['message_id'], 'text': request['text'],
-                    }
-                else:
-                    # 下载前缓存文字；慢下载既不能漏掉补图，也不能覆盖后来的要求。
-                    request_text = _request_text(raw['message_type'], content)
-                    request_context = {
-                        'message_id': raw['message_id'],
-                        'text': request_text if request_text.strip() else '',
-                        'expires_at': now + _IMAGE_FOLLOWUP_TTL,
-                    }
-                    self._image_requests.pop(key, None)
-                    self._image_requests[key] = request_context
-                    if len(self._image_requests) > _IMAGE_FOLLOWUP_MAX:
-                        self._image_requests.pop(next(iter(self._image_requests)))
+            if human_group and not mentions_self:
+                return  # 图片和普通群消息只作上文，收到明确 @ 后再按需读取。
 
             text, attachments = await self._parse_content(raw, content)
             if not text and not attachments:
@@ -701,14 +666,81 @@ class FeishuAdapter(ChannelAdapter):
                 chat_type=raw.get('chat_type', ''),
                 mentions=mentions,
                 expect_reply=expect_reply,
-                related_request=related_request,
+                create_time=str(raw.get('create_time', '')),
             )
             await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')
 
-    async def _parse_content(self, raw: dict,
-                             content: dict | None = None) -> tuple[str, list[Attachment]]:
+    async def get_message_context(self, msg: InboundMessage) -> dict:
+        """读取本次人工群聊 @ 之前的消息；不会把历史消息重新发布为任务。"""
+        if msg.sender_type != 'user' or msg.chat_type != 'group':
+            return {}
+        limit = self.config.get('context_message_limit', 15)
+        context = {'limit': limit, 'messages': []}
+        try:
+            if type(limit) is not int or not 1 <= limit <= 50:
+                raise ValueError('上文消息条数必须是 1 到 50 的整数')
+            before = int(msg.create_time)
+            if before <= 0 or not msg.chat_id or not msg.message_id:
+                raise ValueError('缺少当前消息的时间或标识，无法确定上文范围')
+            params = {
+                'container_id_type': 'chat', 'container_id': msg.chat_id,
+                'sort_type': 'ByCreateTimeDesc', 'page_size': min(limit + 1, 50),
+                # 飞书查询按秒过滤，结果再按毫秒排除本次及之后的消息。
+                'end_time': str(before // 1000 + 1),
+            }
+            recent = []
+            seen_ids = set()
+            seen_pages = set()
+            while len(recent) < limit:
+                data = await self._request('GET', '/open-apis/im/v1/messages', params=params)
+                for item in data.get('items') or []:
+                    message_id = item.get('message_id', '')
+                    created = int(item.get('create_time') or 0)
+                    if (not message_id or message_id == msg.message_id or message_id in seen_ids
+                            or item.get('chat_id') != msg.chat_id or not 0 < created < before):
+                        continue
+                    seen_ids.add(message_id)
+                    recent.append(item)
+                    if len(recent) == limit:
+                        break
+                if len(recent) == limit or not data.get('has_more'):
+                    break
+                page_token = data.get('page_token')
+                if not page_token or page_token in seen_pages:
+                    raise ValueError('飞书历史消息分页未能继续，未获得完整上文')
+                seen_pages.add(page_token)
+                params['page_token'] = page_token
+
+            for item in reversed(recent):
+                msg_type = item.get('msg_type', '')
+                sender = item.get('sender') or {}
+                files = []
+                if item.get('deleted'):
+                    text = '[消息已撤回或删除]'
+                elif msg_type in ('text', 'image', 'post'):
+                    text, files = await self._parse_content({
+                        'message_id': item['message_id'], 'message_type': msg_type,
+                        'content': (item.get('body') or {}).get('content', '{}'),
+                    }, images_only=True)
+                else:
+                    text = f'[{msg_type}]'  # 历史中的文件、音视频和表情不自动下载。
+                context['messages'].append({
+                    'message_id': item['message_id'], 'user_id': sender.get('id', ''),
+                    'user_id_type': sender.get('id_type', ''),
+                    'sender_type': sender.get('sender_type', ''),
+                    'create_time': str(item['create_time']), 'message_type': msg_type,
+                    'text': text, 'files': [file.to_dict() for file in files],
+                    'mentions': item.get('mentions') or [],
+                })
+        except Exception as e:
+            context['error'] = f'未能完整读取本次指令的群聊上文：{e}'
+            print(f'[feishu] history read failed: {e}')
+        return context
+
+    async def _parse_content(self, raw: dict, content: dict | None = None,
+                             *, images_only: bool = False) -> tuple[str, list[Attachment]]:
         msg_type = raw['message_type']
         if content is None:
             content = _message_content(raw)
@@ -762,6 +794,9 @@ class FeishuAdapter(ChannelAdapter):
                         else:
                             parts.append('[图片下载失败，未获得图片内容]')
                     elif tag == 'media':
+                        if images_only:
+                            parts.append('[视频]')
+                            continue
                         att = await self._download(message_id, el.get('file_key', ''),
                                                    'file', KIND_VIDEO,
                                                    name='media.mp4', fallback_ext='.mp4')
@@ -810,40 +845,6 @@ def _message_content(raw: dict) -> dict:
     except (TypeError, ValueError):
         return {}
     return content if isinstance(content, dict) else {}
-
-
-def _request_text(msg_type: str, content: dict) -> str:
-    """只提取原要求的文字，附件占位符不能成为后续图片的指令上下文。"""
-    if msg_type == 'text':
-        return content.get('text', '')
-    if msg_type != 'post':
-        return ''
-    parts = []
-    for block in content.get('content', []) or []:
-        for el in block or []:
-            tag = el.get('tag', '')
-            if tag == 'text':
-                parts.append(el.get('text', ''))
-            elif tag == 'a':
-                parts.append(f'{el.get("text", "")}({el.get("href", "")})')
-        parts.append('\n')
-    title = content.get('title', '')
-    return (f'{title}\n' if title else '') + ''.join(parts).strip()
-
-
-def _has_image(raw: dict, content: dict | None = None) -> bool:
-    """识别无 @ 的图片补充消息；不下载普通文件、语音或表情。"""
-    if raw.get('message_type') == 'image':
-        return True
-    if raw.get('message_type') != 'post':
-        return False
-    if content is None:
-        content = _message_content(raw)
-    return any(
-        isinstance(el, dict) and el.get('tag') == 'img'
-        for block in (content.get('content') or []) if isinstance(block, list)
-        for el in block
-    )
 
 
 def _chunks(text: str, size: int):

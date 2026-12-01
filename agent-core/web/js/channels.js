@@ -79,6 +79,9 @@ function _renderChannels(channels) {
           </button>
           <button class="btn-ghost btn-sm" data-channel-action="trusted-bots">
             Trusted Bots: ${(ch.trusted_bots || []).length}
+          </button>
+          <button class="btn-ghost btn-sm" data-channel-action="context-limit">
+            上文消息：${Number(ch.context_message_limit) || 15} 条
           </button>` : ''}
         ${ch.platform === 'qq' ? `
           <button class="btn-ghost btn-sm" data-channel-action="qq-group">
@@ -139,6 +142,11 @@ function _showAddForm() {
           <input type="checkbox" id="channel-form-bot-to-bot" /> Allow group Bot @ Bot
         </label>
       </div>
+      <div class="channel-form-row hidden" id="channel-form-context-limit-row">
+        <label for="channel-form-context-limit">上文消息条数</label>
+        <input type="number" id="channel-form-context-limit" value="15" min="1" max="50" step="1" />
+        <span class="channel-users-hint">群聊 @ 时读取之前的消息，包含文字和图片。</span>
+      </div>
       <div class="channel-form-row">
         <label><input type="checkbox" id="channel-form-enabled" checked /> Enable immediately</label>
       </div>
@@ -168,6 +176,7 @@ function _showAddForm() {
     document.getElementById('channel-form-app-id-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-app-secret-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
+    document.getElementById('channel-form-context-limit-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-token-row').querySelector('label').textContent =
       isSlack ? 'Bot Token (xoxb-...)' : 'Bot Token';
     document.getElementById('channel-form-token-row').classList.toggle('hidden', isFeishu || isLan);
@@ -206,6 +215,12 @@ async function _submitAdd(formEl) {
   const enabled = document.getElementById('channel-form-enabled').checked;
   const botToBotEnabled = platform === 'feishu'
     && document.getElementById('channel-form-bot-to-bot').checked;
+  const contextLimit = platform === 'feishu'
+    ? Number(document.getElementById('channel-form-context-limit').value) : undefined;
+  if (platform === 'feishu' && (!Number.isInteger(contextLimit) || contextLimit < 1 || contextLimit > 50)) {
+    alert('上文消息条数需为 1 到 50 的整数。');
+    return;
+  }
 
   if (!id) { alert('ID is required'); return; }
 
@@ -240,6 +255,7 @@ async function _submitAdd(formEl) {
         config,
         enabled,
         bot_to_bot_enabled: botToBotEnabled,
+        ...(platform === 'feishu' ? { context_message_limit: contextLimit } : {}),
       }),
     });
     const json = await res.json();
@@ -271,6 +287,7 @@ function _handleChannelAction(e) {
     case 'qq-group': _setQQGroup(channel, btn); break;
     case 'bot-to-bot': _channelSetBotToBot(channel.id, !channel.bot_to_bot_enabled, btn); break;
     case 'trusted-bots': _showTrustedBots(channel, item); break;
+    case 'context-limit': _setContextLimit(channel, btn); break;
     case 'stop':       _channelStop(channel.id, btn); break;
     case 'restart':    _channelRestart(channel.id, btn); break;
     case 'delete':     _confirmChannelDelete(channel, item, btn); break;
@@ -289,6 +306,34 @@ async function _setQQGroup(channel, btn) {
     await _loadChannels();
   } catch {
     alert('QQ 群聊设置未能更新，请稍后重试。');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function _setContextLimit(channel, btn) {
+  const value = prompt('群聊 @ 时读取之前多少条消息？（1–50，文字和图片都计数）',
+    String(channel.context_message_limit ?? 15));
+  if (value === null) return;
+  const limit = Number(value);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    alert('上文消息条数需为 1 到 50 的整数。');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/channel/${encodeURIComponent(channel.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context_message_limit: limit }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Update failed (${res.status})`);
+    }
+    await _loadChannels();
+  } catch (e) {
+    alert('上文消息条数未能更新：' + e.message);
   } finally {
     btn.disabled = false;
   }

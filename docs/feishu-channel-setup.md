@@ -15,10 +15,10 @@
 | 接收用户在群里的 @ | 接收群聊中提及机器人的消息 | `im:message.group_at_msg:readonly` | 不使用 Bot @ Bot 时的最小群聊权限 |
 | 接收其他机器人和用户在群里的 @ | 获取群组中其他机器人和用户 @ 当前机器人的消息 | `im:message.group_at_msg.include_bot:readonly` | 使用 Bot @ Bot 时替代上一项 |
 | 下载收到的图片、音频、视频和文件 | 读取消息 | `im:message:readonly` | 使用入站附件时必需 |
-| 接收用户单独补发的群聊图片 | 获取群组中所有消息 | `im:message.group_msg` | 使用群聊图片补充时需要；会接收机器人所在群的所有用户消息 |
+| 读取群聊上文中的文字和图片 | 获取群组中所有消息 | `im:message.group_msg` | 使用群聊上文时需要；只有明确 @ 机器人的消息才触发任务 |
 | 上传并发送图片、音频、视频和文件 | 获取与上传图片或文件资源 | `im:resource` | 发送附件时必需 |
 
-`im:message.group_at_msg.include_bot:readonly` 仅适用于企业自建应用。Bot @ Bot 只需要收到明确 `@` 当前机器人的消息，不需要申请 `im:message.group_msg.include_bot:read`；用户单独补发的群聊图片需要 `im:message.group_msg`。
+`im:message.group_at_msg.include_bot:readonly` 仅适用于企业自建应用。Bot @ Bot 只需要收到明确 `@` 当前机器人的消息，不需要申请 `im:message.group_msg.include_bot:read`；读取用户群聊上文需要 `im:message.group_msg`。
 
 4. 进入 **事件与回调 → 事件配置**：
 
@@ -30,14 +30,14 @@
 
 ### 批量导入标准权限
 
-需要单聊、群聊、附件和 Bot @ Bot 的 Phanthy Motus 机器人，可直接使用 [标准权限清单](./feishu-bot-permissions.json)。该清单以已验收的上海 G1 应用导出格式为基础，并增加 `im:message.group_msg` 以接收群聊补图；`include_bot` 已包含用户和其他机器人在群里的 `@` 消息，因此没有重复申请仅用户群聊的 `im:message.group_at_msg:readonly`。
+需要单聊、群聊、附件和 Bot @ Bot 的 Phanthy Motus 机器人，可直接使用 [标准权限清单](./feishu-bot-permissions.json)。该清单以已验收的上海 G1 应用导出格式为基础，并增加 `im:message.group_msg` 以读取群聊上文；`include_bot` 已包含用户和其他机器人在群里的 `@` 消息，因此没有重复申请仅用户群聊的 `im:message.group_at_msg:readonly`。
 
 1. 进入 **权限管理 → 批量处理 → 批量导入/导出权限 → 导入**。
 2. 复制权限清单的完整 JSON，粘贴到编辑器中，点击 **格式化 JSON → 下一步，确认新增权限**。飞书当前采用粘贴 JSON，不是上传文件；导入只会新增权限，不会关闭已有权限。
 3. 确认 6 项均为 **应用身份** 权限，然后进入 **版本管理与发布**，创建并发布新版本。
 4. 发布后回到 **批量导入/导出权限 → 导出**，确认 `tenant` 列表包含清单中的 6 个 Scope，`user` 为空。
 
-只做纯文本且不收发附件时，可从导入内容中删除 `im:message:readonly`、`im:resource` 和 `im:message.group_msg`；不使用 Bot @ Bot 时，则用权限表中的 `im:message.group_at_msg:readonly` 替换 `im:message.group_at_msg.include_bot:readonly`。
+只处理当前纯文本消息、不读上文且不收发附件时，可从导入内容中删除 `im:message:readonly`、`im:resource` 和 `im:message.group_msg`；不使用 Bot @ Bot 时，则用权限表中的 `im:message.group_at_msg:readonly` 替换 `im:message.group_at_msg.include_bot:readonly`。
 
 ## 2. 在 Agent Core 中添加飞书 Channel
 
@@ -52,6 +52,7 @@
    - **App ID**：飞书开发者后台 **凭证与基础信息** 中的 App ID
    - **App Secret**：同页的 App Secret
    - **Allow group Bot @ Bot**：默认关闭；只有需要机器人群聊协作时才开启
+   - **上文消息条数**：默认 `15`，可设置为 `1`～`50`，文字、图片及其他消息均按条计数
    - **Enabled**：开启
 
 4. 保存后确认 Channel 状态为 `connected`。已有 Channel 可以直接点击 `Bot @ Bot: Off` 开启；修改后 Adapter 会自动重启。
@@ -101,23 +102,22 @@ App Secret 只应保存在设备的 Agent Core 配置中，不要写入仓库、
 
 `channel_reply` 回复当前消息时使用 `source_message_id` 找回精确会话，不会被后到的群聊或私聊改写目标。主动向已配置的对端 Bot 发任务时，改用 `trusted_bot_id`；Core 会根据配置的 `chat_id` 发到固定群，并结构化 `@` 该 Bot。两个参数不能同时使用。
 
-### 群聊中可选的图片补充
+### 先发图片，再 @ 下指令
 
-纯文字消息立即交给 Agent 处理，图片不是必填项。群聊图片补充默认可用，无需配置开关或新增 Canvas 卡片。需要先 `@` 提出要求、再单独发送图片时：
+群聊只有明确 `@` 当前机器人的消息才触发任务。图片是可选资料，可以先连续发送图片和说明，最后再 `@` 下达要求，无需新增 Canvas 卡片。
 
-1. 在飞书权限管理中开通应用身份的 `im:message.group_msg` 和 `im:message:readonly`，完成审批并发布新版本；只开通群聊 `@` 权限不会收到后续没有 `@` 的图片。
+1. 在飞书权限管理中开通应用身份的 `im:message.group_msg` 和 `im:message:readonly`，完成审批并发布新版本；只开通群聊 `@` 权限不足以查询群历史。
 2. 在 `decision_core` 配置中打开 **模型支持图片输入**（`vision_input`），使用支持图片输入的模型。沿用现有 Channel 工具权限，使用有 `Read` 权限的账号进行读图验收。
-3. 在群内发送 `@机器人 请识别图片中的文字`，再在 60 秒内由同一账号单独发送图片；文字请求也可以独立完成，不要求一定补图。
+3. 在群内先发送一张或多张图片，再发送 `@机器人 请识别我刚发的图片中的文字` 或 `@机器人 比较上面两张图片`。
+4. 默认读取本次指令之前的 **15 条**群消息。在 **设置 → 渠道 → 上文消息：15 条** 中可调整为 `1`～`50` 条；保存后自动重启该 Channel 应用配置。
 
-Core 只关联同一个 Channel、同一个群、同一个发送人的最近一条 `@` 文本。
-图文消息会在下载附件前缓存文字上下文，因此下载期间补发的图片也能关联；附件占位符不会作为原要求。
-同一窗口内可补发多张图片，每张都是新的补充事件，并保留自己的消息 ID；新的 `@` 文本替换旧的关联上下文。
-无关文字、其他用户的图片、过期图片和表情不会触发 Agent，也不会下载附件。
-私聊图片继续按普通附件处理。
+读取范围限定为同一 Channel、同一群，本次指令及之后的消息不计入；不足 15 条时使用可获得的上文。以平台创建时间为边界，与指令同一毫秒的其他消息不自动纳入，避免无法判断先后时误用后来的资料。
+范围可以包含其他人的发言，每条保留发送者、时间、消息 ID 和图片归属；“我发的图片”按本次发令者匹配，指向不明确时先询问。
+文字和图片消息均计数，富文本中的多张图片仍属于一条消息。普通文件、音视频、表情及已撤回消息保留类型提示，不自动下载历史附件。
 
-补图事件的 `files` 携带下载后的图片路径，`related_request` 携带原文字消息的 `message_id` 和 `text`。
-Core 在本次事件的运行时说明中要求 Agent 用 `Read` 查看本次图片、结合原要求分析，再通过 `channel_reply` 回复本次图片消息，并避免重复执行先前已完成的动作。保留原有系统提示词的设备升级后同样获得这些补图规则，无需覆盖用户的提示词文件。
-下载失败会明确标注未获得图片内容；图片补充不会改变模型能力、用户角色或工具权限。
+收到当前人工群聊指令并通过权限检查后，Core 调用飞书历史消息 API，按时间顺序提供 `message_context.messages`。范围内图片使用现有下载流程保存路径到各条消息的 `files`；Agent 按本次要求用 `Read` 查看相关图片，不会把全部图片自动送入模型。当前消息自己的附件仍在事件顶层 `files`。
+上文仅作参考，不会重新执行历史命令或继承历史发言者权限；`channel_reply.source_message_id` 始终使用本次指令的消息 ID。运行时说明对新轮次和处理中的追加指令都生效，无需覆盖用户的系统提示词。
+查询上文或下载图片失败会明确标注，当前指令仍交给 Agent 处理。图片不再按旧的 60 秒窗口自动触发任务；需要处理后补的图片时，再 `@` 下达要求。私聊和 Bot @ Bot 沿用原有流程。
 
 ## 4. 机器人什么时候才会 @
 

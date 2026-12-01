@@ -753,6 +753,13 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
+        # 上文只在本次发令者通过 ACL 后读取，历史消息不参与权限或回复路由判断。
+        message_context = {}
+        if msg.platform == 'feishu' and not is_bot and msg.chat_type == 'group':
+            adapter = self._adapters.get(msg.channel_id)
+            if adapter:
+                message_context = await adapter.get_message_context(msg)
+
         # 4. Store last conversation context for reply routing (persisted)
         self._set_last_context(
             msg.channel_id, msg.chat_id, msg.user_id,
@@ -785,8 +792,8 @@ class ChannelManager:
         }
         if files:
             payload['files'] = files
-        if msg.related_request:
-            payload['related_request'] = msg.related_request
+        if message_context:
+            payload['message_context'] = message_context
         if private_chat:
             payload['chat_only'] = True
         if trusted_bot_id:
@@ -816,7 +823,7 @@ class ChannelManager:
                 'expect_reply': msg.expect_reply,
                 'trusted_bot_id': trusted_bot_id,
                 'files': files,
-                **({'related_request': msg.related_request} if msg.related_request else {}),
+                **({'message_context': message_context} if message_context else {}),
             }
         })
 
@@ -1032,6 +1039,8 @@ class ChannelManager:
             result.append({
                 'id': channel_id,
                 'platform': ch_cfg['platform'],
+                **({'context_message_limit': ch_cfg['config'].get('context_message_limit', 15)}
+                   if ch_cfg['platform'] == 'feishu' else {}),
                 **({'group_enabled': ch_cfg['config'].get('group_enabled', False),
                     'canvas_ready': input_ready(channel_id)}
                    if ch_cfg['platform'] == 'qq' else {}),
