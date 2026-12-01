@@ -318,7 +318,7 @@ def test_parallel_walls_keep_standoff_even_when_target_pulls_toward_nearer_wall(
     assert wz * sign > 0.
 
 
-def test_late_mount_preserves_exact_depth_pair_for_newer_unpaired_frame(monkeypatch):
+def test_dynamic_depth_waits_for_a_pair_and_reuses_it_for_newer_unpaired_frame(monkeypatch):
     import json
     from types import SimpleNamespace as NS
     from plugins.navi import plugin
@@ -336,21 +336,34 @@ def test_late_mount_preserves_exact_depth_pair_for_newer_unpaired_frame(monkeypa
     camera = dict(schema="motus.camera/1", vendor=vendor, width=80, height=60,
                   K=[40., 0., 40., 0., 40., 30., 0., 0., 1.])
     assert not card._adopt_camera({"/depth": camera}, {"depth_map": "/depth"})
+    card._state.target = "person"
+    monkeypatch.setattr(card._state.tracker, "step", lambda **_: NS(
+        range_known=True, observed=True, range_m=3., bearing_rad=0., since_obs_s=0.,
+    ))
     odom = NS(data=json.dumps(dict(schema="motus.odom/1", frame="body", twist=[.1, 0, 0, 0, 0, 0])))
     card._on_string("odom", odom)
     old = np.full((60, 80), 1.)
     new = np.full((60, 80), 2.)
     card._set_depth_map(old, source_ms=1000000, source_ns=1000000000000)
+    assert card.next_command() is None
+    assert card._seq == 0
     clock[0] += .1
     card._on_string("odom", odom)
     card._set_depth_map(new, source_ms=1000100, source_ns=1000100000000)
     mount = dict(declared, status="available", stamp_source="measurement", clock_id="camera",
                  stamp_ns=1000000000000, matrix=[[0,0,1,.1],[-1,0,0,0],[0,-1,0,1],[0,0,0,1]])
+    wrong_frame = dict(mount, stamp_ns=1000050000000)
+    card._on_string("body_mount", NS(data=json.dumps(wrong_frame)))
+    assert card.next_command() is None
+    assert card._seq == 0
     card._on_string("body_mount", NS(data=json.dumps(mount)))
     _, depth, _ = card.observation()
     assert depth["map"] is new and depth["paired_map"] is old
     assert depth["paired_received_ms"] == 1000000
     assert depth["planar_delta"] == pytest.approx((.01, 0., 0.))
+    message = card.next_command()
+    assert message["values"][0] > 0.
+    assert message["seq"] == 1
 
 
 @pytest.mark.parametrize(("obstacle", "expected_yaw"), [(False, True), (True, False)])

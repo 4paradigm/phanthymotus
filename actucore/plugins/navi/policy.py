@@ -966,13 +966,12 @@ def _reactive_decision(depth, config, state, track, ego, dt):
         return Decision(None, BLIND, "反应式避障：等待有效深度")
     mount = depth.get("body_from_optical")
     use_body = mount is not None and config.reactive_intrinsics is not None and config.reactive_vertical_intrinsics is not None
+    if not use_body and (depth.get("body_mount_required") or state.reactive.body_projection):
+        return Decision(None, BLIND, "反应式避障：等待深度的配对外参")
     if use_body and mount[0, 2] < .75:
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
-    if state.reactive.body_projection != use_body:
-        if not use_body:
-            # Keep a single observation frame after a mounted view has been used.
-            return Decision(None, BLIND, "反应式避障：等待深度的配对外参")
-        state.reactive = reactive.Avoidance(body_projection=use_body,
+    if use_body and not state.reactive.body_projection:
+        state.reactive = reactive.Avoidance(body_projection=True,
                                              last_target_yaw=state.reactive.last_target_yaw)
     current_depth = depth_map
     if use_body:

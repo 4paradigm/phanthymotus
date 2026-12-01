@@ -199,6 +199,7 @@ class NaviPlugin:
         self._depth_ms = 0
         self._depth_source_ms = None
         self._depth_header_host_time = False
+        self._depth_mount_required = False
         self._depth_source_ns = None
         self._depth_vendor = {}
         self._depth_mounts = {}
@@ -637,6 +638,7 @@ class NaviPlugin:
             or vendor.get("timestamp_source") == "driver_receive"
         )
         with self._obs_lock:
+            self._depth_mount_required = bool(binding.get("depth_map") and camera_mod.mount_topic(vendor))
             self._motion_samples.clear()
             self._depth_source_ms = self._depth_source_ns = None
             self._depth_mounts.clear()
@@ -1570,6 +1572,7 @@ class NaviPlugin:
                 else:
                     depth["received_ms"] = self._depth_ms
                     depth["source_ms"] = self._depth_source_ms
+                    depth["body_mount_required"] = self._depth_mount_required
                     depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
                     gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
                     depth["planar_delta"] = odom_mod.planar_delta(self._motion_samples, stamp, now, gap)
