@@ -1,0 +1,10 @@
+{
+  "png": true,
+  "jpeg": true,
+  "depth": true,
+  "fieldTransitions": true,
+  "refresh": true,
+  "websocketReconnect": true,
+  "socketAndBlobCleanup": true,
+  "pageErrors": []
+}

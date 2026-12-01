@@ -30,3 +30,22 @@ test('the latest panel removes children of replaced parents and retains unrelate
   assert.equal(renderer._cells.measurement.value, null);
   assert.equal(renderer._cells.status.value, 'ready');
 });
+
+
+test('parent representation changes clear old scalar, array and empty-object cells', () => {
+  const renderer = { ...KvLatestRenderer, _el: {}, _cells: {},
+    _updateCell(key, value) { this._cells[key] = { value, el: { remove() {} } }; },
+  };
+  const receive = payload => renderer.onData(new TextEncoder().encode(JSON.stringify(payload)));
+  receive({ measurement: null, status: 'ready' });
+  receive({ measurement: { min: 3 } });
+  assert.deepEqual(Object.keys(renderer._cells).sort(), ['measurement.min', 'status']);
+  receive({ measurement: [] });
+  assert.deepEqual(Object.keys(renderer._cells).sort(), ['measurement', 'status']);
+  receive({ measurement: {} });
+  assert.deepEqual(Object.keys(renderer._cells), ['status']);
+  receive({ measurement: '{"max":5}' });
+  assert.equal(renderer._cells['measurement.max'].value, 5);
+  receive({ status: 'done' });
+  assert.equal(renderer._cells['measurement.max'].value, 5);
+});
