@@ -1407,6 +1407,36 @@ html, body {
   object-fit: contain;
 }
 
+.media-video-card {
+  max-width: min(88vw, 1280px);
+  max-height: 68dvh;
+  padding: 10px;
+  border-radius: var(--radius-lg);
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--stage-border);
+  box-shadow: 0 26px 74px rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.media-body.has-both .media-video-card {
+  max-width: min(58vw, 860px);
+}
+
+.media-video {
+  display: block;
+  max-width: min(86vw, 1280px);
+  max-height: 68vh;
+  max-height: calc(68dvh - 20px);
+  width: auto;
+  height: auto;
+  border-radius: 16px;
+  background: #000;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  outline: none;
+}
+
 .media-img-fallback {
   padding: 40px 48px;
   color: var(--stage-text-muted);

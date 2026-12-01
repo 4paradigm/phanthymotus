@@ -214,14 +214,25 @@ async def screen_media(media_id: str):
     item = remote_screen.hub.get_media(media_id)
     if item is None:
         raise fastapi.HTTPException(status_code=404, detail='media not found')
+    headers = {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; img-src 'self'; media-src 'self'; sandbox",
+    }
+    if item.file_path is not None:
+        if not item.file_path.is_file():
+            raise fastapi.HTTPException(status_code=404, detail='media file not found')
+        return FileResponse(
+            str(item.file_path),
+            media_type=item.content_type,
+            headers=headers,
+        )
+    if item.data is None:
+        raise fastapi.HTTPException(status_code=404, detail='media content empty')
     return Response(
         content=item.data,
         media_type=item.content_type,
-        headers={
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy': "default-src 'none'; sandbox",
-        },
+        headers=headers,
     )
 
 

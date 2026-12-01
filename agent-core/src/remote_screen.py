@@ -46,7 +46,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -63,13 +63,32 @@ AGENT_STALE_S = 45.0
 AGENT_POLL_DEFAULT_S = 25.0
 CONNECT_WAIT_DEFAULT_S = 8.0
 MAX_MEDIA_ITEMS = 20
-MAX_MEDIA_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_MEDIA_BYTES = 15 * 1024 * 1024  # 15 MB (images)
+MAX_VIDEO_BYTES = 150 * 1024 * 1024  # 150 MB (videos)
 MAX_DRAW_ITEMS = 500
 MAX_DRAW_POOL_RANGE = 10_000
 MAX_DRAW_OPEN_RANGE = 1_000_000
 ALLOWED_LOCAL_MEDIA_ROOTS = ('/work', '/tmp')
 ALLOWED_IMAGE_EXTS = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg'})
+ALLOWED_VIDEO_EXTS = frozenset({'.mp4', '.webm', '.mov', '.m4v', '.ogv', '.ogg'})
+ALLOWED_MEDIA_EXTS = ALLOWED_IMAGE_EXTS | ALLOWED_VIDEO_EXTS
 ALLOWED_THEMES = frozenset({'dark', 'gold', 'emerald', 'crimson', 'ocean'})
+
+_MEDIA_MIME_FALLBACKS = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.svg': 'image/svg+xml',
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.ogv': 'video/ogg',
+    '.ogg': 'video/ogg',
+}
 
 _SCREEN_ID_RE = re.compile(r'[^A-Za-z0-9._-]')
 _QR_PREFIX = 'motus-screen:'
@@ -141,15 +160,16 @@ def _is_allowed_local_media(path_str: str) -> tuple[pathlib.Path | None, str]:
         return None, 'image_path must be inside /work or /tmp'
 
     ext = resolved.suffix.lower()
-    if ext not in ALLOWED_IMAGE_EXTS:
-        return None, f'unsupported image extension: {ext or "(none)"}'
+    if ext not in ALLOWED_MEDIA_EXTS:
+        return None, f'unsupported media extension: {ext or "(none)"}'
 
     try:
         size = resolved.stat().st_size
     except OSError as exc:
-        return None, f'cannot stat image_path: {exc}'
-    if size <= 0 or size > MAX_MEDIA_BYTES:
-        return None, f'image size must be between 1 byte and {MAX_MEDIA_BYTES} bytes'
+        return None, f'cannot stat media file: {exc}'
+    max_bytes = MAX_VIDEO_BYTES if ext in ALLOWED_VIDEO_EXTS else MAX_MEDIA_BYTES
+    if size <= 0 or size > max_bytes:
+        return None, f'media size must be between 1 byte and {max_bytes} bytes'
 
     return resolved, ''
 
@@ -385,9 +405,10 @@ class ScreenEntry:
 @dataclass
 class MediaItem:
     media_id: str
-    data: bytes
+    data: bytes | None
     content_type: str
     created_at: float
+    file_path: pathlib.Path | None = None
 
 
 class ScreenHub:
@@ -710,6 +731,21 @@ class ScreenHub:
     def register_media_bytes(self, data: bytes, content_type: str) -> str:
         media_id = secrets.token_urlsafe(18)
         item = MediaItem(media_id=media_id, data=data, content_type=content_type, created_at=time.time())
+        with self._media_lock:
+            self._media[media_id] = item
+            while len(self._media) > MAX_MEDIA_ITEMS:
+                self._media.popitem(last=False)
+        return media_id
+
+    def register_media_file(self, path: pathlib.Path, content_type: str) -> str:
+        media_id = secrets.token_urlsafe(18)
+        item = MediaItem(
+            media_id=media_id,
+            data=None,
+            content_type=content_type,
+            created_at=time.time(),
+            file_path=path,
+        )
         with self._media_lock:
             self._media[media_id] = item
             while len(self._media) > MAX_MEDIA_ITEMS:
@@ -1262,44 +1298,58 @@ class ScreenHub:
         title = _clean_text(args.get('title'), 160)
         caption = _clean_text(args.get('caption'), 300)
         qr_text = _clean_text(args.get('qr_text'), 1000)
+        media_file = _clean_text(args.get('media_file'), 500)
+        media_url_arg = _clean_text(args.get('media_url'), 2000)
         image_url = _clean_text(args.get('image_url'), 2000)
         image_path = _clean_text(args.get('image_path'), 500)
 
         media_url = ''
-        local_path = image_path
-        if not local_path and image_url:
-            is_local_path = image_url.startswith('/') or (
+        media_type = ''
+        local_path = media_file or image_path
+        remote_url = media_url_arg or image_url
+        if not local_path and remote_url:
+            is_local_path = remote_url.startswith('/') or (
                 os.name == 'nt'
-                and len(image_url) >= 3
-                and image_url[0].isalpha()
-                and image_url[1] == ':'
-                and image_url[2] in ('\\', '/')
+                and len(remote_url) >= 3
+                and remote_url[0].isalpha()
+                and remote_url[1] == ':'
+                and remote_url[2] in ('\\', '/')
             )
             if is_local_path:
-                local_path = image_url
-                image_url = ''
+                local_path = remote_url
+                remote_url = ''
 
         if local_path:
             resolved, path_err = await asyncio.to_thread(_is_allowed_local_media, local_path)
             if path_err or resolved is None:
                 return {'ok': False, 'error': 'invalid_image_path', 'message': path_err}
-            data = await asyncio.to_thread(resolved.read_bytes)
-            ctype = mimetypes.guess_type(str(resolved))[0] or 'application/octet-stream'
-            media_id = self.register_media_bytes(data, ctype)
+            ext = resolved.suffix.lower()
+            media_type = 'video' if ext in ALLOWED_VIDEO_EXTS else 'image'
+            ctype = mimetypes.guess_type(str(resolved))[0] or _MEDIA_MIME_FALLBACKS.get(ext, 'application/octet-stream')
+            if media_type == 'video':
+                media_id = self.register_media_file(resolved, ctype)
+            else:
+                data = await asyncio.to_thread(resolved.read_bytes)
+                media_id = self.register_media_bytes(data, ctype)
             media_url = f'/screen/media/{media_id}'
-        elif image_url:
-            if not _is_safe_http_url(image_url):
-                return {'ok': False, 'error': 'invalid_image_url', 'message': 'image_url 必须以 http://、https:// 或 /work、/tmp 本地路径开头'}
-            media_url = image_url
+        elif remote_url:
+            if not _is_safe_http_url(remote_url):
+                return {'ok': False, 'error': 'invalid_image_url', 'message': 'media_url 必须以 http://、https:// 或 /work、/tmp 本地路径开头'}
+            ext = pathlib.Path(urlparse(remote_url).path).suffix.lower()
+            media_type = 'video' if ext in ALLOWED_VIDEO_EXTS else 'image'
+            media_url = remote_url
 
         if not media_url and not qr_text:
-            return {'ok': False, 'error': 'empty_media', 'message': '请提供 image_path、image_url 或 qr_text'}
+            return {'ok': False, 'error': 'empty_media', 'message': '请提供 media_file、media_url 或 qr_text'}
 
         scene = {
             'kind': 'media',
             'title': title,
             'caption': caption,
-            'image_url': media_url or None,
+            'media_type': media_type or None,
+            'media_url': media_url or None,
+            'image_url': media_url if media_type == 'image' else None,
+            'video_url': media_url if media_type == 'video' else None,
             'qr_text': qr_text or None,
             'ts': time.time(),
         }
@@ -1309,7 +1359,9 @@ class ScreenHub:
             'action': 'show_media',
             'screen_id': entry.screen_id,
             'name': entry.name,
-            'has_image': bool(media_url),
+            'media_type': media_type or None,
+            'has_image': media_type == 'image',
+            'has_video': media_type == 'video',
             'has_qr': bool(qr_text),
         }
 
@@ -1435,7 +1487,7 @@ def tool_definition() -> dict[str, Any]:
         'type': 'actuator',
         'description': (
             '连接并控制外部屏幕（电脑屏幕 / 网页大屏）进行可视化互动展示：掷骰子、石头剪刀布、'
-            '抽数字/抽奖、大字公告与倒计时、图片与二维码。'
+            '抽数字/抽奖、大字公告与倒计时、图片/视频与二维码。'
             '必须先通过 list_screens 查看在线屏幕（或用 barcode 扫描 motus-screen:<id> 二维码），'
             '再调用 connect 连接指定屏幕；展示结束后调用 disconnect 释放屏幕（PC 端自动关闭全屏窗口）。'
         ),
@@ -1455,18 +1507,7 @@ def tool_definition() -> dict[str, Any]:
                         'show_media',
                         'clear',
                     ],
-                    'oneOf': [
-                        {'const': 'list_screens', 'title': '查看在线屏幕'},
-                        {'const': 'connect', 'title': '连接屏幕'},
-                        {'const': 'disconnect', 'title': '断开屏幕'},
-                        {'const': 'roll_dice', 'title': '掷骰子'},
-                        {'const': 'rps', 'title': '石头剪刀布'},
-                        {'const': 'draw', 'title': '抽奖 / 抽数字'},
-                        {'const': 'show_text', 'title': '文字 / 倒计时'},
-                        {'const': 'show_media', 'title': '图片 / 二维码'},
-                        {'const': 'clear', 'title': '清屏'},
-                    ],
-                    'description': '选择操作',
+                    'description': 'Action to perform',
                 },
                 'screen_id': {
                     'type': 'string',
@@ -1481,24 +1522,12 @@ def tool_definition() -> dict[str, Any]:
                 'move': {
                     'type': 'string',
                     'enum': ['', 'rock', 'paper', 'scissors'],
-                    'oneOf': [
-                        {'const': '', 'title': '随机'},
-                        {'const': 'rock', 'title': '石头'},
-                        {'const': 'paper', 'title': '布'},
-                        {'const': 'scissors', 'title': '剪刀'},
-                    ],
-                    'description': '机器人出拳（留空随机）',
+                    'description': 'Robot move (leave blank for random)',
                 },
                 'player_move': {
                     'type': 'string',
                     'enum': ['', 'rock', 'paper', 'scissors'],
-                    'oneOf': [
-                        {'const': '', 'title': '不指定（仅机器人出拳）'},
-                        {'const': 'rock', 'title': '石头'},
-                        {'const': 'paper', 'title': '布'},
-                        {'const': 'scissors', 'title': '剪刀'},
-                    ],
-                    'description': '玩家出拳（可选，填写后自动判胜负并记分）',
+                    'description': 'Player move (optional, enables scoring)',
                 },
                 'min': {
                     'type': 'integer',
@@ -1531,9 +1560,15 @@ def tool_definition() -> dict[str, Any]:
                     'maximum': 86400,
                     'description': '倒计时秒数（可选）',
                 },
-                'image_url': {
+                'media_file': {
                     'type': 'string',
-                    'description': '图片链接（http/https）或本地路径（/work、/tmp）',
+                    'format': 'file',
+                    'accept': 'image/*,video/*',
+                    'description': 'Upload local image or video (or specify robot /work or /tmp file path)',
+                },
+                'media_url': {
+                    'type': 'string',
+                    'description': 'Image/video HTTP(S) URL or robot local file path (/work or /tmp)',
                 },
                 'qr_text': {
                     'type': 'string',
@@ -1578,9 +1613,9 @@ def tool_definition() -> dict[str, Any]:
                     'description': '在已连接屏幕上显示大字公告或倒计时',
                 },
                 'show_media': {
-                    'params': ['image_url', 'qr_text', 'title'],
+                    'params': ['media_file', 'media_url', 'qr_text', 'title'],
                     'required': [],
-                    'description': '在已连接屏幕上展示图片或大尺寸二维码',
+                    'description': '在已连接屏幕上展示图片、视频或大尺寸二维码',
                 },
                 'clear': {
                     'params': [],

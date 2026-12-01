@@ -572,7 +572,31 @@ class SceneActionsTest(_HubTestCase):
                 r_via_url = await self.hub.show_media({'image_url': str(png_path), 'title': '本地直传'})
                 self.assertTrue(r_via_url['ok'])
                 self.assertTrue(r_via_url['has_image'])
+                self.assertFalse(r_via_url['has_video'])
+                self.assertEqual(r_via_url['media_type'], 'image')
                 self.assertTrue(ws.sent[-1]['scene']['image_url'].startswith('/screen/media/'))
+
+                # Local .mp4 video via media_file AND via media_url registers file-backed MediaItem (not in RAM)
+                mp4_path = pathlib.Path(tmpdir) / 'demo.mp4'
+                mp4_bytes = b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 40
+                mp4_path.write_bytes(mp4_bytes)
+                for field_name in ('media_file', 'media_url'):
+                    r_vid = await self.hub.show_media({field_name: str(mp4_path), 'title': '演示视频'})
+                    self.assertTrue(r_vid['ok'], (field_name, r_vid))
+                    self.assertEqual(r_vid['media_type'], 'video')
+                    self.assertTrue(r_vid['has_video'])
+                    self.assertFalse(r_vid['has_image'])
+                    vid_scene = ws.sent[-1]['scene']
+                    self.assertEqual(vid_scene['media_type'], 'video')
+                    self.assertIsNone(vid_scene['image_url'])
+                    self.assertTrue(vid_scene['video_url'].startswith('/screen/media/'))
+                    self.assertEqual(vid_scene['media_url'], vid_scene['video_url'])
+                    vid_id = vid_scene['video_url'].rsplit('/', 1)[-1]
+                    vid_item = self.hub.get_media(vid_id)
+                    self.assertIsNotNone(vid_item)
+                    self.assertEqual(vid_item.file_path, mp4_path.resolve())
+                    self.assertIsNone(vid_item.data)
+                    self.assertEqual(vid_item.content_type, 'video/mp4')
 
                 # Reject unsupported extension inside allowed dir
                 txt_path = pathlib.Path(tmpdir) / 'secret.txt'
@@ -605,10 +629,11 @@ class SceneActionsTest(_HubTestCase):
                     self.assertEqual(r_trav['error'], 'invalid_image_path')
                     self.assertIn('/work or /tmp', r_trav['message'])
 
-                    # Same traversal passed via image_url is also rejected by the local sandbox
-                    r_trav_url = await self.hub.show_media({'image_url': traversal_path})
-                    self.assertFalse(r_trav_url['ok'])
-                    self.assertEqual(r_trav_url['error'], 'invalid_image_path')
+                    # Same traversal passed via image_url / media_file / media_url is also rejected
+                    for bad_field in ('image_url', 'media_file', 'media_url'):
+                        r_trav_url = await self.hub.show_media({bad_field: traversal_path})
+                        self.assertFalse(r_trav_url['ok'], bad_field)
+                        self.assertEqual(r_trav_url['error'], 'invalid_image_path', bad_field)
 
                 # Reject file outside allowed roots directly
                 outside_file = pathlib.Path(__file__).resolve()
@@ -627,13 +652,20 @@ class SceneActionsTest(_HubTestCase):
                 self.assertFalse(r_bad['ok'], bad_url)
                 self.assertEqual(r_bad['error'], 'invalid_image_url')
 
-            # Accept https URL and QR-only
+            # Accept https image & video URLs and QR-only
             r_https = await self.hub.show_media({'image_url': 'https://example.com/pic.jpg'})
             self.assertTrue(r_https['ok'])
+            self.assertEqual(r_https['media_type'], 'image')
+            r_vid_url = await self.hub.show_media({'media_url': 'https://example.com/promo.mp4'})
+            self.assertTrue(r_vid_url['ok'])
+            self.assertEqual(r_vid_url['media_type'], 'video')
+            self.assertTrue(r_vid_url['has_video'])
+            self.assertEqual(ws.sent[-1]['scene']['video_url'], 'https://example.com/promo.mp4')
             r_qr = await self.hub.show_media({'qr_text': 'https://example.com/checkin'})
             self.assertTrue(r_qr['ok'])
             self.assertTrue(r_qr['has_qr'])
             self.assertFalse(r_qr['has_image'])
+            self.assertFalse(r_qr['has_video'])
 
             # Empty media rejected
             self.assertEqual((await self.hub.show_media({}))['error'], 'empty_media')
@@ -717,10 +749,10 @@ class PairCodeAndIsolationTest(unittest.TestCase):
         }
         self.assertEqual(set(actions), expected_actions)
 
-        # oneOf provides Chinese titles for every action
-        one_of = action_prop.get('oneOf') or []
-        self.assertEqual({item['const'] for item in one_of}, expected_actions)
-        self.assertTrue(all(item.get('title') for item in one_of))
+        # Action dropdown uses plain English enum (no Chinese oneOf labels on action/move/player_move)
+        self.assertNotIn('oneOf', action_prop)
+        self.assertNotIn('oneOf', props['move'])
+        self.assertNotIn('oneOf', props['player_move'])
 
         # x-action-params declares exact trimmed params per action & readOnly on list_screens
         xap = input_schema.get('x-action-params') or {}
@@ -734,7 +766,11 @@ class PairCodeAndIsolationTest(unittest.TestCase):
         self.assertEqual(xap['rps']['params'], ['move', 'player_move'])
         self.assertEqual(xap['draw']['params'], ['min', 'max', 'items', 'count', 'no_repeat'])
         self.assertEqual(xap['show_text']['params'], ['title', 'subtitle', 'countdown_s'])
-        self.assertEqual(xap['show_media']['params'], ['image_url', 'qr_text', 'title'])
+        self.assertEqual(xap['show_media']['params'], ['media_file', 'media_url', 'qr_text', 'title'])
+
+        # media_file declares format='file' and accept='image/*,video/*' for canvas upload button
+        self.assertEqual(props['media_file'].get('format'), 'file')
+        self.assertEqual(props['media_file'].get('accept'), 'image/*,video/*')
 
         # Every param referenced in x-action-params exists in inputSchema.properties,
         # and no extraneous unused properties clutter the card form.
@@ -1091,7 +1127,7 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
             self.assertEqual(info['data']['pair_code'], 'PAIR88')
             self.assertEqual(len(info['data']['screens']), 1)
 
-            # 5. Media endpoint serves registered bytes with no-store & CSP sandbox, 404 on missing
+            # 5. Media endpoint serves registered bytes & file-backed videos (FileResponse for Range/206)
             media_id = remote_screen.hub.register_media_bytes(b'\x89PNG\r\n\x1a\n123', 'image/png')
             media_resp = await api_rs.screen_media(media_id)
             self.assertEqual(media_resp.body, b'\x89PNG\r\n\x1a\n123')
@@ -1099,6 +1135,18 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
             self.assertEqual(media_resp.headers.get('Cache-Control'), 'no-store')
             self.assertEqual(media_resp.headers.get('X-Content-Type-Options'), 'nosniff')
             self.assertIn('sandbox', media_resp.headers.get('Content-Security-Policy', ''))
+            self.assertIn("media-src 'self'", media_resp.headers.get('Content-Security-Policy', ''))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                vid_path = pathlib.Path(tmpdir) / 'clip.mp4'
+                vid_path.write_bytes(b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 16)
+                vid_id = remote_screen.hub.register_media_file(vid_path, 'video/mp4')
+                vid_resp = await api_rs.screen_media(vid_id)
+                self.assertEqual(type(vid_resp).__name__, 'FileResponse')
+                self.assertEqual(pathlib.Path(vid_resp.path).resolve(), vid_path.resolve())
+                self.assertEqual(vid_resp.media_type, 'video/mp4')
+                self.assertEqual(vid_resp.headers.get('Cache-Control'), 'no-store')
+                self.assertIn("media-src 'self'", vid_resp.headers.get('Content-Security-Policy', ''))
 
             with self.assertRaises(Exception) as ctx:
                 await api_rs.screen_media('missing-id')
@@ -1642,6 +1690,13 @@ class FrontendContractAndSecurityTest(unittest.TestCase):
             'reel_samples',
             'countdown_end_ms',
             'image_url',
+            'video_url',
+            'media_type',
+            'media_url',
+            "el('video', 'media-video')",
+            'video.pause()',
+            "video.removeAttribute('src')",
+            'video.muted = true',
             'qr_text',
             '/screen/media/',
         ):
@@ -1674,6 +1729,8 @@ class FrontendContractAndSecurityTest(unittest.TestCase):
         self.assertIn('<details id="advanced-details" class="advanced">', setup_src)
         self.assertNotIn('<details id="advanced-details" class="advanced" open', setup_src)
         self.assertIn('<div id="pair-code-field" class="field hidden">', setup_src)
+        self.assertIn('最小化', setup_src)
+        self.assertIn('MINIMIZE', setup_src)
 
     def test_setup_launcher_bat_injection_and_tls_defaults_with_node(self) -> None:
         import re
@@ -1747,11 +1804,12 @@ console.log(JSON.stringify(out));
         self.assertEqual(proc.returncode, 0, proc.stderr)
         res = json.loads(proc.stdout)
 
-        # 1. Verify .bat uses pure Base64 -EncodedCommand with zero cmd metacharacter injection
+        # 1. Verify .bat uses pure Base64 -EncodedCommand with zero cmd metacharacter injection & <8191 cmd limit
         for key in ('batDefault', 'batPinned'):
             bat = res[key]
             m_enc = re.search(r'powershell\.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([A-Za-z0-9+/=]+)', bat)
             self.assertIsNotNone(m_enc, bat)
+            self.assertLess(max(len(line) for line in bat.splitlines()), 8191, f'{key} exceeds cmd.exe 8191 line limit')
             for forbidden in ('calc', 'pwned', 'COMSPEC', 'whoami', '&', '|', '"', '%', '!', '^'):
                 self.assertNotIn(forbidden, bat, f'Forbidden token {forbidden!r} leaked into {key}')
 

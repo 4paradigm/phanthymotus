@@ -1015,11 +1015,16 @@ function renderTextScene(scene, runId) {
   }
 }
 
-// 6) MEDIA SCENE (Image and/or Large Scannable QR Code)
+// 6) MEDIA SCENE (Image, Video, and/or Large Scannable QR Code)
 function renderMediaScene(scene) {
   const title = scene.title || '';
   const caption = scene.caption || '';
-  const imageUrl = isSafeImageUrl(scene.image_url) ? scene.image_url.trim() : '';
+  const rawVideo = scene.video_url || (scene.media_type === 'video' ? scene.media_url : '');
+  const videoUrl = isSafeImageUrl(rawVideo) ? rawVideo.trim() : '';
+  const rawImage = !videoUrl
+    ? (scene.image_url || (scene.media_type === 'image' ? scene.media_url : ''))
+    : '';
+  const imageUrl = isSafeImageUrl(rawImage) ? rawImage.trim() : '';
   const qrText = scene.qr_text ? String(scene.qr_text).trim() : '';
 
   const wrap = el('section', 'scene-media');
@@ -1030,9 +1035,46 @@ function renderMediaScene(scene) {
     wrap.append(header);
   }
 
-  const body = el('div', imageUrl && qrText ? 'media-body has-both' : 'media-body');
+  const hasVisual = Boolean(videoUrl || imageUrl);
+  const body = el('div', hasVisual && qrText ? 'media-body has-both' : 'media-body');
 
-  if (imageUrl) {
+  if (videoUrl) {
+    const videoCard = el('div', 'media-video-card');
+    const video = el('video', 'media-video');
+    video.src = videoUrl;
+    video.autoplay = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.controls = true;
+    video.preload = 'metadata';
+    video.addEventListener('error', () => {
+      videoCard.replaceChildren(el('div', 'media-img-fallback', '视频加载失败，请检查网络或视频格式'));
+    });
+
+    registerSceneCleanup(() => {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // Ignore teardown errors.
+      }
+    });
+
+    videoCard.append(video);
+    body.append(videoCard);
+
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        video.muted = true;
+        const retry = video.play();
+        if (retry && typeof retry.catch === 'function') {
+          retry.catch(() => {});
+        }
+      });
+    }
+  } else if (imageUrl) {
     const imgCard = el('div', 'media-image-card');
     const img = el('img', 'media-img');
     img.alt = title || caption || '展示图片';

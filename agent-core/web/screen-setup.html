@@ -608,6 +608,7 @@
         <span class="step-arrow" aria-hidden="true">→</span>
         <span class="step-item">3. 在画布或对话里让机器人连接</span>
       </div>
+      <p class="field-help">建议把下载的脚本放到桌面：平时最小化窗口保持待机（不要关闭），若不小心关掉，下次直接双击该脚本即可重新上线。</p>
 
       <details id="advanced-details" class="advanced">
         <summary>高级选项与命令行</summary>
@@ -856,7 +857,7 @@
         "if($c.certSha256){$a['CertSha256']=[string]$c.certSha256}",
         "if($c.spkiSha256){$a['SpkiSha256']=[string]$c.spkiSha256}",
         "if($c.insecure){$a['Insecure']=$true}",
-        "Write-Host '[Motus] Starting PC standby agent (Ctrl+C to stop)...'",
+        "Write-Host '[Motus] Standby running. Please MINIMIZE (do not close) this window; double-click this .bat again next time to reconnect.'",
         '& $p @a',
       );
       return lines.join('\n');
