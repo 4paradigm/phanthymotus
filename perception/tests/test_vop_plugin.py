@@ -916,3 +916,160 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     published = json.loads(node.publishers[0].messages[-1])
     assert published["count"] == result["count"]
     assert "latency_ms" in published
+
+
+# ── detection overlay video preview ──────────────────────────────────────────
+
+def _publisher(node, topic):
+    for pub in node.publishers:
+        if pub.topic == topic:
+            return pub
+    return None
+
+
+@pytest.mark.parametrize("topic,expected", [
+    ("/cam/rgb", "/cam/rgb/objects/overlay_img"),
+    ("", "/perception/vop/overlay_img"),
+    (None, "/perception/vop/overlay_img"),
+])
+def test_overlay_topic_derivation(topic, expected):
+    assert vop_plugin.overlay_topic_for(topic) == expected
+
+
+def test_tools_schema_exposes_publish_overlay_default_true():
+    schema = vop_plugin.TOOLS[0]["configSchema"]["properties"]["publish_overlay"]
+    assert schema["type"] == "boolean"
+    assert schema["default"] is True
+    assert schema["scope"] == "instance"
+    formats = [t["format"] for t in vop_plugin.TOOLS[0]["topic_out"]]
+    assert formats == ["data/json", "image/jpeg"]
+
+
+def test_stream_publishes_overlay_jpeg_with_drawn_boxes_and_preserved_header():
+    import cv2
+
+    plugin, executor = _plugin(
+        model=_FakeModel(rows=[[40.0, 30.0, 140.0, 80.0, 0.92, 1]])
+    )
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+    assert overlay_pub is not None
+
+    blank = np.zeros((100, 200, 3), dtype=np.uint8)
+    ok, raw = cv2.imencode(".jpg", blank)
+    assert ok
+    msg = _FakeCompressedImage(raw.tobytes())
+    msg.header.stamp = 123456
+    msg.header.frame_id = "head_cam"
+    node._image_cb(msg)
+
+    assert _wait_until(lambda: bool(overlay_pub.raw_messages))
+    out_msg = overlay_pub.raw_messages[0]
+    assert out_msg.format == "jpeg"
+    assert out_msg.header.stamp == 123456
+    assert out_msg.header.frame_id == "head_cam"
+
+    decoded = cv2.imdecode(np.frombuffer(out_msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape == (100, 200, 3)
+    # Drawn border along top/bottom box edge must modify the black frame.
+    assert decoded[30, 90].any()
+
+
+def test_empty_detections_still_publish_clean_overlay_frame():
+    import cv2
+
+    plugin, executor = _plugin(model=_FakeModel(rows=[]))
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+    assert overlay_pub is not None
+
+    node._image_cb(_FakeCompressedImage(frame_bytes(160, 120)))
+    assert _wait_until(lambda: bool(overlay_pub.messages))
+    decoded = cv2.imdecode(np.frombuffer(overlay_pub.messages[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape == (120, 160, 3)
+
+
+def test_overlay_skips_encoding_when_no_subscribers():
+    plugin, executor = _plugin(
+        model=_FakeModel(rows=[[20.0, 20.0, 80.0, 80.0, 0.9, 0]])
+    )
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+    overlay_pub.subscription_count = 0
+
+    node._image_cb(_FakeCompressedImage(frame_bytes(160, 120)))
+    json_pub = node.publishers[0]
+    assert _wait_until(lambda: bool(json_pub.messages))
+    assert overlay_pub.messages == []
+
+
+def test_publish_overlay_false_disables_publisher_and_omits_topic_out():
+    plugin, executor = _plugin(cfg={"publish_overlay": False}, model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+    assert node._pub_overlay is None
+    assert _publisher(node, "/cam/rgb/objects/overlay_img") is None
+
+    info = plugin.dispatch("vop", {"action": "info", "input_topic": "/cam/rgb"})
+    assert info["topic_out"] == [{"topic": "/cam/rgb/objects", "format": "data/json"}]
+    inst = info["instances"]["/cam/rgb"]
+    assert inst["publish_overlay"] is False
+    assert inst["overlay_output"] is None
+
+
+def test_config_publish_overlay_global_and_per_instance():
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "config", "publish_overlay": False})
+    assert plugin._publish_overlay is False
+    plugin.dispatch("vop", {"action": "config", "instance_id": "cam1", "publish_overlay": True})
+    plugin.dispatch("vop", {"action": "start", "instance_id": "cam1", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+    assert node._pub_overlay is not None
+
+    info = plugin.dispatch("vop", {"action": "info", "instance_id": "cam1"})
+    assert info["topic_out"] == [
+        {"topic": "/cam/rgb/objects", "format": "data/json"},
+        {"topic": "/cam/rgb/objects/overlay_img", "format": "image/jpeg"},
+    ]
+    assert info["instances"]["cam1"]["overlay_output"] == "/cam/rgb/objects/overlay_img"
+
+
+def test_publish_bbox_false_with_overlay_true_still_draws_boxes():
+    import cv2
+
+    plugin, executor = _plugin(
+        cfg={"publish_bbox": False, "publish_overlay": True},
+        model=_FakeModel(rows=[[40.0, 30.0, 140.0, 80.0, 0.9, 0]]),
+    )
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+
+    blank = np.zeros((100, 200, 3), dtype=np.uint8)
+    ok, raw = cv2.imencode(".jpg", blank)
+    assert ok
+    node._image_cb(_FakeCompressedImage(raw.tobytes()))
+
+    json_pub = node.publishers[0]
+    assert _wait_until(lambda: bool(json_pub.messages) and bool(overlay_pub.messages))
+    obj = json.loads(json_pub.messages[0])["objects"][0]
+    assert "bbox" not in obj
+
+    decoded = cv2.imdecode(np.frombuffer(overlay_pub.messages[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded[30, 90].any()
+
+
+def test_on_demand_start_has_no_overlay_publisher():
+    plugin, executor = _plugin(model=_FakeModel())
+    result = plugin.dispatch("vop", {"action": "start"})
+    assert result["overlay_output"] is None
+    assert executor.nodes[0]._pub_overlay is None
+
+    info = plugin.dispatch("vop", {"action": "info"})
+    assert info["topic_out"] == [{"topic": vop_plugin.DEFAULT_OUTPUT_TOPIC, "format": "data/json"}]

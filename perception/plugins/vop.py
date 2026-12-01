@@ -297,6 +297,57 @@ def output_topic_for(input_topic: Optional[str]) -> str:
     return f"{input_topic}/objects" if input_topic else DEFAULT_OUTPUT_TOPIC
 
 
+def overlay_topic_for(input_topic: Optional[str]) -> str:
+    """Topic for the optional detection-overlay JPEG stream."""
+    return f"{output_topic_for(input_topic)}/overlay_img"
+
+
+# Distinct high-contrast BGR colours for per-class detection overlays.
+_OVERLAY_PALETTE = (
+    (250, 190, 95),
+    (119, 215, 125),
+    (87, 119, 215),
+    (110, 210, 220),
+    (200, 130, 220),
+    (220, 190, 110),
+)
+
+
+def draw_detections(canvas, boxes, scores, classes, class_name_fn) -> None:
+    """Draw bounding boxes, class labels, and confidence scores onto a BGR frame."""
+    import cv2
+
+    H, W = canvas.shape[:2]
+    if H <= 0 or W <= 0:
+        return
+    for (x1, y1, x2, y2), score, cls_id in zip(boxes, scores, classes):
+        coords = (float(x1), float(y1), float(x2), float(y2))
+        if not np.isfinite(coords).all():
+            continue
+        ix1 = max(0, min(W - 1, int(round(coords[0]))))
+        iy1 = max(0, min(H - 1, int(round(coords[1]))))
+        ix2 = max(0, min(W - 1, int(round(coords[2]))))
+        iy2 = max(0, min(H - 1, int(round(coords[3]))))
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+
+        cid = int(cls_id)
+        color = _OVERLAY_PALETTE[cid % len(_OVERLAY_PALETTE)]
+        cv2.rectangle(canvas, (ix1, iy1), (ix2, iy2), color, 2)
+
+        label = f"{class_name_fn(cid)} {float(score):.2f}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        badge_h = th + 8
+        by1 = iy1 - badge_h if iy1 >= badge_h else iy1
+        by2 = min(H - 1, by1 + badge_h)
+        bx2 = min(W - 1, ix1 + tw + 8)
+        cv2.rectangle(canvas, (ix1, by1), (bx2, by2), color, -1)
+        cv2.putText(
+            canvas, label, (min(W - 1, ix1 + 4), max(th, by2 - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (15, 15, 15), 2, cv2.LINE_AA,
+        )
+
+
 def canonical_model_name(name: str) -> str:
     """Map a configured model name onto a model this build ships, or itself.
 
@@ -382,10 +433,14 @@ TOOLS = [
                 # pixel box back.
                 "publish_bbox":  {"type": "boolean", "description": "在流式结果里带上像素框 [x1,y1,x2,y2]。关掉只剩中心点，下游想按目标区域采样另一张对齐的图（如深度图）就只能取一小块", "default": True, "scope": "instance"},
                 "publish_color": {"type": "string", "enum": list(COLOR_LEVELS), "description": "流式结果里的颜色详略：name=三元组+亮度（默认），full=全部 16 个字段，off=不发。每个对象每帧的差别是 27 B 与 239 B", "default": "name", "scope": "instance"},
+                "publish_overlay": {"type": "boolean", "title": "Draw detections on the video", "description": "在相机画面上实时绘制检测框、类别和置信度并发布到 {output}/overlay_img。仅在有订阅者时编码，不需要预览时可关闭", "default": True, "scope": "instance"},
             },
         },
         "topic_in":  [{"format": "image/jpeg", "desc": "camera image input"}],
-        "topic_out": [{"format": "data/json",  "desc": "detected objects with positions"}],
+        "topic_out": [
+            {"format": "data/json",  "desc": "detected objects with positions"},
+            {"format": "image/jpeg", "desc": "detected objects drawn on the frame (publish_overlay)"},
+        ],
     }
 ]
 
@@ -397,7 +452,8 @@ class _VOPNode(Node):
 
     def __init__(self, input_topic: Optional[str], model, confidence: float, fps: float,
                  node_suffix: str, vocabulary: Optional[list] = None,
-                 publish_bbox: bool = True, publish_color: str = "name"):
+                 publish_bbox: bool = True, publish_color: str = "name",
+                 publish_overlay: bool = True):
         super().__init__(f"vop_{node_suffix}" if node_suffix else "vop")
         # Topic-less is a supported mode, as in plugins/tts.py: a card driven
         # only by recognize_by_photo has no camera to subscribe to, but still
@@ -405,15 +461,21 @@ class _VOPNode(Node):
         # output is fixed because there is no input topic to derive it from.
         self._input_topic = input_topic or ''
         self._output_topic = output_topic_for(input_topic)
+        self._overlay_topic = overlay_topic_for(input_topic)
         self._model = model
         self._vocabulary = list(vocabulary or [])
         self._confidence = confidence
         self._fps = fps
         self._publish_bbox = bool(publish_bbox)
         self._publish_color = publish_color if publish_color in COLOR_LEVELS else "name"
+        self._publish_overlay = bool(publish_overlay)
         self._frame_interval = 1.0 / max(fps, 0.1)
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
+        self._pub_overlay = (
+            self.create_publisher(CompressedImage, self._overlay_topic, _PUB_QOS)
+            if (self._publish_overlay and self._input_topic) else None
+        )
         self._sub: Optional[object] = None
         self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
@@ -441,6 +503,7 @@ class _VOPNode(Node):
             "state": "running" if self._running else "idle",
             "input": self._input_topic,
             "output": self._output_topic,
+            "overlay_output": self._overlay_topic if self._pub_overlay is not None else None,
             "mode": "stream" if self._input_topic else "on_demand",
         }
 
@@ -491,16 +554,17 @@ class _VOPNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        item = (msg.data, getattr(msg, "header", None))
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(item)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(item)
             except queue.Full:
                 pass
 
@@ -510,9 +574,13 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                item = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
+            if isinstance(item, tuple):
+                jpeg_bytes, header = item
+            else:
+                jpeg_bytes, header = item, None
             started = time.time()
             try:
                 frame = cv2.imdecode(
@@ -526,6 +594,8 @@ class _VOPNode(Node):
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
                 self._publish_objects(objects, started)
+                if self._pub_overlay is not None:
+                    self._publish_overlay_frame(frame, boxes, scores, classes, header)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -597,6 +667,36 @@ class _VOPNode(Node):
         msg.data = json.dumps(payload, ensure_ascii=False)
         self._pub.publish(msg)
 
+    def _publish_overlay_frame(self, frame, boxes, scores, classes, header=None) -> None:
+        if self._pub_overlay is None:
+            return
+        sub_count_fn = getattr(self._pub_overlay, "get_subscription_count", None)
+        if sub_count_fn is not None and sub_count_fn() <= 0:
+            return
+        try:
+            import cv2
+
+            canvas = frame.copy()
+            draw_detections(canvas, boxes, scores, classes, self._class_name)
+            ok, encoded = cv2.imencode(
+                ".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+            )
+            if not ok:
+                return
+            message = CompressedImage()
+            stamp = getattr(header, "stamp", None) if header is not None else None
+            message.header.stamp = (
+                stamp if stamp is not None else self.get_clock().now().to_msg()
+            )
+            frame_id = getattr(header, "frame_id", None) if header is not None else None
+            if frame_id:
+                message.header.frame_id = frame_id
+            message.format = "jpeg"
+            message.data = encoded.tobytes()
+            self._pub_overlay.publish(message)
+        except Exception as error:  # noqa: BLE001 — never fail the main inference loop
+            log.warning(f"[vop] overlay publish failed: {error}")
+
 
 # ── Plugin class ──────────────────────────────────────────────────────────────
 
@@ -613,6 +713,7 @@ class VideoObjectPerceptionPlugin:
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
+        self._publish_overlay = bool(plugin_cfg.get("publish_overlay", True))
         self._model_name = canonical_model_name(plugin_cfg.get("model", DEFAULT_MODEL))
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
         self._model = None  # lazy load
@@ -1018,11 +1119,13 @@ class VideoObjectPerceptionPlugin:
             publish_bbox = bool(icfg.get("publish_bbox", self._publish_bbox))
             publish_color = (_color_level(icfg["publish_color"])
                              if "publish_color" in icfg else self._publish_color)
+            publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             input_for_node = input_topic or None
             node = _VOPNode(input_for_node, self._model, confidence, fps,
                             node_suffix=suffix, vocabulary=self._vocabulary,
-                            publish_bbox=publish_bbox, publish_color=publish_color)
+                            publish_bbox=publish_bbox, publish_color=publish_color,
+                            publish_overlay=publish_overlay)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()
@@ -1135,10 +1238,13 @@ class VideoObjectPerceptionPlugin:
                 instances[key] = {
                     "input": node._input_topic,
                     "output": node._output_topic,
+                    "overlay_output": (node._overlay_topic
+                                       if node._pub_overlay is not None else None),
                     "confidence": node._confidence,
                     "fps": node._fps,
                     "publish_bbox": node._publish_bbox,
                     "publish_color": node._publish_color,
+                    "publish_overlay": node._publish_overlay,
                     "detect_count": node._detect_count,
                 }
             # Determine topic info: from running instance, args, or empty
@@ -1156,6 +1262,24 @@ class VideoObjectPerceptionPlugin:
             topics_in = [{"topic": input_topic, "format": "image/jpeg"}] if input_topic else []
             topics_out = ([{"topic": output_topic_for(input_topic), "format": "data/json"}]
                           if (input_topic or nodes) else [])
+            if input_topic:
+                if instance_id and instance_id in nodes:
+                    show_overlay = nodes[instance_id]._publish_overlay
+                elif instance_id and instance_id in self._instance_configs:
+                    show_overlay = bool(
+                        self._instance_configs[instance_id].get(
+                            "publish_overlay", self._publish_overlay
+                        )
+                    )
+                elif nodes:
+                    show_overlay = any(node._publish_overlay for node in nodes.values())
+                else:
+                    show_overlay = self._publish_overlay
+                if show_overlay:
+                    topics_out.append({
+                        "topic": overlay_topic_for(input_topic),
+                        "format": "image/jpeg",
+                    })
             state = "running" if instances else "idle"
             info = {
                 "name": "VideoObjectPerception", "manufacture": "Embodied", "model": self._model_name,
@@ -1357,6 +1481,8 @@ class VideoObjectPerceptionPlugin:
                     self._publish_bbox = bool(cfg["publish_bbox"])
                 if "publish_color" in cfg:
                     self._publish_color = _color_level(cfg["publish_color"])
+                if "publish_overlay" in cfg:
+                    self._publish_overlay = bool(cfg["publish_overlay"])
                 return {"status": "configured", "config": cfg, **(switched or {})}
 
         return None

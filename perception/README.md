@@ -3248,6 +3248,11 @@ vop:
 | `publish_color: name` | `"color": "dim muted azure", "brightness": 120.9` | 27 |
 | `publish_color: full` | the twelve numbers and four labels of `color_stats` | 239 |
 
+When `publish_overlay: true` (default) on a streaming instance, `vop` also
+publishes annotated BGR detection frames on `{output}/overlay_img`
+(`sensor_msgs/CompressedImage`, JPEG), skipping drawing and JPEG encoding
+whenever there are no subscribers.
+
 Defaults give 118 B per object, against 329 B for everything.
 
 **Why trimming the stream is worth anything at all.** agent-core's topic
