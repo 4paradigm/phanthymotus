@@ -183,7 +183,26 @@ def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics):
     return rows, (np.arange(width) - cx) * step, step
 
 
-def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None):
+def horizontal_floor(depth_m, vertical):
+    """Return an optical floor reference if both lower row bands support it."""
+    if vertical is None:
+        return None
+    height = depth_m.shape[0]
+    calibration_height, fy, cy = vertical
+    scale = height / calibration_height
+    down = (np.arange(height) - ((cy + .5) * scale - .5)) / (fy * scale)
+    bands = [int(height * .75), int(height * .85)]
+    samples = depth_m[bands, :] * down[bands, None]
+    positive = np.isfinite(samples) & (samples > .10)
+    if not positive.any():
+        return None
+    floor = np.median(samples[positive])
+    if np.all(np.mean(abs(samples - floor) < .035, axis=1) > .55):
+        return down, floor
+    return None
+
+
+def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None, floor=None):
     """Return near obstacle samples in forward, right metres."""
     rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
     valid = np.isfinite(rows) & (rows > 0.)
@@ -196,6 +215,10 @@ def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None):
         vertical_ray = (iy - ((cy + .5) * scale - .5)) / (fy * scale)
         height_ray = (mount[2, 0] * tangent + mount[2, 1] * vertical_ray[:, None] + mount[2, 2])
         valid &= rows * height_ray + mount[2, 3] > .20
+    elif floor is not None:
+        down, floor_height = floor
+        start = int(depth_m.shape[0] * OBSTACLE_ROW_SPAN[0])
+        valid &= abs(rows * down[start:start + len(rows), None] - floor_height) > .035
     columns = valid.any(axis=0)
     if not columns.any():
         return np.empty((0, 2))

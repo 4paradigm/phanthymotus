@@ -403,3 +403,89 @@ def test_unpaired_frame_does_not_switch_the_active_body_reference(monkeypatch):
                            state=state, dt=.1)
     assert decision.values is None
     assert state.reactive.body_projection
+
+
+def detour_command(obstacles, target_yaw, state, measured=(0., 0., 0.)):
+    return reactive.command(np.asarray(obstacles, dtype=float).reshape(-1, 2), target_yaw, 3., state,
+                            front=0., rear=.46, half_width=.20, margin=.02, speed=.30,
+                            yaw_limit=1., braking=.45, hold=1.25, forward_floor=0.,
+                            yaw_floor=0., yaw_gain=1., measured=measured, dt=.1,
+                            forward_stop=.60)
+
+
+@pytest.mark.parametrize("side", (-1, 1))
+def test_detour_chooses_the_side_with_room_for_the_chassis(side):
+    state = reactive.Avoidance()
+    # The narrower side also requires less turning. Its second obstacle
+    # overlaps the box longitudinally and leaves just 31 cm of lateral room.
+    obstacles = [[.95, side * r] for r in (-.32, -.25, -.18, -.11, -.05, 0., .06, .37, .43)]
+    vx, wz = detour_command(obstacles, -side * .20, state)
+    assert state.side == side
+    assert vx > 0. and wz * side > 0.
+    detour_command([], -side * .75, state)
+    assert state.side == side
+    assert state.target_heading == pytest.approx(-side * .20)
+
+
+def test_close_side_column_limits_forward_with_clear_central_strip():
+    clear, _ = detour_command([[.85, 0.]], 0., reactive.Avoidance())
+    limited, _ = detour_command([[.85, 0.], [.18, .25]], 0., reactive.Avoidance())
+    assert 0. < limited < clear
+
+
+def test_supported_floor_rejects_shallow_scatter_but_preserves_a_table_leg():
+    from plugins.navi import depth
+
+    height, width = 60, 80
+    fy, cy = 55., 30.
+    down = (np.arange(height) - cy) / fy
+    ground = np.divide(.42, down, out=np.full(height, 6.), where=down > 0.)
+    image = np.repeat(ground[:, None], width, axis=1)
+    image[43:51, 10:13] *= .95
+    image[24:60, 61:65] = .65
+    floor = depth.horizontal_floor(image, (height, fy, cy))
+    assert floor is not None
+    columns = depth.obstacle_columns(image, .7, floor=floor)
+    near = columns[columns[:, 0] < 1.]
+    assert len(near) == 4
+    assert np.allclose(near[:, 0], .65)
+    assert depth.horizontal_floor(np.full_like(image, .65), (height, fy, cy)) is None
+
+
+def test_detour_reassesses_a_new_blocker_only_after_slowing():
+    state = reactive.Avoidance()
+    box = [[.9, r] for r in (-.12, -.06, 0., .06, .12)]
+    detour_command(box, .12, state)
+    assert state.side == 1
+    blocked = box + [[.88, -.42], [.90, -.45]]
+    assert detour_command(blocked, -.3, state, measured=(.20, 0., 0.)) == (0., 0.)
+    assert state.side == 1
+    assert detour_command(blocked, -.3, state)[1] < 0.
+    assert state.side == -1
+    assert state.target_heading == .12
+
+
+def test_detour_returns_toward_the_original_heading_with_measured_yaw():
+    state = reactive.Avoidance(target_heading=.48)
+    vx, yaw = detour_command([], -.60, state)
+    assert vx == 0. and yaw > 0.
+    reactive.advance_detour(state, (0., 0., .40), .5, .46)
+    vx, smaller_yaw = detour_command([], -.60, state)
+    assert vx == 0. and 0. < smaller_yaw < yaw
+
+
+def test_confirmed_target_can_resume_after_return_at_the_edge_of_the_view(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, half_fov_rad=.79, floor_wz=.50)
+    state = policy.State(target="person")
+    state.reactive.target_heading = .10
+    state.reactive.target_hue = "blue"
+    target = SimpleNamespace(range_known=True, observed=True, range_m=1.6, bearing_rad=-.68,
+                             since_obs_s=0., hue="blue")
+    monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+    decision = policy.step(detections={}, depth={"map": np.full((60, 80), 4.)},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+    assert state.reactive.target_heading is None
+    assert decision.values[0] > 0.

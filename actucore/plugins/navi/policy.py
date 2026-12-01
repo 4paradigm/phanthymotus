@@ -960,6 +960,9 @@ def _ego_twist(odom, state: State):
 
 def _reactive_decision(depth, config, state, track, ego, dt):
     stop = _twist(0., 0., 0.)
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    avoid = state.reactive
+    reactive.advance_detour(avoid, ego, dt, rear)
     depth_map = (depth or {}).get("map")
     if depth_map is None:
         # Silence leaves the existing packet's original deadline in place.
@@ -970,9 +973,13 @@ def _reactive_decision(depth, config, state, track, ego, dt):
         return Decision(None, BLIND, "反应式避障：等待深度的配对外参")
     if use_body and mount[0, 2] < .75:
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
-    if use_body and not state.reactive.body_projection:
-        state.reactive = reactive.Avoidance(body_projection=True,
-                                             last_target_yaw=state.reactive.last_target_yaw)
+    if use_body and not avoid.body_projection:
+        # A doorway measured before pairing used the uncalibrated camera axes.
+        avoid.opening = None
+        if avoid.target_heading is None:
+            avoid.remaining = 0.
+            avoid.front_blocked = False
+        avoid.body_projection = True
     current_depth = depth_map
     if use_body:
         depth_map = depth.get("paired_map", depth_map)
@@ -981,7 +988,6 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     if state.last_coverage < config.coverage_min:
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
 
-    rear = config.reactive_rear_m or 2. * config.half_width_m
     body = (mount, config.reactive_vertical_intrinsics) if use_body else None
     obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics, body=body)
     motion = depth.get("planar_delta")
@@ -996,17 +1002,30 @@ def _reactive_decision(depth, config, state, track, ego, dt):
         forward, right = obstacles.T
         in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
         state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
+    floor = None if use_body else depth_mod.horizontal_floor(depth_map, config.reactive_vertical_intrinsics)
+    if floor is not None:
+        # Keep the original forward brake measurement above. Remove only
+        # coherent floor returns from the geometry that steers the detour.
+        obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics,
+                                               floor=floor)
+        if registered:
+            obstacles = reactive.register_depth(obstacles, motion)
 
     available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
     live = available and track.observed
-    if live:
-        state.reactive.last_target_yaw = -track.bearing_rad
+    if (avoid.target_heading is not None and avoid.edge is None and live
+            and abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)):
+        avoid.target_heading = None
+        avoid.target_hue = ""
+    detouring = avoid.target_heading is not None
+    if live and not detouring:
+        avoid.last_target_yaw = -track.bearing_rad
         state.last_seen_side = math.copysign(1., track.bearing_rad)
         state.searching_for_s = 0.
-    elif state.reactive.last_target_yaw is not None:
-        state.reactive.last_target_yaw -= ego[2] * dt
-    if not available and (state.reactive.remaining <= 0. or state.reactive.target_room <= 0.):
-        angle = state.reactive.last_target_yaw
+    elif avoid.last_target_yaw is not None:
+        avoid.last_target_yaw -= ego[2] * dt
+    if not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.):
+        angle = avoid.last_target_yaw
         radius = math.hypot(rear / 2., _keepout_m(config))
         front, right = obstacles.T
         yaw_limit = min(config.search_rate, config.wz_max)
@@ -1020,17 +1039,17 @@ def _reactive_decision(depth, config, state, track, ego, dt):
                             "反应式避障：近场清晰，朝最近目标方位复探")
         return Decision(None, BLIND, "反应式避障：等待目标")
     inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
-    distance = track.range_m if available else state.reactive.target_room + inner
-    angle = -track.bearing_rad if available else 0.
+    distance = track.range_m if available and not detouring else avoid.target_room + inner
+    angle = -track.bearing_rad if available and not detouring else 0.
     bearing = _clamp(-angle / max(1e-6, config.half_fov_rad), 1.)
-    if live and inner <= distance <= config.arrival_distance_m and abs(bearing) <= config.arrive_align_tol:
+    if live and not detouring and inner <= distance <= config.arrival_distance_m and abs(bearing) <= config.arrive_align_tol:
         state.arrived = True
         return Decision(stop, ARRIVED, "目标距离和朝向已达标", distance_m=distance, bearing=bearing)
 
     room = max(0., distance - inner)
-    state.reactive.target_room = (room if live else
-                                  max(0., min(room, state.reactive.target_room - max(0., ego[0]) * dt)))
-    room = state.reactive.target_room
+    if not detouring:
+        avoid.target_room = room if live else max(0., min(room, avoid.target_room - max(0., ego[0]) * dt))
+    room = avoid.target_room
     gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
     vx, wz = reactive.command(
@@ -1042,6 +1061,8 @@ def _reactive_decision(depth, config, state, track, ego, dt):
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
         forward_stop=forward_stop,
     )
+    if not detouring and avoid.target_heading is not None and available:
+        avoid.target_hue = getattr(track, "hue", "")
     if state.reactive.opening is not None:
         remaining = reactive.passage_obstacles(obstacles, state.reactive, config.half_width_m)
         if len(remaining) != len(obstacles):
@@ -1068,6 +1089,12 @@ def _reactive_decision(depth, config, state, track, ego, dt):
     reason = "反应式避障"
     if state.reactive.opening is not None:
         reason = "反应式避障：沿门洞通过" if vx else "反应式避障：等待门洞对齐或净空"
+    elif avoid.side_blocked:
+        reason = "反应式避障：所选侧受阻，重新判断净空"
+    elif avoid.side_limited:
+        reason = "反应式避障：侧近障碍限制前进"
+    elif avoid.target_heading is not None:
+        reason = "反应式避障：保持绕行侧" if avoid.edge is not None else "反应式避障：回正并重捕目标"
     return Decision(_twist(vx, 0., wz), status, reason, distance_m=distance, bearing=bearing,
                     k_fwd_effective=gain, k_yaw_effective=yaw_gain)
 
@@ -1102,7 +1129,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
     ego, ego_measured = _ego_twist(odom, state)
     track = state.tracker.step(detections=detections, depth=depth,
                                target=state.target, config=config,
-                               ego=ego, ego_measured=ego_measured, dt=dt)
+                               ego=ego, ego_measured=ego_measured, dt=dt,
+                               target_hue=state.reactive.target_hue if config.reactive_experiment else "",
+                               reacquire_yaw=state.reactive.target_heading if config.reactive_experiment else None)
 
     if config.reactive_experiment:
         return _reactive_decision(depth, config, state, track, ego, dt)
