@@ -120,6 +120,33 @@ def test_bundle_advertises_tool_and_explains_missing_backend(monkeypatch):
         bundle.shutdown()
 
 
+def test_backend_error_identifies_loaded_opencv_and_missing_api(monkeypatch):
+    monkeypatch.delattr(cv2, "aruco", raising=False)
+    with pytest.raises(RuntimeError) as error:
+        MarkerDetector("DICT_4X4_50")
+    message = str(error.value)
+    assert cv2.__version__ in message
+    assert cv2.__file__ in message
+    assert "has no attribute 'aruco'" in message
+
+
+def test_backend_error_preserves_jetpack_shared_library_import_failure(monkeypatch):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def import_without_host_library(name, *args, **kwargs):
+        if name == "cv2":
+            raise ImportError("libffi.so.8: cannot open shared object file: No such file or directory")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_host_library)
+    with pytest.raises(RuntimeError, match="libffi.so.8") as error:
+        MarkerDetector("DICT_4X4_50")
+    assert "JetPack" in str(error.value)
+    assert isinstance(error.value.__cause__, ImportError)
+
+
 @pytest.mark.parametrize("publish_overlay", [True, False])
 def test_output_ports_are_available_before_start(detector, publish_overlay):
     executor = _FakeExecutor()

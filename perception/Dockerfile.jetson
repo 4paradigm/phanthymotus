@@ -666,6 +666,11 @@ print('[build] zxing-cpp:', version('zxing-cpp'), 'ok,', \
       'try_invert' in zxingcpp.read_barcodes.__doc__.splitlines()[0] and 'with try_invert' or 'no try_invert')" \
       || echo "[build] zxing-cpp: NOT INSTALLED — the barcode card will report decoder_unavailable"
 
+# Verify the final image's native ArUco API, including JPEG detection and pose
+# recovery for every supported dictionary. A successful `import cv2` alone
+# does not prove that this OpenCV build contains the required modules.
+RUN cd /work && python3 -m plugins.aruco_runtime
+
 EXPOSE 15720
 EXPOSE 15721
 

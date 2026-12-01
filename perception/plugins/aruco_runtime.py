@@ -120,6 +120,7 @@ class CameraModel:
 
 class MarkerDetector:
     def __init__(self, dictionary, *, draw_overlay=True):
+        cv2 = None
         try:
             import cv2
 
@@ -135,12 +136,17 @@ class MarkerDetector:
             required = ["solvePnP", "solvePnPGeneric", "projectPoints", "Rodrigues"]
             if draw_overlay:
                 required.append("drawFrameAxes")
-            if (not all(callable(getattr(cv2, name, None)) for name in required)
-                    or not hasattr(cv2, "SOLVEPNP_IPPE_SQUARE")):
-                raise AttributeError("calibrated pose API is unavailable")
+            missing = [name for name in required if not callable(getattr(cv2, name, None))]
+            if not hasattr(cv2, "SOLVEPNP_IPPE_SQUARE"):
+                missing.append("SOLVEPNP_IPPE_SQUARE")
+            if missing:
+                raise AttributeError("missing OpenCV APIs: " + ", ".join(missing))
         except (AttributeError, ImportError, OSError) as exc:
+            version = getattr(cv2, "__version__", "not imported")
+            path = getattr(cv2, "__file__", "unavailable")
             raise RuntimeError("This Perception image lacks OpenCV ArUco or the calibrated pose API. "
-                               "Use a compatible Perception image.") from exc
+                               f"OpenCV {version} at {path}: {type(exc).__name__}: {exc}. "
+                               "Check the Perception image's JetPack version and OpenCV installation.") from exc
         self.cv = cv2
         self.draw_overlay = draw_overlay
 
@@ -215,3 +221,35 @@ class MarkerDetector:
             if rms <= MAX_REPROJECTION_PX and (best is None or rms < best[0]):
                 best = rms, rotation, translation
         return best
+
+
+def self_check():
+    """Exercise native detection and pose estimation without ROS or a camera."""
+    for dictionary in DICTIONARIES:
+        detector = MarkerDetector(dictionary)
+        cv = detector.cv
+        aruco = cv.aruco
+        get_dictionary = getattr(aruco, "getPredefinedDictionary", None) or aruco.Dictionary_get
+        generate = getattr(aruco, "generateImageMarker", None) or aruco.drawMarker
+        marker = generate(get_dictionary(getattr(aruco, dictionary)), 7, 160)
+        gray = np.full((240, 320), 255, dtype=np.uint8)
+        gray[40:200, 80:240] = marker
+        image = cv.cvtColor(gray, cv.COLOR_GRAY2BGR)
+        ok, jpeg = cv.imencode(".jpg", image)
+        if not ok:
+            raise RuntimeError("ArUco self-check could not encode JPEG")
+        image = cv.imdecode(jpeg, cv.IMREAD_COLOR)
+        calibration = Calibration.from_declaration({
+            "width": 320, "height": 240, "distortion_model": "pinhole", "D": [],
+            "K": [400, 0, 160, 0, 400, 120, 0, 0, 1],
+        })
+        poses = detector.estimate(image, calibration, 0.1)
+        if (len(poses) != 1 or poses[0]["id"] != 7
+                or abs(poses[0]["translation_m"][2] - 0.25) > 0.01):
+            raise RuntimeError(f"ArUco self-check failed for {dictionary}: {poses}")
+        print(f"[aruco-check] {dictionary}: JPEG detection, pose and overlay OK; "
+              f"OpenCV {cv.__version__} at {cv.__file__}")
+
+
+if __name__ == "__main__":
+    self_check()

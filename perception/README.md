@@ -4392,6 +4392,16 @@ actual JetPack image before deployment. If it is missing, the card reports
 the dependency error while other processors continue to load. Keep the
 system OpenCV used by the existing vision processors when preparing the image.
 
+The image must also match the Jetson host: use the JP5.11 image on an R35 host
+and the JP6.1 image on an R36 host (`head -n 1 /etc/nv_tegra_release` on the host).
+An R36 AS2W running the JP5.11 image failed while importing OpenCV with
+`ImportError: libffi.so.8`, before any ArUco detection. Installing another
+OpenCV wheel is not the remedy for a mismatched JetPack image.
+Startup errors include the original exception and, when import succeeds,
+the OpenCV version and path. The build runs a native JPEG/pose check for all
+four dictionaries. Run the same check in a deployed container with
+`docker exec -w /work embodied-perception python3 -m plugins.aruco_runtime`.
+
 ## Camera Parameters (`camera_info`)
 
 `vop` and `visual_depth` both sit in the middle of a chain that starts at a camera
