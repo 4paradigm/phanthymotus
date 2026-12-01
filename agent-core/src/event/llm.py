@@ -1619,6 +1619,11 @@ class Event:
         self._summary: str | None     = None  # 压缩后的历史摘要
         self._session_id: str | None  = None  # chat history session
         self._current_turn: list[dict] = []   # 当前轮消息（供 run_forever 保存）
+        # 每清空一次历史 +1。凡是「先读出 _turns、await 一次 LLM、再写回」的代码
+        # （压缩、溢出重试）和 turn 结束时的保存，都拿它判断中途有没有被清过 ——
+        # 被清过就不写回，否则旧对话会和它的摘要一起回到内存里。
+        self._history_gen = 0
+        self._turn_cancel: asyncio.Event | None = None   # 正在跑的 turn 的取消信号
         self._subagent_mgr = None             # SubagentManager instance
         self._bound_instance_ids: dict = {}   # full_name → card_id (canvas binding)
 
@@ -1653,6 +1658,9 @@ class Event:
             ('task_fail', event.task.task_fail),
             ('task_list', event.task.task_list),
             ('task_force_clear', event.task.task_force_clear),
+            ('schedule_create', event.task.schedule_create),
+            ('schedule_list', event.task.schedule_list),
+            ('schedule_cancel', event.task.schedule_cancel),
             ('raw_input_info', _raw_input_info),
             ('search_history', _search_history),
             ('memory_recall', _memory_recall),
@@ -1919,10 +1927,13 @@ class Event:
         """事件驱动：通过 collector 批量获取事件，每批跑一轮推理。"""
         while True:
             ev = await collector.next_trigger()
+            self._chat_only_active = bool(ev.get('_chat_only_channel'))
             self._current_turn = []  # 本轮消息，无论成功失败都会保存
             # 注册取消信号（用户消息可通过此信号中断 sensor turn）
             cancel_ev = asyncio.Event()
             collector.set_cancel_event(cancel_ev)
+            self._turn_cancel = cancel_ev
+            turn_gen = self._history_gen
             # 更窄的信号：高优先级 steering 到达时，打断"正在飞的 LLM 请求"或者
             # "还没发出去、卡在排队里的 tool_call"，但不结束这个 turn（跟 cancel_ev
             # 的区别见 event/llm.py 的 RoundReconsider 和 mcp_client.await_pending）。
@@ -1944,14 +1955,15 @@ class Event:
                     'content': '[turn interrupted by user message]',
                 })
                 # 中止正在进行的 TTS 播放和动作
-                await self._interrupt_active_outputs()
+                if not self._chat_only_active:
+                    await self._interrupt_active_outputs()
                 await push_event({'type': 'turn_cancelled', 'payload': {}})
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 print(f'[decision] error in _one_turn: {e}')
                 # Fire on_error hook (LED feedback etc.)
-                if not ev.get('_bot_channel_event'):
+                if not self._chat_only_active and not ev.get('_bot_channel_event'):
                     import hooks
                     asyncio.create_task(hooks.fire('on_error'))
                 # 把错误也记入本轮消息
@@ -1962,16 +1974,50 @@ class Event:
                 await push_event({'type': 'error', 'payload': {'message': str(e)}})
             finally:
                 _cancel_ctx.reset(_cancel_token)
+                self._turn_cancel = None
                 collector.set_cancel_event(None)
                 collector.set_reconsider_event(None)
                 collector.set_busy(False)
                 # Fire on_idle hook (LED state reset etc.)
-                if not ev.get('_bot_channel_event'):
+                if not self._chat_only_active and not ev.get('_bot_channel_event'):
                     import hooks as _hooks_idle
                     asyncio.create_task(_hooks_idle.fire('on_idle'))
                 # Bot 输入不进入共享历史，避免在后续人工 turn 中延迟执行。
-                if self._current_turn and not ev.get('_bot_channel_event'):
+                # 这一轮跑的时候历史被清过，就不存：它属于被清掉的那段对话。
+                if (self._current_turn and not ev.get('_bot_channel_event')
+                        and turn_gen == self._history_gen):
                     self._save_current_turn(ev)
+                self._chat_only_active = False
+
+    def forget_conversation(self) -> None:
+        """丢掉内存里的对话上下文，并让正在跑的 turn 停下、不落盘。
+
+        只删数据库不够：`_build_history()` 读的是 `_turns` / `_summary`，模型会继续
+        拿已删的对话做决定。正在跑的 turn 也要停 —— 它的 history 在开头就拼好了，
+        不停下就会带着旧上下文把剩下的 LLM 调用和工具调用跑完。
+        """
+        self._history_gen += 1
+        self._turns = []
+        self._summary = None
+        self._session_id = None
+        self._current_turn = []
+        self._context_pressure = None
+        if self._turn_cancel is not None:
+            self._turn_cancel.set()
+
+    async def clear_history(self, reason: str = 'history cleared') -> None:
+        """清空全部历史：内存上下文、子代理、数据库，三处一起。
+
+        顺序有讲究：先停 turn 和子代理，再删库。子代理在跑的时候每轮都往
+        chat_history 写，先删库就会被它补回去。
+        """
+        import chat_history
+        self.forget_conversation()
+        if self._subagent_mgr is not None:
+            await self._subagent_mgr.discard_all(reason)
+        chat_history.clear_all()
+        # 等子代理的那几秒里，被取消的 turn 可能还碰过这些字段
+        self.forget_conversation()
 
     def _flush_current_turn(self, trigger_event: dict | None = None):
         """把正在跑的 turn 写进 SQLite（每轮一次），不动内存历史。
@@ -2082,10 +2128,14 @@ class Event:
         recent_turns = self._turns[-max_kept:]
 
         print(f'[decision] compressing history: {len(old_turns)} old turns, keeping {max_kept} recent')
+        gen = self._history_gen
         summary = await _compress_turns(old_turns)
         # Rolling summary: 合并旧摘要（固定预算重写，而非无限拼接）
-        if self._summary:
+        if self._summary and gen == self._history_gen:
             summary = await _rewrite_summary(self._summary, summary, summary_budget)
+        if gen != self._history_gen:
+            print('[decision] history cleared during compression — discarding summary')
+            return
 
         self._summary = summary
         self._turns = recent_turns
@@ -2123,7 +2173,7 @@ class Event:
         if not work and not turn_alive:
             _narration_gate('no active work', stop=True)   # 活干完了，没什么好报的
             return
-        if _last_turn_restricted and not turn_alive:
+        if getattr(self, '_chat_only_active', False) or (_last_turn_restricted and not turn_alive):
             # 受限 turn 派出去的活，不该由我们代为出声
             _narration_gate('last turn was tool-restricted', stop=True)
             return
@@ -2274,7 +2324,11 @@ class Event:
         _turn_t0 = _time.perf_counter()
         bot_restricted = _bot_channel_restricted(trigger_event)
         viewer_restricted = _viewer_channel_restricted(trigger_event)
-        tool_restricted = bot_restricted or viewer_restricted
+        from channel import chat_only
+        chat_only_turn = bool(trigger_event.get('_chat_only_channel'))
+        if chat_only_turn:
+            reconsider_event = None
+        tool_restricted = chat_only_turn or bot_restricted or viewer_restricted
         bot_reply_source_ids = set(trigger_event.get('_bot_channel_message_ids', []))
         replied_message_ids: set[str] = set()
 
@@ -2283,7 +2337,8 @@ class Event:
 
         # 任务开始 → 开始计时。用 _start_countdown（"已在计时则不动"）而不是重新计：
         # 上一件事已经沉默了 20 秒的话，新任务不该把它再往后推一个完整间隔。
-        _on_task_started()
+        if not chat_only_turn:
+            _on_task_started()
         global _last_turn_restricted
         _last_turn_restricted = tool_restricted
 
@@ -2343,7 +2398,7 @@ class Event:
 
         # Fire on_thinking hook (non-blocking LED feedback etc.)
         import hooks
-        if not bot_restricted:
+        if not (chat_only_turn or bot_restricted):
             asyncio.create_task(hooks.fire('on_thinking'))
 
         # ── Auto-interrupt: 新用户 turn 开始时清除旧的 pending ACP ──
@@ -2351,7 +2406,7 @@ class Event:
         # 刚刚由自己排上的音频。见 _trigger_is_self_originated。
         # has_blocking_pendings 而不是 get_pending_actions：只有音乐在播时，没有任何
         # 东西需要打断，不该在每个用户 turn 上跑一遍清扫。
-        if (mcp_client.has_blocking_pendings() and not bot_restricted
+        if (mcp_client.has_blocking_pendings() and not (chat_only_turn or bot_restricted)
                 and not _trigger_is_self_originated(trigger_event)):
             # 一处调用，两条路都走。这里原本自己 fire 一次 hook，再在 else 分支调
             # _interrupt_active_outputs —— 那个函数里又 fire 一次，所以没有绑定时
@@ -2384,7 +2439,11 @@ class Event:
         from event.desktop import search_configured
         if not search_configured():
             system_tools = [t for t in system_tools if t['schema']['name'] != 'WebSearch']
-        if tool_restricted:
+        if chat_only_turn:
+            system_tools = [self._sys_tools['finish']]
+            bound_schemas = [chat_only.REPLY_SCHEMA] if any(
+                s['name'] == chat_only.REPLY_TOOL for s in bound_schemas) else []
+        elif tool_restricted:
             system_tools = [
                 tool for tool in system_tools
                 if _restricted_channel_tool_allowed(tool['schema']['name'], bot_restricted=bot_restricted)
@@ -2556,14 +2615,17 @@ class Event:
                     # 上下文溢出：强制压缩后重试一次
                     print(f'[decision] context overflow — force compressing history')
                     if len(self._turns) > 2 and not bot_restricted:
+                        gen = self._history_gen
                         old = self._turns[:-2]
                         summary = await _compress_turns(old)
-                        if self._summary:
+                        if self._summary and gen == self._history_gen:
                             llm_cfg = config.main.get('event', {}).get('llm', {})
                             budget = llm_cfg.get('summary_max_chars', 5000)
                             summary = await _rewrite_summary(self._summary, summary, budget)
-                        self._summary = summary
-                        self._turns = self._turns[-2:]
+                        # 压缩期间历史被清过：不写回，cancel_event 已置位，这一轮马上会停
+                        if gen == self._history_gen:
+                            self._summary = summary
+                            self._turns = self._turns[-2:]
                         # 重建 history 并重试（复用冻结的 system）
                         history = self._build_history()
                         current_history = history + _sanitize(_scrub(turn_messages))
@@ -2670,7 +2732,9 @@ class Event:
                     'payload': {'tool': name, 'args': args},
                 })
 
-                if tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
+                if chat_only_turn:
+                    result = await chat_only.dispatch(name, args, trigger_event)
+                elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
                     reason = 'an untrusted bot source' if bot_restricted else 'a viewer-role source'
                     result = (
                         f'Error: this turn is tool-restricted ({reason}) and cannot call '
@@ -2920,7 +2984,8 @@ class Event:
             # _turn_interacted 还是 False，哑火护栏会凭空多插一轮。
             if _notified_by_tool or _channel_replied:
                 _turn_interacted = True
-                _on_speaking_started()
+                if not chat_only_turn:
+                    _on_speaking_started()
 
             # ── finish 检测 ───────────────────────────────────────────────
             #
@@ -2952,7 +3017,7 @@ class Event:
                 frozen_system = prompt_mod.build_system(mcp_client.registry, bound_tool_names)
 
             # ── Steering: 检查是否有用户消息需要注入 ─────────────────────────
-            steered = await collector.drain_steering()
+            steered = [] if chat_only_turn else await collector.drain_steering()
             if steered:
                 deferred = [
                     sev for sev in steered
@@ -3004,7 +3069,7 @@ class Event:
             # 与其去枚举每一条"谁负责重新计时"（本次数出 4 条绕过监听的路径，说明枚举
             # 法不可靠），这里放一条不变式恢复：只要循环还在转，计时就不会凭空消失。
             # _start_countdown 的"已在计时则不动"保证它不会把正在跑的 deadline 往后推。
-            if not _mouth_busy():
+            if not chat_only_turn and not _mouth_busy():
                 _start_countdown()
 
             round_idx += 1
