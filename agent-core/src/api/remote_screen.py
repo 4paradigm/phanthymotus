@@ -119,15 +119,20 @@ async def screen_agent_unregister(req: AgentUnregisterRequest):
 
 @api_router.get('/setup-info')
 async def screen_setup_info():
-    """Return display pair code and current screens (protected by normal dashboard auth)."""
+    """Return display pair code, TLS/script hashes, and current screens (auth-protected)."""
     code = await remote_screen.hub.get_effective_pair_code()
     listing = await remote_screen.hub.list_screens()
+    sec = await remote_screen.hub.get_security_metadata()
     return {
         'code': 200,
         'data': {
             'pair_code_required': bool(code),
             'pair_code': code,
             'screens': listing['screens'],
+            'cert_sha256': sec['cert_sha256'],
+            'cert_spki_sha256': sec['cert_spki_sha256'],
+            'agent_py_sha256': sec['agent_py_sha256'],
+            'agent_ps1_sha256': sec['agent_ps1_sha256'],
         },
     }
 
@@ -229,7 +234,9 @@ async def screen_ws(ws: fastapi.WebSocket):
                 await ws.send_json({'type': 'pong'})
             else:
                 await remote_screen.hub.handle_ws_client_message(entry, payload)
-    except (fastapi.WebSocketDisconnect, asyncio.CancelledError, Exception):
+    except asyncio.CancelledError:
+        raise
+    except (fastapi.WebSocketDisconnect, Exception):
         pass
     finally:
         await remote_screen.hub.detach_ws(entry, ws)

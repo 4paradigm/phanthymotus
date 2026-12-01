@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import importlib
 import json
 import os
@@ -728,26 +730,95 @@ class DispatchLifecycleTest(_HubTestCase):
 
         _run(scenario())
 
+    def test_stop_blocks_connect_and_display_until_start(self) -> None:
+        async def scenario():
+            await self._connect_web('W-STOP', '测试屏')
+
+            stopped = await self.hub.dispatch('stop')
+            self.assertEqual(stopped['state'], 'idle')
+
+            # connect and all 6 display actions must fail with screen_stopped
+            for action, kwargs in (
+                ('connect', {'screen_id': 'W-STOP'}),
+                ('roll_dice', {}),
+                ('rps', {'move': 'rock'}),
+                ('draw', {'min': 1, 'max': 10}),
+                ('show_text', {'title': 'blocked'}),
+                ('show_media', {'qr_text': 'https://example.com'}),
+                ('clear', {}),
+            ):
+                res = await self.hub.dispatch(action, kwargs)
+                self.assertFalse(res['ok'], (action, res))
+                self.assertEqual(res['error'], 'screen_stopped', (action, res))
+
+            # Management/read actions continue working while stopped
+            self.assertTrue((await self.hub.dispatch('list_screens'))['ok'])
+            self.assertTrue((await self.hub.dispatch('disconnect'))['ok'])
+            self.assertEqual((await self.hub.dispatch('info'))['state'], 'idle')
+            self.assertIn('help', await self.hub.dispatch('detect'))
+            self.assertTrue((await self.hub.dispatch('config', {}))['ok'])
+
+            # After start, connect & display work again
+            started = await self.hub.dispatch('start')
+            self.assertEqual(started['state'], 'running')
+            self.assertTrue((await self.hub.connect('W-STOP'))['ok'])
+            self.assertTrue((await self.hub.show_text({'title': 'back online'}))['ok'])
+
+        _run(scenario())
+
 
 # ── FastAPI / auth_middleware / MCP wiring helpers ────────────────────────────
 
 def _load_module_with_stubs(module_name: str, extra_stubs: dict[str, types.ModuleType]):
-    """Import or reload `module_name`, injecting `extra_stubs` only for missing deps."""
-    added: list[str] = []
+    """Import `module_name`, injecting `extra_stubs` ONLY when real deps are missing.
+
+    When `extra_stubs` is empty (e.g. inside the real agent-core image), return
+    the normal module directly without popping `sys.modules` — removing a
+    submodule from `sys.modules` while leaving it attached on its parent package
+    desyncs `monkeypatch.setattr('api.mcp_manage....')` from later imports.
+    """
+    if not extra_stubs:
+        return importlib.import_module(module_name)
+
+    before_keys = set(sys.modules.keys())
+    added_stubs: list[str] = []
     saved_target = sys.modules.pop(module_name, None)
+    parent_pkg, _, child_attr = module_name.rpartition('.')
+    saved_parent_attr = None
+    has_parent_attr = False
+    if parent_pkg and parent_pkg in sys.modules:
+        pkg = sys.modules[parent_pkg]
+        if hasattr(pkg, child_attr):
+            has_parent_attr = True
+            saved_parent_attr = getattr(pkg, child_attr)
+            delattr(pkg, child_attr)
+
     try:
         for name, mod in extra_stubs.items():
             if name not in sys.modules:
                 sys.modules[name] = mod
-                added.append(name)
+                added_stubs.append(name)
         return importlib.import_module(module_name)
     finally:
-        for name in added:
+        to_remove = set(added_stubs) | (set(sys.modules.keys()) - before_keys)
+        for name in sorted(to_remove, key=lambda s: s.count('.'), reverse=True):
             sys.modules.pop(name, None)
+            p_name, _, c_name = name.rpartition('.')
+            if p_name and p_name in sys.modules:
+                p_mod = sys.modules[p_name]
+                if hasattr(p_mod, c_name):
+                    try:
+                        delattr(p_mod, c_name)
+                    except AttributeError:
+                        pass
         if saved_target is not None:
             sys.modules[module_name] = saved_target
-        else:
-            sys.modules.pop(module_name, None)
+        if parent_pkg and parent_pkg in sys.modules:
+            pkg = sys.modules[parent_pkg]
+            if has_parent_attr:
+                setattr(pkg, child_attr, saved_parent_attr)
+            elif hasattr(pkg, child_attr):
+                delattr(pkg, child_attr)
 
 
 def _make_fastapi_stubs() -> dict[str, types.ModuleType]:
@@ -1021,6 +1092,81 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
 
         _run(scenario())
 
+    def test_ws_reraises_cancelled_error_after_detach(self) -> None:
+        api_rs = _load_module_with_stubs('api.remote_screen', self.stubs)
+        remote_screen.hub._pair_code_override = ''
+
+        async def scenario():
+            ws_cancel = _FakeServerWebSocket(
+                {'screen_id': 'W-CANCEL', 'name': '取消测试'},
+                incoming=[],
+                disconnect_exc=asyncio.CancelledError,
+            )
+            with self.assertRaises(asyncio.CancelledError):
+                await api_rs.screen_ws(ws_cancel)
+            # finally block must have detached the screen cleanly
+            self.assertNotIn('W-CANCEL', remote_screen.hub._screens)
+
+        _run(scenario())
+
+    def test_setup_info_and_detect_expose_cert_and_script_hashes(self) -> None:
+        api_rs = _load_module_with_stubs('api.remote_screen', self.stubs)
+        remote_screen.hub._pair_code_override = 'PIN123'
+
+        def der_tlv(tag: int, body: bytes) -> bytes:
+            n = len(body)
+            if n < 0x80:
+                l_bytes = bytes([n])
+            else:
+                enc = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+                l_bytes = bytes([0x80 | len(enc)]) + enc
+            return bytes([tag]) + l_bytes + body
+
+        # Build minimal valid X.509 v3 Certificate DER with known SPKI TLV
+        spki_tlv = der_tlv(0x30, b'\x30\x05\x06\x03\x2b\x65\x70\x03\x04\x00\xaa\xbb\xcc')
+        tbs_inner = (
+            der_tlv(0xA0, der_tlv(0x02, b'\x02'))  # [0] version v3
+            + der_tlv(0x02, b'\x01')               # serialNumber
+            + der_tlv(0x30, b'')                   # signature alg
+            + der_tlv(0x30, b'')                   # issuer
+            + der_tlv(0x30, b'')                   # validity
+            + der_tlv(0x30, b'')                   # subject
+            + spki_tlv                             # subjectPublicKeyInfo
+        )
+        cert_der = der_tlv(0x30, der_tlv(0x30, tbs_inner) + der_tlv(0x30, b'') + der_tlv(0x03, b'\x00'))
+        pem_text = (
+            '-----BEGIN CERTIFICATE-----\n'
+            + base64.encodebytes(cert_der).decode('ascii')
+            + '-----END CERTIFICATE-----\n'
+        )
+        expected_cert_sha = hashlib.sha256(cert_der).hexdigest().lower()
+        expected_spki_b64 = base64.b64encode(hashlib.sha256(spki_tlv).digest()).decode('ascii')
+        expected_py_sha = hashlib.sha256(
+            (AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.py').read_bytes()
+        ).hexdigest().lower()
+        expected_ps1_sha = hashlib.sha256(
+            (AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.ps1').read_bytes()
+        ).hexdigest().lower()
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cert_file = pathlib.Path(tmpdir) / 'cert.pem'
+                cert_file.write_text(pem_text, encoding='utf-8')
+                with mock.patch.object(remote_screen, 'CERT_PEM_PATH', cert_file):
+                    info = await api_rs.screen_setup_info()
+                    data = info['data']
+                    self.assertEqual(data['cert_sha256'], expected_cert_sha)
+                    self.assertEqual(data['cert_spki_sha256'], expected_spki_b64)
+                    self.assertEqual(data['agent_py_sha256'], expected_py_sha)
+                    self.assertEqual(data['agent_ps1_sha256'], expected_ps1_sha)
+
+                    detect = await remote_screen.hub.detect_for_dialog()
+                    self.assertEqual(detect['cert_sha256'], expected_cert_sha)
+                    self.assertEqual(detect['cert_spki_sha256'], expected_spki_b64)
+                    self.assertIn(expected_cert_sha, detect['help']['pair_code'])
+
+        _run(scenario())
+
     def test_fastapi_testclient_end_to_end_when_available(self) -> None:
         try:
             import fastapi
@@ -1110,7 +1256,7 @@ class InternalMcpAndStartWiringTest(unittest.TestCase):
         saved_registry = dict(mcp_client.registry)
         try:
             mcp_client.registry.clear()
-            with mock.patch.object(mcp_client.config.main, 'get', return_value={'mcp': fake_mcps}):
+            with mock.patch.object(mcp_client.config, 'main', {'services': {'mcp': fake_mcps}}):
                 mcp_client._register_internal_mcps()
 
             self.assertIn('agentcore', mcp_client.registry)
@@ -1136,6 +1282,14 @@ class InternalMcpAndStartWiringTest(unittest.TestCase):
         self.assertEqual(res['code'], 200)
         self.assertEqual(res['data']['state'], 'running')
         self.assertEqual(res['data']['total_count'], 0)
+
+        # Ensure sys.modules and parent `api` package attribute are never desynced
+        if 'api' in sys.modules:
+            api_pkg = sys.modules['api']
+            if 'api.mcp_manage' in sys.modules:
+                self.assertIs(getattr(api_pkg, 'mcp_manage', None), sys.modules['api.mcp_manage'])
+            else:
+                self.assertFalse(hasattr(api_pkg, 'mcp_manage'))
 
     def test_start_py_and_mcp_manage_static_wiring(self) -> None:
         start_src = (SRC_DIR / 'start.py').read_text(encoding='utf-8')
@@ -1184,12 +1338,80 @@ class PcAgentScriptsContractTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for flag in ('--server', '--name', '--code', '--screen-id', '--browser', '--verify-tls'):
+        for flag in ('--server', '--name', '--code', '--screen-id', '--browser', '--cert-sha256', '--spki-sha256', '--insecure'):
             self.assertIn(flag, proc.stdout)
+        self.assertNotIn('--verify-tls', proc.stdout)
 
         src = py_path.read_text(encoding='utf-8')
         for ep in ('/api/screen/agent/register', '/api/screen/agent/poll', '/api/screen/agent/status', '/api/screen/agent/unregister'):
             self.assertIn(ep, src)
+
+    def test_screen_agent_py_tls_pinning_and_browser_flags(self) -> None:
+        import http.client
+        import importlib.util
+        import ssl
+
+        py_path = AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.py'
+        spec = importlib.util.spec_from_file_location('_test_screen_agent_mod', py_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Fingerprint normalization & validation
+        sample_der = b'test-der-certificate-bytes'
+        sample_hex = hashlib.sha256(sample_der).hexdigest()
+        colon_upper = ':'.join(sample_hex[i:i + 2].upper() for i in range(0, 64, 2))
+        self.assertEqual(mod.normalize_cert_sha256(colon_upper), sample_hex)
+        with self.assertRaises(ValueError):
+            mod.normalize_cert_sha256('not-a-valid-sha256')
+
+        sample_spki = base64.b64encode(hashlib.sha256(b'spki-key').digest()).decode('ascii')
+        self.assertEqual(mod.normalize_spki_sha256(sample_spki), sample_spki)
+        with self.assertRaises(ValueError):
+            mod.normalize_spki_sha256('short')
+
+        # Strict TLS default opener enforces CERT_REQUIRED
+        strict_opener = mod.build_https_opener()
+        https_handlers = [h for h in strict_opener.handlers if isinstance(h, mod.urllib.request.HTTPSHandler)]
+        self.assertEqual(len(https_handlers), 1)
+        self.assertEqual(https_handlers[0]._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(https_handlers[0]._context.check_hostname)
+
+        # PinnedHTTPSConnection accepts matching cert and fails closed on mismatch
+        class _FakeSock:
+            def __init__(self, der: bytes) -> None:
+                self._der = der
+                self.closed = False
+
+            def getpeercert(self, binary_form: bool = False):
+                return self._der if binary_form else {}
+
+            def close(self) -> None:
+                self.closed = True
+
+        conn_ok = mod.PinnedHTTPSConnection('127.0.0.1', 15678, pinned_sha256=sample_hex)
+        fake_sock_ok = _FakeSock(sample_der)
+        with mock.patch.object(http.client.HTTPSConnection, 'connect', side_effect=lambda: setattr(conn_ok, 'sock', fake_sock_ok)):
+            conn_ok.connect()
+        self.assertFalse(fake_sock_ok.closed)
+
+        conn_bad = mod.PinnedHTTPSConnection('127.0.0.1', 15678, pinned_sha256=sample_hex)
+        fake_sock_bad = _FakeSock(b'attacker-mitm-cert')
+        with mock.patch.object(http.client.HTTPSConnection, 'connect', side_effect=lambda: setattr(conn_bad, 'sock', fake_sock_bad)):
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                conn_bad.connect()
+        self.assertTrue(fake_sock_bad.closed)
+
+        # Browser launch flags matrix on HTTPS
+        strict_args = mod.IsolatedBrowser().build_launch_args('/bin/chrome', '/tmp/p', 'https://192.168.1.5:15678', '/screen')
+        self.assertNotIn('--ignore-certificate-errors', strict_args)
+        self.assertFalse(any(a.startswith('--ignore-certificate-errors-spki-list=') for a in strict_args))
+
+        spki_args = mod.IsolatedBrowser(spki_sha256=sample_spki).build_launch_args('/bin/chrome', '/tmp/p', 'https://192.168.1.5:15678', '/screen')
+        self.assertNotIn('--ignore-certificate-errors', spki_args)
+        self.assertIn(f'--ignore-certificate-errors-spki-list={sample_spki}', spki_args)
+
+        insecure_args = mod.IsolatedBrowser(insecure=True).build_launch_args('/bin/chrome', '/tmp/p', 'https://192.168.1.5:15678', '/screen')
+        self.assertIn('--ignore-certificate-errors', insecure_args)
 
     def test_screen_agent_ps1_contract_and_ast_when_powershell_available(self) -> None:
         import shutil
@@ -1203,8 +1425,10 @@ class PcAgentScriptsContractTest(unittest.TestCase):
         src = raw.decode('utf-8-sig')
         for ep in ('/api/screen/agent/register', '/api/screen/agent/poll', '/api/screen/agent/status', '/api/screen/agent/unregister'):
             self.assertIn(ep, src)
-        for param in ('$Server', '$Name', '$Code', '$ScreenId', '$Browser', '$VerifyTls'):
+        for param in ('$Server', '$Name', '$Code', '$ScreenId', '$Browser', '$CertSha256', '$SpkiSha256', '$Insecure'):
             self.assertIn(param, src)
+        self.assertNotIn('$VerifyTls', src)
+        self.assertIn('--ignore-certificate-errors-spki-list=', src)
 
         pwsh = shutil.which('powershell') or shutil.which('pwsh')
         if pwsh:
@@ -1312,17 +1536,155 @@ class FrontendContractAndSecurityTest(unittest.TestCase):
         ):
             self.assertIn(token, js_src, f'Expected contract token {token!r} in remote-screen.js')
 
-        # Setup page HTTP endpoints & graceful 401 handling
+        # Setup page HTTP endpoints, TLS pinning fields & graceful 401 handling
         for token in (
             '/api/screen/setup-info',
             '401',
             'pair_code_required',
             'pair_code',
+            'cert_sha256',
+            'cert_spki_sha256',
+            'agent_py_sha256',
+            'agent_ps1_sha256',
+            '-EncodedCommand',
+            'ConvertFrom-Json',
+            '--cert-sha256',
+            '--spki-sha256',
+            '-CertSha256',
+            '-SpkiSha256',
             '/screen/agent.ps1',
             '/screen/agent.py',
             '/screen',
         ):
             self.assertIn(token, setup_src, f'Expected contract token {token!r} in screen-setup.html')
+        self.assertIn('dom.inputInsecure.checked = false', setup_src)
+
+    def test_setup_launcher_bat_injection_and_tls_defaults_with_node(self) -> None:
+        import re
+        import shutil
+        import subprocess
+
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not installed on this host')
+
+        setup_html = (AGENT_CORE_DIR / 'web' / 'screen-setup.html').read_text(encoding='utf-8')
+        m = re.search(r'<script[^>]*type="module"[^>]*>(.*?)</script>', setup_html, re.DOTALL)
+        self.assertIsNotNone(m)
+
+        # Extract pure helper/builder functions up to `function renderIntegrityPills`
+        script_body = m.group(1)
+        cut_idx = script_body.index('function renderIntegrityPills')
+        # Keep only functions from `function stripControlChars` onwards so no DOM globals execute
+        start_idx = script_body.index('function stripControlChars')
+        pure_fns = script_body[start_idx:cut_idx]
+
+        harness = (
+            "const window = { location: { origin: 'https://192.168.1.50:15678' } };\n"
+            + pure_fns
+            + r"""
+const malicious = {
+  server: 'https://192.168.1.50:15678',
+  name: '" & calc & " %COMSPEC% | ^! $(whoami)',
+  code: '" | echo pwned & "',
+  certSha256: '',
+  spkiSha256: '',
+  agentPySha256: '',
+  agentPs1Sha256: '',
+  insecure: false,
+  isHttps: true,
+};
+const pinned = {
+  ...malicious,
+  certSha256: 'a'.repeat(64),
+  spkiSha256: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+  agentPySha256: 'b'.repeat(64),
+  agentPs1Sha256: 'c'.repeat(64),
+};
+const insecureCfg = { ...malicious, insecure: true };
+
+const out = {
+  batDefault: buildBatContent(malicious),
+  batPinned: buildBatContent(pinned),
+  batInsecure: buildBatContent(insecureCfg),
+  psDefault: buildPowerShellCommand(malicious),
+  psPinned: buildPowerShellCommand(pinned),
+  psInsecure: buildPowerShellCommand(insecureCfg),
+  unixDefault: buildUnixCommand(malicious),
+  unixPinned: buildUnixCommand(pinned),
+  unixInsecure: buildUnixCommand(insecureCfg),
+  shDefault: buildShContent(malicious),
+  shPinned: buildShContent(pinned),
+  shInsecure: buildShContent(insecureCfg),
+  badUrl: sanitizeServerUrl('javascript:alert(1)', 'https://robot:15678'),
+};
+console.log(JSON.stringify(out));
+"""
+        )
+        proc = subprocess.run(
+            [node, '--input-type=module', '-e', harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+
+        # 1. Verify .bat uses pure Base64 -EncodedCommand with zero cmd metacharacter injection
+        for key in ('batDefault', 'batPinned'):
+            bat = res[key]
+            m_enc = re.search(r'powershell\.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([A-Za-z0-9+/=]+)', bat)
+            self.assertIsNotNone(m_enc, bat)
+            for forbidden in ('calc', 'pwned', 'COMSPEC', 'whoami', '&', '|', '"', '%', '!', '^'):
+                self.assertNotIn(forbidden, bat, f'Forbidden token {forbidden!r} leaked into {key}')
+
+            # Decode UTF-16LE PowerShell bootstrap & verify inner UTF-8 Base64 JSON roundtrip
+            ps_script = base64.b64decode(m_enc.group(1)).decode('utf-16-le')
+            m_json = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", ps_script)
+            self.assertIsNotNone(m_json, ps_script)
+            cfg_obj = json.loads(base64.b64decode(m_json.group(1)).decode('utf-8'))
+            self.assertEqual(cfg_obj['name'], '" & calc & " %COMSPEC% | ^! $(whoami)')
+            self.assertEqual(cfg_obj['code'], '" | echo pwned & "')
+            self.assertFalse(cfg_obj['insecure'])
+
+            if key == 'batDefault':
+                self.assertNotIn('SkipCertificateCheck', ps_script)
+                self.assertNotIn('MSkip', ps_script)
+            else:
+                self.assertIn('MPin5', ps_script)
+                self.assertIn('Get-FileHash', ps_script)
+                self.assertNotIn('MSkip', ps_script)
+
+        # 2. Default HTTPS commands/launchers never disable TLS verification
+        for key in ('psDefault', 'unixDefault', 'shDefault'):
+            text = res[key]
+            self.assertNotIn('SkipCertificateCheck', text, key)
+            self.assertNotIn('-fsSLk', text, key)
+            self.assertNotIn('--insecure', text, key)
+            self.assertNotIn('-Insecure', text, key)
+
+        # 3. Pinned HTTPS uses cert pinning + script SHA-256 verification without bypass
+        self.assertIn('-CertSha256', res['psPinned'])
+        self.assertIn('-SpkiSha256', res['psPinned'])
+        self.assertIn('Get-FileHash', res['psPinned'])
+        self.assertNotIn('-Insecure', res['psPinned'])
+        self.assertIn('getpeercert(binary_form=True)', res['unixPinned'])
+        self.assertIn('--cert-sha256', res['unixPinned'])
+        self.assertIn('--spki-sha256', res['unixPinned'])
+        self.assertNotIn('-fsSLk', res['unixPinned'])
+        self.assertNotIn('--insecure', res['unixPinned'])
+        self.assertIn('getpeercert(binary_form=True)', res['shPinned'])
+        self.assertNotIn('--insecure', res['shPinned'])
+
+        # 4. Explicit insecure opt-in adds bypass flags
+        self.assertIn('-Insecure', res['psInsecure'])
+        self.assertIn('--insecure', res['unixInsecure'])
+        self.assertIn('-fsSLk', res['shInsecure'])
+
+        # 5. Dangerous server URL schemes are rejected
+        self.assertFalse(res['badUrl']['valid'])
+        self.assertEqual(res['badUrl']['url'], 'https://robot:15678')
 
 
 if __name__ == '__main__':

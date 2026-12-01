@@ -9,6 +9,15 @@ When the robot connects to this screen, the agent launches an isolated fullscree
 browser window (--kiosk with a dedicated temporary --user-data-dir). When the
 robot disconnects or the user presses Ctrl+C, ONLY that browser window and its
 temporary profile directory are closed and cleaned up.
+
+TLS security model:
+- Strict system CA verification is enabled by default.
+- For robots using a self-signed LAN certificate, pass -CertSha256 <64-hex> to
+  pin the exact leaf certificate DER SHA-256 (fail-closed), and optionally
+  -SpkiSha256 <base64> so the browser trusts ONLY that exact public key via
+  --ignore-certificate-errors-spki-list.
+- -Insecure is an explicit opt-in switch (default false) for temporary
+  trusted-LAN debugging only.
 #>
 
 [CmdletBinding()]
@@ -24,7 +33,11 @@ param(
 
     [string]$Browser = "",
 
-    [switch]$VerifyTls
+    [string]$CertSha256 = "",
+
+    [string]$SpkiSha256 = "",
+
+    [switch]$Insecure
 )
 
 try {
@@ -60,11 +73,45 @@ $script:IsPsCore = ($PSVersionTable.PSVersion.Major -ge 6)
 $script:IsHttps = $script:ServerBase.ToLowerInvariant().StartsWith("https://")
 $script:PreviousCertCallback = $null
 $script:CertCallbackChanged = $false
+$script:PinnedHttpHandler = $null
+$script:PinnedHttpClient = $null
 
 function Write-AgentLog {
     param([string]$Message)
     $ts = Get-Date -Format "HH:mm:ss"
     Write-Host ("[{0}] [屏幕代理] {1}" -f $ts, $Message)
+}
+
+function Normalize-CertSha256 {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) {
+        return ""
+    }
+    $cleaned = ($Raw.Trim() -replace '[\s:]+', '').ToLowerInvariant()
+    if ($cleaned -notmatch '^[0-9a-f]{64}$') {
+        throw "无效的 -CertSha256 指纹：必须为 64 位十六进制 SHA-256"
+    }
+    return $cleaned
+}
+
+function Normalize-SpkiSha256 {
+    param([string]$Raw)
+    if ([string]::IsNullOrWhiteSpace($Raw)) {
+        return ""
+    }
+    $cleaned = $Raw.Trim()
+    if ($cleaned -notmatch '^[A-Za-z0-9+/]{43}=$') {
+        throw "无效的 -SpkiSha256 指纹：必须为标准 Base64 编码的 32 字节 SHA-256"
+    }
+    try {
+        $bytes = [System.Convert]::FromBase64String($cleaned)
+    } catch {
+        throw ("无效的 -SpkiSha256 Base64 编码: {0}" -f $_.Exception.Message)
+    }
+    if ($bytes.Length -ne 32) {
+        throw "无效的 -SpkiSha256 指纹：解码长度必须为 32 字节"
+    }
+    return $cleaned
 }
 
 function Get-AgentPlatform {
@@ -79,6 +126,7 @@ function Enable-TlsSupport {
     if (-not $script:IsHttps) {
         return
     }
+
     if (-not $script:IsPsCore) {
         try {
             [System.Net.ServicePointManager]::SecurityProtocol = (
@@ -88,24 +136,112 @@ function Enable-TlsSupport {
         } catch {
         }
 
-        if (-not $VerifyTls) {
+        if (-not [string]::IsNullOrWhiteSpace($script:PinnedCertSha256)) {
+            $script:PreviousCertCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+            if (-not ("MotusScreenCertValidator" -as [type])) {
+                Add-Type -TypeDefinition @"
+using System;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+public static class MotusScreenCertValidator {
+    public static volatile string PinnedSha256 = "";
+    public static volatile bool AllowInsecure = false;
+
+    private static bool FixedTimeEquals(string a, string b) {
+        if (a == null || b == null || a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) {
+            diff |= a[i] ^ b[i];
+        }
+        return diff == 0;
+    }
+
+    public static bool Validate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors) {
+        string pin = PinnedSha256;
+        if (!string.IsNullOrEmpty(pin)) {
+            if (cert == null) return false;
+            byte[] raw = cert.GetRawCertData();
+            if (raw == null || raw.Length == 0) return false;
+            using (var sha = SHA256.Create()) {
+                byte[] hash = sha.ComputeHash(raw);
+                var sb = new StringBuilder(64);
+                for (int i = 0; i < hash.Length; i++) {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                return FixedTimeEquals(sb.ToString(), pin);
+            }
+        }
+        if (AllowInsecure) {
+            return true;
+        }
+        return errors == SslPolicyErrors.None;
+    }
+}
+"@ -ErrorAction Stop
+            }
+            [MotusScreenCertValidator]::PinnedSha256 = $script:PinnedCertSha256
+            [MotusScreenCertValidator]::AllowInsecure = $false
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [System.Delegate]::CreateDelegate(
+                [System.Net.Security.RemoteCertificateValidationCallback],
+                [MotusScreenCertValidator].GetMethod("Validate")
+            )
+            $script:CertCallbackChanged = $true
+        } elseif ($Insecure) {
             $script:PreviousCertCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
             $delegateSet = $false
             try {
-                if (-not ("MotusScreenTrustAllCerts" -as [type])) {
+                if (-not ("MotusScreenCertValidator" -as [type])) {
                     Add-Type -TypeDefinition @"
+using System;
 using System.Net.Security;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-public static class MotusScreenTrustAllCerts {
+using System.Text;
+
+public static class MotusScreenCertValidator {
+    public static volatile string PinnedSha256 = "";
+    public static volatile bool AllowInsecure = false;
+
+    private static bool FixedTimeEquals(string a, string b) {
+        if (a == null || b == null || a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) {
+            diff |= a[i] ^ b[i];
+        }
+        return diff == 0;
+    }
+
     public static bool Validate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors) {
-        return true;
+        string pin = PinnedSha256;
+        if (!string.IsNullOrEmpty(pin)) {
+            if (cert == null) return false;
+            byte[] raw = cert.GetRawCertData();
+            if (raw == null || raw.Length == 0) return false;
+            using (var sha = SHA256.Create()) {
+                byte[] hash = sha.ComputeHash(raw);
+                var sb = new StringBuilder(64);
+                for (int i = 0; i < hash.Length; i++) {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                return FixedTimeEquals(sb.ToString(), pin);
+            }
+        }
+        if (AllowInsecure) {
+            return true;
+        }
+        return errors == SslPolicyErrors.None;
     }
 }
 "@ -ErrorAction Stop
                 }
+                [MotusScreenCertValidator]::PinnedSha256 = ""
+                [MotusScreenCertValidator]::AllowInsecure = $true
                 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [System.Delegate]::CreateDelegate(
                     [System.Net.Security.RemoteCertificateValidationCallback],
-                    [MotusScreenTrustAllCerts].GetMethod("Validate")
+                    [MotusScreenCertValidator].GetMethod("Validate")
                 )
                 $delegateSet = $true
             } catch {
@@ -114,6 +250,51 @@ public static class MotusScreenTrustAllCerts {
                 [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
             }
             $script:CertCallbackChanged = $true
+        }
+    } else {
+        if (-not [string]::IsNullOrWhiteSpace($script:PinnedCertSha256)) {
+            if (-not ("MotusScreenPs7HttpFactory" -as [type])) {
+                Add-Type -TypeDefinition @"
+using System;
+using System.Net.Http;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+
+public static class MotusScreenPs7HttpFactory {
+    private static bool FixedTimeEquals(string a, string b) {
+        if (a == null || b == null || a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) {
+            diff |= a[i] ^ b[i];
+        }
+        return diff == 0;
+    }
+
+    public static HttpClientHandler CreatePinnedHandler(string pinnedSha256) {
+        var handler = new HttpClientHandler();
+        handler.ServerCertificateCustomValidationCallback = (req, cert, chain, errors) => {
+            if (string.IsNullOrEmpty(pinnedSha256) || cert == null) return false;
+            byte[] raw = cert.RawData;
+            if (raw == null || raw.Length == 0) return false;
+            using (var sha = SHA256.Create()) {
+                byte[] hash = sha.ComputeHash(raw);
+                var sb = new StringBuilder(64);
+                for (int i = 0; i < hash.Length; i++) {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                return FixedTimeEquals(sb.ToString(), pinnedSha256);
+            }
+        };
+        return handler;
+    }
+}
+"@ -ErrorAction Stop
+            }
+            $script:PinnedHttpHandler = [MotusScreenPs7HttpFactory]::CreatePinnedHandler($script:PinnedCertSha256)
+            $script:PinnedHttpClient = New-Object System.Net.Http.HttpClient($script:PinnedHttpHandler)
+            $script:PinnedHttpClient.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
         }
     }
 }
@@ -125,6 +306,14 @@ function Restore-TlsSupport {
         } catch {
         }
         $script:CertCallbackChanged = $false
+    }
+    if ($null -ne $script:PinnedHttpClient) {
+        try { $script:PinnedHttpClient.Dispose() } catch {}
+        $script:PinnedHttpClient = $null
+    }
+    if ($null -ne $script:PinnedHttpHandler) {
+        try { $script:PinnedHttpHandler.Dispose() } catch {}
+        $script:PinnedHttpHandler = $null
     }
 }
 
@@ -361,8 +550,12 @@ function Open-IsolatedBrowser {
     $argItems.Add("--no-default-browser-check")
     $argItems.Add("--disable-infobars")
     $argItems.Add("--autoplay-policy=no-user-gesture-required")
-    if ($script:IsHttps -and (-not $VerifyTls)) {
-        $argItems.Add("--ignore-certificate-errors")
+    if ($script:IsHttps) {
+        if (-not [string]::IsNullOrWhiteSpace($script:PinnedSpkiSha256)) {
+            $argItems.Add("--ignore-certificate-errors-spki-list=" + $script:PinnedSpkiSha256)
+        } elseif ($Insecure) {
+            $argItems.Add("--ignore-certificate-errors")
+        }
     }
     $argItems.Add($targetUrl)
 
@@ -381,6 +574,72 @@ function Open-IsolatedBrowser {
     return @{ Ok = $true; Browser = $found.Name; Error = "" }
 }
 
+function Invoke-PinnedPs7HttpJson {
+    param(
+        [string]$Method,
+        [string]$Url,
+        [hashtable]$Body = $null,
+        [int]$TimeoutSec = $script:HttpTimeoutSec
+    )
+
+    $httpMethod = New-Object System.Net.Http.HttpMethod($Method)
+    $reqMsg = New-Object System.Net.Http.HttpRequestMessage($httpMethod, $Url)
+    $reqMsg.Headers.Accept.Clear()
+    [void]$reqMsg.Headers.Accept.Add((New-Object System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json")))
+
+    if ($null -ne $Body) {
+        $json = $Body | ConvertTo-Json -Compress -Depth 4
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+        $content = New-Object System.Net.Http.ByteArrayContent(,$bytes)
+        $content.Headers.ContentType = New-Object System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
+        $content.Headers.ContentType.CharSet = "utf-8"
+        $reqMsg.Content = $content
+    }
+
+    $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
+    try {
+        $resp = $script:PinnedHttpClient.SendAsync($reqMsg, $cts.Token).GetAwaiter().GetResult()
+        try {
+            $statusCode = [int]$resp.StatusCode
+            $rawText = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $parsed = $null
+            if (-not [string]::IsNullOrWhiteSpace($rawText)) {
+                try { $parsed = $rawText | ConvertFrom-Json } catch {}
+            }
+            if ($resp.IsSuccessStatusCode) {
+                return @{
+                    Ok         = $true
+                    StatusCode = $statusCode
+                    Data       = $parsed
+                    Error      = ""
+                }
+            }
+            return @{
+                Ok         = $false
+                StatusCode = $statusCode
+                Data       = $parsed
+                Error      = ("HTTP {0}" -f $statusCode)
+            }
+        } finally {
+            $resp.Dispose()
+        }
+    } catch {
+        $ex = $_.Exception
+        while ($null -ne $ex.InnerException) {
+            $ex = $ex.InnerException
+        }
+        return @{
+            Ok         = $false
+            StatusCode = 0
+            Data       = $null
+            Error      = $ex.Message
+        }
+    } finally {
+        $cts.Dispose()
+        $reqMsg.Dispose()
+    }
+}
+
 function Invoke-AgentHttpJson {
     param(
         [string]$Method,
@@ -390,6 +649,11 @@ function Invoke-AgentHttpJson {
     )
 
     $url = $script:ServerBase + $Path
+
+    if ($script:IsPsCore -and ($null -ne $script:PinnedHttpClient)) {
+        return (Invoke-PinnedPs7HttpJson -Method $Method -Url $url -Body $Body -TimeoutSec $TimeoutSec)
+    }
+
     $params = @{
         Uri             = $url
         Method          = $Method
@@ -405,7 +669,7 @@ function Invoke-AgentHttpJson {
         $params["ContentType"] = "application/json; charset=utf-8"
     }
 
-    if ($script:IsPsCore -and $script:IsHttps -and (-not $VerifyTls)) {
+    if ($script:IsPsCore -and $script:IsHttps -and $Insecure) {
         $params["SkipCertificateCheck"] = $true
     }
 
@@ -587,7 +851,30 @@ if (-not ($script:ServerBase.ToLowerInvariant().StartsWith("http://") -or $scrip
     exit 2
 }
 
-Enable-TlsSupport
+try {
+    $script:PinnedCertSha256 = Normalize-CertSha256 -Raw $CertSha256
+    $script:PinnedSpkiSha256 = Normalize-SpkiSha256 -Raw $SpkiSha256
+} catch {
+    Write-AgentLog ("参数错误: {0}" -f $_.Exception.Message)
+    exit 2
+}
+
+try {
+    Enable-TlsSupport
+} catch {
+    Write-AgentLog ("初始化 TLS 证书校验失败: {0}" -f $_.Exception.Message)
+    exit 2
+}
+
+if ($script:IsHttps) {
+    if (-not [string]::IsNullOrWhiteSpace($script:PinnedCertSha256)) {
+        Write-AgentLog ("TLS 模式: 已启用证书指纹固定 (SHA-256={0}...)" -f $script:PinnedCertSha256.Substring(0, 16))
+    } elseif ($Insecure) {
+        Write-AgentLog "警告: 已启用 -Insecure，将跳过 HTTPS 证书校验与浏览器证书检查（仅限可信局域网临时调试）！"
+    } else {
+        Write-AgentLog "TLS 模式: 严格系统 CA 校验（若机器人使用自签名证书，请提供 -CertSha256）"
+    }
+}
 
 $initialBrowser = Find-SupportedBrowser -ExplicitPath $script:ExplicitBrowser
 if (-not [string]::IsNullOrWhiteSpace($initialBrowser.Path)) {

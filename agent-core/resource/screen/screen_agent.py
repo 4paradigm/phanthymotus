@@ -8,15 +8,29 @@ When the robot connects to this screen, the agent launches an isolated fullscree
 browser window (--kiosk with a dedicated temporary --user-data-dir). When the
 robot disconnects or the agent exits (Ctrl+C / SIGTERM), ONLY that browser window
 and its temporary profile directory are closed and cleaned up.
+
+TLS security model:
+- Strict system CA verification is enabled by default.
+- For robots using a self-signed LAN certificate, pass `--cert-sha256 <64-hex>`
+  to pin the exact leaf certificate DER SHA-256 (fail-closed before any HTTP
+  bytes are sent), and optionally `--spki-sha256 <base64>` so the launched
+  browser trusts ONLY that exact public key via `--ignore-certificate-errors-spki-list`.
+- `--insecure` is an explicit opt-in switch (default False) for temporary
+  trusted-LAN debugging only.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -38,11 +52,39 @@ BACKOFF_MIN_S = 1.0
 BACKOFF_MAX_S = 15.0
 
 NO_BROWSER_ERROR = "未找到 Edge 或 Chrome 浏览器"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SPKI_B64_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 
 
 def _log(msg: str) -> None:
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] [屏幕代理] {msg}", flush=True)
+
+
+def normalize_cert_sha256(raw: str) -> str:
+    """Normalize a 64-hex SHA-256 fingerprint (stripping whitespace and colons)."""
+    cleaned = re.sub(r"[\s:]+", "", (raw or "").strip()).lower()
+    if not cleaned:
+        return ""
+    if not _HEX64_RE.match(cleaned):
+        raise ValueError("无效的 --cert-sha256 指纹：必须为 64 位十六进制 SHA-256")
+    return cleaned
+
+
+def normalize_spki_sha256(raw: str) -> str:
+    """Validate a standard Base64 SHA-256 SPKI hash (32 decoded bytes)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if not _SPKI_B64_RE.match(cleaned):
+        raise ValueError("无效的 --spki-sha256 指纹：必须为标准 Base64 编码的 32 字节 SHA-256")
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise ValueError(f"无效的 --spki-sha256 Base64 编码: {exc}") from exc
+    if len(decoded) != 32:
+        raise ValueError("无效的 --spki-sha256 指纹：解码长度必须为 32 字节")
+    return cleaned
 
 
 def detect_platform() -> str:
@@ -138,12 +180,67 @@ def find_browser(explicit_path: str = "") -> Tuple[Optional[str], str]:
     return None, ""
 
 
-def _build_ssl_context(verify_tls: bool) -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    if not verify_tls:
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that verifies peer leaf cert DER SHA-256 before sending any HTTP bytes."""
+
+    def __init__(self, host: str, *args: Any, pinned_sha256: str, **kwargs: Any) -> None:
+        self._pinned_sha256 = pinned_sha256
+        super().__init__(host, *args, **kwargs)
+
+    def connect(self) -> None:
+        super().connect()
+        sock = self.sock
+        if sock is None:
+            raise ssl.SSLCertVerificationError("TLS socket not established")
+        try:
+            der_cert = sock.getpeercert(binary_form=True)
+        except Exception as exc:
+            self.close()
+            raise ssl.SSLCertVerificationError(f"无法读取对端 TLS 证书: {exc}") from exc
+        if not der_cert:
+            self.close()
+            raise ssl.SSLCertVerificationError("对端未提供 TLS 证书")
+        actual = hashlib.sha256(der_cert).hexdigest().lower()
+        if not hmac.compare_digest(actual, self._pinned_sha256):
+            self.close()
+            raise ssl.SSLCertVerificationError(
+                f"TLS 证书指纹不匹配: 期望 {self._pinned_sha256}, 实际 {actual}"
+            )
+
+
+class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPSHandler enforcing leaf-certificate DER SHA-256 pinning."""
+
+    def __init__(self, pinned_sha256: str, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._pinned_sha256 = pinned_sha256
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        pinned = self._pinned_sha256
+
+        def _conn_factory(host: str, **kwargs: Any) -> PinnedHTTPSConnection:
+            return PinnedHTTPSConnection(host, pinned_sha256=pinned, **kwargs)
+
+        return self.do_open(_conn_factory, req, context=self._context)
+
+
+def build_https_opener(cert_sha256: str = "", insecure: bool = False) -> urllib.request.OpenerDirector:
+    """Build a urllib OpenerDirector honoring strict TLS (default), SHA-256 pin, or explicit insecure."""
+    if cert_sha256:
+        # CERT_NONE is used ONLY to complete the TLS handshake so PinnedHTTPSConnection
+        # can verify the exact leaf DER SHA-256 before any HTTP bytes are transmitted.
+        ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+        return urllib.request.build_opener(PinnedHTTPSHandler(cert_sha256, context=ctx))
+
+    if insecure:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
 
 def _remove_dir_with_retries(path: str, retries: int = 8, delay_s: float = 0.25) -> None:
@@ -170,9 +267,15 @@ class HttpError(Exception):
 class IsolatedBrowser:
     """Manages a single isolated-profile fullscreen browser process."""
 
-    def __init__(self, explicit_browser: str = "", verify_tls: bool = False) -> None:
+    def __init__(
+        self,
+        explicit_browser: str = "",
+        spki_sha256: str = "",
+        insecure: bool = False,
+    ) -> None:
         self._explicit_browser = explicit_browser
-        self._verify_tls = verify_tls
+        self._spki_sha256 = spki_sha256
+        self._insecure = bool(insecure)
         self._proc: Optional[subprocess.Popen] = None
         self._profile_dir: Optional[str] = None
         self._browser_name: str = ""
@@ -185,6 +288,28 @@ class IsolatedBrowser:
     def browser_name(self) -> str:
         return self._browser_name
 
+    def build_launch_args(self, browser_path: str, profile_dir: str, server_url: str, path: str) -> List[str]:
+        base = server_url.rstrip("/")
+        rel = path if path.startswith("/") else f"/{path}"
+        target_url = f"{base}{rel}"
+
+        args = [
+            browser_path,
+            f"--user-data-dir={profile_dir}",
+            "--kiosk",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-infobars",
+            "--autoplay-policy=no-user-gesture-required",
+        ]
+        if base.lower().startswith("https://"):
+            if self._spki_sha256:
+                args.append(f"--ignore-certificate-errors-spki-list={self._spki_sha256}")
+            elif self._insecure:
+                args.append("--ignore-certificate-errors")
+        args.append(target_url)
+        return args
+
     def open(self, server_url: str, path: str) -> Tuple[bool, str, str]:
         """Launch isolated fullscreen browser window. Returns (ok, browser_name, error)."""
         self.close()
@@ -195,23 +320,8 @@ class IsolatedBrowser:
                 return False, "", f"指定的浏览器不存在: {self._explicit_browser}"
             return False, "", NO_BROWSER_ERROR
 
-        base = server_url.rstrip("/")
-        rel = path if path.startswith("/") else f"/{path}"
-        target_url = f"{base}{rel}"
-
         profile_dir = tempfile.mkdtemp(prefix="motus_screen_")
-        args = [
-            browser_path,
-            f"--user-data-dir={profile_dir}",
-            "--kiosk",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-infobars",
-            "--autoplay-policy=no-user-gesture-required",
-        ]
-        if base.lower().startswith("https://") and not self._verify_tls:
-            args.append("--ignore-certificate-errors")
-        args.append(target_url)
+        args = self.build_launch_args(browser_path, profile_dir, server_url, path)
 
         popen_kwargs: Dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -313,18 +423,26 @@ class ScreenAgent:
         code: str = "",
         screen_id: str = "",
         browser_path: str = "",
-        verify_tls: bool = False,
+        cert_sha256: str = "",
+        spki_sha256: str = "",
+        insecure: bool = False,
     ) -> None:
         self.server = server.strip().rstrip("/")
         self.name = (name or socket.gethostname() or "PC").strip()
         self.code = (code or "").strip()
         self.screen_id = (screen_id or "").strip()
         self.explicit_browser = (browser_path or "").strip()
-        self.verify_tls = bool(verify_tls)
+        self.cert_sha256 = normalize_cert_sha256(cert_sha256)
+        self.spki_sha256 = normalize_spki_sha256(spki_sha256)
+        self.insecure = bool(insecure)
         self.platform = detect_platform()
         self.agent_token = ""
-        self._ssl_ctx = _build_ssl_context(self.verify_tls) if self.server.lower().startswith("https://") else None
-        self._browser = IsolatedBrowser(explicit_browser=self.explicit_browser, verify_tls=self.verify_tls)
+        self._opener = build_https_opener(cert_sha256=self.cert_sha256, insecure=self.insecure)
+        self._browser = IsolatedBrowser(
+            explicit_browser=self.explicit_browser,
+            spki_sha256=self.spki_sha256,
+            insecure=self.insecure,
+        )
         self._stop_requested = False
 
     def request_stop(self) -> None:
@@ -346,7 +464,7 @@ class ScreenAgent:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_ctx) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -464,6 +582,14 @@ class ScreenAgent:
             time.sleep(min(0.25, remaining))
 
     def run(self) -> int:
+        if self.server.lower().startswith("https://"):
+            if self.cert_sha256:
+                _log(f"TLS 模式: 已启用证书指纹固定 (SHA-256={self.cert_sha256[:16]}...)")
+            elif self.insecure:
+                _log("警告: 已启用 --insecure，将跳过 HTTPS 证书校验与浏览器证书检查（仅限可信局域网临时调试）！")
+            else:
+                _log("TLS 模式: 严格系统 CA 校验（若机器人使用自签名证书，请提供 --cert-sha256）")
+
         detected_path, detected_name = find_browser(self.explicit_browser)
         if detected_path:
             _log(f"已检测到浏览器: {detected_name} ({detected_path})")
@@ -564,10 +690,20 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="可选手动指定 Edge / Chrome / Chromium 可执行文件路径",
     )
     parser.add_argument(
-        "--verify-tls",
+        "--cert-sha256",
+        default="",
+        help="固定机器人自签名 HTTPS 证书的 SHA-256 指纹（64 位十六进制，不匹配则拒绝连接）",
+    )
+    parser.add_argument(
+        "--spki-sha256",
+        default="",
+        help="可选机器人证书 SPKI SHA-256（Base64），传递给浏览器 --ignore-certificate-errors-spki-list 仅信任该密钥",
+    )
+    parser.add_argument(
+        "--insecure",
         action="store_true",
         default=False,
-        help="启用严格 HTTPS 证书校验（默认关闭，以兼容局域网机器人自签名证书）",
+        help="显式跳过 HTTPS 证书校验（默认关闭，仅限可信局域网临时调试）",
     )
     return parser.parse_args(argv)
 
@@ -578,14 +714,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         _log("错误: --server 必须以 http:// 或 https:// 开头")
         return 2
 
-    agent = ScreenAgent(
-        server=args.server,
-        name=args.name,
-        code=args.code,
-        screen_id=args.screen_id,
-        browser_path=args.browser,
-        verify_tls=args.verify_tls,
-    )
+    try:
+        agent = ScreenAgent(
+            server=args.server,
+            name=args.name,
+            code=args.code,
+            screen_id=args.screen_id,
+            browser_path=args.browser,
+            cert_sha256=args.cert_sha256,
+            spki_sha256=args.spki_sha256,
+            insecure=args.insecure,
+        )
+    except ValueError as exc:
+        _log(f"参数错误: {exc}")
+        return 2
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         agent.request_stop()

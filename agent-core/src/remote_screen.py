@@ -31,13 +31,16 @@ Design invariants:
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
+import hashlib
 import hmac
 import mimetypes
 import os
 import pathlib
 import re
 import secrets
+import ssl
 import threading
 import time
 from dataclasses import dataclass, field
@@ -45,6 +48,15 @@ from typing import Any
 from urllib.parse import urlencode
 
 # ── Constants ──────────────────────────────────────────────────────────────────
+
+_AGENT_CORE_ROOT = pathlib.Path(__file__).resolve().parents[1]
+CERT_PEM_PATH = _AGENT_CORE_ROOT / 'resource' / 'certs' / 'cert.pem'
+AGENT_PY_PATH = _AGENT_CORE_ROOT / 'resource' / 'screen' / 'screen_agent.py'
+AGENT_PS1_PATH = _AGENT_CORE_ROOT / 'resource' / 'screen' / 'screen_agent.ps1'
+
+_PEM_CERT_RE = re.compile(
+    r'-----BEGIN CERTIFICATE-----\s+[\sA-Za-z0-9+/=]+-----END CERTIFICATE-----'
+)
 
 AGENT_STALE_S = 45.0
 AGENT_POLL_DEFAULT_S = 25.0
@@ -192,6 +204,136 @@ def _robot_access_token() -> str:
         return ''
 
 
+# ── TLS certificate fingerprint & agent script integrity helpers ──────────────
+
+def _read_der_tlv(buf: bytes, offset: int) -> tuple[int, int, int, int]:
+    """Read one ASN.1 DER TLV starting at `offset`.
+
+    Returns `(tag, tlv_start, val_start, val_end)`.
+    """
+    n = len(buf)
+    if offset >= n:
+        raise ValueError('unexpected end of DER buffer')
+    tag = buf[offset]
+    i = offset + 1
+    if (tag & 0x1F) == 0x1F:
+        # High-tag-number form (rare in X.509 header fields, handled for completeness)
+        while True:
+            if i >= n:
+                raise ValueError('truncated DER high-tag')
+            b = buf[i]
+            i += 1
+            if not (b & 0x80):
+                break
+    if i >= n:
+        raise ValueError('truncated DER length')
+    length_byte = buf[i]
+    i += 1
+    if length_byte < 0x80:
+        length = length_byte
+    else:
+        num_octets = length_byte & 0x7F
+        if num_octets == 0 or i + num_octets > n:
+            raise ValueError('invalid DER length')
+        length = int.from_bytes(buf[i:i + num_octets], 'big')
+        i += num_octets
+    val_start = i
+    val_end = i + length
+    if val_end > n:
+        raise ValueError('DER value extends past buffer')
+    return tag, offset, val_start, val_end
+
+
+def _extract_spki_der(cert_der: bytes) -> bytes:
+    """Extract the DER-encoded SubjectPublicKeyInfo TLV from an X.509 DER cert."""
+    # Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    tag, _, cert_val_start, cert_val_end = _read_der_tlv(cert_der, 0)
+    if tag != 0x30:
+        raise ValueError('certificate outer element is not SEQUENCE')
+    # tbsCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
+    tbs_tag, _, tbs_pos, tbs_end = _read_der_tlv(cert_der, cert_val_start)
+    if tbs_tag != 0x30 or tbs_end > cert_val_end:
+        raise ValueError('tbsCertificate is not SEQUENCE')
+
+    # Optional explicit [0] version tag (0xA0)
+    field_tag, _, _, field_end = _read_der_tlv(cert_der, tbs_pos)
+    if field_tag == 0xA0:
+        tbs_pos = field_end
+
+    # Skip 5 required fields: serialNumber, signature, issuer, validity, subject
+    for _ in range(5):
+        _, _, _, tbs_pos = _read_der_tlv(cert_der, tbs_pos)
+        if tbs_pos > tbs_end:
+            raise ValueError('tbsCertificate ended before subjectPublicKeyInfo')
+
+    spki_tag, spki_start, _, spki_end = _read_der_tlv(cert_der, tbs_pos)
+    if spki_tag != 0x30 or spki_end > tbs_end:
+        raise ValueError('subjectPublicKeyInfo is not SEQUENCE')
+    return cert_der[spki_start:spki_end]
+
+
+def compute_cert_fingerprints_from_pem(pem_text: str) -> tuple[str, str]:
+    """Return `(cert_sha256_hex, cert_spki_sha256_b64)` from a PEM certificate."""
+    match = _PEM_CERT_RE.search(pem_text or '')
+    if not match:
+        return '', ''
+    try:
+        cert_der = ssl.PEM_cert_to_DER_cert(match.group(0))
+    except Exception:
+        return '', ''
+    cert_sha256 = hashlib.sha256(cert_der).hexdigest().lower()
+    spki_sha256 = ''
+    try:
+        spki_der = _extract_spki_der(cert_der)
+        spki_sha256 = base64.b64encode(hashlib.sha256(spki_der).digest()).decode('ascii')
+    except Exception:
+        spki_sha256 = ''
+    return cert_sha256, spki_sha256
+
+
+def _sha256_file_hex(path: pathlib.Path) -> str:
+    try:
+        if not path.is_file():
+            return ''
+        return hashlib.sha256(path.read_bytes()).hexdigest().lower()
+    except OSError:
+        return ''
+
+
+def _read_security_metadata_sync(
+    cert_path: pathlib.Path | None = None,
+    agent_py_path: pathlib.Path | None = None,
+    agent_ps1_path: pathlib.Path | None = None,
+) -> dict[str, str]:
+    c_path = CERT_PEM_PATH if cert_path is None else cert_path
+    py_path = AGENT_PY_PATH if agent_py_path is None else agent_py_path
+    ps1_path = AGENT_PS1_PATH if agent_ps1_path is None else agent_ps1_path
+
+    cert_sha256 = ''
+    cert_spki_sha256 = ''
+    try:
+        if c_path.is_file():
+            pem_text = c_path.read_text(encoding='utf-8', errors='replace')
+            cert_sha256, cert_spki_sha256 = compute_cert_fingerprints_from_pem(pem_text)
+    except OSError:
+        pass
+
+    return {
+        'cert_sha256': cert_sha256,
+        'cert_spki_sha256': cert_spki_sha256,
+        'agent_py_sha256': _sha256_file_hex(py_path),
+        'agent_ps1_sha256': _sha256_file_hex(ps1_path),
+    }
+
+
+def _stopped_error() -> dict[str, Any]:
+    return {
+        'ok': False,
+        'error': 'screen_stopped',
+        'message': 'remote_screen 卡片当前已停止，请先启动卡片（start）后再连接或展示',
+    }
+
+
 # ── Screen state & hub ────────────────────────────────────────────────────────
 
 @dataclass
@@ -265,6 +407,10 @@ class ScreenHub:
         self._pair_code_override = None
         self._auto_pair_code_cache = ''
         self._started = True
+
+    async def get_security_metadata(self) -> dict[str, str]:
+        """Compute TLS cert fingerprints and agent script SHA-256 off the event loop."""
+        return await asyncio.to_thread(_read_security_metadata_sync)
 
     # ── Pair code management ──────────────────────────────────────────────────
 
@@ -596,6 +742,8 @@ class ScreenHub:
         name: str = '',
         timeout_s: float = CONNECT_WAIT_DEFAULT_S,
     ) -> dict[str, Any]:
+        if not self._started:
+            return _stopped_error()
         target_key = (screen_id or name or '').strip()
         if not target_key:
             listing = await self.list_screens()
@@ -772,6 +920,8 @@ class ScreenHub:
         }
 
     def _resolve_connected_target(self, screen_id: str = '', name: str = '') -> tuple[ScreenEntry | None, dict[str, Any] | None]:
+        if not self._started:
+            return None, _stopped_error()
         self._prune_stale()
         target_key = (screen_id or name or '').strip()
         if target_key:
@@ -1154,6 +1304,7 @@ class ScreenHub:
         """Respond to the config dialog's `x-options-action` refresh button."""
         listing = await self.list_screens()
         code = await self.get_effective_pair_code()
+        sec = await self.get_security_metadata()
         screens = listing['screens']
         if screens:
             summary = '、'.join(
@@ -1169,12 +1320,18 @@ class ScreenHub:
         else:
             code_help = '当前未启用配对码，同局域网屏幕可直接接入。'
 
+        cert_sha256 = sec.get('cert_sha256', '')
+        if cert_sha256:
+            code_help += f'\nHTTPS 证书指纹（SHA-256）：{cert_sha256}'
+
         return {
             'help': {
                 'screen_access': screen_help,
                 'pair_code': code_help,
             },
             'screens': screens,
+            'cert_sha256': cert_sha256,
+            'cert_spki_sha256': sec.get('cert_spki_sha256', ''),
         }
 
     async def dispatch(self, action: str, args: dict[str, Any] | None = None) -> dict[str, Any]:

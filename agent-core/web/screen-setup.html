@@ -263,7 +263,8 @@
       color: var(--text-soft);
     }
 
-    .field input {
+    .field input[type="text"],
+    .field input[type="url"] {
       width: 100%;
       padding: 11px 14px;
       border-radius: var(--radius-sm);
@@ -290,9 +291,74 @@
       box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
     }
 
+    .field input.is-invalid {
+      border-color: rgba(248, 113, 113, 0.72);
+      box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.16);
+    }
+
     .field-help {
       font-size: 12px;
       color: var(--text-muted);
+    }
+
+    .field-help.is-error {
+      color: #fca5a5;
+    }
+
+    .field-help.is-ok {
+      color: #6ee7b7;
+    }
+
+    .tls-options {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(8, 12, 22, 0.54);
+      border: 1px solid var(--border);
+    }
+
+    .checkbox-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--text-soft);
+      user-select: none;
+    }
+
+    .checkbox-row input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--warn);
+      cursor: pointer;
+    }
+
+    .insecure-warn {
+      font-size: 12px;
+      color: #fde68a;
+      padding-left: 26px;
+    }
+
+    .integrity-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .integrity-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: #a7f3d0;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.30);
     }
 
     /* Launcher Buttons */
@@ -545,15 +611,15 @@
       <div class="step-chip">
         <span class="step-num">1</span>
         <div class="step-text">
-          <strong>确认名称与配对码</strong>
-          自定义屏幕名称，若机器人开启访问保护则填入 6 位屏幕配对码。
+          <strong>确认名称与安全凭据</strong>
+          自定义屏幕名称；按需填入 6 位屏幕配对码与 HTTPS 证书指纹。
         </div>
       </div>
       <div class="step-chip">
         <span class="step-num">2</span>
         <div class="step-text">
           <strong>一键下载或复制命令</strong>
-          下载启动器双击运行，或在终端执行下载并运行命令（零第三方依赖）。
+          下载启动器双击运行，或在终端执行下载并运行命令（自动校验证书/脚本哈希）。
         </div>
       </div>
       <div class="step-chip">
@@ -592,8 +658,27 @@
 
         <div class="field is-full">
           <label for="input-server">机器人服务地址</label>
-          <input id="input-server" class="is-mono" type="url" placeholder="http://192.168.1.100:15678">
-          <span class="field-help">已自动识别当前访问地址，若目标电脑通过其他局域网 IP 访问机器人可手动修改</span>
+          <input id="input-server" class="is-mono" type="url" placeholder="https://192.168.1.100:15678">
+          <span id="server-help" class="field-help">已自动识别当前访问地址，仅接受 http:// 或 https:// 地址</span>
+        </div>
+
+        <div class="field is-full">
+          <label for="input-cert-sha256">HTTPS 证书指纹（SHA-256，可选）</label>
+          <input id="input-cert-sha256" class="is-mono" type="text" maxlength="95" placeholder="64 位十六进制指纹（自签名 HTTPS 机器人推荐填写，可从卡片设置复制）" autocomplete="off" spellcheck="false">
+          <span id="cert-help" class="field-help">填写后启动器与代理将严格校验该证书指纹，拒绝任何中间人证书；留空则使用系统默认 HTTPS 校验。</span>
+        </div>
+
+        <div class="field is-full">
+          <div class="tls-options">
+            <label class="checkbox-row" for="input-insecure">
+              <input id="input-insecure" type="checkbox">
+              <span>允许跳过 HTTPS 证书校验（仅限可信局域网临时调试）</span>
+            </label>
+            <p id="insecure-warn" class="insecure-warn hidden">
+              注意：已开启跳过证书校验（将附加 -k / --insecure / -Insecure）。仅建议在完全可信的隔离局域网中临时调试使用，生产环境请改为填写上方 SHA-256 证书指纹。
+            </p>
+            <div id="integrity-pills" class="integrity-pills hidden"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -602,18 +687,18 @@
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">2. 一键下载运行启动器</h2>
-        <span class="card-hint">已预填上方地址、名称与配对码</span>
+        <span class="card-hint">Windows 启动器采用 Base64 编码参数传递，完全防命令注入</span>
       </div>
 
       <div class="launcher-grid">
         <button id="btn-dl-win" class="btn-launcher" type="button">
           <span class="btn-launcher-title">下载 Windows 启动器 (.bat)</span>
-          <span class="btn-launcher-desc">双击运行 · 自动下载 agent.ps1 并通过 PowerShell 启动待机</span>
+          <span class="btn-launcher-desc">双击运行 · 自动校验并下载 agent.ps1 后启动待机</span>
         </button>
 
         <button id="btn-dl-unix" class="btn-launcher is-unix" type="button">
           <span class="btn-launcher-title">下载 macOS / Linux 启动器 (.sh)</span>
-          <span class="btn-launcher-desc">终端运行 bash motus-screen-agent.sh · 自动下载并启动 python3 代理</span>
+          <span class="btn-launcher-desc">终端运行 bash motus-screen-agent.sh · 自动校验并启动 python3 代理</span>
         </button>
       </div>
 
@@ -628,7 +713,7 @@
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">3. 或在终端一键复制执行</h2>
-        <span class="card-hint">先下载脚本到本地临时目录，再明文运行（不使用管道 eval）</span>
+        <span class="card-hint">先下载脚本到本地临时目录并校验证书/完整性，再明文运行（不使用管道 eval）</span>
       </div>
 
       <div class="cmd-block">
@@ -676,6 +761,12 @@
       inputName: document.getElementById('input-name'),
       inputCode: document.getElementById('input-code'),
       inputServer: document.getElementById('input-server'),
+      serverHelp: document.getElementById('server-help'),
+      inputCertSha256: document.getElementById('input-cert-sha256'),
+      certHelp: document.getElementById('cert-help'),
+      inputInsecure: document.getElementById('input-insecure'),
+      insecureWarn: document.getElementById('insecure-warn'),
+      integrityPills: document.getElementById('integrity-pills'),
       btnDlWin: document.getElementById('btn-dl-win'),
       btnDlUnix: document.getElementById('btn-dl-unix'),
       linkRawPs1: document.getElementById('link-raw-ps1'),
@@ -691,118 +782,355 @@
       btnOpenWeb: document.getElementById('btn-open-web'),
     };
 
-    // Strip CR/LF control characters to keep generated commands and launchers clean.
-    function cleanLine(value) {
-      return String(value || '').replace(/[\r\n\t]+/g, ' ').trim();
+    const serverMeta = {
+      spkiSha256: '',
+      agentPySha256: '',
+      agentPs1Sha256: '',
+    };
+
+    // ── Sanitization & Encoding Helpers ───────────────────────────────────────
+
+    function stripControlChars(value, maxLen = 256) {
+      return String(value || '').replace(/[\r\n\0\t]+/g, ' ').trim().slice(0, maxLen);
     }
 
-    function normalizeServerUrl(raw) {
-      const cleaned = cleanLine(raw).replace(/\/+$/, '');
-      if (!cleaned) return window.location.origin;
-      return cleaned;
+    function sanitizeServerUrl(raw, fallbackOrigin = window.location.origin) {
+      const cleaned = stripControlChars(raw, 512).replace(/\/+$/, '');
+      if (!cleaned) return { url: fallbackOrigin, valid: true };
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { url: fallbackOrigin, valid: false };
+        }
+        const normalizedPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+        return { url: `${parsed.origin}${normalizedPath}`, valid: true };
+      } catch {
+        return { url: fallbackOrigin, valid: false };
+      }
+    }
+
+    function normalizeSha256Hex(raw) {
+      const compact = stripControlChars(raw, 128).replace(/[:\s-]+/g, '').toLowerCase();
+      if (!compact) return { value: '', valid: true };
+      const valid = /^[0-9a-f]{64}$/.test(compact);
+      return { value: valid ? compact : '', valid };
+    }
+
+    function normalizeSpkiBase64(raw) {
+      const compact = stripControlChars(raw, 128);
+      return /^[A-Za-z0-9+/=]{40,64}$/.test(compact) ? compact : '';
     }
 
     function escapePosixSingle(value) {
-      return cleanLine(value).replace(/'/g, "'\\''");
+      return stripControlChars(value, 512).replace(/'/g, "'\\''");
     }
 
     function escapePsSingle(value) {
-      return cleanLine(value).replace(/'/g, "''");
+      return stripControlChars(value, 512).replace(/'/g, "''");
     }
 
-    function escapeBatDouble(value) {
-      // Escape percent signs and double quotes for cmd.exe double-quoted arguments.
-      return cleanLine(value).replace(/%/g, '%%').replace(/"/g, '\\"');
+    function bytesToBase64(bytes) {
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 1) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      return btoa(binary);
+    }
+
+    function utf8ToBase64(text) {
+      return bytesToBase64(new TextEncoder().encode(String(text)));
+    }
+
+    function utf16leToBase64(text) {
+      const str = String(text);
+      const bytes = new Uint8Array(str.length * 2);
+      for (let i = 0; i < str.length; i += 1) {
+        const code = str.charCodeAt(i);
+        bytes[i * 2] = code & 0xff;
+        bytes[i * 2 + 1] = (code >> 8) & 0xff;
+      }
+      return bytesToBase64(bytes);
     }
 
     function getFormValues() {
-      const server = normalizeServerUrl(dom.inputServer.value);
-      const name = cleanLine(dom.inputName.value) || '会议室电脑';
-      const code = cleanLine(dom.inputCode.value);
-      const isHttps = server.toLowerCase().startsWith('https://');
-      return { server, name, code, isHttps };
+      const srvCheck = sanitizeServerUrl(dom.inputServer.value, window.location.origin);
+      const certCheck = normalizeSha256Hex(dom.inputCertSha256.value);
+      const name = stripControlChars(dom.inputName.value, 60) || '会议室电脑';
+      const code = stripControlChars(dom.inputCode.value, 64);
+      const insecure = Boolean(dom.inputInsecure.checked);
+      const isHttps = srvCheck.url.toLowerCase().startsWith('https://');
+      const spkiSha256 = certCheck.value ? normalizeSpkiBase64(serverMeta.spkiSha256) : '';
+      return {
+        server: srvCheck.url,
+        serverValid: srvCheck.valid,
+        name,
+        code,
+        certSha256: certCheck.value,
+        certValid: certCheck.valid,
+        spkiSha256,
+        agentPySha256: normalizeSha256Hex(serverMeta.agentPySha256).value,
+        agentPs1Sha256: normalizeSha256Hex(serverMeta.agentPs1Sha256).value,
+        insecure,
+        isHttps,
+      };
     }
 
-    function buildPowerShellCommand({ server, name, code, isHttps }) {
-      const psUrl = escapePsSingle(`${server}/screen/agent.ps1`);
-      const psServer = escapePsSingle(server);
-      const psName = escapePsSingle(name);
-      const codeArg = code ? ` -Code '${escapePsSingle(code)}'` : '';
+    // ── Windows .bat Launcher (Base64 -EncodedCommand + Base64 JSON) ──────────
 
-      const downloadPart = isHttps
-        ? `if (Get-Command curl.exe -ErrorAction SilentlyContinue) { & curl.exe -fsSLk '${psUrl}' -o $p } elseif ($PSVersionTable.PSVersion.Major -ge 7) { Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -SkipCertificateCheck } else { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Add-Type 'using System.Net.Security; using System.Security.Cryptography.X509Certificates; public static class MotusCert { public static bool Ok(object s, X509Certificate c, X509Chain ch, SslPolicyErrors e) { return true; } }'; [Net.ServicePointManager]::ServerCertificateValidationCallback = [Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback], [MotusCert].GetMethod('Ok')); Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing }`
-        : `Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing`;
+    function buildPowerShellBootstrap(cfg) {
+      const payload = {
+        server: cfg.server,
+        name: cfg.name,
+        code: cfg.code || '',
+        certSha256: cfg.certSha256 || '',
+        spkiSha256: cfg.spkiSha256 || '',
+        agentSha256: cfg.agentPs1Sha256 || '',
+        insecure: Boolean(cfg.insecure),
+      };
+      const cfgB64 = utf8ToBase64(JSON.stringify(payload));
+      const lines = [
+        "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'",
+        'try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{}',
+        `$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cfgB64}'))|ConvertFrom-Json`,
+        "$s=([string]$c.server).Trim().TrimEnd('/')",
+        "if($s -notmatch '^https?://'){throw 'Invalid server URL'}",
+        '$u="$s/screen/agent.ps1";$p=Join-Path $env:TEMP \'motus_screen_agent.ps1\'',
+        "Write-Host '[Motus] Downloading PC standby agent...'",
+      ];
 
-      return `$p = Join-Path $env:TEMP 'motus_screen_agent.ps1'; ${downloadPart}; & $p -Server '${psServer}' -Name '${psName}'${codeArg}`;
+      if (cfg.isHttps && cfg.insecure) {
+        lines.push(
+          "Write-Warning 'TLS verification disabled (--insecure). Trusted LAN only.'",
+          '[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
+          "if(-not('MSkip' -as [type])){Add-Type 'using System.Net.Security;using System.Security.Cryptography.X509Certificates;public static class MSkip{public static bool Ok(object s,X509Certificate c,X509Chain ch,SslPolicyErrors e){return true;}}'}",
+          '$pv=[Net.ServicePointManager]::ServerCertificateValidationCallback',
+          "try{[Net.ServicePointManager]::ServerCertificateValidationCallback=[Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback],[MSkip].GetMethod('Ok'));Invoke-WebRequest -Uri $u -OutFile $p -UseBasicParsing}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$pv}",
+        );
+      } else if (cfg.isHttps && cfg.certSha256) {
+        lines.push(
+          '[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
+          "if(-not('MPin5' -as [type])){Add-Type 'using System;using System.Net.Security;using System.Security.Cryptography;using System.Security.Cryptography.X509Certificates;public static class MPin5{public static string Pin=\"\";public static bool Ok(object s,X509Certificate c,X509Chain ch,SslPolicyErrors e){if(c==null||Pin.Length!=64)return false;using(var h=SHA256.Create())return string.Equals(BitConverter.ToString(h.ComputeHash(c.GetRawCertData())).Replace(\"-\",\"\"),Pin,StringComparison.OrdinalIgnoreCase);}}'}",
+          '[MPin5]::Pin=[string]$c.certSha256;$pv=[Net.ServicePointManager]::ServerCertificateValidationCallback',
+          "try{[Net.ServicePointManager]::ServerCertificateValidationCallback=[Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback],[MPin5].GetMethod('Ok'));Invoke-WebRequest -Uri $u -OutFile $p -UseBasicParsing}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$pv}",
+        );
+      } else {
+        lines.push(
+          '[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
+          'Invoke-WebRequest -Uri $u -OutFile $p -UseBasicParsing',
+        );
+      }
+
+      if (cfg.agentPs1Sha256) {
+        lines.push(
+          '$got=(Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLowerInvariant()',
+          "if($got -ne ([string]$c.agentSha256).ToLowerInvariant()){Remove-Item -Path $p -Force -ErrorAction SilentlyContinue;throw \"Agent SHA-256 mismatch: $got\"}",
+        );
+      }
+
+      lines.push(
+        '$a=@{Server=$s;Name=[string]$c.name}',
+        "if($c.code){$a['Code']=[string]$c.code}",
+        "if($c.certSha256){$a['CertSha256']=[string]$c.certSha256}",
+        "if($c.spkiSha256){$a['SpkiSha256']=[string]$c.spkiSha256}",
+        "if($c.insecure){$a['Insecure']=$true}",
+        "Write-Host '[Motus] Starting PC standby agent (Ctrl+C to stop)...'",
+        '& $p @a',
+      );
+      return lines.join('\n');
     }
 
-    function buildUnixCommand({ server, name, code, isHttps }) {
-      const pyUrl = escapePosixSingle(`${server}/screen/agent.py`);
-      const shServer = escapePosixSingle(server);
-      const shName = escapePosixSingle(name);
-      const codeArg = code ? ` --code '${escapePosixSingle(code)}'` : '';
-      const curlFlags = isHttps ? '-fsSLk' : '-fsSL';
-      return `curl ${curlFlags} '${pyUrl}' -o /tmp/motus_screen_agent.py && python3 /tmp/motus_screen_agent.py --server '${shServer}' --name '${shName}'${codeArg}`;
-    }
-
-    function buildBatContent({ server, name, code, isHttps }) {
-      const psUrl = escapePsSingle(`${server}/screen/agent.ps1`).replace(/%/g, '%%');
-      const batServer = escapeBatDouble(server);
-      const batName = escapeBatDouble(name);
-      const batCodeArg = code ? ` -Code "${escapeBatDouble(code)}"` : '';
-
-      const downloadCmd = isHttps
-        ? `if (Get-Command curl.exe -ErrorAction SilentlyContinue) { & curl.exe -fsSLk '${psUrl}' -o $p } elseif ($PSVersionTable.PSVersion.Major -ge 7) { Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -SkipCertificateCheck } else { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; [Net.ServicePointManager]::ServerCertificateValidationCallback = {$true}; Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing }`
-        : `Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing`;
-
+    function buildBatContent(cfg) {
+      const encoded = utf16leToBase64(buildPowerShellBootstrap(cfg));
       return [
         '@echo off',
         'chcp 65001 >nul',
         'setlocal',
-        'echo [Motus] 正在下载 PC 隐形待机脚本...',
-        `powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; $p = Join-Path $env:TEMP 'motus_screen_agent.ps1'; ${downloadCmd}"`,
-        'if errorlevel 1 (',
-        '  echo [Motus] 下载失败，请检查机器人服务地址和局域网连接。',
-        '  pause',
-        '  exit /b 1',
-        ')',
-        'echo [Motus] 正在启动 PC 隐形待机代理（可最小化本窗口，按 Ctrl+C 退出）...',
-        `powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\motus_screen_agent.ps1" -Server "${batServer}" -Name "${batName}"${batCodeArg}`,
-        'pause',
+        `powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}`,
+        'if errorlevel 1 pause',
         '',
       ].join('\r\n');
     }
 
-    function buildShContent({ server, name, code, isHttps }) {
-      const pyUrl = escapePosixSingle(`${server}/screen/agent.py`);
-      const shServer = escapePosixSingle(server);
-      const shName = escapePosixSingle(name);
-      const codeArg = code ? ` --code '${escapePosixSingle(code)}'` : '';
-      const curlFlags = isHttps ? '-fsSLk' : '-fsSL';
+    // ── Copyable Windows PowerShell Command ───────────────────────────────────
 
-      return [
-        '#!/usr/bin/env bash',
-        'set -euo pipefail',
-        'SCRIPT_PATH="/tmp/motus_screen_agent.py"',
-        'echo "[Motus] 正在下载 PC 隐形待机脚本..."',
-        `curl ${curlFlags} '${pyUrl}' -o "$SCRIPT_PATH"`,
-        'echo "[Motus] 正在启动 PC 隐形待机代理（按 Ctrl+C 退出）..."',
-        `exec python3 "$SCRIPT_PATH" --server '${shServer}' --name '${shName}'${codeArg}`,
-        '',
-      ].join('\n');
+    function buildPowerShellCommand(cfg) {
+      const psUrl = escapePsSingle(`${cfg.server}/screen/agent.ps1`);
+      const psServer = escapePsSingle(cfg.server);
+      const psName = escapePsSingle(cfg.name);
+      const flags = [`-Server '${psServer}'`, `-Name '${psName}'`];
+      if (cfg.code) flags.push(`-Code '${escapePsSingle(cfg.code)}'`);
+      if (cfg.certSha256) flags.push(`-CertSha256 '${escapePsSingle(cfg.certSha256)}'`);
+      if (cfg.spkiSha256) flags.push(`-SpkiSha256 '${escapePsSingle(cfg.spkiSha256)}'`);
+      if (cfg.insecure) flags.push('-Insecure');
+
+      let downloadPart;
+      if (cfg.isHttps && cfg.insecure) {
+        downloadPart =
+          `if ($PSVersionTable.PSVersion.Major -ge 7) { Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -SkipCertificateCheck } ` +
+          `else { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; ` +
+          `Add-Type 'using System.Net.Security;using System.Security.Cryptography.X509Certificates;public static class MotusSkip{public static bool Ok(object s,X509Certificate c,X509Chain ch,SslPolicyErrors e){return true;}}'; ` +
+          `[Net.ServicePointManager]::ServerCertificateValidationCallback = [Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback],[MotusSkip].GetMethod('Ok')); ` +
+          `Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing }`;
+      } else if (cfg.isHttps && cfg.certSha256) {
+        const pin = escapePsSingle(cfg.certSha256);
+        downloadPart =
+          `Add-Type 'using System;using System.Net.Security;using System.Security.Cryptography;using System.Security.Cryptography.X509Certificates;public static class MotusPin{public static string Pin="${pin}";public static bool Ok(object s,X509Certificate c,X509Chain ch,SslPolicyErrors e){if(c==null)return false;using(var h=SHA256.Create()){return string.Equals(BitConverter.ToString(h.ComputeHash(c.GetRawCertData())).Replace("-",""),Pin,StringComparison.OrdinalIgnoreCase);}}}'; ` +
+          `if ($PSVersionTable.PSVersion.Major -ge 7) { $hd=New-Object System.Net.Http.HttpClientHandler; $hd.ServerCertificateCustomValidationCallback=[Delegate]::CreateDelegate([Func[System.Net.Http.HttpRequestMessage,System.Security.Cryptography.X509Certificates.X509Certificate2,System.Security.Cryptography.X509Certificates.X509Chain,System.Net.Security.SslPolicyErrors,bool]],[MotusPin].GetMethod('Ok')); $hc=New-Object System.Net.Http.HttpClient($hd); try { [IO.File]::WriteAllBytes($p,$hc.GetByteArrayAsync('${psUrl}').GetAwaiter().GetResult()) } finally { $hc.Dispose(); $hd.Dispose() } } ` +
+          `else { [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; [Net.ServicePointManager]::ServerCertificateValidationCallback=[Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback],[MotusPin].GetMethod('Ok')); Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing }`;
+      } else {
+        downloadPart = `Invoke-WebRequest -Uri '${psUrl}' -OutFile $p -UseBasicParsing`;
+      }
+
+      const verifyPart = cfg.agentPs1Sha256
+        ? `; if ((Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne '${escapePsSingle(cfg.agentPs1Sha256)}') { Remove-Item $p -Force; throw 'SHA-256 mismatch' }`
+        : '';
+
+      return `$p = Join-Path $env:TEMP 'motus_screen_agent.ps1'; ${downloadPart}${verifyPart}; & $p ${flags.join(' ')}`;
     }
 
-    function buildWebScreenHref({ server, name, code }) {
+    // ── macOS / Linux .sh Launcher & Copyable Command ─────────────────────────
+
+    function buildPythonPinnedDownloader(url, dstPath, certSha256, agentPySha256) {
+      const pyCode = [
+        'import hashlib,hmac,http.client,pathlib,ssl,sys,urllib.parse',
+        'u,dst,pin,exp=sys.argv[1:5]',
+        'p=urllib.parse.urlsplit(u)',
+        'ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);ctx.check_hostname=False;ctx.verify_mode=ssl.CERT_NONE',
+        'conn=http.client.HTTPSConnection(p.hostname,p.port or 443,context=ctx,timeout=15)',
+        'conn.connect()',
+        'got=hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()',
+        "if not hmac.compare_digest(got,pin): conn.close(); raise SystemExit('TLS cert SHA-256 mismatch: '+got)",
+        "conn.request('GET',p.path+('?'+p.query if p.query else ''))",
+        'r=conn.getresponse();data=r.read();conn.close()',
+        "if r.status!=200: raise SystemExit(f'HTTP {r.status}')",
+        "if exp and not hmac.compare_digest(hashlib.sha256(data).hexdigest(),exp): raise SystemExit('Agent SHA-256 mismatch')",
+        'pathlib.Path(dst).write_bytes(data)',
+      ].join(';');
+      return `python3 -c '${escapePosixSingle(pyCode)}' '${escapePosixSingle(url)}' '${escapePosixSingle(dstPath)}' '${escapePosixSingle(certSha256)}' '${escapePosixSingle(agentPySha256 || '')}'`;
+    }
+
+    function buildUnixAgentFlags(cfg) {
+      const flags = [
+        `--server '${escapePosixSingle(cfg.server)}'`,
+        `--name '${escapePosixSingle(cfg.name)}'`,
+      ];
+      if (cfg.code) flags.push(`--code '${escapePosixSingle(cfg.code)}'`);
+      if (cfg.certSha256) flags.push(`--cert-sha256 '${escapePosixSingle(cfg.certSha256)}'`);
+      if (cfg.spkiSha256) flags.push(`--spki-sha256 '${escapePosixSingle(cfg.spkiSha256)}'`);
+      if (cfg.insecure) flags.push('--insecure');
+      return flags.join(' ');
+    }
+
+    function buildUnixCommand(cfg) {
+      const pyUrl = `${cfg.server}/screen/agent.py`;
+      const dst = '/tmp/motus_screen_agent.py';
+      const agentFlags = buildUnixAgentFlags(cfg);
+
+      if (cfg.isHttps && cfg.certSha256 && !cfg.insecure) {
+        const dl = buildPythonPinnedDownloader(pyUrl, dst, cfg.certSha256, cfg.agentPySha256);
+        return `${dl} && python3 '${dst}' ${agentFlags}`;
+      }
+
+      const curlFlags = cfg.isHttps && cfg.insecure ? '-fsSLk' : '-fsSL';
+      const verifyStep = cfg.agentPySha256
+        ? ` && python3 -c 'import hashlib,hmac,pathlib,sys;d=pathlib.Path(sys.argv[1]).read_bytes();hmac.compare_digest(hashlib.sha256(d).hexdigest(),sys.argv[2]) or sys.exit("Agent SHA-256 mismatch")' '${dst}' '${escapePosixSingle(cfg.agentPySha256)}'`
+        : '';
+      return `curl ${curlFlags} '${escapePosixSingle(pyUrl)}' -o '${dst}'${verifyStep} && python3 '${dst}' ${agentFlags}`;
+    }
+
+    function buildShContent(cfg) {
+      const pyUrl = `${cfg.server}/screen/agent.py`;
+      const dst = '/tmp/motus_screen_agent.py';
+      const agentFlags = buildUnixAgentFlags(cfg);
+      const lines = [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `SCRIPT_PATH='${dst}'`,
+        'echo "[Motus] 正在下载 PC 隐形待机脚本..."',
+      ];
+
+      if (cfg.isHttps && cfg.certSha256 && !cfg.insecure) {
+        lines.push(buildPythonPinnedDownloader(pyUrl, dst, cfg.certSha256, cfg.agentPySha256));
+      } else {
+        if (cfg.isHttps && cfg.insecure) {
+          lines.push('echo "[Motus] 警告：已跳过 HTTPS 证书校验（仅限可信局域网临时调试）" >&2');
+          lines.push(`curl -fsSLk '${escapePosixSingle(pyUrl)}' -o "$SCRIPT_PATH"`);
+        } else {
+          lines.push(`curl -fsSL '${escapePosixSingle(pyUrl)}' -o "$SCRIPT_PATH"`);
+        }
+        if (cfg.agentPySha256) {
+          lines.push(
+            `python3 -c 'import hashlib,hmac,pathlib,sys;d=pathlib.Path(sys.argv[1]).read_bytes();hmac.compare_digest(hashlib.sha256(d).hexdigest(),sys.argv[2]) or sys.exit("Agent SHA-256 mismatch")' "$SCRIPT_PATH" '${escapePosixSingle(cfg.agentPySha256)}'`,
+          );
+        }
+      }
+
+      lines.push(
+        'echo "[Motus] 正在启动 PC 隐形待机代理（按 Ctrl+C 退出）..."',
+        `exec python3 "$SCRIPT_PATH" ${agentFlags}`,
+        '',
+      );
+      return lines.join('\n');
+    }
+
+    function buildWebScreenHref(cfg) {
       const params = new URLSearchParams();
-      if (name) params.set('name', name);
-      if (code) params.set('code', code);
+      if (cfg.name) params.set('name', cfg.name);
+      if (cfg.code) params.set('code', cfg.code);
       const qs = params.toString();
-      const base = server === window.location.origin ? '/screen' : `${server}/screen`;
+      const base = cfg.server === window.location.origin ? '/screen' : `${cfg.server}/screen`;
       return qs ? `${base}?${qs}` : base;
+    }
+
+    function renderIntegrityPills(cfg) {
+      const pills = [];
+      if (cfg.certSha256) {
+        pills.push(`TLS 指纹锁定: ${cfg.certSha256.slice(0, 12)}…`);
+      }
+      if (cfg.spkiSha256) {
+        pills.push(`浏览器 SPKI Pin: ${cfg.spkiSha256.slice(0, 10)}…`);
+      }
+      if (cfg.agentPs1Sha256 || cfg.agentPySha256) {
+        pills.push('脚本 SHA-256 完整性校验已启用');
+      }
+      if (pills.length === 0) {
+        dom.integrityPills.classList.add('hidden');
+        dom.integrityPills.replaceChildren();
+        return;
+      }
+      dom.integrityPills.classList.remove('hidden');
+      const nodes = pills.map((label) => {
+        const span = document.createElement('span');
+        span.className = 'integrity-pill';
+        span.textContent = label;
+        return span;
+      });
+      dom.integrityPills.replaceChildren(...nodes);
     }
 
     function refreshOutputs() {
       const cfg = getFormValues();
+
+      dom.inputServer.classList.toggle('is-invalid', !cfg.serverValid);
+      dom.serverHelp.classList.toggle('is-error', !cfg.serverValid);
+      dom.serverHelp.textContent = cfg.serverValid
+        ? '已自动识别当前访问地址，仅接受 http:// 或 https:// 地址'
+        : '地址格式无效（必须以 http:// 或 https:// 开头），已回退为当前页面地址。';
+
+      dom.inputCertSha256.classList.toggle('is-invalid', !cfg.certValid);
+      dom.certHelp.classList.toggle('is-error', !cfg.certValid);
+      dom.certHelp.classList.toggle('is-ok', cfg.certValid && Boolean(cfg.certSha256));
+      if (!cfg.certValid) {
+        dom.certHelp.textContent = '证书指纹格式无效：需要 64 位十六进制 SHA-256（允许包含冒号分隔符）。';
+      } else if (cfg.certSha256) {
+        dom.certHelp.textContent = '已启用 HTTPS 证书指纹锁定（SHA-256），启动器与代理将拒绝不匹配的证书。';
+      } else {
+        dom.certHelp.textContent = '填写后启动器与代理将严格校验该证书指纹，拒绝任何中间人证书；留空则使用系统默认 HTTPS 校验。';
+      }
+
+      dom.insecureWarn.classList.toggle('hidden', !cfg.insecure);
+      renderIntegrityPills(cfg);
+
       dom.cmdPs.textContent = buildPowerShellCommand(cfg);
       dom.cmdUnix.textContent = buildUnixCommand(cfg);
 
@@ -917,7 +1245,7 @@
         if (resp.status === 401 || resp.status === 403) {
           setNotice(
             'warn',
-            '机器人已开启访问密码保护。请在机器人控制台的「远程屏幕」卡片设置中查看 6 位屏幕配对码，并填入下方「屏幕配对码」输入框。',
+            '机器人已开启访问密码保护。请在机器人控制台的「远程屏幕」卡片设置中查看 6 位屏幕配对码（以及 HTTPS 证书指纹），填入下方输入框。',
           );
           dom.inputCode.classList.add('is-highlight');
           return;
@@ -932,20 +1260,38 @@
         const data = body && body.data ? body.data : {};
 
         if (data.pair_code && !dom.inputCode.value.trim()) {
-          dom.inputCode.value = String(data.pair_code);
-          refreshOutputs();
+          dom.inputCode.value = stripControlChars(data.pair_code, 64);
+        }
+        if (data.cert_sha256 && !dom.inputCertSha256.value.trim()) {
+          const parsedCert = normalizeSha256Hex(data.cert_sha256);
+          if (parsedCert.value) dom.inputCertSha256.value = parsedCert.value;
+        }
+        if (data.cert_spki_sha256) {
+          serverMeta.spkiSha256 = normalizeSpkiBase64(data.cert_spki_sha256);
+        }
+        if (data.agent_py_sha256) {
+          serverMeta.agentPySha256 = normalizeSha256Hex(data.agent_py_sha256).value;
+        }
+        if (data.agent_ps1_sha256) {
+          serverMeta.agentPs1Sha256 = normalizeSha256Hex(data.agent_ps1_sha256).value;
         }
 
+        refreshOutputs();
+
+        const parts = [];
         if (data.pair_code_required) {
-          setNotice(
-            'ok',
+          parts.push(
             data.pair_code
-              ? `已自动读取生效屏幕配对码（${data.pair_code}），可直接下载启动器或复制下方命令运行。`
-              : '当前机器人已启用屏幕配对码，请填入 6 位配对码后运行启动器。',
+              ? `已自动读取生效屏幕配对码（${data.pair_code}）`
+              : '当前机器人已启用屏幕配对码，请填入 6 位配对码',
           );
         } else {
-          setNotice('ok', '当前为同局域网免配对码模式，直接下载启动器或复制下方命令运行即可上线。');
+          parts.push('当前为同局域网免配对码模式');
         }
+        if (data.cert_sha256) {
+          parts.push('已自动锁定机器人 HTTPS 证书指纹与脚本 SHA-256 校验');
+        }
+        setNotice('ok', `${parts.join('，')}，可直接下载启动器或复制下方命令运行。`);
 
         renderOnlineScreens(data.screens);
       } catch {
@@ -953,11 +1299,24 @@
       }
     }
 
-    // Boot defaults from URL query params (if provided) + current origin
+    // Boot defaults from hardened URL query params (never allow URL to pre-enable insecure TLS)
     const qp = new URLSearchParams(window.location.search);
-    dom.inputServer.value = qp.get('server') || window.location.origin;
-    if (qp.get('name')) dom.inputName.value = qp.get('name');
-    if (qp.get('code')) dom.inputCode.value = qp.get('code');
+    const qpServer = sanitizeServerUrl(qp.get('server'), window.location.origin);
+    dom.inputServer.value = qpServer.valid ? qpServer.url : window.location.origin;
+
+    const qpName = stripControlChars(qp.get('name'), 60);
+    if (qpName) dom.inputName.value = qpName;
+
+    const qpCode = stripControlChars(qp.get('code'), 64);
+    if (qpCode) dom.inputCode.value = qpCode;
+
+    const qpCert = normalizeSha256Hex(qp.get('cert_sha256'));
+    if (qpCert.value) dom.inputCertSha256.value = qpCert.value;
+
+    const qpSpki = normalizeSpkiBase64(qp.get('spki_sha256'));
+    if (qpSpki) serverMeta.spkiSha256 = qpSpki;
+
+    dom.inputInsecure.checked = false;
 
     dom.inputName.addEventListener('input', refreshOutputs);
     dom.inputCode.addEventListener('input', () => {
@@ -965,6 +1324,8 @@
       refreshOutputs();
     });
     dom.inputServer.addEventListener('input', refreshOutputs);
+    dom.inputCertSha256.addEventListener('input', refreshOutputs);
+    dom.inputInsecure.addEventListener('change', refreshOutputs);
 
     dom.btnDlWin.addEventListener('click', () => {
       const cfg = getFormValues();
