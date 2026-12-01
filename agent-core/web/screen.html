@@ -25,7 +25,7 @@
     </div>
   </div>
 
-  <!-- Top utility chrome (discreet, auto-recedes on stage) -->
+  <!-- Discreet top utility chrome (low opacity until hovered) -->
   <header id="stage-topbar" class="stage-topbar">
     <div class="topbar-left">
       <span id="ws-indicator" class="ws-dot is-connecting" title="连接状态"></span>
@@ -39,7 +39,7 @@
     </div>
   </header>
 
-  <!-- Standby View (Direct Web Mode) -->
+  <!-- Clean, Stage-Ready Standby View -->
   <main id="view-standby" class="view view-standby">
     <section class="standby-shell">
       <div class="standby-info">
@@ -48,44 +48,34 @@
           <span id="standby-status-text">待机中 · 等待机器人连接</span>
         </div>
 
-        <h1 class="standby-heading">
-          <span id="standby-display-name">网页大屏</span>
-        </h1>
-
-        <div class="standby-meta-row">
-          <span class="meta-label">屏幕 ID</span>
-          <code id="standby-screen-id" class="meta-code">---</code>
+        <div id="standby-name-row" class="standby-name-row">
+          <button id="standby-name-trigger" class="standby-name-trigger" type="button" title="点击修改屏幕名称">
+            <span id="standby-display-name" class="standby-heading">网页大屏</span>
+            <span class="standby-edit-tag">改名</span>
+          </button>
         </div>
 
-        <form id="rename-form" class="rename-form" autocomplete="off">
+        <form id="rename-form" class="rename-form hidden" autocomplete="off">
           <label class="sr-only" for="rename-input">修改屏幕名称</label>
           <input
             id="rename-input"
             class="rename-input"
             type="text"
             maxlength="60"
-            placeholder="自定义屏幕名称（如：会议室电视）"
+            placeholder="输入屏幕名称"
           >
-          <button id="rename-submit" class="rename-btn" type="submit">保存名称</button>
+          <button id="rename-submit" class="rename-btn" type="submit">保存</button>
+          <button id="rename-cancel" class="rename-cancel" type="button">取消</button>
         </form>
-        <p id="rename-hint" class="rename-hint">机器人可通过屏幕名称、屏幕 ID 或扫描右侧二维码连接此屏幕。</p>
 
-        <div class="standby-footer-links">
-          <a id="standby-setup-link" class="setup-link" href="/screen/setup">
-            <span>PC 隐形待机接入（平时不占桌面）</span>
-            <span class="setup-link-arrow" aria-hidden="true">→</span>
-          </a>
-        </div>
+        <code id="standby-screen-id" class="meta-code">---</code>
       </div>
 
       <div class="standby-qr-panel">
         <div id="standby-qr" class="qr-frame" role="img" aria-label="屏幕配对二维码">
           <div class="qr-placeholder">正在生成二维码…</div>
         </div>
-        <div class="qr-caption">
-          <span class="qr-caption-title">扫码连接此大屏</span>
-          <code id="standby-qr-payload" class="qr-caption-code">motus-screen:---</code>
-        </div>
+        <code id="standby-qr-payload" class="qr-caption-code">motus-screen:---</code>
       </div>
     </section>
   </main>

@@ -721,41 +721,70 @@ def _register_internal_mcps():
         mcp_id = m.get('id', '')
         if not mcp_id or mcp_id in registry:
             continue
-        tools = m.get('tools', [])
-        schemas = {}
-        input_schemas = {}
-        tool_meta = {}
-        for tool in tools:
+        tools_defs = m.get('tools', [])
+        tools: list[str] = []
+        schemas: dict[str, dict] = {}
+        input_schemas: dict[str, dict] = {}
+        tool_meta: dict[str, dict] = {}
+        split_map: dict[str, dict] = {}
+        tool_groups: dict[str, list] = {}
+        for tool in tools_defs:
             if not isinstance(tool, dict):
                 continue
             tool_name = tool.get('name', '')
-            full_name = f'mcp__{mcp_id}__{tool_name}'
-            # Build schema in the format LLM expects
-            schema = {
-                'name': full_name,
-                'description': tool.get('description', ''),
-                'parameters': tool.get('inputSchema', {'type': 'object', 'properties': {}}),
-            }
-            schemas[full_name] = schema
-            input_schemas[full_name] = tool.get('inputSchema', {})
-            tool_meta[full_name] = {
-                'type': tool.get('type', ''),
-                'action_enum': list(
-                    (tool.get('inputSchema') or {})
-                    .get('properties', {})
+            if not tool_name:
+                continue
+            tools.append(tool_name)
+            tool_schemas = _to_openai_schema(mcp_id, tool)
+            raw_input_schema = tool.get('inputSchema') or {'type': 'object', 'properties': {}}
+
+            if len(tool_schemas) == 1 and not raw_input_schema.get('x-action-params'):
+                schema = tool_schemas[0]
+                full_name = schema['name']
+                schemas[full_name] = schema
+                input_schemas[full_name] = raw_input_schema
+                action_enum = list(
+                    raw_input_schema.get('properties', {})
                     .get('action', {})
                     .get('enum')
                     or []
-                ),
-            }
+                )
+                tool_meta[full_name] = {
+                    'type': tool.get('type', ''),
+                    'action_enum': action_enum,
+                    'has_config_schema': bool(tool.get('configSchema')),
+                    'read_only': declared_read_only(tool),
+                }
+            else:
+                group = []
+                for schema in tool_schemas:
+                    full_name = schema['name']
+                    schemas[full_name] = schema
+                    input_schemas[full_name] = schema.get(
+                        'parameters', {'type': 'object', 'properties': {}}
+                    )
+                    action_name = full_name.split('__')[-1]
+                    tool_meta[full_name] = {
+                        'type': tool.get('type', ''),
+                        'action_enum': None,
+                        'has_config_schema': bool(tool.get('configSchema')),
+                        'read_only': declared_read_only(tool, action_name),
+                    }
+                    split_map[full_name] = {
+                        'tool': tool_name,
+                        'action': action_name,
+                    }
+                    group.append(full_name)
+                tool_groups[tool_name] = group
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
+            'tools': tools,
             'schemas': schemas,
             'input_schemas': input_schemas,
             'tool_meta': tool_meta,
-            'tool_groups': {},
-            'split_map': {},
+            'tool_groups': tool_groups,
+            'split_map': split_map,
         }
 
 

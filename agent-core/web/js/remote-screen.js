@@ -29,12 +29,13 @@ const dom = {
 
   viewStandby: document.getElementById('view-standby'),
   standbyStatusText: document.getElementById('standby-status-text'),
+  standbyNameRow: document.getElementById('standby-name-row'),
+  standbyNameTrigger: document.getElementById('standby-name-trigger'),
   standbyDisplayName: document.getElementById('standby-display-name'),
   standbyScreenId: document.getElementById('standby-screen-id'),
   renameForm: document.getElementById('rename-form'),
   renameInput: document.getElementById('rename-input'),
-  renameHint: document.getElementById('rename-hint'),
-  standbySetupLink: document.getElementById('standby-setup-link'),
+  renameCancel: document.getElementById('rename-cancel'),
   standbyQr: document.getElementById('standby-qr'),
   standbyQrPayload: document.getElementById('standby-qr-payload'),
 
@@ -1316,10 +1317,22 @@ async function toggleFullscreen() {
 
 // ── Event Wiring ──────────────────────────────────────────────────────────────
 
+function openInlineRename() {
+  dom.renameInput.value = state.name || '';
+  dom.standbyNameRow.classList.add('hidden');
+  dom.renameForm.classList.remove('hidden');
+  dom.renameInput.focus();
+  dom.renameInput.select();
+}
+
+function closeInlineRename() {
+  dom.renameForm.classList.add('hidden');
+  dom.standbyNameRow.classList.remove('hidden');
+}
+
 function initUI() {
   if (isAutoclose) {
     dom.topbarSetupLink.classList.add('hidden');
-    dom.standbySetupLink.classList.add('hidden');
   }
 
   dom.btnFullscreen.addEventListener('click', () => {
@@ -1339,9 +1352,19 @@ function initUI() {
     if (confetti.running) resizeConfettiCanvas();
   });
 
+  dom.standbyNameTrigger.addEventListener('click', openInlineRename);
+  dom.renameCancel.addEventListener('click', closeInlineRename);
+  dom.renameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeInlineRename();
+    }
+  });
+
   dom.renameForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const nextName = dom.renameInput.value.trim().slice(0, 60);
+    closeInlineRename();
     if (!nextName) return;
     state.name = nextName;
     saveStoredIdentity();

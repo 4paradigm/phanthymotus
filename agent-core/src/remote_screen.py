@@ -35,6 +35,7 @@ import base64
 import collections
 import hashlib
 import hmac
+import json
 import mimetypes
 import os
 import pathlib
@@ -1099,6 +1100,19 @@ class ScreenHub:
         raw_items = args.get('items')
         remaining: int | None = None
 
+        if isinstance(raw_items, str):
+            text_items = raw_items.strip()
+            if not text_items:
+                raw_items = None
+            elif text_items.startswith('['):
+                try:
+                    parsed_items = json.loads(text_items)
+                    raw_items = parsed_items if isinstance(parsed_items, list) else []
+                except Exception:
+                    raw_items = [p.strip() for p in re.split(r'[,，、;\n]+', text_items) if p.strip()]
+            else:
+                raw_items = [p.strip() for p in re.split(r'[,，、;\n]+', text_items) if p.strip()]
+
         if raw_items is not None:
             if not isinstance(raw_items, list) or not raw_items:
                 return {'ok': False, 'error': 'invalid_items', 'message': 'items 必须是非空数组'}
@@ -1252,8 +1266,21 @@ class ScreenHub:
         image_path = _clean_text(args.get('image_path'), 500)
 
         media_url = ''
-        if image_path:
-            resolved, path_err = await asyncio.to_thread(_is_allowed_local_media, image_path)
+        local_path = image_path
+        if not local_path and image_url:
+            is_local_path = image_url.startswith('/') or (
+                os.name == 'nt'
+                and len(image_url) >= 3
+                and image_url[0].isalpha()
+                and image_url[1] == ':'
+                and image_url[2] in ('\\', '/')
+            )
+            if is_local_path:
+                local_path = image_url
+                image_url = ''
+
+        if local_path:
+            resolved, path_err = await asyncio.to_thread(_is_allowed_local_media, local_path)
             if path_err or resolved is None:
                 return {'ok': False, 'error': 'invalid_image_path', 'message': path_err}
             data = await asyncio.to_thread(resolved.read_bytes)
@@ -1262,7 +1289,7 @@ class ScreenHub:
             media_url = f'/screen/media/{media_id}'
         elif image_url:
             if not _is_safe_http_url(image_url):
-                return {'ok': False, 'error': 'invalid_image_url', 'message': 'image_url 必须以 http:// 或 https:// 开头'}
+                return {'ok': False, 'error': 'invalid_image_url', 'message': 'image_url 必须以 http://、https:// 或 /work、/tmp 本地路径开头'}
             media_url = image_url
 
         if not media_url and not qr_text:
@@ -1407,11 +1434,10 @@ def tool_definition() -> dict[str, Any]:
         'name': 'remote_screen',
         'type': 'actuator',
         'description': (
-            '连接并控制外部屏幕（电脑屏幕 / 网页大屏）进行可视化互动展示：掷骰子动画、石头剪刀布、'
-            '主持人抽数字/抽奖、大字公告与倒计时、图片与二维码展示。'
-            '必须先通过 list_screens 查看在线屏幕（或用 barcode 扫描屏幕上的 motus-screen:<id> 二维码），'
-            '再主动调用 connect 连接指定屏幕；展示结束后应主动调用 disconnect 释放屏幕（PC 端会自动关闭全屏窗口恢复桌面）。'
-            '未连接屏幕时不要猜测 screen_id，先 list_screens。'
+            '连接并控制外部屏幕（电脑屏幕 / 网页大屏）进行可视化互动展示：掷骰子、石头剪刀布、'
+            '抽数字/抽奖、大字公告与倒计时、图片与二维码。'
+            '必须先通过 list_screens 查看在线屏幕（或用 barcode 扫描 motus-screen:<id> 二维码），'
+            '再调用 connect 连接指定屏幕；展示结束后调用 disconnect 释放屏幕（PC 端自动关闭全屏窗口）。'
         ),
         'inputSchema': {
             'type': 'object',
@@ -1429,121 +1455,139 @@ def tool_definition() -> dict[str, Any]:
                         'show_media',
                         'clear',
                     ],
-                    'description': (
-                        '操作类型：list_screens(查看在线屏幕)、connect(连接指定屏幕)、'
-                        'disconnect(断开并释放屏幕)、roll_dice(掷骰子动画)、rps(石头剪刀布)、'
-                        'draw(抽数字或名单抽奖)、show_text(大字公告/倒计时)、'
-                        'show_media(展示图片或二维码)、clear(清空当前画面但保持连接)'
-                    ),
+                    'oneOf': [
+                        {'const': 'list_screens', 'title': '查看在线屏幕'},
+                        {'const': 'connect', 'title': '连接屏幕'},
+                        {'const': 'disconnect', 'title': '断开屏幕'},
+                        {'const': 'roll_dice', 'title': '掷骰子'},
+                        {'const': 'rps', 'title': '石头剪刀布'},
+                        {'const': 'draw', 'title': '抽奖 / 抽数字'},
+                        {'const': 'show_text', 'title': '文字 / 倒计时'},
+                        {'const': 'show_media', 'title': '图片 / 二维码'},
+                        {'const': 'clear', 'title': '清屏'},
+                    ],
+                    'description': '选择操作',
                 },
                 'screen_id': {
                     'type': 'string',
-                    'description': '目标屏幕 ID（支持直接传扫码得到的 motus-screen:<id>）。仅连接一块屏时展示/断开可省略。',
-                },
-                'name': {
-                    'type': 'string',
-                    'description': '可选：按屏幕名称匹配（如“会议室电脑”），等价于 screen_id。',
-                },
-                'title': {
-                    'type': 'string',
-                    'description': '画面标题（roll_dice / rps / draw / show_text / show_media 均支持）。',
-                },
-                'subtitle': {
-                    'type': 'string',
-                    'description': 'show_text 的副标题或正文内容。',
-                },
-                'countdown_s': {
-                    'type': 'integer',
-                    'minimum': 0,
-                    'maximum': 86400,
-                    'description': 'show_text 的倒计时秒数（可选）。',
-                },
-                'theme': {
-                    'type': 'string',
-                    'enum': ['dark', 'gold', 'emerald', 'crimson', 'ocean'],
-                    'description': 'show_text 的视觉主题。',
+                    'description': '屏幕 ID、名称或扫码结果（motus-screen:<id>）',
                 },
                 'count': {
                     'type': 'integer',
                     'minimum': 1,
                     'maximum': 20,
-                    'description': 'roll_dice 的骰子颗数（1-6，默认 1）或 draw 的抽取个数（1-20，默认 1）。',
-                },
-                'sides': {
-                    'type': 'integer',
-                    'minimum': 2,
-                    'maximum': 100,
-                    'description': 'roll_dice 的骰子面数（默认 6）。',
-                },
-                'duration_ms': {
-                    'type': 'integer',
-                    'minimum': 600,
-                    'maximum': 8000,
-                    'description': 'roll_dice / draw 的动画滚动时长（毫秒）。',
+                    'description': '个数（骰子 1–6 / 抽奖 1–20，默认 1）',
                 },
                 'move': {
                     'type': 'string',
-                    'enum': ['rock', 'paper', 'scissors'],
-                    'description': 'rps 时机器人出的招（留空则真随机）。',
+                    'enum': ['', 'rock', 'paper', 'scissors'],
+                    'oneOf': [
+                        {'const': '', 'title': '随机'},
+                        {'const': 'rock', 'title': '石头'},
+                        {'const': 'paper', 'title': '布'},
+                        {'const': 'scissors', 'title': '剪刀'},
+                    ],
+                    'description': '机器人出拳（留空随机）',
                 },
                 'player_move': {
                     'type': 'string',
-                    'enum': ['rock', 'paper', 'scissors'],
-                    'description': 'rps 时玩家出的招（提供后会自动判胜负并记分）。',
-                },
-                'countdown_ms': {
-                    'type': 'integer',
-                    'minimum': 0,
-                    'maximum': 5000,
-                    'description': 'rps 亮拳前的 3-2-1 倒计时时长（毫秒，默认 1800）。',
-                },
-                'reset_score': {
-                    'type': 'boolean',
-                    'description': 'rps 时是否清零当前比分。',
+                    'enum': ['', 'rock', 'paper', 'scissors'],
+                    'oneOf': [
+                        {'const': '', 'title': '不指定（仅机器人出拳）'},
+                        {'const': 'rock', 'title': '石头'},
+                        {'const': 'paper', 'title': '布'},
+                        {'const': 'scissors', 'title': '剪刀'},
+                    ],
+                    'description': '玩家出拳（可选，填写后自动判胜负并记分）',
                 },
                 'min': {
                     'type': 'integer',
-                    'description': 'draw 抽数字的最小值（默认 1）。',
+                    'description': '数字下限（默认 1）',
                 },
                 'max': {
                     'type': 'integer',
-                    'description': 'draw 抽数字的最大值（默认 100）。',
+                    'description': '数字上限（默认 100）',
                 },
                 'items': {
                     'type': 'array',
                     'items': {'type': 'string'},
-                    'description': 'draw 抽名单/奖品时的候选项列表（传入后按名单抽取而非按 min/max 抽数字）。',
+                    'description': '候选名单（逗号分隔或数组；填写后按名单抽奖）',
                 },
                 'no_repeat': {
                     'type': 'boolean',
-                    'description': 'draw 是否不重复抽取（开启后已抽中的项会移出奖池）。',
+                    'description': '不重复抽取（true / false）',
                 },
-                'reset_pool': {
-                    'type': 'boolean',
-                    'description': 'draw 时是否重置不重复奖池。',
-                },
-                'pool_name': {
+                'title': {
                     'type': 'string',
-                    'description': 'draw 的奖池名称（默认 default）。',
+                    'description': '画面标题',
                 },
-                'image_path': {
+                'subtitle': {
                     'type': 'string',
-                    'description': 'show_media 要展示的容器内图片路径（/work 或 /tmp 下）。',
+                    'description': '副标题或正文（可选）',
+                },
+                'countdown_s': {
+                    'type': 'integer',
+                    'minimum': 0,
+                    'maximum': 86400,
+                    'description': '倒计时秒数（可选）',
                 },
                 'image_url': {
                     'type': 'string',
-                    'description': 'show_media 要展示的图片 URL（http:// 或 https://）。',
+                    'description': '图片链接（http/https）或本地路径（/work、/tmp）',
                 },
                 'qr_text': {
                     'type': 'string',
-                    'description': 'show_media 要在大屏上放大展示的二维码文本内容。',
-                },
-                'caption': {
-                    'type': 'string',
-                    'description': 'show_media 的图片或二维码底部说明文字。',
+                    'description': '二维码内容（可选）',
                 },
             },
             'required': ['action'],
+            'x-action-params': {
+                'list_screens': {
+                    'params': [],
+                    'readOnly': True,
+                    'description': '查看当前在线的电脑或网页屏幕列表',
+                },
+                'connect': {
+                    'params': ['screen_id'],
+                    'required': ['screen_id'],
+                    'description': '主动连接指定屏幕（可填屏幕 ID、屏幕名称或扫码结果 motus-screen:<id>）',
+                },
+                'disconnect': {
+                    'params': [],
+                    'required': [],
+                    'description': '断开并释放当前已连接的屏幕（PC 端自动关闭全屏窗口）',
+                },
+                'roll_dice': {
+                    'params': ['count'],
+                    'required': [],
+                    'description': '在已连接屏幕上播放掷骰子动画并返回点数',
+                },
+                'rps': {
+                    'params': ['move', 'player_move'],
+                    'required': [],
+                    'description': '在已连接屏幕上播放石头剪刀布倒计时与出拳动画',
+                },
+                'draw': {
+                    'params': ['min', 'max', 'items', 'count', 'no_repeat'],
+                    'required': [],
+                    'description': '在已连接屏幕上抽取幸运数字或从名单抽奖',
+                },
+                'show_text': {
+                    'params': ['title', 'subtitle', 'countdown_s'],
+                    'required': [],
+                    'description': '在已连接屏幕上显示大字公告或倒计时',
+                },
+                'show_media': {
+                    'params': ['image_url', 'qr_text', 'title'],
+                    'required': [],
+                    'description': '在已连接屏幕上展示图片或大尺寸二维码',
+                },
+                'clear': {
+                    'params': [],
+                    'required': [],
+                    'description': '清空当前大屏画面并保持连接',
+                },
+            },
         },
         'configSchema': {
             'type': 'object',
@@ -1551,28 +1595,22 @@ def tool_definition() -> dict[str, Any]:
                 'screen_access': {
                     'type': 'string',
                     'format': 'qr',
-                    'title': '屏幕接入入口',
-                    'description': (
-                        '在目标电脑上打开「PC 隐形待机接入」下载并运行脚本一次，平时不占桌面；'
-                        '机器人或画布连接时自动弹全屏、断开时自动关闭。平板/电视可直接打开「网页大屏」。'
-                    ),
+                    'title': '接入屏幕',
+                    'description': '扫码或在目标设备打开链接，把电脑、平板或电视接入为机器人大屏。',
                     'x-qr-options': [
-                        {'label': 'PC 隐形待机接入', 'url': '{origin}/screen/setup'},
-                        {'label': '网页大屏', 'url': '{origin}/screen'},
+                        {'label': '电脑隐形待机', 'url': '{origin}/screen/setup'},
+                        {'label': '平板/电视网页', 'url': '{origin}/screen'},
                     ],
                 },
                 'pair_code': {
                     'type': 'string',
-                    'title': '屏幕配对码（可选）',
+                    'title': '配对码（可选）',
                     'format': 'password',
                     'x-sensitive': True,
                     'scope': 'shared',
                     'x-options-action': 'detect',
-                    'x-options-action-label': '刷新屏幕状态',
-                    'description': (
-                        '留空时同局域网免配对码接入（启用 ACCESS_TOKEN 时会自动生成独立 6 位显示配对码）；'
-                        '也可在此自定义。点右侧「刷新屏幕状态」可查看当前在线屏幕与生效配对码。'
-                    ),
+                    'x-options-action-label': '刷新在线屏幕',
+                    'description': '留空按默认策略；点右侧按钮查看在线屏幕、生效配对码和证书指纹。',
                 },
             },
         },

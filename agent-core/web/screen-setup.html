@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <title>PC 隐形待机接入 · Motus 远程屏幕</title>
+  <title>连接这台电脑作为机器人屏幕 · Motus</title>
   <style>
     *, *::before, *::after {
       box-sizing: border-box;
@@ -14,33 +14,31 @@
 
     :root {
       --bg: #080b12;
-      --bg-2: #0f172a;
-      --card: rgba(17, 24, 39, 0.84);
-      --card-inner: rgba(8, 12, 22, 0.72);
+      --card: rgba(17, 24, 39, 0.86);
+      --card-inner: rgba(8, 12, 22, 0.76);
       --border: rgba(255, 255, 255, 0.10);
       --border-strong: rgba(255, 255, 255, 0.20);
       --text: #f8fafc;
       --text-soft: #cbd5e1;
       --text-muted: #94a3b8;
       --accent: #38bdf8;
-      --accent-2: #f59e0b;
       --ok: #34d399;
       --warn: #fbbf24;
       --danger: #f87171;
       --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI",
                    "Microsoft YaHei", "Segoe UI", "Noto Sans CJK SC", sans-serif;
       --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, monospace;
-      --radius-lg: 20px;
+      --radius-xl: 24px;
       --radius-md: 14px;
       --radius-sm: 10px;
     }
 
     html, body {
       min-height: 100%;
-      background: radial-gradient(ellipse at 50% 0%, #111c33 0%, var(--bg) 65%);
+      background: radial-gradient(ellipse at 50% 0%, #111c33 0%, var(--bg) 68%);
       color: var(--text);
       font-family: var(--font-sans);
-      line-height: 1.6;
+      line-height: 1.55;
       -webkit-font-smoothing: antialiased;
     }
 
@@ -49,212 +47,102 @@
     }
 
     .page {
+      min-height: 100dvh;
       width: 100%;
-      max-width: 960px;
+      max-width: 620px;
       margin: 0 auto;
-      padding: clamp(24px, 4vw, 48px) clamp(16px, 3vw, 28px) 64px;
+      padding: clamp(24px, 6vh, 64px) 18px 48px;
       display: flex;
       flex-direction: column;
-      gap: 24px;
+      justify-content: center;
+      gap: 18px;
+    }
+
+    .setup-card {
+      padding: clamp(24px, 4.5vw, 38px);
+      border-radius: var(--radius-xl);
+      background: var(--card);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(20px);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
     }
 
     .hero {
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 8px;
     }
 
-    .hero-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .badge {
+    .eyebrow {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 14px;
+      width: fit-content;
+      padding: 4px 12px;
       border-radius: 999px;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 600;
       color: #7dd3fc;
       background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.30);
+      border: 1px solid rgba(56, 189, 248, 0.28);
     }
 
-    .badge-dot {
-      width: 8px;
-      height: 8px;
+    .eyebrow-dot {
+      width: 7px;
+      height: 7px;
       border-radius: 50%;
       background: var(--accent);
-      box-shadow: 0 0 10px var(--accent);
-    }
-
-    .web-screen-cta {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 8px 16px;
-      border-radius: 999px;
-      font-size: 13px;
-      font-weight: 600;
-      color: #e2e8f0;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--border);
-      text-decoration: none;
-      transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
-    }
-
-    .web-screen-cta:hover {
-      background: rgba(56, 189, 248, 0.16);
-      border-color: rgba(56, 189, 248, 0.45);
-      color: #fff;
+      box-shadow: 0 0 8px var(--accent);
     }
 
     h1 {
-      font-size: clamp(1.75rem, 3.6vw, 2.5rem);
+      font-size: clamp(1.5rem, 3.6vw, 1.95rem);
       font-weight: 800;
       letter-spacing: -0.02em;
-      line-height: 1.2;
+      line-height: 1.25;
       color: #fff;
     }
 
-    .hero-sub {
+    .subtitle {
+      font-size: 14px;
       color: var(--text-muted);
-      font-size: 15px;
-      max-width: 720px;
     }
 
-    .steps-strip {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
-    }
-
-    .step-chip {
-      padding: 14px 16px;
-      border-radius: var(--radius-md);
-      background: rgba(15, 23, 42, 0.65);
-      border: 1px solid var(--border);
-      display: flex;
-      align-items: flex-start;
-      gap: 12px;
-    }
-
-    .step-num {
-      width: 24px;
-      height: 24px;
-      border-radius: 50%;
-      background: rgba(56, 189, 248, 0.16);
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      color: #7dd3fc;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-      margin-top: 2px;
-    }
-
-    .step-text {
-      font-size: 13px;
-      color: var(--text-soft);
-      line-height: 1.5;
-    }
-
-    .step-text strong {
-      display: block;
-      color: #fff;
-      font-size: 14px;
-      margin-bottom: 2px;
-    }
-
-    /* Status Notice Banner */
     .notice {
-      padding: 14px 18px;
-      border-radius: var(--radius-md);
-      font-size: 14px;
+      padding: 11px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
       display: flex;
       align-items: flex-start;
-      gap: 12px;
+      gap: 10px;
       border: 1px solid var(--border);
-      background: rgba(15, 23, 42, 0.72);
+      background: rgba(15, 23, 42, 0.70);
       color: var(--text-soft);
-    }
-
-    .notice.is-ok {
-      background: rgba(16, 185, 129, 0.10);
-      border-color: rgba(52, 211, 153, 0.32);
-      color: #a7f3d0;
     }
 
     .notice.is-warn {
       background: rgba(245, 158, 11, 0.11);
-      border-color: rgba(251, 191, 36, 0.38);
+      border-color: rgba(251, 191, 36, 0.36);
       color: #fde68a;
     }
 
     .notice-dot {
-      width: 9px;
-      height: 9px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: currentColor;
-      margin-top: 7px;
+      margin-top: 6px;
       flex-shrink: 0;
     }
 
-    /* Cards */
-    .card {
-      padding: clamp(20px, 3vw, 28px);
-      border-radius: var(--radius-lg);
-      background: var(--card);
-      border: 1px solid var(--border);
-      backdrop-filter: blur(18px);
-      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
-      display: flex;
-      flex-direction: column;
-      gap: 18px;
-    }
-
-    .card-header {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .card-title {
-      font-size: 17px;
-      font-weight: 700;
-      color: #fff;
-    }
-
-    .card-hint {
-      font-size: 13px;
-      color: var(--text-muted);
-    }
-
-    /* Form Grid */
-    .form-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 16px;
-    }
-
+    /* Form Fields */
     .field {
       display: flex;
       flex-direction: column;
       gap: 6px;
-    }
-
-    .field.is-full {
-      grid-column: 1 / -1;
     }
 
     .field label {
@@ -266,19 +154,20 @@
     .field input[type="text"],
     .field input[type="url"] {
       width: 100%;
-      padding: 11px 14px;
+      padding: 12px 14px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border);
       background: var(--card-inner);
       color: #fff;
       font-family: var(--font-sans);
-      font-size: 14px;
+      font-size: 15px;
       outline: none;
       transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
 
     .field input.is-mono {
       font-family: var(--font-mono);
+      font-size: 13.5px;
     }
 
     .field input:focus {
@@ -288,7 +177,7 @@
 
     .field input.is-highlight {
       border-color: rgba(251, 191, 36, 0.65);
-      box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
+      box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.15);
     }
 
     .field input.is-invalid {
@@ -309,11 +198,145 @@
       color: #6ee7b7;
     }
 
+    /* Primary Download Action */
+    .download-box {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .btn-primary {
+      appearance: none;
+      border: none;
+      border-radius: var(--radius-md);
+      padding: 16px 22px;
+      background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%);
+      color: #fff;
+      font-family: var(--font-sans);
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      box-shadow: 0 12px 32px rgba(14, 165, 233, 0.30);
+      transition: filter 0.18s ease, transform 0.12s ease;
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.08);
+    }
+
+    .btn-primary:active {
+      transform: scale(0.99);
+    }
+
+    .alt-os-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .btn-link {
+      appearance: none;
+      border: none;
+      background: none;
+      color: #7dd3fc;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      cursor: pointer;
+      padding: 2px 0;
+      border-bottom: 1px dashed rgba(125, 211, 252, 0.35);
+      transition: color 0.18s ease, border-color 0.18s ease;
+    }
+
+    .btn-link:hover {
+      color: #e0f2fe;
+      border-bottom-color: #e0f2fe;
+    }
+
+    .security-tag {
+      font-size: 12px;
+      color: #6ee7b7;
+    }
+
+    /* 3-Step Visual Strip */
+    .steps-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: rgba(8, 12, 22, 0.56);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-soft);
+      flex-wrap: wrap;
+    }
+
+    .step-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .step-arrow {
+      color: var(--text-muted);
+      opacity: 0.6;
+    }
+
+    /* Collapsible Advanced Details */
+    details.advanced {
+      border-top: 1px solid var(--border);
+      padding-top: 14px;
+    }
+
+    details.advanced summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-muted);
+      user-select: none;
+      transition: color 0.18s ease;
+    }
+
+    details.advanced summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.advanced summary:hover {
+      color: var(--text-soft);
+    }
+
+    details.advanced summary::after {
+      content: "展开 ▾";
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    details.advanced[open] summary::after {
+      content: "收起 ▴";
+    }
+
+    .advanced-body {
+      margin-top: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
     .tls-options {
       display: flex;
       flex-direction: column;
       gap: 8px;
-      padding: 12px 14px;
+      padding: 11px 13px;
       border-radius: var(--radius-sm);
       background: rgba(8, 12, 22, 0.54);
       border: 1px solid var(--border);
@@ -322,16 +345,16 @@
     .checkbox-row {
       display: inline-flex;
       align-items: center;
-      gap: 10px;
+      gap: 9px;
       cursor: pointer;
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--text-soft);
       user-select: none;
     }
 
     .checkbox-row input[type="checkbox"] {
-      width: 16px;
-      height: 16px;
+      width: 15px;
+      height: 15px;
       accent-color: var(--warn);
       cursor: pointer;
     }
@@ -339,117 +362,42 @@
     .insecure-warn {
       font-size: 12px;
       color: #fde68a;
-      padding-left: 26px;
+      padding-left: 24px;
     }
 
     .integrity-pills {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 6px;
     }
 
     .integrity-pill {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
+      padding: 3px 9px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 11.5px;
       font-family: var(--font-mono);
       color: #a7f3d0;
       background: rgba(16, 185, 129, 0.12);
-      border: 1px solid rgba(52, 211, 153, 0.30);
+      border: 1px solid rgba(52, 211, 153, 0.28);
     }
 
-    /* Launcher Buttons */
-    .launcher-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
-    }
-
-    .btn-launcher {
-      appearance: none;
-      border: 1px solid rgba(56, 189, 248, 0.36);
-      background: linear-gradient(135deg, rgba(14, 165, 233, 0.18) 0%, rgba(37, 99, 235, 0.14) 100%);
-      color: #fff;
-      padding: 16px 18px;
-      border-radius: var(--radius-md);
-      text-align: left;
-      cursor: pointer;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      transition: transform 0.12s ease, border-color 0.2s ease, background 0.2s ease;
-    }
-
-    .btn-launcher:hover {
-      border-color: rgba(56, 189, 248, 0.72);
-      background: linear-gradient(135deg, rgba(14, 165, 233, 0.28) 0%, rgba(37, 99, 235, 0.22) 100%);
-    }
-
-    .btn-launcher:active {
-      transform: scale(0.99);
-    }
-
-    .btn-launcher.is-unix {
-      border-color: rgba(52, 211, 153, 0.34);
-      background: linear-gradient(135deg, rgba(16, 185, 129, 0.16) 0%, rgba(6, 182, 212, 0.12) 100%);
-    }
-
-    .btn-launcher.is-unix:hover {
-      border-color: rgba(52, 211, 153, 0.72);
-      background: linear-gradient(135deg, rgba(16, 185, 129, 0.26) 0%, rgba(6, 182, 212, 0.20) 100%);
-    }
-
-    .btn-launcher-title {
-      font-size: 15px;
-      font-weight: 700;
-      color: #fff;
-    }
-
-    .btn-launcher-desc {
-      font-size: 12px;
-      color: var(--text-soft);
-    }
-
-    .direct-links {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      flex-wrap: wrap;
-      font-size: 13px;
-      color: var(--text-muted);
-      padding-top: 2px;
-    }
-
-    .direct-links a {
-      color: #7dd3fc;
-      text-decoration: none;
-      border-bottom: 1px dashed rgba(125, 211, 252, 0.38);
-    }
-
-    .direct-links a:hover {
-      color: #e0f2fe;
-      border-bottom-color: #e0f2fe;
-    }
-
-    /* Command Blocks */
     .cmd-block {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 6px;
     }
 
     .cmd-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
     }
 
     .cmd-label {
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       color: var(--text-soft);
     }
@@ -462,10 +410,10 @@
       font-family: var(--font-sans);
       font-size: 12px;
       font-weight: 600;
-      padding: 5px 12px;
+      padding: 4px 11px;
       border-radius: 999px;
       cursor: pointer;
-      transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+      transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
     }
 
     .btn-copy:hover {
@@ -481,13 +429,13 @@
     }
 
     .cmd-pre {
-      padding: 13px 16px;
+      padding: 11px 13px;
       border-radius: var(--radius-sm);
       background: var(--card-inner);
       border: 1px solid var(--border);
       font-family: var(--font-mono);
-      font-size: 12.5px;
-      line-height: 1.55;
+      font-size: 12px;
+      line-height: 1.5;
       color: #e2e8f0;
       overflow-x: auto;
       white-space: pre-wrap;
@@ -495,29 +443,63 @@
       user-select: all;
     }
 
-    /* Online Screens List */
-    .screens-list {
+    .direct-links {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .direct-links a {
+      color: #7dd3fc;
+      text-decoration: none;
+      border-bottom: 1px dashed rgba(125, 211, 252, 0.35);
+    }
+
+    .direct-links a:hover {
+      color: #e0f2fe;
+      border-bottom-color: #e0f2fe;
+    }
+
+    .online-section {
       display: flex;
       flex-direction: column;
       gap: 8px;
+    }
+
+    .online-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-soft);
+    }
+
+    .screens-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
 
     .screen-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 14px;
+      gap: 10px;
+      padding: 8px 12px;
       border-radius: var(--radius-sm);
       background: var(--card-inner);
       border: 1px solid var(--border);
-      font-size: 13px;
+      font-size: 12.5px;
     }
 
     .screen-row-left {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       min-width: 0;
     }
 
@@ -528,14 +510,14 @@
 
     .screen-row-id {
       font-family: var(--font-mono);
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--text-muted);
     }
 
     .screen-tag {
-      padding: 3px 10px;
+      padding: 2px 9px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       white-space: nowrap;
     }
@@ -552,206 +534,143 @@
       border: 1px solid rgba(251, 191, 36, 0.30);
     }
 
-    /* Web Screen Card */
-    .web-card {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
+    /* Footer Web Screen Link */
+    .footer-row {
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-muted);
     }
 
-    .btn-web-open {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 11px 20px;
-      border-radius: var(--radius-sm);
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid var(--border-strong);
-      color: #fff;
-      font-size: 14px;
-      font-weight: 600;
+    .footer-link {
+      color: #7dd3fc;
       text-decoration: none;
-      white-space: nowrap;
-      transition: background 0.2s ease, border-color 0.2s ease;
+      border-bottom: 1px dashed rgba(125, 211, 252, 0.35);
+      transition: color 0.18s ease, border-color 0.18s ease;
     }
 
-    .btn-web-open:hover {
-      background: rgba(56, 189, 248, 0.20);
-      border-color: rgba(56, 189, 248, 0.55);
+    .footer-link:hover {
+      color: #e0f2fe;
+      border-bottom-color: #e0f2fe;
     }
 
-    @media (max-width: 720px) {
-      .steps-strip,
-      .form-grid,
-      .launcher-grid {
-        grid-template-columns: 1fr;
+    @media (max-width: 520px) {
+      .steps-strip {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+
+      .step-arrow {
+        display: none;
       }
     }
   </style>
 </head>
 <body>
   <main class="page">
-    <header class="hero">
-      <div class="hero-top">
-        <span class="badge">
-          <span class="badge-dot"></span>
-          <span>Motus 远程屏幕 · PC 隐形待机接入</span>
+    <section class="setup-card">
+      <header class="hero">
+        <span class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          <span>Motus 远程屏幕</span>
         </span>
-        <a id="top-web-link" class="web-screen-cta" href="/screen">直接打开网页大屏 →</a>
-      </div>
-      <h1>把任意电脑变成机器人专属大屏</h1>
-      <p class="hero-sub">
-        零依赖、免管理员权限、免配置 SSH。运行一次待机脚本后，电脑桌面保持完全干净；当机器人发起连接时自动弹出独立全屏窗口，断开后自动关闭并恢复桌面。
-      </p>
-    </header>
+        <h1>连接这台电脑作为机器人屏幕</h1>
+        <p class="subtitle">下载并双击运行一次即可：平时静默不占桌面，机器人连接时自动全屏，断开时自动关闭。</p>
+      </header>
 
-    <section class="steps-strip" aria-label="接入步骤">
-      <div class="step-chip">
-        <span class="step-num">1</span>
-        <div class="step-text">
-          <strong>确认名称与安全凭据</strong>
-          自定义屏幕名称；按需填入 6 位屏幕配对码与 HTTPS 证书指纹。
-        </div>
-      </div>
-      <div class="step-chip">
-        <span class="step-num">2</span>
-        <div class="step-text">
-          <strong>一键下载或复制命令</strong>
-          下载启动器双击运行，或在终端执行下载并运行命令（自动校验证书/脚本哈希）。
-        </div>
-      </div>
-      <div class="step-chip">
-        <span class="step-num">3</span>
-        <div class="step-text">
-          <strong>隐形待机 · 按需全屏</strong>
-          平时不占桌面；机器人调用展示时自动全屏，断开后自动关闭窗口。
-        </div>
-      </div>
-    </section>
-
-    <div id="setup-notice" class="notice" role="status" aria-live="polite">
-      <span class="notice-dot" aria-hidden="true"></span>
-      <span id="setup-notice-text">正在检测机器人配对配置…</span>
-    </div>
-
-    <!-- Step 1: Configuration -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">1. 配置接入参数</h2>
-        <span class="card-hint">修改以下任意字段，下方启动器与命令会实时更新</span>
+      <div id="setup-notice" class="notice is-warn hidden" role="status" aria-live="polite">
+        <span class="notice-dot" aria-hidden="true"></span>
+        <span id="setup-notice-text"></span>
       </div>
 
-      <div class="form-grid">
-        <div class="field">
-          <label for="input-name">屏幕名称</label>
-          <input id="input-name" type="text" maxlength="60" value="会议室电脑" placeholder="例如：会议室电脑">
-          <span class="field-help">机器人将通过此名称识别这台电脑</span>
-        </div>
+      <div class="field">
+        <label for="input-name">屏幕名称</label>
+        <input id="input-name" type="text" maxlength="60" value="办公室电脑" placeholder="例如：办公室电脑">
+      </div>
 
-        <div class="field">
-          <label for="input-code">屏幕配对码（可选）</label>
-          <input id="input-code" class="is-mono" type="text" maxlength="64" placeholder="6 位配对码（免密局域网可留空）" autocomplete="off" spellcheck="false">
-          <span class="field-help">仅限屏幕只读展示，不是机器人 ACCESS_TOKEN</span>
-        </div>
+      <div id="pair-code-field" class="field hidden">
+        <label for="input-code">配对码</label>
+        <input id="input-code" class="is-mono" type="text" maxlength="64" placeholder="请输入 6 位屏幕配对码" autocomplete="off" spellcheck="false">
+        <span class="field-help">可在机器人控制台「远程屏幕」卡片设置中查看（仅限屏幕展示，非访问密码）</span>
+      </div>
 
-        <div class="field is-full">
-          <label for="input-server">机器人服务地址</label>
-          <input id="input-server" class="is-mono" type="url" placeholder="https://192.168.1.100:15678">
-          <span id="server-help" class="field-help">已自动识别当前访问地址，仅接受 http:// 或 https:// 地址</span>
+      <div class="download-box">
+        <button id="btn-dl-primary" class="btn-primary" type="button">下载一键待机脚本 (.bat)</button>
+        <div class="alt-os-row">
+          <button id="btn-dl-secondary" class="btn-link" type="button">macOS / Linux (.sh)</button>
+          <span id="security-tag" class="security-tag hidden"></span>
         </div>
+      </div>
 
-        <div class="field is-full">
-          <label for="input-cert-sha256">HTTPS 证书指纹（SHA-256，可选）</label>
-          <input id="input-cert-sha256" class="is-mono" type="text" maxlength="95" placeholder="64 位十六进制指纹（自签名 HTTPS 机器人推荐填写，可从卡片设置复制）" autocomplete="off" spellcheck="false">
-          <span id="cert-help" class="field-help">填写后启动器与代理将严格校验该证书指纹，拒绝任何中间人证书；留空则使用系统默认 HTTPS 校验。</span>
-        </div>
+      <div class="steps-strip" aria-label="使用步骤">
+        <span class="step-item">1. 点击下载</span>
+        <span class="step-arrow" aria-hidden="true">→</span>
+        <span class="step-item">2. 双击运行（最小化即可）</span>
+        <span class="step-arrow" aria-hidden="true">→</span>
+        <span class="step-item">3. 在画布或对话里让机器人连接</span>
+      </div>
 
-        <div class="field is-full">
+      <details id="advanced-details" class="advanced">
+        <summary>高级选项与命令行</summary>
+        <div class="advanced-body">
+          <div class="field">
+            <label for="input-server">机器人服务地址</label>
+            <input id="input-server" class="is-mono" type="url" placeholder="https://192.168.1.100:15678">
+            <span id="server-help" class="field-help">已自动识别当前访问地址，仅接受 http:// 或 https:// 地址</span>
+          </div>
+
+          <div class="field">
+            <label for="input-cert-sha256">HTTPS 证书指纹（SHA-256，可选）</label>
+            <input id="input-cert-sha256" class="is-mono" type="text" maxlength="95" placeholder="64 位十六进制指纹（留空则使用系统默认 HTTPS 校验）" autocomplete="off" spellcheck="false">
+            <span id="cert-help" class="field-help">填写后将严格校验该证书指纹，拒绝中间人证书。</span>
+          </div>
+
           <div class="tls-options">
             <label class="checkbox-row" for="input-insecure">
               <input id="input-insecure" type="checkbox">
               <span>允许跳过 HTTPS 证书校验（仅限可信局域网临时调试）</span>
             </label>
             <p id="insecure-warn" class="insecure-warn hidden">
-              注意：已开启跳过证书校验（将附加 -k / --insecure / -Insecure）。仅建议在完全可信的隔离局域网中临时调试使用，生产环境请改为填写上方 SHA-256 证书指纹。
+              已开启跳过证书校验（将附加 -k / --insecure / -Insecure），仅建议在隔离局域网临时调试使用。
             </p>
             <div id="integrity-pills" class="integrity-pills hidden"></div>
           </div>
+
+          <div class="cmd-block">
+            <div class="cmd-header">
+              <span class="cmd-label">Windows PowerShell</span>
+              <button id="btn-copy-ps" class="btn-copy" type="button">复制命令</button>
+            </div>
+            <pre id="cmd-ps" class="cmd-pre"></pre>
+          </div>
+
+          <div class="cmd-block">
+            <div class="cmd-header">
+              <span class="cmd-label">macOS / Linux（Python 3）</span>
+              <button id="btn-copy-unix" class="btn-copy" type="button">复制命令</button>
+            </div>
+            <pre id="cmd-unix" class="cmd-pre"></pre>
+          </div>
+
+          <div class="direct-links">
+            <span>原始脚本：</span>
+            <a id="link-raw-ps1" href="/screen/agent.ps1" download="motus_screen_agent.ps1">agent.ps1 (Windows)</a>
+            <a id="link-raw-py" href="/screen/agent.py" download="motus_screen_agent.py">agent.py (Python 3)</a>
+          </div>
+
+          <div id="online-card" class="online-section hidden">
+            <div class="online-header">
+              <span>当前在线屏幕</span>
+              <span id="online-count" class="field-help"></span>
+            </div>
+            <div id="screens-list" class="screens-list"></div>
+          </div>
         </div>
-      </div>
+      </details>
     </section>
 
-    <!-- Step 2: One-Click Launcher Downloads -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">2. 一键下载运行启动器</h2>
-        <span class="card-hint">Windows 启动器采用 Base64 编码参数传递，完全防命令注入</span>
-      </div>
-
-      <div class="launcher-grid">
-        <button id="btn-dl-win" class="btn-launcher" type="button">
-          <span class="btn-launcher-title">下载 Windows 启动器 (.bat)</span>
-          <span class="btn-launcher-desc">双击运行 · 自动校验并下载 agent.ps1 后启动待机</span>
-        </button>
-
-        <button id="btn-dl-unix" class="btn-launcher is-unix" type="button">
-          <span class="btn-launcher-title">下载 macOS / Linux 启动器 (.sh)</span>
-          <span class="btn-launcher-desc">终端运行 bash motus-screen-agent.sh · 自动校验并启动 python3 代理</span>
-        </button>
-      </div>
-
-      <div class="direct-links">
-        <span>或直接下载原始脚本文件：</span>
-        <a id="link-raw-ps1" href="/screen/agent.ps1" download="motus_screen_agent.ps1">motus_screen_agent.ps1 (Windows)</a>
-        <a id="link-raw-py" href="/screen/agent.py" download="motus_screen_agent.py">motus_screen_agent.py (Python 3)</a>
-      </div>
-    </section>
-
-    <!-- Step 3: Transparent Copyable Terminal Commands -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">3. 或在终端一键复制执行</h2>
-        <span class="card-hint">先下载脚本到本地临时目录并校验证书/完整性，再明文运行（不使用管道 eval）</span>
-      </div>
-
-      <div class="cmd-block">
-        <div class="cmd-header">
-          <span class="cmd-label">Windows PowerShell</span>
-          <button id="btn-copy-ps" class="btn-copy" type="button">复制命令</button>
-        </div>
-        <pre id="cmd-ps" class="cmd-pre"></pre>
-      </div>
-
-      <div class="cmd-block">
-        <div class="cmd-header">
-          <span class="cmd-label">macOS / Linux（Python 3）</span>
-          <button id="btn-copy-unix" class="btn-copy" type="button">复制命令</button>
-        </div>
-        <pre id="cmd-unix" class="cmd-pre"></pre>
-      </div>
-    </section>
-
-    <!-- Optional: Online Screens (shown when setup-info succeeds) -->
-    <section id="online-card" class="card hidden">
-      <div class="card-header">
-        <h2 class="card-title">当前在线屏幕</h2>
-        <span id="online-count" class="card-hint"></span>
-      </div>
-      <div id="screens-list" class="screens-list"></div>
-    </section>
-
-    <!-- Direct Web Screen Card -->
-    <section class="card">
-      <div class="web-card">
-        <div>
-          <h2 class="card-title">平板 / 电视 / 手机？直接打开网页大屏</h2>
-          <p class="card-hint">无需安装或运行任何脚本，浏览器打开即进入大屏待机界面并展示连接二维码。</p>
-        </div>
-        <a id="btn-open-web" class="btn-web-open" href="/screen">打开网页大屏 →</a>
-      </div>
-    </section>
+    <footer class="footer-row">
+      <a id="btn-open-web" class="footer-link" href="/screen">当前是平板 / 电视？直接打开网页大屏 →</a>
+    </footer>
   </main>
 
   <script type="module">
@@ -759,6 +678,7 @@
       notice: document.getElementById('setup-notice'),
       noticeText: document.getElementById('setup-notice-text'),
       inputName: document.getElementById('input-name'),
+      pairCodeField: document.getElementById('pair-code-field'),
       inputCode: document.getElementById('input-code'),
       inputServer: document.getElementById('input-server'),
       serverHelp: document.getElementById('server-help'),
@@ -767,8 +687,9 @@
       inputInsecure: document.getElementById('input-insecure'),
       insecureWarn: document.getElementById('insecure-warn'),
       integrityPills: document.getElementById('integrity-pills'),
-      btnDlWin: document.getElementById('btn-dl-win'),
-      btnDlUnix: document.getElementById('btn-dl-unix'),
+      securityTag: document.getElementById('security-tag'),
+      btnDlPrimary: document.getElementById('btn-dl-primary'),
+      btnDlSecondary: document.getElementById('btn-dl-secondary'),
       linkRawPs1: document.getElementById('link-raw-ps1'),
       linkRawPy: document.getElementById('link-raw-py'),
       cmdPs: document.getElementById('cmd-ps'),
@@ -778,7 +699,6 @@
       onlineCard: document.getElementById('online-card'),
       onlineCount: document.getElementById('online-count'),
       screensList: document.getElementById('screens-list'),
-      topWebLink: document.getElementById('top-web-link'),
       btnOpenWeb: document.getElementById('btn-open-web'),
     };
 
@@ -787,6 +707,8 @@
       agentPySha256: '',
       agentPs1Sha256: '',
     };
+
+    const isWindowsHost = /win/i.test(navigator.platform || '') || /windows/i.test(navigator.userAgent || '');
 
     // ── Sanitization & Encoding Helpers ───────────────────────────────────────
 
@@ -855,7 +777,7 @@
     function getFormValues() {
       const srvCheck = sanitizeServerUrl(dom.inputServer.value, window.location.origin);
       const certCheck = normalizeSha256Hex(dom.inputCertSha256.value);
-      const name = stripControlChars(dom.inputName.value, 60) || '会议室电脑';
+      const name = stripControlChars(dom.inputName.value, 60) || '办公室电脑';
       const code = stripControlChars(dom.inputCode.value, 64);
       const insecure = Boolean(dom.inputInsecure.checked);
       const isHttps = srvCheck.url.toLowerCase().startsWith('https://');
@@ -1096,6 +1018,7 @@
       if (pills.length === 0) {
         dom.integrityPills.classList.add('hidden');
         dom.integrityPills.replaceChildren();
+        dom.securityTag.classList.add('hidden');
         return;
       }
       dom.integrityPills.classList.remove('hidden');
@@ -1106,6 +1029,13 @@
         return span;
       });
       dom.integrityPills.replaceChildren(...nodes);
+
+      if (cfg.certSha256 && !cfg.insecure) {
+        dom.securityTag.textContent = '已自动锁定证书指纹';
+        dom.securityTag.classList.remove('hidden');
+      } else {
+        dom.securityTag.classList.add('hidden');
+      }
     }
 
     function refreshOutputs() {
@@ -1121,11 +1051,11 @@
       dom.certHelp.classList.toggle('is-error', !cfg.certValid);
       dom.certHelp.classList.toggle('is-ok', cfg.certValid && Boolean(cfg.certSha256));
       if (!cfg.certValid) {
-        dom.certHelp.textContent = '证书指纹格式无效：需要 64 位十六进制 SHA-256（允许包含冒号分隔符）。';
+        dom.certHelp.textContent = '证书指纹格式无效：需要 64 位十六进制 SHA-256（允许冒号分隔）。';
       } else if (cfg.certSha256) {
-        dom.certHelp.textContent = '已启用 HTTPS 证书指纹锁定（SHA-256），启动器与代理将拒绝不匹配的证书。';
+        dom.certHelp.textContent = '已启用 HTTPS 证书指纹锁定（SHA-256），拒绝不匹配的证书。';
       } else {
-        dom.certHelp.textContent = '填写后启动器与代理将严格校验该证书指纹，拒绝任何中间人证书；留空则使用系统默认 HTTPS 校验。';
+        dom.certHelp.textContent = '填写后将严格校验该证书指纹，拒绝中间人证书。';
       }
 
       dom.insecureWarn.classList.toggle('hidden', !cfg.insecure);
@@ -1138,9 +1068,7 @@
       dom.linkRawPs1.href = `${rawBase}/screen/agent.ps1`;
       dom.linkRawPy.href = `${rawBase}/screen/agent.py`;
 
-      const webHref = buildWebScreenHref(cfg);
-      dom.topWebLink.href = webHref;
-      dom.btnOpenWeb.href = webHref;
+      dom.btnOpenWeb.href = buildWebScreenHref(cfg);
     }
 
     function triggerDownload(filename, content, mimeType) {
@@ -1153,6 +1081,16 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function downloadWindowsLauncher() {
+      const cfg = getFormValues();
+      triggerDownload('motus-screen-agent.bat', buildBatContent(cfg), 'application/x-bat;charset=utf-8');
+    }
+
+    function downloadUnixLauncher() {
+      const cfg = getFormValues();
+      triggerDownload('motus-screen-agent.sh', buildShContent(cfg), 'text/x-shellscript;charset=utf-8');
     }
 
     async function copyText(text, buttonEl) {
@@ -1190,11 +1128,13 @@
       }, 1800);
     }
 
-    function setNotice(kind, message) {
-      dom.notice.classList.remove('is-ok', 'is-warn');
-      if (kind === 'ok') dom.notice.classList.add('is-ok');
-      if (kind === 'warn') dom.notice.classList.add('is-warn');
+    function showNotice(message) {
+      if (!message) {
+        dom.notice.classList.add('hidden');
+        return;
+      }
       dom.noticeText.textContent = message;
+      dom.notice.classList.remove('hidden');
     }
 
     function renderOnlineScreens(screens) {
@@ -1243,16 +1183,13 @@
         });
 
         if (resp.status === 401 || resp.status === 403) {
-          setNotice(
-            'warn',
-            '机器人已开启访问密码保护。请在机器人控制台的「远程屏幕」卡片设置中查看 6 位屏幕配对码（以及 HTTPS 证书指纹），填入下方输入框。',
-          );
+          dom.pairCodeField.classList.remove('hidden');
           dom.inputCode.classList.add('is-highlight');
+          showNotice('机器人已开启访问保护，请从控制台「远程屏幕」卡片设置中复制 6 位配对码填入下方。');
           return;
         }
 
         if (!resp.ok) {
-          setNotice('warn', `暂无法自动读取配置（HTTP ${resp.status}），你仍可手动填写下方参数生成启动器。`);
           return;
         }
 
@@ -1262,6 +1199,13 @@
         if (data.pair_code && !dom.inputCode.value.trim()) {
           dom.inputCode.value = stripControlChars(data.pair_code, 64);
         }
+        if (data.pair_code_required && !dom.inputCode.value.trim()) {
+          dom.pairCodeField.classList.remove('hidden');
+          dom.inputCode.classList.add('is-highlight');
+        } else {
+          dom.pairCodeField.classList.add('hidden');
+        }
+
         if (data.cert_sha256 && !dom.inputCertSha256.value.trim()) {
           const parsedCert = normalizeSha256Hex(data.cert_sha256);
           if (parsedCert.value) dom.inputCertSha256.value = parsedCert.value;
@@ -1276,27 +1220,25 @@
           serverMeta.agentPs1Sha256 = normalizeSha256Hex(data.agent_ps1_sha256).value;
         }
 
+        showNotice('');
         refreshOutputs();
-
-        const parts = [];
-        if (data.pair_code_required) {
-          parts.push(
-            data.pair_code
-              ? `已自动读取生效屏幕配对码（${data.pair_code}）`
-              : '当前机器人已启用屏幕配对码，请填入 6 位配对码',
-          );
-        } else {
-          parts.push('当前为同局域网免配对码模式');
-        }
-        if (data.cert_sha256) {
-          parts.push('已自动锁定机器人 HTTPS 证书指纹与脚本 SHA-256 校验');
-        }
-        setNotice('ok', `${parts.join('，')}，可直接下载启动器或复制下方命令运行。`);
-
         renderOnlineScreens(data.screens);
       } catch {
-        setNotice('warn', '未能自动连接机器人接口，请确认机器人服务地址正确后手动生成启动器。');
+        // Offline / cross-origin fallback: keep simple UI functional.
       }
+    }
+
+    // Configure OS-aware primary & secondary download buttons
+    if (isWindowsHost) {
+      dom.btnDlPrimary.textContent = '下载一键待机脚本 (.bat)';
+      dom.btnDlSecondary.textContent = 'macOS / Linux (.sh)';
+      dom.btnDlPrimary.addEventListener('click', downloadWindowsLauncher);
+      dom.btnDlSecondary.addEventListener('click', downloadUnixLauncher);
+    } else {
+      dom.btnDlPrimary.textContent = '下载一键待机脚本 (.sh)';
+      dom.btnDlSecondary.textContent = 'Windows (.bat)';
+      dom.btnDlPrimary.addEventListener('click', downloadUnixLauncher);
+      dom.btnDlSecondary.addEventListener('click', downloadWindowsLauncher);
     }
 
     // Boot defaults from hardened URL query params (never allow URL to pre-enable insecure TLS)
@@ -1326,16 +1268,6 @@
     dom.inputServer.addEventListener('input', refreshOutputs);
     dom.inputCertSha256.addEventListener('input', refreshOutputs);
     dom.inputInsecure.addEventListener('change', refreshOutputs);
-
-    dom.btnDlWin.addEventListener('click', () => {
-      const cfg = getFormValues();
-      triggerDownload('motus-screen-agent.bat', buildBatContent(cfg), 'application/x-bat;charset=utf-8');
-    });
-
-    dom.btnDlUnix.addEventListener('click', () => {
-      const cfg = getFormValues();
-      triggerDownload('motus-screen-agent.sh', buildShContent(cfg), 'text/x-shellscript;charset=utf-8');
-    });
 
     dom.btnCopyPs.addEventListener('click', () => {
       copyText(dom.cmdPs.textContent, dom.btnCopyPs);

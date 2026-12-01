@@ -506,6 +506,12 @@ class SceneActionsTest(_HubTestCase):
             self.assertEqual((await self.hub.draw({'items': ['   ']}))['error'], 'invalid_items')
             self.assertEqual((await self.hub.draw({'items': ['x'] * 501}))['error'], 'too_many_items')
 
+            # Comma / Chinese-comma separated string items supported for canvas card usability
+            r_str = await self.hub.draw({'items': '张三, 李四，王五', 'count': 2})
+            self.assertTrue(r_str['ok'])
+            self.assertEqual(len(r_str['winners']), 2)
+            self.assertTrue(set(r_str['winners']).issubset({'张三', '李四', '王五'}))
+
         _run(scenario())
 
     def test_show_text_countdown_and_clear(self) -> None:
@@ -562,6 +568,12 @@ class SceneActionsTest(_HubTestCase):
                 self.assertEqual(item.data, png_bytes)
                 self.assertEqual(item.content_type, 'image/png')
 
+                # Local path passed directly via image_url is also accepted & served through /screen/media/
+                r_via_url = await self.hub.show_media({'image_url': str(png_path), 'title': '本地直传'})
+                self.assertTrue(r_via_url['ok'])
+                self.assertTrue(r_via_url['has_image'])
+                self.assertTrue(ws.sent[-1]['scene']['image_url'].startswith('/screen/media/'))
+
                 # Reject unsupported extension inside allowed dir
                 txt_path = pathlib.Path(tmpdir) / 'secret.txt'
                 txt_path.write_text('secret', encoding='utf-8')
@@ -592,6 +604,11 @@ class SceneActionsTest(_HubTestCase):
                     self.assertFalse(r_trav['ok'])
                     self.assertEqual(r_trav['error'], 'invalid_image_path')
                     self.assertIn('/work or /tmp', r_trav['message'])
+
+                    # Same traversal passed via image_url is also rejected by the local sandbox
+                    r_trav_url = await self.hub.show_media({'image_url': traversal_path})
+                    self.assertFalse(r_trav_url['ok'])
+                    self.assertEqual(r_trav_url['error'], 'invalid_image_path')
 
                 # Reject file outside allowed roots directly
                 outside_file = pathlib.Path(__file__).resolve()
@@ -689,14 +706,41 @@ class PairCodeAndIsolationTest(unittest.TestCase):
         defn = remote_screen.tool_definition()
         self.assertEqual(defn['name'], 'remote_screen')
         self.assertEqual(defn['type'], 'actuator')
-        actions = defn['inputSchema']['properties']['action']['enum']
-        self.assertEqual(
-            set(actions),
-            {
-                'list_screens', 'connect', 'disconnect',
-                'roll_dice', 'rps', 'draw', 'show_text', 'show_media', 'clear',
-            },
-        )
+
+        input_schema = defn['inputSchema']
+        props = input_schema['properties']
+        action_prop = props['action']
+        actions = action_prop['enum']
+        expected_actions = {
+            'list_screens', 'connect', 'disconnect',
+            'roll_dice', 'rps', 'draw', 'show_text', 'show_media', 'clear',
+        }
+        self.assertEqual(set(actions), expected_actions)
+
+        # oneOf provides Chinese titles for every action
+        one_of = action_prop.get('oneOf') or []
+        self.assertEqual({item['const'] for item in one_of}, expected_actions)
+        self.assertTrue(all(item.get('title') for item in one_of))
+
+        # x-action-params declares exact trimmed params per action & readOnly on list_screens
+        xap = input_schema.get('x-action-params') or {}
+        self.assertEqual(set(xap.keys()), expected_actions)
+        self.assertEqual(xap['list_screens']['params'], [])
+        self.assertTrue(xap['list_screens'].get('readOnly'))
+        self.assertEqual(xap['disconnect']['params'], [])
+        self.assertEqual(xap['clear']['params'], [])
+        self.assertEqual(xap['connect']['params'], ['screen_id'])
+        self.assertEqual(xap['roll_dice']['params'], ['count'])
+        self.assertEqual(xap['rps']['params'], ['move', 'player_move'])
+        self.assertEqual(xap['draw']['params'], ['min', 'max', 'items', 'count', 'no_repeat'])
+        self.assertEqual(xap['show_text']['params'], ['title', 'subtitle', 'countdown_s'])
+        self.assertEqual(xap['show_media']['params'], ['image_url', 'qr_text', 'title'])
+
+        # Every param referenced in x-action-params exists in inputSchema.properties,
+        # and no extraneous unused properties clutter the card form.
+        referenced_params = {p for cfg in xap.values() for p in cfg.get('params', [])}
+        self.assertEqual(set(props.keys()), {'action'} | referenced_params)
+
         pair_cfg = defn['configSchema']['properties']['pair_code']
         self.assertTrue(pair_cfg.get('x-sensitive'))
         self.assertEqual(pair_cfg.get('format'), 'password')
@@ -1260,17 +1304,49 @@ class InternalMcpAndStartWiringTest(unittest.TestCase):
                 mcp_client._register_internal_mcps()
 
             self.assertIn('agentcore', mcp_client.registry)
-            meta = mcp_client.registry['agentcore']['tool_meta'].get('mcp__agentcore__remote_screen')
-            self.assertIsNotNone(meta)
-            self.assertEqual(meta['type'], 'actuator')
-            self.assertIn('list_screens', meta['action_enum'])
-            self.assertIn('roll_dice', meta['action_enum'])
+            reg = mcp_client.registry['agentcore']
+            self.assertIn('remote_screen', reg['tools'])
 
-            # _dispatch_internal routes remote_screen -> remote_screen.hub.dispatch
+            expected_actions = (
+                'list_screens', 'connect', 'disconnect',
+                'roll_dice', 'rps', 'draw', 'show_text', 'show_media', 'clear',
+            )
+            expected_split_names = [f'mcp__agentcore__remote_screen__{a}' for a in expected_actions]
+
+            # tool_groups, schemas, split_map, and tool_meta all populated for every split action
+            self.assertEqual(set(reg['tool_groups'].get('remote_screen') or []), set(expected_split_names))
+            for action, full_name in zip(expected_actions, expected_split_names):
+                self.assertIn(full_name, reg['schemas'])
+                self.assertEqual(reg['split_map'].get(full_name), {'tool': 'remote_screen', 'action': action})
+                meta = reg['tool_meta'].get(full_name)
+                self.assertIsNotNone(meta, full_name)
+                self.assertEqual(meta['type'], 'actuator')
+                if action == 'list_screens':
+                    self.assertTrue(meta['read_only'])
+                else:
+                    self.assertFalse(meta['read_only'])
+
+            # Direct _dispatch_internal still works
             raw = _run(mcp_client._dispatch_internal('agentcore', 'remote_screen', {'action': 'list_screens'}))
             parsed = json.loads(raw)
             self.assertTrue(parsed['ok'])
             self.assertEqual(parsed['total_count'], 0)
+
+            # Split call_tool('mcp__agentcore__remote_screen__roll_dice', {'count': 2}) resolves
+            # via split_map -> _dispatch_internal and executes roll_dice on a connected screen!
+            async def split_call_scenario():
+                ws = _FakeWebSocket()
+                entry, err = await remote_screen.hub.attach_ws(ws, screen_id='W-SPLIT', name='拆分屏')
+                self.assertEqual(err, '')
+                self.assertTrue((await remote_screen.hub.connect(entry.screen_id))['ok'])
+                reply = await mcp_client.call_tool('mcp__agentcore__remote_screen__roll_dice', {'count': 2})
+                data = json.loads(reply)
+                self.assertTrue(data['ok'], data)
+                self.assertEqual(data['action'], 'roll_dice')
+                self.assertEqual(len(data['values']), 2)
+                self.assertEqual(ws.sent[-1]['scene']['kind'], 'dice')
+
+            _run(split_call_scenario())
         finally:
             mcp_client.registry.clear()
             mcp_client.registry.update(saved_registry)
@@ -1558,6 +1634,10 @@ class FrontendContractAndSecurityTest(unittest.TestCase):
         ):
             self.assertIn(token, setup_src, f'Expected contract token {token!r} in screen-setup.html')
         self.assertIn('dom.inputInsecure.checked = false', setup_src)
+        # Advanced options & CLI must stay collapsed in a closed <details> by default
+        self.assertIn('<details id="advanced-details" class="advanced">', setup_src)
+        self.assertNotIn('<details id="advanced-details" class="advanced" open', setup_src)
+        self.assertIn('<div id="pair-code-field" class="field hidden">', setup_src)
 
     def test_setup_launcher_bat_injection_and_tls_defaults_with_node(self) -> None:
         import re
