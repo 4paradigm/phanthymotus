@@ -991,8 +991,11 @@ def _reactive_decision(depth, config, state, track, ego, dt):
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
         forward_stop=config.obstacle_stop_m,
     )
+    if state.last_clearance is not None and state.last_clearance <= config.obstacle_stop_m:
+        vx = 0.
     status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
-    return Decision(_twist(vx, 0., wz), status, "反应式避障", distance_m=distance, bearing=bearing)
+    return Decision(_twist(vx, 0., wz), status, "反应式避障", distance_m=distance, bearing=bearing,
+                    k_fwd_effective=gain, k_yaw_effective=yaw_gain)
 
 
 def _decide(detections, depth, odom, config: Config, state: State,

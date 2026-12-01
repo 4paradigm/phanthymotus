@@ -118,3 +118,32 @@ def test_main_card_uses_reactive_mode_and_depth_receipt_on_wire(monkeypatch):
     assert message["values"][1:5] == [0.] * 4
     assert message["values"][5] < 0.
     assert message["obs_stamp_ms"] == depth_ms
+
+
+@pytest.mark.parametrize(("setting", "enabled"), [(None, True), ("0", False), ("1", True)])
+def test_card_reactive_rollout_default_and_override(monkeypatch, setting, enabled):
+    from plugins.navi import plugin
+
+    if setting is None:
+        monkeypatch.delenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", raising=False)
+    else:
+        monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", setting)
+    card = plugin.NaviPlugin({}, executor=None)
+    assert card._config.reactive_experiment is enabled
+
+
+def test_main_reactive_keeps_forward_stop_line_when_target_is_close(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    target = SimpleNamespace(
+        range_known=True, observed=True, range_m=.60, bearing_rad=0., since_obs_s=0.,
+    )
+    state = policy.State(target="person")
+    monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+    config = policy.Config(reactive_experiment=True, stop_distance_m=.40, obstacle_stop_m=.60)
+    decision = policy.step(
+        detections={}, depth={"map": np.full((60, 80), .60)}, odom=None,
+        config=config, state=state, dt=.1,
+    )
+    assert decision.values[0] == 0.

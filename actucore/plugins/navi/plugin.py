@@ -122,7 +122,7 @@ class NaviPlugin:
 
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
-        self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT") == "1"
+        self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1") == "1"
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC

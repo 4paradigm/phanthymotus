@@ -37,6 +37,12 @@ def _descriptor(mode="twist", dof=6, **over):
     return out
 
 
+@pytest.fixture(autouse=True)
+def _legacy_controller_contract(monkeypatch):
+    # These expectations describe the original controller and its opt-out path.
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "0")
+
+
 def _card(**cfg):
     return NaviPlugin(cfg, executor=None)
 
