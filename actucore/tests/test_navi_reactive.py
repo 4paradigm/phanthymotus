@@ -433,7 +433,7 @@ def test_close_side_column_limits_forward_with_clear_central_strip():
     assert 0. < limited < clear
 
 
-def test_supported_floor_rejects_shallow_scatter_but_preserves_a_table_leg():
+def test_vertical_surface_support_rejects_floor_but_preserves_a_table_leg():
     from plugins.navi import depth
 
     height, width = 60, 80
@@ -443,13 +443,10 @@ def test_supported_floor_rejects_shallow_scatter_but_preserves_a_table_leg():
     image = np.repeat(ground[:, None], width, axis=1)
     image[43:51, 10:13] *= .95
     image[24:60, 61:65] = .65
-    floor = depth.horizontal_floor(image, (height, fy, cy))
-    assert floor is not None
-    columns = depth.obstacle_columns(image, .7, floor=floor)
+    columns = depth.obstacle_columns(image, .7, supported_surface=True)
     near = columns[columns[:, 0] < 1.]
     assert len(near) == 4
     assert np.allclose(near[:, 0], .65)
-    assert depth.horizontal_floor(np.full_like(image, .65), (height, fy, cy)) is None
 
 
 def test_detour_reassesses_a_new_blocker_only_after_slowing():
@@ -489,3 +486,111 @@ def test_confirmed_target_can_resume_after_return_at_the_edge_of_the_view(monkey
                            odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
     assert state.reactive.target_heading is None
     assert decision.values[0] > 0.
+
+
+@pytest.mark.parametrize(("target_yaw", "target_room"), [(.36, .82), (-.62, 2.)])
+def test_unrelated_door_does_not_capture_target_steering(target_yaw, target_room):
+    state = reactive.Avoidance()
+    obstacles = np.array([[.8, -.50], [.8, .32]])
+    reactive.command(obstacles, target_yaw, target_room, state,
+                     front=0., rear=.46, half_width=.20, margin=.02, speed=.30,
+                     yaw_limit=1., braking=.45, hold=1.25, forward_floor=0.,
+                     yaw_floor=0., yaw_gain=1., measured=(0., 0., 0.), dt=.1,
+                     forward_stop=.60)
+    assert state.opening is None
+
+
+def test_detour_gap_includes_a_nearer_obstacle_on_the_same_side():
+    state = reactive.Avoidance()
+    box = [[.95, r] for r in (-.10, -.04, 0., .06, .13, .20)]
+    obstacles = box + [[.36, -.43], [.40, -.43]]
+    vx, wz = detour_command(obstacles, .20, state)
+    assert state.side == -1
+    assert vx > 0. and wz < 0.
+
+
+def test_detour_keeps_braking_for_a_recent_box_edge_after_depth_loses_it():
+    state = reactive.Avoidance(side=1, target_heading=.10, obstacle_depth=.45,
+                               edge=(.45, .12), edge_offset=.32)
+    vx, wz = detour_command([], .1, state)
+    assert vx == 0.
+    assert wz > 0.
+
+
+def test_detour_does_not_restart_when_a_close_frontal_return_disappears(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, obstacle_stop_m=.60)
+    state = policy.State(target="person")
+    state.reactive = reactive.Avoidance(side=-1, target_heading=.10, target_room=2.,
+                                        edge=(.90, .55), edge_offset=.32, obstacle_depth=.45)
+    target = SimpleNamespace(range_known=True, observed=True, range_m=3., bearing_rad=0., since_obs_s=0.)
+    monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+    depth = np.full((60, 80), 4.)
+    depth[:, 30:50] = .42
+    odom = {"vx": 0., "vy": 0., "wz": 0.}
+    for frame in (depth, np.full_like(depth, 4.)):
+        command = policy.step(detections={}, depth={"map": frame}, odom=odom,
+                              config=config, state=state, dt=.1)
+        assert command.values[0] == 0.
+
+
+@pytest.mark.parametrize("box_is_close", [False, True])
+def test_exhausted_detour_checks_the_saved_heading_without_advancing(box_is_close):
+    state = reactive.Avoidance(side=-1, axis=.03, target_heading=-.42,
+                               edge=(-.27, .55), edge_offset=.32, obstacle_depth=.45)
+    points = np.array([[.03, 0.]] if box_is_close else [[1.3, .25]])
+    vx, yaw = reactive.command(points, 0., 0., state,
+                               front=0., rear=.46, half_width=.20, margin=.02, speed=0.,
+                               yaw_limit=1., braking=.45, hold=1.25, forward_floor=0.,
+                               yaw_floor=.50, yaw_gain=1., measured=(0., 0., 0.), dt=.1,
+                               forward_stop=.60)
+    assert vx == 0.
+    assert yaw == (0. if box_is_close else -.50)
+    assert state.side == -1 and state.edge is not None
+
+
+def test_blocked_detour_can_inspect_the_target_after_stopping():
+    state = reactive.Avoidance(side=1, axis=0., target_heading=-.42,
+                               edge=(.55, .12), edge_offset=.32, obstacle_depth=.45)
+    points = [[.54, -.40], [.56, -.41]]
+    assert detour_command(points, 0., state, measured=(.16, 0., 0.)) == (0., 0.)
+    vx, yaw = detour_command(points, 0., state)
+    assert vx == 0. and yaw < 0.
+    assert state.side == 1
+    assert detour_command(points + [[.02, .02]], 0., state) == (0., 0.)
+
+
+@pytest.mark.parametrize(("range_measured", "same_track", "can_resume"), [
+    (True, True, True), (False, True, False), (True, False, False),
+])
+def test_exhausted_detour_renews_distance_from_a_measured_original_track(
+        monkeypatch, range_measured, same_track, can_resume):
+    from plugins.navi import policy
+    from plugins.navi.track import CONFIRMED, Track
+
+    target = Track(mean=np.array([2.5, 0., 0., 0.]), cov=np.eye(4), hue="blue",
+                   state=CONFIRMED, range_known=True, last_range_measured=range_measured)
+    state = policy.State(target="person", detour_track=target if same_track else None)
+    state.reactive = reactive.Avoidance(side=-1, axis=.03, target_heading=-.42, target_hue="blue",
+                                        edge=(-.27, .55), edge_offset=.32, obstacle_depth=.45,
+                                        target_room=.03)
+    monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+    config = policy.Config(reactive_experiment=True, vx_max=.30, floor_wz=.50, obstacle_stop_m=.60)
+    decision = policy.step(detections={}, depth={"map": np.full((60, 80), 4.)},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+    assert (decision.values[0] > 0.) == can_resume
+    assert state.reactive.side == -1
+
+
+def test_exhausted_detour_waits_if_its_stop_cannot_be_confirmed():
+    from plugins.navi import policy
+
+    state = policy.State(target="person")
+    state.reactive = reactive.Avoidance(side=-1, axis=.03, target_heading=-.42,
+                                        edge=(-.27, .55), edge_offset=.32, obstacle_depth=.45)
+    result = policy.step(detections={}, depth={"map": np.full((60, 80), 4.)},
+                         odom=None, config=policy.Config(reactive_experiment=True),
+                         state=state, dt=.1)
+    assert result.values == [0.] * 6

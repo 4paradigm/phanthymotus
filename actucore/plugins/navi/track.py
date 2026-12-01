@@ -132,6 +132,7 @@ class Track:
     # band with nothing in it — and the policy has to be able to tell, because
     # "assumed 3 m" must not be allowed to decide when the robot has arrived.
     range_known: bool = False
+    last_range_measured: bool = False
 
     # Matches accumulated since the track started coasting. Resurrecting a
     # track decides what the robot chases, exactly as creating one does, so it
@@ -502,7 +503,8 @@ class Tracker:
 
         _clamp_speed(track, config)
         track.hue = candidate["hue"] or track.hue
-        track.range_known = track.range_known or candidate["range_measured"]
+        track.last_range_measured = candidate["range_measured"]
+        track.range_known = track.range_known or track.last_range_measured
         track.hits += 1
         track.history.append(True)
         track.coast_s = 0.0
@@ -532,6 +534,7 @@ class Tracker:
             state=TENTATIVE,
             hits=1,
             range_known=candidate["range_measured"],
+            last_range_measured=candidate["range_measured"],
             last_obs=candidate["point"].copy(),
         )
         self.track.history.append(True)
