@@ -52,8 +52,8 @@ from urllib.parse import urlencode
 
 _AGENT_CORE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CERT_PEM_PATH = _AGENT_CORE_ROOT / 'resource' / 'certs' / 'cert.pem'
-AGENT_PY_PATH = _AGENT_CORE_ROOT / 'resource' / 'screen' / 'screen_agent.py'
-AGENT_PS1_PATH = _AGENT_CORE_ROOT / 'resource' / 'screen' / 'screen_agent.ps1'
+AGENT_PY_PATH = _AGENT_CORE_ROOT / 'src' / 'screen_agents' / 'screen_agent.py'
+AGENT_PS1_PATH = _AGENT_CORE_ROOT / 'src' / 'screen_agents' / 'screen_agent.ps1'
 
 _PEM_CERT_RE = re.compile(
     r'-----BEGIN CERTIFICATE-----\s+[\sA-Za-z0-9+/=]+-----END CERTIFICATE-----'

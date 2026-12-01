@@ -830,10 +830,11 @@
         );
       } else if (cfg.isHttps && cfg.certSha256) {
         lines.push(
+          "$pin=([string]$c.certSha256).Trim().ToLowerInvariant();if($pin -notmatch '^[0-9a-f]{64}$'){throw 'Invalid HTTPS cert SHA-256'}",
           '[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12',
           "if(-not('MPin5' -as [type])){Add-Type 'using System;using System.Net.Security;using System.Security.Cryptography;using System.Security.Cryptography.X509Certificates;public static class MPin5{public static string Pin=\"\";public static bool Ok(object s,X509Certificate c,X509Chain ch,SslPolicyErrors e){if(c==null||Pin.Length!=64)return false;using(var h=SHA256.Create())return string.Equals(BitConverter.ToString(h.ComputeHash(c.GetRawCertData())).Replace(\"-\",\"\"),Pin,StringComparison.OrdinalIgnoreCase);}}'}",
-          '[MPin5]::Pin=[string]$c.certSha256;$pv=[Net.ServicePointManager]::ServerCertificateValidationCallback',
-          "try{[Net.ServicePointManager]::ServerCertificateValidationCallback=[Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback],[MPin5].GetMethod('Ok'));Invoke-WebRequest -Uri $u -OutFile $p -UseBasicParsing}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$pv}",
+          '[MPin5]::Pin=$pin;$pv=[Net.ServicePointManager]::ServerCertificateValidationCallback',
+          "try{[Net.ServicePointManager]::ServerCertificateValidationCallback=[Delegate]::CreateDelegate([Net.Security.RemoteCertificateValidationCallback],[MPin5].GetMethod('Ok'));Invoke-WebRequest -Uri $u -OutFile $p -UseBasicParsing}catch{Write-Error \"HTTPS pinned download failed (check robot URL or cert SHA-256): $($_.Exception.Message)\";throw}finally{[Net.ServicePointManager]::ServerCertificateValidationCallback=$pv}",
         );
       } else {
         lines.push(
@@ -1175,7 +1176,48 @@
       dom.screensList.replaceChildren(...rows);
     }
 
+    function applySecurityMeta(meta) {
+      if (!meta || typeof meta !== 'object') return;
+      if (meta.cert_sha256 && !dom.inputCertSha256.value.trim()) {
+        const parsedCert = normalizeSha256Hex(meta.cert_sha256);
+        if (parsedCert.value) dom.inputCertSha256.value = parsedCert.value;
+      }
+      if (meta.cert_spki_sha256) {
+        serverMeta.spkiSha256 = normalizeSpkiBase64(meta.cert_spki_sha256);
+      }
+      if (meta.agent_py_sha256) {
+        serverMeta.agentPySha256 = normalizeSha256Hex(meta.agent_py_sha256).value;
+      }
+      if (meta.agent_ps1_sha256) {
+        serverMeta.agentPs1Sha256 = normalizeSha256Hex(meta.agent_ps1_sha256).value;
+      }
+    }
+
     async function loadSetupInfo() {
+      let publicMetaLoaded = false;
+      let publicPairRequired = null;
+
+      // 1. Always fetch public non-secret metadata first (works on unauthenticated office PCs).
+      try {
+        const pubResp = await fetch('/screen/public-meta', {
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+        });
+        if (pubResp.ok) {
+          const pubData = await pubResp.json();
+          publicMetaLoaded = true;
+          publicPairRequired = Boolean(pubData && pubData.pair_code_required);
+          applySecurityMeta(pubData);
+          if (publicPairRequired && !dom.inputCode.value.trim()) {
+            dom.pairCodeField.classList.remove('hidden');
+          }
+          refreshOutputs();
+        }
+      } catch {
+        // Proceed to authenticated endpoint fallback.
+      }
+
+      // 2. Also query authenticated setup-info (auto-fills pair_code & online screens when logged in).
       try {
         const resp = await fetch('/api/screen/setup-info', {
           credentials: 'same-origin',
@@ -1183,9 +1225,15 @@
         });
 
         if (resp.status === 401 || resp.status === 403) {
-          dom.pairCodeField.classList.remove('hidden');
-          dom.inputCode.classList.add('is-highlight');
-          showNotice('机器人已开启访问保护，请从控制台「远程屏幕」卡片设置中复制 6 位配对码填入下方。');
+          const needCode = (!publicMetaLoaded || publicPairRequired) && !dom.inputCode.value.trim();
+          if (needCode) {
+            dom.pairCodeField.classList.remove('hidden');
+            dom.inputCode.classList.add('is-highlight');
+            showNotice('机器人已开启访问保护，请从控制台「远程屏幕」卡片设置中复制 6 位配对码填入下方。');
+          } else {
+            showNotice('');
+          }
+          refreshOutputs();
           return;
         }
 
@@ -1206,25 +1254,12 @@
           dom.pairCodeField.classList.add('hidden');
         }
 
-        if (data.cert_sha256 && !dom.inputCertSha256.value.trim()) {
-          const parsedCert = normalizeSha256Hex(data.cert_sha256);
-          if (parsedCert.value) dom.inputCertSha256.value = parsedCert.value;
-        }
-        if (data.cert_spki_sha256) {
-          serverMeta.spkiSha256 = normalizeSpkiBase64(data.cert_spki_sha256);
-        }
-        if (data.agent_py_sha256) {
-          serverMeta.agentPySha256 = normalizeSha256Hex(data.agent_py_sha256).value;
-        }
-        if (data.agent_ps1_sha256) {
-          serverMeta.agentPs1Sha256 = normalizeSha256Hex(data.agent_ps1_sha256).value;
-        }
-
+        applySecurityMeta(data);
         showNotice('');
         refreshOutputs();
         renderOnlineScreens(data.screens);
       } catch {
-        // Offline / cross-origin fallback: keep simple UI functional.
+        // Offline / cross-origin fallback: keep simple UI & public-meta pins functional.
       }
     }
 

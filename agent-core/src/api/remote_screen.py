@@ -11,6 +11,7 @@ Routes mounted under `/api` (`api_router`):
 Routes mounted on root `app` (`page_router`, BEFORE `/` StaticFiles mount):
   - GET  /screen                       (fullscreen interactive stage HTML)
   - GET  /screen/setup                 (PC standby agent download / setup page)
+  - GET  /screen/public-meta           (non-secret TLS cert & script hashes, pair_code_required)
   - GET  /screen/agent.py              (cross-platform Python PC standby agent)
   - GET  /screen/agent.ps1             (Windows PowerShell PC standby agent)
   - GET  /screen/media/{media_id}      (scoped local media registered by show_media)
@@ -29,7 +30,9 @@ import remote_screen
 
 _AGENT_CORE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _WEB_DIR = _AGENT_CORE_ROOT / 'web'
-_RESOURCE_SCREEN_DIR = _AGENT_CORE_ROOT / 'resource' / 'screen'
+_SCREEN_AGENTS_DIR = _AGENT_CORE_ROOT / 'src' / 'screen_agents'
+_AGENT_PY_PATH = _SCREEN_AGENTS_DIR / 'screen_agent.py'
+_AGENT_PS1_PATH = _SCREEN_AGENTS_DIR / 'screen_agent.ps1'
 
 _NO_CACHE_HEADERS = {'Cache-Control': 'no-cache, no-store, must-revalidate'}
 
@@ -155,9 +158,30 @@ async def screen_setup_page():
     return FileResponse(path, media_type='text/html; charset=utf-8', headers=_NO_CACHE_HEADERS)
 
 
+@page_router.get('/screen/public-meta')
+async def screen_public_meta():
+    """Return non-secret public TLS/script hashes and pair_code_required flag.
+
+    Intentionally excludes the `pair_code` value and online `screens` list —
+    those remain strictly behind authenticated `GET /api/screen/setup-info`.
+    """
+    code = await remote_screen.hub.get_effective_pair_code()
+    sec = await remote_screen.hub.get_security_metadata()
+    return JSONResponse(
+        content={
+            'cert_sha256': sec['cert_sha256'],
+            'cert_spki_sha256': sec['cert_spki_sha256'],
+            'agent_py_sha256': sec['agent_py_sha256'],
+            'agent_ps1_sha256': sec['agent_ps1_sha256'],
+            'pair_code_required': bool(code),
+        },
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
 @page_router.get('/screen/agent.py')
 async def screen_agent_py():
-    path = _RESOURCE_SCREEN_DIR / 'screen_agent.py'
+    path = _AGENT_PY_PATH
     if not path.is_file():
         raise fastapi.HTTPException(status_code=404, detail='screen_agent.py not found')
     return FileResponse(
@@ -172,7 +196,7 @@ async def screen_agent_py():
 
 @page_router.get('/screen/agent.ps1')
 async def screen_agent_ps1():
-    path = _RESOURCE_SCREEN_DIR / 'screen_agent.ps1'
+    path = _AGENT_PS1_PATH
     if not path.is_file():
         raise fastapi.HTTPException(status_code=404, detail='screen_agent.ps1 not found')
     return FileResponse(

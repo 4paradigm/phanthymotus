@@ -1017,12 +1017,13 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
                 mock.patch.object(auth_mod, '_auth_enabled', True),
                 mock.patch.object(auth_mod, '_token', 'ROBOT-MASTER-TOKEN'),
             ):
-                # Exempt display-only PC agent & display WS endpoints pass middleware without ACCESS_TOKEN
+                # Exempt display-only PC agent, public-meta, & display WS endpoints pass middleware without ACCESS_TOKEN
                 for method, path in (
                     ('POST', '/api/screen/agent/register'),
                     ('GET', '/api/screen/agent/poll'),
                     ('POST', '/api/screen/agent/status'),
                     ('POST', '/api/screen/agent/unregister'),
+                    ('GET', '/screen/public-meta'),
                     ('GET', '/ws/screen'),
                 ):
                     resp = await auth_mod.auth_middleware(_FakeRequest(path, method=method), ok_next)
@@ -1186,10 +1187,10 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
         expected_cert_sha = hashlib.sha256(cert_der).hexdigest().lower()
         expected_spki_b64 = base64.b64encode(hashlib.sha256(spki_tlv).digest()).decode('ascii')
         expected_py_sha = hashlib.sha256(
-            (AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.py').read_bytes()
+            (SRC_DIR / 'screen_agents' / 'screen_agent.py').read_bytes()
         ).hexdigest().lower()
         expected_ps1_sha = hashlib.sha256(
-            (AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.ps1').read_bytes()
+            (SRC_DIR / 'screen_agents' / 'screen_agent.ps1').read_bytes()
         ).hexdigest().lower()
 
         async def scenario():
@@ -1203,6 +1204,33 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
                     self.assertEqual(data['cert_spki_sha256'], expected_spki_b64)
                     self.assertEqual(data['agent_py_sha256'], expected_py_sha)
                     self.assertEqual(data['agent_ps1_sha256'], expected_ps1_sha)
+
+                    # GET /screen/public-meta exposes ONLY non-secret hashes + pair_code_required
+                    # and MUST NEVER leak pair_code or screens!
+                    pub_resp = await api_rs.screen_public_meta()
+                    self.assertEqual(pub_resp.headers.get('Cache-Control'), 'no-store')
+                    pub_body = (
+                        json.loads(pub_resp.body.decode('utf-8'))
+                        if isinstance(pub_resp.body, (bytes, bytearray))
+                        else pub_resp.content
+                    )
+                    self.assertEqual(
+                        set(pub_body.keys()),
+                        {'cert_sha256', 'cert_spki_sha256', 'agent_py_sha256', 'agent_ps1_sha256', 'pair_code_required'},
+                    )
+                    self.assertEqual(pub_body['cert_sha256'], expected_cert_sha)
+                    self.assertEqual(pub_body['cert_spki_sha256'], expected_spki_b64)
+                    self.assertEqual(pub_body['agent_py_sha256'], expected_py_sha)
+                    self.assertEqual(pub_body['agent_ps1_sha256'], expected_ps1_sha)
+                    self.assertTrue(pub_body['pair_code_required'])
+                    self.assertNotIn('pair_code', pub_body)
+                    self.assertNotIn('screens', pub_body)
+
+                    # Agent download routes serve from src/screen_agents/ (outside /work/resource mount)
+                    py_resp = await api_rs.screen_agent_py()
+                    ps1_resp = await api_rs.screen_agent_ps1()
+                    self.assertEqual(pathlib.Path(py_resp.path).resolve(), (SRC_DIR / 'screen_agents' / 'screen_agent.py').resolve())
+                    self.assertEqual(pathlib.Path(ps1_resp.path).resolve(), (SRC_DIR / 'screen_agents' / 'screen_agent.ps1').resolve())
 
                     detect = await remote_screen.hub.detect_for_dialog()
                     self.assertEqual(detect['cert_sha256'], expected_cert_sha)
@@ -1234,8 +1262,14 @@ class AuthMiddlewareAndApiRoutesTest(unittest.TestCase):
             mock.patch.object(auth_mod, '_token', 'MASTER-TOK'),
             TestClient(app) as client,
         ):
-            # setup-info requires ACCESS_TOKEN
+            # setup-info requires ACCESS_TOKEN, while /screen/public-meta is accessible without it
             self.assertEqual(client.get('/api/screen/setup-info').status_code, 401)
+            r_pub = client.get('/screen/public-meta')
+            self.assertEqual(r_pub.status_code, 200)
+            pub_json = r_pub.json()
+            self.assertTrue(pub_json['pair_code_required'])
+            self.assertNotIn('pair_code', pub_json)
+            self.assertNotIn('screens', pub_json)
             r_info = client.get('/api/screen/setup-info', headers={'Authorization': 'Bearer MASTER-TOK'})
             self.assertEqual(r_info.status_code, 200)
             self.assertEqual(r_info.json()['data']['pair_code'], 'E2E123')
@@ -1390,8 +1424,9 @@ class PcAgentScriptsContractTest(unittest.TestCase):
         import py_compile
         import subprocess
 
-        py_path = AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.py'
+        py_path = SRC_DIR / 'screen_agents' / 'screen_agent.py'
         self.assertTrue(py_path.is_file())
+        self.assertFalse((AGENT_CORE_DIR / 'resource' / 'screen').exists(), 'Agents must live in src/screen_agents/, not shadowed resource/')
         py_compile.compile(str(py_path), doraise=True)
 
         # Ensure stdlib-only imports (no third-party dependencies)
@@ -1427,7 +1462,7 @@ class PcAgentScriptsContractTest(unittest.TestCase):
         import importlib.util
         import ssl
 
-        py_path = AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.py'
+        py_path = SRC_DIR / 'screen_agents' / 'screen_agent.py'
         spec = importlib.util.spec_from_file_location('_test_screen_agent_mod', py_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -1493,7 +1528,7 @@ class PcAgentScriptsContractTest(unittest.TestCase):
         import shutil
         import subprocess
 
-        ps1_path = AGENT_CORE_DIR / 'resource' / 'screen' / 'screen_agent.ps1'
+        ps1_path = SRC_DIR / 'screen_agents' / 'screen_agent.ps1'
         self.assertTrue(ps1_path.is_file())
         raw = ps1_path.read_bytes()
         # UTF-8 BOM ensures Windows PowerShell 5.1 reads Chinese strings cleanly
@@ -1614,6 +1649,7 @@ class FrontendContractAndSecurityTest(unittest.TestCase):
 
         # Setup page HTTP endpoints, TLS pinning fields & graceful 401 handling
         for token in (
+            '/screen/public-meta',
             '/api/screen/setup-info',
             '401',
             'pair_code_required',
