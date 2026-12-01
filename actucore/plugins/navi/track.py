@@ -217,7 +217,7 @@ class Tracker:
     # ── the tick ─────────────────────────────────────────────────────────────
 
     def step(self, *, detections, depth, target: str, config, ego, dt: float,
-             ego_measured: bool = True):
+             ego_measured: bool = True, reacquire_yaw=None, reacquire_hue=""):
         """Predict, associate, update. Returns the track if it may drive, else None.
 
         `ego` is our own twist as (vx, vy, wz) in the body frame. `ego_measured`
@@ -250,6 +250,15 @@ class Tracker:
         self._last_stamp = stamp
 
         candidates = self._candidates(detections, depth, target, config)
+        if self.track is None and reacquire_yaw is not None:
+            candidates = [
+                c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence
+                and abs(math.remainder(math.atan2(c["point"][1], c["point"][0]) - reacquire_yaw,
+                                       math.tau)) <= .65 * config.half_fov_rad
+            ]
+            if len(candidates) > 1:
+                matching_hue = [c for c in candidates if reacquire_hue and c["hue"] == reacquire_hue]
+                candidates = matching_hue if len(matching_hue) == 1 else []
         matched = self._associate(candidates, config)
 
         if matched is None:

@@ -183,7 +183,7 @@ def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics):
     return rows, (np.arange(width) - cx) * step, step
 
 
-def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None):
+def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False):
     """Return near obstacle samples in forward, right metres."""
     rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
     valid = np.isfinite(rows) & (rows > 0.)
@@ -196,11 +196,26 @@ def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None):
         vertical_ray = (iy - ((cy + .5) * scale - .5)) / (fy * scale)
         height_ray = (mount[2, 0] * tangent + mount[2, 1] * vertical_ray[:, None] + mount[2, 2])
         valid &= rows * height_ray + mount[2, 3] > .20
+    elif supported_surface:
+        # A box face or a leg returns similar depths at two elevations.
+        # Ground depth changes along the same image column with elevation.
+        step = max(1, round(depth_m.shape[0] * .04))
+        upper, lower = rows[:-step], rows[step:]
+        supported = (valid[:-step] & valid[step:]
+                     & (abs(upper - lower) <= .035 + .02 * np.minimum(upper, lower)))
+        valid[:] = False
+        valid[:-step] |= supported
+        valid[step:] |= supported
     columns = valid.any(axis=0)
     if not columns.any():
         return np.empty((0, 2))
-    samples = np.where(valid[:, columns], rows[:, columns], np.nan)
-    forward = np.nanpercentile(samples, OBSTACLE_PERCENTILE, axis=0)
+    samples = rows[:, columns]
+    selected = valid[:, columns]
+    if selected.all():
+        forward = np.percentile(samples, OBSTACLE_PERCENTILE, axis=0)
+    else:
+        samples = np.where(selected, samples, np.nan)
+        forward = np.nanpercentile(samples, OBSTACLE_PERCENTILE, axis=0)
     right = forward * tangent[columns]
     if body is None:
         return np.column_stack((forward, right))
