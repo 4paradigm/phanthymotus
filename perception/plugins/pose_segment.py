@@ -116,6 +116,18 @@ class SegmentBuffer:
             posed = [r for r in self._frames if r[2] is not None]
             return self._segment_gen, posed
 
+    def snapshot_recent_posed(self, now, window_s):
+        """Return (segment_gen, posed_records, span_s) inside [now - window_s, now]."""
+        with self._lock:
+            cutoff = float(now) - float(window_s)
+            posed = [
+                [r[0], r[1], r[2]]
+                for r in self._frames
+                if r[2] is not None and r[0] >= cutoff
+            ]
+            span_s = (posed[-1][0] - posed[0][0]) if len(posed) >= 2 else 0.0
+            return self._segment_gen, posed, span_s
+
     def current_gen(self):
         with self._lock:
             return self._segment_gen
@@ -147,13 +159,27 @@ class SegmentBuffer:
                 base = (np.array(boxes, copy=True), np.array(scores, copy=True),
                         np.array(keypoints, copy=True), tuple(image_shape[:2]))
                 record[2] = (*base, rgb_patch) if rgb_patch is not None else base
+                if rgb_patch is not None:
+                    jpeg_posed = [r for r in self._frames if r[2] is not None and r[1]]
+                    for r in jpeg_posed[:-2]:
+                        self._bytes -= len(r[1])
+                        r[1] = b''
                 if rgb_patch is not None and self.max_patches > 0:
                     patched = [r for r in self._frames
                                if r[2] is not None and len(r[2]) > 4 and r[2][4] is not None]
                     if len(patched) > self.max_patches:
-                        # Drop every other interior patch while preserving endpoints and all poses.
-                        for r in patched[1:-1:2]:
-                            r[2] = r[2][:4]
+                        if patched[-1][0] - patched[0][0] > 6.0:
+                            recent_cutoff = patched[-1][0] - 3.0
+                            old = [r for r in patched if r[0] < recent_cutoff]
+                            if len(old) >= 2:
+                                for r in old[1::2]:
+                                    r[2] = r[2][:4]
+                                patched = [r for r in self._frames
+                                           if r[2] is not None and len(r[2]) > 4 and r[2][4] is not None]
+                        if len(patched) > self.max_patches:
+                            # Drop every other interior patch while preserving endpoints and all poses.
+                            for r in patched[1:-1:2]:
+                                r[2] = r[2][:4]
 
     def drop_payload(self, now):
         """Release JPEG bytes for a frame evicted from the pose queue before inference."""

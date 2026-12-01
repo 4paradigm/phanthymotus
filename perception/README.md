@@ -3961,6 +3961,13 @@ bounded stall backfill via `activity_stall_backfill_s`, chunked at batch size
   `ACTION_SEGMENT_MODEL_DIR` to load a pre-provisioned local bundle without
   network access. As with `ACTION_MODEL_BUNDLES`, skeleton/action training data
   includes NTU RGB+D (academic-research dataset terms).
+- **Continuous live sliding window**: while frames keep arriving without a
+  pause, `segment` mode also evaluates a rolling window periodically (defaults:
+  `ACTION_SEGMENT_LIVE_INTERVAL_S=1.0`, `WINDOW_S=2.5`, `MIN_SPAN_S=1.5`,
+  `MIN_OBS=8`, `TTL_S=3.0`; set `ACTION_SEGMENT_LIVE_INTERVAL_S=0` to disable),
+  protecting recent RGB patches across long streams and releasing stale raw
+  JPEGs from already-patched frames so high-bitrate cameras retain their full
+  temporal window.
 
 ### Occlusion is `unknown`, and that is the point
 

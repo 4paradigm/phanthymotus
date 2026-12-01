@@ -1361,3 +1361,253 @@ def test_cold_segment_start_downloads_pinned_bundle_and_reports_live_info_progre
     finally:
         release_seg.set()
         cold_plugin.dispatch('pose', {'action': 'stop', 'input_topic': '/cam/cold'})
+
+
+def test_live_sliding_window_emits_126_class_activity_without_pause(monkeypatch):
+    pytest.importorskip('cv2')
+    from plugins import vision_runtime
+
+    now = 300.0
+    monkeypatch.setattr(pose, 'time', SimpleNamespace(
+        monotonic=lambda: now, perf_counter=time.perf_counter, time=time.time))
+
+    row = np.array(_standing_row(), np.float32)
+    monkeypatch.setattr(
+        vision_runtime, 'decode_poses',
+        lambda out, meta, conf: (
+            row[None, :4].copy(), row[None, 4].copy(), row[6:].reshape(1, 17, 3).copy()
+        ),
+    )
+
+    class _DummyPoseModel:
+        def infer(self, frame):
+            return (np.zeros((1, 56, 0), np.float32), (1.0, 0.0, 0.0, 640, 480))
+
+    class _LiveSegmentBackend:
+        supports_need_image = True
+        last_error = None
+
+        def __init__(self):
+            self.calls = []
+
+        def recognize(self, received, stop_event, *, need_image=True):
+            assert need_image is False
+            self.calls.append((received[0][0], received[-1][0], len(received)))
+            return {
+                'boxes': row[None, :4],
+                'scores': row[None, 4],
+                'keypoints': row[6:].reshape(1, 17, 3),
+                'primary_box': row[:4],
+                'activity': {'action_id': 3, 'name': 'brush teeth', 'name_zh': '刷牙',
+                             'score': 0.87, 'source': 'segment-dual'},
+                'evidence': {'best_action_id': 3, 'best_score': 0.87},
+            }
+
+    backend = _LiveSegmentBackend()
+    plugin, _ = _plugin({'fps': 8, 'activity_mode': 'segment', 'label_hold': 1})
+    plugin._model = _DummyPoseModel()
+    plugin._segment_backend_for = lambda cfg: backend
+    plugin._classifier_for = lambda cfg: _FinalClassifier()
+    topic = '/cam/live_continuous'
+    plugin.dispatch('pose', {'action': 'start', 'input_topic': topic})
+    node = plugin._nodes[topic]
+    lean = _publisher(node, node._output_topic)
+    skel = _publisher(node, node._skeleton_topic)
+    frame = _FakeCompressedImage(frame_bytes(640, 480))
+
+    try:
+        # Stream 25 continuous frames at 8 Hz (dt=0.125s -> 3.0s total, ZERO pause).
+        for idx in range(25):
+            now = 300.0 + idx * 0.125
+            node.subscriptions[0].callback(frame)
+            assert _wait_until(lambda exp=idx + 1: node._detect_count == exp)
+
+        # Fired at ~1.50s (span>=1.5s, obs>=8) and ~2.50s (interval>=1.0s), without pausing.
+        assert len(backend.calls) == 2
+        assert backend.calls[0][1] - backend.calls[0][0] >= 1.5
+        assert backend.calls[1][1] - backend.calls[1][0] <= 2.5 + 1e-6
+        assert node._live_segment_count == 2
+        assert node._segment_count == 0
+        assert node._last_prediction['source'] == 'live-sliding-window'
+        assert node._last_prediction['best_action'] == 'brush teeth'
+
+        live_msgs = [
+            json.loads(raw)['persons'][0]
+            for raw in lean.messages
+            if json.loads(raw)['persons'] and 'activity' in json.loads(raw)['persons'][0]
+        ]
+        assert live_msgs
+        assert live_msgs[-1]['activity'] == 'brush teeth'
+        assert live_msgs[-1]['activity_zh'] == '刷牙'
+        assert live_msgs[-1]['activity_score'] == 0.87
+        assert live_msgs[-1]['posture'] is not None
+
+        skel_acts = [
+            json.loads(raw)['persons'][0]['activity']
+            for raw in skel.messages
+            if json.loads(raw)['persons']
+        ]
+        assert 'brush teeth' in skel_acts
+    finally:
+        node.stop()
+
+
+def test_live_sliding_window_ttl_none_track_isolation_stop_and_disable(monkeypatch):
+    row = np.array(_standing_row(), np.float32)
+
+    class _TwoPersonBackend:
+        supports_need_image = True
+        last_error = None
+
+        def __init__(self):
+            self.next_activity = {
+                'action_id': 23, 'name': 'hand waving', 'name_zh': '挥手',
+                'score': 0.91, 'source': 'segment-dual',
+            }
+
+        def recognize(self, received, stop_event, *, need_image=True):
+            return {
+                'primary_box': row[:4],
+                'activity': self.next_activity,
+                'evidence': {'best_action_id': 23, 'best_score': 0.91},
+            }
+
+    backend = _TwoPersonBackend()
+    node = pose._PoseNode(
+        '/cam/live_guard', None, .35, 10., 'live_guard',
+        classifier=_FinalClassifier(), segment_backend=backend,
+    )
+    buf = node._segment_buffer
+    for i in range(10):
+        t = 100.0 + i * 0.2
+        buf.append(b'', t)
+        buf.record_pose(t, row[None, :4], row[None, 4], row[6:].reshape(1, 17, 3), (480, 640))
+
+    p1 = {
+        'id': 1, 'track': SimpleNamespace(activity=None),
+        'box': [float(v) for v in row[:4]], 'verdict': {'posture': 'standing'},
+    }
+    p2 = {
+        'id': 2, 'track': SimpleNamespace(activity=None),
+        'box': [float(row[0] + 220), float(row[1]), float(row[2] + 220), float(row[3])],
+        'verdict': {'posture': 'standing'},
+    }
+
+    # Matches primary person 1 and attaches activity only to person 1.
+    node._maybe_update_live_segment(101.8, [p1, p2])
+    node._apply_live_segment_activity(101.8, [p1, p2])
+    assert p1['verdict']['activity']['name'] == 'hand waving'
+    assert p1['verdict']['activity']['source'] == 'segment-live'
+    assert 'activity' not in p2['verdict'] or p2['verdict']['activity'] is None
+
+    # If person 1 leaves the frame, activity does NOT jump onto bystander p2.
+    p2_alone = {'id': 2, 'track': SimpleNamespace(activity=None), 'box': p2['box'], 'verdict': {'posture': 'standing'}}
+    node._apply_live_segment_activity(102.0, [p2_alone])
+    assert 'activity' not in p2_alone['verdict']
+
+    # TTL expiration clears cached live activity even if person 1 returns later.
+    p1_late = {'id': 1, 'track': SimpleNamespace(activity=None), 'box': p1['box'], 'verdict': {'posture': 'standing'}}
+    node._apply_live_segment_activity(105.5, [p1_late])
+    assert 'activity' not in p1_late['verdict']
+    assert node._live_segment_activity is None
+
+    # Returning 'none' immediately clears cached live activity.
+    for i in range(10):
+        t = 104.2 + i * 0.2
+        buf.append(b'', t)
+        buf.record_pose(t, row[None, :4], row[None, 4], row[6:].reshape(1, 17, 3), (480, 640))
+    node._last_live_segment_at = 0.0
+    node._maybe_update_live_segment(106.0, [p1_late])
+    assert node._live_segment_activity is not None
+    backend.next_activity = {'action_id': 66, 'name': 'none', 'name_zh': '无明显动作', 'score': 0.8}
+    for i in range(6):
+        t = 106.2 + i * 0.2
+        buf.append(b'', t)
+        buf.record_pose(t, row[None, :4], row[None, 4], row[6:].reshape(1, 17, 3), (480, 640))
+    node._maybe_update_live_segment(107.2, [p1_late])
+    assert node._live_segment_activity is None
+
+    # stop() clears live segment state cleanly.
+    backend.next_activity = {'action_id': 23, 'name': 'hand waving', 'name_zh': '挥手', 'score': 0.91}
+    for i in range(6):
+        t = 107.4 + i * 0.2
+        buf.append(b'', t)
+        buf.record_pose(t, row[None, :4], row[None, 4], row[6:].reshape(1, 17, 3), (480, 640))
+    node._maybe_update_live_segment(108.4, [p1_late])
+    assert node._live_segment_activity is not None
+    node.stop()
+    assert node._live_segment_activity is None
+    assert node._last_live_segment_at == 0.0
+
+    # ACTION_SEGMENT_LIVE_INTERVAL_S=0 disables live sliding window.
+    monkeypatch.setenv('ACTION_SEGMENT_LIVE_INTERVAL_S', '0')
+    disabled = pose._PoseNode(
+        '/cam/live_off', None, .35, 10., 'live_off',
+        classifier=_FinalClassifier(), segment_backend=backend,
+    )
+    assert disabled._live_segment_interval_s == 0.0
+    for i in range(10):
+        t = 200.0 + i * 0.2
+        disabled._segment_buffer.append(b'', t)
+        disabled._segment_buffer.record_pose(
+            t, row[None, :4], row[None, 4], row[6:].reshape(1, 17, 3), (480, 640))
+    disabled._maybe_update_live_segment(201.8, [p1_late])
+    assert disabled._live_segment_count == 0
+
+
+def test_snapshot_recent_posed_and_long_stream_patch_preservation():
+    from plugins.pose_segment import make_dual_roi_patch
+
+    buf = SegmentBuffer(quiet_s=0.4, max_patches=24)
+    row = np.array(_standing_row(), np.float32)
+    boxes = row[None, :4]
+    scores = row[None, 4]
+    kps = row[6:].reshape(1, 17, 3)
+    bgr = np.full((360, 640, 3), 100, dtype=np.uint8)
+
+    for i in range(100):
+        ts = 10.0 + i * 0.12  # 11.88s continuous stream
+        buf.append(b'', ts)
+        patch = make_dual_roi_patch(bgr, boxes, scores, kps)
+        buf.record_pose(ts, boxes, scores, kps, bgr.shape, rgb_patch=patch)
+        live_patches = sum(
+            1 for r in buf._frames
+            if r[2] is not None and len(r[2]) > 4 and r[2][4] is not None
+        )
+        assert live_patches <= 24
+
+    gen, recent, span_s = buf.snapshot_recent_posed(10.0 + 99 * 0.12, 2.5)
+    assert gen == 0
+    assert span_s == pytest.approx(2.40, abs=0.05)
+    assert len(recent) >= 20
+    recent_patches = sum(
+        1 for r in recent if r[2] is not None and len(r[2]) > 4 and r[2][4] is not None
+    )
+    assert recent_patches >= 8
+    # snapshot_recent_posed must not clear or mutate the active buffer.
+    assert len(buf._frames) == 100
+
+
+def test_hd_jpeg_bytes_released_after_patch_retains_full_window():
+    from plugins.pose_segment import make_dual_roi_patch
+
+    buf = SegmentBuffer(quiet_s=0.4, max_bytes=12 * 1024 ** 2, max_patches=24)
+    row = np.array(_standing_row(), np.float32)
+    boxes = row[None, :4]
+    scores = row[None, 4]
+    kps = row[6:].reshape(1, 17, 3)
+    bgr = np.full((360, 640, 3), 100, dtype=np.uint8)
+    big_jpeg = b'j' * (1500 * 1024)  # ~1.5 MB per HD frame
+
+    for i in range(25):
+        ts = 10.0 + i * 0.1  # 2.4s total, 37.5 MB cumulative > 12 MB
+        buf.append(big_jpeg, ts)
+        patch = make_dual_roi_patch(bgr, boxes, scores, kps)
+        buf.record_pose(ts, boxes, scores, kps, bgr.shape, rgb_patch=patch)
+
+    assert len(buf._frames) == 25
+    assert buf._bytes <= 3 * 1024 * 1024
+    assert sum(1 for r in buf._frames if r[1]) == 2
+    assert buf._frames[-1][1] and buf._frames[-2][1]
+    _, recent, span_s = buf.snapshot_recent_posed(12.4, 2.5)
+    assert len(recent) == 25 and span_s >= 2.0
