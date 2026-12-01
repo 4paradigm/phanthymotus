@@ -3375,8 +3375,9 @@ function _updateEditorUI() {
   const ownsShared = _currentEditor === _sessionId;
   const waitingForTakeover = _takeover?.requester === _sessionId;
   const sharedStatus = ownsShared ? '你持有编辑权' : _currentEditor ? '他人编辑中' : '空闲';
-  const applyHint = _draftEditing && (_projectEditLockReason() || (_takeover && !waitingForTakeover ? '请先处理接管申请' : ''));
-  const applyBlocked = _draftEditing && (applyHint || (_currentEditor && !ownsShared));
+  const applyHint = _draftEditing && (_projectEditLockReason()
+    || (_takeover && !waitingForTakeover && !ownsShared ? '请先处理接管申请' : ''));
+  const applyBlocked = _draftEditing && (applyHint || _takeover || (_currentEditor && !ownsShared));
   const busy = _canvasBusy();
   const template = JSON.stringify([variant, _takeover?.id, busy, _editorInstance, applyHint,
     _draftEditing && sharedStatus]);
@@ -3388,34 +3389,36 @@ function _updateEditorUI() {
       if (waitingForTakeover) {
         access = `<span class="editor-label" role="status">等待接管 ${countdown}</span>
           <button class="editor-btn" id="canvas-cancel-takeover">取消申请</button>`;
-      } else if (_currentEditor && !ownsShared && !_takeover && _editorInstance) {
+      } else if (ownsShared || (_currentEditor && !_takeover && _editorInstance)) {
+        let status = `共享画布 · ${sharedStatus}`;
+        let options = '<option value="takeover">接管他人画布</option>';
+        let requestCountdown = '';
+        if (ownsShared && _takeover) {
+          status = _takeover.layout_source === 'personal' ? '对方申请使用自己的草稿' : '共享画布 · 收到接管申请';
+          options = '<option value="approve">交接画布</option><option value="deny">拒绝</option>';
+          requestCountdown = `<span class="editor-label">${countdown}</span>`;
+        } else if (ownsShared) {
+          options = '<option value="release">释放共享编辑权</option>';
+        }
         access = `<select class="editor-btn" id="canvas-draft-shared-actions" aria-label="共享画布操作">
-          <option value="" selected disabled>共享画布 · 他人编辑中</option>
-          <option value="takeover">接管他人画布</option>
-        </select>`;
+          <option value="" selected disabled>${status}</option>${options}
+        </select>${requestCountdown}`;
       }
       bar.innerHTML = `<button class="editor-btn" id="canvas-back-shared">返回共享画布</button>
         <span class="editor-label editor-label--active" aria-current="true">我的草稿</span>
         <button class="editor-btn editor-btn--claim" id="canvas-apply-draft">应用到共享画布</button>
         ${access}
-        ${ownsShared ? '<button class="editor-btn" id="canvas-release-btn">释放共享编辑权</button>' : ''}
-        ${!_currentEditor ? '<button class="editor-btn" id="canvas-edit-shared">编辑共享画布</button>' : ''}
         ${applyHint ? `<span class="editor-label">${applyHint}</span>` : ''}`;
       bar.querySelector('#canvas-back-shared').onclick = async () => {
         if (!(await _leaveDraftCanvas())) _showToast('暂时无法返回共享画布，请检查网络');
       };
-      const release = bar.querySelector('#canvas-release-btn');
-      if (release) release.onclick = _releaseEdit;
       const actions = bar.querySelector('#canvas-draft-shared-actions');
       if (actions) actions.onchange = () => {
-        if (actions.value !== 'takeover') return;
+        const action = actions.value;
         actions.value = '';
-        void _requestTakeover();
-      };
-      const editShared = bar.querySelector('#canvas-edit-shared');
-      if (editShared) editShared.onclick = async () => {
-        if (await _leaveDraftCanvas()) await _ensureEdit();
-        else _showToast('暂时无法切换到共享画布，请检查网络');
+        if (action === 'takeover') void _requestTakeover();
+        else if (action === 'release') void _releaseEdit();
+        else if (action === 'approve' || action === 'deny') void _respondTakeover(action);
       };
       bar.querySelector('#canvas-apply-draft').onclick = _applyWorkingDraft;
     } else if (_editorSyncing) {
@@ -3686,11 +3689,21 @@ async function _flushBeforeRelease(lease) {
 async function _respondTakeover(action) {
   if (_canvasBusy() || !_takeover) return;
   const requestId = _takeover.id;
+  const fromDraft = !!_draftEditing;
   _takeoverBusy = true;
   _updateEditorUI();
   try {
     const response = { request_id: requestId, action };
-    if (action === 'approve') {
+    if (action === 'approve' && fromDraft) {
+      // Only the shared saves started before entering the draft belong to this handoff.
+      if (!(await _flushBeforeRelease(_editorLease()))) {
+        if (_takeover?.id === requestId && _currentEditor === _sessionId) {
+          _showToast('共享画布尚未保存，请重试');
+        }
+        return;
+      }
+      if (_takeover?.id !== requestId) return;
+    } else if (action === 'approve') {
       if (!_isEditor || _clearing) {
         _showToast('画布当前无法保存，请重试');
         return;
@@ -3699,8 +3712,11 @@ async function _respondTakeover(action) {
       if (!_saveCanvasDraft(snapshot) && _takeover.layout_source === 'personal') return;
       response.layout = { ...snapshot, ..._editorLease() };
     }
-    if (!(await _editorPost('respond-takeover', response)) && _takeover?.id === requestId) {
+    const responded = await _editorPost('respond-takeover', response);
+    if (!responded && _takeover?.id === requestId) {
       _showToast('未能交接画布，请检查状态后重试');
+    } else if (responded && fromDraft && action === 'approve') {
+      _showToast('已交接共享画布');
     }
   } catch (error) {
     _showToast(error.cause === 503 ? error.message : '回应未确认，请检查网络');
