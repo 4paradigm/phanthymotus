@@ -162,6 +162,7 @@ class SmolVLAProvider:
             "control_hz": float(self._config.get("fps") or 30.0),
             "needs_state": any("state" in k for k in features),
             "n_cameras": len(image_keys),
+            "camera_keys": [key.removeprefix('observation.images.') for key in image_keys],
             "image_size": self._image_size(features, image_keys),
             # LeRobot ships RTC for the flow-matching policies, but this
             # provider does not implement the prefix conditioning it needs, so
@@ -634,10 +635,23 @@ class SmolVLAProvider:
         batch, missing = {}, []
         device = self._resolved_device()
 
+        named = getattr(observation, 'named_cameras', False)
         for name, image in (getattr(observation, "images", None) or {}).items():
-            key = self._feature_map.get(name)
+            if named:
+                key = 'observation.images.' + name
+                if key not in expected or self._feature_map.get(name, key) != key:
+                    raise ValueError(f'{name}: camera key conflicts with checkpoint or feature_map')
+            else:
+                key = self._feature_map.get(name)
             if not key:
                 continue
+            if named and isinstance(image, (bytes, bytearray)):
+                from io import BytesIO
+                import numpy as np
+                from PIL import Image
+                with Image.open(BytesIO(image)) as frame:
+                    # LeRobot visual inputs are CHW, RGB float in [0, 1].
+                    image = np.asarray(frame.convert('RGB'), dtype=np.float32).transpose(2, 0, 1) / 255
             batch[key] = torch.as_tensor(image).to(device)
 
         state = getattr(observation, "state", None)

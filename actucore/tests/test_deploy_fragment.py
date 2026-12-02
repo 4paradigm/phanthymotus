@@ -53,3 +53,16 @@ def test_the_model_directory_is_mounted(service):
 
 def test_the_image_is_the_placeholder_the_console_substitutes(service):
     assert service["image"] == "__IMAGE__"
+
+
+def test_trainer_mount_matches_its_own_read_only_default(service):
+    plugins = yaml.safe_load((FRAGMENT.parents[1] / "config.yaml").read_text())["plugins"]
+    trainer = plugins["vla_trainer"]
+    assert trainer["enabled"] is True and trainer["recording_root"] == "/recordings/vla"
+    assert trainer["endpoint"] == trainer["api_key"] == ""
+    assert "vla_recorder" not in plugins
+    assert plugins["vla"]["execution_mode"] == "continuous" and plugins["vla"]["camera_map"] == {}
+    assert [mount for mount in service["volumes"] if ":/recordings/" in mount] == [
+        "${VLA_RECORDING_DIR:-/opt/embodied/recordings/vla}:/recordings/vla:ro"
+    ]
+    assert not any(key.startswith("VLA_EXPORT_PYTHON") for key in service["environment"])

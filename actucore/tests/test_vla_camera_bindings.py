@@ -1,0 +1,137 @@
+"""Real callbacks, frozen pixels and inference JSON; no ROS, model or socket needed."""
+import base64
+import io
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+from PIL import Image
+
+from test_vla_card import _Graph, _caps, _stub_ros_messages, make_card
+from plugins.camera_bindings import resolve_cameras
+from plugins.vla.plugin import Observation
+from plugins.vla.providers.smolvla import SmolVLAProvider
+from plugins.vla.providers.vla_cloud import VLACloudProvider
+
+
+NAMES = ['top', 'left', 'right', 'rear']
+
+
+def ports(n):
+    views, mapping = [], {}
+    for i, name in enumerate(NAMES[:n]):
+        topic, ident = f'/test/view{i}', f'rig/camera-{i}'
+        views.append(dict(topic=topic, format='image/png' if i % 2 else 'image/jpeg',
+                          camera_info=dict(schema='motus.camera/1', id=ident, topic=topic)))
+        mapping[topic] = dict(camera_id=ident, role=name, cam_key=name)
+    return views, mapping
+
+
+def pixels(i, fmt):
+    buf = io.BytesIO()
+    Image.new('RGB', (10 + i, 9 + i), (40 * (i + 1),) * 3).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize('n', [1, 2, 4])
+def test_role_pixels_survive_reversed_wires_and_callbacks(n, monkeypatch):
+    _stub_ros_messages()
+    views, mapping = ports(n)
+    state = {'topic': '/test/state', 'format': 'state/joint'}
+    wires = [state, *reversed(views)]
+    graph = _Graph({w['topic']: ['std_msgs/msg/String' if w == state else 'sensor_msgs/msg/CompressedImage']
+                    for w in wires})
+    card = make_card(camera_map=mapping)
+    card._capabilities = _caps(n_cameras=n, needs_state=True, camera_keys=NAMES[:n])
+    card._binding, reason = card._bind_inputs(graph, [w['topic'] for w in wires], card._capabilities, wires)
+    assert not reason, reason
+    assert card._binding['cameras'] == resolve_cameras(views, mapping)
+    callbacks = {topic: callback for _, topic, callback, _ in graph.subscribed}
+    callbacks[state['topic']](NS(data=json.dumps({'values': [1], 'stamp_ns': 2_123_456_789})))
+    originals = {}
+    for i in reversed(range(n)):
+        assert card.observation() is None
+        topic = views[i]['topic']
+        originals[i] = pixels(i, 'PNG' if i % 2 else 'JPEG')
+        callbacks[topic](NS(data=originals[i], header=NS(stamp=NS(sec=2, nanosec=20+i))))
+    obs = card.observation()
+    assert list(obs.images) == sorted(NAMES[:n])
+    assert obs.obs_stamps_ns == {'images': {k: 2_000_000_020+i for i, k in enumerate(NAMES[:n])},
+                                 'state': 2_123_456_789}
+    request = []
+    cloud = VLACloudProvider({}, {'endpoint': 'http://local.invalid'})
+    monkeypatch.setattr(cloud, '_send', lambda req: request.append(req) or {'actions': [[0.0], [0.0]]})
+    card._provider = cloud
+    first = card.next_command()
+    assert first['obs_stamps_ns'] == obs.obs_stamps_ns
+    callbacks[state['topic']](NS(data=json.dumps({'values': [3], 'stamp_ns': 4_000_000_000})))
+    assert card.next_command()['obs_stamps_ns'] == first['obs_stamps_ns']  # one frozen chunk
+    assert len(request) == 1 and request[0].selector == '/infer'
+    wire = json.loads(request[0].data)['images']
+    assert set(wire) == set(card._binding['cameras'])
+    for i, name in enumerate(NAMES[:n]):
+        data = base64.b64decode(wire[name])
+        if not i % 2:
+            assert data == originals[i]  # JPEG is not re-encoded
+        with Image.open(io.BytesIO(data)) as result:
+            assert result.format == 'JPEG' and result.size == (10+i, 9+i)
+            assert result.getextrema() == ((40*(i+1), 40*(i+1)),)*3
+    # A same-size cache with the wrong view is not an observation.
+    card._images['unrelated'] = card._images.pop(NAMES[0])
+    assert card.observation() is None
+
+
+def test_legacy_single_only_and_stable_declaration_without_a_map():
+    wires, mapping = ports(2)
+    bare = [{'topic': w['topic'], 'format': w['format']} for w in wires]
+    assert resolve_cameras(bare[:1], legacy_single=True)['cam0']['id_source'] == 'legacy_single'
+    with pytest.raises(ValueError):
+        resolve_cameras(bare[:1])  # recorder never falls back
+    with pytest.raises(ValueError):
+        resolve_cameras(bare, legacy_single=True)
+    wires[0]['camera_info']['id'] = 'top'
+    assert resolve_cameras(wires[:1])['top']['role'] == 'top'
+    assert resolve_cameras(bare, mapping)['left']['camera_id'] == 'rig/camera-1'
+    with pytest.raises(ValueError):
+        resolve_cameras(bare[:1], mapping)  # declared required wire missing
+    with pytest.raises(ValueError):
+        resolve_cameras(wires, mapping)  # declaration and configured ID disagree
+
+
+@pytest.mark.parametrize('bad', ['role', 'camera_id', 'cam_key', 'foreign_topic', 'traversal'])
+def test_ambiguous_or_unsafe_bindings_fail(bad):
+    wires, mapping = ports(2)
+    a, b = mapping.values()
+    if bad == 'foreign_topic':
+        wires[0]['camera_info']['topic'] = wires[1]['topic']
+    elif bad == 'traversal':
+        a['cam_key'] = '../top'
+    else:
+        b[bad] = a[bad]
+    with pytest.raises(ValueError):
+        resolve_cameras(wires, mapping)
+
+
+def test_required_names_must_match_even_when_camera_counts_match():
+    wires, mapping = ports(2)
+    g = _Graph({w['topic']: ['sensor_msgs/msg/CompressedImage'] for w in wires})
+    c = make_card(camera_map=mapping)
+    topics = [w['topic'] for w in wires]
+    assert c._bind_inputs(g, topics, _caps(n_cameras=2, camera_keys=['top', 'rear']), wires)[0] is None
+    assert c._bind_inputs(g, topics[:1], _caps(n_cameras=1), wires[:1])[0] is None
+    assert g.subscribed == []
+
+
+def test_smolvla_uses_training_keys_not_order_or_legacy_aliases():
+    policy = object.__new__(SmolVLAProvider)  # real _batch, no model loading
+    policy._feature_map, policy._device = {}, 'cpu'
+    policy._config = {'input_features': {f'observation.images.{k}': {} for k in ['top', 'left']}}
+    obs = Observation(images={'left': pixels(1, 'PNG'), 'top': pixels(0, 'JPEG')}, named_cameras=True)
+    batch = policy._batch(obs)
+    for i, key in enumerate(['top', 'left']):
+        image = batch['observation.images.' + key]
+        assert tuple(image.shape) == (3, 9+i, 10+i)
+        assert image.unique().tolist() == pytest.approx([40 * (i+1) / 255])
+    policy._feature_map['left'] = 'observation.images.top'
+    with pytest.raises(ValueError, match='conflicts'):
+        policy._batch(obs)

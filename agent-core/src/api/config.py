@@ -660,9 +660,8 @@ async def _do_start_project_impl():
             print(f'[start-project] {tool_name} info() failed: {error}')
             return {}
 
-    async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
-                                 control_interface: dict = None,
-                                 camera_info: dict = None):
+    async def _start_and_resolve(card, wanted: list, *, input_bindings: list | None = None,
+                                 control_interface: dict = None, camera_info: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -676,31 +675,13 @@ async def _do_start_project_impl():
 
         args = {'action': 'start', 'instance_id': card_id}
         info_args: dict = {}
-        wanted: list = []
-        if input_topics and len(input_topics) > 1:
-            wanted = list(input_topics)
-            args['input_topics'] = input_topics
-            info_args['input_topics'] = input_topics
-            # Send the singular form as well, naming the first input. No driver
-            # reads `input_topics` at all (grep phanthymotus-driver: zero hits)
-            # and perception's tts/ocr/face don't either, so the plural-only
-            # argument reached them as no input whatsoever — a multi-input card
-            # started bound to nothing. Consumers that do read the list check
-            # `input_topic` first and would have taken `topics_list[0]` anyway,
-            # so this changes nothing for them; agentcore merges the two and
-            # subscribes to the union.
-            #
-            # This is a floor, not multi-input support: a tool that binds only
-            # the first is still wrong, and _dropped_inputs below fails it. The
-            # point is that it fails saying which topic was ignored, instead of
-            # the driver's "Missing input_topic", which names neither the cause
-            # nor the card's second connection.
-            args['input_topic'] = input_topics[0]
-            info_args['input_topic'] = input_topics[0]
-        elif input_topic:
-            wanted = [input_topic]
-            args['input_topic'] = input_topic
-            info_args['input_topic'] = input_topic
+        if len(wanted) > 1:
+            args['input_topics'] = info_args['input_topics'] = wanted
+        if wanted:
+            # Legacy consumers only read the first topic; _dropped_inputs checks the full list.
+            args['input_topic'] = info_args['input_topic'] = wanted[0]
+        if input_bindings is not None:
+            args['input_bindings'] = input_bindings
 
         if control_interface:
             # The action space of the card this one drives. Sent on `start` so a
@@ -814,8 +795,8 @@ async def _do_start_project_impl():
             }})
             errors.append(f'{tool_name} ({card_id})')
 
-    def _port_topic(out_list: list, port_idx: int) -> str:
-        """The topic a source publishes on `port_idx`.
+    def _port(out_list: list, port_idx: int) -> dict:
+        """The output a source publishes on `port_idx`.
 
         A port that exists but carries no topic resolves to '' rather than to
         the first port's. Falling back across ports meant a link drawn from a
@@ -830,11 +811,11 @@ async def _do_start_project_impl():
         have meant the one port there is.
         """
         if 0 <= port_idx < len(out_list):
-            return out_list[port_idx].get('topic') or ''
-        return (out_list[0].get('topic') or '') if len(out_list) == 1 else ''
+            return out_list[port_idx]
+        return out_list[0] if len(out_list) == 1 else {}
 
-    def _topic_of_connection(conn: dict) -> str:
-        """The topic carried by one connection, best answer first.
+    def _binding_of_connection(conn: dict, typed: bool) -> tuple[dict, str]:
+        """Resolve the wire and return the live port topic separately as camera evidence.
 
         The three sources are tried in turn rather than chosen by which one
         *exists*: the old code took the source card's presence in
@@ -843,13 +824,24 @@ async def _do_start_project_impl():
         and blocked both fallbacks.
         """
         from_card_id = conn.get('fromCardId', '')
+        raw_idx = conn.get('fromPortIdx', 0)
         try:
-            port_idx = int(conn.get('fromPortIdx', 0) or 0)
+            if typed and type(raw_idx) not in (int, str):
+                raise ValueError
+            port_idx = int(raw_idx if typed else raw_idx or 0)
         except (TypeError, ValueError):
+            if typed:
+                raise ValueError(f'{from_card_id}: 无效来源端口') from None
             port_idx = 0
         # Live info() answer from the source, which the start order guarantees
         # has already run.
-        topic = _port_topic(resolved_topics.get(from_card_id) or [], port_idx)
+        outputs = resolved_topics.get(from_card_id) or []
+        if typed and outputs and not 0 <= port_idx < len(outputs):
+            raise ValueError(f'{from_card_id}: 来源端口 {port_idx} 不存在')
+        live = _port(outputs, port_idx)
+        live_topic = live.get('topic') or ''
+        topic = live_topic
+        fmt = live.get('format') or conn.get('format') or ''
         # Persisted fallbacks, for a source that could not answer info(). Both
         # are snapshots taken by the canvas page and can be stale or, for a
         # derived topic never resolved in a browser, empty.
@@ -857,7 +849,9 @@ async def _do_start_project_impl():
             topic = conn.get('fromTopic') or ''
         from_card = next((c for c in cards if c.get('id') == from_card_id), None)
         if not topic:
-            topic = _port_topic((from_card or {}).get('topicOut') or [], port_idx)
+            saved = _port((from_card or {}).get('topicOut') or [], port_idx)
+            topic = saved.get('topic') or ''
+            fmt = fmt or saved.get('format') or ''
         # 最后一条：**设备此刻声称的** topic_out，从 MCP 注册表里按
         # (mcpId, toolName) 取。放最后，因为前三条更贴近"操作者在画布上看到的那
         # 条线"，而这一条是"设备现在说它往哪儿发"——两者不一致时应当以画布为准，
@@ -875,51 +869,52 @@ async def _do_start_project_impl():
         # 报「连线缺少 topic: servo_eef → vla，请检查上游卡片是否能报出输出话题」
         # —— 上游明明是对的，唯一新鲜且权威的那份数据根本没被查。
         if not topic and from_card:
-            topic = _registry_port_topic(from_card, port_idx)
-        return topic
+            registered = find_tool(from_card.get('mcpId') or '', from_card.get('toolName') or '')
+            port = _port(registered.get('topic_out') or [], port_idx)
+            topic = port.get('topic') or ''
+            fmt = fmt or port.get('format') or ''
+        if typed and topic and any(i != port_idx and p.get('topic') == topic for i, p in enumerate(outputs)):
+            raise ValueError(f'{from_card_id}: {topic} 由其他来源端口发布')
+        return {'topic': topic, 'format': fmt}, live_topic
 
-    def _registry_port_topic(from_card: dict, port_idx: int) -> str:
-        """源卡片对应的工具在 MCP 注册表里当前声明的 topic_out[port_idx]。"""
-        # 直接读 `config.main`，不走 `api.mcp_manage` —— 那是同一份数据，而少一个
-        # 跨模块依赖（注册表本来就存在 config 里，`_get_mcp_list` 只是它的读取器）。
-        mcp_id = from_card.get('mcpId') or ''
-        tool_name = from_card.get('toolName') or ''
-        if not mcp_id or not tool_name:
-            return ''
-        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
-            if mcp.get('id') != mcp_id:
+    def _resolve_input_topics(card: dict, typed: bool) -> tuple[list, list, dict]:
+        """Resolve every inbound wire in layout order; one unresolved wire fails the card."""
+        card_id = card.get('id', '')
+        topics, bindings, unresolved, camera_info = [], [], [], {}
+        for conn in connections:
+            if conn.get('toCardId') != card_id:
                 continue
-            for tool in mcp.get('tools') or []:
-                if isinstance(tool, dict) and tool.get('name') == tool_name:
-                    return _port_topic(tool.get('topic_out') or [], port_idx)
-        return ''
-
-    def _resolve_input_topics(card_id: str) -> tuple[str, list, list]:
-        """Resolve input_topic(s) for a card from its inbound connections.
-
-        Returns `(input_topic, input_topics, unresolved)`. `unresolved` holds
-        the inbound connections that carry no topic — checked per connection,
-        not per card, because a card fed by several sources of which only some
-        resolve used to start with the rest silently missing. That is how
-        decision_core came up subscribed to `/remote_control/message` alone
-        while its ASR input was dropped, which looks from the outside like
-        multi-input never having worked.
-
-        Insertion order is kept: `list(set(...))` made the argument sent to the
-        driver differ between runs of an unchanged canvas.
-        """
-        topics, unresolved = [], []
-        for conn in [c for c in connections if c.get('toCardId') == card_id]:
-            topic = _topic_of_connection(conn)
+            binding, live_topic = _binding_of_connection(conn, typed)
+            topic = binding['topic']
             if not topic:
                 unresolved.append(conn)
-            elif topic not in topics:
+                continue
+            if typed:
+                if topic in topics:
+                    raise ValueError(f'多条输入连线声明同一 topic {topic}')
+                if live_topic and binding['format'] in ('image/jpeg', 'image/png'):
+                    source = conn.get('fromCardId')
+                    for entry in _camera_declarations(source):
+                        if entry['topic'] != live_topic:
+                            continue
+                        if entry.get('schema') != 'motus.camera/1':
+                            raise ValueError(f'{source}: {topic} 的 camera_info.schema 不兼容')
+                        if topic in camera_info:
+                            raise ValueError(f'{source}: {topic} 有多个 motus.camera/1 声明')
+                        camera_info[topic] = binding['camera_info'] = entry
+                bindings.append(binding)
+            if topic not in topics:
                 topics.append(topic)
-        if len(topics) > 1:
-            return '', topics, unresolved
-        elif len(topics) == 1:
-            return topics[0], [], unresolved
-        return '', [], unresolved
+        if unresolved:
+            raise ValueError(_unresolved_message(card, unresolved))
+        return topics, bindings, camera_info if typed else _upstream_camera_info(card_id)
+
+    def _camera_declarations(source):
+        declarations = (resolved_info.get(source) or {}).get('camera_info')
+        if isinstance(declarations, list):
+            for entry in declarations:
+                if isinstance(entry, dict) and isinstance(entry.get('topic'), str) and entry['topic']:
+                    yield entry
 
     def _upstream_camera_info(card_id: str) -> dict:
         """What this card's sources say about the optics behind each input.
@@ -946,19 +941,12 @@ async def _do_start_project_impl():
         """
         out: dict = {}
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
-            declarations = (resolved_info.get(conn.get('fromCardId')) or {}).get('camera_info')
-            if not isinstance(declarations, list):
-                continue
-            for entry in declarations:
-                if not isinstance(entry, dict):
-                    continue
-                topic = entry.get('topic')
+            for entry in _camera_declarations(conn.get('fromCardId')):
                 # First declaration for a topic wins. Two sources publishing the
                 # same topic is already reported as a clash by `_topic_clash`;
                 # silently taking whichever card started last would make the
                 # optics disagree with the clash message.
-                if topic and topic not in out:
-                    out[topic] = entry
+                out.setdefault(entry['topic'], entry)
         return out
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
@@ -981,14 +969,13 @@ async def _do_start_project_impl():
 
         Only connections whose port format is `control/*` are asked, so this
         costs one extra `info()` per command link and nothing at all on a canvas
-        without one.
+        without one. One such link may offer sync negotiation; a shared stream
+        keeps only the continuous descriptor, never a single sink's receipt.
         """
         descriptors, sources, unreachable = [], [], []
-        for conn in connections:
-            if conn.get('fromCardId') != card_id:
-                continue
-            if not str(conn.get('format') or '').startswith('control/'):
-                continue
+        control_links = [conn for conn in connections if conn.get('fromCardId') == card_id
+                         and str(conn.get('format') or '').startswith('control/')]
+        for conn in control_links:
             target = next((c for c in cards if c.get('id') == conn.get('toCardId')), None)
             if not target:
                 continue
@@ -1031,7 +1018,11 @@ async def _do_start_project_impl():
             return {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
                         f'{", ".join(sources)}。一路指令流无法同时满足两种动作空间，'
                         f'请分开连线')
-        return descriptors[0], ''
+        descriptor = descriptors[0]
+        if len(control_links) != 1 and 'sync_chunk' in descriptor:
+            # An unknown/offline edge still counts; one sink cannot attest another stopped.
+            descriptor = {key: value for key, value in descriptor.items() if key != 'sync_chunk'}
+        return descriptor, ''
 
     def _unresolved_message(card: dict, unresolved: list) -> str:
         """Name the upstream cards whose topic could not be found."""
@@ -1059,14 +1050,20 @@ async def _do_start_project_impl():
     # answered info(), so a card with no inbound connection resolves to no
     # input_topic exactly as the old "sources first" phase gave it.
     for card in all_ordered:
-        input_topic, input_topics, unresolved = _resolve_input_topics(card.get('id', ''))
-        if unresolved:
+        tool_name = card.get('toolName', '')
+        typed = False
+        if tool_name == 'vla':
+            schema = find_tool(card.get('mcpId', ''), tool_name).get('inputSchema')
+            properties = schema.get('properties') if isinstance(schema, dict) else None
+            typed = isinstance(properties, dict) and 'input_bindings' in properties
+        try:
+            topics, bindings, camera_info = _resolve_input_topics(card, typed)
+        except ValueError as error:
             # Starting it anyway is what made this class of bug invisible: the
             # card comes up subscribed to nothing and reports 已就绪. Fail it
             # instead and let strict mode roll the project back, which is what
             # the frontend did before this function took over the start.
-            message = _unresolved_message(card, unresolved)
-            tool_name = card.get('toolName', '')
+            message = str(error)
             print(f'[start-project] {tool_name}: {message}')
             await push_event({'type': 'project_start_item', 'payload': {
                 'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
@@ -1077,7 +1074,6 @@ async def _do_start_project_impl():
 
         descriptor, descriptor_error = await _downstream_descriptor(card.get('id', ''))
         if descriptor_error:
-            tool_name = card.get('toolName', '')
             print(f'[start-project] {tool_name}: {descriptor_error}')
             await push_event({'type': 'project_start_item', 'payload': {
                 'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
@@ -1086,9 +1082,8 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
-        await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
-                                 control_interface=descriptor,
-                                 camera_info=_upstream_camera_info(card.get('id', '')))
+        await _start_and_resolve(card, topics, input_bindings=bindings if typed else None,
+                                 control_interface=descriptor, camera_info=camera_info)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:
@@ -1950,5 +1945,3 @@ async def reset_config(req: ResetRequest):
             )
 
     return {'ok': True, 'reset': reset_items}
-
-
