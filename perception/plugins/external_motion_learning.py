@@ -24,37 +24,56 @@ def _skew(v):
 def se3_exp(increment):
     """Body displacement from a twist integral in [linear, angular] order."""
     vector = np.asarray(increment, dtype=float)
-    v, w = vector[..., :3], vector[..., 3:]
     if vector.ndim == 1:
-        squared = float(w @ w)
+        vx = float(vector[0]); vy = float(vector[1]); vz = float(vector[2])
+        wx = float(vector[3]); wy = float(vector[4]); wz = float(vector[5])
+        squared = wx * wx + wy * wy + wz * wz
         angle = math.sqrt(squared)
         if angle < 1e-3:
-            sin_ratio = 1. - squared / 6. + squared**2 / 120.
-            cos_ratio = .5 - squared / 24. + squared**2 / 720.
+            sin_ratio = 1. - squared / 6. + squared * squared / 120.
+            cos_ratio = .5 - squared / 24. + squared * squared / 720.
             jacobian_ratio = 1. / 6. - squared / 120.
         else:
             sine = math.sin(angle)
             sin_ratio = sine / angle
-            cos_ratio = 2. * (math.sin(.5 * angle) / angle)**2
-            jacobian_ratio = (angle - sine) / angle**3
-        skew = _skew(w)
-        second = skew @ skew
-        result = np.eye(4)
-        result[:3, :3] += sin_ratio * skew + cos_ratio * second
-        result[:3, 3] = v + cos_ratio * (skew @ v) + jacobian_ratio * (skew @ (skew @ v))
-        return result
+            half_sin = math.sin(.5 * angle) / angle
+            cos_ratio = 2. * half_sin * half_sin
+            jacobian_ratio = (angle - sine) / (angle * squared)
+        # w x v and w x (w x v)
+        cx = wy * vz - wz * vy
+        cy = wz * vx - wx * vz
+        cz = wx * vy - wy * vx
+        ccx = wy * cz - wz * cy
+        ccy = wz * cx - wx * cz
+        ccz = wx * cy - wy * cx
+        # R = I + sin_ratio * [w]x + cos_ratio * [w]x^2
+        xx = wx * wx; yy = wy * wy; zz = wz * wz
+        xy = wx * wy; xz = wx * wz; yz = wy * wz
+        return np.array((
+            (1. - cos_ratio * (yy + zz), cos_ratio * xy - sin_ratio * wz, cos_ratio * xz + sin_ratio * wy,
+             vx + cos_ratio * cx + jacobian_ratio * ccx),
+            (cos_ratio * xy + sin_ratio * wz, 1. - cos_ratio * (xx + zz), cos_ratio * yz - sin_ratio * wx,
+             vy + cos_ratio * cy + jacobian_ratio * ccy),
+            (cos_ratio * xz - sin_ratio * wy, cos_ratio * yz + sin_ratio * wx, 1. - cos_ratio * (xx + yy),
+             vz + cos_ratio * cz + jacobian_ratio * ccz),
+            (0., 0., 0., 1.),
+        ), dtype=float)
 
-    angle = np.linalg.norm(w, axis=-1)
+    v, w = vector[..., :3], vector[..., 3:]
+    squared = np.einsum('...i,...i->...', w, w)
+    angle = np.sqrt(squared)
     small = angle < 1e-3
     safe = np.where(small, 1., angle)
-    squared = angle**2
-    sin_ratio = np.sinc(angle / np.pi)
-    cos_ratio = .5 * np.sinc(angle / (2. * np.pi))**2
-    jacobian_ratio = np.where(small, 1. / 6. - squared / 120., (safe - np.sin(safe)) / safe**3)
+    safe_sq = safe * safe
+    sin_safe = np.sin(safe)
+    sin_ratio = np.where(small, 1. - squared / 6. + squared * squared / 120., sin_safe / safe)
+    cos_ratio = np.where(small, .5 - squared / 24. + squared * squared / 720., (1. - np.cos(safe)) / safe_sq)
+    jacobian_ratio = np.where(small, 1. / 6. - squared / 120., (safe - sin_safe) / (safe * safe_sq))
     skew = _skew(w)
     second = skew @ skew
-    result = np.broadcast_to(np.eye(4), w.shape[:-1] + (4, 4)).copy()
-    result[..., :3, :3] = np.eye(3) + sin_ratio[..., None, None] * skew + cos_ratio[..., None, None] * second
+    result = np.zeros(w.shape[:-1] + (4, 4), dtype=float)
+    result[..., 0, 0] = result[..., 1, 1] = result[..., 2, 2] = result[..., 3, 3] = 1.
+    result[..., :3, :3] += sin_ratio[..., None, None] * skew + cos_ratio[..., None, None] * second
     first_cross = (skew @ v[..., None])[..., 0]
     result[..., :3, 3] = (v + cos_ratio[..., None] * first_cross +
                           jacobian_ratio[..., None] * (skew @ first_cross[..., None])[..., 0])
@@ -65,18 +84,19 @@ def se3_right_jacobian(increment):
     """Map additive [linear, angular] perturbations to the local tangent of Exp."""
     vectors = np.asarray(increment, dtype=float).reshape(2, 3)
     v, w = vectors
-    squared = w @ w
+    squared = float(w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
     if squared < 1e-4:
         # b = (1-cos(theta))/theta², c = (theta-sin(theta))/theta³.
         # db and dc are the derivatives with respect to theta, divided by theta.
-        b = .5 - squared / 24. + squared**2 / 720.
-        c = 1. / 6. - squared / 120. + squared**2 / 5040.
-        db = -1. / 12. + squared / 180. - squared**2 / 6720.
-        dc = -1. / 60. + squared / 1260. - squared**2 / 60480.
+        b = .5 - squared / 24. + squared * squared / 720.
+        c = 1. / 6. - squared / 120. + squared * squared / 5040.
+        db = -1. / 12. + squared / 180. - squared * squared / 6720.
+        dc = -1. / 60. + squared / 1260. - squared * squared / 60480.
     else:
-        angle = np.sqrt(squared)
-        sine_ratio = np.sin(angle) / angle
-        b = 2. * (np.sin(.5 * angle) / angle)**2
+        angle = math.sqrt(squared)
+        sine_ratio = math.sin(angle) / angle
+        half_sin = math.sin(.5 * angle) / angle
+        b = 2. * half_sin * half_sin
         c = (1. - sine_ratio) / squared
         db = (sine_ratio - 2. * b) / squared
         dc = (b - 3. * c) / squared
@@ -86,8 +106,9 @@ def se3_right_jacobian(increment):
     # ad([v,w]) has repeated diagonal blocks [w]x and upper block [v]x.
     # Applying the Jacobian series to it gives Jr_SO3 on the diagonal
     # and its directional derivative along v in the upper right block.
+    wv = float(w[0] * v[0] + w[1] * v[1] + w[2] * v[2])
     coupling = (-b * linear + c * (angular @ linear + linear @ angular)
-                + (w @ v) * (-db * angular + dc * second))
+                + wv * (-db * angular + dc * second))
     jacobian = np.zeros((6, 6))
     jacobian[:3, :3] = jacobian[3:, 3:] = rotation
     jacobian[:3, 3:] = coupling
@@ -97,6 +118,43 @@ def se3_right_jacobian(increment):
 def se3_log(transform):
     """Principal SE(3) logarithm with the inverse rotational translation Jacobian."""
     transform = np.asarray(transform, dtype=float)
+    if transform.ndim == 2:
+        r00 = float(transform[0, 0]); r01 = float(transform[0, 1]); r02 = float(transform[0, 2]); tx = float(transform[0, 3])
+        r10 = float(transform[1, 0]); r11 = float(transform[1, 1]); r12 = float(transform[1, 2]); ty = float(transform[1, 3])
+        r20 = float(transform[2, 0]); r21 = float(transform[2, 1]); r22 = float(transform[2, 2]); tz = float(transform[2, 3])
+        ax = .5 * (r21 - r12)
+        ay = .5 * (r02 - r20)
+        az = .5 * (r10 - r01)
+        sine = math.sqrt(ax * ax + ay * ay + az * az)
+        cosine = (r00 + r11 + r22 - 1.) * .5
+        angle = math.atan2(sine, cosine)
+        if angle > math.pi - 1e-5:
+            rot = transform[:3, :3]
+            _, vectors = np.linalg.eigh((rot + rot.T) * .5)
+            dx = float(vectors[0, -1]); dy = float(vectors[1, -1]); dz = float(vectors[2, -1])
+            sign = -1. if (dx * ax + dy * ay + dz * az) < 0. else 1.
+            scale = angle * sign
+            wx = dx * scale; wy = dy * scale; wz = dz * scale
+        else:
+            scale = (1. + angle * angle / 6.) if angle < 1e-6 else (angle / sine)
+            wx = ax * scale; wy = ay * scale; wz = az * scale
+        if angle < 1e-3:
+            ratio = 1. / 12. + angle * angle / 720.
+        else:
+            ratio = (1. - .5 * angle / math.tan(.5 * angle)) / (angle * angle)
+        cx = wy * tz - wz * ty
+        cy = wz * tx - wx * tz
+        cz = wx * ty - wy * tx
+        ccx = wy * cz - wz * cy
+        ccy = wz * cx - wx * cz
+        ccz = wx * cy - wy * cx
+        return np.array((
+            tx - .5 * cx + ratio * ccx,
+            ty - .5 * cy + ratio * ccy,
+            tz - .5 * cz + ratio * ccz,
+            wx, wy, wz,
+        ), dtype=float)
+
     rotation, translation = transform[..., :3, :3], transform[..., :3, 3]
     axis = np.empty(translation.shape)
     axis[..., 0] = .5 * (rotation[..., 2, 1] - rotation[..., 1, 2])

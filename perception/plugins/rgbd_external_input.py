@@ -1,4 +1,5 @@
 """Keep external fusion alive across changes to the visual tracking session."""
+from bisect import bisect_right
 import hashlib
 import json
 import queue
@@ -419,6 +420,31 @@ class ExternalOdometryInput:
             self.mounts.retain((stamp,), replace=False)
         return self._project_visual(stamp)
 
+    def _late_visual_consistent(self, stamp, segment, body):
+        """Reject a late visual replay that violently reverses a fresh chassis step."""
+        if stamp >= self.fuser._output_stamp or stamp <= self.fuser.base.stamp:
+            return True
+        ckpt_times = self.fuser._checkpoint_times
+        idx = bisect_right(ckpt_times, stamp) - 1
+        if idx < 0:
+            return True
+        ckpt = self.fuser.checkpoints.get(ckpt_times[idx])
+        if ckpt is None or ckpt.visual is None or ckpt.visual[1] != segment or ckpt.visual[0] >= stamp:
+            return True
+        alignment = ckpt.alignments.get(segment)
+        prev_ckpt = self.fuser.checkpoints.get(ckpt.visual[0])
+        if alignment is None or prev_ckpt is None:
+            return True
+        chassis_disp = ckpt.transform[:3, 3] - prev_ckpt.transform[:3, 3]
+        chassis_norm = float(np.linalg.norm(chassis_disp))
+        if chassis_norm < 0.04:
+            return True
+        target = alignment @ body
+        visual_disp = target[:3, 3] - prev_ckpt.transform[:3, 3]
+        # Allow legitimate wheel slip (visual_disp ~ 0), but reject a stale
+        # visual update that claims substantial backward motion against chassis.
+        return float(visual_disp @ chassis_disp) >= -0.25 * chassis_norm * chassis_norm
+
     def _project_visual(self, stamp):
         owner = self.native_visual[stamp]
         mount = self._camera_mount(stamp)
@@ -428,6 +454,10 @@ class ExternalOdometryInput:
             return False
         body, variance = body_pose_observation(owner.pose, rigid(mount))
         self.pending_visual.pop(stamp, None)
+        if not self._late_visual_consistent(stamp, owner.segment, body):
+            with self.event_lock:
+                self.dropped += 1
+            return True
         age = time.time_ns() - stamp
         changed = self.fuser.revise_vision(stamp, owner.segment, body, variance)
         if changed and -_FUTURE_TOLERANCE_NS <= age <= _OUTPUT_TIMEOUT_NS:

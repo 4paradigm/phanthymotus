@@ -923,3 +923,35 @@ def test_candidate_respects_known_boundary_across_delayed_pose(sessions, boundar
         assert stream.fuser.current.transform[0, 3] == pytest.approx(.1)
     finally:
         stream.close()
+
+
+def test_late_visual_backward_reversal_rejected_while_wheel_slip_allowed(sessions):
+    """Late visual replay reversing a fresh forward chassis step is dropped; wheel slip is accepted."""
+    _, now, _ = sessions
+    now[0] = 1_500_000_000
+    stream = fusion_input()
+    source = stream.node.subscriptions[0]
+    try:
+        # Advance chassis forward: 0.0 -> 0.1 -> 0.2 -> 0.3 m and publish up to t=0.3s.
+        for t, x in ((0.0, 0.0), (0.1, 0.10), (0.2, 0.20), (0.3, 0.30)):
+            source.callback(NS(data=json.dumps(packet(t, x))))
+        stream._apply_ready(stream._take_ready())
+        assert stream.fuser._output_stamp == 1_300_000_000
+
+        # Seed visual alignment at t=0.0s (first visual in segment).
+        assert stream._apply_visual(1_000_000_000, 'vis', dict(
+            position=[0.0, 0.0, 0.0], quaternion=[0.0, 0.0, 0.0, 1.0]))
+        dropped_before = stream.dropped
+
+        # Late visual at t=0.2s claims robot moved -0.15 m backward while chassis moved +0.20 m forward.
+        assert stream._apply_visual(1_200_000_000, 'vis', dict(
+            position=[-0.15, 0.0, 0.0], quaternion=[0.0, 0.0, 0.0, 1.0]))
+        assert stream.dropped == dropped_before + 1
+        assert 1_200_000_000 not in stream.fuser.raw_vision
+
+        # Late visual at t=0.1s representing legitimate wheel slip (visual_disp = 0.0) is accepted.
+        assert stream._apply_visual(1_100_000_000, 'vis', dict(
+            position=[0.0, 0.0, 0.0], quaternion=[0.0, 0.0, 0.0, 1.0]))
+        assert 1_100_000_000 in stream.fuser.raw_vision
+    finally:
+        stream.close()

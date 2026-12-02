@@ -61,6 +61,8 @@ class CaptureMounts:
         self._retained={}
         self._missing={}
         self._static_matrix = None
+        self._static_array = None
+        self._matrix_cache = OrderedDict()
         self.last_stamp=0
         self.state,self.reason='unavailable','waiting for a numeric body-camera transform'
 
@@ -69,6 +71,15 @@ class CaptureMounts:
         self.packets.clear()
         self._retained = {stamp: {} for stamp in self._retained}
         self._missing.clear()
+        self._matrix_cache.clear()
+
+    def _invalidate_cache(self, stamp, *, only_unretained=False):
+        if not self._matrix_cache:
+            return
+        stale = [key for key in self._matrix_cache
+                 if abs(key - stamp) <= _INTERPOLATION_NS and (not only_unretained or key not in self._retained)]
+        for key in stale:
+            del self._matrix_cache[key]
 
     def retain(self, stamps, *, replace=True):
         """Pin capture dependencies until their owner's mutable history expires."""
@@ -78,10 +89,14 @@ class CaptureMounts:
             if evidence is None:
                 evidence = {value: item for value, item in self.packets.items()
                             if abs(value-stamp) <= _INTERPOLATION_NS}
+                self._matrix_cache.pop(stamp, None)
             retained[stamp] = evidence
         self._retained = retained
         if replace:
             self._missing = {stamp: bounds for stamp, bounds in self._missing.items() if stamp in retained}
+            stale = [key for key in self._matrix_cache if key not in retained and key not in self.packets]
+            for key in stale:
+                del self._matrix_cache[key]
 
     def observe(self,packet,now_ns):
         try:
@@ -102,9 +117,11 @@ class CaptureMounts:
                 if key is not None and cached is not None and key == cached[0]:
                     packet['matrix'] = cached[1]
                 else:
-                    packet['matrix'] = _mount_matrix(matrix).tolist()
+                    validated = _mount_matrix(matrix)
+                    packet['matrix'] = validated.tolist()
                     if key is not None:
                         self._static_matrix = key, packet['matrix']
+                        self._static_array = validated.copy()
             previous = self.packets.get(stamp)
             if previous is None:
                 previous = next((evidence[stamp] for evidence in self._retained.values()
@@ -115,15 +132,20 @@ class CaptureMounts:
             self.last_stamp=stamp
             self.state='available' if packet.get('matrix') is not None else 'unavailable'
             self.reason=packet.get('reason')
-            self.packets[stamp]=deepcopy(packet)
+            stored = {k: (v if k == 'matrix' or not isinstance(v, (dict, list)) else deepcopy(v))
+                      for k, v in packet.items()}
+            self.packets[stamp] = stored
+            self._invalidate_cache(stamp)
             for capture, evidence in self._retained.items():
                 if abs(capture-stamp) <= _INTERPOLATION_NS:
                     # Preserve new boundaries before a later event in this same
                     # batch can evict them from the ordinary arrival cache.
-                    evidence[stamp] = self.packets[stamp]
+                    evidence[stamp] = stored
                     self._bound_evidence(capture, evidence)
             self.packets.move_to_end(stamp)
-            while len(self.packets)>_MAX_PACKETS:self.packets.popitem(last=False)
+            while len(self.packets)>_MAX_PACKETS:
+                evicted_stamp, _ = self.packets.popitem(last=False)
+                self._invalidate_cache(evicted_stamp, only_unretained=True)
             return stamp
         except (ValueError,TypeError,KeyError,np.linalg.LinAlgError) as error:
             self.fault(error)
@@ -158,31 +180,60 @@ class CaptureMounts:
         for value in discarded:
             del packets[value]
 
+    def _matrix_from_packet(self, matrix):
+        if matrix is None:
+            return None
+        cached = self._static_matrix
+        if cached is not None and matrix is cached[1] and self._static_array is not None:
+            return self._static_array.copy()
+        return rigid(matrix)
+
     def matrix_at(self, stamp):
         """Return an exact transform or interpolate across a short numeric bracket."""
-        packets = dict(self._retained.get(stamp, {}))
+        if stamp in self._matrix_cache:
+            cached = self._matrix_cache[stamp]
+            return None if cached is None else cached.copy()
+        retained = self._retained.get(stamp)
+        if retained is None:
+            exact = self.packets.get(stamp)
+            if exact is not None and not _awaiting_tf(exact):
+                transform = self._matrix_from_packet(exact.get('matrix'))
+                self._cache_store(stamp, transform)
+                return None if transform is None else transform.copy()
+            packets = {value: item for value, item in self.packets.items()
+                       if abs(value-stamp) <= _INTERPOLATION_NS}
+            transform, _ = self._resolve(stamp, packets)
+            self._cache_store(stamp, transform)
+            return None if transform is None else transform.copy()
+        packets = dict(retained)
         packets.update((value, item) for value, item in self.packets.items()
                        if abs(value-stamp) <= _INTERPOLATION_NS)
         transform, dependencies = self._resolve(stamp, packets)
-        if stamp in self._retained:
-            # A nearest endpoint can later become a transient miss, widening
-            # the bracket. Preserve evidence throughout the possible radius,
-            # including boundaries outside today's exact/narrow resolution.
-            self._bound_evidence(stamp, packets)
-            missing = self._missing.get(stamp)
-            if missing is not None:
-                exact = dependencies.get(stamp)
-                endpoints = [value for value, item in dependencies.items() if not _awaiting_tf(item)]
-                complete = exact is not None and not _awaiting_tf(exact)
-                witnessed = (len(endpoints) == 2 and
-                             (missing[0] is None or missing[0] <= min(endpoints)) and
-                             (missing[1] is None or missing[1] >= max(endpoints)))
-                if not complete and not witnessed:
-                    transform = None
-                # Exact or narrower evidence can resolve the capture now, but
-                # does not restore lost packets if its bracket expands later.
-            self._retained[stamp] = packets
-        return transform
+        # A nearest endpoint can later become a transient miss, widening
+        # the bracket. Preserve evidence throughout the possible radius,
+        # including boundaries outside today's exact/narrow resolution.
+        self._bound_evidence(stamp, packets)
+        missing = self._missing.get(stamp)
+        if missing is not None:
+            exact = dependencies.get(stamp)
+            endpoints = [value for value, item in dependencies.items() if not _awaiting_tf(item)]
+            complete = exact is not None and not _awaiting_tf(exact)
+            witnessed = (len(endpoints) == 2 and
+                         (missing[0] is None or missing[0] <= min(endpoints)) and
+                         (missing[1] is None or missing[1] >= max(endpoints)))
+            if not complete and not witnessed:
+                transform = None
+            # Exact or narrower evidence can resolve the capture now, but
+            # does not restore lost packets if its bracket expands later.
+        self._retained[stamp] = packets
+        self._cache_store(stamp, transform)
+        return None if transform is None else transform.copy()
+
+    def _cache_store(self, stamp, transform):
+        self._matrix_cache[stamp] = None if transform is None else transform.copy()
+        self._matrix_cache.move_to_end(stamp)
+        while len(self._matrix_cache) > _MAX_PACKETS * 4:
+            self._matrix_cache.popitem(last=False)
 
     @staticmethod
     def _resolve(stamp, packets):

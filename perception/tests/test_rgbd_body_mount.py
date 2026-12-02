@@ -329,3 +329,22 @@ def test_repeated_numeric_mount_replaces_the_buffer_entry():
     observer=mounts();observer.observe(packet(),1_600_000_123)
     observer.observe(packet(),1_610_000_123)
     assert observer.state=='available' and len(observer.packets)==1
+
+
+def test_mount_matrix_cache_returns_copies_and_invalidates_on_update_and_fault():
+    observer = mounts()
+    t0 = 1_600_000_000
+    m1 = np.eye(4); m1[0, 3] = 0.1
+    observer.observe(packet(t0, matrix=m1), t0)
+    first = observer.matrix_at(t0)
+    assert first[0, 3] == pytest.approx(0.1)
+    # Mutating returned array must not corrupt cached transform.
+    first[0, 3] = 99.0
+    assert observer.matrix_at(t0)[0, 3] == pytest.approx(0.1)
+    # Updating mount at same stamp invalidates cache immediately.
+    m2 = np.eye(4); m2[0, 3] = 0.25
+    observer.observe(packet(t0, matrix=m2), t0)
+    assert observer.matrix_at(t0)[0, 3] == pytest.approx(0.25)
+    # Faulting clears cache.
+    observer.fault('lost')
+    assert observer.matrix_at(t0) is None

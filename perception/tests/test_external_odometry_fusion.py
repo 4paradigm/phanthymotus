@@ -1002,3 +1002,128 @@ def test_short_gravity_gap_transports_body_rotation_only_within_one_reference(bo
     assert 'body_gravity_stamp_ns' not in out['vendor']['external_fusion']
     covariance = np.array(out['pose']['covariance']).reshape(6, 6)
     assert np.linalg.eigvalsh(covariance).min() >= -1.e-9
+
+
+def _pose_t(x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0):
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    rx = np.array([[1., 0., 0.], [0., cr, -sr], [0., sr, cr]])
+    ry = np.array([[cp, 0., sp], [0., 1., 0.], [-sp, 0., cp]])
+    rz = np.array([[cy, -sy, 0.], [sy, cy, 0.], [0., 0., 1.]])
+    T = np.eye(4)
+    T[:3, :3] = rz @ ry @ rx
+    T[:3, 3] = [x, y, z]
+    return T
+
+
+def test_late_visual_revision_does_not_pull_fresh_forward_step_backward():
+    """Kuavo 5F 180->181: late visual history revision must not reverse a fresh forward chassis step."""
+    engine = ExternalOdometry(learning=False)
+    for t, x in ((0.0, 0.0), (0.1, 0.0608), (0.2, 0.1216)):
+        engine.motion(*decode_motion(packet(t, x=x), 1))
+    engine.vision(1_000_000_000, 'vis', _pose_t(x=0.0), np.full(6, 1e-4))
+    out_prev = engine.output()
+    prev_x = out_prev['pose']['position'][0]
+    assert prev_x == pytest.approx(0.1216)
+
+    # Late visual revisions at 0.1s and 0.2s pull historical x backward by ~10 cm.
+    engine.vision(1_100_000_000, 'vis', _pose_t(x=-0.04), np.full(6, 1e-4))
+    engine.vision(1_200_000_000, 'vis', _pose_t(x=-0.04), np.full(6, 1e-4))
+    # Fresh chassis step advances +6.08 cm forward.
+    engine.motion(*decode_motion(packet(0.25, x=0.1824), 1))
+    out_next = engine.output()
+    step_x = out_next['pose']['position'][0] - prev_x
+    # Must remain strictly forward (at least 50% of the +6.08 cm chassis step).
+    assert step_x >= 0.0304 - 1e-6
+    assert out_next['pose']['position'][0] > prev_x
+
+
+def test_late_visual_wheel_slip_correction_still_converges():
+    """Legitimate wheel slip (chassis +30 cm, vision 0 cm) must still be corrected."""
+    engine = ExternalOdometry(learning=False)
+    for t, x in ((0.0, 0.0), (0.5, 0.30)):
+        engine.motion(*decode_motion(packet(t, x=x), 1))
+    engine.vision(1_000_000_000, 'vis', _pose_t(x=0.0), np.full(6, 1e-4))
+    out0 = engine.output()
+    assert out0['pose']['position'][0] == pytest.approx(0.30)
+
+    # Late visual reports wheel slip (robot actually stayed at 0.0).
+    engine.vision(1_500_000_000, 'vis', _pose_t(x=0.0), np.full(6, 1e-4))
+    engine.motion(*decode_motion(packet(1.0, x=0.60), 1))
+    out1 = engine.output()
+    # Slewed/corrected position should be strictly below the uncalibrated 0.60 m.
+    assert out1['pose']['position'][0] < 0.56
+
+
+def test_visual_roll_pitch_drift_gated_against_gyro_across_origin_change():
+    """Bumi: 15 deg visual pitch drift must be gated out when fresh IMU gyro shows level motion."""
+    engine = ExternalOdometry(learning=False)
+    # 0.0 -> 0.2s continuous motion with zero gyro rate; origin switches at 0.1s so
+    # corroborated_attitude_since is broken, yet fresh gyro covers the visual interval.
+    for t, x, frame in (
+        (0.0, 0.0, 'seg_a'),
+        (0.1, 0.1, 'seg_b'),
+        (0.2, 0.2, 'seg_b'),
+    ):
+        pkt = packet(t, x=x, frame=frame)
+        pkt['twist'] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        engine.motion(*decode_motion(pkt, 1))
+    engine.vision(1_000_000_000, 'vis', _pose_t(x=0.0), np.full(6, 1e-4))
+
+    # Visual odometry drifts +15 deg in pitch and +0.15 m in x despite level gyro.
+    pitch = np.deg2rad(15.0)
+    drifted = _pose_t(x=0.15, pitch=pitch)
+    engine.vision(1_200_000_000, 'vis', drifted, np.full(6, 1e-4))
+    # Pitch should NOT be pulled toward 15 deg (gated out by fresh gyro).
+    R = engine.current.transform[:3, :3]
+    actual_pitch = np.arcsin(np.clip(-R[2, 0], -1.0, 1.0))
+    assert abs(np.rad2deg(actual_pitch)) < 1.0
+    # Position correction should still be applied (x pulled below 0.20 toward 0.15).
+    assert engine.current.transform[0, 3] < 0.19
+
+
+@pytest.mark.parametrize('planar', [False, True])
+def test_visual_roll_pitch_drift_gated_against_fresh_body_gravity(planar):
+    """Fresh body_gravity must gate out drifted visual roll/pitch while retaining position/yaw."""
+    engine = ExternalOdometry(body_frame='body', learning=False)
+    for t, x in ((0.0, 0.0), (0.2, 0.2)):
+        pkt = packet(t, x=x)
+        if planar:
+            pkt['motion_model'] = 'planar'
+        pkt['vendor'] = dict(body_gravity=dict(
+            frame_id='body', stamp_ns=pkt['stamp_ns'], up=[0.0, 0.0, 1.0], variance_bound_rad2=1e-4))
+        engine.motion(*decode_motion(pkt, 1))
+    engine.vision(1_000_000_000, 'vis', _pose_t(x=0.0), np.full(6, 1e-4))
+
+    # Visual drifts 14 deg in roll + 0.05 rad in yaw + -0.04 m in x.
+    drifted = _pose_t(x=0.16, roll=np.deg2rad(14.0), yaw=0.05)
+    engine.vision(1_200_000_000, 'vis', drifted, np.full(6, 1e-4))
+    R = engine.current.transform[:3, :3]
+    # Body Z axis must remain aligned with level gravity (no 14 deg roll).
+    tilt_deg = np.rad2deg(np.arccos(np.clip(R[2, 2], -1.0, 1.0)))
+    assert tilt_deg < 1.0
+    # Visual position and yaw updates must still take effect.
+    assert engine.current.transform[0, 3] < 0.19
+    assert abs(np.arctan2(R[1, 0], R[0, 0])) > 0.01
+
+
+def test_se3_exp_log_scalar_and_batched_numerical_equivalence():
+    """Optimized 1D/2D scalar se3_exp/se3_log must match batched paths across angle regimes."""
+    from plugins.external_motion_learning import se3_exp, se3_log
+
+    vectors = np.array([
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.1, -0.2, 0.05, 1e-7, -2e-7, 3e-7],
+        [0.3, 0.1, -0.2, 5e-4, -3e-4, 4e-4],
+        [0.5, -0.4, 0.2, 0.3, -0.5, 0.7],
+        [0.2, -0.1, 0.3, np.pi - 5e-6, 0.0, 0.0],
+    ], dtype=float)
+    batched_exp = se3_exp(vectors)
+    scalar_exp = np.stack([se3_exp(v) for v in vectors])
+    np.testing.assert_allclose(scalar_exp, batched_exp, atol=1e-12, rtol=1e-12)
+
+    batched_log = se3_log(batched_exp)
+    scalar_log = np.stack([se3_log(m) for m in batched_exp])
+    np.testing.assert_allclose(scalar_log, batched_log, atol=1e-11, rtol=1e-11)
+    np.testing.assert_allclose(scalar_log, vectors, atol=1e-9, rtol=1e-9)
