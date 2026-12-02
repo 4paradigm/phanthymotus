@@ -144,6 +144,7 @@ class SmolVLAProvider:
     def capabilities(self) -> dict:
         features = self._config.get("input_features") or {}
         image_keys = [k for k in features if "image" in k]
+        image_prefix = "observation.images."
         return {
             # The configured checkpoint name, not the architecture family:
             # `smolvla` is true of every one of them and tells an operator
@@ -162,7 +163,8 @@ class SmolVLAProvider:
             "control_hz": float(self._config.get("fps") or 30.0),
             "needs_state": any("state" in k for k in features),
             "n_cameras": len(image_keys),
-            "camera_keys": [key.removeprefix('observation.images.') for key in image_keys],
+            "camera_keys": [key[len(image_prefix):] if key.startswith(image_prefix) else key
+                            for key in image_keys],
             "image_size": self._image_size(features, image_keys),
             # LeRobot ships RTC for the flow-matching policies, but this
             # provider does not implement the prefix conditioning it needs, so

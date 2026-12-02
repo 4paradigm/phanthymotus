@@ -215,8 +215,10 @@ class Rig:
         return self.node.subscriptions[topic](SimpleNamespace(data=json.dumps(payload)))
 
     def ready(self, stamp=None, measured=MEASURED, **extra):
-        return self.emit(READY, **(dict(schema=SYNC, kind="state", stamp_ms=stamp or wall_ms(),
-                                       values=measured, ready=True, stationary=True, holder=None) | extra))
+        payload = dict(schema=SYNC, kind="state", stamp_ms=stamp or wall_ms(),
+                       values=measured, ready=True, stationary=True, holder=None)
+        payload.update(extra)
+        return self.emit(READY, **payload)
 
     def receipt(self, command, stamp, status="completed"):
         return self.emit(RECEIPT, schema=SYNC, kind="terminal", stamp_ms=stamp,

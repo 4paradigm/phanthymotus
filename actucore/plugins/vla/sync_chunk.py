@@ -1,5 +1,7 @@
 """Producer half of motus.sync_chunk/1. The caller serializes these calls with publish."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 from .negotiate import SYNC_SCHEMA, _finite
