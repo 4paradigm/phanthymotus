@@ -441,6 +441,7 @@ class State:
     last_coverage: float = 1.0
     tracker: Tracker = field(default_factory=Tracker)
     reactive: reactive.Avoidance = field(default_factory=reactive.Avoidance)
+    recovery_stop_ms: int | None = None
     unpaired_front_stop_ms: int | None = None
     unpaired_target_stop_ms: int | None = None
     # What we last asked the chassis to do. Stands in for odometry when none is
@@ -920,7 +921,14 @@ def decide_command(*, detections, depth, odom, config: Config, state: State,
         moving = deadband_for(limits, translating=True)
         if moving:
             forward_floor = max(forward_floor, moving[0] or 0.)
+    holding = state.recovery_stop_ms is not None
     decision = _decide(detections, depth, odom, config, state, dt, forward_floor)
+    if holding and state.recovery_stop_ms is not None and decision.status not in (ARRIVED, FAILED, IDLE):
+        # The publisher retries the first brake until it succeeds. Missing
+        # depth or a missing mount cannot release it or renew a zero packet.
+        decision = Decision(None, AVOIDING, "反应式避障：等待新的正前净空")
+    if decision.status != SEARCHING:
+        state.tracker.search_hint = None
     if limits and decision.publishes:
         vx, vy = decision.values[:2]
         decision.values = apply_deadband(decision.values, deadband_for(limits, vx or vy))
@@ -1011,7 +1019,30 @@ def _ego_twist(odom, state: State):
     return tuple(out), measured
 
 
-def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
+def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
+    """Latch only a near frontal surface during a stationary recovery manoeuvre."""
+    held = state.recovery_stop_ms
+    limit = stop_line + (.03 if held is not None else 0.)
+    if use_body:
+        forward, right = points.T
+        in_front = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
+        clearance = float(in_front.min()) if in_front.size else None
+        blocked = clearance is not None and clearance <= limit
+    else:
+        blocked = depth_mod.front_obstructed(depth["map"], limit, _keepout_m(config),
+                                             config.half_fov_rad, config.reactive_intrinsics)
+        clearance = _clearance(depth, config)[0] if held is not None and not blocked else None
+    if blocked:
+        state.recovery_stop_ms = max(stamp, held or 0)
+        return Decision(_twist(0., 0., 0.), AVOIDING, "反应式避障：重捕时正前近障，停车")
+    if held is not None:
+        if clearance is None or clearance <= limit or (held != 0 and stamp <= held):
+            return Decision(None, AVOIDING, "反应式避障：等待新的正前净空")
+        state.recovery_stop_ms = None
+    return None
+
+
+def _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor):
     stop = _twist(0., 0., 0.)
     rear = config.reactive_rear_m or 2. * config.half_width_m
     avoid = state.reactive
@@ -1098,6 +1129,10 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
 
     raw_obstacles = obstacles
+    if state.recovery_stop_ms is not None:
+        brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+        if brake is not None:
+            return brake
     if state.unpaired_front_stop_ms is not None:
         if state.last_clearance is None:
             return Decision(stop, AVOIDING, "反应式避障：等待前方净空读数")
@@ -1140,18 +1175,41 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         if not (search_view and angle is not None and state.searching_for_s < config.search_timeout_s
                 and yaw_limit > 0):
             return Decision(None, BLIND, "反应式避障：等待目标")
-        angle -= state.last_seen_side * config.half_fov_rad
-        if -angle * state.last_seen_side <= reactive.return_tolerance(config.floor_wz):
-            return Decision(None, BLIND, "反应式避障：等待目标")
         if yaw_limit < config.floor_wz:
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
-        if not reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
-                                      half_width=config.half_width_m, padding=.10 * config.half_width_m):
+        turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
+                                            half_width=config.half_width_m, padding=.10 * config.half_width_m)
+        if turn_clear or any(state.commanded):
+            brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+            if brake is not None:
+                return brake
+        if not turn_clear:
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向净空不足")
+        hint = None
+        if avoid.edge is None and state.target.lower().split("#", 1)[0] == "person":
+            hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
+        if hint is None:
+            sweep = angle - state.last_seen_side * config.half_fov_rad
+            candidate = state.tracker.search_hint
+            # After the tail clears, an outward sweep can lose an edge box
+            # before the next images arrive. Aim at the saved target while
+            # checking it, without accepting the new person's bearing.
+            keep_in_view = (scan_after_detour and candidate is not None
+                            and angle * candidate.border_turn > 0. and angle * sweep < 0.)
+            if not keep_in_view:
+                angle = sweep
+            if not keep_in_view and -angle * state.last_seen_side <= reactive.return_tolerance(config.floor_wz):
+                if candidate is not None:
+                    return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
+                return Decision(None, BLIND, "反应式避障：等待目标")
+        else:
+            angle = hint
         state.searching_for_s += dt
+        if hint is not None and abs(angle) <= config.bearing_std_rad:
+            return Decision(stop if any(state.commanded) else None, SEARCHING, "反应式避障：候选人居中，等待确认")
         yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
-        return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING,
-                        "反应式避障：近场清晰，朝最近目标方位复探")
+        reason = "反应式避障：朝候选人转向，等待确认" if hint is not None else "反应式避障：近场清晰，朝最近目标方位复探"
+        return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING, reason)
     inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
     distance = track.range_m if available else state.reactive.target_room + inner
     angle = -track.bearing_rad if available else 0.
@@ -1220,6 +1278,11 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         vx = 0.
     if not vx and not avoid.turn_clear:
         wz = 0.
+    if (not vx and not live and avoid.target_heading is not None
+            and (avoid.edge is None or avoid.edge[0] < -rear)):
+        brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+        if brake is not None:
+            return brake
     status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
     reason = "反应式避障"
     if avoid.front_blocked:
@@ -1312,7 +1375,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 avoid.target_hue = getattr(track, "hue", "")
             state.last_seen_side = math.copysign(1., track.bearing_rad)
             state.searching_for_s = 0.
-        return _reactive_decision(depth, config, state, track, ego, dt, forward_floor)
+        return _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor)
 
     # No usable observation is not the same as "nothing is there". Emitting
     # nothing lets the watchdog stop the robot, which is the right resting

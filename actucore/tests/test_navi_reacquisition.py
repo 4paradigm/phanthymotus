@@ -75,7 +75,7 @@ def test_lost_target_search_uses_confirmed_bearing_even_when_its_depth_pair_was_
     assert result.values[5] > 0.
     obstacle = frame.copy()
     obstacle[:, 30:50] = .18
-    assert step(6, [], {"map": obstacle, "body_from_optical": mount}).values is None
+    assert step(6, [], {"map": obstacle, "body_from_optical": mount}).values == [0.] * 6
     # Turning back across the last bearing is enough to inspect that side
     # of the old field of view. Do not carry on turning indefinitely.
     for index in range(7, 46):
@@ -291,6 +291,7 @@ def test_fixed_front_camera_can_search_only_with_its_raw_turn_clearance():
     assert result.status == policy.SEARCHING and result.values[:5] == [0.] * 5 and result.values[5] < 0.
     blocked = clear.copy()
     blocked[:, 35:45] = .04
+    assert step(blocked).values == [0.] * 6
     assert step(blocked).values is None
 
 
@@ -305,3 +306,128 @@ def test_ground_only_steering_columns_do_not_veto_a_clear_checked_search():
     result = policy.step(detections={"objects": []}, depth={"map": frame}, odom=None,
                          config=config, state=state, dt=.1)
     assert result.status == policy.SEARCHING and result.values[:5] == [0.] * 5
+
+
+def test_recovery_pivot_brakes_once_until_new_measured_front_clearance():
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60)
+    state = policy.State(target="person", last_seen_side=-1.)
+    state.reactive.last_target_yaw = .25
+
+    def step(stamp, distance):
+        depth = None if distance is None else {"map": np.full((60, 80), distance), "source_ms": stamp}
+        return policy.step(detections={"objects": []}, depth=depth, odom={"wz": 0.},
+                           config=config, state=state, dt=.1)
+
+    assert step(100, 3.).values[5] > 0.
+    assert step(200, .55).values == [0.] * 6
+    for stamp, distance in [(200, .55), (250, None), (300, np.nan), (200, 3.), (350, .62)]:
+        assert step(stamp, distance).values is None
+    assert step(400, .66).values[5] > 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_search_centers_a_consistent_candidate_without_accepting_its_identity(side):
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_width_m=.20, reactive_rear_m=.46, half_fov_rad=.79)
+    state = policy.State(target="person", last_seen_side=-side)
+    # The rear has cleared. Ego-motion placed the original on the opposite
+    # half of the new view from the side on which it disappeared.
+    state.reactive.target_heading = 0.
+    state.searching_for_s = .1
+    state.tracker.last_measured_point = np.array([2., -side * .40])
+    state.reactive.target_hue = "blue"
+    candidate = dict(person("yellow", side * .36), bbox_norm=[.44 + side*.18, .2, .56 + side*.18, .8])
+
+    def step(stamp, objects):
+        return policy.step(detections={"timestamp": stamp, "objects": objects},
+                           depth={"map": np.full((60, 80), 6.)}, odom={"wz": 0.},
+                           config=config, state=state, dt=.1)
+
+    for stamp in [.1, .1, .1, .2]:
+        assert step(stamp, [candidate]).values[5] * side > 0
+    assert step(.3, [candidate, dict(candidate)]).values[5] * side > 0
+    for stamp in [.4, .5]:
+        assert step(stamp, [candidate]).values[5] * side > 0
+    looked = step(.6, [candidate])
+    assert looked.values[:5] == [0.] * 5 and looked.values[5] * side < 0
+    assert state.tracker.matched_object is None
+    # A bridge may republish the same image. It cannot steer indefinitely.
+    for _ in range(7):
+        expired = step(.6, [candidate])
+    assert expired.values[5] * side > 0
+    assert step(.7, []).values[5] * side > 0
+
+
+def test_moving_head_search_uses_the_mount_from_the_person_frame():
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           reactive_vertical_intrinsics=(60, 40., 29.5), half_fov_rad=.79)
+    mount = np.array([[0., 0., 1., .1], [-1., 0., 0., 0.],
+                      [0., -1., 0., .42], [0., 0., 0., 1.]])
+    state = policy.State(target="person", last_seen_side=-1.)
+    state.tracker.last_measured_point = np.array([2., -.4])
+    candidate = dict(person("yellow", .36), bbox_norm=[.62, .2, .74, .8])
+
+    def step(tick, frame, lag_ms):
+        ms = 10_000 + tick * 100
+        detection = dict(timestamp=ms / 1000., capture_stamp_ns=(ms - lag_ms) * 10**6,
+                         capture_frame_id=frame, objects=[candidate])
+        depth = dict(map=np.full((60, 80), 6.), body_from_optical=mount, frame_id="front",
+                     source_ms=ms, capture_ms=ms, body_mount_required=True)
+        return policy.step(detections=detection, depth=depth, odom={"wz": 0.},
+                           config=config, state=state, dt=.1)
+
+    for i in range(6):
+        result = step(i, "other" if i < 3 else "front", 0 if i < 3 else 100)
+        assert result.values[5] > 0
+    for i in range(6, 9):
+        result = step(i, "front", 0)
+    assert result.values[:5] == [0.] * 5 and result.values[5] < 0.
+
+
+def test_person_reappearing_at_the_end_of_a_sweep_can_guide_a_checked_pivot():
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_fov_rad=.79)
+    state = policy.State(target="person", last_seen_side=-1.)
+    state.tracker.last_measured_point = np.array([1., -1.1])
+    candidate = dict(person("blue", .65), bbox_norm=[.76, .2, .89, .8])
+    for i in range(config.confirm_hits):
+        result = policy.step(detections={"timestamp": .1*i, "objects": [candidate]},
+                             depth={"map": np.full((60, 80), 6.)}, odom={"wz": 0.},
+                             config=config, state=state, dt=.1)
+        if i < config.confirm_hits - 1:
+            assert result.values is None
+    assert result.values is not None and result.values[:5] == [0.] * 5 and result.values[5] < 0.
+
+
+@pytest.mark.parametrize(("side", "box"), [(1, [.846, .2, 79/80, .8]), (-1, [0., .2, .154, .8])])
+def test_post_detour_sweep_does_not_push_a_returning_edge_box_out_of_view(side, box):
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_fov_rad=.79, floor_wz=.1)
+    state = policy.State(target="person", last_seen_side=-side, searching_for_s=.4)
+    state.reactive.target_heading = -side * .33
+    state.tracker.last_measured_point = np.array([2., -side * .68])
+    candidate = dict(person("yellow", side * .84), bbox_norm=box)
+    result = policy.step(detections={"timestamp": 1., "objects": [candidate]},
+                         depth={"map": np.full((60, 80), 6.)}, odom={"wz": 0.},
+                         config=config, state=state, dt=.1)
+    assert result.values[:5] == [0.] * 5
+    assert result.values[5] == pytest.approx(-side * math.atan2(.68, 2.))
+    assert state.tracker.matched_object is None
+
+
+def test_edge_hint_uses_the_side_of_the_camera_view_with_a_turned_head():
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 60., 39.5),
+                           reactive_vertical_intrinsics=(60, 60., 29.5), half_fov_rad=.6)
+    angle = .65
+    c, s = math.cos(angle), math.sin(angle)
+    mount = np.array([[s, 0., c, 0.], [-c, 0., s, 0.], [0., -1., 0., .42], [0., 0., 0., 1.]])
+    state = policy.State(target="person", last_seen_side=1., searching_for_s=.4)
+    state.reactive.body_projection = True
+    state.reactive.target_heading = .14
+    state.tracker.last_measured_point = np.array([2., .28])
+    candidate = dict(person("blue", .86), bbox_norm=[.86, .2, 1., .8])
+    result = policy.step(detections={"timestamp": 1., "objects": [candidate]},
+                         depth={"map": np.full((60, 80), 6.), "body_from_optical": mount},
+                         odom={"wz": 0.}, config=config, state=state, dt=.1)
+    assert result.values[:5] == [0.] * 5 and result.values[5] < 0.

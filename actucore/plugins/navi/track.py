@@ -202,6 +202,16 @@ def _measurement_std(range_m: float, config) -> float:
     return max(config.range_std_m, range_m * config.bearing_std_rad)
 
 
+@dataclass
+class SearchHint:
+    stamp: float
+    yaw: float
+    width: float
+    frames: int
+    border_turn: float
+    age_s: float = 0.
+
+
 class Tracker:
     """Holds the single track and the whole lifecycle. One instance per target."""
 
@@ -210,6 +220,7 @@ class Tracker:
         self.matched_object = None
         self._person_boxes = deque(maxlen=32)
         self._confirmed_hues = Counter()
+        self.search_hint: SearchHint | None = None
         self.last_measured_point = None
         self._last_target_speed = 0.
         self._last_scaled_width = None
@@ -219,6 +230,86 @@ class Tracker:
         # tracker that quietly refuses to confirm anything looks identical from
         # outside to a camera with nothing in front of it.
         self.last_reason = ""
+
+    def search_bearing(self, detections, depth, config, yaw_rate, dt):
+        """Guide a checked pivot from image bearings without updating identity or range."""
+        previous = self.search_hint
+        self.search_hint = None
+        detections = detections or {}
+        frame = detections.get("capture_frame_id")
+        optical_frame = depth.get("paired_frame_id", depth.get("frame_id"))
+        if frame and optical_frame and frame != optical_frame:
+            return None
+        stamp = detections.get("timestamp")
+        capture_ns = detections.get("capture_stamp_ns")
+        capture_ms = None
+        if type(capture_ns) is int and capture_ns > 0:
+            stamp = capture_ns / 1e9
+            capture_ms = capture_ns // 10**6
+        if (self.last_measured_point is None or config.reactive_intrinsics is None
+                or type(stamp) not in (int, float) or not math.isfinite(stamp)):
+            return None
+
+        mount = depth.get("body_from_optical") if config.reactive_vertical_intrinsics else None
+        optical_yaw = math.atan2(mount[1, 2], mount[0, 2]) if mount is not None else 0.
+        max_age = config.max_obs_age_ms / 1000.
+        required = max(3, config.confirm_hits)
+        if previous is not None:
+            previous.yaw = math.remainder(previous.yaw - yaw_rate * dt, math.tau)
+            previous.age_s += dt
+            if previous.age_s > max_age:
+                previous.frames = 0
+                previous.border_turn = 0.
+            if stamp <= previous.stamp:
+                self.search_hint = previous
+                if stamp == previous.stamp and previous.frames >= required:
+                    return math.remainder(previous.yaw - optical_yaw, math.tau)
+                return None
+        if mount is not None and depth.get("body_mount_required"):
+            # A new colour bearing needs the head pose at that exposure.
+            mount_ms = depth.get("paired_source_ms", depth.get("source_ms"))
+            if not frame or frame != optical_frame or capture_ms is None or capture_ms != mount_ms:
+                return None
+        width, fx, cx = config.reactive_intrinsics
+        origin = mount[:2, 3] if mount is not None else ((config.reactive_rear_m or 0.) / 2., 0.)
+        forward, left = self.last_measured_point - origin
+        expected = math.atan2(left, forward)
+        for obj in detections.get("objects") or []:
+            box = obj.get("bbox_norm")
+            if (str(obj.get("name")).lower() != "person" or float(obj.get("confidence") or 0.) < config.min_confidence
+                    or not box or not 0. <= box[0] < box[2] <= 1.):
+                continue
+            u, v = obj.get("position") or (box[0] + box[2] - 1., box[1] + box[3] - 1.)
+            right = ((u + 1.) * (width - 1.) / 2. - cx) / fx
+            yaw = -math.atan(right)
+            if mount is not None:
+                height, fy, cy = config.reactive_vertical_intrinsics
+                down = ((v + 1.) * (height - 1.) / 2. - cy) / fy
+                x, y = mount[:2, :3] @ (right, down, 1.)
+                yaw = math.atan2(y, x)
+            if abs(math.remainder(yaw - expected, math.tau)) > .65 * config.half_fov_rad:
+                continue
+            if self.search_hint is not None:
+                self.search_hint = None
+                return None
+            span = box[2] - box[0]
+            border = min(box[0], 1. - box[2])
+            # Some detectors report the last pixel as (width - 1) / width.
+            # A truncated box may keep the old bearing in view, but its
+            # apparent width cannot confirm a new bearing.
+            frames = int(border > 1. / width)
+            if frames and previous is not None and previous.frames:
+                elapsed = stamp - previous.stamp
+                drift = math.remainder(yaw - previous.yaw, math.tau)
+                if (elapsed <= max_age
+                        and abs(drift) <= 2. * config.bearing_std_rad + math.atan(span * width / fx)
+                        and min(span, previous.width) * 1.5 >= max(span, previous.width)):
+                    frames = previous.frames + 1
+            border_turn = math.remainder(yaw - optical_yaw, math.tau) if border <= span else 0.
+            self.search_hint = SearchHint(stamp, yaw, span, frames, border_turn)
+        if self.search_hint is not None and self.search_hint.frames >= required:
+            return math.remainder(self.search_hint.yaw - optical_yaw, math.tau)
+        return None
 
     def person_at_depth(self, source_ms, max_age_ms, frame_id=None, *, host_ms=None):
         """Match capture clocks, or host times for older VOP payloads."""
