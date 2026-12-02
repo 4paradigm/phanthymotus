@@ -7,7 +7,8 @@ import struct
 
 import numpy as np
 
-from .rgbd_imu import (MAX_IMU_GAP_NS, _multiply, _rotation, _scale, _vector,
+from .rgbd_imu import (MAX_ORIENTATION_EXTRAPOLATION_NS, MAX_ROTATION_HINT_GAP_NS,
+                       _multiply, _rotation, _scale, _vector, extrapolate_orientation,
                        imu_episode, imu_timestamps, interpolate_orientation)
 
 
@@ -49,7 +50,7 @@ class SlamRotationHint:
         dt = stamp-self.history[-1][0] if self.history else 0
         if self.history and self.source == source and dt == 0:
             return
-        if self.source != source or not 0 < dt <= MAX_IMU_GAP_NS:
+        if self.source != source or not 0 < dt <= MAX_ROTATION_HINT_GAP_NS:
             if self.source != source or dt < 0:
                 self.history.clear()
             # Keep usable brackets for delayed clouds, with a new generation
@@ -72,5 +73,13 @@ class SlamRotationHint:
                 break
             if before <= stamp <= after and generation == next_generation:
                 orientation = interpolate_orientation(((before, a), (after, b)), stamp)
+                return struct.pack('<8sQ4d', b'MOTUSRH1', generation, *orientation)
+        if self.history and self.last_rate is not None:
+            last_stamp, last_orientation, generation = self.history[-1]
+            dt_ns = stamp - last_stamp
+            if dt_ns == 0:
+                return struct.pack('<8sQ4d', b'MOTUSRH1', generation, *last_orientation.tolist())
+            if 0 < dt_ns <= MAX_ORIENTATION_EXTRAPOLATION_NS:
+                orientation = extrapolate_orientation(last_orientation, self.last_rate, dt_ns / 1e9)
                 return struct.pack('<8sQ4d', b'MOTUSRH1', generation, *orientation)
         return b''

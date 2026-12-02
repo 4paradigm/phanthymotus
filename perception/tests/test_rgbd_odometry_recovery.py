@@ -336,3 +336,19 @@ def test_only_a_responsive_failed_start_can_shorten_an_existing_retry_deadline(
     seconds[0] += .2
     card._recover()
     assert (card.instances['one'][0] is not session) == replace
+
+
+@pytest.mark.parametrize('reason,loss_kind,expected', [
+    ('ESKF awaits low-motion initialization; measured visual tracking available', 'fusion', True),
+    ('fusion recovery exceeded the 1 s mapping pause; re-initializing ESKF', 'fusion', True),
+    ('visual correction absent beyond the inertial bridge', 'fusion', True),
+    ('camera IMU unavailable during startup; using visual tracking', 'fusion', True),
+    ('any transient pause', 'fusion_transient', True),
+    ('IMU translations must contain two finite three-vectors', 'fusion', False),
+    ('modeled uncertainty test fault', 'fusion', False),
+    ('visual frame or segment changed', 'frame', False),
+    ('fusion frame time is stale, repeated or reset', 'clock', False),
+])
+def test_fusion_fallback_recoverable_classifies_transient_vs_hard_faults(reason, loss_kind, expected):
+    from plugins.rgbd_recovery import fusion_fallback_recoverable
+    assert fusion_fallback_recoverable(reason, loss_kind) is expected

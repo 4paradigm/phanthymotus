@@ -733,3 +733,81 @@ def test_geometry_tracking_cannot_fake_visual_fallback_continuity(fused):
     assert s.fallback is None
     assert s.gate.state == 'lost'
     assert 'no capture-matched visual pose' in s.gate.reason
+
+
+def test_startup_low_motion_fallback_automatically_warm_relocks_when_stabilized(fused):
+    make, now, _ = fused
+    s = make()
+    probe = s.observations.startup_gate
+    start = 1_000*MS
+    for i in range(6):
+        stamp = start + i*100*MS
+        now[0] = stamp + 20*MS
+        for offset in range(95, -1, -5):
+            imu(s, stamp - offset*MS)
+        x = 0.02 * i  # moving during startup prevents ESKF low-motion init
+        msg, info = native(s, stamp, x=x)
+        probe.input(stamp)
+        probe.accept(msg, info, now[0])
+        s.gate.input(stamp)
+        s.fusion._initialize(stamp, dict(position=[x, 0., 0.], quaternion=[0., 0., 0., 1.],
+                                         covariance=(np.eye(6)*.001).ravel().tolist()))
+    s._check_initialization(s.started + 0.7)
+    assert s.fallback is not None and s.fallback['recoverable'] is True
+    assert not s._fusing()
+    segment = s.segment
+    # Robot now stops at x=0.10; visual tracks immediately and ESKF warm re-locks in-segment.
+    relocked = False
+    for k in range(1, 16):
+        stamp = start + (5 + k)*100*MS
+        for offset in range(95, -1, -5):
+            imu_stamp = stamp - offset*MS
+            now[0] = imu_stamp + 1*MS
+            imu(s, imu_stamp)
+        s.gate.input(stamp)
+        feed(s, now, stamp, x=0.10)
+        if s._fusing():
+            relocked = True
+            break
+    assert relocked
+    assert s.segment == segment
+    assert s.fallback is None
+    assert s.fusion.state == 'tracking' and s.fusion.filter is not None
+    assert s._warm_relocks == 1
+    assert s.mode_transition['action'] == 'restore_assistance'
+
+
+def test_missing_translation_fallback_does_not_warm_relock_and_stays_in_visual(fused):
+    from test_rgbd_imu import packet
+    make, now, _ = fused
+    s = make()
+    stamp = 1_000*MS
+    now[0] = stamp + 10*MS
+    p = packet(stamp, camera_frame_id='camera_optical', clock_id='camera-global')
+    s._imu(NS(data=json.dumps(p)))
+    s._check_fusion(now[0])
+    assert s.fallback is not None and s.fallback['recoverable'] is False
+    for k in range(1, 12):
+        t = stamp + k*100*MS
+        for offset in range(95, -1, -5):
+            imu(s, t - offset*MS)
+        s.gate.input(t)
+        feed(s, now, t)
+    assert s.fallback is not None and not s._fusing()
+    assert s.gate.state == 'tracking'
+
+
+def test_dead_visual_during_recoverable_fallback_still_reports_lost(fused):
+    make, now, _ = fused
+    s = make()
+    stamp = 1_000*MS
+    now[0] = stamp + 20*MS
+    imu(s, stamp)
+    s.fusion.fault('ESKF awaits low-motion initialization; measured visual tracking available')
+    s._check_fusion(now[0])
+    assert s.fallback is not None and s.fallback['recoverable'] is True
+    for k in range(1, 20):
+        t = stamp + k*100*MS
+        s.gate.input(t)
+        feed(s, now, t, lost=True)
+    assert s.gate.state == 'lost'

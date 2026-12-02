@@ -5,7 +5,8 @@ import re
 
 import numpy as np
 
-from .rgbd_imu import MAX_IMU_GAP_NS, _multiply, imu_episode, imu_timestamps, interpolate_orientation
+from .rgbd_imu import (MAX_IMU_GAP_NS, MAX_ORIENTATION_EXTRAPOLATION_NS, _multiply,
+                       imu_episode, imu_timestamps, interpolate_orientation)
 
 
 def association_enabled(calibration):
@@ -63,7 +64,7 @@ class RotationHints:
     def __init__(self, calibration, node, segment, qos):
         self.enabled = association_enabled(calibration)
         self.frame, self.clock = calibration['frame_id'], calibration['clock_id']
-        self.offered = self.skipped = 0
+        self.offered = self.skipped = self.extrapolated = 0
         self.offered_stamps = deque(maxlen=64)
         self.last_offered_stamp_ns = self.last_skip_reason = self.last_offered_generation = None
         self.controller = calibration.get('controller_rotation')
@@ -119,6 +120,7 @@ class RotationHints:
         if type(stamp_ns) is not int or stamp_ns <= 0:
             return self._skip('hint requires an integer capture timestamp')
         quaternion = None
+        extrapolated = False
         if self.controller_history:
             quaternion = interpolate_orientation(self.controller_history, stamp_ns)
         if quaternion is not None:
@@ -126,6 +128,11 @@ class RotationHints:
         elif attitude is not None:
             source, generation = 'gyro_capture', attitude.rotation_generation
             quaternion = attitude.orientation_at(stamp_ns, now_ns, calibrated=True)
+            if quaternion is None:
+                quaternion = attitude.orientation_at(
+                    stamp_ns, now_ns, calibrated=True,
+                    max_extrapolation_ns=MAX_ORIENTATION_EXTRAPOLATION_NS)
+                extrapolated = quaternion is not None
         if quaternion is None:
             return self._skip('capture has no valid IMU orientation bracket')
         identity = source, generation
@@ -145,9 +152,11 @@ class RotationHints:
         except (RuntimeError, ValueError, TypeError):
             return self._skip('hint transport unavailable')
         self.offered += 1
+        if extrapolated:
+            self.extrapolated += 1
         self.offered_stamps.append(stamp_ns)
         self.last_offered_generation = identity
-        self.last_hint_source = source
+        self.last_hint_source = 'gyro_extrapolated' if extrapolated else source
         self.last_offered_stamp_ns, self.last_skip_reason = stamp_ns, None
         return True
 
@@ -158,6 +167,7 @@ class RotationHints:
 
     def info(self, stamp_ns=None, *, native=None):
         return dict(enabled=self.enabled, offered=self.offered, skipped=self.skipped,
+                    extrapolated=self.extrapolated,
                     offered_for_frame=stamp_ns in self.offered_stamps if stamp_ns is not None else None,
                     last_offered_stamp_ns=self.last_offered_stamp_ns,
                     last_skip_reason=self.last_skip_reason, native_applied=native,

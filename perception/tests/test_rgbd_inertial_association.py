@@ -242,7 +242,7 @@ def test_missing_lost_or_degraded_hint_is_skipped_without_waiting(hint_node):
     node, _, messages = hint_node
     hints = RotationHints(association_config(), node, 'segment-a', object())
     attitude = observed_pair()
-    assert not hints.offer(attitude, 1_150_000_000, 1_150_000_000)
+    assert not hints.offer(attitude, 1_350_000_000, 1_350_000_000)
     assert not hints.offer(attitude, 1_050_000_000, 1_100_000_000, available=False)
     attitude.fault('source unavailable')
     assert not hints.offer(attitude, 1_050_000_000, 1_100_000_000)
@@ -534,7 +534,7 @@ def test_recorded_odometry_includes_native_counters_without_an_info_request(hint
 
 
 @pytest.mark.parametrize('change,step', [
-    ({}, 100_000_001), ({'epoch': 'boot2'}, 10_000_000),
+    ({}, 200_000_001), ({'epoch': 'boot2'}, 10_000_000),
     ({'camera_from_gyro': [[0,-1,0],[1,0,0],[0,0,1]]}, 10_000_000),
     ({'source_id': 'another-sensor'}, 10_000_000),
 ])
@@ -567,3 +567,33 @@ def test_hint_after_clock_rewind_reads_only_the_new_imu_run(hint_node):
     assert hints.offer(attitude,start,start)
     q = messages[-1].quaternion
     np.testing.assert_allclose([q.x,q.y,q.z,q.w], attitude.quaternion)
+
+
+def test_sparse_10_8_hz_imu_offers_gyro_extrapolated_hints_during_turns_without_lockout(hint_node):
+    from plugins.rgbd_association import RotationHints
+    node, _, messages = hint_node
+    hints = RotationHints(association_config(), node, 'segment-a', object())
+    attitude = ImuAttitude('optical', 'capture-clock')
+    t0 = 1_000_000_000
+    # 10.8 Hz cadence with 142 ms P95 intervals during a 1 rad/s yaw turn.
+    stamps = [t0, t0 + 92_000_000, t0 + 234_000_000, t0 + 326_000_000]
+    for s in stamps:
+        attitude.observe(packet(s, angular_velocity=[0., 0., 1.]), s)
+    assert attitude.rotation_generation == 1
+    # Capture 60 ms past latest IMU extrapolates cleanly without breaking generation.
+    capture1 = stamps[-1] + 60_000_000
+    assert hints.offer(attitude, capture1, capture1)
+    assert hints.info()['extrapolated'] == 1
+    assert hints.info()['last_hint_source'] == 'gyro_extrapolated'
+    q = messages[-1].quaternion
+    expected_angle = (capture1 - t0) / 1e9
+    np.testing.assert_allclose([q.x, q.y, q.z, q.w],
+                               [0., 0., np.sin(expected_angle / 2), np.cos(expected_angle / 2)], atol=1e-6)
+    # Next IMU arrives within 142 ms; interpolated capture stays in the same generation.
+    next_imu = stamps[-1] + 142_000_000
+    attitude.observe(packet(next_imu, angular_velocity=[0., 0., 1.]), next_imu)
+    assert hints.offer(attitude, stamps[-1] + 100_000_000, next_imu)
+    assert hints.info()['last_hint_source'] == 'gyro_capture'
+    # Long dropout (> 200 ms) refuses to invent orientation.
+    assert not hints.offer(attitude, next_imu + 250_000_000, next_imu + 250_000_000)
+    assert hints.info()['last_skip_reason'] == 'capture has no valid IMU orientation bracket'

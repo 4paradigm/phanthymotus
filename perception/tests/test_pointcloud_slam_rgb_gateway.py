@@ -79,7 +79,7 @@ def test_rotation_prior_requires_a_capture_bracket_in_the_declared_base(tmp_path
         n.start()
         imu(990)
         imu(1010)
-        imu(1120)  # Publication lag can put a later gyro gap before this cloud.
+        imu(1220)  # Publication lag can put a later gyro gap (>200 ms) before this cloud.
         for index, stamp in enumerate((1000, 1020, 1040), start=1):
             n._measurement_clock_ns = lambda s=stamp: s*10**6
             if stamp == 1040:

@@ -59,6 +59,40 @@ def test_recovery_corrections_cannot_resume_an_expired_mapping_pause():
         stamp = imu_until(c, stamp, .265)
         sample = c.observe_frame(stamp, *images(), pose(), stamp+1_000_000)
         assert sample['pose'] is None
+    assert c.state == 'initializing' and c.filter is None and c.warm_reinits == 1
+    assert 'pause' in c.reason
+
+
+def test_transient_pause_expiry_warm_reinitializes_and_relocks_without_terminal_loss():
+    c, stamp = warmed()
+    stamp = imu_until(c, stamp, .5)
+    c.observe_frame(stamp, *images(), None, stamp+1_000_000)
+    for _ in range(3):
+        stamp = imu_until(c, stamp, .265)
+        sample = c.observe_frame(stamp, *images(), pose(), stamp+1_000_000)
+        assert sample['pose'] is None
+    assert c.state == 'initializing' and c.warm_reinits == 1
+    # Stable visual + IMU observations warm-reinitialize and re-lock tracking
+    # without hitting a terminal lost state.
+    resumed = None
+    for _ in range(10):
+        stamp = imu_until(c, stamp, .1)
+        sample = c.observe_frame(stamp, *images(), pose(), stamp+1_000_000)
+        assert c.state != 'lost'
+        if sample['pose'] is not None:
+            resumed = sample
+            break
+    assert resumed is not None and c.state == 'tracking'
+    assert decode_slam_odom(resumed).segment_id == 'run'
+    assert c.info(stamp+1_000_000)['warm_reinits'] == 1
+
+
+def test_pause_expiry_without_visual_pose_still_faults_to_lost():
+    c, stamp = warmed()
+    stamp = imu_until(c, stamp, .5)
+    c.observe_frame(stamp, *images(), None, stamp+1_000_000)
+    c.good = 2
+    c._accept_correction(stamp+700_000_000, visual_pose=None)
     assert c.state == 'lost' and 'pause' in c.reason
 
 
@@ -78,7 +112,7 @@ def test_late_same_segment_recovery_requires_bounded_measured_visual_continuity(
     if tracks:
         assert decode_slam_odom(sample).segment_id == 'run'
     else:
-        assert c.state == 'lost'
+        assert c.state == 'initializing' and c.filter is None and c.warm_reinits == 1
 
 
 def noisy(x=0., variance=.04):

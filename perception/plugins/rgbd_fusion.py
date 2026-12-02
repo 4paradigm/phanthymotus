@@ -293,6 +293,7 @@ class ShortTermFusion:
         self.geometry_runner = self.geometry_job = None
         self.revision = 0
         self.zero_velocity_updates = 0
+        self.warm_reinits = 0
 
     def _start_pause(self):
         if self.pause_context is None and self.last_tracking is not None and self.recovery_policy is not None:
@@ -542,7 +543,7 @@ class ShortTermFusion:
                 if visual_pose is not None and self._initialize(stamp, visual_pose):
                     self.last_visual = self.last_confident = stamp
                     self.last_visual_wall = now_ns
-                    self.reference = (stamp, depth.copy(), deepcopy(visual_pose))
+                    self.reference = (stamp, depth.copy() if depth is not None else None, deepcopy(visual_pose))
                 return self._finish(stamp, diagnostic)
             self._propagate(stamp)
             self.revision += 1
@@ -593,17 +594,37 @@ class ShortTermFusion:
             self.visual_good += 1
         self.good += 1
         if self.state == 'tracking' or self.good >= 3:
+            pause_budget = self.pause_context.budget_ns if self.pause_context else INERTIAL_LIMIT_NS
             if (self.state != 'tracking' and self.last_tracking is not None and
-                    stamp-self.last_tracking[0] > (self.pause_context.budget_ns if self.pause_context else INERTIAL_LIMIT_NS) and
+                    stamp-self.last_tracking[0] > pause_budget and
                     not self._verified_late_visual(stamp, visual_pose)):
-                self.fault(f'fusion recovery exceeded the {(self.pause_context.budget_ns if self.pause_context else INERTIAL_LIMIT_NS)/1e9:g} s mapping pause; restart required')
+                if visual_pose is not None:
+                    self._reinitialize_after_pause(stamp, visual_pose, pause_budget)
+                else:
+                    self.fault(f'fusion recovery exceeded the {pause_budget/1e9:g} s mapping pause; restart required')
             else:
                 self.state, self.reason = 'tracking', None
                 if visual_pose is not None:
-                    self.reference = (stamp, depth.copy(), deepcopy(visual_pose))
+                    self.reference = (stamp, depth.copy() if depth is not None else None, deepcopy(visual_pose))
                 self.last_tracking = (stamp, self.filter.camera_pose(), deepcopy(visual_pose))
         else:
             self.state, self.reason = 'recovering', 'waiting for three consistent observations'
+
+    def _reinitialize_after_pause(self, stamp, visual_pose, pause_budget_ns):
+        """Degrade cleanly to warm ESKF re-initialization instead of terminal loss."""
+        self.filter = None
+        self.reference = None
+        self.last_tracking = None
+        self.good = self.visual_good = 0
+        self.pause_context = None
+        self.bridge_budget_ns = INERTIAL_LIMIT_NS
+        self.aid = 'none'
+        self.warmup.clear()
+        self.warmup.append((stamp, deepcopy(visual_pose)))
+        self.warm_reinits += 1
+        self.state = 'initializing'
+        self.reason = (f'fusion recovery exceeded the {pause_budget_ns/1e9:g} s mapping pause; '
+                       're-initializing ESKF')
 
     def _verified_late_visual(self, stamp, visual_pose):
         # The mapping wait can expire before three measured results finish.
@@ -620,7 +641,8 @@ class ShortTermFusion:
         return True
 
     def _assist_with_geometry(self, stamp, depth, now_ns, diagnostic):
-        if not (self.geometry and self.reference and stamp-self.reference[0] <= 1_000_000_000):
+        if not (self.geometry and depth is not None and self.reference and
+                self.reference[1] is not None and stamp-self.reference[0] <= 1_000_000_000):
             return
         ref_stamp, ref_depth, ref_pose = self.reference
         ref_p, ref_r = pose_values(ref_pose)
@@ -809,6 +831,7 @@ class ShortTermFusion:
                      uncertainty_model='engineering_prior_unvalidated',
                      translation_integrated=True, mapping_allowed=self.state == 'tracking',
                      zero_velocity_updates=self.zero_velocity_updates,
+                     warm_reinits=self.warm_reinits,
                      imu=self.imu.info(now_ns),
                      last_frame=deepcopy(self.frames[-1]) if self.frames else None)
         if history:

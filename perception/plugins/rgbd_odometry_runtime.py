@@ -29,7 +29,8 @@ from .rgbd_imu import ImuAttitude
 from .rgbd_association import (RotationHints, association_enabled, native_hint_statistics,
                                require_rotation_hint_runtime)
 from .rgbd_recovery import (AuxiliaryHealthProbe, ASSISTANCE_RETRY_S,
-                            VISUAL_INITIALIZATION_S, assistance_mode, visual_calibration)
+                            ESKF_WARM_REINIT_COOLDOWN_S, VISUAL_INITIALIZATION_S,
+                            assistance_mode, fusion_fallback_recoverable, visual_calibration)
 from .rgbd_fusion import (MAX_FRAME_AGE_NS, MAX_VISUAL_RESULT_AGE_NS, ShortTermFusion, log_rotation,
                           observation_covariance, pose_values)
 from .rgbd_body_mount import CaptureMounts
@@ -945,6 +946,7 @@ class RgbdSession:
         from rtabmap_msgs.msg import RGBDImage, OdomInfo
         calibration = dict(calibration)
         start_with_rotation_only = calibration.pop('_start_with_rotation_only', False)
+        self._started_with_rotation_only = start_with_rotation_only
         self.requested_calibration = dict(calibration if requested_calibration is None else requested_calibration)
         self.time_policy = TimePolicy(input_registry.clock_id if input_registry else 'rgbd_ingress/' + uuid.uuid4().hex)
         self.contexts_by_stamp = OrderedDict()
@@ -1016,6 +1018,9 @@ class RgbdSession:
         self.counts = dict(pairs=0, estimates=0, dropped_pairs=0, rejected_inputs=0)
         self.input_rejection = None
         self.fallback = None
+        self._warm_fusion = None
+        self._warm_reinit_at = 0.
+        self._warm_relocks = 0
         self.started = time.monotonic()
         self.visual_initialization_started = self.mode_changed_at = self.started
         self.first_tracking_at = None
@@ -1377,6 +1382,12 @@ class RgbdSession:
                             return
                     else:
                         self.imu.observe(packet, now)
+                        warm = getattr(self, '_warm_fusion', None)
+                        if warm is not None and warm.state != 'lost':
+                            try:
+                                warm.observe_imu(packet, now)
+                            except ValueError:
+                                self._warm_fusion = None
                     return
                 sample = self.imu.observe(packet, now)
                 if sample is None:
@@ -1614,6 +1625,11 @@ class RgbdSession:
             # this session through the supervisor, which retains the body fuser.
             self.fusion.fault(*failure)
             self.gate.fault(*failure)
+        if (self._fusing() and self.fusion.state == 'initializing' and
+                getattr(self.fusion, 'warm_reinits', 0) > 0 and
+                self.fusion.visual_fallback_stamp is not None and self.gate.state != 'lost'):
+            self.fusion.fault('ESKF re-initializing after transient pause; using visual tracking',
+                              'fusion_transient')
         if (getattr(self, 'fusion', None) is not None and getattr(self, 'fallback', None) is None and
                 self.fusion.state == 'lost' and self.gate.state != 'lost'):
             if self.fusion.loss_kind in ('frame', 'clock', 'input'):
@@ -1644,10 +1660,16 @@ class RgbdSession:
         hints = getattr(self, 'rotation_hints', None)
         mode = ('controller_rotation' if self.calibration.get('controller_rotation') else
                 'visual' if hints and hints.enabled else 'visual_only')
-        self.fallback = dict(mode=mode, reason=reason, since_ns=now,
+        recoverable = (fusion_fallback_recoverable(reason, self.fusion.loss_kind) and
+                       not getattr(self, '_started_with_rotation_only', False))
+        self.fallback = dict(mode=mode, reason=reason, since_ns=now, recoverable=recoverable,
                              fused_visual_offset_m=None if offset is None else round(offset[0], 4),
                              fused_visual_offset_deg=None if offset is None else round(float(np.rad2deg(offset[1])), 2))
         self.mode_changed_at = time.monotonic()
+        self._warm_reinit_at = self.mode_changed_at
+        self._warm_fusion = (self._new_warm_fusion()
+                             if recoverable and self.imu is not None and self.imu.state == 'active'
+                             and self.fusion.translations is not None else None)
         self.mode_transition = dict(action='degrade_assistance', previous_segment=self.segment,
                                     from_mode=assistance_mode(self.calibration), to_mode=mode, reason=reason)
         if self.gate.last_pose is None and self.fusion.last_tracking is None:
@@ -1696,6 +1718,83 @@ class RgbdSession:
             gate.degrade(reason, now)
         gate.reason = mode.replace('_', '-') + ' fallback after ESKF loss: ' + reason
         logging.getLogger(__name__).warning('RGB-D %s: %s', self.segment, gate.reason)
+
+    def _new_warm_fusion(self):
+        warm = ShortTermFusion(
+            self.segment, self.calibration['frame_id'], self.calibration['clock_id'],
+            self.calibration['K'], self.calibration.get('depth_geometry', False),
+            inertial_association=association_enabled(self.calibration))
+        warm.recovery_policy = self.gate.recovery_policy
+        return warm
+
+    def _step_warm_fusion(self, stamp, pose_msg, info_msg, now):
+        """Warm-reinitialize ESKF in the background during recoverable visual fallback."""
+        fallback = getattr(self, 'fallback', None)
+        if (fallback is None or not fallback.get('recoverable') or
+                self.fusion is None or self.imu is None or self.imu.state != 'active'):
+            return
+        now_s = time.monotonic()
+        warm = getattr(self, '_warm_fusion', None)
+        if warm is None:
+            if now_s - getattr(self, '_warm_reinit_at', 0.) < ESKF_WARM_REINIT_COOLDOWN_S:
+                return
+            self._warm_fusion = self._new_warm_fusion()
+            self._warm_reinit_at = now_s
+            return
+        if warm.state == 'lost':
+            if now_s - getattr(self, '_warm_reinit_at', 0.) >= ESKF_WARM_REINIT_COOLDOWN_S:
+                self._warm_fusion = None
+                self._warm_reinit_at = now_s
+            return
+        if not warm.samples or warm.samples[-1][0] < stamp:
+            return
+        try:
+            p, q = pose_msg.pose.pose.position, pose_msg.pose.pose.orientation
+            visual_pose = dict(
+                position=[p.x, p.y, p.z], quaternion=[q.x, q.y, q.z, q.w],
+                frame_id=pose_msg.header.frame_id, child_frame_id=pose_msg.child_frame_id,
+                covariance=list(pose_msg.pose.covariance),
+                quality_weight=max(1., 50. / max(1, info_msg.inliers)),
+            )
+            observation_covariance(visual_pose)
+        except (ValueError, TypeError, AttributeError, np.linalg.LinAlgError):
+            return
+        quality = dict(visual_usable=True, weight=1., depth_fraction=1.,
+                       contrast=1., sharpness=1., reason=None)
+        warm.observe_frame(stamp, None, None, visual_pose, now, image_quality=quality)
+        if warm.state != 'tracking' or warm.filter is None:
+            return
+        offset = warm.tracking_offset()
+        if offset is None or offset[0] > FALLBACK_OFFSET_M or offset[1] > FALLBACK_OFFSET_RAD:
+            self._warm_fusion = None
+            self._warm_reinit_at = now_s
+            return
+        previous_mode = fallback['mode']
+        warm.imu = self.imu
+        self.fusion = warm
+        self._warm_fusion = None
+        if getattr(self, 'geometry_worker', None) is not None:
+            self.fusion.geometry_runner = self.geometry_worker
+        old_obs = self.observations
+        new_obs = CaptureObservations(self.fusion)
+        if old_obs is not None:
+            new_obs.visual_sink = old_obs.visual_sink
+            new_obs.counts.update(old_obs.counts)
+            new_obs.last_added = max(old_obs.last_added, stamp)
+        else:
+            new_obs.last_added = stamp
+        new_obs.last_tracking_info = info_msg
+        self.observations = new_obs
+        self.fallback = None
+        self._warm_relocks = getattr(self, '_warm_relocks', 0) + 1
+        self.mode_changed_at = now_s
+        self.mode_transition = dict(
+            action='restore_assistance', previous_segment=self.segment,
+            from_mode=previous_mode, to_mode=assistance_mode(self.calibration),
+            reason='ESKF warm re-locked after visual/IMU stabilization')
+        self.gate.reason = None
+        logging.getLogger(__name__).info(
+            'RGB-D %s: ESKF warm re-locked in-segment from %s', self.segment, previous_mode)
 
     def _label_fallback(self, sample):
         vendor = sample['vendor']
@@ -1908,6 +2007,8 @@ class RgbdSession:
                 if sample:
                     self._publish(sample)
                     self.counts['estimates'] += 1
+                    if getattr(self, 'fallback', None) is not None and self.fallback.get('recoverable'):
+                        self._step_warm_fusion(stamp, pose, info, now)
                 elif (self.gate.state == 'recovering' and self.gate.last_pose is not None and
                         stamp > self.gate.last_pose[0]):
                     # Capture-stamped barrier: the map pauses before any later cloud.

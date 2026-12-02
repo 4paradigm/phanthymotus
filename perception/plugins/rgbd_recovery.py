@@ -8,6 +8,27 @@ from .rgbd_imu import ImuAttitude, translation_extrinsics
 VISUAL_INITIALIZATION_S = 15.
 ASSISTANCE_RETRY_S = 20.
 TRACKING_RESET_S = 5.
+ESKF_WARM_REINIT_COOLDOWN_S = 1.
+
+
+_RECOVERABLE_FUSION_MARKERS = (
+    'low-motion initialization',
+    'camera IMU unavailable during startup',
+    'fusion initialization timed out',
+    'mapping pause',
+    're-initializing ESKF',
+    'inertial bridge',
+)
+
+
+def fusion_fallback_recoverable(reason, loss_kind=None):
+    """Whether a degraded visual fallback may warm-reinitialize ESKF in-segment."""
+    if loss_kind in ('frame', 'clock', 'input', 'imu'):
+        return False
+    if loss_kind == 'fusion_transient':
+        return True
+    text = str(reason or '')
+    return any(marker in text for marker in _RECOVERABLE_FUSION_MARKERS)
 
 
 def assistance_mode(calibration):

@@ -7,6 +7,8 @@ from itertools import islice
 import numpy as np
 
 MAX_IMU_GAP_NS = 100_000_000
+MAX_ROTATION_HINT_GAP_NS = 200_000_000
+MAX_ORIENTATION_EXTRAPOLATION_NS = 200_000_000
 
 
 def imu_timestamps(packet, received_ns):
@@ -91,6 +93,21 @@ def rotation_from_quaternion(q):
                      [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]])
 
 
+def extrapolate_orientation(quaternion, angular_velocity, dt_s):
+    """Integrate a unit quaternion forward over a bounded short horizon using gyro rate."""
+    q = np.asarray(quaternion, dtype=float)
+    if angular_velocity is None or dt_s <= 0.:
+        return (q / np.linalg.norm(q)).tolist()
+    w = np.asarray(angular_velocity, dtype=float)
+    speed = float(np.linalg.norm(w))
+    if speed <= 1e-12:
+        return (q / np.linalg.norm(q)).tolist()
+    half = speed * dt_s / 2.
+    delta = np.r_[w / speed * np.sin(half), np.cos(half)]
+    result = _multiply(q, delta)
+    return (result / np.linalg.norm(result)).tolist()
+
+
 def interpolate_orientation(history, image_stamp_ns):
     """Interpolate the shortest arc within a prevalidated orientation history."""
     previous = None
@@ -129,6 +146,7 @@ class ImuAttitude:
         self.state, self.reason = 'initializing', 'waiting for an IMU packet'
         self.last_stamp = self.last_accel = 0
         self.quaternion = None
+        self.last_angular_velocity = None
         self.history = deque(maxlen=512)
         self.orientation_history = deque(maxlen=512)
         self.provenance = {}
@@ -160,13 +178,14 @@ class ImuAttitude:
             changed = source != self.rotation_source
             delta_ns = stamp-self.last_stamp if self.history else 0
             duplicate = bool(self.history) and not changed and delta_ns == 0
-            if not duplicate and (changed or not 0 < delta_ns <= MAX_IMU_GAP_NS):
+            if not duplicate and (changed or not 0 < delta_ns <= MAX_ROTATION_HINT_GAP_NS):
                 self.rotation_generation += 1
                 self.rotation_run_length = 0
             if not duplicate:
                 self.rotation_run_length = min(self.rotation_run_length+1, self.orientation_history.maxlen)
             if changed or delta_ns < 0:
                 self.quaternion = None
+                self.last_angular_velocity = None
                 dt = 0.
             else:
                 dt = delta_ns/1e9
@@ -197,6 +216,7 @@ class ImuAttitude:
                     self.quaternion = _multiply(self.quaternion, delta)
                     self.quaternion /= np.linalg.norm(self.quaternion)
             self.state, self.reason = 'active', None
+            self.last_angular_velocity = angular.copy()
             if not duplicate:
                 self.history.append(stamp)
                 self.orientation_history.append((stamp, self.quaternion.copy()))
@@ -209,8 +229,8 @@ class ImuAttitude:
     def covers(self, image_stamp_ns, now_ns):
         return self.orientation_at(image_stamp_ns, now_ns, calibrated=True) is not None
 
-    def orientation_at(self, image_stamp_ns, now_ns, *, calibrated=False):
-        """Snapshot an actual capture bracket; never propagate or revive a filter.
+    def orientation_at(self, image_stamp_ns, now_ns, *, calibrated=False, max_extrapolation_ns=0):
+        """Snapshot an actual capture bracket; optionally extrapolate over a bounded short horizon.
 
         The caller holds its session lock. Absolute nanoseconds stay integers;
         only the difference between the two measured captures becomes a ratio.
@@ -221,8 +241,17 @@ class ImuAttitude:
             return None
         history = self.orientation_history
         if calibrated:
+            if self.rotation_run_length <= 0:
+                return None
             history = islice(history, len(history)-self.rotation_run_length, None)
-        return interpolate_orientation(history, image_stamp_ns)
+        result = interpolate_orientation(history, image_stamp_ns)
+        if result is not None or max_extrapolation_ns <= 0:
+            return result
+        last_stamp, last_q = self.orientation_history[-1]
+        dt_ns = image_stamp_ns - last_stamp
+        if 0 < dt_ns <= max_extrapolation_ns:
+            return extrapolate_orientation(last_q, self.last_angular_velocity, dt_ns / 1e9)
+        return None
 
     def info(self, now_ns):
         return {'enabled': True, 'status': self.status(now_ns), 'reason': self.reason,

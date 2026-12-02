@@ -455,3 +455,57 @@ def test_nonrigid_camera_extrinsic_cannot_supply_orientation(rotation):
     with pytest.raises(ValueError, match='rotation'):
         attitude.observe(packet(camera_from_gyro=np.asarray(rotation).tolist()), 1_000_000_000)
     assert attitude.orientation_at(1_000_000_000, 1_000_000_000) is None
+
+
+def test_sparse_imu_orientation_extrapolates_within_short_horizon_and_rejects_long_dropouts():
+    from plugins.rgbd_imu import MAX_ORIENTATION_EXTRAPOLATION_NS
+    attitude = aid()
+    t0 = 1_000_000_000
+    # 10.8 Hz stream with 142 ms P95 gap during a 1 rad/s yaw turn.
+    for stamp in (t0, t0 + 92_000_000, t0 + 234_000_000):
+        attitude.observe(packet(stamp, angular_velocity=[0., 0., 1.]), stamp)
+    assert attitude.rotation_generation == 1
+    assert attitude.rotation_run_length == 3
+    # Default strict bracketing still refuses extrapolation.
+    assert attitude.orientation_at(t0 + 300_000_000, t0 + 300_000_000, calibrated=True) is None
+    # Bounded short-gap gyro extrapolation succeeds within 200 ms.
+    extrap = attitude.orientation_at(
+        t0 + 334_000_000, t0 + 334_000_000, calibrated=True,
+        max_extrapolation_ns=MAX_ORIENTATION_EXTRAPOLATION_NS)
+    assert extrap is not None
+    expected_angle = 0.334
+    np.testing.assert_allclose(extrap, [0., 0., np.sin(expected_angle / 2), np.cos(expected_angle / 2)], atol=1e-6)
+    # Long dropout (> 200 ms) refuses to invent orientation.
+    assert attitude.orientation_at(
+        t0 + 234_000_000 + MAX_ORIENTATION_EXTRAPOLATION_NS + 1,
+        t0 + 234_000_000 + MAX_ORIENTATION_EXTRAPOLATION_NS + 1,
+        calibrated=True, max_extrapolation_ns=MAX_ORIENTATION_EXTRAPOLATION_NS) is None
+    # Before history start still returns None.
+    assert attitude.orientation_at(
+        t0 - 10_000_000, t0 + 234_000_000, calibrated=True,
+        max_extrapolation_ns=MAX_ORIENTATION_EXTRAPOLATION_NS) is None
+
+
+def test_slam_rotation_hint_handles_sparse_gyro_and_rejects_long_dropouts():
+    import struct
+    from plugins.pointcloud_slam_rotation import SlamRotationHint
+    hint = SlamRotationHint(dict(
+        topic='/imu', child_frame_id='base_link', gyro_frame_id='gyro',
+        child_from_gyro=np.eye(3).tolist()))
+    t0 = 1_000_000_000
+    for stamp in (t0, t0 + 92_000_000, t0 + 234_000_000):
+        hint.observe(packet(stamp, angular_velocity=[0., 0., 1.]))
+    assert hint.generation == 1
+    # Capture 100 ms past latest gyro sample gets bounded gyro-integrated orientation.
+    raw = hint.payload(t0 + 334_000_000)
+    assert len(raw) == 48
+    magic, generation, qx, qy, qz, qw = struct.unpack('<8sQ4d', raw)
+    assert magic == b'MOTUSRH1' and generation == 1
+    np.testing.assert_allclose([qx, qy, qz, qw],
+                               [0., 0., np.sin(0.334 / 2), np.cos(0.334 / 2)], atol=1e-6)
+    # Long dropout (> 200 ms) returns empty payload.
+    assert hint.payload(t0 + 435_000_000) == b''
+    # Gap > 200 ms starts a new generation and never bridges across the dropout.
+    hint.observe(packet(t0 + 500_000_000, angular_velocity=[0., 0., 1.]))
+    assert hint.generation == 2
+    assert hint.payload(t0 + 350_000_000) == b''
