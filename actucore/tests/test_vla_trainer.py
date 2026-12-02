@@ -27,7 +27,9 @@ from plugins.vla_trainer import VLATrainerPlugin
 
 
 KEY = 'test-only-management-bearer-not-a-credential'
+NEW_KEY = 'test-only-replacement-management-sentinel'
 CONFIG = {'endpoint': 'http://127.0.0.1:12345', 'api_key': KEY}
+NEW_ENDPOINT = 'https://172.16.2.3:8443'
 CAM = {'top': 'base_0_rgb', 'wrist': 'left_wrist_0_rgb'}
 MS = 1_000_000
 SPLIT = dict(train=['train-1'], val=['val-1'], camera_map=CAM)
@@ -468,14 +470,25 @@ def test_only_management_arguments_and_no_control_or_inference(card, wire):
     assert tool['name'] == 'vlatrainer' and not tool['topic_in'] and not tool['topic_out']
     schema = tool['inputSchema']
     assert schema['additionalProperties'] is False
-    permitted = {'info', 'upload_episode', 'create_dataset', 'operation_status', 'submit_job', 'job_status',
-                 'cancel_job', 'deploy_model', 'deployment_status', 'delete_deployment'}
-    assert set(schema['properties']['action']['enum']) == set(schema['x-action-params']) == permitted
+    management = {'info', 'list_episodes', 'upload_episode', 'create_dataset', 'operation_status', 'submit_job',
+                  'job_status', 'cancel_job', 'deploy_model', 'deployment_status', 'delete_deployment'}
+    assert set(schema['properties']['action']['enum']) == management | {'config', 'start', 'stop'}
+    assert set(schema['x-action-params']) == management
+    assert {k for k, v in schema['x-action-params'].items() if v.get('readOnly') is True} == {
+        'info', 'list_episodes', 'operation_status', 'job_status', 'deployment_status',
+    }
+    cfg = tool['configSchema']
+    assert cfg == {'type': 'object', 'required': [], 'properties': {
+        'endpoint': {'type': 'string', 'scope': 'shared', 'x-sensitive': True},
+        'api_key': {'type': 'string', 'scope': 'shared', 'format': 'password'},
+    }}
+    assert 'recording_root' not in json.dumps(cfg) and CONFIG['endpoint'] not in json.dumps(tool)
     assert KEY not in json.dumps([tool, call(card, 'info')])
     for field in ('url', 'endpoint', 'path', 'recording_root', 'api_key', 'headers', 'config', 'command', 'verify'):
-        assert field not in schema['properties']
         error(call(card, 'submit_job', **JOB, **{field: KEY}))
-    for action in ('config', 'infer', 'start', 'control'):
+    for field in ('url', 'path', 'recording_root', 'headers', 'config', 'command', 'verify'):
+        assert field not in schema['properties']
+    for action in ('infer', 'control'):
         error(call(card, action))
     assert not wire.calls
 
@@ -487,6 +500,173 @@ def bundle_module(monkeypatch):
     monkeypatch.setitem(sys.modules, 'rclpy.executors', SimpleNamespace())
     import actucore.main as main
     return main
+
+
+def in_memory_rpc(main, method, params=None):
+    payload = json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params or {})).encode()
+    handler = main.make_handler()
+    rpc = handler.__new__(handler)
+    rpc.headers, rpc.rfile, rpc._send = {'Content-Length': str(len(payload))}, io.BytesIO(payload), Mock()
+    rpc.do_POST()
+    code, body = rpc._send.call_args.args
+    assert code == 200
+    return json.loads(body)['result']
+
+
+def test_real_mcp_trainer_lifecycle_and_schema_without_io(bundle_module, monkeypatch, caplog, wire):
+    main = bundle_module
+    bundle = main.ActuCoreBundle({'plugins': {'vla_trainer': {}}})
+    monkeypatch.setattr(main, '_bundle', bundle)
+    caplog.set_level(logging.DEBUG)
+    listed = in_memory_rpc(main, 'tools/list')['tools']
+    tool, = listed
+    assert tool['name'] == 'vlatrainer' and tool['topic_in'] == tool['topic_out'] == []
+    assert set(tool['configSchema']['properties']) == {'endpoint', 'api_key'}
+
+    def action(name, **params):
+        result = in_memory_rpc(main, 'tools/call', {'name': 'vlatrainer', 'arguments': {'action': name, **params}})
+        return json.loads(result['content'][0]['text'])
+
+    assert action('info')['configured'] is False
+    assert action('stop')['state'] == 'idle'
+    assert action('config', endpoint=NEW_ENDPOINT, api_key=NEW_KEY) == {'state': 'idle', 'configured': True}
+    for name, expected in (('start', 'running'), ('start', 'running'), ('stop', 'idle'), ('stop', 'idle')):
+        heartbeat = {'state': expected, 'configured': True, 'topic_in': [], 'topic_out': []}
+        assert action(name) == action('info') == heartbeat
+        assert not wire.HTTP.called and not wire.HTTPS.called
+    assert all(secret not in caplog.text + json.dumps(listed) for secret in (NEW_ENDPOINT, NEW_KEY))
+
+
+def test_config_is_atomic_partial_and_empty_restores_yaml_values(card, wire):
+    def set_config(**fields):
+        reply = dispatch(card, 'config', **fields)
+        assert all(value not in json.dumps(reply) for value in (KEY, NEW_KEY, NEW_ENDPOINT))
+        return reply
+
+    def read_pair(scheme, host, port, key):
+        assert call(card, 'job_status', job_id='my-job') == {}
+        assert getattr(wire, scheme).call_args.args == (host, port)
+        assert wire.calls[-1][2]['authorization'] == 'Bearer ' + key
+
+    ok = {'state': 'idle', 'configured': True}
+    assert set_config(endpoint=NEW_ENDPOINT) == ok
+    read_pair('HTTPS', '172.16.2.3', 8443, KEY)
+    assert set_config(api_key=NEW_KEY) == ok
+    read_pair('HTTPS', '172.16.2.3', 8443, NEW_KEY)
+    for invalid in ({'endpoint': CONFIG['endpoint'], 'api_key': 'bad key'},
+                    {'endpoint': 'http://192.0.2.1:12345', 'api_key': KEY}):
+        error(set_config(**invalid))
+        read_pair('HTTPS', '172.16.2.3', 8443, NEW_KEY)
+    assert set_config(recording_root='/unused') == {
+        'state': 'error', 'status': 422, 'adapter_ok': False, 'error': 'unexpected config argument',
+    }
+    assert set_config(endpoint='') == ok
+    read_pair('HTTP', '127.0.0.1', 12345, NEW_KEY)
+    assert set_config(api_key='') == ok
+    read_pair('HTTP', '127.0.0.1', 12345, KEY)
+    assert set_config(endpoint=NEW_ENDPOINT, api_key=NEW_KEY) == ok
+    assert set_config(endpoint=None, api_key=None) == ok
+    read_pair('HTTP', '127.0.0.1', 12345, KEY)
+    assert dispatch(card, 'start')['state'] == 'running'
+    assert set_config(endpoint=NEW_ENDPOINT, api_key=NEW_KEY) == {'state': 'running', 'configured': True}
+
+
+def test_yaml_bearer_is_validated_without_origin_and_bad_env_cannot_break_bundle(monkeypatch, bundle_module, wire):
+    keyvar = 'ACTUCORE_VLA_TRAINER_API_KEY'
+    monkeypatch.setenv(keyvar, 'bad env bearer')
+    with pytest.raises(ValueError, match='bearer'):
+        VLATrainerPlugin({'api_key': 'bad yaml bearer'})
+    bundle = bundle_module.ActuCoreBundle({})
+    assert not dispatch(bundle, 'info')['configured'] and not wire.calls
+
+
+@pytest.mark.parametrize('endpoint', [None, CONFIG['endpoint']])
+def test_valid_environment_bearer_is_preserved_even_without_origin(monkeypatch, wire, endpoint):
+    keyvar = 'ACTUCORE_VLA_TRAINER_API_KEY'
+    cfg = {} if endpoint is None else {'endpoint': endpoint}
+    monkeypatch.setenv(keyvar, KEY)
+    c = VLATrainerPlugin(cfg)
+    assert dispatch(c, 'info')['configured'] is bool(endpoint)
+    if endpoint is None:
+        error(dispatch(c, 'job_status', job_id='unconfigured'))
+        assert not wire.calls
+        assert dispatch(c, 'config', endpoint=CONFIG['endpoint'])['configured'] is True
+    assert dispatch(c, 'job_status', job_id='using-env') == {}
+    assert wire.calls[-1][2]['authorization'] == 'Bearer ' + KEY
+
+
+@pytest.mark.parametrize('endpoint,allowed', [
+    ('https://172.31.1.2:8443', True), ('http://10.0.0.3:8443', True),
+    ('https://127.0.0.1:8443', True), ('https://localhost:8443', True),
+    ('https://[::1]:8443', True), ('https://worker.invalid:8443', False),
+    ('https://192.0.2.23:8443', False), ('http://127.0.0.2:8443', False),
+    ('https://172.31.1.2', False),
+])
+def test_config_preserves_host_local_only_policy(wire, endpoint, allowed):
+    c = VLATrainerPlugin(CONFIG, local_only=True)
+    reply = dispatch(c, 'config', endpoint=endpoint, api_key=NEW_KEY)
+    if allowed:
+        assert reply == {'state': 'idle', 'configured': True}
+    else:
+        error(reply)
+    assert not wire.calls
+    assert dispatch(c, 'job_status', job_id='private') == {}
+    assert wire.calls[0][2]['authorization'] == 'Bearer ' + (NEW_KEY if allowed else KEY)
+
+
+@pytest.mark.parametrize('blocked_at', ['connect', 'response'])
+def test_config_does_not_hold_request_lock_and_old_reply_stays_redacted(card, wire, caplog, blocked_at):
+    entered, release, configured = Event(), Event(), Event()
+    old_reply, new_cfg = [], []
+    caplog.set_level(logging.DEBUG)
+
+    def wait_for_reconfiguration():
+        entered.set()
+        assert release.wait(5), 'test did not release old response'
+
+    def old_response():
+        if blocked_at == 'response':
+            wait_for_reconfiguration()
+        return response(200, {'nested': {'server_echo': KEY}})
+
+    def reconfigure():
+        new_cfg.append(dispatch(card, 'config', endpoint=NEW_ENDPOINT, api_key=NEW_KEY))
+        configured.set()
+
+    wire.HTTP.return_value.getresponse.side_effect = old_response
+    if blocked_at == 'connect':
+        old_connection = wire.HTTP.return_value
+
+        def old_connect(*_args, **_kwargs):
+            wait_for_reconfiguration()
+            return old_connection
+
+        wire.HTTP.side_effect = old_connect
+    old = Thread(target=lambda: old_reply.append(dispatch(card, 'job_status', job_id='old')), daemon=True)
+    new = Thread(target=reconfigure, daemon=True)
+    old.start()
+    try:
+        assert entered.wait(2), 'old request never reached transport'
+        new.start()
+        assert configured.wait(2) and old.is_alive() and not release.is_set(), 'config blocked on old I/O'
+        assert new_cfg == [{'state': 'idle', 'configured': True}]
+        assert dispatch(card, 'job_status', job_id='new') == {}
+        for ctor, target in ((wire.HTTP, ('127.0.0.1', 12345)), (wire.HTTPS, ('172.16.2.3', 8443))):
+            ctor.assert_called_once()
+            assert ctor.call_args.args == target
+    finally:
+        release.set()
+        old.join(5)
+        if new.ident is not None:
+            new.join(5)
+    assert not old.is_alive() and not new.is_alive()
+    assert {(p, h['authorization']) for _, p, h, _ in wire.calls} == {
+        ('/v1/jobs/old', 'Bearer ' + KEY), ('/v1/jobs/new', 'Bearer ' + NEW_KEY),
+    }
+    assert len(wire.calls) == 2
+    assert len(old_reply) == 1
+    error(old_reply[0])
+    assert all(secret not in caplog.text + json.dumps([old_reply, new_cfg]) for secret in (KEY, NEW_KEY, NEW_ENDPOINT))
 
 
 def test_bundle_reads_trainer_root_not_legacy_recorder_root(bundle_module, wire, tmp_path):
@@ -668,7 +848,101 @@ def test_unconfigured_card_is_inert(tmp_path, wire):
     assert not wire.calls
 
 
-def run_guarded(tmp_path, program, *args):
+def test_list_is_local_and_accepts_empty_or_missing_recording_directory(card, tmp_path, wire):
+    c = VLATrainerPlugin({}, recording_root=tmp_path / 'raw')
+    expected = {'state': 'idle', 'episodes': [], 'total': 0, 'truncated': False}
+    assert dispatch(c, 'info')['configured'] is False
+    assert dispatch(c, 'list_episodes') == expected
+    (tmp_path / 'raw').mkdir()
+    assert dispatch(c, 'list_episodes') == expected
+    assert dispatch(c, 'start')['state'] == 'running'
+    assert dispatch(c, 'list_episodes') == {**expected, 'state': 'running'}
+    assert not wire.HTTP.called and not wire.HTTPS.called
+
+
+def test_list_projects_safe_metadata_and_degrades_bad_json(card, wire, tmp_path):
+    healthy = sealed(tmp_path / 'raw', 'z-complete')
+    failed = sealed(tmp_path / 'raw', 'b-failed')
+    malformed = sealed(tmp_path / 'raw', 'a-malformed')
+    (malformed / 'manifest.json').write_text('{', encoding='utf-8')
+    manifest = failed / 'manifest.json'
+    data = json.loads(manifest.read_text())
+    data.update(outcome='failed', task=f'Use {tmp_path}/not-in-reply', robot_type='Bearer ' + KEY,
+                private_details={'path': str(tmp_path), 'api_key': KEY})
+    manifest.write_text(json.dumps(data), encoding='utf-8')
+    reply = dispatch(card, 'list_episodes')
+    bad_row, failed_row, good_row = reply['episodes']
+    assert (reply['total'], reply['truncated']) == (3, False)
+    assert bad_row['episode_id'] == malformed.name and bad_row['ready_for_upload'] is False
+    assert bad_row['status'] == 'incomplete_or_invalid'
+    assert (bad_row['cameras'], bad_row['counts']) == ([], {})
+    assert failed_row['episode_id'] == failed.name and failed_row['ready_for_upload'] is False
+    assert failed_row['outcome'] == 'failed'
+    assert good_row == {'episode_id': healthy.name, 'ready_for_upload': True, 'outcome': 'success',
+                        'raw_status': 'valid', 'task': 'Observe the colored blocks', 'robot_type': 'bench',
+                        'cameras': ['top', 'wrist'], 'fps': 10, 'counts': {'image': 6, 'state': 3, 'action': 2}}
+    assert all(secret not in json.dumps(reply) for secret in (str(tmp_path), KEY, 'private_details'))
+    assert not wire.calls
+
+
+@pytest.mark.parametrize('kind', ['root', 'ancestor', 'episode', 'manifest', 'journal', 'images',
+                                  'manifest-hardlink', 'journal-hardlink', 'manifest-fifo', 'journal-fifo',
+                                  'images-file'])
+def test_list_refuses_aliases_and_nonregular_entries(tmp_path, wire, kind):
+    ancestor = tmp_path / 'parent'
+    root = ancestor / 'raw'
+    raw = sealed(root)
+    paths = {'root': root, 'ancestor': ancestor, 'episode': raw, 'manifest': raw / 'manifest.json',
+             'journal': raw / 'events.jsonl', 'images': raw / 'images'}
+    target = paths[kind.split('-')[0]]
+    outside = tmp_path / 'outside'
+    target.rename(outside)
+    if kind.endswith('-hardlink'):
+        os.link(outside, target)
+    elif kind.endswith('-fifo'):
+        os.mkfifo(target)
+    elif kind.endswith('-file'):
+        target.write_text('not a directory')
+    else:
+        target.symlink_to(outside, target_is_directory=outside.is_dir())
+    reply = dispatch(VLATrainerPlugin({}, recording_root=root), 'list_episodes')
+    if kind in ('root', 'ancestor'):
+        error(reply)
+        assert reply == {'state': 'error', 'error': 'unable to inspect recording directory'}
+    elif kind == 'episode':
+        assert reply == {'state': 'idle', 'episodes': [], 'total': 0, 'truncated': False}
+    else:
+        row, = reply['episodes']
+        assert row['status'] == 'incomplete_or_invalid' and row['ready_for_upload'] is False
+    assert str(tmp_path) not in json.dumps(reply) and not wire.calls
+
+
+def test_list_is_stably_bounded_and_never_reads_journal_or_images(card, wire, tmp_path, monkeypatch):
+    root = tmp_path / 'raw'
+    first = sealed(root, 'a-complete')
+    for i in reversed(range(205)):
+        (root / f'z-{i:03}').mkdir()
+    with (first / 'events.jsonl').open('ab') as sparse:
+        sparse.truncate(40 << 20)
+    attempts = []
+    open_file = os.open
+
+    def observe_open(path, *args, **kw):
+        name = Path(os.fsdecode(path)).name
+        attempts.append(name)
+        assert name not in ('events.jsonl', 'top', 'wrist'), name
+        return open_file(path, *args, **kw)
+
+    monkeypatch.setattr(os, 'open', observe_open)
+    result = dispatch(card, 'list_episodes')
+    assert result['total'] == 206 and result['truncated'] is True
+    assert len(result['episodes']) == 200
+    assert [r['episode_id'] for r in result['episodes']] == ['a-complete'] + [f'z-{i:03}' for i in range(199)]
+    assert result['episodes'][0]['ready_for_upload'] is True
+    assert 'z-199' not in attempts and 'z-204' not in attempts and not wire.calls
+
+
+def run_guarded(tmp_path, program, *args, pillow=True):
     # A fresh interpreter catches imports even when another test loaded torch or a ROS stub.
     guard = '''
 import http.client, socket, sys
@@ -688,9 +962,13 @@ class Guard:
 sys.meta_path.insert(0, Guard())
 sys.path.insert(0, sys.argv[1])
 '''
+    if not pillow:
+        guard = guard.replace("'torch',", "'PIL', 'torch',")
     checks = '\nassert not Guard.attempted, Guard.attempted\noffline.assert_not_called()\n'
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'TMPDIR': os.environ['TMPDIR'],
+           'HF_HUB_OFFLINE': '1', 'HF_DATASETS_OFFLINE': '1'}
     process = subprocess.run([sys.executable, '-I', '-B', '-c', guard + program + checks, str(ACTUCORE), *args],
-                             cwd=tmp_path, capture_output=True, text=True, timeout=20)
+                             cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
     assert process.returncode == 0, process.stderr
 
 
@@ -742,3 +1020,13 @@ while reply.get('state') == 'in_progress':
 assert reply == {'episode_id': 'train-1'}, reply
 conn.request.assert_called_once()
 ''', str(raw.parent))
+
+
+def test_list_without_pillow_or_model_or_ros(tmp_path):
+    raw = sealed(tmp_path / 'raw')
+    run_guarded(tmp_path, '''
+from plugins.vla_trainer import VLATrainerPlugin
+c = VLATrainerPlugin({}, recording_root=sys.argv[2])
+result = c.dispatch('vlatrainer', {'action': 'list_episodes'})
+assert result['total'] == 1 and result['episodes'][0]['ready_for_upload'] is True, result
+''', str(raw.parent), pillow=False)

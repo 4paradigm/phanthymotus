@@ -1,10 +1,11 @@
-"""Build a deterministic training upload from a private snapshot of one M1 attempt."""
+"""Inspect local M1 attempts and build deterministic, fully checked upload snapshots."""
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
+from heapq import nsmallest
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,12 @@ _MAX_LINE = 64 << 10
 _CHUNK = 1 << 20
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CAMERA = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_SENSITIVE_TEXT = re.compile(
+    r"\bbearer\b|\b(?:api[ _-]?key|token|secret|password|passwd|authorization)\s*[:=]"
+    r"|\b(?:sk-|gh[pousr]_|github_pat_|eyJ)", re.IGNORECASE,
+)
+_OUTCOMES = ("success", "failed", "failure", "aborted", "cancelled", "canceled", "timeout", "recording", "sealing")
+_RAW_STATUSES = ("valid", "invalid", "incomplete", "unvalidated", "pending", "recording", "sealing")
 _IMAGE = re.compile(rf"images/({_CAMERA.pattern})/([0-9]+\.(?:jpg|jpeg|png))")
 _FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG"}
 _F32_MAX = float.fromhex("0x1.fffffep+127")
@@ -114,11 +121,7 @@ def _copy(parent, name, target, limit, checks):
     return before.st_size, digest.hexdigest()
 
 
-def _metadata(stage, episode_id):
-    manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
-    if (not isinstance(manifest, dict) or manifest.get("episode_id") != episode_id
-            or manifest.get("raw_status") != "valid" or manifest.get("outcome") != "success"):
-        raise ValueError("expected a successful, raw-valid attempt with the requested episode_id")
+def _cameras(manifest):
     cameras = manifest.get("cameras")
     if (not isinstance(cameras, dict) or not 1 <= len(cameras) <= 16
             or not all(_CAMERA.fullmatch(key) for key in cameras)
@@ -137,6 +140,15 @@ def _metadata(stage, episode_id):
     if any(len({camera[field] for camera in cameras.values()}) != len(cameras)
            for field in ("camera_id", "role", "topic")):
         raise ValueError("duplicate camera identity, role, or topic")
+    return cameras
+
+
+def _metadata(stage, episode_id):
+    manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+    if (not isinstance(manifest, dict) or manifest.get("episode_id") != episode_id
+            or manifest.get("raw_status") != "valid" or manifest.get("outcome") != "success"):
+        raise ValueError("expected a successful, raw-valid attempt with the requested episode_id")
+    _cameras(manifest)
     if any(not isinstance(manifest.get(k), str) or not manifest[k].strip() for k in ("task", "robot_type", "action_mode")):
         raise ValueError("invalid manifest metadata")
     for kind in ("state", "action"):
@@ -153,6 +165,114 @@ def _metadata(stage, episode_id):
                 for q in (queue, *queue.get("per_stream", {}).values()))):
         raise ValueError("raw has reported drops or writer errors")
     return manifest
+
+
+def _preview_text(value, limit):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    # Do not relay paths, URLs, control characters, or recognizable credential text.
+    if not value or not value.isprintable() or '/' in value or '\\' in value or _SENSITIVE_TEXT.search(value):
+        return None
+    return value[:limit]
+
+
+def _manifest_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate manifest field")
+    return value
+
+
+def _invalid_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
+def _recording_manifest(episode):
+    name = "manifest.json"
+    before = os.stat(name, dir_fd=episode, follow_symlinks=False)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 0 < before.st_size <= _MAX_MANIFEST:
+        raise ValueError("invalid manifest file")
+    version = _version(before)
+    with os.fdopen(os.open(name, _FILE, dir_fd=episode), "rb") as src:
+        _check_version(os.fstat(src.fileno()), version)
+        raw = src.read(before.st_size + 1)
+        _check_version(os.fstat(src.fileno()), version)
+    if len(raw) != before.st_size:
+        raise ValueError("manifest changed while reading")
+    _check_version(os.stat(name, dir_fd=episode, follow_symlinks=False), version)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_manifest_object, parse_constant=_invalid_constant)
+
+
+def _episode_preview(root, episode_id, version):
+    row = dict(episode_id=episode_id, ready_for_upload=False, outcome=None, raw_status=None,
+               task=None, robot_type=None, cameras=[], fps=None, counts={}, status="incomplete_or_invalid")
+    try:
+        with ExitStack() as fds:
+            episode = os.open(episode_id, _DIR, dir_fd=root)
+            fds.callback(os.close, episode)
+            _check_version(os.fstat(episode), version)
+            manifest = _recording_manifest(episode)
+            if not isinstance(manifest, dict) or manifest.get("episode_id") != episode_id:
+                return row
+            cameras = sorted(_cameras(manifest))
+            journal = os.stat("events.jsonl", dir_fd=episode, follow_symlinks=False)
+            images = os.stat("images", dir_fd=episode, follow_symlinks=False)
+            if not stat.S_ISREG(journal.st_mode) or journal.st_nlink != 1 or not stat.S_ISDIR(images.st_mode):
+                return row
+            _check_version(os.stat(episode_id, dir_fd=root, follow_symlinks=False), version)
+    except (OSError, ValueError, RecursionError):
+        return row
+
+    outcome, raw_status = manifest.get("outcome"), manifest.get("raw_status")
+    fps, counts = manifest.get("fps"), manifest.get("counts")
+    row.update(outcome=outcome if outcome in _OUTCOMES else None,
+               raw_status=raw_status if raw_status in _RAW_STATUSES else None,
+               task=_preview_text(manifest.get("task"), 200), robot_type=_preview_text(manifest.get("robot_type"), 64),
+               cameras=cameras, fps=fps if type(fps) is int and 0 < fps <= _MAX_EVENTS else None,
+               counts={k: counts[k] for k in ("image", "state", "action")
+                       if isinstance(counts, dict) and type(counts.get(k)) is int and 0 <= counts[k] <= _MAX_EVENTS})
+    if (row["outcome"] is not None and outcome not in ("recording", "sealing") and raw_status == "valid"
+            and not (manifest.get("raw_error") or manifest.get("writer_error"))):
+        row.pop("status")
+        row["ready_for_upload"] = outcome == "success"
+    return row
+
+
+def list_episodes(recording_root: Path, limit: int = 200) -> dict:
+    """List up to 200 IDs in ascending order; readiness is only a metadata preflight."""
+    if type(limit) is not int or limit < 0:
+        raise ValueError("limit must be a nonnegative integer")
+    limit = min(limit, 200)
+    with ExitStack() as fds:
+        try:
+            root = _root_fd(fds, recording_root)
+        except FileNotFoundError:
+            return dict(episodes=[], total=0, truncated=False)
+        total = 0
+
+        def candidates(entries):
+            nonlocal total
+            for entry in entries:
+                if not _ID.fullmatch(entry.name):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue  # a child that disappears before identification is not a candidate
+                if stat.S_ISDIR(info.st_mode):
+                    total += 1
+                    yield entry.name, _version(info)
+
+        with os.scandir(root) as entries:
+            # Count all candidates, but retain and inspect only the first page of IDs.
+            selected = nsmallest(max(1, limit), candidates(entries), key=lambda item: item[0])[:limit]
+        episodes = [_episode_preview(root, name, version) for name, version in selected]
+        if not os.path.samestat(os.fstat(root), os.fstat(_root_fd(fds, recording_root))):
+            raise ValueError("recording directory changed while listing")
+        return dict(episodes=episodes, total=total, truncated=total > limit)
 
 
 def _references(event, cameras, stamp):
