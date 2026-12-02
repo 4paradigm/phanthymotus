@@ -55,6 +55,7 @@ DEFAULT_TOPIC = "/actucore/navi/cmd"
 CONTROL_MODE = "twist"
 ACTION_DIM = 6
 REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
+_DEPTH_PAIR_HISTORY = 8
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
@@ -93,7 +94,7 @@ _IGNORED_LEGACY_FIELDS = frozenset(("k_yaw", "k_fwd", "adaptive_k_yaw",
                                     "stop_tolerance_m"))
 
 
-def _sensor_qos():
+def _sensor_qos(depth=2):
     """BEST_EFFORT, to match what every producer this card reads actually uses.
 
     **A reliable subscriber does not match a best-effort publisher.** ROS2 treats
@@ -108,15 +109,14 @@ def _sensor_qos():
     visual_depth both use `_PUB_QOS`, the R1 driver's loco_state uses
     `_LOW_LAT_QOS`, and all three would rather drop a frame than block on one.
 
-    Depth 2 rather than 10: this card only ever reads the newest sample, and a
-    deeper queue just means the frame it eventually processes is older.
+    Latest-value inputs use depth 2. Capture mounts carry distinct frame stamps.
     """
     from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                            ReliabilityPolicy)
 
     return QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
                       history=HistoryPolicy.KEEP_LAST,
-                      depth=2,
+                      depth=depth,
                       durability=DurabilityPolicy.VOLATILE)
 
 
@@ -1352,7 +1352,8 @@ class NaviPlugin:
             mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
             if mount:
                 bound["body_mount"] = mount
-                node.create_subscription(String, mount, lambda m: self._on_string("body_mount", m), qos)
+                node.create_subscription(String, mount, lambda m: self._on_string("body_mount", m),
+                                         _sensor_qos(depth=_DEPTH_PAIR_HISTORY))
         if bound["image"]:
             # Kept as bytes and decoded only when a frame is drawn: the camera
             # runs at 15 fps and the overlay at 5, so decoding on arrival would
@@ -1453,6 +1454,7 @@ class NaviPlugin:
         if not isinstance(payload, dict):
             return
         now = int(time.time() * 1000)
+        paired_received = None
         with self._obs_lock:
             if role == "objects":
                 self._objects = self._normalise_boxes(payload)
@@ -1462,13 +1464,20 @@ class NaviPlugin:
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
             elif role == "body_mount":
-                stamp_ns = payload.get("stamp_ns")
-                pair = camera_mod.capture_mount(self._depth_vendor, payload)
-                if type(stamp_ns) is int and stamp_ns > 0 and pair is not None:
-                    self._depth_mounts[stamp_ns] = pair[0]
-                    self._pair_depth(stamp_ns)
+                measurement = camera_mod.capture_mount(self._depth_vendor, payload)
+                if measurement is not None:
+                    stamp_ns, mount, _ = measurement
+                    if payload["status"] == "unavailable" and (
+                            stamp_ns in self._depth_mounts
+                            or self._depth_source_ns is not None and stamp_ns < self._depth_source_ns
+                            and stamp_ns not in self._depth_frames):
+                        return
+                    self._depth_mounts[stamp_ns] = mount
+                    paired_received = self._pair_depth(stamp_ns)
                     if len(self._depth_mounts) > 32:
-                        self._depth_mounts.pop(next(iter(self._depth_mounts)))
+                        # Retain transforms for the eight buffered depth frames.
+                        oldest = next(stamp for stamp in self._depth_mounts if stamp not in self._depth_frames)
+                        self._depth_mounts.pop(oldest)
             elif role == "odom":
                 # All three axes the policy uses, not just `vx`. The stuck
                 # detector only ever wanted forward speed, but the tracker
@@ -1508,6 +1517,9 @@ class NaviPlugin:
                         twist = None
                     self._motion_samples.append((self._odom_ms, twist))
 
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
+
     def _on_image(self, message):
         """The raw camera frame, kept compressed until something draws it."""
         with self._obs_lock:
@@ -1520,6 +1532,31 @@ class NaviPlugin:
         if frame is not None and mount is not None and (
                 self._paired_depth is None or self._paired_depth[0] < source_ns):
             self._paired_depth = source_ns, *frame, mount
+            return frame[1]  # First local receipt of this depth frame.
+        return None
+
+    def _resume_on_depth_pair(self, received_ms):
+        # A delayed transform can complete a valid pair between timer ticks.
+        # Re-run the normal decision once, including the newest raw-depth veto.
+        with self._lock:
+            if (self._timer is None or not self._running or self._paused
+                    or self._last_decision is None
+                    or self._last_decision.reason != policy_mod.WAITING_FOR_DEPTH_MOUNT):
+                return
+            # A due timer can already be queued on this callback group.
+            if self._timer.is_ready():
+                return
+            now = time.time()
+            last_send = self._published_until_s - self._ttl_ms / 1000.
+            if now - last_send < 1. / self._rate_hz:
+                return
+            depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
+            if not 0 <= int(now * 1000) - received_ms <= depth_age:
+                return
+            before = self._published
+            self._tick()
+            if self._published != before:
+                self._timer.reset()
 
     def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None,
                        capture_ms=None, frame_id=None):
@@ -1538,9 +1575,13 @@ class NaviPlugin:
             self._depth_frame_id = frame_id or self._depth_vendor.get("frame_id")
             if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
                 self._depth_frames[source_ns] = (depth, received_ms, self._depth_frame_id)
-                if len(self._depth_frames) > 8:
+                if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
                     self._depth_frames.pop(next(iter(self._depth_frames)))
-                self._pair_depth(source_ns)
+                paired_received = self._pair_depth(source_ns)
+            else:
+                paired_received = None
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
 
     def _on_depth_map(self, message):
         received_ms = int(time.time() * 1000)

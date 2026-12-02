@@ -84,6 +84,7 @@ STUCK = "stuck"
 BLIND = "blind"          # no usable observation — distinct from "nothing seen"
 FAILED = "failed"        # terminal, and the caller is owed this answer
 IDLE = "idle"
+WAITING_FOR_DEPTH_MOUNT = "反应式避障：等待深度的配对外参"
 
 # A distance schedule, not online plant identification. Bounds are fixed so a
 # stalled chassis cannot learn an ever-larger command or a new speed floor.
@@ -1079,7 +1080,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if state.unpaired_target_stop_ms is not None and not use_body:
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
-        return Decision(None, BLIND, "反应式避障：等待深度的配对外参")
+        return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
     if use_body and mount[0, 2] < .75:
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if use_body and not state.reactive.body_projection:
@@ -1229,7 +1230,12 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         else:
             angle = hint
         state.searching_for_s += dt
-        if hint is not None and abs(angle) <= config.bearing_std_rad:
+        centered = config.bearing_std_rad
+        if state.tracker.person_continuously_visible:
+            # The original is already in view. A heading acceptable on
+            # arrival needs no floor-speed pivot while its range is checked.
+            centered = max(centered, config.arrive_align_tol * config.half_fov_rad)
+        if hint is not None and abs(angle) <= centered:
             return Decision(stop if any(state.commanded) else None, SEARCHING, "反应式避障：候选人居中，等待确认")
         yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
         reason = "反应式避障：朝候选人转向，等待确认" if hint is not None else "反应式避障：近场清晰，朝最近目标方位复探"

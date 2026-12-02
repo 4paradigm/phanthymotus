@@ -163,20 +163,35 @@ def mount_topic(vendor):
 
 
 def capture_mount(vendor, sample):
-    """Read a rigid body-from-camera transform for one identified measurement."""
+    """Read the measured stamp, rigid body-from-camera transform and validation flag."""
     import numpy as np
 
     if not mount_topic(vendor):
         return None
     declared = vendor["body_mount"]
-    if (sample.get("status") != "available" or sample.get("stamp_source") != "measurement"
+    identity = ("schema", "mode", "length_unit", "transform_direction", "parent_frame",
+                "child_frame", "epoch", "version")
+    stamp_ns = sample.get("stamp_ns")
+    if (type(stamp_ns) is not int or stamp_ns <= 0 or sample.get("stamp_source") != "measurement"
             or sample.get("clock_id") != vendor["clock_id"]
-            or any(sample.get(key) != declared[key] for key in
-                   ("schema", "mode", "length_unit", "transform_direction", "parent_frame",
-                    "child_frame", "epoch", "version"))):
+            or any(sample.get(key) != declared[key] for key in identity)):
+        return None
+    measurement = sample
+    if sample.get("status") == "unavailable":
+        # The driver may repeat a measured transform under its original stamp.
+        measurement = sample.get("previous_measurement")
+        if (not isinstance(measurement, dict)
+                or any(key in measurement and measurement[key] != sample.get(key)
+                       for key in (*identity, "clock_id", "stamp_source", "source"))):
+            return None
+        previous_ns = measurement.get("stamp_ns")
+        if type(previous_ns) is not int or not 0 < previous_ns <= stamp_ns:
+            return None
+        stamp_ns = previous_ns
+    elif sample.get("status") != "available":
         return None
     try:
-        mat = np.asarray(sample.get("matrix"), dtype=float)
+        mat = np.asarray(measurement.get("matrix"), dtype=float)
     except (TypeError, ValueError, OverflowError):
         return None
     if (mat.shape != (4, 4) or not np.isfinite(mat).all()
@@ -184,4 +199,4 @@ def capture_mount(vendor, sample):
             or not np.allclose(mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-5)
             or not math.isclose(np.linalg.det(mat[:3, :3]), 1., abs_tol=1e-5)):
         return None
-    return mat, declared.get("accuracy_validated") is True and sample.get("accuracy_validated") is True
+    return stamp_ns, mat, declared.get("accuracy_validated") is True and measurement.get("accuracy_validated") is True

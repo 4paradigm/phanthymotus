@@ -394,6 +394,27 @@ def test_subscriptions_use_best_effort_qos():
     assert profile["depth"] == 2      # only the newest sample is ever read
 
 
+def test_capture_mount_subscription_retains_distinct_frame_stamps(monkeypatch):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    card = _card()
+    node = _FakeNode()
+    mount = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
+                 parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                 topic="/mount", epoch="epoch", version="v1")
+    vendor = dict(frame_id="optical", clock_id="camera", body_mount=mount,
+                  timestamp_semantics="source_capture_mapped",
+                  clock_reference=dict(clock_id="host_realtime", domain_id="host", timestamp_basis="host_realtime"))
+    topic = "/camera/depth"
+    _, problem = card._bind_inputs(node, ["/cam/objects", topic],
+                                   {topic: dict(format="image/depth-zlib", vendor=vendor)})
+    assert not problem
+    qos = {name: profile for _, name, _, profile in node.subscription_details}
+    assert qos["/mount"]["depth"] == 8
+    for key in ("reliability", "history", "durability"):
+        assert qos["/mount"][key] == qos[topic][key]
+    assert qos[topic]["depth"] == 2
+
+
 def test_navigate_to_says_at_once_when_the_target_is_not_in_view():
     """Not a refusal — "turn around and find the chair" is legitimate. But the
     caller learns it now rather than from info().last sixteen seconds later,

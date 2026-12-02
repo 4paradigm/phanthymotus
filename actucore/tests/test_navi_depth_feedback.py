@@ -111,11 +111,7 @@ def test_unpaired_target_range_can_only_veto_motion(paired_range, latest_range, 
     assert (result.status == policy.ARRIVED) is arrived
 
 
-def test_delayed_mount_reopens_wire_only_from_recent_registered_depth(monkeypatch):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
-    clock = [1000000]
-    monkeypatch.setattr(plugin.time, "time", lambda: clock[0] / 1000.)
-    card = plugin.NaviPlugin(dict(obstacle_stop_m=.60, half_width_m=.20, reactive_rear_m=.46), None)
+def register_dynamic_camera(card):
     declaration = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
                        parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
                        topic="/mount", epoch="epoch", version="v1")
@@ -125,6 +121,15 @@ def test_delayed_mount_reopens_wire_only_from_recent_registered_depth(monkeypatc
     camera = dict(schema="motus.camera/1", vendor=vendor, width=640, height=480,
                   K=[320., 0., 319.5, 0., 320., 239.5, 0., 0., 1.])
     card._adopt_camera({"/depth": camera}, {"depth_map": "/depth"})
+    return declaration
+
+
+def test_delayed_mount_reopens_wire_only_from_recent_registered_depth(monkeypatch):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000000]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0] / 1000.)
+    card = plugin.NaviPlugin(dict(obstacle_stop_m=.60, half_width_m=.20, reactive_rear_m=.46), None)
+    declaration = register_dynamic_camera(card)
     card._state.target = "person"
     clear = np.full((480, 640), 1.5)
     blocked = clear.copy()
@@ -340,3 +345,136 @@ def test_calibrated_moving_camera_without_capture_mount_cannot_drive(monkeypatch
     assert card._config.reactive_intrinsics == (80, 62., 40.)
     assert card.observation()[1]["body_mount_required"]
     assert "配对外参" in card._last_decision.reason
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("mount_first,delay_ms,blocked,ready", [
+    (False, 30, False, False), (True, 0, False, False),
+    (False, 550, False, False), (False, 30, True, False), (False, 30, False, True),
+])
+def test_fresh_pair_resumes_waiting_timer_before_next_period(monkeypatch, mount_first, delay_ms,
+                                                           blocked, ready, previous):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    pub = []
+    resets = []
+    card = plugin.NaviPlugin({}, None)
+    card._running = True
+    card._publisher = SimpleNamespace(publish=lambda msg: pub.append(json.loads(msg.data)))
+    card._timer = SimpleNamespace(reset=lambda: resets.append(clock[0]), is_ready=lambda: ready)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
+    mount = register_dynamic_camera(card)
+    assert card._navigate_to(dict(target="person", stop_distance_m=.60))["state"] == "running"
+
+    def send(role, data):
+        card._on_string(role, SimpleNamespace(data=json.dumps(data)))
+
+    clear = np.full((480, 640), 2.)
+    send("objects", dict(timestamp=clock[0], objects=[]))
+    send("odom", dict(schema="motus.odom/1", frame="body", twist=[0.]*6))
+    card._set_depth_map(clear, source_ms=1000000, source_ns=1000000000000)
+    clock[0] += .1
+    card._tick()
+    assert card._last_decision.reason.endswith("等待深度的配对外参")
+    assert not pub
+    stamp = 1000140000000
+    packet = dict(mount, stamp_source="measurement", clock_id="camera", status="available",
+                  stamp_ns=stamp, matrix=MOUNT.tolist())
+    if previous:
+        packet.update(status="unavailable", stamp_ns=stamp + 10000000,
+                      previous_measurement=dict(stamp_ns=stamp, matrix=packet.pop("matrix")))
+    clock[0] = stamp / 1e9
+    if mount_first:
+        send("body_mount", packet)
+    card._set_depth_map(clear, source_ms=stamp//10**6, source_ns=stamp)
+    if blocked:
+        clock[0] += .010
+        closer = clear.copy()
+        closer[216:264, 314:326] = .42
+        card._set_depth_map(closer, source_ms=1000150, source_ns=1000150000000)
+    if not mount_first:
+        clock[0] += delay_ms / 1000.
+        send("body_mount", packet)
+    if previous:
+        assert packet["stamp_ns"] not in card._depth_mounts
+        assert card._paired_depth[0] == stamp
+    if ready:
+        assert not pub and not resets
+        card._tick()  # A due timer handler can already be queued in the executor.
+        assert len(pub) == 1 and any(pub[0]["values"])
+        return
+    if delay_ms > 500:
+        assert not pub and not resets
+        return
+    assert len(pub) == len(resets) == 1
+    if blocked:
+        assert pub[0]["values"] == [0.] * 6
+        return
+    assert abs(pub[0]["values"][5]) > 0.
+    assert pub[0]["obs_stamp_ms"] <= stamp//10**6
+    send("body_mount", packet)
+    assert len(pub) == 1
+
+
+@pytest.mark.parametrize(("envelope", "measurement", "saved"), [
+    ({}, {}, True),
+    ({"epoch": "other"}, {}, False),
+    ({"clock_id": "other"}, {}, False),
+    ({"child_frame": "other"}, {}, False),
+    ({"stamp_source": "receipt"}, {}, False),
+    ({"stamp_ns": True}, {}, False),
+    ({}, {"stamp_ns": 1000000001}, False),
+    ({}, {"matrix": []}, False),
+    ({}, {"epoch": "other"}, False),
+    ({}, {"clock_id": "other"}, False),
+    ({}, {"parent_frame": "other"}, False),
+])
+def test_previous_mount_respects_camera_identity_and_depth_registration(monkeypatch, envelope, measurement, saved):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    monkeypatch.setattr(plugin.time, "time", lambda: 1.)
+    card = plugin.NaviPlugin({}, None)
+    declaration = register_dynamic_camera(card)
+    clear = np.full((60, 80), 2.)
+    earlier, current = 900000000, 1000000000
+    card._set_depth_map(clear, source_ms=900, source_ns=earlier, received_ms=900)
+    card._set_depth_map(clear, source_ms=1000, source_ns=current, received_ms=1000)
+    sample = dict(declaration, status="unavailable", stamp_source="measurement", clock_id="camera",
+                  stamp_ns=current, previous_measurement=dict(stamp_ns=earlier, matrix=MOUNT.tolist()) | measurement)
+    card._on_string("body_mount", SimpleNamespace(data=json.dumps(sample | envelope)))
+    assert set(card._depth_mounts) == ({earlier} if saved else set())
+    # Reusing an older frame for the newer raw depth also requires measured motion.
+    assert card.observation()[1]["body_from_optical"] is None
+
+
+def test_historical_mount_keeps_its_own_accuracy_and_cannot_displace_recent_frames(monkeypatch):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    monkeypatch.setattr(plugin.time, "time", lambda: 1.)
+    card = plugin.NaviPlugin({}, None)
+    declaration = register_dynamic_camera(card)
+    card._depth_vendor["body_mount"]["accuracy_validated"] = True
+    common = dict(declaration, clock_id="camera", stamp_source="measurement", accuracy_validated=True)
+    clear = np.full((60, 80), 2.)
+    frames = [value * 10**6 for value in range(850, 901, 7)]
+
+    def send(sample):
+        card._on_string("body_mount", SimpleNamespace(data=json.dumps(sample)))
+
+    for stamp in frames:
+        card._set_depth_map(clear, source_ns=stamp, source_ms=stamp//10**6)
+        send(dict(common, stamp_ns=stamp, status="available", matrix=MOUNT.tolist()))
+    previous = dict(common, stamp_ns=1000000000, status="unavailable",
+                    previous_measurement=dict(stamp_ns=frames[-1], matrix=np.eye(4).tolist()))
+    assert plugin.camera_mod.capture_mount(card._depth_vendor, previous)[2] is False
+    send(previous)
+    assert np.array_equal(card._depth_mounts[frames[-1]], MOUNT)
+    for older_ms in range(700, 740):
+        previous["previous_measurement"]["stamp_ns"] = older_ms * 10**6
+        send(previous)
+    assert set(card._depth_mounts) == set(frames)
+    assert set(card._depth_frames) == set(frames)
+    for pending_ms in range(910, 950):
+        previous["previous_measurement"]["stamp_ns"] = pending_ms * 10**6
+        send(previous)
+    assert set(frames) <= set(card._depth_mounts)
+    assert len(card._depth_mounts) <= 32

@@ -392,8 +392,18 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         state.opening_yaw = math.remainder(state.opening_yaw - yaw_step, math.tau)
         cos_yaw, sin_yaw = math.cos(state.opening_yaw), math.sin(state.opening_yaw)
         plane = cos_yaw * estimate[0] + sin_yaw * estimate[1]
-        tail = min(-rear * cos_yaw, front * cos_yaw) - half_width * abs(sin_yaw)
-        state.opening = estimate if plane >= tail - .16 else None
+        rear_plane = min(-rear * cos_yaw, front * cos_yaw)
+        tail = rear_plane - half_width * abs(sin_yaw)
+        # The rear midpoint can clear the gate before the last corner does.
+        # A new frontal stop may require turning here. Keep the whole pivot
+        # circle between the remembered jambs as well as clear of fresh depth.
+        pivot = (rear - front) / 2.
+        cross = cos_yaw * estimate[1] - sin_yaw * (estimate[0] + pivot)
+        turn_room = gap_estimate / 2. - abs(cross)
+        turn_radius = math.hypot((rear + front) / 2., half_width) + margin + cell
+        exit_blocked = (target_observed and state.front_blocked and plane < rear_plane
+                        and obstacle_range <= stop_line and state.turn_clear and turn_room > turn_radius)
+        state.opening = estimate if plane >= tail - .16 and not exit_blocked else None
         if state.opening is None and not target_observed:
             state.remaining = 0.
             return 0., 0.
@@ -514,8 +524,30 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             if early_choices:
                 obstacle_range = distant
 
-    remembered_stop = state.near_front is not None
     room = min(obstacle_range, front_clearance) - stop_line
+    if (not obstacle_ahead and not corridor and not early_choices and state.target_heading is None
+            and target_observed and flank_view is not None and target_yaw):
+        # A side face can miss the straight footprint but intersect the route
+        # to the person. Keep passing on the clear side when the face drops
+        # below the camera, just as for a head-on obstacle.
+        side = 1 if target_yaw < 0. else -1
+        toward = side * r
+        c, s = math.cos(target_yaw), abs(math.sin(target_yaw))
+        centre = (rear - front) / 2.
+        along = c * (f + centre) + s * toward - centre
+        cross = c * toward - s * (f + centre)
+        on_route = relevant & (f > 0.) & (along <= target_room) & (toward >= width) & (abs(cross) < width)
+        if on_route.any():
+            boundary = float(np.min(toward[on_route]))
+            flank = np.sort(f[steer & (f > 0.) & (abs(toward - boundary) <= .08)])
+            breaks = np.flatnonzero(np.diff(flank) > .12)
+            end = flank[breaks[0]] if len(breaks) else flank[-1]
+            gap = boundary + (near_left if side == 1 else near_right)
+            if end - flank[0] >= body_length / 2. and gap >= 2. * width:
+                obstacle_range = float(flank[0])
+                early_choices = [(side, -boundary, gap, math.isfinite(gap))]
+
+    remembered_stop = state.near_front is not None
     # Use measured side surfaces for slowing and keep normal yaw throughout.
     lateral = abs(r) - width
     lookahead = max(width, max(speed, abs(measured[0])) * hold)
