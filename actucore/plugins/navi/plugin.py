@@ -127,7 +127,6 @@ class NaviPlugin:
         self._cfg = dict(plugin_cfg or {})
         self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1") == "1"
         if self._cfg["reactive_experiment"]:
-            self._cfg.setdefault("obstacle_stop_m", .5)
             self._cfg.setdefault("slow_distance_m", 1.)
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
@@ -157,6 +156,8 @@ class NaviPlugin:
         self._ttl_ms = 300
         self._seq = 0
         self._published = 0
+        self._published_twist = (0., 0., 0.)
+        self._published_until_s = 0.
         self._last_error = ""
         self._last_decision = None
         self._last_tick = 0.0
@@ -491,6 +492,10 @@ class NaviPlugin:
                     self._config.reactive_rear_m = 2. * length
             self._seq = 0
             self._published = 0
+            self._published_twist = (0., 0., 0.)
+            self._published_until_s = 0.
+            if self._config.reactive_experiment:
+                self._last_tick = 0.
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
@@ -770,6 +775,8 @@ class NaviPlugin:
             # the search direction and the stuck timer both refer to a target
             # that is no longer being chased.
             self._state = policy_mod.State(target=target)
+            if self._config.reactive_experiment:
+                self._last_tick = time.time()
             self._paused = False
             # **The card mints this, agent-core does not supply it.** The ACP
             # contract runs the other way from what it looks like: an async tool
@@ -848,6 +855,8 @@ class NaviPlugin:
             # A paused policy does not tick, so it cannot clear its own gain
             # schedule before resume. Keep the track, but restart gain gently.
             self._state.adaptive_fwd_scale = 1.0
+            if self._paused and not halted and self._config.reactive_experiment:
+                self._last_tick = time.time()
             self._paused = bool(halted)
         return {"state": "paused" if halted else "running",
                 "target": self._state.target}
@@ -1034,6 +1043,7 @@ class NaviPlugin:
                 # identical from downstream, and the difference is metres.
                 "degraded": self._degradations(),
                 "last": ({"status": decision.status, "reason": decision.reason,
+                          "values": decision.values,
                           "distance_m": decision.distance_m,
                           "bearing": decision.bearing,
                           "k_fwd_effective": getattr(decision, "k_fwd_effective", None),
@@ -1558,6 +1568,9 @@ class NaviPlugin:
         max_age = self._config.max_obs_age_ms
         with self._obs_lock:
             objects = self._objects if now - self._objects_ms <= max_age else None
+            feedback_age = self._odom_max_age_ms
+            if self._config.reactive_experiment:
+                feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
             depth_age = (self._config.max_depth_age_ms or max_age
                          if self._config.reactive_experiment else max_age)
             fresh_depth = now - self._depth_ms <= depth_age
@@ -1574,19 +1587,19 @@ class NaviPlugin:
                     depth["source_ms"] = self._depth_source_ms
                     depth["body_mount_required"] = self._depth_mount_required
                     depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
-                    gap = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
-                    depth["planar_delta"] = odom_mod.planar_delta(self._motion_samples, stamp, now, gap)
+                    depth["planar_delta"] = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
                     if depth["body_from_optical"] is None and self._paired_depth is not None:
                         paired_ns, paired_map, paired_received, mount = self._paired_depth
                         paired_ms = paired_ns // 10**6
                         if now - paired_received <= depth_age and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS:
-                            delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, gap)
+                            delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
                             if delta is not None:
                                 depth.update(paired_map=paired_map, body_from_optical=mount,
-                                             planar_delta=delta, paired_received_ms=paired_received)
+                                             planar_delta=delta, paired_received_ms=paired_received,
+                                             paired_source_ms=paired_ms)
             odom_age = now - self._odom_ms
             odom = (self._odom
-                    if 0 <= odom_age <= self._odom_max_age_ms else None)
+                    if 0 <= odom_age <= feedback_age else None)
         return objects, depth, odom
 
     def next_command(self):
@@ -1595,34 +1608,72 @@ class NaviPlugin:
         Public and ROS-free so the whole decision path — including the sequence
         numbers and the two timestamps — is testable without a node.
         """
+        with self._lock:
+            return self._next_command()
+
+    def _next_command(self, publisher=None):
         now = time.time()
         dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
         self._last_tick = now
-
+        live = publisher is not None and self._config.reactive_experiment
+        inactive_s = dt
+        if live:
+            # The preceding packet can cover part of this tracker interval,
+            # even when its replacement failed or depth went silent.
+            if any(self._published_twist):
+                inactive_s = min(max(0., dt), max(0., now - self._published_until_s))
+            fraction = 1. - inactive_s / dt if dt > 0. else 0.
+            self._state.commanded = tuple(v * fraction for v in self._published_twist)
         objects, depth, odom = self.observation()
-        decision = policy_mod.step(detections=objects, depth=depth, odom=odom,
-                                   config=self._config, state=self._state,
-                                   dt=dt)
+        decide = policy_mod.decide_command if live else policy_mod.step
+        decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
+                          state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
+        if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
+            decision = self._state.pending_stop
+        message = None
+        if decision.publishes:
+            try:
+                message = self._message_for(decision, depth, now)
+                if publisher is not None:
+                    from std_msgs.msg import String
+                    payload = String()
+                    payload.data = json.dumps(message, ensure_ascii=False)
+                    publisher.publish(payload)
+                    self._published += 1
+            except Exception as error:
+                if not live:
+                    raise
+                self._last_error = f"{type(error).__name__}: {error}"
+                log.warning("navi publish failed: %s", error)
+                if not any(decision.values):
+                    self._state.pending_stop = decision
+                self._state.arrived = False
+                decision = replace(decision, values=None, status="publish_failed",
+                                   reason=f"ROS 发布失败：{self._last_error}")
+                message = None
+            else:
+                if live:
+                    values = message["values"]
+                    self._published_twist = (values[0], values[1], values[5])
+                    self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
+                    self._state.pending_stop = None
+                    self._state.arrived = decision.status == policy_mod.ARRIVED
+        if live:
+            decision = policy_mod.account_command(decision, self._state, self._config,
+                                                  dt if message is not None else inactive_s)
+            if message is None and time.time() < self._published_until_s:
+                self._state.commanded = self._published_twist
+            if decision.status == policy_mod.FAILED:
+                self._state.pending_stop = None
+                if message is not None:
+                    decision.values = message["values"]
         self._last_decision = decision
-        if not decision.publishes:
-            return None
+        return message
 
-        # Lift the command out of the robot's deadband, or drop it to zero. The
-        # threshold comes from the downstream descriptor — it is a property of
-        # the robot, and this policy should not know any robot's numbers.
-        #
-        # **Which threshold depends on what the command itself asks for.** Some
-        # legged chassis declare a much smaller moving-yaw floor than their
-        # standstill floor. Applying the standstill figure to a command that
-        # also translates inflates a small correction and creates weaving.
-        values = policy_mod.apply_deadband(decision.values,
-                                           self._deadband_for(decision.values))
-
+    def _message_for(self, decision, depth, now):
+        values = decision.values
         obs_ms = self._objects_ms or int(now * 1000)
         if self._config.reactive_experiment:
-            # Deadband compensation must not raise a braking-limited speed.
-            if values[0] > decision.values[0]:
-                values = [0.] * ACTION_DIM
             if any(values) and depth:
                 depth_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
                 # Local depth supports the detour or a retained doorway
@@ -1636,6 +1687,9 @@ class NaviPlugin:
                     obs_ms = min(obs_ms, depth_ms)
             else:
                 obs_ms = int(now * 1000)
+        else:
+            values = policy_mod.apply_deadband(values, self._deadband_for(values))
+            decision.values = values
         return self._command_message(values, now, obs_ms)
 
     def _command_message(self, values, now, obs_ms):
@@ -1690,12 +1744,7 @@ class NaviPlugin:
         one keeps the standing floors everywhere — the old behaviour, which errs
         towards commanding too much rather than too little.
         """
-        limits = (self._descriptor.get("limits") or {}) if self._descriptor else {}
-        standing = limits.get("min_magnitude")
-        moving = limits.get("min_magnitude_moving")
-        if not moving or not (values[0] or values[1]):
-            return standing
-        return list(moving)
+        return policy_mod.deadband_for((self._descriptor or {}).get("limits") or {}, values[0] or values[1])
 
     def _tick(self):
         with self._lock:
@@ -1703,13 +1752,8 @@ class NaviPlugin:
             if publisher is None or not self._running or self._paused:
                 return
             try:
-                message = self.next_command()
-                if message is not None:
-                    from std_msgs.msg import String
-                    payload = String()
-                    payload.data = json.dumps(message, ensure_ascii=False)
-                    publisher.publish(payload)
-                    self._published += 1
+                self._next_command(publisher)
+                self._maybe_complete()
             except Exception as error:                        # noqa: BLE001
                 self._last_error = f"{type(error).__name__}: {error}"
                 log.warning("navi tick failed: %s", error)
@@ -1720,8 +1764,6 @@ class NaviPlugin:
         # for. Drawing only while commands flow would make the overlay go dark
         # precisely when the robot stops explaining itself.
         self._publish_view()
-
-        self._maybe_complete()
 
     def _publish_view(self):
         """Hand the current decision to the render thread. **Never render here.**

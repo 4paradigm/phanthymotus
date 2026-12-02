@@ -1,0 +1,255 @@
+"""Reactive safety when depth registration or measured velocity lags."""
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from plugins.navi import plugin, policy
+
+
+MOUNT = np.array([[0., 0., 1., .23], [-1., 0., 0., 0.],
+                  [0., -1., 0., .42], [0., 0., 0., 1.]])
+
+
+@pytest.fixture
+def drive(monkeypatch):
+    config = policy.Config(reactive_experiment=True, obstacle_stop_m=.60, vx_max=.30,
+                           half_width_m=.20, reactive_rear_m=.46, reactive_intrinsics=(640, 320., 319.5),
+                           reactive_vertical_intrinsics=(480, 320., 239.5))
+    state = policy.State(target="person")
+    target = SimpleNamespace(observed=True, range_known=True, range_m=3., bearing_rad=0., since_obs_s=0.)
+    monkeypatch.setattr(state.tracker, "step", lambda **kwargs: target)
+
+    def step(image, source_ms=200, **observations):
+        depth = dict(map=image, source_ms=source_ms, body_from_optical=MOUNT) | observations
+        return policy.step(detections={}, depth=depth, odom=None, config=config, state=state, dt=.1)
+    return step
+
+
+@pytest.mark.parametrize(("width", "height"), [(12, 48), (48, 12)])
+def test_small_obstacle_stops_with_or_without_its_mount(drive, width, height):
+    clear = np.full((480, 640), 1.5)
+    image = clear.copy()
+    image[240-height//2:240+height//2, 320-width//2:320+width//2] = .42
+    assert drive(clear, 100).values[0] == pytest.approx(.30)
+    unpaired = drive(image, paired_map=clear, paired_source_ms=100)
+    assert unpaired.values == [0.] * 6
+    assert "新深度" in unpaired.reason
+    assert drive(image).values[0] == 0.
+
+
+def test_unpaired_stop_survives_jitter_and_waits_for_a_clear_pair(drive):
+    clear = np.full((480, 640), 1.5)
+
+    def wall(range_m):
+        frame = clear.copy()
+        frame[:, 300:340] = range_m
+        return frame
+
+    for stamp, distance in [(200, .590), (220, .605), (240, .590), (260, .70)]:
+        assert drive(wall(distance), stamp, paired_map=clear, paired_source_ms=100).values == [0.] * 6
+    # A delayed pair captured before the last intrusion cannot clear it.
+    assert drive(clear, 280, paired_map=clear, paired_source_ms=220).values == [0.] * 6
+    # A registered clear image newer than the intrusion can resume, even
+    # while a later image is still waiting for its own mount.
+    assert drive(clear, 300, paired_map=wall(.70), paired_source_ms=260).values[0] > 0.
+
+
+def test_obstruction_can_cancel_motion_when_no_pair_is_reusable(drive):
+    clear = np.full((480, 640), 1.5)
+    assert drive(clear, 100).values[0] > 0.
+    close = clear.copy()
+    close[216:264, 314:326] = .42
+    result = drive(close, body_mount_required=True, body_from_optical=None)
+    assert result.values == [0.] * 6
+    assert "新深度" in result.reason
+
+
+@pytest.mark.parametrize(("reactive", "rate_hz", "age_ms", "fresh"), [
+    (True, 6, 300, True), (True, 6, 301, False), (True, 30, 101, False),
+    (False, 3, 1000, True), (False, 3, 1001, False),
+])
+def test_reactive_velocity_respects_both_feedback_and_producer_budgets(monkeypatch, reactive, rate_hz, age_ms, fresh):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1" if reactive else "0")
+    monkeypatch.setattr(plugin.time, "time", lambda: 1000.)
+    card = plugin.NaviPlugin({}, executor=None)
+    card._adopt_odom_interface({"schema": "motus.odom/1", "rate_hz": rate_hz,
+                                "timing": {"stamp_source": "robot", "max_measurement_delay_ms": 0}})
+    sample = dict(schema="motus.odom/1", frame="body", stamp_ms=1000000 - age_ms,
+                  twist=[.2, 0., 0., 0., 0., .1])
+    card._on_string("odom", SimpleNamespace(data=json.dumps(sample)))
+    card._state.commanded = (.1, 0., -.2)
+    ego, measured = policy._ego_twist(card.observation()[2], card._state)
+    assert measured is fresh
+    assert ego == ((.2, 0., .1) if fresh else (.1, 0., -.2))
+
+@pytest.mark.parametrize(("paired_range", "latest_range", "arrived"), [
+    (.82, 1.50, True), (1.50, .82, False), (.82, .82, True),
+])
+def test_unpaired_target_range_can_only_veto_motion(paired_range, latest_range, arrived):
+    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+                           reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
+    state = policy.State(target="person")
+    target = dict(name="person", confidence=.99, position=[0, 0], bbox_norm=[.45, .45, .55, .55])
+
+    def image(distance):
+        depth = np.full((60, 80), 2.5)
+        depth[26:34, 34:46] = distance
+        return depth
+
+    depth = dict(map=image(latest_range), paired_map=image(paired_range), body_from_optical=MOUNT,
+                 paired_source_ms=100, source_ms=200)
+    for stamp in range(3):
+        result = policy.step(detections=dict(objects=[target], timestamp=stamp),
+                             depth=depth, odom=None, state=state, config=config, dt=.03)
+    assert state.tracker.track.range_m == pytest.approx(paired_range)
+    assert result.values == [0.] * 6
+    assert (result.status == policy.ARRIVED) is arrived
+
+
+def test_delayed_mount_reopens_wire_only_from_recent_registered_depth(monkeypatch):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    clock = [1000000]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0] / 1000.)
+    card = plugin.NaviPlugin(dict(obstacle_stop_m=.60, half_width_m=.20, reactive_rear_m=.46), None)
+    declaration = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
+                       parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                       topic="/mount", epoch="epoch", version="v1")
+    vendor = dict(frame_id="optical", clock_id="camera", body_mount=declaration,
+                  timestamp_semantics="source_capture_mapped",
+                  clock_reference=dict(clock_id="host_realtime", domain_id="host", timestamp_basis="host_realtime"))
+    camera = dict(schema="motus.camera/1", vendor=vendor, width=640, height=480,
+                  K=[320., 0., 319.5, 0., 320., 239.5, 0., 0., 1.])
+    card._adopt_camera({"/depth": camera}, {"depth_map": "/depth"})
+    card._state.target = "person"
+    clear = np.full((480, 640), 1.5)
+    blocked = clear.copy()
+    blocked[216:264, 314:326] = .42
+
+    def tick(offset, image, mount_offset=None):
+        clock[0] = 1000000 + offset
+        card._on_string("odom", SimpleNamespace(data=json.dumps(
+            dict(schema="motus.odom/1", frame="body", twist=[0.] * 6))))
+        card._on_string("objects", SimpleNamespace(data=json.dumps(dict(timestamp=offset, objects=[
+            dict(name="person", confidence=.99, position=[0, 0], bbox_norm=[.45, .2, .55, .3])]))))
+        card._set_depth_map(image, source_ms=clock[0], source_ns=clock[0] * 10**6)
+        if mount_offset is not None:
+            payload = dict(declaration, stamp_source="measurement", clock_id="camera", status="available",
+                           stamp_ns=(1000000 + mount_offset) * 10**6, matrix=MOUNT.tolist())
+            card._on_string("body_mount", SimpleNamespace(data=json.dumps(payload)))
+        return card.next_command()
+
+    tick(0, clear, 0)
+    tick(30, clear)
+    moving = tick(60, clear)
+    assert moving["values"][0] > 0.
+    assert moving["obs_stamp_ms"] == 1000000
+    assert tick(90, blocked)["values"] == [0.] * 6
+    assert tick(120, clear)["values"] == [0.] * 6
+    resumed = tick(150, clear, 120)
+    assert resumed["values"][0] > 0.
+    assert resumed["obs_stamp_ms"] == 1000120
+    assert resumed["ttl_ms"] == moving["ttl_ms"]
+    assert tick(700, clear) is None
+
+
+def test_registered_target_inside_standoff_still_allows_safe_alignment():
+    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+                           reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
+    state = policy.State(target="person")
+    target = dict(name="person", confidence=.99, position=[.6, 0], bbox_norm=[.76, .45, .84, .55])
+    near = np.full((60, 80), 2.5)
+    near[26:34, 60:68] = .82
+    for stamp in range(3):
+        depth = dict(map=near.copy(), paired_map=near, body_from_optical=MOUNT,
+                     paired_source_ms=100, source_ms=110 + stamp)
+        result = policy.step(detections=dict(objects=[target], timestamp=stamp),
+                             depth=depth, odom=None, state=state, config=config, dt=.03)
+    assert result.values[0] == 0.
+    assert result.values[5] < 0.
+
+
+@pytest.fixture
+def offset_target():
+    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+                           reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
+    state = policy.State(target="person")
+    target = dict(name="person", confidence=.99, position=[.6, 0], bbox_norm=[.76, .45, .84, .55])
+
+    def image(target_m=.82, front_m=None):
+        frame = np.full((60, 80), 2.5)
+        frame[26:34, 60:68] = target_m
+        if front_m is not None:
+            frame[22:40, 37:43] = front_m
+        return frame
+
+    def step(stamp, frame, *, pair=None, seen=True, dt=.03, mounted=True):
+        depth = dict(map=frame, body_from_optical=MOUNT if mounted else None, body_mount_required=True, source_ms=stamp)
+        if pair is not None:
+            depth.update(paired_source_ms=pair[0], paired_map=pair[1])
+        return policy.step(detections=dict(objects=[target] if seen else [], timestamp=stamp),
+                           depth=depth, odom={"vx": 0., "vy": 0., "wz": 0.},
+                           state=state, config=config, dt=dt)
+
+    return state, image, step
+
+
+def test_new_target_standoff_cannot_override_an_unregistered_front_obstruction(offset_target):
+    _, image, step = offset_target
+    near = image()
+    for stamp in (80, 90, 100):
+        step(stamp, near)
+    assert step(200, image(front_m=.42), pair=(100, near)).values == [0.] * 6
+    assert step(210, near, pair=(100, near)).values == [0.] * 6
+    # Even a direct mount must be at least as recent as the front veto.
+    assert step(190, near).values == [0.] * 6
+    result = step(220, near, pair=(210, near))
+    assert result.values[0] == 0. and result.values[5] < 0.
+
+
+@pytest.mark.parametrize("detour", [False, True])
+def test_missing_target_range_keeps_stop_before_search_or_detour(offset_target, detour):
+    state, image, step = offset_target
+    far, near = image(1.50), image()
+    for stamp in (80, 90, 100):
+        step(stamp, far)
+    assert step(200, near, pair=(100, far)).values == [0.] * 6
+    if detour:
+        state.reactive.target_heading = -.3
+        state.reactive.edge = (.75, .20)
+        state.reactive.side = 1
+        state.reactive.remaining = 1.2
+    result = step(230, far, seen=False, dt=2.)
+    assert result.values == [0.] * 6
+    assert "目标" in result.reason
+    assert result.status == policy.AVOIDING
+
+
+def test_first_dynamic_mount_preserves_the_front_restart_margin(offset_target):
+    _, image, step = offset_target
+    assert step(100, image(1.5, .590), mounted=False).values == [0.] * 6
+    # No confirmed track on this first mounted tick. It exits before steering.
+    step(110, image(1.5, .615))
+    for stamp in (120, 130, 140, 150, 160, 170):
+        result = step(stamp, image(1.5, .615))
+        if result.publishes:
+            assert result.values[0] == 0.
+    assert result.publishes
+    assert step(180, image(1.5)).values[0] > 0.
+
+
+@pytest.mark.parametrize("front", [False, True])
+def test_older_unpaired_return_cannot_move_veto_time_backwards(offset_target, front):
+    _, image, step = offset_target
+    clear = image(1.5)
+    intrusion = image(1.5, .42) if front else image(.82)
+    for stamp in (80, 90, 100):
+        step(stamp, clear)
+    for stamp in (200, 180):
+        assert step(stamp, intrusion, pair=(100, clear)).values == [0.] * 6
+    assert step(210, clear, pair=(190, clear)).values == [0.] * 6
+    assert step(240, clear, pair=(220, clear)).values[0] > 0.

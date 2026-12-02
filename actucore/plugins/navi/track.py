@@ -207,6 +207,7 @@ class Tracker:
 
     def __init__(self):
         self.track: Track | None = None
+        self.matched_object = None
         # The payload stamp the lifecycle last counted. See `step`.
         self._last_stamp = None
         # Why the last tick did what it did — surfaced in info(), because a
@@ -250,16 +251,21 @@ class Tracker:
         self._last_stamp = stamp
 
         candidates = self._candidates(detections, depth, target, config)
-        if self.track is None and reacquire_yaw is not None:
+        if reacquire_yaw is not None and (self.track is None or not self.track.observed):
             candidates = [
                 c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence
                 and abs(math.remainder(math.atan2(c["point"][1], c["point"][0]) - reacquire_yaw,
                                        math.tau)) <= .65 * config.half_fov_rad
             ]
+            # Every confirmation hit must still fit the saved target. An
+            # explicitly different hue contradicts even a solitary detection.
+            if reacquire_hue not in ("", "neutral"):
+                matching = [c for c in candidates if c["hue"] == reacquire_hue]
+                candidates = matching or [c for c in candidates if c["hue"] in ("", "neutral")]
             if len(candidates) > 1:
-                matching_hue = [c for c in candidates if reacquire_hue and c["hue"] == reacquire_hue]
-                candidates = matching_hue if len(matching_hue) == 1 else []
+                candidates = []
         matched = self._associate(candidates, config)
+        self.matched_object = matched["obj"] if matched is not None else None
 
         if matched is None:
             self._miss(dt, config, candidates)

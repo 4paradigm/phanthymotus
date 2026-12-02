@@ -183,6 +183,21 @@ def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics):
     return rows, (np.arange(width) - cx) * step, step
 
 
+def front_obstructed(depth_m, stop_m, half_width_m, half_fov_rad, intrinsics):
+    """Check the optical strip for a close surface without a capture-time mount."""
+    rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
+    valid = np.isfinite(rows) & (rows > 0.)
+    strip = valid & (abs(rows * tangent) <= half_width_m)
+    near = strip & (rows <= stop_m)
+    if not near.any():
+        return False
+    # Preserve the whole-strip veto and count support within each column
+    # so a narrow post is not diluted by the background on either side.
+    counts = near.sum(axis=0)
+    return (100 * counts.sum() >= OBSTACLE_PERCENTILE * strip.sum()
+            or np.any((counts > 0) & (100 * counts >= OBSTACLE_PERCENTILE * valid.sum(axis=0))))
+
+
 def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False):
     """Return near obstacle samples in forward, right metres."""
     rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)

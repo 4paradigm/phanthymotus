@@ -405,12 +405,13 @@ def test_unpaired_frame_does_not_switch_the_active_body_reference(monkeypatch):
     assert state.reactive.body_projection
 
 
-def command_at_box(obstacles, bearing, state, measured=(0., 0., 0.)):
-    return reactive.command(np.asarray(obstacles, dtype=float).reshape(-1, 2), bearing, 2., state,
-                            front=0., rear=.46, half_width=.20, margin=.02, speed=.30,
-                            yaw_limit=1., braking=.45, hold=1.25, forward_floor=0.,
-                            yaw_floor=.04, yaw_gain=1., measured=measured, dt=.1,
-                            forward_stop=.60)
+def command_at_box(obstacles, bearing, state, measured=(0., 0., 0.), **overrides):
+    settings = dict(front=0., rear=.46, half_width=.20, margin=.02, speed=.30,
+                    yaw_limit=1., braking=.45, hold=1.25, forward_floor=0.,
+                    yaw_floor=.04, yaw_gain=1., measured=measured, dt=.1,
+                    forward_stop=.60)
+    return reactive.command(np.asarray(obstacles, dtype=float).reshape(-1, 2),
+                            bearing, 2., state, **(settings | overrides))
 
 
 @pytest.mark.parametrize("side", [-1, 1])
@@ -501,7 +502,9 @@ def test_detour_rechecks_fresh_box_edges_after_a_measured_side_closes():
     assert state.side == 1
     blocked = box + [[.83, -.45], [.85, -.40]]
     vx, wz = command_at_box(blocked, -.20, state, measured=(.12, 0., 0.))
-    assert vx == 0.
+    assert (vx, wz) == (0., 0.)
+    assert state.side == 1
+    assert command_at_box(blocked, -.20, state, measured=(0., 0., .5)) == (0., 0.)
     assert state.side == 1
     vx, wz = command_at_box(blocked, -.20, state)
     assert state.side == -1
@@ -509,25 +512,139 @@ def test_detour_rechecks_fresh_box_edges_after_a_measured_side_closes():
     assert state.target_heading == pytest.approx(.20)
 
 
-def test_lost_detour_track_is_rebuilt_near_saved_bearing():
+@pytest.mark.parametrize("side", [-1, 1])
+def test_locked_gap_reopens_only_with_measured_room_at_the_same_face(side):
+    face = [[.85, side * r] for r in (-.12, -.06, 0., .06, .12)]
+    state = reactive.Avoidance(side=side, edge=(.85, side * .12), edge_offset=.30,
+                               remaining=1.2, target_heading=side * .2)
+
+    def frame(gap, f=.85):
+        return [[f, r] for _, r in face] + [[f, side * .40], [f, -side * (.12 + gap)]]
+
+    for points in (frame(.438), frame(.442), frame(.438), face, frame(.50, 1.15)):
+        assert command_at_box(points, 0., state) == (0., 0.)
+        assert state.side == side
+    vx, _ = command_at_box(frame(.49), 0., state)
+    assert vx > 0. and state.side == side
+
+    assert command_at_box(frame(.438), 0., state) == (0., 0.)
+    # The outer blocker has moved. Far returns now cover its old line of
+    # sight and the extra width required for restarting.
+    background = [[2., -side * lateral * 2. / .85] for lateral in np.linspace(.15, .62, 12)]
+    obstruction = [[.55, -side * .24]]
+    assert command_at_box(face + background + obstruction, 0., state) == (0., 0.)
+    assert command_at_box(face + background, 0., state)[0] > 0.
+
+    assert command_at_box(frame(.438), 0., state) == (0., 0.)
+    assert command_at_box(background, 0., state)[0] > 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_small_geometric_error_does_not_reverse_a_rotating_stopped_chassis(side):
+    state = reactive.Avoidance(side=side, axis=-side * .01, edge=(-.55, -side * .75),
+                               edge_offset=.32, obstacle_depth=.50, target_heading=.2,
+                               near_front=(.49, 0.))
+    assert command_at_box([[1.10, 0.]], 0., state, measured=(0., 0., side * .345),
+                          yaw_floor=.5, standstill_floor=.5) == (0., 0.)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_stationary_turn_continues_while_the_geometric_error_needs_correction(side):
+    state = reactive.Avoidance(side=-side, axis=side * .215, edge=(-.55, side * .75),
+                               edge_offset=.32, obstacle_depth=.50, target_heading=.2,
+                               near_front=(.49, 0.))
+    assert command_at_box([[1.10, 0.]], 0., state, measured=(0., 0., side * .09),
+                          yaw_floor=.5, standstill_floor=.8) == (0., side * .8)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_detour_aligns_between_box_and_observed_outer_obstacle(side):
+    state = reactive.Avoidance(side=side, axis=-side * .42, edge=(.33, -side * .51),
+                               edge_offset=.32, early_edge=True, target_heading=.15,
+                               near_front=(.60, side * .16))
+    outer = [[.60, -side * .16], [.61, -side * .19], [.63, -side * .22]]
+    vx, yaw = command_at_box(outer, 0., state, yaw_floor=.50, standstill_floor=.50)
+    assert vx == 0. and yaw * side < 0.
+    assert state.side == side
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_receding_foreground_blends_back_to_flank_heading(side):
+    state = reactive.Avoidance(side=-side, axis=-1.18 * side, edge=(1.08, -.60 * side),
+                               target_heading=.2 * side, edge_offset=.32,
+                               front_face=(.64, -.07 * side), front_pass_side=side)
+    measured = (-.55, 0., 0.)
+    turns = []
+    for _ in range(5):
+        vx, yaw = command_at_box([[1.16, .05 * side]], 0., state, measured=measured,
+                                 yaw_floor=.5, standstill_floor=.5)
+        assert vx > 0. and state.side == -side
+        turns.append(yaw * side)
+        reactive.advance_detour(state, measured, .1, .46)
+    assert turns[0] > 0. and turns[-1] < 0. and 0. in turns
+    assert turns == sorted(turns, reverse=True)
+
+
+@pytest.mark.parametrize("misses, glimpse", [(1, False), (20, False), (20, True)],
+                         ids=["coasting", "lost", "tentative"])
+def test_lost_detour_track_is_rebuilt_near_saved_bearing(misses, glimpse):
     from plugins.navi import policy
 
     config = policy.Config(reactive_experiment=True, half_fov_rad=.75)
     state = policy.State(target="person")
-    state.reactive.target_heading = .05
-    state.reactive.target_hue = "green"
     frame = np.full((60, 80), 2.8)
-    objects = [
-        {"name": "person", "confidence": .99, "position": [.9, 0.], "color": "red"},
-        {"name": "person", "confidence": .90, "position": [-.1, 0.], "color": "yellow"},
-    ]
     odom = {"vx": 0., "vy": 0., "wz": 0.}
-    for tick in range(config.confirm_hits):
-        result = policy.step(detections={"objects": objects, "timestamp": tick + 1},
-                             depth={"map": frame}, odom=odom, config=config, state=state, dt=.1)
-    assert state.tracker.track.hue == "yellow"
+    original = {"name": "person", "confidence": .90, "position": [-.06, 0.], "color": "green"}
+    crossing = dict(original, confidence=.99, color="yellow")
+    distant = dict(original, position=[.9, 0.])
+    tick = 0
+
+    def step(objects):
+        nonlocal tick
+        tick += 1
+        return policy.step(detections={"objects": objects, "timestamp": tick},
+                           depth={"map": frame}, odom=odom, config=config, state=state, dt=.1)
+
+    for _ in range(config.confirm_hits):
+        step([original])
+    state.reactive.target_heading = -state.tracker.track.bearing_rad
+    state.reactive.target_hue = state.tracker.track.hue
+    for _ in range(misses):
+        step([])
+    if glimpse:
+        step([original])
+    for i in range(config.confirm_window):
+        result = step([crossing] if i < config.confirm_hits else [crossing, distant])
+        assert result.values[0] == 0.
+        assert state.reactive.target_hue == "green"
+
+    for offset in (-.08, -.04, 0.):
+        result = step([dict(crossing, position=[-.08 - offset, 0.]),
+                       dict(original, position=[offset, 0.])])
+    assert state.tracker.track.observed and state.tracker.track.hue == "green"
     assert state.reactive.target_heading is None
     assert result.values[0] > 0.
+
+
+@pytest.mark.parametrize("saved_hue", ["", "neutral"])
+def test_detour_without_distinctive_hue_needs_one_candidate_at_saved_bearing(saved_hue):
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, half_fov_rad=.75)
+    state = policy.State(target="person")
+    state.reactive.target_heading = 0.
+    state.reactive.target_hue = saved_hue
+    center = {"name": "person", "confidence": .90, "position": [0., 0.], "color": "neutral"}
+    other = dict(center, confidence=.99, color="yellow")
+    for i in range(2 * config.confirm_hits):
+        other["position"] = [.08 if i < config.confirm_hits else .9, 0.]
+        decision = policy.step(detections={"objects": [other, center], "timestamp": i},
+                               depth={"map": np.full((60, 80), 2.8)}, odom=None,
+                               config=config, state=state, dt=.1)
+        if i < config.confirm_hits:
+            assert decision.values[0] == 0.
+    assert state.tracker.track.observed
+    assert decision.values[0] > 0.
 
 
 def test_detour_keeps_turn_direction_when_front_brake_clears_before_box():
@@ -538,10 +655,188 @@ def test_detour_keeps_turn_direction_when_front_brake_clears_before_box():
     assert yaw <= 0.
 
 
+@pytest.mark.parametrize("side", [-1, 1])
+def test_front_brake_does_not_reverse_steering_along_the_locked_flank(side):
+    state = reactive.Avoidance(side=side, axis=-side * .30, edge=(-.22, -side * .50),
+                               edge_offset=.32, obstacle_depth=.5, target_heading=.2)
+    points = [[1.10, 0.]]
+    vx, yaw = command_at_box(points, 0., state)
+    assert vx > 0. and yaw * side < 0.
+
+    state.near_front = .49, 0.
+    stopped, brake_yaw = command_at_box(points, 0., state)
+    assert stopped == 0. and brake_yaw == pytest.approx(yaw)
+    state.near_front = None
+    resumed, resumed_yaw = command_at_box(points, 0., state)
+    assert resumed > 0. and resumed_yaw == pytest.approx(brake_yaw)
+    assert state.side == side and state.remaining > 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_detour_does_not_steer_back_before_the_chassis_reaches_the_locked_side(side):
+    axis = -side * .94
+    along, across = -.65, side * .25
+    c, s = math.cos(axis), math.sin(axis)
+    state = reactive.Avoidance(side=side, axis=axis, edge=(c * along - s * across, s * along + c * across),
+                               edge_offset=.32, obstacle_depth=.5, target_heading=.2)
+    points = [[1.10, 0.]]
+    assert command_at_box(points, 0., state)[1] * side >= 0.
+    state.near_front = .49, 0.
+    vx, yaw = command_at_box(points, 0., state)
+    assert vx == 0. and yaw * side > 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_nose_clearance_does_not_end_steering_out_before_the_chassis_is_wide_enough(side):
+    axis = -side * .30
+    along, across = .35, -side * .285
+    c, s = math.cos(axis), math.sin(axis)
+    state = reactive.Avoidance(side=side, axis=axis, edge=(c * along - s * across, s * along + c * across),
+                               edge_offset=.32, target_heading=.2)
+    vx, yaw = command_at_box([[1.10, 0.]], 0., state)
+    assert vx > 0. and yaw * side > 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_near_side_slows_for_the_full_lateral_margin_before_the_stop_line(side):
+    state = reactive.Avoidance()
+    vx, _ = command_at_box([[1.10, 0.], [.52, side * .25]], 0., state)
+    assert state.side_limited
+    assert 0. < vx <= .30 * (.25 - .22) / .10
+
+
 def test_detour_cannot_turn_into_a_remembered_near_contact():
     state = reactive.Avoidance(side=-1, axis=0., edge=(.76, .55), edge_offset=.30,
                                near_front=(.02, .04), remaining=1.1, target_heading=.35)
     assert command_at_box([[1.15, .30]], 0., state) == (0., 0.)
+
+
+def set_box_edge(state, axis, along, across):
+    c, s = math.cos(axis), math.sin(axis)
+    state.axis = axis
+    state.edge = (c * along - s * across, s * along + c * across)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_small_side_clearance_changes_do_not_reverse_a_braked_detour(side):
+    state = reactive.Avoidance(side=side, edge_offset=.32, obstacle_depth=.50,
+                               target_heading=.2, near_front=(.49, 0.))
+    axis = -side * .55
+    turns = []
+    for distance in (.219, .221, .219, .29):
+        set_box_edge(state, axis, -.25, math.sin(axis) * .23 - side * distance)
+        vx, yaw = command_at_box([[1.10, 0.]], 0., state, yaw_floor=.5, standstill_floor=.5)
+        assert vx == 0. and state.side == side
+        turns.append(yaw)
+    assert all(yaw * side >= 0. for yaw in turns[:3])
+    assert turns[-1] * side < 0.  # Align within the selected gap once there is room.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_braking_does_not_amplify_near_zero_flank_corrections(side):
+    state = reactive.Avoidance(side=side, edge_offset=.32, obstacle_depth=.40,
+                               target_heading=.2, near_front=(.49, 0.))
+    for desired in (-.001, .001):
+        axis = side * (desired - math.atan2(.07, .25))
+        set_box_edge(state, axis, -.10, math.sin(axis) * .23 - side * .25)
+        assert command_at_box([[1.10, 0.]], 0., state, yaw_floor=.5, standstill_floor=.5) == (0., 0.)
+
+
+def test_far_edge_jitter_does_not_jump_to_the_chassis_centre_reference():
+    state = reactive.Avoidance(side=1, edge_offset=.32, obstacle_depth=.40,
+                               target_heading=.2, early_edge=True)
+    for along in (.01, -.01, .01):
+        set_box_edge(state, -.30, along, -.25)
+        vx, yaw = command_at_box([[1.10, 0.]], 0., state, rear=.30, yaw_floor=.5)
+        assert vx > 0. and yaw == 0.
+
+
+def test_distant_locked_approach_does_not_turn_out_again_while_the_front_strip_is_clear():
+    state = reactive.Avoidance(side=1, edge_offset=.32, obstacle_depth=.40,
+                               target_heading=.2, early_edge=True)
+    set_box_edge(state, -.40, .55, -.39)
+    vx, yaw = command_at_box([[1.10, 0.]], 0., state, front_clearance=.605, yaw_floor=.5)
+    assert vx > 0. and yaw == 0.
+
+
+def test_supported_front_blocker_can_guide_an_outward_turn_when_raw_strip_is_clear():
+    state = reactive.Avoidance(side=-1, edge_offset=.32, obstacle_depth=.40,
+                               target_heading=.2, early_edge=True)
+    set_box_edge(state, .52, .74, .158)
+    vx, yaw = command_at_box([[.52, 0.]], 0., state, front_clearance=1.269,
+                             yaw_floor=.5, standstill_floor=.5)
+    assert vx == 0. and yaw == -.5
+
+
+@pytest.mark.parametrize("side_clear", [False, True])
+def test_side_speed_floor_uses_original_turn_clearance(side_clear):
+    points = [[.18, .23], [-.40, .33 if side_clear else .24]]
+    vx, yaw = command_at_box(points, -.25, reactive.Avoidance(), forward_floor=.05,
+                             standstill_floor=.5, yaw_gain=.4)
+    assert vx == 0.
+    assert yaw == (.50 if side_clear else 0.)
+
+
+@pytest.mark.parametrize("side_clear", [False, True])
+def test_wire_vx_deadband_cannot_create_an_unchecked_standstill_turn(monkeypatch, side_clear):
+    from types import SimpleNamespace as NS
+    from plugins.navi import plugin, policy
+
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    card = plugin.NaviPlugin({}, executor=None)
+    card._config.half_width_m = .20
+    card._config.reactive_rear_m = .46
+    card._config.vx_max = .30
+    card._descriptor = {"limits": {"min_magnitude_moving": [.10, 0., 0., 0., 0., 0.]}}
+    card._state.target = "person"
+    target = NS(range_known=True, observed=True, range_m=3., bearing_rad=.25, since_obs_s=0.)
+    monkeypatch.setattr(card._state.tracker, "step", lambda **_: target)
+    monkeypatch.setattr(policy.depth_mod, "obstacle_columns", lambda *a, **k:
+                        np.array([[.18, .23], [-.40, .33 if side_clear else .24]]))
+    monkeypatch.setattr(card, "observation", lambda: ({}, {"map": np.full((60, 80), 4.)}, None))
+    message = card.next_command()
+    assert card._last_decision.values == message["values"]
+    assert message["values"][0] == 0.
+    assert (message["values"][5] > 0.) == side_clear
+
+
+@pytest.mark.parametrize("side_clear", [False, True])
+def test_front_restart_veto_rechecks_the_turn_after_clearing_vx(monkeypatch, side_clear):
+    from types import SimpleNamespace as NS
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46)
+    state = policy.State(target="person")
+    state.reactive.front_blocked = True
+    target = NS(range_known=True, observed=True, range_m=3., bearing_rad=-.25, since_obs_s=0.)
+    monkeypatch.setattr(state.tracker, "step", lambda **_: target)
+    monkeypatch.setattr(policy, "_clearance", lambda *a: (.615, 1.))
+    monkeypatch.setattr(policy.depth_mod, "obstacle_columns", lambda *a, **k:
+                        np.array([[.615, 0.], [-.40, .33 if side_clear else .24]]))
+    result = policy.step(detections={}, depth={"map": np.full((60, 80), 4.)},
+                         odom=None, config=config, state=state, dt=.1)
+    assert state.reactive.front_blocked
+    assert result.values[0] == 0.
+    assert (abs(result.values[5]) > 0.) == side_clear
+
+
+def test_search_cannot_turn_past_a_newer_unpaired_front_veto(monkeypatch):
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+                           reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
+    state = policy.State(target="person", last_seen_side=-1.)
+    state.reactive = reactive.Avoidance(body_projection=True, last_target_yaw=.30)
+    monkeypatch.setattr(state.tracker, "step", lambda **_: None)
+    mount = np.array([[0., 0., 1., .23], [-1., 0., 0., 0.],
+                      [0., -1., 0., .42], [0., 0., 0., 1.]])
+    clear = np.full((60, 80), 4.)
+    depth = {"map": clear, "paired_map": clear, "body_from_optical": mount}
+    decision = policy.step(detections={}, depth=depth, odom=None, config=config, state=state, dt=.1)
+    assert decision.values[5] > 0.
+    decision = policy.step(detections={}, depth=dict(depth, map=np.full_like(clear, .45)),
+                           odom=None, config=config, state=state, dt=.1)
+    assert decision.values == [0.] * 6
 
 
 def test_detour_turn_uses_observed_contact_not_the_inferred_box_edge():
