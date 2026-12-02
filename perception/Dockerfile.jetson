@@ -694,6 +694,54 @@ ENV PYTHONUNBUFFERED=1
 # exactly the "garbage characters" that make `docker logs` unreadable.
 ENV RCUTILS_COLORIZED_OUTPUT=0
 
+# Recorder writes ROS 2 bags in MCAP format. JP5.11 ships rosbag2 0.15.8
+# without its MCAP plugin. Build the two missing packages against that exact
+# installation, using the MCAP and LZ4 revisions pinned by its mcap_vendor.
+RUN set -e; if [ "${JP_VERSION}" = "511" ]; then \
+        . /opt/ros/humble/install/setup.sh; \
+        work=$(mktemp -d); cd "$work"; \
+        fetch() { \
+            curl -fsSL --retry 3 "https://codeload.github.com/$2" -o "$1.tar.gz"; \
+            echo "$3  $1.tar.gz" | sha256sum -c -; \
+            mkdir "$1"; tar -xzf "$1.tar.gz" --strip-components=1 -C "$1"; \
+        }; \
+        fetch rosbag2 ros2/rosbag2/tar.gz/0b4deb3311ed8397410d84b462a86b2d1c9db153 \
+            bc81cf58a84377eec33bbe4170418cb790fa65830113cb9b2018fa870151af57; \
+        fetch mcap foxglove/mcap/tar.gz/refs/tags/releases/cpp/v0.8.0 \
+            2833f72344308ea58639f3b363a0cf17669580ae7ab435f43f3b104cff6ef548; \
+        fetch lz4 lz4/lz4/tar.gz/d44371841a2f1728a3f36839fd4b7e872d0927d3 \
+            66284f90b96f932da8acf942ca9dee808d331a81fe14a2bfcf7f68e153e4d048; \
+        build_package() { \
+            pkg=$1; shift; \
+            cmake -S "rosbag2/$pkg" -B "build/$pkg" -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=/opt/ros/humble/install -DBUILD_TESTING=OFF "$@"; \
+            cmake --build "build/$pkg" --parallel 2; \
+            cmake --install "build/$pkg" --strip; \
+        }; \
+        build_package mcap_vendor -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+            -DFETCHCONTENT_SOURCE_DIR_MCAP="$work/mcap" -DFETCHCONTENT_SOURCE_DIR_LZ4="$work/lz4"; \
+        build_package rosbag2_storage_mcap; \
+        notices=/opt/ros/humble/install/share/rosbag2_storage_mcap; \
+        install -m 644 rosbag2/rosbag2_storage_mcap/LICENSE "$notices/LICENSE"; \
+        install -m 644 mcap/cpp/mcap/LICENSE "$notices/LICENSE.mcap"; \
+        install -m 644 lz4/lib/LICENSE "$notices/LICENSE.lz4"; \
+        cd /; rm -rf "$work"; \
+    fi
+
+# Exercise plugin discovery and dynamic linking on both JetPack variants.
+RUN set -e; . /opt/ros/humble/install/setup.sh; \
+    work=$(mktemp -d); \
+    python3 -c "import rosbag2_py as bag, sys; from std_msgs.msg import String; \
+from rclpy.serialization import serialize_message; \
+options = bag.StorageOptions(uri=sys.argv[1], storage_id='mcap'); \
+convert = bag.ConverterOptions('', ''); \
+writer = bag.SequentialWriter(); writer.open(options, convert); \
+writer.create_topic(bag.TopicMetadata(name='/check', type='std_msgs/msg/String', serialization_format='cdr')); \
+raw = serialize_message(String(data='recorder')); writer.write('/check', raw, 42); del writer; \
+reader = bag.SequentialReader(); reader.open(options, convert); \
+assert reader.read_next() == ('/check', raw, 42) and not reader.has_next()" "$work/bag"; \
+    rm -rf "$work"
+
 CMD ["/bin/bash", "-c", \
     "export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libgomp.so.1 && \
      source /opt/ros/humble/install/setup.bash && \
