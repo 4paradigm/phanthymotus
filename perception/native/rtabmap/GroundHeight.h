@@ -74,6 +74,27 @@ inline std::optional<double> match(const Cells &a,const Cells &b) {
     if(std::abs(center[0]-center[1])>.04) return {};
     return .5*(center[0]+center[1]);
 }
+inline rtabmap::Transform propagateGravityAlignedPose(
+    const rtabmap::Transform &anchorPose,
+    const rtabmap::Transform &prevOdom,
+    const rtabmap::Transform &currOdom)
+{
+    const rtabmap::Transform anchorCorrection = anchorPose * prevOdom.inverse();
+    float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
+    anchorCorrection.getEulerAngles(roll, pitch, yaw);
+    const rtabmap::Transform yawOnly(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, yaw);
+    const rtabmap::Transform deltaOdom(
+        currOdom.x() - prevOdom.x(),
+        currOdom.y() - prevOdom.y(),
+        currOdom.z() - prevOdom.z(),
+        0.0f, 0.0f, 0.0f);
+    const rtabmap::Transform rotatedDelta = yawOnly * deltaOdom;
+    const rtabmap::Transform levelRotation = yawOnly * currOdom.rotation();
+    return rtabmap::Transform(
+        levelRotation.r11(), levelRotation.r12(), levelRotation.r13(), anchorPose.x() + rotatedDelta.x(),
+        levelRotation.r21(), levelRotation.r22(), levelRotation.r23(), anchorPose.y() + rotatedDelta.y(),
+        levelRotation.r31(), levelRotation.r32(), levelRotation.r33(), anchorPose.z() + rotatedDelta.z());
+}
 }
 
 class GroundHeight
@@ -123,7 +144,8 @@ public:
                 !ground_height::confirms(now.obstacles,previous.obstacles,-*dz))) continue;
             proposals.push_back(*dz);
         }
-        const double dz=ground_height::median(proposals);
+        const double rawDz=ground_height::median(proposals);
+        const double dz=std::isfinite(rawDz)?rawDz:0.;
         for(auto &cell:now.cells) cell.second+=dz;
         for(auto &p:now.obstacles) p[2]+=dz;
         if(history_.size()==32) history_.pop_front();

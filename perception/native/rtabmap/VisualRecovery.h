@@ -111,6 +111,7 @@ public:
         {
             walls_.reset();
             groundHeight_.reset();
+            lastGravityStamp_=0.;
             // Reject delayed observations before they can alter F2M. A clock
             // regression also invalidates the pending same-gauge recovery.
             visualLossStamp_=0.; visualAlignment_.reset(); visualInliers_=0;
@@ -125,7 +126,10 @@ public:
         {
             if(groundHeight_ && (data.stamp()<=heightStamp_ ||
                !std::equal(heightGauge_.begin(),heightGauge_.end(),chassis.data+8)))
+            {
                 groundHeight_.reset();
+                lastGravityStamp_=0.;
+            }
             heightStamp_=data.stamp();
             if(gravityMeasured && !localizationMode_ && map.getMemory()->isIncremental())
             {
@@ -134,6 +138,7 @@ public:
                     groundHeight_.emplace(map.getParameters());
                     std::copy_n(chassis.data+8,heightGauge_.size(),heightGauge_.begin());
                 }
+                lastGravityStamp_=data.stamp();
                 groundHeight_->observe(data,rawExternal);
             }
             if(groundHeight_ && groundHeight_->offset()!=0.)
@@ -151,7 +156,11 @@ public:
                 groundHeight_->clearObservations();
                 heightStamp_=data.stamp();
             }
-            else groundHeight_.reset();
+            else
+            {
+                groundHeight_.reset();
+                lastGravityStamp_=0.;
+            }
         }
         if(!chassis.empty()) sawChassis_=true;
         if(!takePayload(data,"MOTUSRAW",8).empty())
@@ -467,9 +476,13 @@ public:
                             i<3?positionVariance:angleVariance);
                     auto stats=acceptedStats;
                     stats["Motus/MeasuredExternalContinuity/"]=1.f;
-                    // The same gravity-witnessed run can bridge short gaps in fresh gravity samples.
-                    // A tilted visual alignment would make native odometry z ambiguous.
-                    if(groundHeight_ && externalToNative_.r31()==0.f &&
+                    // The same gravity-witnessed run can bridge short gaps in fresh gravity samples
+                    // (matching GroundHeight's 2.5 s observation horizon). A tilted visual alignment
+                    // would make native odometry z ambiguous.
+                    const bool recentGravity=gravityMeasured ||
+                        (lastGravityStamp_>0. && data.stamp()>=lastGravityStamp_ &&
+                         data.stamp()-lastGravityStamp_<=2.5);
+                    if(groundHeight_ && recentGravity && externalToNative_.r31()==0.f &&
                        externalToNative_.r32()==0.f && externalToNative_.r33()>0.f)
                         stats["Motus/GravityAlignedOdometry/"]=1.f;
                     accepted=map.process(data,odom_,motionCovariance,velocity,stats);
@@ -1214,6 +1227,7 @@ private:
     WallAlignment walls_;
     bool heightEnabled_=false;
     double heightStamp_=0.;
+    double lastGravityStamp_=0.;
     std::array<unsigned char,32> heightGauge_{};
     std::optional<GroundHeight> groundHeight_;
     std::unique_ptr<rtabmap::Odometry> estimator_;

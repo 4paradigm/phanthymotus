@@ -40,5 +40,25 @@ int main()
     tracker.clearObservations();
     if(observe(5.3,0.f,.04f,0.f)!=drift)
         throw std::runtime_error("a gap reused old surfaces or lost the confirmed gauge offset");
+
+    // Verify yaw-only gravity-aligned propagation eliminates tilted-anchor Venetian-blind shear.
+    const Transform tiltedAnchor(1.0f, 2.0f, 0.25f, 0.025f, 0.035f, 0.5f);
+    const Transform odom0(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.1f);
+    const Transform odom1(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.1f);
+    const Transform odom2(2.0f, 0.0f, 0.08f, 0.0f, -0.08f, 0.1f); // 8 cm climb on a ramp
+    const Transform prop1=motus::ground_height::propagateGravityAlignedPose(tiltedAnchor,odom0,odom1);
+    if(std::abs(prop1.z()-tiltedAnchor.z())>1e-5f)
+        throw std::runtime_error("horizontal step leaked into map z");
+    if(std::abs(prop1.r31()-odom1.r31())>1e-5f ||
+       std::abs(prop1.r32()-odom1.r32())>1e-5f ||
+       std::abs(prop1.r33()-odom1.r33())>1e-5f)
+        throw std::runtime_error("propagated pose retained spurious anchor tilt");
+    const Transform prop2=motus::ground_height::propagateGravityAlignedPose(prop1,odom1,odom2);
+    const Transform expectedRel=odom1.inverse()*odom2;
+    const Transform actualRel=prop1.inverse()*prop2;
+    if(std::abs(prop2.z()-(prop1.z()+0.08f))>1e-5f ||
+       (expectedRel.inverse()*actualRel).getNorm()>1e-5f)
+        throw std::runtime_error("consecutive gravity-aligned steps were not a rigid isometry");
+
     std::cout<<"PASS observed height drift correction "<<drift<<" m"<<std::endl;
 }

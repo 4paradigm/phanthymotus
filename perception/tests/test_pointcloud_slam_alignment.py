@@ -120,3 +120,11 @@ def test_height_matching_requires_both_gravity_observations_in_one_bounded_run()
     assert align_pose([a,b], 1_050_000_000, max_gap_ms=200).gravity_aligned
     for end in (replace(b, gravity_aligned=False), replace(b, external_continuity=b'b'), replace(b, stamp_ms=1600)):
         assert not align_pose([a,end], 1_050_000_000, max_gap_ms=200).gravity_aligned
+
+
+def test_no_gravity_stream_never_marks_interpolated_pose_gravity_aligned():
+    a = replace(pose(1000), gravity_aligned=False, external_continuity=b'a', external_origin=('s', 'odom', 'body'))
+    b = replace(a, stamp_ms=1100, position=(0.5, 0.0, 0.0))
+    result = align_pose([a, b], 1_050_000_000, max_gap_ms=200)
+    assert not result.gravity_aligned
+    assert result.position == pytest.approx((0.25, 0.0, 0.0))

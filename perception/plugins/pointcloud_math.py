@@ -24,13 +24,94 @@ def decimation_stride(w: int, h: int, max_points: int) -> int:
     return max(1, int((n / max(max_points, 1)) ** 0.5 + 0.999))
 
 
+def filter_far_depth_outliers(
+    depth_m: np.ndarray,
+    *,
+    fx: float | None = None,
+    fy: float | None = None,
+    far_range_m: float = 4.5,
+    max_rel_gradient: float = 0.05,
+    max_median_deviation_m: float = 0.12,
+    min_grazing_cos: float = 0.2,
+    min_valid_neighbors: int = 4,
+) -> np.ndarray:
+    """Suppress far-range depth spikes and extreme grazing-angle pixels without shifting surfaces.
+
+    Pixels closer than ``far_range_m`` are preserved verbatim. Surviving far-range pixels keep
+    their exact measured depth values; only isolated spikes, large local median deviations, and
+    extreme grazing-angle / occlusion-edge pixels (when ``fx`` and ``fy`` are supplied) are masked
+    to NaN.
+    """
+    out = np.array(depth_m, dtype=np.float32, copy=True)
+    if out.ndim != 2 or out.shape[0] < 3 or out.shape[1] < 3:
+        return out
+    far_mask = np.isfinite(out) & (out >= float(far_range_m))
+    if not far_mask.any():
+        return out
+
+    padded = np.pad(out, 1, mode="constant", constant_values=np.nan)
+    far_rows, far_cols = np.nonzero(far_mask)
+    pr, pc = far_rows + 1, far_cols + 1
+    center = out[far_rows, far_cols]
+
+    neighbors = np.stack(
+        (
+            padded[pr - 1, pc - 1], padded[pr - 1, pc], padded[pr - 1, pc + 1],
+            padded[pr, pc - 1],                         padded[pr, pc + 1],
+            padded[pr + 1, pc - 1], padded[pr + 1, pc], padded[pr + 1, pc + 1],
+        ),
+        axis=1,
+    )
+    valid_neighbors = np.isfinite(neighbors) & (neighbors > 0.0)
+    neighbor_count = valid_neighbors.sum(axis=1)
+    reject = neighbor_count < int(min_valid_neighbors)
+
+    check_idx = np.nonzero(~reject)[0]
+    if check_idx.size:
+        valid_vals = np.where(valid_neighbors[check_idx], neighbors[check_idx], np.nan)
+        med = np.nanmedian(valid_vals, axis=1)
+        tol = np.maximum(float(max_median_deviation_m), float(max_rel_gradient) * center[check_idx])
+        spike = np.abs(center[check_idx] - med) > tol
+        reject[check_idx[spike]] = True
+
+    if fx is not None and fy is not None and fx > 0.0 and fy > 0.0 and min_grazing_cos > 0.0:
+        if reject.any():
+            padded[pr[reject], pc[reject]] = np.nan
+        check_idx = np.nonzero(~reject)[0]
+        if check_idx.size:
+            r_sub, c_sub = pr[check_idx], pc[check_idx]
+            z_sub = center[check_idx]
+            z_left = padded[r_sub, c_sub - 1]
+            z_right = padded[r_sub, c_sub + 1]
+            z_up = padded[r_sub - 1, c_sub]
+            z_down = padded[r_sub + 1, c_sub]
+
+            both_x = np.isfinite(z_left) & (z_left > 0.0) & np.isfinite(z_right) & (z_right > 0.0)
+            both_y = np.isfinite(z_up) & (z_up > 0.0) & np.isfinite(z_down) & (z_down > 0.0)
+            dz_du = np.where(both_x, 0.5 * (z_right - z_left), 0.0)
+            dz_dv = np.where(both_y, 0.5 * (z_down - z_up), 0.0)
+            slope_x = (float(fx) / z_sub) * dz_du
+            slope_y = (float(fy) / z_sub) * dz_dv
+            cos_theta = 1.0 / np.sqrt(1.0 + slope_x * slope_x + slope_y * slope_y)
+            grazing = (both_x | both_y) & (cos_theta < float(min_grazing_cos))
+            reject[check_idx[grazing]] = True
+
+    if reject.any():
+        out[far_rows[reject], far_cols[reject]] = np.nan
+    return out
+
+
 def backproject_depth(depth_m: np.ndarray, fx: float, fy: float,
                       cx: float, cy: float, stride: int,
-                      min_depth_m: float, max_depth_m: float) -> np.ndarray:
+                      min_depth_m: float, max_depth_m: float,
+                      *, filter_far_outliers: bool = False,
+                      far_range_m: float = 4.5) -> np.ndarray:
     """深度图 → 相机光学系点云 (N, 3)，列序 (x右, y下, z前)。
 
     同 q5 CameraPointCloudPlugin 的反投影：跳步抽样 + 有效值掩码。
     """
+    if filter_far_outliers:
+        depth_m = filter_far_depth_outliers(depth_m, fx=fx, fy=fy, far_range_m=far_range_m)
     z = depth_m[::stride, ::stride]
     valid = np.isfinite(z) & (z >= min_depth_m) & (z <= max_depth_m)
     if not valid.any():

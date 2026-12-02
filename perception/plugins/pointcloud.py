@@ -28,7 +28,7 @@ from plugins.camera_geometry import (CameraModel, camera_parameter, decode_depth
 from plugins.pointcloud_math import (
     MAX_POINTS,
     backproject_depth, decimation_stride,
-    encode_packet, intrinsics_from_hfov,
+    encode_packet, filter_far_depth_outliers, intrinsics_from_hfov,
     pinhole_of,
     summarize_cloud,
 )
@@ -116,6 +116,8 @@ TOOLS = [
                 "max_points": {"type": "integer", "description": "每帧最多点数（上限 40000，由渲染器决定）", "default": 20000, "scope": "instance"},
                 "min_depth_m": {"type": "number", "description": "最近有效距离（米）", "default": 0.1, "scope": "instance"},
                 "max_depth_m": {"type": "number", "description": "最远有效距离（米）", "default": 10.0, "scope": "instance"},
+                "far_outlier_filter": {"type": "boolean", "description": "是否启用远距飞点与掠射角离群过滤", "default": False, "scope": "instance"},
+                "far_range_m": {"type": "number", "description": "远距离群过滤起始距离（米）", "default": 4.5, "scope": "instance"},
             },
         },
         "topic_in": [
@@ -184,7 +186,8 @@ class _PointCloudNode(Node):
     def __init__(self, input_topic: str, calibration,
                  fps: float, max_points: int, min_depth_m: float,
                  max_depth_m: float,
-                 node_suffix: str):
+                 node_suffix: str,
+                 *, far_outlier_filter: bool = False, far_range_m: float = 4.5):
         super().__init__(f"pointcloud_{node_suffix}" if node_suffix else "pointcloud")
         self._mode = "depth"
         self._input_topic = input_topic or ''
@@ -197,6 +200,8 @@ class _PointCloudNode(Node):
         self._max_points = max_points
         self._min_depth_m = min_depth_m
         self._max_depth_m = max_depth_m
+        self._far_outlier_filter = bool(far_outlier_filter)
+        self._far_range_m = float(far_range_m)
         self._cloud_topic, self._summary_topic = output_topics_for(input_topic)
         self._cloud_pub = self.create_publisher(UInt8MultiArray, self._cloud_topic, _PUB_QOS)
         self._summary_pub = self.create_publisher(String, self._summary_topic, _PUB_QOS)
@@ -421,6 +426,9 @@ class _PointCloudNode(Node):
             return
         h, w = depth_m.shape[:2]
         fx, fy, cx, cy = self._pinhole_for(w, h)
+        if getattr(self, "_far_outlier_filter", False):
+            depth_m = filter_far_depth_outliers(
+                depth_m, fx=fx, fy=fy, far_range_m=getattr(self, "_far_range_m", 4.5))
         stride = decimation_stride(w, h, self._max_points)
         geometry = self._camera_model
         if geometry is not None and (geometry.distorted or geometry.K[0, 1] != 0.):
@@ -604,6 +612,8 @@ class PointCloudPerceptionPlugin:
         self._max_points = max(100, min(MAX_POINTS, int(plugin_cfg.get("max_points", 20000))))
         self._min_depth_m = float(plugin_cfg.get("min_depth_m", 0.1))
         self._max_depth_m = float(plugin_cfg.get("max_depth_m", 10.0))
+        self._far_outlier_filter = bool(plugin_cfg.get("far_outlier_filter", False))
+        self._far_range_m = float(plugin_cfg.get("far_range_m", 4.5))
         self._nodes: dict[str, _PointCloudNode] = {}
         self._instance_configs: dict[str, dict] = {}
         self._nodes_lock = threading.RLock()
@@ -677,6 +687,8 @@ class PointCloudPerceptionPlugin:
                 fps=effective['fps'], max_points=effective['max_points'],
                 min_depth_m=effective['min_depth_m'], max_depth_m=effective['max_depth_m'],
                 node_suffix=node_key.replace("/", "_").replace("-", "_").lstrip("_"),
+                far_outlier_filter=effective['far_outlier_filter'],
+                far_range_m=effective['far_range_m'],
             )
             node._applied_config = effective
             if all(type(upstream.get(k)) is int and 0 < upstream[k] <= 4096 for k in ('width', 'height')):
@@ -760,6 +772,8 @@ class PointCloudPerceptionPlugin:
             'max_points': max(100, min(MAX_POINTS, int(cfg.get('max_points', self._max_points)))),
             'min_depth_m': float(cfg.get('min_depth_m', self._min_depth_m)),
             'max_depth_m': float(cfg.get('max_depth_m', self._max_depth_m)),
+            'far_outlier_filter': bool(cfg.get('far_outlier_filter', self._far_outlier_filter)),
+            'far_range_m': float(cfg.get('far_range_m', self._far_range_m)),
         }
 
     def _validate_ranges(self, cfg: dict) -> Optional[str]:
