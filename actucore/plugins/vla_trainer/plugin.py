@@ -22,15 +22,19 @@ QUICK_REPLY = .3  # Agent Core's direct RPC times out in 5s; data transfers need
 MAX_REPLY = 1024 * 1024
 _RFC1918 = tuple(ipaddress.IPv4Network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 ACTIONS = {
-    'info': (), 'upload_episode': ('episode_id',), 'create_dataset': ('train', 'val', 'camera_map'),
+    'info': (), 'start': (), 'stop': (), 'config': (), 'list_episodes': (),
+    'upload_episode': ('episode_id',), 'create_dataset': ('train', 'val', 'camera_map'),
     'operation_status': ('operation_id',),
     'submit_job': ('request_id', 'dataset_version', 'recipe', 'camera_map', 'gpu_ids', 'steps'),
     'job_status': ('job_id',), 'cancel_job': ('job_id',),
     'deploy_model': ('request_id', 'model_version', 'gpu_ids'),
     'deployment_status': ('deployment_id',), 'delete_deployment': ('deployment_id',),
 }
+READ_ONLY = {'info', 'list_episodes', 'operation_status', 'job_status', 'deployment_status'}
+_UNCONFIGURED = 'configure the dedicated worker endpoint and management bearer on this host'
 DESCRIPTIONS = {
-    'info': '查看训练服务配置状态（无凭据）', 'upload_episode': '上传本机封存 raw；仅可传 episode_id',
+    'info': '查看训练卡状态（无凭据）', 'list_episodes': '列出本机录制目录中的 episode 摘要，不访问训练服务',
+    'upload_episode': '上传本机封存 raw；仅可传 episode_id',
     'create_dataset': '冻结明确的训练/验证划分与相机特征，不训练', 'operation_status': '查询本机上传/编译回执',
     'submit_job': '提交后台训练，返回 job_id；重试时复用相同 request_id 与参数', 'job_status': '查询训练状态',
     'cancel_job': '申请取消指定训练', 'deploy_model': '为候选模型申请独立部署，不激活机器人控制',
@@ -45,6 +49,10 @@ def _guard(ok, message):
 
 def _valid_id(value):
     return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def _valid_key(value):
+    return isinstance(value, str) and (value == '' or re.fullmatch(r'[!-~]{16,512}', value) is not None)
 
 
 def _contains_secret(data, key):
@@ -124,10 +132,18 @@ class VLATrainerPlugin:
         root = plugin_cfg.get('recording_root', '/recordings/vla') if recording_root is None else recording_root
         _guard(isinstance(root, (str, Path)) and Path(root).is_absolute(), 'invalid configured recording root')
         self._root = Path(root)  # host configuration, never from a tool argument
-        self._origin = _origin(plugin_cfg['endpoint'], local_only=local_only) if plugin_cfg.get('endpoint') else None
-        self._key = (plugin_cfg.get('api_key') or os.environ.get('ACTUCORE_VLA_TRAINER_API_KEY', '')) if self._origin else ''
-        _guard(isinstance(self._key, str) and (not self._key or re.fullmatch(r'[!-~]{16,512}', self._key)),
-               'invalid configured management bearer')
+        self._local_only = local_only
+        endpoint = plugin_cfg.get('endpoint')
+        origin = None if endpoint in (None, '') else _origin(endpoint, local_only=local_only)
+        key = plugin_cfg.get('api_key')
+        if key in (None, ''):
+            env_key = os.environ.get('ACTUCORE_VLA_TRAINER_API_KEY', '')
+            # A malformed environment fallback must not break the default-enabled bundle.
+            key = env_key if _valid_key(env_key) else ''
+        _guard(_valid_key(key), 'invalid configured management bearer')
+        self._base_origin = self._origin = origin
+        self._base_key = self._key = key
+        self._running = False
         self._lock = threading.Lock()
         self._receipts = {}
 
@@ -142,15 +158,45 @@ class VLATrainerPlugin:
                      steps={'type': 'integer', 'minimum': 1}, gpu_ids={'type': 'array', 'minItems': 1,
                          'uniqueItems': True, 'items': {'type': 'integer', 'minimum': 0}})
         actions = {k: {'params': list(v), 'required': [p for p in v if p != 'recipe'], 'description': DESCRIPTIONS[k]}
-                   for k, v in ACTIONS.items()}
+                   for k, v in ACTIONS.items() if k not in ('start', 'stop', 'config')}
+        for action in READ_ONLY:
+            actions[action]['readOnly'] = True
         return [{'name': self.PREFIX, 'type': 'processor', 'multiInstance': False, 'topic_in': [], 'topic_out': [],
-                 'description': '管理显式绑定的训练服务；只处理数据、训练和候选部署，不发布 ROS 命令。',
-                 'inputSchema': {'type': 'object', 'properties': props, 'required': ['action'],
-                                 'additionalProperties': False, 'x-action-params': actions}}]
+                  'description': '管理显式绑定的训练服务；只处理数据、训练和候选部署，不发布 ROS 命令。',
+                  'inputSchema': {'type': 'object', 'properties': props, 'required': ['action'],
+                                  'additionalProperties': False, 'x-action-params': actions},
+                  'configSchema': {'type': 'object', 'properties': {
+                      'endpoint': {'type': 'string', 'scope': 'shared', 'x-sensitive': True},
+                      'api_key': {'type': 'string', 'scope': 'shared', 'format': 'password'},
+                  }, 'required': []}}]
 
-    def _request(self, method, path, *, payload=None, archive=None, timeout=4):
-        scheme, host, port = self._origin
-        # No URL opener: no environment proxy, ambient credentials, redirects, or origin supplied by a caller.
+    def _config(self, args):
+        def refused(reason):
+            return {'state': 'error', 'status': 422, 'adapter_ok': False, 'error': reason}
+
+        if args.keys() - {'action', 'instance_id', 'endpoint', 'api_key'}:
+            return refused('unexpected config argument')
+        with self._lock:
+            origin, key = self._origin, self._key
+            if 'endpoint' in args:
+                endpoint = args['endpoint']
+                try:
+                    origin = (self._base_origin if endpoint in (None, '')
+                              else _origin(endpoint, local_only=self._local_only))
+                except ValueError as exc:
+                    return refused(str(exc))
+            if 'api_key' in args:
+                key = args['api_key']
+                if key in (None, ''):
+                    key = self._base_key
+                if not _valid_key(key):
+                    return refused('invalid configured management bearer')
+            self._origin, self._key = origin, key
+            return {'state': 'running' if self._running else 'idle', 'configured': bool(origin and key)}
+
+    def _request(self, binding, method, path, *, payload=None, archive=None, timeout=4):
+        (scheme, host, port), key = binding
+        # No URL opener: no environment proxy, ambient credentials, redirects, or per-request origin.
         if scheme == 'https':
             # Honor process trust (SSL_CERT_FILE) and verify the configured DNS name or IP SAN.
             conn = http.client.HTTPSConnection(host, port, timeout=timeout, blocksize=65536,
@@ -158,7 +204,7 @@ class VLATrainerPlugin:
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout, blocksize=65536)
         body = None
-        headers = {'Authorization': 'Bearer ' + self._key, 'Accept': 'application/json'}
+        headers = {'Authorization': 'Bearer ' + key, 'Accept': 'application/json'}
         if archive is not None:
             body, size, digest = archive
             headers.update({'Content-Type': 'application/x-tar', 'Content-Length': str(size), 'X-Content-SHA256': digest})
@@ -174,28 +220,31 @@ class VLATrainerPlugin:
             if len(raw) > MAX_REPLY:
                 raise ValueError('oversized worker reply')
             reply = json.loads(raw)
-            if not isinstance(reply, dict) or _contains_secret(reply, self._key):
+            if not isinstance(reply, dict) or _contains_secret(reply, key):
                 raise ValueError('invalid or sensitive worker reply')
             return reply
         finally:
             conn.close()
 
-    def _execute(self, action, a):
+    def _execute(self, action, a, binding):
         try:
             if action == 'upload_episode':
                 from .archive import episode_archive
                 with episode_archive(self._root, a['episode_id']) as archive:
-                    return self._request('PUT', '/v1/episodes/' + a['episode_id'], archive=archive, timeout=LONG_TIMEOUT)
+                    return self._request(binding, 'PUT', '/v1/episodes/' + a['episode_id'],
+                                         archive=archive, timeout=LONG_TIMEOUT)
             if action == 'create_dataset':
-                return self._request('POST', '/v1/datasets', payload=a, timeout=LONG_TIMEOUT)
+                return self._request(binding, 'POST', '/v1/datasets', payload=a, timeout=LONG_TIMEOUT)
             if action == 'submit_job':
-                return self._request('POST', '/v1/jobs', payload=a)
+                return self._request(binding, 'POST', '/v1/jobs', payload=a)
             if action == 'deploy_model':
-                return self._request('POST', '/v1/deployments', payload=a)
+                return self._request(binding, 'POST', '/v1/deployments', payload=a)
             if action in ('job_status', 'cancel_job'):
                 path = '/v1/jobs/' + a['job_id']
-                return self._request('GET', path) if action == 'job_status' else self._request('POST', path + '/cancel')
-            return self._request('DELETE' if action == 'delete_deployment' else 'GET',
+                if action == 'cancel_job':
+                    return self._request(binding, 'POST', path + '/cancel')
+                return self._request(binding, 'GET', path)
+            return self._request(binding, 'DELETE' if action == 'delete_deployment' else 'GET',
                                  '/v1/deployments/' + a['deployment_id'])
         except (OSError, http.client.HTTPException):
             return {'state': 'error', 'error': 'transport or local I/O failed; outcome unknown, retry the identical request'}
@@ -205,7 +254,11 @@ class VLATrainerPlugin:
 
     def _operation(self, action, args):
         key = 'op-' + sha256(json.dumps([action, args], sort_keys=True).encode()).hexdigest()
+        worker = None
         with self._lock:
+            binding = (self._origin, self._key)  # pin both fields before any archive I/O
+            if not all(binding):
+                return {'state': 'error', 'error': _UNCONFIGURED}
             future = self._receipts.get(key)
             if action == 'operation_status':
                 key = args['operation_id']
@@ -219,8 +272,10 @@ class VLATrainerPlugin:
                 if len(self._receipts) >= 32:
                     self._receipts.pop(next(iter(self._receipts)))
                 future = self._receipts[key] = Future()
-                threading.Thread(target=lambda: future.set_result(self._execute(action, args)),
-                                 name='vla-trainer-client', daemon=True).start()
+                worker = threading.Thread(target=lambda: future.set_result(self._execute(action, args, binding)),
+                                          name='vla-trainer-client', daemon=True)
+        if worker is not None:
+            worker.start()
         try:
             return future.result(timeout=0 if action == 'operation_status' else QUICK_REPLY)
         except Pending:
@@ -232,15 +287,30 @@ class VLATrainerPlugin:
         action = args.get('action', name)
         if not isinstance(action, str) or action not in ACTIONS:
             return {'state': 'error', 'error': 'unknown management action'}
+        if action == 'config':
+            return self._config(args)
         try:
             a = _args(action, args)
         except ValueError as exc:
             return {'state': 'error', 'status': 422, 'error': str(exc)}
-        ready = bool(self._origin and self._key)
-        if action == 'info':
-            return {'state': 'idle', 'configured': ready, 'topic_in': [], 'topic_out': []}
-        if not ready:
-            return {'state': 'error', 'error': 'configure the dedicated worker endpoint and management bearer on this host'}
+        if action in ('info', 'start', 'stop'):
+            with self._lock:
+                if action != 'info':
+                    self._running = action == 'start'
+                return {'state': 'running' if self._running else 'idle',
+                        'configured': bool(self._origin and self._key), 'topic_in': [], 'topic_out': []}
+        if action == 'list_episodes':
+            from .archive import list_episodes
+            try:
+                listing = list_episodes(self._root)
+            except (OSError, ValueError):
+                return {'state': 'error', 'error': 'unable to inspect recording directory'}
+            with self._lock:
+                return {'state': 'running' if self._running else 'idle', **listing}
         if action in ('upload_episode', 'create_dataset', 'operation_status'):
             return self._operation(action, a)
-        return self._execute(action, a)
+        with self._lock:
+            binding = (self._origin, self._key)
+        if not all(binding):
+            return {'state': 'error', 'error': _UNCONFIGURED}
+        return self._execute(action, a, binding)
