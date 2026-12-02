@@ -211,6 +211,10 @@ def test_action_config_schema_defaults_match_plugin_fallbacks(monkeypatch):
     plugin, _ = _plugin({})
     merged = plugin._merged_config("_default")
     for key in (
+        "confidence",
+        "fps",
+        "max_persons",
+        "kpt_confidence",
         "action_backend",
         "action_window_s",
         "activity_interval_s",
@@ -222,6 +226,8 @@ def test_action_config_schema_defaults_match_plugin_fallbacks(monkeypatch):
         "action_min_score",
     ):
         assert merged[key] == properties[key]["default"], key
+    assert merged["confidence"] == 0.4
+    assert merged["fps"] == 12
     assert merged["activity_mode"] == "rolling"
 
 
