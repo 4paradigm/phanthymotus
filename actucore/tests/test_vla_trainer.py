@@ -27,6 +27,8 @@ from plugins.vla_trainer import VLATrainerPlugin
 
 
 KEY = 'test-only-management-bearer-not-a-credential'
+TRACE_A, TRACE_B = 'trace-synthetic-a', 'trace-synthetic-b'
+RPC_META = {'_trace_id': TRACE_A, 'instance_id': 'instance-synthetic'}
 NEW_KEY = 'test-only-replacement-management-sentinel'
 CONFIG = {'endpoint': 'http://127.0.0.1:12345', 'api_key': KEY}
 NEW_ENDPOINT = 'https://172.16.2.3:8443'
@@ -485,7 +487,9 @@ def test_only_management_arguments_and_no_control_or_inference(card, wire):
     assert 'recording_root' not in json.dumps(cfg) and CONFIG['endpoint'] not in json.dumps(tool)
     assert KEY not in json.dumps([tool, call(card, 'info')])
     for field in ('url', 'endpoint', 'path', 'recording_root', 'api_key', 'headers', 'config', 'command', 'verify'):
-        error(call(card, 'submit_job', **JOB, **{field: KEY}))
+        denied = call(card, 'submit_job', **JOB, **RPC_META, **{field: KEY})
+        error(denied)
+        assert denied['status'] == 422
     for field in ('url', 'path', 'recording_root', 'headers', 'config', 'command', 'verify'):
         assert field not in schema['properties']
     for action in ('infer', 'control'):
@@ -513,9 +517,9 @@ def in_memory_rpc(main, method, params=None):
     return json.loads(body)['result']
 
 
-def test_real_mcp_trainer_lifecycle_and_schema_without_io(bundle_module, monkeypatch, caplog, wire):
+def test_real_mcp_trainer_lifecycle_and_schema_without_io(bundle_module, monkeypatch, caplog, wire, tmp_path):
     main = bundle_module
-    bundle = main.ActuCoreBundle({'plugins': {'vla_trainer': {}}})
+    bundle = main.ActuCoreBundle({'plugins': {'vla_trainer': {'recording_root': str(tmp_path / 'raw')}}})
     monkeypatch.setattr(main, '_bundle', bundle)
     caplog.set_level(logging.DEBUG)
     listed = in_memory_rpc(main, 'tools/list')['tools']
@@ -524,17 +528,74 @@ def test_real_mcp_trainer_lifecycle_and_schema_without_io(bundle_module, monkeyp
     assert set(tool['configSchema']['properties']) == {'endpoint', 'api_key'}
 
     def action(name, **params):
-        result = in_memory_rpc(main, 'tools/call', {'name': 'vlatrainer', 'arguments': {'action': name, **params}})
+        result = in_memory_rpc(main, 'tools/call', {
+            'name': 'vlatrainer', 'arguments': {'action': name, **RPC_META, **params},
+        })
         return json.loads(result['content'][0]['text'])
 
     assert action('info')['configured'] is False
+    empty = {'episodes': [], 'total': 0, 'truncated': False}
+    assert action('list_episodes') == {'state': 'idle', 'configured': False, **empty}
+    for name, field in (('list_episodes', 'url'), ('info', 'api_key'), ('start', 'endpoint'),
+                        ('stop', 'concurrent'), ('config', 'concurrent')):
+        denied = action(name, **{field: KEY})
+        error(denied)
+        assert denied['status'] == 422
     assert action('stop')['state'] == 'idle'
     assert action('config', endpoint=NEW_ENDPOINT, api_key=NEW_KEY) == {'state': 'idle', 'configured': True}
     for name, expected in (('start', 'running'), ('start', 'running'), ('stop', 'idle'), ('stop', 'idle')):
         heartbeat = {'state': expected, 'configured': True, 'topic_in': [], 'topic_out': []}
         assert action(name) == action('info') == heartbeat
+        assert action('list_episodes') == {'state': expected, 'configured': True, **empty}
         assert not wire.HTTP.called and not wire.HTTPS.called
-    assert all(secret not in caplog.text + json.dumps(listed) for secret in (NEW_ENDPOINT, NEW_KEY))
+    assert all(secret not in caplog.text + json.dumps(listed) for secret in (NEW_ENDPOINT, NEW_KEY, TRACE_A))
+
+
+def test_trace_metadata_does_not_split_an_inflight_upload(bundle_module, monkeypatch, caplog, wire, tmp_path):
+    main = bundle_module
+    raw = sealed(tmp_path / 'raw')
+    bundle = main.ActuCoreBundle({'plugins': {'vla_trainer': {**CONFIG, 'recording_root': str(raw.parent)}}})
+    monkeypatch.setattr(main, '_bundle', bundle)
+    caplog.set_level(logging.DEBUG)
+    entered, release = Event(), Event()
+
+    def worker_reply(method, path, headers, body):
+        if method == 'PUT':
+            entered.set()
+            assert release.wait(8), 'test did not release the upload'
+            return response(201, {'episode_id': raw.name})
+        return response(202, {'job_id': 'job-fixture'})
+
+    def action(name, trace=None, **args):
+        meta = {} if trace is None else {**RPC_META, '_trace_id': trace}
+        result = in_memory_rpc(main, 'tools/call', {
+            'name': 'vlatrainer', 'arguments': {'action': name, **meta, **args},
+        })
+        return json.loads(result['content'][0]['text'])
+
+    wire.reply = worker_reply
+    try:
+        denied = action('upload_episode', TRACE_A, episode_id=raw.name, url='http://fixture.invalid')
+        error(denied)
+        assert denied['status'] == 422 and not wire.calls
+        pending = action('upload_episode', TRACE_A, episode_id=raw.name)
+        assert pending['state'] == 'in_progress' and entered.wait(3)
+        assert action('upload_episode', TRACE_B, episode_id=raw.name) == pending
+        assert action('upload_episode', episode_id=raw.name) == pending
+        assert action('operation_status', TRACE_B, operation_id=pending['operation_id']) == pending
+        assert len(wire.calls) == 1 and not release.is_set()
+    finally:
+        release.set()
+    assert call(bundle, 'operation_status', operation_id=pending['operation_id'], **RPC_META) == {'episode_id': raw.name}
+    assert action('submit_job', TRACE_B, **JOB) == {'job_id': 'job-fixture'}
+    upload, job = wire.calls
+    assert upload[:2] == ('PUT', '/v1/episodes/' + raw.name)
+    with tarfile.open(fileobj=io.BytesIO(upload[3]), mode='r:') as archive:
+        assert archive.extractfile('manifest.json').read() == (raw / 'manifest.json').read_bytes()
+    assert job[:2] == ('POST', '/v1/jobs') and json.loads(job[3]) == {**JOB, 'recipe': 'pi05_lora'}
+    for marker in (TRACE_A, TRACE_B, RPC_META['instance_id'], '_trace_id'):
+        assert marker not in caplog.text
+        assert all(marker not in json.dumps(call[:3]) and marker.encode() not in call[3] for call in wire.calls)
 
 
 def test_config_is_atomic_partial_and_empty_restores_yaml_values(card, wire):
@@ -850,7 +911,7 @@ def test_unconfigured_card_is_inert(tmp_path, wire):
 
 def test_list_is_local_and_accepts_empty_or_missing_recording_directory(card, tmp_path, wire):
     c = VLATrainerPlugin({}, recording_root=tmp_path / 'raw')
-    expected = {'state': 'idle', 'episodes': [], 'total': 0, 'truncated': False}
+    expected = {'state': 'idle', 'configured': False, 'episodes': [], 'total': 0, 'truncated': False}
     assert dispatch(c, 'info')['configured'] is False
     assert dispatch(c, 'list_episodes') == expected
     (tmp_path / 'raw').mkdir()
@@ -905,12 +966,12 @@ def test_list_refuses_aliases_and_nonregular_entries(tmp_path, wire, kind):
         target.write_text('not a directory')
     else:
         target.symlink_to(outside, target_is_directory=outside.is_dir())
-    reply = dispatch(VLATrainerPlugin({}, recording_root=root), 'list_episodes')
+    reply = dispatch(VLATrainerPlugin({}, recording_root=root), 'list_episodes', **RPC_META)
     if kind in ('root', 'ancestor'):
         error(reply)
         assert reply == {'state': 'error', 'error': 'unable to inspect recording directory'}
     elif kind == 'episode':
-        assert reply == {'state': 'idle', 'episodes': [], 'total': 0, 'truncated': False}
+        assert reply == {'state': 'idle', 'configured': False, 'episodes': [], 'total': 0, 'truncated': False}
     else:
         row, = reply['episodes']
         assert row['status'] == 'incomplete_or_invalid' and row['ready_for_upload'] is False
