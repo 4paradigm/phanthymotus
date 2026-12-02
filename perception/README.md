@@ -3695,7 +3695,7 @@ default `rtmpose` keypoint channel:
   originate from HaGRIDv2 (CC BY-SA 4.0, direct format conversion only).
 - **Body anchoring and zoom**: Detected single-hand boxes are anchored to the
   person's own `left`/`right` wrist from COCO-17 (`yolo26s-pose` by default),
-  with an optional person-crop adaptive zoom (`hand_adaptive_zoom: true`) for
+  with built-in person-crop adaptive zoom for
   distant or small hands. On close-up frames where the body detector finds no
   person, a synthetic person record is emitted so stream and photo outputs stay
   consistent.

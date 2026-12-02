@@ -533,6 +533,12 @@ class TestHandGestureDetector(unittest.TestCase):
         props = TOOLS[0]["configSchema"]["properties"]
         self.assertEqual(props["hand_backend"]["default"], DEFAULT_HAND_BACKEND)
         self.assertIn("detector", props["hand_backend"]["enum"])
+        for hidden_key in (
+            "hand_det_confidence",
+            "gesture_det_confidence",
+            "hand_adaptive_zoom",
+        ):
+            self.assertNotIn(hidden_key, props)
 
         plugin = PosePerceptionPlugin(
             {"hands": True, "hand_backend": "detector", "action_backend": "rules"},
