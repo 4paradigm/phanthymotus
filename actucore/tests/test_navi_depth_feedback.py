@@ -290,3 +290,53 @@ def test_person_mask_checks_camera_and_time_without_host_capture_clock(monkeypat
     assert card._state.tracker.track.observed
     assert card.observation()[1]["source_ms"] is None  # Device time cannot register odometry.
     assert masks[-1] is on_person
+
+
+def test_explicitly_unregistered_depth_stops_before_tracking_and_can_resume():
+    config = policy.Config(reactive_experiment=True, reactive_unregistered_depth=True)
+    state = policy.State(target="person", commanded=(.2, 0., -.1))
+    obj = dict(name="person", position=[0., 0.], bbox_norm=[.4, .25, .6, .65], confidence=.99)
+    depth = {"map": np.full((60, 80), 3.)}
+
+    def step(stamp):
+        return policy.step(detections=dict(timestamp=stamp, objects=[obj]), depth=depth,
+                           odom=None, state=state, config=config, dt=.1)
+
+    stop = step(1)
+    assert stop.status == policy.BLIND and stop.values == [0.] * 6
+    assert "配准" in stop.reason
+    for stamp in range(2, 6):
+        assert step(stamp).values is None
+    assert state.tracker.track is None
+    config.reactive_unregistered_depth = False
+    for stamp in range(6, 12):
+        moving = step(stamp)
+    assert moving.values[0] > 0.
+
+
+def test_calibrated_moving_camera_without_capture_mount_cannot_drive(monkeypatch):
+    from test_navi_card import _FakeNode
+
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    port = "/rig/depth/visual_depth"
+    topic = "/rig/color/objects"
+    camera = dict(schema="motus.camera/1", topic=port, id="rig/color", width=80, height=60,
+                  K=[62., 0., 40., 0., 62., 30., 0., 0., 1.],
+                  vendor=dict(registration_to_color="registered", body_mount_required=True))
+    assert card.dispatch("navi", dict(action="start", input_topics=[topic, port],
+                                      camera_info={port: camera}))["state"] == "running"
+    assert card.dispatch("navi", dict(action="navigate_to", target="person"))["state"] == "running"
+    obj = dict(name="person", confidence=.95, position=[.2, 0.], bbox_norm=[.5, .15, .7, .85])
+    for tick in range(35):
+        clock[0] += .1
+        card._set_depth_map(np.full((60, 80), 3.))
+        card._on_string("objects", SimpleNamespace(data=json.dumps(
+            dict(timestamp=clock[0], objects=[obj] if tick < 8 else []))))
+        packet = card.next_command()
+        assert packet is None or not any(packet["values"])
+    assert card._config.reactive_intrinsics == (80, 62., 40.)
+    assert card.observation()[1]["body_mount_required"]
+    assert "配对外参" in card._last_decision.reason

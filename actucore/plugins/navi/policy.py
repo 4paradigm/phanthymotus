@@ -126,6 +126,7 @@ class Config:
     reactive_rear_m: float | None = None
     reactive_intrinsics: tuple | None = None
     reactive_vertical_intrinsics: tuple | None = None
+    reactive_unregistered_depth: bool = False
     # Lateral offset that still allows full speed. **Not a gate** — past it the
     # speed is scaled down, reaching zero at align_full_stop. See
     # `_alignment_scale`.
@@ -1194,6 +1195,8 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
         forward_stop=forward_stop, target_observed=live, view_tangent=view_tangent,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles, view_origin=view_origin,
+        flank_view=(depth_map, mount, config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
+        if use_body else None,
     )
     if avoid.target_heading is not None and not detouring and available:
         reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop)
@@ -1266,6 +1269,10 @@ def _decide(detections, depth, odom, config: Config, state: State,
 
     if not state.target:
         return Decision(None, IDLE, "no navigation target")
+
+    if config.reactive_experiment and config.reactive_unregistered_depth:
+        stop = _twist(0., 0., 0.) if any(state.commanded) else None
+        return Decision(stop, BLIND, "深度与目标图像的配准未确认，等待相机标定")
 
     # The tracker runs **before** the blind check, so a spell with no
     # observation is a run of misses rather than time that did not happen. It

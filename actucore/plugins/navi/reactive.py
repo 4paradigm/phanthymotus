@@ -18,6 +18,7 @@ class Avoidance:
     target_heading: float | None = None
     target_hue: str = ""
     obstacle_depth: float = 0.
+    flank_clear_depth: float | None = None
     edge_offset: float = 0.
     side_limited: bool = False
     near_front: tuple[float, float] | None = None
@@ -208,6 +209,7 @@ def recheck_detour_gap(f, r, raw_points, origin, state, *, body_length, width, m
             state.edge_offset = min(width + .10, gap / 2.)
             state.obstacle_depth = 0.
             state.early_edge = False
+            state.flank_clear_depth = None
             state.front_face = None
     state.blocked_edge = None
     return True
@@ -261,10 +263,63 @@ def foreground_heading(state, f, r, heading, lane_heading, across, *, obstacle_r
     return heading + pass_side * weight * max(0., clearance - pass_side * heading)
 
 
+def flank_returns(view, rear):
+    """Project measured above-floor samples into the current nose frame."""
+    depth, mount, horizontal, vertical, motion = view
+    h, w = depth.shape
+    # Sample the whole visible side and top. A single near percentile per
+    # column represents the near face, losing the box extent behind it.
+    stride = max(1, min(h, w) // 120)
+    v, u = np.mgrid[0:h:stride, 0:w:stride]
+    z = depth[::stride, ::stride]
+    valid = np.isfinite(z) & (z > 0.)
+    cw, fx, cx = horizontal
+    ch, fy, cy = vertical
+    z = z[valid]
+    x = z * (((u[valid] + .5) * cw / w - .5) - cx) / fx
+    y = z * (((v[valid] + .5) * ch / h - .5) - cy) / fy
+    points = np.column_stack((x, y, z)) @ mount[:3, :3].T + mount[:3, 3]
+    points = points[points[:, 2] > .20, :2] * (1., -1.)
+    if motion is not None:
+        points = register_depth(points, motion)
+    points[:, 0] -= rear / 2.
+    return points
+
+
+def clear_flank_section(view, distances, edge, axis, side, rear, margin):
+    """Locate a visible gap behind the selected flank at obstacle height."""
+    depth, mount, horizontal, vertical, motion = view
+    # Probe just inside the observed edge. A ray to a high background
+    # return can clear these points only if it actually passes below the top.
+    along = distances[:, None]
+    inside = -side * np.array([margin, margin, 2. * margin, 2. * margin])
+    height = np.array([.21, .32, .21, .32])
+    c, s = math.cos(axis), math.sin(axis)
+    forward = edge[0] + rear / 2. + c * along - s * inside
+    left = edge[1] + s * along + c * inside
+    if motion is not None:
+        dx, dy, turn = motion
+        c, s = math.cos(turn), math.sin(turn)
+        forward, left = dx + c * forward - s * left, dy + s * forward + c * left
+    body = np.stack(np.broadcast_arrays(forward, left, height), axis=-1)
+    optical = (body - mount[:3, 3]) @ mount[:3, :3]
+    z = optical[:, :, 2]
+    h, w = depth.shape
+    cw, fx, cx = horizontal
+    ch, fy, cy = vertical
+    x = np.rint((fx * optical[:, :, 0] / np.maximum(z, .01) + cx + .5) * w / cw - .5).astype(int)
+    y = np.rint((fy * optical[:, :, 1] / np.maximum(z, .01) + cy + .5) * h / ch - .5).astype(int)
+    visible = (z > 0.) & (x >= 0) & (x < w) & (y >= 0) & (y < h)
+    measured = depth[y.clip(0, h - 1), x.clip(0, w - 1)]
+    clear = (np.ptp(y, axis=1) > 0) & np.all(visible & np.isfinite(measured)
+                                              & (measured > z + 2. * margin), axis=1)
+    return float(distances[np.flatnonzero(clear)[0]]) if clear.any() else None
+
+
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
-            view_tangent=None, front_clearance=None, turn_obstacles=None, view_origin=(0., 0.)):
+            view_tangent=None, front_clearance=None, turn_obstacles=None, view_origin=(0., 0.), flank_view=None):
     """Blend target attraction and bounded repulsion with forward braking."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -438,17 +493,46 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     speed = side_speed
 
     if state.edge is not None:
-        ef, el = state.edge
-        c, s = math.cos(state.axis), math.sin(state.axis)
+        edge, axis, side = state.edge, state.axis, state.side
+        ef, el = edge
+        c, s = math.cos(axis), math.sin(axis)
         along, across = c * ef + s * el, -s * ef + c * el
         sample_along, sample_across = c * f - s * r, -s * f - c * r
         flank = ((abs(sample_across - across) <= .08) & (sample_along >= along - .10)
                  & (sample_along <= along + max(body_length, state.obstacle_depth) + .20))
-        state.obstacle_depth = max(state.obstacle_depth,
-                                   float(np.max(sample_along[flank] - along, initial=0.)))
+        state.obstacle_depth = max(state.obstacle_depth, float(np.max(sample_along[flank] - along, initial=0.)))
+        if flank_view is not None:
+            fx, rx = flank_returns(flank_view, rear).T
+            length = c * fx - s * rx - along
+            face_depth = side * (-s * fx - c * rx - across)
+            supported = np.sort(length[(face_depth >= -.15) & (face_depth <= .06)
+                                       & (length >= state.obstacle_depth - .10)])
+            if len(supported) and supported[0] <= state.obstacle_depth + .12:
+                breaks = np.flatnonzero(np.diff(supported) > .12)
+                end = breaks[0] if len(breaks) else -1
+                state.obstacle_depth = max(state.obstacle_depth, float(supported[end]))
+        if state.flank_clear_depth is not None and state.flank_clear_depth < state.obstacle_depth:
+            state.flank_clear_depth = None
+        centre = (rear - front) / 2.
+        flank_clearance = -side * (across - s * centre)
+        if flank_view is not None and flank_clearance > width:
+            distances = np.arange(state.obstacle_depth + 2. * margin,
+                                  max(2. * body_length + stop_line, target_room + rear) - along, max(.05, margin))
+            if state.flank_clear_depth is not None:
+                distances = distances[distances < state.flank_clear_depth]
+            if len(distances):
+                bound = clear_flank_section(flank_view, distances, edge, axis, side, rear, margin)
+                if bound is not None:
+                    state.flank_clear_depth = bound
         tail = rear * max(0., c) + half_width * abs(s)
-        state.remaining = max(0., along + state.obstacle_depth + tail + 2. * margin)
-        if state.remaining == 0. and side_room >= .06:
+        pivot_radius = math.hypot(centre, half_width) + margin
+        passed = state.flank_clear_depth is not None and along + state.flank_clear_depth + tail + margin <= 0.
+        # The last visible surface point is a lower bound on box length.
+        # A low, unobstructed cross-section supplies an upper bound.
+        end = state.flank_clear_depth if state.flank_clear_depth is not None else state.obstacle_depth
+        state.remaining = max(0., along + end + tail + 2. * margin)
+        can_return = passed or (flank_view is None and flank_clearance >= pivot_radius)
+        if state.remaining <= margin and side_room >= .06 and can_return:
             state.edge = None
             state.side = 0
             state.blocked_edge = None
@@ -464,7 +548,6 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
                 if state.side != previous_side:
                     along, across = state.edge
                     room = 0.
-            centre = (rear - front) / 2.
             # A distant edge gives a direction into the measured gap. Use
             # the chassis centre progressively as the nose passes the face.
             nose_distance = -state.side * across
@@ -473,7 +556,14 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             blend = min(1., max(0., -along / body_length)) if state.early_edge else 1.
             distance = nose_distance + blend * centre_offset
             offset = max(0., state.edge_offset - distance)
-            lane_heading = state.axis + state.side * min(.74, math.atan2(offset, max(.25, along - stop_line)))
+            alignment_range = max(.25, along - stop_line)
+            if flank_view is not None and along < 0. and flank_clearance > pivot_radius:
+                desired = max(state.edge_offset, pivot_radius + margin)
+                offset = desired - distance
+                alignment_range = max(body_length, alignment_range)
+            elif state.remaining <= margin:
+                offset = max(offset, pivot_radius + margin - distance)
+            lane_heading = state.axis + state.side * max(-.74, min(.74, math.atan2(offset, alignment_range)))
             # Release the approach's outward-only constraint over the
             # footprint padding as the nose and the flank both gain room.
             padding = max(margin + cell, passage_width(half_width) - half_width)
@@ -511,8 +601,30 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             turn = side * math.atan2(max(0., edge + offset), max(.35, obstacle_range))
             candidates.append((abs(turn) + .35 * abs(turn - target_yaw), side, edge, offset, turn))
         _, state.side, edge, state.edge_offset, heading = min(candidates, key=lambda row: row[0])
+        # The face normal provides a measured lane direction on an oblique
+        # approach. Fit only its connected front surface at the selected edge.
+        face_f, face_r = flank_returns(flank_view, rear).T if flank_view is not None else (f, r)
+        face = (face_f >= obstacle_range - .10) & (face_f <= obstacle_range + .15)
+        face &= (abs(face_r + state.side * edge) <= width)
+        fr, ff = face_r[face], face_f[face]
+        if len(fr):
+            bins = np.round(fr / .025).astype(int)
+            order = np.lexsort((ff, bins))
+            nearest = order[np.r_[True, np.diff(bins[order]) != 0]]
+            fr, ff = fr[nearest], ff[nearest]
+            groups = np.cumsum(np.r_[False, np.diff(fr) > .08])
+            connected = groups == groups[np.argmin(abs(fr + state.side * edge))]
+            fr, ff = fr[connected], ff[connected]
         state.axis = 0.
-        state.edge = obstacle_range, state.side * edge
+        edge_f = obstacle_range
+        if len(fr) >= 3 and np.ptp(fr) >= .10:
+            lateral = fr - fr.mean()
+            slope = float(lateral @ (ff - ff.mean()) / (lateral @ lateral))
+            if np.max(abs(ff - ff.mean() - slope * lateral)) < .02:
+                state.axis = math.atan(slope)
+                edge_f = float(ff.mean() + slope * (-state.side * edge - fr.mean()))
+        state.edge = edge_f, state.side * edge
+        state.flank_clear_depth = None
         state.early_edge = bool(early_choices)
         state.obstacle_depth = 0.
         state.remaining = obstacle_range + rear + 2. * margin

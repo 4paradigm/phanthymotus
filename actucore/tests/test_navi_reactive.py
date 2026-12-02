@@ -471,6 +471,8 @@ def test_lost_original_target_gets_a_return_turn_after_rear_clears(monkeypatch):
     policy.step(detections={}, depth={"map": frame}, odom=odom, config=config, state=state, dt=.1)
     assert state.reactive.edge is not None
     state.reactive.edge = (-1., .1)
+    # A previously measured free cross-section is now behind the rear.
+    state.reactive.flank_clear_depth = .20
     target[0] = None
     decision = policy.step(detections={}, depth={"map": np.full_like(frame, 4.)},
                            odom=odom, config=config, state=state, dt=.1)

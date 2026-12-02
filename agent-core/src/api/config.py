@@ -662,7 +662,7 @@ async def _do_start_project_impl():
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
                                  control_interface: dict = None,
-                                 camera_info: dict = None):
+                                 camera_info: dict = None, input_bindings: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -714,6 +714,8 @@ async def _do_start_project_impl():
             # frame, and reports in `info().degraded` what it had to assume when
             # a source declared nothing.
             args['camera_info'] = camera_info
+        if input_bindings:
+            args['input_bindings'] = input_bindings
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -921,7 +923,7 @@ async def _do_start_project_impl():
             return topics[0], [], unresolved
         return '', [], unresolved
 
-    def _upstream_camera_info(card_id: str) -> dict:
+    def _upstream_camera_info(card_id: str) -> tuple[dict, dict]:
         """What this card's sources say about the optics behind each input.
 
         `{topic: declaration}` — see `phanthymotus-driver/README_dev.md`
@@ -944,9 +946,19 @@ async def _do_start_project_impl():
         — almost no card has heard of this format — and it must never fail a
         start; the consumer degrades and says so.
         """
-        out: dict = {}
+        out, bindings = {}, {}
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
-            declarations = (resolved_info.get(conn.get('fromCardId')) or {}).get('camera_info')
+            info = resolved_info.get(conn.get('fromCardId')) or {}
+            # Some native depth bridges know their wire geometry is unregistered
+            # even before a first frame arrives. The report is for the card's
+            # one depth output, never for its preview or a sibling camera.
+            if info.get('registration_to_color') == 'unknown' and 'source_geometry' in info:
+                depth_ports = [p for p in (info.get('topic_out') or [])
+                               if isinstance(p, dict) and p.get('format') == 'image/depth-zlib']
+                topic = _topic_of_connection(conn)
+                if len(depth_ports) == 1 and topic and depth_ports[0].get('topic') == topic:
+                    bindings[topic] = {'format': 'image/depth-zlib', 'registration_to_color': 'unknown'}
+            declarations = info.get('camera_info')
             if not isinstance(declarations, list):
                 continue
             for entry in declarations:
@@ -959,7 +971,7 @@ async def _do_start_project_impl():
                 # optics disagree with the clash message.
                 if topic and topic not in out:
                     out[topic] = entry
-        return out
+        return out, bindings
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
@@ -1086,9 +1098,9 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
+        cameras, bindings = _upstream_camera_info(card.get('id', ''))
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
-                                 control_interface=descriptor,
-                                 camera_info=_upstream_camera_info(card.get('id', '')))
+                                 control_interface=descriptor, camera_info=cameras, input_bindings=bindings)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:
