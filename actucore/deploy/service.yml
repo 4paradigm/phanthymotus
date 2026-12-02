@@ -20,8 +20,8 @@ actucore:
   volumes:
     - /dev:/dev
     - /opt/embodied/models:/models
-    # Trainer reads externally sealed episodes; staging uses a separate TMPDIR or /tmp.
-    - ${VLA_RECORDING_DIR:-/opt/embodied/recordings/vla}:/recordings/vla:ro
+    # Match the Recorder's host directory; VLA_RECORDING_DIR can still point at legacy M1 data.
+    - ${VLA_RECORDING_DIR:-/opt/embodied/models/recorder}:/recordings/vla:ro
     # DDS profile 只读挂载。必须与其它 DDS 容器加载同一份，
     # 否则本容器会与本机其余部分失联。
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

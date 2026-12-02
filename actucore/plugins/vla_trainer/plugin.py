@@ -23,19 +23,21 @@ MAX_REPLY = 1024 * 1024
 _RFC1918 = tuple(ipaddress.IPv4Network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 ACTIONS = {
     'info': (), 'start': (), 'stop': (), 'config': (), 'list_episodes': (),
-    'upload_episode': ('episode_id',), 'create_dataset': ('train', 'val', 'camera_map'),
+    'upload_episode': ('episode_id',), 'create_dataset': ('train', 'val', 'camera_map', 'fps'),
     'operation_status': ('operation_id',),
     'submit_job': ('request_id', 'dataset_version', 'recipe', 'camera_map', 'gpu_ids', 'steps'),
     'job_status': ('job_id',), 'cancel_job': ('job_id',),
     'deploy_model': ('request_id', 'model_version', 'gpu_ids'),
     'deployment_status': ('deployment_id',), 'delete_deployment': ('deployment_id',),
 }
+_OPTIONAL_PARAMS = {'recipe', 'fps'}
 READ_ONLY = {'info', 'list_episodes', 'operation_status', 'job_status', 'deployment_status'}
 _UNCONFIGURED = 'configure the dedicated worker endpoint and management bearer on this host'
 DESCRIPTIONS = {
     'info': '查看训练卡状态（无凭据）', 'list_episodes': '列出本机录制目录中的 episode 摘要，不访问训练服务',
-    'upload_episode': '上传本机封存 raw；仅可传 episode_id',
-    'create_dataset': '冻结明确的训练/验证划分与相机特征，不训练', 'operation_status': '查询本机上传/编译回执',
+    'upload_episode': '上传本机封存 M1 raw 或 Recorder ZIP；仅可传 episode_id',
+    'create_dataset': '冻结训练/验证划分与相机特征；可选整数 fps（1–120），不训练',
+    'operation_status': '查询本机上传/编译回执',
     'submit_job': '提交后台训练，返回 job_id；重试时复用相同 request_id 与参数', 'job_status': '查询训练状态',
     'cancel_job': '申请取消指定训练', 'deploy_model': '为候选模型申请独立部署，不激活机器人控制',
     'deployment_status': '查看部署状态', 'delete_deployment': '删除指定候选部署',
@@ -100,7 +102,11 @@ def _args(action, args):
     a = {k: v for k, v in args.items() if k not in ('action', 'instance_id', '_trace_id')}
     if action == 'submit_job':
         a.setdefault('recipe', 'pi05_lora')
-    _guard(set(a) == set(ACTIONS[action]), 'unexpected or missing action arguments')
+    allowed = set(ACTIONS[action])
+    _guard(allowed - _OPTIONAL_PARAMS <= a.keys() <= allowed, 'unexpected or missing action arguments')
+    if 'fps' in a:
+        fps = a['fps']
+        _guard(type(fps) is int and 1 <= fps <= 120, 'fps must be an integer between 1 and 120')
     for k in ('request_id', 'episode_id', 'job_id', 'deployment_id', 'operation_id', 'model_version', 'dataset_version'):
         if k in a:
             _guard(_valid_id(a[k]), 'invalid ' + k)
@@ -153,11 +159,13 @@ class VLATrainerPlugin:
         props = {k: ident for k in ('episode_id', 'request_id', 'operation_id', 'job_id', 'deployment_id',
                                      'dataset_version', 'model_version', 'instance_id')}
         props.update(action={'type': 'string', 'enum': list(ACTIONS)}, train=ids, val=ids,
+                     fps={'type': 'integer', 'minimum': 1, 'maximum': 120},
                      camera_map={'type': 'object', 'minProperties': 1, 'maxProperties': 3,
                                  'additionalProperties': {'enum': list(SLOTS)}}, recipe={'enum': ['pi05_lora']},
                      steps={'type': 'integer', 'minimum': 1}, gpu_ids={'type': 'array', 'minItems': 1,
                          'uniqueItems': True, 'items': {'type': 'integer', 'minimum': 0}})
-        actions = {k: {'params': list(v), 'required': [p for p in v if p != 'recipe'], 'description': DESCRIPTIONS[k]}
+        actions = {k: {'params': list(v), 'required': [p for p in v if p not in _OPTIONAL_PARAMS],
+                       'description': DESCRIPTIONS[k]}
                    for k, v in ACTIONS.items() if k not in ('start', 'stop', 'config')}
         for action in READ_ONLY:
             actions[action]['readOnly'] = True
@@ -206,8 +214,8 @@ class VLATrainerPlugin:
         body = None
         headers = {'Authorization': 'Bearer ' + key, 'Accept': 'application/json'}
         if archive is not None:
-            body, size, digest = archive
-            headers.update({'Content-Type': 'application/x-tar', 'Content-Length': str(size), 'X-Content-SHA256': digest})
+            body, size, digest, content_type = archive
+            headers.update({'Content-Type': content_type, 'Content-Length': str(size), 'X-Content-SHA256': digest})
         elif payload is not None:
             body = json.dumps(payload, allow_nan=False, separators=(',', ':')).encode()
             headers['Content-Type'] = 'application/json'

@@ -63,6 +63,6 @@ def test_trainer_mount_matches_its_own_read_only_default(service):
     assert "vla_recorder" not in plugins
     assert plugins["vla"]["execution_mode"] == "continuous" and plugins["vla"]["camera_map"] == {}
     assert [mount for mount in service["volumes"] if ":/recordings/" in mount] == [
-        "${VLA_RECORDING_DIR:-/opt/embodied/recordings/vla}:/recordings/vla:ro"
+        "${VLA_RECORDING_DIR:-/opt/embodied/models/recorder}:/recordings/vla:ro"
     ]
     assert not any(key.startswith("VLA_EXPORT_PYTHON") for key in service["environment"])
