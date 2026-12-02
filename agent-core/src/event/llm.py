@@ -648,6 +648,31 @@ def _channel_tool_restricted(trigger_event: dict) -> bool:
     return _bot_channel_restricted(trigger_event) or _viewer_channel_restricted(trigger_event)
 
 
+def _lan_channel_tool_allowed(name: str, trigger_event: dict) -> bool:
+    """Recheck paired principals at dispatch, including revocation during a turn.
+
+    Restricted filters cannot be bypassed through system execution/delegation.
+    Replies remain available without having to grant the channel tool explicitly.
+    """
+    peer_ids = trigger_event.get('_lan_peer_ids', [])
+    if not peer_ids:
+        return True
+    from peer import store, tools
+    for peer_id in peer_ids:
+        peer = store.get(peer_id)
+        if not peer or peer['role'] not in ('viewer', 'operator'):
+            return False
+        if name in ('finish', 'mcp__channel__channel_reply'):
+            continue
+        if name.startswith('mcp__'):
+            if not tools.check_tool_permission(peer_id, name)[0]:
+                return False
+        elif peer['role'] != 'operator' or peer.get('tool_filter', '*').strip() != '*':
+            if name not in _VIEWER_READ_ONLY_SYSTEM_TOOLS:
+                return False
+    return True
+
+
 def _round_already_notified(tool_calls: list) -> bool:
     """True if this round's tool_calls already exercised whatever action
     on_notify would also fire — the LLM replied itself, so auto-notify should
@@ -2452,6 +2477,10 @@ class Event:
                 schema for schema in bound_schemas
                 if _restricted_channel_tool_allowed(schema['name'], bot_restricted=bot_restricted)
             ]
+        system_tools = [t for t in system_tools
+                        if _lan_channel_tool_allowed(t['schema']['name'], trigger_event)]
+        bound_schemas = [s for s in bound_schemas
+                         if _lan_channel_tool_allowed(s['name'], trigger_event)]
         all_tool_list = (
             [{'type': 'function', 'function': t['schema']} for t in system_tools]
             + [{'type': 'function', 'function': s} for s in bound_schemas]
@@ -2734,6 +2763,8 @@ class Event:
 
                 if chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
+                elif not _lan_channel_tool_allowed(name, trigger_event):
+                    result = 'Error: LAN peer role or tool_filter does not allow this tool.'
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
                     reason = 'an untrusted bot source' if bot_restricted else 'a viewer-role source'
                     result = (

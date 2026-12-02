@@ -220,6 +220,15 @@ Returns OpenAI function-calling schemas filtered by peer's `role` and `tool_filt
 - `operator`: all tools including actuators (move, grasp, etc.)
 - `tool_filter`: glob pattern, e.g., `camera_*,status`
 
+These permissions also apply when a signed LAN channel message asks the local
+agent to act. LAN trust comes from the paired peer record, not Feishu's
+`trusted_bots` list. Viewer peers remain read-only; operator peers can use bound
+tools within their `tool_filter`; blocked or unpaired peers are rejected.
+The role and filter are checked again before tool dispatch. With a restricted
+filter, system tools that execute code, change files, or delegate work are
+unavailable so they cannot bypass the MCP tool filter. With operator role and
+`tool_filter: "*"`, normal system tools are available as well.
+
 ### 5. Call a Tool on Another Peer
 
 **From Orin5, call a tool on Orin6:**

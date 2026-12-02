@@ -154,7 +154,9 @@ class LanAdapter(ChannelAdapter):
 
         `sender_type='bot'` is what makes the existing manager treat this as A2A:
         it skips human ACL auto-registration and applies the bot trust class that
-        collector.py already batches on. Nothing peer-specific is needed there.
+        collector.py already batches on. The manager registers this verified
+        message so collection and tool dispatch can enforce the paired peer's
+        current role and tool_filter instead of the Feishu bot allowlist.
         """
         text = (payload.get('text') or '').strip()
         if not text:

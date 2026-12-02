@@ -418,13 +418,16 @@ def _bot_trust_class(events: list[dict]) -> int:
 
 
 def _split_by_bot_trust(events: list[dict]) -> list[list[dict]]:
-    """Keep trusted bots, other bots, and people in separate LLM turns."""
+    """Keep trust classes and distinct paired LAN principals in separate turns."""
+    def batch_key(ev):
+        peers = tuple(p['lan_peer_id'] for p in _trusted_bot_channel_payloads([ev])
+                      if p.get('lan_peer_id'))
+        return ev.get('_chat_only_key') or peers or _bot_trust_class([ev])
+
     batches = []
     for ev in events:
-        key = ev.get('_chat_only_key') or _bot_trust_class([ev])
         previous = batches[-1][0] if batches else {}
-        previous_key = previous.get('_chat_only_key') or _bot_trust_class([previous])
-        if not batches or key != previous_key:
+        if not batches or batch_key(ev) != batch_key(previous):
             batches.append([])
         batches[-1].append(ev)
     return batches
@@ -488,6 +491,8 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
         '_bot_channel_event': bool(bot_payloads),
         '_trusted_bot_channel_event': bool(bot_payloads) and len(trusted_payloads) == len(bot_payloads),
         '_viewer_channel_event': has_viewer_only_channel_event(batch),
+        '_lan_peer_ids': sorted({p['lan_peer_id'] for p in trusted_payloads
+                                 if p.get('lan_peer_id')}),
         '_channel_message_ids': channel_message_ids(batch),
         '_bot_channel_message_ids': [p['message_id'] for p in bot_payloads
                                      if isinstance(p.get('message_id'), str) and p['message_id']],
