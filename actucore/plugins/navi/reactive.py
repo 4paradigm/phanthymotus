@@ -657,7 +657,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         if len(fr) >= 3 and np.ptp(fr) >= .10:
             lateral = fr - fr.mean()
             slope = float(lateral @ (ff - ff.mean()) / (lateral @ lateral))
-            if np.max(abs(ff - ff.mean() - slope * lateral)) < .02:
+            if abs(slope) <= .6 and np.max(abs(ff - ff.mean() - slope * lateral)) < .02:
                 state.axis = math.atan(slope)
                 edge_f = float(ff.mean() + slope * (-state.side * edge - fr.mean()))
         state.edge = edge_f, state.side * edge

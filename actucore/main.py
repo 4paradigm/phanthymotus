@@ -359,6 +359,19 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _spin_executor(executor):
+    from rclpy.exceptions import InvalidHandle
+
+    while True:
+        try:
+            executor.spin()
+            return
+        except InvalidHandle:
+            # Humble may already have queued a take on a node that just left
+            # the executor. Its failed future is removed before spin raises.
+            log.warning("ROS handle retired during callback dispatch; resuming executor", exc_info=True)
+
+
 def main():
     global _bundle
 
@@ -377,10 +390,7 @@ def main():
     executor = rclpy.executors.MultiThreadedExecutor()
     _bundle  = ActuCoreBundle(cfg, executor)
 
-    def _spin():
-        executor.spin()
-
-    spin_thread = threading.Thread(target=_spin, daemon=True, name="actucore_spin")
+    spin_thread = threading.Thread(target=_spin_executor, args=(executor,), daemon=True, name="actucore_spin")
     spin_thread.start()
 
     _start_registration(mcp_port, "ActuCore", "actucore")

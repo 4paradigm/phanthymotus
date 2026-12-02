@@ -150,6 +150,7 @@ class NaviPlugin:
         self._timer = None
         self._running = False
         self._starting = False
+        self._stopping = False
         self._start_cancelled = False
         self._paused = False
         self._rate_hz = 10.0
@@ -411,6 +412,8 @@ class NaviPlugin:
 
     def _start(self, args: dict):
         with self._lock:
+            if self._stopping:
+                return self._error("stop in progress")
             if self._running or self._starting:
                 return self._error("already running")
             self._starting = True
@@ -418,14 +421,17 @@ class NaviPlugin:
         try:
             result = self._start_impl(args)
             with self._lock:
-                cancelled = self._start_cancelled
-            if cancelled:
-                self._unwind()
-                return {"state": "idle", "message": "启动已取消"}
-            return result
-        finally:
+                if not self._start_cancelled:
+                    self._starting = False
+                    return result
+            self._unwind()
+        except BaseException:
             with self._lock:
                 self._starting = False
+            raise
+        with self._lock:
+            self._starting = False
+        return {"state": "idle", "message": "启动已取消"}
 
     def _start_impl(self, args: dict):
         # No downstream is **not** a reason to refuse starting.
@@ -494,6 +500,7 @@ class NaviPlugin:
                     self._config.reactive_rear_m = 2. * length
             self._seq = 0
             self._published = 0
+            self._last_decision = None
             self._published_twist = (0., 0., 0.)
             self._published_until_s = 0.
             if self._config.reactive_experiment:
@@ -876,34 +883,36 @@ class NaviPlugin:
         with self._lock:
             if self._starting and cancel_start:
                 self._start_cancelled = True
+                # The start owner will unwind once it has finished binding.
+                return {"state": "stopped"}
             if not self._running:
                 return {"state": "idle"}
             self._running = False
+            self._stopping = True
             self._paused = False
+            self._view_stop.set()
             node, self._node = self._node, None
-            timer, self._timer = self._timer, None
+            self._timer = None
             self._publisher = None
+            self._view_publisher = None
 
-        self._cancel_pending_depth_bind(node)
-        if timer is not None and node is not None:
-            try:
-                node.destroy_timer(timer)
-            except Exception:                                 # noqa: BLE001
-                pass
-        if node is not None:
-            try:
-                if self._executor is not None:
+        try:
+            if node is not None and self._executor is not None:
+                try:
                     self._executor.remove_node(node)
-            except Exception:                                 # noqa: BLE001
-                pass
-            try:
+                except Exception as error:
+                    log.warning("navi could not detach stopped node: %s", error)
+            self._stop_view_thread()
+            self._cancel_pending_depth_bind(node)
+            if node is not None:
+                # destroy_node also destroys the timer and all subscriptions.
                 node.destroy_node()
-            except Exception:                                 # noqa: BLE001
-                pass
+        finally:
+            with self._lock:
+                self._stopping = False
         return {"state": "stopped"}
 
     def _unwind(self):
-        self._stop_view_thread()
         self._stop(cancel_start=False)
 
     def _stop_view_thread(self):
@@ -1565,19 +1574,21 @@ class NaviPlugin:
         from std_msgs.msg import String
 
         node = Node(f"navi_{abs(hash(self._topic)) % 100000}")
+        with self._lock:
+            self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
         if self._view_hz > 0:
+            self._view_failed = False
             self._view_publisher = node.create_publisher(
                 CompressedImage, self._view_topic, 2)
             self._view_queue = queue.Queue(maxsize=1)
             self._view_stop = threading.Event()
             self._view_thread = threading.Thread(
-                target=self._view_worker, daemon=True, name="navi_view")
+                target=self._view_worker, args=(self._view_queue, self._view_stop, self._view_publisher),
+                daemon=True, name="navi_view")
             self._view_thread.start()
         self._timer = node.create_timer(1.0 / max(self._rate_hz, 0.1), self._tick)
         self._executor.add_node(node)
-        with self._lock:
-            self._node = node
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
@@ -1806,7 +1817,8 @@ class NaviPlugin:
         overlay frame from two seconds ago is worse than a dropped one, exactly
         as with the camera frames upstream.
         """
-        if self._view_queue is None or self._view_hz <= 0:
+        view_queue = self._view_queue
+        if view_queue is None or self._view_hz <= 0:
             return
         now = time.monotonic()
         if now < self._view_next_at:
@@ -1834,30 +1846,27 @@ class NaviPlugin:
             "coverage": self._state.last_coverage,
         }
         try:
-            self._view_queue.put_nowait(snapshot)
+            view_queue.put_nowait(snapshot)
         except queue.Full:
             try:
-                self._view_queue.get_nowait()
+                view_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._view_queue.put_nowait(snapshot)
+                view_queue.put_nowait(snapshot)
             except queue.Full:
                 pass
 
-    def _view_worker(self):
+    def _view_worker(self, view_queue, stop, publisher):
         """Render and publish, off the command tick.
 
         A failure disables the port and is logged once: the command stream must
         carry on, and a log line per frame from a broken codec would bury it.
         """
-        while not self._view_stop.is_set():
+        while not stop.is_set():
             try:
-                snapshot = self._view_queue.get(timeout=0.5)
+                snapshot = view_queue.get(timeout=0.5)
             except queue.Empty:
-                continue
-            publisher = self._view_publisher
-            if publisher is None:
                 continue
             try:
                 from sensor_msgs.msg import CompressedImage
@@ -1877,13 +1886,17 @@ class NaviPlugin:
                 message = CompressedImage()
                 message.format = "jpeg"
                 message.data = view_mod.encode(frame)
+                if stop.is_set():
+                    return
                 publisher.publish(message)
             except Exception as error:                        # noqa: BLE001
+                if stop.is_set():
+                    return
                 if not self._view_failed:
                     self._view_failed = True
                     log.warning("navi view render failed, disabling it: %s",
                                 error, exc_info=True)
-                self._view_publisher = None
+                return
 
     def _box_stats(self) -> dict:
         """Why the overlay has a box or has not, without guessing.

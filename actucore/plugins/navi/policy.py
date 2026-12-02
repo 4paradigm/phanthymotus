@@ -1058,7 +1058,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     paired_ms = depth.get("paired_source_ms", -1) if "paired_map" in depth else source_ms
     restart_margin = .03 if avoid.front_blocked or state.unpaired_front_stop_ms is not None else 0.
     available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
-    live = available and track.observed
+    live = available and track.observed and not state.tracker.bearing_only_on_reused_depth
     target_obj = state.tracker.matched_object if live else None
     current_target_close = False
     if waiting_for_mount or "paired_map" in depth:
@@ -1385,7 +1385,10 @@ def _decide(detections, depth, odom, config: Config, state: State,
                                target=state.target, config=config,
                                ego=ego, ego_measured=ego_measured, dt=dt,
                                reacquire_yaw=reacquire_yaw,
-                               reacquire_hue=avoid.target_hue)
+                               reacquire_hue=avoid.target_hue,
+                               # A bearing alone must not interrupt a committed bypass or doorway.
+                               allow_delayed_bearing=(avoid.target_heading is None and avoid.edge is None
+                                                      and avoid.opening is None))
 
     if config.reactive_experiment:
         point = state.tracker.last_measured_point
@@ -1393,7 +1396,8 @@ def _decide(detections, depth, odom, config: Config, state: State,
             avoid.last_target_yaw = math.atan2(point[1], point[0])
             if avoid.target_heading is not None:
                 avoid.target_heading = avoid.last_target_yaw
-        if track is not None and track.observed and track.since_obs_s == 0.:
+        if (track is not None and track.observed and track.since_obs_s == 0.
+                and not state.tracker.bearing_only_on_reused_depth):
             avoid.last_target_yaw = -track.bearing_rad
             if avoid.target_heading is None:
                 avoid.target_hue = getattr(track, "hue", "")

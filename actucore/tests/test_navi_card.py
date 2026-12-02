@@ -1351,3 +1351,58 @@ def test_head_depth_topic_binds_as_metric_depth():
     assert bound["depth_map"] == "/nvidia_desktop/camera/head/depth"
 
 
+def test_stop_detaches_callbacks_and_joins_view_worker_before_destroying_node():
+    events = []
+    card = _card()
+    class Executor:
+        def remove_node(self, node):
+            events.append("detach")
+
+    node = _FakeNode()
+    timer = node.create_timer(.1, lambda: None)
+
+    def destroy_timer(handle):
+        assert handle is timer
+        events.append("destroy timer")
+
+    node.destroy_timer = destroy_timer
+    node.destroy_node = lambda: events.append("destroy node")
+
+    class Worker:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            assert card._view_stop.is_set()
+            events.append("join view")
+
+    card._executor, card._node, card._timer = Executor(), node, timer
+    card._running, card._view_thread = True, Worker()
+    assert card.dispatch("navi", {"action": "stop"})["state"] == "stopped"
+    assert events == ["detach", "join view", "destroy node"]
+
+
+def test_executor_resumes_callbacks_after_a_retired_subscription(monkeypatch):
+    import types
+
+    executors = types.ModuleType("rclpy.executors")
+    exceptions = types.ModuleType("rclpy.exceptions")
+
+    class InvalidHandle(Exception):
+        pass
+
+    exceptions.InvalidHandle = InvalidHandle
+    monkeypatch.setitem(sys.modules, "rclpy.executors", executors)
+    monkeypatch.setitem(sys.modules, "rclpy.exceptions", exceptions)
+    import main
+
+    calls = []
+
+    class Executor:
+        def spin(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise InvalidHandle("destruction requested")
+
+    main._spin_executor(Executor())
+    assert len(calls) == 2
