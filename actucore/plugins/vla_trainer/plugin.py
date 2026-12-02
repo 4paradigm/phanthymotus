@@ -97,7 +97,7 @@ def _origin(endpoint, *, local_only=False):
 
 
 def _args(action, args):
-    a = {k: v for k, v in args.items() if k not in ('action', 'instance_id')}
+    a = {k: v for k, v in args.items() if k not in ('action', 'instance_id', '_trace_id')}
     if action == 'submit_job':
         a.setdefault('recipe', 'pi05_lora')
     _guard(set(a) == set(ACTIONS[action]), 'unexpected or missing action arguments')
@@ -174,7 +174,7 @@ class VLATrainerPlugin:
         def refused(reason):
             return {'state': 'error', 'status': 422, 'adapter_ok': False, 'error': reason}
 
-        if args.keys() - {'action', 'instance_id', 'endpoint', 'api_key'}:
+        if args.keys() - {'action', 'instance_id', '_trace_id', 'endpoint', 'api_key'}:
             return refused('unexpected config argument')
         with self._lock:
             origin, key = self._origin, self._key
@@ -306,7 +306,8 @@ class VLATrainerPlugin:
             except (OSError, ValueError):
                 return {'state': 'error', 'error': 'unable to inspect recording directory'}
             with self._lock:
-                return {'state': 'running' if self._running else 'idle', **listing}
+                return {'state': 'running' if self._running else 'idle',
+                        'configured': bool(self._origin and self._key), **listing}
         if action in ('upload_episode', 'create_dataset', 'operation_status'):
             return self._operation(action, a)
         with self._lock:
