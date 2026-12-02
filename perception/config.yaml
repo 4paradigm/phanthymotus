@@ -431,6 +431,21 @@ plugins:
     # 码里的内容是不可信输入，会直接进 LLM 的上下文 —— 这是对那个暴露面的上限
     max_text_chars: 2048
 
+  # Multi-topic ROS 2 recording. Camera roles and wiring examples: docs/recorder.md.
+  recorder:
+    enabled: true
+    data_dir: /models/recorder
+    host_data_dir: /opt/embodied/models/recorder
+    # Optional per-topic identities. Only connected topics are used.
+    camera_map:
+      /limx_tron2/camera: {camera_id: tron2_head_camera, role: head, cam_key: top}
+      /limx_tron2/camera_left: {camera_id: tron2_left_wrist_camera, role: left_wrist, cam_key: wrist_l}
+      /limx_tron2/camera_right: {camera_id: tron2_right_wrist_camera, role: right_wrist, cam_key: wrist_r}
+    expected_frame_ids:
+      /limx_tron2/camera: tron2_head_camera
+      /limx_tron2/camera_left: tron2_left_wrist_camera
+      /limx_tron2/camera_right: tron2_right_wrist_camera
+
   # 表格数据库：skill 用自己的库（db = skill slug）维护条目，可导入飞书发来的
   # SQLite 数据表卡片：单库表级 CRUD（tables / create_table / drop_table /
   # insert / select / update / delete）与 .csv / .xlsx 导入导出（import / export）。

@@ -662,7 +662,7 @@ async def _do_start_project_impl():
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
                                  control_interface: dict = None,
-                                 camera_info: dict = None):
+                                 camera_info: dict = None, input_bindings: list = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -701,6 +701,9 @@ async def _do_start_project_impl():
             wanted = [input_topic]
             args['input_topic'] = input_topic
             info_args['input_topic'] = input_topic
+
+        if input_bindings is not None:
+            args['input_bindings'] = input_bindings
 
         if control_interface:
             # The action space of the card this one drives. Sent on `start` so a
@@ -814,8 +817,8 @@ async def _do_start_project_impl():
             }})
             errors.append(f'{tool_name} ({card_id})')
 
-    def _port_topic(out_list: list, port_idx: int) -> str:
-        """The topic a source publishes on `port_idx`.
+    def _port_value(out_list: list, port_idx: int, field: str = 'topic') -> str:
+        """A field from the output port selected by this connection.
 
         A port that exists but carries no topic resolves to '' rather than to
         the first port's. Falling back across ports meant a link drawn from a
@@ -830,10 +833,10 @@ async def _do_start_project_impl():
         have meant the one port there is.
         """
         if 0 <= port_idx < len(out_list):
-            return out_list[port_idx].get('topic') or ''
-        return (out_list[0].get('topic') or '') if len(out_list) == 1 else ''
+            return out_list[port_idx].get(field) or ''
+        return (out_list[0].get(field) or '') if len(out_list) == 1 else ''
 
-    def _topic_of_connection(conn: dict) -> str:
+    def _topic_of_connection(conn: dict, bindings: list | None) -> str:
         """The topic carried by one connection, best answer first.
 
         The three sources are tried in turn rather than chosen by which one
@@ -849,7 +852,8 @@ async def _do_start_project_impl():
             port_idx = 0
         # Live info() answer from the source, which the start order guarantees
         # has already run.
-        topic = _port_topic(resolved_topics.get(from_card_id) or [], port_idx)
+        outputs = resolved_topics.get(from_card_id) or []
+        live_topic = topic = _port_value(outputs, port_idx)
         # Persisted fallbacks, for a source that could not answer info(). Both
         # are snapshots taken by the canvas page and can be stale or, for a
         # derived topic never resolved in a browser, empty.
@@ -857,7 +861,7 @@ async def _do_start_project_impl():
             topic = conn.get('fromTopic') or ''
         from_card = next((c for c in cards if c.get('id') == from_card_id), None)
         if not topic:
-            topic = _port_topic((from_card or {}).get('topicOut') or [], port_idx)
+            topic = _port_value((from_card or {}).get('topicOut') or [], port_idx)
         # 最后一条：**设备此刻声称的** topic_out，从 MCP 注册表里按
         # (mcpId, toolName) 取。放最后，因为前三条更贴近"操作者在画布上看到的那
         # 条线"，而这一条是"设备现在说它往哪儿发"——两者不一致时应当以画布为准，
@@ -876,6 +880,11 @@ async def _do_start_project_impl():
         # —— 上游明明是对的，唯一新鲜且权威的那份数据根本没被查。
         if not topic and from_card:
             topic = _registry_port_topic(from_card, port_idx)
+        if bindings is not None and topic:
+            # Match the resolved output on THIS wire. Old/offline sources can
+            # still use the format persisted when the canvas validated the link.
+            live_format = _port_value(outputs, port_idx, 'format') if live_topic else ''
+            bindings.append({'topic': topic, 'format': live_format or conn.get('format') or ''})
         return topic
 
     def _registry_port_topic(from_card: dict, port_idx: int) -> str:
@@ -891,10 +900,10 @@ async def _do_start_project_impl():
                 continue
             for tool in mcp.get('tools') or []:
                 if isinstance(tool, dict) and tool.get('name') == tool_name:
-                    return _port_topic(tool.get('topic_out') or [], port_idx)
+                    return _port_value(tool.get('topic_out') or [], port_idx)
         return ''
 
-    def _resolve_input_topics(card_id: str) -> tuple[str, list, list]:
+    def _resolve_input_topics(card_id: str, bindings: list | None) -> tuple[str, list, list]:
         """Resolve input_topic(s) for a card from its inbound connections.
 
         Returns `(input_topic, input_topics, unresolved)`. `unresolved` holds
@@ -910,7 +919,7 @@ async def _do_start_project_impl():
         """
         topics, unresolved = [], []
         for conn in [c for c in connections if c.get('toCardId') == card_id]:
-            topic = _topic_of_connection(conn)
+            topic = _topic_of_connection(conn, bindings)
             if not topic:
                 unresolved.append(conn)
             elif topic not in topics:
@@ -1059,7 +1068,10 @@ async def _do_start_project_impl():
     # answered info(), so a card with no inbound connection resolves to no
     # input_topic exactly as the old "sources first" phase gave it.
     for card in all_ordered:
-        input_topic, input_topics, unresolved = _resolve_input_topics(card.get('id', ''))
+        schema = find_tool(card.get('mcpId'), card.get('toolName')).get('inputSchema')
+        properties = schema.get('properties') if isinstance(schema, dict) else None
+        bindings = [] if isinstance(properties, dict) and 'input_bindings' in properties else None
+        input_topic, input_topics, unresolved = _resolve_input_topics(card.get('id', ''), bindings)
         if unresolved:
             # Starting it anyway is what made this class of bug invisible: the
             # card comes up subscribed to nothing and reports 已就绪. Fail it
@@ -1088,7 +1100,7 @@ async def _do_start_project_impl():
 
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
-                                 camera_info=_upstream_camera_info(card.get('id', '')))
+                                 camera_info=_upstream_camera_info(card.get('id', '')), input_bindings=bindings)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:
