@@ -202,6 +202,8 @@ class NaviPlugin:
         self._depth_header_host_time = False
         self._depth_mount_required = False
         self._depth_source_ns = None
+        self._depth_capture_ms = None
+        self._depth_frame_id = None
         self._depth_vendor = {}
         self._depth_mounts = {}
         self._depth_frames = {}
@@ -501,6 +503,9 @@ class NaviPlugin:
             self._state = policy_mod.State()
             self._running = True
 
+        with self._obs_lock:
+            self._image_jpeg = None
+            self._image_ms = 0
         try:
             self._open_publisher()
             binding, problem = self._bind_inputs(
@@ -645,7 +650,8 @@ class NaviPlugin:
         with self._obs_lock:
             self._depth_mount_required = bool(binding.get("depth_map") and camera_mod.mount_topic(vendor))
             self._motion_samples.clear()
-            self._depth_source_ms = self._depth_source_ns = None
+            self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
+            self._depth_frame_id = None
             self._depth_mounts.clear()
             self._depth_frames.clear()
             self._paired_depth = None
@@ -1202,6 +1208,14 @@ class NaviPlugin:
         for topic in topics:
             role = self._role_of(topic)
             if not role:
+                fmt = (self._declared_format(input_bindings, topic)
+                       or self._declared_format(declarations, topic))
+                # Older canvases only send topic names. VOP's /objects
+                # output names its camera even before DDS discovers it.
+                if fmt == "image/jpeg" or (
+                        not fmt and topic + "/objects" in topics):
+                    role = "image"
+            if not role:
                 role, hint = self._role_from_graph(node, topic)
                 if not role:
                     unknown.append(hint)
@@ -1493,7 +1507,8 @@ class NaviPlugin:
                 self._paired_depth is None or self._paired_depth[0] < source_ns):
             self._paired_depth = source_ns, *frame, mount
 
-    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None):
+    def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None,
+                       capture_ms=None, frame_id=None):
         if received_ms is None:
             received_ms = int(time.time() * 1000)
         with self._obs_lock:
@@ -1505,8 +1520,10 @@ class NaviPlugin:
             self._depth_ms = received_ms
             self._depth_source_ms = source_ms
             self._depth_source_ns = source_ns
+            self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+            self._depth_frame_id = frame_id or self._depth_vendor.get("frame_id")
             if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
-                self._depth_frames[source_ns] = (depth, received_ms)
+                self._depth_frames[source_ns] = (depth, received_ms, self._depth_frame_id)
                 if len(self._depth_frames) > 8:
                     self._depth_frames.pop(next(iter(self._depth_frames)))
                 self._pair_depth(source_ns)
@@ -1522,16 +1539,18 @@ class NaviPlugin:
             with self._lock:
                 self._last_error = f"深度图解码失败：{error}"
             return
-        source_ms = source_ns = None
-        if self._config.reactive_experiment and self._depth_header_host_time:
-            stamp = getattr(getattr(message, "header", None), "stamp", None)
-            sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
-            if type(sec) is int and type(nsec) is int and 0 <= nsec < 10**9:
-                candidate = sec * 1000 + nsec // 10**6
-                if 0 < candidate <= received_ms:
-                    source_ms, source_ns = candidate, sec * 10**9 + nsec
         if self._config.reactive_experiment:
-            self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns)
+            header = getattr(message, "header", None)
+            stamp = getattr(header, "stamp", None)
+            sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+            source_ms = source_ns = capture_ms = None
+            if type(sec) is int and sec >= 0 and type(nsec) is int and 0 <= nsec < 10**9 and (sec or nsec):
+                ns = sec * 10**9 + nsec
+                capture_ms = ns / 1e6
+                if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
+                    source_ms, source_ns = ns // 10**6, ns
+            self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns,
+                                capture_ms=capture_ms, frame_id=getattr(header, "frame_id", None))
         else:
             self._set_depth_map(depth)
 
@@ -1583,20 +1602,22 @@ class NaviPlugin:
                 if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
                     depth = None
                 else:
+                    depth["frame_id"] = self._depth_frame_id
+                    depth["capture_ms"] = self._depth_capture_ms
                     depth["received_ms"] = self._depth_ms
                     depth["source_ms"] = self._depth_source_ms
                     depth["body_mount_required"] = self._depth_mount_required
                     depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
                     depth["planar_delta"] = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
                     if depth["body_from_optical"] is None and self._paired_depth is not None:
-                        paired_ns, paired_map, paired_received, mount = self._paired_depth
+                        paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
                         paired_ms = paired_ns // 10**6
                         if now - paired_received <= depth_age and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS:
                             delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
                             if delta is not None:
                                 depth.update(paired_map=paired_map, body_from_optical=mount,
                                              planar_delta=delta, paired_received_ms=paired_received,
-                                             paired_source_ms=paired_ms)
+                                             paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= feedback_age else None)
@@ -1789,7 +1810,9 @@ class NaviPlugin:
 
         track = self._state.tracker.track
         with self._obs_lock:
-            jpeg = self._image_jpeg
+            age_ms = int(time.time() * 1000) - self._image_ms
+            jpeg = (self._image_jpeg
+                    if 0 <= age_ms <= self._config.max_obs_age_ms else None)
         snapshot = {
             # Arrays and payloads are *replaced* by their callbacks, never
             # mutated in place, so holding a reference is a safe snapshot.

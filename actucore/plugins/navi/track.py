@@ -71,7 +71,7 @@ mistake. Reach for boxmot then, and revisit the licence question with it.
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -208,12 +208,37 @@ class Tracker:
     def __init__(self):
         self.track: Track | None = None
         self.matched_object = None
+        self._person_boxes = deque(maxlen=32)
+        self._confirmed_hues = Counter()
+        self.last_measured_point = None
+        self._last_target_speed = 0.
+        self._last_scaled_width = None
         # The payload stamp the lifecycle last counted. See `step`.
         self._last_stamp = None
         # Why the last tick did what it did — surfaced in info(), because a
         # tracker that quietly refuses to confirm anything looks identical from
         # outside to a camera with nothing in front of it.
         self.last_reason = ""
+
+    def person_at_depth(self, source_ms, max_age_ms, frame_id=None, *, host_ms=None):
+        """Match capture clocks, or host times for older VOP payloads."""
+        if host_ms is None:
+            host_ms = source_ms
+        best, best_age = None, math.inf
+        for capture, published, frame, obj in self._person_boxes:
+            if (capture is not None or frame) and (not frame or frame != frame_id):
+                continue
+            if capture is not None and source_ms is not None:
+                age = abs(capture - source_ms)
+            elif published is not None and host_ms is not None:
+                age = abs(published - host_ms)
+            elif source_ms is None and host_ms is None and not frame and obj is self.matched_object:
+                return obj  # Untimed, same-tick input from a standalone policy caller.
+            else:
+                continue
+            if age < best_age and age <= max_age_ms:
+                best, best_age = obj, age
+        return best
 
     # ── the tick ─────────────────────────────────────────────────────────────
 
@@ -227,8 +252,9 @@ class Tracker:
         `detections` may be None (no fresh payload), which counts as a miss
         rather than as nothing happening.
         """
-        if self.track is not None:
+        if self.track is not None or self.last_measured_point is not None:
             self._predict(ego, dt, config, ego_measured)
+        if self.track is not None:
             self.track.age_s += dt
             self.track.since_obs_s += dt
 
@@ -251,26 +277,76 @@ class Tracker:
         self._last_stamp = stamp
 
         candidates = self._candidates(detections, depth, target, config)
+        recognised = False
         if reacquire_yaw is not None and (self.track is None or not self.track.observed):
-            candidates = [
-                c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence
-                and abs(math.remainder(math.atan2(c["point"][1], c["point"][0]) - reacquire_yaw,
-                                       math.tau)) <= .65 * config.half_fov_rad
-            ]
-            # Every confirmation hit must still fit the saved target. An
-            # explicitly different hue contradicts even a solitary detection.
+            single_visible = len(candidates) == 1
+            candidates = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
+            hues = {hue for hue, hits in self._confirmed_hues.items() if hits >= config.confirm_hits}
             if reacquire_hue not in ("", "neutral"):
-                matching = [c for c in candidates if c["hue"] == reacquire_hue]
+                hues.add(reacquire_hue)
+            if self.last_measured_point is not None:
+                distance, bearing = polar_of(self.last_measured_point)
+                reacquire_yaw = -bearing
+                sigma = math.sqrt(config.gate_chi2) * _measurement_std(distance, config)
+                coast = config.max_coast_s
+                if self.track is not None and self.track.state != TENTATIVE:
+                    coast = min(coast, self.track.since_obs_s)
+                reach = sigma + self._last_target_speed * coast
+                # A lone known person can start walking while hidden. The
+                # width of an unclipped box times optical z is invariant to
+                # range for the same physical width and camera intrinsics.
+                if len(candidates) == 1:
+                    candidate = candidates[0]
+                    span = candidate["box_width"]
+                    size_matches = (span is not None and self._last_scaled_width is not None and candidate["hue"] in hues
+                                    and abs(span * candidate["range_m"] - self._last_scaled_width) <= span * sigma)
+                    offset = np.linalg.norm(candidate["body_point"] - self.last_measured_point)
+                    # Two independent position readings have sqrt(2) times
+                    # one reading's noise. A unique familiar person there,
+                    # or at the predicted reach with matching measured width,
+                    # already has the evidence of the original track.
+                    recognised = (single_visible and candidate["name"].lower() == "person"
+                                  and candidate["hue"] in hues and bool(candidate["obj"].get("bbox_norm"))
+                                  and (offset <= math.sqrt(2.) * _measurement_std(distance, config)
+                                       or (size_matches and offset <= reach)))
+                    if size_matches:
+                        reach += .5 * config.target_accel_std * coast ** 2
+                candidates = [c for c in candidates
+                              if np.linalg.norm(c["body_point"] - self.last_measured_point) <= reach]
+            candidates = [c for c in candidates if
+                          abs(math.remainder(math.atan2(c["body_point"][1], c["body_point"][0]) - reacquire_yaw,
+                                             math.tau)) <= .65 * config.half_fov_rad]
+            # Alternative hues must have been measured repeatedly on the
+            # confirmed track. Leave two plausible people unresolved.
+            if hues:
+                matching = [c for c in candidates if c["hue"] in hues]
                 candidates = matching or [c for c in candidates if c["hue"] in ("", "neutral")]
             if len(candidates) > 1:
                 candidates = []
-        matched = self._associate(candidates, config)
+        matched = candidates[0] if recognised and candidates else self._associate(candidates, config)
         self.matched_object = matched["obj"] if matched is not None else None
 
         if matched is None:
+            if reacquire_yaw is not None and self.track is not None and self.track.state == TENTATIVE:
+                self.track = None   # An ambiguous frame breaks confirmation of the saved target.
             self._miss(dt, config, candidates)
         else:
-            self._hit(matched, config)
+            self._hit(matched, config, recognised=recognised)
+            hue = matched["hue"]
+            if config.reactive_experiment and self.track.observed:
+                obj = matched["obj"]
+                if obj.get("name", "").lower() == "person" and obj.get("bbox_norm"):
+                    capture_ns = detections.get("capture_stamp_ns")
+                    capture = capture_ns / 1e6 if type(capture_ns) is int and capture_ns > 0 else None
+                    published = stamp * 1000. if type(stamp) in (int, float) and math.isfinite(stamp) else None
+                    self._person_boxes.append((capture, published, detections.get("capture_frame_id"), obj))
+            if config.reactive_experiment and self.track.observed and matched["range_measured"]:
+                self.last_measured_point = matched["body_point"]
+                self._last_target_speed = float(np.linalg.norm(self.track.mean[2:]))
+                if matched["box_width"]:
+                    self._last_scaled_width = matched["box_width"] * matched["range_m"]
+                if hue not in ("", "neutral"):
+                    self._confirmed_hues[hue] += 1
 
         return self.track if (self.track and self.track.drivable) else None
 
@@ -289,6 +365,14 @@ class Tracker:
                       float(ego[2] or 0.0))
         rotation = _rotation(-wz * dt)
         translation = np.array([vx * dt, vy * dt], dtype=float)
+
+        if self.last_measured_point is not None:
+            self.last_measured_point = rotation @ (self.last_measured_point - translation)
+        if track is None:
+            return
+        if config.reactive_experiment and track.last_obs is not None:
+            # Both observations in the velocity re-update must share a body frame.
+            track.last_obs = rotation @ (track.last_obs - translation)
 
         # p' = R(p + v·dt − d),  v' = R·v
         transition = np.zeros((4, 4))
@@ -351,7 +435,10 @@ class Tracker:
                 continue
 
             bearing_rad = policy_mod._bearing(obj) * config.half_fov_rad
-            range_m = policy_mod.target_distance(obj, depth, config)
+            range_m = (policy_mod.person_torso_distance(obj, depth)
+                       if config.reactive_experiment and name == "person" else None)
+            if range_m is None:
+                range_m = policy_mod.target_distance(obj, depth, config)
             measured = range_m is not None
             if not measured:
                 # No depth at this object — a hole in the map, or the summary
@@ -361,9 +448,27 @@ class Tracker:
                 # must not be allowed to claim anything about how far.
                 range_m = (self.track.range_m if self.track is not None
                            else config.assumed_range_m)
+            point = point_of(range_m, bearing_rad)
+            body_point = point
+            if config.reactive_experiment and config.reactive_intrinsics and measured:
+                # Depth is optical z, not the length of an off-axis ray.
+                width, fx, cx = config.reactive_intrinsics
+                u, v = obj.get("position") or (0., 0.)
+                right = ((u + 1.) * (width - 1.) / 2. - cx) * range_m / fx
+                mount = depth.get("body_from_optical")
+                if mount is not None and config.reactive_vertical_intrinsics:
+                    height, fy, cy = config.reactive_vertical_intrinsics
+                    down = ((v + 1.) * (height - 1.) / 2. - cy) * range_m / fy
+                    body_point = mount[:2, :3] @ (right, down, range_m) + mount[:2, 3]
+                else:
+                    body_point = np.array([range_m + (config.reactive_rear_m or 0.) / 2., -right])
+            box = obj.get("bbox_norm") if name == "person" else None
+            box_width = box[2] - box[0] if box and 0. < box[0] < box[2] < 1. else None
             out.append({
                 "obj": obj,
-                "point": point_of(range_m, bearing_rad),
+                "box_width": box_width,
+                "body_point": body_point,
+                "point": point,
                 "confidence": confidence,
                 "hue": policy_mod.hue_of(obj),
                 "name": obj.get("name") or "",
@@ -453,10 +558,14 @@ class Tracker:
 
     # ── 3. update ────────────────────────────────────────────────────────────
 
-    def _hit(self, candidate, config):
+    def _hit(self, candidate, config, *, recognised=False):
         point = candidate["point"]
         if self.track is None:
             self._create(candidate, config)
+            if recognised:
+                self.track.state = CONFIRMED
+                self.last_reason = "实测位置和外观吻合，原目标轨迹恢复"
+                return
             self.last_reason = (f"看到 {candidate['name']!r}，建立候选轨迹"
                                 f"（需 {config.confirm_hits} 帧确认）")
             return
@@ -478,7 +587,7 @@ class Tracker:
             # `describe()` should say so. It also bounds this state — at most
             # `confirm_hits` ticks can pass before the track is either accepted
             # or dropped by the coast budget.
-            if track.reacquire_hits < config.confirm_hits:
+            if not recognised and track.reacquire_hits < config.confirm_hits:
                 track.state = REACQUIRING
                 self.last_reason = (
                     f"疑似重新看到目标（{track.reacquire_hits}/{config.confirm_hits}）"
@@ -519,7 +628,7 @@ class Tracker:
         track.since_obs_s = 0.0
 
         if track.state == TENTATIVE:
-            if track.hits >= config.confirm_hits:
+            if recognised or track.hits >= config.confirm_hits:
                 track.state = CONFIRMED
                 self.last_reason = f"轨迹确认（{track.hits} 帧）"
             else:

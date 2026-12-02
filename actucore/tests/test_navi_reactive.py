@@ -349,7 +349,7 @@ def test_dynamic_depth_waits_for_a_pair_and_reuses_it_for_newer_unpaired_frame(m
     assert card._seq == 0
     clock[0] += .1
     card._on_string("odom", odom)
-    card._set_depth_map(new, source_ms=1000100, source_ns=1000100000000)
+    card._set_depth_map(new, source_ms=1000100, source_ns=1000100000000, frame_id="next_optical")
     mount = dict(declared, status="available", stamp_source="measurement", clock_id="camera",
                  stamp_ns=1000000000000, matrix=[[0,0,1,.1],[-1,0,0,0],[0,-1,0,1],[0,0,0,1]])
     wrong_frame = dict(mount, stamp_ns=1000050000000)
@@ -359,6 +359,7 @@ def test_dynamic_depth_waits_for_a_pair_and_reuses_it_for_newer_unpaired_frame(m
     card._on_string("body_mount", NS(data=json.dumps(mount)))
     _, depth, _ = card.observation()
     assert depth["map"] is new and depth["paired_map"] is old
+    assert depth["frame_id"] == "next_optical" and depth["paired_frame_id"] == "optical"
     assert depth["paired_received_ms"] == 1000000
     assert depth["planar_delta"] == pytest.approx((.01, 0., 0.))
     message = card.next_command()
@@ -445,9 +446,9 @@ def test_blocked_front_is_rechecked_without_revoking_safe_detour_turn(monkeypatc
 
     def columns(*_args, supported_surface=False, **_kwargs):
         # The foreground return lacks vertical support but still vetoes travel.
-        return np.empty((0, 2)) if supported_surface else np.array([[.36, -.21]])
+        return (np.empty((0, 2)) if supported_surface else np.array([[.36, -.21]])), None
 
-    monkeypatch.setattr(policy.depth_mod, "obstacle_columns", columns)
+    monkeypatch.setattr(policy.depth_mod, "obstacle_samples", columns)
     result = policy.step(detections={}, depth={"map": np.full((60, 80), 4.),
                                                "planar_delta": (.01, 0., 0.)},
                          odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
@@ -791,8 +792,8 @@ def test_wire_vx_deadband_cannot_create_an_unchecked_standstill_turn(monkeypatch
     card._state.target = "person"
     target = NS(range_known=True, observed=True, range_m=3., bearing_rad=.25, since_obs_s=0.)
     monkeypatch.setattr(card._state.tracker, "step", lambda **_: target)
-    monkeypatch.setattr(policy.depth_mod, "obstacle_columns", lambda *a, **k:
-                        np.array([[.18, .23], [-.40, .33 if side_clear else .24]]))
+    monkeypatch.setattr(policy.depth_mod, "obstacle_samples", lambda *a, **k:
+                        (np.array([[.18, .23], [-.40, .33 if side_clear else .24]]), None))
     monkeypatch.setattr(card, "observation", lambda: ({}, {"map": np.full((60, 80), 4.)}, None))
     message = card.next_command()
     assert card._last_decision.values == message["values"]
@@ -811,8 +812,8 @@ def test_front_restart_veto_rechecks_the_turn_after_clearing_vx(monkeypatch, sid
     target = NS(range_known=True, observed=True, range_m=3., bearing_rad=-.25, since_obs_s=0.)
     monkeypatch.setattr(state.tracker, "step", lambda **_: target)
     monkeypatch.setattr(policy, "_clearance", lambda *a: (.615, 1.))
-    monkeypatch.setattr(policy.depth_mod, "obstacle_columns", lambda *a, **k:
-                        np.array([[.615, 0.], [-.40, .33 if side_clear else .24]]))
+    monkeypatch.setattr(policy.depth_mod, "obstacle_samples", lambda *a, **k:
+                        (np.array([[.615, 0.], [-.40, .33 if side_clear else .24]]), None))
     result = policy.step(detections={}, depth={"map": np.full((60, 80), 4.)},
                          odom=None, config=config, state=state, dt=.1)
     assert state.reactive.front_blocked
@@ -887,3 +888,89 @@ def test_distant_box_with_unknown_side_clearance_does_not_lock():
     assert vx > 0.
     assert state.side == 0
     assert state.edge is None
+
+
+@pytest.mark.parametrize(("foreground", "detour"), [(1.34, False), (.94, True)])
+def test_person_surface_and_separate_foreground_in_same_box(foreground, detour):
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, stop_distance_m=.60,
+                           reactive_rear_m=.60, half_width_m=.30,
+                           reactive_intrinsics=(80, 62., 40.),
+                           reactive_vertical_intrinsics=(60, 62., 30.))
+    state = policy.State(target="person")
+    mount = np.array([[0., 0., 1., .04], [-1., 0., 0., 0.], [0., -1., 0., 1.], [0., 0., 0., 1.]])
+    obj = {"name": "person", "position": [0., 0.], "bbox_norm": [.35, .1, .65, .9],
+           "confidence": .95, "color": "green"}
+    frame = np.full((60, 80), 4.)
+    frame[6:54, 28:52] = 1.72
+    frame[24:33, 47:52] = foreground
+    for stamp in range(config.confirm_hits + 2):
+        decision = policy.step(detections={"objects": [obj], "timestamp": stamp},
+                               depth={"map": frame, "body_from_optical": mount},
+                               odom=None, config=config, state=state, dt=.1)
+    assert (state.reactive.edge is not None) == detour
+    if not detour:
+        assert decision.values[0] > 0.
+        assert abs(decision.values[5]) < .06
+    # The same box moving inside the stop line still vetoes forward on the first tick.
+    frame[24:33, 47:52] = .59
+    decision = policy.step(detections={"objects": [obj], "timestamp": stamp + 1},
+                           depth={"map": frame, "body_from_optical": mount},
+                           odom=None, config=config, state=state, dt=.1)
+    assert decision.values[0] == 0.
+
+
+def test_associated_person_surface_can_extend_past_box_but_separate_post_is_retained():
+    from plugins.navi import depth
+
+    image = np.full((60, 80), 4.)
+    image[25:40, 30:56] = 1.35
+    image[25:40, 57:60] = 1.35  # A distinct object, past a break in depth.
+    box = (30 / 80, .2, 50 / 80, .8)
+    points, on_person = depth.obstacle_samples(image, .6, goal_surface=(box, 1.12, 1.77))
+    assert np.all(on_person[30:56])
+    assert not on_person[57:60].any()
+    np.testing.assert_array_equal(points, depth.obstacle_columns(image, .6))
+
+    image[25:40, :] = 1.35     # A wall wider than the person.
+    _, on_person = depth.obstacle_samples(image, .6, goal_surface=(box, 1.12, 1.77))
+    assert not on_person.any()
+
+
+@pytest.mark.parametrize("outer_blocker", [False, True])
+def test_stopped_robot_can_take_a_different_clear_side_without_the_restart_margin(outer_blocker):
+    state = reactive.Avoidance(side=1, edge=(.85, .12), edge_offset=.30, remaining=1.2, target_heading=.2)
+    face = [[.85, r] for r in (-.12, -.06, 0., .06, .12)]
+    # Required width is .44 m. Only the side previously measured blocked
+    # needs extra width to avoid repeatedly reopening on the same noisy edge.
+    points = face + [[.85, -.12 - .42], [.85, .12 + .45]]
+    if outer_blocker:
+        points.append([.68, .12 + .38])
+    assert command_at_box(points, 0., state, measured=(.12, 0., 0.)) == (0., 0.)
+    assert state.side == 1
+    _, wz = command_at_box(points, 0., state)
+    assert state.side == (1 if outer_blocker else -1)
+    assert (wz < 0.) == (not outer_blocker)
+
+
+def test_post_mostly_outside_person_box_keeps_its_steering_surface():
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, stop_distance_m=.60,
+                           reactive_rear_m=.60, half_width_m=.30,
+                           reactive_intrinsics=(80, 62., 40.),
+                           reactive_vertical_intrinsics=(60, 62., 30.))
+    mount = np.array([[0., 0., 1., .04], [-1., 0., 0., 0.], [0., -1., 0., 1.], [0., 0., 0., 1.]])
+    obj = dict(name="person", position=[-.3, 0.], bbox_norm=[.2, .1, .5, .9],
+               confidence=.95, color="green")
+    image = np.full((60, 80), 4.)
+    image[6:54, 16:40] = 1.72
+    image[24:48, 38:53] = 1.18  # Separate post with just its edge overlapping the box.
+    state = policy.State(target="person")
+    for stamp in range(config.confirm_hits + 3):
+        decision = policy.step(detections={"objects": [obj], "timestamp": stamp},
+                               depth={"map": image, "body_from_optical": mount},
+                               odom=None, config=config, state=state, dt=.1)
+    assert state.reactive.edge is not None
+    assert decision.values[5] > 0.  # Pass the right-hand post on its left.

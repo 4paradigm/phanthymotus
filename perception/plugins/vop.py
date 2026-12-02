@@ -476,14 +476,14 @@ class _VOPNode(Node):
         self._last_inference_time = now
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(msg)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(msg)
             except queue.Full:
                 pass
 
@@ -493,13 +493,13 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                message = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
             try:
                 frame = cv2.imdecode(
-                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
@@ -508,7 +508,7 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started)
+                self._publish_objects(objects, started, getattr(message, "header", None))
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -559,7 +559,7 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None, header=None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -571,6 +571,16 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
+        # Read the header of the exact JPEG used for inference. File/URL
+        # inputs and unstamped cameras have no capture time to report.
+        stamp = getattr(header, "stamp", None)
+        sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+        if (type(sec) is int and type(nsec) is int and sec >= 0
+                and 0 <= nsec < 10**9 and (sec or nsec)):
+            payload["capture_stamp_ns"] = sec * 10**9 + nsec
+            frame_id = getattr(header, "frame_id", "")
+            if frame_id:
+                payload["capture_frame_id"] = frame_id
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long

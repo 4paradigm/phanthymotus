@@ -3212,6 +3212,12 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
+The top-level `timestamp` is the wall time when VOP publishes the result. For a
+streamed ROS image with a valid, positive header stamp, `capture_stamp_ns` gives
+that stamp in integer nanoseconds in the source camera's clock. A nonempty
+`header.frame_id` is copied to `capture_frame_id`. Unstamped images and photo
+or URL actions omit both capture fields.
+
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
 that reply is asked for once and read once, and a caller who cannot see the

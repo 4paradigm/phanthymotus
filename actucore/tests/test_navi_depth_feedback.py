@@ -253,3 +253,40 @@ def test_older_unpaired_return_cannot_move_veto_time_backwards(offset_target, fr
         assert step(stamp, intrusion, pair=(100, clear)).values == [0.] * 6
     assert step(210, clear, pair=(190, clear)).values == [0.] * 6
     assert step(240, clear, pair=(220, clear)).values[0] > 0.
+
+
+@pytest.mark.parametrize(("rgb_frame", "rgb_lag_ms", "on_person"), [
+    ("front_A", 0, True), ("other_B", 0, False), ("front_A", 1200, False), ("", 0, False),
+    (None, 0, True),  # Older VOP only reports host publication time.
+])
+def test_person_mask_checks_camera_and_time_without_host_capture_clock(monkeypatch, rgb_frame, rgb_lag_ms, on_person):
+    import zlib
+
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    card._state.target = "person"
+    obj = dict(name="person", position=[0., 0.], bbox_norm=[.35, .1, .65, .9], confidence=.95)
+    frame = np.full((480, 640), 4000, "<u2")
+    frame[48:432, 224:416] = 1720
+    data = zlib.compress(frame.tobytes())
+    masks = []
+    original = policy.depth_mod.obstacle_samples
+
+    def record_mask(*args, **kwargs):
+        masks.append(kwargs.get("goal_surface") is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(policy.depth_mod, "obstacle_samples", record_mask)
+    for i in range(card._config.confirm_hits + 1):
+        clock[0] += .1
+        header = SimpleNamespace(frame_id="front_A", stamp=SimpleNamespace(sec=10, nanosec=100_000_000 * i))
+        card._on_depth_map(SimpleNamespace(data=data, header=header))
+        payload = dict(timestamp=clock[0], objects=[obj])
+        if rgb_frame is not None:
+            payload.update(capture_frame_id=rgb_frame, capture_stamp_ns=(10_000 + i * 100 - rgb_lag_ms) * 10**6)
+        card._on_string("objects", SimpleNamespace(data=json.dumps(payload)))
+        card.next_command()
+    assert card._state.tracker.track.observed
+    assert card.observation()[1]["source_ms"] is None  # Device time cannot register odometry.
+    assert masks[-1] is on_person

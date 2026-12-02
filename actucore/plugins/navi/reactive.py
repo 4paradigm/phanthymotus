@@ -195,7 +195,10 @@ def recheck_detour_gap(f, r, raw_points, origin, state, *, body_length, width, m
             if not blocked:
                 state.blocked_edge = gate, state.side * selected[1]
                 return False
-            alternative = next((g for g in gaps if g[0] == -state.side and g[2] >= required), None)
+            # The opposite side has no previous closure to debounce. Check
+            # its full usable depth, including blockers ahead of the face.
+            alternatives = detour_sides(f, r, gate, body_length, view_tangent)
+            alternative = next((g for g in alternatives if g[0] == -state.side and g[2] >= 2. * width), None)
             corner_speed = abs(velocity[2]) * math.hypot(body_length / 2., width)
             if alternative is None or math.hypot(*velocity[:2]) + corner_speed > .04:
                 return False

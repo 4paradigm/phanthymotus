@@ -855,6 +855,22 @@ def _bearing(obj) -> float:
     return float(position[0]) if position else 0.0
 
 
+def person_torso_distance(obj, depth) -> float | None:
+    """Sample the central upper body; a foreground box can hide the legs."""
+    box = (obj or {}).get("bbox_norm")
+    if not box or (depth or {}).get("map") is None:
+        return None
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    torso = depth_mod.sample_box(depth["map"], (left + .25 * width, top + .20 * height,
+                                                right - .25 * width, top + .50 * height))
+    if torso is None:
+        return None
+    near = depth_mod.sample_box(depth["map"], box)
+    # Retain the nearer surface of a slanted person for close approach.
+    return min(torso, near) if near is not None and depth_mod._same_surface(torso, near) else torso
+
+
 def target_distance(obj, depth, config: Config) -> float | None:
     """How far the chosen object is, by whatever the depth source allows.
 
@@ -998,7 +1014,6 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
     stop = _twist(0., 0., 0.)
     rear = config.reactive_rear_m or 2. * config.half_width_m
     avoid = state.reactive
-    reactive.advance_detour(avoid, ego, dt, rear)
     depth_map = (depth or {}).get("map")
     if depth_map is None:
         # Silence leaves the existing packet's original deadline in place.
@@ -1038,7 +1053,8 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
     if use_body and not state.reactive.body_projection:
         avoid = state.reactive = reactive.Avoidance(body_projection=True,
                                                     front_blocked=avoid.front_blocked,
-                                                    last_target_yaw=avoid.last_target_yaw)
+                                                    last_target_yaw=avoid.last_target_yaw,
+                                                    target_hue=avoid.target_hue)
     if use_body:
         depth_map = paired_map
         depth = dict(depth, map=depth_map)
@@ -1047,7 +1063,26 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
 
     body = (mount, config.reactive_vertical_intrinsics) if use_body else None
-    obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics, body=body)
+    # A confirmed person's return beyond the requested stopping position need
+    # not be bypassed. A distinct foreground surface in the same box still does.
+    goal_surface = None
+    if live and avoid.edge is None:
+        if use_body and "paired_map" in depth:
+            capture = host = depth.get("paired_source_ms")
+            frame = depth.get("paired_frame_id", depth.get("frame_id"))
+        else:
+            capture = depth.get("capture_ms", depth.get("source_ms"))
+            host = depth.get("source_ms") or depth.get("received_ms")
+            frame = depth.get("frame_id")
+        person = state.tracker.person_at_depth(capture, config.max_obs_age_ms, frame, host_ms=host)
+        box = (person or {}).get("bbox_norm")
+        if box and person.get("name", "").lower() == "person":
+            measured_range = person_torso_distance(person, depth)
+            if measured_range is not None:
+                goal_surface = (box, max(track.range_m, measured_range) - config.stop_distance_m,
+                                measured_range + config.stop_tolerance_m)
+    obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
+                                                    body=body, goal_surface=goal_surface)
     motion = depth.get("planar_delta")
     registered = motion is not None and any(motion)
     if registered:
@@ -1082,35 +1117,35 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
     if not use_body and config.reactive_intrinsics is not None:
         camera_width, fx, cx = config.reactive_intrinsics
         view_tangent = min(cx, camera_width - 1. - cx) / fx
-        obstacles = depth_mod.obstacle_columns(depth_map, config.half_fov_rad, config.reactive_intrinsics,
-                                               supported_surface=True)
+        obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
+                                                        supported_surface=True, goal_surface=goal_surface)
         if registered:
             obstacles = reactive.register_depth(obstacles, motion)
 
-    if (avoid.target_heading is not None and avoid.edge is None and live
-            and abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)):
+    if avoid.target_heading is not None and avoid.edge is None and live:
         avoid.target_heading = None
-        avoid.target_hue = ""
+        avoid.target_hue = getattr(track, "hue", "")
     detouring = avoid.target_heading is not None
-    if live and not detouring:
-        state.reactive.last_target_yaw = -track.bearing_rad
-        state.last_seen_side = math.copysign(1., track.bearing_rad)
-        state.searching_for_s = 0.
-    elif state.reactive.last_target_yaw is not None:
-        state.reactive.last_target_yaw -= ego[2] * dt
-    if not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.):
+    search_view = use_body or config.reactive_intrinsics is not None
+    scan_after_detour = (detouring and avoid.edge is None and not live and search_view
+                         and (state.searching_for_s > 0.
+                              or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
+    if scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
         angle = state.reactive.last_target_yaw
-        radius = math.hypot(rear / 2., _keepout_m(config))
-        front, right = obstacles.T
         yaw_limit = min(config.search_rate, config.wz_max)
-        if not (use_body and angle is not None and .08 < -angle * state.last_seen_side <= config.half_fov_rad
-                and state.searching_for_s < config.max_coast_s and yaw_limit > 0):
+        # Sweep towards the last sighting and up to one half-view beyond it.
+        # Both the compensated angle and the existing search timeout bound a
+        # pivot, including when a stationary base reports zero yaw.
+        if not (search_view and angle is not None and state.searching_for_s < config.search_timeout_s
+                and yaw_limit > 0):
+            return Decision(None, BLIND, "反应式避障：等待目标")
+        angle -= state.last_seen_side * config.half_fov_rad
+        if -angle * state.last_seen_side <= reactive.return_tolerance(config.floor_wz):
             return Decision(None, BLIND, "反应式避障：等待目标")
         if yaw_limit < config.floor_wz:
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
-        if (not len(obstacles) or ((front + rear / 2.) ** 2 + right ** 2 <= radius ** 2).any()
-                or not reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
-                                              half_width=config.half_width_m, padding=.10 * config.half_width_m)):
+        if not reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
+                                      half_width=config.half_width_m, padding=.10 * config.half_width_m):
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向净空不足")
         state.searching_for_s += dt
         yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
@@ -1146,6 +1181,10 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         if registered:
             origin = reactive.register_depth(np.array([origin]), motion)[0]
         view_origin = origin[0] - (rear / 2. if use_body else 0.), origin[1]
+    # Only steering uses the associated surface. Braking and turn clearance
+    # continue to see all measured points, including the person.
+    if on_goal is not None:
+        obstacles = obstacles[~on_goal]
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
         half_width=config.half_width_m, margin=.10 * config.half_width_m,
@@ -1157,7 +1196,6 @@ def _reactive_decision(depth, config, state, track, ego, dt, forward_floor):
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles, view_origin=view_origin,
     )
     if avoid.target_heading is not None and not detouring and available:
-        avoid.target_hue = getattr(track, "hue", "")
         reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop)
         if avoid.turn_clear and avoid.near_front is not None:
             avoid.turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
@@ -1236,19 +1274,37 @@ def _decide(detections, depth, odom, config: Config, state: State,
     # for ever, and the robot driving towards a prediction nobody is checking.
     ego, ego_measured = _ego_twist(odom, state)
     avoid = state.reactive
+    reacquire_yaw = None
+    if config.reactive_experiment:
+        rear = config.reactive_rear_m or 2. * config.half_width_m
+        reactive.advance_detour(avoid, ego, dt, rear)
+        if avoid.last_target_yaw is not None:
+            avoid.last_target_yaw -= ego[2] * dt
+        reacquire_yaw = avoid.target_heading if avoid.target_heading is not None else avoid.last_target_yaw
     target_depth = depth
     if config.reactive_experiment and depth:
         if "paired_map" in depth:
-            target_depth = {"map": depth["paired_map"]}
+            target_depth = {"map": depth["paired_map"], "body_from_optical": depth.get("body_from_optical")}
         elif depth.get("body_from_optical") is None and (depth.get("body_mount_required") or avoid.body_projection):
             target_depth = None
     track = state.tracker.step(detections=detections, depth=target_depth,
                                target=state.target, config=config,
                                ego=ego, ego_measured=ego_measured, dt=dt,
-                               reacquire_yaw=avoid.target_heading if config.reactive_experiment else None,
+                               reacquire_yaw=reacquire_yaw,
                                reacquire_hue=avoid.target_hue)
 
     if config.reactive_experiment:
+        point = state.tracker.last_measured_point
+        if point is not None:
+            avoid.last_target_yaw = math.atan2(point[1], point[0])
+            if avoid.target_heading is not None:
+                avoid.target_heading = avoid.last_target_yaw
+        if track is not None and track.observed and track.since_obs_s == 0.:
+            avoid.last_target_yaw = -track.bearing_rad
+            if avoid.target_heading is None:
+                avoid.target_hue = getattr(track, "hue", "")
+            state.last_seen_side = math.copysign(1., track.bearing_rad)
+            state.searching_for_s = 0.
         return _reactive_decision(depth, config, state, track, ego, dt, forward_floor)
 
     # No usable observation is not the same as "nothing is there". Emitting

@@ -200,6 +200,18 @@ def front_obstructed(depth_m, stop_m, half_width_m, half_fov_rad, intrinsics):
 
 def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False):
     """Return near obstacle samples in forward, right metres."""
+    points, _ = obstacle_samples(depth_m, half_fov_rad, intrinsics, body=body,
+                                 supported_surface=supported_surface)
+    return points
+
+
+def _same_surface(first, second):
+    return abs(first - second) <= .035 + .02 * np.minimum(first, second)
+
+
+def obstacle_samples(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False,
+                     goal_surface=None):
+    """Project each column once. Keep its optical pixel and depth for goal association."""
     rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
     valid = np.isfinite(rows) & (rows > 0.)
     if body is not None:
@@ -217,27 +229,69 @@ def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None, suppo
         step = max(1, round(depth_m.shape[0] * .04))
         upper, lower = rows[:-step], rows[step:]
         supported = (valid[:-step] & valid[step:]
-                     & (abs(upper - lower) <= .035 + .02 * np.minimum(upper, lower)))
+                     & _same_surface(upper, lower))
         valid[:] = False
         valid[:-step] |= supported
         valid[step:] |= supported
     columns = valid.any(axis=0)
     if not columns.any():
-        return np.empty((0, 2))
+        return np.empty((0, 2)), None
     samples = rows[:, columns]
     selected = valid[:, columns]
     if selected.all():
         forward = np.percentile(samples, OBSTACLE_PERCENTILE, axis=0)
     else:
         samples = np.where(selected, samples, np.nan)
-        forward = np.nanpercentile(samples, OBSTACLE_PERCENTILE, axis=0)
+        # NaNs sort after the valid readings. Columns of equal valid length
+        # can use NumPy's native percentile together, including its rounding.
+        ordered = np.sort(samples, axis=0)
+        counts = selected.sum(axis=0)
+        order = np.argsort(counts)
+        boundaries = np.flatnonzero(np.diff(counts[order])) + 1
+        percentiles = []
+        for cols in np.split(order, boundaries):
+            values = ordered[:counts[cols[0]], cols]
+            percentiles.append(np.percentile(values, OBSTACLE_PERCENTILE, axis=0))
+        forward = np.concatenate(percentiles)[np.argsort(order)]
     right = forward * tangent[columns]
+    if body is not None or goal_surface is not None:
+        pixel_y = np.nanargmin(abs(samples - forward), axis=0)
     if body is None:
-        return np.column_stack((forward, right))
-    pixel_y = np.nanargmin(abs(samples - forward), axis=0)
-    optical = np.column_stack((right, forward * vertical_ray[pixel_y], forward))
-    projected = optical @ mount[:3, :3].T + mount[:3, 3]
-    return projected[:, :2] * (1., -1.)
+        points = np.column_stack((forward, right))
+    else:
+        optical = np.column_stack((right, forward * vertical_ray[pixel_y], forward))
+        projected = optical @ mount[:3, :3].T + mount[:3, 3]
+        points = projected[:, :2] * (1., -1.)
+
+    if goal_surface is None:
+        return points, None
+    (x1, y1, x2, y2), near, far = goal_surface
+    height, width = depth_m.shape
+    x = np.flatnonzero(columns)
+    y = int(height * OBSTACLE_ROW_SPAN[0]) + pixel_y
+    at_goal = (y >= y1 * height) & (y <= y2 * height) & (near <= forward) & (forward <= far)
+    inside = at_goal & (x >= x1 * width) & (x <= x2 * width)
+    if not inside.any():
+        return points, None
+    # A carried object may project past the box. Follow the same depth surface
+    # across the edge only when most of that surface is inside the box.
+    # A post touching the edge of the box remains steering evidence.
+    adjacent = ((np.diff(x) == 1) & at_goal[1:] & at_goal[:-1]
+                & _same_surface(forward[1:], forward[:-1]))
+    # The column percentile may jump at a sleeve or a carried object when
+    # its near return occupies only a few rows. Join the two in-box columns
+    # only if their near surfaces actually touch in the same image rows.
+    seams = np.flatnonzero(~adjacent & (np.diff(x) == 1) & inside[1:] & inside[:-1])
+    if seams.size:
+        left, right = samples[:, seams], samples[:, seams + 1]
+        contact = (_same_surface(left, forward[seams]) & _same_surface(right, forward[seams + 1])
+                   & _same_surface(left, right))
+        adjacent[seams] = np.any(contact[:-1] & contact[1:], axis=0)
+    group = np.cumsum(np.r_[False, ~adjacent])
+    support = np.bincount(group, weights=inside)
+    span = np.bincount(group)
+    associated = 2 * support > span
+    return points, at_goal & associated[group]
 
 
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,

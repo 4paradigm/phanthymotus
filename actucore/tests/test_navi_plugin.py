@@ -103,7 +103,7 @@ def test_stopped_packet_reports_only_the_decisive_turn_gate(monkeypatch, forward
     # Symmetric near-rear obstacles limit advance and block a pivot without
     # producing any steering request of their own.
     points = np.array([[-.40, -.24], [-.40, .24], [4., 0.]])
-    monkeypatch.setattr(policy.depth_mod, "obstacle_columns", lambda *args, **kwargs: points)
+    monkeypatch.setattr(policy.depth_mod, "obstacle_samples", lambda *args, **kwargs: (points, None))
     for tick in range(2):
         clock[0] = 1000. + .1 * tick
         observe_person(card, clock[0], offset)
