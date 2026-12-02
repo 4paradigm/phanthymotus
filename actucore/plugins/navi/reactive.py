@@ -68,6 +68,24 @@ def turning_clear(points, near_front, *, front, rear, half_width, padding):
     return near_front is None or math.hypot(near_front[0] + centre, near_front[1]) > radius
 
 
+def flank_distance_from_pivot(state, centre):
+    f, left = state.edge
+    s, c = math.sin(state.axis), math.cos(state.axis)
+    return -state.side * (c * left - s * (f + centre))
+
+
+def can_look_from_flank(state, person, rear, half_width, padding):
+    if state.edge is None or person is None or state.edge[0] >= -rear:
+        return False
+    # Both distances are along the observed flank, relative to its leading
+    # edge. A person beyond its far end still needs the normal bypass.
+    dx = person[0] - rear / 2. - state.edge[0]
+    dy = person[1] - state.edge[1]
+    along = math.cos(state.axis) * dx + math.sin(state.axis) * dy
+    return (along <= state.obstacle_depth and flank_distance_from_pivot(state, rear / 2.)
+            > math.hypot(rear / 2., half_width) + padding)
+
+
 def passage_obstacles(obstacles, state, half_width):
     if state.opening is None:
         return obstacles
@@ -350,14 +368,15 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
                 and wall_span(left, -r, near_left) >= body_length / 2.
                 and wall_span(right, r, near_right) >= body_length / 2.)
 
-    travel = max(0., measured[0]) * dt
+    travel = measured[0] * dt
     yaw_step = measured[2] * dt
     c, s = math.cos(yaw_step), math.sin(yaw_step)
 
     def advance(point):
         forward, lateral = point
         left = lateral - measured[1] * dt
-        return c * (forward - travel) + s * left, c * left - s * (forward - travel)
+        forward += (rear - front) / 2. - travel
+        return c * forward + s * left - (rear - front) / 2., c * left - s * forward
 
 
     # A door can put a jamb inside the current straight footprint. First
@@ -370,8 +389,14 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     if state.opening is not None:
         gate, lateral, gap_estimate = state.opening
         estimate = (*advance((gate, lateral)), gap_estimate)
-        state.opening = estimate if estimate[0] >= -rear - .16 else None
-        state.opening_yaw -= yaw_step
+        state.opening_yaw = math.remainder(state.opening_yaw - yaw_step, math.tau)
+        cos_yaw, sin_yaw = math.cos(state.opening_yaw), math.sin(state.opening_yaw)
+        plane = cos_yaw * estimate[0] + sin_yaw * estimate[1]
+        tail = min(-rear * cos_yaw, front * cos_yaw) - half_width * abs(sin_yaw)
+        state.opening = estimate if plane >= tail - .16 else None
+        if state.opening is None and not target_observed:
+            state.remaining = 0.
+            return 0., 0.
         if (state.opening is not None and estimate[0] > .32 and target_observed
                 and not target_through_opening(*estimate, state.opening_yaw, target_room, target_yaw)):
             state.opening = None
@@ -458,6 +483,18 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         # until the rear passes. The target cannot pull yaw away mid-passage.
         fit = abs(center) + passage_width(half_width) <= gap / 2. * math.cos(state.opening_yaw)
         speed = min(speed, .25)
+        if gate + abs(math.sin(yaw)) * gap / 2. < front and not fit:
+            # Both jambs are behind the nose. Aim down the passage; turning
+            # toward its old centre would steer back into the nearer wall.
+            fwd, lateral = points.T
+            ahead = (fwd >= front) & (abs(lateral) <= width)
+            room = float(np.min(fwd[ahead], initial=math.inf)) - stop_line
+            half_gap = gap / 2.
+            jambs = np.array([(gate - side * math.sin(yaw) * half_gap,
+                               -center - side * math.cos(yaw) * half_gap) for side in (-1, 1)])
+            can_turn = state.turn_clear and turning_clear(
+                jambs, None, front=front, rear=rear, half_width=half_width, padding=margin + cell)
+            return proposed(yaw if can_turn else 0., room)
         if fit and gate <= .32:
             return proposed(0., math.inf, straight=True)
         return proposed(heading, math.inf if fit else gate - .16)
@@ -514,7 +551,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         if state.flank_clear_depth is not None and state.flank_clear_depth < state.obstacle_depth:
             state.flank_clear_depth = None
         centre = (rear - front) / 2.
-        flank_clearance = -side * (across - s * centre)
+        flank_clearance = flank_distance_from_pivot(state, centre)
         if flank_view is not None and flank_clearance > width:
             distances = np.arange(state.obstacle_depth + 2. * margin,
                                   max(2. * body_length + stop_line, target_room + rear) - along, max(.05, margin))

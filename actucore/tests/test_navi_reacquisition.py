@@ -65,7 +65,8 @@ def test_lost_target_search_uses_confirmed_bearing_even_when_its_depth_pair_was_
         return policy.step(detections={"objects": objects, "timestamp": tick}, depth=depth,
                            odom={"vx": 0., "vy": 0., "wz": wz}, config=config, state=state, dt=.1)
 
-    assert step(0, [], valid).values is None
+    initial = step(0, [], valid)
+    assert initial.status == policy.SEARCHING and initial.values[0] == 0. and initial.values[5] != 0.
     for index in range(config.confirm_hits):
         assert step(1 + index, [person("teal", -.05)],
                     {"map": frame, "body_mount_required": True}).values is None
@@ -284,7 +285,8 @@ def test_fixed_front_camera_can_search_only_with_its_raw_turn_clearance():
                            config=config, state=state, dt=.1)
 
     clear = np.full((60, 80), 3.)
-    assert step(clear).values is None
+    initial = step(clear)
+    assert initial.status == policy.SEARCHING and initial.values[0] == 0. and initial.values[5] != 0.
     state.reactive.last_target_yaw = -.38
     state.last_seen_side = 1.
     result = step(clear)

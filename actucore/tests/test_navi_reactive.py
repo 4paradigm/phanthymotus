@@ -976,3 +976,138 @@ def test_post_mostly_outside_person_box_keeps_its_steering_surface():
                                odom=None, config=config, state=state, dt=.1)
     assert state.reactive.edge is not None
     assert decision.values[5] > 0.  # Pass the right-hand post on its left.
+
+
+def test_oblique_door_exit_steers_down_passage_instead_of_back_at_jamb():
+    state = reactive.Avoidance(opening=(-.46, .26, .8), opening_yaw=-.26)
+    vx, wz = command_at_box([[1.8, -1.]], -.35, state, standstill_floor=.3)
+    assert vx > 0. and wz < 0.
+
+
+def test_oblique_door_clears_when_rear_crosses_plane():
+    state = reactive.Avoidance(opening=(-.42, .85, .80), opening_yaw=-.6, remaining=.2)
+    vx, wz = command_at_box([[2., -1.]], -.4, state)
+    assert state.opening is None
+    assert vx > 0. and wz < 0.
+
+
+@pytest.mark.parametrize(("optical_z", "depth_lag_ms", "arrival"),
+                         [(.35, 0, True), (.55, 0, False), (.35, 1500, False)])
+def test_person_within_body_radius_during_detour(optical_z, depth_lag_ms, arrival):
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, stop_distance_m=.60,
+                           half_width_m=.20, reactive_rear_m=.46,
+                           reactive_intrinsics=(80, 62., 40.))
+    state = policy.State(target="person")
+    image = np.full((60, 80), 3.)
+    image[6:54, 50:74] = optical_z
+    obj = dict(name="person", position=[.55, 0.], bbox_norm=[.625, .1, .925, .9],
+               confidence=.96, color="green")
+    for i in range(config.confirm_hits):
+        state.reactive.target_heading = -.45
+        state.reactive.edge = (.75, -.3)
+        stamp = 10. + .1 * i
+        decision = policy.step(detections={"timestamp": stamp, "objects": [obj]},
+                               depth={"map": image, "source_ms": round(stamp * 1000) - depth_lag_ms},
+                               odom=None, config=config, state=state, dt=.1)
+    assert (decision.status == policy.ARRIVED) == arrival
+    if arrival:
+        assert decision.values == [0.] * 6
+
+
+@pytest.mark.parametrize(("flank_gap", "person_x", "can_look"),
+                         [(.36, .4, True), (.21, .4, False), (.36, 1.5, False)])
+def test_spent_target_travel_looks_from_clear_side_without_cutting_across_box(flank_gap, person_x, can_look):
+    from plugins.navi import policy
+
+    cfg = policy.Config(reactive_experiment=True, reactive_rear_m=.46, half_width_m=.2,
+                        reactive_intrinsics=(80, 62., 40.), floor_wz=.30)
+    state = policy.State(target="person")
+    state.reactive = reactive.Avoidance(side=1, edge=(-.65, -flank_gap), axis=0.,
+                                       target_heading=-.6, last_target_yaw=-.6, target_room=0.,
+                                       remaining=.8, obstacle_depth=1.0, edge_offset=.30)
+    state.tracker.last_measured_point = np.array([person_x, -.42])
+    d = policy.step(detections={"objects": [], "timestamp": 1.}, depth={"map": np.full((60, 80), 3.)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=.1)
+    assert state.reactive.edge is not None
+    if can_look:
+        assert d.status == policy.SEARCHING and d.values[0] == 0. and d.values[5] <= -.30
+    else:
+        assert d.status != policy.SEARCHING
+
+
+def test_exit_keeps_close_wall_ahead_out_of_jamb_exemption():
+    state = reactive.Avoidance(opening=(-.03, .50, .80), opening_yaw=-.02)
+    vx, _ = command_at_box([[.12, 0.], [1.8, -.9]], -.35, state)
+    assert vx == 0.
+
+
+def test_exit_keeps_tail_straight_when_near_jamb_is_inside_pivot_radius():
+    state = reactive.Avoidance(opening=(-.26, .26, .8), opening_yaw=-.26)
+    vx, wz = command_at_box([[1.8, -1.]], -.35, state, standstill_floor=.3)
+    assert vx > 0. and wz == 0.
+
+
+def test_initial_search_turns_until_candidate_then_waits_for_confirmation():
+    from plugins.navi import policy
+
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.))
+    state = policy.State(target="person")
+    depth = {"map": np.full((60, 80), 3.)}
+    person = dict(name="person", position=[0., 0.], confidence=.95,
+                  bbox_norm=[.4, .15, .6, .85], color="green")
+
+    def tick(stamp, objects):
+        return policy.step(detections={"timestamp": stamp, "objects": objects}, depth=depth,
+                           odom=None, config=config, state=state, dt=.1)
+
+    search = tick(1, [])
+    assert search.status == policy.SEARCHING and search.values[:5] == [0.] * 5
+    assert config.floor_wz <= abs(search.values[5]) <= config.wz_max
+    assert state.searched_rad == 0.  # First command has not moved the base yet.
+    assert tick(2, [person]).values == [0.] * 6
+    for i in range(1, config.confirm_hits):
+        approach = tick(2 + i, [person])
+    assert approach.values[0] > 0.
+
+
+def test_initial_search_needs_healthy_inputs_and_brakes_on_near_table():
+    from plugins.navi import policy
+
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.))
+    state = policy.State(target="person")
+    clear = {"map": np.full((60, 80), 4.), "source_ms": 1000}
+    near = {"map": np.full((60, 80), .45), "source_ms": 1100}
+
+    def tick(objects, depth):
+        return policy.step(detections=objects, depth=depth, odom=None, config=cfg, state=state, dt=.1)
+
+    for objects, depth in [(None, clear), ({}, clear), ({"objects": []}, None),
+                           ({"objects": []}, {"map": np.zeros((60, 80))})]:
+        assert tick(objects, depth).values is None
+    assert tick({"objects": []}, clear).values[5] != 0.
+    assert tick({"objects": []}, near).values == [0.] * 6
+    assert tick({"objects": []}, near).values is None
+    assert tick({"objects": []}, clear).values is None
+    assert tick({"objects": []}, dict(clear, source_ms=1200)).values[5] != 0.
+
+
+@pytest.mark.parametrize("feedback", [None, {"wz": 0.}])
+def test_initial_search_honours_sweep_and_timeout(feedback):
+    from plugins.navi import policy
+
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.),
+                        search_sweep_rad=.2, search_timeout_s=1.)
+    state = policy.State(target="person")
+    for _ in range(20):
+        decision = policy.step(detections={"objects": []}, depth={"map": np.full((60, 80), 4.)},
+                               odom=feedback, config=cfg, state=state, dt=.1)
+        if decision.status == policy.FAILED:
+            break
+    assert decision.status == policy.FAILED
+    assert ("swept" in decision.reason) == (feedback is None)
+    if feedback is None:
+        assert state.searched_rad >= cfg.search_sweep_rad
+    else:
+        assert state.searched_rad == 0.

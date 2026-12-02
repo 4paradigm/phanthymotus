@@ -1042,7 +1042,7 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
     return None
 
 
-def _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor):
+def _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom):
     stop = _twist(0., 0., 0.)
     rear = config.reactive_rear_m or 2. * config.half_width_m
     avoid = state.reactive
@@ -1098,7 +1098,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     # A confirmed person's return beyond the requested stopping position need
     # not be bypassed. A distinct foreground surface in the same box still does.
     goal_surface = None
-    if live and avoid.edge is None:
+    if live:
         if use_body and "paired_map" in depth:
             capture = host = depth.get("paired_source_ms")
             frame = depth.get("paired_frame_id", depth.get("frame_id"))
@@ -1110,7 +1110,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         box = (person or {}).get("bbox_norm")
         if box and person.get("name", "").lower() == "person":
             measured_range = person_torso_distance(person, depth)
-            if measured_range is not None:
+            point = state.tracker.last_measured_point
+            if (person is target_obj and measured_range is not None and point is not None
+                    and config.reactive_intrinsics is not None
+                    and math.hypot(*point) <= config.stop_distance_m):
+                state.arrived = True
+                return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
+                                distance_m=math.hypot(*point), bearing=_bearing(target_obj))
+            if measured_range is not None and avoid.edge is None:
                 goal_surface = (box, max(track.range_m, measured_range) - config.stop_distance_m,
                                 measured_range + config.stop_tolerance_m)
     obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
@@ -1166,27 +1173,42 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     scan_after_detour = (detouring and avoid.edge is None and not live and search_view
                          and (state.searching_for_s > 0.
                               or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
-    if scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
+    # At the last person's range, do not spend the remaining flank length as
+    # target travel. A stationary look keeps the side lock for the next step.
+    look_from_flank = (not use_body and not live and detouring and avoid.target_room <= 0.
+                       and reactive.can_look_from_flank(avoid, state.tracker.last_measured_point, rear,
+                                                        config.half_width_m, .10 * config.half_width_m))
+    if look_from_flank or scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
         angle = state.reactive.last_target_yaw
         yaw_limit = min(config.search_rate, config.wz_max)
         # Sweep towards the last sighting and up to one half-view beyond it.
         # Both the compensated angle and the existing search timeout bound a
         # pivot, including when a stationary base reports zero yaw.
-        if not (search_view and angle is not None and state.searching_for_s < config.search_timeout_s
-                and yaw_limit > 0):
+        initial = angle is None and not detouring and avoid.opening is None
+        if initial:
+            objects = (detections or {}).get("objects")
+            if not isinstance(objects, list):
+                return Decision(None, BLIND, "首次搜索：等待有效检测")
+            if select_target(objects, state.target, config) is not None:
+                return Decision(stop if any(state.commanded) else None, SEARCHING, "首次搜索：等待目标确认")
+        if not search_view or yaw_limit <= 0 or (not initial and
+                (angle is None or state.searching_for_s >= config.search_timeout_s)):
             return Decision(None, BLIND, "反应式避障：等待目标")
         if yaw_limit < config.floor_wz:
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
         turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
                                             half_width=config.half_width_m, padding=.10 * config.half_width_m)
-        if turn_clear or any(state.commanded):
+        if initial or turn_clear or any(state.commanded):
             brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
             if brake is not None:
                 return brake
         if not turn_clear:
-            return Decision(None, BLIND, "反应式避障：等待目标，原地转向净空不足")
+            return Decision(stop if initial and any(state.commanded) else None,
+                            BLIND, "反应式避障：等待目标，原地转向净空不足")
+        if initial:
+            return _search(config, state, dt, odom, initial=True)
         hint = None
-        if avoid.edge is None and state.target.lower().split("#", 1)[0] == "person":
+        if (avoid.edge is None or look_from_flank) and state.target.lower().split("#", 1)[0] == "person":
             hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
         if hint is None:
             sweep = angle - state.last_seen_side * config.half_fov_rad
@@ -1196,12 +1218,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             # checking it, without accepting the new person's bearing.
             keep_in_view = (scan_after_detour and candidate is not None
                             and angle * candidate.border_turn > 0. and angle * sweep < 0.)
-            if not keep_in_view:
+            tolerance = reactive.return_tolerance(config.floor_wz)
+            aim_at_last = look_from_flank and abs(angle) > tolerance
+            if not (keep_in_view or aim_at_last):
                 angle = sweep
-            if not keep_in_view and -angle * state.last_seen_side <= reactive.return_tolerance(config.floor_wz):
-                if candidate is not None:
-                    return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
-                return Decision(None, BLIND, "反应式避障：等待目标")
+                if -angle * state.last_seen_side <= tolerance:
+                    if candidate is not None:
+                        return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
+                    return Decision(None, BLIND, "反应式避障：等待目标")
         else:
             angle = hint
         state.searching_for_s += dt
@@ -1375,7 +1399,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 avoid.target_hue = getattr(track, "hue", "")
             state.last_seen_side = math.copysign(1., track.bearing_rad)
             state.searching_for_s = 0.
-        return _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor)
+        return _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom)
 
     # No usable observation is not the same as "nothing is there". Emitting
     # nothing lets the watchdog stop the robot, which is the right resting
@@ -1922,7 +1946,7 @@ def _scaled(value: float, factor: float, floor: float, ceiling: float) -> float:
     return _lift(value * factor, floor, ceiling)
 
 
-def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
+def _search(config: Config, state: State, dt: float, odom=None, *, initial=False) -> Decision:
     """Target not in frame. Turn towards where it last was, then give up.
 
     Two ways to stop, and the first is the better one. With odometry the sweep
@@ -1968,7 +1992,7 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
     has checked.
     """
     state.missing_frames += 1
-    if state.missing_frames < config.lost_frames:
+    if not initial and state.missing_frames < config.lost_frames:
         # Briefly occluded — a person walking past. Emitting nothing for a few
         # frames lets the watchdog hold rather than starting a search for
         # something that has not actually gone.
@@ -1994,7 +2018,8 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
     # robot sweeps away from the last place it saw the thing — which still
     # finds it eventually, by going all the way round, and so reads as "search
     # is just slow" rather than as a wrong sign.
-    wz = -config.search_rate * state.last_seen_side
+    rate = min(config.search_rate, config.wz_max) if initial else config.search_rate
+    wz = -rate * state.last_seen_side
 
     # **The component along the direction we are turning, signed — not `abs`.**
     #
@@ -2013,7 +2038,10 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
     # negative credit that a later real sweep has to pay off.
     measured = _measured_yaw_rate(odom)
     sweep_measured = measured is not None
-    if sweep_measured:
+    if initial and not sweep_measured:
+        # Only the preceding packet could have turned the base during this tick.
+        measured = state.commanded[2]
+    if measured is not None:
         direction = 1.0 if wz >= 0 else -1.0
         state.searched_rad = max(0.0, state.searched_rad
                                  + measured * direction * dt)
@@ -2055,7 +2083,7 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
         return Decision(None, FAILED, state.failed_reason)
 
     return Decision(_twist(0.0, 0.0, wz), SEARCHING,
-                    f"target lost; turning towards the side it was last seen")
+                    "首次搜索：原地转向寻找目标" if initial else "target lost; turning towards the side it was last seen")
 
 
 def _stuck(odom, state: State, commanded_vx: float, dt: float,
