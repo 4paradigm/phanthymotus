@@ -543,6 +543,13 @@ def test_locked_gap_reopens_only_with_measured_room_at_the_same_face(side):
 
 
 @pytest.mark.parametrize("side", [-1, 1])
+def test_moving_approach_does_not_countersteer_before_crossing_target(side):
+    vx, yaw = command_at_box([[4., 0.]], side * .14, reactive.Avoidance(),
+                             measured=(.20, 0., side * .65), yaw_floor=.30)
+    assert vx > 0. and yaw == 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
 def test_small_geometric_error_does_not_reverse_a_rotating_stopped_chassis(side):
     state = reactive.Avoidance(side=side, axis=-side * .01, edge=(-.55, -side * .75),
                                edge_offset=.32, obstacle_depth=.50, target_heading=.2,
@@ -569,6 +576,16 @@ def test_detour_aligns_between_box_and_observed_outer_obstacle(side):
     vx, yaw = command_at_box(outer, 0., state, yaw_floor=.50, standstill_floor=.50)
     assert vx == 0. and yaw * side < 0.
     assert state.side == side
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_known_front_face_keeps_its_pass_side_when_rotating_across_center(side):
+    state = reactive.Avoidance(side=-side, axis=side * .48, edge=(-.20, side * .97),
+                               target_heading=.08, edge_offset=.32, obstacle_depth=.80,
+                               front_face=(.47, side * .01), front_pass_side=side,
+                               near_front=(.47, side * .01))
+    vx, yaw = command_at_box([[1.10, 0.]], 0., state, yaw_floor=.30, standstill_floor=.30)
+    assert vx == 0. and yaw * side > 0.
 
 
 @pytest.mark.parametrize("side", [-1, 1])
@@ -1037,6 +1054,20 @@ def test_spent_target_travel_looks_from_clear_side_without_cutting_across_box(fl
         assert d.status != policy.SEARCHING
 
 
+@pytest.mark.parametrize("side", [-1, 1])
+def test_turning_towards_lost_target_preserves_progress_along_flank(side):
+    rear = .46
+    state = reactive.Avoidance(side=side, edge=(-.55, -side * .50),
+                               axis=0., target_heading=-side * .6, obstacle_depth=1.)
+    person = np.array([.40, -side * .42])
+    assert reactive.can_look_from_flank(state, person, rear, .20, .02)
+    yaw = -side * .55
+    reactive.advance_detour(state, (0., 0., yaw), 1., rear)
+    c, s = math.cos(yaw), math.sin(yaw)
+    person = (c * person[0] + s * person[1], c * person[1] - s * person[0])
+    assert reactive.can_look_from_flank(state, person, rear, .20, .02)
+
+
 def test_exit_keeps_close_wall_ahead_out_of_jamb_exemption():
     state = reactive.Avoidance(opening=(-.03, .50, .80), opening_yaw=-.02)
     vx, _ = command_at_box([[.12, 0.], [1.8, -.9]], -.35, state)
@@ -1111,3 +1142,27 @@ def test_initial_search_honours_sweep_and_timeout(feedback):
         assert state.searched_rad >= cfg.search_sweep_rad
     else:
         assert state.searched_rad == 0.
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize(("range_m", "flank_gap"), [(.55, .46), (3., .46), (3., .15)])
+def test_lost_target_beyond_spent_and_crossed_flank_searches_in_place(side, range_m, flank_gap):
+    from plugins.navi import policy
+
+    cfg = policy.Config(reactive_experiment=True, reactive_rear_m=.46, half_width_m=.2,
+                        obstacle_stop_m=.60, reactive_intrinsics=(80, 62., 40.))
+    state = policy.State(target="person")
+    state.commanded = (.2, 0., 0.)
+    state.reactive = reactive.Avoidance(side=side, edge=(-2.8, side * flank_gap), axis=0.,
+                                       target_heading=-side * .50, last_target_yaw=-side * .50,
+                                       target_room=1.3, remaining=0., obstacle_depth=.44, edge_offset=.32)
+    state.tracker.last_measured_point = np.array([2., -side * 1.])
+    result = policy.step(detections={"objects": [], "timestamp": 1.},
+                         depth={"map": np.full((60, 80), range_m), "source_ms": 1000},
+                         odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=.1)
+    assert state.reactive.edge is not None
+    if range_m <= cfg.obstacle_stop_m or flank_gap == .15:
+        assert result.values == [0.] * 6
+    else:
+        assert result.status == policy.SEARCHING
+        assert result.values[0] == 0. and result.values[5] * side < 0.

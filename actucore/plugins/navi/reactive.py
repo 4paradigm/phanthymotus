@@ -75,13 +75,18 @@ def flank_distance_from_pivot(state, centre):
 
 
 def can_look_from_flank(state, person, rear, half_width, padding):
-    if state.edge is None or person is None or state.edge[0] >= -rear:
+    if state.edge is None or person is None:
+        return False
+    # An in-place look changes the body-frame x of an old corner. Measure
+    # progress along the stationary flank from the pivot instead.
+    c, s = math.cos(state.axis), math.sin(state.axis)
+    if c * (state.edge[0] + rear / 2.) + s * state.edge[1] >= -rear / 2.:
         return False
     # Both distances are along the observed flank, relative to its leading
     # edge. A person beyond its far end still needs the normal bypass.
     dx = person[0] - rear / 2. - state.edge[0]
     dy = person[1] - state.edge[1]
-    along = math.cos(state.axis) * dx + math.sin(state.axis) * dy
+    along = c * dx + s * dy
     return (along <= state.obstacle_depth and flank_distance_from_pivot(state, rear / 2.)
             > math.hypot(rear / 2., half_width) + padding)
 
@@ -238,10 +243,14 @@ def foreground_heading(state, f, r, heading, lane_heading, across, *, obstacle_r
     """Steer past the observed face between the chassis and the locked flank."""
     nearest = obstacle_range
     contact = state.near_front
-    if contact is not None and abs(contact[1]) > margin:
+    prior = state.front_face
+    # A tracked face crosses the centre line as the chassis turns past it.
+    # Keep its chosen side while the near return still identifies that face.
+    same_contact = contact is not None and prior is not None and math.dist(contact, prior) <= .15
+    use_contact = contact is not None and (abs(contact[1]) > margin or same_contact)
+    if use_contact:
         nearest = min(nearest, contact[0])
 
-    prior = state.front_face
     retained = False
     if prior is not None and 0. < prior[0] < stop_line + lookahead and abs(prior[1]) <= state.edge_offset:
         # A face can leave the measured strip as the body rotates or backs
@@ -256,11 +265,11 @@ def foreground_heading(state, f, r, heading, lane_heading, across, *, obstacle_r
 
     face = (f >= -rear) & (f <= nearest + .10) & (abs(r) <= width)
     left = -r[face]
-    if contact is not None and abs(contact[1]) > margin and contact[0] <= nearest + .10:
+    if use_contact and contact[0] <= nearest + .10:
         left = np.append(left, contact[1])
     if retained and prior[0] <= nearest + .10:
         left = np.append(left, prior[1])
-    if not np.any(abs(left) > margin):
+    if not np.any(abs(left) > margin) and not (same_contact and contact[0] <= nearest + .10):
         return heading
 
     middle = float(np.median(left))
@@ -467,7 +476,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             # Damping can brake a turn. It cannot by itself justify starting
             # a chassis-sized correction in the opposite direction.
             correction = angle
-        if state.edge is not None and correction * angle <= 0.:
+        if correction * angle <= 0.:
             return forward, 0.
 
         def yaw_at(floor, error):

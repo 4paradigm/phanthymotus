@@ -479,6 +479,7 @@ class Decision:
     bearing: float | None = None
     k_fwd_effective: float | None = None
     k_yaw_effective: float | None = None
+    observed_front_hold: bool = False
 
     @property
     def publishes(self) -> bool:
@@ -922,12 +923,15 @@ def decide_command(*, detections, depth, odom, config: Config, state: State,
         moving = deadband_for(limits, translating=True)
         if moving:
             forward_floor = max(forward_floor, moving[0] or 0.)
-    holding = state.recovery_stop_ms is not None
+    prior_stop_ms = state.recovery_stop_ms
     decision = _decide(detections, depth, odom, config, state, dt, forward_floor)
-    if holding and state.recovery_stop_ms is not None and decision.status not in (ARRIVED, FAILED, IDLE):
+    if (prior_stop_ms is not None and state.recovery_stop_ms is not None
+            and decision.status not in (ARRIVED, FAILED, IDLE)):
         # The publisher retries the first brake until it succeeds. Missing
         # depth or a missing mount cannot release it or renew a zero packet.
-        decision = Decision(None, AVOIDING, "反应式避障：等待新的正前净空")
+        frame_ms = depth.get("paired_source_ms", depth.get("source_ms")) if depth else None
+        confirmed = frame_ms == state.recovery_stop_ms and state.recovery_stop_ms > prior_stop_ms
+        decision = Decision(None, AVOIDING, "反应式避障：等待新的正前净空", observed_front_hold=confirmed)
     if decision.status != SEARCHING:
         state.tracker.search_hint = None
     if limits and decision.publishes:
@@ -1176,9 +1180,16 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                               or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
     # At the last person's range, do not spend the remaining flank length as
     # target travel. A stationary look keeps the side lock for the next step.
-    look_from_flank = (not use_body and not live and detouring and avoid.target_room <= 0.
-                       and reactive.can_look_from_flank(avoid, state.tracker.last_measured_point, rear,
-                                                        config.half_width_m, .10 * config.half_width_m))
+    flank_gap = None
+    look_from_flank = False
+    if not use_body and detouring and not live and avoid.edge is not None:
+        flank_gap = reactive.flank_distance_from_pivot(avoid, rear / 2.)
+        # No bypass travel remains when the predicted flank is already on the
+        # opposite side. Recheck the person from here without dropping the lock.
+        look_from_flank = ((avoid.remaining <= 0. and flank_gap < 0.)
+                           or (avoid.target_room <= 0. and reactive.can_look_from_flank(
+                               avoid, state.tracker.last_measured_point, rear, config.half_width_m,
+                               .10 * config.half_width_m)))
     if look_from_flank or scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
         angle = state.reactive.last_target_yaw
         yaw_limit = min(config.search_rate, config.wz_max)
@@ -1199,12 +1210,15 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
         turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
                                             half_width=config.half_width_m, padding=.10 * config.half_width_m)
+        if look_from_flank:
+            pivot_radius = math.hypot(rear / 2., config.half_width_m) + .10 * config.half_width_m
+            turn_clear = turn_clear and abs(flank_gap) > pivot_radius
         if initial or turn_clear or any(state.commanded):
             brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
             if brake is not None:
                 return brake
         if not turn_clear:
-            return Decision(stop if initial and any(state.commanded) else None,
+            return Decision(stop if (initial or look_from_flank) and any(state.commanded) else None,
                             BLIND, "反应式避障：等待目标，原地转向净空不足")
         if initial:
             return _search(config, state, dt, odom, initial=True)
@@ -1605,15 +1619,17 @@ def _account_idle(decision: Decision, state: State, config: Config,
     refused downstream, or simply deciding nothing, without this function having
     to enumerate them.
 
-    Turning counts as motion; an all-zero twist does not. Arriving is exempt —
-    it is a success that happens to command zero.
+    A stopped recovery action stays active while new source-stamped depth
+    confirms its front obstruction. Arrival is a successful terminal stop.
     """
     if decision.status in (ARRIVED, FAILED, IDLE):
         return decision
 
     moving = decision.values is not None and any(abs(v) > 1e-6
                                                  for v in decision.values)
-    if moving:
+    # A newly measured obstruction calls for the same stationary action.
+    # Repeated/stale depth and failed publications still consume the idle timeout.
+    if moving or decision.observed_front_hold:
         state.idle_for_s = 0.0
         return decision
 

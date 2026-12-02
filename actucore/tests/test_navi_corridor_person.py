@@ -123,3 +123,37 @@ def test_walking_person_can_leave_the_old_range_if_the_same_box_stayed_in_view(i
     else:
         assert state.tracker.track and state.tracker.track.observed
         assert result.values[0] > 0.
+
+
+@pytest.mark.parametrize("other_offset", [.72, .04])
+@pytest.mark.parametrize("fresh_ranges", [True, False])
+def test_visible_original_walks_past_another_person(other_offset, fresh_ranges):
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5))
+    state = policy.State(target="person")
+    stamp = 0
+
+    def step(distance, depth_range, *, other=False, source=None):
+        nonlocal stamp
+        stamp += 200
+        original = person("lime")
+        width = .24 / distance
+        original["bbox_norm"][0:3:2] = [.5 - width / 2., .5 + width / 2.]
+        people = [original, person("lime", other_offset)] if other else [original]
+        policy.step(detections={"objects": people, "timestamp": stamp / 1000.},
+                    depth={"map": np.full((60, 80), depth_range), "source_ms": source or stamp},
+                    odom={"wz": 0.}, config=cfg, state=state, dt=.2)
+        return original
+
+    for _ in range(cfg.confirm_hits + 2):
+        step(2., 2.)
+    for i in range(17):
+        step(2. + i * .1, 8., other=True)
+    assert state.tracker.track is None
+    first_depth = stamp + 200
+    for _ in range(cfg.confirm_hits + 1):
+        original = step(3.7, 3.7, other=True, source=None if fresh_ranges else first_depth)
+    if other_offset == .72 and fresh_ranges:
+        assert state.tracker.track and state.tracker.track.observed
+        assert state.tracker.matched_object is original
+    else:
+        assert state.tracker.track is None or not state.tracker.track.observed
