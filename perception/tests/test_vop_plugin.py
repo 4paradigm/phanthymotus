@@ -1073,3 +1073,171 @@ def test_on_demand_start_has_no_overlay_publisher():
 
     info = plugin.dispatch("vop", {"action": "info"})
     assert info["topic_out"] == [{"topic": vop_plugin.DEFAULT_OUTPUT_TOPIC, "format": "data/json"}]
+
+
+def test_start_reservation_blocks_concurrent_model_switch_until_node_registered(monkeypatch):
+    """A model switch arriving after start() passes the initial check must not
+    snapshot `_nodes` early and leave an old-engine node alive under the new model."""
+    old_model = _FakeModel()
+    plugin, executor = _plugin(model=old_model)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_start_node = plugin._start_node
+
+    def gated_start_node(node_key, input_topic, *args, **kwargs):
+        entered.set()
+        assert release.wait(3.0)
+        return orig_start_node(node_key, input_topic, *args, **kwargs)
+
+    monkeypatch.setattr(plugin, "_start_node", gated_start_node)
+    start_reply = {}
+
+    def run_start():
+        start_reply["result"] = plugin.dispatch(
+            "vop", {"action": "start", "input_topic": "/cam/race"}
+        )
+
+    t = threading.Thread(target=run_start)
+    t.start()
+    try:
+        assert entered.wait(2.0)
+        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+        assert switch_reply["status"] == "error"
+        assert plugin._model_name == "yoloe-26s-seg"
+        assert plugin._model is old_model
+    finally:
+        release.set()
+        t.join(timeout=3.0)
+
+    assert start_reply["result"]["state"] == "running"
+    assert "/cam/race" in plugin._nodes
+    assert plugin._nodes["/cam/race"]._model is old_model
+    assert plugin._pending_starts == 0
+
+
+def test_start_node_aborts_if_model_switching_or_generation_changed():
+    """_start_node() must refuse registration if a switch is in progress or its
+    model generation has already advanced."""
+    plugin, executor = _plugin(model=_FakeModel())
+    old_gen = plugin._model_gen
+
+    # Switching in progress -> registration refused.
+    plugin._model_switching = True
+    assert plugin._start_node("/cam/sw", "/cam/sw", expected_gen=old_gen) is False
+    assert plugin._nodes == {}
+    assert executor.nodes == []
+    plugin._model_switching = False
+
+    # Model switched after start checked -> stale generation refused even if a
+    # new model has already been loaded.
+    plugin._model_gen = old_gen + 1
+    assert plugin._start_node("/cam/stale", "/cam/stale", expected_gen=old_gen) is False
+    assert plugin._nodes == {}
+    assert executor.nodes == []
+
+
+def test_bg_start_keeps_loading_guard_until_node_registered(monkeypatch):
+    """Cold start must keep `_model_loading` set across `_ensure_model` -> `_start_node`
+    so a concurrent model switch cannot drop the engine right before node creation."""
+    from plugins import vision_runtime
+
+    plugin, executor = _plugin(model=None)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_start_node = plugin._start_node
+
+    class _FakeSession(_FakeModel):
+        input_size = 640
+
+        def __init__(self, _path):
+            super().__init__()
+
+        def class_names(self):
+            return ["person"]
+
+    def gated_start_node(node_key, input_topic, *args, **kwargs):
+        entered.set()
+        assert release.wait(3.0)
+        return orig_start_node(node_key, input_topic, *args, **kwargs)
+
+    monkeypatch.setattr(plugin, "_resolve_engine", lambda: ("/fake/model.engine", ["person"]))
+    monkeypatch.setattr(vision_runtime, "VisionEngineSession", _FakeSession)
+    monkeypatch.setattr(plugin, "_start_node", gated_start_node)
+
+    reply = plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/cold"})
+    assert reply["state"] == "loading"
+    try:
+        assert entered.wait(2.0)
+        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+        assert switch_reply["status"] == "error"
+        assert plugin._model_name == "yoloe-26s-seg"
+    finally:
+        release.set()
+
+    assert _wait_until(lambda: not plugin._model_loading and "/cam/cold" in plugin._nodes)
+    assert len(executor.nodes) == 1
+    assert plugin._nodes["/cam/cold"]._model is plugin._model
+
+
+def test_overlay_publish_failure_logs_are_throttled_and_reset_on_recovery(caplog):
+    """Per-frame overlay publish errors log on 1st failure, error change, and every
+    100th failure, then reset cleanly once publishing succeeds again."""
+    plugin, executor = _plugin(
+        model=_FakeModel(rows=[[20.0, 20.0, 80.0, 80.0, 0.9, 0]])
+    )
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    node = executor.nodes[0]
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+    assert overlay_pub is not None
+
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    boxes = np.array([[20.0, 20.0, 80.0, 80.0]], dtype=np.float32)
+    scores = np.array([0.9], dtype=np.float32)
+    classes = np.array([0], dtype=np.int32)
+
+    orig_publish = overlay_pub.publish
+    failure_msg = ["disk full"]
+
+    def failing_publish(_msg):
+        raise RuntimeError(failure_msg[0])
+
+    overlay_pub.publish = failing_publish
+    with caplog.at_level("INFO", logger=vop_plugin.log.name):
+        caplog.clear()
+        for _ in range(105):
+            node._publish_overlay_frame(frame, boxes, scores, classes)
+        warnings = [
+            r for r in caplog.records
+            if r.levelname == "WARNING" and "overlay publish failed" in r.message
+        ]
+        assert len(warnings) == 2
+        assert "count=1" in warnings[0].message
+        assert "count=100" in warnings[1].message
+
+        # Changing the error message surfaces immediately.
+        failure_msg[0] = "broken pipe"
+        node._publish_overlay_frame(frame, boxes, scores, classes)
+        warnings = [
+            r for r in caplog.records
+            if r.levelname == "WARNING" and "overlay publish failed" in r.message
+        ]
+        assert len(warnings) == 3
+        assert "broken pipe" in warnings[2].message
+
+        # A successful publish resets failure tracking and logs recovery once.
+        overlay_pub.publish = orig_publish
+        node._publish_overlay_frame(frame, boxes, scores, classes)
+        assert node._overlay_fail_count == 0
+        assert len(overlay_pub.messages) == 1
+        infos = [r for r in caplog.records if "overlay publish recovered" in r.message]
+        assert len(infos) == 1
+
+        # Next failure after recovery logs immediately as count=1 again.
+        overlay_pub.publish = failing_publish
+        node._publish_overlay_frame(frame, boxes, scores, classes)
+        warnings = [
+            r for r in caplog.records
+            if r.levelname == "WARNING" and "overlay publish failed" in r.message
+        ]
+        assert len(warnings) == 4
+        assert "count=1" in warnings[3].message

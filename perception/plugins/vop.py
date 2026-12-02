@@ -483,6 +483,8 @@ class _VOPNode(Node):
         self._last_inference_time = 0.0
         self._detect_count = 0
         self._running = False
+        self._overlay_fail_count = 0
+        self._overlay_last_error: Optional[str] = None
         # Serializes start/stop on this node. The plugin calls both from HTTP
         # handler threads, and the canvas routinely does config→start→stop→start
         # within seconds; without this two starts can both pass the running
@@ -546,6 +548,8 @@ class _VOPNode(Node):
                 self._worker.join(timeout=3.0)
             self._worker = None
             self._running = False
+            self._overlay_fail_count = 0
+            self._overlay_last_error = None
             log.info(f"[vop] stopped: {self._input_topic or '(no topic)'}")
             return self._status()
 
@@ -694,8 +698,24 @@ class _VOPNode(Node):
             message.format = "jpeg"
             message.data = encoded.tobytes()
             self._pub_overlay.publish(message)
+            if self._overlay_fail_count > 0:
+                log.info(
+                    f"[vop] overlay publish recovered after "
+                    f"{self._overlay_fail_count} failure(s)"
+                )
+                self._overlay_fail_count = 0
+                self._overlay_last_error = None
         except Exception as error:  # noqa: BLE001 — never fail the main inference loop
-            log.warning(f"[vop] overlay publish failed: {error}")
+            self._overlay_fail_count += 1
+            err_text = str(error)
+            if (self._overlay_fail_count == 1
+                    or err_text != self._overlay_last_error
+                    or self._overlay_fail_count % 100 == 0):
+                log.warning(
+                    f"[vop] overlay publish failed "
+                    f"(count={self._overlay_fail_count}): {err_text}"
+                )
+            self._overlay_last_error = err_text
 
 
 # ── Plugin class ──────────────────────────────────────────────────────────────
@@ -719,6 +739,8 @@ class VideoObjectPerceptionPlugin:
         self._model = None  # lazy load
         self._model_loading = False
         self._model_switching = False
+        self._model_gen = 0
+        self._pending_starts = 0
         self._model_load_error = None
         # The downloader's progress line while the engine bundle is being
         # fetched; None once it is in. Read by the "loading" replies below, so a
@@ -727,8 +749,11 @@ class VideoObjectPerceptionPlugin:
         # `_model_lock` serializes single-flight engine loading;
         # `_model_state_lock` guards only fast in-memory state transitions
         # (`_model`, `_model_name`, `_model_loading`, `_model_switching`,
-        # `_model_load_error`, `_model_load_status`, `_vocabulary`) and is never
-        # held across downloads, engine init, or `_retire_node()`.
+        # `_model_gen`, `_pending_starts`, `_model_load_error`,
+        # `_model_load_status`, `_vocabulary`) and is never held across
+        # downloads, engine init, `node.start()`, or `_retire_node()`.
+        # When nested with `_nodes_lock`, lock order is strictly
+        # `_nodes_lock` -> `_model_state_lock`.
         self._model_lock = threading.Lock()
         self._model_state_lock = threading.Lock()
         self._nodes: dict[str, _VOPNode] = {}
@@ -817,14 +842,16 @@ class VideoObjectPerceptionPlugin:
                                    f"available: {', '.join(VOP_MODELS)}"}
             if name == self._model_name:
                 return {"model": name}
-            if self._model_loading or self._model_switching:
+            if self._model_loading or self._model_switching or self._pending_starts > 0:
                 return {"status": "error", "model": self._model_name,
                         "message": f"model {self._model_name!r} is still loading; "
                                    "retry the switch once it has finished"}
-            # Claim the switch before retiring any node so no concurrent load or
-            # start can sneak in mid-teardown and turn a refused switch into a
-            # destructive side effect.
+            # Claim the switch and advance `_model_gen` before retiring any node
+            # so no concurrent load or start can sneak in mid-teardown and turn
+            # a refused switch into a destructive side effect or leave an
+            # old-engine node alive under the new model name.
             self._model_switching = True
+            self._model_gen += 1
         try:
             with self._nodes_lock:
                 keys = list(self._nodes)
@@ -872,9 +899,6 @@ class VideoObjectPerceptionPlugin:
         with self._model_lock:
             with self._model_state_lock:
                 if self._model is not None:
-                    if _from_bg_start:
-                        self._model_loading = False
-                        self._model_load_status = None
                     return
                 if self._model_switching:
                     raise RuntimeError(
@@ -937,9 +961,10 @@ class VideoObjectPerceptionPlugin:
                          f"input={session.input_size}, "
                          f"{len(resolved_vocab)} classes")
             finally:
-                with self._model_state_lock:
-                    self._model_loading = False
-                    self._model_load_status = None
+                if not _from_bg_start:
+                    with self._model_state_lock:
+                        self._model_loading = False
+                        self._model_load_status = None
 
     def _resolve_engine(self) -> tuple[str, list[str]]:
         """Return (engine path, frozen vocabulary) for the configured model.
@@ -1102,17 +1127,27 @@ class VideoObjectPerceptionPlugin:
             return self._vocabulary[cls_id]
         return str(cls_id)
 
-    def _start_node(self, node_key: str, input_topic: str):
+    def _start_node(self, node_key: str, input_topic: str,
+                    *, expected_gen: Optional[int] = None) -> bool:
         """Create and start a VOPNode for the given topic.
 
         Registers the node before starting it so a concurrent stop can always
         find and cancel it; the lock covers only the registration, never the
         start itself, so a stop is not queued behind a start it is trying to
         abort (perception/README.md § "Plugin Concurrency").
+        Lock order is strictly `_nodes_lock` -> `_model_state_lock`.
         """
         with self._nodes_lock:
             if node_key in self._nodes:
-                return
+                return True
+            with self._model_state_lock:
+                if (self._model_switching
+                        or self._model is None
+                        or (expected_gen is not None
+                            and self._model_gen != expected_gen)):
+                    return False
+                model = self._model
+                vocab = list(self._vocabulary)
             icfg = self._instance_configs.get(node_key, {})
             confidence = float(icfg.get("confidence", self._confidence))
             fps = int(icfg.get("fps", self._fps))
@@ -1122,14 +1157,15 @@ class VideoObjectPerceptionPlugin:
             publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             input_for_node = input_topic or None
-            node = _VOPNode(input_for_node, self._model, confidence, fps,
-                            node_suffix=suffix, vocabulary=self._vocabulary,
+            node = _VOPNode(input_for_node, model, confidence, fps,
+                            node_suffix=suffix, vocabulary=vocab,
                             publish_bbox=publish_bbox, publish_color=publish_color,
                             publish_overlay=publish_overlay)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()
         log.info(f"[vop] node started (background): {input_topic}")
+        return True
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
         """`{"camera_info": [...]}` for an `info()` answered while loading.
@@ -1358,10 +1394,12 @@ class VideoObjectPerceptionPlugin:
                 running = self._nodes.get(node_key)
             if running is None:
                 start_bg = False
+                start_gen = 0
                 with self._model_state_lock:
                     if self._model_switching:
                         return {"state": "loading",
                                 "message": "Model switch in progress, please wait..."}
+                    start_gen = self._model_gen
                     if self._model is None:
                         if self._model_loading:
                             return {"state": "loading",
@@ -1376,22 +1414,41 @@ class VideoObjectPerceptionPlugin:
                         self._model_load_error = None
                         self._model_load_status = None
                         start_bg = True
+                    else:
+                        # Reserve the warm start across `_start_node()` so a
+                        # concurrent `_switch_model()` cannot snapshot `_nodes`
+                        # before this node registers and leave an old-engine
+                        # node alive after the switch.
+                        self._pending_starts += 1
                 if start_bg:
                     def _bg_start():
                         try:
                             self._ensure_model(_from_bg_start=True)
-                            self._start_node(node_key, input_topic)
+                            self._start_node(node_key, input_topic, expected_gen=start_gen)
                         except Exception as e:
+                            with self._model_state_lock:
+                                self._model_load_error = str(e)
+                            log.error(f"[vop] model load failed: {e}", exc_info=True)
+                        finally:
                             with self._model_state_lock:
                                 self._model_loading = False
                                 self._model_load_status = None
-                                self._model_load_error = str(e)
-                            log.error(f"[vop] model load failed: {e}", exc_info=True)
                     threading.Thread(target=_bg_start, daemon=True, name="vop_model_load").start()
                     return {"state": "loading", "input": input_topic or "",
                             "output": output_topic_for(input_topic),
                             "message": "Model loading in background, will start automatically"}
-                self._start_node(node_key, input_topic)
+                try:
+                    started = self._start_node(node_key, input_topic, expected_gen=start_gen)
+                finally:
+                    with self._model_state_lock:
+                        self._pending_starts -= 1
+                if not started:
+                    with self._model_state_lock:
+                        switching = self._model_switching
+                    if switching:
+                        return {"state": "loading",
+                                "message": "Model switch in progress, please wait..."}
+                    return {"state": "idle", "input": input_topic}
                 with self._nodes_lock:
                     running = self._nodes.get(node_key)
                 if running is None:
