@@ -856,6 +856,24 @@ def test_roles_come_from_the_message_type_not_the_topic_name():
     assert list(binding["images"].values()) == ["/cam"]
 
 
+@pytest.mark.parametrize("mode,count,accepted", [
+    ("sync_chunk", 2, False), ("sync_chunk", 1, True), ("continuous", 2, True),
+])
+def test_only_sync_multiple_cameras_require_the_model_to_name_each_view(mode, count, accepted):
+    _stub_ros_messages()
+    camera_map = {f"/{view}": dict(camera_id=view, role=view, cam_key=f"{view}_rgb")
+                  for view in ("top", "wrist")[:count]}
+    card = make_card(execution_mode=mode, camera_map=camera_map)
+    node = _Graph({topic: ["sensor_msgs/msg/CompressedImage"] for topic in camera_map})
+    binding, problem = card._bind_inputs(node, list(camera_map), _caps(n_cameras=count))
+    if accepted:
+        assert problem == ""
+        assert set(binding["images"]) == {v["cam_key"] for v in camera_map.values()}
+    else:
+        assert binding is None and "requires explicit model camera_keys" in problem
+        assert node.subscribed == []
+
+
 def test_observations_are_subscribed_best_effort():
     """**这条是一次真机失败换来的。**
 
@@ -1926,7 +1944,8 @@ def test_sync_rejects_each_channel_on_either_completion_boundary(modality, bound
 
     ready(10000, 10.)
     assert gate.can_infer(obs(10000, 10000, 10., 10.), 10000, 10.)
-    assert gate.begin("s", 1, 1, obs(10000, 10000, 10., 10.), 10000, 10., 1)
+    assert gate.begin("s", 1, 1, obs(10000, 10000, 10., 10.), 10000, 10., 1,
+                      measured=(q, 10000, 10.))
     gate.sent(0, 10000, 10.)
     assert gate.feedback(dict(schema="motus.sync_chunk/1", kind="terminal", status="completed",
                               source=VLAPlugin.SOURCE, session_id="s", generation=1, chunk_id=1,

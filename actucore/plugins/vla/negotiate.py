@@ -57,6 +57,9 @@ def sync_options(cfg, capabilities, descriptor):
                 not isinstance(g, dict) or (g.get("mode") or "joint_position") != "joint_position" or
                 g.get("advisory") for g in groups):
             raise ValueError(f"{key} must contain only executed joint_position axes")
+    model_groups, driver_groups = capabilities.get("control_groups", []), descriptor.get("groups", [])
+    if (len(model_groups) > 1 and not driver_groups) or (len(driver_groups) > 1 and not model_groups):
+        raise ValueError("sync_chunk requires action groups on both sides when either declares multiple groups")
 
     dof = _positive(descriptor.get("dof"), "dof")
     joints = descriptor.get("joint_names")

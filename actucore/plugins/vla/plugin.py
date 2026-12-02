@@ -888,6 +888,8 @@ class VLAPlugin:
             bound['named_cameras'] = any(v['id_source'] != 'legacy_single' for v in cameras.values())
         bound['images'] = {key: view['topic'] for key, view in cameras.items()}
         expected_keys = capabilities.get('camera_keys')
+        if self._cfg.get('execution_mode') == 'sync_chunk' and len(cameras) > 1 and expected_keys is None:
+            return None, 'sync_chunk with multiple cameras requires explicit model camera_keys'
         if bound.get('named_cameras') and expected_keys is not None and (
                 not isinstance(expected_keys, list) or not all(isinstance(k, str) for k in expected_keys)
                 or len(expected_keys) != len(cameras) or set(expected_keys) != set(cameras)):
@@ -1307,9 +1309,6 @@ class VLAPlugin:
             return
         gate = self._sync
         if gate is not None:
-            if not gate.can_start(obs, wall, mono):
-                self._last_error = "sync_chunk ready/authority/drift changed during inference"
-                return
             actions = actions[:gate.options["exec_steps"]]
         self._set_chunk(actions, obs, stamp, obs_expiry)
         self._last_error = ""
@@ -1354,8 +1353,11 @@ class VLAPlugin:
             return
         if gate is not None and gate.active is None:
             self._chunk_id += 1
+            # State ingestion and this tick both hold _lock.
+            measured = self._proprio, self._state_ms, self._state_mono
             if not gate.begin(self._session_id, self._generation, self._chunk_id, self._chunk_observation,
-                              wall, mono, len(self._chunk)):
+                              wall, mono, len(self._chunk), measured=measured):
+                self._last_error = "sync_chunk first step refused: state/joint, ready, authority or drift"
                 self._clear_chunk()
                 return
         from std_msgs.msg import String

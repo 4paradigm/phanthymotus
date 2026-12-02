@@ -844,6 +844,17 @@ async def _do_start_project_impl():
                 return {'topic': topic, 'format': fmt}, live_topic
         raise ValueError(f'{source}: 缺省来源端口需要明确的 topic 和 format')
 
+    def _port_index(raw_idx, *, typed: bool = False) -> int:
+        try:
+            if typed and not (type(raw_idx) is int or
+                              isinstance(raw_idx, str) and raw_idx.isascii() and raw_idx.isdecimal()):
+                raise ValueError
+            return int(raw_idx if typed else raw_idx or 0)
+        except (TypeError, ValueError, OverflowError):
+            if typed:
+                raise ValueError from None
+            return 0
+
     def _binding_of_connection(conn: dict, typed: bool) -> tuple[dict, str]:
         """Resolve the wire and return the live port topic separately as camera evidence.
 
@@ -865,14 +876,9 @@ async def _do_start_project_impl():
                 raise ValueError(f'{from_card_id}: 缺省来源端口找不到来源卡片')
             return _binding_without_index(conn, outputs, saved_outputs, _registry_outputs(from_card))
         try:
-            if typed and not (type(raw_idx) is int or
-                              isinstance(raw_idx, str) and raw_idx.isascii() and raw_idx.isdecimal()):
-                raise ValueError
-            port_idx = int(raw_idx if typed else raw_idx or 0)
-        except (TypeError, ValueError):
-            if typed:
-                raise ValueError(f'{from_card_id}: 无效来源端口') from None
-            port_idx = 0
+            port_idx = _port_index(raw_idx, typed=typed)
+        except ValueError:
+            raise ValueError(f'{from_card_id}: 无效来源端口') from None
         known_outputs = outputs or saved_outputs
         if typed and not known_outputs and from_card:
             known_outputs = _registry_outputs(from_card)
@@ -989,6 +995,22 @@ async def _do_start_project_impl():
                 out.setdefault(entry['topic'], entry)
         return out
 
+    def _exclusive_command_link(link: dict) -> bool:
+        # Edges are snapshots: a stale format cannot hide a second wire on
+        # either command port, or another consumer/producer of the DDS topic.
+        topic = _binding_of_connection(link, False)[0]['topic']
+        from_port = _port_index(link.get('fromPortIdx'))
+        to_port = _port_index(link.get('toPortIdx'))
+        return not any(
+            (other.get('fromCardId') == link.get('fromCardId')
+             and _port_index(other.get('fromPortIdx')) == from_port)
+            or (other.get('toCardId') == link.get('toCardId')
+                and (_port_index(other.get('toPortIdx')) == to_port
+                     or str(other.get('format') or '').startswith('control/')))
+            or (topic and _binding_of_connection(other, False)[0]['topic'] == topic)
+            for other in connections if other is not link
+        )
+
     async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
@@ -1059,7 +1081,7 @@ async def _do_start_project_impl():
                         f'{", ".join(sources)}。一路指令流无法同时满足两种动作空间，'
                         f'请分开连线')
         descriptor = descriptors[0]
-        if len(control_links) != 1 and 'sync_chunk' in descriptor:
+        if 'sync_chunk' in descriptor and (len(control_links) != 1 or not _exclusive_command_link(control_links[0])):
             # An unknown/offline edge still counts; one sink cannot attest another stopped.
             descriptor = {key: value for key, value in descriptor.items() if key != 'sync_chunk'}
         return descriptor, ''

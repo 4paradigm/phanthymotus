@@ -20,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from plugins.vla import negotiate
 from plugins.vla.plugin import Observation, VLAPlugin
 from plugins.vla.providers.vla_cloud import VLACloudProvider
 
@@ -41,6 +42,33 @@ DESC = dict(control_interface='motus.control/1', mode='joint_position', dof=1, j
             limits=dict(lower=[-1], upper=[1], max_delta_per_step=[0.5], max_velocity=[2]),
             rate=dict(max_hz=50, expected_hz=30, watchdog_ms=200, max_obs_age_ms=400),
             sync_chunk=dict(schema=SYNC, ready_topic=READY, receipt_topic=RECEIPT, **BUDGET))
+
+@pytest.mark.parametrize(('model_count', 'driver_count'), [(0, 2), (2, 0), (2, 2), (0, 1), (1, 0), (0, 0)])
+def test_sync_requires_both_sides_to_declare_multi_group_actions(model_count, driver_count):
+    joints = [f'fr3_joint{i}' for i in range(1, 8)] + ['fr3_gripper']
+    arm = dict(name='arm', mode='joint_position', offset=0, count=7)
+    gripper = dict(name='gripper', mode='joint_position', offset=7, count=1)
+    model_groups = [arm, gripper] if model_count == 2 else [dict(arm, count=8)] * model_count
+    driver_groups = [dict(arm, unit='rad', resource='arm'),
+                     dict(gripper, unit='normalized', resource='gripper')]
+    if driver_count < 2:
+        driver_groups = [dict(driver_groups[0], count=8)] * driver_count
+    budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
+                  max_exec_steps=20, chunk_deadline_ms=15000)
+    cfg = dict(execution_mode='sync_chunk', sync_chunk=dict(budget, exec_steps=10))
+    caps = dict(CAPS, action_dim=8, state_dim=8, state_names=joints, action_names=joints,
+                chunk_size=50, control_groups=model_groups)
+    desc = dict(DESC, dof=8, joint_names=joints, sync_chunk=dict(DESC['sync_chunk'], **budget))
+    if driver_count:
+        desc['groups'] = driver_groups
+
+    if max(model_count, driver_count) > 1 and min(model_count, driver_count) == 0:
+        with pytest.raises(ValueError, match='action groups on both sides'):
+            negotiate.sync_options(cfg, caps, desc)
+        assert negotiate.sync_options(dict(cfg, execution_mode='continuous'), caps, desc) is None
+    else:
+        assert negotiate.sync_options(cfg, caps, desc)['exec_steps'] == 10
+
 
 HARD_MS = 120
 DRIPS, DRIP_S = 30, 0.020  # a valid JSON body can finish only after at least 600 ms
