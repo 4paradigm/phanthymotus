@@ -27,8 +27,18 @@ def _mcp_server(actucore):
             thread.join()
 
 
-@pytest.mark.parametrize('extra_control', [None, 'missing-sink', 'second-source'])
-def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path, extra_control):
+@pytest.mark.parametrize(('save_order', 'case'), [
+    (('vla', 'servo'), 'confirmed'),
+    (('servo', 'vla'), 'confirmed'),
+    (('vla', 'servo'), 'registered-topic'),
+    (('vla', 'servo'), 'blank-topic'),
+    (('vla', 'servo'), 'no-confirmation'),
+    (('vla', 'servo'), 'shared-confirmation'),
+    (('vla', 'servo'), 'wrong-live-input'),
+    (('vla', 'servo'), 'missing-sink'),
+    (('vla', 'servo'), 'second-source'),
+])
+def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path, save_order, case):
     root = Path(__file__).resolve().parents[2]
     for path in ('agent-core/src', 'actucore', 'perception/utils'):
         monkeypatch.syspath_prepend(str(root / path))
@@ -76,7 +86,11 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
                 camera_keys=['top_rgb', 'wrist_rgb'])
     budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
                   max_exec_steps=20, chunk_deadline_ms=15000)
-    state, command, ready, receipt = ('/fr3/state', '/fr3/command', '/fr3/ready', '/fr3/receipt')
+    positive = case in {'confirmed', 'registered-topic', 'blank-topic'}
+    missing_instance_confirm = case in {'no-confirmation', 'shared-confirmation'}
+    initial_topic = '/fr3/registered'
+    command = {'registered-topic': initial_topic, 'blank-topic': '/actucore/vla/cmd'}.get(case, '/fr3/command')
+    state, ready, receipt = '/fr3/state', '/fr3/ready', '/fr3/receipt'
     descriptor = dict(control_interface='motus.control/1', mode='joint_position', dof=8,
                       joint_names=names, groups=groups, rate=dict(max_hz=14, watchdog_ms=500),
                       sync_chunk=dict(schema='motus.sync_chunk/1', ready_topic=ready,
@@ -87,9 +101,14 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
     shared = dict(provider='vla_cloud', endpoint='http://inference.invalid', cloud_model_name='fr3-fixture',
                   timeout_ms=5000, action_space='joint_position')
     instance = dict(execution_mode='sync_chunk', sync_chunk={**budget, 'exec_steps': 10},
-                    topic=command, rate_hz=14, camera_map=camera_map)
+                    rate_hz=14, camera_map=camera_map)
+    if case != 'registered-topic':
+        instance['topic'] = '' if case == 'blank-topic' else command
 
+    feedback = {topic: ['std_msgs/msg/String'] for topic in (state, ready, receipt)}
     provider_args, infer_timeouts, subscriptions, starts = [], [], [], []
+    servo_configs, servo_starts, lifecycle, publisher_topics = [], [], [], []
+    servo_input = None
 
     def make_provider(desc, cfg, **kwargs):
         provider_args.append((desc, dict(cfg)))
@@ -102,29 +121,59 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
     monkeypatch.setattr(vla, 'discover', discover)
     monkeypatch.setattr(vla, '_sensor_qos', object)
     graph = {topic: ['sensor_msgs/msg/CompressedImage'] for topic in views.values()}
-    graph.update({topic: ['std_msgs/msg/String'] for topic in (state, ready, receipt)})
+    monkeypatch.setattr(vla.VLAPlugin, 'GRAPH_DISCOVERY_S', 0)
 
     def open_publisher(card, mode):
+        publisher_topics.append(card._topic)
         card._node = SimpleNamespace(get_topic_names_and_types=lambda: list(graph.items()),
                                      create_subscription=lambda kind, topic, cb, qos: subscriptions.append(topic),
                                      destroy_node=lambda: None)
 
     monkeypatch.setattr(vla.VLAPlugin, '_open_publisher', open_publisher)
-    bundle = actucore.ActuCoreBundle({'plugins': {'vla': {'enabled': True}, 'vla_trainer': {'enabled': False}}})
+    bundle = actucore.ActuCoreBundle({'plugins': {
+        'vla': {'enabled': True, 'topic': initial_topic}, 'vla_trainer': {'enabled': False},
+    }})
     card, = bundle._plugins
     real_dispatch = bundle.dispatch
 
     def dispatch(tool, args):
+        nonlocal servo_input
+        action = args['action']
         if tool == 'vla':
-            if args['action'] == 'start':
+            if action == 'start':
                 starts.append(args)
+                lifecycle.append('vla-start')
             return real_dispatch(tool, args)
-        if args['action'] != 'info':
-            return {'state': 'idle' if args['action'] == 'stop' else 'running'}
         if tool == 'servo':
-            return {'control_interface': descriptor, 'state': 'idle'}
-        if tool == 'state':
-            return {'topic_out': [dict(topic=state, format='state/joint')]}
+            if action == 'config':
+                servo_configs.append(dict(args))
+                return {'state': 'idle'}
+            if action == 'start':
+                servo_starts.append(dict(args))
+                lifecycle.append('servo-start')
+                if not any(cfg.get('instance_id') == args['instance_id'] and cfg.get('confirm_motion') is True
+                           for cfg in servo_configs):
+                    return {'state': 'error', 'message': 'confirm_motion not configured for this instance'}
+                if args.get('input_topic') != command:
+                    return {'state': 'error', 'message': f'wrong input: {args.get("input_topic")}'}
+                servo_input = args['input_topic']
+                graph.update(feedback)
+                lifecycle.append('servo-live')
+                return {'state': 'running'}
+            if action == 'stop':
+                servo_input = None
+                for topic in feedback:
+                    graph.pop(topic, None)
+                return {'state': 'idle'}
+            info = {'control_interface': descriptor, 'state': 'idle'}
+            if servo_input:
+                live_input = '/fr3/wrong_live_route' if case == 'wrong-live-input' else servo_input
+                info.update(state='running', input=live_input,
+                            topic_in=[dict(topic=live_input, format='control/joint')],
+                            topic_out=[dict(topic=state, format='state/joint')])
+            return info
+        if action != 'info':
+            return {'state': 'idle' if action == 'stop' else 'running'}
         if tool == 'teleop':
             return {'topic_out': [dict(topic=command, format='control/joint')]}
         topic = views[tool]
@@ -137,21 +186,30 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
     app.include_router(canvas.router, prefix='/api')
     app.include_router(config_api.router, prefix='/api')
     cards = [dict(id=f'fr3-{tool}', mcpId='fixture', toolName=tool)
-             for tool in ('vla', 'servo', 'state', *views)]
+             for tool in (*save_order, *views)]
 
     def wire(src, dst, topic, fmt, idx='0'):
         return dict(id=f'{src}-{dst}', fromCardId=f'fr3-{src}', toCardId=f'fr3-{dst}',
                     fromPortIdx='0', toPortIdx=idx, format=fmt, fromTopic=topic)
 
     connections = [wire(key, 'vla', topic, 'image/jpeg') for key, topic in views.items()]
-    connections += [wire('state', 'vla', state, 'state/joint', '1'),
-                    wire('vla', 'servo', command, 'control/joint')]
-    if extra_control == 'missing-sink':
+    # The invalid-control cases keep resolvable edge snapshots so they cannot
+    # pass merely because the legacy cold-start fallback could not find a topic.
+    extra_control = case in {'missing-sink', 'second-source'}
+    connections += [wire('servo', 'vla', state if extra_control else '', 'state/joint', '1'),
+                    wire('vla', 'servo', command if extra_control else '/stale/canvas/command',
+                         'control/joint')]
+    if case == 'missing-sink':
         connections.append(wire('vla', 'missing', command, 'control/joint'))
-    elif extra_control == 'second-source':
+    elif case == 'second-source':
         cards.append(dict(id='fr3-teleop', mcpId='fixture', toolName='teleop'))
         connections.append(wire('teleop', 'servo', command, 'control/joint'))
     layout = dict(cards=cards, connections=connections, execConnections=[], transform={})
+
+    servo_tool = dict(name='servo', multiInstance=True,
+                      topic_out=[dict(format='state/joint')], topic_in=[dict(format='control/joint')],
+                      inputSchema={'properties': {'action': {'enum': ['info', 'config', 'start', 'stop']}}},
+                      configSchema={'properties': {'confirm_motion': {'type': 'boolean', 'scope': 'instance'}}})
 
     async def save_and_start():
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://core.test') as client:
@@ -165,21 +223,49 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
             path = base + '/tool-config/fixture/vla'
             assert (await client.put(path, json=shared)).json()['code'] == 200
             assert (await client.put(path + '/fr3-vla', json=instance)).json()['code'] == 200
-            assert (await client.get(base + '/tool-configs')).json()['data'] == {
-                'fixture:vla': shared, 'fixture:vla:fr3-vla': instance,
-            }
-            assert card._cfg.get('execution_mode') != 'sync_chunk'
+            expected = {'fixture:vla': shared, 'fixture:vla:fr3-vla': instance}
+            if case == 'shared-confirmation' or not missing_instance_confirm:
+                servo_cfg = {'confirm_motion': True}
+                suffix = '' if missing_instance_confirm else '/fr3-servo'
+                assert (await client.put(base + '/tool-config/fixture/servo' + suffix,
+                                         json=servo_cfg)).json()['code'] == 200
+                key = 'fixture:servo' if missing_instance_confirm else 'fixture:servo:fr3-servo'
+                expected[key] = servo_cfg
+            assert (await client.get(base + '/tool-configs')).json()['data'] == expected
+            assert card._cfg.get('execution_mode') != 'sync_chunk' and card._topic == initial_topic
+            assert not servo_configs and not graph.keys() & feedback.keys()
             response = await client.post('/api/config/start-project')
-            assert response.status_code == (500 if extra_control else 200), response.text
-            assert response.json()['ok'] is (not extra_control)
+            assert response.status_code == (200 if positive else 500), response.text
+            assert response.json()['ok'] is positive
 
     try:
         with _mcp_server(actucore) as url:
-            config.main['services'] = {'mcp': [dict(id='fixture', url=url, tools=bundle.get_all_tools())]}
+            config.main['services'] = {'mcp': [dict(id='fixture', url=url, tools=[*bundle.get_all_tools(), servo_tool])]}
             asyncio.run(save_and_start())
+        assert all('confirm_motion' not in args for args in servo_starts)
+        if not positive:
+            assert not config.main['core']['project_running']
+            assert not subscriptions and not infer_timeouts and not publisher_topics
+            assert card.dispatch('info', {})['published'] == 0
+            assert all('sync_chunk' not in args.get('control_interface', {}) for args in starts)
+            if missing_instance_confirm:
+                assert 'servo-live' not in lifecycle
+                assert all('confirm_motion' not in cfg for cfg in servo_configs)
+                assert not starts and not provider_args
+                if case == 'shared-confirmation':
+                    assert not servo_configs and not servo_starts
+            elif case == 'wrong-live-input':
+                assert lifecycle == ['servo-start', 'servo-live']
+                assert not starts and not provider_args
+            else:
+                invalid_start, = starts
+                assert invalid_start['control_interface'] == {k: v for k, v in descriptor.items() if k != 'sync_chunk'}
+            return
+        assert lifecycle == ['servo-start', 'servo-live', 'vla-start']
+        assert servo_configs == [dict(action='config', instance_id='fr3-servo', confirm_motion=True)]
+        assert servo_input == command
         start, = starts
-        runtime_descriptor = {k: v for k, v in descriptor.items() if not (extra_control and k == 'sync_chunk')}
-        assert start['control_interface'] == runtime_descriptor
+        assert start['control_interface'] == descriptor
         assert start['instance_id'] == 'fr3-vla'
         assert start['input_topics'] == [*views.values(), state]
         assert start['input_bindings'] == [
@@ -189,19 +275,16 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
         assert {topic: info['id'] for topic, info in start['camera_info'].items()} == {
             topic: item['camera_id'] for topic, item in camera_map.items()}
         received_desc, received_cfg = provider_args[0]
-        assert received_desc == runtime_descriptor
+        assert received_desc == descriptor
         assert {key: received_cfg[key] for key in shared | instance} == shared | instance
-        if extra_control:
-            assert subscriptions == infer_timeouts == []
-            assert not config.main['core']['project_running']
-        else:
-            assert infer_timeouts == [5000]
-            assert set(subscriptions) == {*views.values(), state, ready, receipt}
-            assert card._sync.options == dict(**budget, exec_steps=10, dof=8, chunk_size=50,
-                                              ready_topic=ready, receipt_topic=receipt, watchdog_ms=500)
-            info = card.dispatch('info', {})
-            assert info['state'] == 'running' and info['rate_hz'] == 14
-            assert info['published'] == 0
-            assert set(info['cameras']) == set(views)
+        assert infer_timeouts == [5000]
+        assert set(subscriptions) == {*views.values(), state, ready, receipt}
+        assert card._sync.options == dict(**budget, exec_steps=10, dof=8, chunk_size=50,
+                                          ready_topic=ready, receipt_topic=receipt, watchdog_ms=500)
+        info = card.dispatch('info', {})
+        assert info['state'] == 'running' and info['rate_hz'] == 14
+        assert info['topic'] == command and publisher_topics == [command]
+        assert info['published'] == 0
+        assert set(info['cameras']) == set(views)
     finally:
         card.dispatch('stop', {})

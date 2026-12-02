@@ -1,3 +1,4 @@
+import re
 import time
 from urllib.parse import urlparse
 from typing import List
@@ -7,7 +8,7 @@ from pydantic import BaseModel
 
 import config
 import aiohttp
-from tool_config import find_tool
+from tool_config import find_tool, plan_config_calls
 import openai as openai_lib
 
 router = fastapi.APIRouter(prefix='/config', tags=['config'])
@@ -120,7 +121,46 @@ async def get_project_running():
 
 # ── Start / Stop Project (统一入口) ─────────────────────────────────────────────
 
+def _vla_servo_feedback_links(cards, connections):
+    """Find direct feedback pairs whose ordering is fixed by dropping only the command dependency."""
+    tools = {c.get('id'): c.get('toolName') for c in cards if c.get('id')}
+    incoming, controls = {}, {}
+    for conn in connections or []:
+        src, dst = conn.get('fromCardId'), conn.get('toCardId')
+        incoming.setdefault(dst, []).append(conn)
+        if str(conn.get('format') or '').startswith('control/'):
+            controls.setdefault(src, []).append(conn)
+
+    pairs = []
+    for src, links in controls.items():
+        if tools.get(src) != 'vla' or len(links) != 1:
+            continue
+        command, = links
+        dst = command.get('toCardId')
+        if tools.get(dst) != 'servo' or len(incoming[dst]) != 1:
+            continue
+        feedback = [conn for conn in incoming.get(src, [])
+                    if conn.get('fromCardId') == dst and conn.get('format') == 'state/joint']
+        if len(feedback) == 1:
+            pairs.append((command, feedback[0]))
+
+    if pairs:
+        # Don't reorder a partial match trapped inside another dependency cycle.
+        omitted = {id(command) for command, _ in pairs}
+        ordered, _ = _order_cards(cards, [conn for conn in connections if id(conn) not in omitted])
+        ready = {card.get('id') for card in ordered}
+        pairs = [(cmd, feedback) for cmd, feedback in pairs
+                 if cmd['fromCardId'] in ready and cmd['toCardId'] in ready]
+    return pairs
+
+
 def order_cards_by_dependency(cards, connections):
+    """Start sources first, except the Servo providing a VLA's measured feedback."""
+    omitted = {id(cmd) for cmd, _ in _vla_servo_feedback_links(cards, connections)}
+    return _order_cards(cards, [conn for conn in (connections or []) if id(conn) not in omitted])
+
+
+def _order_cards(cards, connections):
     """Start order: no card before the cards that feed it.
 
     A card's input topic is only knowable once its source is running and has
@@ -581,7 +621,13 @@ async def _do_start_project_impl():
     if not cards:
         return
 
-    ordered, cyclic = order_cards_by_dependency(cards, connections)
+    feedback_pairs = _vla_servo_feedback_links(cards, connections)
+    to_servo = {cmd['toCardId']: (cmd, feedback) for cmd, feedback in feedback_pairs}
+    to_vla = {cmd['fromCardId']: (cmd, feedback) for cmd, feedback in feedback_pairs}
+    command_topics = {}
+    verified_servos = set()
+    omitted = {id(cmd) for cmd, _ in feedback_pairs}
+    ordered, cyclic = _order_cards(cards, [conn for conn in connections if id(conn) not in omitted])
     if cyclic:
         # No order satisfies a cycle. Starting them last at least gives every
         # acyclic card a resolved input; say which ones so a graph that quietly
@@ -661,12 +707,15 @@ async def _do_start_project_impl():
             return {}
 
     async def _start_and_resolve(card, wanted: list, *, input_bindings: list | None = None,
-                                 control_interface: dict = None, camera_info: dict = None):
+                                 control_interface: dict = None, camera_info: dict = None,
+                                 verify_route=None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
         card_id = card.get('id', '')
         if not mcp_id or not tool_name:
+            if verify_route is not None:
+                errors.append(f'{tool_name} ({card_id})')
             return
 
         await push_event({'type': 'project_start_item', 'payload': {
@@ -718,6 +767,8 @@ async def _do_start_project_impl():
                     # behaviour change riding along with this fix.
                     await _try_resolve(mcp_id, tool_name, card_id, info_args)
                 elif tool_state == 'loading':
+                    if verify_route is not None:
+                        verify_route(await _try_resolve(mcp_id, tool_name, card_id, info_args))
                     # The tool accepted the start but is not usable yet — it is
                     # fetching or building a model (perception TTS/OCR do this;
                     # a cold VITS2 release is a 60 MB download plus a TensorRT
@@ -734,16 +785,17 @@ async def _do_start_project_impl():
                     _asyncio.create_task(
                         _settle_loading_item(mcp_id, tool_name, card_id, info_args)
                     )
-                    # Resolve topic_out for the downstream cards and register it
-                    # on the bus. Non-fatal: a card that cannot answer info()
-                    # still runs.
-                    await _try_resolve(mcp_id, tool_name, card_id, info_args)
+                    if verify_route is None:
+                        # Register output for downstream cards; info may not answer yet.
+                        await _try_resolve(mcp_id, tool_name, card_id, info_args)
                 else:
                     # info() has to run *before* the verdict, not after it: it is
                     # what reveals which of the inputs the tool actually bound,
                     # and a card that dropped one must not have been announced
                     # ready first.
                     info = await _try_resolve(mcp_id, tool_name, card_id, info_args)
+                    if verify_route is not None:
+                        verify_route(info)
                     clash = _topic_clash(card_id, info)
                     dropped = _dropped_inputs(info, wanted)
                     if clash:
@@ -864,6 +916,8 @@ async def _do_start_project_impl():
         reported topic_out without a topic on the wanted port consumed its turn
         and blocked both fallbacks.
         """
+        if id(conn) in command_topics:
+            return {'topic': command_topics[id(conn)], 'format': conn['format']}, ''
         from_card_id = conn.get('fromCardId', '')
         from_card = next((c for c in cards if c.get('id') == from_card_id), None)
         # Live info() answer from the source, which the start order guarantees
@@ -1011,6 +1065,52 @@ async def _do_start_project_impl():
             for other in connections if other is not link
         )
 
+    def _feedback_command_topic(command: dict) -> str:
+        source = next(c for c in cards if c.get('id') == command['fromCardId'])
+        mcp_id, card_id = source.get('mcpId', ''), source['id']
+        tool = find_tool(mcp_id, 'vla')
+        rows = f'tool_config:{mcp_id}:vla'
+        shared = config.main.get(rows) or {}
+        instance = config.main.get(f'{rows}:{card_id}') or {}
+        if not isinstance(shared, dict) or not isinstance(instance, dict):
+            raise ValueError('VLA 指令配置不是对象')
+        effective = {}
+        for body, _ in plan_config_calls(tool, shared, instance, card_id):
+            effective.update(body)
+        props = (tool.get('configSchema') or {}).get('properties') or {}
+        outputs = tool.get('topic_out') or []
+        port_idx = _port_index(command.get('fromPortIdx', 0), typed=True)
+        if not 0 <= port_idx < len(outputs) or outputs[port_idx].get('format') != command['format']:
+            raise ValueError('VLA 指令输出端口与注册声明不一致')
+        port = outputs[port_idx]
+        topic = effective.get('topic', port.get('topic'))
+        if 'topic' in effective and topic in ('', None):
+            # Replaying a blank topic resets the plugin to its schema default,
+            # not to the topic last advertised before the reset.
+            topic = (props.get('topic') or {}).get('default')
+        if not isinstance(topic, str) or not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', topic):
+            raise ValueError('无法从 VLA 实例配置或注册声明确定绝对指令 topic')
+        return topic
+
+    def _verify_servo(info, command, feedback):
+        topic = command_topics[id(command)]
+        if info.get('state') != 'running' or info.get('input') != topic:
+            raise ValueError(f'Servo 未运行或未订阅指令 topic {topic}')
+        outputs = info.get('topic_out') or []
+        idx = _port_index(feedback.get('fromPortIdx', 0), typed=True)
+        port = outputs[idx] if 0 <= idx < len(outputs) else {}
+        if port.get('format') != 'state/joint' or not port.get('topic') or port['topic'] == topic:
+            raise ValueError('Servo 未发布有效的 state/joint 输出')
+
+    def _verify_vla(info, command):
+        topic = command_topics[id(command)]
+        outputs = info.get('topic_out') or [info]
+        idx = _port_index(command.get('fromPortIdx', 0), typed=True)
+        port = outputs[idx] if 0 <= idx < len(outputs) else {}
+        if (info.get('state') not in ('running', 'loading', 'paused')
+                or port.get('topic') != topic or port.get('format') != command['format']):
+            raise ValueError(f'VLA 实际指令输出不匹配 Servo 订阅的 {topic}')
+
     async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
@@ -1054,7 +1154,10 @@ async def _do_start_project_impl():
                 # have never heard of motus.control/1, and a control link to
                 # one of those must not fail a start.
                 reachable = (info or {}).get('code') == 200
-                descriptor = (payload_of(info) or {}).get('control_interface')
+                payload = payload_of(info)
+                if card_id in to_vla:
+                    _verify_servo(payload, *to_vla[card_id])
+                descriptor = payload.get('control_interface')
             except Exception as error:
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
                 reachable, descriptor = False, None
@@ -1108,15 +1211,47 @@ async def _do_start_project_impl():
             except Exception as e:
                 print(f'[start-project] channel {ch_id} restart failed: {e}')
 
-    # One pass in dependency order: a card's sources have already started and
-    # answered info(), so a card with no inbound connection resolves to no
-    # input_topic exactly as the old "sources first" phase gave it.
+    topic_errors = {}
+    for command, _ in feedback_pairs:
+        try:
+            command_topics[id(command)] = _feedback_command_topic(command)
+        except ValueError as error:
+            topic_errors[id(command)] = str(error)
+
     for card in all_ordered:
         tool_name = card.get('toolName', '')
+        card_id = card.get('id', '')
+        verify_route = None
         schema = find_tool(card.get('mcpId', ''), tool_name).get('inputSchema')
         properties = schema.get('properties') if isinstance(schema, dict) else None
         typed = isinstance(properties, dict) and 'input_bindings' in properties
         try:
+            if card_id in to_servo:
+                command, feedback = to_servo[card_id]
+                if id(command) in topic_errors:
+                    raise ValueError(topic_errors[id(command)])
+                if not _exclusive_command_link(command):
+                    raise ValueError('VLA/Servo 反馈环的指令连线不唯一')
+                # Legacy shared rows can carry instance fields, but cannot authorize early Servo start.
+                servo_key = f'tool_config:{card.get("mcpId", "")}:servo'
+                shared = config.main.get(servo_key) or {}
+                instance = config.main.get(f'{servo_key}:{card_id}') or {}
+                if not isinstance(shared, dict) or not isinstance(instance, dict):
+                    raise ValueError('Servo 配置不是对象')
+                if shared.get('confirm_motion') is True and instance.get('confirm_motion') is not True:
+                    raise ValueError('Servo 运动确认必须由该实例显式保存，不能继承共享配置')
+
+                def verify_route(info):
+                    _verify_servo(info, command, feedback)
+            elif card_id in to_vla:
+                command, _ = to_vla[card_id]
+                if command['toCardId'] not in verified_servos:
+                    raise ValueError('Servo 尚未启动并确认输入，不能启动 VLA')
+                if not _exclusive_command_link(command):
+                    raise ValueError('VLA/Servo 反馈环的指令连线不唯一')
+
+                def verify_route(info):
+                    _verify_vla(info, command)
             topics, bindings, camera_info = _resolve_input_topics(card, typed)
         except ValueError as error:
             # Starting it anyway is what made this class of bug invisible: the
@@ -1142,8 +1277,12 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
+        errors_before = len(errors)
         await _start_and_resolve(card, topics, input_bindings=bindings if typed else None,
-                                 control_interface=descriptor, camera_info=camera_info)
+                                 control_interface=descriptor, camera_info=camera_info,
+                                 verify_route=verify_route)
+        if card_id in to_servo and len(errors) == errors_before:
+            verified_servos.add(card_id)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:
