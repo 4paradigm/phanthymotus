@@ -388,7 +388,8 @@ function _connectWs(topicPath, format, renderer) {
     return null;
   }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const wsUrl = `${proto}://${location.host}/ws/bus${topicPath}`;
+  const depthView = format === 'image/depth-zlib' ? '?depth_view=compact' : '';
+  const wsUrl = `${proto}://${location.host}/ws/bus${topicPath}${depthView}`;
 
   function create() {
     const ws = new WebSocket(wsUrl);

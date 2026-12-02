@@ -133,7 +133,8 @@ function _connect(topicPath, hint, session) {
   if (session !== _session) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const wsHost = location.host;
-  const wsUrl = `${proto}://${wsHost}/ws/bus${topicPath}`;
+  const depthView = hint === 'image/depth-zlib' ? '?depth_view=compact' : '';
+  const wsUrl = `${proto}://${wsHost}/ws/bus${topicPath}${depthView}`;
   _ws = new WebSocket(wsUrl);
   _ws.binaryType = 'arraybuffer';
   const _onFrame = (payload) => {

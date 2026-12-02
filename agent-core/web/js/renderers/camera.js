@@ -212,8 +212,10 @@ export const DepthZlibRenderer = {
   _lastFpsTime: 0,
   _width: 640,
   _height: 480,
+  _stream: null,
 
   mount(container) {
+    this._stream = { pending: null, decoding: false };
     this._el = document.createElement('div');
     this._el.className = 'renderer-depth';
     this._el.style.cssText = 'width:100%;height:100%;display:flex;align-items:center;justify-content:center;position:relative;background:#000';
@@ -231,36 +233,43 @@ export const DepthZlibRenderer = {
     this._lastFpsTime = performance.now();
   },
 
-  async onData(buffer, hint) {
-    if (!this._ctx) return;
+  async onData(buffer) {
+    const stream = this._stream;
+    if (!stream || !this._ctx) return;
+    stream.pending = buffer;
+    if (stream.decoding) return;
 
-    // Decompress zlib using native DecompressionStream('deflate') which handles zlib format
+    stream.decoding = true;
+    try {
+      while (this._stream === stream && stream.pending) {
+        const newest = stream.pending;
+        stream.pending = null;
+        await this._renderFrame(newest, stream);
+      }
+    } finally {
+      stream.decoding = false;
+    }
+  },
+
+  async _renderFrame(buffer, stream) {
     let raw;
     try {
-      const ds = new DecompressionStream('deflate');
-      const writer = ds.writable.getWriter();
-      writer.write(new Uint8Array(buffer));
-      writer.close();
-      const reader = ds.readable.getReader();
-      const chunks = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      const totalLen = chunks.reduce((s, c) => s + c.length, 0);
-      raw = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const c of chunks) { raw.set(c, offset); offset += c.length; }
+      const decoded = new Blob([buffer]).stream().pipeThrough(new DecompressionStream('deflate'));
+      raw = await new Response(decoded).arrayBuffer();
     } catch (e) {
       console.warn('[depth-zlib] decompress failed:', e);
       return;
     }
 
-    const u16 = new Uint16Array(raw.buffer, raw.byteOffset, raw.byteLength / 2);
-    const w = this._width;
-    const h = this._height;
-    if (u16.length < w * h) return;
+    const compact = raw.byteLength === 256 * 192 * 2;
+    const w = compact ? 256 : this._width;
+    const h = compact ? 192 : this._height;
+    if (this._stream !== stream || raw.byteLength !== w * h * 2) return;
+    const u16 = new Uint16Array(raw);
+    if (this._canvas.width !== w || this._canvas.height !== h) {
+      this._canvas.width = w;
+      this._canvas.height = h;
+    }
 
     const imgData = this._ctx.createImageData(w, h);
     const rgba = imgData.data;
@@ -272,7 +281,7 @@ export const DepthZlibRenderer = {
     this._frameCount++;
     const now = performance.now();
     if (now - this._lastFpsTime >= 1000) {
-      this._fps = this._frameCount;
+      this._fps = Math.round(this._frameCount * 1000 / (now - this._lastFpsTime));
       this._frameCount = 0;
       this._lastFpsTime = now;
       if (this._label) this._label.textContent = `${this._fps} fps`;
@@ -280,6 +289,8 @@ export const DepthZlibRenderer = {
   },
 
   unmount() {
+    if (this._stream) this._stream.pending = null;
+    this._stream = null;
     this._el?.remove();
     this._el = null;
     this._canvas = null;
