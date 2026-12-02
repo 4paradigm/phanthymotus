@@ -28,6 +28,7 @@ from .pointcloud_slam_watchdog import BackendProgress
 from .pointcloud_slam_snapshot import rebuild as rebuild_snapshot
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS, PREVIEW_TOPIC, with_places, update_place_position
 from .pointcloud_slam_stream import SlamStream
+from .pointcloud_slam_odom import relative_odom_covariance
 from .pointcloud_slam_transforms import rigid, pose_matrix
 from .pointcloud_slam_motion import ScanMotion, MotionPending
 from .pointcloud_slam_rotation import SlamRotationHint
@@ -437,9 +438,30 @@ class RtabmapNode(Node):
         normalized = normalize_cloud(cloud, observation, None,
                                      max_points=self.stream.max_cloud_points)
         cloud = normalized.message
+        measured_frame = pose is not None and not predicted
         if len(self._queue) >= self.stream.max_pending:
-            self._queue.popleft()
-            self._dropped += 1
+            evict_index = next(
+                (i for i, queued in enumerate(self._queue)
+                 if queued[2] is None or queued[2].prediction_anchor_ns is not None),
+                None,
+            )
+            if evict_index is not None:
+                evicted = self._queue[evict_index]
+                del self._queue[evict_index]
+                self._rgb_reservations.pop(evicted[0], None)
+                self._motion_mounts.pop(evicted[0], None)
+                self._dropped += 1
+            elif measured_frame:
+                evicted = self._queue.popleft()
+                self._rgb_reservations.pop(evicted[0], None)
+                self._motion_mounts.pop(evicted[0], None)
+                self._dropped += 1
+            else:
+                # Retain already-paired measured anchor frames rather than
+                # evicting them for unlocalized/predicted recovery scans.
+                self._rgb_reservations.pop(stamp, None)
+                self._dropped += 1
+                return
         self._admission_seq += 1
         # Fix both deadlines at admission so retries cannot extend the wait.
         now = time.monotonic()
@@ -539,7 +561,7 @@ class RtabmapNode(Node):
             pose_reference=getattr(pose, 'pose_reference', None),
             process=process, gravity_height=height_support, snapshot=restored.get('snapshot') if restored else None,
             places=deepcopy(restored.get('places', [])) if restored else [],
-            submitted_poses=OrderedDict(), place_anchor=None, graph=None, cloud=None, finalized=False, closing=False,
+            submitted_poses=OrderedDict(), last_published_pose=None, place_anchor=None, graph=None, cloud=None, finalized=False, closing=False,
             native_loop_closures=0, native_proximity_detections=0, native_updates=0,
             native_recovery={'state': 'unavailable'},
             last_info=None, subscriptions=[], last_preview=0., preview_key=None,
@@ -578,11 +600,24 @@ class RtabmapNode(Node):
             self._capture_stop.wait(.05)
         return segment
 
+    def _is_retained_anchor(self, pose):
+        """Keep an already-paired measured anchor from the active or just-suspended run."""
+        if pose is None or pose.prediction_anchor_ns is not None or pose.external_continuity is None:
+            return False
+        active = self._active
+        if active is None or active['forwarded'] <= 0:
+            return False
+        suspended = self.stream._suspended_run
+        return (self.stream.continuity_token == pose.external_continuity or
+                (suspended is not None and suspended[1].external_continuity == pose.external_continuity))
+
     def _retire_overtaken(self, item):
         if len(item) < 6:
             return False
         sequence = item[5]
-        if sequence >= self._published_seq and (item[2] is None or sequence > self._pose_loss_seq):
+        pose = item[2]
+        if sequence >= self._published_seq and (
+                pose is None or sequence > self._pose_loss_seq or self._is_retained_anchor(pose)):
             return False
         self._rgb_reservations.pop(item[0],None)
         self._motion_mounts.pop(item[0],None)
@@ -622,7 +657,11 @@ class RtabmapNode(Node):
             # This is an explicit absent estimate, never the last valid pose.
             odom.pose.pose.orientation.w = 0.
         if measured is not None and pose.covariance is not None:
-            odom.pose.covariance = list(pose.covariance)
+            with self._lock:
+                previous_pose = segment.get('last_published_pose')
+            relative_cov = list(relative_odom_covariance(measured, previous_pose))
+            odom.pose.covariance = relative_cov
+            odom.twist.covariance = list(relative_cov)
         # Native odomUpdate looks up this exact pose even with an Odometry input.
         odom_transform = self._TransformStamped()
         odom_transform.header = deepcopy(odom.header)
@@ -651,9 +690,11 @@ class RtabmapNode(Node):
                 return
             if pose is None and motion_generation != self._motion_generation:
                 return
-            if pose is not None and not self.stream._poses:
+            if pose is not None and not self.stream._poses and not self._is_retained_anchor(pose):
                 return
             token = self.stream.continuity_token
+            if token is None and self.stream._suspended_run is not None:
+                token = self.stream._suspended_run[1].external_continuity
             if measured is not None:
                 # Optional preparation can outlive the source run of a queued pose.
                 run = token if token is not None and measured.external_continuity == token else None
@@ -712,6 +753,8 @@ class RtabmapNode(Node):
                 self._published_seq = max(self._published_seq,item[5])
             self._forwarded += 1
             segment['forwarded'] += 1
+            if measured is not None:
+                segment['last_published_pose'] = measured
             with self._result_lock:
                 if measured is not None and measured.external_continuity is not None:
                     submitted = segment['submitted_poses']

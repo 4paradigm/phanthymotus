@@ -7,6 +7,109 @@ from .pointcloud_slam_contract import validate_tracking_pose
 from .rgbd_odometry_contract import SIGMA_LIMIT_M
 from .spatial_time import FrameContext
 
+RELATIVE_POS_VAR_MIN = 1e-4      # (0.01 m)^2 floor avoids over-rigid neighbor links
+RELATIVE_POS_VAR_MAX = 0.0625    # (0.25 m)^2 cap prevents single-edge loop tearing
+RELATIVE_ROT_VAR_MIN = 2.5e-5    # (0.005 rad)^2 floor
+RELATIVE_ROT_VAR_MAX = 0.0225    # (0.15 rad)^2 cap
+RELATIVE_MAX_DT_S = 5.0
+
+
+def _rotation_columns(quaternion):
+    x, y, z, w = quaternion
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return (
+        (1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)),
+        (2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)),
+        (2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)),
+    )
+
+
+def _block_axis_variance(covariance, offset, axis):
+    total = 0.0
+    for i in range(3):
+        vi = axis[i]
+        row = (offset + i) * 6 + offset
+        for j in range(3):
+            total += vi * covariance[row + j] * axis[j]
+    return total
+
+
+def _clamp_variance(value, minimum, maximum):
+    if not math.isfinite(value):
+        return maximum
+    if value < minimum:
+        return minimum
+    if value > maximum:
+        return maximum
+    return float(value)
+
+
+def relative_odom_covariance(current, previous=None):
+    """Compute a bounded 6x6 keyframe-to-keyframe incremental covariance.
+
+    Upstream poses typically carry cumulative marginal covariance that grows
+    unboundedly with total trajectory length. RTAB-Map needs a per-edge
+    relative covariance so loop-closure corrections distribute smoothly across
+    neighbor links instead of concentrating in high-variance late edges.
+    """
+    same_run = (
+        previous is not None
+        and current.stamp_ns >= previous.stamp_ns
+        and previous.segment_id == current.segment_id
+        and previous.frame_id == current.frame_id
+        and previous.child_frame_id == current.child_frame_id
+        and previous.declared_origin == current.declared_origin
+        and (previous.external_continuity == current.external_continuity
+             if (previous.external_continuity is not None or current.external_continuity is not None)
+             else True)
+    )
+    if same_run:
+        dt = min(RELATIVE_MAX_DT_S, max(0.0, (current.stamp_ns - previous.stamp_ns) / 1e9))
+        distance = math.dist(current.position, previous.position)
+        dot = abs(sum(a * b for a, b in zip(previous.quaternion, current.quaternion)))
+        angle = 2.0 * math.acos(min(1.0, dot))
+        pos_sigma = 0.01 + 0.05 * distance + 0.02 * angle + 0.01 * dt
+        rot_sigma = 0.005 + 0.05 * angle + 0.01 * distance + 0.005 * dt
+        pos_motion_var = pos_sigma * pos_sigma
+        rot_motion_var = rot_sigma * rot_sigma
+        axes = _rotation_columns(previous.quaternion)
+        has_both = previous.covariance is not None and current.covariance is not None
+        pos_vars = []
+        rot_vars = []
+        for axis in axes:
+            delta_pos = 0.0
+            delta_rot = 0.0
+            if has_both:
+                delta_pos = max(0.0, _block_axis_variance(current.covariance, 0, axis)
+                                - _block_axis_variance(previous.covariance, 0, axis))
+                delta_rot = max(0.0, _block_axis_variance(current.covariance, 3, axis)
+                                - _block_axis_variance(previous.covariance, 3, axis))
+            pos_vars.append(_clamp_variance(pos_motion_var + delta_pos,
+                                            RELATIVE_POS_VAR_MIN, RELATIVE_POS_VAR_MAX))
+            rot_vars.append(_clamp_variance(rot_motion_var + delta_rot,
+                                            RELATIVE_ROT_VAR_MIN, RELATIVE_ROT_VAR_MAX))
+    else:
+        axes = _rotation_columns(current.quaternion)
+        cov = current.covariance
+        pos_vars = [
+            _clamp_variance(_block_axis_variance(cov, 0, axis) if cov is not None else RELATIVE_POS_VAR_MIN,
+                            RELATIVE_POS_VAR_MIN, RELATIVE_POS_VAR_MAX)
+            for axis in axes
+        ]
+        rot_vars = [
+            _clamp_variance(_block_axis_variance(cov, 3, axis) if cov is not None else RELATIVE_ROT_VAR_MIN,
+                            RELATIVE_ROT_VAR_MIN, RELATIVE_ROT_VAR_MAX)
+            for axis in axes
+        ]
+    matrix = [0.0] * 36
+    for i, var in enumerate(pos_vars):
+        matrix[i * 7] = var
+    for i, var in enumerate(rot_vars):
+        matrix[(i + 3) * 7] = var
+    return tuple(matrix)
+
 
 @dataclass(frozen=True)
 class PoseSample:

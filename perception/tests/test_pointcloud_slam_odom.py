@@ -100,3 +100,92 @@ def test_height_matching_requires_capture_timed_body_gravity(offset, expected):
     value['vendor']['motus_slam'].update(pose_source='external_fusion', pose_reference='body', stamp_ns=tick)
     value['vendor']['external_fusion'] = {} if offset is None else {'body_gravity_stamp_ns': tick-offset}
     assert decode_slam_odom(value).gravity_aligned is expected
+
+
+def _diag_cov(pos, rot=(0.01, 0.01, 0.01)):
+    matrix = [0.0] * 36
+    for i, v in enumerate(pos):
+        matrix[i * 7] = float(v)
+    for i, v in enumerate(rot):
+        matrix[(i + 3) * 7] = float(v)
+    return tuple(matrix)
+
+
+def test_relative_odom_covariance_bounds_cumulative_marginal_variance():
+    from plugins.pointcloud_slam_odom import (
+        PoseSample,
+        RELATIVE_POS_VAR_MAX,
+        RELATIVE_POS_VAR_MIN,
+        RELATIVE_ROT_VAR_MAX,
+        RELATIVE_ROT_VAR_MIN,
+        relative_odom_covariance,
+    )
+    token = b'0123456789abcdef'
+    prev = PoseSample(191_000, 'odom', 'body', 'seg', (10.0, 2.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                      _diag_cov((5.0, 28.0, 0.5), (0.04, 0.04, 0.2)),
+                      precise_stamp_ns=191_000_000_000, external_continuity=token)
+    curr = PoseSample(191_500, 'odom', 'body', 'seg', (10.35, 2.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                      _diag_cov((5.02, 28.05, 0.5), (0.04, 0.04, 0.205)),
+                      precise_stamp_ns=191_500_000_000, external_continuity=token)
+    rel = relative_odom_covariance(curr, prev)
+    assert len(rel) == 36
+    for idx in (0, 7, 14):
+        assert RELATIVE_POS_VAR_MIN <= rel[idx] <= RELATIVE_POS_VAR_MAX
+    for idx in (21, 28, 35):
+        assert RELATIVE_ROT_VAR_MIN <= rel[idx] <= RELATIVE_ROT_VAR_MAX
+    assert rel[7] < 0.1  # Must not leak 28 m^2 cumulative wall-normal variance.
+    assert rel[7] > rel[14]  # Axis with larger upstream delta has higher relative variance.
+
+
+def test_relative_odom_covariance_scales_with_motion_and_avoids_over_rigidity():
+    from plugins.pointcloud_slam_odom import PoseSample, RELATIVE_POS_VAR_MIN, relative_odom_covariance
+    token = b'0123456789abcdef'
+    cov = _diag_cov((1.0, 1.0, 1.0), (0.05, 0.05, 0.05))
+    prev = PoseSample(1000, 'odom', 'body', 'seg', (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                      cov, precise_stamp_ns=1_000_000_000, external_continuity=token)
+    still = PoseSample(1500, 'odom', 'body', 'seg', (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                       _diag_cov((0.5, 0.5, 0.5), (0.02, 0.02, 0.02)),
+                       precise_stamp_ns=1_500_000_000, external_continuity=token)
+    moved = PoseSample(1500, 'odom', 'body', 'seg', (0.8, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                       _diag_cov((0.5, 0.5, 0.5), (0.02, 0.02, 0.02)),
+                       precise_stamp_ns=1_500_000_000, external_continuity=token)
+    rel_still = relative_odom_covariance(still, prev)
+    rel_moved = relative_odom_covariance(moved, prev)
+    assert rel_still[0] >= RELATIVE_POS_VAR_MIN
+    assert rel_moved[0] > rel_still[0]
+
+
+def test_relative_odom_covariance_rotates_world_delta_into_previous_body_frame():
+    import math
+    from plugins.pointcloud_slam_odom import PoseSample, relative_odom_covariance
+    token = b'0123456789abcdef'
+    q_yaw90 = (0.0, 0.0, math.sin(math.pi / 4.0), math.cos(math.pi / 4.0))
+    prev = PoseSample(1000, 'odom', 'body', 'seg', (0.0, 0.0, 0.0), q_yaw90,
+                      _diag_cov((1.0, 1.0, 1.0)), precise_stamp_ns=1_000_000_000, external_continuity=token)
+    curr = PoseSample(1500, 'odom', 'body', 'seg', (0.0, 0.2, 0.0), q_yaw90,
+                      _diag_cov((1.0, 1.02, 1.0)), precise_stamp_ns=1_500_000_000, external_continuity=token)
+    rel = relative_odom_covariance(curr, prev)
+    # At +90 deg yaw, world Y aligns with body X (index 0), not body Y (index 7).
+    assert rel[0] > rel[7] + 0.015
+
+
+def test_relative_odom_covariance_clamps_first_frame_and_origin_change():
+    from plugins.pointcloud_slam_odom import (
+        PoseSample,
+        RELATIVE_POS_VAR_MAX,
+        RELATIVE_POS_VAR_MIN,
+        relative_odom_covariance,
+    )
+    huge = PoseSample(1000, 'odom', 'body', 'seg-a', (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                      _diag_cov((28.0, 0.0, 0.01)), precise_stamp_ns=1_000_000_000,
+                      external_continuity=b'a' * 16)
+    first = relative_odom_covariance(huge, None)
+    assert first[0] == pytest.approx(RELATIVE_POS_VAR_MAX)
+    assert first[7] == pytest.approx(RELATIVE_POS_VAR_MIN)
+    assert first[14] == pytest.approx(0.01)
+
+    reset = PoseSample(1500, 'odom', 'body', 'seg-b', (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0),
+                       _diag_cov((28.0, 0.0, 0.01)), precise_stamp_ns=1_500_000_000,
+                       external_continuity=b'b' * 16)
+    after_reset = relative_odom_covariance(reset, huge)
+    assert after_reset == first

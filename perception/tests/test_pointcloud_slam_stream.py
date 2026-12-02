@@ -634,3 +634,24 @@ def test_fused_inline_tf_delay_carries_original_measured_mount_into_map():
     frame, = s.accepted
     assert frame.capture_context['extrinsic']['stamp_ns'] == 800_000_000
     np.testing.assert_array_equal(frame.child_from_cloud, matrix)
+
+
+def test_pose_expiry_retains_pending_anchor_scan_within_grace_window():
+    unlocalized = []
+    s = stream(max_age_s=2, max_gap_ms=250,
+               on_unlocalized_frame=lambda stamp, *args: unlocalized.append(stamp))
+    s.odom(external_fusion(1000, x=0.0), now=1.0)
+    s.cloud(1_200_000_000, 'camera', [[0, 0, 1]], now=1.05)
+    s.odom(external_fusion(1100, x=0.02), now=1.10)
+    # At now=3.10, pose_wait_s (2.0 s) expires right as cloud age hits 2.05 s
+    # (within max_age_s + max_gap_ms grace). The scan must be offered, not dropped.
+    s.poll(now=3.10)
+    assert s.continuity_token is None
+    assert unlocalized == [1_200_000_000]
+
+    # A genuinely ancient scan past the bounded grace window is still dropped.
+    unlocalized.clear()
+    s.odom(external_fusion(5000, x=0.1), now=5.0)
+    s.cloud(5_200_000_000, 'camera', [[0, 0, 1]], now=5.05)
+    s.poll(now=7.40)
+    assert unlocalized == []

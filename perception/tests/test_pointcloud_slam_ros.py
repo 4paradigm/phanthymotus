@@ -1156,3 +1156,95 @@ def test_gravity_marker_requires_native_support_and_fresh_fused_pose(tmp_path, m
     finally:
         n.close()
         n.destroy_node()
+
+
+def test_ros_gateway_publishes_bounded_relative_covariance_on_pose_and_twist(node):
+    from plugins.pointcloud_slam_odom import RELATIVE_POS_VAR_MAX, RELATIVE_POS_VAR_MIN
+    from test_pointcloud_slam_stream import external_fusion
+
+    for idx, (ms, x, marginal_y) in enumerate(((1000, 0.0, 0.01), (1500, 0.3, 5.0), (2000, 0.6, 28.0)), 1):
+        sample = external_fusion(ms, x=x)
+        sample['pose']['covariance'] = np.diag([0.05 * idx, marginal_y, 0.02, 0.01, 0.01, 0.02]).ravel().tolist()
+        node._measurement_clock_ns = lambda t=ms: t * 1_000_000
+        node._odom(NS(data=json.dumps(sample)))
+        node._cloud(cloud(ms * 1_000_000))
+        assert _wait_until(lambda count=idx: node.status()['forwarded_clouds'] == count)
+
+    messages = published(node, '/odom')[0].raw_messages
+    assert len(messages) == 3
+    for msg in messages:
+        for axis in (0, 7, 14):
+            assert RELATIVE_POS_VAR_MIN <= msg.twist.covariance[axis] <= RELATIVE_POS_VAR_MAX
+            assert msg.pose.covariance[axis] == pytest.approx(msg.twist.covariance[axis])
+    assert messages[-1].twist.covariance[7] <= RELATIVE_POS_VAR_MAX
+    assert node.status()['covariance_source'] == 'upstream'
+    assert node.status()['upstream_covariance'] == 'known'
+
+
+def test_gateway_retains_measured_anchor_frame_across_transient_pose_expiry(tmp_path, monkeypatch):
+    import zlib
+    import plugins.pointcloud_slam_ros as ros
+    from test_pointcloud_slam_stream import external_fusion
+
+    monkeypatch.setattr(ros, 'RtabmapProcess', NativeProcess)
+    n = ros.RtabmapNode('/rgbd_odometry/i_6f6e65/state/odom', '/c', settings(max_pending=4),
+                        session_dir=tmp_path / 'session')
+    n._receipt_clock = lambda: 1.
+    n._measurement_clock_ns = lambda: 1_000_000_000
+    n.start()
+    try:
+        # Establish an active map with one forwarded measured frame.
+        n._odom(NS(data=json.dumps(external_fusion(1000, x=0.0))))
+        n._cloud(cloud(1_000_000_000))
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+
+        # Pause the worker so the second measured anchor frame stays queued when
+        # a transient pose expiry arrives right after it.
+        n._worker_stop.set(); n._wake.set(); n._worker.join(timeout=1)
+        n._measurement_clock_ns = lambda: 1_500_000_000
+        n._odom(NS(data=json.dumps(external_fusion(1500, x=0.3))))
+        n._cloud(cloud(1_500_000_000))
+        assert len(n._queue) == 1
+
+        # Transient pose loss clears stream poses and bumps _pose_loss_seq.
+        lost = odom(1600, status='lost'); lost['pose'] = None
+        n._odom(NS(data=json.dumps(lost)))
+        assert not n.stream._poses
+        assert n._pose_loss_seq >= 2
+
+        # Resume worker: the already-paired measured anchor frame must still publish
+        # with its continuity token intact.
+        n._worker_stop.clear()
+        n._worker = threading.Thread(target=n._run, name='rtabmap_mapping_resume', daemon=True)
+        n._worker.start()
+        n._wake.set()
+        assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+        frames = published(n, '/sensor_data')[0].raw_messages
+        stamps = [m.header.stamp.sec * 10**9 + m.header.stamp.nanosec for m in frames]
+        assert stamps == [1_000_000_000, 1_500_000_000]
+        markers = [zlib.decompress(bytes(m.user_data)[:-12]) for m in frames]
+        assert markers[0] == markers[1]
+    finally:
+        n.close()
+        n.destroy_node()
+
+
+def test_queue_overflow_does_not_evict_measured_anchor_for_unlocalized_scans(node):
+    from test_pointcloud_slam_stream import external_fusion
+
+    node._worker_stop.set(); node._wake.set(); node._worker.join(timeout=1)
+    node._odom(NS(data=json.dumps(external_fusion(1000, x=0.0))))
+    node._cloud(cloud(1_000_000_000))
+    assert len(node._queue) == 1
+    assert node._queue[0][2] is not None
+
+    # Pose expires; a burst of unlocalized scans overflows max_pending=2.
+    lost = odom(1100, status='lost'); lost['pose'] = None
+    node._odom(NS(data=json.dumps(lost)))
+    for ms in (1200, 1300, 1400):
+        node._measurement_clock_ns = lambda t=ms: t * 1_000_000
+        node._cloud(cloud(ms * 1_000_000))
+
+    assert len(node._queue) == node.stream.max_pending
+    measured_stamps = [item[0] for item in node._queue if item[2] is not None]
+    assert measured_stamps == [1_000_000_000]

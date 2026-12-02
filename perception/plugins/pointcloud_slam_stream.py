@@ -96,9 +96,9 @@ class SlamStream:
         if self.on_pose_loss is not None:
             self.on_pose_loss()
         if latest is not None and self.on_unlocalized_frame is not None:
-            self._offer_unlocalized(latest, now)
+            self._offer_unlocalized(latest, now, grace_s=min(.5, self.max_gap_ms / 1000.))
 
-    def _offer_unlocalized(self, pending, now):
+    def _offer_unlocalized(self, pending, now, *, grace_s=0.):
         live_body_run = (self._measured_body_run and
                             self.continuity_token == self._last_admitted_run)
         if self._live_visual_run or live_body_run:
@@ -108,7 +108,7 @@ class SlamStream:
             self._dropped_pending += 1
             return
         stamp, cloud, received, context = pending
-        if now-received <= self.max_age_s:
+        if now-received <= self.max_age_s + grace_s:
             try:
                 matrix = _rigid(context['child_from_cloud']) if context is not None else self.extrinsic
                 self.on_unlocalized_frame(stamp, cloud, None, matrix.copy(), deepcopy(context))
