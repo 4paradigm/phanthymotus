@@ -1,4 +1,4 @@
-"""Inspect local M1 attempts and build deterministic, fully checked upload snapshots."""
+"""Inspect local M1 attempts and Recorder ZIPs and build checked upload snapshots."""
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
@@ -11,9 +11,12 @@ import os
 from pathlib import Path
 import re
 import stat
+from struct import Struct, error as StructError
 import tarfile
 import tempfile
 from typing import BinaryIO
+import zipfile
+import zlib
 
 # Wire limits, also enforced independently by the receiving worker.
 _MAX_ARCHIVE = 1 << 30
@@ -23,7 +26,15 @@ _MAX_MEMBERS = 32_768
 _MAX_EVENTS = 131_072
 _MAX_LINE = 64 << 10
 _CHUNK = 1 << 20
+_RAW_FORMAT = "m1_raw"
+_ZIP_FORMAT = "recorder_zip"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_ZIP_NAME = re.compile(rf"record-({_ID.pattern})\.zip")
+_ZIP_MEMBERS = {"manifest.json", "metadata.yaml", "bag_0.mcap"}
+_ZIP_DIRECTORY_MAX = 128 << 10
+_ZIP_HEADER = Struct("<4s5H3I2H")
+_ZIP_EXTRA = Struct("<HH")
+_MCAP_MAGIC = b"\x89MCAP0\r\n"
 _CAMERA = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _SENSITIVE_TEXT = re.compile(
     r"\bbearer\b|\b(?:api[ _-]?key|token|secret|password|passwd|authorization)\s*[:=]"
@@ -95,6 +106,18 @@ def _entries(fd, expected, *, allow_export=False):
         raise ValueError("missing file or directory in raw episode")
 
 
+def _copy_bytes(src, dst, remaining):
+    digest = hashlib.sha256()
+    while remaining:
+        data = src.read(min(remaining, _CHUNK))
+        if not data:
+            raise ValueError("raw file truncated while copying")
+        dst.write(data)
+        digest.update(data)
+        remaining -= len(data)
+    return digest.hexdigest()
+
+
 def _copy(parent, name, target, limit, checks):
     before = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -102,23 +125,15 @@ def _copy(parent, name, target, limit, checks):
     if not 0 < before.st_size <= limit:
         raise ValueError("raw file or episode exceeds the byte budget, or is empty")
     version = _version(before)
-    digest = hashlib.sha256()
     # O_NONBLOCK also covers a FIFO substituted between stat and open.
     with os.fdopen(os.open(name, _FILE, dir_fd=parent), "rb") as src:
         _check_version(os.fstat(src.fileno()), version)
         with target.open("xb") as dst:
-            remaining = before.st_size
-            while remaining:
-                data = src.read(min(remaining, _CHUNK))
-                if not data:
-                    raise ValueError("raw file truncated while copying")
-                dst.write(data)
-                digest.update(data)
-                remaining -= len(data)
+            digest = _copy_bytes(src, dst, before.st_size)
             os.fchmod(dst.fileno(), 0o400)
         _check_version(os.fstat(src.fileno()), version)
     checks.append((parent, name, version))
-    return before.st_size, digest.hexdigest()
+    return before.st_size, digest
 
 
 def _cameras(manifest):
@@ -188,6 +203,10 @@ def _invalid_constant(_):
     raise ValueError("invalid JSON constant")
 
 
+def _preview_manifest(raw):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_manifest_object, parse_constant=_invalid_constant)
+
+
 def _recording_manifest(episode):
     name = "manifest.json"
     before = os.stat(name, dir_fd=episode, follow_symlinks=False)
@@ -201,12 +220,16 @@ def _recording_manifest(episode):
     if len(raw) != before.st_size:
         raise ValueError("manifest changed while reading")
     _check_version(os.stat(name, dir_fd=episode, follow_symlinks=False), version)
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=_manifest_object, parse_constant=_invalid_constant)
+    return _preview_manifest(raw)
+
+
+def _preview_row(episode_id, source_format, status="incomplete_or_invalid"):
+    return dict(episode_id=episode_id, format=source_format, ready_for_upload=False, outcome=None, raw_status=None,
+                task=None, robot_type=None, cameras=[], fps=None, counts={}, status=status)
 
 
 def _episode_preview(root, episode_id, version):
-    row = dict(episode_id=episode_id, ready_for_upload=False, outcome=None, raw_status=None,
-               task=None, robot_type=None, cameras=[], fps=None, counts={}, status="incomplete_or_invalid")
+    row = _preview_row(episode_id, _RAW_FORMAT)
     try:
         with ExitStack() as fds:
             episode = os.open(episode_id, _DIR, dir_fd=root)
@@ -239,6 +262,216 @@ def _episode_preview(root, episode_id, version):
     return row
 
 
+class _ZipIndexReader:
+    """Bound zipfile's central-directory and footer reads before it allocates."""
+
+    def __init__(self, source, size):
+        self.source = source
+        self.size = size
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_END:
+            offset += self.size
+        elif whence == os.SEEK_CUR:
+            offset += self.tell()
+        if not 0 <= offset <= self.size:
+            raise ValueError("invalid ZIP offset")
+        return self.source.seek(offset)
+
+    def read(self, size=-1):
+        remaining = self.size - self.tell()
+        size = remaining if size < 0 else size
+        if size > _ZIP_DIRECTORY_MAX:
+            raise ValueError("ZIP directory exceeds the read budget")
+        return self.source.read(min(size, remaining))
+
+
+def _zip64_extra(extra):
+    # The seekable Recorder writer only adds ZIP64 size information, never link/alias extras.
+    if not extra:
+        return b""
+    if len(extra) < _ZIP_EXTRA.size or _ZIP_EXTRA.unpack_from(extra) != (1, len(extra) - _ZIP_EXTRA.size):
+        raise ValueError("unsupported ZIP extra field")
+    return extra[_ZIP_EXTRA.size:]
+
+
+def _zip_member_offsets(source, size):
+    if not 0 < size <= _MAX_ARCHIVE:
+        raise ValueError("ZIP exceeds the wire byte budget")
+    with zipfile.ZipFile(_ZipIndexReader(source, size)) as package:
+        entries = package.infolist()
+        directory_offset = package.start_dir
+    if len(entries) != len(_ZIP_MEMBERS) or {info.orig_filename for info in entries} != _ZIP_MEMBERS:
+        raise ValueError("expected exactly the three Recorder ZIP members")
+    if sum(info.file_size for info in entries) > _MAX_ARCHIVE:
+        raise ValueError("ZIP exceeds the expanded byte budget")
+
+    offsets = {}
+    end = 0
+    for info in sorted(entries, key=lambda member: member.header_offset):
+        cap = _MAX_ARCHIVE if info.filename == "bag_0.mcap" else _MAX_MANIFEST
+        if (info.filename != info.orig_filename or info.header_offset != end or info.volume != 0
+                or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG) or info.external_attr & 0x18
+                or info.flag_bits & ~0x806  # UTF-8 and DEFLATE level hints only; no encryption or data descriptors.
+                or not 0 < info.file_size <= cap or not 0 < info.compress_size <= min(cap, size)
+                or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or (info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size)):
+            raise ValueError("invalid Recorder ZIP member")
+        _zip64_extra(info.extra)
+        source.seek(end)
+        header = source.read(_ZIP_HEADER.size)
+        if len(header) != _ZIP_HEADER.size:
+            raise ValueError("incomplete ZIP local header")
+        magic, _, flags, compression, _, _, crc, compressed, expanded, n_name, n_extra = _ZIP_HEADER.unpack(header)
+        name = info.filename.encode("ascii")
+        start = end + _ZIP_HEADER.size + n_name + n_extra
+        end = start + info.compress_size
+        if (magic != b"PK\x03\x04" or (flags, compression, crc) != (info.flag_bits, info.compress_type, info.CRC)
+                or end > directory_offset or n_name != len(name) or source.read(n_name) != name):
+            raise ValueError("ZIP member disagrees with its local header")
+        extra = _zip64_extra(source.read(n_extra))
+        sizes = [expanded, compressed]
+        for i, value in enumerate(sizes):
+            if value == 0xffffffff:
+                if len(extra) < 8:
+                    raise ValueError("missing local ZIP64 size")
+                sizes[i], extra = int.from_bytes(extra[:8], "little"), extra[8:]
+        if extra or sizes != [info.file_size, info.compress_size]:
+            raise ValueError("inconsistent ZIP member sizes")
+        offsets[info.filename] = info, start
+    if end != directory_offset:
+        raise ValueError("unexpected bytes before ZIP directory")
+    return offsets
+
+
+def _zip_chunks(source, info, offset):
+    # ZipExtFile stops at the declared uncompressed size. Check actual DEFLATE EOF and size as well.
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS) if info.compress_type == zipfile.ZIP_DEFLATED else None
+    source.seek(offset)
+    remaining = info.compress_size
+    expanded = crc = 0
+    while remaining:
+        block = source.read(min(remaining, _CHUNK))
+        if not block:
+            raise ValueError("truncated ZIP member")
+        remaining -= len(block)
+        while True:
+            if decoder is None:
+                chunk, block = block, b""
+            else:
+                chunk = decoder.decompress(block, _CHUNK)
+                block = decoder.unconsumed_tail
+                if decoder.unused_data or (decoder.eof and (remaining or block)):
+                    raise ValueError("unexpected bytes after DEFLATE stream")
+            expanded += len(chunk)
+            if expanded > info.file_size:
+                raise ValueError("ZIP member exceeds its declared size")
+            crc = zlib.crc32(chunk, crc)
+            if chunk:
+                yield chunk
+            if not block and (decoder is None or len(chunk) < _CHUNK or decoder.eof):
+                break
+    if (decoder is not None and not decoder.eof) or expanded != info.file_size or crc != info.CRC:
+        raise ValueError("ZIP member integrity check failed")
+
+
+def _zip_manifest_summary(manifest, episode_id):
+    if (not isinstance(manifest, dict) or manifest.get("episode_id") != episode_id
+            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1
+            or manifest.get("state") != "saved" or manifest.get("error") != ""
+            or manifest.get("degraded") is not False or type(manifest.get("queue_dropped")) is not int
+            or manifest["queue_dropped"] != 0
+            or manifest.get("serialization_format") != "cdr" or not isinstance(manifest.get("streams"), list)):
+        raise ValueError("invalid saved Recorder manifest")
+
+    topics, cameras = set(), set()
+    images = joints = 0
+    named_frames = False
+    for stream in manifest["streams"]:
+        if not isinstance(stream, dict):
+            raise ValueError("invalid Recorder stream")
+        topic, fmt, written = stream.get("topic"), stream.get("format"), stream.get("written")
+        if (not isinstance(topic, str) or not topic.startswith("/") or topic in topics
+                or not isinstance(fmt, str) or type(written) is not int or not 0 <= written <= _MAX_ARCHIVE):
+            raise ValueError("invalid Recorder stream counters or identity")
+        topics.add(topic)
+        if fmt == "image/jpeg":
+            images += written
+            key = stream.get("cam_key")
+            if (stream.get("id_source") in ("camera_info", "camera_map")
+                    and isinstance(key, str) and _CAMERA.fullmatch(key)):
+                if key in cameras:
+                    raise ValueError("duplicate Recorder camera key")
+                cameras.add(key)
+                named_frames |= written > 0
+        elif fmt in ("sensor/skeleton", "state/joint"):
+            empty = stream.get("joint_messages_empty", 0)
+            if type(empty) is not int or not 0 <= empty <= written:
+                raise ValueError("invalid Recorder empty joint count")
+            joints += written - empty
+
+    row = _preview_row(episode_id, _ZIP_FORMAT, "no_valid_samples")
+    fps = manifest.get("fps")
+    row.update(outcome="saved", raw_status="valid", task=_preview_text(manifest.get("task"), 200),
+               robot_type=_preview_text(manifest.get("robot_type"), 64),
+               fps=fps if type(fps) is int and 0 < fps <= _MAX_EVENTS else None,
+               cameras=sorted(cameras), counts=dict(image=images, state=joints, action=0))
+    if named_frames and joints:
+        row.pop("status")
+        row["ready_for_upload"] = True
+    return row
+
+
+def _read_recorder_zip(source, size, episode_id, *, upload=False):
+    try:
+        members = _zip_member_offsets(source, size)
+        raw = b"".join(_zip_chunks(source, *members["manifest.json"]))
+        row = _zip_manifest_summary(_preview_manifest(raw), episode_id)
+        if upload:
+            if not row["ready_for_upload"]:
+                raise ValueError("Recorder ZIP has no valid samples")
+            for _ in _zip_chunks(source, *members["metadata.yaml"]):
+                pass
+            bag = members["bag_0.mcap"]
+            prefix = tail = b""
+            for chunk in _zip_chunks(source, *bag):
+                if len(prefix) < len(_MCAP_MAGIC):
+                    prefix = (prefix + chunk[:len(_MCAP_MAGIC)])[:len(_MCAP_MAGIC)]
+                tail = (tail + chunk[-len(_MCAP_MAGIC):])[-len(_MCAP_MAGIC):]
+            if bag[0].file_size < 2 * len(_MCAP_MAGIC) or prefix != _MCAP_MAGIC or tail != _MCAP_MAGIC:
+                raise ValueError("invalid MCAP boundaries")
+        return row
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, StructError, zlib.error):
+        raise ValueError("invalid Recorder ZIP") from None
+
+
+def _source(root, episode_id, source_format):
+    name = episode_id if source_format == _RAW_FORMAT else f"record-{episode_id}.zip"
+    try:
+        info = os.stat(name, dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (stat.S_ISDIR(info.st_mode) if source_format == _RAW_FORMAT
+            else stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        return name, _version(info)
+    return None
+
+
+def _zip_preview(root, episode_id, name, version):
+    try:
+        with os.fdopen(os.open(name, _FILE, dir_fd=root), "rb", buffering=0) as source:
+            _check_version(os.fstat(source.fileno()), version)
+            row = _read_recorder_zip(source, version[4], episode_id)
+            _check_version(os.fstat(source.fileno()), version)
+        _check_version(os.stat(name, dir_fd=root, follow_symlinks=False), version)
+        return row
+    except (OSError, ValueError, RecursionError):
+        return _preview_row(episode_id, _ZIP_FORMAT)
+
+
 def list_episodes(recording_root: Path, limit: int = 200) -> dict:
     """List up to 200 IDs in ascending order; readiness is only a metadata preflight."""
     if type(limit) is not int or limit < 0:
@@ -250,26 +483,48 @@ def list_episodes(recording_root: Path, limit: int = 200) -> dict:
         except FileNotFoundError:
             return dict(episodes=[], total=0, truncated=False)
         total = 0
+        root_version = _version(os.fstat(root))
 
         def candidates(entries):
             nonlocal total
             for entry in entries:
-                if not _ID.fullmatch(entry.name):
+                valid_raw = _ID.fullmatch(entry.name)
+                zip_name = _ZIP_NAME.fullmatch(entry.name)
+                if not (valid_raw or zip_name):
                     continue
                 try:
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
                     info = entry.stat(follow_symlinks=False)
+                    if valid_raw and stat.S_ISDIR(info.st_mode):
+                        episode_id, source_format = entry.name, _RAW_FORMAT
+                    elif zip_name and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        episode_id, source_format = zip_name[1], _ZIP_FORMAT
+                        if _source(root, episode_id, _RAW_FORMAT) is not None:
+                            continue  # The raw name represents this ID, including duplicates, in the count.
+                    else:
+                        continue
                 except OSError:
                     continue  # a child that disappears before identification is not a candidate
-                if stat.S_ISDIR(info.st_mode):
-                    total += 1
-                    yield entry.name, _version(info)
+                total += 1
+                yield episode_id, source_format, entry.name, _version(info)
 
         with os.scandir(root) as entries:
             # Count all candidates, but retain and inspect only the first page of IDs.
             selected = nsmallest(max(1, limit), candidates(entries), key=lambda item: item[0])[:limit]
-        episodes = [_episode_preview(root, name, version) for name, version in selected]
+        _check_version(os.fstat(root), root_version)
+        episodes = []
+        for episode_id, source_format, name, version in selected:
+            other = _ZIP_FORMAT if source_format == _RAW_FORMAT else _RAW_FORMAT
+            try:
+                if _source(root, episode_id, other) is not None:
+                    row = _preview_row(episode_id, None, "ambiguous_duplicate")
+                else:
+                    row = (_episode_preview(root, episode_id, version) if source_format == _RAW_FORMAT else
+                           _zip_preview(root, episode_id, name, version))
+                    if _source(root, episode_id, other) is not None:
+                        row = _preview_row(episode_id, None, "ambiguous_duplicate")
+            except OSError:
+                row = _preview_row(episode_id, source_format)
+            episodes.append(row)
         if not os.path.samestat(os.fstat(root), os.fstat(_root_fd(fds, recording_root))):
             raise ValueError("recording directory changed while listing")
         return dict(episodes=episodes, total=total, truncated=total > limit)
@@ -407,17 +662,49 @@ def _pack(stage, files, archive):
     return size, digest.hexdigest()
 
 
+def _snapshot_zip(root, name, version, archive, episode_id):
+    size = version[4]
+    if not 0 < size <= _MAX_ARCHIVE:
+        raise ValueError("ZIP exceeds the wire byte budget")
+    with os.fdopen(os.open(name, _FILE, dir_fd=root), "rb") as source:
+        _check_version(os.fstat(source.fileno()), version)
+        digest = _copy_bytes(source, archive, size)
+        _check_version(os.fstat(source.fileno()), version)
+    archive.seek(0)
+    _read_recorder_zip(archive, size, episode_id, upload=True)
+    archive.seek(0)
+    return size, digest
+
+
+def _confirm_upload_source(fds, recording_root, root, episode_id, other_format):
+    # Re-walk without links and check the competing name just before releasing the snapshot.
+    before = os.fstat(root)
+    if not os.path.samestat(before, os.fstat(_root_fd(fds, recording_root))):
+        raise ValueError("recording root changed while preparing the archive")
+    if _source(root, episode_id, other_format) is not None:
+        raise ValueError("ambiguous duplicate episode")
+    _check_version(os.fstat(root), _version(before))
+
+
 @contextmanager
-def episode_archive(recording_root: Path, episode_id: str) -> Iterator[tuple[BinaryIO, int, str]]:
-    """Yield (rewound USTAR, byte length, SHA-256) from a checked private snapshot."""
+def episode_archive(recording_root: Path, episode_id: str) -> Iterator[tuple[BinaryIO, int, str, str]]:
+    """Yield (rewound snapshot, byte length, SHA-256, Content-Type)."""
     if not isinstance(episode_id, str) or not _ID.fullmatch(episode_id):
         raise ValueError("invalid episode_id")
     recording_root = Path(recording_root).absolute()
     with ExitStack() as stream, ExitStack() as fds:
         root = _root_fd(fds, recording_root)
+        raw = _source(root, episode_id, _RAW_FORMAT)
+        zipped = _source(root, episode_id, _ZIP_FORMAT)
+        if raw is not None and zipped is not None:
+            raise ValueError("ambiguous duplicate episode")
+        if raw is None and zipped is None:
+            raise ValueError("no eligible local episode")
         checks = []
-        episode = _directory(fds, root, episode_id, checks)
-        _entries(episode, ("manifest.json", "events.jsonl", "images"), allow_export=True)
+        if raw is not None:
+            episode = _directory(fds, root, episode_id, checks)
+            _check_version(os.fstat(episode), raw[1])
+            _entries(episode, ("manifest.json", "events.jsonl", "images"), allow_export=True)
         # Never stage inside a recording source, even if it is writable.
         configured_tmp = os.environ.get("TMPDIR")
         scratch = Path(configured_tmp).absolute() if configured_tmp else _SYSTEM_TMP.resolve(strict=True)
@@ -426,6 +713,14 @@ def episode_archive(recording_root: Path, episode_id: str) -> Iterator[tuple[Bin
                 os.path.samestat(os.fstat(root), os.fstat(scratch_fd))):
             raise ValueError("upload scratch must be outside the recording root")
         archive = stream.enter_context(tempfile.TemporaryFile(dir=scratch))
+        if zipped is not None:
+            name, version = zipped
+            size, digest = _snapshot_zip(root, name, version, archive, episode_id)
+            _confirm_upload_source(fds, recording_root, root, episode_id, _RAW_FORMAT)
+            _check_version(os.stat(name, dir_fd=root, follow_symlinks=False), version)
+            fds.close()
+            yield archive, size, digest, "application/zip"
+            return
         with tempfile.TemporaryDirectory(prefix=".vla-upload-", dir=scratch) as private:
             stage = Path(private)
             files = {}
@@ -465,8 +760,6 @@ def episode_archive(recording_root: Path, episode_id: str) -> Iterator[tuple[Bin
             size, digest = _pack(stage, files, archive)
         for parent, name, version in reversed(checks):
             _check_version(os.stat(name, dir_fd=parent, follow_symlinks=False), version)
-        # Re-walk the configured root without links, not merely its pinned descriptor.
-        if not os.path.samestat(os.fstat(root), os.fstat(_root_fd(fds, recording_root))):
-            raise ValueError("recording root changed while preparing the archive")
-        fds.close()  # Only the anonymous tar needs to survive the caller's upload.
-        yield archive, size, digest
+        _confirm_upload_source(fds, recording_root, root, episode_id, _ZIP_FORMAT)
+        fds.close()  # Only the anonymous snapshot needs to survive the caller's upload.
+        yield archive, size, digest, "application/x-tar"

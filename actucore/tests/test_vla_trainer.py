@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 from threading import Event, Thread
 import time
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -37,6 +38,8 @@ MS = 1_000_000
 SPLIT = dict(train=['train-1'], val=['val-1'], camera_map=CAM)
 JOB = dict(request_id='fit-1', dataset_version='ds-' + 'a' * 64, camera_map=CAM, gpu_ids=[2], steps=4)
 MODEL = 'm-' + 'b' * 64
+BAG_ID = '20231114T221320Z'
+MCAP_MAGIC = b'\x89MCAP0\r\n'
 
 
 def write_events(raw, events):
@@ -96,6 +99,64 @@ def response(status=200, obj=None, *, raw=None, location=None):
                            getheader=lambda key, default=None: location if key.lower() == 'location' else default)
 
 
+def recorder_zip(root, *, damage=None, compress=zipfile.ZIP_STORED):
+    """A synthetic flat archive in the format of Recorder #453, without a ROS writer."""
+    root.mkdir(parents=True, exist_ok=True)
+    start = 1_700_000_000_000_000_000
+    span = 100 * MS
+
+    def stream(topic, fmt, ros_type, n, **extra):
+        return dict(topic=topic, format=fmt, ros_type=ros_type, written=n, received=n,
+                    queue_dropped=0, has_samples=n > 0, first_recv_ns=start if n else None,
+                    last_recv_ns=start + span if n else None, max_gap_ns=span if n else 0,
+                    clock_regressions=0, observed_hz=10.0 if n else None, **extra)
+
+    camera = stream('/cam/top', 'image/jpeg', 'sensor_msgs/msg/CompressedImage',
+                    0 if damage == 'zero-images' else 2, cam_key='top', camera_id='serial-top', role='overhead',
+                    id_source='raw_topic' if damage == 'unnamed-camera' else 'camera_map')
+    joints = stream('/skeleton', 'state/joint' if damage == 'joint-format' else 'sensor/skeleton',
+                    'std_msgs/msg/String', 2)
+    if damage in ('empty-joints', 'unknown-joints', 'invalid-joints'):
+        joints['joint_messages_' + {'empty-joints': 'empty', 'unknown-joints': 'unknown_shape',
+                                    'invalid-joints': 'invalid_json'}[damage]] = 2
+    streams = [camera, joints]
+    manifest = dict(schema_version=1, episode_id='wrong-id' if damage == 'wrong-id' else BAG_ID,
+                    task='Observe the colored blocks', state='saved', started_at_ns=start,
+                    ended_at_ns=start + span, duration_ns=span, error='', serialization_format='cdr',
+                    streams=streams, degraded=False, bag_timestamp='recorder receive time, Unix nanoseconds',
+                    queue_dropped=0)
+    if damage == 'explicit-fps':
+        manifest['fps'] = 12
+    manifest.update({'null-error': {'error': None}, 'degraded': {'degraded': True},
+                     'queue-drop': {'queue_dropped': 1}}.get(damage, {}))
+    metadata = {'rosbag2_bagfile_information': {'storage_identifier': 'mcap',
+                 'relative_file_paths': ['bag_0.mcap'], 'message_count': sum(x['written'] for x in streams),
+                 'topics_with_message_count': [{'topic_metadata': {'name': x['topic'], 'type': x['ros_type'],
+                                               'serialization_format': 'cdr'}, 'message_count': x['written']}
+                                              for x in streams]}}
+    synthetic_records = b'fixture-mcap-body-not-a-real-bag' * 512
+    bag = (b'badmagic' if damage == 'bad-header' else MCAP_MAGIC) + synthetic_records
+    bag += b'badmagic' if damage == 'bad-footer' else MCAP_MAGIC
+    path = root / f'record-{BAG_ID}.zip'
+    with zipfile.ZipFile(path, 'w', compression=compress) as archive:
+        archive.writestr('manifest.json', '{' if damage == 'bad-json' else json.dumps(manifest))
+        archive.writestr('metadata.yaml', json.dumps(metadata))  # JSON is a valid YAML subset.
+        archive.writestr('nested/bag_0.mcap' if damage == 'nonflat-member' else 'bag_0.mcap', bag)
+        if damage == 'extra-member':
+            archive.writestr('unrelated.txt', 'not a Recorder output')
+        if damage == 'duplicate-member':
+            with pytest.warns(UserWarning, match='Duplicate name'):
+                archive.writestr('manifest.json', json.dumps(manifest))
+    if damage in ('truncated', 'bad-bag-crc'):
+        data = path.read_bytes()
+        if damage == 'truncated':
+            path.write_bytes(data[:-8])
+        else:
+            n = data.index(synthetic_records) + len(synthetic_records) // 2
+            path.write_bytes(data[:n] + bytes([data[n] ^ 1]) + data[n + 1:])
+    return path
+
+
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
     def no_network(*args, **kwargs):
@@ -117,7 +178,7 @@ def wire(monkeypatch):
 
     def request(method, path, body=None, headers=None):
         headers = {k.lower(): v for k, v in headers.items()}
-        if headers.get('content-type') == 'application/x-tar':
+        if headers.get('content-type') in ('application/x-tar', 'application/zip'):
             # HTTPConnection reads a file in blocks, not one multi-GB bytes object.
             body = b''.join(iter(lambda: body.read(8192), b''))
         wire.calls.append((method, path, headers, body))
@@ -177,6 +238,176 @@ def test_wire_archive_hashes_only_raw_files_and_retries_match(card, wire, tmp_pa
     assert not (raw / 'SHA256SUMS').exists()
     assert call(card, 'upload_episode', episode_id=raw.name) == {'episode_id': raw.name}
     assert len(wire.calls) == 2 and wire.calls[1] == wire.calls[0]
+
+
+@pytest.mark.parametrize('flavor', [None, 'joint-format', 'explicit-fps', 'unknown-joints', 'invalid-joints'])
+def test_recorder_zip_list_and_original_wire_bytes(card, wire, tmp_path, flavor):
+    root = tmp_path / 'raw'
+    bag = recorder_zip(root, damage=flavor, compress=zipfile.ZIP_DEFLATED if flavor else zipfile.ZIP_STORED)
+    raw = sealed(root)
+    (root / f'.record-{BAG_ID}.partial').mkdir()
+    reply = dispatch(card, 'list_episodes')
+    assert reply['total'] == 2 and reply['truncated'] is False
+    listed, legacy = reply['episodes']
+    assert listed['episode_id'] == BAG_ID and listed['format'] == 'recorder_zip' and listed['ready_for_upload'] is True
+    assert listed['cameras'] == ['top'] and listed['counts'] == {'image': 2, 'state': 2, 'action': 0}
+    assert listed['fps'] == (12 if flavor == 'explicit-fps' else None)
+    assert legacy['episode_id'] == raw.name and legacy['format'] == 'm1_raw' and legacy['ready_for_upload'] is True
+    assert not wire.calls and str(root) not in json.dumps(reply)
+
+    data = bag.read_bytes()
+    wire.reply = lambda *_: response(201, {'episode_id': BAG_ID})
+    assert call(card, 'upload_episode', episode_id=BAG_ID) == {'episode_id': BAG_ID}
+    method, path, headers, body = wire.calls[0]
+    assert (method, path) == ('PUT', '/v1/episodes/' + BAG_ID)
+    assert headers['content-type'] == 'application/zip' and headers['authorization'] == 'Bearer ' + KEY
+    assert int(headers['content-length']) == len(data) and headers['x-content-sha256'] == sha256(data).hexdigest()
+    assert 'transfer-encoding' not in headers and body == data == bag.read_bytes()
+    assert len(wire.calls) == 1
+
+
+@pytest.mark.parametrize('damage,status', [
+    ('zero-images', 'no_valid_samples'), ('unnamed-camera', 'no_valid_samples'),
+    ('empty-joints', 'no_valid_samples'), ('bad-json', 'incomplete_or_invalid'),
+    ('wrong-id', 'incomplete_or_invalid'), ('truncated', 'incomplete_or_invalid'),
+    ('nonflat-member', 'incomplete_or_invalid'), ('extra-member', 'incomplete_or_invalid'),
+    ('duplicate-member', 'incomplete_or_invalid'), ('null-error', 'incomplete_or_invalid'),
+    ('degraded', 'incomplete_or_invalid'), ('queue-drop', 'incomplete_or_invalid'),
+])
+def test_recorder_zip_shape_or_missing_samples_never_upload(card, wire, tmp_path, damage, status):
+    recorder_zip(tmp_path / 'raw', damage=damage)
+    reply = dispatch(card, 'list_episodes')
+    row, = reply['episodes']
+    assert row['episode_id'] == BAG_ID and row['ready_for_upload'] is False and row['status'] == status
+    error(call(card, 'upload_episode', episode_id=BAG_ID))
+    assert not wire.calls and str(tmp_path) not in json.dumps(reply)
+
+
+@pytest.mark.parametrize('damage', ['bad-header', 'bad-footer', 'bad-bag-crc'])
+def test_recorder_zip_upload_checks_bag_that_listing_never_opens(card, wire, tmp_path, monkeypatch, damage):
+    from plugins.vla_trainer import archive
+
+    recorder_zip(tmp_path / 'raw', damage=damage)
+    member_open = zipfile.ZipFile.open
+    member_chunks = archive._zip_chunks
+    payloads = []
+
+    def only_manifest(package, member, *args, **kwargs):
+        assert getattr(member, 'filename', member) == 'manifest.json'
+        return member_open(package, member, *args, **kwargs)
+
+    def only_manifest_chunks(source, member, offset):
+        payloads.append(member.filename)
+        return member_chunks(source, member, offset)
+
+    with monkeypatch.context() as listing:
+        listing.setattr(zipfile.ZipFile, 'open', only_manifest)
+        listing.setattr(archive, '_zip_chunks', only_manifest_chunks)
+        row, = dispatch(card, 'list_episodes')['episodes']
+        assert row['ready_for_upload'] is True  # summary only, upload does the byte check
+        assert payloads == ['manifest.json']
+    result = call(card, 'upload_episode', episode_id=BAG_ID)
+    error(result)
+    assert not wire.calls and str(tmp_path) not in json.dumps(result)
+
+
+@pytest.mark.parametrize('hard', [False, True], ids=['symlink', 'hardlink'])
+def test_recorder_zip_ignores_linked_file_and_never_uploads(card, wire, tmp_path, hard):
+    source = recorder_zip(tmp_path / 'outside')
+    root = tmp_path / 'raw'
+    root.mkdir()
+    alias = root / source.name
+    if hard:
+        os.link(source, alias)
+    else:
+        alias.symlink_to(source)
+    result = dispatch(card, 'list_episodes')
+    assert result['total'] == 0 and result['episodes'] == []
+    error(call(card, 'upload_episode', episode_id=BAG_ID))
+    assert not wire.calls and source.is_file()
+
+
+def test_m1_and_recorder_same_id_fail_closed_without_choosing(card, wire, tmp_path):
+    root = tmp_path / 'raw'
+    recorder_zip(root)
+    sealed(root, BAG_ID)
+    result = dispatch(card, 'list_episodes')
+    assert result['total'] == 1 and result['truncated'] is False
+    row, = result['episodes']
+    assert (row['episode_id'], row['format'], row['status'], row['ready_for_upload']) == (
+        BAG_ID, None, 'ambiguous_duplicate', False,
+    )
+    error(call(card, 'upload_episode', episode_id=BAG_ID))
+    assert not wire.calls
+
+
+@pytest.mark.parametrize('race', ['second-source', 'replaced-root'])
+def test_recorder_zip_does_not_upload_when_snapshot_source_changes(card, wire, tmp_path, monkeypatch, race):
+    from plugins.vla_trainer import archive
+
+    root = tmp_path / 'raw'
+    recorder_zip(root)
+    read_snapshot = archive._read_recorder_zip
+    changes = []
+
+    def change_after_validation(source, size, episode_id, *, upload=False):
+        result = read_snapshot(source, size, episode_id, upload=upload)
+        if upload:
+            changes.append(episode_id)
+            if race == 'second-source':
+                (root / BAG_ID).mkdir()
+            else:
+                root.rename(tmp_path / 'retired-recordings')
+                recorder_zip(root)
+        return result
+
+    monkeypatch.setattr(archive, '_read_recorder_zip', change_after_validation)
+    result = call(card, 'upload_episode', episode_id=BAG_ID)
+    error(result)
+    assert changes == [BAG_ID] and not wire.calls and str(tmp_path) not in json.dumps(result)
+
+
+@pytest.mark.parametrize('compression', [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED], ids=['wire', 'expanded'])
+def test_recorder_zip_byte_budgets_without_large_fixture(card, wire, tmp_path, monkeypatch, compression):
+    from plugins.vla_trainer import archive
+
+    package = recorder_zip(tmp_path / 'raw', compress=compression)
+    with zipfile.ZipFile(package) as z:
+        expanded = sum(i.file_size for i in z.infolist())
+    if compression == zipfile.ZIP_STORED:
+        budget = package.stat().st_size - 1
+        assert expanded <= budget < package.stat().st_size
+    else:
+        budget = expanded - 1
+        assert package.stat().st_size < budget < expanded
+    monkeypatch.setattr(archive, '_MAX_ARCHIVE', budget)
+    row, = dispatch(card, 'list_episodes')['episodes']
+    assert row['status'] == 'incomplete_or_invalid' and row['ready_for_upload'] is False
+    error(call(card, 'upload_episode', episode_id=BAG_ID))
+    assert not wire.calls
+
+
+@pytest.mark.parametrize('fps', [1, 30, 120])
+def test_optional_dataset_fps_schema_and_wire(card, wire, fps):
+    schema = card.get_tools()[0]['inputSchema']
+    assert schema['properties']['fps'] == {'type': 'integer', 'minimum': 1, 'maximum': 120}
+    assert 'fps' in schema['x-action-params']['create_dataset']['params']
+    assert 'fps' not in schema['x-action-params']['create_dataset']['required']
+    assert all('fps' not in entry['params'] for name, entry in schema['x-action-params'].items() if name != 'create_dataset')
+    assert call(card, 'create_dataset', **SPLIT) == {}
+    assert call(card, 'create_dataset', **SPLIT, fps=fps, **RPC_META) == {}
+    assert [(m, p, json.loads(body)) for m, p, _, body in wire.calls] == [
+        ('POST', '/v1/datasets', SPLIT), ('POST', '/v1/datasets', {**SPLIT, 'fps': fps}),
+    ]
+
+
+@pytest.mark.parametrize('fps', [False, True, 1.0, '30', None, 0, -1, 121])
+def test_dataset_fps_strict_and_never_accepted_on_job(card, wire, fps):
+    assert dispatch(card, 'create_dataset', **SPLIT, fps=fps) == {
+        'state': 'error', 'status': 422, 'error': 'fps must be an integer between 1 and 120',
+    }
+    assert dispatch(card, 'submit_job', **JOB, fps=30)['status'] == 422
+    assert not wire.calls
 
 
 @pytest.mark.parametrize('refs', ['single', 'scalar'])
@@ -939,7 +1170,7 @@ def test_list_projects_safe_metadata_and_degrades_bad_json(card, wire, tmp_path)
     assert (bad_row['cameras'], bad_row['counts']) == ([], {})
     assert failed_row['episode_id'] == failed.name and failed_row['ready_for_upload'] is False
     assert failed_row['outcome'] == 'failed'
-    assert good_row == {'episode_id': healthy.name, 'ready_for_upload': True, 'outcome': 'success',
+    assert good_row == {'episode_id': healthy.name, 'format': 'm1_raw', 'ready_for_upload': True, 'outcome': 'success',
                         'raw_status': 'valid', 'task': 'Observe the colored blocks', 'robot_type': 'bench',
                         'cameras': ['top', 'wrist'], 'fps': 10, 'counts': {'image': 6, 'state': 3, 'action': 2}}
     assert all(secret not in json.dumps(reply) for secret in (str(tmp_path), KEY, 'private_details'))
@@ -1016,7 +1247,7 @@ class Guard:
     def find_spec(self, name, *unused):
         if (name.split('.')[0] in {'torch', 'torchvision', 'jax', 'jaxlib', 'lerobot', 'openpi', 'transformers',
                                    'huggingface_hub', 'flax', 'pyarrow', 'datasets', 'rclpy', 'requests',
-                                   'sensor_msgs', 'std_msgs', 'services'}
+                                   'sensor_msgs', 'std_msgs', 'services', 'rosbag2_py', 'mcap', 'mcap_ros2'}
                 or {'vla_recorder', 'openpi_worker'} & set(name.split('.'))):
             self.attempted.append(name)
             raise RuntimeError('unexpected trainer dependency: ' + name)
@@ -1091,3 +1322,33 @@ c = VLATrainerPlugin({}, recording_root=sys.argv[2])
 result = c.dispatch('vlatrainer', {'action': 'list_episodes'})
 assert result['total'] == 1 and result['episodes'][0]['ready_for_upload'] is True, result
 ''', str(raw.parent), pillow=False)
+
+
+def test_recorder_zip_does_not_import_pillow_ros_mcap_or_models(tmp_path):
+    package = recorder_zip(tmp_path / 'raw')
+    run_guarded(tmp_path, '''
+import io, time
+
+from plugins.vla_trainer import VLATrainerPlugin
+http.client.HTTPConnection = Mock()
+conn = http.client.HTTPConnection.return_value
+conn.getresponse.return_value.status = 201
+conn.getresponse.return_value.read.side_effect = io.BytesIO(b'{}').read
+def sink(method, path, *, headers, body):
+    assert (method, path, headers['Content-Type']) == ('PUT', '/v1/episodes/' + sys.argv[3], 'application/zip')
+    assert body.read(4) == b'PK\\x03\\x04'
+conn.request.side_effect = sink
+card = VLATrainerPlugin({'endpoint': 'http://127.0.0.1:12345', 'api_key': 'test-only-lightweight-client'},
+                        recording_root=sys.argv[2])
+def call(action, **args):
+    return card.dispatch('vlatrainer', {'action': action, **args})
+listed, = call('list_episodes')['episodes']
+assert listed['format'] == 'recorder_zip' and listed['ready_for_upload'] is True, listed
+reply = call('upload_episode', episode_id=sys.argv[3])
+end = time.monotonic() + 5
+while reply.get('state') == 'in_progress' and time.monotonic() < end:
+    time.sleep(.01)
+    reply = call('operation_status', operation_id=reply['operation_id'])
+assert reply == {}, reply
+conn.request.assert_called_once()
+''', str(package.parent), BAG_ID, pillow=False)
