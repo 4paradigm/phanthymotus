@@ -18,6 +18,14 @@ _MCAP_MAGIC = b'\x89MCAP0\r\n'
 _STOP = object()
 
 
+def _create_topic(writer, stream):
+    import rosbag2_py as bag
+
+    writer.create_topic(bag.TopicMetadata(
+        name=stream['topic'], type=stream['ros_type'], serialization_format='cdr',
+        offered_qos_profiles=stream.get('offered_qos_profiles', '')))
+
+
 def _open_writer(path, streams):
     # Keep plugins/list and card discovery usable without the optional MCAP backend.
     import rosbag2_py as bag
@@ -26,9 +34,7 @@ def _open_writer(path, streams):
     writer.open(bag.StorageOptions(uri=str(path), storage_id='mcap'),
                 bag.ConverterOptions('', ''))
     for stream in streams:
-        writer.create_topic(bag.TopicMetadata(
-            name=stream['topic'], type=stream['ros_type'], serialization_format='cdr',
-            offered_qos_profiles=stream.get('offered_qos_profiles', '')))
+        _create_topic(writer, stream)
     return writer
 
 
@@ -89,6 +95,7 @@ class Episode:
             raise ValueError('Recorder queue limits must be positive')
         self.task = task
         self.streams = streams
+        self._by_topic = {s['topic']: s for s in streams}
         self._ended = None
         self._dir = Path(data_dir).expanduser().resolve()
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -107,13 +114,32 @@ class Episode:
                                     max_gap_ns=0, clock_regressions=0) for topic in topics}
         try:
             self._write_manifest()
-            self._writer = _open_writer(self._bag, streams)
+            known = [stream for stream in streams if stream.get('ros_type')]
+            self._writer = _open_writer(self._bag, known)
+            self._registered = {s['topic'] for s in known}
             self._thread = threading.Thread(target=self._run, name='recorder-writer', daemon=True)
             self._thread.start()
         except BaseException:
             self._writer = None
             shutil.rmtree(self.partial)
             raise
+
+    def bind_stream(self, stream):
+        """Bind a selected topic before subscribing. The worker owns bag registration."""
+        topic = stream['topic']
+        ros_type = stream.get('ros_type')
+        if not isinstance(ros_type, str) or not ros_type.strip():
+            raise ValueError(f'{topic}: binding requires a ROS message type')
+        with self._lock:
+            if self._state != 'recording':
+                raise RuntimeError(f'Recording is {self._state}')
+            if topic not in self._by_topic:
+                raise ValueError(f'Topic was not selected for this recording: {topic}')
+            selected = self._by_topic[topic]
+            for key in ('ros_type', 'format', 'camera_id', 'cam_key', 'role'):
+                if key in stream and selected.get(key) and selected[key] != stream[key]:
+                    raise ValueError(f'{topic}: conflicting {key}')
+            selected.update(deepcopy(stream))
 
     def write(self, topic, raw_bytes, recv_ns):
         """Queue the original CDR; Humble indexes by the supplied receive time.
@@ -124,6 +150,8 @@ class Episode:
             if self._state != 'recording':
                 return False
             counters = self._counts[topic]
+            if not self._by_topic[topic].get('ros_type'):
+                raise ValueError(f'{topic}: bind a ROS type before writing')
             previous = counters['last_recv_ns']
             counters['received'] += 1
             if previous is None:
@@ -147,14 +175,32 @@ class Episode:
             counters['queue_dropped'] += 1
             return False
 
+    def _register_if_known(self, topic):
+        if topic not in self._registered:
+            with self._lock:
+                stream = self._by_topic[topic].copy()
+            if stream.get('ros_type'):
+                _create_topic(self._writer, stream)
+                self._registered.add(topic)
+
     def _run(self):
         while True:
             entry = self._queue.get()
             if entry is _STOP:
+                # A type can become known while its publisher remains silent.
+                # Only genuinely unresolved topics exist solely in the manifest.
+                if not self._error:
+                    for topic in self._by_topic:
+                        try:
+                            self._register_if_known(topic)
+                        except Exception as exc:
+                            self._error = f'Registering {topic}: {exc}'
+                            break
                 return
             topic, raw, timestamp = entry
             try:
                 if not self._error:
+                    self._register_if_known(topic)
                     self._writer.write(topic, raw, timestamp)
                     with self._lock:
                         self._counts[topic]['written'] += 1
@@ -175,7 +221,7 @@ class Episode:
 
     def update_stream_metadata(self, updates):
         """Attach episode observations (such as a late first frame ID) before finalizing."""
-        with self._actions:
+        with self._actions, self._lock:
             if self._state in ('saved', 'discarded', 'interrupted'):
                 raise RuntimeError(f'Recording is {self._state}')
             for stream in self.streams:
@@ -196,12 +242,13 @@ class Episode:
                     rate = (counters['received'] - 1) * 1e9 / span
             streams.append({**stream, **counters, 'observed_hz': rate,
                             'has_samples': counters['written'] > 0})
-        manifest = {'schema_version': 1, 'episode_id': self.episode_id, 'task': self.task,
+        manifest = {'schema_version': 2, 'episode_id': self.episode_id, 'task': self.task,
                     'state': state or snapshot['state'], 'started_at_ns': snapshot['started_at_ns'],
                     'ended_at_ns': snapshot['ended_at_ns'], 'duration_ns': snapshot['duration_ns'],
                     'error': reason or snapshot['error'],
                     'serialization_format': 'cdr', 'streams': streams,
-                    'degraded': any(s['queue_dropped'] for s in streams),
+                    'degraded': any(s['queue_dropped'] or s.get('identity_error') or
+                                    s.get('discovery_warning') for s in streams),
                     'bag_timestamp': 'recorder receive time, Unix nanoseconds',
                     'queue_dropped': sum(s['queue_dropped'] for s in streams)}
         path = self.partial / 'manifest.json'

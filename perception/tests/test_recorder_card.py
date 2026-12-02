@@ -26,8 +26,13 @@ def mapped(key):
 
 
 def start(card, *wires):
-    return card.dispatch('recorder', dict(action='start', input_bindings=list(wires),
-                                         input_topics=[w['topic'] for w in wires]))
+    result = card.dispatch('recorder', dict(action='start', input_bindings=list(wires),
+                                            input_topics=[w['topic'] for w in wires]))
+    for w in wires:
+        typ = ('sensor_msgs/msg/CompressedImage' if w['format'] == 'image/jpeg'
+               else 'std_msgs/msg/String')
+        card._node.discover(w['topic'], typ)
+    return result
 
 
 class FakeEpisode:
@@ -36,6 +41,9 @@ class FakeEpisode:
         self.task = task
         self.streams, self.messages, self.metadata = streams, [], {}
         self.final = None
+
+    def bind_stream(self, stream):
+        next(s for s in self.streams if s['topic'] == stream['topic']).update(stream)
 
     def write(self, topic, raw, recv_ns):
         self.messages.append((topic, raw, recv_ns))
@@ -65,18 +73,16 @@ class FakeEpisode:
 
 @pytest.fixture
 def card(monkeypatch):
-    def open_node(streams, callback):
+    def open_node(streams, callback, discovery):
         node = SimpleNamespace(destroy_node=lambda: None)
         node.deliver = lambda topic, payload, ns: callback(node, topic, payload, ns)
+        node.discover = lambda topic, typ: discovery(node, topic, {
+            'ros_type': typ, 'subscription_status': 'subscribed', 'subscription_error': ''})
+        node.inputs = streams
         return node
 
-    def metadata(fmt, raw):
-        if fmt == 'image/jpeg':
-            return {'frame_id': raw.split(b'|')[0].decode()}
-        return {'joint_sample': 'empty' if raw == b'[]' else 'nonempty'}
-
-    monkeypatch.setattr(plugin, '_open_node', open_node)
-    monkeypatch.setattr(plugin, '_metadata', metadata)
+    monkeypatch.setattr(plugin, 'open_node', open_node)
+    monkeypatch.setattr(plugin, '_image_frame_id', lambda raw: raw.split(b'|')[0].decode())
     monkeypatch.setattr(plugin, 'Episode', FakeEpisode)
     cfg = {'camera_map': {'/a': mapped('left'), '/b': mapped('right'), '/missing': mapped('rear')},
            'expected_frame_ids': {'/a': 'left_optical'}}
@@ -105,7 +111,7 @@ def test_reversed_connections_raw_bytes_and_sparse_cameras(card):
     assert saved['duration_ns'] == 999
     assert saved['written_by_topic'] == {'/a': 1, '/b': 1, '/joints': 1}
     assert ep.metadata['/a']['observed_frame_id'] == 'left_optical'
-    assert ep.metadata['/joints']['joint_messages_empty'] == 1
+    assert ep.metadata['/joints']['subscription_status'] == 'subscribed'
     with pytest.raises(ValueError):
         card.dispatch('recorder', {'action': 'discard', 'episode_id': ident})
 
@@ -123,20 +129,18 @@ def test_no_first_frame_required_and_unused_config_is_ignored(card, wires):
     assert saved['written_by_topic'] == {w['topic']: 0 for w in wires}
 
 
-def test_late_wrong_frame_or_changed_identity_never_mixed(card):
+def test_camera_identity_conflict_marks_archive_and_keeps_raw_data(card):
     start(card, image('/a'), image('/b'))
-    assert card.dispatch('recorder', {'action': 'record'})['state'] == 'recording'
+    card.dispatch('recorder', {'action': 'record'})
     ep = card._episode
-    card._node.deliver('/b', b'first', 0)
-    card._node.deliver('/a', b'right_optical', 1)
-    assert ep.messages == [('/b', b'first', 0)]
-    assert 'frame_id' in card.dispatch('recorder', {'action': 'info'})['error_message']
-    with pytest.raises(ValueError, match='frame_id'):
-        card.dispatch('recorder', {'action': 'save'})
+    card._node.deliver('/b', b'first', 100)
+    card._node.deliver('/a', b'right_optical', 110)
     with pytest.raises(ValueError):
         start(card, joint())
-    card.shutdown()
-    assert ep.final and 'frame_id' in ep.final
+    card._node.deliver('/a', b'left_optical', 120)
+    assert card.dispatch('recorder', {'action': 'save'})['state'] == 'saved'
+    assert len(ep.messages) == 3
+    assert 'right_optical' in ep.metadata['/a']['identity_error']
 
 
 def test_unmapped_camera_topic_preserved_without_training_role():
@@ -192,20 +196,22 @@ def test_save_diagnostics_do_not_undo_publication(card, monkeypatch):
         card.dispatch('recorder', args)
 
 
-def test_frame_identity_verified_before_record_and_frozen_across_boundary(card):
-    start(card, image('/a'), image('/b'))
-    node = card._node
-    # No required first-frame gate for silent topics. A known conflict is distinct.
-    node.deliver('/a', b'another_frame', 1)
-    with pytest.raises(ValueError, match='frame_id'):
-        card.dispatch('recorder', {'action': 'record'})
-    node.deliver('/a', b'left_optical', 2)
-    node.deliver('/b', b'initial', 3)  # unconfigured header observed while ready
-    assert card.dispatch('recorder', {'action': 'record'})['state'] == 'recording'
-    node.deliver('/b', b'swapped', 4)
-    assert not card._episode.messages
-    with pytest.raises(ValueError, match='frame_id'):
-        card.dispatch('recorder', {'action': 'save'})
+def test_standard_core_inputs_and_equivalent_duplicate_wires_are_one_subscription(card):
+    result = card.dispatch('recorder', {'action': 'start', 'input_topic': '/a',
+                                       'input_topics': ['/a', '/a', '/position']})
+    assert [s['topic'] for s in result['topic_in']] == ['/a', '/position']
+    assert resolve_streams({'input_bindings': [joint(), joint()]}, {}, {}).keys() == {'/joints'}
+    with pytest.raises(ValueError, match='conflicting'):
+        resolve_streams({'input_bindings': [image('/a', 'left'), image('/a', 'right')]}, {}, {})
+    card._node.discover('/position', 'geometry_msgs/msg/Pose')
+    card.dispatch('recorder', {'action': 'record'})
+    ep = card._episode
+    card._node.deliver('/position', b'original-cdr', 42)
+    card._node.discover('/position', 'geometry_msgs/msg/Twist')
+    card._node.deliver('/position', b'another-type', 43)
+    card.dispatch('recorder', {'action': 'save'})
+    assert ep.messages == [('/position', b'original-cdr', 42)]
+    assert ep.metadata['/position']['type_mismatch_messages'] == 1
 
 
 @pytest.mark.parametrize('finish,success', [('save', 'saved'), ('discard', 'discarded')])
@@ -260,6 +266,8 @@ def test_mcp_schema_and_core_metadata(card):
     schema = tool['inputSchema']
     actions = schema['x-action-params']
     assert 'x-available-actions' not in schema
+    assert [port['format'] for port in tool['topic_in']] == ['*']
+    assert 'input_bindings' not in schema['properties']
     assert 'episode_id' not in schema['properties']
     assert actions['record']['params'] == ['task'] and not actions['record']['required']
     for action in ('save', 'discard'):
@@ -320,8 +328,7 @@ def test_two_simultaneous_record_calls_can_open_only_one_episode(card):
 @pytest.mark.parametrize('finish,stale_task', [('save', 'hidden task'), ('discard', False)])
 def test_stock_canvas_can_submit_resolved_ports_and_hidden_task(card, finish, stale_task):
     start(card, image('/a'), joint())
-    # canvas.js walks two rendered port elements and sets one string per
-    # topic-like schema property, even for input_topics with an array schema.
+    # Old canvases can still include topic-like fields on an action call.
     ports = {'input_topic': '/a', 'input_topics': '/joints'}
     original = card.dispatch('recorder', {'action': 'record', 'task': 'false', **ports})
     episode = card._episode
@@ -335,7 +342,7 @@ def test_stock_canvas_can_submit_resolved_ports_and_hidden_task(card, finish, st
 def test_core_camera_info_only_applies_to_wired_images():
     optics = {'schema': 'motus.camera/1', 'id': 'left', 'topic': '/cam', 'fov_deg': 61}
     source = {'input_bindings': [image('/cam'), joint()],
-              'camera_info': {'/cam': optics, '/unwired': {}, '/joints': {}}}
+              'camera_info': {'/cam': optics, '/unwired': {}}}
     streams = resolve_streams(source, {}, {})
     assert streams['/cam']['cam_key'] == 'left'
     assert streams['/cam']['camera_info'] == optics

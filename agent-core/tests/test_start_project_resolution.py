@@ -557,22 +557,3 @@ def test_loading_progress_retains_instance_identity(driver, monkeypatch, termina
     assert left[-1]['status'] == expected[terminal]
     if terminal != 'timeout':
         assert any(p['status'] == 'loading' and p.get('message') == 'downloading' for p in left)
-
-
-def test_typed_inputs_preserve_each_wire_and_legacy_camera_info(driver, monkeypatch):
-    tools = [{'name': 'recorder', 'inputSchema': {'properties': {'input_bindings': {'type': 'array'}}}}]
-    monkeypatch.setattr(config, 'main', {'services': {'mcp': [{'id': 'mcp-perception', 'tools': tools}]}})
-    right = {'topic': '/right', 'id': 'right', 'schema': 'motus.camera/1'}
-    driver.info_states['cam'] = [{'topic_out': [
-        {'topic': '/unused', 'format': 'image/depth-zlib'}, {'topic': '/right', 'format': 'image/jpeg'}],
-        'camera_info': [right]}]
-    cards = [_card('rec', 'recorder'), _card('legacy', 'other'), _card('cam', 'camera'), _card('silent', 'quiet')]
-    wires = [dict(_conn('cam', 'rec'), fromPortIdx=1),
-             dict(_conn('silent', 'rec', '/joints'), format='sensor/skeleton')]
-    assert _start({'cards': cards, 'connections': [*wires, wires[0], _conn('cam', 'legacy')]})
-    assert driver.starts['rec']['input_topics'] == ['/right', '/joints']
-    assert driver.starts['rec']['input_bindings'] == [
-        {'topic': '/right', 'format': 'image/jpeg'}, {'topic': '/joints', 'format': 'sensor/skeleton'},
-        {'topic': '/right', 'format': 'image/jpeg'}]
-    assert driver.starts['rec']['camera_info']['/right'] == right
-    assert 'input_bindings' not in driver.starts['legacy']

@@ -1,14 +1,12 @@
 """Perception MCP recorder. The project owns subscriptions; actions own episodes."""
 from __future__ import annotations
 
-from copy import deepcopy
-import json
 import logging
 from pathlib import Path
 import threading
-import time
 
 from .bindings import resolve_streams
+from .ros_topics import open_node
 from .storage import Episode
 
 log = logging.getLogger(__name__)
@@ -27,9 +25,8 @@ _ACTIONS = {
 
 TOOL = {
     'name': PREFIX, 'type': 'processor', 'multiInstance': False,
-    'description': '将已连接的多路相机与关节消息按来源录制为一次操作示范。',
-    'topic_in': [{'format': 'image/jpeg', 'desc': '相机图像，可接多路'},
-                 {'format': 'sensor/skeleton', 'desc': '关节状态，可接多路'}],
+    'description': '按真实 ROS 类型和原始频率录制已连接的话题。',
+    'topic_in': [{'format': '*', 'desc': 'ROS 话题，可接多路'}],
     'topic_out': [],
     'inputSchema': {
         'type': 'object', 'required': ['action'],
@@ -37,56 +34,18 @@ TOOL = {
             'action': {'type': 'string', 'enum': ['start', 'stop', 'info', *_ACTIONS]},
             'task': {'type': 'string', 'description': '可选的原始语言任务描述'},
             'input_topic': {'type': 'string'}, 'input_topics': {'type': 'array'},
-            'input_bindings': {'type': 'array'},
         },
         'x-action-params': _ACTIONS,
     },
 }
 
 
-def _open_node(streams, callback):
-    from rclpy.node import Node
-    from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
-    from sensor_msgs.msg import CompressedImage
-    from std_msgs.msg import String
-    node = Node('perception_recorder')
-    try:
-        graph = dict(node.get_topic_names_and_types())
-        qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT,
-                         history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
-        for topic, stream in streams.items():
-            ros_type = stream['ros_type']
-            if topic in graph and set(graph[topic]) != {ros_type}:
-                raise ValueError(f'{topic}: expected {ros_type}, discovered {graph[topic]}')
-            msg_type = CompressedImage if stream['format'] == 'image/jpeg' else String
-
-            def receive(raw, *, source=topic):
-                callback(node, source, raw, time.time_ns())
-
-            node.create_subscription(msg_type, topic, receive, qos, raw=True)
-        return node
-    except BaseException:
-        node.destroy_node()
-        raise
-
-
-def _metadata(fmt, raw):
-    # Deserialize a copy for diagnostics only; the writer always gets the original CDR.
+def _image_frame_id(raw):
+    # Both ROS image messages start with std_msgs/Header. Read that prefix only;
+    # decoding the image would copy the largest part of every camera sample.
     from rclpy.serialization import deserialize_message
-    from sensor_msgs.msg import CompressedImage
-    from std_msgs.msg import String
-    if fmt == 'image/jpeg':
-        msg = deserialize_message(raw, CompressedImage)
-        return {'frame_id': msg.header.frame_id}
-    msg = deserialize_message(raw, String)
-    try:
-        data = json.loads(msg.data)
-    except (TypeError, ValueError):
-        return {'joint_sample': 'invalid_json'}
-    joints = data.get('joints') if isinstance(data, dict) else None
-    if isinstance(joints, list):
-        return {'joint_sample': 'nonempty' if joints else 'empty'}
-    return {'joint_sample': 'unknown_shape'}
+    from std_msgs.msg import Header
+    return deserialize_message(raw, Header).frame_id
 
 
 class RecorderPlugin:
@@ -101,7 +60,9 @@ class RecorderPlugin:
         self._streams = {}
         self._live = {}
         self._episode = None
+        self._discovery = {}
         self._observed = {}
+        self._episode_types = {}
         self._opening = False
         self._finalizing = False
         self._fault = ''
@@ -129,52 +90,78 @@ class RecorderPlugin:
                 'recording_state': phase,
                 'episode_id': episode.episode_id if episode else None,
                 'available_actions': actions,
-                'topic_in': [{**stream, **self._live[topic]} for topic, stream in self._streams.items()],
+                'topic_in': [{**stream, **self._discovery[topic], **self._live[topic]}
+                             for topic, stream in self._streams.items()],
                 'topic_out': [], 'error_message': error,
                 'stats': stats,
                 'last_episode': self._last,
             }
+
+    def _bind_discovered(self, episode, topic, fields):
+        observed = self._observed[topic]
+        for key in ('subscription_status', 'publisher_count', 'subscription_error'):
+            if key in fields:
+                observed[key] = fields[key]
+        if fields.get('subscription_error'):
+            observed['discovery_warning'] = fields['subscription_error']
+        ros_type = fields.get('ros_type')
+        if fields.get('subscription_status') != 'subscribed':
+            if ros_type:
+                observed['discovered_ros_type'] = ros_type
+            return
+        recorded_type = self._episode_types.get(topic)
+        if recorded_type and ros_type != recorded_type:
+            observed['discovered_ros_type'] = ros_type
+            observed['discovery_warning'] = f'ROS type changed from {recorded_type} to {ros_type}'
+            return
+        episode.bind_stream({'topic': topic, **fields})
+        self._episode_types[topic] = ros_type
+
+    def _on_discovery(self, node, topic, fields):
+        with self._lock:
+            if node is not self._node:
+                return
+            self._discovery[topic] = fields
+            if self._episode and not (self._finalizing or self._finish_error):
+                self._bind_discovered(self._episode, topic, fields)
 
     def _on_raw(self, node, topic, raw, recv_ns):
         at_receipt = self._episode
         with self._lock:
             if node is not self._node:
                 return
-            stream, live = self._streams[topic], self._live[topic]
-            recording = (at_receipt is not None and at_receipt is self._episode
-                         and not (self._finalizing or self._finish_error or self._fault))
+            live = self._live[topic]
             live['received'] += 1
             live['last_recv_ns'] = recv_ns
-            try:
-                meta = _metadata(stream['format'], raw)
-                live.update(meta)
-                if 'frame_id' in meta:
-                    expected = stream.get('expected_frame_id') or live.get('first_frame_id')
-                    frame_id = meta['frame_id']
-                    if expected is not None and frame_id != expected:
-                        raise ValueError(f'{topic}: expected frame_id {expected!r}, got {frame_id!r}')
-                    if frame_id:
-                        live.setdefault('first_frame_id', frame_id)
-                if meta.get('joint_sample') == 'empty':
-                    live['empty_joint_messages'] = live.get('empty_joint_messages', 0) + 1
-                live['validation_error'] = ''
-            except Exception as error:
-                live['validation_error'] = str(error)
-                if recording:
-                    self._fault = f'{topic}: {error}'
-                return
+            fields = self._discovery[topic]
+            ros_type = fields.get('ros_type')
+            recording = (at_receipt is not None and at_receipt is self._episode
+                         and not (self._finalizing or self._finish_error or self._fault))
+            observed = self._observed[topic] if recording else None
             if recording:
-                observed = self._observed[topic]
-                if 'frame_id' in meta:
-                    observed['observed_frame_id'] = meta['frame_id']
-                elif meta.get('joint_sample') != 'nonempty':
-                    field = 'joint_messages_' + meta['joint_sample']
-                    observed[field] = observed.get(field, 0) + 1
-                # A queue overflow is reported in the per-topic counters.
+                if ros_type != self._episode_types.get(topic):
+                    observed['type_mismatch_messages'] = observed.get('type_mismatch_messages', 0) + 1
+                    return
                 try:
                     at_receipt.write(topic, raw, recv_ns)
-                except Exception as error:
-                    self._fault = f'{topic}: {error}'
+                except Exception as exc:
+                    self._fault = f'{topic}: {exc}'
+            if ros_type in ('sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage'):
+                try:
+                    frame = _image_frame_id(raw)
+                    live['observed_frame_id'] = frame
+                    expected = self._streams[topic].get('expected_frame_id') or live.get('first_frame_id')
+                    if frame:
+                        live.setdefault('first_frame_id', frame)
+                    if expected and frame != expected:
+                        raise ValueError(f'expected frame_id {expected!r}, got {frame!r}')
+                    live['identity_error'] = ''
+                    if observed is not None:
+                        observed.setdefault('observed_frame_id', frame)
+                except Exception as exc:
+                    live['identity_error'] = str(exc)
+                    if observed is not None:
+                        observed['identity_error'] = str(exc)
 
     def _start(self, args):
         streams = resolve_streams(args, self._cfg.get('camera_map', {}),
@@ -184,17 +171,18 @@ class RecorderPlugin:
                 return self._info()
             if self._episode:
                 raise ValueError('finish the active recording before changing inputs')
-        node = _open_node(streams, self._on_raw)
-        try:
-            self._executor.add_node(node)
-        except BaseException:
-            node.destroy_node()
-            raise
+        node = open_node(streams, self._on_raw, self._on_discovery)
         with self._lock:
             old = self._node
+            try:
+                # Callbacks may start as soon as the executor sees the node.
+                self._executor.add_node(node)
+            except BaseException:
+                node.destroy_node()
+                raise
             self._node, self._streams = node, streams
-            self._live = {topic: {'received': 0, 'last_recv_ns': None,
-                                  'validation_error': ''} for topic in streams}
+            self._live = {t: {'received': 0, 'last_recv_ns': None} for t in streams}
+            self._discovery = {t: {'subscription_status': 'waiting', 'ros_type': None} for t in streams}
         self._dispose(old)
         return self._info()
 
@@ -205,30 +193,23 @@ class RecorderPlugin:
             finally:
                 node.destroy_node()
 
-    def _check_camera_inputs(self):
-        for topic, live in self._live.items():
-            if self._streams[topic]['format'] == 'image/jpeg' and live['validation_error']:
-                raise ValueError(live['validation_error'])
-
     def _record(self, task):
         with self._lock:
             if self._node is None:
                 raise ValueError('start the recorder card first')
             if self._episode is not None:
                 raise ValueError('a recording is already active; save or discard it first')
-            self._check_camera_inputs()
-            streams = deepcopy(list(self._streams.values()))
+            streams = [dict(stream, receipt_clock='recorder_callback_unix_ns')
+                       for stream in self._streams.values()]
             self._opening = True
         try:
-            for stream in streams:
-                stream['subscription_qos'] = {'reliability': 'best_effort', 'durability': 'volatile',
-                                              'history': 'keep_last', 'depth': 20}
-                stream['receipt_clock'] = 'recorder_callback_unix_ns'
             episode = Episode(self._cfg.get('data_dir', DEFAULT_DATA_DIR), task, streams)
             try:
                 with self._lock:
-                    self._check_camera_inputs()
                     self._observed = {s['topic']: {} for s in streams}
+                    self._episode_types = {}
+                    for topic, fields in self._discovery.items():
+                        self._bind_discovered(episode, topic, fields)
                     self._fault, self._finish_error = '', ''
                     self._episode = episode
             except Exception:
@@ -275,8 +256,13 @@ class RecorderPlugin:
                 result['duration_ns'] = stats['duration_ns']
                 result['written_by_topic'] = {t: c['written'] for t, c in stats['streams'].items()}
                 result['queue_dropped'] = sum(c.get('queue_dropped', 0) for c in stats['streams'].values())
-                if stats.get('warnings'):
-                    result['warnings'] = list(stats['warnings'])
+                warnings = list(stats.get('warnings', []))
+                for topic, metadata in self._observed.items():
+                    for key in ('identity_error', 'discovery_warning'):
+                        if metadata.get(key):
+                            warnings.append(f'{topic}: {metadata[key]}')
+                if warnings:
+                    result['warnings'] = warnings
             except Exception as error:
                 log.warning('recorder saved %s but could not report diagnostics: %s', episode_id, error)
                 result['summary_error'] = str(error)
@@ -292,7 +278,7 @@ class RecorderPlugin:
             node, episode = self._node, self._episode
             reason = self._fault or self._finish_error or 'project stopped'
             self._node, self._episode = None, None
-            self._streams, self._live = {}, {}
+            self._streams, self._live, self._discovery = {}, {}, {}
             self._fault, self._finish_error = '', ''
         try:
             if episode:

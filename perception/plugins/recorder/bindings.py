@@ -3,10 +3,6 @@ from copy import deepcopy
 import re
 
 
-ROS_TYPES = {
-    'image/jpeg': 'sensor_msgs/msg/CompressedImage',
-    'sensor/skeleton': 'std_msgs/msg/String',
-}
 _SAFE_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 
 
@@ -17,30 +13,42 @@ def _identity(value):
 
 def resolve_streams(args, camera_map, expected_frame_ids):
     """Use the same camera_id/role/cam_key contract as the VLA camera map."""
-    wires = args.get('input_bindings')
-    if wires is None and not args.get('input_topics') and not args.get('input_topic'):
-        wires = []
-    if not isinstance(wires, list):
-        raise ValueError('connected inputs require typed input_bindings from Core')
+    topics = args.get('input_topics', [])
+    first = args.get('input_topic', '')
+    if not isinstance(topics, list) or not isinstance(first, str):
+        raise ValueError('expected input_topic as a name and input_topics as a list')
+    topics = [*topics, *([first] if first else [])]
     if not isinstance(camera_map, dict) or not isinstance(expected_frame_ids, dict):
         raise ValueError('camera_map and expected_frame_ids must be objects keyed by topic')
     camera_info = args.get('camera_info', {})
     if not isinstance(camera_info, dict):
         raise ValueError('camera_info must be keyed by topic')
+    # Earlier Recorder clients supplied per-edge hints. A hint never determines
+    # the ROS message type: the publisher is authoritative.
+    hints = {}
+    wires = args.get('input_bindings', [])
+    if not isinstance(wires, list):
+        raise ValueError('input_bindings must be a list')
+    for wire in wires:
+        if not isinstance(wire, dict) or not _identity(wire.get('topic')):
+            raise ValueError('each input binding requires a topic')
+        topic = wire['topic']
+        hint = {k: wire[k] for k in ('format', 'camera_info') if k in wire}
+        if topic in hints and hints[topic] != hint:
+            raise ValueError(f'{topic}: conflicting input bindings')
+        hints[topic] = hint
+    if any(not _identity(t) or not t.startswith('/') for t in [*topics, *hints]):
+        raise ValueError('expected absolute ROS topic names')
+    if topics and wires and set(topics) != hints.keys():
+        raise ValueError('input_bindings and input_topics disagree')
     streams = {}
     identities, roles, keys = set(), set(), set()
-    for wire in wires:
-        if not isinstance(wire, dict):
-            raise ValueError('each input binding must be an object')
-        topic, fmt = wire.get('topic'), wire.get('format')
-        if not _identity(topic) or not topic.startswith('/') or topic in streams:
-            raise ValueError(f'invalid or duplicate input topic: {topic!r}')
-        if not isinstance(fmt, str) or fmt not in ROS_TYPES:
-            raise ValueError(f'{topic}: unsupported recorder format {fmt!r}')
-        stream = {'topic': topic, 'format': fmt, 'ros_type': ROS_TYPES[fmt]}
+    for topic in sorted(set(topics or hints)):
+        wire = hints.get(topic, {})
+        stream = {'topic': topic, 'ros_type': None, 'id_source': 'raw_topic'}
+        if wire.get('format'):
+            stream['format'] = wire['format']
         streams[topic] = stream
-        if fmt != 'image/jpeg':
-            continue
         declared = None
         if 'camera_info' in wire or topic in camera_info:
             info = wire.get('camera_info', camera_info.get(topic))
@@ -68,7 +76,6 @@ def resolve_streams(args, camera_map, expected_frame_ids):
         else:
             # Archive by the exact ROS topic. No training feature is assigned until
             # a physical identity/role is established by the rig configuration.
-            stream['id_source'] = 'raw_topic'
             if declared is not None:
                 if declared in identities:
                     raise ValueError(f'{topic}: duplicate camera_id')
@@ -85,12 +92,4 @@ def resolve_streams(args, camera_map, expected_frame_ids):
         keys.add(key)
         stream.update(camera_id=camera_id, role=role, cam_key=key,
                       id_source='camera_info' if declared else 'camera_map')
-    named_topics = args.get('input_topics')
-    if named_topics is not None:
-        if (not isinstance(named_topics, list)
-                or not all(isinstance(t, str) for t in named_topics)
-                or set(named_topics) != streams.keys()):
-            raise ValueError('input_bindings and input_topics disagree')
-    if args.get('input_topic') and args['input_topic'] not in streams:
-        raise ValueError('input_topic is missing from input_bindings')
-    return {topic: streams[topic] for topic in sorted(streams)}
+    return streams

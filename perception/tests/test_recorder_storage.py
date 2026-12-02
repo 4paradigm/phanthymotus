@@ -18,6 +18,7 @@ from plugins.recorder import storage
 
 
 STREAMS = [{'topic': '/joints', 'ros_type': 'std_msgs/msg/String', 'format': 'sensor/skeleton'}]
+UNRESOLVED = {'topic': '/late', 'format': 'app/example', 'ros_type': None}
 
 
 class Writer:
@@ -141,11 +142,15 @@ def test_atomic_publish_keeps_external_file_and_can_be_retried(episode, tmp_path
     assert episode.save() == str(final)
 
 
-def test_rosbag2_round_trip_when_mcap_is_installed(tmp_path):
+@pytest.mark.parametrize('discover_late', [False, True], ids=['known', 'late-bound'])
+def test_rosbag2_round_trip_when_mcap_is_installed(tmp_path, discover_late):
     rosbag = pytest.importorskip('rosbag2_py')
     # ROS 2 little-endian CDR for std_msgs/msg/String { data: 'ok' }.
     raw = b'\x00\x01\x00\x00\x03\x00\x00\x00ok\x00'
-    episode = storage.Episode(tmp_path, '', STREAMS)
+    streams = [{**STREAMS[0], 'ros_type': None}] if discover_late else STREAMS
+    episode = storage.Episode(tmp_path, '', streams)
+    if discover_late:
+        episode.bind_stream(STREAMS[0])
     assert episode.write('/joints', raw, 123456789)
     with zipfile.ZipFile(episode.save()) as package:
         package.extractall(tmp_path / 'replay')
@@ -183,7 +188,82 @@ def test_silent_topic_and_late_observed_frame_id(tmp_path, monkeypatch):
         assert camera['written'] == 1 and camera['observed_frame_id'] == 'left'
 
 
-@pytest.mark.parametrize('streams', [[], STREAMS], ids=['no-wires', 'silent-topic'])
+def test_discovery_before_first_sample_registers_once_and_preserves_order(tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def create_topic(writer, stream):
+        assert not writer.streams
+        assert threading.current_thread() is not threading.main_thread()
+        entered.set()
+        assert release.wait(5)
+        writer.streams.append(stream)
+
+    monkeypatch.setattr(storage, '_open_writer', Writer)
+    monkeypatch.setattr(storage, '_create_topic', create_topic)
+    episode = storage.Episode(tmp_path, '', [UNRESOLVED])
+    writer = episode._writer
+    binding = {**UNRESOLVED, 'ros_type': 'std_msgs/msg/String',
+               'offered_qos_profiles': '[]', 'type_source': 'ros_graph'}
+    try:
+        with pytest.raises(ValueError, match='before writing'):
+            episode.write('/late', b'untyped', 11)
+        episode.bind_stream(binding)
+        assert episode.write('/late', b'first', 22) and entered.wait(5)
+        episode.bind_stream(binding)
+        assert episode.write('/late', b'second', 33)
+        with pytest.raises(ValueError, match='conflicting ros_type'):
+            episode.bind_stream({**binding, 'ros_type': 'std_msgs/msg/Bool'})
+        with pytest.raises(ValueError, match='not selected'):
+            episode.bind_stream({**binding, 'topic': '/not-selected'})
+        assert not writer.messages
+    finally:
+        release.set()
+    with zipfile.ZipFile(episode.save()) as archive:
+        stream, = json.loads(archive.read('manifest.json'))['streams']
+        assert stream['written'] == stream['received'] == 2 and stream['queue_dropped'] == 0
+        assert all(stream[key] == value for key, value in binding.items())
+    assert writer.messages == [('/late', b'first', 22), ('/late', b'second', 33)]
+    assert writer.streams == [binding]
+    with pytest.raises(RuntimeError, match='saved'):
+        episode.bind_stream(binding)
+
+
+def test_silent_unresolved_and_late_bound_topics(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, '_open_writer', Writer)
+    monkeypatch.setattr(storage, '_create_topic', lambda writer, stream: writer.streams.append(stream))
+    unanswered = {**UNRESOLVED, 'topic': '/offline'}
+    episode = storage.Episode(tmp_path, '', [unanswered, UNRESOLVED])
+    known = {**UNRESOLVED, 'ros_type': 'std_msgs/msg/String'}
+    episode.bind_stream(known)
+    writer = episode._writer
+    with zipfile.ZipFile(episode.save()) as archive:
+        offline, silent = json.loads(archive.read('manifest.json'))['streams']
+        assert offline['ros_type'] is None and silent['ros_type'] == known['ros_type']
+        assert all(s['has_samples'] is False and s['received'] == s['written'] == 0
+                   for s in (offline, silent))
+        assert writer.streams == [known]
+
+
+@pytest.mark.parametrize('with_sample', [False, True])
+def test_late_bag_registration_failure_preserves_draft(tmp_path, monkeypatch, with_sample):
+    def fail(writer, stream):
+        raise OSError('cannot register')
+
+    monkeypatch.setattr(storage, '_open_writer', Writer)
+    monkeypatch.setattr(storage, '_create_topic', fail)
+    episode = storage.Episode(tmp_path, '', [UNRESOLVED])
+    episode.bind_stream({**UNRESOLVED, 'ros_type': 'std_msgs/msg/String'})
+    if with_sample:
+        assert episode.write('/late', b'data', 100)
+    with pytest.raises(RuntimeError, match='cannot register'):
+        episode.save()
+    assert episode.partial.is_dir() and not list(tmp_path.glob('*.zip'))
+    assert episode.stats()['streams']['/late']['written'] == 0
+    episode.discard()
+
+
+@pytest.mark.parametrize('streams', [[], STREAMS, [UNRESOLVED]],
+                         ids=['no-wires', 'silent-topic', 'unresolved-topic'])
 def test_empty_rosbag2_round_trip_when_mcap_is_installed(tmp_path, streams):
     rosbag = pytest.importorskip('rosbag2_py')
     episode = storage.Episode(tmp_path, '', streams)

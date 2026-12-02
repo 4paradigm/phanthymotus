@@ -61,6 +61,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
   document.createElement = () => new Element();
   const viewport = new Element();
   let changes = 0, saves = 0, persisted;
+  const stopped = [];
   document.addEventListener('canvas-topics-updated', () => { changes++; });
   const scope = {
     _cards: cards, inputArgs, inputKey, document, Event, console,
@@ -70,6 +71,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     _makeDraggable() {}, _syncGeometryObservers() {}, _syncEmptyState() {},
     _debouncedSave() { saves++; },
     _viewport: viewport, _isEditor: true, _clearing: false, _layoutGen: 0, _pendingLayoutSaves: new Set(),
+    _triggerAction: (...args) => stopped.push(args),
     _sessionId: 'editor', _execConnections: [], AbortController, setTimeout, clearTimeout,
     _zoom: 1, _tx: 0, _ty: 0, _updateEditorUI() {},
     fetch: async (url, init) => {
@@ -84,8 +86,11 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     (dom ? code('_fmtColorClass') + code('_esc') + code('_buildCardEl') : '')
     + (revalidate ? code('_inputTopicsFor') + code('_revalidateDerivedTopics') : '')
     + code('_parseMcpCallResult') + code('_fetchTopicsFromDriver') + code('_refreshConfiguredTopics')
+    + code('_hasWildcardInput') + code('_acceptsFormat') + code('_matchingInput') + code('_collectInTopics')
+    + code('_removeTopicConnection') + code('_autoStopOnDisconnect')
     + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
     + `\n({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
+      matching: _matchingInput, details: _collectInTopics, disconnect: _removeTopicConnection,
       add: _addCard, save: _saveLayout, reload: _reloadLayout, resolve: _resolveAllTopics, cards: () => _cards });`, scope);
   let listener, refreshing;
   const at = source.indexOf('  onMotusEvent(null, (event) => {');
@@ -93,7 +98,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     onMotusEvent: (_mcp, fn) => { listener = fn; },
     _refreshConfiguredTopics: payload => { refreshing = api.refresh(payload); },
   });
-  return { ...api, changes: () => changes, saves: () => saves, persisted: () => persisted,
+  return { ...api, stopped, changes: () => changes, saves: () => saves, persisted: () => persisted,
     config(payload) { listener({ type: 'tool_config_updated', payload }); return refreshing; } };
 }
 const reply = topic => ({ json: async () => ({ code: 200,
@@ -285,4 +290,80 @@ test('restored processors revalidate saved output provenance once per page', asy
   p.resolve();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(reads, 1, 'successful same-input verification stays cached');
+});
+
+test('reloading an old layout maps all source wires to the one wildcard socket and keeps their formats', async () => {
+  const oldInputs = [{ format: 'image/jpeg', topic: '/old/rgb' }, { format: 'sensor/skeleton', topic: '/old/joints' }];
+  const metadata = [{ id: 'robot', tools: [
+    { name: 'recorder', type: 'processor', multiInstance: true, topic_in: oldInputs },
+    { name: 'source', type: 'processor', multiInstance: true, topic_out: [
+      { topic: '/cam', format: 'image/jpeg' }, { topic: '/arm', format: 'sensor/skeleton' }] },
+    { name: 'typed', type: 'processor', multiInstance: true, topic_in: [{ format: 'image/jpeg' }, { format: '*' }] },
+  ] }];
+  const edges = ['image/jpeg', 'sensor/skeleton'].map((format, i) => ({
+    id: 'wire' + i, fromCardId: 'src', toCardId: 'sink', fromPortIdx: String(i), toPortIdx: i, format,
+  }));
+  const p = refreshHarness([], async () => { throw Error('Unexpected driver call'); }, edges, { dom: true, metadata });
+  p.add({ id: 'src', mcpId: 'robot', toolName: 'source' }, false);
+  p.add({ id: 'sink', mcpId: 'robot', toolName: 'recorder', topicIn: oldInputs }, false);
+  p.add({ id: 'typed', mcpId: 'robot', toolName: 'typed' }, false);
+  p.resolve();
+  await p.save();
+  const original = structuredClone(p.persisted());
+  metadata[0].tools[0].topic_in = [{ format: '*' }];
+  p.poll(metadata); // A driver can announce the new schema after the canvas is already open.
+  assert.equal(p.cards()[1].el.querySelectorAll('.canvas-port.in').length, 1);
+  assert.equal(p.cards()[1].topicIn[0].format, '*');
+
+  // Import/restore the previously saved schema, including numeric index 1 and cached real topic paths.
+  Object.assign(p.persisted(), original);
+  await p.reload();
+  const [, sink, typed] = p.cards();
+  const [socket] = sink.el.querySelectorAll('.canvas-port.in');
+  assert.equal(sink.el.querySelectorAll('.canvas-port.in').length, 1);
+  for (const format of ['image/jpeg', 'sensor/skeleton', 'audio/pcm-16k', '', '*']) {
+    assert.equal(p.matching(sink.el, format), socket);
+  }
+  assert.equal(p.matching(typed.el, 'sensor/skeleton'), undefined, 'multi-port declarations remain exact');
+  assert.equal(p.matching(typed.el, 'image/jpeg'), typed.el.querySelectorAll('.canvas-port.in')[0]);
+  assert.deepEqual(Array.from(p.details(sink.id, sink.el), d => [d.topic, d.format]),
+                   [['/cam', 'image/jpeg'], ['/arm', 'sensor/skeleton']]);
+  await p.save();
+  assert.deepEqual(p.persisted().connections.map(c => [c.toPortIdx, c.fromTopic, c.format]), [
+    ['0', '/cam', 'image/jpeg'], ['0', '/arm', 'sensor/skeleton'],
+  ]);
+  assert.equal(p.persisted().cards[1].topicIn.length, 1);
+  p.disconnect('wire1');
+  assert.equal(p.stopped.length, 0, 'one source still feeds this socket');
+  p.disconnect('wire0');
+  assert.deepEqual(p.stopped.map(([device, tool, action]) => [device, tool, action]), [['robot', 'recorder', 'stop']]);
+});
+
+test('dropping on a wildcard port or card creates a concrete source edge; a newly running project rejects it', () => {
+  const handlers = {};
+  const connections = [];
+  let underPointer, running = false;
+  const port = { dataset: { idx: '0', format: '*', acceptAny: 'true' },
+    closest: selector => selector === '.canvas-card' ? targetCard : port };
+  const targetCard = { dataset: { cardId: 'sink' }, querySelectorAll: () => [port],
+    closest: selector => selector === '.canvas-card' ? targetCard : null };
+  const scope = {
+    document: { addEventListener: (name, fn) => { handlers[name] = fn; }, elementFromPoint: () => underPointer },
+    _viewport: { addEventListener() {}, querySelectorAll: () => [] }, _connSvg: { classList: { remove() {} } },
+    _cards: [], _connections: connections, _refuseEdit: () => running, _projectRunning: false,
+    _resolveAllTopics() {}, _scheduleRedraw() {}, _saveLayout() {},
+  };
+  runInNewContext(code('_acceptsFormat') + code('_matchingInput') + code('_setupPortDrag') + '_setupPortDrag();', scope);
+  function drop(surface, format, topic) {
+    underPointer = surface;
+    scope._draggingConn = { fromCardId: 'src', fromPortEl: { dataset: { idx: '2' } }, type: 'topic', format, topic };
+    handlers.pointerup({ clientX: 1, clientY: 1 });
+  }
+  drop(port, 'image/jpeg', '/cam');
+  drop(targetCard, 'sensor/skeleton', '/arm');
+  drop(port, '', '/vendor/telemetry');  // real ROS topic with no Motus format declaration
+  running = true;  // project started after pointerdown
+  drop(port, 'audio/pcm-16k', '/mic');
+  assert.deepEqual(connections.map(c => [c.fromTopic, c.format, c.toPortIdx]),
+                   [['/cam', 'image/jpeg', '0'], ['/arm', 'sensor/skeleton', '0'], ['/vendor/telemetry', '', '0']]);
 });
