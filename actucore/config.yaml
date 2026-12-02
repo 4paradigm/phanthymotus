@@ -1,14 +1,19 @@
 # ActuCore — 执行模型层配置
 #
 # 与 perception/config.yaml 同构：mcp_port + 每张卡片的开关与参数。
-# 当前不带任何卡片，plugins 为空。
 
 mcp_port: 15730
 
 plugins:
+  vla_trainer:
+    enabled: true        # 仅注册管理工具；没有 endpoint 和管理 Bearer 时不发请求。
+    endpoint: ""        # HTTPS origin（无路径）；明文仅回环或显式 RFC1918 IPv4。
+    recording_root: /recordings/vla  # 外部封存数据，只读；打包临时文件不写此目录。
+    api_key: ""         # 推荐通过 ACTUCORE_VLA_TRAINER_API_KEY 注入管理 Bearer。
+
   vla:
     # enabled 只决定这张卡片**出不出现**在工具列表和侧边栏里，不决定它动不动。
-    # 关掉的话 actucore 又变回一个空的 MCP host，画布上无从连起。
+    # 关掉后只有这张卡片不出现在画布上，不影响其他卡片。
     #
     # 真正的门槛都在别处：
     #   1. 必须在画布上把它的输出连到一张驱动命令卡片（control/* 端口），
@@ -23,6 +28,11 @@ plugins:
     #   smolvla    LeRobot SmolVLA，本机推理（只有 jp6.1 的镜像有）
     #   vla_cloud  任何跑在别处的模型，只配 endpoint + key + model
     provider: mock
+    execution_mode: continuous  # 默认连续驱动；只在下游有真实完成回执时协商 sync_chunk。
+    # sync_chunk 模式须显式设 max_infer_wait_ms、max_state_drift（按关节顺序）、
+    # max_exec_steps、chunk_deadline_ms；旧驱动不声明这些能力。
+    # 按实际连入的话题配置相机身份；只有无显式映射的旧单路允许 cam0 回退。
+    camera_map: {}
     # 输出口在**连线时**长什么样。画布按严格字符串相等匹配端口，而连线发生在
     # start 之前 —— 那时还没有 descriptor，所以这个空间只能由配置给出。
     #   joint_position → control/joint   （servo 那类关节卡片）
@@ -72,10 +82,7 @@ plugins:
     # 一个字段同时承载两者的话，选了 vla_cloud 就只能从本机 checkpoint 里挑，
     # 反而填不了服务端的名字。
     cloud_model_name: ""
-    # 每次请求的超时——是"放弃的时刻"，不是预期延迟。
-    # 回包迟到不是安全问题：驱动会丢掉观测年龄超过 descriptor 里 max_obs_age_ms
-    # 的指令（当前 300ms），而它的 watchdog 早已让机械臂保持住了。超时设得过大
-    # 只是让"端点已经死了"这件事更晚被发现，所以没必要远高于那个年龄上限。
+    # 连续模式请求超时，不延长驱动的观测年龄上限。sync_chunk 的网络等待采用协商预算。
     timeout_ms: 500
 
     # ── 选哪个 checkpoint ────────────────────────────────────────────────
