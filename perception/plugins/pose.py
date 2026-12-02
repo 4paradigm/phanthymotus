@@ -78,8 +78,6 @@ from plugins.hand_gesture import (
 )
 from plugins.hand_gesture_detector import (
     ALL_DETECTOR_GESTURES,
-    DEFAULT_GESTURE_DET_CONF,
-    DEFAULT_HAND_DET_CONF,
     HandGestureDetectorChannel,
     detector_gesture_catalogue,
 )
@@ -1130,11 +1128,6 @@ class PosePerceptionPlugin:
                                                  DEFAULT_HAND_HOLD_S))
         self._hand_confidence = float(plugin_cfg.get("hand_confidence",
                                                      DEFAULT_HAND_CONFIDENCE))
-        self._hand_det_confidence = float(plugin_cfg.get("hand_det_confidence",
-                                                         DEFAULT_HAND_DET_CONF))
-        self._gesture_det_confidence = float(plugin_cfg.get("gesture_det_confidence",
-                                                            DEFAULT_GESTURE_DET_CONF))
-        self._hand_adaptive_zoom = bool(plugin_cfg.get("hand_adaptive_zoom", True))
         self._publish_hand_keypoints = _keypoint_level(
             plugin_cfg.get("publish_hand_keypoints"))
         self._action_window_s = float(plugin_cfg.get("action_window_s", 1.5))
@@ -1245,12 +1238,6 @@ class PosePerceptionPlugin:
             "hand_hold_s": float(icfg.get("hand_hold_s", self._hand_hold_s)),
             "hand_confidence": float(icfg.get("hand_confidence",
                                               self._hand_confidence)),
-            "hand_det_confidence": float(icfg.get("hand_det_confidence",
-                                                  self._hand_det_confidence)),
-            "gesture_det_confidence": float(icfg.get("gesture_det_confidence",
-                                                     self._gesture_det_confidence)),
-            "hand_adaptive_zoom": bool(icfg.get("hand_adaptive_zoom",
-                                                self._hand_adaptive_zoom)),
             "publish_hand_keypoints": (
                 _keypoint_level(icfg["publish_hand_keypoints"])
                 if "publish_hand_keypoints" in icfg
@@ -1403,10 +1390,7 @@ class PosePerceptionPlugin:
             return HandGestureDetectorChannel(
                 gest_session,
                 hand_session,
-                hand_conf=merged["hand_det_confidence"],
-                gesture_conf=merged["gesture_det_confidence"],
                 kpt_conf=merged["kpt_confidence"],
-                adaptive_zoom=merged["hand_adaptive_zoom"],
                 interval_s=merged["hand_interval_s"],
                 hold_s=merged["hand_hold_s"],
             )
@@ -1742,10 +1726,7 @@ class PosePerceptionPlugin:
             channel = HandGestureDetectorChannel(
                 gest_session,
                 hand_session,
-                hand_conf=merged["hand_det_confidence"],
-                gesture_conf=merged["gesture_det_confidence"],
                 kpt_conf=merged["kpt_confidence"],
-                adaptive_zoom=merged["hand_adaptive_zoom"],
                 interval_s=0.0,
                 hold_s=0.0,
             )
@@ -2393,12 +2374,6 @@ class PosePerceptionPlugin:
         if "hand_backend" in cfg or "gesture_whitelist" in cfg:
             self._gesture_whitelist = _gesture_whitelist(
                 self._gesture_whitelist_raw, hand_backend=self._hand_backend)
-        if "hand_det_confidence" in cfg:
-            self._hand_det_confidence = float(cfg["hand_det_confidence"])
-        if "gesture_det_confidence" in cfg:
-            self._gesture_det_confidence = float(cfg["gesture_det_confidence"])
-        if "hand_adaptive_zoom" in cfg:
-            self._hand_adaptive_zoom = bool(cfg["hand_adaptive_zoom"])
         if "hand_interval_s" in cfg:
             self._hand_interval_s = float(cfg["hand_interval_s"])
         if "hand_max_rois" in cfg:

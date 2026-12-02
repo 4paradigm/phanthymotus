@@ -533,11 +533,12 @@ class TestHandGestureDetector(unittest.TestCase):
         props = TOOLS[0]["configSchema"]["properties"]
         self.assertEqual(props["hand_backend"]["default"], DEFAULT_HAND_BACKEND)
         self.assertIn("detector", props["hand_backend"]["enum"])
-        for hidden_key in (
+        removed_keys = (
             "hand_det_confidence",
             "gesture_det_confidence",
             "hand_adaptive_zoom",
-        ):
+        )
+        for hidden_key in removed_keys:
             self.assertNotIn(hidden_key, props)
 
         plugin = PosePerceptionPlugin(
@@ -545,6 +546,11 @@ class TestHandGestureDetector(unittest.TestCase):
             namespace="",
             executor=None,
         )
+        merged = plugin._merged_config("_default")
+        self.assertEqual(merged["hand_backend"], "detector")
+        for hidden_key in removed_keys:
+            self.assertNotIn(hidden_key, merged)
+            self.assertFalse(hasattr(plugin, f"_{hidden_key}"))
         self.assertIsNone(plugin._model)
         self.assertIsNone(plugin._gesture_det_model)
         self.assertIsNone(plugin._hand_det_model)
