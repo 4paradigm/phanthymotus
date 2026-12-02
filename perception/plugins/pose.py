@@ -378,6 +378,11 @@ class _PoseNode(Node):
     _live_segment_min_span_s = 1.5
     _live_segment_min_obs = 8
     _live_segment_ttl_s = 3.0
+    _live_segment_min_score = 0.55
+    _live_segment_direct_score = 0.68
+    _live_segment_confirm_windows = 2
+    _live_segment_upper_min_ratio = 0.5
+    _live_segment_async = True
     _live_segment_activity = None
     _live_segment_activity_at = 0.0
     _live_segment_box = None
@@ -385,6 +390,10 @@ class _PoseNode(Node):
     _last_live_segment_at = 0.0
     _live_segment_count = 0
     _last_live_logged_name = None
+    _live_pending_action = None
+    _live_generation = 0
+    _live_job = None
+    _live_worker_thread = None
 
     def __init__(self, input_topic: Optional[str], model, confidence: float,
                  fps: float, node_suffix: str, *, classifier: PoseActionClassifier,
@@ -469,8 +478,30 @@ class _PoseNode(Node):
             self._live_segment_ttl_s = max(
                 0.5, float(_env_val("ACTION_SEGMENT_LIVE_TTL_S", "3.0"))
             )
+            self._live_segment_min_score = max(
+                0.0, min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_MIN_SCORE", "0.55")))
+            )
+            self._live_segment_direct_score = max(
+                self._live_segment_min_score,
+                min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_DIRECT_SCORE", "0.68"))),
+            )
+            self._live_segment_confirm_windows = max(
+                1, int(_env_val("ACTION_SEGMENT_LIVE_CONFIRM_WINDOWS", "2"))
+            )
+            self._live_segment_upper_min_ratio = max(
+                0.0, min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_UPPER_MIN_RATIO", "0.5")))
+            )
+            self._live_segment_async = (
+                _env_val("ACTION_SEGMENT_LIVE_ASYNC", "1") != "0"
+            )
         else:
             self._live_segment_interval_s = 0.0
+            self._live_segment_async = False
+        self._live_lock = threading.Lock()
+        self._live_evt = threading.Event()
+        self._live_job = None
+        self._live_worker_thread = None
+        self._live_generation = 0
         self._live_segment_count = 0
         self._reset_live_segment_state()
         self._async_rgb_enabled = (
@@ -605,6 +636,15 @@ class _PoseNode(Node):
                         target=self._rgb_worker, daemon=True,
                         name=f"pose_rgb_{self._input_topic}")
                     self._rgb_worker_thread.start()
+                if (self._segment_backend is not None
+                        and self._live_segment_interval_s > 0.0
+                        and self._live_segment_async
+                        and self._live_worker_thread is None):
+                    self._live_evt.clear()
+                    self._live_worker_thread = threading.Thread(
+                        target=self._live_worker, daemon=True,
+                        name=f"pose_live_{self._input_topic}")
+                    self._live_worker_thread.start()
             # Without a topic there is nothing to subscribe to and no frames to
             # consume, so no worker; the node exists to own the publishers that
             # one-shot results go out on.
@@ -626,6 +666,7 @@ class _PoseNode(Node):
         # as soon as it releases rather than this call queueing behind it.
         self._stop_event.set()
         self._rgb_evt.set()
+        self._live_evt.set()
         with self._lifecycle_lock:
             if self._worker and self._worker.is_alive():
                 self._worker.join(timeout=3.0)
@@ -633,6 +674,9 @@ class _PoseNode(Node):
             if self._rgb_worker_thread and self._rgb_worker_thread.is_alive():
                 self._rgb_worker_thread.join(timeout=2.0)
             self._rgb_worker_thread = None
+            if self._live_worker_thread and self._live_worker_thread.is_alive():
+                self._live_worker_thread.join(timeout=2.0)
+            self._live_worker_thread = None
             with self._rgb_lock:
                 self._rgb_job = None
                 self._rgb_res = None
@@ -796,6 +840,11 @@ class _PoseNode(Node):
         gen, posed = self._segment_buffer.snapshot_posed()
         obs_count = len(posed)
         if obs_count < self._rgb_first_obs:
+            return
+        # On continuous live streams longer than one sliding window, _live_worker
+        # already evaluates the active window; skip redundant full-buffer RGB passes.
+        if (self._live_segment_interval_s > 0.0 and obs_count >= 2
+                and (posed[-1][0] - posed[0][0]) > max(self._live_segment_window_s + 1.0, 3.5)):
             return
         with self._rgb_lock:
             if self._rgb_job is not None:
@@ -1088,16 +1137,64 @@ class _PoseNode(Node):
                  f"obs={stats.get('processed_observations', 0)} "
                  f"bf={self._backfill_frames} ms={inference_ms}")
 
-    def _clear_live_activity(self) -> None:
+    def _clear_live_activity_locked(self) -> None:
         self._live_segment_activity = None
         self._live_segment_activity_at = 0.0
         self._live_segment_box = None
         self._live_segment_track_id = None
 
+    def _clear_live_activity(self) -> None:
+        with self._live_lock:
+            self._clear_live_activity_locked()
+            self._live_pending_action = None
+
     def _reset_live_segment_state(self) -> None:
-        self._clear_live_activity()
-        self._last_live_segment_at = 0.0
-        self._last_live_logged_name = None
+        with self._live_lock:
+            self._live_generation += 1
+            self._live_job = None
+            self._clear_live_activity_locked()
+            self._live_pending_action = None
+            self._last_live_segment_at = 0.0
+            self._last_live_logged_name = None
+
+    @staticmethod
+    def _upper_body_visible_ratio(recent_posed: list, primary_box, min_conf: float) -> float:
+        """Fraction of window frames where at least one shoulder of the target is visible."""
+        pa = [float(v) for v in primary_box] if primary_box is not None else None
+        area_a = (max(0.0, pa[2] - pa[0]) * max(0.0, pa[3] - pa[1])) if pa is not None else 0.0
+        total = 0
+        visible = 0
+        for rec in recent_posed:
+            pose_tuple = rec[2] if len(rec) > 2 else None
+            if pose_tuple is None or len(pose_tuple) < 3:
+                continue
+            boxes, _scores, kps = pose_tuple[0], pose_tuple[1], pose_tuple[2]
+            if kps is None or len(kps) == 0:
+                continue
+            idx = 0
+            if pa is not None and boxes is not None and len(boxes) > 1:
+                best_key = (-1.0, float("-inf"))
+                for bi, pb in enumerate(boxes):
+                    ix1 = max(pa[0], float(pb[0]))
+                    iy1 = max(pa[1], float(pb[1]))
+                    ix2 = min(pa[2], float(pb[2]))
+                    iy2 = min(pa[3], float(pb[3]))
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    area_b = max(0.0, float(pb[2]) - float(pb[0])) * max(0.0, float(pb[3]) - float(pb[1]))
+                    union = area_a + area_b - inter
+                    iou = inter / union if union > 1e-6 else 0.0
+                    l1 = sum(abs(float(pb[k]) - pa[k]) for k in range(4))
+                    cand = (iou, -l1)
+                    if cand > best_key:
+                        best_key = cand
+                        idx = bi
+            kp = kps[idx]
+            if len(kp) <= 6:
+                continue
+            total += 1
+            if float(kp[5, 2]) >= min_conf or float(kp[6, 2]) >= min_conf:
+                visible += 1
+        return (visible / total) if total > 0 else 1.0
 
     @staticmethod
     def _select_live_person(persons: list, primary_box=None, track_id=None):
@@ -1133,27 +1230,29 @@ class _PoseNode(Node):
             return min(scored, key=lambda item: (item[2], item[0]))[3]
         return persons[0]
 
-    def _maybe_update_live_segment(self, now_mono: float, persons: list) -> None:
-        """Run periodic sliding-window recognition on continuous streams."""
-        if (self._segment_backend is None or self._segment_buffer is None
-                or self._live_segment_interval_s <= 0.0
-                or self._stop_event.is_set() or not persons):
-            return
-        if (self._last_live_segment_at > 0.0
-                and (now_mono - self._last_live_segment_at) < self._live_segment_interval_s):
-            return
-        snap_recent = getattr(self._segment_buffer, "snapshot_recent_posed", None)
-        if callable(snap_recent):
-            _, recent_posed, span_s = snap_recent(now_mono, self._live_segment_window_s)
-        else:
-            cutoff = float(now_mono) - float(self._live_segment_window_s)
-            _, posed = self._segment_buffer.snapshot_posed()
-            recent_posed = [r for r in posed if r[0] >= cutoff]
-            span_s = (recent_posed[-1][0] - recent_posed[0][0]) if len(recent_posed) >= 2 else 0.0
-        if len(recent_posed) < self._live_segment_min_obs or span_s < self._live_segment_min_span_s:
-            return
+    def _live_worker(self) -> None:
+        """Run continuous sliding-window recognition off the main pose thread."""
+        while not self._stop_event.is_set():
+            if not self._live_evt.wait(0.2):
+                continue
+            self._live_evt.clear()
+            with self._live_lock:
+                job = self._live_job
+            if job is None:
+                continue
+            try:
+                self._run_live_segment_job(job)
+            except Exception as error:  # noqa: BLE001 — never kill the background thread
+                log.warning(f"[pose] live worker error: {error}")
+            finally:
+                with self._live_lock:
+                    if self._live_job is job:
+                        self._live_job = None
 
-        self._last_live_segment_at = now_mono
+    def _run_live_segment_job(self, job: tuple) -> None:
+        job_gen, now_mono, recent_posed, span_s, person_refs = job
+        if self._stop_event.is_set():
+            return
         t0 = time.perf_counter()
         try:
             if getattr(self._segment_backend, "supports_need_image", False):
@@ -1163,12 +1262,14 @@ class _PoseNode(Node):
                 result = self._segment_backend.recognize(recent_posed, self._stop_event)
         except Exception as error:
             self._segment_backend.last_error = str(error)
-            self._last_prediction = {
-                "source": "live-sliding-window",
-                "window_s": round(span_s, 3),
-                "observations": len(recent_posed),
-                "segment_error": str(error),
-            }
+            with self._live_lock:
+                if job_gen == self._live_generation and not self._stop_event.is_set():
+                    self._last_prediction = {
+                        "source": "live-sliding-window",
+                        "window_s": round(span_s, 3),
+                        "observations": len(recent_posed),
+                        "segment_error": str(error),
+                    }
             log.warning(f"[pose] live sliding-window segment failed: {error}")
             return
         inference_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -1182,7 +1283,9 @@ class _PoseNode(Node):
             "inference_ms": inference_ms,
         }
         if result is None:
-            self._last_prediction = {**base_pred, "reason": "no live decision"}
+            with self._live_lock:
+                if job_gen == self._live_generation and not self._stop_event.is_set():
+                    self._last_prediction = {**base_pred, "reason": "no live decision"}
             return
 
         evidence = dict(result.get("evidence") or {})
@@ -1192,59 +1295,168 @@ class _PoseNode(Node):
             labels = OFFICIAL_126_CLASSES.get(int(action_id))
             if labels is not None:
                 base_pred["best_action_zh"], base_pred["best_action"] = labels
-        self._last_prediction = {**evidence, **base_pred}
+
+        primary_box = result.get("primary_box")
+        upper_ratio = self._upper_body_visible_ratio(
+            recent_posed, primary_box, self._kpt_confidence)
+        base_pred["upper_body_visible_ratio"] = round(upper_ratio, 3)
 
         act = result.get("activity")
-        if act is None or act.get("name") == "none":
-            self._clear_live_activity()
-            if self._last_live_logged_name is not None:
-                log.info(f"[pose] live segment cleared (was {self._last_live_logged_name})")
-                self._last_live_logged_name = None
+        score_val = float(act.get("score") or 0.0) if act is not None else 0.0
+        act_id = (act.get("action_id") if act is not None else None)
+        if act_id is None and act is not None:
+            act_id = act.get("name")
+
+        with self._live_lock:
+            if self._stop_event.is_set() or job_gen != self._live_generation:
+                return
+            if act is None or act.get("name") == "none":
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {**evidence, **base_pred}
+                if self._last_live_logged_name is not None:
+                    log.info(f"[pose] live segment cleared (was {self._last_live_logged_name})")
+                    self._last_live_logged_name = None
+                return
+
+            if score_val < self._live_segment_min_score:
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {
+                    **evidence, **base_pred,
+                    "reason": "live score below threshold",
+                }
+                return
+
+            if (upper_ratio < self._live_segment_upper_min_ratio
+                    and score_val < self._live_segment_direct_score):
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {
+                    **evidence, **base_pred,
+                    "reason": "live cropped upper-body score below threshold",
+                }
+                return
+
+            if (score_val < self._live_segment_direct_score
+                    and self._live_segment_confirm_windows > 1):
+                prev_id, prev_cnt = (
+                    self._live_pending_action
+                    if self._live_pending_action is not None
+                    else (None, 0)
+                )
+                count = (prev_cnt + 1) if prev_id == act_id else 1
+                self._live_pending_action = (act_id, count)
+                if count < self._live_segment_confirm_windows:
+                    self._last_prediction = {
+                        **evidence, **base_pred,
+                        "reason": "awaiting live confirmation",
+                    }
+                    return
+            else:
+                self._live_pending_action = (act_id, self._live_segment_confirm_windows)
+
+            self._last_prediction = {**evidence, **base_pred}
+            live_act = {**act, "source": "segment-live"}
+            target = self._select_live_person(person_refs, primary_box=primary_box)
+            self._live_segment_activity = live_act
+            self._live_segment_activity_at = now_mono
+            self._live_segment_box = (
+                [float(v) for v in primary_box] if primary_box is not None else None
+            )
+            self._live_segment_track_id = target["id"] if target is not None else None
+            self._live_segment_count += 1
+            if live_act["name"] != self._last_live_logged_name:
+                self._last_live_logged_name = live_act["name"]
+                log.info(f"[pose] live segment: {live_act['name']} "
+                         f"score={score_val:.3f} upper={upper_ratio:.2f} "
+                         f"obs={len(recent_posed)} window={span_s:.2f}s ms={inference_ms}")
+            else:
+                log.debug(f"[pose] live segment: {live_act['name']} "
+                          f"score={score_val:.3f} ms={inference_ms}")
+
+    def _maybe_update_live_segment(self, now_mono: float, persons: list) -> None:
+        """Schedule or run periodic sliding-window recognition on continuous streams."""
+        if (self._segment_backend is None or self._segment_buffer is None
+                or self._live_segment_interval_s <= 0.0
+                or self._stop_event.is_set() or not persons):
+            return
+        with self._live_lock:
+            if (self._last_live_segment_at > 0.0
+                    and (now_mono - self._last_live_segment_at) < self._live_segment_interval_s):
+                return
+            async_active = (
+                self._live_worker_thread is not None
+                and self._live_worker_thread.is_alive()
+            )
+            if async_active and self._live_job is not None:
+                return
+            job_gen = self._live_generation
+
+        snap_recent = getattr(self._segment_buffer, "snapshot_recent_posed", None)
+        if callable(snap_recent):
+            _, recent_posed, span_s = snap_recent(now_mono, self._live_segment_window_s)
+        else:
+            cutoff = float(now_mono) - float(self._live_segment_window_s)
+            _, posed = self._segment_buffer.snapshot_posed()
+            recent_posed = [r for r in posed if r[0] >= cutoff]
+            span_s = (recent_posed[-1][0] - recent_posed[0][0]) if len(recent_posed) >= 2 else 0.0
+        if len(recent_posed) < self._live_segment_min_obs or span_s < self._live_segment_min_span_s:
             return
 
-        live_act = {**act, "source": "segment-live"}
-        primary_box = result.get("primary_box")
-        target = self._select_live_person(persons, primary_box=primary_box)
-        self._live_segment_activity = live_act
-        self._live_segment_activity_at = now_mono
-        self._live_segment_box = (
-            [float(v) for v in primary_box] if primary_box is not None else None
-        )
-        self._live_segment_track_id = target["id"] if target is not None else None
-        self._live_segment_count += 1
-        if live_act["name"] != self._last_live_logged_name:
-            self._last_live_logged_name = live_act["name"]
-            log.info(f"[pose] live segment: {live_act['name']} "
-                     f"score={float(live_act.get('score') or 0.0):.3f} "
-                     f"obs={len(recent_posed)} window={span_s:.2f}s ms={inference_ms}")
-        else:
-            log.debug(f"[pose] live segment: {live_act['name']} "
-                      f"score={float(live_act.get('score') or 0.0):.3f} ms={inference_ms}")
+        person_refs = [
+            {
+                "id": p.get("id"),
+                "box": list(p["box"]) if p.get("box") is not None else None,
+                "track": p.get("track"),
+            }
+            for p in persons
+        ]
+        job = (job_gen, now_mono, recent_posed, span_s, person_refs)
+        if async_active:
+            with self._live_lock:
+                if self._live_job is not None or job_gen != self._live_generation:
+                    return
+                self._last_live_segment_at = now_mono
+                self._live_job = job
+            self._live_evt.set()
+            return
+        with self._live_lock:
+            self._last_live_segment_at = now_mono
+        self._run_live_segment_job(job)
 
     def _apply_live_segment_activity(self, now_mono: float, persons: list) -> None:
         """Attach non-expired sliding-window activity to its tracked person."""
-        if self._live_segment_activity is None or not persons:
+        if not persons:
             return
-        if (now_mono - self._live_segment_activity_at) > self._live_segment_ttl_s:
-            self._clear_live_activity()
-            return
-        if self._live_segment_track_id is not None:
-            target = self._select_live_person(persons, track_id=self._live_segment_track_id)
+        with self._live_lock:
+            live_act = self._live_segment_activity
+            if live_act is None:
+                return
+            if (now_mono - self._live_segment_activity_at) > self._live_segment_ttl_s:
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                return
+            track_id = self._live_segment_track_id
+            live_box = self._live_segment_box
+            last_pred = dict(self._last_prediction)
+        if track_id is not None:
+            target = self._select_live_person(persons, track_id=track_id)
         else:
-            target = self._select_live_person(persons, primary_box=self._live_segment_box)
+            target = self._select_live_person(persons, primary_box=live_box)
         if target is None:
             return
         target["verdict"] = {
             **target["verdict"],
-            "activity": self._live_segment_activity,
+            "activity": live_act,
             "evidence": {
                 **(target["verdict"].get("evidence") or {}),
-                **self._last_prediction,
+                **last_pred,
             },
         }
         if target.get("track") is not None:
-            target["track"].activity = self._live_segment_activity
-        self._last_actions[target["id"]] = self._live_segment_activity["name"]
+            target["track"].activity = live_act
+        self._last_actions[target["id"]] = live_act["name"]
 
     # ── payload construction ─────────────────────────────────────────────
 

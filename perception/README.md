@@ -3962,12 +3962,18 @@ bounded stall backfill via `activity_stall_backfill_s`, chunked at batch size
   network access. As with `ACTION_MODEL_BUNDLES`, skeleton/action training data
   includes NTU RGB+D (academic-research dataset terms).
 - **Continuous live sliding window**: while frames keep arriving without a
-  pause, `segment` mode also evaluates a rolling window periodically (defaults:
-  `ACTION_SEGMENT_LIVE_INTERVAL_S=1.0`, `WINDOW_S=2.5`, `MIN_SPAN_S=1.5`,
-  `MIN_OBS=8`, `TTL_S=3.0`; set `ACTION_SEGMENT_LIVE_INTERVAL_S=0` to disable),
-  protecting recent RGB patches across long streams and releasing stale raw
-  JPEGs from already-patched frames so high-bitrate cameras retain their full
-  temporal window.
+  pause, `segment` mode evaluates a rolling window periodically on a dedicated
+  background worker (`_live_worker`, so pose frame rate is never blocked by
+  window classification; defaults: `ACTION_SEGMENT_LIVE_INTERVAL_S=1.0`,
+  `WINDOW_S=2.5`, `MIN_SPAN_S=1.5`, `MIN_OBS=8`, `TTL_S=3.0`,
+  `LIVE_MIN_SCORE=0.55`, `LIVE_DIRECT_SCORE=0.68`, `LIVE_CONFIRM_WINDOWS=2`,
+  `LIVE_UPPER_MIN_RATIO=0.5`, `LIVE_ASYNC=1`; set
+  `ACTION_SEGMENT_LIVE_INTERVAL_S=0` to disable). Medium-band scores require
+  two consecutive agreeing windows (and cropped frames missing shoulders require
+  the direct score bar), suppressing out-of-vocabulary false positives while
+  keeping high-confidence actions immediate, protecting recent RGB patches
+  across long streams, and releasing stale raw JPEGs from already-patched
+  frames so high-bitrate cameras retain their full temporal window.
 
 ### Occlusion is `unknown`, and that is the point
 

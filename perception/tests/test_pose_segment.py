@@ -1421,6 +1421,14 @@ def test_live_sliding_window_emits_126_class_activity_without_pause(monkeypatch)
             now = 300.0 + idx * 0.125
             node.subscriptions[0].callback(frame)
             assert _wait_until(lambda exp=idx + 1: node._detect_count == exp)
+            if idx == 12:
+                assert _wait_until(
+                    lambda: node._live_segment_count == 1 and node._live_job is None
+                )
+            elif idx == 20:
+                assert _wait_until(
+                    lambda: node._live_segment_count == 2 and node._live_job is None
+                )
 
         # Fired at ~1.50s (span>=1.5s, obs>=8) and ~2.50s (interval>=1.0s), without pausing.
         assert len(backend.calls) == 2
@@ -1611,3 +1619,184 @@ def test_hd_jpeg_bytes_released_after_patch_retains_full_window():
     assert buf._frames[-1][1] and buf._frames[-2][1]
     _, recent, span_s = buf.snapshot_recent_posed(12.4, 2.5)
     assert len(recent) == 25 and span_s >= 2.0
+
+
+def test_live_sliding_window_suppresses_low_score_unconfirmed_and_cropped_upper_body(monkeypatch):
+    full_row = np.array(_standing_row(), np.float32)
+    cropped_row = full_row.copy()
+    cropped_kps = cropped_row[6:].reshape(17, 3)
+    # Clip head & both shoulders (indices 0..6) out of frame like a low-mounted camera.
+    cropped_kps[:7, 2] = 0.0
+
+    class _ConfigurableBackend:
+        supports_need_image = True
+        last_error = None
+
+        def __init__(self):
+            self.next_act = None
+
+        def recognize(self, received, stop_event, *, need_image=True):
+            act = self.next_act
+            aid = act['action_id'] if act else 27
+            sc = act['score'] if act else 0.0
+            return {
+                'image': np.zeros((480, 640, 3), np.uint8),
+                'boxes': full_row[None, :4],
+                'scores': full_row[None, 4],
+                'keypoints': full_row[6:].reshape(1, 17, 3),
+                'primary_box': full_row[:4],
+                'activity': act,
+                'evidence': {'best_action_id': aid, 'best_score': sc},
+            }
+
+    backend = _ConfigurableBackend()
+    node = pose._PoseNode(
+        '/cam/live_fp', None, .4, 12., 'live_fp',
+        classifier=_FinalClassifier(), segment_backend=backend,
+    )
+    buf = node._segment_buffer
+
+    def push_window(t0, row_vec, n=10):
+        for i in range(n):
+            t = t0 + i * 0.2
+            buf.append(b'', t)
+            buf.record_pose(
+                t, row_vec[None, :4], row_vec[None, 4],
+                row_vec[6:].reshape(1, 17, 3), (480, 640),
+            )
+
+    person = {
+        'id': 1, 'track': SimpleNamespace(activity=None),
+        'box': [float(v) for v in full_row[:4]], 'verdict': {'posture': 'standing'},
+    }
+
+    # 1. Low-medium OOD score (e.g. sweeping floor 0.506 < 0.55) is suppressed immediately.
+    push_window(100.0, full_row)
+    backend.next_act = {'action_id': 27, 'name': 'sweeping floor', 'name_zh': '扫地', 'score': 0.506}
+    node._maybe_update_live_segment(101.8, [person])
+    assert node._live_segment_activity is None
+    assert node._last_prediction.get('reason') == 'live score below threshold'
+
+    # 2. Medium band (0.55 <= 0.60 < 0.68) with visible shoulders requires 2 agreeing windows.
+    backend.next_act = {'action_id': 1, 'name': 'drink water', 'name_zh': '喝水', 'score': 0.60}
+    push_window(102.0, full_row, n=6)
+    node._maybe_update_live_segment(103.0, [person])
+    assert node._live_segment_activity is None
+    assert node._last_prediction.get('reason') == 'awaiting live confirmation'
+    push_window(103.2, full_row, n=6)
+    node._maybe_update_live_segment(104.2, [person])
+    assert node._live_segment_activity is not None
+    assert node._live_segment_activity['name'] == 'drink water'
+
+    # 3. Cropped upper body (missing shoulders) rejects medium-band 0.62 even across 2 windows.
+    node._reset_live_segment_state()
+    buf.reset()
+    push_window(200.0, cropped_row)
+    backend.next_act = {'action_id': 16, 'name': 'opening refrigerator', 'name_zh': '打开冰箱', 'score': 0.62}
+    node._maybe_update_live_segment(201.8, [person])
+    assert node._live_segment_activity is None
+    push_window(202.0, cropped_row, n=6)
+    node._maybe_update_live_segment(203.0, [person])
+    assert node._live_segment_activity is None
+    assert node._last_prediction.get('reason') == 'live cropped upper-body score below threshold'
+
+    # 4. High-confidence action (>= 0.68, e.g. hand waving 0.895) still emits on window 1.
+    node._reset_live_segment_state()
+    buf.reset()
+    push_window(300.0, full_row)
+    backend.next_act = {'action_id': 23, 'name': 'hand waving', 'name_zh': '挥手', 'score': 0.895}
+    node._maybe_update_live_segment(301.8, [person])
+    assert node._live_segment_activity is not None
+    assert node._live_segment_activity['name'] == 'hand waving'
+    assert node._live_segment_activity['score'] == 0.895
+
+    # 5. Offline pause-confirmed segment is NOT blocked by live min_score (0.55).
+    now_t = 400.0
+    monkeypatch.setattr(pose, 'time', SimpleNamespace(
+        monotonic=lambda: now_t, perf_counter=time.perf_counter, time=time.time))
+    node._reset_live_segment_state()
+    buf.reset()
+    push_window(400.0, full_row, n=6)
+    backend.next_act = {'action_id': 1, 'name': 'drink water', 'name_zh': '喝水', 'score': 0.45}
+    now_t = 402.0
+    node._flush_received_segment()
+    assert node._segment_count == 1
+    assert node._last_actions[1] == 'drink water'
+
+
+def test_live_sliding_window_runs_off_pose_thread_without_blocking_frames(monkeypatch):
+    pytest.importorskip('cv2')
+    from plugins import vision_runtime
+
+    now = 400.0
+    monkeypatch.setattr(pose, 'time', SimpleNamespace(
+        monotonic=lambda: now, perf_counter=time.perf_counter, time=time.time))
+
+    row = np.array(_standing_row(), np.float32)
+    monkeypatch.setattr(
+        vision_runtime, 'decode_poses',
+        lambda out, meta, conf: (
+            row[None, :4].copy(), row[None, 4].copy(), row[6:].reshape(1, 17, 3).copy()
+        ),
+    )
+
+    class _DummyPoseModel:
+        def infer(self, frame):
+            return (np.zeros((1, 56, 0), np.float32), (1.0, 0.0, 0.0, 640, 480))
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockingLiveBackend:
+        supports_need_image = True
+        last_error = None
+
+        def recognize(self, received, stop_event, *, need_image=True):
+            entered.set()
+            assert release.wait(3.0)
+            return {
+                'boxes': row[None, :4],
+                'scores': row[None, 4],
+                'keypoints': row[6:].reshape(1, 17, 3),
+                'primary_box': row[:4],
+                'activity': {'action_id': 23, 'name': 'hand waving', 'name_zh': '挥手',
+                             'score': 0.895, 'source': 'segment-dual'},
+                'evidence': {'best_action_id': 23, 'best_score': 0.895},
+            }
+
+    plugin, _ = _plugin({'fps': 12, 'activity_mode': 'segment', 'label_hold': 1})
+    plugin._model = _DummyPoseModel()
+    plugin._segment_backend_for = lambda cfg: _BlockingLiveBackend()
+    plugin._classifier_for = lambda cfg: _FinalClassifier()
+    topic = '/cam/live_async'
+    plugin.dispatch('pose', {'action': 'start', 'input_topic': topic})
+    node = plugin._nodes[topic]
+    lean = _publisher(node, node._output_topic)
+    frame = _FakeCompressedImage(frame_bytes(640, 480))
+    try:
+        # Feed 13 frames spanning 1.56s to trigger live recognition.
+        for idx in range(13):
+            now = 400.0 + idx * 0.13
+            node.subscriptions[0].callback(frame)
+            assert _wait_until(lambda exp=idx + 1: node._detect_count == exp)
+        assert entered.wait(2.0), 'live worker did not start'
+
+        # While recognize() is blocked, pose inference must keep processing frames immediately!
+        for extra in range(5):
+            now = 401.70 + extra * 0.13
+            node.subscriptions[0].callback(frame)
+            assert _wait_until(lambda exp=14 + extra: node._detect_count == exp, timeout=1.5)
+
+        release.set()
+        assert _wait_until(lambda: node._live_segment_count == 1, timeout=2.0)
+
+        # Next frame picks up the completed background live activity.
+        now = 402.50
+        node.subscriptions[0].callback(frame)
+        assert _wait_until(lambda: node._detect_count == 19, timeout=1.5)
+        last = json.loads(lean.messages[-1])['persons'][0]
+        assert last['activity'] == 'hand waving'
+        assert last['activity_score'] == 0.895
+    finally:
+        release.set()
+        node.stop()
