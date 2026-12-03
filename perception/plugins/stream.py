@@ -119,7 +119,16 @@ def build_command(target: str, destination: str, *, fps: int,
         # Listen, so a plain VLC/monitor can pull without any server of ours.
         command += ['-f', 'mpegts', f'{destination}?listen=1']
     elif target == 'file':
-        command += ['-movflags', '+faststart', '-f', 'mp4', destination]
+        # The muxer has to match the suffix; forcing mp4 wrote an mp4 under
+        # .mkv/.mov names, which the operator then found unplayable.
+        lower = destination.lower()
+        if lower.endswith('.mov'):
+            muxer = 'mov'
+        elif lower.endswith('.mkv'):
+            muxer = 'matroska'
+        else:
+            muxer = 'mp4'
+        command += ['-movflags', '+faststart', '-f', muxer, destination]
     else:                                        # pragma: no cover - validated earlier
         raise ValueError(f'unknown target {target!r}')
     return command
@@ -524,20 +533,28 @@ class StreamPlugin:
         # reporting "live" and never sending a byte.
         time.sleep(STARTUP_CHECK_S)
         if proc.poll() not in (None, 0):
-            self._last_error = self._read_log(log_file)
+            self._last_error = self._read_log(log_file, destination)
             with self._lock:
                 self._stop_locked()
             return {'state': 'error', 'error': f'开播失败：{self._last_error}'}
         return self._info()
 
     @staticmethod
-    def _read_log(log_file):
+    def _read_log(log_file, destination=''):
+        """The last ffmpeg line, with the destination's key taken back out.
+
+        ffmpeg prints its output URL in diagnostics, so returning stderr
+        verbatim would leak the very stream key the rest of the card redacts.
+        """
         try:
             log_file.seek(0)
             text = log_file.read().decode('utf-8', 'replace').strip()
         except Exception:
             return ''
-        return text.splitlines()[-1] if text else ''
+        line = text.splitlines()[-1] if text else ''
+        if destination:
+            line = line.replace(destination, redact(destination))
+        return line[:300]
 
     def _pump(self, stream, audio_w):
         """One clock feeds both pipes: fixed cadence, silence padded, frames repeated."""
@@ -570,28 +587,59 @@ class StreamPlugin:
             stream['ended_at'] = last_write_at
 
     @staticmethod
-    def _write(handle, data):
+    def _write(handle, data, budget=0.5):
+        """Write the whole frame or fail the stream — never leave half of one.
+
+        A pipe only guarantees atomicity up to PIPE_BUF, and a JPEG is far
+        larger, so a nonblocking write can accept a prefix. Dropping the rest
+        would corrupt the MJPEG byte stream while the frame counter still moved;
+        instead the remainder is retried for a bounded time, and if it cannot be
+        finished the stream is torn down rather than poisoned.
+        """
         if not data:
             return True
-        try:
-            handle.write(data)
-            return True
-        except BlockingIOError:
-            return True          # encoder is behind; dropping this frame is right
-        except (BrokenPipeError, ValueError, OSError):
-            return False
+        view = memoryview(data)
+        sent = 0
+        deadline = time.monotonic() + budget
+        while sent < len(data):
+            try:
+                wrote = handle.write(view[sent:]) or 0
+            except BlockingIOError:
+                wrote = 0
+            except (BrokenPipeError, ValueError, OSError):
+                return False
+            if wrote:
+                sent += wrote
+                continue
+            # A zero-length write makes no progress and raises nothing; without
+            # this branch the loop spins forever instead of honouring the
+            # deadline.
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.002)
+        return True
 
     @staticmethod
-    def _write_fd(fd, data):
+    def _write_fd(fd, data, budget=0.5):
         if not data:
             return True
-        try:
-            os.write(fd, data)
-            return True
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
+        view = memoryview(data)
+        sent = 0
+        deadline = time.monotonic() + budget
+        while sent < len(data):
+            try:
+                wrote = os.write(fd, view[sent:])
+            except BlockingIOError:
+                wrote = 0
+            except OSError:
+                return False
+            if wrote:
+                sent += wrote
+                continue
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.002)
+        return True
 
     def _end_live(self):
         # Read the counters BEFORE stopping: the stream's lifetime belongs to

@@ -294,3 +294,51 @@ def test_unknown_account_names_the_options_but_never_a_key():
     assert result['state'] == 'error'
     assert 'company' in result['error']
     assert 'SECRET' not in result['error']
+
+# ── 审查意见：短写、stderr 密钥、muxer 与后缀 ──────────────────────────────
+
+class _ShortWriteHandle:
+    """Accepts only part of each buffer, exactly like a pipe that is behind."""
+
+    def __init__(self, accept=3, then_close=False):
+        self.accept = accept
+        self.buffer = bytearray()
+        self.then_close = then_close
+
+    def write(self, data):
+        if self.then_close:
+            return 0
+        chunk = bytes(data)[:self.accept]
+        self.buffer += chunk
+        return len(chunk)
+
+
+def test_a_short_write_is_finished_not_silently_truncated():
+    # A partial JPEG cannot be rolled back; the remainder must be written.
+    handle = _ShortWriteHandle(accept=3)
+    assert stream_module.StreamPlugin._write(handle, b'0123456789') is True
+    assert bytes(handle.buffer) == b'0123456789'
+
+
+def test_a_write_that_never_completes_fails_the_stream():
+    # Better to end the stream than to hand ffmpeg a half frame.
+    handle = _ShortWriteHandle(accept=3, then_close=True)
+    assert stream_module.StreamPlugin._write(handle, b'0123456789', budget=0.01) is False
+
+
+def test_ffmpeg_stderr_cannot_leak_the_stream_key():
+    plugin = _plugin()
+    log = io.BytesIO(
+        b'rtmp://live.example.com/live/SECRETKEY: Connection refused\n')
+    destination = 'rtmp://live.example.com/live/SECRETKEY'
+    line = plugin._read_log(log, destination)
+    assert 'SECRETKEY' not in line
+    assert '***' in line
+
+
+def test_the_muxer_follows_the_requested_suffix(tmp_path):
+    for suffix, expected in (('.mp4', 'mp4'), ('.mov', 'mov'), ('.mkv', 'matroska')):
+        command = stream_module.build_command(
+            'file', str(tmp_path / f'take{suffix}'), fps=15,
+            bitrate_kbps=2500, audio_fd=7)
+        assert expected in command, (suffix, command[-4:])
