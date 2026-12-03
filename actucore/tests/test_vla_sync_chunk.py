@@ -400,6 +400,7 @@ def test_current_synchronous_rtt_versus_nonblocking_ticks(http, bench, rig):
     assert bench.fast('info_during_slow_health', rig.card.dispatch, 'info', {})['state'] == 'loading'
     assert not rig.messages and len(http.requests) == 5
     http.health.release.set()
+    rig.observe()
     bench.call('release_to_first_publish', until, lambda: bool(rig.messages),
                pump=rig.tick, why='no output for current timing comparison')
     assert rig.messages[0]['values'] == OLD[0] and len(http.requests) == 6
