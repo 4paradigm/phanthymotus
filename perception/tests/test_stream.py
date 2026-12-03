@@ -445,3 +445,19 @@ def test_config_refuses_to_change_the_outlet_while_live():
     with pytest.raises(ValueError):
         plugin._config({'action': 'config', 'fps': 20})
     assert plugin._fps() == stream_module.DEFAULT_FPS
+
+def test_a_missing_microphone_blocks_go_live_instead_of_streaming_silence():
+    plugin = _plugin(destination='rtmp://h/live/k')
+    plugin._inputs = stream_module._Inputs(None, '/cam', '')
+    result = plugin.dispatch('stream', {'action': 'go_live'})
+    assert result['state'] == 'error'
+    assert '麦克风' in result['error']
+
+
+def test_config_rejects_an_unknown_target_instead_of_storing_it():
+    # The schema enum is not a validator on every caller; a stored 'udp' used to
+    # break every later go_live until someone repaired the setting by hand.
+    plugin = _plugin(target='rtmp')
+    with pytest.raises(ValueError):
+        plugin._config({'action': 'config', 'target': 'udp'})
+    assert plugin._target() == 'rtmp'

@@ -546,6 +546,12 @@ class StreamPlugin:
             if inputs is None or not inputs.image_topic:
                 return {'state': 'error',
                         'error': '还没有接入画面：先启动本卡（start）再开播'}
+            if not inputs.audio_topic:
+                # Silent video is not what this card promises: without a
+                # microphone the stream would publish padded zeroes and still
+                # call itself live.
+                return {'state': 'error',
+                        'error': '还没有接入麦克风：先启动本卡（start）再开播'}
         try:
             destination = validate_destination(target, destination)
         except ValueError as exc:
@@ -787,6 +793,10 @@ class StreamPlugin:
                                                'bitrate_kbps')})
         if refused:
             raise ValueError(refused['error'])
+        if args.get('target') is not None and str(args['target']) not in TARGETS:
+            # The schema enum is not a validator: an out-of-enum target used to
+            # be stored and then broke every later go_live until repaired by hand.
+            raise ValueError(f'未知的推流目标 {args["target"]!r}；可用：{list(TARGETS)}')
         allowed = set(CONFIG_PARAMS) | {'action', 'instance_id', '_trace_id'}
         unknown = [k for k in args if k not in allowed]
         if unknown:
