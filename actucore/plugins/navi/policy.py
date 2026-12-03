@@ -1127,7 +1127,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 state.arrived = True
                 return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
                                 distance_m=math.hypot(*point), bearing=_bearing(target_obj))
-            if measured_range is not None and avoid.edge is None:
+            if measured_range is not None:
                 goal_surface = (box, max(track.range_m, measured_range) - config.stop_distance_m,
                                 measured_range + config.stop_tolerance_m)
     obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
@@ -1293,6 +1293,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     # continue to see all measured points, including the person.
     if on_goal is not None:
         obstacles = obstacles[~on_goal]
+        if (live and avoid.edge is not None and state.last_clearance is not None
+                and state.last_clearance <= forward_stop and on_goal.any()):
+            nf, nr = obstacles.T
+            non_goal_in_corridor = (nf >= -rear) & (abs(nr) <= _keepout_m(config))
+            if not non_goal_in_corridor.any() or float(nf[non_goal_in_corridor].min()) > forward_stop:
+                return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
+                                distance_m=distance, bearing=bearing)
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
         half_width=config.half_width_m, margin=.10 * config.half_width_m,

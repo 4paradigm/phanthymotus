@@ -36,6 +36,7 @@ class Avoidance:
     # the stationary execution threshold. A nonzero rate still needs clearance.
     standstill_wz: float | None = None
     forward_below_floor: bool = False
+    last_wz: float = 0.
 
 
 def register_depth(obstacles, motion):
@@ -216,9 +217,30 @@ def recheck_detour_gap(f, r, raw_points, origin, state, *, body_length, width, m
     required = 2. * width + (margin if blocked else 0.)
     tolerance = .08 if blocked else width
     same_edge = selected and abs(state.side * selected[1] - lateral) <= tolerance
+    def try_opposite(*, require_bounded=False):
+        alternatives = detour_sides(f, r, gate, body_length, view_tangent)
+        alternative = next(
+            (g for g in alternatives
+             if g[0] == -state.side and g[2] >= 2. * width and (not require_bounded or g[3])),
+            None,
+        )
+        corner_speed = abs(velocity[2]) * math.hypot(body_length / 2., width)
+        if alternative is None or math.hypot(*velocity[:2]) + corner_speed > .04:
+            return False
+        state.side, edge, gap, _ = alternative
+        state.edge = gate, state.side * edge
+        state.axis = 0.
+        state.edge_offset = min(width + .10, gap / 2.)
+        state.obstacle_depth = 0.
+        state.early_edge = False
+        state.flank_clear_depth = None
+        state.front_face = None
+        return True
+
     if blocked and not (same_edge and selected[3]):
         if not gap_visible_beyond(raw_points, origin, gate, state.side * lateral, state.side, required):
-            return False
+            if not try_opposite(require_bounded=True):
+                return False
     else:
         pinched = aligned and gaps and all(g[3] and g[2] < required for g in gaps)
         if selected and (same_edge or pinched) and selected[3] and selected[2] < required:
@@ -227,19 +249,8 @@ def recheck_detour_gap(f, r, raw_points, origin, state, *, body_length, width, m
                 return False
             # The opposite side has no previous closure to debounce. Check
             # its full usable depth, including blockers ahead of the face.
-            alternatives = detour_sides(f, r, gate, body_length, view_tangent)
-            alternative = next((g for g in alternatives if g[0] == -state.side and g[2] >= 2. * width), None)
-            corner_speed = abs(velocity[2]) * math.hypot(body_length / 2., width)
-            if alternative is None or math.hypot(*velocity[:2]) + corner_speed > .04:
+            if not try_opposite():
                 return False
-            state.side, edge, gap, _ = alternative
-            state.edge = gate, state.side * edge
-            state.axis = 0.
-            state.edge_offset = min(width + .10, gap / 2.)
-            state.obstacle_depth = 0.
-            state.early_edge = False
-            state.flank_clear_depth = None
-            state.front_face = None
     state.blocked_edge = None
     return True
 
@@ -476,6 +487,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         if abs(angle) > 1.05 or state.forward_below_floor:
             forward = 0.
         if straight:
+            state.last_wz = 0.
             return forward, 0.
         correction = angle - .33 * measured[2]
         if angle * measured[2] < 0.:
@@ -483,6 +495,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             # a chassis-sized correction in the opposite direction.
             correction = angle
         if correction * angle <= 0.:
+            if not forward or opening or state.edge is not None:
+                state.last_wz = 0.
             return forward, 0.
 
         def yaw_at(floor, error):
@@ -498,7 +512,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             # Measured rotation reduces the rate while it still helps alignment.
             state.standstill_wz = yaw_at(static_floor, angle) if correction * angle > 0. else 0.
         if forward:
-            return forward, yaw_at(yaw_floor, correction)
+            if (not opening and state.edge is None and state.last_wz * correction < 0.
+                    and angle * target_yaw <= 0. and abs(angle) < .14):
+                return forward, 0.
+            wz = yaw_at(yaw_floor, correction)
+            if wz:
+                state.last_wz = wz if (not opening and state.edge is None) else 0.
+            elif opening or state.edge is not None:
+                state.last_wz = 0.
+            return forward, wz
+        state.last_wz = 0.
         return 0., (state.standstill_wz or 0.) if state.turn_clear else 0.
 
     if opening and obstacle_ahead:
