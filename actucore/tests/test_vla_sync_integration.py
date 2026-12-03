@@ -203,9 +203,15 @@ def rig(monkeypatch, request):
                            subscriptions=subscriptions, pump_until=pump_until, no_infer=no_infer)
 
 
+def start_and_execute(rig):
+    assert rig.start()['state'] == 'paused'
+    out = rig.card.dispatch('execute', {'task': 'first-task'})
+    assert out['state'] == 'running' and out['task'] == 'first-task', out
+
+
 def start_with_plant(rig, driver):
     plant = Plant(driver, rig.clock, deepcopy(DESCRIPTOR))
-    assert rig.start()['state'] == 'running'
+    start_and_execute(rig)
     assert {READY, RECEIPT, STATE, *VIEWS.values()} == rig.subscriptions.keys()
     return plant
 
@@ -258,7 +264,7 @@ def send_block(rig, plant):
 @pytest.mark.parametrize('bad', ['not-ready', 'moving', 'holder', 'old-ready',
                                   'old-camera', 'missing-camera', 'old-state', 'joint-order', 'drift'])
 def test_first_infer_requires_fresh_stationary_measured_observation(rig, bad):
-    assert rig.start()['state'] == 'running'
+    start_and_execute(rig)
     x = rig.clock
     q = [0.01, -0.01]
     if bad == 'old-state':
@@ -282,7 +288,7 @@ def test_first_infer_requires_fresh_stationary_measured_observation(rig, bad):
 
 
 def test_started_inference_cannot_publish_after_measured_drift(rig):
-    assert rig.start()['state'] == 'running'
+    start_and_execute(rig)
     q = [0.01, -0.01]
     rig.observe(q)
     ready = dict(schema=SCHEMA, kind='state', values=q, stamp_ms=rig.clock.wall,

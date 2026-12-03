@@ -351,8 +351,12 @@ def rig(http, bench, monkeypatch):
     def start(task):
         out = card.dispatch('start', dict(control_interface=DESC, input_topics=[STATE, CAMERA],
                                           input_bindings=wires, task=task))
-        assert out['state'] in ('loading', 'running'), out
+        assert out['state'] in ('loading', 'paused'), out
         assert out['execution_mode'] == 'sync_chunk'
+
+    def execute(task):
+        out = bench.fast('execute', card.dispatch, 'execute', {'task': task})
+        assert out['state'] in ('loading', 'running') and out['task'] == task, out
 
     def observe(ns=None, *, ready=True):
         ns = time.time_ns() if ns is None else ns
@@ -368,7 +372,7 @@ def rig(http, bench, monkeypatch):
         bench.fast('tick', card._tick)
 
     try:
-        yield SimpleNamespace(card=card, start=start, observe=observe, tick=tick, messages=messages)
+        yield SimpleNamespace(card=card, start=start, execute=execute, observe=observe, tick=tick, messages=messages)
     finally:
         for reply in [http.health, *http.replies]:
             reply.release.set()
@@ -400,8 +404,15 @@ def test_current_synchronous_rtt_versus_nonblocking_ticks(http, bench, rig):
     assert bench.fast('info_during_slow_health', rig.card.dispatch, 'info', {})['state'] == 'loading'
     assert not rig.messages and len(http.requests) == 5
     http.health.release.set()
+    until(lambda: rig.card.dispatch('info', {})['state'] == 'paused', pump=rig.tick,
+          why='health did not settle to standby')
     rig.observe()
-    bench.call('release_to_first_publish', until, lambda: bool(rig.messages),
+    burst(rig.tick, 12)
+    assert not rig.card.dispatch('info', {})['inference_in_flight']
+    assert not rig.messages and len(http.requests) == 5
+    rig.execute('latency-reference')
+    rig.observe()  # Refresh state and ready after slow CI/health probing.
+    bench.call('execute_to_first_publish', until, lambda: bool(rig.messages),
                pump=rig.tick, why='no output for current timing comparison')
     assert rig.messages[0]['values'] == OLD[0] and len(http.requests) == 6
     assert min(bench.raw['synchronous_infer']) >= delay * 1000
@@ -412,6 +423,7 @@ def test_lifecycle_during_a_real_inflight_inference(http, bench, rig, action):
     old, new = Reply(held=True, actions=OLD), Reply(held=True, actions=NEW)
     http.replies.extend([old, new])
     rig.start('old-task')
+    rig.execute('old-task')
     rig.observe()
     until(old.arrived.is_set, pump=rig.tick, why='first HTTP inference was never issued')
     burst(rig.tick, 16)
@@ -427,6 +439,7 @@ def test_lifecycle_during_a_real_inflight_inference(http, bench, rig, action):
     burst(rig.tick, 4)
     if action == 'stop':
         rig.start('new-task')  # restarting the card cannot free the old physical slot
+        rig.execute('new-task')
     rig.observe()
     burst(rig.tick, 10)
     assert len(http.requests) == 1 and not rig.messages and not old.finished.is_set()
@@ -456,6 +469,7 @@ def test_partly_published_sync_chunk_leaves_no_residual_step(http, bench, rig, a
     old = Reply(held=True)
     http.replies.append(old)
     rig.start('old-task')
+    rig.execute('old-task')
     rig.observe()
     until(old.arrived.is_set, pump=rig.tick, why='no inference for initial chunk')
     old.release.set()
@@ -468,6 +482,7 @@ def test_partly_published_sync_chunk_leaves_no_residual_step(http, bench, rig, a
         assert bench.fast('resume', rig.card.dispatch, 'resume', {})['state'] == 'running'
     elif action == 'stop':
         rig.start('new-task')
+        rig.execute('new-task')
     rig.observe()
     burst(rig.tick, 24)  # longer than two 30 Hz periods; deliberately no terminal feedback
     bench.facts['residual_publications'] = len(rig.messages) - 1
@@ -480,6 +495,7 @@ def test_reset_sync_recovers_lost_receipt_without_replaying_old_work(http, rig, 
     http.replies.extend([old, new])
     call = rig.card.dispatch
     rig.start('recover')
+    rig.execute('recover')
     rig.observe()
     until(old.arrived.is_set, pump=rig.tick, why='no initial HTTP request')
     confirm = {'confirm_stopped': True}
@@ -505,6 +521,7 @@ def test_reset_sync_recovers_lost_receipt_without_replaying_old_work(http, rig, 
     assert call('info', {})['state'] == mode and len(rig.messages) == 1
     if halt == 'stop':
         rig.start('recover')
+        rig.execute('recover')
     terminal = dict(schema=SYNC, kind='terminal', status='completed', stationary=True,
                     stamp_ms=time.time_ns() // 10**6,
                     **{k: first[k] for k in ('source', 'session_id', 'generation', 'chunk_id')})
@@ -529,6 +546,7 @@ def test_reset_sync_refuses_still_running_worker_after_invalidation(http, rig, h
     old = Reply(held=True)
     http.replies.append(old)
     rig.start('retire')
+    rig.execute('retire')
     rig.observe()
     until(old.arrived.is_set, pump=rig.tick, why='no initial HTTP request')
     call = rig.card.dispatch

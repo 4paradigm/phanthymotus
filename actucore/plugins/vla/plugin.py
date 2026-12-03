@@ -333,7 +333,8 @@ class VLAPlugin:
                                    }, "required": ["max_infer_wait_ms", "max_state_drift", "max_exec_steps",
                                                    "chunk_deadline_ms"]},
                     "task": {"type": "string", "scope": "instance", "default": "",
-                              "title": "默认任务指令", "description": "启动时使用的默认自然语言指令"},
+                              "title": "默认任务指令",
+                              "description": "默认自然语言指令（启动后保持待命，点击执行/execute 时默认使用）"},
                     "camera_map": {"type": "object", "scope": "instance", "default": {},
                                    "description": "按实际输入 topic 配置 camera_id、role、cam_key"},
                     # Built from what was discovered, not written down — adding
@@ -625,9 +626,11 @@ class VLAPlugin:
                                             request_ms if self._finite(request_ms) and request_ms > 0 else default_ms)
                 self._provider_ready = not callable(probe) and capabilities.get("ready", True) is not False
                 self._capabilities = capabilities
-                self._task = args.get("task") or self._cfg.get("task") or ""
+                task, default = args.get("task"), self._cfg.get("task")
+                self._task = (task.strip() if isinstance(task, str) else
+                              default.strip() if isinstance(default, str) else "")
                 self._clear_chunk()
-                self._paused = False
+                self._paused = True
                 self._published = 0
                 self._last_error = ""
                 self._starved_since = 0.0
@@ -653,7 +656,9 @@ class VLAPlugin:
             # agent-core keeps the card visibly starting and polls info() until
             # it settles. Reporting ready here is how an operator ends up with a
             # card that claims ready seconds before it can act.
-            result["message"] = "模型加载中，就绪后自动开始发布"
+            result["message"] = "模型加载中，就绪后进入待命状态，请调用 execute 开始执行"
+        elif result["state"] == "paused":
+            result["message"] = "已就绪待命，请调用 execute 开始执行"
         return result
 
     def _execute(self, args: dict):
@@ -666,11 +671,13 @@ class VLAPlugin:
 
         同时解除暂停：说"去把杯子递给我"的人，意思不会是"记下但先别动"。
         """
-        task = args.get("task")
-        task = task.strip() if isinstance(task, str) else ""
-        if not task:
-            return self._error("execute 需要 task —— 一句自然语言指令")
         with self._lock:
+            task = args.get("task")
+            if task is None:
+                task = self._task or self._cfg.get("task")
+            task = task.strip() if isinstance(task, str) else ""
+            if not task:
+                return self._error("execute 需要 task —— 一句自然语言指令")
             if not self._running:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
@@ -713,6 +720,8 @@ class VLAPlugin:
             if self._sync is not None and self._sync.blocked:
                 return {"state": "error", "sync_phase": self._sync.phase,
                         "message": "sync_chunk is blocked; require verified terminal and explicit restart"}
+            if not self._task.strip():
+                return self._error("resume 需要先通过 execute 下达非空 task 指令")
             self._paused = False
         return {"state": "running", "topic": self._topic}
 
@@ -1355,7 +1364,13 @@ class VLAPlugin:
     def _advance(self, wall, mono):
         self._collect(wall, mono)
         self._sync_expiry(wall, mono)
-        if self._publisher is None or not self._running or self._paused:
+        if self._publisher is None or not self._running:
+            return
+        if self._paused:
+            if not self._provider_ready:
+                self._submit(None, wall, mono)
+            return
+        if not self._task.strip():
             return
         gate = self._sync
         if gate is not None and gate.active is not None and not gate.can_step(wall, mono):

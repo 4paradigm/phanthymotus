@@ -185,6 +185,7 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
     app = FastAPI()
     app.include_router(canvas.router, prefix='/api')
     app.include_router(config_api.router, prefix='/api')
+    app.include_router(mcp_manage.router, prefix='/api')
     cards = [dict(id=f'fr3-{tool}', mcpId='fixture', toolName=tool)
              for tool in (*save_order, *views)]
 
@@ -237,11 +238,17 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
             response = await client.post('/api/config/start-project')
             assert response.status_code == (200 if positive else 500), response.text
             assert response.json()['ok'] is positive
+            if positive:
+                response = await client.post('/api/mcp/fixture/call', json={
+                    'tool': 'vla', 'arguments': {'action': 'info', 'instance_id': 'fr3-vla'},
+                })
+                assert response.status_code == 200, response.text
+                return config_api.payload_of(response.json())
 
     try:
         with _mcp_server(actucore) as url:
             config.main['services'] = {'mcp': [dict(id='fixture', url=url, tools=[*bundle.get_all_tools(), servo_tool])]}
-            asyncio.run(save_and_start())
+            info = asyncio.run(save_and_start())
         assert all('confirm_motion' not in args for args in servo_starts)
         if not positive:
             assert not config.main['core']['project_running']
@@ -276,13 +283,14 @@ def test_fr3_sync_canvas_replays_live_config_into_actucore(monkeypatch, tmp_path
             topic: item['camera_id'] for topic, item in camera_map.items()}
         received_desc, received_cfg = provider_args[0]
         assert received_desc == descriptor
-        assert {key: received_cfg[key] for key in shared | instance} == shared | instance
+        expected_config = {**shared, **instance}
+        assert {key: received_cfg[key] for key in expected_config} == expected_config
         assert infer_timeouts == [5000]
         assert set(subscriptions) == {*views.values(), state, ready, receipt}
         assert card._sync.options == dict(**budget, exec_steps=10, dof=8, chunk_size=50,
                                           ready_topic=ready, receipt_topic=receipt, watchdog_ms=500)
-        info = card.dispatch('info', {})
-        assert info['state'] == 'running' and info['rate_hz'] == 14
+        assert info['state'] == 'paused'
+        assert info['rate_hz'] == 14
         assert info['topic'] == command and publisher_topics == [command]
         assert info['published'] == 0
         assert set(info['cameras']) == set(views)

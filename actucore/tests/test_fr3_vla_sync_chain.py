@@ -178,17 +178,22 @@ class Rig:
 
     def run(self):
         handshakes = self.cloud.gets.count("/capabilities")
+        calls, commands = len(self.cloud.calls), len(self.commands)
         out = self.start()
-        assert out["state"] in ("running", "loading"), out
+        assert out["state"] in ("paused", "loading"), out
         assert out["execution_mode"] == "sync_chunk"
         assert out["capabilities"] == CAPS
         assert out["rate_hz"] == 14
         assert self.node.period == pytest.approx(1 / 14)
         assert self.node.subscriptions.keys() == {*CAMERAS.values(), STATE, READY, RECEIPT}
-        self.until(lambda: self.action("info")["state"] == "running")
+        self.until(lambda: self.action("info")["state"] == "paused")
         assert self.cloud.gets.count("/capabilities") == handshakes + 1
         assert "/healthz" in self.cloud.gets
-        assert self.action("execute", task="grasp the object")["state"] == "running"
+        assert self.action("info")["task"] == ""
+        self.quiet(calls=calls, commands=commands)
+        # Restart must not reuse the prior task; only explicit execute arms it.
+        started = self.action("execute", task="grasp the object")
+        assert started["state"] == "running" and started["task"] == "grasp the object"
 
     def until(self, predicate, timeout=2):
         deadline = time.monotonic() + timeout
