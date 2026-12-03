@@ -4348,6 +4348,40 @@ MP4 with no `moov` atom: the file has a plausible size and plays nowhere. Measur
 first build did exactly that, and the fix was to wait for the clean exit rather than to send
 `SIGTERM` sooner.
 
+### 接口：谁进、谁出、什么格式
+
+| 方向 | 谁 | 内容 | 格式 |
+| --- | --- | --- | --- |
+| 入 | Core（画布解析连线后传 `start`） | 话题列表 | `input_topics: ["/cam","/mic"]` |
+| 入 | 相机卡 | 画面 | `image/jpeg`（`sensor_msgs/CompressedImage`） |
+| 入 | 麦克风卡 | 声音 | `audio/pcm-16k`（`audio_msgs/AudioChunk`） |
+| 入 | 人（设置页）/ Core | 目的地址、画质 | `configSchema` 字段 |
+| 出 | 网络 | 直播流 | RTMP/FLV、MPEG-TS/TCP、MP4 |
+| 出 | Core | 状态 | MCP JSON：`state`/`duration_s`/`frames`/`video_age_s`/`audio_age_s` |
+
+**没有 `topic_out`，这是有意的。** 它产出的是对外的连接，不是平台内的一条流；给它一个输出话题，
+就等于允许把它再接给别的卡，那是错的。
+
+**「设置页」不是一个专门的页面**，而是 `configSchema` 渲染出的表单，和 agent 调 `config` 写的是同一批
+字段——区别只在谁按的按钮。所以人可以口头说要求，由 Core 代填。
+
+`go_live` 接受 `target` / `destination`，一次调用就能开播；地址先校验再保存，被拒的地址不会留在
+配置里等下一次误用。
+
+### 账号：密钥不进对话
+
+`accounts` 把名字映射到推流地址：
+
+```yaml
+stream:
+  accounts:
+    company: "rtmp://…/livehime"
+```
+
+然后 `{"action": "go_live", "account": "company"}`。agent 只说名字，推流码不出现在对话里——
+`x-sensitive` 保护的是方案导出和设置页，保护不了聊天记录，所以密钥本就不该经过对话。名字不
+存在时会报错并列出已配置的名字，但从不回显地址。
+
 ### Measured
 
 Q5 (Orin NX), 848×480, `/nvidia_desktop/camera/rgb` + `/nvidia_desktop/mic/audio` at 15 fps:
