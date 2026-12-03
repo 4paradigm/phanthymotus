@@ -879,18 +879,12 @@ def person_torso_distance(obj, depth) -> float | None:
     # If foreground depth bleeds into the upper torso (strongly bimodal 20%-50%
     # band), prefer the 50%-75% lower-body band only when it agrees with the
     # upper-torso p75 (same human surface, never a far background wall).
-    h, w = depth["map"].shape
-    tx1, ty1, tx2, ty2 = torso_box
-    sub = depth["map"][max(0, min(h - 1, int(ty1 * h))):max(1, min(h, int(ty2 * h))),
-                       max(0, min(w - 1, int(tx1 * w))):max(1, min(w, int(tx2 * w)))]
-    valid = depth_mod._valid(sub)
-    if valid.size:
-        torso_far = float(np.percentile(valid, 75))
-        if torso_far > torso and not depth_mod._same_surface(torso, torso_far):
-            lower = depth_mod.sample_box(depth["map"], (left + .25 * width, top + .50 * height,
-                                                        right - .25 * width, top + .75 * height))
-            if lower is not None and depth_mod._same_surface(torso_far, lower):
-                return lower
+    torso_far = depth_mod.sample_box(depth["map"], torso_box, percentile=75)
+    if torso_far is not None and torso_far > torso and not depth_mod._same_surface(torso, torso_far):
+        lower = depth_mod.sample_box(depth["map"], (left + .25 * width, top + .50 * height,
+                                                    right - .25 * width, top + .75 * height))
+        if lower is not None and depth_mod._same_surface(torso_far, lower):
+            return lower
     near = depth_mod.sample_box(depth["map"], box)
     # Retain the nearer surface of a slanted person for close approach.
     return min(torso, near) if near is not None and depth_mod._same_surface(torso, near) else torso

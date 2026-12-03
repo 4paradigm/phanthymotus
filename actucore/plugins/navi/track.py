@@ -533,26 +533,7 @@ class Tracker:
                     and not config.strict_person_identity
                     and self._lost_for_s >= config.reacquire_grace_s
                     and (self.track is None or self.track.state == TENTATIVE)):
-                # Soft-preference takeover after grace period: prefer closer,
-                # centered, high-confidence people, with a soft bonus for a
-                # previously confirmed hue (never a hard veto).
-                def _soft_score(c):
-                    dist_score = 1.5 / max(0.5, float(c["range_m"]))
-                    yaw = abs(math.atan2(float(c["body_point"][1]), float(c["body_point"][0])))
-                    center_pen = 0.8 * yaw / max(1e-3, config.half_fov_rad)
-                    conf_score = 1.2 * float(c["confidence"])
-                    hue_bonus = 0.6 if c["hue"] in hues else 0.0
-                    motion_bonus = 0.0
-                    if (self._prev_people is not None
-                            and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
-                        prev_stamp, prev_pts = self._prev_people
-                        dt_p = image_stamp - prev_stamp
-                        if 0.05 <= dt_p <= 1.0 and prev_pts:
-                            d_min = min(float(np.linalg.norm(c["body_point"] - p)) for p in prev_pts)
-                            if 0.08 * dt_p <= d_min <= config.max_target_speed * dt_p + 0.35:
-                                motion_bonus = 0.7
-                    return dist_score - center_pen + conf_score + hue_bonus + motion_bonus
-                candidates = [max(qualified, key=_soft_score)]
+                candidates = [self._select_soft_candidate(qualified, hues, image_stamp, config)]
                 soft_fallback = True
             if (qualified and type(image_stamp) in (int, float) and math.isfinite(image_stamp)
                     and (self._prev_people is None or image_stamp > self._prev_people[0])):
@@ -713,6 +694,29 @@ class Tracker:
             return True
         scaled = span * candidate["range_m"]
         return min(scaled, self._last_scaled_width) * 1.8 >= max(scaled, self._last_scaled_width)
+
+    def _select_soft_candidate(self, qualified, hues, image_stamp, config):
+        """Soft-preference takeover after grace period: prefer closer, centered,
+        high-confidence people, with soft bonuses for confirmed hue and ego-compensated motion."""
+        prev = self._prev_people
+        has_stamp = type(image_stamp) in (int, float) and math.isfinite(image_stamp)
+        dt_p = image_stamp - prev[0] if (prev is not None and has_stamp) else None
+        prev_pts = prev[1] if (dt_p is not None and 0.05 <= dt_p <= 1.0 and prev[1]) else None
+
+        def score(c):
+            dist_score = 1.5 / max(0.5, float(c["range_m"]))
+            yaw = abs(math.atan2(float(c["body_point"][1]), float(c["body_point"][0])))
+            center_pen = 0.8 * yaw / max(1e-3, config.half_fov_rad)
+            conf_score = 1.2 * float(c["confidence"])
+            hue_bonus = 0.6 if c["hue"] in hues else 0.0
+            motion_bonus = 0.0
+            if prev_pts is not None:
+                d_min = min(float(np.linalg.norm(c["body_point"] - p)) for p in prev_pts)
+                if 0.08 * dt_p <= d_min <= config.max_target_speed * dt_p + 0.35:
+                    motion_bonus = 0.7
+            return dist_score - center_pen + conf_score + hue_bonus + motion_bonus
+
+        return max(qualified, key=score)
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 

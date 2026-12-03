@@ -93,7 +93,7 @@ def _valid(patch: np.ndarray) -> np.ndarray:
     return patch[np.isfinite(patch) & (patch > 0)]
 
 
-def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
+def sample_box(depth_m: np.ndarray, bbox_norm, *, percentile: float = TARGET_PERCENTILE) -> float | None:
     """Distance to whatever fills a normalised box, or None if unreadable.
 
     `bbox_norm` is `(x1, y1, x2, y2)` in 0..1 of the frame. Normalised rather
@@ -112,7 +112,7 @@ def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
     valid = _valid(depth_m[top:bottom, left:right])
     if valid.size == 0:
         return None
-    return round(float(np.percentile(valid, TARGET_PERCENTILE)), 3)
+    return round(float(np.percentile(valid, percentile)), 3)
 
 
 def sample_point(depth_m: np.ndarray, position, window: float = 0.05) -> float | None:

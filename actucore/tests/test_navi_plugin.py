@@ -1,5 +1,6 @@
 import json
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -262,3 +263,25 @@ def test_default_stop_distance_matches_the_operating_profile(monkeypatch, provid
         objects["timestamp"] = tick
         packet = card.next_command()
     assert (packet["values"][0] > 0.) == (floor == .50)
+
+
+def test_observation_accepts_ego_registered_lidar_depth_between_500ms_and_800ms():
+    """With fresh odom ego-motion registration, LiDAR depth up to 800ms old stays valid
+    instead of dropping into blind pauses; without fresh odom, >500ms is still rejected.
+    """
+    card = plugin.NaviPlugin({}, None)
+    card._config.reactive_experiment = True
+    card._config.max_obs_age_ms = 500
+    card._config.max_depth_age_ms = None
+    now_ms = int(time.time() * 1000)
+    card._set_depth_map(np.full((60, 80), 1.5, dtype=np.float32),
+                        received_ms=now_ms - 650, source_ms=now_ms - 650)
+    _, depth_no_odom, _ = card.observation()
+    assert depth_no_odom is None
+
+    for dt_ms in range(700, -1, -50):
+        card._motion_samples.append((now_ms - dt_ms, (0.2, 0.0, 0.0)))
+    card._odom = {"vx": 0.2, "vy": 0.0, "wz": 0.0}
+    card._odom_ms = now_ms - 20
+    _, depth_with_odom, _ = card.observation()
+    assert depth_with_odom is not None and depth_with_odom.get("planar_delta") is not None

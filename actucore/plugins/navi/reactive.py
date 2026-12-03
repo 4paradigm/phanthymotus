@@ -360,6 +360,24 @@ def clear_flank_section(view, distances, edge, axis, side, rear, margin):
     return float(distances[np.flatnonzero(clear)[0]]) if clear.any() else None
 
 
+def _side_pressure(vals) -> float:
+    """Ignore a single noisy depth column glint when multiple columns exist,
+    while preserving single-point synthetic obstacles and real posts/walls."""
+    if len(vals) >= 3:
+        return float(np.partition(vals, -2)[-2])
+    return float(np.max(vals, initial=0.))
+
+
+def _connected_extent(lengths, current: float, gap: float) -> float:
+    """Extend a contiguous obstacle flank depth from `current`, stopping at a gap > `gap`."""
+    ordered = np.sort(lengths[lengths >= current - .10])
+    if len(ordered) and ordered[0] <= current + gap:
+        breaks = np.flatnonzero(np.diff(ordered) > gap)
+        end = breaks[0] if len(breaks) else -1
+        return max(current, float(ordered[end]))
+    return current
+
+
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
@@ -458,13 +476,6 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     span = max(width, nose + reach)
     lateral_weight = np.clip((width + body_length - abs(steer_r)) / body_length, 0., 1.)
     pressure = (lateral_weight * (span / np.maximum(steer_f, span))) ** 2
-
-    def _side_pressure(vals):
-        # Ignore a single noisy depth column glint when multiple columns exist,
-        # while preserving single-point synthetic obstacles and real posts/walls.
-        if len(vals) >= 3:
-            return float(np.partition(vals, -2)[-2])
-        return float(np.max(vals, initial=0.))
 
     difference = _side_pressure(pressure[steer_r >= 0.]) - _side_pressure(pressure[steer_r < 0.])
     if abs(difference) < .06:
@@ -614,22 +625,13 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         sample_along, sample_across = c * f - s * r, -s * f - c * r
         flank = ((abs(sample_across - across) <= .08) & (sample_along >= along - .10)
                  & (sample_along <= along + max(body_length, state.obstacle_depth) + .20))
-        flank_len = np.sort(sample_along[flank] - along)
-        flank_len = flank_len[flank_len >= state.obstacle_depth - .10]
-        if len(flank_len) and flank_len[0] <= state.obstacle_depth + .15:
-            breaks = np.flatnonzero(np.diff(flank_len) > .15)
-            end_idx = breaks[0] if len(breaks) else -1
-            state.obstacle_depth = max(state.obstacle_depth, float(flank_len[end_idx]))
+        state.obstacle_depth = _connected_extent(sample_along[flank] - along, state.obstacle_depth, .15)
         if flank_view is not None:
             fx, rx = flank_returns(flank_view, rear).T
             length = c * fx - s * rx - along
             face_depth = side * (-s * fx - c * rx - across)
-            supported = np.sort(length[(face_depth >= -.15) & (face_depth <= .06)
-                                       & (length >= state.obstacle_depth - .10)])
-            if len(supported) and supported[0] <= state.obstacle_depth + .12:
-                breaks = np.flatnonzero(np.diff(supported) > .12)
-                end = breaks[0] if len(breaks) else -1
-                state.obstacle_depth = max(state.obstacle_depth, float(supported[end]))
+            supported = length[(face_depth >= -.15) & (face_depth <= .06)]
+            state.obstacle_depth = _connected_extent(supported, state.obstacle_depth, .12)
         if state.flank_clear_depth is not None and state.flank_clear_depth < state.obstacle_depth:
             state.flank_clear_depth = None
         centre = (rear - front) / 2.
@@ -697,6 +699,17 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             approach = max(along / padding, (width - flank_distance) / width)
             escape = math.atan2(width, stop_line) * pressure * min(1., max(0., approach))
             heading = state.side * (max(outward, escape) + align * min(0., outward))
+            # Apply repulsion from obstacles on the outer side of the detour so
+            # the robot does not swing blindly into the opposite-side obstacle.
+            outer_mask = (f >= -margin) & (f <= nose + reach) & (-state.side * r >= width)
+            if outer_mask.any():
+                outer_r = -state.side * r[outer_mask]
+                outer_f = f[outer_mask]
+                outer_lat = np.clip((width + body_length - outer_r) / body_length, 0., 1.)
+                outer_push = _side_pressure((outer_lat * (span / np.maximum(outer_f, span))) ** 2)
+                if outer_push >= .06:
+                    net_outward = state.side * heading - .55 * outer_push
+                    heading = state.side * max(0., net_outward)
             heading = foreground_heading(state, f, r, heading, lane_heading, across,
                                          obstacle_range=obstacle_range, stop_line=stop_line, lookahead=lookahead,
                                          rear=rear, width=width, margin=margin, reversing=measured[0] < 0.,

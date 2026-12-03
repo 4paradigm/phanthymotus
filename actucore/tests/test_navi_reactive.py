@@ -1166,3 +1166,191 @@ def test_lost_target_beyond_spent_and_crossed_flank_searches_in_place(side, rang
     else:
         assert result.status == policy.SEARCHING
         assert result.values[0] == 0. and result.values[5] * side < 0.
+
+
+def test_detour_sides_does_not_treat_blind_wall_void_as_open_gap():
+    """Solid left wall with zero returns beyond it must not be chosen as an unbounded
+    passable gap over the open corridor on the right.
+    """
+    wall = np.array([[0.78, -0.24], [0.78, -0.22], [0.78, -0.195], [1.05, -0.114]])
+    corridor = np.column_stack((np.linspace(1.5, 4.0, 20), np.linspace(0.0, 2.0, 20)))
+    points = np.vstack((wall, corridor))
+    choices = reactive.detour_sides(points[:, 0], points[:, 1], 0.78, 0.46, view_tangent=0.96)
+    left_choice = next(c for c in choices if c[0] == 1)
+    assert left_choice[2] == 0.0, f"Blind void behind solid left wall reported gap={left_choice[2]}"
+
+
+def test_corridor_forward_steering_suppresses_small_sign_reversal_chatter():
+    """While driving forward in an open corridor (no detour edge or doorway opening),
+    small depth-frame repulsion jitter (< 0.14 rad) must not repeatedly flip steering sign.
+    """
+    state = reactive.Avoidance()
+    pts_left = np.array([[1.6, 0.55], [1.6, -0.65]])
+    vx1, wz1 = reactive.command(
+        pts_left, 0.12, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.8, measured=(0.50, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx1 > 0. and wz1 > 0.
+
+    pts_jitter = np.array([[1.6, 0.65], [1.6, -0.35]])
+    vx2, wz2 = reactive.command(
+        pts_jitter, 0.12, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.8, measured=(0.50, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx2 > 0. and wz2 == 0.
+
+    vx3, wz3 = reactive.command(
+        pts_jitter, -0.25, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.8, measured=(0.50, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx3 > 0. and wz3 < 0.
+
+
+def test_recheck_detour_gap_switches_to_open_opposite_side_when_blocked_edge_vanishes():
+    """When a latched blocked_edge no longer matches same_edge and gap_visible_beyond
+    fails on the original side, a stationary chassis switches to the opposite side if
+    it has a measured >= 2*width opening, while staying stopped if both sides are blocked.
+    """
+    state = reactive.Avoidance(side=-1, edge=(0.75, 0.30), blocked_edge=(0.75, -0.13),
+                               axis=0.0, target_heading=0.0, edge_offset=0.32)
+    right_blocker = np.column_stack((np.full(10, 0.75), np.linspace(-0.05, 0.45, 10)))
+    left_wall = np.column_stack((np.full(5, 0.75), np.linspace(-0.70, -0.60, 5)))
+    points = np.vstack((right_blocker, left_wall))
+    ok = reactive.recheck_detour_gap(
+        points[:, 0], points[:, 1], points, (0.0, 0.0), state,
+        body_length=0.46, width=0.22, margin=0.02, view_tangent=0.96,
+        aligned=True, velocity=(0.0, 0.0, 0.0),
+    )
+    assert ok is True
+    assert state.side == 1
+    assert state.blocked_edge is None
+
+    narrow_state = reactive.Avoidance(side=-1, edge=(0.75, 0.30), blocked_edge=(0.75, -0.13),
+                                      axis=0.0, target_heading=0.0, edge_offset=0.32)
+    narrow_left_wall = np.column_stack((np.full(5, 0.75), np.linspace(-0.45, -0.35, 5)))
+    narrow_points = np.vstack((right_blocker, narrow_left_wall))
+    ok_narrow = reactive.recheck_detour_gap(
+        narrow_points[:, 0], narrow_points[:, 1], narrow_points, (0.0, 0.0), narrow_state,
+        body_length=0.46, width=0.22, margin=0.02, view_tangent=0.96,
+        aligned=True, velocity=(0.0, 0.0, 0.0),
+    )
+    assert ok_narrow is False
+    assert narrow_state.side == -1
+    assert narrow_state.blocked_edge is not None
+
+
+def test_post_detour_unlock_brakes_forward_momentum_before_pivoting():
+    """When detour edge clears while chassis still has forward speed (0.32 m/s),
+    brake straight (vx=0, wz=0) before pivoting at standstill_wz.
+    """
+    state = reactive.Avoidance(side=0, edge=None, target_heading=0.8)
+    pts = np.array([[2.0, 0.8], [2.0, -0.8]])
+    vx1, wz1 = reactive.command(
+        pts, 0.8, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.3, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=0.8,
+        measured=(0.32, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx1 == 0.0 and wz1 == 0.0
+
+    vx2, wz2 = reactive.command(
+        pts, 0.8, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.3, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=0.8,
+        measured=(0.05, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx2 == 0.0 and wz2 > 0.25
+
+
+def test_obstacle_depth_does_not_swallow_disconnected_furniture_behind_box():
+    """A disconnected table leg > 0.15 m behind a short cardboard box along the same
+    flank line must not inflate state.obstacle_depth.
+    """
+    state = reactive.Avoidance(side=-1, edge=(0.50, 0.30), axis=0.0, edge_offset=0.32,
+                               obstacle_depth=0.25, target_heading=0.0)
+    pts = np.array([[0.50, -0.30], [0.62, -0.30], [0.75, -0.30],
+                    [1.10, -0.30], [1.20, -0.30]])
+    reactive.command(
+        pts, 0.0, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.8, measured=(0.20, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert state.obstacle_depth <= 0.30
+
+
+def test_corridor_repulsion_ignores_single_noisy_depth_column():
+    """Single-column depth glint on one side of a clear corridor must not swing steering."""
+    state = reactive.Avoidance()
+    pts = np.array([[1.6, 0.65], [1.7, 0.65], [1.8, 0.65],
+                    [1.6, -0.65], [1.7, -0.65], [1.5, -0.28]])
+    vx, wz = reactive.command(
+        pts, 0.0, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.50, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.8, measured=(0.45, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx > 0. and wz == 0.0
+
+
+def test_short_box_measures_flank_clear_depth_during_approach():
+    """Allow clear_flank_section to measure the true depth of a short box while
+    approaching (flank_clearance > 0) before the back edge exits camera FOV.
+    """
+    mount = np.array([[0., 0., 1., 0.215], [-1., 0., 0., 0.], [0., -1., 0., 0.35], [0., 0., 0., 1.]])
+    intr = (80, 62., 40.)
+    vintr = (60, 62., 30.)
+    dm = np.full((60, 80), 4.0)
+    state = reactive.Avoidance(side=-1, edge=(1.0, 0.12), axis=0.0, edge_offset=0.32,
+                               obstacle_depth=0.30, target_heading=0.0)
+    pts = np.array([[1.0, -0.12], [1.2, -0.12], [1.35, -0.12]])
+    reactive.command(
+        pts, 0.0, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.), dt=0.1, forward_stop=0.60,
+        flank_view=(dm, mount, intr, vintr, None),
+    )
+    assert state.flank_clear_depth is not None and state.flank_clear_depth <= 0.50
+
+
+def test_post_detour_turn_back_is_responsive():
+    """Once detour edge clears and chassis has braked, post-detour turn-back uses
+    boosted proportional gain (1.5x yaw_gain) within yaw_limit.
+    """
+    state = reactive.Avoidance(side=0, edge=None, target_heading=0.50)
+    pts = np.array([[2.0, 0.8], [2.0, -0.8]])
+    vx, wz = reactive.command(
+        pts, 0.50, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.3, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=0.75,
+        measured=(0.02, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx == 0.0
+    assert wz >= 0.55
+
+
+def test_detour_applies_repulsion_from_outer_side_obstacle():
+    """While detouring left (side=+1) around a box on the right, a close obstacle on
+    the outer left side must reduce outward left yaw so the robot threads the channel
+    instead of swinging blindly into the outer obstacle.
+    """
+    s_open = reactive.Avoidance(side=1, edge=(0.8, -0.10), axis=0.0, edge_offset=0.32,
+                                obstacle_depth=0.20, target_heading=0.0)
+    s_outer = reactive.Avoidance(side=1, edge=(0.8, -0.10), axis=0.0, edge_offset=0.32,
+                                 obstacle_depth=0.20, target_heading=0.0)
+    inner_box = np.array([[0.8, 0.10], [0.9, 0.10], [1.0, 0.10]])
+    outer_obs = np.array([[0.9, -0.35], [1.0, -0.35], [1.1, -0.35]])
+    _, wz_open = reactive.command(
+        inner_box, 0.0, 2.5, s_open, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    _, wz_outer = reactive.command(
+        np.vstack((inner_box, outer_obs)), 0.0, 2.5, s_outer, front=0., rear=0.46,
+        half_width=0.20, margin=0.02, speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35,
+        forward_floor=0.05, yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.),
+        dt=0.1, forward_stop=0.60,
+    )
+    assert wz_open > 0.20
+    assert wz_outer < wz_open - 0.10
