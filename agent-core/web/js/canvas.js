@@ -12,6 +12,7 @@
  */
 
 import { showToast } from './toast.js';
+import { migrateRecorderInputs } from './recorder-layout.js';
 
 import { showTopicDetail } from './detail-panel.js';
 import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, hasSharedRequired } from './sidebar.js';
@@ -466,6 +467,7 @@ export async function initCanvas(initialMcps) {
 
     const saved = layoutJson.data?.cards || [];
     for (const c of saved) {
+      migrateRecorderInputs(c, _allMcps, layoutJson.data.connections);
       _addCard(c, false);
     }
     // Restore connections — filter out any that reference cards no longer in the layout
@@ -608,11 +610,7 @@ export function updateCanvasMcps(mcps) {
     // Tool-schema-level data from pings must NOT overwrite instance-specific topics.
     const liveTopicIn  = typeof toolObj === 'object' ? toolObj.topic_in  : null;
     const liveTopicOut = typeof toolObj === 'object' ? toolObj.topic_out : null;
-    if (_wildcardLayoutChanged(card.topicIn, liveTopicIn)) {
-      // A change to or from a wildcard overrides the previously cached socket layout.
-      card.topicIn = liveTopicIn;
-      topicsChanged = true;
-    }
+    if (migrateRecorderInputs(card, _allMcps, _connections)) topicsChanged = true;
     if (typeof toolObj === 'object' && toolObj.multiInstance) {
       // (skip topic update — fall through to configSchema check below)
     } else {
@@ -954,11 +952,6 @@ function _addCard(data, save = true) {
     driverName = mcp ? (mcp.server_name || mcp.name || mcp.id) : mcpId;
   }
 
-  const _mcp2 = _allMcps.find(m => m.id === mcpId);
-  const _toolObj2 = (_mcp2?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
-  if (_wildcardLayoutChanged(data.topicIn || [], _toolObj2?.topic_in)) {
-    data = { ...data, topicIn: _toolObj2.topic_in };
-  }
   const el = _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: data.topicIn, topicOut: data.topicOut, topicOutFrom });
   _viewport.appendChild(el);
 
@@ -984,6 +977,8 @@ function _addCard(data, save = true) {
   // Call info(instance_id) to get driver-inferred topics for static tools.
   // For multiInstance processors, topics depend on the connected input_topic — skip here.
   // For multiInstance sensors (ext_mic, ext_camera), the topic is deterministic from instance_id — fetch eagerly.
+  const _mcp2 = _allMcps.find(m => m.id === mcpId);
+  const _toolObj2 = (_mcp2?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
   const _isMultiInstanceSensor = _toolObj2?.multiInstance && _toolObj2?.type === 'sensor';
   if ((!_toolObj2?.multiInstance || _isMultiInstanceSensor) && (_toolObj2?.topic_out?.length || _toolObj2?.topic_in?.length)) {
     _fetchTopicsFromDriver(cardData, []);
@@ -1670,13 +1665,6 @@ function _setupPortTooltip() {
 
 // ── Port drag-to-connect ──────────────────────────────────────────────────────
 
-function _wildcardLayoutChanged(saved = [], live) {
-  if (!Array.isArray(live)) return false;
-  const wildcard = port => port.format === '*';
-  return (saved.some(wildcard) || live.some(wildcard))
-    && (saved.length !== live.length || live.some((port, i) => port.format !== saved[i].format));
-}
-
 function _acceptsFormat(inPort, format) {
   return inPort.dataset.format === '*' || inPort.dataset.format === format;
 }
@@ -2151,7 +2139,6 @@ function _redrawConnections() {
  * connection.fromTopic for persistence.
  */
 function _resolveAllTopics() {
-  const singleWildcardInputs = new Set();
   // 1. Reset out-ports to static topics (read from _allMcps, not DOM alone)
   for (const card of _cards) {
     // Lookup the authoritative static topics from live MCP data
@@ -2177,9 +2164,9 @@ function _resolveAllTopics() {
         || (card.topicOutFrom === undefined ? outPorts[i].dataset.staticTopic || '' : '');
       outPorts[i].dataset.topic = staticTopic;
     }
-    const inputPorts = card.el.querySelectorAll('.canvas-port.in');
-    if (inputPorts.length === 1 && inputPorts[0].dataset.format === '*') singleWildcardInputs.add(card.id);
-    for (const port of inputPorts) port.dataset.topic = '';
+    for (const port of card.el.querySelectorAll('.canvas-port.in')) {
+      port.dataset.topic = '';
+    }
   }
 
   // 2. Build adjacency structures
@@ -2190,9 +2177,6 @@ function _resolveAllTopics() {
     inDegree[card.id] = 0;
   }
   for (const conn of _connections) {
-    // A layout or imported solution may still point to the card's former second input.
-    // Normalize before BFS so redraw, details and disconnect all use the same socket, even in a cycle.
-    if (singleWildcardInputs.has(conn.toCardId)) conn.toPortIdx = '0';
     if (outgoing[conn.fromCardId]) outgoing[conn.fromCardId].push(conn);
     inDegree[conn.toCardId] = (inDegree[conn.toCardId] || 0) + 1;
   }
@@ -3466,7 +3450,10 @@ async function _reloadLayout() {
     _execConnections = [];
     // Reload
     const saved = layoutJson.data?.cards || [];
-    for (const c of saved) _addCard(c, false);
+    for (const c of saved) {
+      migrateRecorderInputs(c, _allMcps, layoutJson.data.connections);
+      _addCard(c, false);
+    }
     const cardIds = new Set(_cards.map(c => c.id));
     _connections = (layoutJson.data?.connections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));
     _execConnections = (layoutJson.data?.execConnections || []).filter(c => cardIds.has(c.fromCardId) && cardIds.has(c.toCardId));

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { inputArgs, inputKey } from './topic-derive.js';
+import { migrateRecorderInputs } from './recorder-layout.js';
 
 const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
 function code(name) {
@@ -64,7 +65,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
   const stopped = [];
   document.addEventListener('canvas-topics-updated', () => { changes++; });
   const scope = {
-    _cards: cards, inputArgs, inputKey, document, Event, console,
+    _cards: cards, inputArgs, inputKey, migrateRecorderInputs, document, Event, console,
     _allMcps: metadata, _draggingCardId: null, _connections: connections,
     _inputTopicsFor: () => [], _revalidateDerivedTopics() {}, _scheduleRedraw() {},
     _buildCardEl: c => cards.find(old => old.id === c.id).el,
@@ -86,7 +87,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     (dom ? code('_fmtColorClass') + code('_esc') + code('_buildCardEl') : '')
     + (revalidate ? code('_inputTopicsFor') + code('_revalidateDerivedTopics') : '')
     + code('_parseMcpCallResult') + code('_fetchTopicsFromDriver') + code('_refreshConfiguredTopics')
-    + code('_wildcardLayoutChanged') + code('_acceptsFormat') + code('_matchingInput') + code('_collectInTopics')
+    + code('_acceptsFormat') + code('_matchingInput') + code('_collectInTopics')
     + code('_removeTopicConnection') + code('_autoStopOnDisconnect')
     + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
     + `\n({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
@@ -344,6 +345,64 @@ test('reloading an old layout maps all source wires to the one wildcard socket a
   assert.deepEqual(p.stopped.map(([device, tool, action]) => [device, tool, action]), [['robot', 'recorder', 'stop']]);
 });
 
+test('legacy recorder migration only updates wires with a matching original socket', async () => {
+  const oldInputs = [{ format: 'image/jpeg' }, { format: 'sensor/skeleton' }];
+  const recorder = { name: 'recorder', type: 'processor', topic_in: oldInputs };
+  const other = { name: 'other', type: 'processor', multiInstance: true, topic_in: oldInputs };
+  const metadata = [{ id: 'robot', tools: [
+    { name: 'source', type: 'processor', multiInstance: true, topic_out: [
+      { format: 'image/jpeg', topic: '/cam' }, { format: 'sensor/skeleton', topic: '/arm' },
+    ] },
+    recorder, other,
+  ] }];
+  const slots = [
+    ['old', 0, 'image/jpeg'], ['old', '1', 'sensor/skeleton'],
+    ['old', 72, 'sensor/skeleton'], ['old', '1', 'image/jpeg'], ['old', '01', 'sensor/skeleton'],
+    ['other', 1, 'sensor/skeleton'], ['other', 72, 'sensor/skeleton'],
+  ];
+  const edges = slots.map(([toCardId, toPortIdx, format], i) => ({
+    id: 'wire' + i, fromCardId: 'src', fromPortIdx: format === 'image/jpeg' ? '0' : '1', toCardId, toPortIdx, format,
+  }));
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), edges, { dom: true, metadata });
+  p.add({ id: 'src', mcpId: 'robot', toolName: 'source' }, false);
+  p.add({ id: 'old', mcpId: 'robot', toolName: 'recorder', topicIn: oldInputs }, false);
+  p.add({ id: 'other', mcpId: 'robot', toolName: 'other', topicIn: oldInputs }, false);
+  await p.save();
+  const original = structuredClone(p.persisted());
+  recorder.topic_in = [{ format: '*' }];
+  other.topic_in = [{ format: '*' }];
+  const pendingSaves = p.saves();
+  p.poll(metadata);
+  assert.ok(p.saves() > pendingSaves, 'the live migration schedules a layout save');
+  assert.equal(p.cards()[1].el.querySelectorAll('.canvas-port.in').length, 1, 'the live migration redraws the socket');
+  await p.save();
+  const expected = ['0', '0', 72, '1', '01', 1, 72];
+  assert.deepEqual(p.persisted().connections.map(edge => edge.toPortIdx), expected);
+  assert.deepEqual(p.cards()[2].topicIn, oldInputs, 'another tool keeps its instance sockets');
+  Object.assign(p.persisted(), original);
+  await p.reload();
+  await p.save();
+  assert.deepEqual(p.persisted().connections.map(edge => edge.toPortIdx), expected);
+
+  // Once already migrated, even an apparently valid old slot is not evidence of a legacy wire.
+  p.persisted().connections[1].toPortIdx = '1';
+  await p.reload();
+  await p.save();
+  assert.equal(p.persisted().connections[1].toPortIdx, '1');
+});
+
+test('a different saved recorder port signature does not qualify for migration', async () => {
+  const old = [{ format: 'sensor/skeleton', topic: '/joints' }, { format: 'image/jpeg', topic: '/cam' }];
+  const metadata = [{ id: 'robot', tools: [{ name: 'recorder', type: 'processor', topic_in: [{ format: '*' }] }] }];
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), [], { dom: true, metadata });
+  p.add({ id: 'sink', mcpId: 'robot', toolName: 'recorder', topicIn: old }, false);
+  p.poll(metadata);
+  assert.deepEqual(p.cards()[0].topicIn, old);
+  await p.save();
+  await p.reload();
+  assert.deepEqual(p.cards()[0].topicIn, old);
+});
+
 test('importing a card with null saved inputs restores its declared wildcard port', async () => {
   const metadata = [{ id: 'robot', tools: [{ name: 'recorder', type: 'processor', topic_in: [{ format: '*' }] }] }];
   const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), [], { dom: true, metadata });
@@ -398,6 +457,31 @@ test('an unchanged mixed input layout keeps instance topic paths on restore and 
   tool.topic_in = [{ format: '*', desc: 'new label' }, { format: 'text' }];
   p.poll(metadata);
   assert.deepEqual(p.cards()[0].topicIn, saved);
+});
+
+test('a third-party instance keeps its chosen wildcard socket when registry ports are reordered', async () => {
+  const original = [{ format: '*' }, { format: 'image/jpeg' }];
+  const mixed = { name: 'mixed', type: 'processor', multiInstance: true, topic_in: original };
+  const metadata = [{ id: 'robot', tools: [
+    { name: 'source', type: 'processor', multiInstance: true, topic_out: [{ format: 'sensor/skeleton', topic: '/joints' }] }, mixed,
+  ] }];
+  const edge = { id: 'wire', fromCardId: 'src', fromPortIdx: '0', toCardId: 'dst', toPortIdx: '0',
+    fromTopic: '/joints', format: 'sensor/skeleton' };
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), [edge], { dom: true, metadata });
+  p.add({ id: 'src', mcpId: 'robot', toolName: 'source' }, false);
+  p.add({ id: 'dst', mcpId: 'robot', toolName: 'mixed', topicIn: original }, false);
+  mixed.topic_in = [{ format: 'image/jpeg' }, { format: '*' }];
+  p.poll(metadata);
+  function assertOriginalBinding() {
+    const sink = p.cards()[1];
+    assert.equal(sink.el.querySelectorAll('.canvas-port.in')[0].dataset.format, '*');
+    assert.deepEqual(Array.from(p.details('dst', sink.el), row => [row.topic, row.format]),
+                     [['/joints', 'sensor/skeleton']]);
+  }
+  assertOriginalBinding();
+  await p.save();
+  await p.reload();
+  assertOriginalBinding();
 });
 
 test('an unresolved wildcard source keeps its saved topic until info confirms the output is gone', async () => {
