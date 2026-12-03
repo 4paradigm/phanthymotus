@@ -114,6 +114,10 @@ def validate_destination(target: str, value: str) -> str:
         parts = urlsplit(value)
         if parts.scheme != 'tcp' or not parts.hostname or not parts.port:
             raise ValueError('局域网地址应为 tcp://host:port，例如 tcp://0.0.0.0:8600')
+        if parts.query:
+            # ?listen=1 is appended for the listener; a query already in the
+            # address would produce '?listen=0?listen=1', which enables nothing.
+            raise ValueError('局域网地址不要带查询参数，监听开关由本卡控制')
         return value
     if target == 'file':
         if not os.path.isabs(value):

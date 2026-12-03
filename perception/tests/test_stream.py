@@ -607,3 +607,9 @@ def test_the_stream_key_never_appears_in_the_advertised_schema():
     blob = stream_module.json.dumps(tools, ensure_ascii=False)
     assert 'SECRET' not in blob
     assert tools[0]['configSchema']['properties']['destination']['default'] == ''
+
+def test_a_tcp_address_with_a_query_is_refused():
+    # `?listen=1` is appended by the card; a query already there would yield
+    # "?listen=0?listen=1", which does not enable the listener at all.
+    with pytest.raises(ValueError):
+        stream_module.validate_destination('tcp', 'tcp://0.0.0.0:8600?listen=0')
