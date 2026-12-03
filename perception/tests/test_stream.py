@@ -553,3 +553,48 @@ def test_shutdown_finishes_the_encoder_like_end_live():
     plugin.shutdown()
     assert proc.waited is True
     assert plugin._stream is None
+
+def test_two_overlapping_go_live_calls_launch_one_encoder(monkeypatch, tmp_path):
+    # Both used to pass the "nothing is live" check, both spawned ffmpeg, and
+    # the second overwrote the first - which kept reading the camera for ever.
+    launched = []
+    release = stream_module.threading.Event()
+    entered = stream_module.threading.Event()
+
+    class _Proc:
+        def __init__(self, *_a, **_k):
+            launched.append(1)
+            entered.set()
+            release.wait(5)
+            self.stdin = io.BytesIO()
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(stream_module.subprocess, 'Popen', _Proc)
+    monkeypatch.setattr(stream_module.time, 'sleep', lambda *_: None)
+
+    plugin = _plugin(destination=str(tmp_path / 'x.mp4'), target='file',
+                     output_dir=str(tmp_path))
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
+
+    worker = stream_module.threading.Thread(
+        target=lambda: plugin.dispatch('stream', {'action': 'go_live'}))
+    worker.start()
+    assert entered.wait(5)
+    second = plugin.dispatch('stream', {'action': 'go_live'})
+    assert second['state'] == 'starting'
+    release.set()
+    worker.join(5)
+    assert launched == [1]

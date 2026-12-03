@@ -280,6 +280,10 @@ class StreamPlugin:
         self._cfg = {k: cfg[k] for k in CONFIG_PARAMS if k in cfg}
         self._executor = executor
         self._lock = threading.RLock()
+        # One launch at a time: two overlapping go_live calls would both pass the
+        # `_stream is None` check, both spawn ffmpeg, and the second would
+        # overwrite the first — which then keeps consuming the camera for ever.
+        self._lifecycle_lock = threading.Lock()
         self._inputs = None
         self._stream = None
         self._jpeg = None
@@ -559,6 +563,14 @@ class StreamPlugin:
         error = self._apply_live_args(args or {})
         if error is not None:
             return error
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return {'state': 'starting', 'message': '上一次开播还在准备中，请稍候'}
+        try:
+            return self._go_live_body()
+        finally:
+            self._lifecycle_lock.release()
+
+    def _go_live_body(self):
         with self._lock:
             if self._stream is not None and self._stream['proc'].poll() is None:
                 return self._info()
