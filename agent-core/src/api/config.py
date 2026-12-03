@@ -814,36 +814,6 @@ async def _do_start_project_impl():
             return out_list[port_idx]
         return out_list[0] if len(out_list) == 1 else {}
 
-    def _registry_outputs(card: dict) -> list:
-        return find_tool(card.get('mcpId') or '', card.get('toolName') or '').get('topic_out') or []
-
-    def _binding_without_index(conn: dict, outputs: list, saved: list, registered: list) -> tuple[dict, str]:
-        # A saved null is not permission to choose port zero on a multi-output source.
-        source = conn.get('fromCardId', '')
-        layouts = (outputs, saved, registered)
-        if any(not isinstance(ports, list) or any(not isinstance(p, dict) for p in ports) for ports in layouts):
-            raise ValueError(f'{source}: 无效来源端口声明')
-        if any(len(ports) > 1 for ports in layouts):
-            raise ValueError(f'{source}: 多输出来源必须指定端口')
-        live = _port(outputs, 0)
-        live_topic, live_format = live.get('topic') or '', live.get('format') or ''
-        if live_topic and live_format:
-            if not all(isinstance(v, str) and v.strip() for v in (live_topic, live_format)):
-                raise ValueError(f'{source}: 无效来源端口声明')
-            return {'topic': live_topic, 'format': live_format}, live_topic
-
-        wire = {'topic': conn.get('fromTopic'), 'format': conn.get('format')}
-        candidates = (live, wire, _port(saved, 0), _port(registered, 0))
-        pairs = [(p.get('topic') or '', p.get('format') or '') for p in candidates]
-        if (any(not isinstance(v, str) or (v and not v.strip()) for pair in pairs for v in pair)
-                or len({topic for topic, _ in pairs if topic}) > 1
-                or len({fmt for _, fmt in pairs if fmt}) > 1):
-            raise ValueError(f'{source}: 缺省来源端口的 topic 或 format 不一致')
-        for topic, fmt in pairs:
-            if topic and fmt:
-                return {'topic': topic, 'format': fmt}, live_topic
-        raise ValueError(f'{source}: 缺省来源端口需要明确的 topic 和 format')
-
     def _binding_of_connection(conn: dict, typed: bool) -> tuple[dict, str]:
         """Resolve the wire and return the live port topic separately as camera evidence.
 
@@ -854,29 +824,19 @@ async def _do_start_project_impl():
         and blocked both fallbacks.
         """
         from_card_id = conn.get('fromCardId', '')
-        from_card = next((c for c in cards if c.get('id') == from_card_id), None)
-        # Live info() answer from the source, which the start order guarantees
-        # has already run.
-        outputs = resolved_topics.get(from_card_id) or []
-        saved_outputs = (from_card or {}).get('topicOut') or []
         raw_idx = conn.get('fromPortIdx', 0)
-        if typed and raw_idx is None:
-            if from_card is None:
-                raise ValueError(f'{from_card_id}: 缺省来源端口找不到来源卡片')
-            return _binding_without_index(conn, outputs, saved_outputs, _registry_outputs(from_card))
         try:
-            if typed and not (type(raw_idx) is int or
-                              isinstance(raw_idx, str) and raw_idx.isascii() and raw_idx.isdecimal()):
+            if typed and type(raw_idx) not in (int, str):
                 raise ValueError
             port_idx = int(raw_idx if typed else raw_idx or 0)
         except (TypeError, ValueError):
             if typed:
                 raise ValueError(f'{from_card_id}: 无效来源端口') from None
             port_idx = 0
-        known_outputs = outputs or saved_outputs
-        if typed and not known_outputs and from_card:
-            known_outputs = _registry_outputs(from_card)
-        if typed and (port_idx < 0 or known_outputs and port_idx >= len(known_outputs)):
+        # Live info() answer from the source, which the start order guarantees
+        # has already run.
+        outputs = resolved_topics.get(from_card_id) or []
+        if typed and outputs and not 0 <= port_idx < len(outputs):
             raise ValueError(f'{from_card_id}: 来源端口 {port_idx} 不存在')
         live = _port(outputs, port_idx)
         live_topic = live.get('topic') or ''
@@ -887,8 +847,9 @@ async def _do_start_project_impl():
         # derived topic never resolved in a browser, empty.
         if not topic:
             topic = conn.get('fromTopic') or ''
-        if not topic and (not typed or port_idx < len(saved_outputs)):
-            saved = _port(saved_outputs, port_idx)
+        from_card = next((c for c in cards if c.get('id') == from_card_id), None)
+        if not topic:
+            saved = _port((from_card or {}).get('topicOut') or [], port_idx)
             topic = saved.get('topic') or ''
             fmt = fmt or saved.get('format') or ''
         # 最后一条：**设备此刻声称的** topic_out，从 MCP 注册表里按
@@ -908,12 +869,11 @@ async def _do_start_project_impl():
         # 报「连线缺少 topic: servo_eef → vla，请检查上游卡片是否能报出输出话题」
         # —— 上游明明是对的，唯一新鲜且权威的那份数据根本没被查。
         if not topic and from_card:
-            registered = _registry_outputs(from_card)
-            if not typed or port_idx < len(registered):
-                port = _port(registered, port_idx)
-                topic = port.get('topic') or ''
-                fmt = fmt or port.get('format') or ''
-        if typed and topic and any(i != port_idx and p.get('topic') == topic for i, p in enumerate(known_outputs)):
+            registered = find_tool(from_card.get('mcpId') or '', from_card.get('toolName') or '')
+            port = _port(registered.get('topic_out') or [], port_idx)
+            topic = port.get('topic') or ''
+            fmt = fmt or port.get('format') or ''
+        if typed and topic and any(i != port_idx and p.get('topic') == topic for i, p in enumerate(outputs)):
             raise ValueError(f'{from_card_id}: {topic} 由其他来源端口发布')
         return {'topic': topic, 'format': fmt}, live_topic
 
@@ -1091,9 +1051,11 @@ async def _do_start_project_impl():
     # input_topic exactly as the old "sources first" phase gave it.
     for card in all_ordered:
         tool_name = card.get('toolName', '')
-        schema = find_tool(card.get('mcpId', ''), tool_name).get('inputSchema')
-        properties = schema.get('properties') if isinstance(schema, dict) else None
-        typed = isinstance(properties, dict) and 'input_bindings' in properties
+        typed = False
+        if tool_name == 'vla':
+            schema = find_tool(card.get('mcpId', ''), tool_name).get('inputSchema')
+            properties = schema.get('properties') if isinstance(schema, dict) else None
+            typed = isinstance(properties, dict) and 'input_bindings' in properties
         try:
             topics, bindings, camera_info = _resolve_input_topics(card, typed)
         except ValueError as error:
