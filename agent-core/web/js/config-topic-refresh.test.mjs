@@ -344,6 +344,16 @@ test('reloading an old layout maps all source wires to the one wildcard socket a
   assert.deepEqual(p.stopped.map(([device, tool, action]) => [device, tool, action]), [['robot', 'recorder', 'stop']]);
 });
 
+test('importing a card with null saved inputs restores its declared wildcard port', async () => {
+  const metadata = [{ id: 'robot', tools: [{ name: 'recorder', type: 'processor', topic_in: [{ format: '*' }] }] }];
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), [], { dom: true, metadata });
+  p.add({ id: 'sink', mcpId: 'robot', toolName: 'recorder', topicIn: null }, false);
+  const [sink] = p.cards();
+  assert.equal(p.matching(sink.el, 'image/jpeg')?.dataset.format, '*');
+  await p.save();
+  assert.equal(p.persisted().cards[0].topicIn[0].format, '*');
+});
+
 test('mixed wildcard inputs preserve each chosen socket, source topic and format through save and reload', async () => {
   const outputs = [
     { topic: '/left', format: 'image/jpeg' }, { topic: '/right', format: 'image/jpeg' },

@@ -956,7 +956,7 @@ function _addCard(data, save = true) {
 
   const _mcp2 = _allMcps.find(m => m.id === mcpId);
   const _toolObj2 = (_mcp2?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
-  if (_wildcardLayoutChanged(data.topicIn, _toolObj2?.topic_in)) {
+  if (_wildcardLayoutChanged(data.topicIn || [], _toolObj2?.topic_in)) {
     data = { ...data, topicIn: _toolObj2.topic_in };
   }
   const el = _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: data.topicIn, topicOut: data.topicOut, topicOutFrom });
