@@ -1457,3 +1457,18 @@ def test_detour_unlocks_when_flank_far_behind_and_target_is_visible():
         flank_view=(dm, mount, intr, vintr, None),
     )
     assert state.edge is None
+
+
+def test_detour_sides_rejects_glass_wall_void_even_without_view_tangent():
+    """In body-projected mode (view_tangent=None, e.g. Tianyi 2.0), a NaN depth void
+    on a transparent glass wall on the left must still be rejected as gap=0 when real
+    background returns exist in the open corridor on the right.
+    """
+    glass_seam = np.array([[0.30, -0.15], [0.30, -0.10], [0.30, -0.05], [0.30, 0.0], [0.30, 0.05]])
+    right_corridor = np.column_stack((np.linspace(1.5, 4.0, 20), np.linspace(0.25, 1.5, 20)))
+    points = np.vstack((glass_seam, right_corridor))
+    choices = reactive.detour_sides(points[:, 0], points[:, 1], 0.30, 0.60, view_tangent=None)
+    left_choice = next(c for c in choices if c[0] == 1)
+    right_choice = next(c for c in choices if c[0] == -1)
+    assert left_choice[2] == 0.0
+    assert right_choice[2] > 1.0

@@ -165,7 +165,7 @@ def detour_sides(f, r, obstacle_range, body_length, view_tangent=None):
     edges = -float(cols[first]), float(cols[end - 1])
     band = (f >= -body_length) & (f <= obstacle_range + body_length)
     visible = math.inf if view_tangent is None else max(0., obstacle_range * view_tangent)
-    has_beyond = view_tangent is not None and bool(np.any(f > obstacle_range + .15))
+    has_beyond = bool(np.any(f > obstacle_range + .15))
     choices = []
     for side, edge, lateral in ((1, edges[0], -r), (-1, edges[1], r)):
         boundary = float(np.min(lateral[band & (lateral > edge + separation)], initial=math.inf))
