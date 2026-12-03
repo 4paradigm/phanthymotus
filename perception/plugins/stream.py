@@ -59,7 +59,7 @@ _MAX_AUDIO_BACKLOG = SAMPLE_RATE
 _MAX_FRAME_AGE_S = 3.0
 
 CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
-                 'stall_timeout_s', 'max_duration_s')
+                 'stall_timeout_s', 'max_duration_s', 'accounts')
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
@@ -178,6 +178,7 @@ TOOLS = [{
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
             'target': {'type': 'string', 'enum': list(TARGETS)},
             'destination': {'type': 'string'},
+            'account': {'type': 'string'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30},
             'bitrate_kbps': {'type': 'integer', 'minimum': 200, 'maximum': 20000},
         },
@@ -202,6 +203,10 @@ TOOLS = [{
                             'scope': 'shared', 'default': '', 'title': '地址',
                             'description': 'rtmp 填完整地址（含推流码），tcp 填 tcp://host:port，file 填绝对路径。'
                                            '这一项是敏感设置，导出方案时会被清空。'},
+            'accounts': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
+                    'additionalProperties': {'type': 'string'}, 'title': '推送账号',
+                    'description': '命名好的目的地址：键是账号名（如 company），值是完整推流地址。'
+                                   'agent 只说账号名，推流码不进对话；导出方案时整项清空。'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'default': DEFAULT_FPS,
                     'title': '帧率', 'advanced': True},
             'bitrate_kbps': {'type': 'integer', 'minimum': 200, 'maximum': 20000,
@@ -415,7 +420,50 @@ class StreamPlugin:
 
     # ── 直播 ────────────────────────────────────────────────────────────────
 
-    def _go_live(self):
+    def _apply_live_args(self, args):
+        """One-call go_live: `account`, or `target`+`destination`, or nothing.
+
+        `account` names a saved destination, so an agent can say "push to the
+        company account" without the stream key ever entering the conversation
+        or its history — which `x-sensitive` cannot protect.
+        """
+        name = str(args.get('account') or '').strip()
+        if name:
+            accounts = self._cfg.get('accounts') or {}
+            if not isinstance(accounts, dict) or name not in accounts:
+                known = ', '.join(sorted(accounts)) if isinstance(accounts, dict) else ''
+                return {'state': 'error',
+                        'error': f'没有名为 {name!r} 的账号'
+                                 + (f'；已配置：{known}' if known else '；请先在设置里添加')}
+            with self._lock:
+                self._cfg['target'] = 'rtmp'
+                self._cfg['destination'] = accounts[name]
+            return None
+        target = args.get('target')
+        destination = args.get('destination')
+        if target is None and destination is None:
+            return None
+        if target is not None:
+            target = str(target)
+            if target not in TARGETS:
+                return {'state': 'error',
+                        'error': f'未知的推流目标 {target!r}；可用：{list(TARGETS)}'}
+        else:
+            target = self._target()
+        if destination is not None:
+            try:
+                destination = validate_destination(target, str(destination))
+            except ValueError as exc:
+                return {'state': 'error', 'error': str(exc)}
+            with self._lock:
+                self._cfg['target'] = target
+                self._cfg['destination'] = destination
+        return None
+
+    def _go_live(self, args=None):
+        error = self._apply_live_args(args or {})
+        if error is not None:
+            return error
         with self._lock:
             if self._stream is not None and self._stream['proc'].poll() is None:
                 return self._info()
@@ -598,7 +646,7 @@ class StreamPlugin:
             if action == 'stop':
                 return self._stop()
             if action == 'go_live':
-                return self._go_live()
+                return self._go_live(args)
             if action == 'end_live':
                 return self._end_live()
             if action in ('info', 'status'):

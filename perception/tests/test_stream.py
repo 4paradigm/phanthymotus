@@ -260,3 +260,37 @@ def test_stop_lets_ffmpeg_finish_before_killing_it():
     assert proc.closed is True
     assert proc.waited is True
     assert proc.terminated is False
+
+# ── 一次调用开播 / 命名账号 ────────────────────────────────────────────────
+
+def test_go_live_accepts_the_destination_in_one_call():
+    plugin = _plugin()
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'rtmp',
+                                        'destination': 'rtmp://h/live/k'})
+    assert '画面' in result.get('error', '')          # fails on frames, not address
+    assert plugin._destination() == 'rtmp://h/live/k'
+
+
+def test_go_live_rejects_a_bad_destination_before_storing_it():
+    plugin = _plugin()
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'rtmp',
+                                        'destination': 'nope'})
+    assert result['state'] == 'error'
+    assert plugin._destination() == ''
+
+
+def test_account_resolves_without_the_key_ever_being_named():
+    plugin = _plugin(accounts={'company': 'rtmp://h/live/SECRET'})
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin.dispatch('stream', {'action': 'go_live', 'account': 'company'})
+    assert plugin._destination() == 'rtmp://h/live/SECRET'
+
+
+def test_unknown_account_names_the_options_but_never_a_key():
+    plugin = _plugin(accounts={'company': 'rtmp://h/live/SECRET'})
+    result = plugin.dispatch('stream', {'action': 'go_live', 'account': 'other'})
+    assert result['state'] == 'error'
+    assert 'company' in result['error']
+    assert 'SECRET' not in result['error']
