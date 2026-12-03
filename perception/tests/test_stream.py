@@ -482,3 +482,14 @@ def test_an_encoder_that_dies_mid_stream_says_why():
         os.close(read_fd)
     assert plugin._last_error                      # not silent
     assert 'SECRET' not in plugin._last_error      # and not leaked
+
+def test_go_live_with_only_a_target_is_rejected_not_ignored():
+    # It used to fall through and keep streaming the previous address, so the
+    # caller believed another outlet had been selected.
+    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
+    assert result['state'] == 'error'
+    assert 'destination' in result['error']
+    assert plugin._target() == 'rtmp'
+    assert plugin._destination() == 'rtmp://h/live/old'

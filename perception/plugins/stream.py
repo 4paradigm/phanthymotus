@@ -61,7 +61,7 @@ _MAX_AUDIO_BACKLOG = SAMPLE_RATE
 _MAX_FRAME_AGE_S = 3.0
 
 CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
-                 'stall_timeout_s', 'max_duration_s', 'accounts')
+                 'stall_timeout_s', 'accounts')   # max_duration_s: not implemented
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
@@ -499,6 +499,12 @@ class StreamPlugin:
             if target not in TARGETS:
                 return {'state': 'error',
                         'error': f'未知的推流目标 {target!r}；可用：{list(TARGETS)}'}
+            if destination is None:
+                # A target without a destination cannot be honoured: the old
+                # address would keep streaming while the caller believed another
+                # outlet had been selected.
+                return {'state': 'error',
+                        'error': f'指定 target={target!r} 时还要给出 destination（或用 account）'}
         else:
             target = self._target()
         if destination is not None:
