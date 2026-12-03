@@ -613,3 +613,11 @@ def test_a_tcp_address_with_a_query_is_refused():
     # "?listen=0?listen=1", which does not enable the listener at all.
     with pytest.raises(ValueError):
         stream_module.validate_destination('tcp', 'tcp://0.0.0.0:8600?listen=0')
+
+def test_config_cannot_widen_the_recording_root(tmp_path):
+    # Widening output_dir through config would let a caller then overwrite any
+    # file the service can write - the very hole the containment check closes.
+    plugin = _plugin(output_dir=str(tmp_path))
+    with pytest.raises(ValueError):
+        plugin._config({'action': 'config', 'output_dir': '/'})
+    assert plugin._file_root() == str(tmp_path)

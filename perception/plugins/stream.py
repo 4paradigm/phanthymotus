@@ -64,7 +64,7 @@ _MAX_AUDIO_BACKLOG = SAMPLE_RATE
 _MAX_FRAME_AGE_S = 3.0
 
 CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
-                 'stall_timeout_s', 'accounts', 'output_dir')   # max_duration_s: not implemented
+                 'stall_timeout_s', 'accounts')   # output_dir is deployment-only; max_duration_s: not implemented
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
@@ -248,10 +248,6 @@ TOOLS = [{
                             'scope': 'shared', 'default': '', 'title': '地址',
                             'description': 'rtmp 填完整地址（含推流码），tcp 填 tcp://host:port，file 填绝对路径。'
                                            '这一项是敏感设置，导出方案时会被清空。'},
-            'output_dir': {'type': 'string', 'default': DEFAULT_OUTPUT_DIR,
-                           'title': '录制目录',
-                           'description': 'file 出口只能写在这个目录里（宿主需挂进容器）；'
-                                          '推流和局域网播不受影响。'},
             'accounts': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
                     'additionalProperties': {'type': 'string'}, 'title': '推送账号',
                     'description': '命名好的目的地址：键是账号名（如 company），值是完整推流地址。'
@@ -283,6 +279,10 @@ class StreamPlugin:
     def __init__(self, plugin_cfg, executor):
         cfg = dict(plugin_cfg or {})
         self._cfg = {k: cfg[k] for k in CONFIG_PARAMS if k in cfg}
+        # Deployment-controlled, deliberately not reachable through MCP config:
+        # a caller that could widen this root could then have ffmpeg overwrite
+        # any file the service can write.
+        self._output_dir = str(cfg.get('output_dir') or DEFAULT_OUTPUT_DIR)
         self._executor = executor
         self._lock = threading.RLock()
         # One launch at a time: two overlapping go_live calls would both pass the
@@ -479,7 +479,7 @@ class StreamPlugin:
         return result
 
     def _file_root(self):
-        return os.path.realpath(str(self._cfg.get('output_dir') or DEFAULT_OUTPUT_DIR))
+        return os.path.realpath(self._output_dir)
 
     def _topic_in(self):
         inputs = self._inputs
