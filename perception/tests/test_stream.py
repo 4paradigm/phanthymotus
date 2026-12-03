@@ -493,3 +493,22 @@ def test_go_live_with_only_a_target_is_rejected_not_ignored():
     assert 'destination' in result['error']
     assert plugin._target() == 'rtmp'
     assert plugin._destination() == 'rtmp://h/live/old'
+
+def test_a_clean_encoder_exit_still_says_the_stream_ended():
+    # Exit code 0 is not "still running": a TCP client leaving ends ffmpeg
+    # cleanly, and reporting `ready` with no reason hides that.
+    plugin = _plugin()
+    proc = _FakeProc()
+    proc.stdin = io.BytesIO()
+    proc.poll = lambda: 0          # already exited, no signal
+    read_fd, write_fd = os.pipe()
+    stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+              'log': io.BytesIO(b''), 'destination': '/tmp/x.mp4',
+              'target': 'file', 'close': (write_fd,)}
+    plugin._stream = stream
+    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
+    try:
+        plugin._pump(stream, write_fd)
+    finally:
+        os.close(read_fd)
+    assert plugin._last_error          # surfaced, not silent

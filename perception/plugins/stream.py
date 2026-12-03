@@ -668,15 +668,17 @@ class StreamPlugin:
                 if remaining > 0:
                     time.sleep(remaining)
         finally:
-            # An encoder that dies after the startup check (the platform hung up,
-            # the key was revoked) must say so; otherwise `info` shows neither
-            # live nor a reason. Read the log before the stop path closes it.
-            if failed or (not cancel.is_set() and proc.poll() not in (None, 0)):
+            # An encoder that stops without `end_live` must say so; otherwise
+            # `info` shows neither live nor a reason. Exit code 0 counts too — a
+            # TCP client that goes away ends ffmpeg cleanly, and the stream is
+            # over just the same. Only a cancellation requested by the stop path
+            # is a normal ending. Read the log before the stop path closes it.
+            if failed or not cancel.is_set():
                 detail = self._read_log(stream['log'], stream.get('destination', ''))
                 if detail:
                     self._last_error = f'{self._last_error}：{detail}' if self._last_error else detail
                 elif not self._last_error:
-                    self._last_error = '编码器意外退出'
+                    self._last_error = '编码器已退出，直播结束'
             stream['ended_at'] = last_write_at
             # Leaving the loop is not enough: ffmpeg stays blocked on pipes that
             # are still open, and `info` keeps answering `live` because the
