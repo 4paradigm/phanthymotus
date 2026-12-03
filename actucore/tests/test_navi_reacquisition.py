@@ -780,3 +780,56 @@ def test_post_detour_turn_back_turns_toward_right_edge_hue_matched_person():
     assert decision.values is not None
     assert decision.values[0] == 0.0
     assert decision.values[5] < -0.20  # must turn RIGHT toward the right-edge person
+
+
+def test_lost_target_continues_sweeping_past_single_half_fov_when_turn_clear():
+    """After losing a target on a narrow-FOV camera, if 1 * half_fov_rad beyond
+    last_target_yaw finds nobody and turn_clear holds, continue rotating via _search
+    instead of stalling in '等待目标' until idle_timeout_s.
+    """
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
+        reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.576,
+    )
+    state = policy.State(target="person", last_seen_side=1.0)
+    # Already swept past 1 * half_fov_rad (last_target_yaw = +0.60 while last_seen_side = +1)
+    state.reactive.last_target_yaw = 0.60
+    dm = np.full((60, 80), 3.0)
+    decision = policy.step(
+        detections={"timestamp": 5.0, "objects": []},
+        depth={"map": dm, "source_ms": 5000},
+        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1,
+    )
+    assert decision.status == policy.SEARCHING
+    assert decision.values is not None and abs(decision.values[5]) >= cfg.floor_wz
+
+
+def test_soft_reacquire_stays_enabled_during_post_detour_search_centering():
+    """Once post-detour recovery search has started (searching_for_s > 0), soft
+    reacquisition remains allowed even if pivoting to center a person shifts
+    avoid.target_heading away from zero.
+    """
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
+        reactive_intrinsics=(80, 62., 40.), strict_person_identity=False,
+        reacquire_grace_s=1.0,
+    )
+    state = policy.State(target="person", searching_for_s=0.5)
+    state.tracker._confirmed_hues["blue"] = 5
+    state.tracker.last_measured_point = np.array([2.0, 1.0])
+    state.tracker._lost_for_s = 1.5
+    state.reactive.edge = None
+    state.reactive.target_heading = 0.46  # shifted during centering pivot
+    dm = np.full((60, 80), 2.2)
+    centered = {"name": "person", "confidence": 0.90, "position": [0.0, 0.0],
+                "bbox_norm": [0.40, 0.10, 0.60, 0.85], "color": "dark gray neutral"}
+    for i in range(cfg.confirm_hits):
+        t = 10.0 + i * 0.2
+        policy.step(
+            detections={"timestamp": t, "objects": [centered]},
+            depth={"map": dm, "source_ms": int(t * 1000)},
+            odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2,
+        )
+    assert state.tracker.track is not None and state.tracker.track.observed

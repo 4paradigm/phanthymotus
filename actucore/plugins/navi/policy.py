@@ -1286,6 +1286,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 if -angle * state.last_seen_side <= tolerance:
                     if candidate is not None:
                         return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
+                    if state.searched_rad < min(math.pi, config.search_sweep_rad):
+                        rate = min(yaw_limit, max(config.floor_wz, config.search_rate))
+                        state.searching_for_s += dt
+                        step_rad = abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else rate * dt
+                        state.searched_rad += step_rad
+                        return Decision(_twist(0., 0., -state.last_seen_side * rate),
+                                        SEARCHING, "反应式避障：扩大范围旋转寻找目标")
                     return Decision(None, BLIND, "反应式避障：等待目标")
         else:
             angle = hint
@@ -1298,6 +1305,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if hint is not None and abs(angle) <= centered:
             return Decision(stop if any(state.commanded) else None, SEARCHING, "反应式避障：候选人居中，等待确认")
         yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
+        state.searched_rad += abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else yaw * dt
         reason = "反应式避障：朝候选人转向，等待确认" if hint is not None else "反应式避障：近场清晰，朝最近目标方位复探"
         return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING, reason)
     inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
@@ -1463,6 +1471,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         and (not config.reactive_experiment
              or (avoid.edge is None and avoid.opening is None
                  and (avoid.target_heading is None
+                      or state.searching_for_s > 0.
                       or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz))))
     )
     track = state.tracker.step(detections=detections, depth=target_depth,
@@ -1488,6 +1497,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
                 avoid.target_hue = getattr(track, "hue", "")
             state.last_seen_side = math.copysign(1., track.bearing_rad)
             state.searching_for_s = 0.
+            state.searched_rad = 0.
         return _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom)
 
     # No usable observation is not the same as "nothing is there". Emitting
