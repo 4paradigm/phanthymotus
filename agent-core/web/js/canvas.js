@@ -954,17 +954,27 @@ function _addCard(data, save = true) {
     driverName = mcp ? (mcp.server_name || mcp.name || mcp.id) : mcpId;
   }
 
-  const mcp = _allMcps.find(m => m.id === mcpId);
-  const tool = (mcp?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
-  let topicInData = data.topicIn || [];
-  if (tool?.topic_in && (!topicInData.length || _wildcardLayoutChanged(topicInData, tool.topic_in))) {
-    topicInData = tool.topic_in;
+  const _mcp2 = _allMcps.find(m => m.id === mcpId);
+  const _toolObj2 = (_mcp2?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
+  if (_wildcardLayoutChanged(data.topicIn, _toolObj2?.topic_in)) {
+    data = { ...data, topicIn: _toolObj2.topic_in };
   }
-  let topicOutData = data.topicOut || [];
-  if (!topicOutData.length && topicOutFrom === undefined && tool?.topic_out) topicOutData = tool.topic_out;
-
-  const el = _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: topicInData, topicOut: data.topicOut, topicOutFrom });
+  const el = _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: data.topicIn, topicOut: data.topicOut, topicOutFrom });
   _viewport.appendChild(el);
+
+  // Restore or initialize persisted topic data
+  let topicInData  = data.topicIn  || [];
+  let topicOutData = data.topicOut || [];
+  if (!topicInData.length || !topicOutData.length) {
+    // Try to initialize from current MCP tool data (for newly dropped cards)
+    const _mcp = _allMcps.find(m => m.id === mcpId);
+    const _tools = _mcp?.tools || [];
+    const _toolObj = _tools.find(t => (typeof t === 'string' ? t : t.name) === toolName);
+    if (typeof _toolObj === 'object') {
+      if (!topicInData.length  && _toolObj.topic_in)  topicInData  = _toolObj.topic_in;
+      if (topicOutFrom === undefined && !topicOutData.length && _toolObj.topic_out) topicOutData = _toolObj.topic_out;
+    }
+  }
 
   const cardData = { id, mcpId, toolName, driverName, x, y, el, topicIn: topicInData, topicOut: topicOutData, topicOutFrom };
   _cards.push(cardData);
@@ -974,8 +984,8 @@ function _addCard(data, save = true) {
   // Call info(instance_id) to get driver-inferred topics for static tools.
   // For multiInstance processors, topics depend on the connected input_topic — skip here.
   // For multiInstance sensors (ext_mic, ext_camera), the topic is deterministic from instance_id — fetch eagerly.
-  const _isMultiInstanceSensor = tool?.multiInstance && tool?.type === 'sensor';
-  if ((!tool?.multiInstance || _isMultiInstanceSensor) && (tool?.topic_out?.length || tool?.topic_in?.length)) {
+  const _isMultiInstanceSensor = _toolObj2?.multiInstance && _toolObj2?.type === 'sensor';
+  if ((!_toolObj2?.multiInstance || _isMultiInstanceSensor) && (_toolObj2?.topic_out?.length || _toolObj2?.topic_in?.length)) {
     _fetchTopicsFromDriver(cardData, []);
   }
 
@@ -1138,6 +1148,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
 
   const typeBadge = effectiveType ? `<span class="cap-type-badge ${_esc(effectiveType)}">${_esc(effectiveType)}</span>` : '';
 
+  // Build port HTML
   const inPortsHtml = topicIn.map((t, i) => {
     const fmt = t.format || '';
     const colorCls = _fmtColorClass(fmt);
@@ -1770,9 +1781,19 @@ function _setupPortDrag() {
         }
       }
     } else {
-      const toCard = target?.closest('.canvas-card');
-      const inPort = toCard && _matchingInput(toCard, _draggingConn.format, target);
-      if (inPort && toCard.dataset.cardId !== _draggingConn.fromCardId
+      // Topic connection: drop on compatible in-port (or card-level fallback)
+      let inPort = target?.closest('.canvas-port.in');
+      let toCard = inPort?.closest('.canvas-card');
+
+      // Fallback: if dropped on card area (not directly on a port), find first matching in-port
+      if (!inPort) {
+        toCard = target?.closest('.canvas-card');
+        if (toCard && toCard.dataset.cardId !== _draggingConn.fromCardId) {
+          inPort = _matchingInput(toCard, _draggingConn.format);
+        }
+      }
+
+      if (inPort && _acceptsFormat(inPort, _draggingConn.format) && toCard && toCard.dataset.cardId !== _draggingConn.fromCardId
           && !(inPort.dataset.format === '*' && _refuseEdit())) {
         const connId = 'conn-' + Date.now().toString(36);
         _connections.push({
