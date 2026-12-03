@@ -12,7 +12,7 @@
 三个出口，差别只在 ffmpeg 的最后一小段：
 
 * ``rtmp`` —— 推到直播平台（B站 / 虎牙 / 小红书 / YouTube）
-* ``rtsp`` —— 自己监听端口，局域网里 VLC / 监控软件打开就能看
+* ``tcp`` —— MPEG-TS over TCP，本机监听，局域网里 `tcp://host:port` 直接拉
 * ``file`` —— 存成带声音的 MP4（和 `vision_capture` 的区别：这个是"边播边存"的
   一路连续输出，那个是"录一段"）
 
@@ -50,7 +50,7 @@ DEFAULT_BITRATE_KBPS = 2500
 DEFAULT_STALL_TIMEOUT_S = 10.0
 FIRST_FRAME_TIMEOUT_S = 5.0
 STARTUP_CHECK_S = 3.0
-TARGETS = ('rtmp', 'rtsp', 'file')
+TARGETS = ('rtmp', 'tcp', 'file')
 FILE_SUFFIXES = ('.mp4', '.mkv', '.mov')
 
 # 0.5 s of PCM; older audio is dropped rather than growing without bound.
@@ -74,10 +74,14 @@ def validate_destination(target: str, value: str) -> str:
         if parts.scheme not in ('rtmp', 'rtmps') or not parts.hostname or len(parts.path) < 2:
             raise ValueError('推流地址应为 rtmp:// 或 rtmps:// 开头，并带上推流码')
         return value
-    if target == 'rtsp':
+    if target == 'tcp':
+        # MPEG-TS over TCP, because this image's ffmpeg is 4.4 and its rtsp
+        # *muxer* has no listen mode at all (`-h muxer=rtsp` lists no rtsp_flags),
+        # so "this machine serves rtsp" cannot be done with the binary we ship.
+        # A client opens `tcp://<host>:<port>`; nothing else has to run.
         parts = urlsplit(value)
-        if parts.scheme != 'rtsp' or not parts.path or parts.path == '/':
-            raise ValueError('拉流地址应为 rtsp:// 开头，并带上路径，例如 rtsp://0.0.0.0:8554/live')
+        if parts.scheme != 'tcp' or not parts.hostname or not parts.port:
+            raise ValueError('局域网地址应为 tcp://host:port，例如 tcp://0.0.0.0:8600')
         return value
     if target == 'file':
         if not os.path.isabs(value):
@@ -111,9 +115,9 @@ def build_command(target: str, destination: str, *, fps: int,
     ]
     if target == 'rtmp':
         command += ['-f', 'flv', destination]
-    elif target == 'rtsp':
+    elif target == 'tcp':
         # Listen, so a plain VLC/monitor can pull without any server of ours.
-        command += ['-f', 'rtsp', '-rtsp_flags', 'listen', destination]
+        command += ['-f', 'mpegts', f'{destination}?listen=1']
     elif target == 'file':
         command += ['-movflags', '+faststart', '-f', 'mp4', destination]
     else:                                        # pragma: no cover - validated earlier
@@ -192,11 +196,11 @@ TOOLS = [{
         'properties': {
             'target': {'type': 'string', 'enum': list(TARGETS), 'default': 'rtmp',
                        'title': '播到哪里',
-                       'description': 'rtmp = 直播平台；rtsp = 自己开一路，局域网里用播放器拉；'
+                       'description': 'rtmp = 直播平台；tcp = 自己开一路，局域网里用播放器拉 tcp://host:port；'
                                       'file = 存成带声音的视频'},
             'destination': {'type': 'string', 'format': 'password', 'x-sensitive': True,
                             'scope': 'shared', 'default': '', 'title': '地址',
-                            'description': 'rtmp/rtsp 填完整地址（含推送码/路径），file 填绝对路径。'
+                            'description': 'rtmp 填完整地址（含推流码），tcp 填 tcp://host:port，file 填绝对路径。'
                                            '这一项是敏感设置，导出方案时会被清空。'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'default': DEFAULT_FPS,
                     'title': '帧率', 'advanced': True},

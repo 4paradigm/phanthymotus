@@ -4327,7 +4327,7 @@ Wire a camera's `image/jpeg` output and a microphone's `audio/pcm-16k` output in
 | `target` | outlet |
 | --- | --- |
 | `rtmp` | a live platform; `rtmps://` is accepted too, and the stream key belongs to the address |
-| `rtsp` | this machine listens (`-rtsp_flags listen`); VLC or a monitor pulls it, nothing else to run |
+| `tcp` | MPEG-TS over TCP: this machine listens and a player opens `tcp://host:port`. RTSP is not offered — the ffmpeg in this image (4.4) has no listen mode in its rtsp *muxer* (`-h muxer=rtsp` lists no `rtsp_flags`), so it cannot serve one; measured on Q5 |
 | `file` | a video with sound on disk (`.mp4`, `.mkv`, `.mov`, absolute path) |
 
 Which input is the picture and which is the sound is decided from the ROS graph **by message

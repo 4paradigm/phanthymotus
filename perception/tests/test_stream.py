@@ -25,11 +25,11 @@ def test_rtmp_needs_scheme_host_and_stream_key():
             stream_module.validate_destination('rtmp', bad)
 
 
-def test_rtsp_needs_a_path_because_that_path_is_the_stream():
-    assert stream_module.validate_destination('rtsp', 'rtsp://0.0.0.0:8554/live') \
-        == 'rtsp://0.0.0.0:8554/live'
+def test_tcp_needs_host_and_port_because_it_listens_there():
+    assert stream_module.validate_destination('tcp', 'tcp://0.0.0.0:8600') \
+        == 'tcp://0.0.0.0:8600'
     with pytest.raises(ValueError):
-        stream_module.validate_destination('rtsp', 'rtsp://0.0.0.0:8554/')
+        stream_module.validate_destination('tcp', 'tcp://0.0.0.0')
 
 
 def test_file_target_must_be_absolute_with_a_video_suffix(tmp_path):
@@ -67,10 +67,10 @@ def test_command_pins_both_inputs_and_never_probes_them():
 
 def test_each_target_only_differs_in_the_muxer_tail():
     rtmp = _command('rtmp')
-    rtsp = _command('rtsp')
+    tcp = _command('tcp')
     assert rtmp[-2:] == ['-f', 'flv'] or rtmp[-1] == 'DEST'
     assert 'flv' in rtmp
-    assert 'rtsp' in rtsp and 'listen' in rtsp
+    assert 'mpegts' in tcp and any('listen=1' in a for a in tcp)
     file_command = _command('file')
     assert 'mp4' in file_command and '+faststart' in file_command
 
