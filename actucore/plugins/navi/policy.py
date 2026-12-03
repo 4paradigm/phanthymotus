@@ -71,7 +71,7 @@ import numpy as np
 
 from . import depth as depth_mod, reactive
 from .camera import half_fov as _resolve_half_fov
-from .track import Tracker
+from .track import TENTATIVE, Tracker
 
 # Status values. `arrived` and `stuck` are terminal for one `navigate_to`;
 # the rest are things that happen on the way.
@@ -235,6 +235,9 @@ class Config:
     #
     # Turning counts as motion. Publishing an all-zero twist does not.
     idle_timeout_s: float = 10.0
+    # Upper bound on waiting for a static front obstacle to clear while the
+    # target is lost (prevents indefinite deadlock when wedged in a dead-end).
+    front_hold_timeout_s: float = 20.0
     search_sweep_rad: float = 6.4        # a bit over one full turn
     lost_frames: int = 10
     max_obs_age_ms: int = 500
@@ -465,6 +468,7 @@ class State:
     moving_for_s: float = 0.0
     close_for_s: float = 0.0
     idle_for_s: float = 0.0
+    front_hold_for_s: float = 0.0
     arrived: bool = False
     pending_stop: Decision | None = None
     blocked_for_s: float = 0.0
@@ -1190,9 +1194,31 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if registered:
             obstacles = reactive.register_depth(obstacles, motion)
 
-    if avoid.target_heading is not None and avoid.edge is None and live:
-        avoid.target_heading = None
-        avoid.target_hue = getattr(track, "hue", "")
+    if avoid.target_heading is not None and avoid.edge is None:
+        if live:
+            avoid.target_heading = None
+            avoid.target_hue = getattr(track, "hue", "")
+        else:
+            # Do not pivot away from an already-visible tentative track or
+            # unique hue-matched person when odometry drift flipped target_heading.
+            cand_yaw = None
+            if state.tracker.track is not None and state.tracker.track.state == TENTATIVE:
+                cand_yaw = -state.tracker.track.bearing_rad
+            elif state.target.lower().split("#", 1)[0] == "person":
+                known_hues = set(state.tracker._confirmed_hues)
+                if avoid.target_hue and avoid.target_hue != "neutral":
+                    known_hues.add(avoid.target_hue)
+                if known_hues:
+                    hue_hits = [
+                        obj for obj in ((detections or {}).get("objects") or [])
+                        if str(obj.get("name", "")).lower() == "person"
+                        and float(obj.get("confidence") or 0.) >= config.min_confidence
+                        and hue_of(obj) in known_hues
+                    ]
+                    if len(hue_hits) == 1:
+                        cand_yaw = -_bearing(hue_hits[0]) * config.half_fov_rad
+            if cand_yaw is not None and avoid.target_heading * cand_yaw < 0.:
+                avoid.target_heading = cand_yaw
     detouring = avoid.target_heading is not None
     search_view = use_body or config.reactive_intrinsics is not None
     scan_after_detour = (detouring and avoid.edge is None and not live and search_view
@@ -1668,9 +1694,25 @@ def _account_idle(decision: Decision, state: State, config: Config,
                                                  for v in decision.values)
     # A newly measured obstruction calls for the same stationary action.
     # Repeated/stale depth and failed publications still consume the idle timeout.
-    if moving or decision.observed_front_hold:
+    if moving:
         state.idle_for_s = 0.0
+        state.front_hold_for_s = 0.0
         return decision
+    if decision.observed_front_hold:
+        state.idle_for_s = 0.0
+        target_live = state.tracker.track is not None and state.tracker.track.observed
+        if target_live:
+            state.front_hold_for_s = 0.0
+            return decision
+        state.front_hold_for_s += dt
+        if state.front_hold_for_s < config.front_hold_timeout_s:
+            return decision
+        state.failed_reason = (
+            f"front obstacle held for {config.front_hold_timeout_s:.0f}s "
+            f"while target lost ({decision.reason}); giving up")
+        return Decision(None, FAILED, state.failed_reason,
+                        distance_m=decision.distance_m, bearing=decision.bearing)
+    state.front_hold_for_s = 0.0
 
     state.idle_for_s += dt
     if state.idle_for_s < config.idle_timeout_s:

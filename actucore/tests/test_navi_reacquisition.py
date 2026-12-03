@@ -723,3 +723,60 @@ def test_soft_reacquisition_waits_for_detour_and_turn_back_before_taking_over_by
             odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2,
         )
     assert state.tracker.track is not None and state.tracker.track.observed
+
+
+def test_initial_person_selection_prefers_centered_target_over_edge_bystander():
+    """When starting a track with multiple visible people, prefer the centered person
+    directly ahead over a slightly higher-confidence bystander at the image edge.
+    """
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.80)
+    tr = track.Tracker()
+    dm = np.full((60, 80), 2.5)
+    dets = {
+        "timestamp": 1.0,
+        "objects": [
+            {"name": "person", "confidence": 0.93, "position": [0.75, 0.0],
+             "bbox_norm": [0.80, 0.10, 0.98, 0.90], "color": "medium muted green"},
+            {"name": "person", "confidence": 0.78, "position": [-0.02, 0.0],
+             "bbox_norm": [0.44, 0.15, 0.54, 0.85], "color": "dim muted yellow"},
+        ],
+    }
+    tr.step(detections=dets, depth={"map": dm, "source_ms": 1000},
+            target="person", config=cfg, ego=(0., 0., 0.), dt=0.2)
+    assert tr.matched_object is not None
+    assert tr.matched_object["color"] == "dim muted yellow"
+
+
+def test_post_detour_turn_back_turns_toward_right_edge_hue_matched_person():
+    """During post-detour turn-back, if odometry drift flipped target_heading positive
+    (left) while the hue-matched original person reappears on the right edge, pivot
+    right toward the person instead of turning left and losing them.
+    """
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
+        reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.80,
+    )
+    state = policy.State(target="person")
+    state.tracker._confirmed_hues["green"] = 6
+    state.tracker.last_measured_point = np.array([2.0, -0.5])
+    state.reactive.edge = None
+    state.reactive.side = 0
+    state.reactive.target_heading = 0.45  # drifted positive (left)
+    state.reactive.target_hue = "green"
+
+    dm = np.full((60, 80), 2.5)
+    dets = {
+        "timestamp": 5.0,
+        "objects": [
+            {"name": "person", "confidence": 0.92, "position": [0.90, 0.0],
+             "bbox_norm": [0.86, 0.10, 0.99, 0.90], "color": "medium muted green"},
+        ],
+    }
+    decision = policy.step(
+        detections=dets, depth={"map": dm, "source_ms": 5000},
+        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1,
+    )
+    assert decision.values is not None
+    assert decision.values[0] == 0.0
+    assert decision.values[5] < -0.20  # must turn RIGHT toward the right-edge person

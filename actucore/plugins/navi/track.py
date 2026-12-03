@@ -875,6 +875,13 @@ class Tracker:
                          if c["confidence"] >= config.min_confidence]
             if not confident:
                 return None
+            if config.reactive_experiment and len(confident) > 1:
+                fov = max(1e-3, config.half_fov_rad)
+                return max(
+                    confident,
+                    key=lambda c: c["confidence"] - 0.55 * abs(
+                        math.atan2(float(c["point"][1]), float(c["point"][0]))) / fov,
+                )
             return max(confident, key=lambda c: c["confidence"])
 
         high = [c for c in candidates if c["confidence"] >= config.min_confidence]
