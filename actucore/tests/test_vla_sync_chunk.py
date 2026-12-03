@@ -354,13 +354,15 @@ def rig(http, bench, monkeypatch):
         assert out['state'] in ('loading', 'running'), out
         assert out['execution_mode'] == 'sync_chunk'
 
-    def observe():
-        ns = time.time_ns()
+    def observe(ns=None, *, ready=True):
+        ns = time.time_ns() if ns is None else ns
         stamp = SimpleNamespace(sec=ns // 10**9, nanosec=ns % 10**9)
         subs[CAMERA](SimpleNamespace(header=SimpleNamespace(stamp=stamp), data=b'fixture-frame'))
         for topic, data in [(STATE, dict(names=NAMES)),
                             (READY, dict(schema=SYNC, kind='state', stationary=True, ready=True, holder=None))]:
-            subs[topic](SimpleNamespace(data=json.dumps(dict(values=[0.], stamp_ms=ns // 10**6, **data))))
+            if topic != READY or ready:
+                subs[topic](SimpleNamespace(data=json.dumps(dict(values=[0.], stamp_ms=ns // 10**6, **data))))
+        return ns
 
     def tick():
         bench.fast('tick', card._tick)
@@ -469,3 +471,72 @@ def test_partly_published_sync_chunk_leaves_no_residual_step(http, bench, rig, a
     burst(rig.tick, 24)  # longer than two 30 Hz periods; deliberately no terminal feedback
     bench.facts['residual_publications'] = len(rig.messages) - 1
     assert len(rig.messages) == len(http.requests) == 1
+
+
+@pytest.mark.parametrize('halt', ['pause', 'stop'])
+def test_reset_sync_recovers_lost_receipt_without_replaying_old_work(http, rig, halt):
+    old, new = Reply(held=True), Reply(actions=NEW)
+    http.replies.extend([old, new])
+    call = rig.card.dispatch
+    rig.start('recover')
+    rig.observe()
+    until(old.arrived.is_set, pump=rig.tick, why='no initial HTTP request')
+    confirm = {'confirm_stopped': True}
+    assert 'paused' in call('reset_sync', confirm)['message']
+    # Publish only the first step, then simulate a disconnected receipt path.
+    old.release.set()
+    until(lambda: bool(rig.messages), pump=rig.tick, why='no leased step')
+    first, = rig.messages
+    mode = 'paused' if halt == 'pause' else 'idle'
+    assert call(halt, {})['state'] == mode
+    until(lambda: call('info', {})['sync_phase'] == 'blocked', why='the physical lease did not expire')
+    before = call('info', {})
+    assert before['sync_lease_pending'] and before['error']
+    for bad in ({}, {'confirm_stopped': False}, {'confirm_stopped': 1}, {'confirm_stopped': 'true'}):
+        assert call('reset_sync', bad)['state'] == 'error'
+    assert call('info', {})['generation'] == before['generation']
+    assert call('info', {})['error'] == before['error']
+    queued = time.time_ns()
+    result = call('reset_sync', confirm)
+    assert result['state'] == mode and result['generation'] > before['generation']
+    assert not call('info', {})['sync_lease_pending']
+    burst(rig.tick, 4)
+    assert call('info', {})['state'] == mode and len(rig.messages) == 1
+    if halt == 'stop':
+        rig.start('recover')
+    terminal = dict(schema=SYNC, kind='terminal', status='completed', stationary=True,
+                    stamp_ms=time.time_ns() // 10**6,
+                    **{k: first[k] for k in ('source', 'session_id', 'generation', 'chunk_id')})
+    assert not rig.card.ingest_feedback(terminal, 'terminal')
+    rig.observe(queued)
+    if halt == 'pause':
+        assert call('resume', {})['state'] == 'running'
+    burst(rig.tick, 4)
+    assert len(rig.messages) == len(http.requests) == 1
+    rig.observe(ready=False)
+    burst(rig.tick, 4)
+    assert len(rig.messages) == len(http.requests) == 1
+    rig.observe()
+    until(lambda: len(rig.messages) == 2, pump=rig.tick, why='fresh observation did not resume')
+    recovered = rig.messages[-1]
+    assert recovered['generation'] > first['generation']
+    assert recovered['chunk']['index'] == 0 and recovered['values'] == NEW[0]
+
+
+@pytest.mark.parametrize('halt', ['pause', 'stop'])
+def test_reset_sync_refuses_still_running_worker_after_invalidation(http, rig, halt):
+    old = Reply(held=True)
+    http.replies.append(old)
+    rig.start('retire')
+    rig.observe()
+    until(old.arrived.is_set, pump=rig.tick, why='no initial HTTP request')
+    call = rig.card.dispatch
+    mode = 'paused' if halt == 'pause' else 'idle'
+    assert call(halt, {})['state'] == mode
+    confirm = {'confirm_stopped': True}
+    assert 'inference worker' in call('reset_sync', confirm)['message']
+    assert not old.finished.is_set() and not rig.messages
+    old.release.set()
+    # No timer calls here: reset must reap the exited slot, even when stopped.
+    until(lambda: call('reset_sync', confirm)['state'] == mode, why='inference worker did not retire')
+    assert not call('info', {})['inference_in_flight'] and not rig.messages

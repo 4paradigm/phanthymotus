@@ -652,7 +652,23 @@ def test_the_model_gets_the_levers_and_not_start_or_stop():
     assert set(schema["x-action-params"]) == {"execute", "pause", "interrupt",
                                               "resume"}
     # Still dispatchable by the canvas, just not offered to the model.
-    assert {"start", "stop"} <= set(schema["properties"]["action"]["enum"])
+    assert {"start", "stop", "reset_sync"} <= set(schema["properties"]["action"]["enum"])
+    confirm = schema["properties"]["confirm_stopped"]
+    assert confirm["type"] == "boolean" and "操作员" in confirm["description"]
+    assert "confirm_stopped" not in schema["required"]
+
+
+def test_sync_config_fields_are_scoped_and_keep_the_cloud_timeout_default():
+    schema = make_card().get_tools()[0]["configSchema"]
+    props = schema["properties"]
+    assert props["execution_mode"]["default"] == "continuous"
+    assert props["sync_chunk"]["x-show-when"] == {"execution_mode": ["sync_chunk"]}
+    assert props["task"]["type"] == "string" and props["task"]["scope"] == "instance"
+    assert props["task"]["default"] == "" and props["task"]["title"] == "默认任务指令"
+    assert "task" not in schema["required"]
+    assert props["timeout_ms"]["default"] == 500
+    assert all(text in props["timeout_ms"]["description"]
+               for text in (">=5000 毫秒", "max_infer_wait_ms", "健康探测"))
 
 
 def test_pause_keeps_the_planned_chunk_and_interrupt_throws_it_away():

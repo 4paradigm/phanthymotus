@@ -252,6 +252,9 @@ async def _do_start_project():
     global _start_project_task
     import asyncio as _aio
 
+    if teardown_running():
+        print('[start-project] teardown is still running')
+        return False
     task = _start_project_task
     if task is not None and not task.done():
         print('[start-project] already in progress, ignoring concurrent call')
@@ -1311,9 +1314,10 @@ async def _do_start_project_impl():
 # 进程的线程把 GIL 饿死、容器正在重启）会让停止永远挂着。容器内实测：
 # `timeout=None` 对着一个只 accept 不回的端口 25 秒仍未返回；给 5 秒则 5.3 秒失败。
 STOP_CARD_TIMEOUT_S = 5.0
+STOP_SERVO_TIMEOUT_S = 18.0
 
 
-async def _stop_cards(cards, progress: bool = False) -> list[dict]:
+async def _stop_cards(cards, progress: bool = False, *, connections=()) -> list[dict]:
     """Send `stop` to each card's instance. Returns one result per card.
 
     `stop` is idempotent — a plugin that is already idle returns
@@ -1323,7 +1327,8 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
     **并行，而且每张卡片各自有死线。** 以前是串行 `await`，总耗时是各卡之和，
     而其中任何一张卡片不回应就卡住后面所有卡片 —— 一台设备坏了，于是别的设备都
     停不下来，这是最不该有的耦合方向。现在总耗时是 max() 而不是 sum()，坏掉的那
-    张卡片只花掉它自己的 5 秒。
+    张卡片只花掉它自己的 5 秒。直接 VLA/Servo 反馈环是唯一例外：保持 VLA
+    的回执订阅，直到 Servo 和正在等待的终态回执都确认。
 
     `progress=True` 时每张卡片有结果就推一条 `project_stop_item`，给界面逐项显示
     用。removed-card 清理走的是同一个函数但不该推 —— 那不是操作者按下的「停止」。
@@ -1338,18 +1343,24 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
     if not targets:
         return []
 
-    async def stop_one(card: dict) -> dict:
-        tool_name = card.get('toolName', '')
-        entry = {'tool': tool_name, 'mcp_id': card.get('mcpId', ''),
-                 'card_id': card.get('id', ''), 'ok': False, 'error': ''}
-        rules = stop_rules(find_tool(card.get('mcpId', ''), tool_name))
+    def stop_result(card, error=''):
+        return {'tool': card['toolName'], 'mcp_id': card['mcpId'], 'card_id': card.get('id', ''),
+                'ok': not error, 'error': error}
+
+    async def call(card, action, timeout):
+        return await mcp_call_tool(card['mcpId'], MCPCallRequest(
+            tool=card['toolName'], arguments={'action': action, 'instance_id': card.get('id', '')}),
+            timeout_s=timeout)
+
+    async def stop_one(card: dict, *, require_idle=False) -> dict:
+        timeout = STOP_SERVO_TIMEOUT_S if require_idle else STOP_CARD_TIMEOUT_S
+        entry = stop_result(card)
+        rules = stop_rules(find_tool(card['mcpId'], card['toolName']))
         try:
             async def stop_and_confirm():
                 action = 'stop'
                 while True:
-                    result = await mcp_call_tool(card.get('mcpId', ''), MCPCallRequest(
-                        tool=tool_name, arguments={'action': action, 'instance_id': card.get('id', '')}),
-                        timeout_s=STOP_CARD_TIMEOUT_S)
+                    result = await call(card, action, timeout)
                     if result.get('code') != 200:
                         raise RuntimeError(result.get('message') or '设备拒绝停止请求')
                     payload = payload_of(result)
@@ -1358,31 +1369,36 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
                     # and the driver's own common/lifecycle.py says exactly that.
                     # Reading the decline as a failure is how start-project once
                     # rolled an entire robot back over a dock command.
-                    if is_declined(payload):
+                    if is_declined(payload) and not require_idle:
                         return
                     state, reason = tool_state_of(result)
                     if state in rules['failed']:
                         raise RuntimeError(reason or str(payload.get('reason') or '')[:200]
                                            or '设备停止未确认')
                     if not is_pending(payload, state, rules):
+                        if require_idle and (state != 'idle' or payload.get('error')):
+                            raise RuntimeError(reason or 'Servo 未明确确认 idle')
                         return
                     # Never resend stop while a device is still releasing. Read
                     # its actual state within the existing per-card deadline --
                     # and never spend the whole budget on one sleep, or a short
                     # deadline gets no read at all.
-                    await _aio.sleep(min(_STOP_POLL_INTERVAL_S, STOP_CARD_TIMEOUT_S / 4))
+                    await _aio.sleep(min(_STOP_POLL_INTERVAL_S, timeout / 4))
                     action = 'info'
             # 死线给两层。`timeout_s` 是给 HTTP 请求的,`wait_for` 是给**这次调用
             # 整体**的 —— 挂住的地方不一定在 socket 上(注册表查询、锁、一个把
             # GIL 握死的线程),而停止这条路径的要求是「无论挂在哪都要能回来」。
-            await _aio.wait_for(stop_and_confirm(), STOP_CARD_TIMEOUT_S)
-            entry['ok'] = True
+            await _aio.wait_for(stop_and_confirm(), timeout)
         except _aio.TimeoutError:
             # 这条消息会被操作者读到，所以说的是**后果**，不是异常类名：一张没能停
             # 下来的卡片意味着那台设备可能还在跑。
-            entry['error'] = f'停止未确认（{STOP_CARD_TIMEOUT_S:g}s 死线）；请检查设备状态'
+            entry['error'] = f'停止未确认（{timeout:g}s 死线）；请检查设备状态'
         except Exception as error:  # noqa: BLE001
             entry['error'] = str(error) or type(error).__name__
+        entry['ok'] = not entry['error']
+        return await report(entry)
+
+    async def report(entry):
         if progress:
             try:
                 await push_event({'type': 'project_stop_item', 'payload': {
@@ -1395,7 +1411,69 @@ async def _stop_cards(cards, progress: bool = False) -> list[dict]:
                 print(f'[stop-project] push item failed: {error}')
         return entry
 
-    return list(await _aio.gather(*(stop_one(c) for c in targets)))
+    async def stop_pair(vla, servo):
+        from mcp_client import call_tool_direct
+
+        async def interrupt():
+            reply = await call_tool_direct(vla['mcpId'], 'vla',
+                                           {'action': 'interrupt', 'instance_id': vla['id']})
+            if reply.get('state') not in ('interrupted', 'idle') or reply.get('error'):
+                raise RuntimeError('VLA interrupt 未确认')
+            info = await read_vla()
+            if reply['state'] == 'idle' and info['state'] != 'idle':
+                raise RuntimeError('VLA 中断时尚未确认空闲')
+            return info
+
+        async def read_vla():
+            info = payload_of(await call(vla, 'info', STOP_CARD_TIMEOUT_S))
+            if (info.get('state') not in ('paused', 'loading', 'idle')
+                    or 'session_id' not in info or type(info.get('generation')) is not int
+                    or type(info.get('sync_lease_pending')) is not bool):
+                raise RuntimeError('VLA 暂停状态或回执状态未确认')
+            return info
+
+        issue = ''
+        try:
+            initial = await _aio.wait_for(interrupt(), STOP_CARD_TIMEOUT_S)
+        except Exception as error:
+            issue = str(error) or 'VLA interrupt/info 超时'
+
+        servo_result = await stop_one(servo, require_idle=True)
+        if not servo_result['ok']:
+            issue = f'{issue}；' if issue else ''
+            issue += 'Servo 停止未确认'
+        if not issue:
+            async def wait_for_receipt():
+                while True:
+                    info = await read_vla()
+                    # Driver may reach idle before this subscriber handles the queued receipt.
+                    if (info['session_id'], info.get('generation')) != (initial['session_id'], initial.get('generation')):
+                        raise RuntimeError('VLA 会话或代次发生变化')
+                    if info['sync_lease_pending'] is False:
+                        return
+                    await _aio.sleep(min(_STOP_POLL_INTERVAL_S, STOP_CARD_TIMEOUT_S / 4))
+
+            try:
+                await _aio.wait_for(wait_for_receipt(), STOP_CARD_TIMEOUT_S)
+            except Exception as error:
+                issue = str(error) or '等待 VLA 终态回执超时'
+
+        vla_result = (await report(stop_result(vla, f'{issue}；保留 VLA 回执订阅'))
+                      if issue else await stop_one(vla))
+        return {id(vla): vla_result, id(servo): servo_result}
+
+    by_id = {c.get('id'): c for c in targets}
+    pairs = {}
+    for command, _ in _vla_servo_feedback_links(targets, connections):
+        vla, servo = by_id[command['fromCardId']], by_id[command['toCardId']]
+        job = _aio.create_task(stop_pair(vla, servo))
+        pairs[id(vla)] = pairs[id(servo)] = job
+
+    async def stop_target(card):
+        job = pairs.get(id(card))
+        return (await job)[id(card)] if job is not None else await stop_one(card)
+
+    return list(await _aio.gather(*(stop_target(c) for c in targets)))
 
 
 async def stop_removed_cards(old_cards, new_cards) -> int:
@@ -1440,7 +1518,7 @@ async def _do_stop_project():
     """停止智能控制。**两段，保证不同。**
 
     第 1 段 —— 关掉 agent loop。本地一个赋值，≤1ms，不可能失败。
-    第 2 段 —— 设备收尾：逐卡 `stop`，并行、每卡 5s 死线，可能部分失败。
+    第 2 段 —— 设备收尾：独立卡并行，VLA/Servo 反馈环按回执顺序停止，可能部分失败。
 
     **顺序以前是反的,而那是个安全问题,不只是体验问题。** 原来先逐卡 stop、最后才
     把 `project_running` 翻成 False。于是只要有一张卡片的 MCP 不回应（它本来没有
@@ -1478,7 +1556,7 @@ async def _do_stop_project_teardown() -> list[dict]:
         'cards': [{'tool': c.get('toolName', ''), 'mcp_id': c.get('mcpId', ''),
                    'card_id': c.get('id', '')} for c in cards],
     }})
-    results = await _stop_cards(cards, progress=True)
+    results = await _stop_cards(cards, progress=True, connections=layout.get('connections') or [])
     failed = [r for r in results if not r.get('ok')]
     await push_event({'type': 'project_stop_done', 'payload': {
         'stopped': len(results) - len(failed),
@@ -1494,6 +1572,11 @@ async def _do_stop_project_teardown() -> list[dict]:
 
 @router.post('/start-project')
 async def api_start_project():
+    if teardown_running():
+        return fastapi.responses.JSONResponse(
+            status_code=409,
+            content={'ok': False, 'detail': '设备仍在停止，请稍候'},
+        )
     task = _start_project_task
     if task is not None and not task.done():
         return fastapi.responses.JSONResponse(

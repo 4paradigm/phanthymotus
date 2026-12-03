@@ -121,7 +121,7 @@ class SyncGate:
         status = payload.get("status")
         if status == "aborted":
             # A matching physical abort can release an expired identity, but
-            # must not enable inference. Only deliberate re-start can rearm it.
+            # must not enable inference. Rearming needs a separate explicit action.
             self.blocked = True
         elif status != "completed" or expired or lease.sent != lease.size:
             return False
@@ -224,6 +224,13 @@ class SyncGate:
             else:
                 self.active = None
                 self.blocked = False
+
+    def reset_after_confirmed_stop(self, wall_ms, mono_s):
+        """Forget the local lease, but disallow queued pre-reset measurements."""
+        self.active = self._state = None
+        self.blocked = False
+        self.completion_ms = max(self.completion_ms, wall_ms)
+        self._completion_mono = mono_s
 
     def rearm(self):
         """Explicit restart can clear a confirmed abort, never an unconfirmed lease."""

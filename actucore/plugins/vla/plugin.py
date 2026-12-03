@@ -261,7 +261,10 @@ class VLAPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "execute", "interrupt",
-                                        "pause", "resume", "info", "config"]},
+                                        "pause", "resume", "reset_sync", "info", "config"]},
+                    "confirm_stopped": {"type": "boolean",
+                                        "description": "仅用于 reset_sync：操作员确认下游设备已停稳且不会继续执行旧块，"
+                                                       "须显式传 true。只清本卡租约，不停止设备或自动恢复。"},
                     "task": {"type": "string", "description": "自然语言指令"},
                     # Handed over by agent-core from the card wired downstream.
                     # Not operator-editable: it is a reading of the other card,
@@ -281,7 +284,7 @@ class VLAPlugin:
                 # deliberately — they belong to the project lifecycle, and
                 # `start` needs the downstream `control_interface`, which only
                 # agent-core can supply. A model that stopped this card could
-                # not start it again.
+                # not start it again. reset_sync is also operator-only.
                 #
                 # The three that are here are the levers over a policy that is
                 # already running, and the two halts are genuinely different
@@ -320,6 +323,7 @@ class VLAPlugin:
                     "execution_mode": {"type": "string", "enum": ["continuous", "sync_chunk"],
                                        "default": "continuous", "scope": "instance"},
                     "sync_chunk": {"type": "object", "scope": "instance", "additionalProperties": False,
+                                   "x-show-when": {"execution_mode": ["sync_chunk"]},
                                    "properties": {
                                        "max_infer_wait_ms": {"type": "integer", "minimum": 1},
                                        "max_state_drift": {"type": "array", "items": {"type": "number", "minimum": 0}},
@@ -328,6 +332,8 @@ class VLAPlugin:
                                        "chunk_deadline_ms": {"type": "integer", "minimum": 1},
                                    }, "required": ["max_infer_wait_ms", "max_state_drift", "max_exec_steps",
                                                    "chunk_deadline_ms"]},
+                    "task": {"type": "string", "scope": "instance", "default": "",
+                              "title": "默认任务指令", "description": "启动时使用的默认自然语言指令"},
                     "camera_map": {"type": "object", "scope": "instance", "default": {},
                                    "description": "按实际输入 topic 配置 camera_id、role、cam_key"},
                     # Built from what was discovered, not written down — adding
@@ -415,6 +421,8 @@ class VLAPlugin:
                     "cloud_model_name": {"type": "string", "scope": "shared",
                                          "x-show-when": {"provider": remote_providers}},
                     "timeout_ms": {"type": "number", "default": 500,
+                                   "description": "云端 HTTP 超时（毫秒），跨机云端建议 >=5000 毫秒；"
+                                                  "同步推理使用协商后的 max_infer_wait_ms，健康探测最多等待 500 毫秒。",
                                    "scope": "shared",
                                    "x-show-when": {"provider": remote_providers}},
                     "topic": {"type": "string", "default": DEFAULT_TOPIC,
@@ -466,6 +474,8 @@ class VLAPlugin:
             return self._halt(drop_chunk=True)
         if action == "resume":
             return self._resume()
+        if action == "reset_sync":
+            return self._reset_sync(args)
         if action == "info":
             return self._info()
         if action == "config":
@@ -607,13 +617,7 @@ class VLAPlugin:
                     raise RuntimeError("start cancelled")
                 if self._sync is not None:
                     self._sync.rearm()
-                with self._obs_lock:
-                    self._images.clear()
-                    self._image_ms.clear()
-                    self._image_ns.clear()
-                    self._image_mono.clear()
-                    self._proprio = self._eef = self._state_ns = self._state_mono = None
-                    self._state_ms = 0
+                self._clear_observation()
                 self._binding = binding
                 request_ms = self._cfg.get("timeout_ms") if provider_name == "vla_cloud" else None
                 default_ms = 500 if provider_name == "vla_cloud" else 5000
@@ -711,6 +715,35 @@ class VLAPlugin:
                         "message": "sync_chunk is blocked; require verified terminal and explicit restart"}
             self._paused = False
         return {"state": "running", "topic": self._topic}
+
+    def _reset_sync(self, args):
+        if args.get("confirm_stopped") is not True:
+            return {"state": "error", "message": "reset_sync requires confirm_stopped=true (boolean)"}
+        with self._lock:
+            if self._starting or self._stopping or (self._running and not self._paused):
+                return {"state": "error", "message": "reset_sync requires a stopped or paused card"}
+            if self._sync is None:
+                return {"state": "error", "message": "reset_sync requires a negotiated sync_chunk card"}
+            self._worker.poll()  # Idle cards have no timer to reap an exited inference thread.
+            if self._inflight_provider is not None or self._worker.busy:
+                return {"state": "error", "message": "reset_sync requires the inference worker to exit"}
+            self._invalidate(drop_chunk=True)
+            self._sync.reset_after_confirmed_stop(self._wall_ms(), time.monotonic())
+            self._clear_observation()
+            self._chunk_obs_ms, self._chunk_refs, self._chunk_expiry = 0, None, 0.
+            self._last_error = ""
+            self._starved_since = 0.
+            return {"state": "paused" if self._running else "idle", "generation": self._generation,
+                    "sync_phase": self._sync.phase}
+
+    def _clear_observation(self):
+        with self._obs_lock:
+            self._images.clear()
+            self._image_ms.clear()
+            self._image_ns.clear()
+            self._image_mono.clear()
+            self._proprio = self._eef = self._state_ns = self._state_mono = None
+            self._state_ms = 0
 
     def _clear_chunk(self):
         self._chunk = []

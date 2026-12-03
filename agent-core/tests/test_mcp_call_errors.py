@@ -12,6 +12,7 @@ identical bad call because nothing said it had failed.
 Run: cd agent-core && python3 -m pytest tests/test_mcp_call_errors.py
 """
 import asyncio
+import json
 import os
 import pathlib
 import sys
@@ -173,6 +174,78 @@ def test_a_stale_name_for_an_unknown_tool_is_still_refused(monkeypatch):
     # resolve and the driver's own "Unknown tool" is the honest answer.
     assert seen[0]['name'] == 'no_such_card__play'
     assert '-32601' in out
+
+
+@pytest.mark.parametrize('suffix, args', [
+    ('vla', {'action': 'reset_sync'}),
+    ('vla__reset_sync', {}),
+    ('vla_reset_sync', {}),
+    ('vla_info', {'action': 'reset_sync'}),
+])
+@pytest.mark.parametrize('transport', ['http', 'peer'])
+def test_model_cannot_send_operator_reset(monkeypatch, suffix, args, transport):
+    from peer import mcp_bridge
+
+    monkeypatch.setattr(mcp_client, 'registry', {
+        MCP_ID: {'url': 'http://127.0.0.1:1/mcp', 'tools': ['vla'], 'transport': transport},
+    })
+    seen = []
+    _stub_jrpc(monkeypatch, {'content': []}, seen)
+
+    async def relay(*params):
+        seen.append(params)
+        return 'relayed'
+
+    monkeypatch.setattr(mcp_bridge, 'call', relay)
+    result = asyncio.run(mcp_client.call_tool(f'mcp__{MCP_ID}__{suffix}', args))
+    assert seen == []
+    assert '操作员' in result
+
+
+@pytest.mark.parametrize('tool, action', [('vla', 'reset_sync'), ('vla', 'start'), ('other', 'reset_sync')])
+def test_dashboard_skips_config_replay_only_for_vla_reset(monkeypatch, tool, action):
+    from api import mcp_manage
+
+    calls = []
+
+    class Response:
+        def __await__(self):
+            async def response():
+                return self
+            return response().__await__()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def json(self, **kwargs):
+            return {'result': {'content': [{'type': 'text', 'text': json.dumps({'state': 'paused'})}]}}
+
+    class Session(Response):
+        def post(self, url, *, json, headers):
+            if json['method'] == 'tools/call':
+                calls.append(json['params'])
+            return Response()
+
+    monkeypatch.setattr(mcp_manage.aiohttp, 'ClientSession', lambda **kwargs: Session())
+    monkeypatch.setattr(mcp_manage.config, 'main', {
+        'services': {'mcp': [{'id': MCP_ID, 'url': 'http://127.0.0.1:1/mcp', 'tools': [
+            {'name': tool, 'configSchema': {'properties': {'topic': {'scope': 'instance'}}}},
+        ]}]},
+        f'tool_config:{MCP_ID}:{tool}:card-id': {'topic': '/saved/topic'},
+    })
+    args = {'action': action, 'instance_id': 'card-id', **({'confirm_stopped': True} if action == 'reset_sync' else {})}
+    result = asyncio.run(mcp_manage.mcp_call_tool(MCP_ID, mcp_manage.MCPCallRequest(tool=tool, arguments=args)))
+    assert result['code'] == 200
+    assert calls[-1] == {'name': tool, 'arguments': args}
+    if (tool, action) == ('vla', 'reset_sync'):
+        assert len(calls) == 1
+    else:
+        assert calls[:-1] == [{'name': tool, 'arguments': {
+            'action': 'config', 'instance_id': 'card-id', 'topic': '/saved/topic',
+        }}]
 
 
 def test_successful_call_is_unchanged(r1_registry, monkeypatch):
