@@ -635,23 +635,26 @@ class StreamPlugin:
         pcm_carry = 0.0
         stall_timeout = clamp_float(self._cfg.get('stall_timeout_s'), 1.0, 600.0,
                                     DEFAULT_STALL_TIMEOUT_S)
+        # One threshold, not two. Skipping only the video between the stale limit
+        # and the stall timeout left up to seven seconds of audio with no matching
+        # pictures, and still counted those ticks as frames.
+        stall_timeout = min(stall_timeout, _MAX_FRAME_AGE_S)
+        failed = False
         last_write_at = time.monotonic()
         try:
             while not cancel.is_set() and proc.poll() is None:
                 started = time.monotonic()
                 if started - self._jpeg_at > stall_timeout:
-                    self._last_error = '摄像头超过 {} 秒没有画面，已停止直播'.format(
-                        int(stall_timeout))
+                    self._last_error = '摄像头超过 {} 秒没有新画面，已停止直播'.format(
+                        int(round(stall_timeout)))
                     break
-                # A frame older than _MAX_FRAME_AGE_S is not the current picture:
-                # repeating it would put three to ten seconds of a dead scene on
-                # air. Skip the video write and let the stall timeout end it.
-                fresh = self._jpeg and (started - self._jpeg_at) <= _MAX_FRAME_AGE_S
-                if fresh and not self._write(proc.stdin, self._jpeg):
+                if not self._write(proc.stdin, self._jpeg):
+                    failed, self._last_error = True, '写视频给编码器失败'
                     break
                 pcm_per_tick, pcm_carry = pcm_bytes_per_tick(self._fps(), pcm_carry)
                 pcm = self._take_pcm(pcm_per_tick)
                 if not self._write_fd(audio_w, pcm):
+                    failed, self._last_error = True, '写音频给编码器失败'
                     break
                 last_write_at = time.monotonic()
                 self._frames += 1
@@ -659,6 +662,15 @@ class StreamPlugin:
                 if remaining > 0:
                     time.sleep(remaining)
         finally:
+            # An encoder that dies after the startup check (the platform hung up,
+            # the key was revoked) must say so; otherwise `info` shows neither
+            # live nor a reason. Read the log before the stop path closes it.
+            if failed or (not cancel.is_set() and proc.poll() not in (None, 0)):
+                detail = self._read_log(stream['log'], stream.get('destination', ''))
+                if detail:
+                    self._last_error = f'{self._last_error}：{detail}' if self._last_error else detail
+                elif not self._last_error:
+                    self._last_error = '编码器意外退出'
             stream['ended_at'] = last_write_at
             # Leaving the loop is not enough: ffmpeg stays blocked on pipes that
             # are still open, and `info` keeps answering `live` because the

@@ -361,7 +361,7 @@ def test_a_stalled_camera_finishes_the_stream_instead_of_leaving_it_live():
     finally:
         os.close(read_fd)
     assert plugin._stream is None            # no longer reported as live
-    assert '没有画面' in plugin._last_error    # and it says why
+    assert '没有新画面' in plugin._last_error   # and it says why
 
 
 def test_a_new_stream_does_not_inherit_the_previous_error():
@@ -461,3 +461,24 @@ def test_config_rejects_an_unknown_target_instead_of_storing_it():
     with pytest.raises(ValueError):
         plugin._config({'action': 'config', 'target': 'udp'})
     assert plugin._target() == 'rtmp'
+
+def test_an_encoder_that_dies_mid_stream_says_why():
+    # After the startup check, a disconnect (the platform hung up, the key was
+    # revoked) used to leave the card reporting `ready` with no reason at all.
+    plugin = _plugin()
+    proc = _FakeProc()
+    proc.stdin = _ShortWriteHandle(accept=0, then_close=True)
+    proc.poll = lambda: None
+    read_fd, write_fd = os.pipe()
+    log = io.BytesIO(b'rtmp://h/live/SECRET: Connection reset by peer\n')
+    stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+              'log': log, 'destination': 'rtmp://h/live/SECRET',
+              'target': 'rtmp', 'close': (write_fd,)}
+    plugin._stream = stream
+    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
+    try:
+        plugin._pump(stream, write_fd)
+    finally:
+        os.close(read_fd)
+    assert plugin._last_error                      # not silent
+    assert 'SECRET' not in plugin._last_error      # and not leaked
