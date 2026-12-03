@@ -378,6 +378,21 @@ def _connected_extent(lengths, current: float, gap: float) -> float:
     return current
 
 
+def _front_room(f, r, *, rear: float, width: float, half_width: float,
+                nose: float, stop_line: float) -> float:
+    """Compute longitudinal braking room with full stop_line dead-ahead and a
+    smoothly tapered stop distance toward the oblique front corners."""
+    mask = (f >= -rear) & (np.abs(r) <= width)
+    if not mask.any():
+        return math.inf
+    fm, rm = f[mask], np.abs(r[mask])
+    core = 0.5 * half_width
+    corner_stop = min(stop_line, max(nose + .15, 0.5 * stop_line))
+    t = np.clip((rm - core) / max(1e-6, width - core), 0., 1.)
+    req_stop = stop_line - (stop_line - corner_stop) * t
+    return float(np.min(fm - req_stop))
+
+
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
@@ -580,7 +595,11 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             if early_choices:
                 obstacle_range = distant
 
-    room = min(obstacle_range, front_clearance) - stop_line
+    room = min(
+        _front_room(f, r, rear=rear, width=width, half_width=half_width, nose=nose, stop_line=stop_line),
+        _front_room(tf, tr, rear=rear, width=width, half_width=half_width, nose=nose, stop_line=stop_line)
+        if len(points) else front_clearance - stop_line,
+    )
     if (not obstacle_ahead and not corridor and not early_choices and state.target_heading is None
             and target_observed and flank_view is not None and target_yaw):
         # A side face can miss the straight footprint but intersect the route
