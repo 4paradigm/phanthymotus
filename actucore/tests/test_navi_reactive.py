@@ -1354,3 +1354,23 @@ def test_detour_applies_repulsion_from_outer_side_obstacle():
     )
     assert wz_open > 0.20
     assert wz_outer < wz_open - 0.10
+
+
+def test_outer_side_repulsion_preserves_inward_alignment_and_pushes_away_when_inner_clear():
+    """During a left detour (side=+1) past the front corner with safe inner clearance,
+    an outer-side obstacle on the left must never zero out an existing right turn
+    and must actively push steering right (away from the outer obstacle).
+    """
+    # Past the corner (along < 0), angled left (axis = -0.35), inner flank well clear (across = -0.40)
+    state = reactive.Avoidance(side=1, edge=(-0.25, -0.40), axis=-0.35, edge_offset=0.32,
+                               obstacle_depth=0.40, target_heading=-0.50)
+    inner_box = np.array([[-0.20, 0.40], [0.0, 0.40], [0.15, 0.40]])
+    outer_obs = np.array([[0.60, -0.32], [0.80, -0.32], [1.00, -0.32]])
+    vx, wz = reactive.command(
+        np.vstack((inner_box, outer_obs)), 0.0, 2.5, state, front=0., rear=0.46,
+        half_width=0.20, margin=0.02, speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35,
+        forward_floor=0.05, yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.),
+        dt=0.1, forward_stop=0.60,
+    )
+    assert vx > 0.
+    assert wz < -0.15  # must keep turning RIGHT away from the left outer obstacle

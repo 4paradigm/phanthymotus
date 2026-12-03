@@ -708,8 +708,9 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
                 outer_lat = np.clip((width + body_length - outer_r) / body_length, 0., 1.)
                 outer_push = _side_pressure((outer_lat * (span / np.maximum(outer_f, span))) ** 2)
                 if outer_push >= .06:
-                    net_outward = state.side * heading - .55 * outer_push
-                    heading = state.side * max(0., net_outward)
+                    cur_outward = state.side * heading
+                    if cur_outward > 0.:
+                        heading = state.side * max(0., cur_outward - .55 * outer_push)
             heading = foreground_heading(state, f, r, heading, lane_heading, across,
                                          obstacle_range=obstacle_range, stop_line=stop_line, lookahead=lookahead,
                                          rear=rear, width=width, margin=margin, reversing=measured[0] < 0.,
