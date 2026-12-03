@@ -198,6 +198,18 @@ class PerceptionBundle:
                 log.error("PhanthyMusicPlugin failed to load; continuing without phanthy_music",
                           exc_info=True)
 
+        # `stream` sends the wired camera and microphone out of the canvas
+        # (rtmp / rtsp / file). It belongs to this layer because it only knows
+        # about `image/jpeg` and `audio/pcm-16k`, never about a robot.
+        if plugins_cfg.get("stream", {}).get("enabled", False):
+            try:
+                from plugins.stream import StreamPlugin
+                self._plugins.append(StreamPlugin(plugins_cfg.get("stream", {}), executor))
+                log.info("StreamPlugin loaded")
+            except Exception:
+                log.error("StreamPlugin failed to load; continuing without stream",
+                          exc_info=True)
+
         if plugins_cfg.get("vop", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["vop"].get("namespace", "").strip()

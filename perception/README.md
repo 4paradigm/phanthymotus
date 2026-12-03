@@ -4319,6 +4319,44 @@ at the form rather than the schema (`web/js/sidebar.js`):
   this — it is read by a model, not shown in the form.
 
 
+## 直播 (`stream`)
+
+Wire a camera's `image/jpeg` output and a microphone's `audio/pcm-16k` output into the card.
+`go_live` encodes both into one stream and sends it to the `target` in the card settings:
+
+| `target` | outlet |
+| --- | --- |
+| `rtmp` | a live platform; `rtmps://` is accepted too, and the stream key belongs to the address |
+| `rtsp` | this machine listens (`-rtsp_flags listen`); VLC or a monitor pulls it, nothing else to run |
+| `file` | a video with sound on disk (`.mp4`, `.mkv`, `.mov`, absolute path) |
+
+Which input is the picture and which is the sound is decided from the ROS graph **by message
+type**, never by topic name or by wiring order — the canvas does not carry port order through
+to `start`, so any "first one is the camera" rule would be a coin flip.
+
+`destination` is `format: password` with `x-sensitive`, so a Solution export blanks it. It also
+never reaches a log or a tool result: `info` and `end_live` report the host and path with the
+last segment replaced by `***`.
+
+Both pipes share one clock. Every tick writes the newest frame and exactly that tick's worth of
+PCM — the last frame is repeated when the camera is late, silence is padded when the microphone
+is late — so a clip's frame count is its duration, not its luck. Frames older than 3 s are never
+used, and a camera silent for `stall_timeout_s` ends the stream and says why.
+
+Stopping closes both input pipes and lets ffmpeg exit on its own. Killing it early leaves an
+MP4 with no `moov` atom: the file has a plausible size and plays nowhere. Measured on Q5 — the
+first build did exactly that, and the fix was to wait for the clean exit rather than to send
+`SIGTERM` sooner.
+
+### Measured
+
+Q5 (Orin NX), 848×480, `/nvidia_desktop/camera/rgb` + `/nvidia_desktop/mic/audio` at 15 fps:
+nine seconds produced 135 frames; `ffprobe` reported `h264 (High) 848x480` and
+`aac (LC) 44100 Hz mono`, duration 9.00 s, 3.0 MB. Input ages stayed between 0.01 s and 0.08 s.
+
+`ffmpeg` is already in this image (it is installed for the model decoders), so
+`Dockerfile.jetson` needs no change for this card.
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one

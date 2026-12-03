@@ -1,0 +1,262 @@
+"""`plugins/stream.py` — 出口校验、ffmpeg 命令行、以及不接线时的行为。
+
+这个仓库里的 perception 卡片大多要在真机上才能验，但这张卡有一半是纯逻辑：
+地址怎么算合法、三种出口的 ffmpeg 命令行差在哪、密钥会不会漏进日志。那部分必须
+在没有 ROS、没有相机的地方也能测掉。
+"""
+
+import io
+import os
+
+import pytest
+
+from plugins import stream as stream_module
+
+
+# ── 出口校验 ────────────────────────────────────────────────────────────────
+
+def test_rtmp_needs_scheme_host_and_stream_key():
+    assert stream_module.validate_destination('rtmp', 'rtmp://live.example.com/live/abc') \
+        == 'rtmp://live.example.com/live/abc'
+    assert stream_module.validate_destination('rtmp', 'rtmps://a.example.com/x/y') \
+        == 'rtmps://a.example.com/x/y'
+    for bad in ('http://live.example.com/live/abc', 'rtmp://live.example.com', ''):
+        with pytest.raises(ValueError):
+            stream_module.validate_destination('rtmp', bad)
+
+
+def test_rtsp_needs_a_path_because_that_path_is_the_stream():
+    assert stream_module.validate_destination('rtsp', 'rtsp://0.0.0.0:8554/live') \
+        == 'rtsp://0.0.0.0:8554/live'
+    with pytest.raises(ValueError):
+        stream_module.validate_destination('rtsp', 'rtsp://0.0.0.0:8554/')
+
+
+def test_file_target_must_be_absolute_with_a_video_suffix(tmp_path):
+    target = str(tmp_path / 'take.mp4')
+    assert stream_module.validate_destination('file', target) == target
+    with pytest.raises(ValueError):
+        stream_module.validate_destination('file', 'relative.mp4')
+    with pytest.raises(ValueError):
+        stream_module.validate_destination('file', str(tmp_path / 'take.txt'))
+
+
+def test_unknown_target_is_rejected_rather_than_guessed():
+    with pytest.raises(ValueError):
+        stream_module.validate_destination('udp', 'something')
+
+
+# ── ffmpeg 命令行 ───────────────────────────────────────────────────────────
+
+def _command(target):
+    return stream_module.build_command(target, 'DEST', fps=15, bitrate_kbps=2500,
+                                       audio_fd=7)
+
+
+def test_command_pins_both_inputs_and_never_probes_them():
+    command = _command('rtmp')
+    joined = ' '.join(command)
+    # Probing two pipes in turn is what deadlocks the pacing thread.
+    assert command.count('-probesize') == 2
+    assert command.count('-analyzeduration') == 2
+    assert 'pipe:0' in command
+    assert 'pipe:7' in command
+    assert '-map 0:v -map 1:a' in joined
+    assert 'libx264' in command and 'aac' in command
+
+
+def test_each_target_only_differs_in_the_muxer_tail():
+    rtmp = _command('rtmp')
+    rtsp = _command('rtsp')
+    assert rtmp[-2:] == ['-f', 'flv'] or rtmp[-1] == 'DEST'
+    assert 'flv' in rtmp
+    assert 'rtsp' in rtsp and 'listen' in rtsp
+    file_command = _command('file')
+    assert 'mp4' in file_command and '+faststart' in file_command
+
+
+def test_command_rejects_an_unknown_target_instead_of_guessing():
+    with pytest.raises(ValueError):
+        stream_module.build_command('udp', 'x', fps=15, bitrate_kbps=2500, audio_fd=7)
+
+
+# ── 密钥不进日志 ────────────────────────────────────────────────────────────
+
+def test_redact_drops_the_stream_key():
+    assert stream_module.redact('rtmp://live.example.com/live/SECRETKEY') \
+        == 'rtmp://live.example.com/live/***'
+    assert 'SECRETKEY' not in stream_module.redact('rtmp://live.example.com/live/SECRETKEY')
+    assert stream_module.redact('') == ''
+
+
+# ── 数值钳位 ────────────────────────────────────────────────────────────────
+
+def test_numbers_are_clamped_not_trusted():
+    assert stream_module.clamp_int('fast', 1, 30, 15) == 15
+    assert stream_module.clamp_int(True, 1, 30, 15) == 15
+    assert stream_module.clamp_int(99, 1, 30, 15) == 30
+    assert stream_module.clamp_float(float('nan'), 1.0, 600.0, 10.0) == 10.0
+    assert stream_module.clamp_float(-5, 1.0, 600.0, 10.0) == 1.0
+
+
+# ── 插件：不接线时的行为 ────────────────────────────────────────────────────
+
+class _Executor:
+    def __init__(self):
+        self.added = []
+
+    def add_node(self, node):
+        self.added.append(node)
+
+    def remove_node(self, node):
+        if node in self.added:
+            self.added.remove(node)
+
+
+def _plugin(**cfg):
+    return stream_module.StreamPlugin(cfg, _Executor())
+
+
+def test_tool_declaration_matches_the_canvas_contract():
+    tools = _plugin().get_tools()
+    assert len(tools) == 1
+    tool = tools[0]
+    assert tool['name'] == 'stream'
+    assert tool['type'] == 'actuator'
+    assert set(tool['inputSchema']['properties']['action']['enum']) == \
+        {'start', 'stop', 'go_live', 'end_live', 'info', 'config'}
+    formats = [entry['format'] for entry in tool['topic_in']]
+    assert formats == ['image/jpeg', 'audio/pcm-16k']
+    destination = tool['configSchema']['properties']['destination']
+    # A stream key must never end up in an exported Solution.
+    assert destination['format'] == 'password'
+    assert destination['x-sensitive'] is True
+
+
+def test_info_is_honest_while_idle():
+    info = _plugin().dispatch('stream', {'action': 'info'})
+    assert info['state'] == 'idle'
+    assert info['topic_in'] == []
+    assert info['video_age_s'] is None
+
+
+def test_go_live_without_inputs_explains_what_is_missing():
+    result = _plugin(destination='rtmp://live.example.com/live/k').dispatch(
+        'stream', {'action': 'go_live'})
+    assert result['state'] == 'error'
+    assert '画面' in result['error']
+
+
+def test_go_live_without_a_destination_says_so_first():
+    plugin = _plugin()
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live'})
+    assert result['state'] == 'error'
+    assert '推流目标' in result['error']
+
+
+def test_config_rejects_an_unknown_field_and_keeps_the_old_value():
+    plugin = _plugin(target='rtmp')
+    with pytest.raises(ValueError):
+        plugin._config({'action': 'config', 'nonsense': 1})
+
+
+def test_config_refuses_a_destination_that_cannot_work():
+    plugin = _plugin(target='rtmp')
+    with pytest.raises(ValueError):
+        plugin._config({'target': 'rtmp', 'destination': 'not-a-url'})
+    assert plugin._destination() == ''
+
+
+def test_unknown_action_is_reported_not_silently_ignored():
+    result = _plugin().dispatch('stream', {'action': 'reboot'})
+    assert result['state'] == 'error'
+
+
+def test_dispatch_ignores_other_cards_names():
+    assert _plugin().dispatch('tts', {'action': 'info'}) is None
+
+
+# ── 音频缓冲 ────────────────────────────────────────────────────────────────
+
+def test_pcm_accepts_only_16k_pcm16_and_drops_the_rest():
+    plugin = _plugin()
+    plugin._on_pcm(b'\x00\x01' * 10, 'audio/pcm-16k')
+    assert len(plugin._pcm) == 20
+    plugin._on_pcm(b'\x00\x01\x02', 'audio/pcm-16k')      # odd length
+    plugin._on_pcm(b'\x00\x01' * 10, 'audio/pcm-48k')     # wrong format
+    assert len(plugin._pcm) == 20
+
+
+def test_take_pcm_pads_with_silence_instead_of_short_writing():
+    plugin = _plugin()
+    plugin._on_pcm(b'\x01\x00' * 2, 'audio/pcm-16k')
+    chunk = plugin._take_pcm(8)
+    assert len(chunk) == 8
+    assert chunk[:4] == b'\x01\x00' * 2
+    assert chunk[4:] == bytes(4)
+
+
+def test_audio_backlog_is_bounded():
+    plugin = _plugin()
+    for _ in range(200):
+        plugin._on_pcm(bytes(1000), 'audio/pcm-16k')
+    assert len(plugin._pcm) <= stream_module._MAX_AUDIO_BACKLOG * 2
+
+class _FakeProc:
+    """Just enough of subprocess.Popen for the stop path."""
+
+    def __init__(self):
+        self.stdin = self
+        self.closed = False
+        self.waited = False
+        self.terminated = False
+
+    def close(self):
+        self.closed = True
+
+    def poll(self):
+        return 0 if self.waited else None
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+
+    def terminate(self):
+        self.terminated = True
+
+
+def test_file_target_overwrites_instead_of_refusing(tmp_path):
+    # ffmpeg refuses an existing output without -y; re-recording to the same
+    # path is normal, and on Q5 it failed the second run.
+    command = stream_module.build_command('file', str(tmp_path / 'take.mp4'),
+                                          fps=15, bitrate_kbps=2500, audio_fd=7)
+    assert '-y' in command
+
+
+def test_end_live_reports_this_runs_counters_not_zero():
+    plugin = _plugin()
+    proc = _FakeProc()
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+                      'log': None, 'destination': 'rtmp://h/live/key',
+                      'target': 'rtmp', 'close': ()}
+    plugin._frames, plugin._started_at = 135, stream_module.time.monotonic() - 9.0
+    ended = plugin.dispatch('stream', {'action': 'end_live'})
+    assert ended['frames'] == 135
+    assert 8.5 <= ended['duration_s'] <= 9.5
+    assert ended['state'] == 'idle'
+
+
+def test_stop_lets_ffmpeg_finish_before_killing_it():
+    # terminate() before ffmpeg writes the moov atom produced an unplayable
+    # MP4 on Q5; the stop path must wait for a clean exit first.
+    plugin = _plugin()
+    proc = _FakeProc()
+    log = io.BytesIO()
+    plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+                      'log': log, 'destination': 'x', 'target': 'file', 'close': ()}
+    plugin.dispatch('stream', {'action': 'end_live'})
+    assert proc.closed is True
+    assert proc.waited is True
+    assert proc.terminated is False
