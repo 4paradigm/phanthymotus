@@ -66,6 +66,17 @@ CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
 
+def pcm_bytes_per_tick(fps, carry):
+    """Whole 16-bit samples for this tick, carrying the fraction forward.
+
+    `int(32000 / fps)` alone drifts: at 15 fps it writes 31,995 bytes per second
+    instead of 32,000, so a long stream slowly starves its own audio clock.
+    """
+    exact = carry + (SAMPLE_RATE * 2.0) / float(fps)
+    whole = int(exact)
+    whole -= whole % 2                      # never split a 16-bit sample
+    return whole, exact - whole
+
 def pick_inputs(graph, topics):
     """Which declared topic is the camera and which is the microphone.
 
@@ -471,6 +482,10 @@ class StreamPlugin:
                 return {'state': 'error',
                         'error': f'没有名为 {name!r} 的账号'
                                  + (f'；已配置：{known}' if known else '；请先在设置里添加')}
+            refused = self._refuse_while_live({'target': 'rtmp',
+                                               'destination': accounts[name]})
+            if refused:
+                return refused
             with self._lock:
                 self._cfg['target'] = 'rtmp'
                 self._cfg['destination'] = accounts[name]
@@ -491,10 +506,32 @@ class StreamPlugin:
                 destination = validate_destination(target, str(destination))
             except ValueError as exc:
                 return {'state': 'error', 'error': str(exc)}
+            refused = self._refuse_while_live({'target': target,
+                                               'destination': destination})
+            if refused:
+                return refused
             with self._lock:
                 self._cfg['target'] = target
                 self._cfg['destination'] = destination
         return None
+
+    def _refuse_while_live(self, changes):
+        """An outlet cannot change under a live encoder — say so instead of lying.
+
+        ffmpeg's command line was built when the stream started, so storing a new
+        destination would make `info` report a redirect that never happened, and
+        for an RTMP key that is the wrong kind of surprise.
+        """
+        with self._lock:
+            stream = self._stream
+        if stream is None or stream['proc'].poll() is not None:
+            return None
+        differ = [key for key, value in changes.items()
+                  if value is not None and str(self._cfg.get(key)) != str(value)]
+        if not differ:
+            return None
+        return {'state': 'error',
+                'error': '直播进行中，{} 不会生效；先 end_live 再改'.format('、'.join(differ))}
 
     def _go_live(self, args=None):
         error = self._apply_live_args(args or {})
@@ -589,7 +626,7 @@ class StreamPlugin:
         proc = stream['proc']
         cancel = stream['cancel']
         tick = 1.0 / self._fps()
-        pcm_per_tick = int(SAMPLE_RATE * 2 * tick)
+        pcm_carry = 0.0
         stall_timeout = clamp_float(self._cfg.get('stall_timeout_s'), 1.0, 600.0,
                                     DEFAULT_STALL_TIMEOUT_S)
         last_write_at = time.monotonic()
@@ -600,9 +637,13 @@ class StreamPlugin:
                     self._last_error = '摄像头超过 {} 秒没有画面，已停止直播'.format(
                         int(stall_timeout))
                     break
-                frame = self._jpeg or b''
-                if not self._write(proc.stdin, frame):
+                # A frame older than _MAX_FRAME_AGE_S is not the current picture:
+                # repeating it would put three to ten seconds of a dead scene on
+                # air. Skip the video write and let the stall timeout end it.
+                fresh = self._jpeg and (started - self._jpeg_at) <= _MAX_FRAME_AGE_S
+                if fresh and not self._write(proc.stdin, self._jpeg):
                     break
+                pcm_per_tick, pcm_carry = pcm_bytes_per_tick(self._fps(), pcm_carry)
                 pcm = self._take_pcm(pcm_per_tick)
                 if not self._write_fd(audio_w, pcm):
                     break
@@ -741,6 +782,11 @@ class StreamPlugin:
             return {'state': 'error', 'error': str(error)}
 
     def _config(self, args):
+        refused = self._refuse_while_live({k: args.get(k) for k in
+                                              ('target', 'destination', 'fps',
+                                               'bitrate_kbps')})
+        if refused:
+            raise ValueError(refused['error'])
         allowed = set(CONFIG_PARAMS) | {'action', 'instance_id', '_trace_id'}
         unknown = [k for k in args if k not in allowed]
         if unknown:

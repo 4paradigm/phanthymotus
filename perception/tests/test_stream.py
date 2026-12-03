@@ -405,3 +405,43 @@ def test_inputs_are_found_even_when_the_graph_lists_nothing_first():
     plugin = _plugin()
     image, audio = plugin._resolve_inputs(_Node(), ['/cam', '/mic'], timeout=5)
     assert image == '/cam' and audio == '/mic'
+
+# ── 复核：直播中不改出口、音频不漂、陈旧帧不重复 ──────────────────────────
+
+def test_audio_bytes_per_second_are_exact_at_any_fps():
+    for fps in (15, 30, 24, 25):
+        carry = 0.0
+        total = 0
+        for _ in range(fps * 10):                     # ten seconds
+            whole, carry = stream_module.pcm_bytes_per_tick(fps, carry)
+            total += whole
+        # Even-byte granularity costs at most one byte per tick, but the carry
+        # keeps it from accumulating: no drift over a long stream.
+        assert abs(total - 320000) <= 2, (fps, total)
+
+
+def test_the_outlet_cannot_change_under_a_live_encoder():
+    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+    proc = _FakeProc()
+    proc.poll = lambda: None
+    plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+                      'log': io.BytesIO(), 'destination': 'rtmp://h/live/old',
+                      'target': 'rtmp', 'close': ()}
+    result = plugin.dispatch('stream', {
+        'action': 'go_live', 'target': 'rtmp',
+        'destination': 'rtmp://h/live/new'})
+    assert result['state'] == 'error'
+    assert '直播进行中' in result['error']
+    assert plugin._destination() == 'rtmp://h/live/old'   # nothing was redirected
+
+
+def test_config_refuses_to_change_the_outlet_while_live():
+    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+    proc = _FakeProc()
+    proc.poll = lambda: None
+    plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+                      'log': io.BytesIO(), 'destination': 'rtmp://h/live/old',
+                      'target': 'rtmp', 'close': ()}
+    with pytest.raises(ValueError):
+        plugin._config({'action': 'config', 'fps': 20})
+    assert plugin._fps() == stream_module.DEFAULT_FPS
