@@ -4258,8 +4258,7 @@ That key is what `ZXING_WHEEL_511` names.
 
 ### ArUco / AprilTag are deliberately not here
 
-ArUco poses use the separate [ArUco Processor](#aruco-定位-aruco). The barcode
-card decodes text and does not estimate ArUco or AprilTag poses.
+ArUco poses are the separate [`aruco` card](#aruco-定位-aruco); this card only decodes text.
 
 ### Verifying
 
@@ -4322,85 +4321,33 @@ at the form rather than the schema (`web/js/sidebar.js`):
 
 ## ArUco 定位 (`aruco`)
 
-Connect any robot camera's `image/jpeg` output to this card. No robot model
-restriction or manual intrinsics configuration is required. The existing
-dictionary, marker side, processing rate and overlay settings are sufficient.
-Core automatically passes the wired camera's `motus.camera/1` metadata.
+Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one
+`data/json` message on `<camera>/aruco` listing every marker of the selected dictionary,
+sorted by ID: its `corners_px` and, when intrinsics are known, `translation_m`,
+`rotation_rvec_rad` (marker frame → camera optical frame, +X right, +Y down, +Z forward),
+`distance_m` and `reprojection_px`. `<camera>/aruco/overlay` carries the frame with the
+outlines and axes drawn when **publish_overlay** is on.
 
-The card selects geometry in this order:
+Intrinsics come from the camera's `motus.camera/1` declaration, which Core passes on start;
+the message's `intrinsics` field says which was used:
 
-1. Valid `K` and supported distortion: use the supplied calibration.
-2. Valid `K` with missing or unsupported distortion: use `K`, assuming zero distortion.
-3. Available horizontal/vertical half-FOV: derive focal lengths from the actual
-   JPEG dimensions, assuming a centered principal point and zero distortion.
-   If only one angle is known, assume square pixels.
-4. No usable geometry: assume a **60° horizontal FOV**, square pixels, a
-   centered principal point and zero distortion, using the actual JPEG dimensions.
-
-Cases 2–4 report `pose_status: estimated` and a limited-accuracy warning in
-both `start`/`info` and every JSON frame. This is approximate localization;
-distance and rotation accuracy are not guaranteed. The assumed 60° is not a
-measurement of the lens. These assumptions stay local to ArUco and are never
-published as a camera calibration for other processors.
-Rewiring or restarting re-evaluates metadata; geometry from the old camera is
-never reused for a different topic. Supplied `K` requires matching frame
-dimensions. FOV-based estimates adapt to each JPEG's dimensions. All frames
-must fit within 36 megapixels.
-
-Connect the right-hand `data/json` port to a downstream `data/json` input,
-such as `decision_core`. The port is visible before the card starts. Wiring a
-camera resolves the instance's `poses` topic, and starting the canvas passes
-the calibration to ArUco and the resolved topic to the downstream card.
-
-The default marker side is **10 cm (0.10 m)**. If your print differs, measure an
-outer edge of the black square, excluding the white margin, and enter its
-length in meters under **Marker side (m)**. The card uses this length for every
-marker in the frame. A wrong length scales the reported translation.
-
-Choose the dictionary used to print your markers. An ID names a pattern
-within a dictionary. The patterns in each dictionary are deliberately
-separated to reduce the chance of confusing one ID with another. For a new set,
-the first number describes the grid of data cells and the last gives the number
-of available IDs. With the same printed size, a finer grid needs more image
-detail. [OpenCV dictionary selection guide](https://docs.opencv.org/4.x/d5/dae/tutorial_aruco_detection.html)
-
-| Dictionary | When to choose it for new markers |
+| `intrinsics` | Source |
 | --- | --- |
-| `DICT_4X4_50` (default) | Up to 50 IDs. The coarse grid helps when a marker occupies few pixels, such as a small tag or one seen from farther away. |
-| `DICT_5X5_50` | Up to 50 IDs. For workbench or room-scale use when the camera resolves five cells per side and you want more separation between patterns than 4×4 provides. |
-| `DICT_6X6_250` | Up to 250 IDs. Useful for a large inventory or many distinct stations where the tag image resolves the 6×6 grid. |
-| `DICT_7X7_50` | Up to 50 IDs. Use large or close-up tags when distinguishing similar-looking observations matters and the camera resolves the finer cells. |
+| `camera_info` | the declared `K` (rescaled if the JPEG size differs) and plumb_bob / rational_polynomial `D` |
+| `half_fov` | focal lengths from the declared field of view, centred principal point, no distortion |
+| `none` | nothing declared — IDs and corners only, **no pose** |
 
-Each frame publishes one `poses` JSON message with `pose_status: calibrated`
-or `estimated`, and `intrinsics_source` (`camera_info`, `estimated_from_K`,
-`estimated_from_fov`, or `assumed_60deg_horizontal_fov`).
-The `markers` array includes all successfully localized markers in the
-selected dictionary, sorted by ID. Each entry contains XYZ translation in
-meters, a Rodrigues rotation vector in radians and reprojection RMS in pixels.
-The transform maps marker coordinates into the camera optical frame
-(+X right, +Y down, +Z forward). A blank frame produces an empty array.
-A single planar marker's rotation can be ambiguous near a frontal view.
+There is deliberately no assumed field of view: a guessed lens yields metres that look
+right and are not. Fix the camera card's declaration instead.
 
-**Publish Monitor overlay** is on by default. It draws each marker's ID,
-outline and XYZ axes (red, green and blue) in a JPEG. Estimated poses also show
-`APPROXIMATE POSE - limited accuracy`. Turn it off and restart
-the card to publish only the same JSON poses, skipping annotation and JPEG
-encoding.
+`marker_size_m` is the outer side of the black square, white margin excluded; a wrong value
+scales the translation. Choose the dictionary the markers were printed from (`DICT_4X4_50`,
+`DICT_5X5_50`, `DICT_6X6_250`, `DICT_7X7_50`); coarser grids survive smaller, farther markers.
+A single planar marker's rotation can flip near a frontal view.
 
-The card uses the Perception image's OpenCV. Verify `cv2.aruco` in the
-actual JetPack image before deployment. If it is missing, the card reports
-the dependency error while other processors continue to load. Keep the
-system OpenCV used by the existing vision processors when preparing the image.
-
-The image must also match the Jetson host: use the JP5.11 image on an R35 host
-and the JP6.1 image on an R36 host (`head -n 1 /etc/nv_tegra_release` on the host).
-An R36 AS2W running the JP5.11 image failed while importing OpenCV with
-`ImportError: libffi.so.8`, before any ArUco detection. Installing another
-OpenCV wheel is not the remedy for a mismatched JetPack image.
-Startup errors include the original exception and, when import succeeds,
-the OpenCV version and path. The build runs a native JPEG/pose check for all
-four dictionaries. Run the same check in a deployed container with
-`docker exec -w /work embodied-perception python3 -m plugins.aruco_runtime`.
+The card uses the image's own OpenCV (`cv2.aruco` is in the base build on both JetPack lines,
+and `Dockerfile.jetson` fails the build if it is not). Never install `opencv-contrib-python`
+on top: it would shadow the `cv2` the other vision processors are built against.
 
 ## Camera Parameters (`camera_info`)
 
