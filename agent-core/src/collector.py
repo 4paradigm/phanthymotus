@@ -493,6 +493,10 @@ def _build_trigger(batch: list[dict], urgent: bool) -> dict:
         '_viewer_channel_event': has_viewer_only_channel_event(batch),
         '_lan_peer_ids': sorted({p['lan_peer_id'] for p in trusted_payloads
                                  if p.get('lan_peer_id')}),
+        '_lan_reply_contexts': [
+            {key: p[key] for key in ('channel_id', 'message_id', 'chat_id', 'user_id')}
+            for p in trusted_payloads if p.get('lan_peer_id')
+        ],
         '_channel_message_ids': channel_message_ids(batch),
         '_bot_channel_message_ids': [p['message_id'] for p in bot_payloads
                                      if isinstance(p.get('message_id'), str) and p['message_id']],

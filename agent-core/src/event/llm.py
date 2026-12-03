@@ -661,8 +661,42 @@ async def _lan_channel_permissions(trigger_event: dict) -> list:
     return await asyncio.to_thread(load)
 
 
-async def _lan_channel_tool_allowed(name: str, trigger_event: dict) -> bool:
-    return _lan_peer_tool_allowed(name, await _lan_channel_permissions(trigger_event))
+async def _lan_channel_tool_allowed(name: str, trigger_event: dict,
+                                    args: dict | None = None) -> bool:
+    if not _lan_peer_tool_allowed(name, await _lan_channel_permissions(trigger_event)):
+        return False
+    if (trigger_event.get('_lan_peer_ids') and name == 'mcp__channel__channel_reply'
+            and args is not None):
+        return await asyncio.to_thread(_lan_channel_reply_allowed, args, trigger_event)
+    return True
+
+
+def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
+    """Only reply to this turn's verified LAN conversation, without forwarding.
+
+    Compare the selected output card and persisted routing context as well as
+    the message ID: IDs alone need not be unique across channels or peers.
+    """
+    if any(args.get(key) for key in ('files', 'trusted_bot_id', 'mention_open_id', 'expect_reply')):
+        return False
+    from channel.manager import manager
+    channel_id, error = manager.resolve_target_channel(args.get('instance_id', ''))
+    if error:
+        return False
+    message_id = args.get('source_message_id')
+    contexts = config.main.get('channel_message_contexts', {})
+    current = (contexts.get(channel_id, {}) or {}).get(message_id)
+    if not current:
+        current = manager._get_last_context().get(channel_id)
+    if not current or current.get('message_id') != message_id:
+        return False
+    return any(
+        context['channel_id'] == channel_id and context['message_id'] == message_id
+        and context['chat_id'] == current.get('chat_id')
+        and context['user_id'] == current.get('user_id')
+        and context['user_id'] in trigger_event['_lan_peer_ids']
+        for context in trigger_event.get('_lan_reply_contexts', [])
+    )
 
 
 def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
@@ -2822,6 +2856,8 @@ class Event:
                             }
                         else:
                             result = _not_dispatched(name, _barrier_result)
+                    elif not await _lan_channel_tool_allowed(name, trigger_event, args):
+                        result = 'Error: LAN peer permission was revoked before dispatch.'
                     else:
                         result = await self._sys_tools[name]['object'](**args)
                 elif name.startswith('mcp__'):
@@ -2852,37 +2888,40 @@ class Event:
                         # Inject instance_id from canvas binding (multiInstance tools need it)
                         if name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
-                        result = await mcp_client.call_tool(name, args)
-                        # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
-                        if not _bar_needed and mcp_client.get_pending_actions():
-                            import hooks as _hooks
-                            parts = name.split('__')
-                            _mcp_id = parts[1] if len(parts) > 1 else ''
-                            _entry = mcp_client.registry.get(_mcp_id, {})
-                            _split = _entry.get('split_map', {}).get(name, {})
-                            _tool = _split.get('tool', parts[-1] if len(parts) > 2 else '')
-                            _act = _split.get('action', args.get('action', ''))
-                            if _hooks.is_interrupt_binding(_mcp_id, _tool, _act):
-                                # 取消范围从「这个工具挂在哪个 interrupt hook 下」推出来：
-                                # on_interrupt_all 是整体打断（None = 全部），其余按那个
-                                # hook 的绑定申报的通道。于是 tts.interrupt 碰不到音乐的
-                                # pending，phanthy_music.stop_music 也碰不到嘴的。
-                                _hook_id = _hooks.get_hook_for_binding(_mcp_id, _tool, _act)
-                                _scope = (None if _hook_id == 'on_interrupt_all'
-                                          else _hooks.notify_resources(_hook_id))
-                                for aid in mcp_client.cancellable_by(_scope):
-                                    mcp_client._pending_results[aid] = {
-                                        "status": "cancelled",
-                                        "reason": "interrupted by user instruction",
-                                    }
-                                    mcp_client._pending_actions[aid].set()
-                                _stop_countdown()   # 打断 = 用户在说话，不是沉默的起点
-                                # Fire hook to notify ALL registered parties (e.g. perception TTS)
-                                if _hook_id:
-                                    asyncio.create_task(_hooks.fire(_hook_id, exclude_mcp_id=_mcp_id))
-                                print(f'[acp] interrupt: cancelled pending + fired {_hook_id} '
-                                      f'(source: {_tool}.{_act}, scope='
-                                      f'{",".join(sorted(_scope)) if _scope else "all"})')
+                        if not await _lan_channel_tool_allowed(name, trigger_event, args):
+                            result = 'Error: LAN peer permission or reply scope does not allow dispatch.'
+                        else:
+                            result = await mcp_client.call_tool(name, args)
+                            # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
+                            if not _bar_needed and mcp_client.get_pending_actions():
+                                import hooks as _hooks
+                                parts = name.split('__')
+                                _mcp_id = parts[1] if len(parts) > 1 else ''
+                                _entry = mcp_client.registry.get(_mcp_id, {})
+                                _split = _entry.get('split_map', {}).get(name, {})
+                                _tool = _split.get('tool', parts[-1] if len(parts) > 2 else '')
+                                _act = _split.get('action', args.get('action', ''))
+                                if _hooks.is_interrupt_binding(_mcp_id, _tool, _act):
+                                    # 取消范围从「这个工具挂在哪个 interrupt hook 下」推出来：
+                                    # on_interrupt_all 是整体打断（None = 全部），其余按那个
+                                    # hook 的绑定申报的通道。于是 tts.interrupt 碰不到音乐的
+                                    # pending，phanthy_music.stop_music 也碰不到嘴的。
+                                    _hook_id = _hooks.get_hook_for_binding(_mcp_id, _tool, _act)
+                                    _scope = (None if _hook_id == 'on_interrupt_all'
+                                              else _hooks.notify_resources(_hook_id))
+                                    for aid in mcp_client.cancellable_by(_scope):
+                                        mcp_client._pending_results[aid] = {
+                                            "status": "cancelled",
+                                            "reason": "interrupted by user instruction",
+                                        }
+                                        mcp_client._pending_actions[aid].set()
+                                    _stop_countdown()   # 打断 = 用户在说话，不是沉默的起点
+                                    # Fire hook to notify ALL registered parties (e.g. perception TTS)
+                                    if _hook_id:
+                                        asyncio.create_task(_hooks.fire(_hook_id, exclude_mcp_id=_mcp_id))
+                                    print(f'[acp] interrupt: cancelled pending + fired {_hook_id} '
+                                          f'(source: {_tool}.{_act}, scope='
+                                          f'{",".join(sorted(_scope)) if _scope else "all"})')
                 else:
                     result = f'未知工具: {name}'
 

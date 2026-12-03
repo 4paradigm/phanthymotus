@@ -1,5 +1,7 @@
 """Verified LAN messages retain peer authority through collection and dispatch."""
 import asyncio
+import ast
+import copy
 import json
 import threading
 import os
@@ -7,6 +9,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
@@ -14,12 +17,14 @@ os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 import collector
 import mcp_client
+import config
 from channel.adapter import InboundMessage
 from channel.manager import manager
 from event.llm import (
     _bot_channel_restricted, _lan_channel_tool_allowed,
     _lan_channel_permissions, _lan_peer_tool_allowed,
 )
+llm_module = sys.modules['event.llm']  # event.__init__ exposes an Event instance as llm
 
 
 class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
@@ -153,3 +158,109 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
             for name in ('Write', 'finish', 'mcp__device__camera'):
                 self.assertTrue(_lan_peer_tool_allowed(name, peers))
             lookup.assert_called_once_with('peer1')
+
+    def make_dispatch(self, trigger, tool, invoke):
+        """Execute the production nested dispatcher without invoking a model.
+
+        Only lift it out of _one_turn and localise its two bookkeeping flags;
+        permission checks, barriers, argument injection and calls stay intact.
+        """
+        tree = ast.parse(pathlib.Path(llm_module.__file__).read_text())
+        node = copy.deepcopy(next(n for n in ast.walk(tree)
+                                  if isinstance(n, ast.AsyncFunctionDef) and n.name == '_dispatch'))
+        node.body = [n for n in node.body if not isinstance(n, ast.Nonlocal)]
+        node.body[:0] = ast.parse('_finish_deferred = False\n_channel_replied = False').body
+        namespace = dict(vars(llm_module))
+        namespace.update(
+            self=SimpleNamespace(_sys_tools={tool: {'object': invoke}} if not tool.startswith('mcp__') else {},
+                                 _bound_instance_ids={'mcp__channel__channel_reply': 'reply-card'}),
+            trigger_event=trigger, chat_only_turn=False, tool_restricted=False,
+            bot_restricted=False, bot_reply_source_ids=set(), replied_message_ids=set(),
+            _tool_names_collected=[], _spans=[], _trace_id='test',
+            cancel_event=None, reconsider_event=None, finish_tool='finish',
+        )
+        module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
+        exec(compile(module, llm_module.__file__, 'exec'), namespace)
+        return namespace['_dispatch']
+
+    async def test_dispatch_rechecks_after_barrier_for_mcp_and_system_tools(self):
+        registry = {'device': {'category': 'driver', 'tool_meta': {
+            'mcp__device__navigate': {'type': 'actuator'}}}}
+        for tool in ('mcp__device__navigate', 'subagent_spawn'):
+            for change in ({'role': 'viewer'}, {'role': 'blocked'},
+                           {'tool_filter': 'camera'}, None, {}):
+                with self.subTest(tool=tool, change=change):
+                    peer = {'role': 'operator', 'tool_filter': '*'}
+                    entered, release = asyncio.Event(), asyncio.Event()
+                    invoke = mock.AsyncMock(return_value='executed')
+
+                    async def barrier(*args, **kwargs):
+                        entered.set()
+                        await release.wait()
+                        return {'status': 'completed'}
+
+                    trigger = {'_lan_peer_ids': ['peer1']}
+                    with mock.patch.dict(mcp_client.registry, registry, clear=True), \
+                         mock.patch('peer.store.get', side_effect=lambda _: dict(peer) if peer else None), \
+                         mock.patch.object(llm_module, '_acp_barrier', barrier), \
+                         mock.patch.object(llm_module, '_needs_barrier', return_value=(True, None)), \
+                         mock.patch.object(llm_module, 'push_event', mock.AsyncMock()), \
+                         mock.patch.object(mcp_client, 'get_pending_actions', return_value={}), \
+                         mock.patch.object(mcp_client, 'call_tool', invoke):
+                        dispatch = self.make_dispatch(trigger, tool, invoke)
+                        task = asyncio.create_task(dispatch({
+                            'id': 'call1', 'function': {'name': tool, 'arguments': '{}'}}))
+                        try:
+                            await asyncio.wait_for(entered.wait(), timeout=2)
+                            if change is None:
+                                peer.clear()
+                            else:
+                                peer.update(change)
+                        finally:
+                            release.set()
+                            result = await task
+                        if change == {}:
+                            invoke.assert_awaited_once()
+                            self.assertEqual(result['result'], 'executed')
+                        else:
+                            invoke.assert_not_awaited()
+                            self.assertTrue(result['result'].startswith('Error: LAN'))
+
+    async def test_reply_dispatch_stays_in_verified_conversation(self):
+        event = await self.inbound()
+        trigger = collector._build_trigger([event], urgent=True)
+        origin = {'message_id': 'msg_peer1', 'chat_id': 'peer1', 'user_id': 'peer1'}
+        invoke = mock.AsyncMock(return_value='Reply sent')
+        tests = [
+            ({'source_message_id': 'msg_peer1'}, 'lan_test', origin, True),
+            ({'source_message_id': 'old'}, 'lan_test', {**origin, 'message_id': 'old'}, False),
+            ({'source_message_id': 'msg_peer1'}, 'other_channel', origin, False),
+            ({'source_message_id': 'msg_peer1'}, 'lan_test', {**origin, 'user_id': 'peer2'}, False),
+            ({'source_message_id': 'msg_peer1'}, 'lan_test', {**origin, 'chat_id': 'peer2'}, False),
+            ({'source_message_id': 'msg_peer1', 'files': ['/tmp/a']}, 'lan_test', origin, False),
+            ({'trusted_bot_id': 'feishu_bot'}, 'feishu', origin, False),
+            ({'source_message_id': 'msg_peer1', 'mention_open_id': 'bot'}, 'lan_test', origin, False),
+        ]
+        for args, channel, current, allowed in tests:
+            with self.subTest(args=args, channel=channel):
+                invoke.reset_mock()
+                with mock.patch('peer.store.get', return_value={'role': 'viewer', 'tool_filter': 'camera'}), \
+                     mock.patch.object(config, 'main', {'channel_message_contexts': {
+                         channel: {current['message_id']: current}}}), \
+                     mock.patch.object(manager, 'resolve_target_channel', return_value=(channel, '')) as resolve, \
+                     mock.patch.object(manager, '_get_last_context', return_value={}), \
+                     mock.patch.object(llm_module, '_acp_barrier', mock.AsyncMock(return_value=None)), \
+                     mock.patch.object(llm_module, '_needs_barrier', return_value=(True, None)), \
+                     mock.patch.object(llm_module, 'push_event', mock.AsyncMock()), \
+                     mock.patch.object(mcp_client, 'call_tool', invoke):
+                    dispatch = self.make_dispatch(trigger, 'mcp__channel__channel_reply', invoke)
+                    result = await dispatch({'id': 'call1', 'function': {
+                        'name': 'mcp__channel__channel_reply', 'arguments': json.dumps(args)}})
+                    if allowed:
+                        invoke.assert_awaited_once()
+                        self.assertEqual(result['result'], 'Reply sent')
+                    else:
+                        invoke.assert_not_awaited()
+                        self.assertTrue(result['result'].startswith('Error: LAN'))
+                    if resolve.called:
+                        resolve.assert_called_once_with('reply-card')

@@ -224,10 +224,17 @@ These permissions also apply when a signed LAN channel message asks the local
 agent to act. LAN trust comes from the paired peer record, not Feishu's
 `trusted_bots` list. Viewer peers remain read-only; operator peers can use bound
 tools within their `tool_filter`; blocked or unpaired peers are rejected.
-The role and filter are checked again before tool dispatch. With a restricted
+The role and filter are checked again before tool dispatch, including after
+waiting for pending actions. LAN channel replies are text-only and must target
+the current verified message's channel and peer; they cannot forward to another
+conversation or initiate a Feishu bot request. With a restricted
 filter, system tools that execute code, change files, or delegate work are
 unavailable so they cannot bypass the MCP tool filter. With operator role and
 `tool_filter: "*"`, normal system tools are available as well.
+
+Current limitation: scheduled tasks and subagents created by an unrestricted
+operator do not retain the originating LAN peer identity. Later peer revocation
+does not automatically cancel or reauthorize those background tasks.
 
 ### 5. Call a Tool on Another Peer
 
