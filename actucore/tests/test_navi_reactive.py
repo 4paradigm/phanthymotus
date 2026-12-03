@@ -1434,3 +1434,26 @@ def test_detour_unlocks_when_flank_is_far_behind_without_flank_clear_depth():
     )
     assert state.edge is None
     assert vx == 0.0 and wz > 0.25
+
+
+def test_detour_unlocks_when_flank_far_behind_and_target_is_visible():
+    """Even while the target IS visible, if flank_view could not measure
+    flank_clear_depth and the locked obstacle flank is a full body_length behind
+    the tail, unlock state.edge so steering returns to target_yaw instead of
+    walking along the stale flank toward a wall.
+    """
+    mount = np.array([[0., 0., 1., 0.215], [-1., 0., 0., 0.], [0., -1., 0., 0.35], [0., 0., 0., 1.]])
+    intr = (80, 62., 40.)
+    vintr = (60, 62., 30.)
+    dm = np.full((60, 80), 0.90)
+    state = reactive.Avoidance(side=-1, edge=(-1.40, 0.45), axis=0.0, edge_offset=0.40,
+                               obstacle_depth=0.30, target_heading=0.50, flank_clear_depth=None)
+    pts = np.array([[2.5, -1.2], [2.5, 1.2]])
+    reactive.command(
+        pts, 0.50, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=0.75, measured=(0.20, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+        flank_view=(dm, mount, intr, vintr, None),
+    )
+    assert state.edge is None

@@ -652,7 +652,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         # A low, unobstructed cross-section supplies an upper bound.
         end = state.flank_clear_depth if state.flank_clear_depth is not None else state.obstacle_depth
         state.remaining = max(0., along + end + tail + 2. * margin)
-        flank_far_behind = (not target_observed and state.turn_clear
+        flank_far_behind = (state.turn_clear
                             and along + state.obstacle_depth + tail + body_length <= 0.)
         off_course = (not target_observed and state.turn_clear
                       and state.target_heading is not None and abs(state.target_heading) >= 1.35)
