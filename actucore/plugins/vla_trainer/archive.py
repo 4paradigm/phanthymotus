@@ -380,25 +380,35 @@ def _zip_chunks(source, info, offset):
 
 def _zip_manifest_summary(manifest, episode_id):
     if (not isinstance(manifest, dict) or manifest.get("episode_id") != episode_id
-            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1
+            or type(manifest.get("schema_version")) is not int or manifest["schema_version"] not in (1, 2)
             or manifest.get("state") != "saved" or manifest.get("error") != ""
             or manifest.get("degraded") is not False or type(manifest.get("queue_dropped")) is not int
             or manifest["queue_dropped"] != 0
             or manifest.get("serialization_format") != "cdr" or not isinstance(manifest.get("streams"), list)):
         raise ValueError("invalid saved Recorder manifest")
 
+    v2 = manifest["schema_version"] == 2
     topics, cameras = set(), set()
-    images = joints = 0
+    images = joints = actions = 0
     named_frames = False
     for stream in manifest["streams"]:
         if not isinstance(stream, dict):
             raise ValueError("invalid Recorder stream")
         topic, fmt, written = stream.get("topic"), stream.get("format"), stream.get("written")
+        ros_type, drops = stream.get("ros_type"), stream.get("queue_dropped", 0)
         if (not isinstance(topic, str) or not topic.startswith("/") or topic in topics
-                or not isinstance(fmt, str) or type(written) is not int or not 0 <= written <= _MAX_ARCHIVE):
+                or (not isinstance(fmt, str) and not (v2 and fmt is None))
+                or type(written) is not int or not 0 <= written <= _MAX_ARCHIVE):
             raise ValueError("invalid Recorder stream counters or identity")
+        if stream.get("identity_error") or stream.get("discovery_warning") or type(drops) is not int or drops != 0:
+            raise ValueError("invalid Recorder stream diagnostics")
         topics.add(topic)
-        if fmt == "image/jpeg":
+        if v2:
+            if ros_type is None and written == 0:
+                continue
+            if not isinstance(ros_type, str) or not ros_type:
+                raise ValueError("invalid Recorder stream ROS type")
+        if ros_type == "sensor_msgs/msg/CompressedImage" or (not v2 and fmt in _FORMATS):
             images += written
             key = stream.get("cam_key")
             if (stream.get("id_source") in ("camera_info", "camera_map")
@@ -407,18 +417,24 @@ def _zip_manifest_summary(manifest, episode_id):
                     raise ValueError("duplicate Recorder camera key")
                 cameras.add(key)
                 named_frames |= written > 0
-        elif fmt in ("sensor/skeleton", "state/joint"):
+        elif fmt is not None and fmt.startswith("control/"):
+            actions += written
+        elif fmt in ("sensor/skeleton", "state/joint") or (v2 and fmt is None and ros_type == "std_msgs/msg/String"):
             empty = stream.get("joint_messages_empty", 0)
             if type(empty) is not int or not 0 <= empty <= written:
                 raise ValueError("invalid Recorder empty joint count")
-            joints += written - empty
+            tail = [part for part in topic.split("/") if part][-2:]
+            if fmt is None and any(part in ("control", "action") for part in tail):
+                actions += written - empty
+            else:
+                joints += written - empty
 
     row = _preview_row(episode_id, _ZIP_FORMAT, "no_valid_samples")
     fps = manifest.get("fps")
     row.update(outcome="saved", raw_status="valid", task=_preview_text(manifest.get("task"), 200),
                robot_type=_preview_text(manifest.get("robot_type"), 64),
                fps=fps if type(fps) is int and 0 < fps <= _MAX_EVENTS else None,
-               cameras=sorted(cameras), counts=dict(image=images, state=joints, action=0))
+               cameras=sorted(cameras), counts=dict(image=images, state=joints, action=actions))
     if named_frames and joints:
         row.pop("status")
         row["ready_for_upload"] = True

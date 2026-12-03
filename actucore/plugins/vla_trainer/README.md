@@ -15,7 +15,7 @@
 `list_episodes` 无参数，只查看 `plugins.vla_trainer.recording_root`；按唯一 ID 升序返回最多 200 个摘要，并给出 `total` 与 `truncated`。真实空目录或缺失目录返回空列表；不读取图像、事件日志或 MCAP 内容，不访问 Worker。两种格式可以共存；若目录和 ZIP 声明同一个 ID，只列一条 `status: ambiguous_duplicate`，拒绝上传，不猜该用哪个。`ready_for_upload` 只表示通过预检，不保证 Worker 能把该录制编译成训练集。
 
 - **M1 raw（`m1_raw`）**：`<episode_id>/` 内须有 `manifest.json`、`events.jsonl` 和 `images/<cam_key>/<index>.jpg`（JPEG）或 `.png`。沿用 `outcome=success`、`raw_status=valid` 和原有像素、具名相机、首尾观测及动作序列校验；`export_status` 不是放行条件。上传仍为 `application/x-tar`，包内 `SHA256SUMS` 校验各原始文件。
-- **Perception Recorder（`recorder_zip`）**：读取已保存的 `record-<episode_id>.zip`，根下为 `manifest.json`、`metadata.yaml` 和 `bag_0.mcap`；不读取 `.partial`。清单必须记录至少一帧具名 JPEG（身份来自相机声明或映射），且关节流至少有一条未标记为空的已写入消息；否则标记 `no_valid_samples`，不上传。通过校验后按 `application/zip` 发送原包字节，**只有支持接收 Recorder ZIP 的 Worker 才能接受**。训练卡不做格式转换，不解析 ROS 消息；关节数据含义由 Worker 验证，训练卡不会把实测关节当成动作标签。
+- **Perception Recorder（`recorder_zip`）**：读取已保存的 `record-<episode_id>.zip`，根下为 `manifest.json`、`metadata.yaml` 和 `bag_0.mcap`；不读取 `.partial`。支持清单 `schema_version` 1 和 2：根据 ROS 类型识别压缩图像，v1 也接受 JPEG/PNG 格式标签。至少要有一帧具名压缩图像（身份来自相机声明或映射）和一条未标记为空的已写入关节状态；动作计数不能替代关节状态。缺少有效样本时标记 `no_valid_samples`，不上传。通过校验后按 `application/zip` 发送原包字节，**只有支持接收相应版本 Recorder ZIP 的 Worker 才能接受**。训练卡不解析 ROS 消息，不从关节状态生成动作标签。
 
 `upload_episode` 只收 ID，不收路径或格式。例如 MCP `tools/call` 的 `params`：
 

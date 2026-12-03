@@ -99,7 +99,7 @@ def response(status=200, obj=None, *, raw=None, location=None):
                            getheader=lambda key, default=None: location if key.lower() == 'location' else default)
 
 
-def recorder_zip(root, *, damage=None, compress=zipfile.ZIP_STORED):
+def recorder_zip(root, *, damage=None, compress=zipfile.ZIP_STORED, customize=None):
     """A synthetic flat archive in the format of Recorder #453, without a ROS writer."""
     root.mkdir(parents=True, exist_ok=True)
     start = 1_700_000_000_000_000_000
@@ -129,6 +129,8 @@ def recorder_zip(root, *, damage=None, compress=zipfile.ZIP_STORED):
         manifest['fps'] = 12
     manifest.update({'null-error': {'error': None}, 'degraded': {'degraded': True},
                      'queue-drop': {'queue_dropped': 1}}.get(damage, {}))
+    if customize is not None:
+        customize(manifest)
     metadata = {'rosbag2_bagfile_information': {'storage_identifier': 'mcap',
                  'relative_file_paths': ['bag_0.mcap'], 'message_count': sum(x['written'] for x in streams),
                  'topics_with_message_count': [{'topic_metadata': {'name': x['topic'], 'type': x['ros_type'],
@@ -281,6 +283,95 @@ def test_recorder_zip_shape_or_missing_samples_never_upload(card, wire, tmp_path
     assert row['episode_id'] == BAG_ID and row['ready_for_upload'] is False and row['status'] == status
     error(call(card, 'upload_episode', episode_id=BAG_ID))
     assert not wire.calls and str(tmp_path) not in json.dumps(reply)
+
+
+def test_recorder_v1_png_format_is_still_uploadable(card, wire, tmp_path):
+    recorder_zip(tmp_path / 'raw', customize=lambda m: m['streams'][0].update(
+        format='image/png', ros_type='sensor_msgs/msg/Image'))
+    row, = dispatch(card, 'list_episodes')['episodes']
+    assert row['ready_for_upload'] is True and row['cameras'] == ['top']
+    assert row['counts'] == {'image': 2, 'state': 2, 'action': 0}
+    assert not wire.calls
+    assert call(card, 'upload_episode', episode_id=BAG_ID) == {}
+    assert wire.calls[0][2]['content-type'] == 'application/zip'
+
+
+def test_recorder_v2_classifies_camera_and_complete_action_topic_segments(card, wire, tmp_path):
+    def manifest_v2(m):
+        m['schema_version'] = 2
+        camera, joints = m['streams']
+        camera.pop('format')
+        joints.pop('format')
+        joints.update(topic='/franka/action_states_right/state/joints', joint_messages_empty=1)
+        for topic, written, empty in (('/franka/action_states_right/action/joints', 5, 1), ('/bench/action', 3, 0),
+                                      ('/action/bench/joints', 7, 0), ('/bench/Control/joints', 13, 0),
+                                      ('/bench/control//joints', 17, 0)):
+            m['streams'].append(dict(joints, topic=topic, written=written, received=written,
+                                     joint_messages_empty=empty))
+        m['streams'].extend([
+            dict(joints, topic='/bench/command', format='control/joint', written=11, received=11),
+            dict(joints, topic='/bench/control/state', format='state/joint', written=2, received=2),
+            dict(camera, topic='/cam/top/info', ros_type='sensor_msgs/msg/CameraInfo', cam_key='intrinsics'),
+            dict(camera, topic='/cam/offline', ros_type=None, format='image/jpeg',
+                 cam_key='offline', written=0, received=0, has_samples=False),
+        ])
+
+    package = recorder_zip(tmp_path / 'raw', customize=manifest_v2)
+    row, = dispatch(card, 'list_episodes')['episodes']
+    assert row['ready_for_upload'] is True and row['cameras'] == ['top']
+    assert row['counts'] == {'image': 2, 'state': 22, 'action': 35}
+    assert not wire.calls
+    assert call(card, 'upload_episode', episode_id=BAG_ID) == {}
+    method, path, headers, body = wire.calls[0]
+    assert (method, path, headers['content-type']) == ('PUT', '/v1/episodes/' + BAG_ID, 'application/zip')
+    assert body == package.read_bytes()
+
+
+@pytest.mark.parametrize('flavor', ['control-only', 'camera-info-only'])
+def test_recorder_v2_metadata_or_control_is_not_a_training_observation(card, wire, tmp_path, flavor):
+    def manifest_v2(m):
+        m['schema_version'] = 2
+        camera, joints = m['streams']
+        camera.pop('format')
+        if flavor == 'control-only':
+            joints['format'] = 'control/joint'
+        else:
+            camera['ros_type'] = 'sensor_msgs/msg/CameraInfo'
+            camera['format'] = 'image/jpeg'  # v2 ignores the old camera label for non-image ROS types.
+
+    recorder_zip(tmp_path / 'raw', customize=manifest_v2)
+    row, = dispatch(card, 'list_episodes')['episodes']
+    assert row['status'] == 'no_valid_samples' and row['ready_for_upload'] is False
+    assert row['counts'] == ({'image': 2, 'state': 0, 'action': 2} if flavor == 'control-only'
+                             else {'image': 0, 'state': 2, 'action': 0})
+    error(call(card, 'upload_episode', episode_id=BAG_ID))
+    assert not wire.calls
+
+
+@pytest.mark.parametrize('schema,field,value', [
+    (1, 'missing-format', None), (2, 'format', 0), (2, 'ros_type', None),
+    (2, 'identity_error', 'unresolved camera'), (2, 'discovery_warning', 'offline'),
+    (2, 'queue_dropped', 1), (2, 'queue_dropped', False), (2, 'queue_dropped', '0'),
+    (2, 'joint_messages_empty', True), (2, 'joint_messages_empty', 3),
+    (3, None, None), (True, None, None),
+])
+def test_recorder_manifest_versions_and_stream_diagnostics_fail_closed(card, wire, tmp_path, schema, field, value):
+    def invalid(m):
+        m['schema_version'] = schema
+        stream = m['streams'][1]
+        if field == 'missing-format':
+            stream.pop('format')
+        elif field is not None:
+            stream[field] = value
+            if field in ('identity_error', 'discovery_warning', 'queue_dropped'):
+                # Even a dormant/unknown stream must pass diagnostics before it is skipped.
+                stream.update(ros_type=None, written=0, received=0, has_samples=False)
+
+    recorder_zip(tmp_path / 'raw', customize=invalid)
+    row, = dispatch(card, 'list_episodes')['episodes']
+    assert row['status'] == 'incomplete_or_invalid' and row['ready_for_upload'] is False
+    error(call(card, 'upload_episode', episode_id=BAG_ID))
+    assert not wire.calls
 
 
 @pytest.mark.parametrize('damage', ['bad-header', 'bad-footer', 'bad-bag-crc'])
