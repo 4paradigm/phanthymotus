@@ -665,6 +665,10 @@ async def _lan_channel_tool_allowed(name: str, trigger_event: dict,
                                     args: dict | None = None) -> bool:
     if not _lan_peer_tool_allowed(name, await _lan_channel_permissions(trigger_event)):
         return False
+    if trigger_event.get('_lan_peer_ids') and args is not None and name.startswith('mcp__'):
+        import canvas_binding
+        if not await asyncio.to_thread(canvas_binding.is_bound, name):
+            return False
     if (trigger_event.get('_lan_peer_ids') and name == 'mcp__channel__channel_reply'
             and args is not None):
         return await asyncio.to_thread(_lan_channel_reply_allowed, args, trigger_event)
@@ -702,7 +706,9 @@ def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
 def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
     """Evaluate loaded principals without database I/O.
 
-    Restricted filters cannot be bypassed through system execution/delegation.
+    LAN authority lasts for this turn only. System tools use a read-only
+    allowlist even for operator/*: scheduling, delegation, shell execution and
+    persistent writes cannot retain that authority for later execution.
     Replies remain available without having to grant the channel tool explicitly.
     """
     if not peers:
@@ -714,11 +720,17 @@ def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
         if name in ('finish', 'mcp__channel__channel_reply'):
             continue
         if name.startswith('mcp__'):
+            parts = name.split('__', 2)
+            entry = mcp_client.registry.get(parts[1] if len(parts) > 1 else '', {})
+            # Synthetic peer MCPs are another handoff path. Internal aliases
+            # must not route around the canonical conversation-scoped reply.
+            if (len(parts) != 3 or parts[1].startswith('peer:')
+                    or entry.get('transport') in ('peer', 'internal')):
+                return False
             if not tools.check_tool_permission_for_peer(peer, name)[0]:
                 return False
-        elif peer['role'] != 'operator' or peer.get('tool_filter', '*').strip() != '*':
-            if name not in _VIEWER_READ_ONLY_SYSTEM_TOOLS:
-                return False
+        elif name not in _VIEWER_READ_ONLY_SYSTEM_TOOLS:
+            return False
     return True
 
 
@@ -2002,6 +2014,7 @@ class Event:
         while True:
             ev = await collector.next_trigger()
             self._chat_only_active = bool(ev.get('_chat_only_channel'))
+            self._lan_turn_active = bool(ev.get('_lan_peer_ids'))
             self._current_turn = []  # 本轮消息，无论成功失败都会保存
             # 注册取消信号（用户消息可通过此信号中断 sensor turn）
             cancel_ev = asyncio.Event()
@@ -2062,6 +2075,7 @@ class Event:
                         and turn_gen == self._history_gen):
                     self._save_current_turn(ev)
                 self._chat_only_active = False
+                self._lan_turn_active = False
 
     def forget_conversation(self) -> None:
         """丢掉内存里的对话上下文，并让正在跑的 turn 停下、不落盘。
@@ -2247,7 +2261,9 @@ class Event:
         if not work and not turn_alive:
             _narration_gate('no active work', stop=True)   # 活干完了，没什么好报的
             return
-        if getattr(self, '_chat_only_active', False) or (_last_turn_restricted and not turn_alive):
+        if (getattr(self, '_chat_only_active', False)
+                or getattr(self, '_lan_turn_active', False)
+                or (_last_turn_restricted and not turn_alive)):
             # 受限 turn 派出去的活，不该由我们代为出声
             _narration_gate('last turn was tool-restricted', stop=True)
             return
@@ -2354,6 +2370,12 @@ class Event:
             return
         report = _trim_narration(report)
 
+        # A LAN turn may have started while the narration request was in flight.
+        # No automatic physical output may bypass that turn's tool permissions.
+        if (getattr(self, '_lan_turn_active', False)
+                or (_last_turn_restricted and not _turn_running())):
+            _narration_gate('LAN or restricted turn', stop=True)
+            return
         results = await hooks.fire('on_notify', {'text': report}, barrier_aware=True)
         if not _notify_fire_spoke(results):
             # 竞态：gate 判定时嘴还空着，真要说的时候被占了。LLM 的钱已经花了，退避。
@@ -2414,7 +2436,7 @@ class Event:
         if not chat_only_turn:
             _on_task_started()
         global _last_turn_restricted
-        _last_turn_restricted = tool_restricted
+        _last_turn_restricted = tool_restricted or bool(trigger_event.get('_lan_peer_ids'))
 
         # ── 主动播报的 turn 内状态 ──────────────────────────────────────────
         # 计时、上次汇报内容、定时器全是模块级的 —— 活会跨过 turn 边界继续跑，沉默也就
@@ -2472,7 +2494,7 @@ class Event:
 
         # Fire on_thinking hook (non-blocking LED feedback etc.)
         import hooks
-        if not (chat_only_turn or bot_restricted):
+        if not (chat_only_turn or bot_restricted or trigger_event.get('_lan_peer_ids')):
             asyncio.create_task(hooks.fire('on_thinking'))
 
         # ── Auto-interrupt: 新用户 turn 开始时清除旧的 pending ACP ──
@@ -2897,7 +2919,8 @@ class Event:
                         else:
                             result = await mcp_client.call_tool(name, args)
                             # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
-                            if not _bar_needed and mcp_client.get_pending_actions():
+                            if (not _bar_needed and mcp_client.get_pending_actions()
+                                    and not trigger_event.get('_lan_peer_ids')):
                                 import hooks as _hooks
                                 parts = name.split('__')
                                 _mcp_id = parts[1] if len(parts) > 1 else ''
