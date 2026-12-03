@@ -2480,7 +2480,11 @@ class Event:
         # 刚刚由自己排上的音频。见 _trigger_is_self_originated。
         # has_blocking_pendings 而不是 get_pending_actions：只有音乐在播时，没有任何
         # 东西需要打断，不该在每个用户 turn 上跑一遍清扫。
+        # A signed LAN message is authenticated, not permission to interrupt
+        # every physical resource. LAN peers must request an explicit tool call,
+        # which goes through the current role/filter checks at dispatch.
         if (mcp_client.has_blocking_pendings() and not (chat_only_turn or bot_restricted)
+                and not trigger_event.get('_lan_peer_ids')
                 and not _trigger_is_self_originated(trigger_event)):
             # 一处调用，两条路都走。这里原本自己 fire 一次 hook，再在 else 分支调
             # _interrupt_active_outputs —— 那个函数里又 fire 一次，所以没有绑定时

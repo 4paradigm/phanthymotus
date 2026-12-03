@@ -224,6 +224,9 @@ These permissions also apply when a signed LAN channel message asks the local
 agent to act. LAN trust comes from the paired peer record, not Feishu's
 `trusted_bots` list. Viewer peers remain read-only; operator peers can use bound
 tools within their `tool_filter`; blocked or unpaired peers are rejected.
+Receiving a LAN message does not automatically interrupt ongoing navigation,
+speech, or other actions. A peer must request an explicit control tool, subject
+to the same role, tool filter, and dispatch-time checks as other tool calls.
 The role and filter are checked again before tool dispatch, including after
 waiting for pending actions. LAN channel replies are text-only and must target
 the current verified message's channel and peer; they cannot forward to another

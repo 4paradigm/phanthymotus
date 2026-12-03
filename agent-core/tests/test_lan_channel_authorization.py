@@ -183,6 +183,40 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         exec(compile(module, llm_module.__file__, 'exec'), namespace)
         return namespace['_dispatch']
 
+    async def test_lan_arrival_never_auto_interrupts_pending_actions(self):
+        # Execute the production auto-interrupt block with pending navigation
+        # and speech, without running an LLM or touching hardware.
+        tree = ast.parse(pathlib.Path(llm_module.__file__).read_text())
+        turn = next(n for n in ast.walk(tree)
+                    if isinstance(n, ast.AsyncFunctionDef) and n.name == '_one_turn')
+        block = copy.deepcopy(next(n for n in turn.body if isinstance(n, ast.If)
+                                   and 'has_blocking_pendings' in ast.unparse(n.test)))
+        wrapper = ast.parse('async def auto_interrupt():\n    pass').body[0]
+        wrapper.body = [block]
+        module = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
+        cases = [(True, role, tool_filter) for role, tool_filter in (
+            ('viewer', '*'), ('operator', 'camera'), ('operator', '*'), ('blocked', '*'))]
+        cases.append((False, 'operator', '*'))
+        for lan, role, tool_filter in cases:
+            with self.subTest(lan=lan, role=role, tool_filter=tool_filter):
+                interrupt = mock.AsyncMock()
+                peer = {'role': role, 'tool_filter': tool_filter}
+                namespace = dict(vars(llm_module))
+                namespace.update(
+                    self=SimpleNamespace(_interrupt_active_outputs=interrupt),
+                    trigger_event={'_lan_peer_ids': ['peer1']} if lan else {},
+                    chat_only_turn=False, bot_restricted=False,
+                    viewer_restricted=role == 'viewer',
+                )
+                with mock.patch.object(mcp_client, 'has_blocking_pendings', return_value=True), \
+                     mock.patch('peer.store.get', return_value=peer):
+                    exec(compile(module, llm_module.__file__, 'exec'), namespace)
+                    await namespace['auto_interrupt']()
+                if lan:
+                    interrupt.assert_not_awaited()
+                else:
+                    interrupt.assert_awaited_once()
+
     async def test_dispatch_rechecks_after_barrier_for_mcp_and_system_tools(self):
         registry = {'device': {'category': 'driver', 'tool_meta': {
             'mcp__device__navigate': {'type': 'actuator'}}}}
