@@ -701,8 +701,8 @@ class ChannelManager:
 
     # ── Inbound ──────────────────────────────────────────────────────────────
 
-    async def _on_inbound_message(self, msg: InboundMessage):
-        """Handle incoming platform message."""
+    async def _on_inbound_message(self, msg: InboundMessage) -> bool | None:
+        """Return True after admitting and publishing a platform message."""
         # Sync active channels from canvas
         self.sync_from_canvas()
 
@@ -821,6 +821,7 @@ class ChannelManager:
                 'files': files,
             }
         })
+        return True
 
     # ── Outbound (Reply Routing) ─────────────────────────────────────────────
 

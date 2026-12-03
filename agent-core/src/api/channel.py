@@ -245,7 +245,7 @@ async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
     setup = _wecom_setup()
     try:
-        session = setup.start(req.channel_id)
+        session = await setup.start(req.channel_id)
     except ValueError as exc:
         raise fastapi.HTTPException(400, str(exc)) from exc
     if session is None:

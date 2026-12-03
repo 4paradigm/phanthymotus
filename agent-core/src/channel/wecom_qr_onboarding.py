@@ -124,11 +124,12 @@ async def _run(session):
         session.qr = ''
 
 
-def start(channel_id):
+async def start(channel_id):
     channel_id = channel_id.strip()
     if not channel_id:
         raise ValueError('请先填写渠道 ID。')
-    if any(channel['id'] == channel_id for channel in _get_channel_configs()):
+    configs = await asyncio.to_thread(_get_channel_configs)
+    if any(channel['id'] == channel_id for channel in configs):
         raise ValueError('该渠道 ID 已存在，请使用其他 ID。')
     now = time.monotonic()
     for key, session in list(_SESSIONS.items()):

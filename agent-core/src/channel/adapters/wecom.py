@@ -194,6 +194,8 @@ class WecomAdapter(ChannelAdapter):
         # Transport metadata only: ACL, conversation recap and reply routing remain
         # in ChannelManager, as they do for Feishu.
         self._msgid_to_req: OrderedDict[str, _ReplyContext] = OrderedDict()
+        # Available during the callback for immediate replies (e.g. pending approval).
+        self._inbound_reply_contexts: dict[str, _ReplyContext] = {}
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
@@ -322,6 +324,7 @@ class WecomAdapter(ChannelAdapter):
                 await self._session.close()
                 self._session = None
             self._msgid_to_req.clear()
+            self._inbound_reply_contexts.clear()
         print(f'[wecom] adapter stopped: {self.channel_id}')
 
     # ── 入站 ────────────────────────────────────────────────────────────────
@@ -508,6 +511,8 @@ class WecomAdapter(ChannelAdapter):
 
         text = parsed['text']
         if parsed['chat_type'] == 'group':
+            # WeCom filters ordinary group callbacks to @bot interactions.
+            # Its SDK has no separate mention flag; see setup guide section 6.2.
             # 只剥已知的机器人名称，保留其他成员的 @ 和未知前缀。
             bot_name = str(self.config.get('bot_name', '') or '').strip()
             prefix = '@' + bot_name
@@ -531,18 +536,24 @@ class WecomAdapter(ChannelAdapter):
             expect_reply=None,
         )
 
-        self._msgid_to_req[msg_id] = _ReplyContext(req_id, time.time())
-        while len(self._msgid_to_req) > REQ_ID_MAX:
-            self._msgid_to_req.popitem(last=False)
-        if parsed['images']:
-            await self._prepare_images(msg, parsed['images'])
-        await self._on_message(msg)
+        context = _ReplyContext(req_id, time.time())
+        self._inbound_reply_contexts[msg_id] = context
+        try:
+            if parsed['images']:
+                await self._prepare_images(msg, parsed['images'])
+            if (await self._on_message(msg)) is True:
+                self._msgid_to_req[msg_id] = context
+                while len(self._msgid_to_req) > REQ_ID_MAX:
+                    self._msgid_to_req.popitem(last=False)
+        finally:
+            self._inbound_reply_contexts.pop(msg_id, None)
 
     # ── 出站 ────────────────────────────────────────────────────────────────
 
     def _lookup_reply_context(self, source_id: str) -> _ReplyContext:
         source_id = str(source_id or '')
-        entry = self._msgid_to_req.get(source_id) if source_id else None
+        entry = (self._inbound_reply_contexts.get(source_id)
+                 or self._msgid_to_req.get(source_id))
         if entry:
             if time.time() - entry.received_at > REPLY_WINDOW:
                 raise WecomError(

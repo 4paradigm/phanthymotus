@@ -79,8 +79,8 @@ class OutboundMessage:
     reply_to_message_id: str = ''
 
 
-# 收到消息时的回调签名
-OnMessageCallback = Callable[[InboundMessage], Awaitable[None]]
+# True means accepted; False/None means rejected or an unreported legacy result.
+OnMessageCallback = Callable[[InboundMessage], Awaitable[bool | None]]
 
 
 class PartialSendError(RuntimeError):
