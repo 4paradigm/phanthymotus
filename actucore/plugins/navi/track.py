@@ -358,7 +358,7 @@ class Tracker:
 
     def step(self, *, detections, depth, target: str, config, ego, dt: float,
              ego_measured: bool = True, reacquire_yaw=None, reacquire_hue="",
-             allow_delayed_bearing: bool = True):
+             allow_delayed_bearing: bool = True, allow_soft_reacquire: bool = True):
         """Predict, associate, update. Returns the track if it may drive, else None.
 
         `ego` is our own twist as (vx, vy, wz) in the body frame. `ego_measured`
@@ -416,8 +416,10 @@ class Tracker:
         recognised = False
         soft_fallback = False
         if reacquire_yaw is not None and (self.track is None or not self.track.observed):
-            if self.track is None or self.track.state == TENTATIVE:
+            if allow_soft_reacquire and (self.track is None or self.track.state == TENTATIVE):
                 self._lost_for_s += dt
+            elif not allow_soft_reacquire:
+                self._lost_for_s = 0.
             single_visible = len(candidates) == 1
             qualified = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
             candidates = list(qualified)
@@ -527,7 +529,8 @@ class Tracker:
                                           if single_visible else [])
             if len(candidates) > 1:
                 candidates = []
-            if (not candidates and qualified and not config.strict_person_identity
+            if (not candidates and qualified and allow_soft_reacquire
+                    and not config.strict_person_identity
                     and self._lost_for_s >= config.reacquire_grace_s
                     and (self.track is None or self.track.state == TENTATIVE)):
                 # Soft-preference takeover after grace period: prefer closer,

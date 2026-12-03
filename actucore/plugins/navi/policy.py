@@ -1438,6 +1438,13 @@ def _decide(detections, depth, odom, config: Config, state: State,
             target_depth = {"map": depth["paired_map"], "body_from_optical": depth.get("body_from_optical")}
         elif depth.get("body_from_optical") is None and (depth.get("body_mount_required") or avoid.body_projection):
             target_depth = None
+    allow_soft_reacquire = (
+        not config.strict_person_identity
+        and (not config.reactive_experiment
+             or (avoid.edge is None and avoid.opening is None
+                 and (avoid.target_heading is None
+                      or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz))))
+    )
     track = state.tracker.step(detections=detections, depth=target_depth,
                                target=state.target, config=config,
                                ego=ego, ego_measured=ego_measured, dt=dt,
@@ -1445,7 +1452,8 @@ def _decide(detections, depth, odom, config: Config, state: State,
                                reacquire_hue=avoid.target_hue,
                                # A bearing alone must not interrupt a committed bypass or doorway.
                                allow_delayed_bearing=(avoid.target_heading is None and avoid.edge is None
-                                                      and avoid.opening is None))
+                                                      and avoid.opening is None),
+                               allow_soft_reacquire=allow_soft_reacquire)
 
     if config.reactive_experiment:
         point = state.tracker.last_measured_point
