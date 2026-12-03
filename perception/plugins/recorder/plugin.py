@@ -205,37 +205,45 @@ class RecorderPlugin:
 
         with self._node_lock:
             with self._lock:
-                if self._node is not None and self._topics == topics and self._camera_info == camera_info:
-                    return self._info()
-                if self._episode is not None or self._opening or self._saving_episode is not None:
+                already_running = (
+                    self._node is not None
+                    and self._topics == topics
+                    and self._camera_info == camera_info
+                )
+                if not already_running and (
+                    self._episode is not None
+                    or self._opening
+                    or self._saving_episode is not None
+                ):
                     raise ValueError("当前正在录制或保存，请先完成后再修改输入话题")
 
-            node = open_recorder_node(topics, self._on_message, self._on_status)
-            initial_statuses = node.statuses() if hasattr(node, "statuses") else {}
-            with self._lock:
-                prev = (self._node, self._topics, self._camera_info, self._live, self._statuses)
-                self._gen += 1
-                self._node = node
-                self._topics = topics
-                self._camera_info = camera_info
-                self._live = {t: {"received": 0, "last_recv_ns": None} for t in topics}
-                self._statuses = {
-                    t: dict(initial_statuses.get(t, {"subscription_status": "waiting", "ros_type": None}))
-                    for t in topics
-                }
-            try:
-                self._executor.add_node(node)
-            except BaseException:
+            if not already_running:
+                node = open_recorder_node(topics, self._on_message, self._on_status)
+                initial_statuses = node.statuses() if hasattr(node, "statuses") else {}
                 with self._lock:
-                    self._node, self._topics, self._camera_info, self._live, self._statuses = prev
-                node.close()
-                node.destroy_node()
-                raise
+                    prev = (self._node, self._topics, self._camera_info, self._live, self._statuses)
+                    self._gen += 1
+                    self._node = node
+                    self._topics = topics
+                    self._camera_info = camera_info
+                    self._live = {t: {"received": 0, "last_recv_ns": None} for t in topics}
+                    self._statuses = {
+                        t: dict(initial_statuses.get(t, {"subscription_status": "waiting", "ros_type": None}))
+                        for t in topics
+                    }
+                try:
+                    self._executor.add_node(node)
+                except BaseException:
+                    with self._lock:
+                        self._node, self._topics, self._camera_info, self._live, self._statuses = prev
+                    node.close()
+                    node.destroy_node()
+                    raise
 
-            old_node = prev[0]
-            if old_node is not None:
-                old_node.close()
-                dispose_node(self._executor, old_node, label=PREFIX)
+                old_node = prev[0]
+                if old_node is not None:
+                    old_node.close()
+                    dispose_node(self._executor, old_node, label=PREFIX)
         return self._info()
 
     def _record(self, task: str) -> dict:

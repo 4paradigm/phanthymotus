@@ -567,6 +567,55 @@ def test_stop_completes_promptly_and_cancels_in_flight_save(fake_bag, tmp_path, 
     assert list(tmp_path.glob(".staging-*")) == []
 
 
+def test_idempotent_start_returns_info_and_reuses_node(fake_bag, tmp_path, monkeypatch):
+    nodes = []
+
+    def _open_node(topics, on_msg, on_st):
+        initial = {
+            "/cam/head": {"subscription_status": "subscribed", "ros_type": "sensor_msgs/msg/CompressedImage"},
+            "/joints": {"subscription_status": "subscribed", "ros_type": "sensor_msgs/msg/JointState"},
+        }
+        node = _FakeRecorderNode(topics, on_msg, on_st, initial={t: initial[t] for t in topics})
+        nodes.append(node)
+        return node
+
+    monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
+    ex = _FakeExecutor()
+    plugin = RecorderPlugin({"data_dir": str(tmp_path)}, ex)
+
+    args = {
+        "action": "start",
+        "input_topics": ["/cam/head", "/joints"],
+        "camera_info": {
+            "/cam/head": {
+                "schema": "motus.camera/1",
+                "role": "overhead",
+                "transport": "ros/compressed",
+                "format": "image/jpeg",
+            }
+        },
+    }
+    first = plugin.dispatch("recorder", args)
+    assert first["state"] == "running"
+    assert len(nodes) == 1
+
+    # Calling start again with the exact same topology must not deadlock and must reuse the node.
+    second_outcome = {}
+
+    def _second_start():
+        second_outcome["result"] = plugin.dispatch("recorder", args)
+
+    t = threading.Thread(target=_second_start, daemon=True)
+    t.start()
+    t.join(timeout=5)
+    assert not t.is_alive(), "idempotent start deadlocked"
+    assert second_outcome["result"]["state"] == "running"
+    assert len(nodes) == 1
+    assert not nodes[0].closed
+    assert ex.nodes == [nodes[0]]
+    assert [row["topic"] for row in second_outcome["result"]["topic_in"]] == ["/cam/head", "/joints"]
+
+
 # ── Real ROS 2 rosbag2 sqlite3 round-trip (runs on ROS hosts with --noconftest) ──
 
 
