@@ -263,7 +263,10 @@ def test_ros_sub_discovers_late_publisher_conflicts_and_qos(monkeypatch):
     fake_rclpy_qos.HistoryPolicy = _Policy
     fake_rosidl = types.ModuleType("rosidl_runtime_py.utilities")
 
+    get_message_calls: list[str] = []
+
     def _get_message(ros_type: str):
+        get_message_calls.append(ros_type)
         if ros_type.startswith("custom_msgs/"):
             raise ModuleNotFoundError("no custom_msgs")
         return f"MSG<{ros_type}>"
@@ -288,17 +291,84 @@ def test_ros_sub_discovers_late_publisher_conflicts_and_qos(monkeypatch):
     assert statuses["/late"]["subscription_status"] == "waiting"
     assert statuses["/conflict"]["subscription_status"] == "type_conflict"
     assert statuses["/missing_pkg"]["subscription_status"] == "unsupported_type"
+    # /late is still waiting, so the timer remains active; terminal topics must not be retried.
+    assert node.timers[0].canceled is False
+    assert get_message_calls.count("custom_msgs/msg/Unknown") == 1
+
+    # Retrying while /late is still absent does not re-probe terminal topics.
+    node.timers[0].cb()
+    assert node.timers[0].canceled is False
+    assert get_message_calls.count("custom_msgs/msg/Unknown") == 1
 
     # Trigger raw callback on /cam
     node.created_subs["/cam"][1](bytearray(b"jpeg-bytes"))
     assert received[0][0] == "/cam" and received[0][1] == b"jpeg-bytes"
 
-    # Late publisher appears and timer discovers it with RELIABLE + TRANSIENT_LOCAL
+    # Late publisher appears and timer discovers it with RELIABLE + TRANSIENT_LOCAL,
+    # then cancels because all remaining topics are subscribed or terminal.
     graph["/late"] = ["std_msgs/msg/String"]
     node.timers[0].cb()
     assert statuses["/late"]["subscription_status"] == "subscribed"
     assert node.created_subs["/late"][2].reliability == _Policy.RELIABLE
     assert node.created_subs["/late"][2].durability == _Policy.TRANSIENT_LOCAL
+    assert node.timers[0].canceled is True
+    assert get_message_calls.count("custom_msgs/msg/Unknown") == 1
+
+
+def test_ros_sub_cancels_timer_immediately_when_only_terminal_topics(monkeypatch):
+    class _Timer:
+        def __init__(self, cb):
+            self.cb = cb
+            self.canceled = False
+
+        def cancel(self):
+            self.canceled = True
+
+    class _BaseNode:
+        def __init__(self, name):
+            self.name = name
+            self.timers = []
+
+        def create_timer(self, period, cb):
+            t = _Timer(cb)
+            self.timers.append(t)
+            return t
+
+        def get_topic_names_and_types(self):
+            return [
+                ("/conflict", ["std_msgs/msg/String", "std_msgs/msg/Int32"]),
+                ("/missing_pkg", ["custom_msgs/msg/Unknown"]),
+            ]
+
+    get_message_calls: list[str] = []
+
+    def _get_message(ros_type: str):
+        get_message_calls.append(ros_type)
+        raise ModuleNotFoundError("no custom_msgs")
+
+    fake_rclpy_node = types.ModuleType("rclpy.node")
+    fake_rclpy_node.Node = _BaseNode
+    fake_rosidl = types.ModuleType("rosidl_runtime_py.utilities")
+    fake_rosidl.get_message = _get_message
+
+    monkeypatch.setitem(sys.modules, "rclpy.node", fake_rclpy_node)
+    monkeypatch.setitem(sys.modules, "rosidl_runtime_py.utilities", fake_rosidl)
+
+    statuses = {}
+    node = ros_sub.open_recorder_node(
+        ["/conflict", "/missing_pkg"],
+        lambda *_args: None,
+        lambda _n, t, st: statuses.__setitem__(t, st),
+    )
+
+    assert statuses["/conflict"]["subscription_status"] == "type_conflict"
+    assert statuses["/missing_pkg"]["subscription_status"] == "unsupported_type"
+    assert node.timers[0].canceled is True
+    assert get_message_calls == ["custom_msgs/msg/Unknown"]
+
+    # Even if triggered manually afterwards, terminal topics are never probed again.
+    node.timers[0].cb()
+    assert get_message_calls == ["custom_msgs/msg/Unknown"]
 
 
 # ── Plugin lifecycle tests ────────────────────────────────────────────────────

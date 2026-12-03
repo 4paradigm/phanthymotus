@@ -59,10 +59,11 @@ def open_recorder_node(topics: list[str], on_message, on_status):
     class _RecorderNode(Node):
         def __init__(self):
             super().__init__(f"perception_recorder_{next(_NODE_SEQ)}")
-            self._topics = list(topics)
+            self._topics = list(dict.fromkeys(topics))
             self._on_message = on_message
             self._on_status = on_status
             self._subs = {}
+            self._terminal: set[str] = set()
             self._reported: dict[str, dict] = {}
             self._timer = self.create_timer(_DISCOVERY_PERIOD_S, self._discover)
             self._discover()
@@ -73,7 +74,9 @@ def open_recorder_node(topics: list[str], on_message, on_status):
                 self._on_status(self, topic, status)
 
         def _discover(self) -> None:
-            pending = [t for t in self._topics if t not in self._subs]
+            pending = [
+                t for t in self._topics if t not in self._subs and t not in self._terminal
+            ]
             if not pending:
                 self._timer.cancel()
                 return
@@ -85,6 +88,7 @@ def open_recorder_node(topics: list[str], on_message, on_status):
                     self._emit_status(topic, {"subscription_status": "waiting", "ros_type": None})
                     continue
                 if len(types) > 1:
+                    self._terminal.add(topic)
                     self._emit_status(
                         topic,
                         {
@@ -99,6 +103,7 @@ def open_recorder_node(topics: list[str], on_message, on_status):
                 try:
                     msg_cls = get_message(ros_type)
                 except Exception as exc:
+                    self._terminal.add(topic)
                     self._emit_status(
                         topic,
                         {
@@ -128,7 +133,7 @@ def open_recorder_node(topics: list[str], on_message, on_status):
                 )
                 log.info("[recorder] subscribed %s (%s)", topic, ros_type)
 
-            if len(self._subs) == len(self._topics):
+            if all(t in self._subs or t in self._terminal for t in self._topics):
                 self._timer.cancel()
 
         def statuses(self) -> dict[str, dict]:
