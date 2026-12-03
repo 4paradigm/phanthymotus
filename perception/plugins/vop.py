@@ -474,16 +474,18 @@ class _VOPNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        stamp = msg.header.stamp
+        frame = (msg.data, stamp.sec + stamp.nanosec / 1_000_000_000)
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(frame)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(frame)
             except queue.Full:
                 pass
 
@@ -493,7 +495,7 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, timestamp = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
@@ -508,7 +510,7 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started)
+                self._publish_objects(objects, started, timestamp=timestamp)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -559,7 +561,8 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None,
+                         *, timestamp: Optional[float] = None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -567,7 +570,7 @@ class _VOPNode(Node):
         # rather than becoming face's `ts` — renaming it would break every
         # existing reader of {topic}/objects for no gain.
         payload = {
-            "timestamp": time.time(),
+            "timestamp": time.time() if timestamp is None else timestamp,
             "count": len(objects),
             "objects": objects,
         }
