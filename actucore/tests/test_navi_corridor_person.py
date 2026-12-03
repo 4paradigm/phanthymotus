@@ -17,7 +17,8 @@ def person(hue, position=0.):
 
 @pytest.mark.parametrize("early_crossing", [False, True])
 def test_reacquire_hue_established_before_the_first_depth_arrives(early_crossing):
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5))
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           strict_person_identity=True)
     state = policy.State(target="person")
     tick = 0
 
@@ -54,6 +55,7 @@ def test_reacquire_hue_established_before_the_first_depth_arrives(early_crossing
 @pytest.mark.parametrize("continuous", [False, True])
 def test_search_centers_small_offsets_only_for_a_continuously_visible_person(side, continuous):
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           strict_person_identity=True,
                            half_width_m=.20, reactive_rear_m=.46, half_fov_rad=.79, floor_wz=.30)
     state = policy.State(target="person", last_seen_side=1.)
 
@@ -87,7 +89,8 @@ def test_search_centers_small_offsets_only_for_a_continuously_visible_person(sid
 
 @pytest.mark.parametrize("interruption", [None, "two people", "named target crossing", "unfamiliar hue", "wrong size", "repeated capture", "reused depth"])
 def test_walking_person_can_leave_the_old_range_if_the_same_box_stayed_in_view(interruption):
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5))
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           strict_person_identity=True)
     state = policy.State(target="person#lime" if interruption == "named target crossing" else "person")
     now = 0.
 
@@ -128,7 +131,7 @@ def test_walking_person_can_leave_the_old_range_if_the_same_box_stayed_in_view(i
 @pytest.mark.parametrize("other_offset", [.72, .04])
 @pytest.mark.parametrize("fresh_ranges", [True, False])
 def test_visible_original_walks_past_another_person(other_offset, fresh_ranges):
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5))
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5), strict_person_identity=True)
     state = policy.State(target="person")
     stamp = 0
 

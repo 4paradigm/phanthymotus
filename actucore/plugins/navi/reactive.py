@@ -458,8 +458,15 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     span = max(width, nose + reach)
     lateral_weight = np.clip((width + body_length - abs(steer_r)) / body_length, 0., 1.)
     pressure = (lateral_weight * (span / np.maximum(steer_f, span))) ** 2
-    difference = (float(np.max(pressure[steer_r >= 0.], initial=0.))
-                  - float(np.max(pressure[steer_r < 0.], initial=0.)))
+
+    def _side_pressure(vals):
+        # Ignore a single noisy depth column glint when multiple columns exist,
+        # while preserving single-point synthetic obstacles and real posts/walls.
+        if len(vals) >= 3:
+            return float(np.partition(vals, -2)[-2])
+        return float(np.max(vals, initial=0.))
+
+    difference = _side_pressure(pressure[steer_r >= 0.]) - _side_pressure(pressure[steer_r < 0.])
     if abs(difference) < .06:
         difference = 0.
     heading = target_yaw + .55 * difference
@@ -607,7 +614,12 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         sample_along, sample_across = c * f - s * r, -s * f - c * r
         flank = ((abs(sample_across - across) <= .08) & (sample_along >= along - .10)
                  & (sample_along <= along + max(body_length, state.obstacle_depth) + .20))
-        state.obstacle_depth = max(state.obstacle_depth, float(np.max(sample_along[flank] - along, initial=0.)))
+        flank_len = np.sort(sample_along[flank] - along)
+        flank_len = flank_len[flank_len >= state.obstacle_depth - .10]
+        if len(flank_len) and flank_len[0] <= state.obstacle_depth + .15:
+            breaks = np.flatnonzero(np.diff(flank_len) > .15)
+            end_idx = breaks[0] if len(breaks) else -1
+            state.obstacle_depth = max(state.obstacle_depth, float(flank_len[end_idx]))
         if flank_view is not None:
             fx, rx = flank_returns(flank_view, rear).T
             length = c * fx - s * rx - along

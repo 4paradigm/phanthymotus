@@ -128,6 +128,11 @@ class Config:
     reactive_intrinsics: tuple | None = None
     reactive_vertical_intrinsics: tuple | None = None
     reactive_unregistered_depth: bool = False
+    # When False, after the track stays lost past reacquire_grace_s, relax hard
+    # single-person identity gates (stale position, hue, width) and confirm the
+    # highest-scoring person candidate via normal confirm_hits continuity.
+    strict_person_identity: bool = False
+    reacquire_grace_s: float = 1.5
     # Lateral offset that still allows full speed. **Not a gate** — past it the
     # speed is scaled down, reaching zero at align_full_stop. See
     # `_alignment_scale`.
@@ -1316,10 +1321,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             if not non_goal_in_corridor.any() or float(nf[non_goal_in_corridor].min()) > forward_stop:
                 return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
                                 distance_m=distance, bearing=bearing)
+    depth_age_ms = depth.get("age_ms")
+    effective_wz_max = config.wz_max
+    if depth_age_ms is not None and depth_age_ms > 450:
+        effective_wz_max = min(config.wz_max, max(config.floor_wz, 0.55))
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
         half_width=config.half_width_m, margin=.10 * config.half_width_m,
-        speed=min(config.vx_max, gain * room), yaw_limit=config.wz_max,
+        speed=min(config.vx_max, gain * room), yaw_limit=effective_wz_max,
         braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,

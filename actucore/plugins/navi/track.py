@@ -235,6 +235,9 @@ class Tracker:
         self._visible_yaw = 0.
         self._odom_pos_drift = 0.
         self._odom_yaw_drift = 0.
+        self._lost_for_s = 0.
+        self._soft_tentative = False
+        self._prev_people: tuple[float, list[np.ndarray]] | None = None
         # The payload stamp the lifecycle last counted. See `step`.
         self._last_stamp = None
         # Why the last tick did what it did — surfaced in info(), because a
@@ -411,9 +414,13 @@ class Tracker:
             self._occluded_since_obs = True
 
         recognised = False
+        soft_fallback = False
         if reacquire_yaw is not None and (self.track is None or not self.track.observed):
+            if self.track is None or self.track.state == TENTATIVE:
+                self._lost_for_s += dt
             single_visible = len(candidates) == 1
-            candidates = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
+            qualified = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
+            candidates = list(qualified)
             hues = {hue for hue, hits in self._confirmed_hues.items() if hits >= config.confirm_hits}
             if reacquire_hue not in ("", "neutral"):
                 hues.add(reacquire_hue)
@@ -511,13 +518,42 @@ class Tracker:
                           abs(math.remainder(math.atan2(c["body_point"][1], c["body_point"][0]) - reacquire_yaw,
                                              math.tau)) <= yaw_gate]
             # Alternative hues must have been measured repeatedly on the
-            # confirmed track. Leave two plausible people unresolved.
+            # confirmed track. Leave two plausible people unresolved, and only
+            # allow a neutral fallback when a single person is visible in frame.
             if hues:
                 matching = [c for c in candidates if c["hue"] in hues]
-                candidates = matching or [c for c in candidates
-                                          if c["hue"] in ("", "neutral") and self._neutral_width_compatible(c)]
+                candidates = matching or ([c for c in candidates
+                                           if c["hue"] in ("", "neutral") and self._neutral_width_compatible(c)]
+                                          if single_visible else [])
             if len(candidates) > 1:
                 candidates = []
+            if (not candidates and qualified and not config.strict_person_identity
+                    and self._lost_for_s >= config.reacquire_grace_s
+                    and (self.track is None or self.track.state == TENTATIVE)):
+                # Soft-preference takeover after grace period: prefer closer,
+                # centered, high-confidence people, with a soft bonus for a
+                # previously confirmed hue (never a hard veto).
+                def _soft_score(c):
+                    dist_score = 1.5 / max(0.5, float(c["range_m"]))
+                    yaw = abs(math.atan2(float(c["body_point"][1]), float(c["body_point"][0])))
+                    center_pen = 0.8 * yaw / max(1e-3, config.half_fov_rad)
+                    conf_score = 1.2 * float(c["confidence"])
+                    hue_bonus = 0.6 if c["hue"] in hues else 0.0
+                    motion_bonus = 0.0
+                    if (self._prev_people is not None
+                            and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
+                        prev_stamp, prev_pts = self._prev_people
+                        dt_p = image_stamp - prev_stamp
+                        if 0.05 <= dt_p <= 1.0 and prev_pts:
+                            d_min = min(float(np.linalg.norm(c["body_point"] - p)) for p in prev_pts)
+                            if 0.08 * dt_p <= d_min <= config.max_target_speed * dt_p + 0.35:
+                                motion_bonus = 0.7
+                    return dist_score - center_pen + conf_score + hue_bonus + motion_bonus
+                candidates = [max(qualified, key=_soft_score)]
+                soft_fallback = True
+            if (qualified and type(image_stamp) in (int, float) and math.isfinite(image_stamp)
+                    and (self._prev_people is None or image_stamp > self._prev_people[0])):
+                self._prev_people = (image_stamp, [c["body_point"].copy() for c in qualified])
         matched = candidates[0] if recognised and candidates else self._associate(candidates, config)
         self.bearing_only_on_reused_depth = False
         if (matched is None and allow_delayed_bearing and config.reactive_experiment and len(candidates) == 1
@@ -529,10 +565,20 @@ class Tracker:
         if matched is None:
             if reacquire_yaw is not None and self.track is not None and self.track.state == TENTATIVE:
                 self.track = None   # An ambiguous frame breaks confirmation of the saved target.
+                self._soft_tentative = False
             self._miss(dt, config, candidates)
         else:
             starting = self.track is None or self.track.state == TENTATIVE
             self._hit(matched, config, recognised=recognised)
+            if soft_fallback and not self.track.observed:
+                self._soft_tentative = True
+            if self.track.observed:
+                self._lost_for_s = 0.
+                if starting and self._soft_tentative:
+                    self._soft_tentative = False
+                    if matched["hue"] not in self._confirmed_hues:
+                        self._confirmed_hues.clear()
+                        self._scaled_widths.clear()
             hue = matched["hue"]
             if starting:
                 # RGB can establish a person's hue before the first depth arrives.
@@ -681,6 +727,9 @@ class Tracker:
         rotation = _rotation(-wz * dt)
         translation = np.array([vx * dt, vy * dt], dtype=float)
 
+        if self._prev_people is not None:
+            stamp_p, pts_p = self._prev_people
+            self._prev_people = (stamp_p, [rotation @ (p - translation) for p in pts_p])
         if self.last_measured_point is not None:
             self.last_measured_point = rotation @ (self.last_measured_point - translation)
             if track is None or not track.observed:

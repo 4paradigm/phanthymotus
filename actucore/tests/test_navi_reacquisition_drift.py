@@ -18,7 +18,7 @@ def person(hue, position, *, confidence=.92, bbox_norm=None):
 
 def test_lone_original_person_is_reacquired_after_detour_odometry_drift():
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           half_fov_rad=.79)
+                           strict_person_identity=True, half_fov_rad=.79)
     state = policy.State(target="person")
     tick = 0
 
@@ -56,7 +56,7 @@ def test_lone_original_person_is_reacquired_after_detour_odometry_drift():
 
 def test_narrow_neutral_decoy_cannot_hijack_confirmed_coloured_person():
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           half_fov_rad=.79)
+                           strict_person_identity=True, half_fov_rad=.79)
     state = policy.State(target="person")
     tick = 0
 

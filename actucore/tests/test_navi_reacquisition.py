@@ -15,7 +15,7 @@ def person(hue, position):
 
 
 def test_original_person_can_return_in_another_previously_observed_hue():
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.576)
+    config = policy.Config(reactive_experiment=True, half_fov_rad=.576, strict_person_identity=True)
     state = policy.State(target="person")
     depth = {"map": np.full((60, 80), 2.35)}
     green = person("green", -.55)
