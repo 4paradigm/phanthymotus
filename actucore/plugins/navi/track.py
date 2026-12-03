@@ -483,6 +483,28 @@ class Tracker:
                     yaw_drift = min(.85 * config.half_fov_rad,
                                     self._odom_yaw_drift + math.atan2(self._odom_pos_drift, max(distance, .5)))
                     yaw_gate += yaw_drift
+                # When search_bearing has already centered the robot on a unique
+                # hue-matched person after a long occlusion (e.g. alongside a
+                # neutral humanoid robot), do not reject them solely because the
+                # old last_measured_point is stale.
+                if (hues and (self.track is None or self.track.state == TENTATIVE)
+                        and self.search_hint is not None
+                        and source_ms is not None and self._last_range_source is not None
+                        and source_ms > self._last_range_source
+                        and self._last_obs_stamp is not None
+                        and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
+                    elapsed = image_stamp - self._last_obs_stamp
+                    hue_matches = [c for c in candidates if c["hue"] in hues]
+                    if elapsed >= 6. and len(hue_matches) == 1:
+                        only = hue_matches[0]
+                        centered_lim = max(config.bearing_std_rad, config.arrive_align_tol * config.half_fov_rad)
+                        only_yaw = math.atan2(only["body_point"][1], only["body_point"][0])
+                        if (abs(only_yaw) <= centered_lim
+                                and self._width_matches_range(only["box_width"], only["range_m"], sigma)):
+                            walk = config.max_target_speed * min(elapsed, 25.)
+                            reach = max(reach, sigma + walk)
+                            reacquire_yaw = only_yaw
+                            candidates = [only]
                 candidates = [c for c in candidates
                               if np.linalg.norm(c["body_point"] - self.last_measured_point) <= reach]
             candidates = [c for c in candidates if

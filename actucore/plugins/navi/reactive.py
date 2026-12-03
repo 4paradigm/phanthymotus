@@ -745,5 +745,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             state.standstill_wz = 0. if error else None
             return 0., 0.
         state.standstill_wz = math.copysign(min(yaw_limit, max(floor, yaw_gain * abs(error))), error)
+        # Brake forward momentum before starting an in-place post-detour pivot.
+        if measured[0] > .12:
+            return 0., 0.
         return 0., state.standstill_wz if state.turn_clear else 0.
     return proposed(heading, room)
