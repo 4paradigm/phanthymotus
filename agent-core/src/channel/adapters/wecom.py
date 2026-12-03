@@ -1,33 +1,12 @@
 """
-channel/adapters/wecom.py — WeCom (企业微信) 智能机器人长连接适配器。
+channel/adapters/wecom.py — 企业微信智能机器人 API 模式长连接适配器。
 
-与第一代 webhook/relay 方案不同，这里走企业微信官方「智能机器人 · API 模式 ·
-使用长连接」：本机作为 WebSocket 客户端主动连 `wss://openws.work.weixin.qq.com`，
-只需出网，不需要公网 IP 或回调域名。图片素材需按消息中的密钥解密。
+使用官方 Python SDK 收发消息，负责归一化、去重和图片下载解密。
+ACL 与会话路由由 ChannelManager 管理，普通断线由 watchdog 重连。
 
-与 feishu.py 一样，由官方 SDK 接收长连接消息，适配器负责归一化消息、
-去重、附件落盘及 ChannelAdapter 生命周期。企微回复走 SDK 的 reply_stream，
-每次直接发送完成的回复，不提前创建“正在处理”流。
-图片 HTTP 下载保留 aiohttp 的代理、超时与大小限制，解密调用 SDK 的 decrypt_file。
-Requires: wecom-aibot-python-sdk >= 1.0.2
-
-Config: {bot_id, secret, bot_name?}
-  - bot_id / secret 是长连接专用凭据，与 URL 回调模式的 Token/EncodingAESKey 不同
-  - bot_name 可选，用于剥掉群聊正文里的「@机器人名」
-
-平台能力通过类属性声明，框架据此自动适配（不需要写 if platform == 'wecom'）：
-  - SUPPORTED_FILE_KINDS = (KIND_IMAGE,) → 支持图片，其它附件由 manager 过滤
-  - SUPPORTS_BOT_TO_BOT = False / USES_TRUSTED_BOTS = False
-                             → Bot@Bot / trusted_bots 配置由 api/channel.py 自动拒收
-
-SDK 原生使用 asyncio，无需复制飞书 SDK 专用线程和模块级事件循环补丁。
-认证成功后才报告 connected；普通断线交给 ChannelManager watchdog 重启，
-被其他进程接管后停止自动重连。旧版临时程序曾验证单聊和群聊文本回显；
-SDK 版独立适配器的单聊图文回复已验证；完整 Agent 链路和群聊图片仍待验证。
-详见 docs/wecom-channel-setup.md。
-
-统一帧形态： `{cmd, headers: {req_id}, body}`
-ACK 形态：   `{errcode, errmsg, headers: {req_id}}`
+配置：bot_id、secret（长连接凭据），可选 bot_name（清理群聊 @ 前缀）。
+依赖：wecom-aibot-python-sdk >= 1.0.2。
+接入说明与限制见 docs/wecom-channel-setup.md。
 """
 
 import asyncio
