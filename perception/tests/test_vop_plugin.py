@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import threading
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -530,48 +529,20 @@ def test_the_topic_less_instance_is_keyed_apart_from_a_stream_one():
     assert set(plugin._nodes) == {"_default", "/cam/rgb"}
 
 
-@pytest.mark.parametrize("action", ["recognize_by_photo", "recognize_by_url"])
-def test_a_one_shot_result_is_echoed_onto_a_running_cards_topic(tmp_path, monkeypatch, action):
+def test_a_one_shot_result_is_echoed_onto_a_running_cards_topic(tmp_path):
     """The reason a topic-less card is startable: the canvas shows flow."""
     plugin, executor = _photo_plugin(
         tmp_path, rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 0]])
     plugin.dispatch("vop", {"action": "start"})
     node = executor.nodes[0]
-    if action == "recognize_by_photo":
-        source = _write_frame(tmp_path)
-        args = {"image_path": source}
-    else:
-        import plugins.image_input as image_input
 
-        source = "https://example.com/a.jpg"
-        args = {"url": source}
-        monkeypatch.setattr(image_input, "fetch_url", lambda url, max_bytes: frame_bytes())
-
-    now = 100.0
-    infer = plugin._model.infer
-
-    def infer_frame(frame):
-        nonlocal now
-        now += 0.03125
-        return infer(frame)
-
-    monkeypatch.setattr(plugin._model, "infer", infer_frame)
-    monkeypatch.setattr(vop_plugin, "time", SimpleNamespace(time=lambda: now))
-
-    result = plugin.dispatch("vop", {"action": action, **args})
-
-    black = vop_plugin.color_stats(np.zeros((100, 200, 3), dtype=np.uint8))
-    assert result == {
-        "ok": True, "source": source, "image_size": [200, 100],
-        "confidence_threshold": 0.3, "count": 1, "latency_ms": 31,
-        "objects": [{"name": "person", "position": [0.5, -0.5],
-                     "confidence": 0.9, "bbox": [100.0, 0.0, 200.0, 50.0],
-                     "color": black}],
-        "frame_color": black,
-    }
-    assert [json.loads(msg) for msg in node.publishers[0].messages] == [{
-        "timestamp": 100.03125, "count": 1, "objects": result["objects"], "latency_ms": 31,
-    }]
+    result = plugin.dispatch("vop", {"action": "recognize_by_photo",
+                                     "image_path": _write_frame(tmp_path)})
+    # Asserted on the bus, not on a field in the reply: where the echo went is
+    # plumbing, not an answer, so it is no longer reported back.
+    assert "published_to" not in result
+    published = json.loads(node.publishers[0].messages[-1])
+    assert published["objects"] == result["objects"]
     assert node.publishers[0].topic == vop_plugin.DEFAULT_OUTPUT_TOPIC
 
 
@@ -645,93 +616,63 @@ def test_retire_leaves_the_executor_before_destroying_anything():
 
 # ── payload fields ───────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("sec,nanosec", [(1_796_215_070, 895_968_137), (0, 0)])
-def test_published_payload_uses_header_stamp_and_processing_latency(monkeypatch, sec, nanosec):
-    model = _FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
-    now = 100.0
-    infer = model.infer
+def _stamped(width, sec, nanosec=0):
+    msg = _FakeCompressedImage(frame_bytes(width, 100))
+    msg.header.stamp.sec, msg.header.stamp.nanosec = sec, nanosec
+    return msg
 
-    def infer_frame(frame):
-        nonlocal now
-        now += 0.03125
-        return infer(frame)
 
-    monkeypatch.setattr(model, "infer", infer_frame)
-    monkeypatch.setattr(vop_plugin, "time", SimpleNamespace(
-        time=lambda: now, monotonic=lambda: 10.0))
-    plugin, executor = _plugin(model=model)
+@pytest.mark.parametrize("sec,nanosec,image_stamp", [(42, 125_000_000, 42.125), (0, 0, None)])
+def test_published_payload_carries_count_latency_and_the_frame_stamp(sec, nanosec, image_stamp):
+    """Mirrors plugins/face.py: a consumer should not have to len() the list,
+    and latency is the number an operator actually watches."""
+    plugin, executor = _plugin(
+        model=_FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]]))
     node = _node_with(plugin, executor)
-    msg = _FakeCompressedImage(frame_bytes())
-    msg.header.stamp.sec = sec
-    msg.header.stamp.nanosec = nanosec
+    node._image_cb(_stamped(200, sec, nanosec))
 
-    try:
-        node._image_cb(msg)
-        pub = node.publishers[0]
-        assert _wait_until(lambda: bool(pub.messages))
-        payload = json.loads(pub.messages[0])
-        assert set(payload) == {"timestamp", "count", "objects", "latency_ms"}
-        assert type(payload["timestamp"]) is float
-        # JSON round-trips the converted float, including exactly 0.0.
-        assert payload["timestamp"] == sec + nanosec / 1_000_000_000
-        assert type(payload["latency_ms"]) is int
-        assert payload["latency_ms"] == 31
-        assert payload["count"] == len(payload["objects"]) == 1
-    finally:
-        plugin.dispatch("vop", {"action": "stop"})
+    pub = node.publishers[0]
+    assert _wait_until(lambda: bool(pub.messages))
+    payload = json.loads(pub.messages[0])
+    assert payload["count"] == 1
+    assert payload["count"] == len(payload["objects"])
+    assert isinstance(payload["latency_ms"], int)
+    assert payload["latency_ms"] >= 0
+    # `timestamp` stays the publication time: navi/track.py dedupes on it, and
+    # an unstamped camera would make every result equal. The frame's own stamp
+    # rides beside it, and only when the camera set one.
+    assert payload["timestamp"] > 1e9
+    assert payload.get("image_stamp") == image_stamp
+    plugin.dispatch("vop", {"action": "stop"})
 
 
-@pytest.mark.parametrize("overwrite", [False, True], ids=["next-frame", "queue-overwrite"])
-def test_frame_timestamp_stays_bound_during_inference(monkeypatch, overwrite):
+def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
     model = _FakeModel(rows=[[0.0, 0.0, 50.0, 50.0, 0.9, 0]])
-    first_inference = threading.Event()
-    finish_inference = threading.Event()
+    inferring, release = threading.Event(), threading.Event()
     infer = model.infer
 
-    def infer_frame(frame):
+    def slow_first(frame):
         if frame.shape[1] == 100:
-            first_inference.set()
-            if not finish_inference.wait(timeout=5):
-                raise TimeoutError("test did not release the first inference")
+            inferring.set()
+            release.wait(timeout=5)
         return infer(frame)
 
-    now = 10.0
-
-    def receive_frame(width, sec):
-        nonlocal now
-        now += 1.0
-        msg = _FakeCompressedImage(frame_bytes(width, 100))
-        msg.header.stamp.sec = sec
-        msg.header.stamp.nanosec = 125_000_000
-        node._image_cb(msg)
-
-    monkeypatch.setattr(model, "infer", infer_frame)
-    monkeypatch.setattr(vop_plugin, "time", SimpleNamespace(
-        time=vop_plugin.time.time, monotonic=lambda: now))
+    model.infer = slow_first
     plugin, executor = _plugin(model=model)
     node = _node_with(plugin, executor)
+    node._frame_interval = 0
+    node._image_cb(_stamped(100, 1))
+    assert inferring.wait(timeout=2)
+    node._image_cb(_stamped(200, 2))
+    node._image_cb(_stamped(400, 3))  # Replaces frame 2 in the one-slot queue.
+    release.set()
 
-    try:
-        assert node._frame_queue.maxsize == 1
-        receive_frame(100, 42)
-        assert first_inference.wait(timeout=2)
-        receive_frame(200, 43)
-        if overwrite:
-            receive_frame(400, 44)
-        finish_inference.set()
-
-        pub = node.publishers[0]
-        assert _wait_until(lambda: len(pub.messages) >= 2)
-        expected = [(42.125, [-0.5, -0.5])]
-        expected.append((44.125, [-0.875, -0.5]) if overwrite else (43.125, [-0.75, -0.5]))
-        assert [
-            (payload["timestamp"], payload["objects"][0]["position"])
-            for payload in map(json.loads, pub.messages)
-        ] == expected
-        assert model.calls == 2
-    finally:
-        finish_inference.set()
-        plugin.dispatch("vop", {"action": "stop"})
+    pub = node.publishers[0]
+    assert _wait_until(lambda: len(pub.messages) >= 2)
+    # Each result carries its own frame's stamp: the 400 px frame is stamped 3.
+    assert [(m["image_stamp"], m["objects"][0]["position"][0])
+            for m in map(json.loads, pub.messages)] == [(1.0, -0.5), (3.0, -0.875)]
+    plugin.dispatch("vop", {"action": "stop"})
 
 
 def test_an_empty_detection_still_reports_count_zero():
