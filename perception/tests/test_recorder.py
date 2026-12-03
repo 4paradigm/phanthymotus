@@ -1,0 +1,446 @@
+"""Unit tests for the v2 recorder card (storage, ROS discovery, plugin lifecycle).
+
+To also run the real ROS 2 rosbag2 (sqlite3) round-trip test on a ROS host:
+    python3 -m pytest --noconftest perception/tests/test_recorder.py
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import types
+import zipfile
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from plugins.recorder import RecorderPlugin, ros_sub, storage
+
+
+# ── Fake rosbag2 writer for ROS-free unit tests ───────────────────────────────
+
+
+class _FakeBagWriter:
+    def __init__(self, bag_dir: Path):
+        self.bag_dir = bag_dir
+        self.bag_dir.mkdir(parents=True, exist_ok=True)
+        self.topics: dict[str, tuple[str, str]] = {}
+        self.messages: list[tuple[str, bytes, int]] = []
+        self.closed = False
+
+    def create_topic(self, topic: str, ros_type: str, qos_yaml: str = "") -> None:
+        self.topics[topic] = (ros_type, qos_yaml)
+
+    def write(self, topic: str, raw: bytes, ts: int) -> None:
+        self.messages.append((topic, raw, ts))
+
+    def close(self) -> None:
+        self.closed = True
+        (self.bag_dir / "metadata.yaml").write_text(
+            f"storage_identifier: sqlite3\nmessage_count: {len(self.messages)}\n",
+            encoding="utf-8",
+        )
+        db_path = self.bag_dir / "bag_0.db3"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE topics (id INTEGER PRIMARY KEY, name TEXT, type TEXT)")
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, topic_id INTEGER, timestamp INTEGER, data BLOB)")
+        id_by_name = {}
+        for idx, (name, (ros_type, _)) in enumerate(self.topics.items(), start=1):
+            conn.execute("INSERT INTO topics VALUES (?, ?, ?)", (idx, name, ros_type))
+            id_by_name[name] = idx
+        for idx, (name, raw, ts) in enumerate(self.messages, start=1):
+            conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?)", (idx, id_by_name[name], ts, raw))
+        conn.commit()
+        conn.close()
+
+
+@pytest.fixture
+def fake_bag(monkeypatch):
+    writers: list[_FakeBagWriter] = []
+
+    def _open(bag_dir: Path):
+        w = _FakeBagWriter(bag_dir)
+        writers.append(w)
+        return w
+
+    def _reg(writer: _FakeBagWriter, topic: str, ros_type: str, qos_yaml: str = ""):
+        writer.create_topic(topic, ros_type, qos_yaml)
+
+    monkeypatch.setattr(storage, "_open_bag_writer", _open)
+    monkeypatch.setattr(storage, "_register_bag_topic", _reg)
+    return writers
+
+
+class _FakeExecutor:
+    def __init__(self):
+        self.nodes = []
+
+    def add_node(self, node):
+        self.nodes.append(node)
+
+    def remove_node(self, node):
+        if node in self.nodes:
+            self.nodes.remove(node)
+
+
+class _FakeRecorderNode:
+    def __init__(self, topics, on_message, on_status, initial=None):
+        self.topics = list(topics)
+        self.on_message = on_message
+        self.on_status = on_status
+        self.closed = False
+        self.destroyed = False
+        self._statuses = dict(initial or {})
+
+    def statuses(self):
+        return {t: dict(st) for t, st in self._statuses.items()}
+
+    def emit_status(self, topic: str, status: dict):
+        self._statuses[topic] = dict(status)
+        self.on_status(self, topic, status)
+
+    def emit_message(self, topic: str, raw: bytes, ts: int):
+        self.on_message(self, topic, raw, ts)
+
+    def close(self):
+        self.closed = True
+
+    def destroy_node(self):
+        self.destroyed = True
+
+
+# ── Storage tests ─────────────────────────────────────────────────────────────
+
+
+def test_episode_save_packages_zip_with_manifest_and_bag(fake_bag, tmp_path):
+    cam_info = {
+        "/cam/head": {
+            "schema": "motus.camera/1",
+            "topic": "/cam/head",
+            "id": "head_rgb",
+            "width": 640,
+            "height": 480,
+        }
+    }
+    ep = storage.Episode(
+        tmp_path,
+        "pick up the cube",
+        ["/cam/head", "/cam/wrist", "/joints", "/silent"],
+        camera_info=cam_info,
+    )
+    ep.bind_topic("/cam/head", "sensor_msgs/msg/CompressedImage")
+    ep.bind_topic("/cam/wrist", "sensor_msgs/msg/CompressedImage")
+    ep.bind_topic("/joints", "std_msgs/msg/String")
+
+    assert ep.write("/cam/head", b"\xff\xd8head1", 1000)
+    assert ep.write("/cam/wrist", b"\xff\xd8wrist1", 1010)
+    assert ep.write("/joints", b"joints-cdr", 1020)
+
+    zip_path = Path(ep.save())
+    assert zip_path.exists()
+    assert zip_path.name == f"record-{ep.episode_id}.zip"
+    assert list(tmp_path.glob(".staging-*")) == []
+
+    with zipfile.ZipFile(zip_path) as zf:
+        assert set(zf.namelist()) == {"manifest.json", "metadata.yaml", "bag_0.db3"}
+        assert zf.getinfo("bag_0.db3").compress_type == zipfile.ZIP_STORED
+        manifest = json.loads(zf.read("manifest.json"))
+        assert manifest["schema_version"] == 1
+        assert manifest["task"] == "pick up the cube"
+        assert manifest["storage_format"] == "rosbag2-sqlite3"
+        assert manifest["total_written"] == 3
+        assert manifest["total_dropped"] == 0
+
+        by_topic = {row["topic"]: row for row in manifest["topics"]}
+        assert by_topic["/cam/head"]["ros_type"] == "sensor_msgs/msg/CompressedImage"
+        assert by_topic["/cam/head"]["camera_info"]["id"] == "head_rgb"
+        assert by_topic["/cam/head"]["written"] == 1
+        assert by_topic["/cam/wrist"]["written"] == 1
+        assert by_topic["/joints"]["written"] == 1
+        assert by_topic["/silent"]["ros_type"] is None
+        assert by_topic["/silent"]["written"] == 0
+
+
+def test_episode_discard_cleans_staging_without_zip(fake_bag, tmp_path):
+    ep = storage.Episode(tmp_path, "", ["/joints"])
+    ep.bind_topic("/joints", "std_msgs/msg/String")
+    ep.write("/joints", b"abc", 100)
+    ep.discard()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_episode_queue_backpressure_counts_drops(fake_bag, tmp_path):
+    ep = storage.Episode(tmp_path, "", ["/cam"], queue_size=2, queue_bytes=8)
+    ep.bind_topic("/cam", "sensor_msgs/msg/CompressedImage")
+    # Oversized payload exceeds queue_bytes immediately without blocking
+    assert ep.write("/cam", b"0123456789", 100) is False
+    assert ep.write("/cam", b"1234", 200) is True
+    ep.save()
+    stats = ep.stats()
+    assert stats["topics"]["/cam"]["received"] == 2
+    assert stats["topics"]["/cam"]["written"] == 1
+    assert stats["topics"]["/cam"]["dropped"] == 1
+
+
+def test_same_second_episodes_get_distinct_zip_names(fake_bag, tmp_path, monkeypatch):
+    monkeypatch.setattr(storage.time, "time_ns", lambda: 1_700_000_000_000_000_000)
+    ep1 = storage.Episode(tmp_path, "first", ["/a"])
+    p1 = Path(ep1.save())
+    ep2 = storage.Episode(tmp_path, "second", ["/a"])
+    p2 = Path(ep2.save())
+    assert p1 != p2
+    assert p1.exists() and p2.exists()
+
+
+# ── ROS discovery tests ───────────────────────────────────────────────────────
+
+
+def test_ros_sub_discovers_late_publisher_conflicts_and_qos(monkeypatch):
+    class _Policy:
+        RELIABLE = "RELIABLE"
+        BEST_EFFORT = "BEST_EFFORT"
+        TRANSIENT_LOCAL = "TRANSIENT_LOCAL"
+        VOLATILE = "VOLATILE"
+        KEEP_LAST = "KEEP_LAST"
+
+    class _QoSProfile:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class _Timer:
+        def __init__(self, cb):
+            self.cb = cb
+            self.canceled = False
+
+        def cancel(self):
+            self.canceled = True
+
+    graph = {
+        "/cam": ["sensor_msgs/msg/CompressedImage"],
+        "/conflict": ["std_msgs/msg/String", "std_msgs/msg/Int32"],
+        "/missing_pkg": ["custom_msgs/msg/Unknown"],
+    }
+    pubs = {
+        "/cam": [types.SimpleNamespace(qos_profile=types.SimpleNamespace(
+            reliability=_Policy.BEST_EFFORT, durability=_Policy.VOLATILE
+        ))],
+        "/late": [types.SimpleNamespace(qos_profile=types.SimpleNamespace(
+            reliability=_Policy.RELIABLE, durability=_Policy.TRANSIENT_LOCAL
+        ))],
+    }
+
+    class _BaseNode:
+        def __init__(self, name):
+            self.name = name
+            self.created_subs = {}
+            self.timers = []
+
+        def create_timer(self, period, cb):
+            t = _Timer(cb)
+            self.timers.append(t)
+            return t
+
+        def get_topic_names_and_types(self):
+            return list(graph.items())
+
+        def get_publishers_info_by_topic(self, topic):
+            return pubs.get(topic, [])
+
+        def create_subscription(self, msg_cls, topic, cb, qos, raw=False):
+            self.created_subs[topic] = (msg_cls, cb, qos, raw)
+            return (topic, cb)
+
+    fake_rclpy_node = types.ModuleType("rclpy.node")
+    fake_rclpy_node.Node = _BaseNode
+    fake_rclpy_qos = types.ModuleType("rclpy.qos")
+    fake_rclpy_qos.QoSProfile = _QoSProfile
+    fake_rclpy_qos.ReliabilityPolicy = _Policy
+    fake_rclpy_qos.DurabilityPolicy = _Policy
+    fake_rclpy_qos.HistoryPolicy = _Policy
+    fake_rosidl = types.ModuleType("rosidl_runtime_py.utilities")
+
+    def _get_message(ros_type: str):
+        if ros_type.startswith("custom_msgs/"):
+            raise ModuleNotFoundError("no custom_msgs")
+        return f"MSG<{ros_type}>"
+
+    fake_rosidl.get_message = _get_message
+
+    monkeypatch.setitem(sys.modules, "rclpy.node", fake_rclpy_node)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_rclpy_qos)
+    monkeypatch.setitem(sys.modules, "rosidl_runtime_py.utilities", fake_rosidl)
+
+    received = []
+    statuses = {}
+    node = ros_sub.open_recorder_node(
+        ["/cam", "/late", "/conflict", "/missing_pkg"],
+        lambda _n, t, raw, ts: received.append((t, raw, ts)),
+        lambda _n, t, st: statuses.__setitem__(t, st),
+    )
+
+    assert statuses["/cam"]["subscription_status"] == "subscribed"
+    assert node.created_subs["/cam"][3] is True
+    assert node.created_subs["/cam"][2].reliability == _Policy.BEST_EFFORT
+    assert statuses["/late"]["subscription_status"] == "waiting"
+    assert statuses["/conflict"]["subscription_status"] == "type_conflict"
+    assert statuses["/missing_pkg"]["subscription_status"] == "unsupported_type"
+
+    # Trigger raw callback on /cam
+    node.created_subs["/cam"][1](bytearray(b"jpeg-bytes"))
+    assert received[0][0] == "/cam" and received[0][1] == b"jpeg-bytes"
+
+    # Late publisher appears and timer discovers it with RELIABLE + TRANSIENT_LOCAL
+    graph["/late"] = ["std_msgs/msg/String"]
+    node.timers[0].cb()
+    assert statuses["/late"]["subscription_status"] == "subscribed"
+    assert node.created_subs["/late"][2].reliability == _Policy.RELIABLE
+    assert node.created_subs["/late"][2].durability == _Policy.TRANSIENT_LOCAL
+
+
+# ── Plugin lifecycle tests ────────────────────────────────────────────────────
+
+
+def test_plugin_full_lifecycle_and_camera_info(fake_bag, tmp_path, monkeypatch):
+    nodes = []
+
+    def _open_node(topics, on_msg, on_st):
+        initial = {
+            "/cam/head": {"subscription_status": "subscribed", "ros_type": "sensor_msgs/msg/CompressedImage"},
+            "/cam/wrist": {"subscription_status": "subscribed", "ros_type": "sensor_msgs/msg/CompressedImage"},
+            "/joints": {"subscription_status": "waiting", "ros_type": None},
+        }
+        node = _FakeRecorderNode(topics, on_msg, on_st, initial={t: initial[t] for t in topics if t in initial})
+        nodes.append(node)
+        return node
+
+    monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
+    ex = _FakeExecutor()
+    plugin = RecorderPlugin({"data_dir": str(tmp_path), "host_data_dir": "/host/rec"}, ex)
+
+    # Tool contract: single wildcard input, processor type, record/save/discard
+    tool = plugin.get_tools()[0]
+    assert tool["type"] == "processor"
+    assert tool["topic_in"] == [{"format": "*", "desc": "任意 ROS 2 话题，可接多路"}]
+    assert tool["topic_out"] == []
+    assert set(tool["inputSchema"]["x-action-params"]) == {"record", "save", "discard"}
+
+    # Start without topics returns clean error state
+    err = plugin.dispatch("recorder", {"action": "start"})
+    assert err["state"] == "error"
+
+    # Start with duplicate topics + camera_info
+    cam_decl = {
+        "/cam/head": {"schema": "motus.camera/1", "topic": "/cam/head", "id": "head_cam", "width": 640, "height": 480}
+    }
+    info = plugin.dispatch("recorder", {
+        "action": "start",
+        "input_topics": ["/cam/head", "/cam/wrist", "/cam/head", "/joints"],
+        "input_topic": "/cam/head",
+        "camera_info": cam_decl,
+    })
+    assert info["state"] == "running"
+    assert info["available_actions"] == ["record"]
+    assert [t["topic"] for t in info["topic_in"]] == ["/cam/head", "/cam/wrist", "/joints"]
+
+    # Record (tolerating canvas-injected instance_id & input_topic)
+    rec = plugin.dispatch("recorder", {
+        "action": "record",
+        "task": "grasp bottle",
+        "instance_id": "card-1",
+        "input_topic": "/cam/head",
+    })
+    assert rec["state"] == "recording"
+    assert rec["available_actions"] == ["save", "discard"]
+
+    # Duplicate record is rejected
+    with pytest.raises(ValueError):
+        plugin.dispatch("recorder", {"action": "record"})
+
+    # Messages arrive, including late-joining /joints
+    node = nodes[-1]
+    node.emit_message("/cam/head", b"frame-h", 1000)
+    node.emit_message("/cam/wrist", b"frame-w", 1010)
+    node.emit_status("/joints", {"subscription_status": "subscribed", "ros_type": "std_msgs/msg/String"})
+    node.emit_message("/joints", b"j-state", 1020)
+
+    # Save (tolerating hidden task + canvas-injected fields)
+    saved = plugin.dispatch("recorder", {
+        "action": "save",
+        "task": "grasp bottle",
+        "instance_id": "card-1",
+        "input_topic": "/joints",
+    })
+    assert saved["state"] == "saved"
+    assert saved["total_written"] == 3
+    assert saved["written_by_topic"] == {"/cam/head": 1, "/cam/wrist": 1, "/joints": 1}
+    assert saved["host_path"] == f"/host/rec/{saved['filename']}"
+    assert Path(saved["path"]).exists()
+
+    # Second recording discarded cleanly
+    plugin.dispatch("recorder", {"action": "record"})
+    node.emit_message("/cam/head", b"discard-me", 2000)
+    disc = plugin.dispatch("recorder", {"action": "discard"})
+    assert disc["state"] == "discarded"
+
+    # Stop while recording interrupts cleanly and disposes node
+    plugin.dispatch("recorder", {"action": "record"})
+    stopped = plugin.dispatch("recorder", {"action": "stop"})
+    assert stopped["state"] == "idle"
+    assert stopped["last_episode"]["state"] == "interrupted"
+    assert node.closed and node.destroyed
+    assert ex.nodes == []
+
+
+# ── Real ROS 2 rosbag2 sqlite3 round-trip (runs on ROS hosts with --noconftest) ──
+
+
+def test_real_rosbag2_sqlite3_roundtrip(tmp_path):
+    try:
+        import rosbag2_py as bag
+        from rclpy.serialization import deserialize_message, serialize_message
+        from std_msgs.msg import String
+    except Exception:
+        pytest.skip("requires real ROS 2 Humble runtime (--noconftest)")
+
+    if not hasattr(bag, "SequentialWriter"):
+        pytest.skip("rosbag2_py is stubbed")
+
+    ep = storage.Episode(tmp_path, "real ros test", ["/chatter", "/cam"])
+    ep.bind_topic("/chatter", "std_msgs/msg/String")
+    ep.bind_topic("/cam", "std_msgs/msg/String")
+
+    raw1 = serialize_message(String(data="hello-vla"))
+    raw2 = serialize_message(String(data="cam-meta"))
+    assert ep.write("/chatter", raw1, 1_700_000_001_000_000_000)
+    assert ep.write("/cam", raw2, 1_700_000_002_000_000_000)
+    zip_path = Path(ep.save())
+
+    out_dir = tmp_path / "unzipped"
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(out_dir)
+
+    assert (out_dir / "manifest.json").exists()
+    assert (out_dir / "metadata.yaml").exists()
+    db_files = list(out_dir.glob("*.db3"))
+    assert len(db_files) == 1
+
+    # 1) Read via ROS 2 SequentialReader
+    reader = bag.SequentialReader()
+    reader.open(bag.StorageOptions(uri=str(out_dir), storage_id="sqlite3"), bag.ConverterOptions("", ""))
+    rows = []
+    while reader.has_next():
+        rows.append(reader.read_next())
+    assert len(rows) == 2
+    assert rows[0][0] == "/chatter" and deserialize_message(rows[0][1], String).data == "hello-vla"
+    assert rows[1][0] == "/cam" and deserialize_message(rows[1][1], String).data == "cam-meta"
+
+    # 2) Read directly via stdlib sqlite3 (ROS-free training pipeline check)
+    conn = sqlite3.connect(db_files[0])
+    topics = dict(conn.execute("SELECT name, type FROM topics").fetchall())
+    msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    conn.close()
+    assert topics == {"/chatter": "std_msgs/msg/String", "/cam": "std_msgs/msg/String"}
+    assert msg_count == 2
