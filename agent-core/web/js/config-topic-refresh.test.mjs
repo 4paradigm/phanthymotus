@@ -86,7 +86,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     (dom ? code('_fmtColorClass') + code('_esc') + code('_buildCardEl') : '')
     + (revalidate ? code('_inputTopicsFor') + code('_revalidateDerivedTopics') : '')
     + code('_parseMcpCallResult') + code('_fetchTopicsFromDriver') + code('_refreshConfiguredTopics')
-    + code('_hasWildcardInput') + code('_acceptsFormat') + code('_matchingInput') + code('_collectInTopics')
+    + code('_wildcardLayoutChanged') + code('_acceptsFormat') + code('_matchingInput') + code('_collectInTopics')
     + code('_removeTopicConnection') + code('_autoStopOnDisconnect')
     + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
     + `\n({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
@@ -295,23 +295,27 @@ test('restored processors revalidate saved output provenance once per page', asy
 test('reloading an old layout maps all source wires to the one wildcard socket and keeps their formats', async () => {
   const oldInputs = [{ format: 'image/jpeg', topic: '/old/rgb' }, { format: 'sensor/skeleton', topic: '/old/joints' }];
   const metadata = [{ id: 'robot', tools: [
-    { name: 'recorder', type: 'processor', multiInstance: true, topic_in: oldInputs },
+    { name: 'recorder', type: 'processor', multiInstance: false, topic_in: oldInputs },
     { name: 'source', type: 'processor', multiInstance: true, topic_out: [
       { topic: '/cam', format: 'image/jpeg' }, { topic: '/arm', format: 'sensor/skeleton' }] },
-    { name: 'typed', type: 'processor', multiInstance: true, topic_in: [{ format: 'image/jpeg' }, { format: '*' }] },
+    { name: 'typed', type: 'processor', multiInstance: true, topic_in: [{ format: 'image/jpeg' }] },
   ] }];
   const edges = ['image/jpeg', 'sensor/skeleton'].map((format, i) => ({
     id: 'wire' + i, fromCardId: 'src', toCardId: 'sink', fromPortIdx: String(i), toPortIdx: i, format,
   }));
-  const p = refreshHarness([], async () => { throw Error('Unexpected driver call'); }, edges, { dom: true, metadata });
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 200, data: { state: 'idle' } }) }),
+    edges, { dom: true, metadata });
   p.add({ id: 'src', mcpId: 'robot', toolName: 'source' }, false);
   p.add({ id: 'sink', mcpId: 'robot', toolName: 'recorder', topicIn: oldInputs }, false);
-  p.add({ id: 'typed', mcpId: 'robot', toolName: 'typed' }, false);
+  const instanceInputs = [{ format: 'image/jpeg', topic: '/own/input' }];
+  p.add({ id: 'typed', mcpId: 'robot', toolName: 'typed', topicIn: instanceInputs }, false);
   p.resolve();
   await p.save();
   const original = structuredClone(p.persisted());
   metadata[0].tools[0].topic_in = [{ format: '*' }];
+  metadata[0].tools[2].topic_in = [{ format: 'audio/pcm-16k', topic: '/registry/default' }];
   p.poll(metadata); // A driver can announce the new schema after the canvas is already open.
+  assert.deepEqual(p.cards()[2].topicIn, instanceInputs, 'ordinary multi-instance card retains its inputs');
   assert.equal(p.cards()[1].el.querySelectorAll('.canvas-port.in').length, 1);
   assert.equal(p.cards()[1].topicIn[0].format, '*');
 
@@ -324,8 +328,9 @@ test('reloading an old layout maps all source wires to the one wildcard socket a
   for (const format of ['image/jpeg', 'sensor/skeleton', 'audio/pcm-16k', '', '*']) {
     assert.equal(p.matching(sink.el, format), socket);
   }
-  assert.equal(p.matching(typed.el, 'sensor/skeleton'), undefined, 'multi-port declarations remain exact');
+  assert.equal(p.matching(typed.el, 'sensor/skeleton'), undefined, 'typed input rejects mismatches');
   assert.equal(p.matching(typed.el, 'image/jpeg'), typed.el.querySelectorAll('.canvas-port.in')[0]);
+  assert.equal(typed.topicIn[0].topic, '/own/input', 'reloading keeps the saved instance input');
   assert.deepEqual(Array.from(p.details(sink.id, sink.el), d => [d.topic, d.format]),
                    [['/cam', 'image/jpeg'], ['/arm', 'sensor/skeleton']]);
   await p.save();
@@ -339,14 +344,98 @@ test('reloading an old layout maps all source wires to the one wildcard socket a
   assert.deepEqual(p.stopped.map(([device, tool, action]) => [device, tool, action]), [['robot', 'recorder', 'stop']]);
 });
 
-test('dropping on a wildcard port or card creates a concrete source edge; a newly running project rejects it', () => {
+test('mixed wildcard inputs preserve each chosen socket, source topic and format through save and reload', async () => {
+  const outputs = [
+    { topic: '/left', format: 'image/jpeg' }, { topic: '/right', format: 'image/jpeg' },
+    { topic: '/joints', format: 'sensor/skeleton' }, { topic: '/vendor/raw', format: '' },
+  ];
+  const inputs = [{ format: '*' }, { format: 'image/jpeg' }, { format: '*' }];
+  const metadata = [{ id: 'robot', tools: [
+    { name: 'source', type: 'processor', multiInstance: true, topic_out: outputs },
+    { name: 'sink', type: 'processor', topic_in: inputs },
+  ] }];
+  const slots = ['2', '1', '0', '2'];
+  const edges = outputs.map((out, i) => ({
+    id: 'wire' + i, fromCardId: 'src', fromPortIdx: String(i), toCardId: 'dst', toPortIdx: slots[i],
+    fromTopic: '/obsolete', format: i === 1 ? out.format : 'obsolete',
+  }));
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), edges, { dom: true, metadata });
+  p.add({ id: 'src', mcpId: 'robot', toolName: 'source' }, false);
+  p.add({ id: 'dst', mcpId: 'robot', toolName: 'sink' }, false);
+  p.resolve();
+  await p.save();
+  await p.reload();
+  await p.save();
+  const sink = p.cards()[1];
+  const [first, exact] = sink.el.querySelectorAll('.canvas-port.in');
+  assert.equal(p.matching(sink.el, 'image/jpeg'), exact);
+  assert.equal(p.matching(sink.el, 'sensor/skeleton'), first);
+  assert.equal(p.matching(sink.el, ''), first);
+  assert.deepEqual(Array.from(p.details(sink.id, sink.el), d => [d.topic, d.format]),
+                   outputs.map(d => [d.topic, d.format]));
+  assert.deepEqual(p.persisted().connections.map(d => [d.toPortIdx, d.fromTopic, d.format]),
+                   outputs.map((d, i) => [slots[i], d.topic, d.format]));
+});
+
+test('an unchanged mixed input layout keeps instance topic paths on restore and poll', () => {
+  const saved = [{ format: '*', topic: '/instance/any' }, { format: 'text', topic: '/instance/text' }];
+  const tool = { name: 'processor', type: 'processor', multiInstance: true,
+    topic_in: [{ format: '*' }, { format: 'text' }] };
+  const metadata = [{ id: 'robot', tools: [tool] }];
+  const p = refreshHarness([], async () => { throw Error('Unexpected driver call'); }, [], { dom: true, metadata });
+  p.add({ id: 'dst', mcpId: 'robot', toolName: 'processor', topicIn: saved }, false);
+  assert.deepEqual(p.cards()[0].topicIn, saved);
+  tool.topic_in = [{ format: '*', desc: 'new label' }, { format: 'text' }];
+  p.poll(metadata);
+  assert.deepEqual(p.cards()[0].topicIn, saved);
+});
+
+test('an unresolved wildcard source keeps its saved topic until info confirms the output is gone', async () => {
+  const metadata = [{ id: 'robot', tools: [
+    { name: 'source', type: 'processor', multiInstance: true, topic_out: [{ format: 'image/jpeg' }] },
+    { name: 'recorder', type: 'processor', multiInstance: false, topic_in: [{ format: '*' }] },
+  ] }];
+  const edge = { id: 'wire', fromCardId: 'src', fromPortIdx: '0', toCardId: 'dst', toPortIdx: '0',
+    fromTopic: '/last-known', format: 'image/jpeg' };
+  let response = { code: 503 };
+  const p = refreshHarness([], async () => ({ json: async () => response }), [edge], { dom: true, metadata });
+  p.add({ id: 'src', mcpId: 'robot', toolName: 'source' }, false);
+  p.add({ id: 'dst', mcpId: 'robot', toolName: 'recorder' }, false);
+  const [source, sink] = p.cards();
+  const details = () => Array.from(p.details(sink.id, sink.el), d => d.topic).filter(Boolean);
+  p.resolve();
+  for (const unavailable of [{ code: 503 }, { code: 200, data: { state: 'loading' } }]) {
+    response = unavailable;
+    await p.info(source, [], { force: true });
+    p.resolve();
+    assert.equal(edge.fromTopic, '/last-known');
+    assert.deepEqual(details(), ['/last-known']);
+  }
+  response = { code: 200, data: { topic_out: [] } };
+  await p.info(source, [], { force: true });
+  await p.save();
+  assert.equal(p.persisted().connections[0].fromTopic, '');
+  assert.deepEqual(details(), []);
+  response = { code: 503 };
+  await p.reload();
+  await p.save();
+  assert.equal(p.persisted().connections[0].fromTopic, '', 'offline reload does not resurrect a withdrawn source');
+});
+
+test('card drops prefer an exact match, explicit drops keep their socket, and typed mismatches are rejected', () => {
   const handlers = {};
   const connections = [];
   let underPointer, running = false;
-  const port = { dataset: { idx: '0', format: '*', acceptAny: 'true' },
-    closest: selector => selector === '.canvas-card' ? targetCard : port };
-  const targetCard = { dataset: { cardId: 'sink' }, querySelectorAll: () => [port],
-    closest: selector => selector === '.canvas-card' ? targetCard : null };
+  const targetCard = new Element();
+  targetCard.dataset.cardId = 'sink';
+  targetCard.closest = selector => selector === '.canvas-card' ? targetCard : null;
+  const ports = ['*', 'image/jpeg', '*'].map((format, idx) => {
+    const port = new Element();
+    port.dataset = { idx: String(idx), format, dir: 'in' };
+    port.closest = selector => selector === '.canvas-card' ? targetCard : port;
+    return port;
+  });
+  targetCard.ports = ports;
   const scope = {
     document: { addEventListener: (name, fn) => { handlers[name] = fn; }, elementFromPoint: () => underPointer },
     _viewport: { addEventListener() {}, querySelectorAll: () => [] }, _connSvg: { classList: { remove() {} } },
@@ -359,11 +448,15 @@ test('dropping on a wildcard port or card creates a concrete source edge; a newl
     scope._draggingConn = { fromCardId: 'src', fromPortEl: { dataset: { idx: '2' } }, type: 'topic', format, topic };
     handlers.pointerup({ clientX: 1, clientY: 1 });
   }
-  drop(port, 'image/jpeg', '/cam');
+  drop(targetCard, 'image/jpeg', '/cam');     // Exact input behind the first wildcard.
   drop(targetCard, 'sensor/skeleton', '/arm');
-  drop(port, '', '/vendor/telemetry');  // real ROS topic with no Motus format declaration
-  running = true;  // project started after pointerdown
-  drop(port, 'audio/pcm-16k', '/mic');
-  assert.deepEqual(connections.map(c => [c.fromTopic, c.format, c.toPortIdx]),
-                   [['/cam', 'image/jpeg', '0'], ['/arm', 'sensor/skeleton', '0'], ['/vendor/telemetry', '', '0']]);
+  drop(ports[2], 'image/jpeg', '/other-cam'); // Explicit wildcard beside an exact match.
+  drop(ports[2], '', '/vendor/telemetry');
+  drop(ports[1], 'audio/pcm-16k', '/rejected'); // Do not silently reroute an explicit mismatch.
+  running = true; // Project started after pointerdown.
+  drop(ports[0], 'audio/pcm-16k', '/locked');
+  assert.deepEqual(connections.map(c => [c.fromTopic, c.format, c.toPortIdx]), [
+    ['/cam', 'image/jpeg', '1'], ['/arm', 'sensor/skeleton', '0'],
+    ['/other-cam', 'image/jpeg', '2'], ['/vendor/telemetry', '', '2'],
+  ]);
 });

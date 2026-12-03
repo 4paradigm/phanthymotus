@@ -608,8 +608,7 @@ export function updateCanvasMcps(mcps) {
     // Tool-schema-level data from pings must NOT overwrite instance-specific topics.
     const liveTopicIn  = typeof toolObj === 'object' ? toolObj.topic_in  : null;
     const liveTopicOut = typeof toolObj === 'object' ? toolObj.topic_out : null;
-    if (Array.isArray(liveTopicIn) && (_hasWildcardInput(liveTopicIn) || _hasWildcardInput(card.topicIn))
-        && JSON.stringify(card.topicIn) !== JSON.stringify(liveTopicIn)) {
+    if (_wildcardLayoutChanged(card.topicIn, liveTopicIn)) {
       // A change to or from a wildcard overrides the previously cached socket layout.
       card.topicIn = liveTopicIn;
       topicsChanged = true;
@@ -958,7 +957,7 @@ function _addCard(data, save = true) {
   const mcp = _allMcps.find(m => m.id === mcpId);
   const tool = (mcp?.tools || []).find(t => (typeof t === 'string' ? t : t.name) === toolName);
   let topicInData = data.topicIn || [];
-  if (tool?.topic_in && (!topicInData.length || _hasWildcardInput(tool.topic_in) || _hasWildcardInput(topicInData))) {
+  if (tool?.topic_in && (!topicInData.length || _wildcardLayoutChanged(topicInData, tool.topic_in))) {
     topicInData = tool.topic_in;
   }
   let topicOutData = data.topicOut || [];
@@ -1139,12 +1138,10 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
 
   const typeBadge = effectiveType ? `<span class="cap-type-badge ${_esc(effectiveType)}">${_esc(effectiveType)}</span>` : '';
 
-  // Only a single '*' input opts into accepting different source formats on one socket.
-  const wildcardAttr = _hasWildcardInput(topicIn) ? ' data-accept-any="true"' : '';
   const inPortsHtml = topicIn.map((t, i) => {
     const fmt = t.format || '';
     const colorCls = _fmtColorClass(fmt);
-    return `<div class="canvas-port in ${colorCls}" data-dir="in"${wildcardAttr} data-format="${_esc(fmt)}" data-topic="${_esc(t.topic || '')}" data-idx="${i}"></div>`;
+    return `<div class="canvas-port in ${colorCls}" data-dir="in" data-format="${_esc(fmt)}" data-topic="${_esc(t.topic || '')}" data-idx="${i}"></div>`;
   }).join('');
 
   const outPortsHtml = topicOut.map((t, i) => {
@@ -1662,16 +1659,22 @@ function _setupPortTooltip() {
 
 // ── Port drag-to-connect ──────────────────────────────────────────────────────
 
-function _hasWildcardInput(inputs) {
-  return inputs?.length === 1 && inputs[0]?.format === '*';
+function _wildcardLayoutChanged(saved = [], live) {
+  if (!Array.isArray(live)) return false;
+  const wildcard = port => port.format === '*';
+  return (saved.some(wildcard) || live.some(wildcard))
+    && (saved.length !== live.length || live.some((port, i) => port.format !== saved[i].format));
 }
 
 function _acceptsFormat(inPort, format) {
-  return inPort.dataset.acceptAny === 'true' || inPort.dataset.format === format;
+  return inPort.dataset.format === '*' || inPort.dataset.format === format;
 }
 
-function _matchingInput(card, format) {
-  return Array.from(card.querySelectorAll('.canvas-port.in')).find(port => _acceptsFormat(port, format));
+function _matchingInput(card, format, target) {
+  const direct = target?.closest('.canvas-port.in');
+  if (direct) return _acceptsFormat(direct, format) ? direct : null;
+  const ports = Array.from(card.querySelectorAll('.canvas-port.in'));
+  return ports.find(port => port.dataset.format === format) || ports.find(port => port.dataset.format === '*');
 }
 
 function _setupPortDrag() {
@@ -1708,8 +1711,7 @@ function _setupPortDrag() {
         hoverCard.classList.remove('conn-hover-mismatch');
         hoverCard.classList.add('conn-hover-match');
       } else {
-        const hasMatch = _matchingInput(hoverCard, _draggingConn.format);
-        const isMatch = !!hasMatch;
+        const isMatch = !!_matchingInput(hoverCard, _draggingConn.format, elUnder);
         hoverCard.classList.remove('conn-hover-match', 'conn-hover-mismatch');
         hoverCard.classList.add(isMatch ? 'conn-hover-match' : 'conn-hover-mismatch');
 
@@ -1768,20 +1770,10 @@ function _setupPortDrag() {
         }
       }
     } else {
-      // Topic connection: drop on compatible in-port (or card-level fallback)
-      let inPort = target?.closest('.canvas-port.in');
-      let toCard = inPort?.closest('.canvas-card');
-
-      // Fallback: if dropped on card area (not directly on a port), find first matching in-port
-      if (!inPort) {
-        toCard = target?.closest('.canvas-card');
-        if (toCard && toCard.dataset.cardId !== _draggingConn.fromCardId) {
-          inPort = _matchingInput(toCard, _draggingConn.format);
-        }
-      }
-
-      if (inPort && _acceptsFormat(inPort, _draggingConn.format) && toCard && toCard.dataset.cardId !== _draggingConn.fromCardId
-          && !(inPort.dataset.acceptAny === 'true' && _refuseEdit())) {
+      const toCard = target?.closest('.canvas-card');
+      const inPort = toCard && _matchingInput(toCard, _draggingConn.format, target);
+      if (inPort && toCard.dataset.cardId !== _draggingConn.fromCardId
+          && !(inPort.dataset.format === '*' && _refuseEdit())) {
         const connId = 'conn-' + Date.now().toString(36);
         _connections.push({
           id: connId,
@@ -2138,7 +2130,7 @@ function _redrawConnections() {
  * connection.fromTopic for persistence.
  */
 function _resolveAllTopics() {
-  const wildcardInputs = new Set();
+  const singleWildcardInputs = new Set();
   // 1. Reset out-ports to static topics (read from _allMcps, not DOM alone)
   for (const card of _cards) {
     // Lookup the authoritative static topics from live MCP data
@@ -2164,10 +2156,9 @@ function _resolveAllTopics() {
         || (card.topicOutFrom === undefined ? outPorts[i].dataset.staticTopic || '' : '');
       outPorts[i].dataset.topic = staticTopic;
     }
-    for (const port of card.el.querySelectorAll('.canvas-port.in')) {
-      if (port.dataset.acceptAny === 'true') wildcardInputs.add(card.id);
-      port.dataset.topic = '';
-    }
+    const inputPorts = card.el.querySelectorAll('.canvas-port.in');
+    if (inputPorts.length === 1 && inputPorts[0].dataset.format === '*') singleWildcardInputs.add(card.id);
+    for (const port of inputPorts) port.dataset.topic = '';
   }
 
   // 2. Build adjacency structures
@@ -2180,7 +2171,7 @@ function _resolveAllTopics() {
   for (const conn of _connections) {
     // A layout or imported solution may still point to the card's former second input.
     // Normalize before BFS so redraw, details and disconnect all use the same socket, even in a cycle.
-    if (wildcardInputs.has(conn.toCardId)) conn.toPortIdx = '0';
+    if (singleWildcardInputs.has(conn.toCardId)) conn.toPortIdx = '0';
     if (outgoing[conn.fromCardId]) outgoing[conn.fromCardId].push(conn);
     inDegree[conn.toCardId] = (inDegree[conn.toCardId] || 0) + 1;
   }
@@ -2199,14 +2190,13 @@ function _resolveAllTopics() {
       const fromPort = card.el.querySelector(`.canvas-port.out[data-idx="${conn.fromPortIdx}"]`);
       const topic = fromPort?.dataset.topic || '';
 
-      // Sync connection's persisted fromTopic
-      if (topic || !wildcardInputs.has(conn.toCardId)) conn.fromTopic = topic;
-      if (topic && wildcardInputs.has(conn.toCardId) && fromPort.dataset.format) conn.format = fromPort.dataset.format;
-
-      // Set destination in-port topic
       const toCard = _cards.find(c => c.id === conn.toCardId);
+      const toInPort = toCard?.el.querySelector(`.canvas-port.in[data-idx="${conn.toPortIdx}"]`);
+      const wildcard = toInPort?.dataset.format === '*';
+      // Keep a wildcard edge's saved topic only while the source has no authoritative output.
+      if (topic || !wildcard || card.topicOutFrom !== undefined) conn.fromTopic = topic;
+      if (topic && wildcard) conn.format = fromPort.dataset.format || '';
       if (toCard) {
-        const toInPort = toCard.el.querySelector(`.canvas-port.in[data-idx="${conn.toPortIdx}"]`);
         if (toInPort) toInPort.dataset.topic = topic;
 
         inDegree[conn.toCardId]--;
@@ -2923,8 +2913,8 @@ function _collectInTopics(cardId, el) {
   if (inConns.length) {
     const topics = inConns.map(conn => {
       const inPort = el.querySelector(`.canvas-port.in[data-idx="${conn.toPortIdx}"]`);
-      if (inPort?.dataset.acceptAny === 'true') {
-        // A shared input's DOM topic reflects only the last wire. Each edge owns its source metadata.
+      if (inPort?.dataset.format === '*') {
+        // A wildcard input's DOM topic reflects only its last wire.
         return { topic: conn.fromTopic || '', format: conn.format || '' };
       }
       return { topic: conn.fromTopic || inPort?.dataset.topic || '', format: inPort?.dataset.format || conn.format || '' };
