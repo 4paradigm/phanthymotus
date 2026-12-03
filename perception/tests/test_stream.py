@@ -598,3 +598,12 @@ def test_two_overlapping_go_live_calls_launch_one_encoder(monkeypatch, tmp_path)
     release.set()
     worker.join(5)
     assert launched == [1]
+
+def test_the_stream_key_never_appears_in_the_advertised_schema():
+    # tools/list is readable by any MCP caller, and x-sensitive only protects
+    # Solution exports — so the schema must not carry the configured address.
+    plugin = _plugin(destination='rtmp://h/live/SECRET', target='rtmp')
+    tools = plugin.get_tools()
+    blob = stream_module.json.dumps(tools, ensure_ascii=False)
+    assert 'SECRET' not in blob
+    assert tools[0]['configSchema']['properties']['destination']['default'] == ''

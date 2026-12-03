@@ -586,7 +586,11 @@ def make_handler():
                     # info action is heartbeat probe — log at DEBUG to reduce noise
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
-                  or name == 'audio_mixer' or name.startswith('audio_mixer_'))
+                  or name == 'audio_mixer' or name.startswith('audio_mixer_')
+                  # stream carries a stream key in `destination`/`accounts`. The
+                  # schema marks it sensitive, but that only protects Solution
+                  # exports; a log line would still be plain text on disk.
+                  or name == 'stream' or name.startswith('stream_'))
                     if not is_info:
                         if music_call:
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")

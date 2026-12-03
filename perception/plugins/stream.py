@@ -25,6 +25,7 @@ stdin、音频走一个 `pass_fds` 传进去的 fd，并且必须 `-probesize 32
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -311,9 +312,9 @@ class StreamPlugin:
 
     def get_tools(self):
         from copy import deepcopy
-        tools = deepcopy(TOOLS)
-        tools[0]['configSchema']['properties']['destination']['default'] = self._destination()
-        return tools
+        # Never seed the schema with the configured address: tools/list is
+        # readable by any MCP caller, and the address carries the stream key.
+        return deepcopy(TOOLS)
 
     # ── 输入 ────────────────────────────────────────────────────────────────
 
