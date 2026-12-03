@@ -48,6 +48,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPo
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 
+from utils.model_downloader import VOP_MODEL_BUNDLES
 from utils.ros_lifecycle import dispose_node
 
 from plugins.image_input import BadInput, load_image_bytes
@@ -76,6 +77,12 @@ DEFAULT_OUTPUT_TOPIC = "/perception/vop"
 _DEFAULT_INSTANCE = "_default"
 
 DEFAULT_MODEL = "yoloe-26s-seg"
+
+# The models this build can run — one row each in
+# utils.model_downloader.VOP_MODEL_BUNDLES, which is the single list:
+#   yoloe-26s-seg  144 classes, 640x640, NMS-free head (default)
+#   ovdeim-m-768   220 classes, 768x768, NMS-free end-to-end OV-DEIM-M
+VOP_MODELS = tuple(VOP_MODEL_BUNDLES)
 
 # Names that already exist in deployed canvas cards and yaml. A card saved when
 # this plugin ran YOLOv8-World must keep loading after an upgrade: the engine it
@@ -290,11 +297,69 @@ def output_topic_for(input_topic: Optional[str]) -> str:
     return f"{input_topic}/objects" if input_topic else DEFAULT_OUTPUT_TOPIC
 
 
+def overlay_topic_for(input_topic: Optional[str]) -> str:
+    """Topic for the optional detection-overlay JPEG stream."""
+    return f"{output_topic_for(input_topic)}/overlay_img"
+
+
+# Distinct high-contrast BGR colours for per-class detection overlays.
+_OVERLAY_PALETTE = (
+    (250, 190, 95),
+    (119, 215, 125),
+    (87, 119, 215),
+    (110, 210, 220),
+    (200, 130, 220),
+    (220, 190, 110),
+)
+
+
+def draw_detections(canvas, boxes, scores, classes, class_name_fn) -> None:
+    """Draw bounding boxes, class labels, and confidence scores onto a BGR frame."""
+    import cv2
+
+    H, W = canvas.shape[:2]
+    if H <= 0 or W <= 0:
+        return
+    for (x1, y1, x2, y2), score, cls_id in zip(boxes, scores, classes):
+        coords = (float(x1), float(y1), float(x2), float(y2))
+        if not np.isfinite(coords).all():
+            continue
+        ix1 = max(0, min(W - 1, int(round(coords[0]))))
+        iy1 = max(0, min(H - 1, int(round(coords[1]))))
+        ix2 = max(0, min(W - 1, int(round(coords[2]))))
+        iy2 = max(0, min(H - 1, int(round(coords[3]))))
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+
+        cid = int(cls_id)
+        color = _OVERLAY_PALETTE[cid % len(_OVERLAY_PALETTE)]
+        cv2.rectangle(canvas, (ix1, iy1), (ix2, iy2), color, 2)
+
+        label = f"{class_name_fn(cid)} {float(score):.2f}"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        badge_h = th + 8
+        by1 = iy1 - badge_h if iy1 >= badge_h else iy1
+        by2 = min(H - 1, by1 + badge_h)
+        bx2 = min(W - 1, ix1 + tw + 8)
+        cv2.rectangle(canvas, (ix1, by1), (bx2, by2), color, -1)
+        cv2.putText(
+            canvas, label, (min(W - 1, ix1 + 4), max(th, by2 - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (15, 15, 15), 2, cv2.LINE_AA,
+        )
+
+
 def canonical_model_name(name: str) -> str:
-    """Map a configured model name onto the one model this build ships."""
+    """Map a configured model name onto a model this build ships, or itself.
+
+    An explicit `.engine` path keeps its suffix so `_resolve_engine` honours
+    the dev-box escape hatch; an unknown name is returned unchanged rather than
+    defaulted so it fails loudly instead of silently loading another model.
+    """
     base = (name or "").strip()
-    if base.endswith(".pt") or base.endswith(".engine"):
+    if base.endswith(".pt"):
         base = base.rsplit(".", 1)[0]
+    if base.endswith(".engine"):
+        return base
     return _MODEL_ALIASES.get(base, base or DEFAULT_MODEL)
 
 TOOLS = [
@@ -338,7 +403,7 @@ TOOLS = [
                 "start":  {"params": ["input_topic"], "description": "启动。给 input_topic 则持续检测该摄像头话题；不给则以按需模式启动，只服务单张图片的识别"},
                 "stop":   {"params": [], "description": "Stop detection"},
                 "info":   {"params": ["input_topic"], "description": "Report state, topics and the frozen class list"},
-                "config": {"params": [], "description": "Update confidence / fps"},
+                "config": {"params": [], "description": "Update model / confidence / fps"},
                 "recognize_by_photo": {
                     "params": ["image_path", "confidence"],
                     "description": "认出一张图片里的物体 — 一次性识别，不需要摄像头也不需要先 start。返回每个物体的名称、画面中的相对位置与置信度",
@@ -356,6 +421,9 @@ TOOLS = [
         "configSchema": {
             "type": "object",
             "properties": {
+                # One engine serves every instance, so the model is shared; a
+                # switch stops the running instances and the next start loads it.
+                "model": {"type": "string", "enum": list(VOP_MODELS), "description": "检测模型。yoloe-26s-seg = 144 类，640×640，最快（默认）；ovdeim-m-768 = 220 类，768×768 OV-DEIM-M 端到端模型（建议 confidence 0.45–0.51）。切换会停掉正在运行的实例", "default": DEFAULT_MODEL, "scope": "shared"},
                 "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.3, "scope": "instance"},
                 "fps":        {"type": "integer", "description": "Max inference frames per second", "default": 5, "scope": "instance"},
                 # Both govern the *streamed* payload only. The one-shot photo
@@ -365,10 +433,14 @@ TOOLS = [
                 # pixel box back.
                 "publish_bbox":  {"type": "boolean", "description": "在流式结果里带上像素框 [x1,y1,x2,y2]。关掉只剩中心点，下游想按目标区域采样另一张对齐的图（如深度图）就只能取一小块", "default": True, "scope": "instance"},
                 "publish_color": {"type": "string", "enum": list(COLOR_LEVELS), "description": "流式结果里的颜色详略：name=三元组+亮度（默认），full=全部 16 个字段，off=不发。每个对象每帧的差别是 27 B 与 239 B", "default": "name", "scope": "instance"},
+                "publish_overlay": {"type": "boolean", "title": "Draw detections on the video", "description": "在相机画面上实时绘制检测框、类别和置信度并发布到 {output}/overlay_img。仅在有订阅者时编码，不需要预览时可关闭", "default": True, "scope": "instance"},
             },
         },
         "topic_in":  [{"format": "image/jpeg", "desc": "camera image input"}],
-        "topic_out": [{"format": "data/json",  "desc": "detected objects with positions"}],
+        "topic_out": [
+            {"format": "data/json",  "desc": "detected objects with positions"},
+            {"format": "image/jpeg", "desc": "detected objects drawn on the frame (publish_overlay)"},
+        ],
     }
 ]
 
@@ -380,7 +452,8 @@ class _VOPNode(Node):
 
     def __init__(self, input_topic: Optional[str], model, confidence: float, fps: float,
                  node_suffix: str, vocabulary: Optional[list] = None,
-                 publish_bbox: bool = True, publish_color: str = "name"):
+                 publish_bbox: bool = True, publish_color: str = "name",
+                 publish_overlay: bool = True):
         super().__init__(f"vop_{node_suffix}" if node_suffix else "vop")
         # Topic-less is a supported mode, as in plugins/tts.py: a card driven
         # only by recognize_by_photo has no camera to subscribe to, but still
@@ -388,15 +461,21 @@ class _VOPNode(Node):
         # output is fixed because there is no input topic to derive it from.
         self._input_topic = input_topic or ''
         self._output_topic = output_topic_for(input_topic)
+        self._overlay_topic = overlay_topic_for(input_topic)
         self._model = model
         self._vocabulary = list(vocabulary or [])
         self._confidence = confidence
         self._fps = fps
         self._publish_bbox = bool(publish_bbox)
         self._publish_color = publish_color if publish_color in COLOR_LEVELS else "name"
+        self._publish_overlay = bool(publish_overlay)
         self._frame_interval = 1.0 / max(fps, 0.1)
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
+        self._pub_overlay = (
+            self.create_publisher(CompressedImage, self._overlay_topic, _PUB_QOS)
+            if (self._publish_overlay and self._input_topic) else None
+        )
         self._sub: Optional[object] = None
         self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
@@ -404,6 +483,8 @@ class _VOPNode(Node):
         self._last_inference_time = 0.0
         self._detect_count = 0
         self._running = False
+        self._overlay_fail_count = 0
+        self._overlay_last_error: Optional[str] = None
         # Serializes start/stop on this node. The plugin calls both from HTTP
         # handler threads, and the canvas routinely does config→start→stop→start
         # within seconds; without this two starts can both pass the running
@@ -424,6 +505,7 @@ class _VOPNode(Node):
             "state": "running" if self._running else "idle",
             "input": self._input_topic,
             "output": self._output_topic,
+            "overlay_output": self._overlay_topic if self._pub_overlay is not None else None,
             "mode": "stream" if self._input_topic else "on_demand",
         }
 
@@ -466,6 +548,8 @@ class _VOPNode(Node):
                 self._worker.join(timeout=3.0)
             self._worker = None
             self._running = False
+            self._overlay_fail_count = 0
+            self._overlay_last_error = None
             log.info(f"[vop] stopped: {self._input_topic or '(no topic)'}")
             return self._status()
 
@@ -474,16 +558,17 @@ class _VOPNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        item = (msg.data, getattr(msg, "header", None))
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(item)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(item)
             except queue.Full:
                 pass
 
@@ -493,9 +578,13 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                item = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
+            if isinstance(item, tuple):
+                jpeg_bytes, header = item
+            else:
+                jpeg_bytes, header = item, None
             started = time.time()
             try:
                 frame = cv2.imdecode(
@@ -509,6 +598,8 @@ class _VOPNode(Node):
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
                 self._publish_objects(objects, started)
+                if self._pub_overlay is not None:
+                    self._publish_overlay_frame(frame, boxes, scores, classes, header)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -580,6 +671,52 @@ class _VOPNode(Node):
         msg.data = json.dumps(payload, ensure_ascii=False)
         self._pub.publish(msg)
 
+    def _publish_overlay_frame(self, frame, boxes, scores, classes, header=None) -> None:
+        if self._pub_overlay is None:
+            return
+        sub_count_fn = getattr(self._pub_overlay, "get_subscription_count", None)
+        if sub_count_fn is not None and sub_count_fn() <= 0:
+            return
+        try:
+            import cv2
+
+            canvas = frame.copy()
+            draw_detections(canvas, boxes, scores, classes, self._class_name)
+            ok, encoded = cv2.imencode(
+                ".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+            )
+            if not ok:
+                return
+            message = CompressedImage()
+            stamp = getattr(header, "stamp", None) if header is not None else None
+            message.header.stamp = (
+                stamp if stamp is not None else self.get_clock().now().to_msg()
+            )
+            frame_id = getattr(header, "frame_id", None) if header is not None else None
+            if frame_id:
+                message.header.frame_id = frame_id
+            message.format = "jpeg"
+            message.data = encoded.tobytes()
+            self._pub_overlay.publish(message)
+            if self._overlay_fail_count > 0:
+                log.info(
+                    f"[vop] overlay publish recovered after "
+                    f"{self._overlay_fail_count} failure(s)"
+                )
+                self._overlay_fail_count = 0
+                self._overlay_last_error = None
+        except Exception as error:  # noqa: BLE001 — never fail the main inference loop
+            self._overlay_fail_count += 1
+            err_text = str(error)
+            if (self._overlay_fail_count == 1
+                    or err_text != self._overlay_last_error
+                    or self._overlay_fail_count % 100 == 0):
+                log.warning(
+                    f"[vop] overlay publish failed "
+                    f"(count={self._overlay_fail_count}): {err_text}"
+                )
+            self._overlay_last_error = err_text
+
 
 # ── Plugin class ──────────────────────────────────────────────────────────────
 
@@ -596,16 +733,29 @@ class VideoObjectPerceptionPlugin:
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
+        self._publish_overlay = bool(plugin_cfg.get("publish_overlay", True))
         self._model_name = canonical_model_name(plugin_cfg.get("model", DEFAULT_MODEL))
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
         self._model = None  # lazy load
         self._model_loading = False
+        self._model_switching = False
+        self._model_gen = 0
+        self._pending_starts = 0
         self._model_load_error = None
         # The downloader's progress line while the engine bundle is being
         # fetched; None once it is in. Read by the "loading" replies below, so a
         # cold start reports how far along it is instead of a fixed sentence.
         self._model_load_status = None
+        # `_model_lock` serializes single-flight engine loading;
+        # `_model_state_lock` guards only fast in-memory state transitions
+        # (`_model`, `_model_name`, `_model_loading`, `_model_switching`,
+        # `_model_gen`, `_pending_starts`, `_model_load_error`,
+        # `_model_load_status`, `_vocabulary`) and is never held across
+        # downloads, engine init, `node.start()`, or `_retire_node()`.
+        # When nested with `_nodes_lock`, lock order is strictly
+        # `_nodes_lock` -> `_model_state_lock`.
         self._model_lock = threading.Lock()
+        self._model_state_lock = threading.Lock()
         self._nodes: dict[str, _VOPNode] = {}
         self._instance_configs: dict[str, dict] = {}  # per-instance config overrides
         # What the camera feeding each instance said about its optics
@@ -648,28 +798,80 @@ class VideoObjectPerceptionPlugin:
         """
         try:
             from utils.model_downloader import (
-                VOP_MODEL_BUNDLES, ensure_verified_bundle, require_models_subpath,
+                ensure_verified_bundle, require_models_subpath,
                 select_bundle_family,
             )
 
+            model = self._model_name
+            bundles = VOP_MODEL_BUNDLES.get(model)
+            if bundles is None:
+                return
             model_dir = require_models_subpath(
-                os.environ.get("VOP_MODEL_DIR", "/models/vop")
+                os.path.join(os.environ.get("VOP_MODEL_DIR", "/models/vop"), model)
             )
-            key = select_bundle_family(VOP_MODEL_BUNDLES)
-            entry = VOP_MODEL_BUNDLES[key]
+            key = select_bundle_family(bundles)
+            entry = bundles[key]
             vocab_only = {n: m for n, m in entry["files"].items() if n == "vocab.json"}
             if not vocab_only:
                 return
             paths = ensure_verified_bundle(
-                f"vop/{key}/vocab", model_dir, entry["base_url"], vocab_only
+                f"vop/{model}/{key}/vocab", model_dir, entry["base_url"], vocab_only
             )
             vocab = self._read_vocab(paths.get("vocab.json"))
-            if vocab and not self._vocabulary:
-                self._vocabulary = vocab
-                log.info(f"[vop] vocabulary available before load: {len(vocab)} classes")
+            # The model may have been switched while this was downloading.
+            with self._model_state_lock:
+                if vocab and not self._vocabulary and model == self._model_name:
+                    self._vocabulary = vocab
+                    log.info(f"[vop] vocabulary available before load: {len(vocab)} classes")
         except Exception as exc:
             log.warning(f"[vop] could not prefetch vocabulary ({exc}); "
                         "info will report it as unknown until the engine loads")
+
+    def _switch_model(self, requested) -> dict:
+        """Point the plugin at another model; the next start loads it.
+
+        Every running instance is stopped first: they all share the one engine
+        being dropped, and a node left running would keep publishing the old
+        model's detections under the new model's name.
+        """
+        name = canonical_model_name(str(requested))
+        with self._model_state_lock:
+            if name not in VOP_MODELS:
+                return {"status": "error", "model": self._model_name,
+                        "message": f"Unknown vop model {requested!r}; "
+                                   f"available: {', '.join(VOP_MODELS)}"}
+            if name == self._model_name:
+                return {"model": name}
+            if self._model_loading or self._model_switching or self._pending_starts > 0:
+                return {"status": "error", "model": self._model_name,
+                        "message": f"model {self._model_name!r} is still loading; "
+                                   "retry the switch once it has finished"}
+            # Claim the switch and advance `_model_gen` before retiring any node
+            # so no concurrent load or start can sneak in mid-teardown and turn
+            # a refused switch into a destructive side effect or leave an
+            # old-engine node alive under the new model name.
+            self._model_switching = True
+            self._model_gen += 1
+        try:
+            with self._nodes_lock:
+                keys = list(self._nodes)
+            for key in keys:
+                self._retire_node(key)
+            # The old engine is dropped, not closed: a one-shot recognize on
+            # another thread may still hold it mid-infer, and it is freed with
+            # that last reference.
+            with self._model_state_lock:
+                self._model = None
+                self._model_name = name
+                self._model_load_error = None
+                self._vocabulary = []
+        finally:
+            with self._model_state_lock:
+                self._model_switching = False
+        log.info(f"[vop] model switched to {name}; stopped {len(keys)} instance(s)")
+        threading.Thread(target=self._prefetch_vocabulary, daemon=True,
+                         name="vop_vocab_prefetch").start()
+        return {"model": name, "stopped_instances": keys}
 
     def _frozen_vocab_error(self, requested) -> str:
         """The one explanation both rejection paths give."""
@@ -691,59 +893,78 @@ class VideoObjectPerceptionPlugin:
             f"tools/export_vision_engines.py and republish the bundle."
         )
 
-    def _ensure_model(self):
+    def _ensure_model(self, *, _from_bg_start: bool = False):
         if self._model is not None:
             return
         with self._model_lock:
-            if self._model is not None:
-                return
-
-            # No YOLO_CONFIG_DIR / TORCH_HOME setup any more: ultralytics is not
-            # in this path at all — the engine is run directly through
-            # utils.tensorrt_runtime. Only the cv2 repair below still matters,
-            # because the decode and letterbox use it.
-
-            # Fix broken system cv2 on Jetson (circular import in mat_wrapper)
-            # and patch missing imshow for headless environments
+            with self._model_state_lock:
+                if self._model is not None:
+                    return
+                if self._model_switching:
+                    raise RuntimeError(
+                        f"model {self._model_name!r} switch in progress; retry shortly"
+                    )
+                # Both `start` and one-shot `recognize_by_photo`/`recognize_by_url`
+                # publish the same loading flag so concurrent `info()` sees live
+                # download progress rather than reporting `idle`.
+                self._model_loading = True
+                self._model_load_status = None
             try:
-                import cv2
-                # Test if cv2 is functional
-                _ = cv2.IMREAD_COLOR
-            except (ImportError, AttributeError):
-                import importlib.util, sys as _sys
-                import glob as _glob
-                # Find the .so directly
-                _so_candidates = _glob.glob("/usr/lib/python*/dist-packages/cv2/python-*/cv2.cpython-*.so")
-                if _so_candidates:
-                    _spec = importlib.util.spec_from_file_location("cv2", _so_candidates[0])
-                    _mod = importlib.util.module_from_spec(_spec)
-                    _spec.loader.exec_module(_mod)
-                    _sys.modules["cv2"] = _mod
+                # No YOLO_CONFIG_DIR / TORCH_HOME setup any more: ultralytics is not
+                # in this path at all — the engine is run directly through
+                # utils.tensorrt_runtime. Only the cv2 repair below still matters,
+                # because the decode and letterbox use it.
+
+                # Fix broken system cv2 on Jetson (circular import in mat_wrapper)
+                # and patch missing imshow for headless environments
+                try:
                     import cv2
-                else:
-                    import cv2  # let it fail naturally
+                    # Test if cv2 is functional
+                    _ = cv2.IMREAD_COLOR
+                except (ImportError, AttributeError):
+                    import importlib.util, sys as _sys
+                    import glob as _glob
+                    # Find the .so directly
+                    _so_candidates = _glob.glob("/usr/lib/python*/dist-packages/cv2/python-*/cv2.cpython-*.so")
+                    if _so_candidates:
+                        _spec = importlib.util.spec_from_file_location("cv2", _so_candidates[0])
+                        _mod = importlib.util.module_from_spec(_spec)
+                        _spec.loader.exec_module(_mod)
+                        _sys.modules["cv2"] = _mod
+                        import cv2
+                    else:
+                        import cv2  # let it fail naturally
 
-            if not hasattr(cv2, 'imshow'):
-                cv2.imshow = lambda *a, **k: None
-                cv2.waitKey = lambda *a, **k: 0
-                cv2.destroyAllWindows = lambda *a, **k: None
+                if not hasattr(cv2, 'imshow'):
+                    cv2.imshow = lambda *a, **k: None
+                    cv2.waitKey = lambda *a, **k: 0
+                    cv2.destroyAllWindows = lambda *a, **k: None
 
-            from plugins.vision_runtime import VisionEngineSession
+                from plugins.vision_runtime import VisionEngineSession
 
-            engine_path, vocab = self._resolve_engine()
-            log.info(f"[vop] loading engine: {engine_path}")
-            self._model = VisionEngineSession(engine_path)
-            # The engine's own metadata wins over the bundled vocab.json: it was
-            # written by the export that baked the classes into the weights, so
-            # it cannot be stale or out of order. vocab.json only covers an
-            # engine built without names.
-            self._vocabulary = self._model.class_names() or vocab
-            if not self._vocabulary:
-                log.warning("[vop] engine carries no class names and no vocab.json "
-                            "was readable — detections will be labelled by index")
-            log.info(f"[vop] engine loaded: {self._model_name} "
-                     f"input={self._model.input_size}, "
-                     f"{len(self._vocabulary)} classes")
+                engine_path, vocab = self._resolve_engine()
+                log.info(f"[vop] loading engine: {engine_path}")
+                session = VisionEngineSession(engine_path)
+                # The engine's own metadata wins over the bundled vocab.json: it was
+                # written by the export that baked the classes into the weights, so
+                # it cannot be stale or out of order. vocab.json only covers an
+                # engine built without names.
+                resolved_vocab = session.class_names() or vocab
+                if not resolved_vocab:
+                    log.warning("[vop] engine carries no class names and no vocab.json "
+                                "was readable — detections will be labelled by index")
+                with self._model_state_lock:
+                    self._model = session
+                    self._vocabulary = resolved_vocab
+                    self._model_load_error = None
+                log.info(f"[vop] engine loaded: {self._model_name} "
+                         f"input={session.input_size}, "
+                         f"{len(resolved_vocab)} classes")
+            finally:
+                if not _from_bg_start:
+                    with self._model_state_lock:
+                        self._model_loading = False
+                        self._model_load_status = None
 
     def _resolve_engine(self) -> tuple[str, list[str]]:
         """Return (engine path, frozen vocabulary) for the configured model.
@@ -764,8 +985,8 @@ class VideoObjectPerceptionPlugin:
 
         model_dir = os.environ.get("VOP_MODEL_DIR", "/models/vop")
         progress_cb, _ = fetch_status(
-            lambda text: setattr(self, "_model_load_status", text), "yoloe-26s-seg")
-        paths = ensure_vop_model(model_dir, progress_cb=progress_cb)
+            lambda text: setattr(self, "_model_load_status", text), configured)
+        paths = ensure_vop_model(model_dir, model=configured, progress_cb=progress_cb)
         engine = next(p for name, p in paths.items() if name.endswith(".engine"))
         return engine, self._read_vocab(paths.get("vocab.json"))
 
@@ -906,32 +1127,45 @@ class VideoObjectPerceptionPlugin:
             return self._vocabulary[cls_id]
         return str(cls_id)
 
-    def _start_node(self, node_key: str, input_topic: str):
+    def _start_node(self, node_key: str, input_topic: str,
+                    *, expected_gen: Optional[int] = None) -> bool:
         """Create and start a VOPNode for the given topic.
 
         Registers the node before starting it so a concurrent stop can always
         find and cancel it; the lock covers only the registration, never the
         start itself, so a stop is not queued behind a start it is trying to
         abort (perception/README.md § "Plugin Concurrency").
+        Lock order is strictly `_nodes_lock` -> `_model_state_lock`.
         """
         with self._nodes_lock:
             if node_key in self._nodes:
-                return
+                return True
+            with self._model_state_lock:
+                if (self._model_switching
+                        or self._model is None
+                        or (expected_gen is not None
+                            and self._model_gen != expected_gen)):
+                    return False
+                model = self._model
+                vocab = list(self._vocabulary)
             icfg = self._instance_configs.get(node_key, {})
             confidence = float(icfg.get("confidence", self._confidence))
             fps = int(icfg.get("fps", self._fps))
             publish_bbox = bool(icfg.get("publish_bbox", self._publish_bbox))
             publish_color = (_color_level(icfg["publish_color"])
                              if "publish_color" in icfg else self._publish_color)
+            publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             input_for_node = input_topic or None
-            node = _VOPNode(input_for_node, self._model, confidence, fps,
-                            node_suffix=suffix, vocabulary=self._vocabulary,
-                            publish_bbox=publish_bbox, publish_color=publish_color)
+            node = _VOPNode(input_for_node, model, confidence, fps,
+                            node_suffix=suffix, vocabulary=vocab,
+                            publish_bbox=publish_bbox, publish_color=publish_color,
+                            publish_overlay=publish_overlay)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()
         log.info(f"[vop] node started (background): {input_topic}")
+        return True
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
         """`{"camera_info": [...]}` for an `info()` answered while loading.
@@ -1005,11 +1239,16 @@ class VideoObjectPerceptionPlugin:
 
         if action == "info":
             # Report loading/error state
-            if self._model_loading:
+            with self._model_state_lock:
+                is_loading = self._model_loading or self._model_switching
+                load_status = self._model_load_status
+                load_error = self._model_load_error
+                model_name = self._model_name
+            if is_loading:
                 return {
-                    "name": "VideoObjectPerception", "manufacture": "Embodied", "model": self._model_name,
+                    "name": "VideoObjectPerception", "manufacture": "Embodied", "model": model_name,
                     "state": "loading",
-                    "desc": "Loading YOLO model...",
+                    "desc": load_status or f"Loading {model_name} model...",
                     # **The declaration does not wait for the engine.**
                     #
                     # This reply used to drop it, and agent-core records
@@ -1022,11 +1261,11 @@ class VideoObjectPerceptionPlugin:
                     # here.
                     **self._loading_camera_info(args, instance_id),
                 }
-            if self._model_load_error:
+            if load_error:
                 return {
-                    "name": "VideoObjectPerception", "manufacture": "Embodied", "model": self._model_name,
+                    "name": "VideoObjectPerception", "manufacture": "Embodied", "model": model_name,
                     "state": "error",
-                    "desc": f"Model load failed: {self._model_load_error}",
+                    "desc": f"Model load failed: {load_error}",
                 }
             with self._nodes_lock:
                 nodes = dict(self._nodes)
@@ -1035,10 +1274,13 @@ class VideoObjectPerceptionPlugin:
                 instances[key] = {
                     "input": node._input_topic,
                     "output": node._output_topic,
+                    "overlay_output": (node._overlay_topic
+                                       if node._pub_overlay is not None else None),
                     "confidence": node._confidence,
                     "fps": node._fps,
                     "publish_bbox": node._publish_bbox,
                     "publish_color": node._publish_color,
+                    "publish_overlay": node._publish_overlay,
                     "detect_count": node._detect_count,
                 }
             # Determine topic info: from running instance, args, or empty
@@ -1056,6 +1298,24 @@ class VideoObjectPerceptionPlugin:
             topics_in = [{"topic": input_topic, "format": "image/jpeg"}] if input_topic else []
             topics_out = ([{"topic": output_topic_for(input_topic), "format": "data/json"}]
                           if (input_topic or nodes) else [])
+            if input_topic:
+                if instance_id and instance_id in nodes:
+                    show_overlay = nodes[instance_id]._publish_overlay
+                elif instance_id and instance_id in self._instance_configs:
+                    show_overlay = bool(
+                        self._instance_configs[instance_id].get(
+                            "publish_overlay", self._publish_overlay
+                        )
+                    )
+                elif nodes:
+                    show_overlay = any(node._publish_overlay for node in nodes.values())
+                else:
+                    show_overlay = self._publish_overlay
+                if show_overlay:
+                    topics_out.append({
+                        "topic": overlay_topic_for(input_topic),
+                        "format": "image/jpeg",
+                    })
             state = "running" if instances else "idle"
             info = {
                 "name": "VideoObjectPerception", "manufacture": "Embodied", "model": self._model_name,
@@ -1071,7 +1331,7 @@ class VideoObjectPerceptionPlugin:
                 "instances": instances,
                 "topic_in": topics_in,
                 "topic_out": topics_out,
-                "desc": "YOLOE-26 open-vocabulary object detection (TensorRT, fixed class list)",
+                "desc": "Open-vocabulary object detection (TensorRT, fixed class list)",
             }
             # Surface a `classes` that yaml asked for and this build cannot
             # honour. Without this the card looks perfectly healthy while
@@ -1133,32 +1393,62 @@ class VideoObjectPerceptionPlugin:
             with self._nodes_lock:
                 running = self._nodes.get(node_key)
             if running is None:
-                if self._model is None:
-                    if self._model_loading:
+                start_bg = False
+                start_gen = 0
+                with self._model_state_lock:
+                    if self._model_switching:
                         return {"state": "loading",
-                                "message": (self._model_load_status
-                                            or "Model is still loading, please wait...")}
-                    if self._model_load_error:
-                        return {"state": "error", "message": f"Model failed to load: {self._model_load_error}"}
-                    # Model not loaded yet — start loading in background
-                    def _bg_start():
+                                "message": "Model switch in progress, please wait..."}
+                    start_gen = self._model_gen
+                    if self._model is None:
+                        if self._model_loading:
+                            return {"state": "loading",
+                                    "message": (self._model_load_status
+                                                or "Model is still loading, please wait...")}
+                        if self._model_load_error:
+                            return {"state": "error", "message": f"Model failed to load: {self._model_load_error}"}
+                        # Model not loaded yet — claim loading atomically before
+                        # spawning the background loader so concurrent start or
+                        # config(model=...) sees it immediately.
                         self._model_loading = True
                         self._model_load_error = None
                         self._model_load_status = None
+                        start_bg = True
+                    else:
+                        # Reserve the warm start across `_start_node()` so a
+                        # concurrent `_switch_model()` cannot snapshot `_nodes`
+                        # before this node registers and leave an old-engine
+                        # node alive after the switch.
+                        self._pending_starts += 1
+                if start_bg:
+                    def _bg_start():
                         try:
-                            self._ensure_model()
-                            self._model_loading = False
-                            self._model_load_status = None
-                            self._start_node(node_key, input_topic)
+                            self._ensure_model(_from_bg_start=True)
+                            self._start_node(node_key, input_topic, expected_gen=start_gen)
                         except Exception as e:
-                            self._model_loading = False
-                            self._model_load_error = str(e)
+                            with self._model_state_lock:
+                                self._model_load_error = str(e)
                             log.error(f"[vop] model load failed: {e}", exc_info=True)
+                        finally:
+                            with self._model_state_lock:
+                                self._model_loading = False
+                                self._model_load_status = None
                     threading.Thread(target=_bg_start, daemon=True, name="vop_model_load").start()
                     return {"state": "loading", "input": input_topic or "",
                             "output": output_topic_for(input_topic),
                             "message": "Model loading in background, will start automatically"}
-                self._start_node(node_key, input_topic)
+                try:
+                    started = self._start_node(node_key, input_topic, expected_gen=start_gen)
+                finally:
+                    with self._model_state_lock:
+                        self._pending_starts -= 1
+                if not started:
+                    with self._model_state_lock:
+                        switching = self._model_switching
+                    if switching:
+                        return {"state": "loading",
+                                "message": "Model switch in progress, please wait..."}
+                    return {"state": "idle", "input": input_topic}
                 with self._nodes_lock:
                     running = self._nodes.get(node_key)
                 if running is None:
@@ -1221,6 +1511,13 @@ class VideoObjectPerceptionPlugin:
             if cfg.get("classes"):
                 self._rejected_classes = list(cfg["classes"])
                 raise ValueError(self._frozen_vocab_error(cfg["classes"]))
+            # `model` is shared across instances, so it is applied to the plugin
+            # whichever form of config carries it, and never stored per instance.
+            switched = None
+            if "model" in cfg:
+                switched = self._switch_model(cfg.pop("model"))
+                if switched.get("status") == "error":
+                    return switched
             if instance_id:
                 with self._nodes_lock:
                     self._instance_configs[instance_id] = cfg
@@ -1229,7 +1526,8 @@ class VideoObjectPerceptionPlugin:
                 # the new config.
                 if running:
                     self._retire_node(instance_id)
-                return {"status": "configured", "instance_id": instance_id, "config": cfg}
+                return {"status": "configured", "instance_id": instance_id,
+                        "config": cfg, **(switched or {})}
             else:
                 # Update global defaults
                 if "confidence" in cfg:
@@ -1240,6 +1538,8 @@ class VideoObjectPerceptionPlugin:
                     self._publish_bbox = bool(cfg["publish_bbox"])
                 if "publish_color" in cfg:
                     self._publish_color = _color_level(cfg["publish_color"])
-                return {"status": "configured", "config": cfg}
+                if "publish_overlay" in cfg:
+                    self._publish_overlay = bool(cfg["publish_overlay"])
+                return {"status": "configured", "config": cfg, **(switched or {})}
 
         return None
