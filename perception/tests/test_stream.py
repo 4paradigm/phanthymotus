@@ -374,3 +374,34 @@ def test_a_new_stream_does_not_inherit_the_previous_error():
                       'target': 'file', 'close': ()}
     plugin._stop_locked()
     assert plugin._last_error == 'old failure'   # untouched by stopping
+
+# ── 复核：类型必须精确匹配，且容忍晚出现的话题 ────────────────────────────
+
+def test_a_similarly_named_foreign_type_is_not_mistaken_for_the_camera():
+    graph = {
+        '/other/cam': ['other_msgs/msg/CompressedImage'],
+        '/other/mic': ['other_msgs/msg/AudioChunk'],
+        '/cam': ['sensor_msgs/msg/CompressedImage'],
+        '/mic': ['audio_msgs/msg/AudioChunk'],
+    }
+    image, audio = stream_module.pick_inputs(graph, list(graph))
+    assert image == '/cam'
+    assert audio == '/mic'
+
+
+def test_inputs_are_found_even_when_the_graph_lists_nothing_first():
+    # Boot ordering: the publisher may appear after this card starts.
+    class _Node:
+        def __init__(self):
+            self.calls = 0
+
+        def get_topic_names_and_types(self):
+            self.calls += 1
+            if self.calls < 3:
+                return []
+            return [('/cam', ['sensor_msgs/msg/CompressedImage']),
+                    ('/mic', ['audio_msgs/msg/AudioChunk'])]
+
+    plugin = _plugin()
+    image, audio = plugin._resolve_inputs(_Node(), ['/cam', '/mic'], timeout=5)
+    assert image == '/cam' and audio == '/mic'

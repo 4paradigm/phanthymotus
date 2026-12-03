@@ -199,7 +199,7 @@ class PerceptionBundle:
                           exc_info=True)
 
         # `stream` sends the wired camera and microphone out of the canvas
-        # (rtmp / rtsp / file). It belongs to this layer because it only knows
+        # (rtmp / tcp / file). It belongs to this layer because it only knows
         # about `image/jpeg` and `audio/pcm-16k`, never about a robot.
         if plugins_cfg.get("stream", {}).get("enabled", False):
             try:

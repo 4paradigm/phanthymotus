@@ -48,6 +48,8 @@ SAMPLE_RATE = 16000
 DEFAULT_FPS = 15
 DEFAULT_BITRATE_KBPS = 2500
 DEFAULT_STALL_TIMEOUT_S = 10.0
+# Boot ordering: the driver's publisher usually appears after perception starts.
+DISCOVERY_TIMEOUT_S = 10.0
 FIRST_FRAME_TIMEOUT_S = 5.0
 STARTUP_CHECK_S = 3.0
 TARGETS = ('rtmp', 'tcp', 'file')
@@ -63,6 +65,22 @@ CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
+
+def pick_inputs(graph, topics):
+    """Which declared topic is the camera and which is the microphone.
+
+    Exact type match: a foreign `other_msgs/msg/CompressedImage` is not the type
+    the subscription is created with, so DDS would deliver nothing and the stream
+    would silently have no input.
+    """
+    image_topic = audio_topic = ''
+    for topic in topics:
+        kinds = graph.get(topic) or []
+        if not image_topic and IMAGE_TYPE in kinds:
+            image_topic = topic
+        elif not audio_topic and AUDIO_TYPE in kinds:
+            audio_topic = topic
+    return image_topic, audio_topic
 
 def validate_destination(target: str, value: str) -> str:
     """Reject a destination that cannot work before ffmpeg is ever started."""
@@ -286,11 +304,15 @@ class StreamPlugin:
         return [one] if isinstance(one, str) and one else []
 
     def _build_inputs(self, topics):
-        """One node, two subscriptions, topics chosen by message type.
+        """One node, two subscriptions, topics chosen by exact message type.
 
         The canvas hands over the connections it resolved; which one is the
         camera and which is the microphone is decided from the ROS graph rather
         than from the order they arrived in.
+
+        The graph is polled for a bounded time: at boot the driver's publisher
+        often appears after perception, and a single lookup would leave this card
+        bound to nothing for the life of the process.
         """
         from audio_msgs.msg import AudioChunk
         from rclpy.node import Node
@@ -302,14 +324,7 @@ class StreamPlugin:
                          history=HistoryPolicy.KEEP_LAST, depth=1,
                          durability=DurabilityPolicy.VOLATILE)
         node = Node('perception_stream')
-        types = dict(node.get_topic_names_and_types())
-        image_topic = audio_topic = ''
-        for topic in topics:
-            kinds = types.get(topic) or []
-            if not image_topic and any(k.endswith('CompressedImage') for k in kinds):
-                image_topic = topic
-            elif not audio_topic and any(k.endswith('AudioChunk') for k in kinds):
-                audio_topic = topic
+        image_topic, audio_topic = self._resolve_inputs(node, topics)
         if image_topic:
             node.create_subscription(CompressedImage, image_topic,
                                      lambda msg: self._on_jpeg(bytes(msg.data)), qos)
@@ -318,6 +333,18 @@ class StreamPlugin:
                                      lambda msg: self._on_pcm(bytes(msg.data),
                                                               getattr(msg, 'format', '')), qos)
         return _Inputs(node, image_topic, audio_topic)
+
+    def _resolve_inputs(self, node, topics, timeout=None):
+        """Poll the graph until both inputs are known, or the deadline passes."""
+        if timeout is None:
+            timeout = DISCOVERY_TIMEOUT_S
+        deadline = time.monotonic() + timeout
+        while True:
+            image_topic, audio_topic = pick_inputs(
+                dict(node.get_topic_names_and_types()), topics)
+            if (image_topic and audio_topic) or time.monotonic() > deadline:
+                return image_topic, audio_topic
+            time.sleep(0.25)
 
     def _on_jpeg(self, data):
         if data:
