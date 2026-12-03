@@ -18,6 +18,26 @@ log = logging.getLogger(__name__)
 _STOP = object()
 _DEFAULT_QUEUE_SIZE = 512
 _DEFAULT_QUEUE_BYTES = 128 * 1024 * 1024
+_ZIP_CHUNK_BYTES = 1024 * 1024
+
+
+class _SaveCancelled(Exception):
+    """Internal signal raised when save() is cancelled by a concurrent stop."""
+
+
+def _write_zip_cancellable(
+    zf: zipfile.ZipFile, src: Path, arcname: str, cancelled: threading.Event
+) -> None:
+    info = zipfile.ZipInfo.from_file(src, arcname)
+    info.compress_type = zipfile.ZIP_STORED
+    with src.open("rb") as inp, zf.open(info, "w", force_zip64=True) as out:
+        while True:
+            if cancelled.is_set():
+                raise _SaveCancelled()
+            chunk = inp.read(_ZIP_CHUNK_BYTES)
+            if not chunk:
+                break
+            out.write(chunk)
 
 
 def _open_bag_writer(bag_dir: Path):
@@ -87,6 +107,8 @@ class Episode:
         self._bag_dir = self._staging / "bag"
 
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._cancelled = threading.Event()
         self._state = "recording"
         self._error = ""
         self._pending_bytes = 0
@@ -131,11 +153,15 @@ class Episode:
                 meta["ros_type"] = ros_type
                 meta["offered_qos_profiles"] = offered_qos_profiles or ""
 
+    def cancel(self) -> None:
+        """Signal an active recording or in-flight save() to abort promptly."""
+        self._cancelled.set()
+
     def write(self, topic: str, raw_bytes: bytes, recv_ns: int) -> bool:
         """Enqueue a raw CDR message without blocking the ROS callback thread."""
         size = len(raw_bytes)
         with self._lock:
-            if self._state != "recording" or topic not in self._counts:
+            if self._state != "recording" or self._cancelled.is_set() or topic not in self._counts:
                 return False
             c = self._counts[topic]
             c["received"] += 1
@@ -184,7 +210,7 @@ class Episode:
         while True:
             item = self._queue.get()
             if item is _STOP:
-                if not self._error:
+                if not self._error and not self._cancelled.is_set():
                     for topic in self.topics:
                         try:
                             self._ensure_registered(topic)
@@ -196,7 +222,7 @@ class Episode:
 
             topic, raw, recv_ns = item
             try:
-                if not self._error:
+                if not self._error and not self._cancelled.is_set():
                     self._ensure_registered(topic)
                     self._writer.write(topic, raw, recv_ns)
                     with self._lock:
@@ -209,24 +235,25 @@ class Episode:
                     self._pending_bytes -= len(raw)
 
     def _close_writer(self) -> None:
-        with self._lock:
-            if self._state != "recording":
-                return
-            self._state = "closing"
-            self.ended_at_ns = time.time_ns()
-
-        self._queue.put(_STOP)
-        self._thread.join()
-
-        try:
-            close = getattr(self._writer, "close", None)
-            if callable(close):
-                close()
-        except Exception as exc:
+        with self._close_lock:
             with self._lock:
-                self._error = self._error or f"关闭 rosbag2 失败: {exc}"
-        finally:
-            self._writer = None
+                if self._state != "recording":
+                    return
+                self._state = "closing"
+                self.ended_at_ns = time.time_ns()
+
+            self._queue.put(_STOP)
+            self._thread.join()
+
+            try:
+                close = getattr(self._writer, "close", None)
+                if callable(close):
+                    close()
+            except Exception as exc:
+                with self._lock:
+                    self._error = self._error or f"关闭 rosbag2 失败: {exc}"
+            finally:
+                self._writer = None
 
     def _build_manifest(self, statuses: dict[str, dict] | None) -> dict:
         snap = self.stats()
@@ -271,6 +298,10 @@ class Episode:
     def save(self, statuses: dict[str, dict] | None = None) -> str:
         """Finalize the rosbag2 sqlite3 store and publish a flat ZIP archive."""
         self._close_writer()
+        if self._cancelled.is_set():
+            self._state = "cancelled"
+            shutil.rmtree(self._staging, ignore_errors=True)
+            raise RuntimeError("录制保存已被停止操作取消")
         if self._error:
             self._state = "error"
             shutil.rmtree(self._staging, ignore_errors=True)
@@ -288,12 +319,19 @@ class Episode:
             with zipfile.ZipFile(
                 tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True
             ) as zf:
-                zf.write(manifest_path, "manifest.json")
+                _write_zip_cancellable(zf, manifest_path, "manifest.json", self._cancelled)
                 if self._bag_dir.is_dir():
                     for path in sorted(self._bag_dir.iterdir()):
                         if path.is_file():
-                            zf.write(path, path.name)
+                            _write_zip_cancellable(zf, path, path.name, self._cancelled)
+            if self._cancelled.is_set():
+                raise _SaveCancelled()
             os.replace(tmp_zip, self._final)
+        except _SaveCancelled:
+            tmp_zip.unlink(missing_ok=True)
+            self._state = "cancelled"
+            shutil.rmtree(self._staging, ignore_errors=True)
+            raise RuntimeError("录制保存已被停止操作取消") from None
         except BaseException:
             tmp_zip.unlink(missing_ok=True)
             self._state = "error"
@@ -306,6 +344,7 @@ class Episode:
 
     def discard(self) -> None:
         """Stop recording and remove all uncommitted staging files."""
+        self._cancelled.set()
         self._close_writer()
         self._state = "discarded"
         shutil.rmtree(self._staging, ignore_errors=True)

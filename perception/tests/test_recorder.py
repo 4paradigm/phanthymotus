@@ -439,10 +439,10 @@ def test_unsupported_custom_topic_recorded_in_manifest_without_blocking_others(
     assert m_by_topic["/vendor/custom"]["written"] == 0
 
 
-def test_concurrent_save_and_stop_are_serialized(fake_bag, tmp_path, monkeypatch):
+def test_stop_completes_promptly_and_cancels_in_flight_save(fake_bag, tmp_path, monkeypatch):
     nodes = []
-    entered_save = threading.Event()
-    allow_finish = threading.Event()
+    entered_zip = threading.Event()
+    allow_zip_continue = threading.Event()
 
     def _open_node(topics, on_msg, on_st):
         initial = {"/cam": {"subscription_status": "subscribed", "ros_type": "std_msgs/msg/String"}}
@@ -450,47 +450,51 @@ def test_concurrent_save_and_stop_are_serialized(fake_bag, tmp_path, monkeypatch
         nodes.append(node)
         return node
 
-    orig_save = storage.Episode.save
+    orig_write_zip = storage._write_zip_cancellable
 
-    def _gated_save(self, statuses=None):
-        entered_save.set()
-        assert allow_finish.wait(timeout=5)
-        return orig_save(self, statuses=statuses)
+    def _slow_zip(zf, src, arcname, cancelled):
+        entered_zip.set()
+        assert allow_zip_continue.wait(timeout=5)
+        return orig_write_zip(zf, src, arcname, cancelled)
 
     monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
-    monkeypatch.setattr(storage.Episode, "save", _gated_save)
+    monkeypatch.setattr(storage, "_write_zip_cancellable", _slow_zip)
 
     ex = _FakeExecutor()
     plugin = RecorderPlugin({"data_dir": str(tmp_path)}, ex)
     plugin.dispatch("recorder", {"action": "start", "input_topic": "/cam"})
-    plugin.dispatch("recorder", {"action": "record", "task": "race check"})
+    plugin.dispatch("recorder", {"action": "record", "task": "cancel save on stop"})
     nodes[-1].emit_message("/cam", b"payload", 1000)
 
-    results = {}
+    save_outcome = {}
 
     def _run_save():
-        results["save"] = plugin.dispatch("recorder", {"action": "save"})
-
-    def _run_stop():
-        results["stop"] = plugin.dispatch("recorder", {"action": "stop"})
+        try:
+            save_outcome["result"] = plugin.dispatch("recorder", {"action": "save"})
+        except Exception as exc:
+            save_outcome["error"] = exc
 
     t_save = threading.Thread(target=_run_save)
     t_save.start()
-    assert entered_save.wait(timeout=5)
+    assert entered_zip.wait(timeout=5)
 
-    t_stop = threading.Thread(target=_run_stop)
-    t_stop.start()
-    allow_finish.set()
-
-    t_save.join(timeout=5)
-    t_stop.join(timeout=5)
-
-    assert results["save"]["state"] == "saved"
-    assert Path(results["save"]["path"]).exists()
-    assert results["stop"]["state"] == "idle"
-    assert results["stop"]["last_episode"]["state"] == "saved"
+    # stop() must return promptly while save() is still blocked inside ZIP packaging.
+    stop_res = plugin.dispatch("recorder", {"action": "stop"})
+    assert stop_res["state"] == "idle"
+    assert stop_res["recording_state"] == "idle"
+    assert stop_res["last_episode"]["state"] == "interrupted"
     assert nodes[-1].closed and nodes[-1].destroyed
     assert ex.nodes == []
+    assert fake_bag[0].closed is True
+
+    # Release the blocked save; it must observe cancellation and leave no partial artifacts.
+    allow_zip_continue.set()
+    t_save.join(timeout=5)
+    assert not t_save.is_alive()
+    assert isinstance(save_outcome.get("error"), RuntimeError)
+    assert list(tmp_path.glob("*.zip")) == []
+    assert list(tmp_path.glob(".*.tmp")) == []
+    assert list(tmp_path.glob(".staging-*")) == []
 
 
 # ── Real ROS 2 rosbag2 sqlite3 round-trip (runs on ROS hosts with --noconftest) ──
