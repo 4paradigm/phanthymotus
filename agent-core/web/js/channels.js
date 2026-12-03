@@ -134,7 +134,7 @@ function _showAddForm() {
       </div>
       <div class="channel-form-row hidden" id="channel-form-wecom-qr-row">
         <button class="btn-ghost btn-sm" type="button" id="channel-form-wecom-qr">企业微信扫码授权</button>
-        <span class="channel-users-hint">扫码无需填写 ID 和凭据；也可手动填写已有机器人凭据</span>
+        <span class="channel-users-hint">先填写渠道 ID，再扫码授权；也可手动填写已有机器人凭据</span>
       </div>
       <div class="channel-form-row hidden" id="channel-form-bot-id-row">
         <label>Bot ID</label>
@@ -209,9 +209,12 @@ function _showAddForm() {
   updateFormFields();
 
   document.getElementById('channel-form-wecom-qr').addEventListener('click', () => {
+    const id = document.getElementById('channel-form-id').value.trim();
+    if (!id) { alert('请先填写渠道 ID。'); return; }
+    if (_channels.some(ch => ch.id === id)) { alert('该渠道 ID 已存在，请使用其他 ID。'); return; }
     form.replaceChildren();
     _addBtn.disabled = true;
-    _closeWecom = openWecomOnboarding(form, () => {
+    _closeWecom = openWecomOnboarding(form, id, () => {
       _closeWecom = null;
       _addBtn.disabled = false;
       form.remove();

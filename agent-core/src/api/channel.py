@@ -225,6 +225,10 @@ async def qq_qr_session(action: str, req: QQSessionRef, response: fastapi.Respon
     return await asyncio.to_thread(session.snapshot)
 
 
+class WecomQRStartReq(BaseModel):
+    channel_id: str = Field(min_length=1)
+
+
 class WecomSessionRef(BaseModel):
     session_id: str = Field(min_length=43, max_length=43)
 
@@ -237,9 +241,13 @@ def _wecom_setup():
 
 
 @router.post('/wecom/qr/start')
-async def start_wecom_qr(response: fastapi.Response):
+async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
-    session = _wecom_setup().start()
+    setup = _wecom_setup()
+    try:
+        session = setup.start(req.channel_id)
+    except ValueError as exc:
+        raise fastapi.HTTPException(400, str(exc)) from exc
     if session is None:
         raise fastapi.HTTPException(429, 'Too many QR sessions')
     return session

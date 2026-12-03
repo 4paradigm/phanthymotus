@@ -26,6 +26,7 @@ _SETUP_LOCK = asyncio.Lock()
 
 @dataclass
 class Session:
+    requested_channel_id: str
     id: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     created: float = field(default_factory=time.monotonic)
     state: str = 'starting'
@@ -89,11 +90,10 @@ async def _scan(session):
             await asyncio.sleep(3)
 
 
-def _save(bot_id, secret):
+def _save(channel_id, bot_id, secret):
     for channel in _get_channel_configs():
         if channel['platform'] == 'wecom' and channel.get('config', {}).get('bot_id') == bot_id:
             return channel['id'], False
-    channel_id = 'wecom_' + secrets.token_hex(8)
     add_channel_config(channel_id, 'wecom', {'bot_id': bot_id, 'secret': secret}, enabled=True)
     return channel_id, True
 
@@ -104,7 +104,8 @@ async def _run(session):
         session.qr = ''
         async with _SETUP_LOCK:
             session.state = 'configuring'
-            channel_id, created = await asyncio.to_thread(_save, bot_id, secret)
+            channel_id, created = await asyncio.to_thread(
+                _save, session.requested_channel_id, bot_id, secret)
             session.channel_id = channel_id
         del bot_id, secret
         if not created:
@@ -123,14 +124,19 @@ async def _run(session):
         session.qr = ''
 
 
-def start():
+def start(channel_id):
+    channel_id = channel_id.strip()
+    if not channel_id:
+        raise ValueError('请先填写渠道 ID。')
+    if any(channel['id'] == channel_id for channel in _get_channel_configs()):
+        raise ValueError('该渠道 ID 已存在，请使用其他 ID。')
     now = time.monotonic()
     for key, session in list(_SESSIONS.items()):
         if session.task.done() and (session.state == 'cancelled' or now - session.created > _TTL * 3):
             del _SESSIONS[key]
     if len(_SESSIONS) >= 64 or sum(not s.task.done() for s in _SESSIONS.values()) >= 4:
         return None
-    session = Session()
+    session = Session(requested_channel_id=channel_id)
     _SESSIONS[session.id] = session
     session.task = asyncio.create_task(_run(session))
     return session.snapshot()

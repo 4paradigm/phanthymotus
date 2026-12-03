@@ -12,22 +12,23 @@ const statusText = {
 };
 const finalStates = new Set(['connected', 'saved', 'duplicate', 'expired', 'failed', 'cancelled']);
 
-async function request(action, sessionId) {
+async function request(action, body) {
   const response = await fetch('/api/channel/wecom/qr/' + action, {
     method: 'POST',
     cache: 'no-store',
     keepalive: action === 'cancel',
-    ...(sessionId ? {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId }),
-    } : {}),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(response.status === 403
-    ? '请先启用 Dashboard 身份验证。' : statusText.failed);
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(response.status === 403 ? '请先启用 Dashboard 身份验证。'
+      : typeof error.detail === 'string' ? error.detail : statusText.failed);
+  }
   return response.json();
 }
 
-export function openWecomOnboarding(container, onClose) {
+export function openWecomOnboarding(container, channelId, onClose) {
   container.innerHTML = `
     <div class="channel-wecom-onboarding">
       <p role="status"></p>
@@ -58,10 +59,11 @@ export function openWecomOnboarding(container, onClose) {
   async function advance(action) {
     retry.hidden = true;
     try {
-      const value = await request(action, action === 'status' ? sessionId : undefined);
+      const value = await request(action, action === 'start'
+        ? { channel_id: channelId } : { session_id: sessionId });
       sessionId = value.session_id;
       if (closed) {
-        await request('cancel', sessionId);
+        await request('cancel', { session_id: sessionId });
         return;
       }
       render(value);
@@ -80,13 +82,13 @@ export function openWecomOnboarding(container, onClose) {
     closed = true;
     clearTimeout(timer);
     window.removeEventListener('pagehide', cancel);
-    if (sessionId) request('cancel', sessionId).catch(() => {});
+    if (sessionId) request('cancel', { session_id: sessionId }).catch(() => {});
     onClose();
   }
 
   retry.onclick = async () => {
     retry.hidden = true;
-    if (sessionId) await request('cancel', sessionId).catch(() => {});
+    if (sessionId) await request('cancel', { session_id: sessionId }).catch(() => {});
     if (!closed) {
       label.textContent = statusText.starting;
       advance('start');
