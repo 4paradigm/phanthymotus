@@ -727,7 +727,7 @@ class ChannelManager:
             user = {'role': 'viewer'}
         elif is_bot and msg.platform == 'lan':
             from peer import store
-            peer = store.get(msg.user_id)
+            peer = await asyncio.to_thread(store.get, msg.user_id)
             if not peer or peer['role'] not in ('viewer', 'operator'):
                 return
             user = {'role': peer['role']}

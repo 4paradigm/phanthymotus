@@ -1,5 +1,7 @@
 """Verified LAN messages retain peer authority through collection and dispatch."""
+import asyncio
 import json
+import threading
 import os
 import pathlib
 import sys
@@ -14,7 +16,10 @@ import collector
 import mcp_client
 from channel.adapter import InboundMessage
 from channel.manager import manager
-from event.llm import _bot_channel_restricted, _lan_channel_tool_allowed
+from event.llm import (
+    _bot_channel_restricted, _lan_channel_tool_allowed,
+    _lan_channel_permissions, _lan_peer_tool_allowed,
+)
 
 
 class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +66,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         trigger = collector._build_trigger([event], urgent=True)
         self.assertEqual(trigger['_lan_peer_ids'], ['peer1'])
         with mock.patch('peer.store.get', return_value={'role': 'viewer', 'tool_filter': '*'}):
-            self.assertFalse(_lan_channel_tool_allowed('Write', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('Write', trigger))
 
     async def test_same_peer_batches_together_but_not_with_feishu(self):
         event = await self.inbound()
@@ -82,7 +87,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(_bot_channel_restricted(trigger))
         self.assertEqual(trigger['_lan_peer_ids'], [])
 
-    def test_dispatch_rechecks_role_filter_and_revocation(self):
+    async def test_dispatch_rechecks_role_filter_and_revocation(self):
         trigger = {'_lan_peer_ids': ['peer1']}
         registry = {'device': {'category': 'driver', 'tool_meta': {
             'mcp__device__camera': {'type': 'sensor'},
@@ -91,24 +96,60 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         peer = {'role': 'operator', 'tool_filter': '*'}
         with mock.patch.dict(mcp_client.registry, registry, clear=True), \
              mock.patch('peer.store.get', side_effect=lambda _: peer):
-            self.assertTrue(_lan_channel_tool_allowed('Write', trigger))
-            self.assertTrue(_lan_channel_tool_allowed('mcp__device__navigate', trigger))
+            self.assertTrue(await _lan_channel_tool_allowed('Write', trigger))
+            self.assertTrue(await _lan_channel_tool_allowed('mcp__device__navigate', trigger))
             peer['role'] = 'viewer'
-            self.assertFalse(_lan_channel_tool_allowed('mcp__device__navigate', trigger))
-            self.assertTrue(_lan_channel_tool_allowed('mcp__device__camera', trigger))
-            self.assertFalse(_lan_channel_tool_allowed('Write', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('mcp__device__navigate', trigger))
+            self.assertTrue(await _lan_channel_tool_allowed('mcp__device__camera', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('Write', trigger))
             peer.update(role='operator', tool_filter='camera')
-            self.assertFalse(_lan_channel_tool_allowed('mcp__device__navigate', trigger))
-            self.assertFalse(_lan_channel_tool_allowed('subagent_spawn', trigger))
-            self.assertTrue(_lan_channel_tool_allowed('mcp__channel__channel_reply', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('mcp__device__navigate', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('subagent_spawn', trigger))
+            self.assertTrue(await _lan_channel_tool_allowed('mcp__channel__channel_reply', trigger))
             peer['role'] = 'blocked'
-            self.assertFalse(_lan_channel_tool_allowed('mcp__channel__channel_reply', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('mcp__channel__channel_reply', trigger))
         with mock.patch('peer.store.get', return_value=None):
-            self.assertFalse(_lan_channel_tool_allowed('Write', trigger))
+            self.assertFalse(await _lan_channel_tool_allowed('Write', trigger))
 
-    def test_other_channel_turns_do_not_consult_peer_permissions(self):
+    async def test_other_channel_turns_do_not_consult_peer_permissions(self):
         with mock.patch('peer.store.get') as lookup:
             for trigger in ({}, {'_lan_peer_ids': []}):
                 for name in ('Write', 'mcp__device__navigate', 'mcp__channel__channel_reply'):
-                    self.assertTrue(_lan_channel_tool_allowed(name, trigger))
+                    self.assertTrue(await _lan_channel_tool_allowed(name, trigger))
             lookup.assert_not_called()
+
+    async def test_slow_permission_read_leaves_event_loop_responsive(self):
+        entered, release = threading.Event(), threading.Event()
+        loop_thread = threading.get_ident()
+
+        def slow_get(peer_id):
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            entered.set()
+            if not release.wait(timeout=2):
+                raise AssertionError('event loop did not release the database reader')
+            return {'role': 'operator', 'tool_filter': '*'}
+
+        with mock.patch('peer.store.get', side_effect=slow_get):
+            task = asyncio.create_task(_lan_channel_tool_allowed(
+                'Write', {'_lan_peer_ids': ['peer1']}))
+            try:
+                async def wait_for_reader():
+                    while not entered.is_set():
+                        await asyncio.sleep(0)
+                await asyncio.wait_for(wait_for_reader(), timeout=1)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                allowed = await task
+            self.assertTrue(allowed)
+
+    async def test_advertisement_reuses_snapshot_without_repeated_queries(self):
+        registry = {'device': {'category': 'driver', 'tool_meta': {
+            'mcp__device__camera': {'type': 'sensor'}}}}
+        with mock.patch.dict(mcp_client.registry, registry, clear=True), \
+             mock.patch('peer.store.get', return_value={
+                'role': 'operator', 'tool_filter': '*'}) as lookup:
+            peers = await _lan_channel_permissions({'_lan_peer_ids': ['peer1']})
+            for name in ('Write', 'finish', 'mcp__device__camera'):
+                self.assertTrue(_lan_peer_tool_allowed(name, peers))
+            lookup.assert_called_once_with('peer1')

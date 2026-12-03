@@ -648,24 +648,39 @@ def _channel_tool_restricted(trigger_event: dict) -> bool:
     return _bot_channel_restricted(trigger_event) or _viewer_channel_restricted(trigger_event)
 
 
-def _lan_channel_tool_allowed(name: str, trigger_event: dict) -> bool:
-    """Recheck paired principals at dispatch, including revocation during a turn.
+async def _lan_channel_permissions(trigger_event: dict) -> list:
+    """Read each principal once off the event loop; never cache across dispatches."""
+    peer_ids = trigger_event.get('_lan_peer_ids', [])
+    if not peer_ids:
+        return []
+    from peer import store
+
+    def load():
+        return [store.get(peer_id) for peer_id in peer_ids]
+
+    return await asyncio.to_thread(load)
+
+
+async def _lan_channel_tool_allowed(name: str, trigger_event: dict) -> bool:
+    return _lan_peer_tool_allowed(name, await _lan_channel_permissions(trigger_event))
+
+
+def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
+    """Evaluate loaded principals without database I/O.
 
     Restricted filters cannot be bypassed through system execution/delegation.
     Replies remain available without having to grant the channel tool explicitly.
     """
-    peer_ids = trigger_event.get('_lan_peer_ids', [])
-    if not peer_ids:
+    if not peers:
         return True
-    from peer import store, tools
-    for peer_id in peer_ids:
-        peer = store.get(peer_id)
+    from peer import tools
+    for peer in peers:
         if not peer or peer['role'] not in ('viewer', 'operator'):
             return False
         if name in ('finish', 'mcp__channel__channel_reply'):
             continue
         if name.startswith('mcp__'):
-            if not tools.check_tool_permission(peer_id, name)[0]:
+            if not tools.check_tool_permission_for_peer(peer, name)[0]:
                 return False
         elif peer['role'] != 'operator' or peer.get('tool_filter', '*').strip() != '*':
             if name not in _VIEWER_READ_ONLY_SYSTEM_TOOLS:
@@ -2477,10 +2492,11 @@ class Event:
                 schema for schema in bound_schemas
                 if _restricted_channel_tool_allowed(schema['name'], bot_restricted=bot_restricted)
             ]
+        lan_permissions = await _lan_channel_permissions(trigger_event)
         system_tools = [t for t in system_tools
-                        if _lan_channel_tool_allowed(t['schema']['name'], trigger_event)]
+                        if _lan_peer_tool_allowed(t['schema']['name'], lan_permissions)]
         bound_schemas = [s for s in bound_schemas
-                         if _lan_channel_tool_allowed(s['name'], trigger_event)]
+                         if _lan_peer_tool_allowed(s['name'], lan_permissions)]
         all_tool_list = (
             [{'type': 'function', 'function': t['schema']} for t in system_tools]
             + [{'type': 'function', 'function': s} for s in bound_schemas]
@@ -2763,7 +2779,7 @@ class Event:
 
                 if chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
-                elif not _lan_channel_tool_allowed(name, trigger_event):
+                elif not await _lan_channel_tool_allowed(name, trigger_event):
                     result = 'Error: LAN peer role or tool_filter does not allow this tool.'
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
                     reason = 'an untrusted bot source' if bot_restricted else 'a viewer-role source'
