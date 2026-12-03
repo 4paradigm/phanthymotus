@@ -342,3 +342,35 @@ def test_the_muxer_follows_the_requested_suffix(tmp_path):
             'file', str(tmp_path / f'take{suffix}'), fps=15,
             bitrate_kbps=2500, audio_fd=7)
         assert expected in command, (suffix, command[-4:])
+
+def test_a_stalled_camera_finishes_the_stream_instead_of_leaving_it_live():
+    # Breaking out of the pump is not enough: ffmpeg would wait on pipes nobody
+    # closed, and info() would keep reporting `live`.
+    plugin = _plugin(stall_timeout_s=1)
+    proc = _FakeProc()
+    proc.stdin = io.BytesIO()
+    proc.poll = lambda: None
+    read_fd, write_fd = os.pipe()
+    stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+              'log': io.BytesIO(), 'destination': '/tmp/x.mp4',
+              'target': 'file', 'close': (write_fd,)}
+    plugin._stream = stream
+    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic() - 30
+    try:
+        plugin._pump(stream, write_fd)
+    finally:
+        os.close(read_fd)
+    assert plugin._stream is None            # no longer reported as live
+    assert '没有画面' in plugin._last_error    # and it says why
+
+
+def test_a_new_stream_does_not_inherit_the_previous_error():
+    plugin = _plugin()
+    plugin._last_error = 'old failure'
+    proc = _FakeProc()
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+                      'log': io.BytesIO(), 'destination': '/tmp/x.mp4',
+                      'target': 'file', 'close': ()}
+    plugin._stop_locked()
+    assert plugin._last_error == 'old failure'   # untouched by stopping

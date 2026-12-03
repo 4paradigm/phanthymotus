@@ -524,6 +524,7 @@ class StreamPlugin:
         with self._lock:
             self._stream = stream
             self._frames, self._started_at = 0, time.monotonic()
+            self._last_error = ''      # a new stream must not inherit an old failure
         thread = threading.Thread(target=self._pump, args=(stream, audio_w),
                                   daemon=True, name='perception-stream')
         stream['thread'] = thread
@@ -585,6 +586,13 @@ class StreamPlugin:
                     time.sleep(remaining)
         finally:
             stream['ended_at'] = last_write_at
+            # Leaving the loop is not enough: ffmpeg stays blocked on pipes that
+            # are still open, and `info` keeps answering `live` because the
+            # process never exits. Every way out of this thread has to finish the
+            # stream the same way `end_live` does.
+            with self._lock:
+                if self._stream is stream:
+                    self._stop_locked()
 
     @staticmethod
     def _write(handle, data, budget=0.5):
