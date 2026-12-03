@@ -634,7 +634,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             state.flank_clear_depth = None
         centre = (rear - front) / 2.
         flank_clearance = flank_distance_from_pivot(state, centre)
-        if flank_view is not None and flank_clearance > width:
+        if flank_view is not None and flank_clearance > 0.:
             distances = np.arange(state.obstacle_depth + 2. * margin,
                                   max(2. * body_length + stop_line, target_room + rear) - along, max(.05, margin))
             if state.flank_clear_depth is not None:
@@ -756,7 +756,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         if abs(error) <= return_tolerance(floor) or floor > yaw_limit:
             state.standstill_wz = 0. if error else None
             return 0., 0.
-        state.standstill_wz = math.copysign(min(yaw_limit, max(floor, yaw_gain * abs(error))), error)
+        state.standstill_wz = math.copysign(min(yaw_limit, max(floor, 1.5 * yaw_gain * abs(error))), error)
         # Brake forward momentum before starting an in-place post-detour pivot.
         if measured[0] > .12:
             return 0., 0.
