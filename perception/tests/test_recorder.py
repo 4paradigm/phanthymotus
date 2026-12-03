@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 import types
 import zipfile
 
@@ -323,7 +324,7 @@ def test_plugin_full_lifecycle_and_camera_info(fake_bag, tmp_path, monkeypatch):
     # Tool contract: single wildcard input, processor type, record/save/discard
     tool = plugin.get_tools()[0]
     assert tool["type"] == "processor"
-    assert tool["topic_in"] == [{"format": "*", "desc": "任意 ROS 2 话题，可接多路"}]
+    assert len(tool["topic_in"]) == 1 and tool["topic_in"][0]["format"] == "*"
     assert tool["topic_out"] == []
     assert set(tool["inputSchema"]["x-action-params"]) == {"record", "save", "discard"}
 
@@ -391,6 +392,104 @@ def test_plugin_full_lifecycle_and_camera_info(fake_bag, tmp_path, monkeypatch):
     assert stopped["state"] == "idle"
     assert stopped["last_episode"]["state"] == "interrupted"
     assert node.closed and node.destroyed
+    assert ex.nodes == []
+
+
+def test_unsupported_custom_topic_recorded_in_manifest_without_blocking_others(
+    fake_bag, tmp_path, monkeypatch
+):
+    nodes = []
+
+    def _open_node(topics, on_msg, on_st):
+        initial = {
+            "/cam/head": {
+                "subscription_status": "subscribed",
+                "ros_type": "sensor_msgs/msg/CompressedImage",
+            },
+            "/vendor/custom": {
+                "subscription_status": "unsupported_type",
+                "ros_type": "vendor_msgs/msg/Proprietary",
+                "error": "无法加载消息类型 vendor_msgs/msg/Proprietary: No module named 'vendor_msgs'",
+            },
+        }
+        node = _FakeRecorderNode(topics, on_msg, on_st, initial=initial)
+        nodes.append(node)
+        return node
+
+    monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
+    plugin = RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+
+    info = plugin.dispatch("recorder", {"action": "start", "input_topics": ["/cam/head", "/vendor/custom"]})
+    by_topic = {row["topic"]: row for row in info["topic_in"]}
+    assert by_topic["/vendor/custom"]["subscription_status"] == "unsupported_type"
+    assert "vendor_msgs" in by_topic["/vendor/custom"]["error"]
+
+    plugin.dispatch("recorder", {"action": "record", "task": "mixed boundary check"})
+    nodes[-1].emit_message("/cam/head", b"frame-1", 1000)
+    saved = plugin.dispatch("recorder", {"action": "save"})
+    assert saved["written_by_topic"] == {"/cam/head": 1, "/vendor/custom": 0}
+
+    with zipfile.ZipFile(saved["path"]) as zf:
+        manifest = json.loads(zf.read("manifest.json"))
+    m_by_topic = {row["topic"]: row for row in manifest["topics"]}
+    assert m_by_topic["/cam/head"]["written"] == 1
+    assert m_by_topic["/vendor/custom"]["subscription_status"] == "unsupported_type"
+    assert m_by_topic["/vendor/custom"]["ros_type"] == "vendor_msgs/msg/Proprietary"
+    assert "vendor_msgs" in m_by_topic["/vendor/custom"]["error"]
+    assert m_by_topic["/vendor/custom"]["written"] == 0
+
+
+def test_concurrent_save_and_stop_are_serialized(fake_bag, tmp_path, monkeypatch):
+    nodes = []
+    entered_save = threading.Event()
+    allow_finish = threading.Event()
+
+    def _open_node(topics, on_msg, on_st):
+        initial = {"/cam": {"subscription_status": "subscribed", "ros_type": "std_msgs/msg/String"}}
+        node = _FakeRecorderNode(topics, on_msg, on_st, initial=initial)
+        nodes.append(node)
+        return node
+
+    orig_save = storage.Episode.save
+
+    def _gated_save(self, statuses=None):
+        entered_save.set()
+        assert allow_finish.wait(timeout=5)
+        return orig_save(self, statuses=statuses)
+
+    monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
+    monkeypatch.setattr(storage.Episode, "save", _gated_save)
+
+    ex = _FakeExecutor()
+    plugin = RecorderPlugin({"data_dir": str(tmp_path)}, ex)
+    plugin.dispatch("recorder", {"action": "start", "input_topic": "/cam"})
+    plugin.dispatch("recorder", {"action": "record", "task": "race check"})
+    nodes[-1].emit_message("/cam", b"payload", 1000)
+
+    results = {}
+
+    def _run_save():
+        results["save"] = plugin.dispatch("recorder", {"action": "save"})
+
+    def _run_stop():
+        results["stop"] = plugin.dispatch("recorder", {"action": "stop"})
+
+    t_save = threading.Thread(target=_run_save)
+    t_save.start()
+    assert entered_save.wait(timeout=5)
+
+    t_stop = threading.Thread(target=_run_stop)
+    t_stop.start()
+    allow_finish.set()
+
+    t_save.join(timeout=5)
+    t_stop.join(timeout=5)
+
+    assert results["save"]["state"] == "saved"
+    assert Path(results["save"]["path"]).exists()
+    assert results["stop"]["state"] == "idle"
+    assert results["stop"]["last_episode"]["state"] == "saved"
+    assert nodes[-1].closed and nodes[-1].destroyed
     assert ex.nodes == []
 
 

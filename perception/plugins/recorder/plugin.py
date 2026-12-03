@@ -43,8 +43,8 @@ TOOL = {
     "name": PREFIX,
     "type": "processor",
     "multiInstance": False,
-    "description": "录制任意已连接的 ROS 2 话题（单端口多路混合输入），保存为包含标准 rosbag2 (sqlite3) 与 manifest.json 的 ZIP 归档。",
-    "topic_in": [{"format": "*", "desc": "任意 ROS 2 话题，可接多路"}],
+    "description": "录制已连接的 ROS 2 话题（单端口多路混合输入；支持 Perception 镜像 ROS 2 环境中已安装的标准与自定义消息类型），保存为包含标准 rosbag2 (sqlite3) 与 manifest.json 的 ZIP 归档。",
+    "topic_in": [{"format": "*", "desc": "ROS 2 话题（需 Perception 已安装对应消息类型），可接多路"}],
     "topic_out": [],
     "inputSchema": {
         "type": "object",
