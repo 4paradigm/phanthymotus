@@ -50,6 +50,8 @@ DEFAULT_BITRATE_KBPS = 2500
 DEFAULT_STALL_TIMEOUT_S = 10.0
 # Boot ordering: the driver's publisher usually appears after perception starts.
 DISCOVERY_TIMEOUT_S = 10.0
+# File recordings live under one configured root, never wherever a caller points.
+DEFAULT_OUTPUT_DIR = '/models/stream'
 FIRST_FRAME_TIMEOUT_S = 5.0
 STARTUP_CHECK_S = 3.0
 TARGETS = ('rtmp', 'tcp', 'file')
@@ -61,7 +63,7 @@ _MAX_AUDIO_BACKLOG = SAMPLE_RATE
 _MAX_FRAME_AGE_S = 3.0
 
 CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
-                 'stall_timeout_s', 'accounts')   # max_duration_s: not implemented
+                 'stall_timeout_s', 'accounts', 'output_dir')   # max_duration_s: not implemented
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
@@ -241,6 +243,10 @@ TOOLS = [{
                             'scope': 'shared', 'default': '', 'title': '地址',
                             'description': 'rtmp 填完整地址（含推流码），tcp 填 tcp://host:port，file 填绝对路径。'
                                            '这一项是敏感设置，导出方案时会被清空。'},
+            'output_dir': {'type': 'string', 'default': DEFAULT_OUTPUT_DIR,
+                           'title': '录制目录',
+                           'description': 'file 出口只能写在这个目录里（宿主需挂进容器）；'
+                                          '推流和局域网播不受影响。'},
             'accounts': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
                     'additionalProperties': {'type': 'string'}, 'title': '推送账号',
                     'description': '命名好的目的地址：键是账号名（如 company），值是完整推流地址。'
@@ -435,6 +441,13 @@ class StreamPlugin:
     def start(self, args):
         return self._start(args)
 
+    def shutdown(self):
+        # The service calls this on SIGTERM. Without it ffmpeg is left to the
+        # container teardown, and a file recording loses its moov atom.
+        with self._lock:
+            self._stop_locked()
+            self._destroy_inputs_locked()
+
     def stop(self):
         self._stop()
 
@@ -455,6 +468,9 @@ class StreamPlugin:
         if missing:
             result['warning'] = f'没有找到{"和".join(missing)}输入；画布上把它们连到本卡'
         return result
+
+    def _file_root(self):
+        return os.path.realpath(str(self._cfg.get('output_dir') or DEFAULT_OUTPUT_DIR))
 
     def _topic_in(self):
         inputs = self._inputs
@@ -564,6 +580,17 @@ class StreamPlugin:
             return {'state': 'error', 'error': str(exc)}
 
         if target == 'file':
+            root = self._file_root()
+            try:
+                inside = os.path.commonpath([root, os.path.realpath(destination)]) == root
+            except ValueError:
+                inside = False
+            if not inside or os.path.islink(destination):
+                # The destination arrives from a tool call. Without this, any
+                # caller could have ffmpeg overwrite any file the service can
+                # write, or follow a symlink out of the recordings directory.
+                return {'state': 'error',
+                        'error': f'保存路径必须位于 {root} 之内（且不能是符号链接）'}
             parent = os.path.dirname(destination)
             if parent:
                 try:

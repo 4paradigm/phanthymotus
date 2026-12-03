@@ -512,3 +512,44 @@ def test_a_clean_encoder_exit_still_says_the_stream_ended():
     finally:
         os.close(read_fd)
     assert plugin._last_error          # surfaced, not silent
+
+# ── 复核：文件出口必须有根，SIGTERM 必须收尾 ──────────────────────────────
+
+def test_a_file_destination_outside_the_recording_root_is_refused(tmp_path):
+    plugin = _plugin(output_dir=str(tmp_path / 'rec'))
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {
+        'action': 'go_live', 'target': 'file',
+        'destination': '/etc/important.mp4'})
+    assert result['state'] == 'error'
+    assert '保存路径' in result['error']
+
+
+def test_a_symlink_out_of_the_recording_root_is_refused(tmp_path):
+    root = tmp_path / 'rec'
+    root.mkdir()
+    outside = tmp_path / 'outside.mp4'
+    outside.write_bytes(b'')
+    link = root / 'sneaky.mp4'
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip('symlinks unavailable here')
+    plugin = _plugin(output_dir=str(root))
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {
+        'action': 'go_live', 'target': 'file', 'destination': str(link)})
+    assert result['state'] == 'error'
+
+
+def test_shutdown_finishes_the_encoder_like_end_live():
+    # SIGTERM used to leave ffmpeg to the container teardown, losing the moov
+    # atom of an in-progress recording.
+    plugin = _plugin()
+    proc = _FakeProc()
+    plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
+                      'log': io.BytesIO(), 'destination': '/models/stream/x.mp4',
+                      'target': 'file', 'close': ()}
+    plugin.shutdown()
+    assert proc.waited is True
+    assert plugin._stream is None
