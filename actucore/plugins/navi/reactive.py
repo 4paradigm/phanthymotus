@@ -652,8 +652,13 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         # A low, unobstructed cross-section supplies an upper bound.
         end = state.flank_clear_depth if state.flank_clear_depth is not None else state.obstacle_depth
         state.remaining = max(0., along + end + tail + 2. * margin)
+        flank_far_behind = (not target_observed and state.turn_clear
+                            and along + state.obstacle_depth + tail + body_length <= 0.)
+        off_course = (not target_observed and state.turn_clear
+                      and state.target_heading is not None and abs(state.target_heading) >= 1.35)
         can_return = passed or (flank_view is None and flank_clearance >= pivot_radius)
-        if state.remaining <= margin and side_room >= .06 and can_return:
+        if ((state.remaining <= margin and side_room >= .06 and can_return)
+                or ((off_course or flank_far_behind) and side_room >= .06)):
             state.edge = None
             state.side = 0
             state.blocked_edge = None
@@ -724,15 +729,13 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         ]
         if not choices:
             return proposed(0., room)
-        measured_gaps = [gap for _, _, gap, bounded in choices if bounded]
-        best_measured = max(measured_gaps, default=0.)
         candidates = []
         for side, edge, gap, bounded in choices:
-            if bounded and gap < best_measured - .10:
-                continue
             offset = min(width + .10, gap / 2.)
             turn = side * math.atan2(max(0., edge + offset), max(.35, obstacle_range))
-            candidates.append((abs(turn) + .35 * abs(turn - target_yaw), side, edge, offset, turn))
+            room_bonus = min(.15, max(0., gap - 2. * width) * .30) if bounded else .15
+            cost = abs(turn) + .50 * abs(turn - target_yaw) - room_bonus
+            candidates.append((cost, side, edge, offset, turn))
         _, state.side, edge, state.edge_offset, heading = min(candidates, key=lambda row: row[0])
         # The face normal provides a measured lane direction on an oblique
         # approach. Fit only its connected front surface at the selected edge.

@@ -1374,3 +1374,63 @@ def test_outer_side_repulsion_preserves_inward_alignment_and_pushes_away_when_in
     )
     assert vx > 0.
     assert wz < -0.15  # must keep turning RIGHT away from the left outer obstacle
+
+
+def test_detour_prefers_passable_target_aligned_side_over_wider_perpendicular_opening():
+    """When both sides of a chair are passable (>= 2*width), do not discard the
+    target-aligned side solely because the opposite side opens into a wider room.
+    """
+    state = reactive.Avoidance()
+    # Chair centered slightly to the right (r in [-0.08, +0.36]):
+    # left gap = 0.72 m (>= 2*0.22 = 0.44 m), small left turn;
+    # right gap = 1.60 m (wide room opening), large right turn away from target_yaw=+0.25.
+    chair = np.column_stack((np.full(10, 0.90), np.linspace(-0.08, 0.36, 10)))
+    left_wall = np.array([[0.90, -0.80], [1.00, -0.80]])
+    right_room_wall = np.array([[0.90, 1.96], [1.00, 1.96]])
+    pts = np.vstack((chair, left_wall, right_room_wall))
+    reactive.command(
+        pts, 0.25, 3.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert state.side == 1  # chose passable left side aligned with target, not wide right room
+
+
+def test_detour_unlocks_when_target_lost_and_heading_diverges_perpendicular():
+    """If the target is lost and the robot has turned perpendicular to the saved
+    target heading (e.g. entering a side room), unlock the detour edge and pivot back.
+    """
+    state = reactive.Avoidance(side=-1, edge=(0.20, 0.45), axis=0.0, edge_offset=0.40,
+                               obstacle_depth=0.50, target_heading=1.50)
+    pts = np.array([[2.5, -1.2], [2.5, 1.2]])
+    vx, wz = reactive.command(
+        pts, 0.0, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=0.75, measured=(0.02, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+    )
+    assert state.edge is None
+    assert vx == 0.0 and wz > 0.25
+
+
+def test_detour_unlocks_when_flank_is_far_behind_without_flank_clear_depth():
+    """Even with flank_view enabled and flank_clear_depth unmeasured (e.g. room wall
+    behind the chair), once the lost target's obstacle flank is a full body_length
+    behind the tail, unlock the detour instead of walking indefinitely.
+    """
+    mount = np.array([[0., 0., 1., 0.215], [-1., 0., 0., 0.], [0., -1., 0., 0.35], [0., 0., 0., 1.]])
+    intr = (80, 62., 40.)
+    vintr = (60, 62., 30.)
+    dm = np.full((60, 80), 0.90)
+    state = reactive.Avoidance(side=-1, edge=(-1.40, 0.45), axis=0.0, edge_offset=0.40,
+                               obstacle_depth=0.30, target_heading=0.60, flank_clear_depth=None)
+    pts = np.array([[2.5, -1.2], [2.5, 1.2]])
+    vx, wz = reactive.command(
+        pts, 0.0, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.05,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=0.75, measured=(0.02, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+        flank_view=(dm, mount, intr, vintr, None),
+    )
+    assert state.edge is None
+    assert vx == 0.0 and wz > 0.25
