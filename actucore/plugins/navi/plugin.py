@@ -1649,7 +1649,10 @@ class NaviPlugin:
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
             depth_age = (self._config.max_depth_age_ms or max_age
                          if self._config.reactive_experiment else max_age)
-            fresh_depth = now - self._depth_ms <= depth_age
+            registered_age = (max(depth_age, 850)
+                              if self._config.reactive_experiment and self._config.max_depth_age_ms is None
+                              else depth_age)
+            fresh_depth = self._depth_ms > 0 and now - self._depth_ms <= registered_age
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                      if fresh_depth else None)
             if depth is not None and self._config.reactive_experiment:
@@ -1659,22 +1662,26 @@ class NaviPlugin:
                 if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
                     depth = None
                 else:
-                    depth["frame_id"] = self._depth_frame_id
-                    depth["capture_ms"] = self._depth_capture_ms
-                    depth["received_ms"] = self._depth_ms
-                    depth["source_ms"] = self._depth_source_ms
-                    depth["body_mount_required"] = self._depth_mount_required
-                    depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
-                    depth["planar_delta"] = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
-                    if depth["body_from_optical"] is None and self._paired_depth is not None:
-                        paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
-                        paired_ms = paired_ns // 10**6
-                        if now - paired_received <= depth_age and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS:
-                            delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
-                            if delta is not None:
-                                depth.update(paired_map=paired_map, body_from_optical=mount,
-                                             planar_delta=delta, paired_received_ms=paired_received,
-                                             paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
+                    delta = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
+                    if now - self._depth_ms > depth_age and delta is None:
+                        depth = None
+                    else:
+                        depth["frame_id"] = self._depth_frame_id
+                        depth["capture_ms"] = self._depth_capture_ms
+                        depth["received_ms"] = self._depth_ms
+                        depth["source_ms"] = self._depth_source_ms
+                        depth["body_mount_required"] = self._depth_mount_required
+                        depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
+                        depth["planar_delta"] = delta
+                        if depth["body_from_optical"] is None and self._paired_depth is not None:
+                            paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
+                            paired_ms = paired_ns // 10**6
+                            if now - paired_received <= registered_age and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS:
+                                p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
+                                if p_delta is not None:
+                                    depth.update(paired_map=paired_map, body_from_optical=mount,
+                                                 planar_delta=p_delta, paired_received_ms=paired_received,
+                                                 paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
             odom_age = now - self._odom_ms
             odom = (self._odom
                     if 0 <= odom_age <= feedback_age else None)

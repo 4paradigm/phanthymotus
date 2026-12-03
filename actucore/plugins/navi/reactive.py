@@ -164,12 +164,18 @@ def detour_sides(f, r, obstacle_range, body_length, view_tangent=None):
     edges = -float(cols[first]), float(cols[end - 1])
     band = (f >= -body_length) & (f <= obstacle_range + body_length)
     visible = math.inf if view_tangent is None else max(0., obstacle_range * view_tangent)
+    has_beyond = view_tangent is not None and bool(np.any(f > obstacle_range + .15))
     choices = []
     for side, edge, lateral in ((1, edges[0], -r), (-1, edges[1], r)):
         boundary = float(np.min(lateral[band & (lateral > edge + separation)], initial=math.inf))
+        bounded = math.isfinite(boundary) and boundary <= visible
+        gap = min(boundary, visible) - edge
+        # An unbounded void beside a wall with zero depth returns beyond the
+        # obstacle is occlusion or sensor blind zone, not a passable corridor.
+        if not bounded and has_beyond and not np.any((f > obstacle_range + .15) & (lateral > edge + separation)):
+            gap = 0.
         # Visible span admits a local turn, but is not a measured side boundary.
-        choices.append((side, edge, min(boundary, visible) - edge,
-                        math.isfinite(boundary) and boundary <= visible))
+        choices.append((side, edge, gap, bounded))
     return choices
 
 

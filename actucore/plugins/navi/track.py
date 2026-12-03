@@ -226,8 +226,11 @@ class Tracker:
         self.last_measured_point = None
         self._last_target_speed = 0.
         self._last_scaled_width = None
+        self._scaled_widths = deque(maxlen=9)
         self._last_range_source = None
         self._last_visual_depth = None
+        self._last_obs_stamp = None
+        self._occluded_since_obs = False
         self._visible_person = None
         self._visible_yaw = 0.
         self._odom_pos_drift = 0.
@@ -403,6 +406,9 @@ class Tracker:
         visual_person, visual_motion = self._continue_visible_person(
             detections, depth, image_stamp, candidates, config)
         self._visible_yaw = 0.
+        if not candidates and not any(str(o.get("name", "")).lower() == "person"
+                                      for o in (detections or {}).get("objects") or []):
+            self._occluded_since_obs = True
 
         recognised = False
         if reacquire_yaw is not None and (self.track is None or not self.track.observed):
@@ -439,6 +445,23 @@ class Tracker:
                                        or (size_matches and offset <= reach)))
                     if size_matches:
                         reach += .5 * config.target_accel_std * coast ** 2
+                        # After a multi-second occlusion/detour (track already lost, no
+                        # competing person in view), allow a lone person with matching
+                        # hue AND physical width on a fresh depth frame to reacquire
+                        # within plausible walking distance.
+                        source_ms = (depth or {}).get("source_ms")
+                        if (single_visible and self._occluded_since_obs
+                                and (self.track is None or self.track.state == TENTATIVE)
+                                and source_ms is not None and self._last_range_source is not None
+                                and source_ms > self._last_range_source
+                                and self._last_obs_stamp is not None
+                                and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
+                            elapsed = image_stamp - self._last_obs_stamp
+                            if elapsed > coast:
+                                walk = config.max_target_speed * min(elapsed, 6.)
+                                reach = max(reach, sigma + walk)
+                                yaw_gate = min(config.half_fov_rad,
+                                               yaw_gate + math.atan2(walk, max(distance, .5)))
                 source_ms = (depth or {}).get("source_ms")
                 if (visual_motion and visual_person["range_measured"]
                         and visual_person["range_m"] > config.arrival_distance_m
@@ -510,12 +533,16 @@ class Tracker:
                 if (matched is lone_person or matched is visual_person) and hue not in ("", "neutral"):
                     self._visible_person = (image_stamp, image_stamp, matched["obj"]["bbox_norm"], hue)
                 self._last_range_source = (depth or {}).get("source_ms")
+                if type(image_stamp) in (int, float) and math.isfinite(image_stamp):
+                    self._last_obs_stamp = image_stamp
+                self._occluded_since_obs = False
                 self.last_measured_point = matched["body_point"]
                 self._odom_pos_drift = 0.
                 self._odom_yaw_drift = 0.
                 self._last_target_speed = float(np.linalg.norm(self.track.mean[2:]))
                 if matched["box_width"]:
-                    self._last_scaled_width = matched["box_width"] * matched["range_m"]
+                    self._scaled_widths.append(matched["box_width"] * matched["range_m"])
+                    self._last_scaled_width = float(np.median(self._scaled_widths))
                 if hue not in ("", "neutral"):
                     self._confirmed_hues[hue] += 1
 
@@ -606,7 +633,7 @@ class Tracker:
 
     def _width_matches_range(self, span, distance, sigma):
         return (span is not None and self._last_scaled_width is not None
-                and abs(span * distance - self._last_scaled_width) <= span * sigma)
+                and abs(span * distance - self._last_scaled_width) <= max(span * sigma, .25 * self._last_scaled_width))
 
     def _neutral_width_compatible(self, candidate) -> bool:
         """Require a neutral fallback to match the confirmed person's physical width."""

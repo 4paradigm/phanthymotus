@@ -1036,6 +1036,11 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
     else:
         blocked = depth_mod.front_obstructed(depth["map"], limit, _keepout_m(config),
                                              config.half_fov_rad, config.reactive_intrinsics)
+        if not blocked and points is not None and len(points):
+            forward, right = points.T
+            in_front = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
+            if in_front.size and float(in_front.min()) <= limit:
+                blocked = True
         clearance = _clearance(depth, config)[0] if held is not None and not blocked else None
     if blocked:
         state.recovery_stop_ms = max(stamp, held or 0)
