@@ -524,10 +524,18 @@ def test_fr3_missing_terminal_at_chunk_deadline_latches_block(rig, monkeypatch):
     mono = time.monotonic() + BUDGET["chunk_deadline_ms"] / 1000
     monkeypatch.setattr(vla, "time", SimpleNamespace(time=lambda: (expired + 0.25) / 1000,
                                                      monotonic=lambda: mono))
+    # execute, not a timer tick or info(), must detect the expired lease.
+    out = rig.action("execute", task="move to a new target")
+    assert out["state"] == "error" and out["sync_phase"] == "blocked", out
+    assert out["task"] == "move to a new target" and out["topic"] == "/actucore/vla/cmd"
+    assert out["message"] == (
+        "sync_chunk is blocked; require verified terminal and explicit restart or reset_sync(confirm_stopped=true)"
+    )
+    info = rig.action("info")
+    assert info["state"] == "paused" and info["task"] == "grasp the object"
+    assert info["sync_phase"] == "blocked" and info["sync_lease_pending"]
     rig.feed(expired, MEASURED_NEXT, rig.next_images)
     rig.quiet(calls=1, commands=EXEC_STEPS)
-    assert rig.action("info")["sync_phase"] == "blocked"
-    assert rig.action("info")["sync_lease_pending"]
     assert not rig.receipt(last, last["stamp_ms"] + 1)  # Already late, despite its wire stamp.
     assert rig.action("resume")["state"] == "error"
     rig.quiet(calls=1, commands=EXEC_STEPS)

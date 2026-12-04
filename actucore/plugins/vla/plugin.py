@@ -681,9 +681,16 @@ class VLAPlugin:
             if not self._running:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
+            self._sync_expiry(self._wall_ms(), time.monotonic())
+            if self._sync is not None and self._sync.blocked:
+                self._paused = True
+                return {"state": "error", "sync_phase": self._sync.phase,
+                        "task": task, "topic": self._topic,
+                        "message": "sync_chunk is blocked; require verified terminal and explicit restart "
+                                   "or reset_sync(confirm_stopped=true)"}
             self._task = task
             self._invalidate(drop_chunk=True)
-            self._paused = self._sync is not None and self._sync.blocked
+            self._paused = False
         log.info("vla execute: task=%r", task)
         return {"state": self._state(), "task": task, "topic": self._topic}
 
