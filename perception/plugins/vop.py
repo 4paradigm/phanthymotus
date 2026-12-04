@@ -559,7 +559,8 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None, header=None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None, header=None,
+                         *, image_stamp: Optional[float] = None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -573,14 +574,19 @@ class _VOPNode(Node):
         }
         # Read the header of the exact JPEG used for inference. File/URL
         # inputs and unstamped cameras have no capture time to report.
+        # `timestamp` stays the publication time: navi/track.py dedupes on it,
+        # and an unstamped camera would make every result look like the same one.
         stamp = getattr(header, "stamp", None)
         sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
         if (type(sec) is int and type(nsec) is int and sec >= 0
                 and 0 <= nsec < 10**9 and (sec or nsec)):
+            payload["image_stamp"] = sec + nsec / 1_000_000_000
             payload["capture_stamp_ns"] = sec * 10**9 + nsec
             frame_id = getattr(header, "frame_id", "")
             if frame_id:
                 payload["capture_frame_id"] = frame_id
+        elif image_stamp is not None:
+            payload["image_stamp"] = image_stamp
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long

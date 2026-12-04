@@ -121,7 +121,7 @@ class _FakeHeader:
     like a disabled feature rather than a missing stub."""
 
     def __init__(self):
-        self.stamp = 0
+        self.stamp = types.SimpleNamespace(sec=0, nanosec=0)
         self.frame_id = ""
 
 
