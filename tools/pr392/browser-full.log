@@ -1,0 +1,4 @@
+PASS initial waiting with real Core heartbeats
+PASS stopped with heartbeats, retention, independent cards
+PASS bad frames do not renew freshness
+PASS recovery, reconnect, refresh, deactivate; no page errors
