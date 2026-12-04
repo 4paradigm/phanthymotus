@@ -845,3 +845,62 @@ def test_soft_fallback_preserves_two_hit_tentative_track_with_multiple_people():
         ego=(0., 0., 0.), dt=0.25, reacquire_yaw=0.0, allow_soft_reacquire=True,
     )
     assert tr.track is not None and tr.track.observed
+
+
+def test_reacquire_search_pauses_on_two_hit_tentative_during_return_probe():
+    """During return probe ('近场清晰，朝最近目标方位复探'), once a tentative
+    track reaches hits=2, search pauses spinning so hit 3 can confirm.
+    """
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+        half_fov_rad=0.79, search_rate=0.6, reacquire_grace_s=0.0,
+    )
+    state = policy.State(target="person", last_seen_side=-1., searching_for_s=1.0)
+    state.tracker.last_measured_point = np.array([-1.0, 0.2])
+    state.tracker._lost_for_s = 2.0
+    state.reactive.last_target_yaw = 2.94
+    state.commanded = (0., 0., 0.6)
+
+    cand = dict(person("red", 0.05), bbox_norm=[0.42, 0.15, 0.62, 0.85])
+    dm = np.full((60, 80), 2.0)
+    for i in range(2):
+        decision = policy.step(
+            detections={"timestamp": 30.0 + 0.2 * i, "objects": [cand]},
+            depth={"map": dm, "source_ms": 30_000 + 200 * i},
+            odom={"vx": 0., "vy": 0., "wz": 0.6}, config=cfg, state=state, dt=0.1,
+        )
+    assert state.tracker.track is not None and state.tracker.track.state == track.TENTATIVE
+    assert state.tracker.track.hits == 2
+    assert decision.status == policy.SEARCHING
+    assert decision.values is None or decision.values[5] == 0.0
+
+
+def test_prolonged_detour_loss_allows_soft_reacquire_of_lone_centered_person():
+    """After prolonged target loss during post-detour turn-back ('回正并重捕目标'),
+    a lone centered high-confidence person in view must be reacquired instead of
+    staying lost indefinitely while target_heading > return_tolerance.
+    """
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
+        reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5,
+    )
+    state = policy.State(target="person")
+    state.tracker.last_measured_point = np.array([2.0, -2.0])
+    state.reactive.edge = None
+    state.reactive.target_heading = -0.8
+    state.reactive.detour_lost_s = 2.6
+
+    centered = {"name": "person", "confidence": 0.94, "position": [0.05, 0.0],
+                "bbox_norm": [0.40, 0.10, 0.60, 0.85], "color": "dark blue"}
+    dm = np.full((60, 80), 2.2)
+    for i in range(18):
+        t = 50.0 + i * 0.2
+        policy.step(
+            detections={"timestamp": t, "objects": [centered]},
+            depth={"map": dm, "source_ms": int(t * 1000)},
+            odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2,
+        )
+        if state.tracker.track is not None and state.tracker.track.observed:
+            break
+    assert state.tracker.track is not None and state.tracker.track.observed

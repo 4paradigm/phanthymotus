@@ -1279,7 +1279,16 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     depth_view = (depth_map, mount if use_body else None,
                   config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
     if use_body:
-        low_pt = reactive.update_low_front(obstacles, avoid, _keepout_m(config), rear, depth_view)
+        non_goal = obstacles[~on_goal] if on_goal is not None else obstacles
+        if avoid.low_front is not None and on_goal is not None and on_goal.any():
+            gp = obstacles[on_goal]
+            lf, ll, _ = avoid.low_front
+            if np.any((np.abs(gp[:, 0] - lf) <= .25) & (np.abs(gp[:, 1] + ll) <= .25)):
+                avoid.low_front = None
+                avoid.low_front_age_s = 0.
+                avoid.low_front_still_s = 0.
+        low_pt = reactive.update_low_front(non_goal, avoid, _keepout_m(config), rear, depth_view,
+                                           dt=dt, measured=ego)
         if low_pt is not None:
             obstacles = (np.vstack((obstacles, np.array([low_pt], dtype=float)))
                          if len(obstacles) else np.array([low_pt], dtype=float))
@@ -1398,6 +1407,10 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if (avoid.edge is None or look_from_flank) and state.target.lower().split("#", 1)[0] == "person":
             hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
         if hint is None:
+            if (state.tracker.track is not None and state.tracker.track.state == TENTATIVE
+                    and state.tracker.track.hits >= 2):
+                return Decision(stop if any(state.commanded) else None, SEARCHING,
+                                "反应式避障：候选人可见，暂停旋转等待确认")
             sweep = angle - state.last_seen_side * config.half_fov_rad
             candidate = state.tracker.search_hint
             # After the tail clears, an outward sweep can lose an edge box
@@ -1485,8 +1498,21 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 or float(nf[non_goal_in_corridor].min()) > forward_stop + restart_margin
             )
             if avoid.edge is not None and state.last_clearance <= forward_stop and goal_only_front_block:
-                return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
-                                distance_m=distance, bearing=bearing)
+                if distance <= config.arrival_distance_m:
+                    avoid.edge = None
+                    avoid.side = 0
+                    avoid.blocked_edge = None
+                    avoid.front_face = None
+                    avoid.target_heading = None
+                    avoid.near_front = None
+                    avoid.near_front_elevation = None
+                    if abs(bearing) <= config.arrive_align_tol:
+                        state.arrived = True
+                        return Decision(stop, ARRIVED, "目标距离和朝向已达标",
+                                        distance_m=distance, bearing=bearing)
+                else:
+                    return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
+                                    distance_m=distance, bearing=bearing)
     depth_age_ms = depth.get("age_ms")
     effective_wz_max = config.wz_max
     if depth_age_ms is not None and depth_age_ms > 450:
@@ -1502,6 +1528,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles, view_origin=view_origin,
         flank_view=(depth_map, mount, config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
         if use_body else None,
+        side_coverage=depth_mod.side_coverage(depth_map) if use_body else (1., 1.),
     )
     if avoid.target_heading is not None and not detouring and available:
         reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
@@ -1630,8 +1657,23 @@ def _decide(detections, depth, odom, config: Config, state: State,
             target_depth = {"map": depth["paired_map"], "body_from_optical": depth.get("body_from_optical")}
         elif depth.get("body_from_optical") is None and (depth.get("body_mount_required") or avoid.body_projection):
             target_depth = None
+    if config.reactive_experiment:
+        if avoid.target_heading is not None and (state.tracker.track is None or not state.tracker.track.observed):
+            avoid.detour_lost_s += dt
+        else:
+            avoid.detour_lost_s = 0.
+    lone_centered_person = False
+    if config.reactive_experiment and avoid.opening is None and avoid.detour_lost_s >= 2.5:
+        people = [
+            obj for obj in ((detections or {}).get("objects") or [])
+            if str(obj.get("name", "")).lower() == "person"
+            and float(obj.get("confidence") or 0.) >= 0.85
+        ]
+        if len(people) == 1 and abs(_bearing(people[0])) <= 0.35:
+            lone_centered_person = avoid.edge is None or avoid.detour_lost_s >= 4.0
     allow_soft_reacquire = (
         not config.reactive_experiment
+        or lone_centered_person
         or (avoid.edge is None and avoid.opening is None
             and (avoid.target_heading is None
                  or state.searching_for_s > 0.

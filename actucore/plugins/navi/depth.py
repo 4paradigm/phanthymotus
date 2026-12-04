@@ -132,6 +132,18 @@ def sample_point(depth_m: np.ndarray, position, window: float = 0.05) -> float |
     ))
 
 
+def side_coverage(depth_m: np.ndarray) -> tuple[float, float]:
+    """Valid-depth fraction in the left and right thirds of OBSTACLE_ROW_SPAN."""
+    height, width = depth_m.shape
+    rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):int(height * OBSTACLE_ROW_SPAN[1]), :]
+    third = max(1, width // 3)
+    left = rows[:, :third]
+    right = rows[:, width - third:]
+    cov_l = float((np.isfinite(left) & (left > 0.)).mean()) if left.size else 1.0
+    cov_r = float((np.isfinite(right) & (right > 0.)).mean()) if right.size else 1.0
+    return cov_l, cov_r
+
+
 def nearest_by_band(depth_m: np.ndarray) -> dict:
     """Closest obstacle in each vertical third, or None where nothing is valid.
 
