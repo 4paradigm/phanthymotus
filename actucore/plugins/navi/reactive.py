@@ -202,9 +202,9 @@ def update_blind_zone(obstacles, state, *, rear, half_width, stop_line,
     pts = state.near_points
     if len(pts):
         dist2 = pts[:, 0] ** 2 + pts[:, 1] ** 2
-        alive = ((pts[:, 0] >= -rear - .15)
+        alive = ((pts[:, 0] >= -rear - .22)
                  & (dist2 <= 1.55 ** 2)
-                 & (pts[:, 3] <= 4.5)
+                 & (pts[:, 3] <= 6.0)
                  & (state.near_still_s <= 1.5))
         pts = pts[alive]
         # Purge points matching a confirmed target person
@@ -236,7 +236,7 @@ def update_blind_zone(obstacles, state, *, rear, half_width, stop_line,
     # Ingest close non-goal observations (<= 1.35 m) into 5 cm deduplicated cells
     if len(obstacles):
         f, r = obstacles.T
-        near_mask = (f >= -rear) & (f <= 1.35) & (np.abs(r) <= half_width + .35)
+        near_mask = (f >= -rear) & (f <= 1.35) & (np.abs(r) <= 1.15)
         if near_mask.any():
             nf, nr = f[near_mask], r[near_mask]
             nz = np.full(len(nf), math.nan, dtype=float)
@@ -292,7 +292,7 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
 
     thetas = np.unique(np.concatenate((_BASE_ANGLES, np.array([0., target_yaw], dtype=float))))
     if not len(points):
-        return target_yaw, lookahead_max, math.inf, False
+        return target_yaw, lookahead_max, math.inf
 
     f, r = points.T
     x = f + pivot
@@ -369,7 +369,7 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     else:
         state.side = 0
     state.last_heading = best_heading
-    return best_heading, best_reach, best_lat, bool(direct_blocked)
+    return best_heading, best_reach, best_lat
 
 
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
@@ -406,7 +406,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     else:
         desired_yaw = max(-1.2, min(1.2, target_yaw))
 
-    best_heading, best_reach, _, direct_blocked = _select_gap_heading(
+    best_heading, best_reach, _ = _select_gap_heading(
         combined, desired_yaw, target_room, state,
         front=front, rear=rear, half_width=half_width, margin=margin,
         cell=cell, stop_line=stop_line, side_coverage=side_coverage,
@@ -422,7 +422,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     near_right = float(np.min(r_all[beside_body & (r_all >= 0.)], initial=math.inf))
     between_walls = (near_left <= width + .35) and (near_right <= width + .35)
     drivable = best_reach > stop_line + .08
-    bypassing = drivable and (state.side != 0 or (direct_blocked and abs(best_heading - desired_yaw) > .18))
+    bypassing = drivable and (abs(best_heading - desired_yaw) > .18 or state.side != 0)
     in_passage = (not state.turn_clear or between_walls) and best_reach > stop_line + .20 and abs(best_heading) <= .45
     if target_observed:
         state.blind_detour_m = 0.
@@ -460,21 +460,12 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             return 0., 0.
         return 0., state.standstill_wz if state.turn_clear else 0.
 
-    # Straight strip room (for braking) and lateral shoulder speed scaling.
-    # Only include near_points ahead of -0.15 m (plus live obstacles) so passed
-    # walls/pillars behind the nose do not throttle vx in an open corridor.
-    if len(state.near_points):
-        near_fwd = state.near_points[state.near_points[:, 0] >= -.15, :2]
-        side_pts = (np.vstack((obstacles, near_fwd)) if len(obstacles) and len(near_fwd)
-                    else (obstacles if len(obstacles) else near_fwd))
-    else:
-        side_pts = obstacles
-    sf, sr = side_pts.T if len(side_pts) else (np.empty(0), np.empty(0))
-    lateral = np.abs(sr) - width
-    close_side = ((sf >= -rear)
-                  & (sf <= stop_line + max(speed, measured[0]) * hold)
+    # Straight strip room (for braking) and lateral shoulder speed scaling
+    lateral = np.abs(r_all) - width
+    close_side = ((f_all >= -rear)
+                  & (f_all <= stop_line + max(speed, measured[0]) * hold)
                   & (lateral >= 0.))
-    side_room = float(np.min((lateral + .15 * np.maximum(sf - stop_line, 0.))[close_side], initial=math.inf))
+    side_room = float(np.min((lateral + .15 * np.maximum(f_all - stop_line, 0.))[close_side], initial=math.inf))
     side_buffer = .10
     side_speed = speed * min(1., side_room / side_buffer)
     state.side_limited = side_speed < speed

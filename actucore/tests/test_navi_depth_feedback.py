@@ -363,7 +363,7 @@ def test_fresh_pair_resumes_waiting_timer_before_next_period(monkeypatch, mount_
     card._timer = SimpleNamespace(reset=lambda: resets.append(clock[0]), is_ready=lambda: ready)
     monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
     mount = register_dynamic_camera(card)
-    card._depth_mount_required = True
+    assert card._depth_mount_required is True
     assert card._navigate_to(dict(target="person", stop_distance_m=.60))["state"] == "running"
 
     def send(role, data):

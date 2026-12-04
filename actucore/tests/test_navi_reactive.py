@@ -251,49 +251,6 @@ def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
     assert d.values[0] == 0.0 and d.values[1] > 0.0
 
 
-def test_blind_zone_ignores_distant_walls_and_expires_old_or_rear_points():
-    state = reactive.Avoidance()
-    # Seed one aged point (4.6 s > 4.5 s TTL) and one passed rear point (-0.63 < -0.46 - 0.15)
-    state.near_points = np.array([
-        [0.40, 0.30, float("nan"), 4.6],
-        [-0.63, 0.30, float("nan"), 0.2],
-    ], dtype=float)
-    # Live obstacles: one distant corridor wall at r=0.85 (> half_width+0.35=0.55),
-    # one close post at r=0.45 (<= 0.55).
-    obs = np.array([[0.80, 0.85], [0.80, 0.45]], dtype=float)
-    pts = reactive.update_blind_zone(obs, state, rear=0.46, half_width=0.20, stop_line=0.60)
-    assert len(pts) == 1
-    assert pts[0, 1] == pytest.approx(0.45)
-
-
-def test_passed_near_points_behind_nose_do_not_throttle_open_corridor():
-    state = reactive.Avoidance()
-    # Passed wall points at f=-0.25 (< -0.15) just outside chassis width
-    state.near_points = np.array([[-0.25, 0.24, float("nan"), 0.3]], dtype=float)
-    obs = np.array([[3.5, 0.0]], dtype=float)
-    vx, wz = reactive.command(
-        obs, 0.0, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
-        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
-        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.20, 0., 0.),
-        dt=0.1, forward_stop=0.60, target_observed=True,
-    )
-    assert not state.side_limited
-    assert vx == pytest.approx(0.35)
-
-    # Open corridor with clear turn radius and non-blocked direct path must not
-    # falsely set bypassing (state.remaining == 0.0).
-    state2 = reactive.Avoidance()
-    obs2 = np.array([[3.5, 0.0], [1.2, 0.70]], dtype=float)
-    reactive.command(
-        obs2, -0.35, 2.5, state2, front=0., rear=0.46, half_width=0.20, margin=0.02,
-        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
-        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.20, 0., 0.),
-        dt=0.1, forward_stop=0.60, target_observed=True,
-    )
-    assert state2.side == 0
-    assert state2.remaining == 0.0
-
-
 def test_blind_drive_bypass_is_capped_when_target_is_lost():
     """With target_observed=False, a non-passage detour must not keep resetting
     state.remaining=1.0 forever: a 1-tick flicker out of bypassing does NOT
