@@ -618,6 +618,10 @@ class StreamPlugin:
 
     def _go_live_body(self):
         with self._lock:
+            # Captured before the first-frame wait: a stop landing inside that
+            # wait bumps the counter, and this launch must not install itself.
+            generation = self._generation
+        with self._lock:
             if self._stream is not None and self._stream['proc'].poll() is None:
                 return self._info()
             destination = self._destination()

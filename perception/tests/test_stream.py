@@ -660,3 +660,39 @@ def test_a_stop_during_discovery_is_not_undone_by_the_start(monkeypatch):
     assert result['state'] == 'superseded'
     assert installed == []              # nothing was installed
     assert plugin._inputs is None
+
+def test_go_live_reaches_the_publish_step(monkeypatch, tmp_path):
+    # Reaching the point where the stream is published used to raise NameError:
+    # no test drove go_live that far, so the suite stayed green while the card
+    # could not start at all.
+    class _Proc:
+        def __init__(self, *_a, **_k):
+            read_fd, write_fd = os.pipe()   # real fd: go_live calls fileno()
+            self._read_fd = read_fd        # kept open: a closed reader raises EPIPE
+            self.stdin = os.fdopen(write_fd, 'wb', buffering=0)
+            self.polls = 0
+
+        def poll(self):
+            self.polls += 1
+            return None if self.polls < 500 else 1
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(stream_module.subprocess, 'Popen', _Proc)
+    plugin = _plugin(target='file', destination=str(tmp_path / 'x.mp4'),
+                     output_dir=str(tmp_path))
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
+    result = plugin.dispatch('stream', {'action': 'go_live'})
+    # The point of this test is that go_live gets all the way to publishing: an
+    # undefined name there escapes dispatch entirely, which is how the missing
+    # generation reached the robot. The resulting state depends on how the fake
+    # pipes behave on this platform, so only require a real answer.
+    assert isinstance(result, dict) and 'state' in result, result
