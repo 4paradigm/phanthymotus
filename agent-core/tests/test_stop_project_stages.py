@@ -357,6 +357,108 @@ def test_the_endpoint_returns_before_the_teardown_finishes(rig):
         assert result['ok'] is True
         assert config_mod.main['core']['project_running'] is False
         assert api_config.teardown_running() is True
-        api_config._stop_teardown_task.cancel()
+        task = api_config._stop_teardown_task
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     run(scenario())
+
+
+def test_restart_is_rejected_while_teardown_runs(rig, monkeypatch):
+    async def unexpected_start():
+        pytest.fail('restart must not issue MCP calls while teardown is running')
+
+    monkeypatch.setattr(api_config, '_do_start_project_impl', unexpected_start)
+
+    async def scenario():
+        await api_config.api_stop_project()
+        try:
+            assert (await api_config.api_start_project()).status_code == 409
+            assert await api_config._do_start_project() is False
+        finally:
+            await api_config._stop_teardown_task
+        assert not api_config.teardown_running()
+
+    run(scenario())
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('outcome', ['delivered', 'late', 'lost', 'wrong-session', 'wrong-generation',
+                                     'servo-error', 'servo-unknown', 'servo-timeout',
+                                     'interrupt-error', 'interrupt-idle-loading'])
+def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, reverse, outcome):
+    vla = {'id': 'paired-vla', 'mcpId': 'actu', 'toolName': 'vla'}
+    servo = {'id': 'paired-servo', 'mcpId': 'driver', 'toolName': 'servo'}
+    other = {'id': 'unrelated-servo', 'mcpId': 'driver', 'toolName': 'servo'}
+    pair = [servo, vla] if reverse else [vla, servo]
+    cards = pair + [other]
+    config_mod.main['canvas_layout'] = {'cards': cards, 'connections': [
+        {'fromCardId': vla['id'], 'toCardId': servo['id'], 'format': 'control/joint'},
+        {'fromCardId': servo['id'], 'toCardId': vla['id'], 'format': 'state/joint'},
+    ]}
+    calls = []
+    servo_idle = False
+    vla_reads_after_idle = 0
+    monkeypatch.setattr(api_config, 'STOP_CARD_TIMEOUT_S', 0.12)
+    monkeypatch.setattr(api_config, '_STOP_POLL_INTERVAL_S', 0.005)
+    long_timeout = 0.16 if outcome == 'servo-timeout' else 18.0
+    if outcome == 'servo-timeout':
+        monkeypatch.setattr(api_config, 'STOP_SERVO_TIMEOUT_S', long_timeout, raising=False)
+
+    async def interrupt(mcp_id, tool_name, args):
+        assert (mcp_id, tool_name, args) == ('actu', 'vla', {'action': 'interrupt', 'instance_id': vla['id']})
+        assert config_mod.main['core']['project_running'] is False
+        calls.append((vla['id'], 'interrupt'))
+        state = {'interrupt-error': 'error', 'interrupt-idle-loading': 'idle'}.get(outcome, 'interrupted')
+        return {'state': state}
+
+    async def call(mcp_id, req, timeout_s=None):
+        nonlocal servo_idle, vla_reads_after_idle
+        instance, action = req.arguments['instance_id'], req.arguments['action']
+        calls.append((instance, action))
+        assert timeout_s == (long_timeout if instance == servo['id'] else 0.12)
+        if instance == servo['id']:
+            if action == 'stop':
+                if outcome == 'servo-timeout':
+                    await asyncio.Future()
+                data = {'state': 'error', 'message': 'servo refused'} if outcome == 'servo-error' else {'state': 'stopping'}
+            else:
+                assert action == 'info'
+                if outcome == 'servo-unknown':
+                    data = {'state': 'unknown'}
+                else:
+                    servo_idle = True
+                    data = {'state': 'idle'}
+        elif instance == vla['id'] and action == 'info':
+            vla_reads_after_idle += int(servo_idle)
+            data = {'state': 'loading' if outcome == 'interrupt-idle-loading' else 'paused',
+                    'session_id': 'other' if servo_idle and outcome == 'wrong-session' else 'old',
+                    'generation': 2 if servo_idle and outcome == 'wrong-generation' else 1,
+                    'sync_lease_pending': not servo_idle or outcome == 'lost' or
+                    (outcome == 'late' and vla_reads_after_idle == 1)}
+        else:
+            assert action == 'stop'
+            if instance == vla['id']:
+                assert servo_idle and vla_reads_after_idle > (1 if outcome == 'late' else 0)
+            data = {'state': 'idle'}
+        return {'code': 200, 'data': data}
+
+    monkeypatch.setattr('mcp_client.call_tool_direct', interrupt)
+    monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
+    results = run(api_config._do_stop_project())
+    assert [r['card_id'] for r in results] == [c['id'] for c in cards]
+    statuses = {r['card_id']: r['ok'] for r in results}
+    assert statuses == {vla['id']: outcome in ('delivered', 'late'),
+                        servo['id']: outcome not in ('servo-error', 'servo-unknown', 'servo-timeout'),
+                        other['id']: True}
+    assert calls.index((vla['id'], 'interrupt')) < calls.index((servo['id'], 'stop'))
+    if statuses[servo['id']]:
+        assert calls.index((other['id'], 'stop')) < calls.index((servo['id'], 'info'))
+    if not statuses[vla['id']]:
+        assert (vla['id'], 'stop') not in calls
+        assert '保留 VLA 回执订阅' in next(r['error'] for r in results if r['card_id'] == vla['id'])
+    done = rig.events[-1]
+    assert done['type'] == 'project_stop_done'
+    assert [item['card_id'] for item in done['payload']['failed']] == [
+        c['id'] for c in cards if not statuses[c['id']]]

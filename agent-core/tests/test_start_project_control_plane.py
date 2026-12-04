@@ -145,7 +145,7 @@ def driver(monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
     return types.SimpleNamespace(starts=starts, events=events, infos=infos,
-                                 offline=offline)
+                                 offline=offline, descriptors=descriptors)
 
 
 def _run(layout) -> bool:
@@ -242,6 +242,71 @@ def test_two_agreeing_action_spaces_are_fine(driver):
     _run(layout)
 
     assert _errors(driver.events) == []
+
+
+@pytest.mark.parametrize('wiring', ['no-control', 'single', 'compatible', 'unknown', 'offline',
+                                    'missing', 'duplicate', 'stale-outgoing', 'second-source',
+                                    'stale-second-source', 'shared-command-topic'])
+def test_sync_extension_only_reaches_a_single_control_link(driver, wiring):
+    extension = dict(schema='motus.sync_chunk/1', ready_topic='/arm/sample', receipt_topic='/arm/receipt',
+                     max_exec_steps=3, max_infer_wait_ms=1500, max_state_drift=[0.01] * 7, chunk_deadline_ms=500)
+    driver.descriptors[ARM] = {**ARM_DESCRIPTOR, 'sync_chunk': extension}
+    cards = [_card(VLA, 'vla'), _card(ARM, 'servo')]
+    connections = [_conn(VLA, ARM, fmt='data/json' if wiring == 'no-control' else 'control/joint')]
+    if wiring in ('compatible', 'unknown', 'offline'):
+        cards.append(_card(ARM2, 'servo'))
+        connections.append(_conn(VLA, ARM2))
+        if wiring == 'compatible':
+            driver.descriptors[ARM2] = driver.descriptors[ARM]
+        else:
+            del driver.descriptors[ARM2]
+            if wiring == 'offline':
+                driver.offline.add(ARM2)
+    elif wiring == 'missing':
+        connections.append(_conn(VLA, 'deleted-card'))
+    elif wiring == 'duplicate':
+        connections.append(_conn(VLA, ARM))
+    elif wiring == 'stale-outgoing':
+        connections.append(_conn(VLA, 'deleted-card', fmt='data/json'))
+    elif wiring in ('second-source', 'stale-second-source', 'shared-command-topic'):
+        cards.append(_card(TELEOP, 'teleop'))
+        target = ARM
+        if wiring == 'shared-command-topic':
+            target = 'card-other-consumer'
+            cards.append(_card(target, 'servo'))
+        fmt = 'data/json' if wiring == 'stale-second-source' else 'control/joint'
+        connections.append(_conn(TELEOP, target, fmt=fmt))
+
+    assert _run({'cards': cards, 'connections': connections}) is True
+    assert _errors(driver.events) == []
+    assert 'execution_mode' not in driver.starts[VLA]  # A descriptor does not opt a card into sync.
+    if wiring == 'no-control':
+        assert 'control_interface' not in driver.starts[VLA]
+    else:
+        # Non-unique completion cannot enable sync, but compatible continuous streaming keeps its descriptor.
+        sent = driver.starts[VLA]['control_interface']
+        assert sent == (driver.descriptors[ARM] if wiring == 'single' else ARM_DESCRIPTOR)
+    assert driver.descriptors[ARM]['sync_chunk'] == extension
+
+
+@pytest.mark.parametrize('direction', ['outgoing', 'incoming'])
+@pytest.mark.parametrize('port_index', [None, 0, '0', '00', 'bad', float('inf')])
+def test_stale_format_cannot_hide_a_shared_port(driver, direction, port_index):
+    driver.descriptors[ARM] = {**ARM_DESCRIPTOR, 'sync_chunk': {'schema': 'motus.sync_chunk/1'}}
+    cards = [_card(VLA, 'vla'), _card(ARM, 'servo')]
+    link = {**_conn(VLA, ARM), 'fromPortIdx': '0', 'toPortIdx': '0'}
+    if direction == 'outgoing':
+        other = {**_conn(VLA, 'deleted-card', fmt='data/json', topic='/other'),
+                 'fromPortIdx': port_index}
+    else:
+        # A missing producer still competes for the sink port. Use a distinct
+        # topic so only the normalized port (not topic equality) catches it.
+        other = {**_conn('deleted-card', ARM, fmt='data/json', topic='/other'),
+                 'toPortIdx': port_index}
+
+    assert _run({'cards': cards, 'connections': [link, other]}) is True
+    assert _errors(driver.events) == []
+    assert driver.starts[VLA]['control_interface'] == ARM_DESCRIPTOR
 
 
 # ── several publishers on one control topic ──────────────────────────────────

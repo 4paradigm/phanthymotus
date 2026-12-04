@@ -1348,6 +1348,213 @@ function _hideDetail() {
  * Open a config modal for a specific canvas card instance.
  * Only shows fields with scope === "instance".
  */
+const _vlaBudgetKeys = ['max_infer_wait_ms', 'max_state_drift', 'max_exec_steps', 'chunk_deadline_ms'];
+const _vlaTopic = value => typeof value === 'string' && /^(?:\/[A-Za-z_][A-Za-z_0-9]*)+$/.test(value);
+const _vlaImage = value => value === 'image/jpeg' || value === 'image/png';
+const _vlaObject = value => value && typeof value === 'object' && !Array.isArray(value);
+const _vlaPositive = value => Number.isSafeInteger(value) && value > 0;
+
+function _vlaPort(info, index, side = 'out') {
+  const ports = info?.['topic_' + side];
+  return /^(0|[1-9]\d*)$/.test(String(index)) && Array.isArray(ports) ? ports[Number(index)] : null;
+}
+
+function _vlaSyncPreview(descriptor) {
+  const sync = descriptor?.sync_chunk;
+  if (descriptor?.control_interface !== 'motus.control/1' || descriptor.mode !== 'joint_position'
+      || sync?.schema !== 'motus.sync_chunk/1' || !_vlaPositive(descriptor.dof)
+      || !_vlaTopic(sync.ready_topic) || !_vlaTopic(sync.receipt_topic) || sync.ready_topic === sync.receipt_topic
+      || !_vlaPositive(sync.max_infer_wait_ms) || !_vlaPositive(sync.max_exec_steps)
+      || !_vlaPositive(sync.chunk_deadline_ms) || !Array.isArray(sync.max_state_drift)
+      || sync.max_state_drift.length !== descriptor.dof
+      || !sync.max_state_drift.every(n => Number.isFinite(n) && n >= 0)) return null;
+  return { ...Object.fromEntries(_vlaBudgetKeys.map(key => [key, sync[key]])),
+           exec_steps: Math.min(8, sync.max_exec_steps) };
+}
+
+async function _vlaInstancePreview(card, signal) {
+  const opts = { signal };
+  const info = async entry => {
+    try {
+      const reply = await fetch('/api/mcp/' + encodeURIComponent(entry.mcpId) + '/call', {
+        ...opts, method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool: entry.toolName, arguments: { action: 'info', instance_id: entry.id } }),
+      });
+      const result = await reply.json();
+      return reply.ok && result?.code === 200 ? parseToolReply(result.data) : null;
+    } catch { return null; }
+  };
+  const layout = await fetch('/api/canvas/layout', opts);
+  const result = await layout.json();
+  const { cards, connections } = result?.data || {};
+  if (!layout.ok || result?.code !== 200 || !Array.isArray(cards) || !Array.isArray(connections)) return null;
+  const byId = new Map(cards.filter(c => c?.id && c.mcpId && c.toolName).map(c => [c.id, c]));
+  if (byId.get(card.id)?.mcpId !== card.mcpId || byId.get(card.id)?.toolName !== 'vla') return null;
+  const links = connections.filter(e => e && typeof e === 'object');
+  const imageLinks = links.filter(e => e.toCardId === card.id && String(e.toPortIdx) === '0' && _vlaImage(e.format));
+  // Count all control wires, including those with an invalid target or format.
+  const isControl = e => typeof e.format === 'string' && e.format.startsWith('control/');
+  const outgoing = links.filter(e => e.fromCardId === card.id && (isControl(e) || String(e.fromPortIdx) === '0'));
+  const edge = outgoing.length === 1 && outgoing[0];
+  const sink = edge && byId.get(edge.toCardId);
+  const singleServo = sink?.toolName === 'servo' && edge.format === 'control/joint'
+    && String(edge.fromPortIdx) === '0' && String(edge.toPortIdx) === '0'
+    && links.filter(e => e.toCardId === sink.id && (isControl(e) || String(e.toPortIdx) === '0')).length === 1;
+  const cached = new Map();
+  const read = id => {
+    if (!byId.has(id)) return null;
+    if (!cached.has(id)) cached.set(id, info(byId.get(id)));
+    return cached.get(id);
+  };
+  const [vla, servo, ...sources] = await Promise.all([
+    read(card.id), singleServo ? read(sink.id) : null, ...imageLinks.map(e => read(e.fromCardId)),
+  ]);
+  const views = new Map();
+  imageLinks.forEach((e, i) => {
+    const upstream = sources[i];
+    const port = _vlaPort(upstream, e.fromPortIdx);
+    if (!_vlaTopic(port?.topic) || port.format !== e.format) return;
+    const declared = upstream.camera_info;
+    const matches = Array.isArray(declared) ? declared.filter(c => c?.topic === port.topic) : [];
+    const meta = matches.length === 1 ? matches[0] : null;
+    const id = meta?.schema === 'motus.camera/1' && (!meta.format || meta.format === port.format)
+      && typeof meta.id === 'string' && meta.id.length <= 256 && meta.id.trim() === meta.id && meta.id
+      && !/[\x00-\x1f\x7f]/.test(meta.id) ? meta.id : '';
+    if (views.has(port.topic) && views.get(port.topic) !== id) views.set(port.topic, '');
+    else views.set(port.topic, id);
+  });
+  const keys = vla?.capabilities?.camera_keys;
+  return { views: [...views], keys: Array.isArray(keys)
+      ? [...new Set(keys.filter(k => typeof k === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(k)))] : [],
+    budget: _vlaSyncPreview(servo?.control_interface) };
+}
+
+function _vlaPreviewElement(tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+}
+
+function _vlaCameraRows(host, input, preview) {
+  host.replaceChildren();
+  if (preview.keys.length) host.append(_vlaPreviewElement('p', '模型建议键：' + preview.keys.join('、')));
+  if (!preview.views.length) host.append(_vlaPreviewElement('p', '未核实相机输入。可使用下方 JSON 手工配置。'));
+  const ids = preview.views.map(([, id]) => id);
+  for (const [topic, id] of preview.views) {
+    const row = document.createElement('fieldset');
+    const legend = _vlaPreviewElement('legend', topic);
+    legend.style.overflowWrap = 'anywhere';
+    row.append(legend);
+    const identity = _vlaPreviewElement('p', id ? '相机 ID：' + id : '未核实相机 ID，请检查上游或手工配置。');
+    identity.style.overflowWrap = 'anywhere';
+    row.append(identity);
+    host.append(row);
+    if (!id || ids.filter(value => value === id).length !== 1) {
+      if (id) row.append(_vlaPreviewElement('p', '此 ID 重复，请先修正上游声明。'));
+      continue;
+    }
+    const field = name => {
+      const label = _vlaPreviewElement('label', name);
+      label.className = 'tool-config-label';
+      const control = document.createElement('input');
+      control.className = 'tool-config-input';
+      label.append(control);
+      row.append(label);
+      return control;
+    };
+    const key = field('模型键 cam_key');
+    if (preview.keys.length) {
+      const options = document.createElement('datalist');
+      options.id = 'vla-instance-camera-keys-' + row.parentNode.children.length;
+      for (const candidate of preview.keys) {
+        const option = document.createElement('option');
+        option.value = candidate;
+        options.append(option);
+      }
+      row.append(options);
+      key.setAttribute('list', options.id);
+    }
+    const role = field('相机角色 role');
+    let defaultRole = '';
+    key.addEventListener('input', () => {
+      if (role.value && role.value !== defaultRole) return;
+      defaultRole = role.value = key.value.trim().replace(/_rgb$/, '');
+    });
+    role.addEventListener('input', () => { defaultRole = ''; });
+    const updateRow = event => {
+      if (event?.detail && event.detail !== topic) return;
+      try {
+        const saved = JSON.parse(input.value || '{}');
+        key.value = typeof saved?.[topic]?.cam_key === 'string' ? saved[topic].cam_key : '';
+        role.value = typeof saved?.[topic]?.role === 'string' ? saved[topic].role : '';
+        defaultRole = '';
+      } catch { /* Leave drafts intact while advanced JSON is incomplete. */ }
+    };
+    input.addEventListener('input', updateRow);
+    updateRow();
+    const apply = _vlaPreviewElement('button', '应用到此相机');
+    apply.type = 'button';
+    const status = _vlaPreviewElement('p', '');
+    status.setAttribute('role', 'status');
+    apply.addEventListener('click', () => {
+      try {
+        const data = JSON.parse(input.value || '{}');
+        const cam_key = key.value.trim(), name = role.value.trim();
+        if (!_vlaObject(data) || (Object.prototype.hasOwnProperty.call(data, topic) && !_vlaObject(data[topic]))) {
+          throw new Error('请在高级 JSON 中检查 camera_map 及此相机条目');
+        }
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(cam_key) || !name || name.length > 256 || /[\x00-\x1f\x7f]/.test(name)) {
+          throw new Error('请填写有效模型键及非空相机角色');
+        }
+        if (Object.entries(data).some(([other, value]) => other !== topic && (value?.cam_key === cam_key || value?.role === name || value?.camera_id === id))) {
+          throw new Error('模型键、角色与相机 ID 必须唯一');
+        }
+        input.value = JSON.stringify({ ...data, [topic]: { ...data[topic], camera_id: id, role: name, cam_key } }, null, 2);
+        input.dispatchEvent(new CustomEvent('input', { detail: topic }));
+        status.textContent = '已更新草稿；保存后生效。';
+      } catch (error) { status.textContent = error.message; }
+    });
+    row.append(apply, status);
+  }
+}
+
+function _vlaSyncEditor(host, input) {
+  const label = _vlaPreviewElement('label', '每块执行步数');
+  label.className = 'tool-config-label';
+  const steps = document.createElement('input');
+  steps.type = 'number';
+  steps.min = '1';
+  steps.step = '1';
+  steps.className = 'tool-config-input';
+  label.append(steps);
+  host.append(label);
+  let updating = false;
+  const sync = () => {
+    if (updating) return;
+    steps.setCustomValidity('');
+    let value;
+    try { value = JSON.parse(input.value); } catch { /* Keep the JSON fallback editable. */ }
+    steps.disabled = !_vlaPositive(value?.max_exec_steps);
+    steps.max = steps.disabled ? '' : String(value.max_exec_steps);
+    steps.value = !steps.disabled && _vlaPositive(value.exec_steps) ? String(value.exec_steps) : '';
+    steps.placeholder = steps.disabled ? '' : String(Math.min(8, value.max_exec_steps));
+  };
+  steps.addEventListener('input', () => {
+    const n = steps.valueAsNumber;
+    const valid = _vlaPositive(n) && n <= Number(steps.max);
+    steps.setCustomValidity(valid ? '' : '请输入 1 到最大执行步数之间的整数');
+    if (!valid) return;
+    const value = JSON.parse(input.value);
+    input.value = JSON.stringify({ ...value, exec_steps: n }, null, 2);
+    updating = true;
+    input.dispatchEvent(new Event('input'));
+    updating = false;
+  });
+  input.addEventListener('input', sync);
+  sync();
+  return steps;
+}
+
 export async function openInstanceConfigModal(mcpId, toolName, instanceId, configSchema, description) {
   if (isProjectRunning()) {
     alert('Stop agent before modifying');
@@ -1429,6 +1636,9 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
     return details;
   };
 
+  const isVla = toolName === 'vla';
+  const controller = isVla ? new AbortController() : null;
+  let camera, sync, mode, saving = false;
   let hasFields = false;
   for (const [key, def] of Object.entries(props)) {
     const isShared = def.scope !== 'instance';
@@ -1548,9 +1758,31 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
     const help = _fieldHelp(def);
 
     const host = isShared ? sharedHost : (def.advanced ? advancedHost() : bodyEl);
-    host.appendChild(label);
-    host.appendChild(input);
-    if (help) host.appendChild(help);
+    if (isVla && !isShared && (key === 'camera_map' || key === 'sync_chunk') && input.dataset.valueKind === 'json') {
+      const wrapper = document.createElement('div');
+      const status = _vlaPreviewElement('div', key === 'camera_map' ? '正在核实相机连线…' : '未取得预算时可手工填写 JSON。');
+      status.setAttribute('role', 'status');
+      const advanced = document.createElement('details');
+      advanced.append(_vlaPreviewElement('summary', '高级 JSON'), label, input);
+      if (vals[key] === null) input.value = 'null';
+      label.htmlFor = input.id = 'vla-instance-' + key;
+      wrapper.append(status);
+      const field = { wrapper, status, input, advanced, dirty: false };
+      input.addEventListener('input', () => { field.dirty = true; field.auto = false; });
+      if (key === 'camera_map') camera = field;
+      else {
+        sync = field;
+        sync.steps = _vlaSyncEditor(wrapper, input);
+      }
+      wrapper.append(advanced);
+      if (help) wrapper.append(help);
+      host.append(wrapper);
+    } else {
+      if (isVla && !isShared && key === 'execution_mode') mode = input;
+      host.appendChild(label);
+      host.appendChild(input);
+      if (help) host.appendChild(help);
+    }
   }
 
   if (!hasFields) {
@@ -1562,11 +1794,30 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
     bodyEl.appendChild(empty);
   }
 
-  const close = () => { overlay.classList.add('hidden'); };
+  const marker = bodyEl.firstChild;
+  const stillOpen = () => !controller.signal.aborted && !overlay.classList.contains('hidden')
+    && !!marker && bodyEl.contains(marker);
+  const close = () => {
+    controller?.abort();
+    overlay.classList.add('hidden');
+  };
   const save = async () => {
-    if (!(await ensureEdit())) return;
+    if (isVla && saving) return;
+    saving = true;
+    try {
+      if (!(await ensureEdit())) return;
+      if (isVla && !stillOpen()) return;
+      if (sync && !sync.wrapper.hidden && !sync.steps.reportValidity()) return;
+      await persist();
+    } finally { saving = false; }
+  };
+  const persist = async () => {
     const values = {};
     for (const input of bodyEl.querySelectorAll('[data-key]')) {
+      if (input === sync?.input && sync.wrapper.hidden && sync.auto) {
+        if (Object.prototype.hasOwnProperty.call(savedValues, 'sync_chunk')) values.sync_chunk = savedValues.sync_chunk;
+        continue;
+      }
       if (!input.value.trim()) continue;
       // Skip fields hidden by x-show-when (their parent .tool-config-field has display:none)
       const fieldWrapper = input.closest('.tool-config-field');
@@ -1634,6 +1885,36 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   }
 
   overlay.classList.remove('hidden');
+  if (camera || sync) {
+    const updateSync = () => { if (sync) sync.wrapper.hidden = mode?.value !== 'sync_chunk'; };
+    mode?.addEventListener('change', updateSync);
+    updateSync();
+    const applyPreview = preview => {
+      if (!stillOpen()) return;
+      if (camera) {
+        _vlaCameraRows(camera.status, camera.input, preview || { views: [], keys: [] });
+        if (!camera.dirty && !preview?.views.some(([, id]) => id)) camera.advanced.open = true;
+      }
+      if (!sync) return;
+      sync.status.textContent = preview?.budget
+        ? '唯一 Servo 已声明同步预算；已保存或编辑的 JSON 不会被覆盖。'
+        : '未核实到唯一 Servo 的同步预算，请使用高级 JSON。';
+      if (!preview?.budget && !sync.dirty) sync.advanced.open = true;
+      const fillBudget = () => {
+        if (!stillOpen() || saving || sync.wrapper.hidden || sync.dirty || !preview?.budget) return;
+        try {
+          const current = JSON.parse(sync.input.value || '{}');
+          if (!_vlaObject(current) || Object.keys(current).length) return;
+        } catch { return; }
+        sync.input.value = JSON.stringify(preview.budget, null, 2);
+        sync.input.dispatchEvent(new Event('input'));
+        sync.auto = true;
+      };
+      mode?.addEventListener('change', fillBudget);
+      fillBudget();
+    };
+    _vlaInstancePreview({ mcpId, id: instanceId }, controller.signal).then(applyPreview, () => applyPreview(null));
+  }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

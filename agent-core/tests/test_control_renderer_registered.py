@@ -1,57 +1,52 @@
-"""`control/*` must reach ControlRenderer, in every view that picks one.
+"""Keep ControlRenderer ahead of fallbacks wherever views select a renderer.
 
-There is no build step and no JS test runner here, so a renderer that exists but
-was never added to a RENDERERS array fails silently and looks exactly like the
-feature not being written: the topic falls through to ActivityRenderer or the KV
-panel and shows a `values` array as one long line of numbers.
+The detail panel and monitor dashboard share a registry; the legacy dashboard
+still has its own list. Check the wiring in source without a DOM or JS runner.
 
-Three views each keep their own array — detail-panel, dashboard,
-monitor-dashboard — and the one that gets forgotten is the one nobody had open
-while testing. This is a text check rather than a real DOM test because a text
-check is what catches that.
-
-The ordering assertion matters as much as the membership one: `RENDERERS.find`
-takes the first match, and TextRenderer answers to a broad enough hint that a
-ControlRenderer placed after it would never be reached.
-
-Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_renderer_registered.py
+Run: cd agent-core && PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider tests/test_control_renderer_registered.py
 """
 import pathlib
 import re
 import unittest
 
 WEB = pathlib.Path(__file__).resolve().parents[1] / 'web' / 'js'
-VIEWS = ('detail-panel.js', 'dashboard.js', 'monitor-dashboard.js')
+REGISTRY = WEB / 'renderers' / 'registry.js'
+SHARED_VIEWS = ('detail-panel.js', 'monitor-dashboard.js')
 
 
-def _renderers_array(source: str) -> list:
-    match = re.search(r'const RENDERERS = \[(.*?)\]', source, re.S)
+def _renderers_array(source: str, *, exported: bool) -> list:
+    declaration = r'export\s+const' if exported else r'const'
+    match = re.search(rf'^\s*{declaration}\s+RENDERERS\s*=\s*\[(.*?)\]', source, re.M | re.S)
     if not match:
         return []
     return [name.strip() for name in match.group(1).split(',') if name.strip()]
 
 
 class ControlRendererRegistration(unittest.TestCase):
-    def test_every_view_imports_and_lists_it(self):
-        for view in VIEWS:
-            source = (WEB / view).read_text()
-            with self.subTest(view=view):
-                self.assertIn('renderers/control.js', source,
-                              f'{view} does not import ControlRenderer')
-                self.assertIn('ControlRenderer', _renderers_array(source),
-                              f'{view} imports ControlRenderer but never lists it, '
-                              f'so control/* still falls through')
-
-    def test_it_is_tried_before_the_catch_all_renderers(self):
-        """`find` takes the first match; a broad renderer ahead of it wins."""
-        for view in VIEWS:
-            names = _renderers_array((WEB / view).read_text())
-            with self.subTest(view=view):
-                index = names.index('ControlRenderer')
+    def test_control_is_registered_before_the_catch_alls(self):
+        for path, module in ((REGISTRY, './control.js'), (WEB / 'dashboard.js', './renderers/control.js')):
+            with self.subTest(registry=path.name):
+                source = path.read_text()
+                self.assertRegex(
+                    source, rf"(?m)^import\s*\{{\s*ControlRenderer\s*\}}\s*from\s*['\"]{re.escape(module)}['\"]",
+                )
+                names = _renderers_array(source, exported=path == REGISTRY)
+                for name in ('ControlRenderer', 'TextRenderer', 'ActivityRenderer'):
+                    self.assertIn(name, names, f'{path.name} must register {name}')
                 for catch_all in ('TextRenderer', 'ActivityRenderer'):
-                    if catch_all in names:
-                        self.assertLess(index, names.index(catch_all),
-                                        f'{view}: ControlRenderer must precede {catch_all}')
+                    self.assertLess(names.index('ControlRenderer'), names.index(catch_all),
+                                    f'{path.name}: first match wins; ControlRenderer must precede {catch_all}')
+
+    def test_shared_views_import_and_select_from_the_registry(self):
+        for view in SHARED_VIEWS:
+            with self.subTest(view=view):
+                source = (WEB / view).read_text()
+                self.assertRegex(source, r"(?m)^import\s*\{\s*RENDERERS\s*\}\s*from\s*['\"]\./renderers/registry\.js['\"]")
+                self.assertRegex(source, r'(?m)^\s*const Renderer\s*=\s*RENDERERS\.find\(r\s*=>\s*r\.canRender\(hint\)\)')
+                self.assertRegex(
+                    source, r'(?m)^\s*(?:return|_renderer\s*=)\s*Object\.assign\('
+                            r'Object\.create\(Object\.getPrototypeOf\(Renderer\)\),\s*Renderer\)',
+                )
 
     def test_it_claims_the_whole_control_family_and_nothing_else(self):
         source = (WEB / 'renderers' / 'control.js').read_text()
