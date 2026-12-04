@@ -248,14 +248,12 @@ TOOLS = [{
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
             'destination': {'type': 'string',
                             'description': '「播到哪里（可保存多个）」里的名字'},
-            'account': {'type': 'string',
-                        'description': '同 destination，旧写法'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30},
             'bitrate_kbps': {'type': 'integer', 'minimum': 200, 'maximum': 20000},
         },
         'x-action-params': {
             'start': {'params': ['input_topics'], 'description': '接上画布连进来的画面和声音，但不开播。'},
-            'go_live': {'params': ['destination', 'account'],
+            'go_live': {'params': ['destination'],
                        'description': '开始直播。可填「播到哪里（可保存多个）」里的名字；'
                                       '留空则用卡片设置里的地址。'},
             'end_live': {'params': [], 'description': '结束直播。'},
@@ -562,7 +560,7 @@ class StreamPlugin:
     # ── 直播 ────────────────────────────────────────────────────────────────
 
     def _destinations(self):
-        """The saved table: name -> {kind, url}. `accounts` is the old shape."""
+        """The saved table: name -> {kind, url}."""
         table = self._cfg.get('destinations')
         return table if isinstance(table, dict) else {}
 
@@ -594,10 +592,7 @@ class StreamPlugin:
         the conversation, out of the schema and out of the logs, and it makes the
         settings table the single place where a stream key can live.
         """
-        raw = args.get('destination')
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            raw = args.get('account')
-        name = str(raw or '').strip()
+        name = str(args.get('destination') or '').strip()
         if not name:
             return None
         resolved, error = self._resolve_named(name)
@@ -747,7 +742,9 @@ class StreamPlugin:
         # reporting "live" and never sending a byte.
         time.sleep(STARTUP_CHECK_S)
         if proc.poll() not in (None, 0):
-            self._last_error = self._read_log(log_file, destination)
+            detail = self._read_log(log_file, destination)
+            code = proc.returncode
+            self._last_error = detail or f'编码器退出（退出码 {code}）'
             with self._lock:
                 self._stop_locked()
             return {'state': 'error', 'error': f'开播失败：{self._last_error}'}

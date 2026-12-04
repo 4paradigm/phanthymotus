@@ -4322,21 +4322,34 @@ at the form rather than the schema (`web/js/sidebar.js`):
 ## 直播 (`stream`)
 
 Wire a camera's `image/jpeg` output and a microphone's `audio/pcm-16k` output into the card.
-`go_live` encodes both into one stream and sends it to the `target` in the card settings:
+`go_live` encodes both into one stream and sends it to one entry of the saved table:
 
-| `target` | outlet |
+```yaml
+stream:
+  destinations:
+    company_bilibili: {kind: rtmp, url: "rtmp://host/app/key"}
+    lan_screen:       {kind: tcp,  url: "tcp://0.0.0.0:8600"}
+    local_record:     {kind: file, url: "/models/stream/take.mp4"}
+```
+
+`{"action": "go_live", "destination": "lan_screen"}` — a name, never an address. Each `kind`
+behaves like this:
+
+| `kind` | outlet |
 | --- | --- |
 | `rtmp` | a live platform; `rtmps://` is accepted too, and the stream key belongs to the address |
 | `tcp` | MPEG-TS over TCP: this machine listens and a player opens `tcp://host:port`. RTSP is not offered — the ffmpeg in this image (4.4) has no listen mode in its rtsp *muxer* (`-h muxer=rtsp` lists no `rtsp_flags`), so it cannot serve one; measured on Q5 |
-| `file` | a video with sound on disk (`.mp4`, `.mkv`, `.mov`, absolute path) |
+| `file` | a video with sound on disk (`.mp4`, `.mkv`, `.mov`), and only under `output_dir` |
+
+A name is the only way in. `info` lists the names and never a url, an unknown name lists the ones
+that exist, and the table itself is `x-sensitive`, so a Solution export blanks it.
 
 Which input is the picture and which is the sound is decided from the ROS graph **by message
 type**, never by topic name or by wiring order — the canvas does not carry port order through
 to `start`, so any "first one is the camera" rule would be a coin flip.
 
-`destination` is `format: password` with `x-sensitive`, so a Solution export blanks it. It also
-never reaches a log or a tool result: `info` and `end_live` report the host and path with the
-last segment replaced by `***`.
+Nothing else can carry an address: `info` and `end_live` report the active outlet with the last
+path segment replaced by `***`, and the MCP call log omits this card's arguments entirely.
 
 Both pipes share one clock. Every tick writes the newest frame and exactly that tick's worth of
 PCM — the last frame is repeated when the camera is late, silence is padded when the microphone
@@ -4365,22 +4378,19 @@ first build did exactly that, and the fix was to wait for the clean exit rather 
 **「设置页」不是一个专门的页面**，而是 `configSchema` 渲染出的表单，和 agent 调 `config` 写的是同一批
 字段——区别只在谁按的按钮。所以人可以口头说要求，由 Core 代填。
 
-`go_live` 接受 `target` / `destination`，一次调用就能开播；地址先校验再保存，被拒的地址不会留在
-配置里等下一次误用。
+`go_live` 接受 `destination`（表里的名字），一次调用就能开播；名字不存在时当场报错，不会留到
+下一次误用。
 
-### 账号：密钥不进对话
+### 目标表：密钥不进对话
 
-`accounts` 把名字映射到推流地址：
+`destinations` 把名字映射到 `{kind, url}`（见上文）。开播只报名字：
 
-```yaml
-stream:
-  accounts:
-    company: "rtmp://…/livehime"
+```jsonc
+{"action": "go_live", "destination": "company_bilibili"}
 ```
 
-然后 `{"action": "go_live", "account": "company"}`。agent 只说名字，推流码不出现在对话里——
-`x-sensitive` 保护的是方案导出和设置页，保护不了聊天记录，所以密钥本就不该经过对话。名字不
-存在时会报错并列出已配置的名字，但从不回显地址。
+agent 只说名字，推流码不出现在对话里——`x-sensitive` 保护的是方案导出和设置页，保护不了
+聊天记录，所以密钥本就不该经过对话。名字不存在时报错并列出已配置的名字，但从不回显地址。
 
 ### Measured
 

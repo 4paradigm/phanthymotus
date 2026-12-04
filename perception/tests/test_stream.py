@@ -291,18 +291,18 @@ def test_go_live_rejects_a_bad_destination_before_storing_it():
     assert plugin._destination() == ''
 
 
-def test_account_resolves_without_the_key_ever_being_named():
+def test_a_name_resolves_without_the_key_ever_being_named():
     plugin = _plugin(destinations={'company': {'kind': 'rtmp',
                                                'url': 'rtmp://h/live/SECRET'}})
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    plugin.dispatch('stream', {'action': 'go_live', 'account': 'company'})
+    plugin.dispatch('stream', {'action': 'go_live', 'destination': 'company'})
     assert plugin._destination() == 'rtmp://h/live/SECRET'
 
 
-def test_unknown_account_names_the_options_but_never_a_key():
+def test_an_unknown_name_lists_the_options_but_never_a_key():
     plugin = _plugin(destinations={'company': {'kind': 'rtmp',
                                                'url': 'rtmp://h/live/SECRET'}})
-    result = plugin.dispatch('stream', {'action': 'go_live', 'account': 'other'})
+    result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'other'})
     assert result['state'] == 'error'
     assert 'company' in result['error']
     assert 'SECRET' not in result['error']
