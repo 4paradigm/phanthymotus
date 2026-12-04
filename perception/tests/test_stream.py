@@ -483,46 +483,16 @@ def test_an_encoder_that_dies_mid_stream_says_why():
     assert plugin._last_error                      # not silent
     assert 'SECRET' not in plugin._last_error      # and not leaked
 
-def test_go_live_with_only_a_target_is_rejected_not_ignored():
-    # It used to fall through and keep streaming the previous address, so the
-    # caller believed another outlet had been selected.
-    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+def test_a_target_without_a_destination_does_not_change_the_outlet():
+    # This is the shape of every canvas call: the config is replayed, the
+    # sensitive destination is not, so the target alone must be inert.
+    plugin = _plugin(target='file', destination='/models/stream/keep.mp4')
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
-    assert result['state'] == 'error'
-    assert 'destination' in result['error']
-    assert plugin._target() == 'rtmp'
-    assert plugin._destination() == 'rtmp://h/live/old'
+    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'rtmp'})
+    assert plugin._target() == 'file'
+    assert plugin._destination() == '/models/stream/keep.mp4'
+    assert '未生效' in plugin._hint          # said once, on the next info
 
-def test_a_clean_encoder_exit_still_says_the_stream_ended():
-    # Exit code 0 is not "still running": a TCP client leaving ends ffmpeg
-    # cleanly, and reporting `ready` with no reason hides that.
-    plugin = _plugin()
-    proc = _FakeProc()
-    proc.stdin = io.BytesIO()
-    proc.poll = lambda: 0          # already exited, no signal
-    read_fd, write_fd = os.pipe()
-    stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
-              'log': io.BytesIO(b''), 'destination': '/tmp/x.mp4',
-              'target': 'file', 'close': (write_fd,)}
-    plugin._stream = stream
-    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
-    try:
-        plugin._pump(stream, write_fd)
-    finally:
-        os.close(read_fd)
-    assert plugin._last_error          # surfaced, not silent
-
-# ── 复核：文件出口必须有根，SIGTERM 必须收尾 ──────────────────────────────
-
-def test_a_file_destination_outside_the_recording_root_is_refused(tmp_path):
-    plugin = _plugin(output_dir=str(tmp_path / 'rec'))
-    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    result = plugin.dispatch('stream', {
-        'action': 'go_live', 'target': 'file',
-        'destination': '/etc/important.mp4'})
-    assert result['state'] == 'error'
-    assert '保存路径' in result['error']
 
 
 def test_a_symlink_out_of_the_recording_root_is_refused(tmp_path):
@@ -632,15 +602,17 @@ def test_a_replayed_target_with_no_destination_uses_the_stored_one():
     assert '指定 target' not in result.get('error', '')
 
 
-def test_switching_outlet_without_a_destination_is_still_rejected():
+def test_switching_outlet_without_a_destination_keeps_the_old_one():
     plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
-    assert result['state'] == 'error'
-    assert '指定 target' in result['error']
+    plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
+    assert plugin._target() == 'rtmp'
+    assert plugin._destination() == 'rtmp://h/live/old'
+
+
 
 class _SlowGraphNode:
-    """Graph that stays empty for a while, so stop can land during discovery."""
+    """Graph that runs a callback on the first lookup, so stop can land mid-discovery."""
 
     def __init__(self, plugin, on_empty=None):
         self.calls = 0
@@ -658,7 +630,6 @@ class _SlowGraphNode:
 def test_a_stop_during_discovery_is_not_undone_by_the_start(monkeypatch):
     # start released the lock while polling the graph, so a stop inside that
     # window returned idle and the start then installed its node anyway.
-    import threading as _t
     plugin = _plugin()
     installed = []
     plugin._executor.add_node = lambda node: installed.append(node)

@@ -292,6 +292,7 @@ class StreamPlugin:
         # Bumped by every stop, so a start that was still discovering the graph
         # can tell it has been superseded instead of installing its node.
         self._generation = 0
+        self._hint = ''      # one-shot note for the next go_live result
         self._inputs = None
         self._stream = None
         self._jpeg = None
@@ -545,14 +546,16 @@ class StreamPlugin:
             if target not in TARGETS:
                 return {'state': 'error',
                         'error': f'未知的推流目标 {target!r}；可用：{list(TARGETS)}'}
-            if destination is None and target != self._target():
-                # A *different* outlet without a destination cannot be honoured:
-                # the old address would keep streaming while the caller believed
-                # another outlet had been selected. A target that merely repeats
-                # the configured one is what the canvas sends on every replay, so
-                # that case falls through to the stored destination.
-                return {'state': 'error',
-                        'error': f'指定 target={target!r} 时还要给出 destination（或用 account）'}
+            if destination is None:
+                # The canvas replays the whole card config on every call and
+                # never sends the sensitive destination back, so "target without
+                # a destination" is the normal shape of a canvas call — it is not
+                # a request to change outlet. Ignore the target and keep the
+                # stored outlet, but say so: a real outlet switch has to carry the
+                # address that goes with it.
+                self._hint = (f'未提供 destination，{target!r} 未生效；'
+                              f'仍使用已存的 {self._target()!r}')
+                target = self._target()
         else:
             target = self._target()
         if destination is not None:
@@ -848,6 +851,9 @@ class StreamPlugin:
             info.update({'duration_s': round(now - started_at, 1), 'frames': frames})
         if self._last_error:
             info['last_error'] = self._last_error
+        if self._hint:
+            info['warning'] = self._hint
+            self._hint = ''
         return info
 
     # ── MCP ─────────────────────────────────────────────────────────────────
