@@ -331,6 +331,31 @@ def test_a_short_write_is_finished_not_silently_truncated():
     assert bytes(handle.buffer) == b'0123456789'
 
 
+class _PrefixThenBlock:
+    """Takes a few bytes once, then never accepts another one."""
+
+    def __init__(self, take=4):
+        self.take = take
+        self.taken = 0
+
+    def write(self, data):
+        if self.taken:
+            return 0
+        chunk = bytes(data)[:self.take]
+        self.taken = len(chunk)
+        return self.taken
+
+
+def test_a_half_written_frame_fails_instead_of_being_dropped():
+    # Accepting a prefix and then stalling used to be reported as a dropped
+    # frame, so the next JPEG was appended straight after the truncated one.
+    plugin = _plugin()
+    handle = _PrefixThenBlock(take=4)
+    assert plugin._write(handle, b'0123456789', budget=0.01) is False
+    assert plugin._truncated_writes == 1
+    assert handle.taken == 4
+
+
 def test_a_write_timeout_is_backpressure_not_a_failure():
     # A listening tcp outlet only reads once a client connects; the pipes fill and
     # the write times out. That is backpressure, and dropping the frame is right —

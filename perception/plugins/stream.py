@@ -319,6 +319,7 @@ class StreamPlugin:
         self._generation = 0
         self._hint = ''      # one-shot note for the next go_live result
         self._stalled_writes = 0
+        self._truncated_writes = 0
         self._inputs = None
         self._stream = None
         self._jpeg = None
@@ -846,13 +847,17 @@ class StreamPlugin:
             if wrote:
                 sent += wrote
                 continue
-            # A zero-length write makes no progress and raises nothing; without
-            # this branch the loop spins forever instead of honouring the
-            # deadline.
             if time.monotonic() > deadline:
-                # The encoder is alive but not reading — a listening tcp outlet
-                # only reads once a client connects. Dropping this frame is the
-                # right answer; tearing the stream down is not.
+                if sent:
+                    # A prefix of this JPEG is already on the wire. It cannot be
+                    # taken back, and the next frame would be appended straight
+                    # after it — a truncated MJPEG frame poisons the stream. This
+                    # has to fail rather than be "dropped".
+                    self._truncated_writes += 1
+                    return False
+                # Nothing was written: the encoder is simply not reading yet (a
+                # listening tcp outlet reads only once a client connects), so
+                # dropping this frame is safe.
                 self._stalled_writes += 1
                 return True
             time.sleep(0.002)
@@ -875,7 +880,10 @@ class StreamPlugin:
                 sent += wrote
                 continue
             if time.monotonic() > deadline:
-                self._stalled_writes += 1       # backpressure, not a failure
+                if sent:
+                    self._truncated_writes += 1
+                    return False        # half a chunk would misalign the samples
+                self._stalled_writes += 1
                 return True
             time.sleep(0.002)
         return True
