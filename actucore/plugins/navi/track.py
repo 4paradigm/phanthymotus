@@ -372,6 +372,11 @@ class Tracker:
         if self.track is not None:
             self.track.age_s += dt
             self.track.since_obs_s += dt
+        if reacquire_yaw is not None and (self.track is None or not self.track.observed):
+            if allow_soft_reacquire and (self.track is None or self.track.state == TENTATIVE):
+                self._lost_for_s += dt
+            elif not allow_soft_reacquire:
+                self._lost_for_s = 0.
 
         # **One payload is one piece of evidence, however many times it is read.**
         #
@@ -416,10 +421,6 @@ class Tracker:
         recognised = False
         soft_fallback = False
         if reacquire_yaw is not None and (self.track is None or not self.track.observed):
-            if allow_soft_reacquire and (self.track is None or self.track.state == TENTATIVE):
-                self._lost_for_s += dt
-            elif not allow_soft_reacquire:
-                self._lost_for_s = 0.
             single_visible = len(candidates) == 1
             qualified = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
             candidates = list(qualified)
@@ -526,7 +527,10 @@ class Tracker:
                     and qualified and allow_soft_reacquire
                     and self._lost_for_s >= config.reacquire_grace_s
                     and (self.track is None or self.track.state == TENTATIVE)):
-                candidates = [self._select_soft_candidate(qualified, set(), image_stamp, config)]
+                if self.track is not None and self.track.state == TENTATIVE and self.track.hits >= 2:
+                    candidates = list(qualified)
+                else:
+                    candidates = [self._select_soft_candidate(qualified, known_hues, image_stamp, config)]
                 soft_fallback = True
             if (qualified and type(image_stamp) in (int, float) and math.isfinite(image_stamp)
                     and (self._prev_people is None or image_stamp > self._prev_people[0])):
@@ -540,7 +544,8 @@ class Tracker:
         self.matched_object = matched["obj"] if matched is not None else None
 
         if matched is None:
-            if reacquire_yaw is not None and self.track is not None and self.track.state == TENTATIVE:
+            if (reacquire_yaw is not None and self.track is not None and self.track.state == TENTATIVE
+                    and not self._soft_tentative):
                 self.track = None   # An ambiguous frame breaks confirmation of the saved target.
                 self._soft_tentative = False
             self._miss(dt, config, candidates)

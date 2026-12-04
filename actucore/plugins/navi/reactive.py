@@ -22,6 +22,8 @@ class Avoidance:
     edge_offset: float = 0.
     side_limited: bool = False
     near_front: tuple[float, float] | None = None
+    near_front_elevation: float | None = None
+    low_front: tuple[float, float, float] | None = None
     front_blocked: bool = False
     opening_yaw: float = 0.
     body_projection: bool = False
@@ -121,6 +123,10 @@ def advance_detour(state, measured, dt, rear):
 
     if state.near_front is not None:
         state.near_front = advance(state.near_front)
+    if state.low_front is not None:
+        lf, ll, lz = state.low_front
+        nf, nl = advance((lf, ll))
+        state.low_front = (nf, nl, lz)
     if state.blocked_edge is not None:
         state.blocked_edge = advance(state.blocked_edge)
     if state.front_face is not None:
@@ -132,7 +138,194 @@ def advance_detour(state, measured, dt, rear):
             state.edge = advance(state.edge)
 
 
-def retain_front_stop(obstacles, state, half_width, rear, stop_line):
+def _near_front_elevation(view, near_front, rear, *, half_fov_rad=None, intrinsics=None):
+    """Find the body height (with mount) or image row of a latched near_front return."""
+    if view is None:
+        return None
+    distance, left = near_front
+    depth, mount, horizontal, vertical, motion = view
+    h, w = depth.shape
+    row_start = int(h * 0.35)
+    row_end = h if (mount is not None and horizontal is not None and vertical is not None) else int(h * 0.85)
+    if mount is not None and horizontal is not None and vertical is not None:
+        forward = distance + rear / 2.
+        if motion is not None:
+            dx, dy, turn = motion
+            c, s = math.cos(turn), math.sin(turn)
+            forward, left = dx + c * forward - s * left, dy + s * forward + c * left
+        cw, fx, cx = horizontal
+        ch, fy, cy = vertical
+        us = []
+        for probe_z in (.20, float(mount[2, 3]), 2.0):
+            opt = (np.array([forward, left, probe_z], dtype=float) - mount[:3, 3]) @ mount[:3, :3]
+            if opt[2] > .05:
+                us.append(int(round((fx * opt[0] / opt[2] + cx + .5) * w / cw - .5)))
+        if not us:
+            return None
+        u0 = max(0, min(us) - 8)
+        u1 = min(w, max(us) + 9)
+        if u0 >= u1:
+            return None
+        patch = depth[row_start:row_end, u0:u1]
+        valid = np.isfinite(patch) & (patch > 0.)
+        if not valid.any():
+            return None
+        iy, ix = np.nonzero(valid)
+        z = patch[iy, ix]
+        scale_x, scale_y = w / cw, h / ch
+        tx = ((u0 + ix) - ((cx + .5) * scale_x - .5)) / (fx * scale_x)
+        ty = ((row_start + iy) - ((cy + .5) * scale_y - .5)) / (fy * scale_y)
+        optical = np.column_stack((z * tx, z * ty, z))
+        body = optical @ mount[:3, :3].T + mount[:3, 3]
+        match = ((body[:, 2] > .20)
+                 & (np.abs(body[:, 0] - forward) <= .10)
+                 & (np.abs(body[:, 1] - left) <= .10))
+        return float(np.median(body[match, 2])) if match.any() else None
+
+    forward = distance
+    if motion is not None:
+        dx, dy, turn = motion
+        c, s = math.cos(turn), math.sin(turn)
+        forward, left = dx + c * forward - s * left, dy + s * forward + c * left
+    if forward <= .05:
+        return None
+    tangent = -left / forward
+    if intrinsics is not None:
+        cw, fx, cx = intrinsics
+        scale = w / cw
+        u = int(round(tangent * fx * scale + (cx + .5) * scale - .5))
+    elif half_fov_rad is not None:
+        cx = (w - 1.) / 2.
+        step = 2. * math.tan(half_fov_rad) / w
+        u = int(round(cx + tangent / step))
+    else:
+        return None
+    if not (0 <= u < w):
+        return None
+    u0, u1 = max(0, u - 2), min(w, u + 3)
+    patch = depth[row_start:row_end, u0:u1]
+    match = np.isfinite(patch) & (patch > 0.) & (np.abs(patch - forward) <= .08)
+    if not match.any():
+        return None
+    iy, _ = np.nonzero(match)
+    return float(row_start + np.median(iy))
+
+
+def _near_front_visibly_clear(view, near_front, elevation, rear, *,
+                              half_fov_rad=None, intrinsics=None):
+    """Return True only when current depth has valid readings strictly behind near_front."""
+    if view is None or elevation is None:
+        return False
+    distance, left = near_front
+    depth, mount, horizontal, vertical, motion = view
+    h, w = depth.shape
+    if mount is not None and horizontal is not None and vertical is not None:
+        forward = distance + rear / 2.
+        if motion is not None:
+            dx, dy, turn = motion
+            c, s = math.cos(turn), math.sin(turn)
+            forward, left = dx + c * forward - s * left, dy + s * forward + c * left
+        body = np.array([forward, left, elevation], dtype=float)
+        optical = (body - mount[:3, 3]) @ mount[:3, :3]
+        z = float(optical[2])
+        if z <= .05:
+            return False
+        cw, fx, cx = horizontal
+        ch, fy, cy = vertical
+        u = int(round((fx * optical[0] / z + cx + .5) * w / cw - .5))
+        v = int(round((fy * optical[1] / z + cy + .5) * h / ch - .5))
+    else:
+        forward = distance
+        if motion is not None:
+            dx, dy, turn = motion
+            c, s = math.cos(turn), math.sin(turn)
+            forward, left = dx + c * forward - s * left, dy + s * forward + c * left
+        z = float(forward)
+        if z <= .05:
+            return False
+        tangent = -left / z
+        if intrinsics is not None:
+            cw, fx, cx = intrinsics
+            scale = w / cw
+            u = int(round(tangent * fx * scale + (cx + .5) * scale - .5))
+        elif half_fov_rad is not None:
+            cx = (w - 1.) / 2.
+            step = 2. * math.tan(half_fov_rad) / w
+            u = int(round(cx + tangent / step))
+        else:
+            return False
+        v = int(round(elevation))
+    if not (0 <= u < w and 0 <= v < h):
+        return False
+    patch = depth[max(0, v - 1):min(h, v + 2), max(0, u - 1):min(w, u + 2)]
+    valid = patch[np.isfinite(patch) & (patch > 0.)]
+    return valid.size * 2 >= patch.size and float(np.min(valid)) > z + .12
+
+
+def _project_body_point(view, forward, left, height):
+    """Project a body-frame 3D point into the depth image; return (u, v, z) or None."""
+    depth, mount, horizontal, vertical, motion = view
+    if mount is None or horizontal is None or vertical is None:
+        return None
+    if motion is not None:
+        dx, dy, turn = motion
+        c, s = math.cos(turn), math.sin(turn)
+        forward, left = dx + c * forward - s * left, dy + s * forward + c * left
+    optical = (np.array([forward, left, height], dtype=float) - mount[:3, 3]) @ mount[:3, :3]
+    z = float(optical[2])
+    if z <= .05:
+        return None
+    h, w = depth.shape
+    cw, fx, cx = horizontal
+    ch, fy, cy = vertical
+    u = int(round((fx * optical[0] / z + cx + .5) * w / cw - .5))
+    v = int(round((fy * optical[1] / z + cy + .5) * h / ch - .5))
+    return u, v, z
+
+
+def update_low_front(obstacles, state, half_width, rear, depth_view):
+    """Remember a low frontal obstacle that exits below the head camera's vertical FOV."""
+    if depth_view is None:
+        return None
+    depth, mount, horizontal, vertical, _ = depth_view
+    if mount is None or horizontal is None or vertical is None:
+        state.low_front = None
+        return None
+    h, w = depth.shape
+    if state.low_front is not None:
+        lf, ll, lz = state.low_front
+        if (lf < -rear or abs(ll) > half_width
+                or _near_front_visibly_clear(depth_view, (lf, ll), lz, rear)):
+            state.low_front = None
+    if len(obstacles):
+        f, r = obstacles.T
+        front = (f >= 0.) & (f <= 1.5) & (abs(r) <= half_width)
+        closest = float(np.min(f[front], initial=math.inf))
+        if math.isfinite(closest):
+            face = front & (f <= closest + .08)
+            left = -float(np.median(r[face]))
+            elev = _near_front_elevation(depth_view, (closest, left), rear)
+            if elev is not None:
+                proj = _project_body_point(depth_view, closest + rear / 2., left, elev)
+                if (proj is not None and proj[1] >= int(h * 0.80)
+                        and (state.low_front is None or closest <= state.low_front[0] + .15)):
+                    state.low_front = (closest, left, elev)
+    if state.low_front is not None:
+        lf, ll, lz = state.low_front
+        proj = _project_body_point(depth_view, lf + rear / 2., ll, lz)
+        if proj is None or proj[1] >= h - 4:
+            return (lf, -ll)
+        if proj[1] >= int(h * 0.95):
+            seen = (len(obstacles) > 0
+                    and np.any((np.abs(obstacles[:, 0] - lf) <= .15)
+                               & (np.abs(obstacles[:, 1] + ll) <= .15)))
+            if not seen:
+                return (lf, -ll)
+    return None
+
+
+def retain_front_stop(obstacles, state, half_width, rear, stop_line, *,
+                      depth_view=None, half_fov_rad=None, intrinsics=None):
     """Keep a close frontal return through a depth dropout during a detour."""
     f, r = obstacles.T
     front = (f >= -rear) & (abs(r) <= half_width)
@@ -140,11 +333,20 @@ def retain_front_stop(obstacles, state, half_width, rear, stop_line):
     if closest <= stop_line:
         face = front & (f <= closest + .08)
         state.near_front = closest, -float(np.median(r[face]))
+        state.near_front_elevation = _near_front_elevation(
+            depth_view, state.near_front, rear,
+            half_fov_rad=half_fov_rad, intrinsics=intrinsics,
+        )
     elif state.near_front is not None:
         distance, left = state.near_front
         same_surface = front & (abs(r + left) <= .08) & (abs(f - distance) <= .15)
-        if distance < -rear or abs(left) > half_width or same_surface.any():
+        visibly_clear = _near_front_visibly_clear(
+            depth_view, state.near_front, state.near_front_elevation, rear,
+            half_fov_rad=half_fov_rad, intrinsics=intrinsics,
+        )
+        if distance < -rear or abs(left) > half_width or same_surface.any() or visibly_clear:
             state.near_front = None
+            state.near_front_elevation = None
     return state.near_front is not None
 
 
@@ -410,9 +612,18 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         longitudinal = f[mask & (abs(side - gap) <= .10)]
         return float(np.ptp(longitudinal)) if len(longitudinal) >= 2 else 0.
 
-    left_wall = wall_span(left, -r, near_left) >= body_length / 2.
-    right_wall = wall_span(right, r, near_right) >= body_length / 2.
-    corridor = near_left + near_right < 2. * (width + body_length) and left_wall and right_wall
+    # A narrow-FOV camera only sees corridor walls beyond `reach`; measure
+    # wall continuity out to 2.5 m (bounded by target_room) so corridor
+    # centering still engages instead of drifting on asymmetric far pressure.
+    wall_band = (f >= -rear - margin) & (f <= nose + max(reach, min(2.5, target_room)))
+    wall_left = wall_band & (r < 0.)
+    wall_right = wall_band & (r >= 0.)
+    wall_near_left = float(np.min(-r[wall_left], initial=math.inf))
+    wall_near_right = float(np.min(r[wall_right], initial=math.inf))
+    left_wall = wall_span(wall_left, -r, wall_near_left) >= body_length / 2.
+    right_wall = wall_span(wall_right, r, wall_near_right) >= body_length / 2.
+    corridor = (wall_near_left + wall_near_right < 2. * (width + body_length)
+                and left_wall and right_wall)
 
     travel = measured[0] * dt
     yaw_step = measured[2] * dt
@@ -508,7 +719,9 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         if abs(difference) >= .06:
             heading += .55 * difference
         if corridor and not obstacle_ahead:
-            center = (near_left - near_right) / 2.
+            cl = near_left if math.isfinite(near_left) else wall_near_left
+            cr = near_right if math.isfinite(near_right) else wall_near_right
+            center = (cl - cr) / 2.
             heading = math.atan2(center, max(.45, body_length)) + .10 * target_yaw
     if opening:
         gate, center, gap = state.opening
@@ -697,13 +910,18 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
                             and along + state.obstacle_depth + tail + body_length <= 0.)
         off_course = (not target_observed and state.turn_clear
                       and state.target_heading is not None and abs(state.target_heading) >= 1.35)
+        stale_behind = (ef < -rear and abs(axis) >= 1.0
+                        and (not target_observed or obstacle_range > stop_line + .30))
         can_return = passed or (flank_view is None and flank_clearance >= pivot_radius)
         if ((state.remaining <= margin and side_room >= .06 and can_return)
-                or ((off_course or flank_far_behind) and side_room >= .06)):
+                or ((off_course or flank_far_behind) and side_room >= .06)
+                or stale_behind):
             state.edge = None
             state.side = 0
             state.blocked_edge = None
             state.front_face = None
+            if stale_behind and target_observed:
+                state.target_heading = None
         else:
             if state.blocked_edge or (obstacle_ahead and along > stop_line and
                                       obstacle_range <= stop_line + max(speed, measured[0]) * hold):

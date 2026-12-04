@@ -1709,3 +1709,185 @@ def test_close_visible_person_inside_stop_line_does_not_trigger_escape_pivot():
     assert state.tracker.track is not None and state.tracker.track.observed
     assert decision.values == [0., 0., 0., 0., 0., 0.]
     assert "原地脱困" not in decision.reason
+
+
+def _tianyi_mount(pitch_rad: float = -0.15, tx: float = 0.076, tz: float = 1.49):
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    # Optical frame: x right (-y_body), y down (-z_body tilted by pitch), z forward (+x_body tilted by pitch).
+    return np.array([
+        [0., -sp, cp, tx],
+        [-1., 0., 0., 0.],
+        [0., -cp, -sp, tz],
+        [0., 0., 0., 1.],
+    ], dtype=float)
+
+
+def test_retain_front_stop_clears_when_depth_sees_open_space_behind_spike():
+    """A 1-frame close depth spike inside turn_radius latches near_front, then
+    clears immediately once the next frame shows valid open depth behind it,
+    preventing a permanent (vx=0, wz=0) deadlock.
+    """
+    from plugins.navi import depth as depth_mod
+
+    mount = _tianyi_mount()
+    h_intr = (640, 492.63, 318.41)
+    v_intr = (480, 492.63, 228.73)
+    rear, half_w, keepout = 0.60, 0.30, 0.33
+    fstop = max(0., 0.60 + mount[0, 3] - rear / 2.)
+
+    spike = np.full((480, 640), 2.0, dtype=np.float32)
+    spike[320:342, 160:180] = 0.35
+    pts_spike, _ = depth_mod.obstacle_samples(spike, 0.576, h_intr, body=(mount, v_intr))
+    pts_spike[:, 0] -= rear / 2.
+
+    state = reactive.Avoidance(side=1, edge=(0.6, 0.4), target_heading=0.2)
+    assert reactive.retain_front_stop(
+        pts_spike, state, keepout, rear, fstop,
+        depth_view=(spike, mount, h_intr, v_intr, None), half_fov_rad=0.576, intrinsics=h_intr,
+    )
+    assert state.near_front is not None
+    assert not reactive.turning_clear(pts_spike, state.near_front, front=0., rear=rear,
+                                      half_width=half_w, padding=0.03)
+
+    clear = np.full((480, 640), 2.0, dtype=np.float32)
+    pts_clear, _ = depth_mod.obstacle_samples(clear, 0.576, h_intr, body=(mount, v_intr))
+    pts_clear[:, 0] -= rear / 2.
+    assert not reactive.retain_front_stop(
+        pts_clear, state, keepout, rear, fstop,
+        depth_view=(clear, mount, h_intr, v_intr, None), half_fov_rad=0.576, intrinsics=h_intr,
+    )
+    assert state.near_front is None
+    assert reactive.turning_clear(pts_clear, state.near_front, front=0., rear=rear,
+                                  half_width=half_w, padding=0.03)
+
+
+def test_retain_front_stop_keeps_near_front_on_nan_dropout():
+    """A genuine near-range stereo NaN dropout at the latched obstacle's 3D
+    position must NOT clear near_front, even if higher rows see a far wall.
+    """
+    from plugins.navi import depth as depth_mod
+
+    mount = _tianyi_mount()
+    h_intr = (640, 492.63, 318.41)
+    v_intr = (480, 492.63, 228.73)
+    rear, keepout = 0.60, 0.33
+    fstop = max(0., 0.60 + mount[0, 3] - rear / 2.)
+
+    close = np.full((480, 640), 2.0, dtype=np.float32)
+    close[320:350, 290:350] = 0.35
+    pts_close, _ = depth_mod.obstacle_samples(close, 0.576, h_intr, body=(mount, v_intr))
+    pts_close[:, 0] -= rear / 2.
+
+    state = reactive.Avoidance(side=1, edge=(0.6, 0.4), target_heading=0.2)
+    assert reactive.retain_front_stop(
+        pts_close, state, keepout, rear, fstop,
+        depth_view=(close, mount, h_intr, v_intr, None), half_fov_rad=0.576, intrinsics=h_intr,
+    )
+
+    dropout = np.full((480, 640), 2.0, dtype=np.float32)
+    dropout[310:360, 280:360] = np.nan
+    pts_drop, _ = depth_mod.obstacle_samples(dropout, 0.576, h_intr, body=(mount, v_intr))
+    pts_drop[:, 0] -= rear / 2.
+    assert reactive.retain_front_stop(
+        pts_drop, state, keepout, rear, fstop,
+        depth_view=(dropout, mount, h_intr, v_intr, None), half_fov_rad=0.576, intrinsics=h_intr,
+    )
+    assert state.near_front is not None
+
+
+def test_body_projected_obstacles_use_bottom_rows_below_85_percent():
+    """When body projection is active (z_body > 0.20 m filters the floor),
+    a low box occupying only the bottom 15% of the depth image must still be
+    detected as an obstacle instead of being cropped by OBSTACLE_ROW_SPAN.
+    """
+    from plugins.navi import depth as depth_mod
+
+    mount = _tianyi_mount(pitch_rad=-0.15, tx=0.076, tz=1.49)
+    h_intr = (640, 492.63, 318.41)
+    v_intr = (480, 492.63, 228.73)
+    dm = np.full((480, 640), 4.0, dtype=np.float32)
+    # Place a low box strictly in rows 420..475 (below 0.85 * 480 = 408) at 1.2 m
+    # where z_body ≈ 1.49 - 1.2 * sin(0.15 + atan((447-229)/493)) ≈ 0.84 m > 0.20 m.
+    dm[420:475, 260:380] = 1.20
+    pts, _ = depth_mod.obstacle_samples(dm, 0.576, h_intr, body=(mount, v_intr))
+    in_corridor = pts[np.abs(pts[:, 1]) <= 0.35]
+    assert len(in_corridor) > 0
+    assert float(in_corridor[:, 0].min()) < 1.35
+
+
+def test_low_front_obstacle_retained_after_dropping_below_head_camera_fov():
+    """A low box seen near the bottom edge of a high head camera stays in
+    low_front memory after advancing drops it below row h of the depth image.
+    """
+    from plugins.navi import depth as depth_mod
+
+    mount = _tianyi_mount(pitch_rad=-0.15, tx=0.076, tz=1.49)
+    h_intr = (640, 492.63, 318.41)
+    v_intr = (480, 492.63, 228.73)
+    rear, keepout = 0.60, 0.33
+
+    dm = np.full((480, 640), 4.0, dtype=np.float32)
+    dm[430:478, 280:360] = 1.15
+    pts, _ = depth_mod.obstacle_samples(dm, 0.576, h_intr, body=(mount, v_intr))
+    pts[:, 0] -= rear / 2.
+
+    state = reactive.Avoidance(body_projection=True)
+    assert reactive.update_low_front(pts, state, keepout, rear, (dm, mount, h_intr, v_intr, None)) is None
+    assert state.low_front is not None
+
+    # Advance forward by 0.60 m so the low box drops below the bottom of the camera FOV.
+    reactive.advance_detour(state, (0.60, 0., 0.), 1.0, rear)
+    clear = np.full((480, 640), 4.0, dtype=np.float32)
+    pts_clear, _ = depth_mod.obstacle_samples(clear, 0.576, h_intr, body=(mount, v_intr))
+    pts_clear[:, 0] -= rear / 2.
+    virtual = reactive.update_low_front(pts_clear, state, keepout, rear, (clear, mount, h_intr, v_intr, None))
+    assert virtual is not None
+    assert virtual[0] < 0.60
+
+    # A farther low return (e.g., person's feet at 1.40 m) must NOT overwrite the closer blind-zone box.
+    far_feet = np.full((480, 640), 4.0, dtype=np.float32)
+    far_feet[420:478, 280:360] = 1.40
+    pts_far, _ = depth_mod.obstacle_samples(far_feet, 0.576, h_intr, body=(mount, v_intr))
+    pts_far[:, 0] -= rear / 2.
+    virtual2 = reactive.update_low_front(pts_far, state, keepout, rear, (far_feet, mount, h_intr, v_intr, None))
+    assert virtual2 is not None
+    assert virtual2[0] == pytest.approx(virtual[0])
+    assert state.low_front[0] < 0.60
+
+
+def test_narrow_fov_corridor_detects_walls_beyond_short_reach():
+    """Corridor walls that only enter a narrow FOV beyond `reach` (1.3-2.4 m)
+    still engage corridor centering instead of drifting toward one side.
+    """
+    left_wall = [[f, -0.75] for f in np.linspace(1.25, 2.35, 12)]
+    right_wall = [[f, 0.75] for f in np.linspace(1.25, 2.35, 12)]
+    pts = np.array(left_wall + right_wall, dtype=float)
+    state = reactive.Avoidance()
+    vx, wz = reactive.command(
+        pts, 0.0, 3.0, state, front=0., rear=0.60, half_width=0.30, margin=0.03,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.04, yaw_gain=1., measured=(0.25, 0., 0.), dt=0.1, forward_stop=0.38,
+    )
+    assert vx > 0.
+    assert abs(wz) < 0.05
+
+
+def test_stale_detour_edge_behind_robot_clears_when_rotated_away():
+    """When a stale detour edge has rotated behind -rear with |axis| >= 1.0 rad
+    and the corridor straight ahead toward the person is clear, the stale edge
+    must clear instead of commanding a full-speed turn away from the person.
+    """
+    state = reactive.Avoidance(
+        side=1, axis=1.40, edge=(-0.59, -0.26), edge_offset=0.32,
+        obstacle_depth=1.50, target_heading=1.21, remaining=1.2,
+    )
+    pts = np.array([[2.0, 0.0]], dtype=float)
+    vx, wz = reactive.command(
+        pts, 0.0, 1.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.5, yaw_gain=1., measured=(0., 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert state.edge is None
+    assert state.side == 0
+    assert wz < 0.5

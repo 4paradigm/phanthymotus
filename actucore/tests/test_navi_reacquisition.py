@@ -762,3 +762,86 @@ def test_default_reacquisition_ignores_clothing_hue_shift():
                     depth={"map": np.full((60, 80), 2.4)}, odom={"vx": 0., "vy": 0., "wz": 0.},
                     config=config, state=state, dt=.1)
     assert state.tracker.track is not None and state.tracker.track.observed
+
+
+def test_lost_for_s_advances_on_reused_vop_stamps():
+    """At 10 Hz policy / 3.3 Hz VOP, _lost_for_s must advance on wall-clock dt
+    (even when VOP timestamps repeat) so reacquire_grace_s=1.5s takes ~1.5s,
+    not ~4.5s.
+    """
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
+    tr = track.Tracker()
+    tr.last_measured_point = np.array([2.5, 0.0])
+    dm = np.full((60, 80), 2.5)
+    for tick in range(16):
+        # VOP updates only every 3rd policy tick (~3.3 Hz)
+        vop_ts = 10.0 + (tick // 3) * 0.3
+        tr.step(
+            detections={"timestamp": vop_ts, "objects": []},
+            depth={"map": dm, "source_ms": int(vop_ts * 1000)},
+            target="person", config=cfg, ego=(0., 0., 0.6), dt=0.1,
+            reacquire_yaw=0.0, allow_soft_reacquire=True,
+        )
+    assert tr._lost_for_s >= cfg.reacquire_grace_s
+
+
+def test_wide_search_pauses_rotation_for_tentative_person_confirmation():
+    """During wide reacquire sweep, once a tentative person track starts
+    confirming, search must pause spinning instead of sweeping them out of FOV.
+    """
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+        half_fov_rad=0.79, search_rate=0.6, reacquire_grace_s=0.0,
+    )
+    state = policy.State(target="person", last_seen_side=1., searching_for_s=1.0)
+    state.tracker.last_measured_point = np.array([0.2, 1.0])
+    state.tracker._lost_for_s = 2.0
+    state.reactive.last_target_yaw = 1.37
+    state.commanded = (0., 0., -0.6)
+
+    cand = dict(person("red", 0.10), bbox_norm=[0.45, 0.15, 0.65, 0.85])
+    dm = np.full((60, 80), 2.0)
+    decision = policy.step(
+        detections={"timestamp": 20.0, "objects": [cand]},
+        depth={"map": dm, "source_ms": 20_000},
+        odom={"vx": 0., "vy": 0., "wz": 0.6}, config=cfg, state=state, dt=0.1,
+    )
+    assert state.tracker.track is not None and state.tracker.track.state == track.TENTATIVE
+    assert decision.status == policy.SEARCHING
+    assert decision.values is None or decision.values[5] == 0.0
+
+
+def test_soft_fallback_preserves_two_hit_tentative_track_with_multiple_people():
+    """With 2 visible people after reacquire_grace_s, an existing TENTATIVE
+    track at hits=2 must confirm on hit 3 via _associate() instead of being
+    replaced and wiped when the other person scores slightly higher.
+    """
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
+    tr = track.Tracker()
+    tr.last_measured_point = np.array([4.0, -3.0])
+    tr._lost_for_s = 2.0
+    dm = np.full((60, 80), 2.2)
+
+    p1 = {"name": "person", "confidence": 0.90, "position": [0.05, 0.0],
+          "bbox_norm": [0.45, 0.1, 0.60, 0.85], "color": "dark blue"}
+    p2 = {"name": "person", "confidence": 0.85, "position": [-0.35, 0.0],
+          "bbox_norm": [0.25, 0.1, 0.40, 0.85], "color": "dark red"}
+
+    for i in range(2):
+        t = 100.0 + i * 0.25
+        tr.step(
+            detections={"timestamp": t, "objects": [p1, p2]},
+            depth={"map": dm, "source_ms": int(t * 1000)}, target="person", config=cfg,
+            ego=(0., 0., 0.), dt=0.25, reacquire_yaw=0.0, allow_soft_reacquire=True,
+        )
+    assert tr.track is not None and tr.track.state == track.TENTATIVE and tr.track.hits == 2
+
+    # On hit 3, p2 jumps in confidence so _select_soft_candidate would pick p2,
+    # yet p1 is still cleanly visible and should confirm the existing hits=2 track.
+    p2_higher = dict(p2, confidence=0.99, position=[0.0, 0.0], bbox_norm=[0.42, 0.1, 0.58, 0.85])
+    tr.step(
+        detections={"timestamp": 100.5, "objects": [p1, p2_higher]},
+        depth={"map": dm, "source_ms": 100_500}, target="person", config=cfg,
+        ego=(0., 0., 0.), dt=0.25, reacquire_yaw=0.0, allow_soft_reacquire=True,
+    )
+    assert tr.track is not None and tr.track.observed

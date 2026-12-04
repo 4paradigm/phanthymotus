@@ -1276,6 +1276,15 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if use_body:
         obstacles[:, 0] -= rear / 2.
         forward_stop = max(0., forward_stop + mount[0, 3] - rear / 2.)
+    depth_view = (depth_map, mount if use_body else None,
+                  config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
+    if use_body:
+        low_pt = reactive.update_low_front(obstacles, avoid, _keepout_m(config), rear, depth_view)
+        if low_pt is not None:
+            obstacles = (np.vstack((obstacles, np.array([low_pt], dtype=float)))
+                         if len(obstacles) else np.array([low_pt], dtype=float))
+            if on_goal is not None:
+                on_goal = np.append(on_goal, False)
     if registered or use_body:
         forward, right = obstacles.T
         in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
@@ -1403,6 +1412,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 if -angle * state.last_seen_side <= tolerance:
                     if candidate is not None:
                         return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
+                    if state.tracker.track is not None and state.tracker.track.state == TENTATIVE:
+                        return Decision(stop if any(state.commanded) else None, SEARCHING,
+                                        "反应式避障：候选人可见，暂停旋转等待确认")
                     if state.searched_rad < min(math.pi, config.search_sweep_rad):
                         rate = min(yaw_limit, max(config.floor_wz, config.search_rate))
                         state.searching_for_s += dt
@@ -1446,7 +1458,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if state.unpaired_target_stop_ms is not None:
         room = 0.
     if avoid.edge is not None:
-        reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop)
+        reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
+                                   depth_view=depth_view, half_fov_rad=config.half_fov_rad,
+                                   intrinsics=config.reactive_intrinsics)
     gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
     view_origin = (0., 0.)
@@ -1490,12 +1504,15 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if use_body else None,
     )
     if avoid.target_heading is not None and not detouring and available:
-        reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop)
+        reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
+                                   depth_view=depth_view, half_fov_rad=config.half_fov_rad,
+                                   intrinsics=config.reactive_intrinsics)
         if avoid.turn_clear and avoid.near_front is not None:
             avoid.turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
                                                       half_width=config.half_width_m, padding=.10 * config.half_width_m)
     if avoid.edge is None:
         avoid.near_front = None
+        avoid.near_front_elevation = None
     if state.reactive.opening is not None:
         remaining = reactive.passage_obstacles(raw_obstacles, state.reactive, config.half_width_m)
         if len(remaining) != len(raw_obstacles):

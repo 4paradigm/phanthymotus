@@ -169,9 +169,10 @@ def bands_from_summary(summary: dict) -> dict:
 # ── the corridor: what the robot will actually drive through ─────────────────
 
 
-def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics):
+def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics, *, full_bottom=False):
     height, width = depth_m.shape
-    rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):int(height * OBSTACLE_ROW_SPAN[1])]
+    row_end = height if full_bottom else int(height * OBSTACLE_ROW_SPAN[1])
+    rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):row_end]
     if intrinsics is None:
         cx = (width - 1) / 2.
         step = 2. * np.tan(half_fov_rad) / width
@@ -212,7 +213,8 @@ def _same_surface(first, second):
 def obstacle_samples(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False,
                      goal_surface=None):
     """Project each column once. Keep its optical pixel and depth for goal association."""
-    rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
+    rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics,
+                                                  full_bottom=(body is not None))
     valid = np.isfinite(rows) & (rows > 0.)
     if body is not None:
         mount, vertical = body
