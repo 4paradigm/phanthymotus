@@ -423,11 +423,9 @@ class Tracker:
             single_visible = len(candidates) == 1
             qualified = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
             candidates = list(qualified)
-            use_hue_gate = bool(config.strict_person_identity)
             known_hues = {hue for hue, hits in self._confirmed_hues.items() if hits >= config.confirm_hits}
             if reacquire_hue not in ("", "neutral"):
                 known_hues.add(reacquire_hue)
-            hues = known_hues if use_hue_gate else set()
             yaw_gate = .65 * config.half_fov_rad
             if self.last_measured_point is not None:
                 distance, bearing = polar_of(self.last_measured_point)
@@ -444,7 +442,7 @@ class Tracker:
                     candidate = candidates[0]
                     span = candidate["box_width"]
                     width_matches = self._width_matches_range(span, candidate["range_m"], sigma)
-                    size_matches = (not use_hue_gate or candidate["hue"] in hues) and width_matches
+                    size_matches = width_matches
                     offset = np.linalg.norm(candidate["body_point"] - self.last_measured_point)
                     # Two independent position readings have sqrt(2) times
                     # one reading's noise. A unique familiar person there,
@@ -489,7 +487,7 @@ class Tracker:
                     reach = max(reach, sigma + config.max_target_speed * elapsed)
                     if not recognised:
                         reacquire_yaw = visual_yaw
-                    hues.add(visual_person["hue"])
+                    known_hues.add(visual_person["hue"])
                 if single_visible and self._odom_pos_drift > 0.:
                     reach += self._odom_pos_drift
                     yaw_drift = min(.85 * config.half_fov_rad,
@@ -506,9 +504,8 @@ class Tracker:
                         and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
                     elapsed = image_stamp - self._last_obs_stamp
                     centered_lim = max(config.bearing_std_rad, config.arrive_align_tol * config.half_fov_rad)
-                    pool = ([c for c in candidates if c["hue"] in hues] if (use_hue_gate and hues)
-                            else [c for c in candidates
-                                  if abs(math.atan2(c["body_point"][1], c["body_point"][0])) <= config.bearing_std_rad])
+                    pool = [c for c in candidates
+                            if abs(math.atan2(c["body_point"][1], c["body_point"][0])) <= config.bearing_std_rad]
                     if elapsed >= 6. and len(pool) == 1:
                         only = pool[0]
                         only_yaw = math.atan2(only["body_point"][1], only["body_point"][0])
@@ -523,19 +520,13 @@ class Tracker:
             candidates = [c for c in candidates if
                           abs(math.remainder(math.atan2(c["body_point"][1], c["body_point"][0]) - reacquire_yaw,
                                              math.tau)) <= yaw_gate]
-            if use_hue_gate and hues:
-                matching = [c for c in candidates if c["hue"] in hues]
-                candidates = matching or ([c for c in candidates
-                                           if c["hue"] in ("", "neutral") and self._neutral_width_compatible(c)]
-                                          if single_visible else [])
             if len(candidates) > 1:
                 candidates = []
-            if ((not candidates or (not use_hue_gate and len(qualified) > 1))
+            if ((not candidates or len(qualified) > 1)
                     and qualified and allow_soft_reacquire
-                    and not config.strict_person_identity
                     and self._lost_for_s >= config.reacquire_grace_s
                     and (self.track is None or self.track.state == TENTATIVE)):
-                candidates = [self._select_soft_candidate(qualified, hues, image_stamp, config)]
+                candidates = [self._select_soft_candidate(qualified, set(), image_stamp, config)]
                 soft_fallback = True
             if (qualified and type(image_stamp) in (int, float) and math.isfinite(image_stamp)
                     and (self._prev_people is None or image_stamp > self._prev_people[0])):

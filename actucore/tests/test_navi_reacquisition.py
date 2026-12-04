@@ -14,43 +14,6 @@ def person(hue, position):
     return {"name": "person", "confidence": .92, "position": [position, 0.], "color": hue}
 
 
-def test_original_person_can_return_in_another_previously_observed_hue():
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.576, strict_person_identity=True)
-    state = policy.State(target="person")
-    depth = {"map": np.full((60, 80), 2.35)}
-    green = person("green", -.55)
-    teal = person("teal", -.55)
-    tick = 0
-
-    def step(objects):
-        nonlocal tick
-        tick += 1
-        return policy.step(detections={"objects": objects, "timestamp": tick}, depth=depth,
-                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
-
-    for obj in [green] * (2 * config.confirm_hits) + [teal] * config.confirm_hits:
-        step([obj, person("cyan", .85)])
-    assert state.tracker.track.observed and state.tracker.track.hue == "teal"
-    state.reactive.target_heading = 0.
-    state.reactive.target_hue = "teal"
-    for _ in range(20):
-        step([])
-    assert state.tracker.track is None
-
-    for objects in ([person("cyan", -.55)], [person("green", .90)], [green, teal]):
-        for _ in range(config.confirm_hits):
-            step(objects)
-        assert state.tracker.track is None
-    step([green])
-    step([green, teal])
-    for _ in range(config.confirm_hits - 1):
-        result = step([green])
-        assert result.values[0] == 0.
-    result = step([green])
-    assert state.tracker.track.observed and state.tracker.track.hue == "green"
-    assert result.values[0] > 0.
-
-
 def test_lost_target_search_uses_confirmed_bearing_even_when_its_depth_pair_was_missing():
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
                            reactive_vertical_intrinsics=(60, 40., 29.5), half_width_m=.20,
@@ -115,18 +78,6 @@ def test_tail_clear_hands_back_to_confirmed_person_at_current_bearing():
                          config=config, state=state, dt=.1)
     assert state.reactive.target_heading is None and result.values[0] > 0.
     assert result.values[5] > 0.
-
-
-def test_target_lost_after_initial_confirmation_keeps_its_identity_without_a_detour():
-    config = policy.Config(reactive_experiment=True, strict_person_identity=True)
-    state = policy.State(target="person")
-    objects = ([[person("green", -.23)]] * config.confirm_hits + [[]] * 20
-               + [[person("yellow", -.23)]] * config.confirm_hits)
-    for index, frame in enumerate(objects):
-        policy.step(detections={"objects": frame, "timestamp": index},
-                    depth={"map": np.full((60, 80), 2.4)}, odom={"vx": 0., "vy": 0., "wz": 0.},
-                    config=config, state=state, dt=.1)
-    assert state.tracker.track is None
 
 
 @pytest.mark.parametrize("side", [-1., 1.])
@@ -509,48 +460,12 @@ def test_centered_unique_hue_match_reacquires_past_stale_point_with_neutral_dist
     assert tr.matched_object["color"] == "dim muted green"
 
 
-def test_strict_mode_neutral_fallback_does_not_lock_onto_bystander_when_multiple_people_visible():
-    """Under strict_person_identity=True, when a lost chromatic track sees two people in
-    view, the neutral fallback must NOT confirm the seated white-shirt bystander.
-    """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(640, 380., 320.),
-                        strict_person_identity=True)
-    tr = track.Tracker()
-    tr._confirmed_hues["green"] = 6
-    tr.last_measured_point = np.array([1.72, 0.55])
-    tr._last_obs_stamp = 100.0
-    tr._last_range_source = 100_000
-    tr._last_scaled_width = 0.24
-
-    dm = np.full((360, 640), 3.0)
-    dm[75:200, 100:196] = 1.72
-    dm[0:355, 220:415] = 0.65
-
-    for i in range(4):
-        t = 110.0 + i * 0.25
-        dets = {
-            "timestamp": t,
-            "objects": [
-                {"name": "person", "confidence": 0.90, "position": [0.0, 0.0],
-                 "bbox_norm": [228 / 640, 0.0, 413 / 640, 332 / 360], "color": "dim muted lime"},
-                {"name": "person", "confidence": 0.78, "position": [-0.54, 0.0],
-                 "bbox_norm": [103 / 640, 78 / 360, 194 / 640, 196 / 360], "color": "bright gray neutral"},
-            ],
-        }
-        tr.step(detections=dets, depth={"map": dm, "source_ms": int(t * 1000)},
-                target="person", config=cfg, ego=(0., 0., 0.), dt=0.25,
-                reacquire_yaw=0.31, reacquire_hue="green")
-
-    assert tr.track is None
-
-
 def test_soft_reacquisition_prefers_close_pants_only_foreground_person_over_seated_bystander():
-    """Default mode (strict_person_identity=False): after reacquire_grace_s (1.5 s),
-    a close foreground standing person whose shirt is clipped above the frame is confirmed
-    instead of staying lost or locking onto a farther seated bystander.
+    """After reacquire_grace_s (1.5 s), a close foreground standing person whose
+    shirt is clipped above the frame is confirmed instead of staying lost or
+    locking onto a farther seated bystander.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(640, 380., 320.),
-                        strict_person_identity=False, reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(640, 380., 320.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr._confirmed_hues["green"] = 6
     tr.last_measured_point = np.array([1.72, 0.55])
@@ -587,8 +502,7 @@ def test_soft_reacquisition_recovers_after_lighting_hue_shift_and_stale_point():
     """Default mode (strict_person_identity=False): recovers cleanly when lighting shifts
     a jacket hue or when last_measured_point is stale.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.),
-                        strict_person_identity=False, reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr._confirmed_hues["yellow"] = 5
     tr.last_measured_point = np.array([2.8, -5.6])
@@ -618,8 +532,7 @@ def test_soft_reacquisition_prefers_moving_human_over_static_humanoid_robot():
     """With equal distance and confidence, a walking human gets the motion bonus over
     a stationary humanoid robot labeled 'person'.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.),
-                        strict_person_identity=False, reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr._confirmed_hues["blue"] = 5
     tr.last_measured_point = np.array([4.0, -3.0])
@@ -664,7 +577,7 @@ def test_soft_reacquisition_waits_for_detour_and_turn_back_before_taking_over_by
     cfg = policy.Config(
         reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25, vx_max=0.30,
-        reactive_intrinsics=(80, 62., 40.), strict_person_identity=False,
+        reactive_intrinsics=(80, 62., 40.),
         reacquire_grace_s=1.5,
     )
     state = policy.State(target="person")
@@ -813,7 +726,7 @@ def test_soft_reacquire_stays_enabled_during_post_detour_search_centering():
     cfg = policy.Config(
         reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
-        reactive_intrinsics=(80, 62., 40.), strict_person_identity=False,
+        reactive_intrinsics=(80, 62., 40.),
         reacquire_grace_s=1.0,
     )
     state = policy.State(target="person", searching_for_s=0.5)

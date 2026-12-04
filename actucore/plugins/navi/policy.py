@@ -128,10 +128,9 @@ class Config:
     reactive_intrinsics: tuple | None = None
     reactive_vertical_intrinsics: tuple | None = None
     reactive_unregistered_depth: bool = False
-    # When False, after the track stays lost past reacquire_grace_s, relax hard
-    # single-person identity gates (stale position, hue, width) and confirm the
-    # highest-scoring person candidate via normal confirm_hits continuity.
-    strict_person_identity: bool = False
+    # After the track stays lost past reacquire_grace_s, relax position/width
+    # gates and confirm the highest-scoring person candidate via normal
+    # confirm_hits continuity.
     reacquire_grace_s: float = 1.5
     # Lateral offset that still allows full speed. **Not a gate** — past it the
     # speed is scaled down, reaching zero at align_full_stop. See
@@ -1532,12 +1531,11 @@ def _decide(detections, depth, odom, config: Config, state: State,
         elif depth.get("body_from_optical") is None and (depth.get("body_mount_required") or avoid.body_projection):
             target_depth = None
     allow_soft_reacquire = (
-        not config.strict_person_identity
-        and (not config.reactive_experiment
-             or (avoid.edge is None and avoid.opening is None
-                 and (avoid.target_heading is None
-                      or state.searching_for_s > 0.
-                      or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz))))
+        not config.reactive_experiment
+        or (avoid.edge is None and avoid.opening is None
+            and (avoid.target_heading is None
+                 or state.searching_for_s > 0.
+                 or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
     )
     track = state.tracker.step(detections=detections, depth=target_depth,
                                target=state.target, config=config,

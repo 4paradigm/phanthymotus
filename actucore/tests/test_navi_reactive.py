@@ -679,52 +679,11 @@ def test_receding_foreground_blends_back_to_flank_heading(side):
     assert turns == sorted(turns, reverse=True)
 
 
-@pytest.mark.parametrize("misses, glimpse", [(1, False), (20, False), (20, True)],
-                         ids=["coasting", "lost", "tentative"])
-def test_lost_detour_track_is_rebuilt_near_saved_bearing(misses, glimpse):
-    from plugins.navi import policy
-
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.75, strict_person_identity=True)
-    state = policy.State(target="person")
-    frame = np.full((60, 80), 2.8)
-    odom = {"vx": 0., "vy": 0., "wz": 0.}
-    original = {"name": "person", "confidence": .90, "position": [-.06, 0.], "color": "green"}
-    crossing = dict(original, confidence=.99, color="yellow")
-    distant = dict(original, position=[.9, 0.])
-    tick = 0
-
-    def step(objects):
-        nonlocal tick
-        tick += 1
-        return policy.step(detections={"objects": objects, "timestamp": tick},
-                           depth={"map": frame}, odom=odom, config=config, state=state, dt=.1)
-
-    for _ in range(config.confirm_hits):
-        step([original])
-    state.reactive.target_heading = -state.tracker.track.bearing_rad
-    state.reactive.target_hue = state.tracker.track.hue
-    for _ in range(misses):
-        step([])
-    if glimpse:
-        step([original])
-    for i in range(config.confirm_window):
-        result = step([crossing] if i < config.confirm_hits else [crossing, distant])
-        assert result.values[0] == 0.
-        assert state.reactive.target_hue == "green"
-
-    for offset in (-.08, -.04, 0.):
-        result = step([dict(crossing, position=[-.08 - offset, 0.]),
-                       dict(original, position=[offset, 0.])])
-    assert state.tracker.track.observed and state.tracker.track.hue == "green"
-    assert state.reactive.target_heading is None
-    assert result.values[0] > 0.
-
-
 @pytest.mark.parametrize("saved_hue", ["", "neutral"])
 def test_detour_without_distinctive_hue_needs_one_candidate_at_saved_bearing(saved_hue):
     from plugins.navi import policy
 
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.75, strict_person_identity=True)
+    config = policy.Config(reactive_experiment=True, half_fov_rad=.75)
     state = policy.State(target="person")
     state.reactive.target_heading = 0.
     state.reactive.target_hue = saved_hue

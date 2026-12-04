@@ -15,47 +15,11 @@ def person(hue, position=0.):
             "position": [position, 0.], "bbox_norm": [mid - .04, .25, mid + .04, .75]}
 
 
-@pytest.mark.parametrize("early_crossing", [False, True])
-def test_reacquire_hue_established_before_the_first_depth_arrives(early_crossing):
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           strict_person_identity=True)
-    state = policy.State(target="person")
-    tick = 0
-
-    def step(people, distance):
-        nonlocal tick
-        tick += 1
-        return policy.step(detections={"objects": people, "timestamp": tick * .1},
-                           depth={"map": np.full((60, 80), distance)} if distance else None,
-                           odom={"wz": 0.}, config=config, state=state, dt=.1)
-
-    for i in range(config.confirm_hits):
-        others = [person("teal", .1)] if early_crossing and i == 1 else []
-        step([person("lime"), *others], None)
-    assert state.tracker.track.observed and not state.tracker.track.range_known
-    for _ in range(config.confirm_hits + 1):
-        step([person("yellow")], 3.)
-    for _ in range(20):
-        step([], 3.)
-    assert state.tracker.track is None
-    for people in ([person("green")], [person("yellow", -.1), person("yellow", .1)]):
-        for _ in range(config.confirm_hits):
-            step(people, 3.)
-        assert state.tracker.track is None
-    for _ in range(config.confirm_hits):
-        decision = step([person("lime")], 3.)
-    if early_crossing:
-        assert state.tracker.track is None
-    else:
-        assert state.tracker.track and state.tracker.track.observed
-        assert decision.values[0] > 0.
-
-
 @pytest.mark.parametrize("side", [-1., 1.])
 @pytest.mark.parametrize("continuous", [False, True])
 def test_search_centers_small_offsets_only_for_a_continuously_visible_person(side, continuous):
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           strict_person_identity=True,
+                           reacquire_grace_s=20.,
                            half_width_m=.20, reactive_rear_m=.46, half_fov_rad=.79, floor_wz=.30)
     state = policy.State(target="person", last_seen_side=1.)
 
@@ -90,7 +54,7 @@ def test_search_centers_small_offsets_only_for_a_continuously_visible_person(sid
 @pytest.mark.parametrize("interruption", [None, "two people", "named target crossing", "unfamiliar hue", "wrong size", "repeated capture", "reused depth"])
 def test_walking_person_can_leave_the_old_range_if_the_same_box_stayed_in_view(interruption):
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           strict_person_identity=True)
+                           reacquire_grace_s=20.)
     state = policy.State(target="person#lime" if interruption == "named target crossing" else "person")
     now = 0.
 
@@ -131,7 +95,7 @@ def test_walking_person_can_leave_the_old_range_if_the_same_box_stayed_in_view(i
 @pytest.mark.parametrize("other_offset", [.72, .04])
 @pytest.mark.parametrize("fresh_ranges", [True, False])
 def test_visible_original_walks_past_another_person(other_offset, fresh_ranges):
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5), strict_person_identity=True)
+    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5), reacquire_grace_s=20.)
     state = policy.State(target="person")
     stamp = 0
 

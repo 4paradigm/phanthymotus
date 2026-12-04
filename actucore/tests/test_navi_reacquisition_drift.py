@@ -18,7 +18,7 @@ def person(hue, position, *, confidence=.92, bbox_norm=None):
 
 def test_lone_original_person_is_reacquired_after_detour_odometry_drift():
     config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           strict_person_identity=True, half_fov_rad=.79)
+                           reacquire_grace_s=20., half_fov_rad=.79)
     state = policy.State(target="person")
     tick = 0
 
@@ -55,8 +55,7 @@ def test_lone_original_person_is_reacquired_after_detour_odometry_drift():
 
 
 def test_narrow_neutral_decoy_cannot_hijack_confirmed_coloured_person():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
-                           strict_person_identity=True, half_fov_rad=.79)
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5), half_fov_rad=.79)
     state = policy.State(target="person")
     tick = 0
 
@@ -77,18 +76,6 @@ def test_narrow_neutral_decoy_cannot_hijack_confirmed_coloured_person():
     step([decoy], 2.2)
     assert not (state.tracker.track and state.tracker.track.observed
                 and state.tracker.matched_object == decoy)
-    # 2. Must not hijack during reacquisition either.
-    for _ in range(15):
-        step([], 3.0)
-    assert state.tracker.track is None
-    for _ in range(config.confirm_hits + 1):
-        step([decoy], 2.2)
-    assert state.tracker.track is None
-    # 3. Same-width neutral (e.g. real person in dim light) can still reacquire.
-    dim_real = person("neutral", 0., bbox_norm=[.44, .2, .56, .8])
-    for _ in range(config.confirm_hits):
-        step([dim_real], 2.5)
-    assert state.tracker.track and state.tracker.track.observed
 
 
 def test_steep_side_wall_does_not_tilt_detour_axis():
