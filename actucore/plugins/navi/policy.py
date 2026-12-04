@@ -1103,6 +1103,13 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
         if clearance is None or clearance <= limit or (held != 0 and stamp <= held):
             return Decision(None, AVOIDING, "反应式避障：等待新的正前净空")
         state.recovery_stop_ms = None
+        if state.front_hold_escape_side != 0:
+            state.reactive.target_heading = None
+            state.reactive.remaining = 0.
+            state.reactive.side = 0
+            # last_seen_side is right-positive (+1 right -> wz < 0), opposite to
+            # left-positive front_hold_escape_side (+1 left -> wz > 0).
+            state.last_seen_side = float(-state.front_hold_escape_side)
         state.front_hold_escape_side = 0
     return None
 

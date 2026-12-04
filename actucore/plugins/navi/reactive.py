@@ -424,14 +424,15 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     drivable = best_reach > stop_line + .08
     bypassing = drivable and (state.side != 0 or (direct_blocked and abs(best_heading - desired_yaw) > .18))
     in_passage = (not state.turn_clear or between_walls) and best_reach > stop_line + .20 and abs(best_heading) <= .45
-    if target_observed or not (bypassing or in_passage):
+    if target_observed:
         state.blind_detour_m = 0.
         state.blind_detour_s = 0.
-    else:
+    elif bypassing or in_passage:
         step_dt = max(0., dt)
         state.blind_detour_s += step_dt
         state.blind_detour_m += max(0., measured[0]) * step_dt
-    blind_exhausted = (not target_observed) and (state.blind_detour_m >= 1.2 or state.blind_detour_s >= 4.0)
+    blind_exhausted = (not target_observed and not in_passage
+                       and (state.blind_detour_m >= 1.5 or state.blind_detour_s >= 4.5))
     state.remaining = max(0., min(best_reach, 1.0)) if ((bypassing or in_passage) and not blind_exhausted) else 0.
     if bypassing or in_passage:
         if target_observed or state.target_heading is None:
@@ -514,6 +515,6 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
 
     if forward:
         return forward, yaw_at(yaw_floor, correction)
-    if measured[0] > .12 or front_clearance < pivot_floor - 1e-4:
+    if front_clearance < pivot_floor - 1e-4:
         return 0., 0.
     return 0., (state.standstill_wz or 0.) if state.turn_clear else 0.

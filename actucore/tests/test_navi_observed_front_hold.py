@@ -155,3 +155,47 @@ def test_front_hold_with_stale_depth_does_not_blind_pivot_and_hits_idle_timeout(
             break
         assert last.values is None
     assert last is not None and last.status == policy.FAILED
+
+
+def test_front_hold_escape_clears_stale_target_heading_and_searches_in_escape_direction():
+    """Once an active front-hold escape pivot clears the obstacle, stale
+    reactive.target_heading (pointing back into the glass-door handle) must be
+    cleared and last_seen_side updated to the escape direction so Navi does not
+    whip back into the obstacle in a pendulum loop.
+    """
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
+                           front_hold_escape_s=2.5, floor_wz=0.25)
+    state = policy.State(target="person", last_seen_side=-1.0, recovery_stop_ms=50)
+    state.reactive.target_heading = -0.8
+    state.reactive.remaining = 0.0
+    state.reactive.side = -1
+    # Obstacle on right/center (0.50 m), open on left (2.5 m) -> escape pivots LEFT (+1)
+    dm = np.full((60, 80), 2.5)
+    dm[:, 35:] = 0.50
+
+    def step(stamp, depth_map=dm):
+        return policy.step(detections={"objects": []},
+                           depth={"source_ms": stamp, "map": depth_map},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+
+    assert step(100).values is None
+    escaped = None
+    last_stamp = 100
+    for tick in range(1, 30):
+        last_stamp = 100 + tick * 100
+        d = step(last_stamp)
+        if d.values is not None and d.values[5] > 0.25 and "脱困" in d.reason:
+            escaped = d
+            break
+    assert escaped is not None and state.front_hold_escape_side == 1
+    # Front clears on next frame -> stale target_heading cleared, searches LEFT (+1)
+    cleared = step(last_stamp + 100, np.full((60, 80), 2.5))
+    assert state.recovery_stop_ms is None
+    assert state.front_hold_escape_side == 0
+    assert state.reactive.target_heading is None
+    assert state.reactive.remaining == 0.0
+    assert state.reactive.side == 0
+    assert state.last_seen_side == -1.0
+    assert cleared.status == policy.SEARCHING and cleared.values[5] > 0.0
+

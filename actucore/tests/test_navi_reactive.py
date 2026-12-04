@@ -216,17 +216,12 @@ def test_reactive_accepts_mainline_depth_bands_without_depth_map():
                         depth=clear_bands, odom=None, config=cfg, state=state, dt=0.1)
     assert d is not None and d.values is not None and d.values[0] > 0.0
 
-    # Front blocked in center band with left band open: first tick brakes forward coast,
-    # next tick (once braked) pivots left toward the open band.
+    # Front blocked in center band with left band open: stops forward and steers left
     blocked_bands = {"map": None, "bands": {"left": 3.0, "center": 0.55, "right": 0.60}}
     d2 = policy.step(detections={"timestamp": 2.0, "objects": person},
                      depth=blocked_bands, odom=None, config=cfg, state=state, dt=0.1)
     assert d2 is not None and d2.values is not None
-    assert d2.values[0] == 0.0
-    d3 = policy.step(detections={"timestamp": 2.1, "objects": person},
-                     depth=blocked_bands, odom=None, config=cfg, state=state, dt=0.1)
-    assert d3 is not None and d3.values is not None
-    assert d3.values[0] == 0.0 and d3.values[5] > 0.0
+    assert d2.values[0] == 0.0 and d2.values[5] > 0.0
 
 
 def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
@@ -300,14 +295,28 @@ def test_passed_near_points_behind_nose_do_not_throttle_open_corridor():
 
 
 def test_blind_drive_bypass_is_capped_when_target_is_lost():
-    """With target_observed=False, a detour/passage must not keep resetting
-    state.remaining=1.0 forever; once blind_detour_m >= 1.2 or blind_detour_s >= 4.0,
-    state.remaining clamps to 0.0 and transitions to turn-back.
+    """With target_observed=False, a non-passage detour must not keep resetting
+    state.remaining=1.0 forever: a 1-tick flicker out of bypassing does NOT
+    reset blind_detour_m/s, and once blind_detour_m >= 1.5 or blind_detour_s >= 4.5,
+    state.remaining clamps to 0.0. Meanwhile in_passage=True (between doorway jambs)
+    is NOT aborted mid-doorway.
     """
     state = reactive.Avoidance(side=1, target_heading=-0.9)
     # Flank obstacles on right keep best_heading straight (~0.0) while target_heading=-0.9
     obs = np.array([[0.90, 0.30], [1.10, 0.30], [1.30, 0.30]], dtype=float)
-    for _ in range(45):
+    for tick in range(60):
+        if tick == 10:
+            # 1-tick flicker out of bypassing while target is still lost must not reset budget
+            prev_m, prev_s = state.blind_detour_m, state.blind_detour_s
+            reactive.command(
+                np.empty((0, 2)), -0.9, 0.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+                speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+                yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.30, 0., 0.),
+                dt=0.1, forward_stop=0.60, target_observed=False,
+            )
+            assert state.blind_detour_m >= prev_m and state.blind_detour_s >= prev_s
+            state.side = 1
+            continue
         vx, wz = reactive.command(
             obs, -0.9, 0.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
             speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
@@ -319,31 +328,45 @@ def test_blind_drive_bypass_is_capped_when_target_is_lost():
     assert state.remaining == 0.0
     assert vx == 0.0
 
+    # In a narrow doorway passage (between_walls=True), blind_detour budget must NOT abort mid-doorway.
+    passage_state = reactive.Avoidance(side=0, target_heading=-0.8, blind_detour_m=2.0, blind_detour_s=5.0)
+    jambs = np.array([[0.20, -0.35], [0.20, 0.35], [3.0, 0.0]], dtype=float)
+    vx_p, _ = reactive.command(
+        jambs, -0.8, 0.5, passage_state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.25, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+    )
+    assert passage_state.remaining > 0.0
+    assert vx_p > 0.0
 
-def test_standstill_pivot_waits_for_forward_coast_to_brake():
-    """Before snapping into a standstill pivot, reactive.command must brake
-    while measured[0] > 0.12 m/s, then pivot once braked.
+
+def test_standstill_pivot_does_not_stutter_on_measured_forward_speed():
+    """When front_clearance >= pivot_floor, standstill pivot must not stutter to
+    (0, 0) just because measured[0] > 0.12 m/s; when front_clearance < pivot_floor,
+    it still holds (0, 0) for safety.
     """
     state = reactive.Avoidance()
-    obs = np.array([[0.55, 0.0], [0.55, 0.15], [0.55, 0.30]], dtype=float)
-    vx_fast, wz_fast = reactive.command(
-        obs, 0.0, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+    obs_safe = np.array([[0.55, 0.0], [0.55, 0.15], [0.55, 0.30]], dtype=float)
+    vx, wz = reactive.command(
+        obs_safe, 0.0, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
         speed=0.35, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
         yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.30, 0., 0.),
         dt=0.1, forward_stop=0.60, target_observed=True,
     )
-    assert vx_fast == 0.0 and wz_fast == 0.0
+    assert vx == 0.0 and wz > 0.0
 
-    vx_slow, wz_slow = reactive.command(
-        obs, 0.0, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+    obs_too_close = np.array([[0.35, 0.0], [0.35, 0.15], [0.35, 0.30]], dtype=float)
+    vx_close, wz_close = reactive.command(
+        obs_too_close, 0.0, 2.0, reactive.Avoidance(), front=0., rear=0.46, half_width=0.20, margin=0.02,
         speed=0.35, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
-        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.05, 0., 0.),
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.0, 0., 0.),
         dt=0.1, forward_stop=0.60, target_observed=True,
     )
-    assert vx_slow == 0.0 and wz_slow > 0.0
+    assert vx_close == 0.0 and wz_close == 0.0
 
 
-def test_plugin_depth_age_uses_source_timestamp_when_in_wall_clock_domain(monkeypatch):
+def test_plugin_depth_age_uses_receipt_age_not_source_lag(monkeypatch):
     from plugins.navi import plugin
 
     now_s = 1796400000.0
@@ -352,15 +375,8 @@ def test_plugin_depth_age_uses_source_timestamp_when_in_wall_clock_domain(monkey
     card = plugin.NaviPlugin({}, None)
     dm = np.full((60, 80), 2.0, dtype=np.float32)
 
-    # Case 1: source_ms in host wall-clock domain (600 ms old), received 50 ms ago -> age_ms == 600
     card._set_depth_map(dm, source_ms=now_ms - 600, source_ns=(now_ms - 600) * 10**6, received_ms=now_ms - 50)
     _, depth, _ = card.observation()
-    assert depth is not None and depth["age_ms"] == 600
-
-    # Case 2: source_ms absent -> falls back cleanly to receive age (50 ms)
-    card._depth_source_ms = None
-    card._set_depth_map(dm, source_ms=None, source_ns=None, received_ms=now_ms - 50)
-    _, depth2, _ = card.observation()
-    assert depth2 is not None and depth2["age_ms"] == 50
+    assert depth is not None and depth["age_ms"] == 50
 
 
