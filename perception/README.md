@@ -3212,6 +3212,11 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
+`timestamp` is the publication time. For camera input, `image_stamp` is the
+source `CompressedImage` header stamp in seconds, so a result can be matched to
+its frame; it is absent when the camera leaves the stamp at zero, and for
+one-shot results. `latency_ms` measures the time since processing started.
+
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
 that reply is asked for once and read once, and a caller who cannot see the
