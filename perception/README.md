@@ -3212,13 +3212,10 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
-`timestamp` is the publication time. For a streamed ROS `CompressedImage` with
-a valid, positive header stamp, `image_stamp` gives that stamp in seconds and
-`capture_stamp_ns` gives the exact same stamp in integer nanoseconds in the
-source camera's clock; a nonempty `header.frame_id` is copied to
-`capture_frame_id`. Unstamped cameras (stamp at zero) and one-shot photo or URL
-actions omit these capture fields. `latency_ms` measures the time since
-processing started.
+`timestamp` is the publication time. For camera input, `image_stamp` is the
+source `CompressedImage` header stamp in seconds, so a result can be matched to
+its frame; it is absent when the camera leaves the stamp at zero, and for
+one-shot results. `latency_ms` measures the time since processing started.
 
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import threading
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -644,76 +643,7 @@ def test_published_payload_carries_count_latency_and_the_frame_stamp(sec, nanose
     # rides beside it, and only when the camera set one.
     assert payload["timestamp"] > 1e9
     assert payload.get("image_stamp") == image_stamp
-    if image_stamp is None:
-        assert "capture_stamp_ns" not in payload
-        assert "capture_frame_id" not in payload
-    else:
-        assert payload["capture_stamp_ns"] == sec * 10**9 + nanosec
     plugin.dispatch("vop", {"action": "stop"})
-
-
-def test_replacing_a_queued_frame_keeps_its_pixels_and_header_together():
-    entered, release = threading.Event(), threading.Event()
-    model = _FakeModel(rows=[[20., 10., 30., 20., .9, 0.]])
-    infer = model.infer
-
-    def delayed(frame):
-        entered.set()
-        assert release.wait(3.)
-        return infer(frame)
-
-    model.infer = delayed
-    plugin, executor = _plugin(model=model)
-    node = _node_with(plugin, executor)
-    node._frame_interval = 0.
-    callback = node.subscriptions[0].callback
-
-    def send(index):
-        message = _FakeCompressedImage(frame_bytes(100 * index, 100))
-        message.header.stamp = SimpleNamespace(sec=1796208026, nanosec=index)
-        message.header.frame_id = "optical_" + str(index)
-        callback(message)
-
-    try:
-        send(1)
-        assert entered.wait(2.)
-        send(2)
-        send(3)
-    finally:
-        release.set()
-    assert _wait_until(lambda: len(node.publishers[0].messages) == 2)
-    received = [json.loads(raw) for raw in node.publishers[0].messages]
-    assert [(r["capture_stamp_ns"], r["capture_frame_id"], r["objects"][0]["position"][0])
-            for r in received] == [
-        (1796208026000000001, "optical_1", -.5),
-        (1796208026000000003, "optical_3", -.833),
-    ]
-
-    plugin.dispatch("vop", {"action": "stop", "instance_id": "/cam/rgb"})
-    restarted = _node_with(plugin, executor)
-    old_source = _FakeCompressedImage(frame_bytes(200, 100))
-    old_source.header.stamp = SimpleNamespace(sec=0, nanosec=0)
-    old_source.header.frame_id = "unstamped"
-    restarted.subscriptions[0].callback(old_source)
-    assert _wait_until(lambda: bool(restarted.publishers[0].messages))
-    payload = json.loads(restarted.publishers[0].messages[0])
-    assert "capture_stamp_ns" not in payload
-    assert "capture_frame_id" not in payload
-
-
-def test_capture_stamp_is_optional_independently_of_the_frame_name():
-    plugin, executor = _plugin(model=_FakeModel())
-    node = _node_with(plugin, executor)
-    node._frame_interval = 0.
-    for count, nanosec in enumerate((10**9, 123), start=1):
-        message = _FakeCompressedImage(frame_bytes())
-        message.header.stamp = SimpleNamespace(sec=10, nanosec=nanosec)
-        node.subscriptions[0].callback(message)
-        assert _wait_until(lambda: len(node.publishers[0].messages) == count)
-    invalid, valid = [json.loads(data) for data in node.publishers[0].messages]
-    assert "capture_stamp_ns" not in invalid
-    assert valid["capture_stamp_ns"] == 10_000_000_123
-    assert "capture_frame_id" not in valid
 
 
 def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
@@ -772,7 +702,5 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     assert isinstance(result["latency_ms"], int)
 
     published = json.loads(node.publishers[0].messages[-1])
-    assert "capture_stamp_ns" not in result and "capture_stamp_ns" not in published
-    assert "capture_frame_id" not in result and "capture_frame_id" not in published
     assert published["count"] == result["count"]
     assert "latency_ms" in published

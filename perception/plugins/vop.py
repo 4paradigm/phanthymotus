@@ -474,16 +474,19 @@ class _VOPNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        stamp = msg.header.stamp
+        # Zero means the camera driver left the header unstamped; several do.
+        frame = (msg.data, stamp.sec + stamp.nanosec / 1_000_000_000 or None)
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg)
+            self._frame_queue.put_nowait(frame)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg)
+                self._frame_queue.put_nowait(frame)
             except queue.Full:
                 pass
 
@@ -493,13 +496,13 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                message = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, image_stamp = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
             try:
                 frame = cv2.imdecode(
-                    np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
@@ -508,7 +511,7 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started, getattr(message, "header", None))
+                self._publish_objects(objects, started, image_stamp=image_stamp)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -559,7 +562,7 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None, header=None,
+    def _publish_objects(self, objects: list, started: Optional[float] = None,
                          *, image_stamp: Optional[float] = None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
@@ -572,20 +575,11 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
-        # Read the header of the exact JPEG used for inference. File/URL
-        # inputs and unstamped cameras have no capture time to report.
-        # `timestamp` stays the publication time: navi/track.py dedupes on it,
-        # and an unstamped camera would make every result look like the same one.
-        stamp = getattr(header, "stamp", None)
-        sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
-        if (type(sec) is int and type(nsec) is int and sec >= 0
-                and 0 <= nsec < 10**9 and (sec or nsec)):
-            payload["image_stamp"] = sec + nsec / 1_000_000_000
-            payload["capture_stamp_ns"] = sec * 10**9 + nsec
-            frame_id = getattr(header, "frame_id", "")
-            if frame_id:
-                payload["capture_frame_id"] = frame_id
-        elif image_stamp is not None:
+        if image_stamp is not None:
+            # The source frame's header stamp, so a reader can match a result to
+            # the picture it came from. `timestamp` stays the publication time:
+            # navi/track.py dedupes on it, and an unstamped camera would make
+            # every result look like the same one.
             payload["image_stamp"] = image_stamp
         if started is not None:
             # Measured from the start of processing this frame, not from its
