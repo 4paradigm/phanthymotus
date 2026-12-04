@@ -4,7 +4,7 @@ import pytest
 from test_spatial_quality import sample
 from test_pointcloud_slam_stream import stream
 from plugins.spatial_contract import input_declaration, frame_packet
-from plugins.pointcloud_slam_input import resolve_inputs
+from plugins.pointcloud_slam_contract import resolve_inputs
 
 
 def test_receipt_basis_reaches_slam_with_versioned_inputs_and_exact_sidecar():

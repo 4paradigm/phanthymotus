@@ -6,7 +6,7 @@ import pytest
 
 from plugins.pointcloud_slam_alignment import align_pose
 from plugins.pointcloud_slam_config import infer_geometry
-from plugins.pointcloud_slam_input import resolve_inputs
+from plugins.pointcloud_slam_contract import resolve_inputs
 from plugins.pointcloud_slam_odom import decode_slam_odom
 from test_pointcloud_slam_stream import odom, stream
 from test_pointcloud_slam_input import declarations, packet

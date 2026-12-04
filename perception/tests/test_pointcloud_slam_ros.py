@@ -81,7 +81,7 @@ def node(tmp_path, monkeypatch):
 def test_explicit_input_contract_can_start_without_an_optional_sidecar_topic(tmp_path,monkeypatch):
     import plugins.pointcloud_slam_ros as ros
     from test_pointcloud_slam_input import declarations
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     from vision_stubs import _FakeNode
     original=_FakeNode.create_subscription
     def subscribe(self,kind,topic,callback,qos):

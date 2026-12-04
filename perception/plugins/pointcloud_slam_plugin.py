@@ -11,8 +11,7 @@ import threading
 import uuid
 
 from .pointcloud_slam_config import discover_runtime_geometry, reconcile_explicit_extrinsic
-from .pointcloud_slam_contract import SpatialSlamError, validate_slam_capability
-from .pointcloud_slam_input import InputContractError, resolve_inputs
+from .pointcloud_slam_contract import InputContractError, SpatialSlamError, resolve_inputs, validate_slam_capability
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS, PREVIEW_TOPIC
 from .pointcloud_slam_ros import RtabmapNode, discover_input_bindings
 from .pointcloud_slam_rtabmap import NativeWriterExited, require_runtime

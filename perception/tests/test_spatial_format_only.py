@@ -91,7 +91,7 @@ def test_motion_admission_does_not_enforce_rate_quality_or_receipt_labels():
 
 
 def test_connected_transport_roles_do_not_require_matching_kind_or_topic_labels():
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     metadata={topic:dict(schema='motus.slam_input/1',format=fmt,kind='producer-description',
                         topic='producer-name')
               for topic,fmt in (('/pose','state/odom'),('/cloud','sensor/pointcloud2'))}

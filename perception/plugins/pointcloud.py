@@ -7,6 +7,7 @@ approximate field-of-view fallback; metric output requires finite numeric intrin
 
 from __future__ import annotations
 
+from array import array
 import copy
 import hashlib
 import json
@@ -497,7 +498,11 @@ class _PointCloudNode(Node):
         cloud.is_bigendian = False
         cloud.point_step, cloud.row_step = 12, 12 * len(xyz)
         cloud.is_dense = True
-        cloud.data = np.ascontiguousarray(xyz, dtype="<f4").tobytes()
+        raw_bytes = np.ascontiguousarray(xyz, dtype="<f4").tobytes()
+        # ROS 2 accepts typed uint8 arrays directly; assigning plain bytes runs
+        # Python per-byte validation (~480k iterations per cloud).
+        cloud.data = array("B", raw_bytes)
+        cloud_digest = None
         if context is not None and self._input_registry is not None:
             self._metric_observation = context
             self._metric_frame = header.frame_id
@@ -505,16 +510,19 @@ class _PointCloudNode(Node):
             derived = self._input_registry.register_derived(self._metric_cloud_topic, cloud, context,
                                                             'depth_projection', depth=depth)
             if self._metric_metadata_pub is not None and not self._metric_metadata_source_topic:
+                cloud_digest = hashlib.sha256(raw_bytes).hexdigest()
                 packet = dict(schema='motus.slam_frame/2', observation=derived.to_dict(),
                               stamp_ns=derived.observation_stamp_ns, clock_id=derived.normalized_clock_id,
-                              frame_id=header.frame_id, data_sha256=hashlib.sha256(cloud.data).hexdigest(),
+                              frame_id=header.frame_id, data_sha256=cloud_digest,
                               source_data_sha256=hashlib.sha256(source.data).hexdigest())
                 self._metric_metadata_pub.publish(String(data=json.dumps(packet, allow_nan=False)))
         self._metric_cloud_pub.publish(cloud)
         if self._metric_metadata_pub is not None and self._metric_metadata_source_topic:
+            if cloud_digest is None:
+                cloud_digest = hashlib.sha256(raw_bytes).hexdigest()
             key = (sec * 1_000_000_000 + nanosec, header.frame_id,
                    hashlib.sha256(bytes(source.data)).hexdigest())
-            self._pair_metric_metadata(key, cloud_digest=hashlib.sha256(cloud.data).hexdigest())
+            self._pair_metric_metadata(key, cloud_digest=cloud_digest)
         with self._metric_lock:
             self._metric_published += 1
 

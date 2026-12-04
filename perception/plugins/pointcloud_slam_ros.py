@@ -23,8 +23,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPo
 from sensor_msgs.msg import PointCloud2, PointField, CompressedImage
 from std_msgs.msg import String, UInt8MultiArray
 
-from .pointcloud_slam_rtabmap import NativeWriterExited, RtabmapProcess, paired_sensor_odom
-from .pointcloud_slam_watchdog import BackendProgress
+from .pointcloud_slam_rtabmap import BackendProgress, NativeWriterExited, RtabmapProcess, paired_sensor_odom
 from .pointcloud_slam_snapshot import rebuild as rebuild_snapshot
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS, PREVIEW_TOPIC, with_places, update_place_position
 from .pointcloud_slam_stream import SlamStream

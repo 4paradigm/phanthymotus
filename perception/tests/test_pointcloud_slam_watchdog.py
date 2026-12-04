@@ -1,4 +1,4 @@
-from plugins.pointcloud_slam_watchdog import BackendProgress
+from plugins.pointcloud_slam_rtabmap import BackendProgress
 
 
 def test_idle_input_does_not_start_watchdog():

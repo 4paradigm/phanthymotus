@@ -42,7 +42,7 @@ def measured_odom(ms=1000, segment='a', epoch='e1', generation='g1'):
 
 
 def resolved():
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     return resolve_inputs(declarations(), {'/o': 'state/odom', '/c': 'sensor/pointcloud2'})
 
 
@@ -59,7 +59,7 @@ def test_resolver_preserves_producer_metadata_without_certifying_it():
     ('observation_model', 'unknown'), ('clock_id', 'other'), ('source_id', 'different'),
     ('reference_point', 'unknown'), ('extrinsic', None)])
 def test_resolver_accepts_unproven_descriptive_metadata(field, value):
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     metadata = declarations(); metadata['/c'][field] = value
     result = resolve_inputs(metadata, {'/o': 'state/odom', '/c': 'sensor/pointcloud2'})
     assert result['settings']['child_from_cloud'] == np.eye(4).tolist()
@@ -67,14 +67,14 @@ def test_resolver_accepts_unproven_descriptive_metadata(field, value):
 
 @pytest.mark.parametrize('field,value', [('format', 'wrong'), ('schema', 'wrong')])
 def test_resolver_checks_wire_routing(field, value):
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     metadata = declarations(); metadata['/c'][field] = value
     with pytest.raises(ValueError): resolve_inputs(metadata, {'/o': 'state/odom', '/c': 'sensor/pointcloud2'})
 
 
 @pytest.mark.parametrize('matrix', [[[1]], [[float('nan')]*4]*4])
 def test_resolver_checks_numeric_mount_geometry(matrix):
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     metadata = declarations(); metadata['/c']['extrinsic']['matrix'] = matrix
     with pytest.raises(ValueError): resolve_inputs(metadata, {'/o': 'state/odom', '/c': 'sensor/pointcloud2'})
 
@@ -101,7 +101,7 @@ def test_metadata_changes_never_retire_later_numeric_pose(field, value):
 
 
 def test_explicit_pose_numeric_mount_is_applied_despite_different_names():
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     metadata = declarations()
     mount = metadata['/c'].pop('extrinsic'); mount.update(parent_frame='other', child_frame='elsewhere')
     mount['matrix'][0][3] = .4

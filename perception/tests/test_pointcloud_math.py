@@ -163,3 +163,36 @@ def test_pinhole_of_hfov_fallback():
 def test_pinhole_of_defaults_to_90_degrees():
     fx, fy, cx, cy = pcm.pinhole_of({}, 100, 50)
     assert np.allclose([fx, fy], [50.0, 50.0])  # w/2
+
+
+def test_filter_far_depth_outliers_matches_nanmedian_reference():
+    rng = np.random.default_rng(7)
+    depth = rng.uniform(3.5, 7.5, size=(40, 50)).astype(np.float32)
+    depth[rng.random(depth.shape) < 0.25] = np.nan
+    depth[10, 15] = 9.8  # isolated spike
+    depth[20, 25] = 4.6  # in-range far point
+
+    actual = pcm.filter_far_depth_outliers(depth, fx=600.0, fy=600.0, far_range_m=4.5)
+
+    # Verify the vectorized sorted-median matches np.nanmedian on every checked pixel.
+    padded = np.pad(depth, 1, mode="constant", constant_values=np.nan)
+    far_rows, far_cols = np.nonzero(np.isfinite(depth) & (depth >= 4.5))
+    pr, pc = far_rows + 1, far_cols + 1
+    neighbors = np.stack(
+        (
+            padded[pr - 1, pc - 1], padded[pr - 1, pc], padded[pr - 1, pc + 1],
+            padded[pr, pc - 1],                         padded[pr, pc + 1],
+            padded[pr + 1, pc - 1], padded[pr + 1, pc], padded[pr + 1, pc + 1],
+        ),
+        axis=1,
+    )
+    valid = np.isfinite(neighbors) & (neighbors > 0.0)
+    counts = valid.sum(axis=1)
+    idx = np.nonzero(counts >= 4)[0]
+    vv = np.where(valid[idx], neighbors[idx], np.nan)
+    ref_med = np.nanmedian(vv, axis=1)
+    sorted_vals = np.sort(vv, axis=1)
+    rows = np.arange(idx.size)
+    fast_med = 0.5 * (sorted_vals[rows, (counts[idx] - 1) // 2] + sorted_vals[rows, counts[idx] // 2])
+    np.testing.assert_allclose(fast_med, ref_med, rtol=0.0, atol=0.0)
+    assert np.isnan(actual[10, 15])

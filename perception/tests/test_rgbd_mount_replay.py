@@ -1,15 +1,17 @@
 """Mount amendments revise retained camera observations through the public wire."""
 import json
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace as NS
 
 import numpy as np
+import numpy.testing
 import pytest
 
-from plugins import rgbd_external_input
-from plugins import external_odometry_fusion
+from plugins import external_odometry_fusion, rgbd_external_input
+from plugins.external_motion_learning import ExternalMotionLearner
 from plugins.external_odometry_fusion import ExternalOdometry
 from plugins.pointcloud_slam_odom import decode_slam_odom
+from plugins.rgbd_body_mount import CaptureMounts
 from plugins.rgbd_fusion import quaternion
 from test_external_odometry_fusion import packet
 from test_rgbd_odometry_status import sessions  # noqa: F401
@@ -39,6 +41,12 @@ def mount(stream, stamp, degrees, **metadata):
     stream._receive_mount(NS(data=json.dumps(value)))
 
 
+def awaiting(stream, stamp, epoch=None):
+    metadata = {} if epoch is None else dict(epoch=epoch)
+    mount(stream, stamp, None, status='unavailable',
+          reason='Lookup would require extrapolation into the future.', **metadata)
+
+
 def motion(stream, stamp, source='/external'):
     stream._receive(source, NS(data=json.dumps(packet((stamp-START)/1e9, 100.))))
 
@@ -49,6 +57,89 @@ def flush(stream):
 
 def samples(stream):
     return [decode_slam_odom(json.loads(message)) for message in stream.publisher.messages]
+
+
+def finish_learning(stream, limit=12):
+    for _ in range(limit):
+        if stream.learning_work is None:
+            return
+        stream.learning_work[2].result(timeout=5.)
+        stream._complete_learning()
+    pytest.fail('bounded training sequence did not finish its asynchronous solves')
+
+
+def age_live_mount_cache(stream, now, *, start=2_000_000_000, count=140, stride=10, epoch=None):
+    now[0] = start + 210_000_000
+    metadata = {} if epoch is None else dict(epoch=epoch)
+    for index in range(count):
+        mount(stream, start+index*1_000_000, 0., **metadata)
+        if index % stride == stride - 1:
+            flush(stream)
+
+
+def take_ready_while_paused(stream, monkeypatch, produce):
+    took_head, release = Event(), Event()
+    original_get = stream.events.get
+
+    def pause_after_head(*args, **kwargs):
+        item = original_get(*args, **kwargs)
+        if kwargs.get('timeout') is not None:
+            took_head.set()
+            assert release.wait(2.)
+        return item
+
+    monkeypatch.setattr(stream.events, 'get', pause_after_head)
+    ready, errors = [], []
+
+    def consume():
+        try:
+            ready.extend(stream._take_ready())
+        except BaseException as error:
+            errors.append(error)
+
+    consumer = Thread(target=consume)
+    consumer.start()
+    try:
+        assert took_head.wait(2.)
+        produce()
+    finally:
+        release.set()
+        consumer.join(2.)
+    assert not consumer.is_alive()
+    assert not errors
+    return ready
+
+
+def bad_matrix(kind):
+    matrix = np.eye(4)
+    if kind == 'singular':
+        return np.zeros((4, 4))
+    if kind == 'reflection':
+        matrix[2, 2] = -1.
+    elif kind == 'scale':
+        matrix[0, 0] = 2.
+    elif kind == 'projective':
+        matrix[3, 0] = .01
+    return matrix
+
+
+@pytest.fixture
+def streams(sessions, monkeypatch):
+    _, now, _ = sessions
+    tick = [0.]
+    monkeypatch.setattr(rgbd_external_input.time, 'monotonic', lambda: tick[0])
+    opened = []
+
+    def create(*, learning=False):
+        stream = rgbd_external_input.ExternalOdometryInput('/fused/state/odom', dict(
+            frame_id='camera', body_mount=dict(topic='/mount'), external_topic='/external',
+            external_candidates=['/external', '/other']), learning=learning)
+        opened.append(stream)
+        return stream
+
+    yield create, now, tick
+    for stream in opened:
+        stream.close()
 
 
 def test_repeated_static_mounts_do_not_displace_leg_odometry(streams):
@@ -89,25 +180,6 @@ def test_static_mount_batch_preserves_amendments_and_source_boundaries(streams):
     np.testing.assert_allclose(stream.mounts.matrix_at(START+72_000_000), rotation(0.))
     np.testing.assert_allclose(stream.mounts.matrix_at(START+96_000_000), rotation(25.))
     assert stream.mounts.matrix_at(START+108_000_000) is None
-
-
-@pytest.fixture
-def streams(sessions, monkeypatch):
-    _, now, _ = sessions
-    tick = [0.]
-    monkeypatch.setattr(rgbd_external_input.time, 'monotonic', lambda: tick[0])
-    opened = []
-
-    def create(*, learning=False):
-        stream = rgbd_external_input.ExternalOdometryInput('/fused/state/odom', dict(
-            frame_id='camera', body_mount=dict(topic='/mount'), external_topic='/external',
-            external_candidates=['/external', '/other']), learning=learning)
-        opened.append(stream)
-        return stream
-
-    yield create, now, tick
-    for stream in opened:
-        stream.close()
 
 
 @pytest.mark.parametrize('amendment', ['exact', 'unavailable', 'malformed'])
@@ -209,19 +281,14 @@ def test_mount_cache_aging_preserves_dependencies_for_late_replacement(streams, 
     stream.visual(CAPTURE, 'native', native_pose(30.))
     flush(stream)
     pose = stream.fuser.raw_vision[CAPTURE][1].copy()
-    now[0] = 2_010_000_000
-    for index in range(160):
-        mount(stream, 1_300_000_000+index*1_000_000, 0., epoch='original')
-        if index % 16 == 15:
-            flush(stream)
+    age_live_mount_cache(stream, now, start=1_300_000_000, count=160, stride=16, epoch='original')
     assert START not in stream.mounts.packets
     assert CAPTURE in stream.fuser.raw_vision
     np.testing.assert_array_equal(stream.fuser.raw_vision[CAPTURE][1], pose)
     np.testing.assert_array_equal(stream.fuser.raw_vision[START][1], np.eye(4))
     # Even after the arrival cache evicts the exact packet, a delayed future-TF
     # diagnostic remains a non-authoritative miss for that same source.
-    mount(stream, START, None, epoch='original', status='unavailable',
-          reason='Lookup would require extrapolation into the future.')
+    awaiting(stream, START, epoch='original')
     flush(stream)
     np.testing.assert_array_equal(stream.fuser.raw_vision[START][1], np.eye(4))
     changed_stamp = CAPTURE if projection == 'exact' else CAPTURE+100_000_000
@@ -245,18 +312,12 @@ def test_interpolation_source_boundary_stays_effective_after_cache_aging(streams
     stream.visual(CAPTURE, 'native', native_pose(30.))
     flush(stream)
     np.testing.assert_allclose(stream.fuser.current.transform, np.eye(4), atol=1e-14)
-    mount(stream, CAPTURE-10_000_000, None, epoch='new', status='unavailable',
-          reason='Lookup would require extrapolation into the future.')
+    awaiting(stream, CAPTURE-10_000_000, epoch='new')
     flush(stream)
     assert CAPTURE not in stream.fuser.raw_vision
-    now[0] = 2_010_000_000
-    for index in range(160):
-        mount(stream, 1_500_000_000+index*1_000_000, 0.)
-        if index % 16 == 15:
-            flush(stream)
+    age_live_mount_cache(stream, now, start=1_500_000_000, count=160, stride=16)
     assert CAPTURE not in stream.fuser.raw_vision
-    mount(stream, CAPTURE-10_000_000, None, epoch='old', status='unavailable',
-          reason='Lookup would require extrapolation into the future.')
+    awaiting(stream, CAPTURE-10_000_000, epoch='old')
     flush(stream)
     np.testing.assert_allclose(stream.fuser.raw_vision[CAPTURE][1], np.eye(4), atol=1e-14)
 
@@ -271,8 +332,7 @@ def test_mount_dependency_overflow_requires_complete_numeric_evidence(streams, r
     stream.visual(CAPTURE, 'native', native_pose(30.))
     flush(stream)
     for index in range(140):
-        mount(stream, START+(index+1)*100_000, None, epoch='original',
-              status='unavailable', reason='Lookup would require extrapolation into the future.')
+        awaiting(stream, START+(index+1)*100_000, epoch='original')
         if index % 10 == 9:
             flush(stream)
     # A saturated source-evidence bracket cannot become silently trustworthy by
@@ -403,12 +463,7 @@ def test_mount_replay_rebuilds_covariance_and_rejects_an_old_async_learning_resu
     else:
         assert late.learning_work is None
     for stream in (ordered, late):
-        for _ in range(3):
-            if stream.learning_work is None:
-                break
-            stream.learning_work[2].result(timeout=5.)
-            stream._complete_learning()
-        assert stream.learning_work is None
+        finish_learning(stream, limit=3)
     np.testing.assert_allclose(late.fuser.current.transform, ordered.fuser.current.transform, atol=1e-12)
     np.testing.assert_allclose(late.fuser.current.covariance, ordered.fuser.current.covariance, atol=1e-12)
     np.testing.assert_allclose(late.fuser.current.learner.parameters, ordered.fuser.current.learner.parameters,
@@ -507,3 +562,315 @@ def test_unrelated_mounts_do_not_repeat_old_camera_projection(streams, monkeypat
     flush(stream)
     assert not projections
     np.testing.assert_allclose(stream.fuser.current.transform, np.eye(4), atol=1e-14)
+
+
+@pytest.mark.parametrize('amendment', ['retract_old_endpoint', 'restore_earlier_endpoint'])
+def test_async_learning_revisits_eligible_solves_shifted_by_mount_replay(streams, monkeypatch, amendment, request):
+    create, now, _ = streams
+    ordered, late = create(learning=True), create(learning=True)
+    monkeypatch.setattr(rgbd_external_input.threading, 'Thread', Thread)
+    release_fit = Event()
+    request.addfinalizer(release_fit.set)
+    fit = ExternalMotionLearner.fit
+
+    def fit_after_amendment(learner):
+        release_fit.wait()
+        return fit(learner)
+
+    monkeypatch.setattr(ExternalMotionLearner, 'fit', fit_after_amendment)
+    retract = amendment == 'retract_old_endpoint'
+    changed = START+(750_000_000 if retract else 500_000_000)
+    count = 7 if retract else 5
+    for stream in (ordered, late):
+        for step in range(count):
+            elapsed = step*.25
+            stamp = START+round(elapsed*1e9)
+            now[0] = stamp+10_000_000
+            unavailable = stamp == changed and ((stream is ordered) if retract else (stream is late))
+            mount(stream, stamp, None if unavailable else 0.)
+            stream._receive('/external', NS(data=json.dumps(packet(elapsed, 100.+elapsed))))
+            pose = native_pose(0.)
+            pose['position'][0] = 1.4*elapsed
+            stream.visual(stamp, 'native', pose)
+            flush(stream)
+    original_solve = late.learning_work[0][0]
+    assert original_solve == START+(750_000_000 if retract else 1_000_000_000)
+    mount(late, changed, None if retract else 0.)
+    flush(late)
+    if retract:
+        assert original_solve not in late.fuser.raw_vision
+    else:
+        assert original_solve in late.fuser.raw_vision
+    replay_starts = []
+    rebuild = late.fuser._rebuild
+
+    def record_rebuild(stamp):
+        replay_starts.append(stamp)
+        return rebuild(stamp)
+
+    monkeypatch.setattr(late.fuser, '_rebuild', record_rebuild)
+    release_fit.set()
+    for stream in (ordered, late):
+        finish_learning(stream)
+    assert min(replay_starts) == START+(1_000_000_000 if retract else 750_000_000)
+    left, right = ordered.fuser.current.learner, late.fuser.current.learner
+    assert len(left.window) == len(right.window) == (5 if retract else 4)
+    for a, b in zip(left.window, right.window):
+        assert a[:2] == b[:2]
+        np.testing.assert_allclose(a[4], b[4], atol=1e-12)
+        np.testing.assert_allclose(a[5], b[5], atol=1e-12)
+    assert np.exp(left.parameters[0]) == pytest.approx(1.4, abs=1e-6)
+    assert left.effective_after_ns == START+(1_500_000_000 if retract else 750_000_000)
+    assert left.rank == 6
+    assert right.effective_after_ns == left.effective_after_ns
+    assert right.rank == left.rank
+    np.testing.assert_allclose(right.parameters, left.parameters, atol=1e-10)
+    np.testing.assert_allclose(right.covariance, left.covariance, atol=1e-10)
+    np.testing.assert_allclose(late.fuser.current.transform, ordered.fuser.current.transform, atol=1e-10)
+    # A fresh external-only prediction must use the same recovered calibration.
+    elapsed = (count-1)*.25+.75
+    now[0] = START+round(elapsed*1e9)+10_000_000
+    for stream in (ordered, late):
+        stream._receive('/external', NS(data=json.dumps(packet(elapsed, 100.+elapsed))))
+        flush(stream)
+    np.testing.assert_allclose(late.fuser.current.transform, ordered.fuser.current.transform, atol=1e-9)
+    assert samples(late)[-1].stamp_ns == START+round(elapsed*1e9)
+    # Replayed calibration agrees immediately at the capture-time estimate.
+    # A public pose that already departed from this history can converge over
+    # fresh measurements without exposing a single discontinuity to SLAM.
+    for step in range(1, 9):
+        stamp = elapsed + step*.25
+        now[0] = START+round(stamp*1e9)+10_000_000
+        for stream in (ordered, late):
+            stream._receive('/external', NS(data=json.dumps(packet(stamp, 100.+stamp))))
+            flush(stream)
+    np.testing.assert_allclose(samples(late)[-1].position, samples(ordered)[-1].position, atol=1e-9)
+
+
+@pytest.mark.parametrize('existing_owner', [True, False])
+def test_large_legal_mount_batch_preserves_boundaries_before_live_cache_eviction(
+        streams, monkeypatch, existing_owner):
+    create, now, _ = streams
+    stream = create()
+    now[0] = CAPTURE+110_000_000
+    mount(stream, CAPTURE-100_000_000, 0.)
+    mount(stream, CAPTURE+100_000_000, 0.)
+    motion(stream, CAPTURE)
+    if existing_owner:
+        stream.visual(CAPTURE, 'native', native_pose(30.))
+    else:
+        mount(stream, CAPTURE-10_000_000, None)
+        # Keep known boundary evidence in the current live cache, without a
+        # visual owner yet. Two captures first arrive in the large batch below.
+        for index in range(10):
+            mount(stream, 3_000_000_000+index*1_000_000, 0.)
+    flush(stream)
+    before = list(stream.publisher.messages)
+    if existing_owner:
+        mount(stream, CAPTURE-10_000_000, None)
+    else:
+        mount(stream, 2_000_000_000, 0.)
+
+    def produce():
+        for index in range(128 if existing_owner else 124):
+            mount(stream, 2_001_000_000+index*1_000_000, 0.)
+        if not existing_owner:
+            mount(stream, CAPTURE-100_000_000, 0.)
+            mount(stream, CAPTURE+100_000_000, 0.)
+            for stamp in (CAPTURE, CAPTURE+1_000_000):
+                stream.visual(stamp, 'native', native_pose(30.))
+
+    ready = take_ready_while_paused(stream, monkeypatch, produce)
+    assert len(ready) == 129
+    assert not any(event[0] == 'mount_fault' for event in ready)
+    stream._apply_ready(ready)
+    assert CAPTURE not in stream.fuser.raw_vision
+    assert CAPTURE+1_000_000 not in stream.fuser.raw_vision
+    assert stream.publisher.messages == before
+    assert all(len(evidence) <= 128 for evidence in stream.mounts._retained.values())
+    # Both accepted and first-seen captures remain restorable without a resend.
+    mount(stream, CAPTURE-10_000_000, 0.)
+    flush(stream)
+    expected = [CAPTURE] if existing_owner else [CAPTURE, CAPTURE+1_000_000]
+    assert sorted(stream.fuser.raw_vision) == expected
+
+
+@pytest.mark.parametrize('kind', ['singular', 'reflection', 'scale', 'projective'])
+def test_invalid_rigid_mount_retracts_evidence_and_allows_following_visual(streams, kind):
+    create, now, _ = streams
+    stream = create()
+    now[0] = CAPTURE+110_000_000
+    mount(stream, CAPTURE, 0.)
+    motion(stream, CAPTURE)
+    stream.visual(CAPTURE, 'native', native_pose(30.))
+    flush(stream)
+    newer = CAPTURE+100_000_000
+    stream._receive_mount(NS(data=json.dumps(dict(stamp_ns=CAPTURE, matrix=bad_matrix(kind).tolist()))))
+    mount(stream, newer, 0.)
+    stream.visual(newer, 'native', native_pose(0.))
+    flush(stream)
+    assert CAPTURE not in stream.fuser.raw_vision
+    np.testing.assert_allclose(stream.fuser.raw_vision[newer][1], np.eye(4), atol=1e-14)
+    assert stream.last_error is not None
+    assert samples(stream)[-1].stamp_ns == newer
+
+
+def test_float32_composed_rotation_remains_a_usable_mount():
+    observer = CaptureMounts(dict(topic='/mount'), 'camera', None)
+    # Composition produces a small ordinary float32 orthogonality residual.
+    matrix = np.eye(4, dtype=np.float32)
+    increment = rotation(.7).astype(np.float32)
+    for _ in range(200):
+        matrix = matrix @ increment
+    matrix[:3, 3] = [.1, -.2, .3]
+    observer.observe(dict(stamp_ns=CAPTURE, matrix=matrix.tolist()), CAPTURE)
+    np.testing.assert_allclose(observer.matrix_at(CAPTURE), matrix, atol=1e-7)
+
+
+@pytest.mark.parametrize('evicted', [False, True])
+def test_malformed_mount_json_is_an_ordered_fault_even_if_evicted(streams, monkeypatch, evicted):
+    create, now, _ = streams
+    monkeypatch.setattr(rgbd_external_input, '_MAX_PENDING_EVENTS', 4)
+    stream = create()
+    now[0] = CAPTURE+110_000_000
+    mount(stream, CAPTURE, 0.)
+    motion(stream, CAPTURE)
+    stream.visual(CAPTURE, 'native', native_pose(30.))
+    flush(stream)
+    stream._receive_mount(NS(data='{'))
+    if evicted:
+        for index in range(4):
+            motion(stream, CAPTURE+index*1_000_000, source='/other')
+    flush(stream)
+    assert CAPTURE not in stream.fuser.raw_vision
+    assert stream.fuser.current.visual is None
+    assert stream.last_error is not None
+    assert len(samples(stream)) == 1
+    mount(stream, CAPTURE, 30.)
+    flush(stream)
+    np.testing.assert_allclose(stream.fuser.raw_vision[CAPTURE][1], np.eye(4), atol=1e-14)
+
+
+@pytest.mark.parametrize('boundary', ['unavailable', 'malformed'])
+@pytest.mark.parametrize('boundary_last', [True, False])
+def test_ingress_order_survives_eviction_after_consumer_takes_head(streams, monkeypatch, boundary, boundary_last):
+    create, now, _ = streams
+    monkeypatch.setattr(rgbd_external_input, '_MAX_PENDING_EVENTS', 2)
+    stream = create()
+    now[0] = CAPTURE+110_000_000
+    mount(stream, CAPTURE, 0.)
+    motion(stream, CAPTURE)
+    stream.visual(CAPTURE, 'native', native_pose(30.))
+    flush(stream)
+
+    def boundary_event():
+        if boundary == 'unavailable':
+            mount(stream, CAPTURE, None)
+        else:
+            stream._receive_mount(NS(data='{'))
+
+    # Consumer removes A; producer evicts B while A is outside the queue.
+    # Both orderings matter: a newer numeric correction must also restore data.
+    if boundary_last:
+        mount(stream, CAPTURE, 30.)
+        boundary_event()
+    else:
+        boundary_event()
+        mount(stream, CAPTURE, 30.)
+
+    def produce():
+        for index in range(2):
+            motion(stream, CAPTURE+index*1_000_000, source='/other')
+
+    ready = take_ready_while_paused(stream, monkeypatch, produce)
+    stream._apply_ready(ready)
+    if boundary_last:
+        assert CAPTURE not in stream.fuser.raw_vision
+    else:
+        np.testing.assert_allclose(stream.fuser.raw_vision[CAPTURE][1], np.eye(4), atol=1e-14)
+    assert len(samples(stream)) == 1
+
+
+def test_widened_bracket_keeps_source_boundary_outside_previous_nearest_endpoints(streams):
+    create, now, _ = streams
+    stream = create()
+    now[0] = START+60_000_000
+    mount(stream, START-50_000_000, 0., epoch='B')
+    awaiting(stream, START-30_000_000, epoch='C')
+    mount(stream, START-20_000_000, 0., epoch='A')
+    mount(stream, START+50_000_000, 0.)
+    stream.visual(START, 'native', native_pose(0.))
+    flush(stream)
+    assert START in stream.fuser.raw_vision
+    age_live_mount_cache(stream, now)
+    awaiting(stream, START-20_000_000, epoch='B')
+    mount(stream, START-50_000_000, 0., epoch='B')
+    flush(stream)
+    assert START not in stream.fuser.raw_vision
+    assert stream.mounts.matrix_at(START) is None
+
+
+@pytest.mark.parametrize('temporary_resolution', ['exact', 'narrow_bracket'])
+def test_missing_evidence_survives_temporary_exact_or_narrow_bracket(streams, temporary_resolution):
+    create, now, _ = streams
+    stream = create()
+    now[0] = START+110_000_000
+    mount(stream, START-100_000_000, 0., epoch='A')
+    mount(stream, START+100_000_000, 0., epoch='A')
+    stream.visual(START, 'native', native_pose(0.))
+    flush(stream)
+    for index in range(140):
+        awaiting(stream, START-90_000_000+index*100_000, epoch='C' if index == 0 else None)
+        if index % 10 == 9:
+            flush(stream)
+    assert START not in stream.fuser.raw_vision
+    if temporary_resolution == 'exact':
+        mount(stream, START, 0., epoch='A')
+    else:
+        mount(stream, START-10_000_000, 0., epoch='A')
+        mount(stream, START+10_000_000, 0., epoch='A')
+    flush(stream)
+    assert START in stream.fuser.raw_vision
+    age_live_mount_cache(stream, now)
+    if temporary_resolution == 'exact':
+        awaiting(stream, START, epoch='B')
+    else:
+        awaiting(stream, START-10_000_000, epoch='B')
+        awaiting(stream, START+10_000_000, epoch='B')
+    mount(stream, START-100_000_000, 0., epoch='B')
+    mount(stream, START+100_000_000, 0., epoch='B')
+    flush(stream)
+    assert START not in stream.fuser.raw_vision
+    assert len(stream.mounts._retained[START]) <= 128
+
+
+def test_idle_retraction_keeps_previously_accepted_owner_until_replay_base_freezes(streams):
+    create, now, _ = streams
+    stream = create()
+    now[0] = CAPTURE+10_000_000
+    mount(stream, CAPTURE, 0.)
+    motion(stream, CAPTURE)
+    stream.visual(CAPTURE, 'native', native_pose(30.))
+    flush(stream)
+    frozen = stream.fuser.base
+    now[0] = CAPTURE+rgbd_external_input.REPLAY_HISTORY_NS+2_000_000_000
+    mount(stream, CAPTURE, None)
+    flush(stream)
+    assert CAPTURE not in stream.fuser.raw_vision
+    assert CAPTURE in stream.native_visual
+    mount(stream, CAPTURE, 30.)
+    flush(stream)
+    np.testing.assert_allclose(stream.fuser.raw_vision[CAPTURE][1], np.eye(4), atol=1e-14)
+    assert stream.fuser.base is frozen
+    assert len(samples(stream)) == 1
+    assert stream.accepted_visual == {CAPTURE}
+    # Once fresh measurements advance the immutable base, the extra lifetime
+    # marker and its native owner are released together.
+    for offset in (0, 100_000_000):
+        now[0] += offset
+        motion(stream, now[0]-10_000_000)
+        flush(stream)
+    assert stream.fuser.base.stamp >= CAPTURE
+    assert CAPTURE not in stream.native_visual
+    assert CAPTURE not in stream.accepted_visual
+    assert samples(stream)[-1].stamp_ns > CAPTURE

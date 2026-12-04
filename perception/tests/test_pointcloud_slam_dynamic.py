@@ -5,7 +5,7 @@ import pytest
 
 from test_pointcloud_slam_input import declarations, packet, measured_odom
 from test_pointcloud_slam_stream import stream
-from plugins.pointcloud_slam_input import resolve_inputs
+from plugins.pointcloud_slam_contract import resolve_inputs
 
 BINDINGS = {'/o': 'state/odom', '/c': 'sensor/pointcloud2'}
 

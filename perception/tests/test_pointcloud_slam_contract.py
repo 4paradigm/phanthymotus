@@ -108,7 +108,7 @@ def test_frame_identity_does_not_require_source_clock_or_digest_proofs():
     value['mapping'].update(verified=False, offset_ns=99)
     assert validate_frame_identity(value, clock_id='ros', require_digest=True, relation_id='other') == (
         'other','epoch-1','unknown')
-    from plugins.pointcloud_slam_input import frame_identity
+    from plugins.pointcloud_slam_contract import frame_identity
     assert frame_identity(value, clock_id='ros', payload=True) == ('other','epoch-1','unknown')
     value['stamp_ns'] = float('nan')
     with pytest.raises(SpatialSlamError): validate_frame_identity(value, clock_id='ros')
@@ -126,7 +126,7 @@ def test_perception_pose_decoder_checks_shared_profile():
 
 
 def test_perception_explicit_input_is_compatible_with_common_declaration():
-    from plugins.pointcloud_slam_input import resolve_inputs
+    from plugins.pointcloud_slam_contract import resolve_inputs
     pose, cloud = port('pose'), port('cloud')
     pose['clock'] = {'mapping': 'device_to_ros', 'verified': True}
     cloud['clock']['verified'] = True
