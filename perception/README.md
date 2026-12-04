@@ -655,7 +655,7 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `matcha-zh-en` | matcha-icefall-zh-en + vocos | 中 / 英 | ONNX Runtime | `/models/sherpa-onnx/tts` |
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
-| `xiaoyou-zh-en` | Xiaoyou 01yuewen | 中 / 英, code-switching | TensorRT FP32 (JetPack 5.1.1 and 6.1) | `/models/xiaoyou01/<manifest prefix>` |
+| `xiaoyou-zh-en` | Xiaoyou 6-voice shared base (default `台湾腔（悦文）`) | 中 / 英, code-switching | TensorRT FP32 (JetPack 5.1.1 and 6.1) | `/models/xiaoyou01/<manifest prefix>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -702,8 +702,12 @@ deployment uses other engines. Selecting Xiaoyou in that image reports a
 missing frontend error.
 
 The TTS card offers contextual (`auto`), Chinese (`zh`) and English (`en`)
-reading. This runtime accepts Speaker ID `0` (01yuewen), Speech speed `1.0`
-and Inference device `gpu`.
+reading (`xiaoyou_language`), plus a `voicepack` selector over six shared-base
+voices (`台湾腔（悦文）` default, `知性从容`, `明朗元气`, `温暖柔和`, `优雅知性`,
+`清晰干练`) that switches instantly without reloading the TensorRT model. Speech
+speed (`xiaoyou_speed`, fixed `1.0`) and Inference device (`xiaoyou_device`, fixed
+`gpu`) are shown on the card while the generic `speaker_id` and `speed` fields
+remain hidden for `xiaoyou-zh-en`.
 
 On first selection, Xiaoyou fetches the ModelScope runtime archive for the
 JetPack version whose revision, size and SHA-256 are pinned in
