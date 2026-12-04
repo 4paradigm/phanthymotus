@@ -125,7 +125,6 @@ class NaviPlugin:
 
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
-        self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1") == "1"
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
@@ -167,7 +166,6 @@ class NaviPlugin:
             if (k in policy_mod.Config.__dataclass_fields__
                 and k != "stop_tolerance_m")
         })
-        self._select_controller(has_depth_map=True)
         self._state = policy_mod.State()
 
         # Observations. A separate lock from `_lock`: these are written by ROS
@@ -232,11 +230,6 @@ class NaviPlugin:
         self._depth_bind_topic = ""
 
     # ── tool ─────────────────────────────────────────────────────────────────
-
-    def _select_controller(self, *, has_depth_map: bool):
-        self._config.reactive_experiment = self._cfg["reactive_experiment"] and has_depth_map
-        default_slow = 1. if self._config.reactive_experiment else policy_mod.Config.slow_distance_m
-        self._config.slow_distance_m = self._cfg.get("slow_distance_m", default_slow)
 
     def get_tools(self) -> list:
         tuning_properties = {
@@ -374,9 +367,7 @@ class NaviPlugin:
                          "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
                          "于是一眼能同时看到它看见了什么和它在反应什么"},
                 {"format": "image/depth-zlib",
-                 "desc": "zlib 压缩深度图 640x480 uint16 mm" + (
-                     "（接入后使用反应式避障，仅接深度摘要时使用主线跟随）"
-                     if self._cfg["reactive_experiment"] else "（与深度摘要二选一）")},
+                 "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
             ],
@@ -540,14 +531,12 @@ class NaviPlugin:
         # after `adopt_limits` — the corridor's half-width is read from the
         # chassis footprint and its *angular* extent from the camera, and both
         # have to be settled before the first tick converts one into the other.
-        self._select_controller(has_depth_map=bool(binding.get("depth_map")))
-        if self._config.reactive_experiment:
-            watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
-            if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
-                self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
-            length = (descriptor.get("footprint") or {}).get("half_length")
-            if type(length) in (int, float) and math.isfinite(length) and length > 0.:
-                self._config.reactive_rear_m = 2. * length
+        watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
+        if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
+            self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+        length = (descriptor.get("footprint") or {}).get("half_length")
+        if type(length) in (int, float) and math.isfinite(length) and length > 0.:
+            self._config.reactive_rear_m = 2. * length
         camera_problem = self._adopt_camera(args.get("camera_info"), binding)
         if camera_problem:
             self._unwind()
@@ -1031,8 +1020,7 @@ class NaviPlugin:
                               {"topic": self._view_topic,
                                "format": "image/jpeg"}],
                 "target": self._state.target,
-                "controller": ("reactive" if self._config.reactive_experiment else "mainline")
-                              if self._running else None,
+                "controller": "reactive" if self._running else None,
                 "rate_hz": self._rate_hz,
                 "config": {**{key: getattr(self._config, key)
                               for key in _TUNING_FIELDS},

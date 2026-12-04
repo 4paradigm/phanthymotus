@@ -268,7 +268,7 @@ def _bind(topics, graph=None):
 
 
 @pytest.mark.parametrize("depth_topics,expected_mode,slow_distance", [
-    (["/cam/visual_depth_summary"], "mainline", 1.5),
+    (["/cam/visual_depth_summary"], "reactive", 1.0),
     (["/cam/visual_depth"], "reactive", 1.0),
     (["/cam/visual_depth_summary", "/cam/visual_depth"], "reactive", 1.0),
 ])
@@ -325,17 +325,17 @@ def test_rewiring_drops_old_depth_and_preserves_explicit_settings(monkeypatch):
     card = _card(slow_distance_m=1.8)
     card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
     old_callback = old_message = None
-    wiring = (("visual_depth", "reactive"), ("visual_depth_summary", "mainline"), ("visual_depth", "reactive"))
-    for depth, mode in wiring:
+    wiring = (("visual_depth", True), ("visual_depth_summary", False), ("visual_depth", True))
+    for depth, is_map in wiring:
         topic = "/cam/" + depth
         assert card.dispatch("navi", dict(action="start", input_topics=["/cam/objects", topic]))["state"] == "running"
         assert card._config.slow_distance_m == 1.8
-        assert card.dispatch("navi", {"action": "info"})["controller"] == mode
+        assert card.dispatch("navi", {"action": "info"})["controller"] == "reactive"
         if old_callback:
             old_callback(old_message)
         assert card.observation()[1] is None
         old_callback = next(cb for _, t, cb, _ in card._node.subscription_details if t == topic)
-        if mode == "reactive":
+        if is_map:
             old_message = SimpleNamespace(data=zlib.compress((3000).to_bytes(2, "little") * (640 * 480)))
         else:
             old_message = SimpleNamespace(data=json.dumps(dict(nearest_by_region=dict(left=3., center=3., right=3.))))
@@ -950,7 +950,8 @@ def test_declared_odom_timing_is_independent_of_visual_freshness(monkeypatch, ag
     objects, depth, odom = card.observation()
     assert objects is card._objects
     assert depth is not None
-    assert odom == (card._odom if age_ms == 420 else None)
+    expected_ok = age_ms <= min(420, card._config.max_feedback_gap_ms)
+    assert odom == (card._odom if expected_ok else None)
 
 
 @pytest.mark.parametrize("interface", [
@@ -999,7 +1000,7 @@ def test_visual_observation_freshness_boundary(monkeypatch, age_ms, role):
     if role == "depth" and age_ms > 1000:
         assert depth is None
     else:
-        assert depth == {"map": None, "bands": {"center": 2.0}}
+        assert depth is not None and depth["map"] is None and depth["bands"] == {"center": 2.0}
 
 
 @pytest.mark.parametrize("age_ms", [900, 1000, 1001])
@@ -1595,6 +1596,6 @@ def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch)
         "input_topics": ["/cam/objects", "/cam/summary"],
     })
     assert res_summary["state"] == "running"
-    assert card_summary._config.reactive_experiment is False
-    assert card_summary._config.reactive_rear_m is None
-    assert card_summary._config.reactive_hold_s == pytest.approx(0.8)
+    assert card_summary._config.reactive_experiment is True
+    assert card_summary._config.reactive_rear_m == pytest.approx(0.84)
+    assert card_summary._config.reactive_hold_s == pytest.approx((card_summary._ttl_ms + 1200 + 50.0) / 1000.0)

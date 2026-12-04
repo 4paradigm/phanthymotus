@@ -69,12 +69,10 @@ def test_obstruction_can_cancel_motion_when_no_pair_is_reusable(drive):
     assert "新深度" in result.reason
 
 
-@pytest.mark.parametrize(("reactive", "rate_hz", "age_ms", "fresh"), [
-    (True, 6, 300, True), (True, 6, 301, False), (True, 30, 101, False),
-    (False, 3, 1000, True), (False, 3, 1001, False),
+@pytest.mark.parametrize(("rate_hz", "age_ms", "fresh"), [
+    (6, 300, True), (6, 301, False), (30, 101, False),
 ])
-def test_reactive_velocity_respects_both_feedback_and_producer_budgets(monkeypatch, reactive, rate_hz, age_ms, fresh):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1" if reactive else "0")
+def test_reactive_velocity_respects_both_feedback_and_producer_budgets(monkeypatch, rate_hz, age_ms, fresh):
     monkeypatch.setattr(plugin.time, "time", lambda: 1000.)
     card = plugin.NaviPlugin({}, executor=None)
     card._adopt_odom_interface({"schema": "motus.odom/1", "rate_hz": rate_hz,

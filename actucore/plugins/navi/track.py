@@ -403,7 +403,7 @@ class Tracker:
         image_stamp = capture_ns / 1e9 if type(capture_ns) is int and capture_ns > 0 else stamp
         # Only a fixed camera supplies a box displacement from chassis yaw.
         lone_person = None
-        if (config.reactive_experiment and config.reactive_intrinsics and len(candidates) == 1
+        if (config.reactive_intrinsics and len(candidates) == 1
                 and (depth or {}).get("body_from_optical") is None and type(image_stamp) in (int, float)
                 and math.isfinite(image_stamp)):
             candidate = candidates[0]
@@ -537,7 +537,7 @@ class Tracker:
                 self._prev_people = (image_stamp, [c["body_point"].copy() for c in qualified])
         matched = candidates[0] if recognised and candidates else self._associate(candidates, config)
         self.bearing_only_on_reused_depth = False
-        if (matched is None and allow_delayed_bearing and config.reactive_experiment and len(candidates) == 1
+        if (matched is None and allow_delayed_bearing and len(candidates) == 1
                 and self.track is not None and self.track.observed):
             matched = self._bearing_on_delayed_depth(candidates[0], detections, depth, config)
             self.bearing_only_on_reused_depth = matched is not None
@@ -573,13 +573,13 @@ class Tracker:
                     self.track.initial_hue = ""
                 if self.track.initial_hue and self.track.hits >= config.confirm_hits:
                     self._confirmed_hues[hue] = max(self._confirmed_hues[hue], self.track.hits)
-            if config.reactive_experiment and self.track.observed:
+            if self.track.observed:
                 obj = matched["obj"]
                 if obj.get("name", "").lower() == "person" and obj.get("bbox_norm"):
                     capture = capture_ns / 1e6 if type(capture_ns) is int and capture_ns > 0 else None
                     published = stamp * 1000. if type(stamp) in (int, float) and math.isfinite(stamp) else None
                     self._person_boxes.append((capture, published, detections.get("capture_frame_id"), obj))
-            if config.reactive_experiment and self.track.observed and matched["range_measured"]:
+            if self.track.observed and matched["range_measured"]:
                 if (matched is lone_person or matched is visual_person) and hue not in ("", "neutral"):
                     self._visible_person = (image_stamp, image_stamp, matched["obj"]["bbox_norm"], hue)
                 self._last_range_source = (depth or {}).get("source_ms")
@@ -746,7 +746,7 @@ class Tracker:
                     self._odom_yaw_drift = min(.75 * config.half_fov_rad, self._odom_yaw_drift + .15 * step_yaw)
         if track is None:
             return
-        if config.reactive_experiment and track.last_obs is not None:
+        if track.last_obs is not None:
             # Both observations in the velocity re-update must share a body frame.
             track.last_obs = rotation @ (track.last_obs - translation)
 
@@ -812,7 +812,7 @@ class Tracker:
 
             bearing_rad = policy_mod._bearing(obj) * config.half_fov_rad
             range_m = (policy_mod.person_torso_distance(obj, depth)
-                       if config.reactive_experiment and name == "person" else None)
+                       if name == "person" else None)
             if range_m is None:
                 range_m = policy_mod.target_distance(obj, depth, config)
             measured = range_m is not None
@@ -826,7 +826,7 @@ class Tracker:
                            else config.assumed_range_m)
             point = point_of(range_m, bearing_rad)
             body_point = point
-            if config.reactive_experiment and config.reactive_intrinsics and measured:
+            if config.reactive_intrinsics and measured:
                 # Depth is optical z, not the length of an off-axis ray.
                 width, fx, cx = config.reactive_intrinsics
                 u, v = obj.get("position") or (0., 0.)
@@ -873,7 +873,7 @@ class Tracker:
                          if c["confidence"] >= config.min_confidence]
             if not confident:
                 return None
-            if config.reactive_experiment and len(confident) > 1:
+            if len(confident) > 1:
                 fov = max(1e-3, config.half_fov_rad)
                 return max(
                     confident,
@@ -931,7 +931,7 @@ class Tracker:
                  + 3.0 * std)
         if float(np.hypot(*residual)) > reach:
             return None
-        if (config.reactive_experiment and track.hue not in ("", "neutral")
+        if (track.hue not in ("", "neutral")
                 and candidate["hue"] in ("", "neutral")
                 and not self._neutral_width_compatible(candidate)):
             return None
