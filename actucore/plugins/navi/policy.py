@@ -1503,7 +1503,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         speed=min(config.vx_max, gain * room), yaw_limit=effective_wz_max,
         braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
-        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego,
+        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),

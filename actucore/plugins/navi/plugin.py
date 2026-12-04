@@ -1680,7 +1680,12 @@ class NaviPlugin:
                         depth["frame_id"] = self._depth_frame_id
                         depth["capture_ms"] = self._depth_capture_ms
                         depth["received_ms"] = self._depth_ms
-                        depth["age_ms"] = now - self._depth_ms
+                        age_ms = now - self._depth_ms
+                        if self._depth_source_ms is not None:
+                            source_age = now - self._depth_source_ms
+                            if 0 <= source_age < 60_000:
+                                age_ms = max(age_ms, source_age)
+                        depth["age_ms"] = age_ms
                         depth["source_ms"] = self._depth_source_ms
                         depth["body_mount_required"] = self._depth_mount_required
                         depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)

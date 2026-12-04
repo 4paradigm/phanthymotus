@@ -216,12 +216,17 @@ def test_reactive_accepts_mainline_depth_bands_without_depth_map():
                         depth=clear_bands, odom=None, config=cfg, state=state, dt=0.1)
     assert d is not None and d.values is not None and d.values[0] > 0.0
 
-    # Front blocked in center band with left band open: stops forward and steers left
+    # Front blocked in center band with left band open: first tick brakes forward coast,
+    # next tick (once braked) pivots left toward the open band.
     blocked_bands = {"map": None, "bands": {"left": 3.0, "center": 0.55, "right": 0.60}}
     d2 = policy.step(detections={"timestamp": 2.0, "objects": person},
                      depth=blocked_bands, odom=None, config=cfg, state=state, dt=0.1)
     assert d2 is not None and d2.values is not None
-    assert d2.values[0] == 0.0 and d2.values[5] > 0.0
+    assert d2.values[0] == 0.0
+    d3 = policy.step(detections={"timestamp": 2.1, "objects": person},
+                     depth=blocked_bands, odom=None, config=cfg, state=state, dt=0.1)
+    assert d3 is not None and d3.values is not None
+    assert d3.values[0] == 0.0 and d3.values[5] > 0.0
 
 
 def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
@@ -249,4 +254,113 @@ def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
     assert d is not None and d.values is not None
     assert d.values[0] == 0.0 and d.values[1] > 0.0
+
+
+def test_blind_zone_ignores_distant_walls_and_expires_old_or_rear_points():
+    state = reactive.Avoidance()
+    # Seed one aged point (4.6 s > 4.5 s TTL) and one passed rear point (-0.63 < -0.46 - 0.15)
+    state.near_points = np.array([
+        [0.40, 0.30, float("nan"), 4.6],
+        [-0.63, 0.30, float("nan"), 0.2],
+    ], dtype=float)
+    # Live obstacles: one distant corridor wall at r=0.85 (> half_width+0.35=0.55),
+    # one close post at r=0.45 (<= 0.55).
+    obs = np.array([[0.80, 0.85], [0.80, 0.45]], dtype=float)
+    pts = reactive.update_blind_zone(obs, state, rear=0.46, half_width=0.20, stop_line=0.60)
+    assert len(pts) == 1
+    assert pts[0, 1] == pytest.approx(0.45)
+
+
+def test_passed_near_points_behind_nose_do_not_throttle_open_corridor():
+    state = reactive.Avoidance()
+    # Passed wall points at f=-0.25 (< -0.15) just outside chassis width
+    state.near_points = np.array([[-0.25, 0.24, float("nan"), 0.3]], dtype=float)
+    obs = np.array([[3.5, 0.0]], dtype=float)
+    vx, wz = reactive.command(
+        obs, 0.0, 2.5, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.20, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert not state.side_limited
+    assert vx == pytest.approx(0.35)
+
+    # Open corridor with clear turn radius and non-blocked direct path must not
+    # falsely set bypassing (state.remaining == 0.0).
+    state2 = reactive.Avoidance()
+    obs2 = np.array([[3.5, 0.0], [1.2, 0.70]], dtype=float)
+    reactive.command(
+        obs2, -0.35, 2.5, state2, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.20, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert state2.side == 0
+    assert state2.remaining == 0.0
+
+
+def test_blind_drive_bypass_is_capped_when_target_is_lost():
+    """With target_observed=False, a detour/passage must not keep resetting
+    state.remaining=1.0 forever; once blind_detour_m >= 1.2 or blind_detour_s >= 4.0,
+    state.remaining clamps to 0.0 and transitions to turn-back.
+    """
+    state = reactive.Avoidance(side=1, target_heading=-0.9)
+    # Flank obstacles on right keep best_heading straight (~0.0) while target_heading=-0.9
+    obs = np.array([[0.90, 0.30], [1.10, 0.30], [1.30, 0.30]], dtype=float)
+    for _ in range(45):
+        vx, wz = reactive.command(
+            obs, -0.9, 0.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+            speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+            yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.30, 0., 0.),
+            dt=0.1, forward_stop=0.60, target_observed=False,
+        )
+        if state.remaining == 0.0:
+            break
+    assert state.remaining == 0.0
+    assert vx == 0.0
+
+
+def test_standstill_pivot_waits_for_forward_coast_to_brake():
+    """Before snapping into a standstill pivot, reactive.command must brake
+    while measured[0] > 0.12 m/s, then pivot once braked.
+    """
+    state = reactive.Avoidance()
+    obs = np.array([[0.55, 0.0], [0.55, 0.15], [0.55, 0.30]], dtype=float)
+    vx_fast, wz_fast = reactive.command(
+        obs, 0.0, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.30, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert vx_fast == 0.0 and wz_fast == 0.0
+
+    vx_slow, wz_slow = reactive.command(
+        obs, 0.0, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.05, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert vx_slow == 0.0 and wz_slow > 0.0
+
+
+def test_plugin_depth_age_uses_source_timestamp_when_in_wall_clock_domain(monkeypatch):
+    from plugins.navi import plugin
+
+    now_s = 1796400000.0
+    now_ms = int(now_s * 1000)
+    monkeypatch.setattr(plugin.time, "time", lambda: now_s)
+    card = plugin.NaviPlugin({}, None)
+    dm = np.full((60, 80), 2.0, dtype=np.float32)
+
+    # Case 1: source_ms in host wall-clock domain (600 ms old), received 50 ms ago -> age_ms == 600
+    card._set_depth_map(dm, source_ms=now_ms - 600, source_ns=(now_ms - 600) * 10**6, received_ms=now_ms - 50)
+    _, depth, _ = card.observation()
+    assert depth is not None and depth["age_ms"] == 600
+
+    # Case 2: source_ms absent -> falls back cleanly to receive age (50 ms)
+    card._depth_source_ms = None
+    card._set_depth_map(dm, source_ms=None, source_ns=None, received_ms=now_ms - 50)
+    _, depth2, _ = card.observation()
+    assert depth2 is not None and depth2["age_ms"] == 50
+
 
