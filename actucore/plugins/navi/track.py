@@ -423,9 +423,11 @@ class Tracker:
             single_visible = len(candidates) == 1
             qualified = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
             candidates = list(qualified)
-            hues = {hue for hue, hits in self._confirmed_hues.items() if hits >= config.confirm_hits}
+            use_hue_gate = bool(config.strict_person_identity)
+            known_hues = {hue for hue, hits in self._confirmed_hues.items() if hits >= config.confirm_hits}
             if reacquire_hue not in ("", "neutral"):
-                hues.add(reacquire_hue)
+                known_hues.add(reacquire_hue)
+            hues = known_hues if use_hue_gate else set()
             yaw_gate = .65 * config.half_fov_rad
             if self.last_measured_point is not None:
                 distance, bearing = polar_of(self.last_measured_point)
@@ -442,14 +444,15 @@ class Tracker:
                     candidate = candidates[0]
                     span = candidate["box_width"]
                     width_matches = self._width_matches_range(span, candidate["range_m"], sigma)
-                    size_matches = candidate["hue"] in hues and width_matches
+                    size_matches = (not use_hue_gate or candidate["hue"] in hues) and width_matches
                     offset = np.linalg.norm(candidate["body_point"] - self.last_measured_point)
                     # Two independent position readings have sqrt(2) times
                     # one reading's noise. A unique familiar person there,
                     # or at the predicted reach with matching measured width,
                     # already has the evidence of the original track.
                     recognised = (single_visible and candidate["name"].lower() == "person"
-                                  and candidate["hue"] in hues and bool(candidate["obj"].get("bbox_norm"))
+                                  and candidate["hue"] in known_hues
+                                  and bool(candidate["obj"].get("bbox_norm"))
                                   and (offset <= math.sqrt(2.) * _measurement_std(distance, config)
                                        or (size_matches and offset <= reach)))
                     if size_matches:
@@ -493,20 +496,21 @@ class Tracker:
                                     self._odom_yaw_drift + math.atan2(self._odom_pos_drift, max(distance, .5)))
                     yaw_gate += yaw_drift
                 # When search_bearing has already centered the robot on a unique
-                # hue-matched person after a long occlusion (e.g. alongside a
-                # neutral humanoid robot), do not reject them solely because the
-                # old last_measured_point is stale.
-                if (hues and (self.track is None or self.track.state == TENTATIVE)
+                # person after a long occlusion, do not reject them solely
+                # because the old last_measured_point is stale.
+                if ((self.track is None or self.track.state == TENTATIVE)
                         and self.search_hint is not None
                         and source_ms is not None and self._last_range_source is not None
                         and source_ms > self._last_range_source
                         and self._last_obs_stamp is not None
                         and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
                     elapsed = image_stamp - self._last_obs_stamp
-                    hue_matches = [c for c in candidates if c["hue"] in hues]
-                    if elapsed >= 6. and len(hue_matches) == 1:
-                        only = hue_matches[0]
-                        centered_lim = max(config.bearing_std_rad, config.arrive_align_tol * config.half_fov_rad)
+                    centered_lim = max(config.bearing_std_rad, config.arrive_align_tol * config.half_fov_rad)
+                    pool = ([c for c in candidates if c["hue"] in hues] if (use_hue_gate and hues)
+                            else [c for c in candidates
+                                  if abs(math.atan2(c["body_point"][1], c["body_point"][0])) <= config.bearing_std_rad])
+                    if elapsed >= 6. and len(pool) == 1:
+                        only = pool[0]
                         only_yaw = math.atan2(only["body_point"][1], only["body_point"][0])
                         if (abs(only_yaw) <= centered_lim
                                 and self._width_matches_range(only["box_width"], only["range_m"], sigma)):
@@ -519,17 +523,15 @@ class Tracker:
             candidates = [c for c in candidates if
                           abs(math.remainder(math.atan2(c["body_point"][1], c["body_point"][0]) - reacquire_yaw,
                                              math.tau)) <= yaw_gate]
-            # Alternative hues must have been measured repeatedly on the
-            # confirmed track. Leave two plausible people unresolved, and only
-            # allow a neutral fallback when a single person is visible in frame.
-            if hues:
+            if use_hue_gate and hues:
                 matching = [c for c in candidates if c["hue"] in hues]
                 candidates = matching or ([c for c in candidates
                                            if c["hue"] in ("", "neutral") and self._neutral_width_compatible(c)]
                                           if single_visible else [])
             if len(candidates) > 1:
                 candidates = []
-            if (not candidates and qualified and allow_soft_reacquire
+            if ((not candidates or (not use_hue_gate and len(qualified) > 1))
+                    and qualified and allow_soft_reacquire
                     and not config.strict_person_identity
                     and self._lost_for_s >= config.reacquire_grace_s
                     and (self.track is None or self.track.state == TENTATIVE)):

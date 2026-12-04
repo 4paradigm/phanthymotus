@@ -684,7 +684,7 @@ def test_receding_foreground_blends_back_to_flank_heading(side):
 def test_lost_detour_track_is_rebuilt_near_saved_bearing(misses, glimpse):
     from plugins.navi import policy
 
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.75)
+    config = policy.Config(reactive_experiment=True, half_fov_rad=.75, strict_person_identity=True)
     state = policy.State(target="person")
     frame = np.full((60, 80), 2.8)
     odom = {"vx": 0., "vy": 0., "wz": 0.}
@@ -724,7 +724,7 @@ def test_lost_detour_track_is_rebuilt_near_saved_bearing(misses, glimpse):
 def test_detour_without_distinctive_hue_needs_one_candidate_at_saved_bearing(saved_hue):
     from plugins.navi import policy
 
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.75)
+    config = policy.Config(reactive_experiment=True, half_fov_rad=.75, strict_person_identity=True)
     state = policy.State(target="person")
     state.reactive.target_heading = 0.
     state.reactive.target_hue = saved_hue

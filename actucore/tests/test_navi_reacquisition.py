@@ -118,7 +118,7 @@ def test_tail_clear_hands_back_to_confirmed_person_at_current_bearing():
 
 
 def test_target_lost_after_initial_confirmation_keeps_its_identity_without_a_detour():
-    config = policy.Config(reactive_experiment=True)
+    config = policy.Config(reactive_experiment=True, strict_person_identity=True)
     state = policy.State(target="person")
     objects = ([[person("green", -.23)]] * config.confirm_hits + [[]] * 20
                + [[person("yellow", -.23)]] * config.confirm_hits)
@@ -832,4 +832,20 @@ def test_soft_reacquire_stays_enabled_during_post_detour_search_centering():
             depth={"map": dm, "source_ms": int(t * 1000)},
             odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2,
         )
+    assert state.tracker.track is not None and state.tracker.track.observed
+
+
+def test_default_reacquisition_ignores_clothing_hue_shift():
+    """In default mode (strict_person_identity=False), reacquisition does not
+    require matching the previous clothing hue, so a returning person at the
+    expected position is reacquired immediately even if lighting shifted hue.
+    """
+    config = policy.Config(reactive_experiment=True)
+    state = policy.State(target="person")
+    objects = ([[person("green", -.23)]] * config.confirm_hits + [[]] * 20
+               + [[person("yellow", -.23)]] * config.confirm_hits)
+    for index, frame in enumerate(objects):
+        policy.step(detections={"objects": frame, "timestamp": index},
+                    depth={"map": np.full((60, 80), 2.4)}, odom={"vx": 0., "vy": 0., "wz": 0.},
+                    config=config, state=state, dt=.1)
     assert state.tracker.track is not None and state.tracker.track.observed
