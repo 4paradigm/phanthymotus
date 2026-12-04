@@ -1096,10 +1096,11 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
         target_live = state.tracker.track is not None and state.tracker.track.observed
         rear = config.reactive_rear_m or 2. * config.half_width_m
         yaw_limit = min(config.search_rate, config.wz_max)
+        pivot_floor = max(.15, stop_line - .15)
         if (held is not None and not target_live
                 and config.front_hold_escape_s is not None
                 and state.front_hold_for_s >= config.front_hold_escape_s
-                and front_clear is not None and front_clear >= .45 - 1e-4
+                and front_clear is not None and front_clear >= pivot_floor - 1e-4
                 and yaw_limit >= config.floor_wz and points is not None and len(points)
                 and reactive.turning_clear(points, state.reactive.near_front, front=0., rear=rear,
                                            half_width=config.half_width_m,
@@ -1516,13 +1517,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if vx:
             wz = avoid.standstill_wz or 0.
         vx = 0.
+    pivot_floor = max(.15, forward_stop - .15)
     if not vx and (not avoid.turn_clear
-                   or (state.last_clearance is not None and state.last_clearance < .45 - 1e-4)):
+                   or (state.last_clearance is not None and state.last_clearance < pivot_floor - 1e-4)):
         wz = 0.
     if (avoid.front_blocked and not vx and not wz
             and not goal_only_front_block
             and (not live or (distance is not None and distance > config.arrival_distance_m))
-            and state.last_clearance is not None and state.last_clearance >= .45 - 1e-4
+            and state.last_clearance is not None and state.last_clearance >= pivot_floor - 1e-4
             and config.front_hold_escape_s is not None):
         avoid.front_blocked_s += dt
         yaw_limit = min(config.search_rate, config.wz_max)

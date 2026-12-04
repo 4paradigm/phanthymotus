@@ -301,10 +301,10 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
 
     # 1. Forward swept corridor reach per candidate heading
     # Expand only the INNER side of a turn (theta * across < 0) in the near-body
-    # flank zone (along in [-rear - 0.20, +0.45]) so the robot finishes clearing
-    # an obstacle past its tail before turning back into it.
+    # flank zone (along in [-rear - 0.20, +0.85]) so the robot finishes clearing
+    # an obstacle past its tail and front shoulder before turning back into it.
     inner_turn = (thetas[:, None] * across) < 0.
-    flank_zone = (along >= -rear - .20) & (along <= .45)
+    flank_zone = (along >= -rear - .20) & (along <= .85)
     inner_pad = .14 * np.minimum(1., np.abs(thetas)[:, None] / .30)
     eff_w = np.where(inner_turn & flank_zone, pass_w + inner_pad, pass_w)
     in_strip = (along >= -rear - .20) & (np.abs(across) < eff_w)
@@ -439,6 +439,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         front_clearance = min(front_clearance, state.near_front[0])
 
     # Post-bypass in-place turn-back toward the remembered target direction
+    pivot_floor = max(.15, stop_line - .15)
     if not target_observed and state.target_heading is not None and state.remaining <= 0.:
         floor = yaw_floor if standstill_floor is None else standstill_floor
         error = state.target_heading
@@ -446,7 +447,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             state.standstill_wz = 0. if error else None
             return 0., 0.
         state.standstill_wz = math.copysign(min(yaw_limit, max(floor, 1.5 * yaw_gain * abs(error))), error)
-        if measured[0] > .12 or front_clearance < .45 - 1e-4:
+        if measured[0] > .12 or front_clearance < pivot_floor - 1e-4:
             return 0., 0.
         return 0., state.standstill_wz if state.turn_clear else 0.
 
@@ -497,7 +498,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         state.last_wz = wz if wz else 0.
         return forward, wz
     state.last_wz = 0.
-    # Hard 0.45 m safety floor: never pivot in place when an obstacle is closer than 0.45 m
-    if front_clearance < .45 - 1e-4:
+    # Hard pivot safety floor (0.45 m for camera-origin, stop_line - 0.15 for body-nose origin)
+    if front_clearance < pivot_floor - 1e-4:
         return 0., 0.
     return 0., (state.standstill_wz or 0.) if state.turn_clear else 0.
