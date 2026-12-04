@@ -4319,6 +4319,88 @@ at the form rather than the schema (`web/js/sidebar.js`):
   this — it is read by a model, not shown in the form.
 
 
+## 直播 (`stream`)
+
+Wire a camera's `image/jpeg` output and a microphone's `audio/pcm-16k` output into the card.
+`go_live` encodes both into one stream and sends it to one entry of the saved table:
+
+```yaml
+stream:
+  destinations:
+    company_bilibili: {kind: rtmp, url: "rtmp://host/app/key"}
+    lan_screen:       {kind: tcp,  url: "tcp://0.0.0.0:8600"}
+    local_record:     {kind: file, url: "/models/stream/take.mp4"}
+```
+
+`{"action": "go_live", "destination": "lan_screen"}` — a name, never an address. Each `kind`
+behaves like this:
+
+| `kind` | outlet |
+| --- | --- |
+| `rtmp` | a live platform; `rtmps://` is accepted too, and the stream key belongs to the address |
+| `tcp` | MPEG-TS over TCP: this machine listens and a player opens `tcp://host:port`. RTSP is not offered — the ffmpeg in this image (4.4) has no listen mode in its rtsp *muxer* (`-h muxer=rtsp` lists no `rtsp_flags`), so it cannot serve one; measured on Q5 |
+| `file` | a video with sound on disk (`.mp4`, `.mkv`, `.mov`), and only under `output_dir` |
+
+A name is the only way in. `info` lists the names and never a url, an unknown name lists the ones
+that exist, and the table itself is `x-sensitive`, so a Solution export blanks it.
+
+Which input is the picture and which is the sound is decided from the ROS graph **by message
+type**, never by topic name or by wiring order — the canvas does not carry port order through
+to `start`, so any "first one is the camera" rule would be a coin flip.
+
+Nothing else can carry an address: `info` and `end_live` report the active outlet with the last
+path segment replaced by `***`, and the MCP call log omits this card's arguments entirely.
+
+Both pipes share one clock. Every tick writes the newest frame and exactly that tick's worth of
+PCM — the last frame is repeated when the camera is late, silence is padded when the microphone
+is late — so a clip's frame count is its duration, not its luck. Frames older than 3 s are never
+used, and a camera silent for `stall_timeout_s` ends the stream and says why.
+
+Stopping closes both input pipes and lets ffmpeg exit on its own. Killing it early leaves an
+MP4 with no `moov` atom: the file has a plausible size and plays nowhere. Measured on Q5 — the
+first build did exactly that, and the fix was to wait for the clean exit rather than to send
+`SIGTERM` sooner.
+
+### 接口：谁进、谁出、什么格式
+
+| 方向 | 谁 | 内容 | 格式 |
+| --- | --- | --- | --- |
+| 入 | Core（画布解析连线后传 `start`） | 话题列表 | `input_topics: ["/cam","/mic"]` |
+| 入 | 相机卡 | 画面 | `image/jpeg`（`sensor_msgs/CompressedImage`） |
+| 入 | 麦克风卡 | 声音 | `audio/pcm-16k`（`audio_msgs/AudioChunk`） |
+| 入 | 人（设置页）/ Core | 目的地址、画质 | `configSchema` 字段 |
+| 出 | 网络 | 直播流 | RTMP/FLV、MPEG-TS/TCP、MP4 |
+| 出 | Core | 状态 | MCP JSON：`state`/`duration_s`/`frames`/`video_age_s`/`audio_age_s` |
+
+**没有 `topic_out`，这是有意的。** 它产出的是对外的连接，不是平台内的一条流；给它一个输出话题，
+就等于允许把它再接给别的卡，那是错的。
+
+**「设置页」不是一个专门的页面**，而是 `configSchema` 渲染出的表单，和 agent 调 `config` 写的是同一批
+字段——区别只在谁按的按钮。所以人可以口头说要求，由 Core 代填。
+
+`go_live` 接受 `destination`（表里的名字），一次调用就能开播；名字不存在时当场报错，不会留到
+下一次误用。
+
+### 目标表：密钥不进对话
+
+`destinations` 把名字映射到 `{kind, url}`（见上文）。开播只报名字：
+
+```jsonc
+{"action": "go_live", "destination": "company_bilibili"}
+```
+
+agent 只说名字，推流码不出现在对话里——`x-sensitive` 保护的是方案导出和设置页，保护不了
+聊天记录，所以密钥本就不该经过对话。名字不存在时报错并列出已配置的名字，但从不回显地址。
+
+### Measured
+
+Q5 (Orin NX), 848×480, `/nvidia_desktop/camera/rgb` + `/nvidia_desktop/mic/audio` at 15 fps:
+nine seconds produced 135 frames; `ffprobe` reported `h264 (High) 848x480` and
+`aac (LC) 44100 Hz mono`, duration 9.00 s, 3.0 MB. Input ages stayed between 0.01 s and 0.08 s.
+
+`ffmpeg` is already in this image (it is installed for the model decoders), so
+`Dockerfile.jetson` needs no change for this card.
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one

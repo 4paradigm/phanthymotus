@@ -198,6 +198,18 @@ class PerceptionBundle:
                 log.error("PhanthyMusicPlugin failed to load; continuing without phanthy_music",
                           exc_info=True)
 
+        # `stream` sends the wired camera and microphone out of the canvas
+        # (rtmp / tcp / file). It belongs to this layer because it only knows
+        # about `image/jpeg` and `audio/pcm-16k`, never about a robot.
+        if plugins_cfg.get("stream", {}).get("enabled", False):
+            try:
+                from plugins.stream import StreamPlugin
+                self._plugins.append(StreamPlugin(plugins_cfg.get("stream", {}), executor))
+                log.info("StreamPlugin loaded")
+            except Exception:
+                log.error("StreamPlugin failed to load; continuing without stream",
+                          exc_info=True)
+
         if plugins_cfg.get("vop", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["vop"].get("namespace", "").strip()
@@ -574,7 +586,11 @@ def make_handler():
                     # info action is heartbeat probe — log at DEBUG to reduce noise
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
-                  or name == 'audio_mixer' or name.startswith('audio_mixer_'))
+                  or name == 'audio_mixer' or name.startswith('audio_mixer_')
+                  # stream carries a stream key in `destination`/`accounts`. The
+                  # schema marks it sensitive, but that only protects Solution
+                  # exports; a log line would still be plain text on disk.
+                  or name == 'stream' or name.startswith('stream_'))
                     if not is_info:
                         if music_call:
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")
