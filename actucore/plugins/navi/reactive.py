@@ -408,9 +408,9 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         longitudinal = f[mask & (abs(side - gap) <= .10)]
         return float(np.ptp(longitudinal)) if len(longitudinal) >= 2 else 0.
 
-    corridor = (near_left + near_right < 2. * (width + body_length)
-                and wall_span(left, -r, near_left) >= body_length / 2.
-                and wall_span(right, r, near_right) >= body_length / 2.)
+    left_wall = wall_span(left, -r, near_left) >= body_length / 2.
+    right_wall = wall_span(right, r, near_right) >= body_length / 2.
+    corridor = near_left + near_right < 2. * (width + body_length) and left_wall and right_wall
 
     travel = measured[0] * dt
     yaw_step = measured[2] * dt
@@ -430,6 +430,12 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     paired = max(left_f, right_f) < math.inf and abs(left_f - right_f) <= .20
     gap = near_left + near_right
     opening = paired and width < gap < 2. * width + .55 and state.target_heading is None and not corridor
+    if (opening and state.opening is None and (left_wall or right_wall)
+            and gap >= 2. * passage_width(half_width)):
+        # The near ends of longitudinal walls can line up at the camera's
+        # field-of-view boundary. A jamb face extends sideways at the gate.
+        opening = bool(np.any(left & (abs(f - left_f) <= .07) & (-r > near_left + .07))
+                       or np.any(right & (abs(f - right_f) <= .07) & (r > near_right + .07)))
     if state.opening is not None:
         gate, lateral, gap_estimate = state.opening
         estimate = (*advance((gate, lateral)), gap_estimate)
@@ -474,16 +480,34 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     steer = (f >= -rear - margin) & (f <= nose + target_room)
     steer_f, steer_r = f[steer], r[steer]
     span = max(width, nose + reach)
-    lateral_weight = np.clip((width + body_length - abs(steer_r)) / body_length, 0., 1.)
-    pressure = (lateral_weight * (span / np.maximum(steer_f, span))) ** 2
-
-    difference = _side_pressure(pressure[steer_r >= 0.]) - _side_pressure(pressure[steer_r < 0.])
-    if abs(difference) < .06:
-        difference = 0.
-    heading = target_yaw + .55 * difference
-    if corridor and not obstacle_ahead:
-        center = (near_left - near_right) / 2.
-        heading = math.atan2(center, max(.45, body_length)) + .10 * target_yaw
+    side_buffer = .04 if corridor else .10
+    pivot = (rear - front) / 2.
+    heading = target_yaw
+    if target_observed and (left_wall or right_wall) and not obstacle_ahead:
+        # Limit the requested heading to the tangent of the protected strip
+        # on each side. A receding opposite wall cannot move that boundary.
+        lateral = r[relevant]
+        forward = np.maximum(body_length / 2., f[relevant] + pivot)
+        radius = np.hypot(forward, lateral)
+        tangent = np.arcsin(np.minimum(1., (width + .10) / radius)) - np.arctan2(abs(lateral), forward)
+        right_limit = _side_pressure(np.maximum(0., tangent[lateral >= 0.] - target_yaw))
+        left_limit = _side_pressure(np.maximum(0., tangent[lateral < 0.] + target_yaw))
+        heading += right_limit - left_limit
+    else:
+        lateral_weight = np.clip((width + body_length - abs(steer_r)) / body_length, 0., 1.)
+        pressure = (lateral_weight * (span / np.maximum(steer_f, span))) ** 2
+        if target_observed and not obstacle_ahead:
+            # Only a return near the current or requested footprint should
+            # push the course. Fade its influence as lateral clearance grows.
+            target_cross = math.cos(target_yaw) * steer_r + math.sin(target_yaw) * (steer_f + pivot)
+            clearance = np.minimum(abs(steer_r), np.sign(steer_r) * target_cross) - width
+            pressure *= np.where(steer_f > front, np.clip(1. - clearance / side_buffer, 0., 1.), 1.)
+        difference = _side_pressure(pressure[steer_r >= 0.]) - _side_pressure(pressure[steer_r < 0.])
+        if abs(difference) >= .06:
+            heading += .55 * difference
+        if corridor and not obstacle_ahead:
+            center = (near_left - near_right) / 2.
+            heading = math.atan2(center, max(.45, body_length)) + .10 * target_yaw
     if opening:
         gate, center, gap = state.opening
         yaw = state.opening_yaw
@@ -539,9 +563,15 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             # Measured rotation reduces the rate while it still helps alignment.
             state.standstill_wz = yaw_at(static_floor, angle) if correction * angle > 0. else 0.
         if forward:
-            if (not opening and state.edge is None and state.last_wz * correction < 0.
-                    and angle * target_yaw <= 0. and abs(angle) < .14):
-                return forward, 0.
+            if not opening and state.edge is None and abs(angle) < .14:
+                if state.last_wz * correction < 0. and angle * target_yaw <= 0.:
+                    return forward, 0.
+                # Unwind a measured wall turn without countersteering at a
+                # visible person who is still inside the straight travel strip.
+                if (target_observed and angle == target_yaw and (left.any() or right.any())
+                        and angle * measured[2] < 0. and abs(measured[2]) >= max(.045, yaw_floor)
+                        and abs(math.sin(angle)) * target_room <= width):
+                    return forward, 0.
             wz = yaw_at(yaw_floor, correction)
             if wz:
                 state.last_wz = wz if (not opening and state.edge is None) else 0.
@@ -622,7 +652,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     # Its longitudinal distance must not count as extra lateral space.
     shoulder = front if corridor else stop_line
     side_room = float(np.min((lateral + .15 * np.maximum(f - shoulder, 0.))[close_side], initial=math.inf))
-    side_speed = speed * min(1., side_room / (.04 if corridor else .10))
+    side_speed = speed * min(1., side_room / side_buffer)
     state.side_limited = side_speed < speed
     speed = side_speed
 

@@ -426,6 +426,80 @@ def test_box_selection_uses_passable_width_and_keeps_the_side(side):
     assert state.side == side
 
 
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize("recess", [.68, None])
+def test_following_past_side_opening_keeps_clear_target_course(side, recess):
+    # A continuous wall opposite a recessed or missing side. Both target
+    # courses fit with clearance throughout the observed stretch of corridor.
+    along = [.82, .90, .98, 1.06, 1.14]
+    points = [(f, -side * .46) for f in along]
+    if recess is not None:
+        points += [(f, side * recess) for f in along]
+    for bearing in (0., side * .08):
+        state = reactive.Avoidance()
+        expected = command_at_box([], bearing, reactive.Avoidance())
+        assert command_at_box(points, bearing, state) == pytest.approx(expected)
+        assert state.opening is None and state.edge is None
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_target_turns_into_side_opening_without_being_resisted_by_opposite_wall(side):
+    wall = [(f, -side * .46) for f in (.82, .90, .98, 1.06, 1.14)]
+    bearing = -side * .34
+    expected = command_at_box([], bearing, reactive.Avoidance())
+    assert command_at_box(wall, bearing, reactive.Avoidance()) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("wall_distance", [.27, .24])
+def test_near_wall_correction_does_not_jump_when_opposite_wall_ends(wall_distance):
+    along = [.82, .90, .98, 1.06, 1.14]
+    left = [(f, -wall_distance) for f in along]
+    right = [(f, .46) for f in along]
+    vx, wz = command_at_box(left + right, 0., reactive.Avoidance())
+    assert vx > 0. and -.10 < wz <= 0.
+    single_vx, single_wz = command_at_box(left, 0., reactive.Avoidance())
+    assert single_vx > 0. and single_wz == pytest.approx(wz)
+
+
+def test_returns_outside_clearance_do_not_steer_toward_a_post_at_the_opening():
+    # The post runs just 2 cm outside the padded left shoulder. A return
+    # on the right has 16 cm of spare width and must not cancel that avoidance.
+    vx, wz = command_at_box([(1.95, -.24), (.92, .38)], 0., reactive.Avoidance())
+    assert vx > 0. and wz < 0.
+
+
+def test_side_opening_does_not_reverse_a_turn_for_a_target_still_inside_the_forward_strip():
+    # The previous wall correction is still being executed. A small visible
+    # bearing inside the body-width strip can be followed by driving straight.
+    points = [(f, -.46) for f in (.82, .90, .98, 1.06, 1.14)]
+    moving = (.30, 0., -.24)
+    vx, wz = command_at_box(points, .07, reactive.Avoidance(), measured=moving)
+    assert vx > 0. and wz == 0.
+    # Once the target genuinely moves outside that strip, turn immediately.
+    _, wz = command_at_box(points, -.34, reactive.Avoidance(), measured=(.30, 0., .24))
+    assert wz < 0.
+
+
+def test_visible_ends_of_parallel_walls_do_not_latch_a_door_across_the_corridor():
+    # The left wall ends at the side door. The nearest returns on both sides
+    # line up in depth, but neither wall has a transverse jamb face here.
+    points = [(.44, -.46), (.49, -.46), (.56, -.46), (.60, -.46),
+              (.48, .46), (.55, .46), (.69, .46), (.80, .46), (1.02, .46)]
+    state = reactive.Avoidance()
+    command_at_box(points, 0., state)
+    assert state.opening is None
+    vx, wz = command_at_box(points, .30, state)
+    assert vx > 0. and wz > 0.
+
+
+def test_narrow_entrance_with_a_side_wall_keeps_the_closed_gate_brake():
+    # Two 0.21 m clearances cannot admit the 0.44 m padded footprint.
+    points = [(.60, -.21), (.64, -.21), (.60, .21), (.84, .21), (1., .21)]
+    state = reactive.Avoidance()
+    assert command_at_box(points, .20, state) == (0., 0.)
+    assert command_at_box([], .20, state) == (0., 0.)
+
+
 def test_near_side_limits_forward_with_clear_central_strip():
     clear, _ = command_at_box([[1.10, 0.]], 0., reactive.Avoidance())
     limited, _ = command_at_box([[1.10, 0.], [.18, .25]], 0., reactive.Avoidance())
