@@ -1284,22 +1284,6 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         forward_stop = max(0., forward_stop + mount[0, 3] - rear / 2.)
     depth_view = (depth_map, mount if use_body else None,
                   config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
-    if use_body:
-        non_goal = obstacles[~on_goal] if on_goal is not None else obstacles
-        if avoid.low_front is not None and on_goal is not None and on_goal.any():
-            gp = obstacles[on_goal]
-            lf, ll, _ = avoid.low_front
-            if np.any((np.abs(gp[:, 0] - lf) <= .25) & (np.abs(gp[:, 1] + ll) <= .25)):
-                avoid.low_front = None
-                avoid.low_front_age_s = 0.
-                avoid.low_front_still_s = 0.
-        low_pt = reactive.update_low_front(non_goal, avoid, _keepout_m(config), rear, depth_view,
-                                           dt=dt, measured=ego)
-        if low_pt is not None:
-            obstacles = (np.vstack((obstacles, np.array([low_pt], dtype=float)))
-                         if len(obstacles) else np.array([low_pt], dtype=float))
-            if on_goal is not None:
-                on_goal = np.append(on_goal, False)
     if registered or use_body:
         forward, right = obstacles.T
         in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
@@ -1362,22 +1346,12 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 avoid.target_heading = cand_yaw
     detouring = avoid.target_heading is not None
     search_view = use_body or config.reactive_intrinsics is not None
-    scan_after_detour = (detouring and avoid.edge is None and not live and search_view
+    scan_after_detour = (detouring and avoid.remaining <= 0. and not live and search_view
                          and (state.searching_for_s > 0.
                               or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
-    # At the last person's range, do not spend the remaining flank length as
-    # target travel. A stationary look keeps the side lock for the next step.
-    flank_gap = None
     look_from_flank = False
-    if not use_body and detouring and not live and avoid.edge is not None:
-        flank_gap = reactive.flank_distance_from_pivot(avoid, rear / 2.)
-        # No bypass travel remains when the predicted flank is already on the
-        # opposite side. Recheck the person from here without dropping the lock.
-        look_from_flank = ((avoid.remaining <= 0. and flank_gap < 0.)
-                           or (avoid.target_room <= 0. and reactive.can_look_from_flank(
-                               avoid, state.tracker.last_measured_point, rear, config.half_width_m,
-                               .10 * config.half_width_m)))
-    if look_from_flank or scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
+    flank_gap = None
+    if scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
         angle = state.reactive.last_target_yaw
         yaw_limit = min(config.search_rate, config.wz_max)
         # Sweep towards the last sighting and up to one half-view beyond it.
@@ -1395,7 +1369,10 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             return Decision(None, BLIND, "反应式避障：等待目标")
         if yaw_limit < config.floor_wz:
             return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
-        turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
+        search_pts = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                      if len(avoid.near_points) and len(raw_obstacles)
+                      else (avoid.near_points[:, :2] if len(avoid.near_points) else raw_obstacles))
+        turn_clear = reactive.turning_clear(search_pts, avoid.near_front, front=0., rear=rear,
                                             half_width=config.half_width_m, padding=.10 * config.half_width_m)
         if look_from_flank:
             pivot_radius = math.hypot(rear / 2., config.half_width_m) + .10 * config.half_width_m
@@ -1470,28 +1447,18 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     state.reactive.target_room = (room if live else
                                   max(0., min(room, state.reactive.target_room - max(0., ego[0]) * dt)))
     room = avoid.target_room
-    if not live and detouring and avoid.edge is not None:
+    if not live and detouring:
         # With the target out of view, finish only the observed bypass.
-        # Distance travelled around the obstacle is not distance to the person.
         room = max(room, avoid.remaining)
     if state.unpaired_target_stop_ms is not None:
         room = 0.
-    if avoid.edge is not None:
-        reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
-                                   depth_view=depth_view, half_fov_rad=config.half_fov_rad,
-                                   intrinsics=config.reactive_intrinsics, dt=dt)
     gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
-    view_origin = (0., 0.)
-    if avoid.blocked_edge is not None:
-        origin = (mount[0, 3], -mount[1, 3]) if use_body else view_origin
-        if registered:
-            origin = reactive.register_depth(np.array([origin]), motion)[0]
-        view_origin = origin[0] - (rear / 2. if use_body else 0.), origin[1]
     # Only steering uses the associated surface. Braking and turn clearance
     # continue to see all measured points, including the person.
     if on_goal is None and available and not live and track.name.lower() == "person" and len(obstacles):
         on_goal = _coasted_person_mask(obstacles, track, config, rear, use_body)
+    goal_points = obstacles[on_goal] if (on_goal is not None and on_goal.any()) else None
     goal_only_front_block = False
     if on_goal is not None:
         obstacles = obstacles[~on_goal]
@@ -1503,15 +1470,12 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 not non_goal_in_corridor.any()
                 or float(nf[non_goal_in_corridor].min()) > forward_stop + restart_margin
             )
-            if avoid.edge is not None and state.last_clearance <= forward_stop and goal_only_front_block:
+            if state.last_clearance <= forward_stop and goal_only_front_block:
                 if distance <= config.arrival_distance_m:
-                    avoid.edge = None
                     avoid.side = 0
-                    avoid.blocked_edge = None
-                    avoid.front_face = None
+                    avoid.commit_side = 0
                     avoid.target_heading = None
                     avoid.near_front = None
-                    avoid.near_front_elevation = None
                     if abs(bearing) <= config.arrive_align_tol:
                         state.arrived = True
                         return Decision(stop, ARRIVED, "目标距离和朝向已达标",
@@ -1519,6 +1483,15 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 else:
                     return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
                                     distance_m=distance, bearing=bearing)
+    reactive.update_blind_zone(
+        obstacles, avoid, rear=rear, half_width=config.half_width_m,
+        stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
+        half_fov_rad=config.half_fov_rad, goal_points=goal_points, dt=dt, measured=ego,
+    )
+    if avoid.near_front is not None:
+        nf_dist = avoid.near_front[0]
+        if state.last_clearance is None or nf_dist < state.last_clearance:
+            state.last_clearance = nf_dist
     depth_age_ms = depth.get("age_ms")
     effective_wz_max = config.wz_max
     if depth_age_ms is not None and depth_age_ms > 450:
@@ -1531,41 +1504,24 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
         forward_stop=forward_stop, target_observed=live, view_tangent=view_tangent,
-        front_clearance=state.last_clearance, turn_obstacles=raw_obstacles, view_origin=view_origin,
-        flank_view=(depth_map, mount, config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
-        if use_body else None,
+        front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=depth_mod.side_coverage(depth_map),
     )
-    if avoid.target_heading is not None and not detouring and available:
-        reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
-                                   depth_view=depth_view, half_fov_rad=config.half_fov_rad,
-                                   intrinsics=config.reactive_intrinsics, dt=dt)
-        if avoid.turn_clear and avoid.near_front is not None:
-            avoid.turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
-                                                      half_width=config.half_width_m, padding=.10 * config.half_width_m)
-    if avoid.edge is None:
-        avoid.near_front = None
-        avoid.near_front_elevation = None
-        avoid.near_front_clear_s = 0.
-    if state.reactive.opening is not None:
-        remaining = reactive.passage_obstacles(raw_obstacles, state.reactive, config.half_width_m)
-        if len(remaining) != len(raw_obstacles):
-            forward, right = remaining.T
-            in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
-            state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
-    # Once stopped, require room beyond the stop line before walking again.
+    # Outermost hard safety filter:
+    # 1. Once stopped, require room beyond the stop line before walking again.
+    # 2. Never pivot in place if turn_clear is False or clearance < 0.45 m.
     state.reactive.front_blocked = (state.last_clearance is not None
                                     and state.last_clearance <= forward_stop + restart_margin)
     if state.reactive.front_blocked:
         if vx:
             wz = avoid.standstill_wz or 0.
         vx = 0.
-    if not vx and not avoid.turn_clear:
+    if not vx and (not avoid.turn_clear
+                   or (state.last_clearance is not None and state.last_clearance < .45 - 1e-4)):
         wz = 0.
     if (avoid.front_blocked and not vx and not wz
             and not goal_only_front_block
             and (not live or (distance is not None and distance > config.arrival_distance_m))
-            and state.reactive.opening is None
             and state.last_clearance is not None and state.last_clearance >= .45 - 1e-4
             and config.front_hold_escape_s is not None):
         avoid.front_blocked_s += dt
@@ -1586,8 +1542,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         avoid.front_blocked_s = 0.
         if not avoid.front_blocked:
             state.front_hold_escape_side = 0
-    if (not vx and not live and avoid.target_heading is not None
-            and (avoid.edge is None or avoid.edge[0] < -rear)):
+    if not vx and not live and avoid.target_heading is not None and avoid.remaining <= 0.:
         brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
         if brake is not None:
             return brake
