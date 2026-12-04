@@ -2436,3 +2436,44 @@ def test_reactive_branch_triggers_stuck_failure_when_odom_reports_zero_speed():
         if last.status == P.FAILED:
             break
     assert last is not None and last.status == P.FAILED and last.values is None
+
+
+def test_visible_target_front_blocked_pivots_toward_open_side_after_escape_delay():
+    """When a visible distant target is stalled behind a 0.60 m frontal wall with
+    no executable forward/yaw command, after front_hold_escape_s the robot pivots
+    toward the more open side if turning_clear holds with +8 cm extra padding.
+    """
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, front_hold_escape_s=2.5,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    # Confirm target first in open space at 2.5 m
+    clear = np.full((60, 80), 2.5)
+    person = [{"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "dim muted green"}]
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        P.step(detections={"timestamp": t, "objects": person},
+               depth={"map": clear, "source_ms": int(t * 1000)},
+               odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
+
+    # Now place a full-width frontal wall at 0.55 m (within 0.60 m stop line, but
+    # outside pivot radius + 0.08 m = hypot(0.23, 0.20) + 0.10 = 0.405 m) with
+    # left side much more open than right side.
+    wall = np.full((60, 80), 0.55)
+    wall[:, :25] = 2.5  # left side open
+    wall[:, 35:45] = 2.5  # narrow gap where person sits at 2.5 m
+    # Keep a low-center band at 0.55 m across corridor so front_clearance <= 0.60 m
+    wall[35:50, 25:55] = 0.55
+
+    escaped = None
+    for i in range(35):
+        t = 2.0 + i * 0.1
+        d = P.step(detections={"timestamp": t, "objects": person},
+                   depth={"map": wall, "source_ms": int(t * 1000)},
+                   odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
+        if d.values and d.values[0] == 0.0 and d.values[5] > 0.0 and "脱困" in d.reason:
+            escaped = d
+            break
+    assert escaped is not None, "expected in-place escape pivot toward open left side"
+    assert escaped.values[5] > 0.0

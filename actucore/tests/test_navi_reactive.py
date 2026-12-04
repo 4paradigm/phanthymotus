@@ -1577,3 +1577,26 @@ def test_side_pinch_with_clear_corridor_ahead_creeps_out_instead_of_deadlocking(
     )
     assert vx == pytest.approx(0.10)
     assert wz <= 0.0  # steers straight or slightly right away from left doorframe
+
+
+def test_high_speed_approach_triggers_detour_earlier_than_slow_floor():
+    """At high approach speed (0.9 m/s), braking lookahead extends detour reach
+    past the 1.15 m slow-speed floor so the robot starts curving around a 1.45 m
+    obstacle instead of waiting until it brakes to the 0.60 m stop line.
+    """
+    box = np.array([[1.45, y] for y in np.linspace(-0.20, 0.20, 9)] + [[3.0, -1.0], [3.0, 1.0]])
+    fast_state = reactive.Avoidance()
+    reactive.command(
+        box, 0.0, 2.5, fast_state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.90, yaw_limit=1.0, braking=0.45, hold=0.25, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.75, measured=(0.90, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert fast_state.side != 0 and fast_state.edge is not None
+
+    slow_state = reactive.Avoidance()
+    reactive.command(
+        box, 0.0, 2.5, slow_state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.25, yaw_limit=1.0, braking=0.45, hold=0.25, forward_floor=0.05,
+        yaw_floor=0.05, yaw_gain=0.75, measured=(0.25, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert slow_state.side == 0 and slow_state.edge is None

@@ -37,6 +37,7 @@ class Avoidance:
     standstill_wz: float | None = None
     forward_below_floor: bool = False
     last_wz: float = 0.
+    front_blocked_s: float = 0.
 
 
 def register_depth(obstacles, motion):
@@ -391,7 +392,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
                                      half_width=half_width, padding=margin + cell)
     state.standstill_wz = None
     state.forward_below_floor = False
-    reach = min(max(1.15, speed * hold + .4), target_room)
+    brake_lookahead = min(2.0, stop_line + speed * (hold + .25) + (speed * speed) / max(1e-6, 2. * braking))
+    reach = min(max(1.15, brake_lookahead), target_room)
     f, r = obstacles.T
     relevant = (f >= -rear - margin) & (f <= nose + reach)
     left = relevant & (r < 0.)

@@ -1051,6 +1051,21 @@ def _ego_twist(odom, state: State):
     return tuple(out), measured
 
 
+def _open_escape_side(points, rear: float, fallback_side: float) -> int:
+    """Pick the more open lateral side (+1 left, -1 right) for a bounded escape pivot."""
+    pf, pr = points.T
+    in_view = pf >= -rear
+    left_pts = pf[in_view & (pr < 0.)]
+    right_pts = pf[in_view & (pr > 0.)]
+    left_open = float(np.percentile(left_pts, 25)) if left_pts.size else 0.
+    right_open = float(np.percentile(right_pts, 25)) if right_pts.size else 0.
+    if left_open > right_open + .05:
+        return 1
+    if right_open > left_open + .05:
+        return -1
+    return -1 if fallback_side > 0 else 1
+
+
 def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
     """Latch only a near frontal surface during a stationary recovery manoeuvre."""
     held = state.recovery_stop_ms
@@ -1085,18 +1100,7 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
                                            half_width=config.half_width_m,
                                            padding=.10 * config.half_width_m + .08)):
             if state.front_hold_escape_side == 0:
-                pf, pr = points.T
-                in_view = pf >= -rear
-                left_pts = pf[in_view & (pr < 0.)]
-                right_pts = pf[in_view & (pr > 0.)]
-                left_open = float(np.percentile(left_pts, 25)) if left_pts.size else 0.
-                right_open = float(np.percentile(right_pts, 25)) if right_pts.size else 0.
-                if left_open > right_open + .05:
-                    state.front_hold_escape_side = 1
-                elif right_open > left_open + .05:
-                    state.front_hold_escape_side = -1
-                else:
-                    state.front_hold_escape_side = -1 if state.last_seen_side > 0 else 1
+                state.front_hold_escape_side = _open_escape_side(points, rear, state.last_seen_side)
             rate = min(yaw_limit, max(config.floor_wz, .45))
             return Decision(_twist(0., 0., state.front_hold_escape_side * rate),
                             AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
@@ -1426,6 +1430,28 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         vx = 0.
     if not vx and not avoid.turn_clear:
         wz = 0.
+    if (avoid.front_blocked and not vx and not wz and live
+            and distance > config.arrival_distance_m
+            and state.reactive.opening is None and avoid.blocked_edge is None
+            and config.front_hold_escape_s is not None):
+        avoid.front_blocked_s += dt
+        yaw_limit = min(config.search_rate, config.wz_max)
+        if (avoid.front_blocked_s >= config.front_hold_escape_s
+                and yaw_limit >= config.floor_wz and len(raw_obstacles)
+                and reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
+                                           half_width=config.half_width_m,
+                                           padding=.10 * config.half_width_m + .08)):
+            if state.front_hold_escape_side == 0:
+                state.front_hold_escape_side = _open_escape_side(raw_obstacles, rear, state.last_seen_side)
+            rate = min(yaw_limit, max(config.floor_wz, .45))
+            return Decision(_twist(0., 0., state.front_hold_escape_side * rate),
+                            AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
+                            distance_m=distance, bearing=bearing,
+                            k_fwd_effective=gain, k_yaw_effective=yaw_gain)
+    else:
+        avoid.front_blocked_s = 0.
+        if not avoid.front_blocked:
+            state.front_hold_escape_side = 0
     if (not vx and not live and avoid.target_heading is not None
             and (avoid.edge is None or avoid.edge[0] < -rear)):
         brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
