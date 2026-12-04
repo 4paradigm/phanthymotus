@@ -499,13 +499,6 @@ class NaviPlugin:
             self._descriptor = descriptor
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
-            if self._config.reactive_experiment:
-                watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
-                if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
-                    self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
-                length = (descriptor.get("footprint") or {}).get("half_length")
-                if type(length) in (int, float) and math.isfinite(length) and length > 0.:
-                    self._config.reactive_rear_m = 2. * length
             self._seq = 0
             self._published = 0
             self._publish_failures = 0
@@ -548,6 +541,13 @@ class NaviPlugin:
         # chassis footprint and its *angular* extent from the camera, and both
         # have to be settled before the first tick converts one into the other.
         self._select_controller(has_depth_map=bool(binding.get("depth_map")))
+        if self._config.reactive_experiment:
+            watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
+            if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
+                self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+            length = (descriptor.get("footprint") or {}).get("half_length")
+            if type(length) in (int, float) and math.isfinite(length) and length > 0.:
+                self._config.reactive_rear_m = 2. * length
         camera_problem = self._adopt_camera(args.get("camera_info"), binding)
         if camera_problem:
             self._unwind()

@@ -1546,3 +1546,55 @@ def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monke
     assert len(warns) == 2  # 1st and 100th only
     assert warns[0].exc_info and not warns[1].exc_info
     assert len(sleeps) == 103 and max(sleeps) <= 0.2
+
+
+def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch):
+    from plugins.navi import plugin
+
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
+    descriptor = {
+        "control_interface": "motus.control/1",
+        "mode": "twist",
+        "dof": 6,
+        "limits": {
+            "lower": [-0.6, 0.0, 0.0, 0.0, 0.0, -1.0],
+            "upper": [0.6, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "min_magnitude": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        "footprint": {"half_width": 0.25, "half_length": 0.42},
+        "rate": {"max_hz": 20.0, "expected_hz": 10.0, "watchdog_ms": 1200},
+    }
+
+    card = plugin.NaviPlugin({}, executor=None)
+    monkeypatch.setattr(card, "_open_publisher", lambda: None)
+    monkeypatch.setattr(card, "_adopt_camera", lambda *a, **k: "")
+    monkeypatch.setattr(
+        card, "_bind_inputs",
+        lambda *_a, **_k: ({"objects": "/cam/objects", "depth_map": "/cam/depth"}, ""),
+    )
+
+    result = card._start({
+        "control_interface": descriptor,
+        "input_topics": ["/cam/objects", "/cam/depth"],
+    })
+    assert result["state"] == "running"
+    assert card._config.reactive_experiment is True
+    assert card._config.reactive_rear_m == pytest.approx(0.84)
+    assert card._config.reactive_hold_s == pytest.approx((card._ttl_ms + 1200 + 50.0) / 1000.0)
+
+    # Summary-only depth disables reactive mode and leaves reactive bounds at defaults.
+    card_summary = plugin.NaviPlugin({}, executor=None)
+    monkeypatch.setattr(card_summary, "_open_publisher", lambda: None)
+    monkeypatch.setattr(card_summary, "_adopt_camera", lambda *a, **k: "")
+    monkeypatch.setattr(
+        card_summary, "_bind_inputs",
+        lambda *_a, **_k: ({"objects": "/cam/objects", "depth_summary": "/cam/summary"}, ""),
+    )
+    res_summary = card_summary._start({
+        "control_interface": descriptor,
+        "input_topics": ["/cam/objects", "/cam/summary"],
+    })
+    assert res_summary["state"] == "running"
+    assert card_summary._config.reactive_experiment is False
+    assert card_summary._config.reactive_rear_m is None
+    assert card_summary._config.reactive_hold_s == pytest.approx(0.8)
