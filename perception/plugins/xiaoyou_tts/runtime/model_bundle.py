@@ -41,7 +41,7 @@ _RELEASE_NORMALIZATION_MODULE_SHAS = {
 }
 
 TERMS_FILE = 'frontend/terms.json'
-TERMS_SHA = '4319bfd6eded8c66bb3917bab7a95a75708ebe98b8531491c1b5abc614b8b1f8'
+TERMS_SHA = '702e57cf300e39417e5054d0a3f0f6400bd3e36b240feb08f82c823b83b5024a'
 
 PHONE_ABI = 'kokoro-v1.0-misaki-0.9.4-xiaoyou-v6'
 
@@ -244,19 +244,19 @@ MANIFEST = 'runtime_manifest.json'
 MAX_FILE_BYTES = 512 * 1024 * 1024
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
 
-_MODEL_RELEASE = {'asset_bytes': 318191119,
- 'asset_sha256': '125f5d54889203a94172a3ad30257025227c88709a4fd64e2efedd93e9089ff0',
- 'modelscope_file': 'xiaoyou-multivoice-jp6-fp32-exp8k-20261204-v1.tar.gz',
+_MODEL_RELEASE = {'asset_bytes': 318194319,
+ 'asset_sha256': 'acf3d4b400338be1281566d392c5c383a093a62018c3648103cbe70b396fb6bc',
+ 'modelscope_file': 'xiaoyou-multivoice-jp6-fp32-exp8k-20261204-v2.tar.gz',
  'modelscope_repo': 'lanxijiang/xiaoyou01',
- 'modelscope_revision': 'dac2e210acddfb77c39a3c406b29fb1f90592fa7',
- 'runtime_manifest_sha256': 'a04d932a804992efae0fca7eb02deb6e98e47891ef7586882ee971149ab19ef8'}
+ 'modelscope_revision': '0241b8327ce790fef4f070a3f0deef58301a09db',
+ 'runtime_manifest_sha256': 'bbece2f2ffceb8fadd92b3fab02c87e63a5e577052c23f9992336eb0bda1f5ce'}
 
-_JP5_MODEL_RELEASE = {'asset_bytes': 318769798,
- 'asset_sha256': '5fb3d7ef0a759d5bc0d036238625090878f801c3c4289692c3ad200b6108cd4d',
- 'modelscope_file': 'xiaoyou-multivoice-jp511-fp32-exp8k-20261204-v1.tar.gz',
+_JP5_MODEL_RELEASE = {'asset_bytes': 318772628,
+ 'asset_sha256': '72977a2cedda4b4e34f75a6272ce88d838965b1eee90009f292a193f1e83d06f',
+ 'modelscope_file': 'xiaoyou-multivoice-jp511-fp32-exp8k-20261204-v2.tar.gz',
  'modelscope_repo': 'lanxijiang/xiaoyou01',
- 'modelscope_revision': 'a80a48656aad30b874273c427af1adc706f90cc2',
- 'runtime_manifest_sha256': '318db8c52264fe9e17917417e3ad8395e4d9e4a014a5bf11625bb5ec5e069d66'}
+ 'modelscope_revision': '6b7ffa3755b98c4fc016ce64a001e407b0425718',
+ 'runtime_manifest_sha256': 'ac303abf52f6873ee1928f877d6a2e4661f0a474fff081161e80019ec6819656'}
 
 
 def detect_jetpack_major():

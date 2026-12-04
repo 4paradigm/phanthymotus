@@ -142,7 +142,7 @@ def test_updated_lexicon_entries_and_voicepack_contract():
     from plugins.xiaoyou_tts.runtime import model_bundle
 
     assert model_bundle.GLOBAL_STEP == 8000
-    assert model_bundle.TERMS_SHA == "4319bfd6eded8c66bb3917bab7a95a75708ebe98b8531491c1b5abc614b8b1f8"
+    assert model_bundle.TERMS_SHA == "702e57cf300e39417e5054d0a3f0f6400bd3e36b240feb08f82c823b83b5024a"
     assert model_bundle.VOICEPACK_LABELS == (
         "台湾腔（悦文）",
         "知性从容",
@@ -165,12 +165,15 @@ def test_updated_lexicon_entries_and_voicepack_contract():
             "schema_version": 1,
             "business_entries": [
                 {"text": "Xiaoyou", "phonemes": "ʃjˈWjO", "mode": "fold", "action": "business_override"},
+                {"text": "Qwen", "phonemes": "kwˈɛn", "mode": "fold", "action": "business_override"},
             ],
         },
-        vocab=set("ʃjˈWjO"),
+        vocab=set("ʃjˈWjOkwɛn"),
     )
     assert lex._lookup("Xiaoyou") == "ʃjˈWjO"
     assert lex._lookup("xiaoyou") == "ʃjˈWjO"
+    assert lex._lookup("Qwen") == "kwˈɛn"
+    assert lex._lookup("qwen") == "kwˈɛn"
 
 
 def test_chinese_phrase_overrides_for_exp8k_lexicon():
@@ -183,16 +186,36 @@ def test_chinese_phrase_overrides_for_exp8k_lexicon():
             "微调": {"offset": 1, "pinyin": "tiao2"},
             "睡得": {"offset": 1, "pinyin": "de5"},
             "连轴转": {"offset": 2, "pinyin": "zhuan4"},
+            "踏实": {"offset": 0, "pinyin": "ta1"},
+            "切换": {"offset": 0, "pinyin": "qie1"},
+            "框架": {"offset": 0, "pinyin": "kuang4"},
+            "主题曲": {"offset": 2, "pinyin": "qu3"},
+            "还息": {"offset": 0, "pinyin": "huan2"},
+            "微创": {"offset": 1, "pinyin": "chuang1"},
+            "长治": {"offset": 0, "pinyin": "chang2"},
+            "单先生": {"offset": 0, "pinyin": "shan4"},
+            "处在": {"offset": 0, "pinyin": "chu3"},
+            "麻将": {"offset": 1, "pinyin": "jiang4"},
         },
     )
-    sentence = "昨晚连轴转做完模型微调，今天终于睡得踏实了。"
+    sentence = "昨晚连轴转做完模型微调，今天终于睡得踏实了。请切换框架播放主题曲，按时还息并预约微创；单先生处在长治玩麻将。"
     with g2p.full_context(sentence) as ctx:
         targets = ctx._context.get()["targets"]
     by_char = {sentence[t["position"]]: t for t in targets}
     assert by_char["转"]["pinyin"] == "zhuan4"
     assert by_char["调"]["pinyin"] == "tiao2"
     assert by_char["得"]["pinyin"] == "de5"
-    for py in ("tiao2", "de5", "zhuan4"):
+    assert by_char["踏"]["pinyin"] == "ta1"
+    assert by_char["切"]["pinyin"] == "qie1"
+    assert by_char["框"]["pinyin"] == "kuang4"
+    assert by_char["曲"]["pinyin"] == "qu3"
+    assert by_char["还"]["pinyin"] == "huan2"
+    assert by_char["创"]["pinyin"] == "chuang1"
+    assert by_char["长"]["pinyin"] == "chang2"
+    assert by_char["单"]["pinyin"] == "shan4"
+    assert by_char["处"]["pinyin"] == "chu3"
+    assert by_char["将"]["pinyin"] == "jiang4"
+    for py in ("tiao2", "de5", "zhuan4", "ta1", "qie1", "kuang4", "qu3", "huan2", "chuang1", "chang2", "shan4", "chu3", "jiang4"):
         assert zh.ZHG2P.py2ipa(py)
 
 
