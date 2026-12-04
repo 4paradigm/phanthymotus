@@ -1474,37 +1474,18 @@ def test_detour_sides_rejects_glass_wall_void_even_without_view_tangent():
     assert right_choice[2] > 1.0
 
 
-def test_oblique_front_corner_does_not_trigger_full_dead_ahead_stop_line():
-    """An oblique wall point near the outer corner of the corridor (r=0.30, f=0.48)
-    must not trigger the full 0.60 m dead-ahead stop line, allowing the robot to
-    keep moving and steer away; dead-ahead <= 0.60 m and very close corners still brake.
+def test_full_width_enforces_stop_line_for_off_center_feet_inside_corridor():
+    """Any obstacle or user foot inside the full ±width corridor (e.g. r=0.18 m
+    on Shanmao half_width=0.20 m, width=0.22 m) must enforce the full 0.60 m stop line
+    so the chassis never steps onto the user's feet after bypassing an obstacle.
     """
-    # Dead-ahead at 0.55 m -> full 0.60 m stop line applies (vx == 0)
-    vx_center, _ = reactive.command(
-        np.array([[0.55, 0.0]]), 0.0, 2.5, reactive.Avoidance(), front=0., rear=0.60,
-        half_width=0.30, margin=0.03, speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35,
-        forward_floor=0.05, yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.),
-        dt=0.1, forward_stop=0.60,
-    )
-    assert vx_center == 0.0
-
-    # Oblique corner on right (r=0.30, f=0.48) -> tapered stop allows moving + turning left away
-    vx_oblique, wz_oblique = reactive.command(
-        np.array([[0.48, 0.30], [0.65, 0.50], [0.85, 0.70], [2.0, -0.5]]), 0.0, 2.5, reactive.Avoidance(),
-        front=0., rear=0.60, half_width=0.30, margin=0.03, speed=0.30, yaw_limit=1.0,
+    vx, _ = reactive.command(
+        np.array([[0.48, 0.18], [2.0, -0.5]]), 0.0, 2.5, reactive.Avoidance(),
+        front=0., rear=0.46, half_width=0.20, margin=0.02, speed=0.30, yaw_limit=1.0,
         braking=0.45, hold=0.35, forward_floor=0.05, yaw_floor=0.05, yaw_gain=0.75,
         measured=(0.20, 0., 0.), dt=0.1, forward_stop=0.60,
     )
-    assert vx_oblique > 0.0 and wz_oblique > 0.0
-
-    # Very close oblique corner (r=0.30, f=0.25) -> still brakes safely
-    vx_too_close, _ = reactive.command(
-        np.array([[0.25, 0.30]]), 0.0, 2.5, reactive.Avoidance(), front=0., rear=0.60,
-        half_width=0.30, margin=0.03, speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35,
-        forward_floor=0.05, yaw_floor=0.05, yaw_gain=0.75, measured=(0.20, 0., 0.),
-        dt=0.1, forward_stop=0.60,
-    )
-    assert vx_too_close == 0.0
+    assert vx == 0.0
 
 
 def test_side_pinch_with_clear_corridor_ahead_creeps_out_instead_of_deadlocking():
