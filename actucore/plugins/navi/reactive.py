@@ -15,7 +15,6 @@ import numpy as np
 
 @dataclass
 class Avoidance:
-    # Unified core state
     near_points: np.ndarray = field(default_factory=lambda: np.empty((0, 4), dtype=float))
     near_still_s: float = 0.
     last_heading: float = 0.
@@ -35,24 +34,7 @@ class Avoidance:
     forward_below_floor: bool = False
     last_wz: float = 0.
     front_blocked_s: float = 0.
-    # Compatibility fields kept for policy/diagnostic interfaces
-    axis: float = 0.
-    edge: tuple[float, float] | None = None
-    obstacle_depth: float = 0.
-    flank_clear_depth: float | None = None
-    edge_offset: float = 0.
-    near_front_elevation: float | None = None
-    near_front_clear_s: float = 0.
-    low_front: tuple[float, float, float] | None = None
-    low_front_age_s: float = 0.
-    low_front_still_s: float = 0.
     detour_lost_s: float = 0.
-    opening_yaw: float = 0.
-    opening: tuple[float, float, float] | None = None
-    early_edge: bool = False
-    blocked_edge: tuple[float, float] | None = None
-    front_face: tuple[float, float] | None = None
-    front_pass_side: int = 0
 
 
 def register_depth(obstacles, motion):
@@ -480,19 +462,23 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     correction = best_heading - .33 * measured[2]
     if best_heading * measured[2] < 0.:
         correction = best_heading
+
+    def yaw_at(floor, error):
+        if abs(error) < max(.045, .24 * floor) or floor > yaw_limit:
+            return 0.
+        return math.copysign(min(yaw_limit, max(floor, abs(yaw_gain * error))), error)
+
+    static_floor = yaw_floor if standstill_floor is None else standstill_floor
+    if not forward and not state.turn_clear and desired_yaw:
+        state.standstill_wz = yaw_at(static_floor, desired_yaw)
+    elif best_heading:
+        state.standstill_wz = yaw_at(static_floor, best_heading) if correction * best_heading > 0. else 0.
+
     if correction * best_heading <= 0.:
         if not forward:
             state.last_wz = 0.
         return forward, 0.
 
-    def yaw_at(floor, error):
-        if abs(error) < max(.045, .24 * floor) or floor > yaw_limit:
-            return 0.
-        return math.copysign(min(yaw_limit, max(floor, abs(yaw_gain * correction))), correction)
-
-    static_floor = yaw_floor if standstill_floor is None else standstill_floor
-    if best_heading:
-        state.standstill_wz = yaw_at(static_floor, best_heading) if correction * best_heading > 0. else 0.
     if forward:
         wz = yaw_at(yaw_floor, correction)
         state.last_wz = wz if wz else 0.

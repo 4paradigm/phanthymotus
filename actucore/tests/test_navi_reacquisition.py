@@ -596,8 +596,9 @@ def test_soft_reacquisition_waits_for_detour_and_turn_back_before_taking_over_by
     assert state.tracker.track is not None and state.tracker.track.observed
 
     state.tracker.track = None
+    state.tracker.last_measured_point = None
     state.reactive.side = 1
-    state.reactive.edge = (0.8, -0.35)
+    state.reactive.commit_side = 1
     state.reactive.remaining = 1.0
     state.reactive.target_heading = -0.9
     state.reactive.last_target_yaw = -0.9
@@ -614,8 +615,9 @@ def test_soft_reacquisition_waits_for_detour_and_turn_back_before_taking_over_by
         )
     assert state.tracker.track is None, "Must not lock onto bystander during active detour"
 
-    state.reactive.edge = None
+    state.reactive.commit_side = 0
     state.reactive.side = 0
+    state.reactive.remaining = 0.0
     state.reactive.target_heading = -0.8
     for i in range(10):
         t = 7.0 + i * 0.2

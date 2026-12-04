@@ -1320,7 +1320,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if registered:
             obstacles = reactive.register_depth(obstacles, motion)
 
-    if avoid.target_heading is not None and avoid.edge is None:
+    if avoid.target_heading is not None and avoid.remaining <= 0.:
         if live:
             avoid.target_heading = None
             avoid.target_hue = getattr(track, "hue", "")
@@ -1350,15 +1350,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     scan_after_detour = (detouring and avoid.remaining <= 0. and not live and search_view
                          and (state.searching_for_s > 0.
                               or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
-    look_from_flank = False
-    flank_gap = None
     if scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
         angle = state.reactive.last_target_yaw
         yaw_limit = min(config.search_rate, config.wz_max)
         # Sweep towards the last sighting and up to one half-view beyond it.
         # Both the compensated angle and the existing search timeout bound a
         # pivot, including when a stationary base reports zero yaw.
-        initial = angle is None and not detouring and avoid.opening is None
+        initial = angle is None and not detouring
         if initial:
             objects = (detections or {}).get("objects")
             if not isinstance(objects, list):
@@ -1375,20 +1373,17 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                       else (avoid.near_points[:, :2] if len(avoid.near_points) else raw_obstacles))
         turn_clear = reactive.turning_clear(search_pts, avoid.near_front, front=0., rear=rear,
                                             half_width=config.half_width_m, padding=.10 * config.half_width_m)
-        if look_from_flank:
-            pivot_radius = math.hypot(rear / 2., config.half_width_m) + .10 * config.half_width_m
-            turn_clear = turn_clear and abs(flank_gap) > pivot_radius
         if initial or turn_clear or any(state.commanded):
             brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
             if brake is not None:
                 return brake
         if not turn_clear:
-            return Decision(stop if (initial or look_from_flank) and any(state.commanded) else None,
+            return Decision(stop if initial and any(state.commanded) else None,
                             BLIND, "反应式避障：等待目标，原地转向净空不足")
         if initial:
             return _search(config, state, dt, odom, initial=True)
         hint = None
-        if (avoid.edge is None or look_from_flank) and state.target.lower().split("#", 1)[0] == "person":
+        if avoid.remaining <= 0. and state.target.lower().split("#", 1)[0] == "person":
             hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
         if hint is None:
             if (state.tracker.track is not None and state.tracker.track.state == TENTATIVE
@@ -1403,8 +1398,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             keep_in_view = (scan_after_detour and candidate is not None
                             and angle * candidate.border_turn > 0. and angle * sweep < 0.)
             tolerance = reactive.return_tolerance(config.floor_wz)
-            aim_at_last = look_from_flank and abs(angle) > tolerance
-            if not (keep_in_view or aim_at_last):
+            if not keep_in_view:
                 angle = sweep
                 if -angle * state.last_seen_side <= tolerance:
                     if candidate is not None:
@@ -1552,12 +1546,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     reason = "反应式避障"
     if avoid.front_blocked:
         reason = "反应式避障：前向制动，等待净空"
-    elif state.reactive.opening is not None:
-        reason = "反应式避障：沿门洞通过" if vx else "反应式避障：等待门洞对齐或净空"
     elif avoid.target_heading is not None:
-        if avoid.blocked_edge is not None:
-            reason = "反应式避障：选定侧实测净宽不足，停车复核通道"
-        elif avoid.edge is None:
+        if avoid.remaining <= 0.:
             reason = "反应式避障：回正并重捕目标"
         elif not vx and avoid.near_front is not None:
             reason = "反应式避障：前向制动，检查绕行侧"
@@ -1627,19 +1617,20 @@ def _decide(detections, depth, odom, config: Config, state: State,
             avoid.detour_lost_s += dt
         else:
             avoid.detour_lost_s = 0.
+    active_bypass = avoid.remaining > 0.
     lone_centered_person = False
-    if config.reactive_experiment and avoid.opening is None and avoid.detour_lost_s >= 2.5:
+    if config.reactive_experiment and avoid.detour_lost_s >= 2.5:
         people = [
             obj for obj in ((detections or {}).get("objects") or [])
             if str(obj.get("name", "")).lower() == "person"
             and float(obj.get("confidence") or 0.) >= 0.85
         ]
         if len(people) == 1 and abs(_bearing(people[0])) <= 0.35:
-            lone_centered_person = avoid.edge is None or avoid.detour_lost_s >= 4.0
+            lone_centered_person = (not active_bypass) or avoid.detour_lost_s >= 4.0
     allow_soft_reacquire = (
         not config.reactive_experiment
         or lone_centered_person
-        or (avoid.edge is None and avoid.opening is None
+        or (not active_bypass
             and (avoid.target_heading is None
                  or state.searching_for_s > 0.
                  or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
@@ -1649,9 +1640,8 @@ def _decide(detections, depth, odom, config: Config, state: State,
                                ego=ego, ego_measured=ego_measured, dt=dt,
                                reacquire_yaw=reacquire_yaw,
                                reacquire_hue=avoid.target_hue,
-                               # A bearing alone must not interrupt a committed bypass or doorway.
-                               allow_delayed_bearing=(avoid.target_heading is None and avoid.edge is None
-                                                      and avoid.opening is None),
+                               # A bearing alone must not interrupt a committed bypass or passage.
+                               allow_delayed_bearing=(avoid.target_heading is None and not active_bypass),
                                allow_soft_reacquire=allow_soft_reacquire)
 
     if config.reactive_experiment:

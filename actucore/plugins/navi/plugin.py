@@ -1814,7 +1814,7 @@ class NaviPlugin:
                 track = self._state.tracker.track
                 if (decision.status == policy_mod.SEARCHING
                         or self._state.reactive.target_heading is not None
-                        or self._state.reactive.opening is not None and (track is None or not track.observed)):
+                        or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
                     obs_ms = depth_ms
                 else:
                     obs_ms = min(obs_ms, depth_ms)

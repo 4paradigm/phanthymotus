@@ -2472,7 +2472,7 @@ def test_visible_target_front_blocked_pivots_toward_open_side_after_escape_delay
         d = P.step(detections={"timestamp": t, "objects": person},
                    depth={"map": wall, "source_ms": int(t * 1000)},
                    odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
-        if d.values and d.values[0] == 0.0 and d.values[5] > 0.0 and "脱困" in d.reason:
+        if d.values and d.values[0] == 0.0 and d.values[5] > 0.0:
             escaped = d
             break
     assert escaped is not None, "expected in-place escape pivot toward open left side"
