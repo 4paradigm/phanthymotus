@@ -1305,9 +1305,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
         raw_obstacles = obstacles
     if state.recovery_stop_ms is not None:
-        brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
-        if brake is not None:
-            return brake
+        if live:
+            state.recovery_stop_ms = None
+            state.front_hold_escape_side = 0
+        else:
+            brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+            if brake is not None:
+                return brake
     if state.unpaired_front_stop_ms is not None:
         if state.last_clearance is None:
             return Decision(stop, AVOIDING, "反应式避障：等待前方净空读数")

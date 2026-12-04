@@ -199,3 +199,35 @@ def test_front_hold_escape_clears_stale_target_heading_and_searches_in_escape_di
     assert state.last_seen_side == -1.0
     assert cleared.status == policy.SEARCHING and cleared.values[5] > 0.0
 
+
+def test_live_target_releases_recovery_stop_latch_instead_of_deadlocking():
+    """Once the target person is re-acquired (live), a latched recovery_stop_ms
+    from blind turn-back must release back to reactive.command instead of
+    deadlocking forever in '等待新的正前净空'.
+    """
+    config = policy.Config(half_width_m=0.30, obstacle_stop_m=0.60,
+                           half_fov_rad=0.576)
+    state = policy.State(target="person")
+    # Confirm target first, then latch recovery_stop_ms as if from blind turn-back
+    dm_open = np.full((60, 80), 3.0, dtype=np.float32)
+    person = [{"name": "person", "confidence": 0.9, "position": [0.52, 0.50],
+               "bbox_norm": [0.42, 0.25, 0.62, 0.85]}]
+    for i in range(4):
+        policy.step(detections={"timestamp": 1.0 + i * 0.1, "objects": person},
+                    depth={"source_ms": 1000 + i * 100, "map": dm_open},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+    assert state.tracker.track is not None and state.tracker.track.observed
+
+    state.recovery_stop_ms = 1300
+    state.reactive.target_heading = -0.3
+    # Left doorframe grazes the left edge of the corridor while the right doorway is open
+    dm_door = np.full((60, 80), 3.0, dtype=np.float32)
+    dm_door[:, :20] = 0.55
+    decision = policy.step(detections={"timestamp": 1.4, "objects": person},
+                           depth={"source_ms": 1400, "map": dm_door},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+    assert state.recovery_stop_ms is None
+    assert decision.values is not None
+    assert "等待新的正前净空" not in decision.reason
+
+
