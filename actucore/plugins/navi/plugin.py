@@ -35,7 +35,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import queue
 import threading
 import time
@@ -796,8 +795,7 @@ class NaviPlugin:
             # the search direction and the stuck timer both refer to a target
             # that is no longer being chased.
             self._state = policy_mod.State(target=target)
-            if self._config.reactive_experiment:
-                self._last_tick = time.time()
+            self._last_tick = time.time()
             self._paused = False
             # **The card mints this, agent-core does not supply it.** The ACP
             # contract runs the other way from what it looks like: an async tool
@@ -876,7 +874,7 @@ class NaviPlugin:
             # A paused policy does not tick, so it cannot clear its own gain
             # schedule before resume. Keep the track, but restart gain gently.
             self._state.adaptive_fwd_scale = 1.0
-            if self._paused and not halted and self._config.reactive_experiment:
+            if self._paused and not halted:
                 self._last_tick = time.time()
             self._paused = bool(halted)
         return {"state": "paused" if halted else "running",
@@ -1348,7 +1346,7 @@ class NaviPlugin:
                 self._depth_bind_topic = topic
                 self._depth_bind_deadline = time.monotonic() + _DEPTH_TYPE_WAIT_S
                 self._depth_bind_timer = node.create_timer(0.1, retry_depth)
-        if bound["depth_map"] and self._config.reactive_experiment:
+        if bound["depth_map"]:
             vendor = camera_mod.for_topic(declarations, bound["depth_map"]).get("vendor")
             mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
             if mount:
@@ -1363,7 +1361,7 @@ class NaviPlugin:
                                      self._on_image, qos)
         for role in ("objects", "depth_summary", "odom"):
             # A summary has its own receipt time and cannot refresh a wired depth map.
-            if role == "depth_summary" and bound["depth_map"] and self._config.reactive_experiment:
+            if role == "depth_summary" and bound["depth_map"]:
                 continue
             if bound[role]:
                 node.create_subscription(
@@ -1515,7 +1513,7 @@ class NaviPlugin:
                     # Backwards compatibility for old producers whose timing
                     # contract predates stamp_source.
                     self._odom_ms = now
-                if (self._config.reactive_experiment and 0 < self._odom_ms <= now
+                if (0 < self._odom_ms <= now
                         and (not self._motion_samples or self._motion_samples[-1][0] < self._odom_ms)):
                     vx, vy, wz = (self._odom[k] for k in ("vx", "vy", "wz"))
                     # The experiment commands a differential body twist.
@@ -1604,21 +1602,17 @@ class NaviPlugin:
                 if node is None or node is self._node:
                     self._last_error = f"深度图解码失败：{error}"
             return
-        if self._config.reactive_experiment:
-            header = getattr(message, "header", None)
-            stamp = getattr(header, "stamp", None)
-            sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
-            source_ms = source_ns = capture_ms = None
-            if type(sec) is int and sec >= 0 and type(nsec) is int and 0 <= nsec < 10**9 and (sec or nsec):
-                ns = sec * 10**9 + nsec
-                capture_ms = ns / 1e6
-                if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
-                    source_ms, source_ns = ns // 10**6, ns
-            self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns,
-                                capture_ms=capture_ms, frame_id=getattr(header, "frame_id", None), node=node)
-        else:
-            self._set_depth_map(depth, node=node)
-
+        header = getattr(message, "header", None)
+        stamp = getattr(header, "stamp", None)
+        sec, nsec = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+        source_ms = source_ns = capture_ms = None
+        if type(sec) is int and sec >= 0 and type(nsec) is int and 0 <= nsec < 10**9 and (sec or nsec):
+            ns = sec * 10**9 + nsec
+            capture_ms = ns / 1e6
+            if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
+                source_ms, source_ns = ns // 10**6, ns
+        self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns,
+                            capture_ms=capture_ms, frame_id=getattr(header, "frame_id", None), node=node)
     def _open_publisher(self):
         from rclpy.node import Node
         from sensor_msgs.msg import CompressedImage
@@ -1655,17 +1649,13 @@ class NaviPlugin:
         with self._obs_lock:
             objects = self._objects if now - self._objects_ms <= max_age else None
             feedback_age = self._odom_max_age_ms
-            if self._config.reactive_experiment:
-                feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
-            depth_age = (self._config.max_depth_age_ms or max_age
-                         if self._config.reactive_experiment else max_age)
-            registered_age = (max(depth_age, 750)
-                              if self._config.reactive_experiment and self._config.max_depth_age_ms is None
-                              else depth_age)
+            feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
+            depth_age = self._config.max_depth_age_ms or max_age
+            registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
             fresh_depth = self._depth_ms > 0 and now - self._depth_ms <= registered_age
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                      if fresh_depth else None)
-            if depth is not None and self._config.reactive_experiment:
+            if depth is not None:
                 stamp = self._depth_source_ms or self._depth_ms
                 # Receipt freshness is checked above. Check transport age
                 # when the frame arrived, and enforce total capture-to-now age
@@ -1722,7 +1712,7 @@ class NaviPlugin:
         now = time.time()
         dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
         self._last_tick = now
-        live = publisher is not None and self._config.reactive_experiment
+        live = publisher is not None
         inactive_s = dt
         if live:
             # The preceding packet can cover part of this tracker interval,
@@ -1787,30 +1777,26 @@ class NaviPlugin:
     def _message_for(self, decision, depth, now):
         values = decision.values
         obs_ms = self._objects_ms or int(now * 1000)
-        if self._config.reactive_experiment:
-            if any(values) and depth:
-                source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
-                recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
-                if (self._depth_header_host_time
-                        and isinstance(source_ms, (int, float))
-                        and (depth.get("planar_delta") is None or self._depth_mount_required)):
-                    depth_ms = int(source_ms)
-                else:
-                    depth_ms = recv_ms
-                # Local depth supports the detour or a retained doorway
-                # while the original target is temporarily occluded.
-                track = self._state.tracker.track
-                if (decision.status == policy_mod.SEARCHING
-                        or self._state.reactive.target_heading is not None
-                        or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
-                    obs_ms = depth_ms
-                else:
-                    obs_ms = min(obs_ms, depth_ms)
+        if any(values) and depth:
+            source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+            recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+            if (self._depth_header_host_time
+                    and isinstance(source_ms, (int, float))
+                    and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                depth_ms = int(source_ms)
             else:
-                obs_ms = int(now * 1000)
+                depth_ms = recv_ms
+            # Local depth supports the detour or a retained doorway
+            # while the original target is temporarily occluded.
+            track = self._state.tracker.track
+            if (decision.status == policy_mod.SEARCHING
+                    or self._state.reactive.target_heading is not None
+                    or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
+                obs_ms = depth_ms
+            else:
+                obs_ms = min(obs_ms, depth_ms)
         else:
-            values = policy_mod.apply_deadband(values, self._deadband_for(values))
-            decision.values = values
+            obs_ms = int(now * 1000)
         return self._command_message(values, now, obs_ms)
 
     def _command_message(self, values, now, obs_ms):
