@@ -199,10 +199,10 @@ def update_blind_zone(obstacles, state, *, rear, half_width, stop_line,
     pts = state.near_points
     if len(pts):
         dist2 = pts[:, 0] ** 2 + pts[:, 1] ** 2
-        alive = ((pts[:, 0] >= -rear - .15)
-                 & (dist2 <= 1.45 ** 2)
-                 & (pts[:, 3] <= 2.5)
-                 & (state.near_still_s <= 1.2))
+        alive = ((pts[:, 0] >= -rear - .22)
+                 & (dist2 <= 1.55 ** 2)
+                 & (pts[:, 3] <= 6.0)
+                 & (state.near_still_s <= 1.5))
         pts = pts[alive]
         # Purge points matching a confirmed target person
         if goal_points is not None and len(goal_points) and len(pts):
@@ -300,7 +300,14 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     across = sin_t * x[None, :] + cos_t * r[None, :]
 
     # 1. Forward swept corridor reach per candidate heading
-    in_strip = (along >= -rear) & (np.abs(across) < pass_w)
+    # Expand only the INNER side of a turn (theta * across < 0) in the near-body
+    # flank zone (along in [-rear - 0.20, +0.45]) so the robot finishes clearing
+    # an obstacle past its tail before turning back into it.
+    inner_turn = (thetas[:, None] * across) < 0.
+    flank_zone = (along >= -rear - .20) & (along <= .45)
+    inner_pad = .14 * np.minimum(1., np.abs(thetas)[:, None] / .30)
+    eff_w = np.where(inner_turn & flank_zone, pass_w + inner_pad, pass_w)
+    in_strip = (along >= -rear - .20) & (np.abs(across) < eff_w)
     masked_along = np.where(in_strip, along, lookahead_max)
     reach = np.min(masked_along, axis=1)
     reach = np.clip(reach, 0., lookahead_max)

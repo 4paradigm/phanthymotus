@@ -104,3 +104,27 @@ def test_hard_045m_safety_floor_blocks_inplace_pivot_while_052m_corner_pivots():
     corner_mid = np.column_stack((np.full(10, 0.52), np.linspace(0.05, 0.60, 10)))
     vx_m, wz_m = _cmd(corner_mid, 0.0, 3.0, state_mid, forward_stop=.60, front_clearance=.52)
     assert vx_m == 0.0 and wz_m > 0.0
+
+
+def test_does_not_turn_back_early_while_bypassed_box_flank_beside_body():
+    state = reactive.Avoidance()
+    # Box flank still beside the robot's right shoulder/side (r = +0.35 m, f in [-0.35, +0.10])
+    flank = np.column_stack((np.linspace(-0.35, 0.10, 10), np.full(10, 0.35)))
+    reactive.update_blind_zone(flank, state, rear=.46, half_width=.25, stop_line=.60, half_fov_rad=.58)
+
+    # Target is to the right (target_yaw = -0.55), live depth ahead is clear
+    far = np.column_stack((np.full(21, 3.0), np.linspace(-1.5, 1.5, 21)))
+    vx, wz = _cmd(far, -0.55, 3.0, state, turn_obstacles=far)
+    # Must NOT turn hard right into the remembered right flank while it is still beside the body
+    assert vx > 0.0
+    assert wz >= 0.0
+
+    # Advance forward until the flank clears behind the tail (-rear - 0.22 = -0.68 m)
+    for _ in range(4):
+        reactive.advance_detour(state, (0.25, 0.0, 0.0), 1.0, .46)
+    reactive.update_blind_zone(far, state, rear=.46, half_width=.25, stop_line=.60, half_fov_rad=.58)
+    assert len(state.near_points) == 0
+
+    vx2, wz2 = _cmd(far, -0.55, 3.0, state, turn_obstacles=far)
+    assert wz2 < 0.0
+
