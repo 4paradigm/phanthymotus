@@ -7,14 +7,16 @@ channel/adapters/feishu.py — Feishu (Lark) adapter。
 便于统一处理错误码，也无需为每个调用开线程池。
 
 Requires: pip install lark-oapi
-Config: {app_id, app_secret, domain?, bot_to_bot_enabled?}
+Config: {app_id, app_secret, domain?, bot_to_bot_enabled?, context_message_limit?}
 
 Required Feishu permissions:
 - im:message                — 接收消息
 - im:message:send_as_bot    — 以机器人身份发消息（只发文本时够了）
 - im:message.group_at_msg.include_bot:readonly
                             — 接收群内其他机器人明确 @ 当前机器人（Bot @ Bot 时必需）
-- im:resource               — 上传/下载图片与文件（收发附件必需；仅发送也可用
+- im:message:readonly       — 下载消息中的图片与文件
+- im:message.group_msg      — 读取群聊上文（先发图片、再 @ 下指令时需要）
+- im:resource               — 上传图片与文件（发送附件必需；仅上传也可用
                               im:resource:upload。缺它时文本能发出去、附件一律 99991672）
 - im:chat:readonly          — 列出会话（可选）
 
@@ -298,7 +300,7 @@ class FeishuAdapter(ChannelAdapter):
         """轻量 API 探测（bot info），结果缓存 _PROBE_TTL 秒。
 
         探测同时覆盖：凭据是否有效（换 token）+ 网络是否通 + 应用是否已发布。
-        应用没开 bot info 权限时不算故障——token 换到了就说明凭据没问题。
+        群聊过滤依赖 bot.open_id，无法获取身份时不能报告健康。
         """
         if not force and time.time() - self._probe_ts < _PROBE_TTL:
             return self._probe_ok, self._probe_err
@@ -308,16 +310,15 @@ class FeishuAdapter(ChannelAdapter):
             if self._bot_open_id:
                 self._missing_bot_id_drops = 0
                 self._missing_bot_id_log_ts = 0.0
-            if self.config.get('bot_to_bot_enabled') and not self._bot_open_id:
+            if not self._bot_open_id:
                 self._probe_ok = False
-                self._probe_err = 'bot-to-bot is enabled but /bot/v3/info returned no bot.open_id'
+                self._probe_err = (
+                    '/bot/v3/info returned no bot.open_id; group message handling '
+                    'requires the bot identity. Enable the bot and publish the app.'
+                )
             else:
                 self._probe_ok, self._probe_err = True, ''
-        except FeishuError as e:
-            if e.code == 99991672 and not self.config.get('bot_to_bot_enabled'):
-                self._probe_ok, self._probe_err = True, ''
-            else:
-                self._probe_ok, self._probe_err = False, str(e)
+
         except Exception as e:
             self._probe_ok, self._probe_err = False, str(e)
         self._probe_ts = time.time()
@@ -550,6 +551,7 @@ class FeishuAdapter(ChannelAdapter):
             raw = {
                 'message_id': getattr(message, 'message_id', '') or '',
                 'message_type': getattr(message, 'message_type', '') or '',
+                'create_time': getattr(message, 'create_time', '') or '',
                 'content': getattr(message, 'content', '') or '',
                 'chat_id': getattr(message, 'chat_id', '') or '',
                 'chat_type': getattr(message, 'chat_type', '') or '',
@@ -621,7 +623,16 @@ class FeishuAdapter(ChannelAdapter):
             if self._is_duplicate(raw['message_id']):
                 return
 
-            text, attachments = await self._parse_content(raw)
+            content = _message_content(raw)
+            human_group = not is_bot and raw.get('chat_type') == 'group'
+            mentions_self = bool(self._bot_open_id) and any(
+                mention.get('open_id') == self._bot_open_id
+                for mention in raw.get('mentions', [])
+            )
+            if human_group and not mentions_self:
+                return  # 图片和普通群消息只作上文，收到明确 @ 后再按需读取。
+
+            text, attachments = await self._parse_content(raw, content)
             if not text and not attachments:
                 return
 
@@ -655,17 +666,84 @@ class FeishuAdapter(ChannelAdapter):
                 chat_type=raw.get('chat_type', ''),
                 mentions=mentions,
                 expect_reply=expect_reply,
+                create_time=str(raw.get('create_time', '')),
             )
             await self._on_message(msg)
         except Exception as e:
             print(f'[feishu] process event failed: {e}')
 
-    async def _parse_content(self, raw: dict) -> tuple[str, list[Attachment]]:
-        msg_type = raw['message_type']
+    async def get_message_context(self, msg: InboundMessage) -> dict:
+        """读取本次人工群聊 @ 之前的消息；不会把历史消息重新发布为任务。"""
+        if msg.sender_type != 'user' or msg.chat_type != 'group':
+            return {}
+        limit = self.config.get('context_message_limit', 15)
+        context = {'limit': limit, 'messages': []}
         try:
-            content = json.loads(raw['content'] or '{}')
-        except json.JSONDecodeError:
-            content = {}
+            if type(limit) is not int or not 1 <= limit <= 50:
+                raise ValueError('上文消息条数必须是 1 到 50 的整数')
+            before = int(msg.create_time)
+            if before <= 0 or not msg.chat_id or not msg.message_id:
+                raise ValueError('缺少当前消息的时间或标识，无法确定上文范围')
+            params = {
+                'container_id_type': 'chat', 'container_id': msg.chat_id,
+                'sort_type': 'ByCreateTimeDesc', 'page_size': min(limit + 1, 50),
+                # 飞书查询按秒过滤，结果再按毫秒排除本次及之后的消息。
+                'end_time': str(before // 1000 + 1),
+            }
+            recent = []
+            seen_ids = set()
+            seen_pages = set()
+            while len(recent) < limit:
+                data = await self._request('GET', '/open-apis/im/v1/messages', params=params)
+                for item in data.get('items') or []:
+                    message_id = item.get('message_id', '')
+                    created = int(item.get('create_time') or 0)
+                    if (not message_id or message_id == msg.message_id or message_id in seen_ids
+                            or item.get('chat_id') != msg.chat_id or not 0 < created < before):
+                        continue
+                    seen_ids.add(message_id)
+                    recent.append(item)
+                    if len(recent) == limit:
+                        break
+                if len(recent) == limit or not data.get('has_more'):
+                    break
+                page_token = data.get('page_token')
+                if not page_token or page_token in seen_pages:
+                    raise ValueError('飞书历史消息分页未能继续，未获得完整上文')
+                seen_pages.add(page_token)
+                params['page_token'] = page_token
+
+            for item in reversed(recent):
+                msg_type = item.get('msg_type', '')
+                sender = item.get('sender') or {}
+                files = []
+                if item.get('deleted'):
+                    text = '[消息已撤回或删除]'
+                elif msg_type in ('text', 'image', 'post'):
+                    text, files = await self._parse_content({
+                        'message_id': item['message_id'], 'message_type': msg_type,
+                        'content': (item.get('body') or {}).get('content', '{}'),
+                    }, images_only=True)
+                else:
+                    text = f'[{msg_type}]'  # 历史中的文件、音视频和表情不自动下载。
+                context['messages'].append({
+                    'message_id': item['message_id'], 'user_id': sender.get('id', ''),
+                    'user_id_type': sender.get('id_type', ''),
+                    'sender_type': sender.get('sender_type', ''),
+                    'create_time': str(item['create_time']), 'message_type': msg_type,
+                    'text': text, 'files': [file.to_dict() for file in files],
+                    'mentions': item.get('mentions') or [],
+                })
+        except Exception as e:
+            context['error'] = f'未能完整读取本次指令的群聊上文：{e}'
+            print(f'[feishu] history read failed: {e}')
+        return context
+
+    async def _parse_content(self, raw: dict, content: dict | None = None,
+                             *, images_only: bool = False) -> tuple[str, list[Attachment]]:
+        msg_type = raw['message_type']
+        if content is None:
+            content = _message_content(raw)
 
         message_id = raw['message_id']
         attachments: list[Attachment] = []
@@ -679,7 +757,10 @@ class FeishuAdapter(ChannelAdapter):
                                        name='image.jpg', fallback_ext='.jpg')
             if att:
                 attachments.append(att)
-            return ('[表情]' if msg_type == 'sticker' else '[图片]'), attachments
+            label = '[表情]' if msg_type == 'sticker' else '[图片]'
+            if not att:
+                label += '（下载失败，未获得图片内容）'
+            return label, attachments
 
         if msg_type in ('file', 'media', 'audio'):
             key = content.get('file_key', '')
@@ -710,7 +791,12 @@ class FeishuAdapter(ChannelAdapter):
                         if att:
                             attachments.append(att)
                             parts.append('[图片]')
+                        else:
+                            parts.append('[图片下载失败，未获得图片内容]')
                     elif tag == 'media':
+                        if images_only:
+                            parts.append('[视频]')
+                            continue
                         att = await self._download(message_id, el.get('file_key', ''),
                                                    'file', KIND_VIDEO,
                                                    name='media.mp4', fallback_ext='.mp4')
@@ -737,7 +823,7 @@ class FeishuAdapter(ChannelAdapter):
             )
         except Exception as e:
             print(f'[feishu] resource download failed ({key}): {e}\n'
-                  f'  → 确认应用已获得 "im:resource" 权限并发布新版本')
+                  f'  → 确认应用已获得 "im:message:readonly" 权限并发布新版本')
             return None
 
         # raw=True 时返回 (bytes, headers)；若平台回了 JSON（code==0 但无二进制体）则放弃
@@ -750,6 +836,15 @@ class FeishuAdapter(ChannelAdapter):
         mime = headers.get('Content-Type', '').split(';')[0] if headers else ''
         return store.save_bytes(self.channel_id, bytes(payload), kind=kind,
                                 name=name, mime=mime, fallback_ext=fallback_ext)
+
+
+def _message_content(raw: dict) -> dict:
+    """同一消息的文字关联、图片过滤和附件下载复用解析后的内容。"""
+    try:
+        content = json.loads(raw.get('content') or '{}')
+    except (TypeError, ValueError):
+        return {}
+    return content if isinstance(content, dict) else {}
 
 
 def _chunks(text: str, size: int):

@@ -63,6 +63,7 @@ class InboundMessage:
     chat_type: str = ''        # p2p | group
     mentions: list[dict] = field(default_factory=list)
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
+    create_time: str = ''   # 平台消息创建时间，飞书使用毫秒时间戳
 
 
 @dataclass
@@ -152,6 +153,10 @@ class ChannelAdapter(ABC):
     async def health_check(self) -> tuple[bool, str]:
         """返回 (是否连通, 失败原因)。默认只看 _running，子类应重写为真实探测。"""
         return (self._running, '' if self._running else 'adapter not running')
+
+    async def get_message_context(self, msg: InboundMessage) -> dict:
+        """权限检查通过后按需读取本次消息的上文；默认无需平台历史。"""
+        return {}
 
     def status(self) -> str:
         """返回当前状态：connected / degraded / disconnected。

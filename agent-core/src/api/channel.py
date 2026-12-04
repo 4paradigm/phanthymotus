@@ -46,12 +46,15 @@ class AddChannelReq(BaseModel):
     bot_to_bot_enabled: bool = False
     trusted_bots: list[dict] = Field(default_factory=list)
     chat_only: bool = False  # Channel policy: may only reply to its own chat
+    context_message_limit: int = Field(default=15, ge=1, le=50, strict=True)
 
 
 @router.post('/add')
 async def add_channel(req: AddChannelReq):
     if req.platform == 'qq':
         raise fastapi.HTTPException(400, 'Use the QQ QR setup')
+    if req.platform == 'feishu':
+        req.config = {**req.config, 'context_message_limit': req.context_message_limit}
     if req.bot_to_bot_enabled and not supports_bot_to_bot(req.platform):
         raise fastapi.HTTPException(
             400, f'bot_to_bot_enabled is not supported by platform "{req.platform}"')
@@ -87,6 +90,7 @@ class UpdateChannelReq(BaseModel):
     bot_to_bot_enabled: bool | None = None
     trusted_bots: list[dict] | None = None
     chat_only: bool | None = None
+    context_message_limit: int | None = Field(default=None, ge=1, le=50, strict=True)
 
 
 @router.put('/{channel_id}')
@@ -98,6 +102,13 @@ async def update_channel(channel_id: str, req: UpdateChannelReq):
     if current is None:
         raise fastapi.HTTPException(404, f'Channel not found: {channel_id}')
     target_platform = updates.get('platform', current['platform'])
+    context_limit = updates.pop('context_message_limit', None)
+    if context_limit is not None:
+        if target_platform != 'feishu':
+            raise fastapi.HTTPException(400, 'Message context is only supported for Feishu')
+        updates['config'] = {
+            **updates.get('config', current['config']), 'context_message_limit': context_limit,
+        }
     if 'qq' in (current['platform'], target_platform):
         raise fastapi.HTTPException(400, 'Use the QQ settings endpoint')
     if updates.get('bot_to_bot_enabled') and not supports_bot_to_bot(target_platform):
