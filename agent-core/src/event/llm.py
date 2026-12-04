@@ -2732,6 +2732,14 @@ class Event:
                     'payload': {'tool': name, 'args': args},
                 })
 
+                # 取消检查点：参数解析之后、派发之前（系统工具与 MCP 工具都适用）。
+                # 停止智能控制后这里必须返回"没派发"，而不是让调用逃逸到设备。
+                # 放在未绑定检查之前：取消时 MCP 调用不该被记成"未绑定"。
+                if cancel_event and cancel_event.is_set():
+                    print(f'[decision] dispatch cancelled before {name}')
+                    return {"id": call["id"],
+                            "result": _not_dispatched(name, {"status": "cancelled"}),
+                            "_reconsidered": False}
                 if chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
@@ -2759,7 +2767,13 @@ class Event:
                     if _sys_tool_needs_barrier(name):
                         _barrier_result = await _acp_barrier(
                             name, cancel_event, reconsider_event=reconsider_event)
-                    if (_barrier_result is not None
+                    if cancel_event and cancel_event.is_set():
+                        # 停止智能控制后，系统工具（含 finish）也不再执行。这一检查
+                        # 覆盖 barrier 刚返回 no_pending/completed、以及等 barrier 期间
+                        # 才被取消的两种情形 —— barrier 的"放行"只说明没人占着资源，
+                        # 不说明这次 turn 还该继续。
+                        result = _not_dispatched(name, {'status': 'cancelled'})
+                    elif (_barrier_result is not None
                             and _barrier_result.get('status') not in ('completed', 'no_pending')):
                         _reconsidered = (_barrier_result.get('status') == 'reconsidering')
                         if name == finish_tool and _reconsidered:
@@ -2778,6 +2792,13 @@ class Event:
                     else:
                         result = await self._sys_tools[name]['object'](**args)
                 elif name.startswith('mcp__'):
+                    if name not in bound_tool_names:
+                        avail = ", ".join(sorted(bound_tool_names)) or "none"
+                        return {'id': call['id'], 'result': (
+                            f'Error: tool {name} is not bound to decision_core on the '
+                            f'current canvas (available MCP tools: {avail}). '
+                            f'Use only currently bound canvas tools.'),
+                            '_reconsidered': False}
                     # ACP barrier: 只等与本次调用资源冲突的 pending（见 _needs_barrier）
                     # Pop `concurrent` before _needs_barrier looks at args and before
                     # the call leaves for the device — it is harness-injected and the
@@ -2789,7 +2810,12 @@ class Event:
                         _barrier_result = await _acp_barrier(name, cancel_event, want=_bar_want,
                                            scoped=True, concurrent=_parallel,
                                            reconsider_event=reconsider_event)
-                    if _barrier_result is not None and _barrier_result.get('status') not in ('completed', 'no_pending'):
+                    if cancel_event and cancel_event.is_set():
+                        # 取消（停项/打断）优先于 barrier 的任何结果：no_pending 只表示
+                        # 没有要等的资源，不表示这次调用该发出去。
+                        result = _not_dispatched(name, {'status': 'cancelled'})
+                        _reconsidered = False
+                    elif _barrier_result is not None and _barrier_result.get('status') not in ('completed', 'no_pending'):
                         # Barrier wait ended without ever reaching the device — do NOT
                         # dispatch it anyway (this used to be silently ignored: a
                         # cancelled/reconsidering wait still fell through to
@@ -2987,6 +3013,16 @@ class Event:
                 if not chat_only_turn:
                     _on_speaking_started()
 
+            # ── 取消检查点：派发结果已入列，但还没被当成"完成" ───────────────
+            #
+            # 必须排在 finish 检测之前。Stop 落在 finish 的 ACP barrier 等待里时，finish
+            # 已被 _dispatch 记成 not_dispatched，但下面的 `_turn_ends_on_finish` 只看
+            # tool_calls 里有没有它 —— 先 break 就会走正常的 turn_end/DDS 完成路径，
+            # 把一次被停下的 turn 记成正常完成。结果保留（不在这里丢），只是不再继续。
+            # 放在 gather 之外：并行 sensor 子协程里抛会影响同批其它结果。
+            if cancel_event and cancel_event.is_set():
+                raise TurnCancelled("Interrupted after tool dispatch")
+
             # ── finish 检测 ───────────────────────────────────────────────
             #
             # 出现在 tool_calls 里不等于执行了。新消息在 finish 的 ACP barrier 期间到达时
@@ -3054,10 +3090,6 @@ class Event:
             # （_round_voided 那条路有自己的 clear，见上面。）
             if _finish_deferred and reconsider_event is not None:
                 reconsider_event.clear()
-
-            # ── 取消检查点：工具执行完毕后，下一轮 LLM 调用前 ────────────────
-            if cancel_event and cancel_event.is_set():
-                raise TurnCancelled("Interrupted after tool dispatch")
 
             # ── 沉默计时的不变式兜底 ─────────────────────────────────────
             #

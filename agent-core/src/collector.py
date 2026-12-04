@@ -256,6 +256,31 @@ def set_busy(busy: bool):
         _flush_all_pending()
 
 
+def cancel_active_turn() -> bool:
+    """停止智能控制：取消正在跑的这一轮，并把排队的东西全部作废。
+
+    与 `set_busy(False)` 不同：那个在 turn 正常结束时**有意**把 pending 排空到
+    `_output`（消息不能跨 turn 滞留）。停止时反过来 —— 排空等于让被取消的那一轮
+    的事立刻又在下一轮重放一遍。所以这里直接清掉四个队列，不经过 `_flush_all_pending`。
+
+    返回是否有注册中的活跃 turn（`_cancel_event is not None`）；有就置位取消信号，
+    turn 自己在下一个检查点退出。没有活跃 turn 时也照样清队列（排队事件属于已被停掉的
+    那一轮），只是返回 False。日志由调用方按返回值决定。
+    """
+    cancelled = _cancel_event is not None
+    if cancelled and not _cancel_event.is_set():
+        _cancel_event.set()
+    _priority_pending.clear()
+    _bg_buffer.clear()
+    for queue in (_steering_queue, _output):
+        while True:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+    return cancelled
+
+
 def set_cancel_event(ev: asyncio.Event | None):
     """由 agent loop 调用：注册/清除当前 turn 的取消信号。"""
     global _cancel_event
