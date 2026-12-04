@@ -1271,7 +1271,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             point = state.tracker.last_measured_point
             if (person is target_obj and measured_range is not None and point is not None
                     and config.reactive_intrinsics is not None
-                    and math.hypot(*point) <= config.stop_distance_m):
+                    and math.hypot(*point) <= config.stop_distance_m
+                    and abs(_bearing(target_obj)) <= config.arrive_align_tol):
                 state.arrived = True
                 return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
                                 distance_m=math.hypot(*point), bearing=_bearing(target_obj))

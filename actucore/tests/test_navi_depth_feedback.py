@@ -478,3 +478,29 @@ def test_historical_mount_keeps_its_own_accuracy_and_cannot_displace_recent_fram
         send(previous)
     assert set(frames) <= set(card._depth_mounts)
     assert len(card._depth_mounts) <= 32
+
+
+def test_off_axis_close_person_aligns_before_declaring_arrival():
+    """A confirmed person within stop_distance_m but off-axis must align first rather
+    than returning ARRIVED prematurely on the fast path."""
+    config = policy.Config(
+        reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+        stop_distance_m=1.0, arrive_align_tol=.15,
+        reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5),
+    )
+    state = policy.State(target="person")
+    off_axis = dict(name="person", confidence=.99, position=[.6, 0.], bbox_norm=[.76, .40, .84, .60])
+    near = np.full((60, 80), 2.5)
+    near[24:36, 60:68] = .75
+    result = None
+    for stamp in range(config.confirm_hits + 1):
+        depth = dict(map=near.copy(), paired_map=near, body_from_optical=MOUNT,
+                     paired_source_ms=100 + stamp * 100, source_ms=100 + stamp * 100)
+        result = policy.step(detections=dict(objects=[off_axis], timestamp=.1 + stamp * .1),
+                             depth=depth, odom={"vx": 0., "vy": 0., "wz": 0.},
+                             state=state, config=config, dt=.1)
+    assert result is not None
+    assert not state.arrived
+    assert result.status != policy.ARRIVED
+    assert result.values is not None and result.values[0] == 0. and result.values[5] < 0.
+
