@@ -1505,3 +1505,20 @@ def test_oblique_front_corner_does_not_trigger_full_dead_ahead_stop_line():
         dt=0.1, forward_stop=0.60,
     )
     assert vx_too_close == 0.0
+
+
+def test_side_pinch_with_clear_corridor_ahead_creeps_out_instead_of_deadlocking():
+    """When straight ahead is wide open (room >= 0.40 m) and a side doorframe at
+    side_room >= 0.02 m both blocks stationary pivoting (not turn_clear) and reduces
+    side_speed below forward_floor, creep forward at forward_floor instead of deadlocking.
+    """
+    # Left doorframe beside chassis (r=-0.355 -> side_room=0.025 >= 0.02, blocks pivot),
+    # straight ahead clear to 2.5 m, target dead ahead.
+    pts = np.array([[0.15, -0.355], [-0.15, -0.355], [2.50, 0.0]])
+    vx, wz = reactive.command(
+        pts, 0.0, 2.2, reactive.Avoidance(), front=0., rear=0.60, half_width=0.30, margin=0.03,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.35, forward_floor=0.10, yaw_floor=0.05,
+        standstill_floor=0.25, yaw_gain=0.75, measured=(0.0, 0., 0.), dt=0.1, forward_stop=0.60,
+    )
+    assert vx == pytest.approx(0.10)
+    assert wz <= 0.0  # steers straight or slightly right away from left doorframe

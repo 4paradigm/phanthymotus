@@ -513,9 +513,18 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     elif state.edge is None:
         state.remaining = 0.
 
+    side_room = math.inf
+    remembered_stop = False
+
     def proposed(angle, room, *, straight=False):
         cap = braking_speed(min(room, target_room), braking, hold)
         forward = min(speed * max(.0, math.cos(angle)), cap)
+        if (not opening and not state.turn_clear and state.side_limited and not remembered_stop
+                and forward < forward_floor <= cap and room >= .40 and abs(angle) <= .55
+                and side_room >= .02):
+            # Clear straight ahead while a close side post blocks stationary pivoting:
+            # creep out at the minimum executable forward speed instead of deadlocking.
+            forward = forward_floor
         state.forward_below_floor = abs(angle) <= 1.05 and 0. < forward < forward_floor
         if abs(angle) > 1.05 or state.forward_below_floor:
             forward = 0.
