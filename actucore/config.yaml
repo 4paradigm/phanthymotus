@@ -300,7 +300,8 @@ plugins:
     # 的腿。没有声明就按保守值走，并在 info().degraded 里明说。
     # 注：当接入真实深度图（`image/depth-zlib`）并自动启用反应式避障时，过门和绕障走廊
     # 按底盘声明半宽的 1.10 倍（单侧 0.10 × half_width）计算，不使用下方 0.15 m 固定余量；
-    # 仅在深度摘要/主线跟随模式下使用 `clearance_margin_m`。
+    # 仅在深度摘要/主线跟随模式下使用 `clearance_margin_m`（可通过环境变量
+    # `MOTUS_NAVI_REACTIVE_EXPERIMENT=0` 强制回退主线模式）。
     clearance_margin_m: 0.15
 
     # 「不知道」不等于「没东西」。

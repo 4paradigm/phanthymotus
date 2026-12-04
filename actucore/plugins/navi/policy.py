@@ -1065,6 +1065,23 @@ def _open_escape_side(points, rear: float, fallback_side: float) -> int:
     return -1 if fallback_side > 0 else 1
 
 
+def _try_front_hold_escape(config, state, points, rear, stop_line, front_clear, held_s):
+    """Return a slow in-place escape yaw rate when stalled behind a safe-margin front obstacle."""
+    if (config.front_hold_escape_s is None or held_s < config.front_hold_escape_s
+            or front_clear is None or front_clear < reactive.pivot_safety_floor(stop_line) - 1e-4):
+        return None
+    yaw_limit = min(config.search_rate, config.wz_max)
+    if (yaw_limit < config.floor_wz or points is None or not len(points)
+            or not reactive.turning_clear(points, state.reactive.near_front, front=0., rear=rear,
+                                          half_width=config.half_width_m,
+                                          padding=.10 * config.half_width_m + .08)):
+        return None
+    if state.front_hold_escape_side == 0:
+        state.front_hold_escape_side = _open_escape_side(points, rear, state.last_seen_side)
+    rate = min(yaw_limit, max(config.floor_wz, .45))
+    return state.front_hold_escape_side * rate
+
+
 def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
     """Latch only a near frontal surface during a stationary recovery manoeuvre."""
     held = state.recovery_stop_ms
@@ -1089,28 +1106,15 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
         clearance = _clearance(depth, config)[0] if held is not None and not blocked else None
     if blocked:
         state.recovery_stop_ms = max(stamp, held or 0)
-        # After holding stationary for front_hold_escape_s with target lost,
-        # allow a slow in-place pivot toward the more open side if turning is
-        # safely clear with extra padding and the obstacle is not closer than
-        # the 0.45 m hard safety floor.
         target_live = state.tracker.track is not None and state.tracker.track.observed
         rear = config.reactive_rear_m or 2. * config.half_width_m
-        yaw_limit = min(config.search_rate, config.wz_max)
-        pivot_floor = max(.15, stop_line - .15)
-        if (held is not None and not target_live
-                and config.front_hold_escape_s is not None
-                and state.front_hold_for_s >= config.front_hold_escape_s
-                and front_clear is not None and front_clear >= pivot_floor - 1e-4
-                and yaw_limit >= config.floor_wz and points is not None and len(points)
-                and reactive.turning_clear(points, state.reactive.near_front, front=0., rear=rear,
-                                           half_width=config.half_width_m,
-                                           padding=.10 * config.half_width_m + .08)):
-            if state.front_hold_escape_side == 0:
-                state.front_hold_escape_side = _open_escape_side(points, rear, state.last_seen_side)
-            rate = min(yaw_limit, max(config.floor_wz, .45))
-            return Decision(_twist(0., 0., state.front_hold_escape_side * rate),
-                            AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
-                            observed_front_hold=(stamp > held))
+        if held is not None and not target_live:
+            wz = _try_front_hold_escape(config, state, points, rear, stop_line,
+                                        front_clear, state.front_hold_for_s)
+            if wz is not None:
+                return Decision(_twist(0., 0., wz), AVOIDING,
+                                "反应式避障：前障持续受阻，朝开阔侧原地脱困",
+                                observed_front_hold=(stamp > held))
         return Decision(_twist(0., 0., 0.), AVOIDING, "反应式避障：重捕时正前近障，停车")
     if held is not None:
         if clearance is None or clearance <= limit or (held != 0 and stamp <= held):
@@ -1468,7 +1472,6 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             if state.last_clearance <= forward_stop and goal_only_front_block:
                 if distance <= config.arrival_distance_m:
                     avoid.side = 0
-                    avoid.commit_side = 0
                     avoid.target_heading = None
                     avoid.near_front = None
                     if abs(bearing) <= config.arrive_align_tol:
@@ -1481,7 +1484,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     reactive.update_blind_zone(
         obstacles, avoid, rear=rear, half_width=config.half_width_m,
         stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
-        half_fov_rad=config.half_fov_rad, goal_points=goal_points, dt=dt, measured=ego,
+        half_fov_rad=config.half_fov_rad, goal_points=goal_points,
     )
     if avoid.near_front is not None:
         nf_dist = avoid.near_front[0]
@@ -1497,40 +1500,32 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         speed=min(config.vx_max, gain * room), yaw_limit=effective_wz_max,
         braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
-        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
-        forward_stop=forward_stop, target_observed=live, view_tangent=view_tangent,
+        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego,
+        forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=depth_mod.side_coverage(depth_map),
     )
     # Outermost hard safety filter:
     # 1. Once stopped, require room beyond the stop line before walking again.
-    # 2. Never pivot in place if turn_clear is False or clearance < 0.45 m.
+    # 2. Never pivot in place if turn_clear is False or clearance < pivot_safety_floor.
     state.reactive.front_blocked = (state.last_clearance is not None
                                     and state.last_clearance <= forward_stop + restart_margin)
     if state.reactive.front_blocked:
         if vx:
             wz = avoid.standstill_wz or 0.
         vx = 0.
-    pivot_floor = max(.15, forward_stop - .15)
+    pivot_floor = reactive.pivot_safety_floor(forward_stop)
     if not vx and (not avoid.turn_clear
                    or (state.last_clearance is not None and state.last_clearance < pivot_floor - 1e-4)):
         wz = 0.
     if (avoid.front_blocked and not vx and not wz
             and not goal_only_front_block
-            and (not live or (distance is not None and distance > config.arrival_distance_m))
-            and state.last_clearance is not None and state.last_clearance >= pivot_floor - 1e-4
-            and config.front_hold_escape_s is not None):
+            and (not live or (distance is not None and distance > config.arrival_distance_m))):
         avoid.front_blocked_s += dt
-        yaw_limit = min(config.search_rate, config.wz_max)
-        if (avoid.front_blocked_s >= config.front_hold_escape_s
-                and yaw_limit >= config.floor_wz and len(raw_obstacles)
-                and reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
-                                           half_width=config.half_width_m,
-                                           padding=.10 * config.half_width_m + .08)):
-            if state.front_hold_escape_side == 0:
-                state.front_hold_escape_side = _open_escape_side(raw_obstacles, rear, state.last_seen_side)
-            rate = min(yaw_limit, max(config.floor_wz, .45))
-            return Decision(_twist(0., 0., state.front_hold_escape_side * rate),
+        esc_wz = _try_front_hold_escape(config, state, raw_obstacles, rear, forward_stop,
+                                        state.last_clearance, avoid.front_blocked_s)
+        if esc_wz is not None:
+            return Decision(_twist(0., 0., esc_wz),
                             AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
                             distance_m=distance, bearing=bearing,
                             k_fwd_effective=gain, k_yaw_effective=yaw_gain)

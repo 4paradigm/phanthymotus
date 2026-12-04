@@ -27,7 +27,6 @@ def _cmd(obstacles, target_yaw, target_room, state, **overrides):
         standstill_floor=.25,
         yaw_gain=1.2,
         measured=(0., 0., 0.),
-        dt=.1,
         forward_stop=.60,
         target_observed=True,
     )

@@ -18,7 +18,6 @@ class Avoidance:
     near_points: np.ndarray = field(default_factory=lambda: np.empty((0, 4), dtype=float))
     near_still_s: float = 0.
     last_heading: float = 0.
-    commit_side: int = 0
     side: int = 0
     remaining: float = 0.
     target_room: float = 0.
@@ -32,7 +31,6 @@ class Avoidance:
     turn_clear: bool = False
     standstill_wz: float | None = None
     forward_below_floor: bool = False
-    last_wz: float = 0.
     front_blocked_s: float = 0.
     detour_lost_s: float = 0.
 
@@ -57,6 +55,11 @@ def passage_width(half_width):
 
 def return_tolerance(yaw_floor):
     return max(.08, .24 * yaw_floor)
+
+
+def pivot_safety_floor(stop_line):
+    """Minimum frontal clearance required for safe in-place pivoting."""
+    return max(.15, stop_line - .15)
 
 
 def turning_clear(points, near_front, *, front, rear, half_width, padding):
@@ -88,11 +91,16 @@ def advance_detour(state, measured, dt, rear):
     state.near_still_s = 0. if moving else state.near_still_s + max(0., dt)
     if state.target_heading is not None:
         state.target_heading = math.remainder(state.target_heading - turn, math.tau)
-    if state.near_front is not None:
-        f, left = state.near_front
-        f += rear / 2. - vx * dt
-        left -= vy * dt
-        state.near_front = (c * f + s * left - rear / 2., c * left - s * f)
+
+
+def _body_to_optical(f, left, z_h, mount, motion):
+    """Map current body-frame points back to capture-frame optical coordinates."""
+    if motion is not None:
+        dx, dy, turn = motion
+        c, s = math.cos(turn), math.sin(turn)
+        f, left = dx + c * f - s * left, dy + s * f + c * left
+    body = np.column_stack((f, left, z_h)) if np.ndim(f) else np.array([f, left, z_h], dtype=float)
+    return (body - mount[:3, 3]) @ mount[:3, :3], f, left
 
 
 def _prune_visibly_clear_3d(pts, view, rear):
@@ -105,15 +113,8 @@ def _prune_visibly_clear_3d(pts, view, rear):
     h, w = depth.shape
     cw, fx, cx = horizontal
     ch, fy, cy = vertical
-    f = pts[:, 0] + rear / 2.
-    left = -pts[:, 1]
     z_h = np.where(np.isfinite(pts[:, 2]), pts[:, 2], .35)
-    if motion is not None:
-        dx, dy, turn = motion
-        c, s = math.cos(turn), math.sin(turn)
-        f, left = dx + c * f - s * left, dy + s * f + c * left
-    body = np.column_stack((f, left, z_h))
-    opt = (body - mount[:3, 3]) @ mount[:3, :3]
+    opt, _, _ = _body_to_optical(pts[:, 0] + rear / 2., -pts[:, 1], z_h, mount, motion)
     z = opt[:, 2]
     in_front = z > .05
     keep = np.ones(len(pts), dtype=bool)
@@ -141,14 +142,10 @@ def _estimate_height(view, forward, left, rear):
     h, w = depth.shape
     cw, fx, cx = horizontal
     ch, fy, cy = vertical
-    f = forward + rear / 2.
-    if motion is not None:
-        dx, dy, turn = motion
-        c, s = math.cos(turn), math.sin(turn)
-        f, left = dx + c * f - s * left, dy + s * f + c * left
     us = []
+    f_cap, l_cap = forward + rear / 2., left
     for probe_z in (.20, float(mount[2, 3])):
-        opt = (np.array([f, left, probe_z], dtype=float) - mount[:3, 3]) @ mount[:3, :3]
+        opt, f_cap, l_cap = _body_to_optical(forward + rear / 2., left, probe_z, mount, motion)
         if opt[2] > .05:
             us.append(int(round((fx * opt[0] / opt[2] + cx + .5) * w / cw - .5)))
     if not us:
@@ -168,16 +165,15 @@ def _estimate_height(view, forward, left, rear):
     ty = ((row0 + iy) - ((cy + .5) * sy - .5)) / (fy * sy)
     body = np.column_stack((z * tx, z * ty, z)) @ mount[:3, :3].T + mount[:3, 3]
     match = ((body[:, 2] > .18)
-             & (np.abs(body[:, 0] - f) <= .12)
-             & (np.abs(body[:, 1] - left) <= .12))
+             & (np.abs(body[:, 0] - f_cap) <= .12)
+             & (np.abs(body[:, 1] - l_cap) <= .12))
     return float(np.median(body[match, 2])) if match.any() else math.nan
 
 
 def update_blind_zone(obstacles, state, *, rear, half_width, stop_line,
                       depth_view=None, view_tangent=None, half_fov_rad=None,
-                      goal_points=None, dt: float = .1, measured=(0., 0., 0.)):
+                      goal_points=None):
     """Maintain a compact, short-lived ego-frame point set for near blind zones."""
-    del dt, measured
     pts = state.near_points
     if len(pts):
         dist2 = pts[:, 0] ** 2 + pts[:, 1] ** 2
@@ -315,8 +311,8 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     t_idx = int(np.argmin(np.abs(thetas - target_yaw)))
     direct_blocked = reach[t_idx] < min(stop_line + .55, target_room + stop_line)
     commit_bonus = np.zeros_like(thetas)
-    if direct_blocked and state.commit_side != 0:
-        commit_bonus = np.where(thetas * state.commit_side > .05, .28, 0.)
+    if direct_blocked and state.side != 0:
+        commit_bonus = np.where(thetas * state.side > .05, .28, 0.)
 
     # 5. Unified continuous score
     # Cap rewarded reach at what is actually needed to reach the target so
@@ -344,21 +340,18 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     # Update side commitment cleanly
     if direct_blocked:
         if abs(best_heading) > .12:
-            state.commit_side = 1 if best_heading > 0. else -1
+            state.side = 1 if best_heading > 0. else -1
     else:
-        state.commit_side = 0
+        state.side = 0
     state.last_heading = best_heading
-    state.side = state.commit_side
     return best_heading, best_reach, best_lat
 
 
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
-            dt, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
-            view_tangent=None, front_clearance=None, turn_obstacles=None, view_origin=(0., 0.),
-            flank_view=None, side_coverage=(1., 1.)):
+            cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
+            front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.)):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
-    del dt, view_tangent, view_origin, flank_view
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
     width = half_width + margin + cell
@@ -404,7 +397,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     near_right = float(np.min(r_all[beside_body & (r_all >= 0.)], initial=math.inf))
     between_walls = (near_left <= width + .35) and (near_right <= width + .35)
     drivable = best_reach > stop_line + .08
-    bypassing = drivable and (abs(best_heading - desired_yaw) > .18 or state.commit_side != 0)
+    bypassing = drivable and (abs(best_heading - desired_yaw) > .18 or state.side != 0)
     in_passage = (not state.turn_clear or between_walls) and best_reach > stop_line + .20 and abs(best_heading) <= .45
     state.remaining = max(0., min(best_reach, 1.0)) if (bypassing or in_passage) else 0.
     if bypassing or in_passage:
@@ -421,7 +414,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         front_clearance = min(front_clearance, state.near_front[0])
 
     # Post-bypass in-place turn-back toward the remembered target direction
-    pivot_floor = max(.15, stop_line - .15)
+    pivot_floor = pivot_safety_floor(stop_line)
     if not target_observed and state.target_heading is not None and state.remaining <= 0.:
         floor = yaw_floor if standstill_floor is None else standstill_floor
         error = state.target_heading
@@ -475,16 +468,10 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         state.standstill_wz = yaw_at(static_floor, best_heading) if correction * best_heading > 0. else 0.
 
     if correction * best_heading <= 0.:
-        if not forward:
-            state.last_wz = 0.
         return forward, 0.
 
     if forward:
-        wz = yaw_at(yaw_floor, correction)
-        state.last_wz = wz if wz else 0.
-        return forward, wz
-    state.last_wz = 0.
-    # Hard pivot safety floor (0.45 m for camera-origin, stop_line - 0.15 for body-nose origin)
+        return forward, yaw_at(yaw_floor, correction)
     if front_clearance < pivot_floor - 1e-4:
         return 0., 0.
     return 0., (state.standstill_wz or 0.) if state.turn_clear else 0.
