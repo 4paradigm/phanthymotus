@@ -660,8 +660,8 @@ class NaviPlugin:
             or vendor.get("timestamp_source") == "driver_receive"
         )
         with self._obs_lock:
-            self._depth_mount_required = bool(binding.get("depth_map") and (
-                camera_mod.mount_topic(vendor) or vendor.get("body_mount_required") is True))
+            self._depth_mount_required = bool(
+                binding.get("depth_map") and vendor.get("body_mount_required") is True)
             self._motion_samples.clear()
             self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
             self._depth_frame_id = None

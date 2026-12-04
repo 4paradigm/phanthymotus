@@ -363,6 +363,7 @@ def test_fresh_pair_resumes_waiting_timer_before_next_period(monkeypatch, mount_
     card._timer = SimpleNamespace(reset=lambda: resets.append(clock[0]), is_ready=lambda: ready)
     monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
     mount = register_dynamic_camera(card)
+    card._depth_mount_required = True
     assert card._navigate_to(dict(target="person", stop_distance_m=.60))["state"] == "running"
 
     def send(role, data):
@@ -501,4 +502,42 @@ def test_off_axis_close_person_aligns_before_declaring_arrival():
     assert not state.arrived
     assert result.status != policy.ARRIVED
     assert result.values is not None and result.values[0] == 0. and result.values[5] < 0.
+
+
+def test_optional_body_mount_unavailable_falls_back_to_2d_camera_mode(monkeypatch):
+    """When a camera advertises an optional body_mount topic without setting
+    body_mount_required=True, unavailable TF falls back cleanly to 2D camera mode."""
+    from test_navi_card import _FakeNode
+    clock = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    port = "/rig/camera/head/depth"
+    topic = "/rig/camera/head/objects"
+    camera = dict(
+        schema="motus.camera/1", topic=port, id="/rig/camera/rgbd/rectified",
+        width=80, height=60, K=[62., 0., 40., 0., 62., 30., 0., 0., 1.],
+        vendor=dict(
+            registration="registered_rectified",
+            body_mount=dict(
+                schema="motus.camera_mount/1", topic="/rig/camera/rgbd/body_mount",
+                parent_frame="base_link", child_frame="optical", mode="dynamic",
+                transform_direction="body_from_camera", status="unavailable",
+            ),
+        ),
+    )
+    assert card.dispatch("navi", dict(action="start", input_topics=[topic, port],
+                                      camera_info={port: camera}))["state"] == "running"
+    assert card.dispatch("navi", dict(action="navigate_to", target="person"))["state"] == "running"
+    obj = dict(name="person", confidence=.95, position=[0., 0.], bbox_norm=[.42, .15, .58, .85])
+    packet = None
+    for _ in range(5):
+        clock[0] += .1
+        card._set_depth_map(np.full((60, 80), 2.5))
+        card._on_string("objects", SimpleNamespace(data=json.dumps(
+            dict(timestamp=clock[0], objects=[obj]))))
+        packet = card.next_command()
+    assert not card.observation()[1]["body_mount_required"]
+    assert packet is not None and packet["values"][0] > 0.
+
 
