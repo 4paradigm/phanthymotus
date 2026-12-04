@@ -1559,3 +1559,153 @@ def test_high_speed_approach_triggers_detour_earlier_than_slow_floor():
         yaw_floor=0.05, yaw_gain=0.75, measured=(0.25, 0., 0.), dt=0.1, forward_stop=0.60,
     )
     assert slow_state.side == 0 and slow_state.edge is None
+
+
+def test_lagged_ego_registered_depth_after_detour_does_not_detour_around_person():
+    """On a fixed camera with 700 ms ego-registered depth lag (Shanmao),
+    reacquiring the person right after turning back from a detour must back-project
+    the current bbox into the lagged depth frame and exclude the person from obstacles
+    instead of locking a new detour around the user.
+    """
+    from plugins.navi import policy
+
+    config = policy.Config(
+        reactive_experiment=True, stop_distance_m=0.80, stop_tolerance_m=0.05,
+        obstacle_stop_m=0.60, half_width_m=0.20, reactive_rear_m=0.46,
+        reactive_intrinsics=(80, 40., 39.5), max_obs_age_ms=500,
+    )
+    state = policy.State(target="person")
+    # Robot turned 0.35 rad left over the 700 ms depth lag; in the old depth frame,
+    # the person (now dead center at 1.40 m) sat to the left (columns 17..35),
+    # while the center of the old depth frame saw a 4.0 m background wall.
+    lagged_frame = np.full((60, 80), 4.0)
+    lagged_frame[6:54, 17:35] = 1.40
+    obj = {"name": "person", "position": [0., 0.], "bbox_norm": [0.35, 0.10, 0.65, 0.90],
+           "confidence": 0.95, "color": "green"}
+
+    # Confirm the track right after detour exit (no prior _person_boxes at t-700ms).
+    t_s = 100.0
+    for i in range(config.confirm_hits):
+        t_s += 0.1
+        decision = policy.step(
+            detections={"objects": [obj], "timestamp": t_s},
+            depth={"map": lagged_frame, "source_ms": int((t_s - 0.70) * 1000),
+                   "received_ms": int(t_s * 1000), "planar_delta": (0.0, 0.0, 0.35)},
+            odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=0.1,
+        )
+    assert state.tracker.track is not None and state.tracker.track.observed
+    assert state.reactive.edge is None
+    assert state.reactive.side == 0
+    assert decision.values is not None and decision.values[0] > 0.
+
+
+def test_goal_surface_handles_overshot_track_range_and_body_thickness():
+    """When track.range_m overshoots the person's actual depth (e.g. > measured + stop_distance)
+    or body shoulders/legs sit > 5 cm behind torso p25, goal_surface must still mask the person
+    while retaining a distinct foreground obstacle closer than measured - stop_distance.
+    """
+    from plugins.navi import policy
+
+    config = policy.Config(
+        reactive_experiment=True, stop_distance_m=0.80, stop_tolerance_m=0.05,
+        obstacle_stop_m=0.60, half_width_m=0.20, reactive_rear_m=0.46,
+        reactive_intrinsics=(80, 40., 39.5),
+    )
+    state = policy.State(target="person")
+    obj = {"name": "person", "position": [0., 0.], "bbox_norm": [0.35, 0.10, 0.65, 0.90],
+           "confidence": 0.95, "color": "green"}
+    frame = np.full((60, 80), 4.0)
+    # Torso center at 1.45 m, shoulders/back leg at 1.68 m (+23 cm behind torso p25).
+    frame[6:54, 30:50] = 1.45
+    frame[6:54, 28:30] = 1.68
+    frame[6:54, 50:52] = 1.68
+    for i in range(config.confirm_hits + 1):
+        policy.step(detections={"objects": [obj], "timestamp": 10.0 + 0.1 * i},
+                    depth={"map": frame}, odom=None, config=config, state=state, dt=0.1)
+    # Force an overshot track.range_m (2.60 m vs measured 1.45 m) as after a detour.
+    state.tracker.track.mean[:2] = np.array([2.60, 0.0])
+    decision = policy.step(
+        detections={"objects": [obj], "timestamp": 10.5},
+        depth={"map": frame}, odom=None, config=config, state=state, dt=0.1,
+    )
+    assert state.reactive.edge is None
+    assert decision.values is not None and decision.values[0] > 0.
+
+    # A separate foreground obstacle at 0.55 m (< 1.45 - 0.80) must NOT be masked.
+    frame[24:36, 36:44] = 0.55
+    decision = policy.step(
+        detections={"objects": [obj], "timestamp": 10.6},
+        depth={"map": frame}, odom=None, config=config, state=state, dt=0.1,
+    )
+    assert decision.values[0] == 0.0
+
+
+def test_single_frame_coast_after_detour_does_not_lock_detour_around_person():
+    """A 1-frame VOP dropout (COASTING) while approaching the person must still
+    mask the person's compact surface from steering, while keeping a wide wall unmasked.
+    """
+    from plugins.navi import policy
+
+    config = policy.Config(
+        reactive_experiment=True, stop_distance_m=0.80, stop_tolerance_m=0.05,
+        obstacle_stop_m=0.60, half_width_m=0.20, reactive_rear_m=0.46,
+        reactive_intrinsics=(80, 40., 39.5),
+    )
+    state = policy.State(target="person")
+    obj = {"name": "person", "position": [0., 0.], "bbox_norm": [0.38, 0.10, 0.62, 0.90],
+           "confidence": 0.95, "color": "green"}
+    frame = np.full((60, 80), 4.0)
+    frame[6:54, 32:48] = 1.45
+    for i in range(config.confirm_hits + 1):
+        policy.step(detections={"objects": [obj], "timestamp": 20.0 + 0.1 * i},
+                    depth={"map": frame}, odom={"vx": 0., "vy": 0., "wz": 0.},
+                    config=config, state=state, dt=0.1)
+    # Artificially widen track.range_m so the person sits inside nose + reach if unmasked.
+    state.tracker.track.mean[:2] = np.array([2.20, 0.0])
+    # VOP drops for 1 frame -> COASTING (available=True, live=False).
+    decision = policy.step(
+        detections={"objects": [], "timestamp": 20.5},
+        depth={"map": frame}, odom={"vx": 0., "vy": 0., "wz": 0.},
+        config=config, state=state, dt=0.1,
+    )
+    assert state.tracker.track is not None and not state.tracker.track.observed
+    assert state.reactive.edge is None
+    assert decision.values is not None and decision.values[0] > 0.
+
+    # A wide wall spanning the frame at the same depth must NOT be masked while coasting.
+    wall = np.full((60, 80), 1.45)
+    mask = policy._coasted_person_mask(
+        np.column_stack((np.full(80, 1.45), np.linspace(-1.5, 1.5, 80))),
+        state.tracker.track, config, rear=0.46, use_body=False,
+    )
+    assert mask is None
+
+
+def test_close_visible_person_inside_stop_line_does_not_trigger_escape_pivot():
+    """When the visible target person is the only surface inside forward_stop
+    (e.g. legs at 0.55 m while track.range_m is 0.95 m > arrival_distance_m),
+    holding stationary must NOT trigger the front_hold_escape pivot away from the user.
+    """
+    from plugins.navi import policy
+
+    config = policy.Config(
+        reactive_experiment=True, stop_distance_m=0.80, stop_tolerance_m=0.05,
+        obstacle_stop_m=0.60, half_width_m=0.20, reactive_rear_m=0.46,
+        reactive_intrinsics=(80, 40., 39.5), front_hold_escape_s=0.3,
+    )
+    state = policy.State(target="person")
+    obj = {"name": "person", "position": [0., 0.], "bbox_norm": [0.35, 0.10, 0.65, 0.90],
+           "confidence": 0.95, "color": "green"}
+    frame = np.full((60, 80), 4.0)
+    # Torso at 0.95 m (above arrival_distance_m=0.85), lower legs at 0.55 m (inside forward_stop=0.60).
+    frame[6:36, 28:52] = 0.95
+    frame[36:54, 28:52] = 0.55
+    for i in range(config.confirm_hits + 10):
+        decision = policy.step(
+            detections={"objects": [obj], "timestamp": 30.0 + 0.1 * i},
+            depth={"map": frame}, odom={"vx": 0., "vy": 0., "wz": 0.},
+            config=config, state=state, dt=0.1,
+        )
+    assert state.tracker.track is not None and state.tracker.track.observed
+    assert decision.values == [0., 0., 0., 0., 0., 0.]
+    assert "原地脱困" not in decision.reason
