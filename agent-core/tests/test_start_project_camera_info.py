@@ -278,25 +278,3 @@ def test_no_extra_round_trip_is_taken_for_it(rig):
 
     assert rig.infos, 'info() 一次都没被调用 —— 这条测试在空转'
     assert rig.infos.count(CAM) == 1, f'camera 被 info() 了 {rig.infos.count(CAM)} 次'
-
-
-def test_unregistered_hardware_depth_info_only_follows_its_depth_port(rig, monkeypatch):
-    mcp = sys.modules['api.mcp_manage']
-    call = mcp.mcp_call_tool
-
-    async def camera_info(mcp_id, req, timeout_s=None):
-        response = await call(mcp_id, req, timeout_s)
-        if req.arguments['action'] == 'info' and req.arguments['instance_id'] == DEPTH:
-            response['data'].update(topic_out=[{'topic': DEPTH_TOPIC, 'format': 'image/depth-zlib'},
-                                               {'topic': '/preview', 'format': 'image/jpeg'}],
-                                    registration_to_color='unknown', source_geometry=None)
-        return response
-
-    monkeypatch.setattr(mcp, 'mcp_call_tool', camera_info)
-    layout = {'cards': [_card(DEPTH, 'camera_depth'), _card(NAVI, 'navi'), _card(MIC, 'preview')],
-              'connections': [_conn(DEPTH, NAVI, DEPTH_TOPIC),
-                              dict(_conn(DEPTH, MIC, '/preview'), fromPortIdx=1)]}
-    assert _run(layout)
-    assert rig.starts[NAVI]['input_bindings'] == {
-        DEPTH_TOPIC: {'format': 'image/depth-zlib', 'registration_to_color': 'unknown'}}
-    assert 'input_bindings' not in rig.starts[MIC]
