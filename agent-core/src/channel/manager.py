@@ -250,7 +250,7 @@ class ChannelManager:
 
     def _record_trusted_bot_message(self, payload: dict):
         message_id = payload.get('message_id', '')
-        if not message_id or not payload.get('trusted_bot_id'):
+        if not message_id or not (payload.get('trusted_bot_id') or payload.get('lan_peer_id')):
             return
         self._trusted_bot_messages[message_id] = dict(payload)
         while len(self._trusted_bot_messages) > _TRUSTED_MESSAGE_LIMIT:
@@ -725,6 +725,12 @@ class ChannelManager:
         trusted_bot_id = self._trusted_bot_id(msg) if is_bot else ''
         if private_chat:
             user = {'role': 'viewer'}
+        elif is_bot and msg.platform == 'lan':
+            from peer import store
+            peer = await asyncio.to_thread(store.get, msg.user_id)
+            if not peer or peer['role'] not in ('viewer', 'operator'):
+                return
+            user = {'role': peer['role']}
         elif is_bot:
             # Bot 不写入人员 ACL；只有精确匹配配置的可信 Bot 继承普通输入权限。
             user = {'role': 'operator' if trusted_bot_id else 'viewer'}
@@ -787,7 +793,9 @@ class ChannelManager:
             payload['files'] = files
         if private_chat:
             payload['chat_only'] = True
-        if trusted_bot_id:
+        if is_bot and msg.platform == 'lan' and not private_chat:
+            payload['lan_peer_id'] = msg.user_id
+        if trusted_bot_id or payload.get('lan_peer_id'):
             self._record_trusted_bot_message(payload)
         body = json.dumps(payload, ensure_ascii=False)
         if private_chat:
