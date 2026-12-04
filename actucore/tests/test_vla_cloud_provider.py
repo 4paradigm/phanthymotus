@@ -1,9 +1,4 @@
-"""The one provider for everything that runs somewhere else.
-
-No network: `urlopen` is stubbed, so what is tested is the contract — what goes
-on the wire, what is refused, and what happens when the endpoint is slow or
-wrong. That is the whole of this provider's job; the model's problems are the
-server's.
+"""Cloud wire contract with fixtures and private loopback transport tests.
 
 The cases worth pinning:
 
@@ -21,10 +16,16 @@ Run: cd actucore && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/tes
 
 from __future__ import annotations
 
-import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import pathlib
+import shutil
+import socket
+import ssl
+import subprocess
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -32,6 +33,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from plugins.vla.providers import vla_cloud as cloud  # noqa: E402
 from plugins.vla.providers.vla_cloud import SCHEMA, VLACloudProvider  # noqa: E402
 
 
@@ -56,18 +58,12 @@ class FakeHTTP:
         self._responses = dict(responses or {})
         self._error = error
 
-    def __call__(self, request, timeout=None):
-        self.requests.append((request, timeout))
+    def __call__(self, request, flight):
+        self.requests.append((request, flight))
         if self._error is not None:
             raise self._error
-        path = request.full_url.split("://", 1)[-1].split("/", 1)[-1]
-        body = self._responses.get("/" + path, {})
-        if callable(body):
-            body = body(request)
-        stream = io.BytesIO(json.dumps(body).encode())
-        stream.__enter__ = lambda: stream
-        stream.__exit__ = lambda *a: False
-        return stream
+        body = self._responses.get(request.selector, {})
+        return body(request) if callable(body) else body
 
     def payload(self, index=-1):
         request = self.requests[index][0]
@@ -76,10 +72,8 @@ class FakeHTTP:
 
 @pytest.fixture
 def http(monkeypatch):
-    import plugins.vla.providers.vla_cloud as mod
-
     fake = FakeHTTP()
-    monkeypatch.setattr(mod.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(VLACloudProvider, "_exchange", fake)
     return fake
 
 
@@ -222,10 +216,8 @@ def test_an_empty_chunk_is_an_error_not_a_pause(http):
 
 def test_a_timeout_raises_rather_than_retries(monkeypatch):
     """The receiver's watchdog holding the arm beats a staler chunk arriving."""
-    import plugins.vla.providers.vla_cloud as mod
-
     fake = FakeHTTP(error=TimeoutError("timed out"))
-    monkeypatch.setattr(mod.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(VLACloudProvider, "_exchange", fake)
 
     with pytest.raises(RuntimeError):
         make_provider().infer(_observation())
@@ -233,18 +225,20 @@ def test_a_timeout_raises_rather_than_retries(monkeypatch):
     assert len(fake.requests) == 1          # one attempt, no retry
 
 
-def test_health_is_a_boolean_not_an_exception(monkeypatch):
-    import plugins.vla.providers.vla_cloud as mod
-
-    monkeypatch.setattr(mod.urllib.request, "urlopen",
-                        FakeHTTP(error=OSError("unreachable")))
+def test_initial_health_is_false_without_any_io(http):
     assert make_provider().health() is False
+    assert not http.requests
 
 
-def test_the_request_deadline_is_the_configured_one(http):
+@pytest.mark.parametrize(("negotiated", "expected"), [(None, 0.150), (80, 0.080), (1500, 1.500)])
+def test_inference_deadline_uses_negotiated_budget_without_the_default_cap(http, monkeypatch, negotiated, expected):
+    monkeypatch.setattr(cloud, "time", types.SimpleNamespace(monotonic=lambda: 42.0))
     http._responses["/infer"] = lambda req: {"actions": [[0.0] * 14]}
-    make_provider(timeout_ms=150).infer(_observation())
-    assert http.requests[0][1] == pytest.approx(0.150)
+    provider = make_provider(timeout_ms=150)
+    if negotiated is not None:
+        provider.configure_infer_timeout(negotiated)
+    provider.infer(_observation())
+    assert http.requests[0][1].deadline == pytest.approx(42.0 + expected)
 
 
 def test_the_default_deadline_is_500ms():
@@ -289,3 +283,365 @@ def test_a_locally_staged_checkpoint_name_is_never_sent(http):
     provider.infer(_observation())
 
     assert "model" not in http.payload()
+
+
+def _until(condition, seconds=1.0):
+    stop = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < stop, "condition did not become true"
+        time.sleep(0.002)
+
+
+@pytest.fixture
+def loopback():
+    servers = []
+
+    def start(respond, tls=None):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def handle_route(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                respond(self)
+
+            do_GET = do_POST = handle_route
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls is not None:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        servers.append((server, thread))
+        return f"{'https' if tls else 'http'}://127.0.0.1:{server.server_port}"
+
+    yield start
+    for server, thread in servers:
+        server.shutdown()
+        thread.join(1)
+        server.server_close()
+
+
+def _reply(handler, payload, status=200):
+    body = json.dumps(payload).encode()
+    handler.send_response(status)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def test_health_probe_refreshes_cache_without_waiting_for_provider_lock(http, monkeypatch):
+    import queue
+
+    next_reply = queue.Queue()
+    calls = queue.Queue()
+    fake_now = [123.0]
+    monkeypatch.setattr(cloud, "time", types.SimpleNamespace(monotonic=lambda: fake_now[0]))
+    monkeypatch.setattr(cloud, "_PROBE_INTERVAL", 0.03)
+
+    def response(req):
+        calls.put(req)
+        reply = next_reply.get(timeout=1)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    http._responses["/healthz"] = response
+    provider = make_provider(timeout_ms=1000)
+    assert not provider.health() and calls.empty()
+    provider.start_health_probe()
+    provider.start_health_probe()
+    try:
+        first = calls.get(timeout=1)
+        assert not provider.health() and calls.empty()
+        assert first.headers["Authorization"] == "Bearer k"
+        next_reply.put({"status": "ok", "ready": True})
+        _until(provider.health)
+        assert provider._healthy_until == 123.0 + cloud._PROBE_TTL
+        assert calls.get(timeout=1).selector == "/healthz"
+        # A busy network request and the lifecycle lock cannot delay a status read.
+        verdict = queue.Queue()
+        with provider._lock:
+            read = threading.Thread(target=lambda: verdict.put(provider.health()), daemon=True)
+            read.start()
+            assert verdict.get(timeout=0.05) is True
+        next_reply.put(OSError("unreachable"))
+        _until(lambda: not provider.health())  # a fresh failure clears even an unexpired success
+        assert calls.get(timeout=1).selector == "/healthz"
+        assert not provider.health()
+        next_reply.put({"status": "ok", "ready": True})
+        _until(provider.health)
+        fake_now[0] += cloud._PROBE_TTL
+        assert not provider.health()
+        assert http.requests[0][1].deadline == pytest.approx(123.5)  # fixed probe cap
+    finally:
+        provider.close()
+        next_reply.put({})
+        provider._probe.join(1)
+
+
+@pytest.mark.parametrize(("drip", "budget_ms"), [("headers", 90), ("body", 90), ("body", 650)])
+def test_slow_drip_times_out_at_total_budget_and_releases_connection(loopback, drip, budget_ms):
+    started, disconnected = threading.Event(), threading.Event()
+    requests = []
+    part = b"X-Progress: 1\r\n" if drip == "headers" else b" " * 64
+
+    def respond(handler):
+        requests.append((handler.path, handler.headers.get("Authorization")))
+        if drip == "headers":
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\n")
+        else:
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(100 * len(part)))
+            handler.end_headers()
+        started.set()
+        try:
+            for _ in range(100):
+                handler.wfile.write(part)
+                time.sleep(0.015)  # each write is quicker than the total deadline
+        except OSError:
+            disconnected.set()
+
+    provider = make_provider(endpoint=loopback(respond) + "/prefix", timeout_ms=500)
+    provider.configure_infer_timeout(budget_ms)
+    try:
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match="deadline exceeded"):
+            provider.infer(_observation())
+        elapsed = time.monotonic() - start
+        assert started.is_set() and budget_ms - 20 <= elapsed * 1_000 < budget_ms + 260
+        assert disconnected.wait(0.50)
+        _until(lambda: not provider._active)
+        assert requests == [("/prefix/infer", "Bearer k")]
+        print(f"{drip} total={budget_ms}ms measured={elapsed * 1_000:.2f}ms")
+    finally:
+        provider.close()
+
+
+def test_sync_budget_can_accept_a_response_slower_than_continuous_default(loopback):
+    calls = []
+
+    def respond(handler):
+        calls.append(handler.path)
+        try:
+            if handler.path == "/infer":
+                time.sleep(0.60)
+                _reply(handler, {"actions": [[0.25]]})
+            elif handler.path == "/capabilities":
+                _reply(handler, CAPABILITIES)
+            else:
+                _reply(handler, {"status": "ok", "ready": True})
+        except OSError:
+            pass
+
+    endpoint = loopback(respond)
+    continuous = VLACloudProvider({}, {"endpoint": endpoint})
+    synchronous = VLACloudProvider({}, {"endpoint": endpoint})
+    try:
+        with pytest.raises(RuntimeError, match="deadline exceeded"):
+            continuous.infer(_observation())
+        assert synchronous.capabilities() == CAPABILITIES
+        synchronous.configure_infer_timeout(900)
+        start = time.monotonic()
+        assert synchronous.infer(_observation()) == [[0.25]]
+        elapsed = time.monotonic() - start
+        assert 0.58 <= elapsed < 0.90
+        assert calls == ["/infer", "/capabilities", "/infer"]
+        print(f"negotiated=900ms response={elapsed * 1_000:.2f}ms; same server timed out with default 500ms")
+    finally:
+        continuous.close()
+        synchronous.close()
+
+
+def test_close_wakes_waiters_before_pending_http_and_discards_late_results(loopback):
+    got_health, got_infer, release = (threading.Event() for _ in range(3))
+
+    def respond(handler):
+        if handler.path == "/healthz":
+            got_health.set()
+        else:
+            got_infer.set()
+        if release.wait(2):
+            try:
+                _reply(handler, {"status": "ok", "ready": True, "actions": [[0.0]]})
+            except OSError:
+                pass
+
+    provider = make_provider(endpoint=loopback(respond), timeout_ms=1000)
+    seen = []
+
+    def infer():
+        try:
+            seen.append(provider.infer(_observation()))
+        except RuntimeError as error:
+            seen.append(str(error))
+
+    thread = threading.Thread(target=infer, daemon=True)
+    provider.start_health_probe()
+    thread.start()
+    try:
+        assert got_health.wait(0.4) and got_infer.wait(0.4) and not provider.health()
+        start = time.monotonic()
+        provider.close()
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.05
+        thread.join(0.2)
+        assert seen == ["vla_cloud provider closed"]
+        provider._probe.join(0.2)
+        assert not provider._probe.is_alive()
+        print(f"close with both transports pending: {elapsed * 1_000:.3f}ms")
+    finally:
+        release.set()
+        provider.close()
+        thread.join(1)
+    _until(lambda: not provider._active)
+    assert not provider.health()
+    with pytest.raises(RuntimeError, match="closed"):
+        provider.infer(_observation())
+
+
+def test_uncancellable_dns_is_bounded_and_expired_lookup_never_sends(loopback, monkeypatch):
+    sent, entered = [], []
+    release = threading.Event()
+
+    def respond(handler):
+        sent.append(handler.path)
+        _reply(handler, {"status": "ok", "actions": [[0.0]]})
+
+    endpoint = loopback(respond)
+    getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, port, **kwargs):
+        if host == "blocked.invalid":
+            entered.append(host)
+            assert release.wait(2)
+            host = "127.0.0.1"
+        assert host == "127.0.0.1"
+        return getaddrinfo(host, port, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setitem(cloud._SLOTS, "rpc", threading.BoundedSemaphore(1))
+    provider = make_provider(endpoint=endpoint.replace("127.0.0.1", "blocked.invalid"), timeout_ms=75)
+    another = make_provider(endpoint=endpoint, timeout_ms=1000)
+    try:
+        start = time.monotonic()
+        with pytest.raises(RuntimeError, match="deadline exceeded"):
+            provider.infer(_observation())
+        elapsed = time.monotonic() - start
+        assert 0.060 <= elapsed < 0.30
+        for _ in range(8):
+            with pytest.raises(RuntimeError, match="transport busy"):
+                provider.infer(_observation())
+        provider.close()
+        with pytest.raises(RuntimeError, match="transport busy"):
+            another.infer(_observation())
+        another.start_health_probe()
+        _until(another.health)  # global RPC saturation cannot starve an actual healthz probe
+        assert entered == ["blocked.invalid"] and sent == ["/healthz"]
+        release.set()
+        _until(lambda: not provider._active)
+        assert sent == ["/healthz"]  # no late socket opened by the expired lookup
+        assert another.infer(_observation()) == [[0.0]]
+        print(f"blocked DNS budget=75ms measured={elapsed * 1_000:.2f}ms, actual DNS calls=1")
+    finally:
+        release.set()
+        provider.close()
+        another.close()
+        _until(lambda: not provider._active and not another._active)
+
+
+@pytest.mark.parametrize(("kind", "error"), [
+    ("redirect", "HTTP 302"), ("large", "response too large"), ("chunked", "response too large"),
+    ("truncated", "incomplete response"),
+])
+def test_response_limits_and_no_redirect_with_bearer(loopback, kind, error):
+    seen = []
+
+    def respond(handler):
+        seen.append((handler.path, handler.headers.get("Authorization")))
+        if kind == "redirect":
+            handler.send_response(302)
+            handler.send_header("Location", target + "/elsewhere")
+            handler.send_header("Content-Length", "0")
+        elif kind == "chunked":
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+        else:
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(cloud._MAX_REPLY + 1 if kind == "large" else 500))
+        handler.end_headers()
+        if kind == "truncated":
+            handler.wfile.write(b'{"actions":[[12]]}')
+            handler.close_connection = True
+        elif kind == "chunked":
+            body = b" " * (cloud._MAX_REPLY + 1)
+            handler.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+
+    target = loopback(respond)
+    provider = make_provider(endpoint=target, api_key="fixture-not-a-secret", timeout_ms=1000)
+    try:
+        with pytest.raises(RuntimeError, match=error) as failure:
+            provider.infer(_observation())
+        assert seen == [("/infer", "Bearer fixture-not-a-secret")]
+        assert "fixture-not-a-secret" not in str(failure.value)
+        assert target not in str(failure.value)
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("step", [[float("nan")], [float("inf")], [True], ["0"], [], "1"])
+def test_invalid_action_numbers_are_not_returned(http, step):
+    http._responses["/infer"] = {"actions": [step]}
+    with pytest.raises(RuntimeError, match="invalid actions"):
+        make_provider().infer(_observation())
+
+
+def test_https_verifies_endpoint_identity_before_sending_bearer(loopback, tmp_path, monkeypatch):
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("OpenSSL CLI needed to generate a temporary loopback certificate")
+    config, cert, key = (tmp_path / name for name in ("req.cnf", "cert.pem", "key.pem"))
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+                      "[dn]\nCN=loopback fixture\n[ext]\nsubjectAltName=IP:127.0.0.1\n"
+                      "basicConstraints=critical,CA:TRUE\n")
+    subprocess.run([openssl, "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-config", str(config), "-out", str(cert), "-keyout", str(key)],
+                   capture_output=True, check=True, timeout=10)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    seen = []
+
+    def respond(handler):
+        seen.append((handler.path, handler.headers.get("Authorization")))
+        _reply(handler, {"actions": [[0.5]]})
+
+    endpoint = loopback(respond, tls=tls)
+    untrusted = make_provider(endpoint=endpoint, timeout_ms=1200)
+    try:
+        with pytest.raises(RuntimeError, match="transport failed"):
+            untrusted.infer(_observation())
+        assert not seen
+    finally:
+        untrusted.close()
+
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    local_dns = socket.getaddrinfo
+
+    def resolve(host, port, **kwargs):
+        assert host in ("localhost", "127.0.0.1")
+        return local_dns("127.0.0.1", port, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    mismatched = make_provider(endpoint=endpoint.replace("127.0.0.1", "localhost"), timeout_ms=1200)
+    trusted = make_provider(endpoint=endpoint, timeout_ms=1200)
+    try:
+        with pytest.raises(RuntimeError, match="transport failed"):
+            mismatched.infer(_observation())
+        assert not seen
+        assert trusted.infer(_observation()) == [[0.5]]
+        assert seen == [("/infer", "Bearer k")]
+    finally:
+        mismatched.close()
+        trusted.close()

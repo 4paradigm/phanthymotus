@@ -145,7 +145,7 @@ def driver(monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
     return types.SimpleNamespace(starts=starts, events=events, infos=infos,
-                                 offline=offline)
+                                 offline=offline, descriptors=descriptors)
 
 
 def _run(layout) -> bool:
@@ -242,6 +242,39 @@ def test_two_agreeing_action_spaces_are_fine(driver):
     _run(layout)
 
     assert _errors(driver.events) == []
+
+
+@pytest.mark.parametrize('wiring', ['no-control', 'single', 'compatible', 'unknown', 'offline', 'missing', 'duplicate'])
+def test_sync_extension_only_reaches_a_single_control_link(driver, wiring):
+    extension = dict(schema='motus.sync_chunk/1', ready_topic='/arm/sample', receipt_topic='/arm/receipt',
+                     max_exec_steps=3, max_infer_wait_ms=1500, max_state_drift=[0.01] * 7, chunk_deadline_ms=500)
+    driver.descriptors[ARM] = {**ARM_DESCRIPTOR, 'sync_chunk': extension}
+    cards = [_card(VLA, 'vla'), _card(ARM, 'servo')]
+    connections = [_conn(VLA, ARM, fmt='data/json' if wiring == 'no-control' else 'control/joint')]
+    if wiring in ('compatible', 'unknown', 'offline'):
+        cards.append(_card(ARM2, 'servo'))
+        connections.append(_conn(VLA, ARM2))
+        if wiring == 'compatible':
+            driver.descriptors[ARM2] = driver.descriptors[ARM]
+        else:
+            del driver.descriptors[ARM2]
+            if wiring == 'offline':
+                driver.offline.add(ARM2)
+    elif wiring == 'missing':
+        connections.append(_conn(VLA, 'deleted-card'))
+    elif wiring == 'duplicate':
+        connections.append(_conn(VLA, ARM))
+
+    assert _run({'cards': cards, 'connections': connections}) is True
+    assert _errors(driver.events) == []
+    assert 'execution_mode' not in driver.starts[VLA]  # A descriptor does not opt a card into sync.
+    if wiring == 'no-control':
+        assert 'control_interface' not in driver.starts[VLA]
+    else:
+        # Non-unique completion cannot enable sync, but compatible continuous streaming keeps its descriptor.
+        sent = driver.starts[VLA]['control_interface']
+        assert sent == (driver.descriptors[ARM] if wiring == 'single' else ARM_DESCRIPTOR)
+    assert driver.descriptors[ARM]['sync_chunk'] == extension
 
 
 # ── several publishers on one control topic ──────────────────────────────────

@@ -25,14 +25,63 @@ Spec: phanthymotus/docs/vla-integration.md §"云端边界".
 from __future__ import annotations
 
 import base64
+import http.client
 import json
-import logging
-import urllib.error
+import math
+import socket
+import ssl
+import threading
+import time
+from urllib.parse import urlsplit
 import urllib.request
-
-log = logging.getLogger(__name__)
+from uuid import uuid4
 
 SCHEMA = "motus.vla/1"
+_PROBE_INTERVAL = 1.0
+_PROBE_TTL = 2.0
+_MAX_REPLY = 1 << 20
+# DNS can outlive a stopped card. Keep it bounded across restarts and reserve
+# an independent lane so a stalled inference cannot consume the probe slot.
+_SLOTS = {lane: threading.BoundedSemaphore(8) for lane in ("rpc", "health")}
+
+
+class _RequestError(RuntimeError):
+    """Fixed transport diagnostics, without URLs, credentials or payloads."""
+
+
+class _Flight:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.sock = None
+        self.cancelled = False
+        self.result = self.error = None
+
+    def remaining(self):
+        if self.cancelled:
+            raise _RequestError("vla_cloud request cancelled")
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return left
+
+    def attach(self, sock):
+        with self.lock:
+            self.remaining()
+            self.sock = sock
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            sock = self.sock
+        if sock is not None:
+            try:
+                # close() alone does not wake HTTPResponse's buffered reader.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.done.set()
 
 
 class VLACloudProvider:
@@ -43,15 +92,11 @@ class VLACloudProvider:
         api_key    bearer token; issued and checked by the server
         cloud_model_name  which model to ask for, when the endpoint serves
                    several. Free text: these names live on the server.
-        timeout_ms per-request deadline, default 500 ms.
+        timeout_ms absolute HTTP exchange budget, default 500 ms.
 
-                   This is the point of giving up, not the expected latency. A
-                   reply that arrives late is not a safety problem — the driver
-                   drops anything whose observation is older than the
-                   descriptor's `max_obs_age_ms`, and its watchdog has already
-                   held the arm. What a long timeout costs is how quickly a
-                   dead endpoint is noticed, so there is little value in setting
-                   it far above that age limit.
+    Direct HTTP(S) only; HTTPS verifies the endpoint hostname. No environment
+    proxy or redirect forwards the bearer. The card calls start_health_probe()
+    once; reading health() only returns a cached verdict.
     """
 
     def __init__(self, descriptor: dict, config: dict | None = None):
@@ -63,15 +108,34 @@ class VLACloudProvider:
                 "vla_cloud needs an `endpoint`. The robot does not host the "
                 "model; point this at a motus.vla/1 server (phanthymotus-cloud)."
             )
+        try:
+            parsed = urlsplit(self._endpoint)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or parsed.username is not None or "?" in self._endpoint or "#" in self._endpoint
+                    or not self._endpoint.isprintable() or parsed.port == 0):
+                raise ValueError
+            self._host = parsed.hostname
+            self._tls = parsed.scheme == "https"
+            self._port = parsed.port or (443 if self._tls else 80)
+        except ValueError:
+            raise ValueError("vla_cloud requires a direct HTTP(S) endpoint without credentials or query") from None
         self._key = str(config.get("api_key") or "")
         # `cloud_model_name`, not `model_name`: that one holds a locally
         # staged checkpoint, and sending its name to a server would be a
         # plausible-looking request for something the server has never heard of.
         self._model = str(config.get("cloud_model_name") or "")
         self._timeout = float(config.get("timeout_ms", 500)) / 1000.0
-        self._session = None
+        if not math.isfinite(self._timeout) or not 0 < self._timeout < threading.TIMEOUT_MAX:
+            raise ValueError("vla_cloud timeout_ms must be positive and finite")
+        self._infer_timeout = self._timeout
+        self._session = uuid4().hex
         self._seq = 0
         self._capabilities = None
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._active = {}
+        self._probe = None
+        self._healthy_until = 0.0
 
     # ── provider protocol ────────────────────────────────────────────────────
 
@@ -82,25 +146,39 @@ class VLACloudProvider:
         under a running session — the server pins a session to a checkpoint
         version precisely so it does not.
         """
-        if self._capabilities is None:
-            self._capabilities = self._get("/capabilities")
-            schema = self._capabilities.get("schema")
+        cached = self._capabilities
+        if cached is None:
+            cached = self._get("/capabilities")
+            schema = cached.get("schema")
             if schema != SCHEMA:
                 raise RuntimeError(
                     f"endpoint speaks {schema!r}, this card speaks {SCHEMA!r}. "
                     f"A mismatched action width read as a version difference is "
-                    f"how a robot moves to the wrong place."
+                    "how a robot moves to the wrong place."
                 )
-        return dict(self._capabilities)
+            with self._lock:
+                if self._closed.is_set():
+                    raise _RequestError("vla_cloud provider closed")
+                self._capabilities = cached
+        return dict(cached)
+
+    def configure_infer_timeout(self, max_infer_wait_ms: int) -> None:
+        if type(max_infer_wait_ms) is not int or not 0 < max_infer_wait_ms < threading.TIMEOUT_MAX * 1000:
+            raise ValueError("max_infer_wait_ms must be a positive supported integer")
+        self._infer_timeout = max_infer_wait_ms / 1000
 
     def infer(self, observation=None, inference_delay: int = 0) -> list:
         if observation is None:
             raise ValueError("vla_cloud needs an observation")
-        self._seq += 1
+        with self._lock:
+            if self._closed.is_set():
+                raise _RequestError("vla_cloud provider closed")
+            self._seq += 1
+            seq = self._seq
         payload = {
             "schema": SCHEMA,
-            "session_id": self._session_id(),
-            "seq": self._seq,
+            "session_id": self._session,
+            "seq": seq,
             # The observation's own timestamp, not now(): the server uses it for
             # RTC, and passing the send time instead silently disables that.
             "t_capture_ms": int(getattr(observation, "t_capture_ms", 0) or 0),
@@ -130,36 +208,61 @@ class VLACloudProvider:
         # Out-of-order replies are dropped rather than applied: a chunk computed
         # from an older observation is worse than no chunk, because the receiver
         # cannot tell it is stale once it is in flight.
-        if reply.get("seq") not in (None, self._seq):
-            raise RuntimeError(f"reply out of order: {reply.get('seq')} != {self._seq}")
+        reply_seq = reply.get("seq")
+        if reply_seq is not None and (type(reply_seq) is not int or reply_seq != seq):
+            raise RuntimeError("vla_cloud reply out of order")
         actions = reply.get("actions")
         if not isinstance(actions, list) or not actions:
             raise RuntimeError("endpoint returned no actions")
-        return [[float(v) for v in step] for step in actions]
+        try:
+            if any(not isinstance(step, list) or not step or
+                   any(type(v) not in (int, float) or not math.isfinite(v) for v in step) for step in actions):
+                raise ValueError
+            chunk = [[float(v) for v in step] for step in actions]
+        except (ValueError, OverflowError):
+            raise RuntimeError("endpoint returned invalid actions") from None
+        if self._closed.is_set():
+            raise _RequestError("vla_cloud provider closed")
+        return chunk
 
     def health(self) -> bool:
-        try:
-            self._get("/healthz")
-            return True
-        except Exception:      # noqa: BLE001 — the answer is the boolean
-            return False
+        return self._healthy_until > time.monotonic() and not self._closed.is_set()
+
+    def start_health_probe(self) -> None:
+        with self._lock:
+            if self._closed.is_set() or self._probe is not None:
+                return
+            probe = self._probe = threading.Thread(target=self._probe_health, name="vla-health", daemon=True)
+        probe.start()
+
+    def _probe_health(self):
+        while not self._closed.is_set():
+            expiry = 0.0
+            try:
+                status = self._get("/healthz")
+                if status.get("status", "ok") == "ok" and status.get("ready", True) is True:
+                    expiry = time.monotonic() + _PROBE_TTL
+            except _RequestError:
+                pass
+            with self._lock:
+                if self._closed.is_set():
+                    return
+                self._healthy_until = expiry
+            self._closed.wait(_PROBE_INTERVAL)
 
     def close(self) -> None:
-        self._session = None
-        self._capabilities = None
+        with self._lock:
+            self._closed.set()
+            self._healthy_until = 0.0
+            self._capabilities = None
+            active = tuple(self._active.values())
+        for flight in active:
+            flight.cancel()
 
     # ── transport ────────────────────────────────────────────────────────────
 
-    def _session_id(self) -> str:
-        if self._session is None:
-            # Derived from the endpoint and the start, not random: this file is
-            # imported into a process where Math.random-style entropy is fine,
-            # but a stable id makes a server-side log searchable.
-            self._session = f"{self._endpoint}#{id(self)}"
-        return self._session
-
     def _headers(self) -> dict:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "Connection": "close"}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
         return headers
@@ -170,24 +273,117 @@ class VLACloudProvider:
         return self._send(request)
 
     def _post(self, path: str, payload: dict) -> dict:
-        body = json.dumps(payload).encode()
+        deadline = time.monotonic() + self._infer_timeout
+        body = json.dumps(payload, allow_nan=False).encode()
         request = urllib.request.Request(self._endpoint + path, data=body,
-                                         headers=self._headers(), method="POST")
+                                          headers=self._headers(), method="POST")
+        request.vla_deadline = deadline
         return self._send(request)
 
     def _send(self, request) -> dict:
+        lane = "health" if request.selector.endswith("/healthz") else "rpc"
+        budget = min(self._timeout, 0.5) if lane == "health" else self._timeout
+        flight = _Flight(getattr(request, "vla_deadline", time.monotonic() + budget))
+        slots = _SLOTS[lane]
+        with self._lock:
+            if self._closed.is_set():
+                raise _RequestError("vla_cloud provider closed")
+            if lane in self._active or not slots.acquire(blocking=False):
+                raise _RequestError("vla_cloud transport busy")
+            self._active[lane] = flight
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                return json.loads(response.read().decode())
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(
-                f"{request.get_method()} {request.full_url} → {error.code}"
-            ) from error
-        except Exception as error:      # noqa: BLE001
-            # Timeouts land here and are expected under load. Publishing nothing
-            # lets the receiver's watchdog hold the arm, which is the right
-            # state; retrying would only deliver a staler chunk.
-            raise RuntimeError(f"{request.full_url}: {error}") from error
+            threading.Thread(target=self._transport, args=(request, lane, flight),
+                             name=f"vla-http-{lane}", daemon=True).start()
+        except Exception:
+            with self._lock:
+                del self._active[lane]
+                slots.release()
+            raise _RequestError("vla_cloud could not start transport") from None
+
+        # Include DNS, TCP/TLS, upload, headers, body and JSON in one deadline.
+        # Keep the slot occupied until its worker exits, even if the caller timed out.
+        flight.done.wait(max(0, flight.deadline - time.monotonic()))
+        if time.monotonic() >= flight.deadline:
+            flight.cancel()
+            raise _RequestError("vla_cloud request deadline exceeded")
+        if self._closed.is_set():
+            raise _RequestError("vla_cloud provider closed")
+        if flight.error is not None:
+            raise _RequestError(flight.error)
+        return flight.result
+
+    def _transport(self, request, lane, flight):
+        try:
+            flight.remaining()
+            result = self._exchange(request, flight)
+            flight.remaining()
+            flight.result = result
+        except TimeoutError:
+            flight.error = "vla_cloud request deadline exceeded"
+        except _RequestError as error:
+            flight.error = str(error)
+        except Exception:
+            flight.error = "vla_cloud transport failed"
+        finally:
+            with self._lock:
+                del self._active[lane]
+                _SLOTS[lane].release()
+            flight.done.set()
+
+    def _connect(self, flight):
+        flight.remaining()
+        addresses = socket.getaddrinfo(self._host, self._port, type=socket.SOCK_STREAM)
+        for family, kind, proto, _, address in addresses:
+            flight.remaining()  # A DNS result received after expiry cannot send an HTTP request.
+            sock = socket.socket(family, kind, proto)
+            connected = False
+            try:
+                flight.attach(sock)
+                sock.settimeout(flight.remaining())
+                sock.connect(address)
+                if self._tls:
+                    sock = ssl.create_default_context().wrap_socket(
+                        sock, server_hostname=self._host, do_handshake_on_connect=False)
+                    flight.attach(sock)
+                    sock.settimeout(flight.remaining())
+                    sock.do_handshake()
+                connected = True
+                return sock
+            except ssl.SSLError:
+                raise  # Never strip TLS to recover from an identity check failure.
+            except OSError:
+                flight.remaining()
+            finally:
+                if not connected:
+                    sock.close()
+        raise OSError("no configured endpoint address connected")
+
+    def _exchange(self, request, flight):
+        connection = http.client.HTTPConnection(self._host, self._port)
+        connection.auto_open = 0
+        try:
+            sock = connection.sock = self._connect(flight)
+            sock.settimeout(flight.remaining())
+            connection.request(request.get_method(), request.selector, request.data, dict(request.header_items()))
+            sock.settimeout(flight.remaining())
+            with connection.getresponse() as response:
+                if not 200 <= response.status < 300:
+                    raise _RequestError(f"vla_cloud HTTP {response.status}")
+                size = response.length
+                if size is not None and size > _MAX_REPLY:
+                    raise _RequestError("vla_cloud response too large")
+                body = response.read(_MAX_REPLY + 1)
+                if len(body) > _MAX_REPLY:
+                    raise _RequestError("vla_cloud response too large")
+                if size is not None and len(body) != size:
+                    raise _RequestError("vla_cloud incomplete response")
+            flight.remaining()
+            result = json.loads(body)
+            if not isinstance(result, dict):
+                raise _RequestError("vla_cloud expected a JSON object")
+            return result
+        finally:
+            connection.close()
 
 
 def _jpeg(image) -> bytes:
@@ -198,7 +394,14 @@ def _jpeg(image) -> bytes:
     re-encoding it would cost quality and time for nothing.
     """
     if isinstance(image, (bytes, bytearray)):
-        return bytes(image)
+        if image.startswith(b"\x89PNG\r\n\x1a\n"):
+            from io import BytesIO
+            from PIL import Image
+            encoded = BytesIO()
+            with Image.open(BytesIO(image)) as frame:
+                frame.convert('RGB').save(encoded, format='JPEG')
+            return encoded.getvalue()
+        return bytes(image)  # legacy compressed JPEG: no lossy second encode
     import cv2                       # lazy: a bytes-in deployment never needs it
 
     ok, buffer = cv2.imencode(".jpg", image)

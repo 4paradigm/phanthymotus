@@ -25,12 +25,17 @@ Design: phanthymotus/docs/vla-integration.md
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import logging
+import math
 import threading
 import time
+from uuid import uuid4
 
+from ..camera_bindings import resolve_cameras
 from . import negotiate
+from .inference_worker import SingleFlight
 from .message import build as build_message
 from .providers import discover
 
@@ -136,10 +141,11 @@ class Observation:
     同样的字段名往 motus.vla/1 的 payload 里塞，两边都不该依赖这里的类型。
     """
 
-    __slots__ = ("images", "state", "eef_state", "prompt", "t_capture_ms")
+    __slots__ = ("images", "state", "eef_state", "prompt", "t_capture_ms", "obs_stamps_ns", "named_cameras",
+                 "received_mono")
 
     def __init__(self, images=None, state=None, prompt="", t_capture_ms=0,
-                 eef_state=None):
+                 eef_state=None, obs_stamps_ns=None, named_cameras=False, received_mono=None):
         self.images = images or {}
         self.state = state
         # 机器人当前的末端位姿，标准布局。和 `state` 是两件事：`state` 的宽度和
@@ -148,10 +154,14 @@ class Observation:
         self.eef_state = eef_state
         self.prompt = prompt
         self.t_capture_ms = int(t_capture_ms or 0)
+        self.obs_stamps_ns = obs_stamps_ns
+        self.named_cameras = named_cameras
+        self.received_mono = received_mono
 
 
 class VLAPlugin:
     PREFIX = "vla"        # no underscore — dispatch routes on partition("_")
+    SOURCE = "mcp__actucore__vla"
 
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
@@ -174,12 +184,26 @@ class VLAPlugin:
         self._publisher = None
         self._timer = None
         self._running = False
+        self._worker = SingleFlight()  # lives across stop/start; a stuck infer still owns its slot
+        self._inflight_provider = None
+        self._provider_ready = True
+        self._job = None
+        self._wire_token = None
+        self._request_timeout_ms = 5000
+        self._generation = 0
+        self._session_id = None
+        self._sync = None
+        self._chunk_id = 0
+        self._chunk_observation = None
+        self._chunk_expiry = 0.
+        self._last_stamp_ms = 0
         # Provider construction is where a local checkpoint is *downloaded*, and
         # that runs inside `start` — several gigabytes on a cold /models. Without
         # this flag `_state()` answered "idle" for the whole of it, because
         # `_running` is only set afterwards: the card looked stopped while it was
         # in fact doing the longest thing it ever does.
         self._starting = False
+        self._stopping = False
         self._load_status = ""
         self._task = ""
         # Paused by `pause` or `interrupt`; both stop emitting, and the chunk
@@ -191,6 +215,10 @@ class VLAPlugin:
         self._obs_lock = threading.RLock()
         self._images: dict = {}
         self._image_ms: dict = {}
+        self._image_ns: dict = {}
+        self._image_mono: dict = {}
+        self._state_ns = None
+        self._state_mono = None
         self._proprio = None
         self._eef = None
         self._state_ms = 0
@@ -201,6 +229,7 @@ class VLAPlugin:
         self._chunk: list = []
         self._chunk_index = 0
         self._chunk_obs_ms = 0
+        self._chunk_refs = None
         self._last_error = ""
         # 观测从哪一刻开始一直不来。0 表示不饿着。见 _report_starvation。
         self._starved_since = 0.0
@@ -238,6 +267,7 @@ class VLAPlugin:
                     # Not operator-editable: it is a reading of the other card,
                     # and a hand-typed copy is a copy that goes stale.
                     "control_interface": {"type": "object"},
+                    "input_bindings": {"type": "array", "items": {"type": "object"}},
                 },
                 "required": ["action"],
                 # Long-running and cancellable, but never "complete": a policy
@@ -272,8 +302,8 @@ class VLAPlugin:
                                 "description": "下达自然语言指令并开始执行；"
                                                "已在执行时即为换指令"},
                     "pause": {"params": [],
-                              "description": "暂停执行，保留策略已经规划好的动作块；"
-                                             "resume 从原计划继续"},
+                              "description": "暂停执行。连续模式暂存已开始块的剩余步骤；"
+                                             "同步模式丢弃未发送步骤，等待真实终态"},
                     "interrupt": {"params": [],
                                   "description": "立即停止并丢弃已规划的动作块；"
                                                  "resume 会基于当前情况重新推理"},
@@ -287,6 +317,19 @@ class VLAPlugin:
             "configSchema": {
                 "type": "object",
                 "properties": {
+                    "execution_mode": {"type": "string", "enum": ["continuous", "sync_chunk"],
+                                       "default": "continuous", "scope": "instance"},
+                    "sync_chunk": {"type": "object", "scope": "instance", "additionalProperties": False,
+                                   "properties": {
+                                       "max_infer_wait_ms": {"type": "integer", "minimum": 1},
+                                       "max_state_drift": {"type": "array", "items": {"type": "number", "minimum": 0}},
+                                       "max_exec_steps": {"type": "integer", "minimum": 1},
+                                       "exec_steps": {"type": "integer", "minimum": 1},
+                                       "chunk_deadline_ms": {"type": "integer", "minimum": 1},
+                                   }, "required": ["max_infer_wait_ms", "max_state_drift", "max_exec_steps",
+                                                   "chunk_deadline_ms"]},
+                    "camera_map": {"type": "object", "scope": "instance", "default": {},
+                                   "description": "按实际输入 topic 配置 camera_id、role、cam_key"},
                     # Built from what was discovered, not written down — adding
                     # a provider file is the whole of adding a provider.
                     "provider": {"type": "string", "enum": available,
@@ -365,9 +408,9 @@ class VLAPlugin:
                     # **填写的顺序**：先有服务器，才有它认得的 key，才谈得上问它有哪些
                     # 模型名。`cloud_model_name` 一度排在最前，于是表单第一个问的是一个
                     # 只有服务器知道答案的名字。
-                    "endpoint": {"type": "string", "scope": "shared",
+                     "endpoint": {"type": "string", "scope": "shared", "x-sensitive": True,
                                  "x-show-when": {"provider": remote_providers}},
-                    "api_key": {"type": "string", "scope": "shared",
+                     "api_key": {"type": "string", "scope": "shared", "format": "password",
                                 "x-show-when": {"provider": remote_providers}},
                     "cloud_model_name": {"type": "string", "scope": "shared",
                                          "x-show-when": {"provider": remote_providers}},
@@ -405,6 +448,7 @@ class VLAPlugin:
             "topic_in": [
                 {"format": "image/jpeg", "desc": "主视角相机"},
                 {"format": "state/joint", "desc": "本体状态（接驱动命令卡片的状态输出）"},
+                *([{"format": "image/png", "desc": "PNG 相机输入"}] if self._cfg.get('camera_map') else []),
             ],
         }]
 
@@ -443,8 +487,23 @@ class VLAPlugin:
     # ── actions ──────────────────────────────────────────────────────────────
 
     def _start(self, args: dict):
+        with self._lock:
+            if self._running or self._starting or self._stopping:
+                return self._error("already running or changing VLA lifecycle")
+            token = self._wire_token = object()
+            self._starting = True
+        try:
+            return self._start_reserved(args, token)
+        finally:
+            with self._lock:
+                self._starting = False
+                self._load_status = ""
+                if not self._running and self._wire_token is token:
+                    self._wire_token = None
+
+    def _start_reserved(self, args, token):
         descriptor = args.get("control_interface") or {}
-        if not descriptor:
+        if not isinstance(descriptor, dict) or not descriptor:
             return self._error(
                 "没有拿到下游动作空间 —— 请把本卡片的输出连到一张驱动命令卡片"
                 "（control/* 端口），agent-core 会在启动时把它的 descriptor 传过来")
@@ -460,20 +519,16 @@ class VLAPlugin:
         # Deliberately outside `_lock` — the comment on that lock says it guards
         # bookkeeping only, never a provider construction, or a stop would queue
         # behind the download it is meant to cancel.
-        self._starting = True
         self._load_status = ""
+        provider = None
         try:
             provider = providers[provider_name](
                 descriptor, self._cfg,
                 on_status=lambda text: setattr(self, "_load_status", text))
             capabilities = provider.capabilities()
         except Exception as error:      # noqa: BLE001
+            self._close(provider)
             return self._error(f"provider {provider_name} 初始化失败：{error}")
-        finally:
-            # Cleared on the failure path too: one failed start must not leave
-            # every later info() claiming to be loading.
-            self._starting = False
-            self._load_status = ""
 
         problems = negotiate.check(capabilities, descriptor)
         if problems:
@@ -498,36 +553,85 @@ class VLAPlugin:
 
         rate = negotiate.effective_rate(capabilities, descriptor,
                                         self._cfg.get("rate_hz"))
-        with self._lock:
-            if self._running:
-                return self._error("already running")
-            self._provider = provider
-            self._descriptor = descriptor
-            self._capabilities = capabilities
-            self._task = args.get("task") or self._cfg.get("task") or ""
-            self._rate_hz = rate
-            self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
-            self._seq = 0
-            self._chunk = []
-            self._chunk_index = 0
-            self._paused = False
-            self._published = 0
-            self._last_error = ""
-            self._starved_since = 0.0
-            self._running = True
+        try:
+            options = negotiate.sync_options(self._cfg, capabilities, descriptor)
+            if options:
+                from .sync_chunk import SyncGate
 
-        # 连上来的观测源。单数形式是 agent-core 对单连接的写法，复数是多连接；
-        # 两个都读并取并集，因为它同时发两者（见 agent-core _start_and_resolve
-        # 里那段关于只发复数会让卡片"绑定到空"的注释）。
+                configure = getattr(provider, "configure_infer_timeout", None)
+                if callable(configure):
+                    configure(options["max_infer_wait_ms"])
+        except Exception as error:  # invalid mode/descriptor or the provider refused the budget
+            self._close(provider)
+            return self._error(f"sync_chunk: {error}")
+        with self._lock:
+            cancelled = self._wire_token is not token
+            # A stop/restart resets subscriptions, not an unconfirmed physical lease.
+            old_gate = self._sync
+            outstanding = old_gate is not None and old_gate.active is not None
+            same_gate = old_gate is not None and old_gate.options == options and self._descriptor == descriptor
+            conflict = outstanding and not same_gate
+            if not cancelled and not conflict:
+                self._sync = old_gate if same_gate else (SyncGate(options, self.SOURCE) if options else None)
+                self._session_id = uuid4().hex
+                self._generation += 1
+                self._chunk_id = 0
+                self._descriptor = descriptor
+                self._rate_hz = rate
+                self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
+        if cancelled or conflict:
+            self._close(provider)
+            return self._error("start cancelled" if cancelled else "old sync lease has no matching terminal")
+
+        # The descriptor, not a constructed URL/name, is the source of feedback routes.
         inputs = list(args.get("input_topics") or [])
         single = args.get("input_topic")
         if single and single not in inputs:
             inputs.insert(0, single)
-
+        if not inputs and isinstance(args.get('input_bindings'), list):
+            inputs = [w.get('topic') for w in args['input_bindings'] if isinstance(w, dict)]
         try:
             self._open_publisher(mode)
-            binding, problem = self._bind_inputs(self._node, inputs, capabilities)
-        except Exception as error:      # noqa: BLE001
+            if options:
+                self._bind_feedback(self._node, inputs, options, token)
+            binding, problem = self._bind_inputs(self._node, inputs, capabilities, args.get("input_bindings"), token=token)
+            if problem:
+                raise ValueError(problem)
+            if options and not binding["state"]:
+                raise ValueError("sync_chunk needs the canvas's measured state/joint input")
+            probe = getattr(provider, "start_health_probe", None)
+            if callable(probe):
+                probe()
+            with self._lock:
+                if self._wire_token is not token:
+                    raise RuntimeError("start cancelled")
+                if self._sync is not None:
+                    self._sync.rearm()
+                with self._obs_lock:
+                    self._images.clear()
+                    self._image_ms.clear()
+                    self._image_ns.clear()
+                    self._image_mono.clear()
+                    self._proprio = self._eef = self._state_ns = self._state_mono = None
+                    self._state_ms = 0
+                self._binding = binding
+                request_ms = self._cfg.get("timeout_ms") if provider_name == "vla_cloud" else None
+                default_ms = 500 if provider_name == "vla_cloud" else 5000
+                self._request_timeout_ms = (options["max_infer_wait_ms"] if options else
+                                            request_ms if self._finite(request_ms) and request_ms > 0 else default_ms)
+                self._provider_ready = not callable(probe) and capabilities.get("ready", True) is not False
+                self._capabilities = capabilities
+                self._task = args.get("task") or self._cfg.get("task") or ""
+                self._clear_chunk()
+                self._paused = False
+                self._published = 0
+                self._last_error = ""
+                self._starved_since = 0.0
+                self._provider = provider
+                self._running = True
+                # All callbacks are constructed and token-guarded before attach.
+                self._attach_node()
+        except Exception as error:  # noqa: BLE001
             with self._lock:
                 self._running = False
                 self._provider = None
@@ -535,24 +639,12 @@ class VLAPlugin:
             self._close(provider)
             return self._error(f"publisher 启动失败：{error}")
 
-        if problem:
-            with self._lock:
-                self._running = False
-                self._provider = None
-            self._close_node()
-            self._close(provider)
-            # 启动就拒绝，而不是跑起来一条指令都不发：后者的原因只留在
-            # info().error 里，而画布上那张卡看着是 running 的。
-            return self._error(problem)
-        self._binding = binding
-        # 实体都建完了，现在才开始转。
-        self._attach_node()
-
         log.info("vla started: provider=%s topic=%s %.1f Hz ttl=%d ms task=%r",
                  provider_name, self._topic, rate, self._ttl_ms, self._task)
         result = {"state": self._state(), "topic": self._topic, "rate_hz": rate,
                   "ttl_ms": self._ttl_ms, "provider": provider_name,
-                  "capabilities": capabilities}
+                  "capabilities": capabilities, "execution_mode": "sync_chunk" if options else "continuous",
+                  "session_id": self._session_id, "generation": self._generation}
         if result["state"] == "loading":
             # agent-core keeps the card visibly starting and polls info() until
             # it settles. Reporting ready here is how an operator ends up with a
@@ -570,7 +662,8 @@ class VLAPlugin:
 
         同时解除暂停：说"去把杯子递给我"的人，意思不会是"记下但先别动"。
         """
-        task = (args.get("task") or "").strip()
+        task = args.get("task")
+        task = task.strip() if isinstance(task, str) else ""
         if not task:
             return self._error("execute 需要 task —— 一句自然语言指令")
         with self._lock:
@@ -578,9 +671,8 @@ class VLAPlugin:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
             self._task = task
-            self._chunk = []
-            self._chunk_index = 0
-            self._paused = False
+            self._invalidate(drop_chunk=True)
+            self._paused = self._sync is not None and self._sync.blocked
         log.info("vla execute: task=%r", task)
         return {"state": self._state(), "task": task, "topic": self._topic}
 
@@ -603,9 +695,7 @@ class VLAPlugin:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
             self._paused = True
-            if drop_chunk:
-                self._chunk = []
-                self._chunk_index = 0
+            self._invalidate(drop_chunk=drop_chunk)
         return {"state": "interrupted" if drop_chunk else "paused",
                 "topic": self._topic,
                 "chunk_pending": 0 if drop_chunk
@@ -615,31 +705,63 @@ class VLAPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
+            self._sync_expiry(self._wall_ms(), time.monotonic())
+            if self._sync is not None and self._sync.blocked:
+                return {"state": "error", "sync_phase": self._sync.phase,
+                        "message": "sync_chunk is blocked; require verified terminal and explicit restart"}
             self._paused = False
         return {"state": "running", "topic": self._topic}
 
+    def _clear_chunk(self):
+        self._chunk = []
+        self._chunk_index = 0
+        self._chunk_observation = None
+
+    def _invalidate(self, *, drop_chunk):
+        self._generation += 1
+        self._job = None  # physical worker remains occupied until it really exits
+        if self._sync is not None:
+            self._sync.invalidate()
+        # Only the unsent tail of an already consumed continuous plan survives pause.
+        if drop_chunk or self._sync is not None or self._chunk_index == 0:
+            self._clear_chunk()
+
     def _stop(self):
         with self._lock:
+            if self._stopping:
+                return {"state": "idle"}
+            self._invalidate(drop_chunk=True)
+            self._wire_token = None
+            if self._starting and not self._running:
+                return {"state": "idle"}  # the start owner tears down its unregistered node
+            self._stopping = True
             node, self._node = self._node, None
             timer, self._timer = self._timer, None
             provider, self._provider = self._provider, None
             was_running, self._running = self._running, False
             self._publisher = None
+            if provider is self._inflight_provider:
+                provider = None  # the worker closes it after unwinding the provider call
 
         if timer is not None and node is not None:
             try:
                 node.destroy_timer(timer)
             except Exception:           # noqa: BLE001 — teardown is best effort
                 pass
-        if node is not None:
-            try:
-                if self._executor is not None:
-                    self._executor.remove_node(node)
-            finally:
-                # destroy_node, not only remove_node: otherwise the publisher
-                # and the ROS node name leak and a restart collides with itself.
-                node.destroy_node()
-        self._close(provider)
+        try:
+            if node is not None:
+                try:
+                    if self._executor is not None:
+                        self._executor.remove_node(node)
+                finally:
+                    destroy = getattr(node, "destroy_node", None)
+                    if destroy is not None:
+                        destroy()
+        finally:
+            with self._lock:
+                self._stopping = False
+            if provider is not None:
+                threading.Thread(target=self._close, args=(provider,), name="vla-close", daemon=True).start()
         if was_running:
             log.info("vla stopped (%s)", self._topic)
         # Stopping publishing is not stopping the robot. The driver's watchdog
@@ -648,6 +770,7 @@ class VLAPlugin:
 
     def _info(self):
         with self._lock:
+            self._sync_expiry(self._wall_ms(), time.monotonic())
             return {
                 "state": self._state(),
                 "topic": self._topic,
@@ -666,6 +789,13 @@ class VLAPlugin:
                 # showing 0 here will re-infer; one showing 9 will replay.
                 "chunk_pending": max(0, len(self._chunk) - self._chunk_index),
                 "capabilities": dict(self._capabilities),
+                "execution_mode": "sync_chunk" if self._sync is not None else "continuous",
+                "sync_phase": self._sync.phase if self._sync is not None else None,
+                "sync_lease_pending": self._sync is not None and self._sync.active is not None,
+                "session_id": self._session_id,
+                "generation": self._generation,
+                "inference_in_flight": self._worker.busy or self._inflight_provider is not None,
+                "cameras": (self._binding or {}).get("cameras", {}),
                 "control_interface": dict(self._descriptor),
                 "error": self._last_error,
                 # Present only while something is being fetched, so a caller can
@@ -674,13 +804,15 @@ class VLAPlugin:
             }
 
     def _config(self, args: dict):
-        for key, value in (args or {}).items():
-            if key in ("action", "instance_id"):
-                continue
-            self._cfg[key] = value
-        if "topic" in (args or {}):
-            self._topic = args["topic"] or DEFAULT_TOPIC
-        return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
+        with self._lock:
+            if (self._running or self._starting) and {"execution_mode", "sync_chunk"} & args.keys():
+                return self._error("stop VLA before changing the negotiated execution mode")
+            for key, value in (args or {}).items():
+                if key not in ("action", "instance_id"):
+                    self._cfg[key] = value
+            if "topic" in (args or {}):
+                self._topic = args["topic"] or DEFAULT_TOPIC
+            return {"state": "running" if self._running else "idle", "config": dict(self._cfg)}
 
     # ── publishing ───────────────────────────────────────────────────────────
 
@@ -714,35 +846,57 @@ class VLAPlugin:
                 return by_type
             _time.sleep(0.1)
 
-    def _bind_inputs(self, node, topics, capabilities):
-        """把连上来的话题按**消息类型**分派到角色，并对账 provider 的需求。
-
-        agent-core 只传话题名，不传格式，所以角色不能靠名字猜 —— 一个叫
-        `/robot/state` 的话题完全可能是别的东西。问 ROS 图它上面发的是什么类型
-        是确定的答案，项目里已有先例（t800、lynx_m20 都这么查图）。
-
-        对账放在这里、放在启动时，是因为 provider 早就如实声明了 needs_state /
-        n_cameras，而在此之前**全项目没有一个地方读它们**。于是"选了 smolvla 却
-        没连相机"会一路跑起来、报 running、一条指令都不发，原因只藏在
-        info().error 里。缺什么就在启动时说清楚，是这条对账唯一的意义。
-        """
+    def _bind_inputs(self, node, topics, capabilities, input_bindings=None, *, token=None):
+        """A wire determines its topic; its declaration or operator map determines the feature."""
         # ROS 的 import 留到真要建订阅时 —— 角色判断只看类型名的字符串，而
         # "什么都没连所以拒绝"这条路不该需要一个 ROS 环境才能走到。
         by_type = self._await_graph(node, topics)
         bound, unknown = {"images": {}, "state": None}, []
+        wires = {}
+        if input_bindings is not None:
+            if not isinstance(input_bindings, list) or any(not isinstance(w, dict)
+                    or not isinstance(w.get('topic'), str) for w in input_bindings):
+                return None, 'invalid input_bindings'
+            wires = {w['topic']: w for w in input_bindings}
+            if len(wires) != len(input_bindings) or set(wires) != set(topics):
+                return None, 'input_bindings must match actual canvas input topics exactly'
+        image_wires = []
         for topic in topics:
             types = by_type.get(topic) or []
-            if any(name.endswith(("CompressedImage", "Image")) for name in types):
-                bound["images"][f"cam{len(bound['images'])}"] = topic
-            elif any(name.endswith("String") for name in types):
-                bound["state"] = topic
+            wire = wires.get(topic)
+            if any(name.endswith(('CompressedImage', 'Image')) for name in types):
+                if wire is not None and (wire.get('format') not in ('image/jpeg', 'image/png') or
+                                         not any(t.endswith('/CompressedImage') for t in types)):
+                    return None, f'{topic}: expected a compressed image from the declared port'
+                image_wires.append(wire if wire is not None else {'topic': topic, 'format': 'image/jpeg'})
+            elif any(name.endswith('String') for name in types):
+                if wire is not None and wire.get('format') != 'state/joint':
+                    return None, f'{topic}: expected a declared state/joint port'
+                if bound['state'] is not None:
+                    return None, 'multiple state inputs are ambiguous'
+                bound['state'] = topic
             else:
+                if wire is not None:
+                    return None, f'{topic}: required bound input is missing or has an unknown DDS type'
                 unknown.append(f"{topic}({'/'.join(types) or '无发布者'})")
+        try:
+            cameras = resolve_cameras(image_wires, self._cfg.get('camera_map'), legacy_single=True)
+        except ValueError as error:
+            return None, str(error)
+        if cameras:
+            bound['cameras'] = cameras
+            bound['named_cameras'] = any(v['id_source'] != 'legacy_single' for v in cameras.values())
+        bound['images'] = {key: view['topic'] for key, view in cameras.items()}
+        expected_keys = capabilities.get('camera_keys')
+        if bound.get('named_cameras') and expected_keys is not None and (
+                not isinstance(expected_keys, list) or not all(isinstance(k, str) for k in expected_keys)
+                or len(expected_keys) != len(cameras) or set(expected_keys) != set(cameras)):
+            return None, f'camera keys differ: model requires {expected_keys}, canvas supplies {sorted(cameras)}'
 
         needs_state = bool(capabilities.get("needs_state"))
         n_cameras = int(capabilities.get("n_cameras") or 0)
         missing = []
-        if n_cameras > len(bound["images"]):
+        if n_cameras and n_cameras != len(cameras):
             missing.append(f"相机 {len(bound['images'])}/{n_cameras} 路")
         if needs_state and not bound["state"]:
             missing.append("本体状态")
@@ -769,47 +923,124 @@ class VLAPlugin:
                     n.endswith("CompressedImage") for n in types) else Image
                 node.create_subscription(
                     message_type, topic,
-                    lambda message, key=name: self._on_image(key, message), qos)
+                    lambda message, key=name: self._current_wire(token, self._on_image, key, message), qos)
         if bound["state"]:
             from std_msgs.msg import String
 
             node.create_subscription(
-                String, bound["state"], self._on_state, qos)
+                String, bound["state"], lambda msg: self._current_wire(token, self._on_state, msg), qos)
         return bound, ""
+
+    def _current_wire(self, token, fn, *args):
+        with self._lock:
+            if token is self._wire_token and (token is None or self._running):
+                return fn(*args)
+
+    def _bind_feedback(self, node, inputs, options, token):
+        from std_msgs.msg import String
+
+        topics = {"state": options["ready_topic"], "terminal": options["receipt_topic"]}
+        if set(topics.values()) & {*inputs, self._topic}:
+            raise ValueError("sync feedback topics must be distinct from observations and commands")
+        graph = self._await_graph(node, topics.values())
+        for kind, topic in topics.items():
+            if set(graph.get(topic) or []) != {"std_msgs/msg/String"}:
+                raise ValueError(f"sync feedback {topic} is not a ROS String topic")
+            node.create_subscription(
+                String, topic, lambda msg, k=kind: self._current_wire(token, self._on_feedback, msg, k), _sensor_qos())
+
+    def _on_feedback(self, message, kind):
+        try:
+            return self.ingest_feedback(json.loads(message.data), kind)
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return False
+
+    def ingest_feedback(self, payload, expected_kind=None):
+        """Inject the same checked downstream payload as a ready/receipt subscriber."""
+        with self._lock:
+            if not self._running or self._sync is None:
+                return False
+            mono = time.monotonic()
+            accepted = self._sync.feedback(payload, self._wall_ms(), mono, expected_kind=expected_kind)
+            if self._sync.blocked:
+                self._clear_chunk()
+                self._job = None
+                self._last_error = "sync_chunk stopped: downstream abort or unconfirmed lease"
+            return accepted
 
     def _on_image(self, name, message):
         data = bytes(getattr(message, "data", b"") or b"")
-        if not data:
-            return
+        stamp = getattr(getattr(message, 'header', None), 'stamp', None)
+        sec, nano = getattr(stamp, "sec", None), getattr(stamp, "nanosec", None)
+        ns = sec * 10**9 + nano if type(sec) is int and sec >= 0 and type(nano) is int and 0 <= nano < 10**9 else 0
+        return self._store_image(name, data, ns if ns > 0 else None, time.monotonic())
+
+    def ingest_image(self, name, data, *, stamp_ms, received_mono, stamp_ns=None):
+        """Test/shadow ingress; never rewrites a supplied source timestamp."""
+        if type(stamp_ms) is not int or stamp_ms <= 0:
+            return False
+        ns = stamp_ms * 10**6 if stamp_ns is None else stamp_ns
+        if type(ns) is not int or ns // 10**6 != stamp_ms:
+            return False
+        with self._lock:
+            return self._store_image(name, data, ns, received_mono)
+
+    def _store_image(self, name, data, ns, mono):
+        now = self._wall_ms()
+        if (not isinstance(name, str) or not name or not isinstance(data, (bytes, bytearray)) or not data or
+                not self._finite(mono) or not 0 <= mono <= time.monotonic()):
+            return False
+        required = (self._binding or {}).get("images", {})
+        if required and name not in required:
+            return False
+        if self._sync is not None and (ns is None or not 0 < ns // 10**6 <= now):
+            return False
         with self._obs_lock:
-            self._images[name] = data
-            self._image_ms[name] = self._stamp_of(message)
+            previous = self._image_ns.get(name)
+            if (ns is not None and previous is not None and
+                    (ns < previous or (self._sync is not None and ns == previous)) or
+                    mono < self._image_mono.get(name, 0)):
+                return False
+            self._images[name] = bytes(data)
+            self._image_ns[name] = ns
+            self._image_ms[name] = ns // 10**6 if ns is not None else now
+            self._image_mono[name] = mono
+        return True
 
     def _on_state(self, message):
         try:
             payload = json.loads(message.data)
-        except Exception:      # noqa: BLE001 — 一帧坏数据不该拖垮流
-            return
-        values = payload.get("values")
-        if not isinstance(values, list):
-            return
-        # `eef` 是同一条载荷里的可选字段，不是另一路话题。`_bind_inputs` 按 **ROS
-        # 消息类型**分派角色，两路 `String` 它分不开 —— 单开一路会变成一个按连线
-        # 顺序赌运气的绑定。发布方见 phanthymotus-driver 的
-        # `unitree/g1/servo_eef.py::_publish_state`。
-        eef = payload.get("eef")
-        with self._obs_lock:
-            self._proprio = [float(v) for v in values]
-            self._eef = [float(v) for v in eef] if isinstance(eef, list) else None
-            self._state_ms = int(payload.get("stamp_ms") or 0) or int(time.time() * 1000)
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return False
+        return self.ingest_state_payload(payload)
 
-    @staticmethod
-    def _stamp_of(message):
-        header = getattr(message, "header", None)
-        stamp = getattr(header, "stamp", None)
-        if stamp is None:
-            return int(time.time() * 1000)
-        return int(stamp.sec * 1000 + stamp.nanosec // 1_000_000)
+    def ingest_state_payload(self, payload):
+        if not isinstance(payload, dict):
+            return False
+        values = payload.get("values")
+        eef = payload.get("eef")
+        ms = payload.get("stamp_ms")
+        ns = payload.get("stamp_ns", ms * 10**6 if type(ms) is int else None)
+        ns = ns if type(ns) is int and ns > 0 else None
+        with self._lock, self._obs_lock:
+            if not isinstance(values, list) or not values or not all(self._finite(v) for v in values):
+                return False
+            if self._sync is not None:
+                names = self._descriptor["joint_names"]
+                labels = [payload[k] for k in ("names", "joint_names") if k in payload]
+                if (not labels or any(n != names for n in labels) or len(values) != len(names) or
+                        ns is None or not 0 < ns // 10**6 <= self._wall_ms() or
+                        ("stamp_ms" in payload and (type(ms) is not int or ms != ns // 10**6))):
+                    return False
+            if self._state_ns is not None and ns is not None and (
+                    ns < self._state_ns or (self._sync is not None and ns == self._state_ns)):
+                return False
+            self._proprio = list(values)
+            self._eef = list(eef) if isinstance(eef, list) and all(self._finite(v) for v in eef) else None
+            self._state_ns = ns
+            self._state_ms = ns // 10**6 if ns is not None else self._wall_ms()
+            self._state_mono = time.monotonic()
+        return True
 
     # 订阅建上了却一直收不到，要多久才算"不对劲"。给到几秒是因为相机启动、DDS
     # 发现、模型加载都会让头几拍空手 —— 那是正常的，不该在启动瞬间就报错。
@@ -836,7 +1067,8 @@ class VLAPlugin:
             return
 
         with self._obs_lock:
-            have_images = len(self._images)
+            required = (self._binding or {}).get('images', {})
+            have_images = len(self._images.keys() & required.keys()) if required else len(self._images)
             have_state = self._proprio is not None
             have_eef = self._eef is not None
         want_images = int(capabilities.get("n_cameras") or 0)
@@ -867,10 +1099,20 @@ class VLAPlugin:
         """
         with self._obs_lock:
             images = dict(self._images)
+            required = (self._binding or {}).get('images', {})
+            if required and set(images) != set(required):
+                return None
+            # First frame may come from B; inference order is the frozen feature order.
+            if required:
+                images = {key: images[key] for key in required}
+            refs = ({'images': {key: self._image_ns[key] for key in images}, 'state': self._state_ns}
+                    if (images or self._sync is not None) and self._state_ns and
+                    all(self._image_ns.get(key) for key in images) else None)
             image_ms = dict(self._image_ms)
             state = list(self._proprio) if self._proprio is not None else None
             eef_state = list(self._eef) if self._eef is not None else None
             state_ms = self._state_ms
+            received = {"images": {key: self._image_mono.get(key) for key in images}, "state": self._state_mono}
 
         capabilities = self._capabilities or {}
         if int(capabilities.get("n_cameras") or 0) > len(images):
@@ -888,7 +1130,8 @@ class VLAPlugin:
             stamps.append(state_ms)
         return Observation(images=images, state=state, eef_state=eef_state,
                            prompt=self._task,
-                           t_capture_ms=min(stamps) if stamps else 0)
+                           t_capture_ms=min(stamps) if stamps else 0, obs_stamps_ns=refs,
+                           named_cameras=(self._binding or {}).get('named_cameras', False), received_mono=received)
 
     def _close_node(self):
         """拆掉 ROS 节点。start 半途失败时必须走这一步 —— 留下一个已注册到
@@ -920,8 +1163,13 @@ class VLAPlugin:
             durability=DurabilityPolicy.VOLATILE,
         )
         node = Node("actucore_vla")
-        publisher = node.create_publisher(String, self._topic, qos)
-        timer = node.create_timer(1.0 / self._rate_hz, self._tick)
+        token = self._wire_token
+        try:
+            publisher = node.create_publisher(String, self._topic, qos)
+            timer = node.create_timer(1.0 / self._rate_hz, lambda: self._current_wire(token, self._tick))
+        except Exception:
+            node.destroy_node()
+            raise
         # **不在这里 add_node。** 订阅要在 `_bind_inputs` 里建，而在一个已经交给
         # executor 的 node 上新建 subscription，回调可能永久不触发 —— 这个仓库已经
         # 记录过一次（perception 的 stop/start 循环），而表现是最难查的那种：ROS 图
@@ -939,85 +1187,244 @@ class VLAPlugin:
             self._executor.add_node(node)
 
     def _tick(self):
-        publisher = self._publisher
-        if publisher is None or not self._running or self._paused:
-            # Emitting nothing is how a halt reaches the arm: the driver's
-            # watchdog holds within watchdog_ms. Nothing here needs to command
-            # a stop, and commanding one would fight the hold.
-            return
-        provider = self._provider
-        # A provider that loads its weights in the background is not an error
-        # while it does so — it simply has nothing to say yet. Publishing
-        # nothing keeps the receiver's watchdog holding the arm, which is the
-        # right state for "no policy is driving".
-        if provider is not None and not provider.health():
-            return
-        # 需要观测却还没有，就什么都不发。下游的 watchdog 会 hold 住手臂，那是
-        # "没有策略在驱动"的正确状态；拿上一条指令顶着才是危险的。
-        capabilities = self._capabilities or {}
-        if (int(capabilities.get("n_cameras") or 0) or capabilities.get("needs_state")) \
-                and self.observation() is None:
-            self._report_starvation(capabilities)
-            return
-        self._starved_since = 0.0
-        try:
-            message = self.next_command()
-        except Exception as error:      # noqa: BLE001
-            with self._lock:
-                self._last_error = f"{type(error).__name__}: {error}"
-            log.warning("vla inference failed: %s", error)
-            # Publishing nothing is the correct failure: the receiver's watchdog
-            # brings the arm to rest, whereas a repeated last command would keep
-            # driving it on a policy that is no longer running.
-            return
-        from std_msgs.msg import String
-        payload = String()
-        payload.data = json.dumps(message, ensure_ascii=False)
-        publisher.publish(payload)
+        # The send and every generation change share this lock. A callback that
+        # acquired it before a stop can send; none can send the old result after
+        # the stop takes effect. No provider code is run by the timer.
         with self._lock:
-            self._published += 1
+            try:
+                self._advance(self._wall_ms(), time.monotonic())
+            except Exception as error:  # noqa: BLE001
+                self._last_error = f"{type(error).__name__}: {error}"
+                self._invalidate(drop_chunk=True)
+
+    @staticmethod
+    def _wall_ms():
+        return int(time.time() * 1000)
+
+    @staticmethod
+    def _finite(value):
+        try:
+            return type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            return False
+
+    @classmethod
+    def _actions(cls, result, width, horizon=None, min_steps=1):
+        if not isinstance(result, (list, tuple)) or not result:
+            raise RuntimeError("provider returned an empty or malformed chunk")
+        if len(result) < min_steps or (type(horizon) is int and len(result) > horizon):
+            raise ValueError("action chunk length disagrees with negotiated steps")
+        if not width and isinstance(result[0], (list, tuple)):
+            width = len(result[0])
+        if not width or any(not isinstance(row, (list, tuple)) or len(row) != width or
+                            any(not cls._finite(v) for v in row) for row in result):
+            raise ValueError("action chunk has a wrong width or non-finite/non-numeric value")
+        return [list(row) for row in result]  # validate the entire reply, even an unplayed tail
+
+    def _obs_budget(self):
+        if self._sync is not None:
+            return self._sync.options["max_infer_wait_ms"]
+        declared = (self._descriptor.get("rate") or {}).get("max_obs_age_ms")
+        return declared if self._finite(declared) and declared > 0 else None
+
+    def _fresh_stamp(self, stamp, wall):
+        budget = self._obs_budget()
+        return 0 < stamp <= wall and (budget is None or wall - stamp <= budget)
+
+    def _admit_observation(self, obs, wall, mono):
+        stamp = obs.t_capture_ms or wall  # only legacy continuous/open-loop permits a local stamp
+        if not self._fresh_stamp(stamp, wall):
+            return None
+        budget = self._obs_budget()
+        if budget is None:
+            return stamp, math.inf
+        received = obs.received_mono or {}
+        receipts = [v for v in (*received.get("images", {}).values(), received.get("state")) if v is not None]
+        expiry = min(mono + (budget - (wall - stamp)) / 1000,
+                     (min(receipts) + budget / 1000) if receipts else math.inf)
+        return (stamp, expiry) if mono < expiry else None
+
+    def _submit(self, obs, wall, mono):
+        provider = self._provider
+        if provider is None or self._inflight_provider is not None or self._worker.busy:
+            return
+        timing = self._admit_observation(obs, wall, mono) if obs is not None else (None, math.inf)
+        if timing is None:
+            return
+        stamp, obs_expiry = timing
+        expiry = min(obs_expiry, mono + self._request_timeout_ms / 1000)
+        token = object()
+        self._job = (token, obs, stamp, expiry, obs_expiry)
+        self._inflight_provider = provider
+        width = self._descriptor.get("dof") or self._capabilities.get("action_dim")
+        horizon = self._capabilities.get("chunk_size")
+        steps = self._sync.options["exec_steps"] if self._sync else 1
+
+        def work():
+            try:
+                healthy = bool(provider.health())
+                with self._lock:
+                    still_wanted = (self._job is not None and self._job[0] is token and
+                                    (self._sync is None or obs is None or
+                                     self._sync.can_infer(obs, self._wall_ms(), time.monotonic())))
+                if not still_wanted or not healthy or obs is None or time.monotonic() >= expiry:
+                    return healthy, None
+                actions = self._actions(provider.infer(deepcopy(obs)), width, horizon, steps)
+                return healthy, actions
+            finally:
+                self._release_provider(provider)
+
+        if not self._worker.submit(token, work):
+            self._job = self._inflight_provider = None
+            self._last_error = "could not start the single inference worker"
+
+    def _release_provider(self, provider):
+        with self._lock:
+            self._inflight_provider = None
+            retired = self._provider is not provider
+        if retired:
+            self._close(provider)
+
+    def _collect(self, wall, mono):
+        result = self._worker.poll()
+        job = self._job
+        if job is None:
+            return
+        token, obs, stamp, expires, obs_expiry = job
+        if mono >= expires or (stamp is not None and not self._fresh_stamp(stamp, wall)):
+            self._job = None  # timeout invalidates the result, not the occupied thread
+            self._last_error = "inference exceeded its observation/time budget"
+            return
+        if result is None or result[0] is not token:
+            return
+        self._job = None
+        _, answer, error = result
+        if error is not None:
+            self._last_error = f"{type(error).__name__}: {error}"
+            return
+        self._provider_ready, actions = answer
+        if not actions:
+            return
+        gate = self._sync
+        if gate is not None:
+            if not gate.can_start(obs, wall, mono):
+                self._last_error = "sync_chunk ready/authority/drift changed during inference"
+                return
+            actions = actions[:gate.options["exec_steps"]]
+        self._set_chunk(actions, obs, stamp, obs_expiry)
+        self._last_error = ""
+
+    def _set_chunk(self, actions, obs, stamp, expiry):
+        self._chunk, self._chunk_index = actions, 0
+        self._chunk_observation, self._chunk_expiry = obs, expiry
+        self._chunk_obs_ms = stamp
+        self._chunk_refs = obs.obs_stamps_ns if obs is not None else None
+
+    def _advance(self, wall, mono):
+        self._collect(wall, mono)
+        self._sync_expiry(wall, mono)
+        if self._publisher is None or not self._running or self._paused:
+            return
+        gate = self._sync
+        if gate is not None and gate.active is not None and not gate.can_step(wall, mono):
+            self._clear_chunk()
+            if gate.blocked:
+                self._last_error = "sync_chunk stopped: aborted, expired or missing terminal receipt"
+            return
+        if self._chunk_index >= len(self._chunk):
+            obs = self.observation()
+            if obs is None:
+                self._report_starvation(self._capabilities)
+            else:
+                self._starved_since = 0.0
+            if gate is not None and not gate.can_infer(obs, wall, mono):
+                obs = None
+            if obs is not None or not self._provider_ready:
+                self._submit(obs, wall, mono)
+            return
+
+        if wall < self._last_stamp_ms:
+            self._last_error = "wall clock regressed; no command was sent"
+            self._invalidate(drop_chunk=True)
+            return
+        if (gate is None or gate.active is None) and (mono >= self._chunk_expiry or
+                not self._fresh_stamp(self._chunk_obs_ms, wall)):
+            self._last_error = "observation expired before command dispatch"
+            self._clear_chunk()
+            return
+        if gate is not None and gate.active is None:
+            self._chunk_id += 1
+            if not gate.begin(self._session_id, self._generation, self._chunk_id, self._chunk_observation,
+                              wall, mono, len(self._chunk)):
+                self._clear_chunk()
+                return
+        from std_msgs.msg import String
+        index = self._chunk_index
+        message = self._command(wall, sync=gate.fields() if gate is not None else None)
+        payload = String()
+        payload.data = json.dumps(message, ensure_ascii=False, allow_nan=False)
+        if gate is not None:
+            # Once publish is attempted the step may reach DDS, even if publish raises.
+            gate.sent(index, wall, mono)
+        self._last_stamp_ms = wall
+        self._publisher.publish(payload)
+        self._published += 1
+
+    def _sync_expiry(self, wall, mono):
+        gate = self._sync
+        if gate is not None and gate.expire(wall, mono):
+            self._clear_chunk()
+            self._job = None
+            self._last_error = "sync_chunk stopped: expired or missing terminal receipt"
 
     def next_command(self) -> dict:
-        """One command, refilling the chunk when it runs out.
+        """Synchronous continuous wire fixture; never used with a publisher or a sync lease."""
+        with self._lock:
+            if self._publisher is not None or self._sync is not None or self._paused:
+                raise RuntimeError("next_command is only for offline continuous fixtures")
+            if self._chunk_index < len(self._chunk):
+                return self._command(self._wall_ms())
+            if self._inflight_provider is not None or self._worker.busy:
+                raise RuntimeError("inference already in flight")
+            obs = self.observation()
+            if obs is None and (self._binding or {}).get("images"):
+                raise RuntimeError("required camera frame(s) missing")
+            stamp = (obs.t_capture_ms if obs else 0) or self._wall_ms()
+            provider = self._inflight_provider = self._provider
+            generation = self._generation
+            width = self._descriptor.get("dof")
+        try:
+            actions = self._actions(provider.infer(obs), width)
+        finally:
+            self._release_provider(provider)
+        with self._lock:
+            if generation != self._generation or self._publisher is not None:
+                raise RuntimeError("offline generation changed during inference")
+            self._set_chunk(actions, obs, stamp, math.inf)
+            return self._command(self._wall_ms())
 
-        Public and ROS-free so the whole of the wire format — sequence numbers,
-        the two timestamps, chunk indices — is testable without a node. `_tick`
-        is only this plus a publish.
-        """
-        if self._chunk_index >= len(self._chunk):
-            # The observation timestamp belongs to the moment the chunk was
-            # computed, and every command paced out of it carries that same
-            # value while its own stamp advances. That is what makes an ageing
-            # chunk visible downstream instead of looking perpetually fresh.
-            observation = self.observation()
-            # 观测的采集时刻，不是现在 —— 这条 chunk 里每一条指令都带着它，
-            # 下游据此判断指令有多陈旧。用 now() 会让一条基于 800ms 前画面算出
-            # 的指令看起来永远新鲜。
-            self._chunk_obs_ms = (observation.t_capture_ms if observation
-                                  and observation.t_capture_ms
-                                  else int(time.time() * 1000))
-            self._chunk = list(self._provider.infer(observation) or [])
-            self._chunk_index = 0
-            if not self._chunk:
-                raise RuntimeError("provider returned an empty chunk")
-
+    def _command(self, wall, *, sync=None):
         values = self._chunk[self._chunk_index]
         index, size = self._chunk_index, len(self._chunk)
         self._chunk_index += 1
         self._seq += 1
-        return build_message(
+        message = build_message(
             seq=self._seq,
             values=values,
             mode=self._descriptor.get("mode", "joint_position"),
             dof=int(self._descriptor.get("dof") or len(values)),
-            source=f"mcp__actucore__{self.PREFIX}",
-            stamp_ms=int(time.time() * 1000),
+            source=self.SOURCE,
+            stamp_ms=wall,
             obs_stamp_ms=self._chunk_obs_ms,
             ttl_ms=self._ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
             chunk_index=index,
             chunk_size=size,
+            sync_chunk=sync,
         )
+        if self._chunk_refs is not None:
+            message['obs_stamps_ns'] = self._chunk_refs
+        return message
 
     # ── helpers ──────────────────────────────────────────────────────────────
 
@@ -1030,15 +1437,14 @@ class VLAPlugin:
         `_settle_loading_item`). Skipping it would report ready while the card
         still cannot produce a command.
         """
-        if self._starting:
+        if self._starting and not self._running and self._wire_token is not None:
             # Downloading or constructing. agent-core's `_settle_loading_item`
             # watcher polls info() until this settles, which is exactly the
             # behaviour a multi-gigabyte fetch wants.
             return "loading"
         if not self._running:
             return "idle"
-        provider = self._provider
-        if provider is not None and not provider.health():
+        if not self._provider_ready:
             return "loading"
         # Its own state rather than "running": an operator reading running
         # beside a motionless arm goes looking for a fault that is not there.

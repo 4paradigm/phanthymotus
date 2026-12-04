@@ -7,7 +7,7 @@ ActuCore 把意图/目标变成运动指令。执行模型（VLA、导航、抓�
 whole-body control）以卡片（插件）的形式挂在这里，聚合成一个 MCP HTTP server
 对外暴露，由 Agent Core 通过 MCP JSON-RPC 调用。
 
-当前版本不带任何卡片 —— 这是骨架 + 全链路（注册、探活、部署）打通。
+工具由下面的卡片注册区提供；注册不会自动开始执行任务。
 新增卡片的完整步骤见 README.md。
 
 MCP 工具命名规则：{plugin_prefix}_{tool_name}
@@ -109,7 +109,7 @@ def _load_config() -> dict:
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
 class ActuCoreBundle:
-    def __init__(self, cfg: dict, executor):
+    def __init__(self, cfg: dict, executor=None):
         self._plugins: list = []
         plugins_cfg = cfg.get("plugins") or {}
 
@@ -141,6 +141,17 @@ class ActuCoreBundle:
             from plugins.navi import NaviPlugin
             self._plugins.append(NaviPlugin(plugins_cfg["navi"], executor))
             log.info("NaviPlugin loaded")
+
+        trainer_cfg = plugins_cfg.get("vla_trainer") or {}
+        if isinstance(trainer_cfg, dict) and trainer_cfg.get("enabled", True):
+            from plugins.vla_trainer import VLATrainerPlugin
+            try:
+                trainer = VLATrainerPlugin(trainer_cfg, executor)
+            except ValueError:
+                log.error("vlatrainer management settings invalid; registering unconfigured card")
+                trainer = VLATrainerPlugin({}, executor)
+            self._plugins.append(trainer)
+            log.info("VLATrainerPlugin loaded")
 
         if not self._plugins:
             log.info("no cards enabled — ActuCore is running as an empty MCP host")
@@ -279,14 +290,16 @@ def make_handler():
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
                     # info action is heartbeat probe — log at DEBUG to reduce noise
-                    is_info = (args.get('action') == 'info')
-                    if not is_info:
+                    is_info = isinstance(args, dict) and args.get('action') == 'info'
+                    # Management arguments can be sensitive even when rejected by the card.
+                    log_payload = not is_info and name.partition('_')[0] != 'vlatrainer'
+                    if log_payload:
                         log.info(f"[mcp] tools/call: {name}({_brief(args)})")
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        if not is_info:
+                        if log_payload:
                             log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                 else:
