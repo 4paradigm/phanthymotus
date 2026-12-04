@@ -709,8 +709,9 @@ speed (`xiaoyou_speed`, fixed `1.0`) and Inference device (`xiaoyou_device`, fix
 `gpu`) are shown on the card while the generic `speaker_id` and `speed` fields
 remain hidden for `xiaoyou-zh-en`.
 
-On first selection, Xiaoyou fetches the ModelScope runtime archive for the
-JetPack version whose revision, size and SHA-256 are pinned in
+On first selection, Xiaoyou fetches the pinned runtime archive for the JetPack
+version through the shared verified-bundle downloader, probing the project COS
+mirror and immutable ModelScope source pinned in
 `plugins/xiaoyou_tts/runtime/model_bundle.py`. The card shows the download
 percentage and the extraction phase. The loader verifies the archive, runtime
 manifest and individual files before making the cache available. On later

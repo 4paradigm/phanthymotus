@@ -302,3 +302,89 @@ def test_real_xiaoyou_plugin_threads_voicepack_across_config_info_and_raw(monkey
     finally:
         plugin.shutdown()
     assert stub.closed is True
+
+
+def test_xiaoyou_release_sources_register_cos_and_modelscope_template():
+    import utils.model_downloader as downloader
+    from plugins.xiaoyou_tts.runtime import model_bundle
+
+    for jp_major, release in (
+        (5, model_bundle._JP5_MODEL_RELEASE),
+        (6, model_bundle._MODEL_RELEASE),
+    ):
+        sources, filename, size, sha256 = model_bundle._release_from_environment(jp_major)
+        assert isinstance(sources, list) and len(sources) == 2
+        assert sources[0] == f"{downloader.COS_BASE}/xiaoyou01"
+        assert "{file}" in sources[1]
+        assert release["modelscope_revision"] in sources[1]
+        assert filename == release["modelscope_file"]
+        assert size == release["asset_bytes"]
+        assert sha256 == release["asset_sha256"]
+        assert downloader._source_url(sources[0], filename).endswith(f"/xiaoyou01/{filename}")
+        ms_url = downloader._source_url(sources[1], filename)
+        assert f"FilePath={filename}" in ms_url and "{file}" not in ms_url
+
+
+def test_ensure_runtime_bundle_uses_shared_verified_bundle_and_stage_cb(monkeypatch, tmp_path):
+    from pathlib import Path
+    import utils.model_downloader as downloader
+    from plugins.xiaoyou_tts.runtime import model_bundle
+
+    calls = []
+    stages = []
+    progress_events = []
+
+    def fake_ensure_verified_bundle(name, model_dir, base_url, files, progress_cb=None):
+        calls.append((name, model_dir, base_url, files, progress_cb))
+        assert isinstance(base_url, list) and len(base_url) == 2
+        filename, meta = next(iter(files.items()))
+        assert meta == {
+            "size": model_bundle._MODEL_RELEASE["asset_bytes"],
+            "sha256": model_bundle._MODEL_RELEASE["asset_sha256"],
+        }
+        archive_path = Path(model_dir) / filename
+        archive_path.write_bytes(b"fake-archive")
+        if progress_cb is not None:
+            progress_cb(50, 150.0, 300.0)
+        return {filename: str(archive_path)}
+
+    def fake_extract(archive_path, destination, verified_sha=None):
+        assert Path(archive_path).is_file()
+        stages.append(("extract_called", verified_sha))
+
+    def fake_verified_bundle(root, expected_manifest_sha256):
+        stages.append(("verified", str(root), expected_manifest_sha256))
+        return root
+
+    monkeypatch.setattr(downloader, "ensure_verified_bundle", fake_ensure_verified_bundle)
+    monkeypatch.setattr(model_bundle, "_extract", fake_extract)
+    monkeypatch.setattr(model_bundle, "_verified_bundle", fake_verified_bundle)
+
+    target = tmp_path / "xiaoyou_bundle"
+    out = model_bundle.ensure_runtime_bundle(
+        str(target),
+        jetpack_major=6,
+        progress_cb=lambda *args: progress_events.append(args),
+        stage_cb=lambda stage: stages.append(("stage", stage)),
+    )
+    assert Path(out) == target.resolve()
+    assert len(calls) == 1
+    assert calls[0][0] == "xiaoyou01/jp61"
+    assert progress_events == [(50, 150.0, 300.0)]
+    assert ("stage", "extract") in stages
+    assert stages.index(("stage", "extract")) < stages.index(("extract_called", model_bundle._MODEL_RELEASE["asset_sha256"]))
+
+
+def test_extract_topic_text_rejects_non_string_json_text(caplog):
+    from plugins.xiaoyou_tts.plugin import _extract_topic_text
+
+    assert _extract_topic_text('{"text": "你好"}') == "你好"
+    assert _extract_topic_text("纯文本") == "纯文本"
+    assert _extract_topic_text("123") == "123"
+    assert _extract_topic_text("   ") is None
+    assert _extract_topic_text('{"text": "   "}') is None
+
+    with caplog.at_level("WARNING"):
+        for bad in ('{"text": 42}', '{"text": ["hello"]}', '{"text": null}', "[1, 2]", "true", 42):
+            assert _extract_topic_text(bad) is None
+    assert "non-string" in caplog.text

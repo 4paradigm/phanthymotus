@@ -725,6 +725,9 @@ RUN if [ "${ENABLE_XIAOYOU_TTS}" = "1" ]; then \
           ;; \
         61) \
           python3 -m venv --without-pip --system-site-packages /opt/xiaoyou-tts; \
+          # Bootstrap pip==26.3 in its own step before requirements.jetson.txt: the JP6.1 \
+          # base ships an older system pip that cannot upgrade itself in-flight while \
+          # parsing the pinned wheel metadata in requirements.jetson.txt. \
           /opt/xiaoyou-tts/bin/python3 -m pip --isolated --disable-pip-version-check install \
             --no-cache-dir --ignore-installed -i "${PYPI_MIRROR}" pip==26.3; \
           /opt/xiaoyou-tts/bin/python3 -m pip --isolated --disable-pip-version-check install \

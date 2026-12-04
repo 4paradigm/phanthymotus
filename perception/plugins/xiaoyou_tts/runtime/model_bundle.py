@@ -1,8 +1,9 @@
 """Pinned Xiaoyou model contract, verification and installation.
 
-Production downloads use a fixed ModelScope repository and immutable revision.
-An internal HTTP mirror is available only through the explicitly named test opt-in.
-Existing bundles are rehashed before use; unknown/corrupt destinations are preserved.
+Production downloads probe pinned COS and ModelScope sources via the shared
+verified-bundle downloader. An internal HTTP mirror is available only through
+the explicitly named test opt-in. Existing bundles are rehashed before use;
+unknown/corrupt destinations are preserved.
 """
 from contextlib import contextmanager, suppress
 import fcntl
@@ -15,9 +16,7 @@ import re
 import shutil
 import tarfile
 import tempfile
-import time
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 SOURCE_SHA = '5cb121fcbf9b6584fd57037f2c2d4aa77279d190bdfdc04c6ae471665ba1936c'
@@ -381,6 +380,13 @@ def resolve_runtime_manifest_pin(explicit=None, *, jetpack_major=None):
     return pins.pop()
 
 
+def _validate_source_url(url):
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('Model archive URL must be HTTP(S) without embedded credentials')
+    return url
+
+
 def _release_from_environment(jetpack_major=None):
     release = _model_release(jetpack_major)
     expected = _digest(os.environ.get('XIAOYOU_V6_ASSET_SHA256') or release['asset_sha256'], 'model archive')
@@ -390,69 +396,53 @@ def _release_from_environment(jetpack_major=None):
         raise ValueError('A fixed model archive byte count is required') from None
     if not 0 < size <= MAX_BUNDLE_BYTES:
         raise ValueError('Model archive byte count is outside the supported bound')
+    filename = _relative(os.environ.get('XIAOYOU_V6_MODELSCOPE_FILE') or release['modelscope_file'])
     mirror = os.environ.get('XIAOYOU_V6_INTERNAL_TEST_ASSET_URL')
     if mirror:
         if os.environ.get('XIAOYOU_V6_ALLOW_INTERNAL_TEST_ASSETS') != '1':
             raise ValueError('Internal model mirrors require the explicit test opt-in')
-        url = mirror
+        _validate_source_url(mirror)
+        if '{file}' in mirror:
+            sources = [mirror]
+        elif '?' not in mirror and '/' in mirror:
+            base, fname = mirror.rsplit('/', 1)
+            sources = [base]
+            filename = _relative(fname)
+        else:
+            sources = [mirror]
     else:
+        from utils.model_downloader import COS_BASE
+
+        cos_base = _validate_source_url((os.environ.get('XIAOYOU_V6_COS_BASE_URL') or f'{COS_BASE}/xiaoyou01').rstrip('/'))
         repo = os.environ.get('XIAOYOU_V6_MODELSCOPE_REPO') or release['modelscope_repo']
         revision = os.environ.get('XIAOYOU_V6_MODELSCOPE_REVISION') or release['modelscope_revision'] or ''
-        name = os.environ.get('XIAOYOU_V6_MODELSCOPE_FILE') or release['modelscope_file']
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*', repo):
             raise ValueError('A fixed ModelScope repository is required')
         if not re.fullmatch(r'[0-9a-fA-F]{40,64}', revision):
             raise ValueError('ModelScope revision must be an immutable commit, never a branch')
-        name = _relative(name)
-        url = ('https://modelscope.cn/api/v1/models/' + quote(repo, safe='/')
-               + '/repo?' + urlencode({'Revision': revision, 'FilePath': name}))
-    parsed = urlsplit(url)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError('Model archive URL must be HTTP(S) without embedded credentials')
-    return url, size, expected
+        modelscope_template = _validate_source_url(
+            'https://modelscope.cn/api/v1/models/' + quote(repo, safe='/')
+            + '/repo?' + urlencode({'Revision': revision}) + '&FilePath={file}'
+        )
+        sources = [cos_base, modelscope_template]
+    return sources, filename, size, expected
 
 
 def _download(url, path, expected_size, expected_sha256, *, progress_cb=None):
-    request = Request(url, headers={'User-Agent': 'xiaoyou-v6-pinned-assets/1'})
-    last_error = None
-    mb_total = expected_size / (1024 * 1024)
-    if progress_cb is not None:
-        with suppress(Exception):
-            progress_cb(0, 0, mb_total)
-    for attempt in range(3):
-        digest = hashlib.sha256()
-        count = 0
-        last_pct = 0
-        try:
-            with urlopen(request, timeout=30) as response, path.open('xb') as stream:
-                for chunk in iter(lambda: response.read(1024 * 1024), b''):
-                    count += len(chunk)
-                    if count > expected_size:
-                        raise ValueError('Archive exceeds its pinned byte count')
-                    stream.write(chunk)
-                    digest.update(chunk)
-                    if progress_cb is not None:
-                        pct = count * 100 // expected_size
-                        if last_pct + 10 <= pct < 100:
-                            last_pct = pct
-                            with suppress(Exception):
-                                progress_cb(pct, count / (1024 * 1024), mb_total)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if count != expected_size or digest.hexdigest() != expected_sha256:
-                raise ValueError('Downloaded V6 archive size/SHA mismatch')
-            if progress_cb is not None:
-                with suppress(Exception):
-                    progress_cb(100, mb_total, mb_total)
-            return
-        except Exception as exc:
-            last_error = type(exc).__name__
-            if path.exists():
-                path.unlink()  # Only this invocation's exclusive temporary path.
-            if attempt < 2:
-                time.sleep(attempt + 1)
-    # Never expose signed URLs, credentials, or HTTP request details in exceptions.
-    raise RuntimeError('V6 archive download failed after 3 attempts: ' + str(last_error))
+    """Fetch one pinned file through the shared verified downloader."""
+    from utils.model_downloader import _fetch_pinned_file
+
+    _validate_source_url(url)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _fetch_pinned_file(
+        'xiaoyou01',
+        url,
+        str(path),
+        {'size': int(expected_size), 'sha256': _digest(expected_sha256, 'archive')},
+        label=path.name,
+        progress_cb=progress_cb,
+    )
 
 
 def _extract(archive_path, destination, verified_sha=None):
@@ -519,17 +509,37 @@ def ensure_runtime_bundle(model_dir=None, expected_manifest_sha256=None, *, jetp
         raise ValueError('A dedicated V6 model subdirectory is required')
     if root.exists() and any(root.iterdir()):
         return _verified_bundle(root, expected)
-    url, size, archive_sha = _release_from_environment(jetpack_major)
+    from utils.model_downloader import _fetch_pinned_file, ensure_verified_bundle
+
+    sources, filename, size, archive_sha = _release_from_environment(jetpack_major)
+    major = jetpack_major if jetpack_major is not None else detect_jetpack_major()
+    jp_tag = 'jp511' if major == 5 else 'jp61'
     root.parent.mkdir(parents=True, exist_ok=True)
     with _lock(root.parent / ('.' + root.name + '.xiaoyou-v6.lock')):
         if root.exists() and any(root.iterdir()):
             return _verified_bundle(root, expected)
         with tempfile.TemporaryDirectory(prefix='.' + root.name + '.install-', dir=root.parent) as temp:
             temp = Path(temp)
-            archive = temp / 'model.tar'
+            download_dir = temp / 'download'
+            download_dir.mkdir()
             staging = temp / 'bundle'
             staging.mkdir()
-            _download(url, archive, size, archive_sha, progress_cb=progress_cb)
+            metadata = {'size': size, 'sha256': archive_sha}
+            if len(sources) == 1 and '?' in sources[0] and '{file}' not in sources[0]:
+                archive = download_dir / filename
+                _fetch_pinned_file(
+                    f'xiaoyou01/{jp_tag}', sources[0], str(archive),
+                    metadata, label=filename, progress_cb=progress_cb,
+                )
+            else:
+                paths = ensure_verified_bundle(
+                    f'xiaoyou01/{jp_tag}',
+                    str(download_dir),
+                    sources,
+                    {filename: metadata},
+                    progress_cb=progress_cb,
+                )
+                archive = Path(paths[filename])
             if stage_cb is not None:
                 with suppress(Exception):
                     stage_cb('extract')

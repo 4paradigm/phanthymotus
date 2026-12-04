@@ -299,6 +299,35 @@ def _tts_output_topic(input_topic):
     return input_topic + '/tts' if input_topic else '/perception/tts'
 
 
+def _extract_topic_text(payload):
+    """Extract speakable text from a DDS String payload; reject non-string JSON text cleanly."""
+    if not isinstance(payload, str):
+        log.warning('Ignoring non-string Xiaoyou topic payload: type=%s', type(payload).__name__)
+        return None
+    try:
+        body = json.loads(payload)
+    except (ValueError, TypeError):
+        text = payload
+    else:
+        if isinstance(body, dict):
+            text = body.get('text')
+            if text is None:
+                return None
+            if not isinstance(text, str):
+                log.warning('Ignoring Xiaoyou topic JSON with non-string text: type=%s',
+                            type(text).__name__)
+                return None
+        elif isinstance(body, str):
+            text = body
+        elif isinstance(body, (int, float)) and not isinstance(body, bool):
+            text = str(body)
+        else:
+            log.warning('Ignoring Xiaoyou topic non-string JSON payload: type=%s',
+                        type(body).__name__)
+            return None
+    return text if text.strip() else None
+
+
 def _node(input_topic, backend, suffix, cfg):
     # ROS is needed only for topic delivery, not native loading/raw inference.
     from rclpy.node import Node
@@ -342,11 +371,7 @@ def _node(input_topic, backend, suffix, cfg):
                     raise TimeoutError('No V6 PCM subscriber became ready')
 
         def _text_cb(self, msg):
-            try:
-                body = json.loads(msg.data)
-                text = body.get('text', '') if isinstance(body, dict) else str(body)
-            except (ValueError, TypeError):
-                text = msg.data
+            text = _extract_topic_text(getattr(msg, 'data', None))
             if text and self.session.running:
                 self.session.enqueue(Request(
                     text, '', cfg.get('language', 'auto'),
