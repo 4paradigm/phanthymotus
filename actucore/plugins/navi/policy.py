@@ -238,6 +238,10 @@ class Config:
     # Upper bound on waiting for a static front obstacle to clear while the
     # target is lost (prevents indefinite deadlock when wedged in a dead-end).
     front_hold_timeout_s: float = 20.0
+    # After holding stationary for a static front obstacle while the target is
+    # lost, allow an in-place escape pivot toward the more open side if turning
+    # clearance holds with extra safety padding. None disables escape pivoting.
+    front_hold_escape_s: float | None = 2.5
     search_sweep_rad: float = 6.4        # a bit over one full turn
     lost_frames: int = 10
     max_obs_age_ms: int = 500
@@ -469,6 +473,7 @@ class State:
     close_for_s: float = 0.0
     idle_for_s: float = 0.0
     front_hold_for_s: float = 0.0
+    front_hold_escape_side: int = 0
     arrived: bool = False
     pending_stop: Decision | None = None
     blocked_for_s: float = 0.0
@@ -944,7 +949,10 @@ def decide_command(*, detections, depth, odom, config: Config, state: State,
             forward_floor = max(forward_floor, moving[0] or 0.)
     prior_stop_ms = state.recovery_stop_ms
     decision = _decide(detections, depth, odom, config, state, dt, forward_floor)
+    escaping_hold = (decision.observed_front_hold and decision.values is not None
+                     and abs(decision.values[5]) > 1e-6)
     if (prior_stop_ms is not None and state.recovery_stop_ms is not None
+            and not escaping_hold
             and decision.status not in (ARRIVED, FAILED, IDLE)):
         # The publisher retries the first brake until it succeeds. Missing
         # depth or a missing mount cannot release it or renew a zero packet.
@@ -1063,11 +1071,42 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
         clearance = _clearance(depth, config)[0] if held is not None and not blocked else None
     if blocked:
         state.recovery_stop_ms = max(stamp, held or 0)
+        # After holding stationary for front_hold_escape_s with target lost,
+        # allow a slow in-place pivot toward the more open side if turning is
+        # safely clear with extra padding.
+        target_live = state.tracker.track is not None and state.tracker.track.observed
+        rear = config.reactive_rear_m or 2. * config.half_width_m
+        yaw_limit = min(config.search_rate, config.wz_max)
+        if (held is not None and not target_live
+                and config.front_hold_escape_s is not None
+                and state.front_hold_for_s >= config.front_hold_escape_s
+                and yaw_limit >= config.floor_wz and points is not None and len(points)
+                and reactive.turning_clear(points, state.reactive.near_front, front=0., rear=rear,
+                                           half_width=config.half_width_m,
+                                           padding=.10 * config.half_width_m + .08)):
+            if state.front_hold_escape_side == 0:
+                pf, pr = points.T
+                in_view = pf >= -rear
+                left_pts = pf[in_view & (pr < 0.)]
+                right_pts = pf[in_view & (pr > 0.)]
+                left_open = float(np.percentile(left_pts, 25)) if left_pts.size else 0.
+                right_open = float(np.percentile(right_pts, 25)) if right_pts.size else 0.
+                if left_open > right_open + .05:
+                    state.front_hold_escape_side = 1
+                elif right_open > left_open + .05:
+                    state.front_hold_escape_side = -1
+                else:
+                    state.front_hold_escape_side = -1 if state.last_seen_side > 0 else 1
+            rate = min(yaw_limit, max(config.floor_wz, .45))
+            return Decision(_twist(0., 0., state.front_hold_escape_side * rate),
+                            AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
+                            observed_front_hold=(stamp > held))
         return Decision(_twist(0., 0., 0.), AVOIDING, "反应式避障：重捕时正前近障，停车")
     if held is not None:
         if clearance is None or clearance <= limit or (held != 0 and stamp <= held):
             return Decision(None, AVOIDING, "反应式避障：等待新的正前净空")
         state.recovery_stop_ms = None
+        state.front_hold_escape_side = 0
     return None
 
 
@@ -1704,15 +1743,12 @@ def _account_idle(decision: Decision, state: State, config: Config,
                                                  for v in decision.values)
     # A newly measured obstruction calls for the same stationary action.
     # Repeated/stale depth and failed publications still consume the idle timeout.
-    if moving:
-        state.idle_for_s = 0.0
-        state.front_hold_for_s = 0.0
-        return decision
     if decision.observed_front_hold:
         state.idle_for_s = 0.0
         target_live = state.tracker.track is not None and state.tracker.track.observed
         if target_live:
             state.front_hold_for_s = 0.0
+            state.front_hold_escape_side = 0
             return decision
         state.front_hold_for_s += dt
         if state.front_hold_for_s < config.front_hold_timeout_s:
@@ -1722,7 +1758,13 @@ def _account_idle(decision: Decision, state: State, config: Config,
             f"while target lost ({decision.reason}); giving up")
         return Decision(None, FAILED, state.failed_reason,
                         distance_m=decision.distance_m, bearing=decision.bearing)
+    if moving:
+        state.idle_for_s = 0.0
+        state.front_hold_for_s = 0.0
+        state.front_hold_escape_side = 0
+        return decision
     state.front_hold_for_s = 0.0
+    state.front_hold_escape_side = 0
 
     state.idle_for_s += dt
     if state.idle_for_s < config.idle_timeout_s:
