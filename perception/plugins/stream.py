@@ -63,8 +63,7 @@ _MAX_AUDIO_BACKLOG = SAMPLE_RATE // 2   # samples; 0.5 s of S16LE mono
 # A frame older than this is not "the current picture" any more.
 _MAX_FRAME_AGE_S = 3.0
 
-CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
-                 'stall_timeout_s', 'destinations', 'accounts')   # output_dir is deployment-only; max_duration_s: not implemented
+CONFIG_PARAMS = ('destinations', 'fps', 'bitrate_kbps', 'stall_timeout_s')   # output_dir is deployment-only; max_duration_s: not implemented
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
@@ -247,9 +246,8 @@ TOOLS = [{
             'action': {'type': 'string', 'enum': ACTIONS},
             'input_topic': {'type': 'string'},
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
-            'target': {'type': 'string', 'enum': list(TARGETS)},
             'destination': {'type': 'string',
-                            'description': '保存的目标名字，或直接填完整地址'},
+                            'description': '「播到哪里（可保存多个）」里的名字'},
             'account': {'type': 'string',
                         'description': '同 destination，旧写法'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30},
@@ -263,21 +261,13 @@ TOOLS = [{
             'end_live': {'params': [], 'description': '结束直播。'},
             'info': {'params': [], 'description': '查看直播状态、已播时长、两路输入是否在更新。'},
             'stop': {'params': [], 'description': '结束直播并断开输入。'},
-            'config': {'params': ['target', 'destination', 'fps', 'bitrate_kbps'],
-                       'description': '修改推流目标与质量（由卡片设置页调用）。'},
+            'config': {'params': ['destinations', 'fps', 'bitrate_kbps'],
+                       'description': '修改目标表与质量（由卡片设置页调用）。'},
         },
     },
     'configSchema': {
         'type': 'object', 'additionalProperties': False,
         'properties': {
-            'target': {'type': 'string', 'enum': list(TARGETS), 'default': 'rtmp',
-                       'title': '播到哪里',
-                       'description': 'rtmp = 直播平台；tcp = 自己开一路，局域网里用播放器拉 tcp://host:port；'
-                                      'file = 存成带声音的视频'},
-            'destination': {'type': 'string', 'format': 'password', 'x-sensitive': True,
-                            'scope': 'shared', 'default': '', 'title': '地址',
-                            'description': 'rtmp 填完整地址（含推流码），tcp 填 tcp://host:port，file 填绝对路径。'
-                                           '这一项是敏感设置，导出方案时会被清空。'},
             'destinations': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
                              'title': '播到哪里（可保存多个）',
                              'additionalProperties': {
@@ -287,10 +277,7 @@ TOOLS = [{
                                  'required': ['kind', 'url']},
                              'description': '名字 → {kind, url}。kind 是 rtmp/tcp/file，'
                                             'url 是该类型的完整地址。开播时只报名字，推流码不进对话；'
-                                            '导出方案时整项清空。'},            'accounts': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
-                    'additionalProperties': {'type': 'string'}, 'title': '推送账号',
-                    'description': '命名好的目的地址：键是账号名（如 company），值是完整推流地址。'
-                                   'agent 只说账号名，推流码不进对话；导出方案时整项清空。'},
+                                            '导出方案时整项清空。'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'default': DEFAULT_FPS,
                     'title': '帧率', 'advanced': True},
             'bitrate_kbps': {'type': 'integer', 'minimum': 200, 'maximum': 20000,
@@ -322,6 +309,7 @@ class StreamPlugin:
         # a caller that could widen this root could then have ffmpeg overwrite
         # any file the service can write.
         self._output_dir = str(cfg.get('output_dir') or DEFAULT_OUTPUT_DIR)
+        self._active = None      # (kind, url) resolved from a saved name
         self._executor = executor
         self._lock = threading.RLock()
         # One launch at a time: two overlapping go_live calls would both pass the
@@ -353,10 +341,14 @@ class StreamPlugin:
         return clamp_int(self._cfg.get('bitrate_kbps'), 200, 20000, DEFAULT_BITRATE_KBPS)
 
     def _target(self):
-        return str(self._cfg.get('target') or 'rtmp')
+        # The active outlet comes from a resolved name, not from config, so
+        # the settings page cannot disagree with what the encoder is doing.
+        with self._lock:
+            return self._active[0] if self._active else ''
 
     def _destination(self):
-        return str(self._cfg.get('destination') or '')
+        with self._lock:
+            return self._active[1] if self._active else ''
 
     def get_tools(self):
         from copy import deepcopy
@@ -572,15 +564,7 @@ class StreamPlugin:
     def _destinations(self):
         """The saved table: name -> {kind, url}. `accounts` is the old shape."""
         table = self._cfg.get('destinations')
-        if isinstance(table, dict) and table:
-            return table
-        legacy = self._cfg.get('accounts')
-        if isinstance(legacy, dict):
-            # Old shape: name -> url, all rtmp. Kept so an existing canvas keeps
-            # working instead of silently losing its destination.
-            return {name: {'kind': 'rtmp', 'url': url}
-                    for name, url in legacy.items() if isinstance(url, str)}
-        return {}
+        return table if isinstance(table, dict) else {}
 
     def _resolve_named(self, name):
         """(target, url) for a saved name, or an error that never echoes the url."""
@@ -604,80 +588,51 @@ class StreamPlugin:
             return None, {'state': 'error', 'error': f'目标 {name!r}：{exc}'}
 
     def _apply_live_args(self, args):
-        """One-call go_live: a saved name, or `target`+`destination`, or nothing.
+        """Resolve a saved name into the active outlet.
 
-        A saved name lets an agent say "push to the company account" without the
-        stream key ever entering the conversation or its history — which
-        `x-sensitive` cannot protect.
+        A name is the only way to choose an outlet: it keeps the address out of
+        the conversation, out of the schema and out of the logs, and it makes the
+        settings table the single place where a stream key can live.
         """
-        name = str(args.get('account') or '').strip()
-        # `destination` is also accepted as a name; a URL or an absolute path is
-        # never a key, so the two cases cannot be confused.
-        literal = args.get('destination')
-        if not name and isinstance(literal, str) and literal.strip() \
-                and not looks_like_address(literal):
-            # Not a URL and not an absolute path, so it can only be a name.
-            name, literal = literal.strip(), None
-        if name:
-            resolved, error = self._resolve_named(name)
-            if error:
-                return error
-            kind, url = resolved
-            refused = self._refuse_while_live({'target': kind, 'destination': url})
-            if refused:
-                return refused
-            with self._lock:
-                self._cfg['target'] = kind
-                self._cfg['destination'] = url
+        raw = args.get('destination')
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            raw = args.get('account')
+        name = str(raw or '').strip()
+        if not name:
             return None
-        target = args.get('target')
-        destination = literal
-        if target is None and destination is None:
-            return None
-        if target is not None:
-            target = str(target)
-            if target not in TARGETS:
-                return {'state': 'error',
-                        'error': f'未知的推流目标 {target!r}；可用：{list(TARGETS)}'}
-            if destination is None:
-                # The canvas replays the whole card config on every call and
-                # never sends the sensitive destination back, so "target without
-                # a destination" is the normal shape of a canvas call — it is not
-                # a request to change outlet. Ignore the target and keep the
-                # stored outlet, but say so: a real outlet switch has to carry the
-                # address that goes with it.
-                self._hint = (f'未提供 destination，{target!r} 未生效；'
-                              f'仍使用已存的 {self._target()!r}')
-                target = self._target()
-        else:
-            target = self._target()
-        if destination is not None:
-            try:
-                destination = validate_destination(target, str(destination))
-            except ValueError as exc:
-                return {'state': 'error', 'error': str(exc)}
-            refused = self._refuse_while_live({'target': target,
-                                               'destination': destination})
-            if refused:
-                return refused
-            with self._lock:
-                self._cfg['target'] = target
-                self._cfg['destination'] = destination
+        resolved, error = self._resolve_named(name)
+        if error:
+            return error
+        kind, url = resolved
+        refused = self._refuse_while_live({'target': kind, 'destination': url})
+        if refused:
+            return refused
+        with self._lock:
+            self._active = (kind, url)
         return None
 
     def _refuse_while_live(self, changes):
         """An outlet cannot change under a live encoder — say so instead of lying.
 
-        ffmpeg's command line was built when the stream started, so storing a new
-        destination would make `info` report a redirect that never happened, and
-        for an RTMP key that is the wrong kind of surprise.
+        ffmpeg's command line was fixed when the stream started, so accepting a
+        new outlet here would leave `info` reporting a redirect that never
+        happened.
         """
         with self._lock:
             stream = self._stream
+            active = self._active
         if stream is None or stream['proc'].poll() is not None:
             return None
+
+        def current(key):
+            if key == 'target':
+                return active[0] if active else None
+            if key == 'destination':
+                return active[1] if active else None
+            return self._cfg.get(key)
+
         differ = [key for key, value in changes.items()
-                  if value is not None and str(self._cfg.get(key)) != str(value)]
+                  if value is not None and str(current(key)) != str(value)]
         if not differ:
             return None
         return {'state': 'error',
@@ -708,6 +663,10 @@ class StreamPlugin:
                 return self._info()
             destination = self._destination()
             target = self._target()
+            if not destination:
+                return {'state': 'error',
+                        'error': '还没有选择播到哪里：请在设置里填好 destinations，'
+                                 '开播时用其中的名字'}
             inputs = self._inputs
             if inputs is None or not inputs.image_topic:
                 return {'state': 'error',
@@ -995,17 +954,8 @@ class StreamPlugin:
             return {'state': 'error', 'error': str(error)}
 
     def _config(self, args):
-        refused = self._refuse_while_live({k: args.get(k) for k in
-                                              ('target', 'destination', 'fps',
-                                               'bitrate_kbps')})
-        if refused:
-            raise ValueError(refused['error'])
         if args.get('destinations') is not None:
             validate_destinations(args['destinations'])
-        if args.get('target') is not None and str(args['target']) not in TARGETS:
-            # The schema enum is not a validator: an out-of-enum target used to
-            # be stored and then broke every later go_live until repaired by hand.
-            raise ValueError(f'未知的推流目标 {args["target"]!r}；可用：{list(TARGETS)}')
         allowed = set(CONFIG_PARAMS) | {'action', 'instance_id', '_trace_id'}
         unknown = [k for k in args if k not in allowed]
         if unknown:

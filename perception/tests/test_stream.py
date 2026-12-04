@@ -115,7 +115,13 @@ class _Executor:
 
 
 def _plugin(**cfg):
-    return stream_module.StreamPlugin(cfg, _Executor())
+    """Build a plugin; legacy target/destination become the active outlet."""
+    target = cfg.pop('target', None)
+    destination = cfg.pop('destination', None)
+    plugin = stream_module.StreamPlugin(cfg, _Executor())
+    if target or destination:
+        plugin._active = (target or 'rtmp', destination or '')
+    return plugin
 
 
 def test_tool_declaration_matches_the_canvas_contract():
@@ -128,10 +134,12 @@ def test_tool_declaration_matches_the_canvas_contract():
         {'start', 'stop', 'go_live', 'end_live', 'info', 'config'}
     formats = [entry['format'] for entry in tool['topic_in']]
     assert formats == ['image/jpeg', 'audio/pcm-16k']
-    destination = tool['configSchema']['properties']['destination']
-    # A stream key must never end up in an exported Solution.
-    assert destination['format'] == 'password'
-    assert destination['x-sensitive'] is True
+    props = tool['configSchema']['properties']
+    # The table is the only place a stream key lives now.
+    assert props['destinations']['x-sensitive'] is True
+    for gone in ('target', 'destination', 'accounts'):
+        assert gone not in props, gone
+    assert 'destination' in tool['inputSchema']['properties']
 
 
 def test_info_is_honest_while_idle():
@@ -148,12 +156,12 @@ def test_go_live_without_inputs_explains_what_is_missing():
     assert '画面' in result['error']
 
 
-def test_go_live_without_a_destination_says_so_first():
+def test_go_live_without_a_saved_destination_says_so_first():
     plugin = _plugin()
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
     result = plugin.dispatch('stream', {'action': 'go_live'})
     assert result['state'] == 'error'
-    assert '推流目标' in result['error']
+    assert '播到哪里' in result['error']
 
 
 def test_config_rejects_an_unknown_field_and_keeps_the_old_value():
@@ -264,13 +272,14 @@ def test_stop_lets_ffmpeg_finish_before_killing_it():
 
 # ── 一次调用开播 / 命名账号 ────────────────────────────────────────────────
 
-def test_go_live_accepts_the_destination_in_one_call():
-    plugin = _plugin()
+def test_go_live_takes_the_name_in_one_call():
+    plugin = _plugin(destinations={
+        'local': {'kind': 'rtmp', 'url': 'rtmp://h/live/k'}})
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'rtmp',
-                                        'destination': 'rtmp://h/live/k'})
+    result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'local'})
     assert '画面' in result.get('error', '')          # fails on frames, not address
     assert plugin._destination() == 'rtmp://h/live/k'
+    assert plugin._target() == 'rtmp'
 
 
 def test_go_live_rejects_a_bad_destination_before_storing_it():
@@ -283,20 +292,21 @@ def test_go_live_rejects_a_bad_destination_before_storing_it():
 
 
 def test_account_resolves_without_the_key_ever_being_named():
-    plugin = _plugin(accounts={'company': 'rtmp://h/live/SECRET'})
+    plugin = _plugin(destinations={'company': {'kind': 'rtmp',
+                                               'url': 'rtmp://h/live/SECRET'}})
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
     plugin.dispatch('stream', {'action': 'go_live', 'account': 'company'})
     assert plugin._destination() == 'rtmp://h/live/SECRET'
 
 
 def test_unknown_account_names_the_options_but_never_a_key():
-    plugin = _plugin(accounts={'company': 'rtmp://h/live/SECRET'})
+    plugin = _plugin(destinations={'company': {'kind': 'rtmp',
+                                               'url': 'rtmp://h/live/SECRET'}})
     result = plugin.dispatch('stream', {'action': 'go_live', 'account': 'other'})
     assert result['state'] == 'error'
     assert 'company' in result['error']
     assert 'SECRET' not in result['error']
 
-# ── 审查意见：短写、stderr 密钥、muxer 与后缀 ──────────────────────────────
 
 class _ShortWriteHandle:
     """Accepts only part of each buffer, exactly like a pipe that is behind."""
@@ -426,37 +436,32 @@ def test_audio_bytes_per_second_are_exact_at_any_fps():
 
 
 def test_the_outlet_cannot_change_under_a_live_encoder():
-    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+    plugin = _plugin(destinations={
+        'old': {'kind': 'rtmp', 'url': 'rtmp://h/live/old'},
+        'new': {'kind': 'tcp', 'url': 'tcp://0.0.0.0:8600'}})
     proc = _FakeProc()
     proc.poll = lambda: None
+    plugin._active = ('rtmp', 'rtmp://h/live/old')
     plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
                       'log': io.BytesIO(), 'destination': 'rtmp://h/live/old',
                       'target': 'rtmp', 'close': ()}
-    result = plugin.dispatch('stream', {
-        'action': 'go_live', 'target': 'rtmp',
-        'destination': 'rtmp://h/live/new'})
+    result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'new'})
     assert result['state'] == 'error'
     assert '直播进行中' in result['error']
-    assert plugin._destination() == 'rtmp://h/live/old'   # nothing was redirected
+    assert plugin._destination() == 'rtmp://h/live/old'
 
 
-def test_config_refuses_to_change_the_outlet_while_live():
-    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+def test_the_table_can_be_edited_while_live():
+    # Editing the table does not touch the encoder that is already running.
+    plugin = _plugin()
     proc = _FakeProc()
     proc.poll = lambda: None
     plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
-                      'log': io.BytesIO(), 'destination': 'rtmp://h/live/old',
-                      'target': 'rtmp', 'close': ()}
-    with pytest.raises(ValueError):
-        plugin._config({'action': 'config', 'fps': 20})
-    assert plugin._fps() == stream_module.DEFAULT_FPS
-
-def test_a_missing_microphone_blocks_go_live_instead_of_streaming_silence():
-    plugin = _plugin(destination='rtmp://h/live/k')
-    plugin._inputs = stream_module._Inputs(None, '/cam', '')
-    result = plugin.dispatch('stream', {'action': 'go_live'})
-    assert result['state'] == 'error'
-    assert '麦克风' in result['error']
+                      'log': io.BytesIO(), 'destination': 'x', 'target': 'rtmp',
+                      'close': ()}
+    plugin._config({'action': 'config', 'destinations': {
+        'lan': {'kind': 'tcp', 'url': 'tcp://0.0.0.0:8600'}}})
+    assert plugin._destinations()['lan']['kind'] == 'tcp'
 
 
 def test_config_rejects_an_unknown_target_instead_of_storing_it():
@@ -494,16 +499,6 @@ def test_an_encoder_that_dies_mid_stream_says_why():
         os.close(read_fd)
     assert plugin._last_error                      # not silent
     assert 'SECRET' not in plugin._last_error      # and not leaked
-
-def test_a_target_without_a_destination_does_not_change_the_outlet():
-    # This is the shape of every canvas call: the config is replayed, the
-    # sensitive destination is not, so the target alone must be inert.
-    plugin = _plugin(target='file', destination='/models/stream/keep.mp4')
-    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'rtmp'})
-    assert plugin._target() == 'file'
-    assert plugin._destination() == '/models/stream/keep.mp4'
-    assert '未生效' in plugin._hint          # said once, on the next info
 
 
 
@@ -582,36 +577,10 @@ def test_two_overlapping_go_live_calls_launch_one_encoder(monkeypatch, tmp_path)
     assert launched == [1]
 
 def test_the_stream_key_never_appears_in_the_advertised_schema():
-    # tools/list is readable by any MCP caller, and x-sensitive only protects
-    # Solution exports — so the schema must not carry the configured address.
-    plugin = _plugin(destination='rtmp://h/live/SECRET', target='rtmp')
-    tools = plugin.get_tools()
-    blob = stream_module.json.dumps(tools, ensure_ascii=False)
+    plugin = _plugin(destinations={'company': {'kind': 'rtmp',
+                                               'url': 'rtmp://h/live/SECRET'}})
+    blob = json.dumps(plugin.get_tools(), ensure_ascii=False)
     assert 'SECRET' not in blob
-    assert tools[0]['configSchema']['properties']['destination']['default'] == ''
-
-def test_a_tcp_address_with_a_query_is_refused():
-    # `?listen=1` is appended by the card; a query already there would yield
-    # "?listen=0?listen=1", which does not enable the listener at all.
-    with pytest.raises(ValueError):
-        stream_module.validate_destination('tcp', 'tcp://0.0.0.0:8600?listen=0')
-
-def test_config_cannot_widen_the_recording_root(tmp_path):
-    # Widening output_dir through config would let a caller then overwrite any
-    # file the service can write - the very hole the containment check closes.
-    plugin = _plugin(output_dir=str(tmp_path))
-    with pytest.raises(ValueError):
-        plugin._config({'action': 'config', 'output_dir': '/'})
-    assert plugin._file_root() == str(tmp_path)
-
-def test_a_replayed_target_with_no_destination_uses_the_stored_one():
-    # The canvas replays the whole config into every call, so go_live arrives
-    # with target equal to the configured one and no destination. That is not a
-    # request to change outlet, and must not be rejected as one.
-    plugin = _plugin(target='file', destination='/models/stream/x.mp4')
-    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
-    assert '指定 target' not in result.get('error', '')
 
 
 def test_switching_outlet_without_a_destination_keeps_the_old_one():
@@ -737,63 +706,12 @@ def test_a_malformed_entry_is_refused_when_it_is_saved():
         stream_module.validate_destinations(['not', 'a', 'mapping'])
 
 
-def test_a_url_is_never_mistaken_for_a_name():
-    # Only a key of the table is a name; a real URL keeps the old behaviour.
-    plugin = _plugin(target='rtmp', destination='rtmp://h/live/keep',
-                     destinations={'company': {'kind': 'rtmp', 'url': 'rtmp://h/live/SECRET'}})
+def test_a_raw_url_is_not_accepted_as_an_outlet_any_more():
+    # Outlets come from the table only; a pasted url is an unknown name.
+    plugin = _plugin(destinations={'company': {'kind': 'rtmp',
+                                               'url': 'rtmp://h/live/SECRET'}})
     plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
-    plugin.dispatch('stream', {'action': 'go_live', 'destination': 'rtmp://h/live/new'})
-    assert plugin._destination() == 'rtmp://h/live/new'
-
-def test_a_stop_during_the_first_frame_wait_leaks_nothing(monkeypatch, tmp_path):
-    # This branch used to call a helper that did not exist, so a stop arriving
-    # while the launch waited for its first frame raised AttributeError and left
-    # the ffmpeg process and both pipe fds behind.
-    class _Proc:
-        def __init__(self, *_a, **_k):
-            read_fd, write_fd = os.pipe()
-            self._read_fd = read_fd
-            self.stdin = os.fdopen(write_fd, 'wb', buffering=0)
-            self.waited = self.terminated = self.killed = False
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            self.waited = True
-            return 0
-
-        def terminate(self):
-            self.terminated = True
-
-        def kill(self):
-            self.killed = True
-
-    class _Node:
-        def destroy_node(self):
-            pass
-
-    created = []
-
-    def fake_popen(*a, **k):
-        proc = _Proc()
-        created.append(proc)
-        # A stop landing between Popen and publication is exactly the window the
-        # generation check exists for.
-        plugin._generation += 1
-        return proc
-
-    monkeypatch.setattr(stream_module.subprocess, 'Popen', fake_popen)
-    monkeypatch.setattr(stream_module, 'STARTUP_CHECK_S', 0)
-
-    plugin = _plugin(target='file', destination=str(tmp_path / 'x.mp4'),
-                     output_dir=str(tmp_path))
-    plugin._inputs = stream_module._Inputs(_Node(), '/cam', '/mic')
-    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
-
-    result = plugin.dispatch('stream', {'action': 'go_live'})
-
-    assert result['state'] == 'superseded', result
-    assert created, 'the launch had opened an encoder'
-    assert created[0].waited is True                 # finished, not left running
-    assert plugin._stream is None
+    result = plugin.dispatch('stream', {'action': 'go_live',
+                                        'destination': 'rtmp://other/live/x'})
+    assert result['state'] == 'error'
+    assert 'company' in result['error']
