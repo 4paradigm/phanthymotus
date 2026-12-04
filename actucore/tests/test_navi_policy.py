@@ -2315,3 +2315,165 @@ def test_invalid_driver_response_falls_back_to_generic_yaw(response):
     notes = P.adopt_response(config, {"response": response})
     assert config.response_yaw_gain is None
     assert len(notes) == 1 and "0.6" in notes[0]
+
+
+def test_recovery_brake_uses_ego_registered_obstacles_when_fixed_camera_spins():
+    """While spinning during recovery search, a stale unregistered depth map may not show
+    the obstacle in the front strip yet, while ego-registered obstacles do.
+    """
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   obstacle_stop_m=0.60, reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    depth = {"map": np.full((60, 80), 2.0), "source_ms": 1000}
+    registered = np.array([[0.42, 0.05], [2.0, -0.5]])
+    brake = P._recovery_brake(depth, cfg, state, registered, use_body=False,
+                              stop_line=0.60, stamp=1000)
+    assert brake is not None and brake.values == [0.] * 6
+
+
+def test_close_confirmed_person_excluded_from_detour_steering():
+    """When the confirmed user stands directly ahead while a prior detour edge is still
+    latched, goal_surface excludes the user's torso from steering obstacles while preserving
+    the 0.60 m forward brake and holding stationary without spinning away.
+    """
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, stop_tolerance_m=0.05, obstacle_stop_m=0.60,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+
+    def det_at(t):
+        return {
+            "timestamp": t,
+            "objects": [{
+                "name": "person",
+                "position": [0.0, 0.0],
+                "bbox_norm": [0.25, 0.05, 0.75, 0.95],
+                "confidence": 0.92,
+                "color": "dim vivid green",
+            }],
+        }
+
+    for i in range(4):
+        t = 1.0 + i * 0.2
+        P.step(detections=det_at(t),
+               depth={"map": np.full((60, 80), 1.2), "source_ms": int(t * 1000)},
+               odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2)
+    assert state.tracker.track and state.tracker.track.observed
+
+    state.reactive.side = -1
+    state.reactive.edge = (0.75, 0.35)
+    state.reactive.target_heading = 0.0
+    frame = np.full((60, 80), 3.0)
+    frame[3:57, 20:60] = 0.45
+    decision = P.step(detections=det_at(2.0),
+                      depth={"map": frame, "source_ms": 2000},
+                      odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2)
+    assert decision.values is not None
+    assert decision.values[0] == 0.0
+    assert decision.values[5] == 0.0
+
+
+def test_person_torso_distance_filters_bimodal_upper_torso_foreground_bleed():
+    """When foreground depth bleeds into the upper torso (20%-50%) making it strongly
+    bimodal while torso p75 agrees with the lower body (50%-75%), report the person.
+    """
+    dm = np.full((60, 80), 4.0)
+    dm[3:39, 52:64] = 2.24
+    dm[10:17, 52:64] = 0.58
+    obj = {"name": "person", "bbox_norm": [0.65, 0.05, 0.80, 0.65]}
+    assert P.person_torso_distance(obj, {"map": dm}) == pytest.approx(2.24, abs=0.05)
+
+    dm_close = np.full((60, 80), 4.0)
+    dm_close[3:57, 24:56] = 0.53
+    obj_close = {"name": "person", "bbox_norm": [0.30, 0.05, 0.70, 0.95]}
+    assert P.person_torso_distance(obj_close, {"map": dm_close}) == pytest.approx(0.53, abs=0.02)
+
+    dm_bg = np.full((60, 80), 4.5)
+    dm_bg[3:39, 55:61] = 1.50
+    assert P.person_torso_distance(obj, {"map": dm_bg}) == pytest.approx(1.50, abs=0.05)
+
+
+def test_stale_depth_age_caps_angular_velocity():
+    """When depth age exceeds 450 ms, cap angular velocity to <= 0.55 rad/s."""
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, wz_max=1.0, floor_wz=0.25,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    state.reactive.target_heading = 0.9
+    state.reactive.edge = None
+    dm = np.full((60, 80), 3.0)
+    d_fresh = P.step(detections={"timestamp": 1.0, "objects": []},
+                     depth={"map": dm, "source_ms": 1000, "age_ms": 150},
+                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    d_stale = P.step(detections={"timestamp": 1.1, "objects": []},
+                     depth={"map": dm, "source_ms": 1000, "age_ms": 600},
+                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    assert d_fresh.values is not None and abs(d_fresh.values[5]) > 0.55
+    assert d_stale.values is not None and abs(d_stale.values[5]) <= 0.55 + 1e-6
+
+
+def test_reactive_branch_triggers_stuck_failure_when_odom_reports_zero_speed():
+    """When reactive navigation commands forward motion while odom continuously
+    measures vx=0 beyond stuck_window_s, it must fail and stop publishing.
+    """
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, stuck_window_s=3.0,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    dm = np.full((60, 80), 3.0)
+    last = None
+    for i in range(40):
+        t = 1.0 + i * 0.1
+        last = P.step(
+            detections={"timestamp": t, "objects": [
+                {"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+                 "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "dim muted green"},
+            ]},
+            depth={"map": dm, "source_ms": int(t * 1000)},
+            odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+            config=cfg, state=state, dt=0.1,
+        )
+        if last.status == P.FAILED:
+            break
+    assert last is not None and last.status == P.FAILED and last.values is None
+
+
+def test_visible_target_front_blocked_pivots_toward_open_side_after_escape_delay():
+    """When a visible distant target is stalled behind a 0.60 m frontal wall with
+    no executable forward/yaw command, after front_hold_escape_s the robot pivots
+    toward the more open side if turning_clear holds with +8 cm extra padding.
+    """
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, front_hold_escape_s=2.5,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    # Confirm target first in open space at 2.5 m
+    clear = np.full((60, 80), 2.5)
+    person = [{"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "dim muted green"}]
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        P.step(detections={"timestamp": t, "objects": person},
+               depth={"map": clear, "source_ms": int(t * 1000)},
+               odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
+
+    # Now place a full-width frontal wall at 0.55 m (within 0.60 m stop line, but
+    # outside pivot radius + 0.08 m = hypot(0.23, 0.20) + 0.10 = 0.405 m) with
+    # left side much more open than right side.
+    wall = np.full((60, 80), 0.55)
+    wall[:, :25] = 2.5  # left side open
+    wall[:, 35:45] = 2.5  # narrow gap where person sits at 2.5 m
+    # Keep a low-center band at 0.55 m across corridor so front_clearance <= 0.60 m
+    wall[35:50, 25:55] = 0.55
+
+    escaped = None
+    for i in range(35):
+        t = 2.0 + i * 0.1
+        d = P.step(detections={"timestamp": t, "objects": person},
+                   depth={"map": wall, "source_ms": int(t * 1000)},
+                   odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
+        if d.values and d.values[0] == 0.0 and d.values[5] > 0.0 and "脱困" in d.reason:
+            escaped = d
+            break
+    assert escaped is not None, "expected in-place escape pivot toward open left side"
+    assert escaped.values[5] > 0.0

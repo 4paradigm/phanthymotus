@@ -8,6 +8,11 @@ from test_navi_card import _card, _running_generic_card
 from test_navi_policy import _detections, _obj, _solid_depth
 
 
+@pytest.fixture(autouse=True)
+def _legacy_controller_contract(monkeypatch):
+    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "0")
+
+
 def feed(card, distance, bearing=0.0):
     now = time.time()
     centre = 0.5 + bearing / 2.0

@@ -50,6 +50,39 @@ def for_topic(declarations, topic: str) -> dict:
     return {}
 
 
+def horizontal_intrinsics(declaration):
+    """Calibration width, focal length and principal point, in pixels."""
+    if declaration.get("schema") != SCHEMA:
+        return None
+    k = declaration.get("K")
+    if not isinstance(k, (list, tuple)) or len(k) != 9:
+        return None
+    width, fx, cx = declaration.get("width"), k[0], k[2]
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (width, fx, cx)):
+        return None
+    return (width, fx, cx) if width > 0 and fx > 0 and 0 <= cx < width else None
+
+
+def vertical_intrinsics(declaration: dict) -> tuple[int, float, float] | None:
+    """Read the vertical axis of the rectified depth camera calibration."""
+    if horizontal_intrinsics(declaration) is None:
+        return None
+    height = declaration.get("height")
+    k = declaration["K"]
+    if type(height) is not int or height <= 0 or k[3] != 0:
+        return None
+    fy, cy = k[4], k[5]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (fy, cy)):
+        return None
+    try:
+        fy, cy = float(fy), float(cy)
+    except OverflowError:
+        return None
+    if not (0 < fy < math.inf and 0 <= cy < height and math.isfinite(height / fy)):
+        return None
+    return height, fy, cy
+
+
 def half_fov(declaration: dict) -> tuple:
     """`(half_fov_rad, source)` for the horizontal axis, or `(None, reason)`.
 
@@ -107,3 +140,63 @@ def camera_id(declaration: dict) -> str:
     if not isinstance(declaration, dict):
         return ""
     return str(declaration.get("id") or "")
+
+
+def mount_topic(vendor):
+    """Use a body mount only when its camera also declares a pose-pairing clock."""
+    mount = vendor.get("body_mount")
+    clock = vendor.get("clock_reference")
+    if (not isinstance(clock, dict) or not clock.get("domain_id")
+            or clock.get("clock_id") != "host_realtime"
+            or clock.get("timestamp_basis") != "host_realtime"
+            or vendor.get("timestamp_semantics") != "source_capture_mapped"
+            or not isinstance(mount, dict) or mount.get("schema") != "motus.camera_mount/1"
+            or mount.get("mode") != "dynamic" or mount.get("length_unit") != "m"
+            or mount.get("parent_frame") not in ("base_link", "base_footprint", "body")
+            or mount.get("transform_direction") != "body_from_camera"
+            or mount.get("child_frame") != vendor.get("frame_id")
+            or not all(isinstance(value, str) and value for value in
+                       (mount.get("topic"), mount.get("epoch"), mount.get("version"),
+                        vendor.get("frame_id"), vendor.get("clock_id")))):
+        return None
+    return mount["topic"]
+
+
+def capture_mount(vendor, sample):
+    """Read the measured stamp, rigid body-from-camera transform and validation flag."""
+    import numpy as np
+
+    if not mount_topic(vendor):
+        return None
+    declared = vendor["body_mount"]
+    identity = ("schema", "mode", "length_unit", "transform_direction", "parent_frame",
+                "child_frame", "epoch", "version")
+    stamp_ns = sample.get("stamp_ns")
+    if (type(stamp_ns) is not int or stamp_ns <= 0 or sample.get("stamp_source") != "measurement"
+            or sample.get("clock_id") != vendor["clock_id"]
+            or any(sample.get(key) != declared[key] for key in identity)):
+        return None
+    measurement = sample
+    if sample.get("status") == "unavailable":
+        # The driver may repeat a measured transform under its original stamp.
+        measurement = sample.get("previous_measurement")
+        if (not isinstance(measurement, dict)
+                or any(key in measurement and measurement[key] != sample.get(key)
+                       for key in (*identity, "clock_id", "stamp_source", "source"))):
+            return None
+        previous_ns = measurement.get("stamp_ns")
+        if type(previous_ns) is not int or not 0 < previous_ns <= stamp_ns:
+            return None
+        stamp_ns = previous_ns
+    elif sample.get("status") != "available":
+        return None
+    try:
+        mat = np.asarray(measurement.get("matrix"), dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (mat.shape != (4, 4) or not np.isfinite(mat).all()
+            or not np.allclose(mat[3], (0, 0, 0, 1), atol=1e-6)
+            or not np.allclose(mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-5)
+            or not math.isclose(np.linalg.det(mat[:3, :3]), 1., abs_tol=1e-5)):
+        return None
+    return stamp_ns, mat, declared.get("accuracy_validated") is True and measurement.get("accuracy_validated") is True

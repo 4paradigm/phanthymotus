@@ -30,6 +30,8 @@ Spec: `phanthymotus-driver/README_dev.md` § "Robot Odometry (motus.odom/1)".
 
 from __future__ import annotations
 
+import math
+
 SCHEMA = "motus.odom/1"
 
 # Must match the producer's order, which is `motus.control/1` twist order. The
@@ -80,3 +82,29 @@ def interface_provides(info: dict, name: str) -> bool:
     if interface.get("schema") != SCHEMA:
         return False
     return name in (interface.get("provides") or [])
+
+
+def planar_delta(samples, start_ms, end_ms, max_gap_ms):
+    """Integrate body velocity from the start pose with bounded sample gaps."""
+    if end_ms < start_ms:
+        return None
+    if end_ms == start_ms:
+        return 0., 0., 0.
+    forward = left = yaw = 0.
+    for index, (stamp, twist) in enumerate(samples):
+        next_stamp = samples[index + 1][0] if index + 1 < len(samples) else end_ms
+        if next_stamp <= start_ms:
+            continue
+        if stamp > start_ms or min(next_stamp, end_ms) - stamp > max_gap_ms or twist is None:
+            return None
+        stop = min(next_stamp, end_ms)
+        dt = (stop - start_ms) / 1000.
+        vx, vy, wz = twist
+        mid = yaw + wz * dt / 2.
+        forward += dt * (math.cos(mid) * vx - math.sin(mid) * vy)
+        left += dt * (math.sin(mid) * vx + math.cos(mid) * vy)
+        yaw += wz * dt
+        start_ms = stop
+        if stop == end_ms:
+            return forward, left, yaw
+    return None

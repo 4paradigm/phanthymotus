@@ -33,6 +33,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -359,6 +360,34 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+def _spin_executor(executor):
+    from rclpy.exceptions import InvalidHandle
+
+    failures = 0
+    last_warn_s = 0.0
+    while True:
+        t0 = time.monotonic()
+        try:
+            executor.spin()
+            return
+        except InvalidHandle:
+            # Humble may already have queued a take on a node that just left
+            # the executor. Its failed future is removed before spin raises.
+            now = time.monotonic()
+            if now - t0 >= 1.0:
+                failures = 0
+            failures += 1
+            if failures == 1 or failures % 100 == 0 or now - last_warn_s >= 5.0:
+                log.warning(
+                    "ROS handle retired during callback dispatch (count=%d); resuming executor",
+                    failures,
+                    exc_info=(failures == 1),
+                )
+                last_warn_s = now
+            if failures >= 3:
+                time.sleep(min(0.2, 0.02 * (failures - 2)))
+
+
 def main():
     global _bundle
 
@@ -377,10 +406,7 @@ def main():
     executor = rclpy.executors.MultiThreadedExecutor()
     _bundle  = ActuCoreBundle(cfg, executor)
 
-    def _spin():
-        executor.spin()
-
-    spin_thread = threading.Thread(target=_spin, daemon=True, name="actucore_spin")
+    spin_thread = threading.Thread(target=_spin_executor, args=(executor,), daemon=True, name="actucore_spin")
     spin_thread.start()
 
     _start_registration(mcp_port, "ActuCore", "actucore")
