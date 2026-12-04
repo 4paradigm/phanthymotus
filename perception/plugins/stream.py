@@ -59,7 +59,7 @@ TARGETS = ('rtmp', 'tcp', 'file')
 FILE_SUFFIXES = ('.mp4', '.mkv', '.mov')
 
 # 0.5 s of PCM; older audio is dropped rather than growing without bound.
-_MAX_AUDIO_BACKLOG = SAMPLE_RATE
+_MAX_AUDIO_BACKLOG = SAMPLE_RATE // 2   # samples; 0.5 s of S16LE mono
 # A frame older than this is not "the current picture" any more.
 _MAX_FRAME_AGE_S = 3.0
 
@@ -289,6 +289,9 @@ class StreamPlugin:
         # `_stream is None` check, both spawn ffmpeg, and the second would
         # overwrite the first — which then keeps consuming the camera for ever.
         self._lifecycle_lock = threading.Lock()
+        # Bumped by every stop, so a start that was still discovering the graph
+        # can tell it has been superseded instead of installing its node.
+        self._generation = 0
         self._inputs = None
         self._stream = None
         self._jpeg = None
@@ -406,6 +409,7 @@ class StreamPlugin:
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
     def _stop_locked(self):
+        self._generation += 1
         stream, self._stream = self._stream, None
         if stream is not None:
             stream['cancel'].set()
@@ -464,13 +468,30 @@ class StreamPlugin:
         topics = self._topics_from(args or {})
         if not topics:
             raise ValueError('没有接入画面：请把相机和麦克风连到直播卡片')
-        with self._lock:
-            self._stop_locked()
-            self._destroy_inputs_locked()
-        inputs = self._build_inputs(topics)
-        with self._lock:
-            self._executor.add_node(inputs.node)
-            self._inputs = inputs
+        # Serialized with stop and go_live: building the inputs polls the graph for
+        # up to DISCOVERY_TIMEOUT_S, and a stop landing inside that window used to
+        # be undone by this call installing its node afterwards — the card kept
+        # consuming the camera after the caller had explicitly stopped it.
+        if not self._lifecycle_lock.acquire(blocking=False):
+            return {'state': 'starting', 'message': '上一次操作还在进行中，请稍候'}
+        try:
+            with self._lock:
+                self._stop_locked()
+                self._destroy_inputs_locked()
+                generation = self._generation
+            inputs = self._build_inputs(topics)
+            with self._lock:
+                if generation != self._generation:
+                    stale = True
+                else:
+                    stale = False
+                    self._executor.add_node(inputs.node)
+                    self._inputs = inputs
+            if stale:
+                inputs.node.destroy_node()
+                return {'state': 'superseded', 'message': '启动已被后续的 stop 取消'}
+        finally:
+            self._lifecycle_lock.release()
         missing = [name for name, topic in (('摄像头', inputs.image_topic),
                                             ('麦克风', inputs.audio_topic)) if not topic]
         result = {'state': 'ready', 'topic_in': self._topic_in()}

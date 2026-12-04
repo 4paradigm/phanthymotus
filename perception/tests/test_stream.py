@@ -638,3 +638,43 @@ def test_switching_outlet_without_a_destination_is_still_rejected():
     result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
     assert result['state'] == 'error'
     assert '指定 target' in result['error']
+
+class _SlowGraphNode:
+    """Graph that stays empty for a while, so stop can land during discovery."""
+
+    def __init__(self, plugin, on_empty=None):
+        self.calls = 0
+        self._plugin = plugin
+        self._on_empty = on_empty
+
+    def get_topic_names_and_types(self):
+        self.calls += 1
+        if self.calls == 1 and self._on_empty:
+            self._on_empty()
+        return [('/cam', ['sensor_msgs/msg/CompressedImage']),
+                ('/mic', ['audio_msgs/msg/AudioChunk'])]
+
+
+def test_a_stop_during_discovery_is_not_undone_by_the_start(monkeypatch):
+    # start released the lock while polling the graph, so a stop inside that
+    # window returned idle and the start then installed its node anyway.
+    import threading as _t
+    plugin = _plugin()
+    installed = []
+    plugin._executor.add_node = lambda node: installed.append(node)
+
+    def stop_while_discovering():
+        plugin._generation += 1          # what a concurrent stop does
+    node = _SlowGraphNode(plugin, on_empty=stop_while_discovering)
+
+    def build(topics):
+        node.get_topic_names_and_types()      # the "discovery" that stops race
+        return stream_module._Inputs(node, '/cam', '/mic')
+
+    monkeypatch.setattr(plugin, '_build_inputs', build)
+    monkeypatch.setattr(node, 'destroy_node', lambda: None, raising=False)
+
+    result = plugin.dispatch('stream', {'action': 'start', 'input_topics': ['/cam', '/mic']})
+    assert result['state'] == 'superseded'
+    assert installed == []              # nothing was installed
+    assert plugin._inputs is None
