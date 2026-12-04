@@ -126,8 +126,6 @@ class NaviPlugin:
     def __init__(self, plugin_cfg: dict, executor, namespace: str = ""):
         self._cfg = dict(plugin_cfg or {})
         self._cfg["reactive_experiment"] = os.environ.get("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1") == "1"
-        if self._cfg["reactive_experiment"]:
-            self._cfg.setdefault("slow_distance_m", 1.)
         self._executor = executor
         self._namespace = (namespace or "").strip("/")
         self._topic = self._cfg.get("topic") or DEFAULT_TOPIC
@@ -168,6 +166,7 @@ class NaviPlugin:
             if (k in policy_mod.Config.__dataclass_fields__
                 and k != "stop_tolerance_m")
         })
+        self._select_controller(has_depth_map=True)
         self._state = policy_mod.State()
 
         # Observations. A separate lock from `_lock`: these are written by ROS
@@ -231,6 +230,11 @@ class NaviPlugin:
         self._depth_bind_topic = ""
 
     # ── tool ─────────────────────────────────────────────────────────────────
+
+    def _select_controller(self, *, has_depth_map: bool):
+        self._config.reactive_experiment = self._cfg["reactive_experiment"] and has_depth_map
+        default_slow = 1. if self._config.reactive_experiment else policy_mod.Config.slow_distance_m
+        self._config.slow_distance_m = self._cfg.get("slow_distance_m", default_slow)
 
     def get_tools(self) -> list:
         tuning_properties = {
@@ -362,13 +366,15 @@ class NaviPlugin:
                                    "距离、三个轴的指令。只给人看"}],
             "topic_in": [
                 {"format": "data/json",
-                 "desc": "vop 的检测结果（必需）"},
+                 "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
                 {"format": "image/jpeg",
                  "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
                          "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
                          "于是一眼能同时看到它看见了什么和它在反应什么"},
                 {"format": "image/depth-zlib",
-                 "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一）"},
+                 "desc": "zlib 压缩深度图 640x480 uint16 mm" + (
+                     "（接入后使用反应式避障，仅接深度摘要时使用主线跟随）"
+                     if self._cfg["reactive_experiment"] else "（与深度摘要二选一）")},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
             ],
@@ -503,8 +509,7 @@ class NaviPlugin:
             self._last_decision = None
             self._published_twist = (0., 0., 0.)
             self._published_until_s = 0.
-            if self._config.reactive_experiment:
-                self._last_tick = 0.
+            self._last_tick = 0.
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
@@ -513,6 +518,10 @@ class NaviPlugin:
         with self._obs_lock:
             self._image_jpeg = None
             self._image_ms = 0
+            self._objects = self._odom = self._depth_map = None
+            self._objects_ms = self._odom_ms = self._depth_ms = 0
+            self._depth_bands = {}
+            self._recent.clear()
         try:
             self._open_publisher()
             binding, problem = self._bind_inputs(
@@ -535,6 +544,7 @@ class NaviPlugin:
         # after `adopt_limits` — the corridor's half-width is read from the
         # chassis footprint and its *angular* extent from the camera, and both
         # have to be settled before the first tick converts one into the other.
+        self._select_controller(has_depth_map=bool(binding.get("depth_map")))
         camera_problem = self._adopt_camera(args.get("camera_info"), binding)
         if camera_problem:
             self._unwind()
@@ -1017,6 +1027,8 @@ class NaviPlugin:
                               {"topic": self._view_topic,
                                "format": "image/jpeg"}],
                 "target": self._state.target,
+                "controller": ("reactive" if self._config.reactive_experiment else "mainline")
+                              if self._running else None,
                 "rate_hz": self._rate_hz,
                 "config": {**{key: getattr(self._config, key)
                               for key in _TUNING_FIELDS},
@@ -1092,12 +1104,8 @@ class NaviPlugin:
                 "目标可能先触发避障停车而无法到达。请结合实际底盘外廓核对距离设置；"
                 "自适应P不会降低避障停车距离")
         if not self._binding.get("depth_map"):
-            out.append("只接了深度摘要，没有深度图 —— 距离按目标所在的三分之一"
-                       "画面估计，精度明显变差；避障也退回按画面三等分判断，"
-                       "那是一个**角度**扇区，近处比机器人还窄（0.8 m 处只覆盖"
-                       "±0.16 m），肩膀会擦到判据之外的东西。摘要还无法表达"
-                       "「这一段有多少像素是有效的」，所以满是空洞的一段会被"
-                       "当成空旷")
+            out.append("仅接深度摘要，使用主线跟随。距离按目标所在的三分之一画面估计，"
+                       "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
         if not self._binding.get("odom"):
             out.append("没接 state/odom —— 无卡死保护，撞上东西不会自己停；"
                        "目标被遮挡时只能按**指令**（而非实测）推算它去了哪；"
@@ -1307,8 +1315,7 @@ class NaviPlugin:
                     selected = CompressedImage
                 if selected is None:
                     return False
-                callback = self._on_depth_map
-                node.create_subscription(selected, topic, callback, qos)
+                node.create_subscription(selected, topic, lambda msg: self._on_depth_map(msg, node=node), qos)
                 self._cancel_pending_depth_bind(node)
                 with self._lock:
                     if self._last_error.startswith(f"深度话题 {topic} 等待超过"):
@@ -1352,7 +1359,7 @@ class NaviPlugin:
             mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
             if mount:
                 bound["body_mount"] = mount
-                node.create_subscription(String, mount, lambda m: self._on_string("body_mount", m),
+                node.create_subscription(String, mount, lambda m: self._on_string("body_mount", m, node=node),
                                          _sensor_qos(depth=_DEPTH_PAIR_HISTORY))
         if bound["image"]:
             # Kept as bytes and decoded only when a frame is drawn: the camera
@@ -1361,10 +1368,13 @@ class NaviPlugin:
             node.create_subscription(CompressedImage, bound["image"],
                                      self._on_image, qos)
         for role in ("objects", "depth_summary", "odom"):
+            # A summary has its own receipt time and cannot refresh a wired depth map.
+            if role == "depth_summary" and bound["depth_map"] and self._config.reactive_experiment:
+                continue
             if bound[role]:
                 node.create_subscription(
                     String, bound[role],
-                    lambda message, r=role: self._on_string(r, message), qos)
+                    lambda message, r=role: self._on_string(r, message, node=node), qos)
         return bound, ""
 
     def _role_of(self, topic: str) -> str:
@@ -1446,7 +1456,7 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
-    def _on_string(self, role, message):
+    def _on_string(self, role, message, *, node=None):
         try:
             payload = json.loads(message.data)
         except Exception:                                     # noqa: BLE001
@@ -1456,6 +1466,8 @@ class NaviPlugin:
         now = int(time.time() * 1000)
         paired_received = None
         with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
             if role == "objects":
                 self._objects = self._normalise_boxes(payload)
                 self._objects_ms = now
@@ -1559,10 +1571,12 @@ class NaviPlugin:
                 self._timer.reset()
 
     def _set_depth_map(self, depth, *, received_ms=None, source_ms=None, source_ns=None,
-                       capture_ms=None, frame_id=None):
+                       capture_ms=None, frame_id=None, node=None):
         if received_ms is None:
             received_ms = int(time.time() * 1000)
         with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
             if (source_ms is not None and self._depth_source_ms is not None
                     and source_ms <= self._depth_source_ms):
                 return
@@ -1583,7 +1597,7 @@ class NaviPlugin:
         if paired_received is not None:
             self._resume_on_depth_pair(paired_received)
 
-    def _on_depth_map(self, message):
+    def _on_depth_map(self, message, *, node=None):
         received_ms = int(time.time() * 1000)
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
@@ -1592,7 +1606,8 @@ class NaviPlugin:
             depth = depth_mod.decode(data)
         except depth_mod.DepthError as error:
             with self._lock:
-                self._last_error = f"深度图解码失败：{error}"
+                if node is None or node is self._node:
+                    self._last_error = f"深度图解码失败：{error}"
             return
         if self._config.reactive_experiment:
             header = getattr(message, "header", None)
@@ -1605,9 +1620,9 @@ class NaviPlugin:
                 if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
                     source_ms, source_ns = ns // 10**6, ns
             self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns,
-                                capture_ms=capture_ms, frame_id=getattr(header, "frame_id", None))
+                                capture_ms=capture_ms, frame_id=getattr(header, "frame_id", None), node=node)
         else:
-            self._set_depth_map(depth)
+            self._set_depth_map(depth, node=node)
 
     def _open_publisher(self):
         from rclpy.node import Node

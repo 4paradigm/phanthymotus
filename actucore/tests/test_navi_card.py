@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import zlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -175,7 +177,7 @@ def test_a_card_with_only_the_summary_says_its_distances_are_coarse():
     card._running = True
     card._binding = {"objects": "/cam/objects", "depth_summary": "/cam/sum",
                      "depth_map": "", "odom": "/r1/state/odom"}
-    assert any("深度摘要" in note for note in card._degradations())
+    assert any("三分之一" in note for note in card._degradations())
 
 
 def test_a_fully_wired_card_reports_no_degradation():
@@ -263,6 +265,83 @@ class _FakeNode:
 def _bind(topics, graph=None):
     card = _card()
     return card._bind_inputs(_FakeNode(graph), topics)
+
+
+@pytest.mark.parametrize("depth_topics,expected_mode,slow_distance", [
+    (["/cam/visual_depth_summary"], "mainline", 1.5),
+    (["/cam/visual_depth"], "reactive", 1.0),
+    (["/cam/visual_depth_summary", "/cam/visual_depth"], "reactive", 1.0),
+])
+def test_controller_follows_wiring_and_stops_forward_at_060(
+        monkeypatch, depth_topics, expected_mode, slow_distance):
+    monkeypatch.delenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", raising=False)
+    now = [1000.]
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: now[0])
+    card = _card()
+    node = _FakeNode()
+    card._open_publisher = lambda: setattr(card, "_node", node)
+    started = card.dispatch("navi", dict(action="start", input_topics=["/cam/objects", *depth_topics]))
+    assert started["state"] == "running"
+    info = card.dispatch("navi", {"action": "info"})
+    assert info["controller"] == expected_mode
+    assert info["config"]["slow_distance_m"] == slow_distance
+    assert info["config"]["obstacle_stop_m"] == .60
+    assert card.dispatch("navi", dict(action="navigate_to", target="person"))["state"] == "running"
+    inputs = {topic: callback for _, topic, callback, _ in node.subscription_details}
+
+    def tick(centre_mm, send_map=True):
+        now[0] += .1
+        detections = dict(timestamp=now[0], objects=[dict(name="person", position=[0., 0.], confidence=.98)])
+        inputs["/cam/objects"](SimpleNamespace(data=json.dumps(detections)))
+        if "/cam/visual_depth" in inputs and send_map:
+            data = centre_mm.to_bytes(2, "little") * (640 * 480)
+            inputs["/cam/visual_depth"](SimpleNamespace(data=zlib.compress(data)))
+        if "/cam/visual_depth_summary" in inputs:
+            bands = dict(left=3., center=centre_mm / 1000., right=3.)
+            inputs["/cam/visual_depth_summary"](SimpleNamespace(data=json.dumps(dict(nearest_by_region=bands))))
+        return card.next_command()
+
+    if len(depth_topics) == 2:
+        assert "/cam/visual_depth_summary" not in inputs
+        assert tick(3000, send_map=False) is None
+    for _ in range(8):
+        packet = tick(3000)
+    assert packet and packet["values"][0] > 0.
+    packet = tick(600)
+    assert packet and packet["values"][0] == 0.
+    if len(depth_topics) == 2:
+        for _ in range(12):
+            packet = tick(3000, send_map=False)
+        assert card.observation()[1] is None
+        assert packet is None or not any(packet["values"])
+        assert card.dispatch("navi", {"action": "info"})["controller"] == "reactive"
+        for _ in range(8):
+            packet = tick(3000)
+        assert packet and packet["values"][0] > 0.
+
+
+def test_rewiring_drops_old_depth_and_preserves_explicit_settings(monkeypatch):
+    monkeypatch.delenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", raising=False)
+    card = _card(slow_distance_m=1.8)
+    card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
+    old_callback = old_message = None
+    wiring = (("visual_depth", "reactive"), ("visual_depth_summary", "mainline"), ("visual_depth", "reactive"))
+    for depth, mode in wiring:
+        topic = "/cam/" + depth
+        assert card.dispatch("navi", dict(action="start", input_topics=["/cam/objects", topic]))["state"] == "running"
+        assert card._config.slow_distance_m == 1.8
+        assert card.dispatch("navi", {"action": "info"})["controller"] == mode
+        if old_callback:
+            old_callback(old_message)
+        assert card.observation()[1] is None
+        old_callback = next(cb for _, t, cb, _ in card._node.subscription_details if t == topic)
+        if mode == "reactive":
+            old_message = SimpleNamespace(data=zlib.compress((3000).to_bytes(2, "little") * (640 * 480)))
+        else:
+            old_message = SimpleNamespace(data=json.dumps(dict(nearest_by_region=dict(left=3., center=3., right=3.))))
+        old_callback(old_message)
+        assert card.observation()[1] is not None
+        assert card.dispatch("navi", {"action": "stop"})["state"] == "stopped"
 
 
 def test_roles_come_from_topic_names_not_from_live_publishers():
@@ -1223,12 +1302,15 @@ def test_jpeg_preview_never_becomes_metric_depth_and_type_conflicts_refuse():
 def test_bumi_compressed_depth_creates_only_the_compressed_subscription():
     card = _card()
     node = _FakeNode({'/ubuntu/camera/depth': ['sensor_msgs/msg/CompressedImage']})
+    card._node = node
     _, problem = card._bind_inputs(node, ['/cam/objects', '/ubuntu/camera/depth'])
     assert problem == ''
     details = [entry for entry in node.subscription_details
                if entry[1] == '/ubuntu/camera/depth']
     assert [entry[0].__name__ for entry in details] == ['CompressedImage']
-    assert details[0][2] == card._on_depth_map
+    data = (1500).to_bytes(2, "little") * (640 * 480)
+    details[0][2](SimpleNamespace(data=zlib.compress(data)))
+    assert card.observation()[1]["map"][0, 0] == pytest.approx(1.5)
 
 
 def test_explicit_input_binding_selects_depth_type_while_ros_graph_is_empty():
