@@ -316,14 +316,18 @@ class _ShortWriteHandle:
 def test_a_short_write_is_finished_not_silently_truncated():
     # A partial JPEG cannot be rolled back; the remainder must be written.
     handle = _ShortWriteHandle(accept=3)
-    assert stream_module.StreamPlugin._write(handle, b'0123456789') is True
+    assert _plugin()._write(handle, b'0123456789') is True
     assert bytes(handle.buffer) == b'0123456789'
 
 
-def test_a_write_that_never_completes_fails_the_stream():
-    # Better to end the stream than to hand ffmpeg a half frame.
-    handle = _ShortWriteHandle(accept=3, then_close=True)
-    assert stream_module.StreamPlugin._write(handle, b'0123456789', budget=0.01) is False
+def test_a_write_timeout_is_backpressure_not_a_failure():
+    # A listening tcp outlet only reads once a client connects; the pipes fill and
+    # the write times out. That is backpressure, and dropping the frame is right —
+    # tearing the stream down is not.
+    plugin = _plugin()
+    handle = _ShortWriteHandle(accept=0, then_close=True)
+    assert plugin._write(handle, b'0123456789', budget=0.01) is True
+    assert plugin._stalled_writes >= 1
 
 
 def test_ffmpeg_stderr_cannot_leak_the_stream_key():
@@ -462,12 +466,19 @@ def test_config_rejects_an_unknown_target_instead_of_storing_it():
         plugin._config({'action': 'config', 'target': 'udp'})
     assert plugin._target() == 'rtmp'
 
+class _DeadPipeHandle:
+    """Raises like a pipe whose reader has exited."""
+
+    def write(self, data):
+        raise BrokenPipeError()
+
+
 def test_an_encoder_that_dies_mid_stream_says_why():
     # After the startup check, a disconnect (the platform hung up, the key was
     # revoked) used to leave the card reporting `ready` with no reason at all.
     plugin = _plugin()
     proc = _FakeProc()
-    proc.stdin = _ShortWriteHandle(accept=0, then_close=True)
+    proc.stdin = _DeadPipeHandle()
     proc.poll = lambda: None
     read_fd, write_fd = os.pipe()
     log = io.BytesIO(b'rtmp://h/live/SECRET: Connection reset by peer\n')

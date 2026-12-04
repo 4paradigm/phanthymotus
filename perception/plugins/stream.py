@@ -293,6 +293,7 @@ class StreamPlugin:
         # can tell it has been superseded instead of installing its node.
         self._generation = 0
         self._hint = ''      # one-shot note for the next go_live result
+        self._stalled_writes = 0
         self._inputs = None
         self._stream = None
         self._jpeg = None
@@ -447,9 +448,19 @@ class StreamPlugin:
         return stream
 
     def _stop(self):
+        # Bump first, then take the launch lock: a go_live that is still waiting
+        # for its first frame must see that it has been stopped and tear its own
+        # ffmpeg down, instead of installing a stream after this returns idle.
         with self._lock:
-            self._stop_locked()
-            self._destroy_inputs_locked()
+            self._generation += 1
+        held = self._lifecycle_lock.acquire(timeout=15)
+        try:
+            with self._lock:
+                self._stop_locked()
+                self._destroy_inputs_locked()
+        finally:
+            if held:
+                self._lifecycle_lock.release()
         return {'state': 'idle'}
 
     def start(self, args):
@@ -591,12 +602,16 @@ class StreamPlugin:
                 'error': '直播进行中，{} 不会生效；先 end_live 再改'.format('、'.join(differ))}
 
     def _go_live(self, args=None):
-        error = self._apply_live_args(args or {})
-        if error is not None:
-            return error
+        # The lock is taken BEFORE the arguments are applied: _apply_live_args
+        # writes _cfg['destination'], and a concurrent call that managed to slip
+        # in there would have this launch stream to *its* address — for RTMP a
+        # different stream key than the caller asked for.
         if not self._lifecycle_lock.acquire(blocking=False):
             return {'state': 'starting', 'message': '上一次开播还在准备中，请稍候'}
         try:
+            error = self._apply_live_args(args or {})
+            if error is not None:
+                return error
             return self._go_live_body()
         finally:
             self._lifecycle_lock.release()
@@ -668,6 +683,13 @@ class StreamPlugin:
                   'destination': destination, 'target': target,
                   'close': (audio_w,)}
         with self._lock:
+            if self._generation != generation:
+                # A stop landed while this launch was waiting for its first
+                # frame: honour it instead of installing a stream nobody asked
+                # for any more.
+                self._stop_proc(proc, (audio_w,))
+                log_file.close()
+                return {'state': 'superseded', 'message': '启动已被停播取消'}
             self._stream = stream
             self._frames, self._started_at = 0, time.monotonic()
             self._last_error = ''      # a new stream must not inherit an old failure
@@ -758,8 +780,7 @@ class StreamPlugin:
                 if self._stream is stream:
                     self._stop_locked()
 
-    @staticmethod
-    def _write(handle, data, budget=0.5):
+    def _write(self, handle, data, budget=0.5):
         """Write the whole frame or fail the stream — never leave half of one.
 
         A pipe only guarantees atomicity up to PIPE_BUF, and a JPEG is far
@@ -787,12 +808,15 @@ class StreamPlugin:
             # this branch the loop spins forever instead of honouring the
             # deadline.
             if time.monotonic() > deadline:
-                return False
+                # The encoder is alive but not reading — a listening tcp outlet
+                # only reads once a client connects. Dropping this frame is the
+                # right answer; tearing the stream down is not.
+                self._stalled_writes += 1
+                return True
             time.sleep(0.002)
         return True
 
-    @staticmethod
-    def _write_fd(fd, data, budget=0.5):
+    def _write_fd(self, fd, data, budget=0.5):
         if not data:
             return True
         view = memoryview(data)
@@ -809,7 +833,8 @@ class StreamPlugin:
                 sent += wrote
                 continue
             if time.monotonic() > deadline:
-                return False
+                self._stalled_writes += 1       # backpressure, not a failure
+                return True
             time.sleep(0.002)
         return True
 
