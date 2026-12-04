@@ -6,6 +6,7 @@
 """
 
 import io
+import json
 import os
 
 import pytest
@@ -696,3 +697,103 @@ def test_go_live_reaches_the_publish_step(monkeypatch, tmp_path):
     # generation reached the robot. The resulting state depends on how the fake
     # pipes behave on this platform, so only require a real answer.
     assert isinstance(result, dict) and 'state' in result, result
+
+# ── 目标表：名字 → {kind, url} ─────────────────────────────────────────────
+
+def test_a_saved_name_carries_its_kind_and_url():
+    plugin = _plugin(destinations={
+        'company': {'kind': 'rtmp', 'url': 'rtmp://h/live/SECRET'},
+        'lan': {'kind': 'tcp', 'url': 'tcp://0.0.0.0:8600'},
+    })
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin.dispatch('stream', {'action': 'go_live', 'destination': 'lan'})
+    assert plugin._target() == 'tcp'
+    assert plugin._destination() == 'tcp://0.0.0.0:8600'
+
+
+def test_info_lists_names_but_never_urls():
+    plugin = _plugin(destinations={'company': {'kind': 'rtmp',
+                                               'url': 'rtmp://h/live/SECRET'}})
+    info = plugin.dispatch('stream', {'action': 'info'})
+    assert info['destinations'] == ['company']
+    assert 'SECRET' not in json.dumps(info)
+
+
+def test_an_unknown_name_lists_the_known_ones_and_no_url():
+    plugin = _plugin(destinations={'company': {'kind': 'rtmp',
+                                               'url': 'rtmp://h/live/SECRET'}})
+    result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'other'})
+    assert result['state'] == 'error'
+    assert 'company' in result['error']
+    assert 'SECRET' not in result['error']
+
+
+def test_a_malformed_entry_is_refused_when_it_is_saved():
+    with pytest.raises(ValueError):
+        stream_module.validate_destinations({'x': {'kind': 'udp', 'url': 'udp://h'}})
+    with pytest.raises(ValueError):
+        stream_module.validate_destinations({'x': {'kind': 'rtmp', 'url': 'nope'}})
+    with pytest.raises(ValueError):
+        stream_module.validate_destinations(['not', 'a', 'mapping'])
+
+
+def test_a_url_is_never_mistaken_for_a_name():
+    # Only a key of the table is a name; a real URL keeps the old behaviour.
+    plugin = _plugin(target='rtmp', destination='rtmp://h/live/keep',
+                     destinations={'company': {'kind': 'rtmp', 'url': 'rtmp://h/live/SECRET'}})
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin.dispatch('stream', {'action': 'go_live', 'destination': 'rtmp://h/live/new'})
+    assert plugin._destination() == 'rtmp://h/live/new'
+
+def test_a_stop_during_the_first_frame_wait_leaks_nothing(monkeypatch, tmp_path):
+    # This branch used to call a helper that did not exist, so a stop arriving
+    # while the launch waited for its first frame raised AttributeError and left
+    # the ffmpeg process and both pipe fds behind.
+    class _Proc:
+        def __init__(self, *_a, **_k):
+            read_fd, write_fd = os.pipe()
+            self._read_fd = read_fd
+            self.stdin = os.fdopen(write_fd, 'wb', buffering=0)
+            self.waited = self.terminated = self.killed = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return 0
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+    class _Node:
+        def destroy_node(self):
+            pass
+
+    created = []
+
+    def fake_popen(*a, **k):
+        proc = _Proc()
+        created.append(proc)
+        # A stop landing between Popen and publication is exactly the window the
+        # generation check exists for.
+        plugin._generation += 1
+        return proc
+
+    monkeypatch.setattr(stream_module.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(stream_module, 'STARTUP_CHECK_S', 0)
+
+    plugin = _plugin(target='file', destination=str(tmp_path / 'x.mp4'),
+                     output_dir=str(tmp_path))
+    plugin._inputs = stream_module._Inputs(_Node(), '/cam', '/mic')
+    plugin._jpeg, plugin._jpeg_at = b'jpeg', stream_module.time.monotonic()
+
+    result = plugin.dispatch('stream', {'action': 'go_live'})
+
+    assert result['state'] == 'superseded', result
+    assert created, 'the launch had opened an encoder'
+    assert created[0].waited is True                 # finished, not left running
+    assert plugin._stream is None

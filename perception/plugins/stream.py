@@ -64,7 +64,7 @@ _MAX_AUDIO_BACKLOG = SAMPLE_RATE // 2   # samples; 0.5 s of S16LE mono
 _MAX_FRAME_AGE_S = 3.0
 
 CONFIG_PARAMS = ('target', 'destination', 'fps', 'bitrate_kbps',
-                 'stall_timeout_s', 'accounts')   # output_dir is deployment-only; max_duration_s: not implemented
+                 'stall_timeout_s', 'destinations', 'accounts')   # output_dir is deployment-only; max_duration_s: not implemented
 
 
 # ── 纯逻辑（没有 ROS 也能测） ────────────────────────────────────────────────
@@ -79,6 +79,32 @@ def pcm_bytes_per_tick(fps, carry):
     whole = int(exact)
     whole -= whole % 2                      # never split a 16-bit sample
     return whole, exact - whole
+
+def looks_like_address(value):
+    """A URL or an absolute path; anything else is a saved name."""
+    text = str(value or '')
+    return '://' in text or text.startswith('/')
+
+def validate_destinations(table):
+    """Every saved target must be usable before it is stored.
+
+    A name that points at a malformed address would only fail at go_live, with
+    the operator looking in the wrong place.
+    """
+    if not isinstance(table, dict):
+        raise ValueError('destinations 应该是一个对象：{名字: {kind, url}}')
+    for name, entry in table.items():
+        if not str(name).strip():
+            raise ValueError('destinations 里有空名字')
+        if isinstance(entry, str):                 # {name: url}
+            validate_destination('rtmp', entry)
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f'目标 {name!r} 应该是 {{kind, url}}')
+        kind = str(entry.get('kind') or 'rtmp')
+        if kind not in TARGETS:
+            raise ValueError(f'目标 {name!r} 的 kind={kind!r} 不可用；可用：{list(TARGETS)}')
+        validate_destination(kind, str(entry.get('url') or ''))
 
 def pick_inputs(graph, topics):
     """Which declared topic is the camera and which is the microphone.
@@ -248,7 +274,16 @@ TOOLS = [{
                             'scope': 'shared', 'default': '', 'title': '地址',
                             'description': 'rtmp 填完整地址（含推流码），tcp 填 tcp://host:port，file 填绝对路径。'
                                            '这一项是敏感设置，导出方案时会被清空。'},
-            'accounts': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
+            'destinations': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
+                             'title': '播到哪里（可保存多个）',
+                             'additionalProperties': {
+                                 'type': 'object',
+                                 'properties': {'kind': {'type': 'string', 'enum': list(TARGETS)},
+                                                'url': {'type': 'string'}},
+                                 'required': ['kind', 'url']},
+                             'description': '名字 → {kind, url}。kind 是 rtmp/tcp/file，'
+                                            'url 是该类型的完整地址。开播时只报名字，推流码不进对话；'
+                                            '导出方案时整项清空。'},            'accounts': {'type': 'object', 'x-sensitive': True, 'scope': 'shared',
                     'additionalProperties': {'type': 'string'}, 'title': '推送账号',
                     'description': '命名好的目的地址：键是账号名（如 company），值是完整推流地址。'
                                    'agent 只说账号名，推流码不进对话；导出方案时整项清空。'},
@@ -415,37 +450,42 @@ class StreamPlugin:
         stream, self._stream = self._stream, None
         if stream is not None:
             stream['cancel'].set()
-            proc = stream['proc']
-            # Let ffmpeg see EOF on both inputs and exit by itself: an MP4 only
-            # becomes playable once ffmpeg writes the moov atom, and SIGTERM
-            # arrives before that.  Measured on Q5 — terminate() left a 2.8 MB
-            # file that ffprobe refused with "moov atom not found".
-            for fd in stream.get('close', ()):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            try:
-                if proc.stdin and not proc.stdin.closed:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=8)
-            except Exception:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+            self._stop_proc(stream['proc'], stream.get('close', ()))
             try:
                 stream['log'].close()
             except Exception:
                 pass
         return stream
+
+    @staticmethod
+    def _stop_proc(proc, fds=()):
+        """Finish one ffmpeg process: close both inputs, then wait for it.
+
+        Closing the pipes is what lets ffmpeg write the mp4 trailer — SIGTERM
+        before that leaves a file ffprobe refuses with "moov atom not found"
+        (measured on Q5: 2.8 MB, unplayable). Only kill it if it will not go.
+        """
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     def _stop(self):
         # Bump first, then take the launch lock: a go_live that is still waiting
@@ -525,31 +565,69 @@ class StreamPlugin:
 
     # ── 直播 ────────────────────────────────────────────────────────────────
 
-    def _apply_live_args(self, args):
-        """One-call go_live: `account`, or `target`+`destination`, or nothing.
+    def _destinations(self):
+        """The saved table: name -> {kind, url}. `accounts` is the old shape."""
+        table = self._cfg.get('destinations')
+        if isinstance(table, dict) and table:
+            return table
+        legacy = self._cfg.get('accounts')
+        if isinstance(legacy, dict):
+            # Old shape: name -> url, all rtmp. Kept so an existing canvas keeps
+            # working instead of silently losing its destination.
+            return {name: {'kind': 'rtmp', 'url': url}
+                    for name, url in legacy.items() if isinstance(url, str)}
+        return {}
 
-        `account` names a saved destination, so an agent can say "push to the
-        company account" without the stream key ever entering the conversation
-        or its history — which `x-sensitive` cannot protect.
+    def _resolve_named(self, name):
+        """(target, url) for a saved name, or an error that never echoes the url."""
+        table = self._destinations()
+        entry = table.get(name)
+        if isinstance(entry, str):          # tolerate {name: url}
+            entry = {'kind': 'rtmp', 'url': entry}
+        if not isinstance(entry, dict):
+            known = ', '.join(sorted(table))
+            return None, {'state': 'error',
+                          'error': f'没有名为 {name!r} 的目标'
+                                   + (f'；已配置：{known}' if known else '；请先在设置里添加')}
+        kind = str(entry.get('kind') or 'rtmp')
+        url = entry.get('url')
+        if kind not in TARGETS or not isinstance(url, str) or not url:
+            return None, {'state': 'error',
+                          'error': f'目标 {name!r} 的 kind/url 不完整'}
+        try:
+            return (kind, validate_destination(kind, url)), None
+        except ValueError as exc:
+            return None, {'state': 'error', 'error': f'目标 {name!r}：{exc}'}
+
+    def _apply_live_args(self, args):
+        """One-call go_live: a saved name, or `target`+`destination`, or nothing.
+
+        A saved name lets an agent say "push to the company account" without the
+        stream key ever entering the conversation or its history — which
+        `x-sensitive` cannot protect.
         """
         name = str(args.get('account') or '').strip()
+        # `destination` is also accepted as a name; a URL or an absolute path is
+        # never a key, so the two cases cannot be confused.
+        literal = args.get('destination')
+        if not name and isinstance(literal, str) and literal.strip() \
+                and not looks_like_address(literal):
+            # Not a URL and not an absolute path, so it can only be a name.
+            name, literal = literal.strip(), None
         if name:
-            accounts = self._cfg.get('accounts') or {}
-            if not isinstance(accounts, dict) or name not in accounts:
-                known = ', '.join(sorted(accounts)) if isinstance(accounts, dict) else ''
-                return {'state': 'error',
-                        'error': f'没有名为 {name!r} 的账号'
-                                 + (f'；已配置：{known}' if known else '；请先在设置里添加')}
-            refused = self._refuse_while_live({'target': 'rtmp',
-                                               'destination': accounts[name]})
+            resolved, error = self._resolve_named(name)
+            if error:
+                return error
+            kind, url = resolved
+            refused = self._refuse_while_live({'target': kind, 'destination': url})
             if refused:
                 return refused
             with self._lock:
-                self._cfg['target'] = 'rtmp'
-                self._cfg['destination'] = accounts[name]
+                self._cfg['target'] = kind
+                self._cfg['destination'] = url
             return None
         target = args.get('target')
-        destination = args.get('destination')
+        destination = literal
         if target is None and destination is None:
             return None
         if target is not None:
@@ -880,6 +958,9 @@ class StreamPlugin:
             info.update({'duration_s': round(now - started_at, 1), 'frames': frames})
         if self._last_error:
             info['last_error'] = self._last_error
+        names = sorted(self._destinations())
+        if names:
+            info['destinations'] = names
         if self._hint:
             info['warning'] = self._hint
             self._hint = ''
@@ -915,6 +996,8 @@ class StreamPlugin:
                                                'bitrate_kbps')})
         if refused:
             raise ValueError(refused['error'])
+        if args.get('destinations') is not None:
+            validate_destinations(args['destinations'])
         if args.get('target') is not None and str(args['target']) not in TARGETS:
             # The schema enum is not a validator: an out-of-enum target used to
             # be stored and then broke every later go_live until repaired by hand.
