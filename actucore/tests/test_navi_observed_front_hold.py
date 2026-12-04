@@ -86,3 +86,72 @@ def test_front_hold_escapes_toward_open_side_after_hold_delay():
     # Once front clears (> 0.63 m), hold releases cleanly
     cleared = step(100 + 27 * 100, np.full((60, 80), 2.5))
     assert state.recovery_stop_ms is None and cleared.status == policy.SEARCHING
+
+
+def test_front_hold_escapes_smoothly_when_depth_is_slower_than_control_loop():
+    """With 5 Hz depth feeding a 10 Hz control loop (repeated source_ms on
+    inter-frame ticks), front_hold_for_s must accumulate without resetting,
+    trigger front_hold_escape_s=2.5 s within ~2.6 s, and keep publishing the
+    escape pivot smoothly across repeated-stamp ticks until front clears.
+    """
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
+                           front_hold_escape_s=2.5, floor_wz=0.25)
+    state = policy.State(target="person")
+    # Wall close on left/center (0.50 m), open corridor on right (2.5 m)
+    dm = np.full((60, 80), 2.5)
+    dm[:, :45] = 0.50
+
+    def step(stamp, depth_map=dm):
+        return policy.step(detections={"objects": []},
+                           depth={"source_ms": stamp, "map": depth_map},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+
+    assert step(100).values == [0.] * 6
+    # 5 Hz depth (new stamp every 200 ms) at 10 Hz control ticks
+    escaped_tick = None
+    for tick in range(1, 30):
+        stamp = 100 + (tick // 2) * 200
+        d = step(stamp)
+        if d.values is not None and abs(d.values[5]) > 0.25:
+            escaped_tick = tick
+            break
+    assert escaped_tick is not None and escaped_tick <= 27
+    # Subsequent ticks (both repeated-stamp and new-stamp) must keep pivoting
+    # continuously without dropping back to None ("等待新的正前净空").
+    last_stamp = 100 + (escaped_tick // 2) * 200
+    for extra in range(1, 7):
+        tick = escaped_tick + extra
+        stamp = 100 + (tick // 2) * 200
+        last_stamp = stamp
+        d = step(stamp)
+        assert d.values is not None and d.values[0] == 0.0 and d.values[5] < -0.25
+        assert "脱困" in d.reason
+    # Once front clears on a newer depth frame, hold releases cleanly
+    cleared = step(last_stamp + 200, np.full((60, 80), 2.5))
+    assert state.recovery_stop_ms is None and cleared.status == policy.SEARCHING
+
+
+def test_front_hold_with_stale_depth_does_not_blind_pivot_and_hits_idle_timeout():
+    """When depth stops updating altogether (constant source_ms), even with
+    turning_clear=True and front_hold_escape_s=2.5 s, the robot must not
+    blind-pivot on stale depth and must fail on idle_timeout_s.
+    """
+    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+                           half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
+                           front_hold_escape_s=2.5, idle_timeout_s=10.0, floor_wz=0.25)
+    state = policy.State(target="person")
+    dm = np.full((60, 80), 2.5)
+    dm[:, :45] = 0.50
+
+    assert policy.step(detections={"objects": []}, depth={"source_ms": 100, "map": dm},
+                       odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1).values == [0.] * 6
+    last = None
+    for _ in range(110):
+        last = policy.step(detections={"objects": []}, depth={"source_ms": 100, "map": dm},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=.1)
+        assert "脱困" not in last.reason
+        if last.status == policy.FAILED:
+            break
+        assert last.values is None
+    assert last is not None and last.status == policy.FAILED

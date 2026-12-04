@@ -930,7 +930,7 @@ def decide_command(*, detections, depth, odom, config: Config, state: State,
             forward_floor = max(forward_floor, moving[0] or 0.)
     prior_stop_ms = state.recovery_stop_ms
     decision = _decide(detections, depth, odom, config, state, dt, forward_floor)
-    escaping_hold = (decision.observed_front_hold and decision.values is not None
+    escaping_hold = (state.front_hold_escape_side != 0 and decision.values is not None
                      and abs(decision.values[5]) > 1e-6)
     if (prior_stop_ms is not None and state.recovery_stop_ms is not None
             and not escaping_hold
@@ -1091,7 +1091,7 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
         state.recovery_stop_ms = max(stamp, held or 0)
         target_live = state.tracker.track is not None and state.tracker.track.observed
         rear = config.reactive_rear_m or 2. * config.half_width_m
-        if held is not None and not target_live:
+        if held is not None and not target_live and state.idle_for_s < 1.0:
             wz = _try_front_hold_escape(config, state, points, rear, stop_line,
                                         front_clear, state.front_hold_for_s)
             if wz is not None:
@@ -1698,11 +1698,11 @@ def _account_idle(decision: Decision, state: State, config: Config,
 
     moving = decision.values is not None and any(abs(v) > 1e-6
                                                  for v in decision.values)
+    target_live = state.tracker.track is not None and state.tracker.track.observed
     # A newly measured obstruction calls for the same stationary action.
     # Repeated/stale depth and failed publications still consume the idle timeout.
     if decision.observed_front_hold:
         state.idle_for_s = 0.0
-        target_live = state.tracker.track is not None and state.tracker.track.observed
         if target_live:
             state.front_hold_for_s = 0.0
             state.front_hold_escape_side = 0
@@ -1715,13 +1715,26 @@ def _account_idle(decision: Decision, state: State, config: Config,
             f"while target lost ({decision.reason}); giving up")
         return Decision(None, FAILED, state.failed_reason,
                         distance_m=decision.distance_m, bearing=decision.bearing)
-    if moving:
+    in_recovery_hold = (
+        state.recovery_stop_ms is not None
+        and (decision.values is None or state.front_hold_escape_side != 0)
+    )
+    if moving and not in_recovery_hold:
         state.idle_for_s = 0.0
         state.front_hold_for_s = 0.0
         state.front_hold_escape_side = 0
         return decision
-    state.front_hold_for_s = 0.0
-    state.front_hold_escape_side = 0
+    if in_recovery_hold and not target_live:
+        state.front_hold_for_s += dt
+        if state.front_hold_for_s >= config.front_hold_timeout_s:
+            state.failed_reason = (
+                f"front obstacle held for {config.front_hold_timeout_s:.0f}s "
+                f"while target lost ({decision.reason}); giving up")
+            return Decision(None, FAILED, state.failed_reason,
+                            distance_m=decision.distance_m, bearing=decision.bearing)
+    else:
+        state.front_hold_for_s = 0.0
+        state.front_hold_escape_side = 0
 
     state.idle_for_s += dt
     if state.idle_for_s < config.idle_timeout_s:

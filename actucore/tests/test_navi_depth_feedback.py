@@ -25,7 +25,7 @@ def drive(monkeypatch):
     monkeypatch.setattr(state.tracker, "step", lambda **kwargs: target)
 
     def step(image, source_ms=200, **observations):
-        depth = dict(map=image, source_ms=source_ms, body_from_optical=MOUNT) | observations
+        depth = {**dict(map=image, source_ms=source_ms, body_from_optical=MOUNT), **observations}
         return policy.step(detections={}, depth=depth, odom=None, config=config, state=state, dt=.1)
     return step
 
@@ -439,8 +439,8 @@ def test_previous_mount_respects_camera_identity_and_depth_registration(monkeypa
     card._set_depth_map(clear, source_ms=900, source_ns=earlier, received_ms=900)
     card._set_depth_map(clear, source_ms=1000, source_ns=current, received_ms=1000)
     sample = dict(declaration, status="unavailable", stamp_source="measurement", clock_id="camera",
-                  stamp_ns=current, previous_measurement=dict(stamp_ns=earlier, matrix=MOUNT.tolist()) | measurement)
-    card._on_string("body_mount", SimpleNamespace(data=json.dumps(sample | envelope)))
+                  stamp_ns=current, previous_measurement={**dict(stamp_ns=earlier, matrix=MOUNT.tolist()), **measurement})
+    card._on_string("body_mount", SimpleNamespace(data=json.dumps({**sample, **envelope})))
     assert set(card._depth_mounts) == ({earlier} if saved else set())
     # Reusing an older frame for the newer raw depth also requires measured motion.
     assert card.observation()[1]["body_from_optical"] is None
