@@ -206,6 +206,7 @@ class NaviPlugin:
         self._depth_frame_id = None
         self._depth_vendor = {}
         self._depth_mounts = {}
+        self._depth_mount_validated: bool | None = None
         self._depth_frames = {}
         self._paired_depth = None
         self._motion_samples = deque(maxlen=256)
@@ -675,6 +676,7 @@ class NaviPlugin:
             self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
             self._depth_frame_id = None
             self._depth_mounts.clear()
+            self._depth_mount_validated = None
             self._depth_frames.clear()
             self._paired_depth = None
 
@@ -1127,6 +1129,8 @@ class NaviPlugin:
         out.extend(self._response_notes)
         out.extend(self._odom_notes)
         out.extend(self._camera_notes)
+        if self._depth_mount_validated is False:
+            out.append("相机动态外参未经过精度标定验证（accuracy_validated=false），高度过滤结果仅供参考")
         if not all(self._objects_frame):
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
@@ -1478,12 +1482,13 @@ class NaviPlugin:
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:
-                    stamp_ns, mount, _ = measurement
+                    stamp_ns, mount, validated = measurement
                     if payload["status"] == "unavailable" and (
                             stamp_ns in self._depth_mounts
                             or self._depth_source_ns is not None and stamp_ns < self._depth_source_ns
                             and stamp_ns not in self._depth_frames):
                         return
+                    self._depth_mount_validated = validated
                     self._depth_mounts[stamp_ns] = mount
                     paired_received = self._pair_depth(stamp_ns)
                     if len(self._depth_mounts) > 32:
@@ -1664,7 +1669,7 @@ class NaviPlugin:
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
             depth_age = (self._config.max_depth_age_ms or max_age
                          if self._config.reactive_experiment else max_age)
-            registered_age = (max(depth_age, 850)
+            registered_age = (max(depth_age, 750)
                               if self._config.reactive_experiment and self._config.max_depth_age_ms is None
                               else depth_age)
             fresh_depth = self._depth_ms > 0 and now - self._depth_ms <= registered_age
@@ -1673,12 +1678,23 @@ class NaviPlugin:
             if depth is not None and self._config.reactive_experiment:
                 stamp = self._depth_source_ms or self._depth_ms
                 # Receipt freshness is checked above. Check transport age
-                # when the frame arrived, so timely frames keep that window.
+                # when the frame arrived, and enforce total capture-to-now age
+                # when the depth header uses host wall-clock time so outgoing
+                # commands never exceed downstream staleness gates.
                 if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
                     depth = None
                 else:
                     delta = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
-                    if now - self._depth_ms > depth_age and delta is None:
+                    # Uncompensated depth and head-mounted RGB-D (body_mount)
+                    # must satisfy total capture-to-now age <= registered_age
+                    # so outgoing commands stay below downstream staleness gates.
+                    # Ego-registered LiDAR depth bridges carry 300-1100ms
+                    # projection latency compensated by planar_delta and stay
+                    # bounded by receipt age <= registered_age + transport <= 1200ms.
+                    if ((now - self._depth_ms > depth_age and delta is None)
+                            or (self._depth_header_host_time
+                                and (delta is None or self._depth_mount_required)
+                                and now - stamp > registered_age)):
                         depth = None
                     else:
                         depth["frame_id"] = self._depth_frame_id
@@ -1776,7 +1792,14 @@ class NaviPlugin:
         obs_ms = self._objects_ms or int(now * 1000)
         if self._config.reactive_experiment:
             if any(values) and depth:
-                depth_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+                source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+                recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+                if (self._depth_header_host_time
+                        and isinstance(source_ms, (int, float))
+                        and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                    depth_ms = int(source_ms)
+                else:
+                    depth_ms = recv_ms
                 # Local depth supports the detour or a retained doorway
                 # while the original target is temporarily occluded.
                 track = self._state.tracker.track

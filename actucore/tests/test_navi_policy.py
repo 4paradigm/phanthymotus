@@ -2410,3 +2410,29 @@ def test_stale_depth_age_caps_angular_velocity():
                      odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
     assert d_fresh.values is not None and abs(d_fresh.values[5]) > 0.55
     assert d_stale.values is not None and abs(d_stale.values[5]) <= 0.55 + 1e-6
+
+
+def test_reactive_branch_triggers_stuck_failure_when_odom_reports_zero_speed():
+    """When reactive navigation commands forward motion while odom continuously
+    measures vx=0 beyond stuck_window_s, it must fail and stop publishing.
+    """
+    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, stuck_window_s=3.0,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    dm = np.full((60, 80), 3.0)
+    last = None
+    for i in range(40):
+        t = 1.0 + i * 0.1
+        last = P.step(
+            detections={"timestamp": t, "objects": [
+                {"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+                 "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "dim muted green"},
+            ]},
+            depth={"map": dm, "source_ms": int(t * 1000)},
+            odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+            config=cfg, state=state, dt=0.1,
+        )
+        if last.status == P.FAILED:
+            break
+    assert last is not None and last.status == P.FAILED and last.values is None

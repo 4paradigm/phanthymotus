@@ -1537,7 +1537,15 @@ def _decide(detections, depth, odom, config: Config, state: State,
             state.last_seen_side = math.copysign(1., track.bearing_rad)
             state.searching_for_s = 0.
             state.searched_rad = 0.
-        return _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom)
+        decision = _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom)
+        vx = decision.values[0] if decision.publishes and decision.values else 0.0
+        stuck = _stuck(odom, state, vx, dt, config)
+        if stuck:
+            state.failed_reason = stuck
+            return Decision(None, FAILED, stuck,
+                            distance_m=decision.distance_m, bearing=decision.bearing)
+        state.commanded_vx = vx
+        return decision
 
     # No usable observation is not the same as "nothing is there". Emitting
     # nothing lets the watchdog stop the robot, which is the right resting

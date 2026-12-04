@@ -663,7 +663,7 @@ def test_soft_reacquisition_waits_for_detour_and_turn_back_before_taking_over_by
     """
     cfg = policy.Config(
         reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
-        stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25, vx_max=0.30,
         reactive_intrinsics=(80, 62., 40.), strict_person_identity=False,
         reacquire_grace_s=1.5,
     )

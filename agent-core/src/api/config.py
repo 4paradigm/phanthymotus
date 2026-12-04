@@ -662,7 +662,8 @@ async def _do_start_project_impl():
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
                                  control_interface: dict = None,
-                                 camera_info: dict = None, input_bindings: dict = None):
+                                 camera_info: dict = None, input_bindings: dict = None,
+                                 odom_interfaces: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -716,6 +717,8 @@ async def _do_start_project_impl():
             args['camera_info'] = camera_info
         if input_bindings:
             args['input_bindings'] = input_bindings
+        if odom_interfaces:
+            args['odom_interfaces'] = odom_interfaces
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -1099,8 +1102,17 @@ async def _do_start_project_impl():
             continue
 
         cameras, bindings = _upstream_camera_info(card.get('id', ''))
+        odom_interfaces = {}
+        for conn in [c for c in connections if c.get('toCardId') == card.get('id', '')]:
+            up_info = resolved_info.get(conn.get('fromCardId')) or {}
+            odom_iface = up_info.get('odom_interface')
+            if isinstance(odom_iface, dict):
+                topic = _topic_of_connection(conn)
+                if topic and topic not in odom_interfaces:
+                    odom_interfaces[topic] = odom_iface
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
-                                 control_interface=descriptor, camera_info=cameras, input_bindings=bindings)
+                                 control_interface=descriptor, camera_info=cameras,
+                                 input_bindings=bindings, odom_interfaces=odom_interfaces or None)
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:

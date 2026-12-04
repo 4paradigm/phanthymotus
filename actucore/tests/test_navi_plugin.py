@@ -285,3 +285,38 @@ def test_observation_accepts_ego_registered_lidar_depth_between_500ms_and_800ms(
     card._odom_ms = now_ms - 20
     _, depth_with_odom, _ = card.observation()
     assert depth_with_odom is not None and depth_with_odom.get("planar_delta") is not None
+
+    # Depth older than 750 ms (e.g. 820 ms, past Tianyi's 800 ms gate) must be rejected
+    card2 = plugin.NaviPlugin({}, None)
+    card2._config.reactive_experiment = True
+    card2._config.max_obs_age_ms = 500
+    card2._config.max_depth_age_ms = None
+    for dt_ms in range(900, -1, -50):
+        card2._motion_samples.append((now_ms - dt_ms, (0.2, 0.0, 0.0)))
+    card2._odom = {"vx": 0.2, "vy": 0.0, "wz": 0.0}
+    card2._odom_ms = now_ms - 20
+    card2._set_depth_map(np.full((60, 80), 1.5, dtype=np.float32),
+                         received_ms=now_ms - 820, source_ms=now_ms - 820)
+    _, depth_too_old, _ = card2.observation()
+    assert depth_too_old is None
+
+
+def test_command_obs_stamp_uses_host_source_ms_and_reports_unvalidated_mount():
+    """Command obs_stamp_ms must reflect the depth capture source_ms rather than
+    receipt time, and an unvalidated body_mount must surface in degraded notes.
+    """
+    card = plugin.NaviPlugin({}, None)
+    card._running = True
+    card._config.reactive_experiment = True
+    card._depth_header_host_time = True
+    now = time.time()
+    now_ms = int(now * 1000)
+    source_ms = now_ms - 600
+    depth = {"source_ms": source_ms, "received_ms": now_ms}
+    decision = policy.Decision([0.2, 0., 0., 0., 0., 0.], policy.APPROACHING, "test")
+    card._objects_ms = now_ms
+    msg = card._message_for(decision, depth, now)
+    assert msg["obs_stamp_ms"] == source_ms
+
+    card._depth_mount_validated = False
+    assert any("accuracy_validated=false" in note for note in card._degradations())
