@@ -935,16 +935,8 @@ async def _test_preflight(payload: dict) -> Optional[dict]:
 
 
 def _canvas_editor_conflict(session_id: str) -> Optional[str]:
-    """别人正在编辑画布时返回其 session id。
-
-    载入会直接改写 canvas_layout，绕过 api/canvas.py 的编辑锁；如果另一个
-    浏览器正持有锁，它的下一次自动保存会把刚载入的画布覆盖回去。
-    """
-    from api.canvas import current_editor
-    editor = current_editor()
-    if editor and editor != session_id:
-        return editor
-    return None
+    from api.canvas import editor_conflict
+    return editor_conflict(session_id)
 
 
 @router.post('/align-device')
@@ -994,12 +986,6 @@ async def apply(request: fastapi.Request, req: LoadRequest):
     if not req.confirm:
         return {'code': 428, 'error': '需要 confirm=true —— 载入会覆盖当前配置'}
 
-    conflict = _canvas_editor_conflict(req.session_id)
-    if conflict:
-        return {'code': 423,
-                'error': '有其他会话正在编辑画布，请先让对方退出编辑再载入',
-                'editor': conflict}
-
     token = _get_rc_token(request)
     loaded = await _load_solution(req, token)
     if not loaded.get('ok'):
@@ -1028,12 +1014,19 @@ async def apply(request: fastapi.Request, req: LoadRequest):
                     'error': '以下容器的版本还没对齐到方案记录的 tag，请先完成对齐',
                     'misaligned': misaligned}
 
+    if BLOCK_CANVAS not in includes and (conflict := _canvas_editor_conflict(req.session_id)):
+        return {'code': 423,
+                'error': '有其他会话正在编辑画布，请先让对方退出编辑再载入',
+                'editor': conflict}
+
     applied: dict = {}
 
     # 1) 画布 —— deviceRef 换回本机 mcpId
     if BLOCK_CANVAS in includes:
-        applied['canvas'] = await _apply_canvas(payload.get('canvas') or {},
-                                                resolved['mapping'])
+        canvas_result = await _apply_canvas(payload.get('canvas') or {}, resolved['mapping'], req.session_id)
+        if canvas_result['code'] != 200:
+            return canvas_result
+        applied['canvas'] = canvas_result['data']
 
     # 2) 技能
     if BLOCK_SKILLS in includes:
@@ -1073,10 +1066,9 @@ async def apply(request: fastapi.Request, req: LoadRequest):
     return {'code': 200, 'data': {'applied': applied, 'needsConfig': needs_config}}
 
 
-async def _apply_canvas(canvas: dict, mapping: dict) -> dict:
+async def _apply_canvas(canvas: dict, mapping: dict, session_id: str) -> dict:
     """写画布布局与卡片配置。"""
-    from api.canvas import (apply_tool_config, delete_all_tool_configs,
-                            notify_layout_changed, tool_config_key)
+    from api.canvas import CanvasSnapshot, apply_solution_layout
 
     cards = []
     for card in canvas.get('cards') or []:
@@ -1106,22 +1098,7 @@ async def _apply_canvas(canvas: dict, mapping: dict) -> dict:
             c['toMcpId'] = target['mcpId']
         exec_connections.append(c)
 
-    old_cards = (config.main.get('canvas_layout', {}) or {}).get('cards', [])
-    config.main['canvas_layout'] = {
-        'cards':           cards,
-        'connections':     connections,
-        'execConnections': exec_connections,
-        'transform':       canvas.get('transform') or {},
-    }
-    # 方案里的卡片是整套替换的，被换掉的那些卡片的实例不会再有人来停它
-    from api.config import stop_removed_cards
-    await stop_removed_cards(old_cards, cards)
-    # 绕过编辑锁直接改写了布局，所有开着画布的客户端都得重新拉一次
-    notify_layout_changed()
-
-    # 卡片配置：先清空旧的，再写包体里的
-    removed = delete_all_tool_configs()
-    written = 0
+    settings = {}
     for key, value in (canvas.get('toolConfigs') or {}).items():
         parts = key.split(':')
         if len(parts) < 2:
@@ -1133,13 +1110,20 @@ async def _apply_canvas(canvas: dict, mapping: dict) -> dict:
             continue
         if instance_id and instance_id not in card_ids:
             continue
-        config.main[tool_config_key(mcp_id, tool_name, instance_id)] = value
-        apply_tool_config(mcp_id, tool_name, value, instance_id)
-        written += 1
+        settings[(mcp_id, tool_name, instance_id)] = value
 
-    return {'cards': len(cards),
-            'connections': len(connections) + len(exec_connections),
-            'toolConfigsWritten': written, 'toolConfigsRemoved': removed}
+    layout = CanvasSnapshot(cards=cards, connections=connections, execConnections=exec_connections,
+                            transform=canvas.get('transform') or {})
+    result = await apply_solution_layout(layout, session_id, settings)
+    if result['code'] != 200:
+        return result
+
+    return {'code': 200, 'data': {
+        'cards': len(cards),
+        'connections': len(connections) + len(exec_connections),
+        'toolConfigsWritten': len(settings),
+        'toolConfigsRemoved': result['toolConfigsRemoved'],
+    }}
 
 
 async def _apply_skills(skills: list, token: Optional[str]) -> dict:
