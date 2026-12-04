@@ -621,3 +621,20 @@ def test_config_cannot_widen_the_recording_root(tmp_path):
     with pytest.raises(ValueError):
         plugin._config({'action': 'config', 'output_dir': '/'})
     assert plugin._file_root() == str(tmp_path)
+
+def test_a_replayed_target_with_no_destination_uses_the_stored_one():
+    # The canvas replays the whole config into every call, so go_live arrives
+    # with target equal to the configured one and no destination. That is not a
+    # request to change outlet, and must not be rejected as one.
+    plugin = _plugin(target='file', destination='/models/stream/x.mp4')
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
+    assert '指定 target' not in result.get('error', '')
+
+
+def test_switching_outlet_without_a_destination_is_still_rejected():
+    plugin = _plugin(target='rtmp', destination='rtmp://h/live/old')
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'target': 'file'})
+    assert result['state'] == 'error'
+    assert '指定 target' in result['error']

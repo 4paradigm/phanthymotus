@@ -524,10 +524,12 @@ class StreamPlugin:
             if target not in TARGETS:
                 return {'state': 'error',
                         'error': f'未知的推流目标 {target!r}；可用：{list(TARGETS)}'}
-            if destination is None:
-                # A target without a destination cannot be honoured: the old
-                # address would keep streaming while the caller believed another
-                # outlet had been selected.
+            if destination is None and target != self._target():
+                # A *different* outlet without a destination cannot be honoured:
+                # the old address would keep streaming while the caller believed
+                # another outlet had been selected. A target that merely repeats
+                # the configured one is what the canvas sends on every replay, so
+                # that case falls through to the stored destination.
                 return {'state': 'error',
                         'error': f'指定 target={target!r} 时还要给出 destination（或用 account）'}
         else:
