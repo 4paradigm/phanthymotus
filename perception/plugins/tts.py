@@ -29,6 +29,12 @@ from std_msgs.msg import String
 
 from utils.resample import downsample_24k_to_16k
 from plugins.zh_text_norm import ZhTextNormalizer
+from plugins.xiaoyou_tts.runtime.model_bundle import (
+    DEFAULT_VOICEPACK_LABEL as XIAOYOU_DEFAULT_VOICEPACK_LABEL,
+    VOICEPACKS as _XIAOYOU_VOICEPACKS,
+    VOICEPACK_LABELS as XIAOYOU_VOICEPACK_LABELS,
+    resolve_voicepack as _resolve_xiaoyou_voicepack,
+)
 
 log = logging.getLogger(__name__)
 
@@ -36,10 +42,11 @@ XIAOYOU_TTS_ENGINE = "xiaoyou-zh-en"
 XIAOYOU_LANGUAGES = ("zh", "en")
 _XIAOYOU_FIXED_SETTINGS = {
     "xiaoyou_device": "gpu",
-    "xiaoyou_speaker_id": 0,
     "xiaoyou_speed": 1.0,
 }
-_XIAOYOU_CONFIG_KEYS = ("xiaoyou_language", "runtime_manifest_sha256", *_XIAOYOU_FIXED_SETTINGS)
+_XIAOYOU_CONFIG_KEYS = (
+    "xiaoyou_language", "voicepack", "runtime_manifest_sha256", *_XIAOYOU_FIXED_SETTINGS,
+)
 
 SAMPLE_RATE = 16000
 CHUNK_BYTES = 3200  # 100ms @ 16kHz 16-bit mono
@@ -318,9 +325,11 @@ TOOLS = [
                     "x-show-when": {"tts_engine": "mms-th"}},
                 "speaker_id": {"type": "integer", "description": "Speaker ID (vits2-zh-en and mms-th support 0 only; for kokoro-multi it is an index within the selected language — 0 is that language's first voice, and the voice moves with tts_language)", "default": 0, "scope": "shared",
                                "x-hide-when": {"tts_engine": XIAOYOU_TTS_ENGINE}},
-                "xiaoyou_speaker_id": {"title": "Speaker ID", "type": "integer",
-                                       "enum": [_XIAOYOU_FIXED_SETTINGS["xiaoyou_speaker_id"]], "default": 0,
-                                       "scope": "shared", "x-show-when": {"tts_engine": XIAOYOU_TTS_ENGINE}},
+                "voicepack": {"title": "Voicepack", "type": "string",
+                              "enum": list(XIAOYOU_VOICEPACK_LABELS),
+                              "description": "Voicepack for xiaoyou-zh-en (switches instantly without reloading the model)",
+                              "default": XIAOYOU_DEFAULT_VOICEPACK_LABEL,
+                              "scope": "shared", "x-show-when": {"tts_engine": XIAOYOU_TTS_ENGINE}},
                 "speed":      {"type": "number", "description": "Speech speed (1.0 = normal)", "default": 1.0, "scope": "shared",
                                "x-hide-when": {"tts_engine": XIAOYOU_TTS_ENGINE}},
                 "xiaoyou_speed": {"title": "Speech speed (1.0 = normal)", "type": "number",
@@ -2386,6 +2395,7 @@ class TTSPlugin:
             "model_dir": model_dir,
             "runtime_manifest_sha256": pin,
             "language": cfg.get("xiaoyou_language", "auto"),
+            "voicepack": cfg.get("voicepack", XIAOYOU_DEFAULT_VOICEPACK_LABEL),
             "warmup": cfg.get("warmup", True) if configured else True,
             "pace_audio": os.environ.get("XIAOYOU01_TTS_BENCHMARK") != "1",
         }, self._executor, on_status=on_status if revision is not None else None)
@@ -2634,8 +2644,14 @@ class TTSPlugin:
                     if language not in ("auto", *XIAOYOU_LANGUAGES):
                         return {"state": "error", "message": "xiaoyou_language must be auto, zh or en"}
                     self._cfg["xiaoyou_language"] = language
-                    if self._impl is not None and self._impl_engine == engine:
-                        return self._impl.dispatch(name, {"action": "config", "language": language})
+                    forwarded["language"] = language
+                if "voicepack" in args:
+                    try:
+                        resolved_vp = _resolve_xiaoyou_voicepack(args["voicepack"])
+                    except ValueError as error:
+                        return {"state": "error", "message": str(error)}
+                    self._cfg["voicepack"] = _XIAOYOU_VOICEPACKS[resolved_vp]
+                    forwarded["voicepack"] = resolved_vp
             else:
                 for key in SHARED_CONFIG_KEYS:
                     if key in forwarded:

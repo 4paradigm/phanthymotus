@@ -20,11 +20,12 @@ import numpy as np
 from .cuda_engine import GPUEnginePool
 from ..frontend.phonemizer import FrontendWorker, require_runtime
 from .model_bundle import (
-    CONFIG_SHA, EXPECTED_PROFILES, FRONTEND_SHA, GLOBAL_STEP, GRAPH_SHAS,
+    CONFIG_SHA, DEFAULT_VOICEPACK, EXPECTED_PROFILES, FRONTEND_SHA, GLOBAL_STEP, GRAPH_SHAS,
     JP5_EXPECTED_PROFILES, JP5_GRAPH_SHAS, JP5_PLAN_SHAS,
     NATIVE_WEIGHTS_SHA, NORMALIZATION_MODULE_SHAS, OPERATING_F_RANGE, PHASE_DSP_SHA,
     PLAN_SHAS, SOURCE_SHA, STREAM_POLICY, STYLE_FILE_SHA, STYLE_RAW_SHA, SYNTHESIS_SOURCE_SHA, TERMS_FILE,
-    TERMS_SHA, TRT_VERSION_PREFIX, VOICE_ID, ensure_runtime_bundle, resolve_runtime_manifest_pin, sha,
+    TERMS_SHA, TRT_VERSION_PREFIX, VOICE_ID, VOICEPACK_FILE_SHAS, VOICEPACK_RAW_SHAS, VOICEPACKS,
+    ensure_runtime_bundle, resolve_runtime_manifest_pin, resolve_voicepack, sha,
     validate_frontend_files,
 )
 
@@ -110,9 +111,14 @@ class ProfileLimitError(ValueError):
     """Text is intact, but the verified model profile cannot contain this clause."""
 
 
-def validate_options(language='auto', speed=1.0, speaker_id=0):
-    if language not in ('auto', 'zh', 'en') or float(speed) != 1.0 or int(speaker_id) != 0:
-        raise ValueError('V6 permits auto/zh/en, fixed01yuewen speaker0 and speed1 only')
+def validate_options(language='auto', speed=1.0, speaker_id=0, voicepack=None):
+    if language not in ('auto', 'zh', 'en') or float(speed) != 1.0:
+        raise ValueError('V6 permits auto/zh/en and speed 1.0 only')
+    if isinstance(speaker_id, bool) or int(speaker_id) not in range(len(VOICEPACKS)):
+        raise ValueError('V6 speaker_id must be within the supported voicepack range')
+    if voicepack is not None:
+        return resolve_voicepack(voicepack)
+    return resolve_voicepack(int(speaker_id))
 
 
 
@@ -353,6 +359,9 @@ class TRTBackend:
         for name, expected in (('config.json', CONFIG_SHA), ('style.npy', STYLE_FILE_SHA)):
             if files.get(name, {}).get('sha256') != expected:
                 raise ValueError('V6 fixed configuration/style asset differs: ' + name)
+        for vid, expected in VOICEPACK_FILE_SHAS.items():
+            if files.get(f'styles/{vid}.npy', {}).get('sha256') != expected:
+                raise ValueError('V6 voicepack asset differs: ' + vid)
         stages = m['stages']
         self.limits = verified_limits(stages, m.get('inference_policy'), major)
         for stage in stages.values():
@@ -367,6 +376,13 @@ class TRTBackend:
         style = np.load(self.root / 'style.npy', allow_pickle=False)
         if style.shape != (1, 256) or style.dtype != np.float32 or not np.isfinite(style).all() or hashlib.sha256(np.ascontiguousarray(style).tobytes()).hexdigest() != STYLE_RAW_SHA:
             raise ValueError('V6 style is not the exact01yuewen vector')
+        style_vectors = {}
+        for vid, expected_raw in VOICEPACK_RAW_SHAS.items():
+            vec = np.load(self.root / 'styles' / f'{vid}.npy', allow_pickle=False)
+            if (vec.shape != (1, 256) or vec.dtype != np.float32 or not np.isfinite(vec).all()
+                    or hashlib.sha256(np.ascontiguousarray(vec).tobytes()).hexdigest() != expected_raw):
+                raise ValueError('V6 voicepack vector mismatch: ' + vid)
+            style_vectors[vid] = np.ascontiguousarray(vec)
         self._frontend_lock = threading.Lock()
         self._call_lock = threading.RLock()
         self._warmup_lock = threading.Lock()
@@ -378,6 +394,7 @@ class TRTBackend:
         self.frontend = None
         self.pool = None
         self.style = None
+        self.styles = {}
         self.gpu_noise = None
         try:
             self.frontend = FrontendWorker(self.root)
@@ -387,7 +404,9 @@ class TRTBackend:
                 raise ValueError('V6 imported frontend metadata differs from the fixed source contract')
             self.legal_ids = self.frontend.legal_ids
             self.pool = GPUEnginePool(self.root, stages, expected_trt_prefix=trt_prefix)
-            self.style = self.pool.upload(np.ascontiguousarray(style))
+            for vid, vec in style_vectors.items():
+                self.styles[vid] = self.pool.upload(vec)
+            self.style = self.styles[DEFAULT_VOICEPACK]
             if gpu_noise_mode == '1' and self.excitation_cache is not None:
                 noise = self.excitation_cache._noise
                 if (noise.dtype != np.float32 or noise.shape != (1, ExcitationCache.MAX_FRAMES * 300, 9)
@@ -400,6 +419,8 @@ class TRTBackend:
         self.stages = stages
         self.metadata = {
             'name': 'xiaoyou01', 'model_id': 'xiaoyou01', 'voice_id': VOICE_ID,
+            'default_voicepack': DEFAULT_VOICEPACK,
+            'voicepacks': dict(VOICEPACKS),
             'backend': 'tensorrt_fp32', 'accelerated': True, 'device': 'cuda:0',
             'precision': 'FP32', 'cpu_neural_fallback': False,
             'runtime_manifest_sha256': pin, 'source_checkpoint_sha256': SOURCE_SHA,
@@ -426,11 +447,21 @@ class TRTBackend:
     def _outputs(self, stage, symbols):
         return {name: _concrete(shape, symbols) for name, shape in self.stages[stage]['outputs'].items()}
 
-    def synthesize_wave(self, text, *, language='auto', speed=1.0, _cancel=None,
-                        _normalization_language=None, _normalized_context=None, auto_fallback=None):
-        validate_options(language, speed)
+    def _style_tensor(self, voicepack=None):
+        vid = resolve_voicepack(voicepack)
+        tensor = self.styles.get(vid) if getattr(self, 'styles', None) else None
+        if tensor is None and vid == DEFAULT_VOICEPACK and self.style is not None:
+            tensor = self.style
+        if tensor is None:
+            raise RuntimeError('V6 GPU voicepack tensor is unavailable: ' + vid)
+        return vid, tensor
+
+    def synthesize_wave(self, text, *, language='auto', speed=1.0, voicepack=None, speaker_id=0,
+                        _cancel=None, _normalization_language=None, _normalized_context=None,
+                        auto_fallback=None):
+        resolved_vp = validate_options(language, speed, speaker_id, voicepack)
         requested_language = language if _normalization_language is None else _normalization_language
-        validate_options(requested_language, speed)
+        validate_options(requested_language, speed, speaker_id, resolved_vp)
         if _cancel is not None and _cancel.is_set():
             raise _CancelledGeneration('Request cancelled before generation')
         with self._frontend_lock:
@@ -456,9 +487,9 @@ class TRTBackend:
                 raise _CancelledGeneration('Request cancelled during frontend startup') from error
         if _cancel is not None and _cancel.is_set():
             raise _CancelledGeneration('Request cancelled after frontend')
-        return self._synthesize_ids(ids, _cancel=_cancel)
+        return self._synthesize_ids(ids, voicepack=resolved_vp, _cancel=_cancel)
 
-    def synthesize_tokens(self, tokens, style=None, speed=1.0, *, _cancel=None):
+    def synthesize_tokens(self, tokens, style=None, speed=1.0, *, voicepack=None, _cancel=None):
         """Pure GPU harness API: only complete tokens/style/speed, no CPU NN oracle."""
         token_array = np.asarray(tokens)
         value = np.asarray(speed)
@@ -466,13 +497,19 @@ class TRTBackend:
             raise ValueError('xiaoyou01 speed is fixed to1')
         if token_array.ndim != 2 or token_array.shape[0] != 1 or not 3 <= token_array.shape[1] <= 512 or token_array.dtype.kind not in 'iu' or token_array[0,0] != 0 or token_array[0,-1] != 0:
             raise ValueError('xiaoyou01 requires complete integer tokens[1,N] with both zero boundaries')
+        selected_vp = voicepack
         if style is not None:
             supplied = np.asarray(style)
-            if supplied.shape != (1,256) or supplied.dtype != np.float32 or hashlib.sha256(np.ascontiguousarray(supplied).tobytes()).hexdigest() != STYLE_RAW_SHA:
-                raise ValueError('xiaoyou01 only accepts its fixed style vector')
-        return self._synthesize_ids(token_array[0,1:-1].tolist(), _cancel=_cancel)
+            if supplied.shape != (1, 256) or supplied.dtype != np.float32:
+                raise ValueError('xiaoyou01 only accepts pinned (1, 256) float32 style vectors')
+            raw_sha = hashlib.sha256(np.ascontiguousarray(supplied).tobytes()).hexdigest()
+            matched = next((vid for vid, s in VOICEPACK_RAW_SHAS.items() if s == raw_sha), None)
+            if matched is None:
+                raise ValueError('xiaoyou01 only accepts its pinned voicepack vectors')
+            selected_vp = matched
+        return self._synthesize_ids(token_array[0,1:-1].tolist(), voicepack=selected_vp, _cancel=_cancel)
 
-    def _synthesize_ids(self, ids, *, _cancel=None):
+    def _synthesize_ids(self, ids, *, voicepack=None, _cancel=None):
         if not ids or len(ids) > 510:
             raise ProfileLimitError('V6 complete clause exceeds510 phoneme IDs; no truncation')
         if not set(ids).issubset(self.legal_ids):
@@ -480,6 +517,7 @@ class TRTBackend:
         with self._call_lock:
             if self._closed:
                 raise RuntimeError('V6 GPU backend is closed')
+            _, style_tensor = self._style_tensor(voicepack)
             live = []
             def execute(stage, inputs, symbols):
                 if _cancel is not None and _cancel.is_set():
@@ -493,7 +531,7 @@ class TRTBackend:
                 n = len(ids) + 2
                 token_type = np.dtype(self.stages['encoder']['io_dtypes']['tokens'])
                 enc = execute('encoder', {'tokens': np.array([[0, *ids, 0]], dtype=token_type),
-                    'style': self.style, 'speed': np.ones((1,), np.float32)}, {'N': n})
+                    'style': style_tensor, 'speed': np.ones((1,), np.float32)}, {'N': n})
                 durations = enc['duration'].numpy()
                 enc['duration'].release()
                 if durations.shape != (n,) or durations.dtype.kind not in 'iu' or (np.any(durations < 1) or np.any(durations > 50)):
@@ -505,7 +543,7 @@ class TRTBackend:
                 symbols = {'N': n, 'T': t, 'F': f, 'samples': 300*f, 'padded_samples': 300*f+20,
                            'H': 60*f+1, 'Q': 10*f, 'R': 60*f}
                 indices = np.repeat(np.arange(n, dtype=np.int32), durations.astype(np.int64))
-                ac = execute('acoustic', {'d': enc['d'], 't_en': enc['t_en'], 'indices': indices, 'style': self.style}, symbols)
+                ac = execute('acoustic', {'d': enc['d'], 't_en': enc['t_en'], 'indices': indices, 'style': style_tensor}, symbols)
                 enc['d'].release(); enc['t_en'].release()
                 f0 = ac['f0'].numpy()
                 if f0.shape != (1, f) or f0.dtype != np.float32:
@@ -517,7 +555,7 @@ class TRTBackend:
                 if gpu_noise is not None:
                     noise = gpu_noise.prefix_view(phase.shape)
                     live.append(noise)
-                vocoder = execute('vocoder', {'features': ac['features'], 'style': self.style,
+                vocoder = execute('vocoder', {'features': ac['features'], 'style': style_tensor,
                     'f0': ac['f0'], 'source_phase': phase, 'excitation_noise': noise}, symbols)
                 del phase, noise
                 ac['f0'].release(); ac['features'].release()
@@ -529,7 +567,7 @@ class TRTBackend:
                 for value in live:
                     value.release()
 
-    def _audio_clauses(self, text, language, cancel, *, normalization_language=None, auto_fallback=None):
+    def _audio_clauses(self, text, language, cancel, *, voicepack=None, normalization_language=None, auto_fallback=None):
         from ..frontend.numbers import first_clause_spans, first_complete_sentence_spans
         policy = getattr(self, 'first_output_policy', STREAM_POLICY['default_first_output_policy'])
         if policy not in STREAM_POLICY['allowed_first_output_policies']:
@@ -544,17 +582,17 @@ class TRTBackend:
             # Yield the first complete piece before starting the tail. Recursive
             # profile fallback receives the same absolute join and full context.
             yield from self._audio_clause(text[start:end], language, cancel,
-                normalization_language=normalization_language, auto_fallback=auto_fallback,
-                normalized_context=(text, start, end), sentence_join=join)
+                voicepack=voicepack, normalization_language=normalization_language,
+                auto_fallback=auto_fallback, normalized_context=(text, start, end), sentence_join=join)
 
     def _audio_clause(self, text, language, cancel, *, normalized_context,
-                      normalization_language=None, sentence_join=None, auto_fallback=None):
+                      voicepack=None, normalization_language=None, sentence_join=None, auto_fallback=None):
         if cancel is not None and cancel.is_set():
             return
         full_text, start, end = normalized_context
         try:
             wave, _, _ = self.synthesize_wave(
-                text, language=language, _cancel=cancel,
+                text, language=language, voicepack=voicepack, _cancel=cancel,
                 _normalization_language=normalization_language,
                 _normalized_context=normalized_context,
                 auto_fallback=auto_fallback,
@@ -569,7 +607,7 @@ class TRTBackend:
                     raise ValueError('Profile fallback omitted normalized text')
                 cursor = offset + len(piece)
                 yield from self._audio_clause(piece, language, cancel,
-                    normalization_language=normalization_language, auto_fallback=auto_fallback,
+                    voicepack=voicepack, normalization_language=normalization_language, auto_fallback=auto_fallback,
                     normalized_context=(full_text, start + offset, start + cursor), sentence_join=sentence_join)
             if text[cursor:].strip():
                 raise ValueError('Profile fallback omitted normalized tail')
@@ -585,8 +623,8 @@ class TRTBackend:
         else:
             yield trim_join_zeros(float_to_pcm16(resample_poly(wave)), head=head, tail=tail)
 
-    def iter_pcm(self, text, *, language='auto', speed=1.0, cancel=None, auto_fallback=None):
-        validate_options(language, speed)
+    def iter_pcm(self, text, *, language='auto', speed=1.0, voicepack=None, speaker_id=0, cancel=None, auto_fallback=None):
+        resolved_vp = validate_options(language, speed, speaker_id, voicepack)
         if not isinstance(text, str) or not text.strip():
             return
         if not any(c.isalnum() for c in text):
@@ -625,7 +663,8 @@ class TRTBackend:
         def produce():
             try:
                 for pcm in self._audio_clauses(text, language, combined,
-                        normalization_language=requested_language, auto_fallback=auto_fallback):
+                        voicepack=resolved_vp, normalization_language=requested_language,
+                        auto_fallback=auto_fallback):
                     if not offer(('pcm', pcm)):
                         return
                 offer(('end', None))
@@ -703,8 +742,16 @@ class TRTBackend:
                     self.frontend.close()
                     self.frontend = None
             with self._call_lock:
+                styles = getattr(self, 'styles', None) or {}
+                released_ids = set()
+                for tensor in styles.values():
+                    tensor.release()
+                    released_ids.add(id(tensor))
+                if styles:
+                    styles.clear()
                 if self.style is not None:
-                    self.style.release()
+                    if id(self.style) not in released_ids:
+                        self.style.release()
                     self.style = None
                 if getattr(self, 'gpu_noise', None) is not None:
                     self.gpu_noise.release()

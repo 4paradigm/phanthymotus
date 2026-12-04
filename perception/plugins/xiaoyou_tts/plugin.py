@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from utils.model_progress import fetch_status
 
+from .runtime.model_bundle import DEFAULT_VOICEPACK, VOICEPACKS, resolve_voicepack
 from .runtime.synthesis import acquire_gpu_backend, validate_options
 
 log = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ class Request:
     action_id: str
     language: str = 'auto'
     trace_id: str = ''
+    voicepack: str = DEFAULT_VOICEPACK
     cancel: threading.Event = field(default_factory=threading.Event)
     delivery_lock: threading.RLock = field(default_factory=threading.RLock)
     eof_sent: bool = False
@@ -201,7 +203,8 @@ class SpeechSession:
             prebuf.clear()
             return True
 
-        options = dict(language=request.language, speed=1.0, cancel=request.cancel)
+        options = dict(language=request.language, speed=1.0, voicepack=request.voicepack,
+                       cancel=request.cancel)
         if request.auto_fallback is not None:
             options['auto_fallback'] = request.auto_fallback
         chunks = self.backend.iter_pcm(request.text, **options)
@@ -345,7 +348,10 @@ def _node(input_topic, backend, suffix, cfg):
             except (ValueError, TypeError):
                 text = msg.data
             if text and self.session.running:
-                self.session.enqueue(Request(text, '', cfg.get('language', 'auto')))
+                self.session.enqueue(Request(
+                    text, '', cfg.get('language', 'auto'),
+                    voicepack=cfg.get('voicepack', DEFAULT_VOICEPACK),
+                ))
 
     return V6Node()
 
@@ -358,7 +364,11 @@ class TTSPlugin:
         if self._cfg.get('engine', ENGINE) != ENGINE:
             raise ValueError('V6 plugin cannot use a different engine')
         self._cfg.setdefault('language', 'auto')
-        validate_options(self._cfg['language'], self._cfg.get('speed', 1), self._cfg.get('speaker_id', 0))
+        self._cfg['voicepack'] = resolve_voicepack(self._cfg.get('voicepack'))
+        validate_options(
+            self._cfg['language'], self._cfg.get('speed', 1),
+            self._cfg.get('speaker_id', 0), self._cfg['voicepack'],
+        )
         self._executor = executor
         self._nodes = {}
         self._idle_nodes = OrderedDict()
@@ -411,7 +421,10 @@ class TTSPlugin:
                 'jetson_validated': bool(metadata.get('jetson_validated', False)),
                 'darvin_validated': bool(metadata.get('darvin_validated', False)),
                 'three_process_instances_validated': bool(metadata.get('three_process_instances_validated', False)),
-                'language': self._cfg['language'], 'speaker_id': 0, 'speed': 1.0,
+                'language': self._cfg['language'], 'voicepack': self._cfg['voicepack'],
+                'voicepack_label': VOICEPACKS[self._cfg['voicepack']],
+                'voicepacks': dict(VOICEPACKS),
+                'speaker_id': 0, 'speed': 1.0,
                 'startup_ready': not self._shutdown and not frontend_error,
                 'startup_timing': dict(self._startup_timing),
                 'topic_in': [{'topic': source, 'format': 'data/json'} for source, _ in topics if source],
@@ -483,9 +496,14 @@ class TTSPlugin:
             try:
                 if action == 'config':
                     language = args.get('tts_language', args.get('language', self._cfg['language']))
-                    validate_options(language, args.get('speed', 1), args.get('speaker_id', 0))
+                    raw_vp = args['voicepack'] if 'voicepack' in args else self._cfg['voicepack']
+                    voicepack = validate_options(
+                        language, args.get('speed', 1), args.get('speaker_id', 0), raw_vp,
+                    )
                     self._cfg['language'] = language
+                    self._cfg['voicepack'] = voicepack
                     return {'status': 'configured', 'engine': ENGINE, 'language': language,
+                            'voicepack': voicepack, 'voicepack_label': VOICEPACKS[voicepack],
                             'speed': 1.0, 'speaker_id': 0}
                 if action == 'start':
                     node = self._start(args)
@@ -503,7 +521,12 @@ class TTSPlugin:
                     else:
                         node = self._start(args)
                     action_id = 'speak-' + uuid.uuid4().hex[:12]
-                    node.session.enqueue(Request(text, action_id, self._cfg['language'], args.get('_trace_id', '')))
+                    voicepack = (resolve_voicepack(args['voicepack'])
+                                 if 'voicepack' in args else self._cfg['voicepack'])
+                    node.session.enqueue(Request(
+                        text, action_id, self._cfg['language'], args.get('_trace_id', ''),
+                        voicepack=voicepack,
+                    ))
                     return {'status': 'queued', 'action_id': action_id}
                 keys = [args['instance_id']] if args.get('instance_id') in self._nodes else (
                     [] if args.get('instance_id') else list(self._nodes))
@@ -523,7 +546,8 @@ class TTSPlugin:
             if self._shutdown or self._backend is None:
                 raise RuntimeError('xiaoyou01 requested model is unavailable')
             language = self._cfg['language']
-        return self._backend.synthesize(text, language=language, speed=1)
+            voicepack = self._cfg['voicepack']
+        return self._backend.synthesize(text, language=language, speed=1, voicepack=voicepack)
 
     def shutdown(self):
         with self._lock:

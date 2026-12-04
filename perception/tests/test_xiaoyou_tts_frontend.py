@@ -135,3 +135,147 @@ def test_phonemizing_a_semantic_span_does_not_normalize_again(monkeypatch):
     assert frontend.phonemize_normalized(normalized, "en", start=start) == ("a", [7])
     assert calls == [(normalized, start, len(normalized))]
     assert frontend.last_plan["text"] == "Use one point five milliseconds."
+
+
+def test_updated_lexicon_entries_and_voicepack_contract():
+    from plugins.xiaoyou_tts.frontend.phonemizer import EnglishLexiconExtension
+    from plugins.xiaoyou_tts.runtime import model_bundle
+
+    assert model_bundle.GLOBAL_STEP == 8000
+    assert model_bundle.TERMS_SHA == "4319bfd6eded8c66bb3917bab7a95a75708ebe98b8531491c1b5abc614b8b1f8"
+    assert model_bundle.VOICEPACK_LABELS == (
+        "台湾腔（悦文）",
+        "知性从容",
+        "明朗元气",
+        "温暖柔和",
+        "优雅知性",
+        "清晰干练",
+    )
+    for idx, (vid, label) in enumerate(model_bundle.VOICEPACKS.items()):
+        assert model_bundle.resolve_voicepack(label) == vid
+        assert model_bundle.resolve_voicepack(vid) == vid
+        assert model_bundle.resolve_voicepack(idx) == vid
+    assert model_bundle.resolve_voicepack(None) == "01yuewen"
+    for bad in (True, "unknown", 6, -1):
+        with pytest.raises(ValueError):
+            model_bundle.resolve_voicepack(bad)
+
+    lex = EnglishLexiconExtension(
+        {
+            "schema_version": 1,
+            "business_entries": [
+                {"text": "Xiaoyou", "phonemes": "ʃjˈWjO", "mode": "fold", "action": "business_override"},
+            ],
+        },
+        vocab=set("ʃjˈWjO"),
+    )
+    assert lex._lookup("Xiaoyou") == "ʃjˈWjO"
+    assert lex._lookup("xiaoyou") == "ʃjˈWjO"
+
+
+def test_chinese_phrase_overrides_for_exp8k_lexicon():
+    zh = pytest.importorskip("misaki.zh")
+    from plugins.xiaoyou_tts.frontend.phonemizer import PolyphoneContextG2P
+
+    g2p = PolyphoneContextG2P(
+        lambda text, en_callable=None: ("", []),
+        phrase_readings={
+            "微调": {"offset": 1, "pinyin": "tiao2"},
+            "睡得": {"offset": 1, "pinyin": "de5"},
+            "连轴转": {"offset": 2, "pinyin": "zhuan4"},
+        },
+    )
+    sentence = "昨晚连轴转做完模型微调，今天终于睡得踏实了。"
+    with g2p.full_context(sentence) as ctx:
+        targets = ctx._context.get()["targets"]
+    by_char = {sentence[t["position"]]: t for t in targets}
+    assert by_char["转"]["pinyin"] == "zhuan4"
+    assert by_char["调"]["pinyin"] == "tiao2"
+    assert by_char["得"]["pinyin"] == "de5"
+    for py in ("tiao2", "de5", "zhuan4"):
+        assert zh.ZHG2P.py2ipa(py)
+
+
+def test_xiaoyou_voicepack_schema_uses_six_chinese_labels():
+    import plugins.tts as tts_mod
+
+    props = tts_mod.TOOLS[0]["configSchema"]["properties"]
+    assert "xiaoyou_speaker_id" not in props
+    assert props["voicepack"]["enum"] == [
+        "台湾腔（悦文）",
+        "知性从容",
+        "明朗元气",
+        "温暖柔和",
+        "优雅知性",
+        "清晰干练",
+    ]
+    assert props["voicepack"]["default"] == "台湾腔（悦文）"
+    assert props["voicepack"]["scope"] == "shared"
+    assert props["voicepack"]["x-show-when"] == {"tts_engine": tts_mod.XIAOYOU_TTS_ENGINE}
+    assert "voicepack" in tts_mod._XIAOYOU_CONFIG_KEYS
+
+
+def test_real_xiaoyou_plugin_threads_voicepack_across_config_info_and_raw(monkeypatch):
+    from plugins.xiaoyou_tts import plugin as xiaoyou_plugin_mod
+
+    class StubBackend:
+        def __init__(self):
+            self.asset_prepare_seconds = 0.0
+            self.backend_load_seconds = 0.0
+            self.metadata = {"backend": "tensorrt_fp32", "accelerated": True}
+            self.calls = []
+            self.closed = False
+
+        def warmup(self):
+            pass
+
+        def synthesize(self, text, language="auto", speed=1, voicepack=None):
+            self.calls.append((text, language, speed, voicepack))
+            return b"\x00\x00", 16000
+
+        def close(self):
+            self.closed = True
+
+    stub = StubBackend()
+    acquire_calls = []
+
+    def fake_acquire(*args, **kwargs):
+        acquire_calls.append((args, kwargs))
+        return stub
+
+    monkeypatch.setattr(xiaoyou_plugin_mod, "acquire_gpu_backend", fake_acquire)
+
+    plugin = xiaoyou_plugin_mod.TTSPlugin({"engine": "xiaoyou-zh-en", "warmup": False}, executor=None)
+    try:
+        info = plugin.dispatch("info", {})
+        assert info["voicepack"] == "01yuewen"
+        assert info["voicepack_label"] == "台湾腔（悦文）"
+        assert len(info["voicepacks"]) == 6
+
+        cfg = plugin.dispatch("config", {"voicepack": "知性从容", "language": "zh"})
+        assert cfg["status"] == "configured"
+        assert cfg["voicepack"] == "02zhushou"
+        assert cfg["voicepack_label"] == "知性从容"
+        assert plugin.synthesize_raw("你好") == (b"\x00\x00", 16000)
+        assert stub.calls[-1] == ("你好", "zh", 1, "02zhushou")
+
+        for label, expected_vid in (
+            ("明朗元气", "03yuanqi"),
+            ("温暖柔和", "04nuantang"),
+            ("优雅知性", "05zhilan"),
+            ("清晰干练", "06qingyan"),
+        ):
+            res = plugin.dispatch("config", {"voicepack": label})
+            assert res["status"] == "configured"
+            assert res["voicepack"] == expected_vid
+            assert res["voicepack_label"] == label
+            assert plugin.dispatch("info", {})["voicepack"] == expected_vid
+
+        assert len(acquire_calls) == 1
+
+        bad = plugin.dispatch("config", {"voicepack": "不存在的音色"})
+        assert bad["state"] == "error"
+        assert plugin.dispatch("info", {})["voicepack"] == "06qingyan"
+    finally:
+        plugin.shutdown()
+    assert stub.closed is True

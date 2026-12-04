@@ -20,7 +20,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
-SOURCE_SHA = '440346a39553bccbe65b1afe10bbc1b8f8b9fa9ce2e9fe23902578d44b9243b7'
+SOURCE_SHA = '5cb121fcbf9b6584fd57037f2c2d4aa77279d190bdfdc04c6ae471665ba1936c'
 
 FRONTEND_FILE = 'frontend/phonemizer.py'
 FRONTEND_SHA = 'e11045eeda1ed090dfa907f454a941ac2a1305454f5ffa2e169389ae890ac8ea'
@@ -41,7 +41,7 @@ _RELEASE_NORMALIZATION_MODULE_SHAS = {
 }
 
 TERMS_FILE = 'frontend/terms.json'
-TERMS_SHA = '424c489cabc9bfec347aa1f15b9b5886cbd4d227649efe789a06333c01e2981c'
+TERMS_SHA = '4319bfd6eded8c66bb3917bab7a95a75708ebe98b8531491c1b5abc614b8b1f8'
 
 PHONE_ABI = 'kokoro-v1.0-misaki-0.9.4-xiaoyou-v6'
 
@@ -49,27 +49,83 @@ VOCAB_SHA = '248ee3192acfc27a9907180354a0efaa63389047a6ff78c3f75e2e19466d0b76'
 
 CONFIG_SHA = '5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f'
 
-GLOBAL_STEP = 50195
+GLOBAL_STEP = 8000
 
 VOICE_ID = '01yuewen'
 
-NATIVE_WEIGHTS_SHA = '9e9e01ac451018269a7ee371e8ac186ad7d7458b1f92713700787362e9f40d07'
+VOICEPACKS = {
+    '01yuewen': '台湾腔（悦文）',
+    '02zhushou': '知性从容',
+    '03yuanqi': '明朗元气',
+    '04nuantang': '温暖柔和',
+    '05zhilan': '优雅知性',
+    '06qingyan': '清晰干练',
+}
+DEFAULT_VOICEPACK = '01yuewen'
+DEFAULT_VOICEPACK_LABEL = VOICEPACKS[DEFAULT_VOICEPACK]
+VOICEPACK_IDS = tuple(VOICEPACKS)
+VOICEPACK_LABELS = tuple(VOICEPACKS.values())
+_VOICEPACK_BY_LABEL = {label: vid for vid, label in VOICEPACKS.items()}
+_VOICEPACK_BY_INDEX = {idx: vid for idx, vid in enumerate(VOICEPACK_IDS)}
+
+VOICEPACK_FILE_SHAS = {
+    '01yuewen': 'a82c1c9920e4639270b32653ac8ea520e4b3ebbff9367a1988f8a612cb6e7751',
+    '02zhushou': 'aa733602619c4920131c64fffdc56b1793cb12d8f29b538ca8219ccc064fbb0f',
+    '03yuanqi': '34ec2533a06d1f2d51350ae41b1f8851924b2b3a8e90aa2b466285a320668529',
+    '04nuantang': '4525c40b9c5c1596c690bf8b3f5bfb4a412b348b3a1a6944fca7d5a7e3920cf5',
+    '05zhilan': '57a177d8d7403cb9be892b970b9a4d5ff4a158d8521755e96b76febcd79772f6',
+    '06qingyan': '820e52d491afe297a24ec6be1a68a8ba7f4658961950ccdd2e3d93760c54ffec',
+}
+
+VOICEPACK_RAW_SHAS = {
+    '01yuewen': 'e7f1cd034e257286f91400506ea66294a77969917d4b18702c677ef5161c21fd',
+    '02zhushou': '1de5566def3bc44c82b7820bcf290ed812aa810165a1edccde6731f56a7f2df6',
+    '03yuanqi': 'ffd8fef0fc484f5095959a05350538f1be4ceff2e62881af087c851358f45ea1',
+    '04nuantang': 'c2f3cab52ab595e32a6cdb5f4199464e2b6c88a1b25fae944c3802b8a00da90e',
+    '05zhilan': '75484144a1492a10d57b60ca6f18338e56422bcef5baf35f9ea9509d2e9a9506',
+    '06qingyan': '6597a4474e7aaf774916216167c56f2abeb76fc23fa6476fdd75cead68f11771',
+}
+
+
+def resolve_voicepack(value=None):
+    """Resolve a Chinese label, canonical voicepack ID, or 0..5 index."""
+    if value is None or value == '':
+        return DEFAULT_VOICEPACK
+    if isinstance(value, bool):
+        raise ValueError('Invalid voicepack value')
+    if isinstance(value, int):
+        if value in _VOICEPACK_BY_INDEX:
+            return _VOICEPACK_BY_INDEX[value]
+        raise ValueError(f'Unknown voicepack index: {value}')
+    text = str(value).strip()
+    if text in VOICEPACKS:
+        return text
+    if text in _VOICEPACK_BY_LABEL:
+        return _VOICEPACK_BY_LABEL[text]
+    if text.isdigit():
+        idx = int(text)
+        if idx in _VOICEPACK_BY_INDEX:
+            return _VOICEPACK_BY_INDEX[idx]
+    raise ValueError(f'Unknown Xiaoyou voicepack: {value!r}')
+
+
+NATIVE_WEIGHTS_SHA = '25644c615dbd5107d4797e549c4600324938ed29370c04b6bd8e1522e4754cf7'
 
 # The published archive records the pre-merge excitation source.
 PHASE_DSP_SHA = '82e542dc0d002ff5214779ae568b66407cd0f2770495bb7614fc58bc3804a4b4'
-SYNTHESIS_SOURCE_SHA = '435c10ace9cc5d27e6a14d65fae19791cda7ebb6f400f7d66e53770eb1d253fd'
+SYNTHESIS_SOURCE_SHA = '6e77f332a8d24524c0c61cc0b4980179ab6de598fbc8068aef955bfbce7fa548'
 
-STYLE_FILE_SHA = 'd6ee65a6740975b2d289e6427be1ce54b629d9af55214f5e2a1d7e1ec745a571'
+STYLE_FILE_SHA = 'a82c1c9920e4639270b32653ac8ea520e4b3ebbff9367a1988f8a612cb6e7751'
 
-STYLE_RAW_SHA = '654b411021bb18f83c49c68701f11aaa49199d784b7a5850f8ad71cbcd704b67'
+STYLE_RAW_SHA = 'e7f1cd034e257286f91400506ea66294a77969917d4b18702c677ef5161c21fd'
 
-GRAPH_SHAS = {'acoustic': '4934fe01f188c3b8958996d5c5b9b857b19312553f88b02ce28f21a704fb779f',
- 'encoder': '6db844eb75ff6e523ed4844d1bca0aac43adc30f7c85796c58142a0ccaff193f',
- 'vocoder': 'f524a67bf359ce87938723549a67502aa30d775275633f27b3cab8a8178a8d68'}
+GRAPH_SHAS = {'acoustic': 'c4d4d6def91403241a41250eec93ac3e754eea308249aee216eb7d0f8823266f',
+ 'encoder': '6bfa7925486b1f68c0a5643ffa807303e523a16962761100d4c23e670b13867a',
+ 'vocoder': '409de8d7fd66b09468733fb693cdeb95fabbdf22b33fae1a368d0b14511a1ef5'}
 
-PLAN_SHAS = {'acoustic': '718a3340da8ccbc460a5e16209e77556e6916f31acd9dd40a31d052a8b9df84b',
- 'encoder': 'd0f61501c8fc8d5e4bae73f6c92b8cfeed7ce67d7b097add4b86bf355a237dff',
- 'vocoder': '432953b40f087cc50ac989ec3478bd28266951a0f9ca52ab90ec9a26b2d069b8'}
+PLAN_SHAS = {'acoustic': 'e2d1b9b2fbfab383edd6105ace2969351410fabef59bb79a5fb063f2ba3280ae',
+ 'encoder': '0bd342fdd5d3ce18ed0f03bd0d1fffb18af0bda5f1b88500a13ebf0b32c8f095',
+ 'vocoder': 'e1a2cf9c008de94a08490bb76a95791ad8319ac4e35b8ffbc6cc7e8da25f5824'}
 
 EXPECTED_PROFILES = {'acoustic': {'d': [[1, 640, 3], [1, 640, 128], [1, 640, 512]],
               'indices': [[3], [512], [832]],
@@ -84,12 +140,12 @@ EXPECTED_PROFILES = {'acoustic': {'d': [[1, 640, 3], [1, 640, 128], [1, 640, 512
              'source_phase': [[1, 1800, 9], [1, 153600, 9], [1, 438000, 9]],
              'style': [[1, 256], [1, 256], [1, 256]]}}
 
-JP5_GRAPH_SHAS = {'acoustic': '2c5ff484e0e5c5d5f46a237cfc7a4509612837b1ed00c4a2d39e8c04281aaec1',
- 'encoder': '5ab1c3cfe10c4db5fd1bb7c401434e6347d266cbe3afaa4d19580a1eaf57ef34',
- 'vocoder': 'acbf05eb2fb0949d5d4bdc7b2c2b12253f4b577368a47d4beb021d9a1bc9335d'}
-JP5_PLAN_SHAS = {'acoustic': '020732b58e5f6d62d6669209d132fb32c4685efeba222620268c80b0788bc1a6',
- 'encoder': '0a65d7719aeb08a487a9aef81edba2f0549fc66423b3a7614e1017a2f8f2c6cb',
- 'vocoder': 'c996b39d196844919c0db13b39a83395e50ce57d68d7e1616b0635bf28cf29d0'}
+JP5_GRAPH_SHAS = {'acoustic': 'da454f9b551a939d47d0a30e2a20fc485204e1d3864e25540f2205509517b565',
+ 'encoder': 'd7c6e0977cc583e0710f939e6cf2830b70e2751942d2f5074f6437bd56fbcd53',
+ 'vocoder': '6d04c8e256d40897ef8aa25fe52744f773781d9fe856c95c44c2e0cb6671ff44'}
+JP5_PLAN_SHAS = {'acoustic': '2bb06484656f72e5120b4f059943d29fa4a22a91c2478b7475e9202eb5a26069',
+ 'encoder': 'a9ff684f9391c0a85713ec544ec3c6313a5dd244f019b41bcff1125bc0294549',
+ 'vocoder': '48cd11be2c6d1a6783b7d2fba8f558a5d60fab835109ec07faccb9cd6c20536a'}
 JP5_EXPECTED_PROFILES = {'acoustic': {'d': [[1, 640, 3], [1, 640, 128], [1, 640, 512]],
               'indices': [[3], [512], [832]],
               'style': [[1, 256], [1, 256], [1, 256]],
@@ -188,19 +244,19 @@ MANIFEST = 'runtime_manifest.json'
 MAX_FILE_BYTES = 512 * 1024 * 1024
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
 
-_MODEL_RELEASE = {'asset_bytes': 318220890,
- 'asset_sha256': '5c22ae5407c125afb6a780265d5b3373af074cb678d475506b7698331971c644',
- 'modelscope_file': '01yuewen-jp6-fp32-50195-20261125-v1.tar.gz',
+_MODEL_RELEASE = {'asset_bytes': 318191119,
+ 'asset_sha256': '125f5d54889203a94172a3ad30257025227c88709a4fd64e2efedd93e9089ff0',
+ 'modelscope_file': 'xiaoyou-multivoice-jp6-fp32-exp8k-20261204-v1.tar.gz',
  'modelscope_repo': 'lanxijiang/xiaoyou01',
- 'modelscope_revision': '8fab2acf1b99296f7d152b9a1d23a7f0b2660958',
- 'runtime_manifest_sha256': '7f35ca329602852609f072dfb00c23881aa0aebd342dbb6ae3d95bed73e73521'}
+ 'modelscope_revision': 'dac2e210acddfb77c39a3c406b29fb1f90592fa7',
+ 'runtime_manifest_sha256': 'a04d932a804992efae0fca7eb02deb6e98e47891ef7586882ee971149ab19ef8'}
 
-_JP5_MODEL_RELEASE = {'asset_bytes': 318416119,
- 'asset_sha256': 'cd7cf76cae81d196ae3ead00b92c208a4b521bbcf69f155ed7e1c690cc3b3af6',
- 'modelscope_file': '01yuewen-jp511-fp32-50195-20261125-v1.tar.gz',
+_JP5_MODEL_RELEASE = {'asset_bytes': 318769798,
+ 'asset_sha256': '5fb3d7ef0a759d5bc0d036238625090878f801c3c4289692c3ad200b6108cd4d',
+ 'modelscope_file': 'xiaoyou-multivoice-jp511-fp32-exp8k-20261204-v1.tar.gz',
  'modelscope_repo': 'lanxijiang/xiaoyou01',
- 'modelscope_revision': '0498b3238fe60e1b2f8cc51ac77bbea4e5a3528d',
- 'runtime_manifest_sha256': 'd87d4834c79a63ee8202d4c5e21237c1f869aa22bc2dea807161e1764dea882e'}
+ 'modelscope_revision': 'a80a48656aad30b874273c427af1adc706f90cc2',
+ 'runtime_manifest_sha256': '318db8c52264fe9e17917417e3ad8395e4d9e4a014a5bf11625bb5ec5e069d66'}
 
 
 def detect_jetpack_major():
@@ -266,6 +322,10 @@ def _verified_bundle(root, expected_manifest_sha256):
     terms = files.get(TERMS_FILE)
     if not isinstance(terms, dict) or terms.get('sha256') != TERMS_SHA:
         raise ValueError('Missing or incorrect pinned V6 lexicon in bundle manifest')
+    for vid, expected_sha in VOICEPACK_FILE_SHAS.items():
+        vp_entry = files.get(f'styles/{vid}.npy')
+        if not isinstance(vp_entry, dict) or vp_entry.get('sha256') != expected_sha:
+            raise ValueError('Missing or incorrect pinned V6 voicepack in bundle manifest: ' + vid)
     declared = {MANIFEST}
     total = 0
     for name, item in files.items():
