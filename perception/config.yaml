@@ -438,6 +438,13 @@ plugins:
     rate_hz: 5.0
     publish_overlay: true
 
+  # 通用 ROS 2 话题录制卡片：单通配输入口支持多路任意话题，
+  # 录制保存为含标准 rosbag2 (sqlite3) 与 manifest.json 的 ZIP 归档（见 docs/recorder.md）。
+  recorder:
+    enabled: true
+    data_dir: /models/recorder
+    host_data_dir: /opt/embodied/models/recorder
+
   # 表格数据库：skill 用自己的库（db = skill slug）维护条目，可导入飞书发来的
   # SQLite 数据表卡片：单库表级 CRUD（tables / create_table / drop_table /
   # insert / select / update / delete）与 .csv / .xlsx 导入导出（import / export）。
