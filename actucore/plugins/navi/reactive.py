@@ -62,6 +62,29 @@ def pivot_safety_floor(stop_line):
     return max(.15, stop_line - .15)
 
 
+def obstacles_from_bands(bands, half_fov_rad, *, exclude_band=None, target_range=None):
+    """Project a 3-band depth summary (left/center/right) into 2D (forward, right) arc points."""
+    if not bands or half_fov_rad <= 0.:
+        return np.empty((0, 2), dtype=float)
+    hf = min(1.2, float(half_fov_rad))
+    sectors = (
+        ("left", -hf, -hf / 3.),
+        ("center", -hf / 3., hf / 3.),
+        ("right", hf / 3., hf),
+    )
+    chunks = []
+    for name, a0, a1 in sectors:
+        dist = bands.get(name)
+        if not isinstance(dist, (int, float)) or not math.isfinite(dist) or dist <= .17:
+            continue
+        if (exclude_band == name and target_range is not None
+                and abs(float(dist) - float(target_range)) <= .35):
+            continue
+        angles = np.linspace(a0, a1, 7, dtype=float)
+        chunks.append(np.column_stack((dist * np.cos(angles), dist * np.sin(angles))))
+    return np.vstack(chunks) if chunks else np.empty((0, 2), dtype=float)
+
+
 def turning_clear(points, near_front, *, front, rear, half_width, padding):
     """Check the static turn circle in the nose reference frame."""
     centre = (rear - front) / 2.

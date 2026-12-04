@@ -199,3 +199,54 @@ def test_person_goal_mask_allows_approach_without_self_blocking():
         )
     assert decision is not None and decision.values is not None
     assert decision.values[0] > 0.0
+
+
+def test_reactive_accepts_mainline_depth_bands_without_depth_map():
+    """Reactive controller handles summary-only (bands) inputs without camera_info or depth map."""
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.80, obstacle_stop_m=0.60, reactive_intrinsics=None,
+    )
+    state = policy.State(target="person")
+    person = [{"name": "person", "confidence": 0.95, "position": [0.0, 0.0]}]
+    clear_bands = {"map": None, "bands": {"left": 3.0, "center": 2.0, "right": 3.0}}
+    d = None
+    for i in range(cfg.confirm_hits + 1):
+        d = policy.step(detections={"timestamp": 1.0 + i * 0.1, "objects": person},
+                        depth=clear_bands, odom=None, config=cfg, state=state, dt=0.1)
+    assert d is not None and d.values is not None and d.values[0] > 0.0
+
+    # Front blocked in center band with left band open: stops forward and steers left
+    blocked_bands = {"map": None, "bands": {"left": 3.0, "center": 0.55, "right": 0.60}}
+    d2 = policy.step(detections={"timestamp": 2.0, "objects": person},
+                     depth=blocked_bands, odom=None, config=cfg, state=state, dt=0.1)
+    assert d2 is not None and d2.values is not None
+    assert d2.values[0] == 0.0 and d2.values[5] > 0.0
+
+
+def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.80, obstacle_stop_m=0.60, vy_max=0.25, floor_vy=0.05,
+        reactive_intrinsics=(80, 62., 40.),
+    )
+    state = policy.State(target="person")
+    clear = np.full((60, 80), 2.5, dtype=np.float32)
+    person = [{"name": "person", "confidence": 0.95, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85]}]
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        policy.step(detections={"timestamp": t, "objects": person},
+                    depth={"map": clear, "source_ms": int(t * 1000)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    # Obstacle at 0.55 m on center+right, plus a rear-right post blocking in-place pivot,
+    # while the left side is wide open -> holonomic chassis sidesteps left (vy > 0).
+    wall = np.full((60, 80), 0.55, dtype=np.float32)
+    wall[:, :25] = 2.5
+    state.reactive.near_points = np.array([[-0.20, 0.25, float("nan"), 0.0]])
+    d = policy.step(detections={"timestamp": 2.0, "objects": person},
+                    depth={"map": wall, "source_ms": 2000},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    assert d is not None and d.values is not None
+    assert d.values[0] == 0.0 and d.values[1] > 0.0
+

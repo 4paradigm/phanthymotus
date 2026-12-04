@@ -1094,8 +1094,9 @@ def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
         front_clear = clearance
         blocked = clearance is not None and clearance <= limit
     else:
-        blocked = depth_mod.front_obstructed(depth["map"], limit, _keepout_m(config),
-                                             config.half_fov_rad, config.reactive_intrinsics)
+        blocked = (depth.get("map") is not None
+                   and depth_mod.front_obstructed(depth["map"], limit, _keepout_m(config),
+                                                  config.half_fov_rad, config.reactive_intrinsics))
         if points is not None and len(points):
             forward, right = points.T
             in_front = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
@@ -1184,12 +1185,17 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     rear = config.reactive_rear_m or 2. * config.half_width_m
     avoid = state.reactive
     depth_map = (depth or {}).get("map")
-    if depth_map is None:
+    bands = (depth or {}).get("bands") or {}
+    has_bands = any(isinstance(v, (int, float)) and math.isfinite(v) and v > 0. for v in bands.values())
+    if depth_map is None and not has_bands:
         # Silence leaves the existing packet's original deadline in place.
         return Decision(None, BLIND, "反应式避障：等待有效深度")
-    mount = depth.get("body_from_optical")
-    use_body = mount is not None and config.reactive_intrinsics is not None and config.reactive_vertical_intrinsics is not None
-    waiting_for_mount = not use_body and (depth.get("body_mount_required") or avoid.body_projection)
+    bands_only = depth_map is None
+    mount = None if bands_only else depth.get("body_from_optical")
+    use_body = (not bands_only and mount is not None
+                and config.reactive_intrinsics is not None
+                and config.reactive_vertical_intrinsics is not None)
+    waiting_for_mount = not bands_only and not use_body and (depth.get("body_mount_required") or avoid.body_projection)
     paired_map = depth.get("paired_map", depth_map)
     source_ms = depth.get("source_ms") or depth.get("received_ms", 0)
     paired_ms = depth.get("paired_source_ms", -1) if "paired_map" in depth else source_ms
@@ -1231,71 +1237,84 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if state.last_coverage < config.coverage_min:
         return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
 
-    body = (mount, config.reactive_vertical_intrinsics) if use_body else None
-    motion = depth.get("planar_delta")
-    registered = motion is not None and any(motion)
-    # A confirmed person's return beyond the requested stopping position need
-    # not be bypassed. A distinct foreground surface in the same box still does.
-    goal_surface = None
-    if live:
-        if use_body and "paired_map" in depth:
-            capture = host = depth.get("paired_source_ms")
-            frame = depth.get("paired_frame_id", depth.get("frame_id"))
-        else:
-            capture = depth.get("capture_ms", depth.get("source_ms"))
-            host = depth.get("source_ms") or depth.get("received_ms")
-            frame = depth.get("frame_id")
-        person = state.tracker.person_at_depth(capture, config.max_obs_age_ms, frame, host_ms=host)
-        box = (person or {}).get("bbox_norm")
-        if (not use_body and motion is not None and depth.get("source_ms") is not None
-                and target_obj and target_obj.get("name", "").lower() == "person"):
-            target_box = target_obj.get("bbox_norm")
-            if person is None and target_box:
-                det_frame = (detections or {}).get("capture_frame_id")
-                det_cap = (detections or {}).get("capture_stamp_ns")
-                frame_ok = (det_cap is None and not det_frame) or (bool(det_frame) and det_frame == frame)
-                if frame_ok:
-                    shifted = _backproject_box_to_depth(target_box, motion, track.range_m, config)
-                    if shifted is not None:
-                        person = target_obj
-                        box = shifted
-            elif person is target_obj and box and registered and abs(motion[2]) >= 0.08:
-                det_ts = (detections or {}).get("timestamp")
-                det_ms = det_ts * 1000. if type(det_ts) in (int, float) and math.isfinite(det_ts) else None
-                if det_ms is not None and host is not None and det_ms - host > 150.:
-                    shifted = _backproject_box_to_depth(box, motion, track.range_m, config)
-                    if shifted is not None:
-                        box = shifted
-        if box and person.get("name", "").lower() == "person":
-            measured_range = person_torso_distance({"bbox_norm": box}, depth)
-            point = state.tracker.last_measured_point
-            if (person is target_obj and measured_range is not None and point is not None
-                    and config.reactive_intrinsics is not None
-                    and math.hypot(*point) <= config.stop_distance_m
-                    and abs(_bearing(target_obj)) <= config.arrive_align_tol):
-                state.arrived = True
-                return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
-                                distance_m=math.hypot(*point), bearing=_bearing(target_obj))
-            if measured_range is not None:
-                near = max(0., measured_range - config.stop_distance_m)
-                far = measured_range + max(config.stop_tolerance_m, 0.35)
-                goal_surface = (box, near, far)
-    obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
-                                                    body=body, goal_surface=goal_surface)
-    if registered:
-        obstacles = reactive.register_depth(obstacles, motion)
-    forward_stop = config.obstacle_stop_m
-    if use_body:
-        obstacles[:, 0] -= rear / 2.
-        forward_stop = max(0., forward_stop + mount[0, 3] - rear / 2.)
-    depth_view = (depth_map, mount if use_body else None,
-                  config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
-    if registered or use_body:
-        forward, right = obstacles.T
-        in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
-        state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
-
-    raw_obstacles = obstacles
+    if bands_only:
+        registered = False
+        forward_stop = config.obstacle_stop_m
+        depth_view = None
+        raw_obstacles = reactive.obstacles_from_bands(bands, config.half_fov_rad)
+        target_band = _band_of(_bearing(target_obj)) if target_obj is not None else None
+        obstacles = reactive.obstacles_from_bands(
+            bands, config.half_fov_rad,
+            exclude_band=target_band,
+            target_range=track.range_m if available else None,
+        )
+        on_goal = None
+        goal_surface = None
+    else:
+        body = (mount, config.reactive_vertical_intrinsics) if use_body else None
+        motion = depth.get("planar_delta")
+        registered = motion is not None and any(motion)
+        # A confirmed person's return beyond the requested stopping position need
+        # not be bypassed. A distinct foreground surface in the same box still does.
+        goal_surface = None
+        if live:
+            if use_body and "paired_map" in depth:
+                capture = host = depth.get("paired_source_ms")
+                frame = depth.get("paired_frame_id", depth.get("frame_id"))
+            else:
+                capture = depth.get("capture_ms", depth.get("source_ms"))
+                host = depth.get("source_ms") or depth.get("received_ms")
+                frame = depth.get("frame_id")
+            person = state.tracker.person_at_depth(capture, config.max_obs_age_ms, frame, host_ms=host)
+            box = (person or {}).get("bbox_norm")
+            if (not use_body and motion is not None and depth.get("source_ms") is not None
+                    and target_obj and target_obj.get("name", "").lower() == "person"):
+                target_box = target_obj.get("bbox_norm")
+                if person is None and target_box:
+                    det_frame = (detections or {}).get("capture_frame_id")
+                    det_cap = (detections or {}).get("capture_stamp_ns")
+                    frame_ok = (det_cap is None and not det_frame) or (bool(det_frame) and det_frame == frame)
+                    if frame_ok:
+                        shifted = _backproject_box_to_depth(target_box, motion, track.range_m, config)
+                        if shifted is not None:
+                            person = target_obj
+                            box = shifted
+                elif person is target_obj and box and registered and abs(motion[2]) >= 0.08:
+                    det_ts = (detections or {}).get("timestamp")
+                    det_ms = det_ts * 1000. if type(det_ts) in (int, float) and math.isfinite(det_ts) else None
+                    if det_ms is not None and host is not None and det_ms - host > 150.:
+                        shifted = _backproject_box_to_depth(box, motion, track.range_m, config)
+                        if shifted is not None:
+                            box = shifted
+            if box and person.get("name", "").lower() == "person":
+                measured_range = person_torso_distance({"bbox_norm": box}, depth)
+                point = state.tracker.last_measured_point
+                if (person is target_obj and measured_range is not None and point is not None
+                        and config.reactive_intrinsics is not None
+                        and math.hypot(*point) <= config.stop_distance_m
+                        and abs(_bearing(target_obj)) <= config.arrive_align_tol):
+                    state.arrived = True
+                    return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
+                                    distance_m=math.hypot(*point), bearing=_bearing(target_obj))
+                if measured_range is not None:
+                    near = max(0., measured_range - config.stop_distance_m)
+                    far = measured_range + max(config.stop_tolerance_m, 0.35)
+                    goal_surface = (box, near, far)
+        obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
+                                                        body=body, goal_surface=goal_surface)
+        if registered:
+            obstacles = reactive.register_depth(obstacles, motion)
+        forward_stop = config.obstacle_stop_m
+        if use_body:
+            obstacles[:, 0] -= rear / 2.
+            forward_stop = max(0., forward_stop + mount[0, 3] - rear / 2.)
+        depth_view = (depth_map, mount if use_body else None,
+                      config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
+        if registered or use_body:
+            forward, right = obstacles.T
+            in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
+            state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
+        raw_obstacles = obstacles
     if state.recovery_stop_ms is not None:
         brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
         if brake is not None:
@@ -1317,7 +1336,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             if not paired_close:
                 state.unpaired_target_stop_ms = None
     view_tangent = None
-    if not use_body and config.reactive_intrinsics is not None:
+    if not bands_only and not use_body and config.reactive_intrinsics is not None:
         camera_width, fx, cx = config.reactive_intrinsics
         view_tangent = min(cx, camera_width - 1. - cx) / fx
         obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
@@ -1351,7 +1370,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             if cand_yaw is not None and avoid.target_heading * cand_yaw < 0.:
                 avoid.target_heading = cand_yaw
     detouring = avoid.target_heading is not None
-    search_view = use_body or config.reactive_intrinsics is not None
+    search_view = use_body or config.reactive_intrinsics is not None or bands_only
     scan_after_detour = (detouring and avoid.remaining <= 0. and not live and search_view
                          and (state.searching_for_s > 0.
                               or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
@@ -1482,15 +1501,16 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 else:
                     return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
                                     distance_m=distance, bearing=bearing)
-    reactive.update_blind_zone(
-        obstacles, avoid, rear=rear, half_width=config.half_width_m,
-        stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
-        half_fov_rad=config.half_fov_rad, goal_points=goal_points,
-    )
-    if avoid.near_front is not None:
-        nf_dist = avoid.near_front[0]
-        if state.last_clearance is None or nf_dist < state.last_clearance:
-            state.last_clearance = nf_dist
+    if not bands_only:
+        reactive.update_blind_zone(
+            obstacles, avoid, rear=rear, half_width=config.half_width_m,
+            stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
+            half_fov_rad=config.half_fov_rad, goal_points=goal_points,
+        )
+        if avoid.near_front is not None:
+            nf_dist = avoid.near_front[0]
+            if state.last_clearance is None or nf_dist < state.last_clearance:
+                state.last_clearance = nf_dist
     depth_age_ms = depth.get("age_ms")
     effective_wz_max = config.wz_max
     if depth_age_ms is not None and depth_age_ms > 450:
@@ -1504,7 +1524,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego,
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
-        side_coverage=depth_mod.side_coverage(depth_map),
+        side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),
     )
     # Outermost hard safety filter:
     # 1. Once stopped, require room beyond the stop line before walking again.
@@ -1519,7 +1539,23 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if not vx and (not avoid.turn_clear
                    or (state.last_clearance is not None and state.last_clearance < pivot_floor - 1e-4)):
         wz = 0.
-    if (avoid.front_blocked and not vx and not wz
+    vy = 0.
+    if (config.vy_max > 0. and avoid.front_blocked and not vx and not wz
+            and not goal_only_front_block
+            and (not live or (distance is not None and distance > config.arrival_distance_m))
+            and abs(avoid.last_heading) >= .20
+            and state.last_clearance is not None and state.last_clearance >= pivot_floor - 1e-4):
+        side_dir = 1. if avoid.last_heading > 0. else -1.
+        keepout = _keepout_m(config)
+        if len(raw_obstacles):
+            rf, rr = raw_obstacles.T
+            beside_band = (rf >= -rear) & (rf <= forward_stop) & (-side_dir * rr >= keepout)
+            side_clear = float(np.min(-side_dir * rr[beside_band], initial=math.inf))
+        else:
+            side_clear = math.inf
+        if side_clear >= keepout + .15:
+            vy = side_dir * min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
+    if (avoid.front_blocked and not vx and not vy and not wz
             and not goal_only_front_block
             and (not live or (distance is not None and distance > config.arrival_distance_m))):
         avoid.front_blocked_s += dt
@@ -1534,14 +1570,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         avoid.front_blocked_s = 0.
         if not avoid.front_blocked:
             state.front_hold_escape_side = 0
-    if not vx and not live and avoid.target_heading is not None and avoid.remaining <= 0.:
+    if not vx and not vy and not live and avoid.target_heading is not None and avoid.remaining <= 0.:
         brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
         if brake is not None:
             return brake
     status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
     reason = "反应式避障"
     if avoid.front_blocked:
-        reason = "反应式避障：前向制动，等待净空"
+        reason = "反应式避障：侧移绕障" if vy else "反应式避障：前向制动，等待净空"
     elif avoid.target_heading is not None:
         if avoid.remaining <= 0.:
             reason = "反应式避障：回正并重捕目标"
@@ -1553,12 +1589,12 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             reason = "反应式避障：保持绕行侧"
     if avoid.forward_below_floor and not avoid.front_blocked:
         reason += "，前进速度低于底盘下限"
-    if not vx and not wz and avoid.standstill_wz is not None:
+    if not vx and not vy and not wz and avoid.standstill_wz is not None:
         if not avoid.standstill_wz:
             reason += "，原地转向未达执行阈值"
         elif not avoid.turn_clear:
             reason += "，原地转向净空不足"
-    return Decision(_twist(vx, 0., wz), status, reason, distance_m=distance, bearing=bearing,
+    return Decision(_twist(vx, vy, wz), status, reason, distance_m=distance, bearing=bearing,
                     k_fwd_effective=gain, k_yaw_effective=yaw_gain)
 
 
