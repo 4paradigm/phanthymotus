@@ -153,6 +153,8 @@ class RtabmapNode(Node):
         self._root_wait_done = threading.Event()
         self._rgb_preparation_ms = deque(maxlen=64)
         self._rgb_timeouts = self._rgb_published = 0
+        self._rgb_timeout_streak = 0
+        self._retired_subscriptions = []
         # The built-in RGB-D odometer can restart in a new coordinate frame.
         # Scan geometry must verify the new origin even without an RGB wire.
         rgb_connected = self._settings.get('rgb_input') is not None
@@ -541,8 +543,11 @@ class RtabmapNode(Node):
                 self._active['closing'] = True
             self._active['process'].close()
             self._active['finalized'] = True
-            for subscription in self._active['subscriptions']:
-                self.destroy_subscription(subscription)
+            # Keep subscriptions alive until dispose_node removes the node from
+            # the executor; segment['closing']=True already gates callbacks and
+            # avoids rclpy InvalidHandle races during executor.spin().
+            self._retired_subscriptions.extend(self._active['subscriptions'])
+            self._active['subscriptions'] = []
         if self._stopped():
             return None
         index = len(self._segments)
@@ -830,6 +835,8 @@ class RtabmapNode(Node):
             self._root_deadline = (time.monotonic() + _MAP_ROOT_WINDOW_S
                 if self._restored_map is None and pose is not None and self._rgb.info()['received'] else 0.)
         budget_ms = _MEASURED_RGB_WAIT_MS if pose is not None else _RGB_WAIT_MS
+        if pose is not None and self._rgb_timeout_streak >= 3:
+            budget_ms = _RGB_WAIT_MS
         if not self._root_wait_done.is_set() and time.monotonic() < self._root_deadline:
             budget_ms = _FIRST_MAP_RGB_WAIT_MS
         try:
@@ -871,6 +878,7 @@ class RtabmapNode(Node):
             if self._stopped():
                 return data, None
             result = self._rgb_task[1].result(timeout=budget_ms / 1000.)
+            self._rgb_timeout_streak = 0
             if result is not None:
                 left, right, info, local, generation = result
                 data.left, data.right = left, right
@@ -894,6 +902,7 @@ class RtabmapNode(Node):
         except TimeoutError:
             with self._lock:
                 self._rgb_timeouts += 1
+                self._rgb_timeout_streak += 1
             with self._result_lock:
                 searching = self._active is not None and self._active['native_recovery']['state'] == 'searching'
             if self._settings['rgbd_image_recovery'] and self._rgb_task[0] == key and pose is None:

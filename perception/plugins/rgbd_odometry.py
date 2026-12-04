@@ -397,7 +397,9 @@ class RgbdOdometryPlugin:
         with self.lock:
             self.closed = True
             if self.recovery_node is not None:
-                self.recovery_node.destroy_timer(self.recovery_timer)
+                cancel = getattr(self.recovery_timer, 'cancel', None)
+                if callable(cancel):
+                    cancel()
                 dispose_node(self.executor, self.recovery_node, label='RGB-D recovery')
                 self.recovery_node = self.recovery_timer = None
             failures = []

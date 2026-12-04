@@ -38,26 +38,25 @@ def project_measured_depth(measured, camera_from_cloud, K, width, height):
     if (depth.shape == (height, width) and np.allclose(source_K, K, atol=1e-8, rtol=0.) and
             np.allclose(camera_from_cloud, np.eye(4), atol=1e-8, rtol=0.)):
         return depth
-    # Keep separate grid coordinates to avoid packing and copying dense XYZ
-    # point lists or competing with native tracking for BLAS worker threads.
-    transform = rigid(camera_from_cloud)[:3]
-    projection = np.asarray(K, dtype=float).reshape(3, 3) @ transform
-    columns = np.arange(depth.shape[1], dtype=np.float32) - cx
-    rows = (np.arange(depth.shape[0], dtype=np.float32) - cy)[:, None]
-    # Match the float32 backprojection used by the metric cloud before warping.
-    x = (columns*depth/fx).astype(np.float32, copy=False).astype(float)
-    y = (rows*depth/fy).astype(np.float32, copy=False).astype(float)
-    depth = depth.astype(float)
+    # Project only valid depth pixels in float32 to avoid allocating multiple
+    # full-frame float64 arrays on Jetson CPUs.
+    transform = rigid(camera_from_cloud)[:3].astype(np.float32)
+    projection = (np.asarray(K, dtype=np.float64).reshape(3, 3) @ rigid(camera_from_cloud)[:3]).astype(np.float32)
+    ys, xs = np.nonzero(valid)
+    if not xs.size:
+        return np.zeros((height, width), dtype=np.float32)
+    d = depth[ys, xs].astype(np.float32, copy=False)
+    x = (xs.astype(np.float32) - np.float32(cx)) * (d / np.float32(fx))
+    y = (ys.astype(np.float32) - np.float32(cy)) * (d / np.float32(fy))
 
     def component(row):
-        return row[0]*x + row[1]*y + row[2]*depth + row[3]
+        return row[0] * x + row[1] * y + row[2] * d + row[3]
 
     z = component(transform[2])
     scale = z if np.array_equal(projection[2], transform[2]) else component(projection[2])
     with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-        u = np.rint(component(projection[0])/scale)
-        v = np.rint(component(projection[1])/scale)
-    z[~valid] = 0.
+        u = np.rint(component(projection[0]) / scale)
+        v = np.rint(component(projection[1]) / scale)
     return nearest_depth(u, v, z, width, height)
 
 

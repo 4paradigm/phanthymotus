@@ -328,7 +328,9 @@ class _PointCloudNode(Node):
                 lease.close()
             timer, self._input_discovery_timer = self._input_discovery_timer, None
             if timer is not None:
-                self.destroy_timer(timer)
+                cancel = getattr(timer, "cancel", None)
+                if callable(cancel):
+                    cancel()
             if self._worker and self._worker.is_alive():
                 self._worker.join(timeout=3.0)
                 if self._worker.is_alive():
@@ -597,7 +599,8 @@ class _PointCloudNode(Node):
             return
         self._frame_count += 1
         msg = UInt8MultiArray()
-        msg.data = encode_packet(xyz)
+        # Use typed array('B') so rclpy does not run per-byte Python validation.
+        msg.data = array("B", encode_packet(xyz))
         self._cloud_pub.publish(msg)
 
         summary = summarize_cloud(xyz, self._min_depth_m, self._max_depth_m)
