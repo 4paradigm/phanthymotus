@@ -37,6 +37,8 @@ of perception on jp5.11 (see plugins/kokoro_worker.py).
 
 from __future__ import annotations
 
+from collections import deque
+import gc
 import json
 import logging
 import os
@@ -67,6 +69,8 @@ from plugins.pose_stgcn import (
     BACKENDS,
     DEFAULT_MIN_SCORE,
     DEFAULT_WINDOW_S,
+    MIN_MOTION,
+    PRENORM_MODE,
     action_vocabulary,
     build_backend,
 )
@@ -339,6 +343,10 @@ TOOLS = [
                 "action_backend": {"type": "string", "enum": list(ACTION_BACKENDS), "title": "Action recognition", "description": "hybrid uses geometry for posture and a trained model for movement. rules uses geometry only and loads no second model — useful for telling a model mistake apart from a geometry mistake.", "default": "hybrid", "scope": "instance", "advanced": True},
                 "action_window_s": {"type": "number", "minimum": 0.2, "title": "Movement look-back (s)", "description": "How much recent movement is used to judge waving and walking.", "default": 1.5, "scope": "instance", "advanced": True},
                 "activity_interval_s": {"type": "number", "minimum": 0.0, "title": "Action model interval (s)", "description": "The action model judges a clip, so running it every frame re-reads almost the same input. Posture stays frame-rate regardless.", "default": 0.35, "scope": "instance", "advanced": True},
+                "activity_idle_flush_s": {"type": "number", "minimum": 0.0, "title": "Finish action after input pause (s)", "description": "When the image stream pauses, judge the buffered action once. Zero disables this in rolling mode. In segment mode zero starts inference early and confirms the end after at least 0.4 seconds and two configured frame intervals.", "default": 0.0, "scope": "instance", "advanced": True},
+                "activity_segment_pause_s": {"type": "number", "minimum": 0.0, "title": "Confirm segment break after pause (s)", "description": "In segment mode, how long frames must pause before cutting a new segment. Exceeding activity_idle_flush_s previews without splitting brief mid-clip stalls.", "default": 0.0, "scope": "instance", "advanced": True},
+                "activity_stall_backfill_s": {"type": "number", "minimum": 0.0, "title": "Backfill missed frames after stall (s)", "description": "In segment mode, when pose processing lags by at least this interval, backfill up to 3 buffered frames in bounded pose batches to keep temporal coverage.", "default": 0.0, "scope": "instance", "advanced": True},
+                "activity_mode": {"type": "string", "enum": ["rolling", "segment"], "title": "When to recognize an action", "description": "rolling updates actions while video arrives. segment runs periodic sliding-window recognition on continuous streams and full-clip confirmation when input pauses.", "default": "rolling", "scope": "instance", "advanced": True},
                 "label_hold": {"type": "integer", "minimum": 1, "title": "Label stability (frames)", "description": "How many frames a new label must win before it replaces the current one. A label flickering several times a second is worse than a steady wrong one.", "default": 3, "scope": "instance", "advanced": True},
                 "action_min_score": {"type": "number", "minimum": 0.0, "maximum": 1.0, "title": "Action score threshold", "description": "Falls use a higher bar of their own: a false fall makes the robot drop what it is doing to ask if someone is hurt.", "default": DEFAULT_MIN_SCORE, "scope": "instance", "advanced": True},
 
@@ -364,12 +372,40 @@ TOOLS = [
 class _PoseNode(Node):
     """Per-topic pose inference node."""
 
+    _segment_backend = None
+    _live_segment_interval_s = 0.0
+    _live_segment_window_s = 2.5
+    _live_segment_min_span_s = 1.5
+    _live_segment_min_obs = 8
+    _live_segment_ttl_s = 3.0
+    _live_segment_min_score = 0.55
+    _live_segment_direct_score = 0.68
+    _live_segment_confirm_windows = 2
+    _live_segment_upper_min_ratio = 0.5
+    _live_segment_async = True
+    _live_segment_activity = None
+    _live_segment_activity_at = 0.0
+    _live_segment_box = None
+    _live_segment_track_id = None
+    _last_live_segment_at = 0.0
+    _live_segment_count = 0
+    _last_live_logged_name = None
+    _live_pending_action = None
+    _live_generation = 0
+    _live_job = None
+    _live_worker_thread = None
+
     def __init__(self, input_topic: Optional[str], model, confidence: float,
                  fps: float, node_suffix: str, *, classifier: PoseActionClassifier,
                  kpt_confidence: float = 0.3, max_persons: int = 5,
                  publish_keypoints: str = "off", publish_bbox: bool = True,
                  publish_overlay: bool = False, label_hold: int = 3,
                  activity_interval_s: float = 0.35,
+                 activity_idle_flush_s: float = 0.0,
+                 activity_segment_pause_s: float = 0.0,
+                 activity_stall_backfill_s: float = 0.0,
+                 segment_backend=None,
+                 tracker_timeout_s: float = 1.0,
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
                  hand_channel=None, publish_hand_keypoints: str = "off",
@@ -401,11 +437,115 @@ class _PoseNode(Node):
         self._frame_interval = 1.0 / max(fps, 0.1)
 
         self._activity_interval_s = float(activity_interval_s)
+        self._activity_idle_flush_s = max(0.0, float(activity_idle_flush_s))
+        self._activity_segment_pause_s = max(0.0, float(activity_segment_pause_s))
+        self._activity_stall_backfill_s = max(0.0, float(activity_stall_backfill_s))
+        self._backfill_window_s = 0.60
+        self._backfill_max_frames = 3
+        # Cap each pose infer_batch call to bs<=2 so TensorRT shared scratch
+        # stays below the RGB engine's 42.6 MiB pool (bs=4 jumps to 72.7 MiB).
+        self._backfill_infer_batch_cap = max(
+            1, int(os.environ.get("ACTION_BACKFILL_MAX_BATCH", "2"))
+        )
+        self._backfill_max_bytes = int(1.5 * 1024 * 1024)
+        self._recent_frames = deque(maxlen=20)
+        self._recent_frames_bytes = 0
+        self._recent_frames_lock = threading.Lock()
+        self._last_pose_received_at = 0.0
+        self._backfill_triggers = 0
+        self._backfill_frames = 0
+        self._segment_backend = segment_backend
+        self._segment_buffer = None
+        self._segment_preview = None
+        self._segment_count = 0
+        self._last_segment_confirmed_at = 0.0
+        self._last_segment_score = 0.0
+        if segment_backend is not None:
+            def _env_val(key: str, default: str) -> str:
+                return (os.environ.get(key) or "").strip() or default
+            self._live_segment_interval_s = max(
+                0.0, float(_env_val("ACTION_SEGMENT_LIVE_INTERVAL_S", "1.0"))
+            )
+            self._live_segment_window_s = max(
+                0.5, float(_env_val("ACTION_SEGMENT_LIVE_WINDOW_S", "2.5"))
+            )
+            self._live_segment_min_span_s = max(
+                0.2, float(_env_val("ACTION_SEGMENT_LIVE_MIN_SPAN_S", "1.5"))
+            )
+            self._live_segment_min_obs = max(
+                4, int(_env_val("ACTION_SEGMENT_LIVE_MIN_OBS", "8"))
+            )
+            self._live_segment_ttl_s = max(
+                0.5, float(_env_val("ACTION_SEGMENT_LIVE_TTL_S", "3.0"))
+            )
+            self._live_segment_min_score = max(
+                0.0, min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_MIN_SCORE", "0.55")))
+            )
+            self._live_segment_direct_score = max(
+                self._live_segment_min_score,
+                min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_DIRECT_SCORE", "0.68"))),
+            )
+            self._live_segment_confirm_windows = max(
+                1, int(_env_val("ACTION_SEGMENT_LIVE_CONFIRM_WINDOWS", "2"))
+            )
+            self._live_segment_upper_min_ratio = max(
+                0.0, min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_UPPER_MIN_RATIO", "0.5")))
+            )
+            self._live_segment_async = (
+                _env_val("ACTION_SEGMENT_LIVE_ASYNC", "1") != "0"
+            )
+        else:
+            self._live_segment_interval_s = 0.0
+            self._live_segment_async = False
+        self._live_lock = threading.Lock()
+        self._live_evt = threading.Event()
+        self._live_job = None
+        self._live_worker_thread = None
+        self._live_generation = 0
+        self._live_segment_count = 0
+        self._reset_live_segment_state()
+        self._async_rgb_enabled = (
+            segment_backend is not None
+            and callable(getattr(segment_backend, "compute_rgb_probs", None))
+            and os.environ.get("ACTION_ASYNC_RGB", "1") != "0"
+        )
+        self._rgb_first_obs = max(4, int(os.environ.get("ACTION_ASYNC_RGB_FIRST", "6")))
+        self._rgb_every_obs = max(4, int(os.environ.get("ACTION_ASYNC_RGB_EVERY", "12")))
+        self._rgb_cover_ratio = min(
+            1.0, max(0.0, float(os.environ.get("ACTION_ASYNC_RGB_COVER", "0.70")))
+        )
+        self._rgb_lock = threading.Lock()
+        self._rgb_evt = threading.Event()
+        self._rgb_job = None
+        self._rgb_res = None
+        self._rgb_last_scheduled = (-1, 0)
+        self._rgb_worker_thread = None
+        if segment_backend is not None:
+            from plugins.pose_segment import SegmentBuffer
+            pause = self._activity_idle_flush_s
+            if not pause:
+                # Let classification overlap the remainder of the quiet period.
+                # A transient pause must not discard the start of a segment.
+                self._activity_idle_flush_s = max(.15, 2*self._frame_interval)
+                pause = max(.4, self._activity_idle_flush_s)
+            short_min = 0
+            short_quiet = 0.0
+            if self._activity_segment_pause_s > 0.0:
+                pause = max(pause, self._activity_segment_pause_s)
+                short_min = 10
+                short_quiet = max(pause, 0.50)
+            self._segment_buffer = SegmentBuffer(
+                pause, short_min_frames=short_min, short_quiet_s=short_quiet
+            )
+        self._last_image_received_at = 0.0
+        self._idle_finalized_at = 0.0
+        self._idle_persons: list = []
         # Most recent raw model output, so `info` can show what it actually
         # scored. "The activity field is empty" is otherwise impossible to tell
         # from "the model was never asked" or "nothing cleared the threshold".
         self._last_prediction: dict = {}
         self._tracker = PoseTracker(history_s=classifier.history_s,
+                                   timeout_s=tracker_timeout_s,
                                    min_conf=kpt_confidence,
                                    label_hold=label_hold)
 
@@ -490,6 +630,21 @@ class _PoseNode(Node):
                     target=self._inference_worker, daemon=True,
                     name=f"pose_worker_{self._input_topic}")
                 self._worker.start()
+                if self._async_rgb_enabled and self._rgb_worker_thread is None:
+                    self._rgb_evt.clear()
+                    self._rgb_worker_thread = threading.Thread(
+                        target=self._rgb_worker, daemon=True,
+                        name=f"pose_rgb_{self._input_topic}")
+                    self._rgb_worker_thread.start()
+                if (self._segment_backend is not None
+                        and self._live_segment_interval_s > 0.0
+                        and self._live_segment_async
+                        and self._live_worker_thread is None):
+                    self._live_evt.clear()
+                    self._live_worker_thread = threading.Thread(
+                        target=self._live_worker, daemon=True,
+                        name=f"pose_live_{self._input_topic}")
+                    self._live_worker_thread.start()
             # Without a topic there is nothing to subscribe to and no frames to
             # consume, so no worker; the node exists to own the publishers that
             # one-shot results go out on.
@@ -510,12 +665,42 @@ class _PoseNode(Node):
         # Flag first, lock second, so a start() holding the lock sees the flag
         # as soon as it releases rather than this call queueing behind it.
         self._stop_event.set()
+        self._rgb_evt.set()
+        self._live_evt.set()
         with self._lifecycle_lock:
             if self._worker and self._worker.is_alive():
                 self._worker.join(timeout=3.0)
             self._worker = None
+            if self._rgb_worker_thread and self._rgb_worker_thread.is_alive():
+                self._rgb_worker_thread.join(timeout=2.0)
+            self._rgb_worker_thread = None
+            if self._live_worker_thread and self._live_worker_thread.is_alive():
+                self._live_worker_thread.join(timeout=2.0)
+            self._live_worker_thread = None
+            with self._rgb_lock:
+                self._rgb_job = None
+                self._rgb_res = None
+                self._rgb_last_scheduled = (-1, 0)
             self._running = False
+            while True:
+                try:
+                    self._frame_queue.get_nowait()
+                except queue.Empty:
+                    break
             self._tracker.reset()
+            self._idle_persons = []
+            self._last_image_received_at = 0.0
+            self._idle_finalized_at = 0.0
+            self._last_pose_received_at = 0.0
+            with self._recent_frames_lock:
+                self._recent_frames.clear()
+                self._recent_frames_bytes = 0
+            if self._segment_buffer is not None:
+                self._segment_buffer.reset()
+                self._segment_preview = None
+                self._last_segment_confirmed_at = 0.0
+                self._last_segment_score = 0.0
+            self._reset_live_segment_state()
             # Drop gesture state with the tracks it belongs to. Keeping it
             # would mean a restart inherits a held gesture and an armed
             # cooldown from before the stop, so the first real gesture after
@@ -530,52 +715,753 @@ class _PoseNode(Node):
             log.info(f"[pose] stopped: {self._input_topic or '(no topic)'}")
             return self._status()
 
+    def _record_recent_frame(self, now: float, data) -> None:
+        raw = bytes(data)
+        with self._recent_frames_lock:
+            if len(self._recent_frames) == self._recent_frames.maxlen:
+                _, old = self._recent_frames.popleft()
+                self._recent_frames_bytes -= len(old)
+            self._recent_frames.append((now, raw))
+            self._recent_frames_bytes += len(raw)
+            cutoff = now - self._backfill_window_s
+            while len(self._recent_frames) > 1 and (
+                self._recent_frames[0][0] < cutoff
+                or self._recent_frames_bytes > self._backfill_max_bytes
+            ):
+                _, old = self._recent_frames.popleft()
+                self._recent_frames_bytes -= len(old)
+
+    def _pick_backfill_frames(self, received_at: float) -> list:
+        if (self._segment_buffer is None
+                or self._activity_stall_backfill_s <= 0.0
+                or self._last_pose_received_at <= 0.0
+                or received_at - self._last_pose_received_at < self._activity_stall_backfill_s):
+            return []
+        if not callable(getattr(self._model, "infer_batch", None)):
+            return []
+        engine = getattr(self._model, "_engine", None)
+        profiles = getattr(engine, "profiles", []) if engine is not None else []
+        max_batch = max((shape[2][0] for shape in profiles), default=4) if profiles else 4
+        max_bf = min(self._backfill_max_frames, max(0, int(max_batch) - 1))
+        if max_bf <= 0:
+            return []
+        with self._recent_frames_lock:
+            snap = list(self._recent_frames)
+        if not snap:
+            return []
+        quiet_s = self._segment_buffer.quiet_s
+        min_t = max(self._last_pose_received_at + 1e-6, received_at - self._backfill_window_s)
+        cands = []
+        next_t = received_at
+        for t, data in reversed(snap):
+            if t >= received_at - 1e-6:
+                continue
+            if next_t - t >= quiet_s:
+                break
+            next_t = t
+            if t < min_t:
+                break
+            cands.append((t, data))
+        cands.reverse()
+        if not cands:
+            return []
+        if len(cands) <= max_bf:
+            return cands
+        sel = np.linspace(0, len(cands) - 1, max_bf + 2)[1:-1].round().astype(int)
+        picks = []
+        seen = set()
+        for idx in sel:
+            i = int(idx)
+            if i not in seen:
+                seen.add(i)
+                picks.append(cands[i])
+        return picks
+
     def _image_cb(self, msg: CompressedImage):
+        if self._stop_event.is_set():
+            return
         now = time.monotonic()
-        if now - self._last_inference_time < self._frame_interval:
+        self._last_image_received_at = now
+        will_infer = (now - self._last_inference_time) >= self._frame_interval
+        if self._segment_buffer is not None:
+            # Pre-cropped ROI patches carry all RGB pixels needed for segment
+            # classification; retain raw JPEG bytes only when hand_channel needs full BGR.
+            keep_jpeg = will_infer and self._hand_channel is not None
+            self._segment_buffer.append(msg.data if keep_jpeg else b"", now)
+            if self._activity_stall_backfill_s > 0.0:
+                self._record_recent_frame(now, msg.data)
+        if not will_infer:
             return
         self._last_inference_time = now
+        item = (now, msg.data) if self._segment_buffer is not None else msg.data
         # Drop the old frame if the queue is full (no backpressure).
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(item)
         except queue.Full:
             try:
-                self._frame_queue.get_nowait()
+                dropped = self._frame_queue.get_nowait()
+                if self._segment_buffer is not None and isinstance(dropped, tuple):
+                    drop_payload = getattr(self._segment_buffer, "drop_payload", None)
+                    if callable(drop_payload):
+                        drop_payload(dropped[0])
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(item)
             except queue.Full:
                 pass
 
+    def _next_worker_timeout(self) -> float:
+        timeout = 0.1 if self._activity_idle_flush_s > 0.0 else 1.0
+        if self._segment_buffer is not None:
+            next_wait = getattr(self._segment_buffer, "next_wait_s", None)
+            if callable(next_wait):
+                previewed_t = (self._segment_preview[0][0]
+                               if self._segment_preview is not None else None)
+                wait_s = next_wait(time.monotonic(), self._activity_idle_flush_s, previewed_t)
+                if wait_s is not None:
+                    return max(.001, min(timeout, wait_s))
+            elif (self._segment_preview is not None
+                    and self._segment_preview[0][0] == self._last_image_received_at):
+                remaining = (self._last_image_received_at + self._segment_buffer.quiet_s
+                             - time.monotonic())
+                return max(.001, min(timeout, remaining))
+        if (self._segment_buffer is None
+                and self._activity_idle_flush_s > 0.0 and self._idle_persons
+                and self._last_image_received_at > self._idle_finalized_at):
+            remaining = (self._last_image_received_at + self._activity_idle_flush_s
+                         - time.monotonic())
+            return max(.001, min(timeout, remaining))
+        return timeout
+
+    def _maybe_schedule_async_rgb(self) -> None:
+        if not self._async_rgb_enabled or self._segment_buffer is None:
+            return
+        gen, posed = self._segment_buffer.snapshot_posed()
+        obs_count = len(posed)
+        if obs_count < self._rgb_first_obs:
+            return
+        # On continuous live streams longer than one sliding window, _live_worker
+        # already evaluates the active window; skip redundant full-buffer RGB passes.
+        if (self._live_segment_interval_s > 0.0 and obs_count >= 2
+                and (posed[-1][0] - posed[0][0]) > max(self._live_segment_window_s + 1.0, 3.5)):
+            return
+        with self._rgb_lock:
+            if self._rgb_job is not None:
+                return
+            last_gen, last_obs = self._rgb_last_scheduled
+            if last_gen == gen and obs_count - last_obs < self._rgb_every_obs:
+                return
+            self._rgb_last_scheduled = (gen, obs_count)
+            self._rgb_job = (gen, posed)
+        self._rgb_evt.set()
+
+    def _rgb_worker(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._rgb_evt.wait(0.2):
+                continue
+            self._rgb_evt.clear()
+            with self._rgb_lock:
+                job = self._rgb_job
+            if job is None:
+                continue
+            gen, posed = job
+            try:
+                if self._stop_event.is_set():
+                    continue
+                result = self._segment_backend.compute_rgb_probs(
+                    posed, self._stop_event
+                )
+                if result is not None and not self._stop_event.is_set():
+                    rgb_probs, obs_count = result
+                    with self._rgb_lock:
+                        prev = self._rgb_res
+                        if prev is None or prev[0] < gen or (prev[0] == gen and obs_count >= prev[1]):
+                            self._rgb_res = (gen, obs_count, rgb_probs)
+            except Exception as error:
+                log.warning(f"[pose] async rgb precompute failed: {error}")
+            finally:
+                with self._rgb_lock:
+                    if self._rgb_job is job:
+                        self._rgb_job = None
+
+    def _get_usable_async_rgb(self, seg_gen, total_obs: int):
+        if seg_gen is None or total_obs <= 0:
+            return None
+        with self._rgb_lock:
+            res = self._rgb_res
+        if res is None or res[0] != seg_gen:
+            return None
+        _, obs_count, rgb_probs = res
+        if obs_count < self._rgb_cover_ratio * total_obs:
+            return None
+        return rgb_probs
+
     def _inference_worker(self):
         import cv2
+        from plugins.pose_segment import make_dual_roi_patch
         from plugins.vision_runtime import decode_poses
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                item = self._frame_queue.get(timeout=self._next_worker_timeout())
             except queue.Empty:
+                try:
+                    self._flush_idle_activity()
+                except Exception as error:
+                    log.warning(f"[pose] idle action publication failed: {error}")
                 continue
             started = time.time()
             try:
+                if self._segment_buffer is not None:
+                    received_at, jpeg_bytes = item
+                else:
+                    jpeg_bytes = item
                 frame = cv2.imdecode(
                     np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
-                outputs, meta = self._model.infer(frame)
+                ctx_hw = (192 if getattr(self._segment_backend, "rgb_ctx_frames", 0) > 0
+                          else 0)
+                backfill_items = (self._pick_backfill_frames(received_at)
+                                  if self._segment_buffer is not None else [])
+                bf_decoded = []
+                for bf_t, bf_jpeg in backfill_items:
+                    bf_frame = cv2.imdecode(
+                        np.frombuffer(bf_jpeg, np.uint8), cv2.IMREAD_COLOR
+                    )
+                    if bf_frame is not None:
+                        bf_decoded.append((bf_t, bf_frame))
+                if bf_decoded:
+                    batch_frames = [bf_frame for _, bf_frame in bf_decoded] + [frame]
+                    batch_results = []
+                    cap = self._backfill_infer_batch_cap
+                    for chunk_start in range(0, len(batch_frames), cap):
+                        chunk = batch_frames[chunk_start:chunk_start + cap]
+                        if len(chunk) == 1:
+                            batch_results.append(self._model.infer(chunk[0]))
+                        else:
+                            batch_results.extend(self._model.infer_batch(chunk))
+                        if self._stop_event.is_set():
+                            break
+                    if self._stop_event.is_set() or len(batch_results) != len(batch_frames):
+                        break
+                    for (bf_t, bf_frame), (bf_out, bf_meta) in zip(
+                        bf_decoded, batch_results[:-1]
+                    ):
+                        bf_boxes, bf_scores, bf_kps = decode_poses(
+                            bf_out, bf_meta, self._confidence
+                        )
+                        bf_patch = make_dual_roi_patch(
+                            bf_frame, bf_boxes, bf_scores, bf_kps, ctx_hw=ctx_hw
+                        )
+                        self._segment_buffer.record_pose(
+                            bf_t, bf_boxes, bf_scores, bf_kps, bf_frame.shape,
+                            rgb_patch=bf_patch)
+                    self._backfill_triggers += 1
+                    self._backfill_frames += len(bf_decoded)
+                    outputs, meta = batch_results[-1]
+                else:
+                    outputs, meta = self._model.infer(frame)
+                    if self._stop_event.is_set():
+                        break
                 boxes, scores, keypoints = decode_poses(
                     outputs, meta, self._confidence
                 )
+                if self._segment_buffer is not None:
+                    rgb_patch = make_dual_roi_patch(
+                        frame, boxes, scores, keypoints, ctx_hw=ctx_hw
+                    )
+                    self._segment_buffer.record_pose(
+                        received_at, boxes, scores, keypoints, frame.shape,
+                        rgb_patch=rgb_patch)
+                    self._last_pose_received_at = received_at
+                    self._maybe_schedule_async_rgb()
                 persons = self._describe(boxes, scores, keypoints, frame, started)
+                if self._segment_backend is not None and self._segment_buffer is not None:
+                    self._maybe_update_live_segment(received_at, persons)
+                    self._apply_live_segment_activity(received_at, persons)
                 self._publish(persons, frame, started)
+                self._idle_persons = persons
+                if self._segment_backend is not None:
+                    self._flush_idle_activity()
             except Exception as e:
                 log.error(f"[pose] inference error: {e}", exc_info=True)
 
+    def _flush_idle_activity(self) -> None:
+        """Finish one received segment; never create a new camera/detection frame."""
+        if self._segment_backend is not None:
+            self._flush_received_segment()
+            return
+        if (self._stop_event.is_set() or self._activity_idle_flush_s <= 0.0
+                or not self._idle_persons):
+            return
+        received_at = self._last_image_received_at
+        if (received_at <= self._idle_finalized_at or
+                time.monotonic() - received_at < self._activity_idle_flush_s):
+            return
+        finalize = getattr(self._classifier, "finalize", None)
+        self._idle_finalized_at = received_at
+        if finalize is None:
+            return
+        started = time.time()
+        persons = []
+        updated = False
+        for person in self._idle_persons:
+            track = person["track"]
+            if not track.history or started - track.last_seen > self._tracker.timeout_s:
+                continue
+            persons.append(person)
+            try:
+                result = finalize(list(track.history))
+            except Exception as error:
+                log.warning(f"[pose] idle action failed: {error}")
+                continue
+            activity = result.get("activity")
+            if activity is None:
+                continue
+            stable, _ = track.activity_stabiliser.update(activity["name"])
+            if stable != activity["name"]:
+                continue
+            verdict = {**person["verdict"], "activity": activity,
+                       "evidence": {**(result.get("evidence") or {}),
+                                    "finalized_after_idle_s": round(
+                                        time.monotonic() - received_at, 3)}}
+            persons[-1] = {**person, "verdict": verdict}
+            updated = True
+            track.activity = activity
+            self._last_prediction = verdict["evidence"]
+            self._last_actions[person["id"]] = activity["name"]
+        if updated:
+            # Keypoints and gestures have not received another image. Only the
+            # lean action channel gets this last window's revised judgement.
+            self._publish(persons, emit_gestures=False,
+                          publish_skeleton=False, count_frame=False)
+
+    def _flush_received_segment(self) -> None:
+        if self._stop_event.is_set() or not self._frame_queue.empty():
+            return
+        now = time.monotonic()
+        ready = self._segment_buffer.pop_ready(now)
+        confirmed = ready is not None
+        if not confirmed and self._activity_idle_flush_s < self._segment_buffer.quiet_s:
+            ready = self._segment_buffer.snapshot_if_quiet(now, self._activity_idle_flush_s)
+        if ready is None:
+            return
+        records, stats = ready
+        received = [record for record in records if record[2] is not None]
+        stats['processed_observations'] = len(received)
+        key = (records[-1][0], len(received))
+        if self._segment_preview is not None and self._segment_preview[0] == key:
+            _, result, inference_ms = self._segment_preview
+        else:
+            started = time.perf_counter()
+            precomputed_rgb = self._get_usable_async_rgb(
+                stats.get("segment_gen"), len(received)
+            )
+            try:
+                if getattr(self._segment_backend, "supports_precomputed_rgb", False):
+                    result = self._segment_backend.recognize(
+                        received, self._stop_event,
+                        need_image=self._hand_channel is not None,
+                        precomputed_rgb=precomputed_rgb)
+                elif getattr(self._segment_backend, "supports_need_image", False):
+                    result = self._segment_backend.recognize(
+                        received, self._stop_event,
+                        need_image=self._hand_channel is not None)
+                else:
+                    result = self._segment_backend.recognize(received, self._stop_event)
+            except Exception as error:
+                self._segment_backend.last_error = str(error)
+                self._last_prediction = {**stats, "segment_error": str(error)}
+                raise
+            inference_ms = round((time.perf_counter()-started)*1000, 2)
+            if not confirmed and self._frame_queue.empty():
+                pop_same = getattr(self._segment_buffer, "pop_if_same_ready", None)
+                if callable(pop_same):
+                    same_ready = pop_same(time.monotonic(), key[0])
+                    if same_ready is not None:
+                        records, stats = same_ready
+                        received = [record for record in records if record[2] is not None]
+                        stats['processed_observations'] = len(received)
+                        confirmed = True
+        if not confirmed:
+            self._segment_preview = (key, result, inference_ms)
+            return
+        if self._segment_preview is not None and self._segment_preview[0][0] <= key[0]:
+            self._segment_preview = None
+        seg_gen = stats.get("segment_gen")
+        if seg_gen is not None:
+            with self._rgb_lock:
+                if self._rgb_res is not None and self._rgb_res[0] <= seg_gen:
+                    self._rgb_res = None
+        if result is None or self._stop_event.is_set():
+            self._last_prediction = {**stats, "reason": "no segment decision"}
+            return
+        act = result.get("activity")
+        score_val = float(act.get("score") or 0.0) if act is not None else 0.0
+        if self._segment_count >= 1 and act is not None:
+            within_bounce = (self._last_segment_confirmed_at > 0.0
+                             and (now - self._last_segment_confirmed_at) < 2.5)
+            weak_followup = (score_val < 0.38 if within_bounce
+                             else (score_val < 0.35 and self._last_segment_score >= 0.55))
+            if act.get("name") == "none" or weak_followup:
+                self._last_prediction = {**result["evidence"], **stats,
+                                         "inference_ms": inference_ms,
+                                         "reason": "low-confidence follow-up fragment suppressed"}
+                return
+        self._last_segment_confirmed_at = now
+        self._last_segment_score = score_val
+        self._reset_live_segment_state()
+        persons = self._describe(result["boxes"], result["scores"],
+                                 result["keypoints"], result["image"], time.time(),
+                                 primary_box=result["primary_box"])
+        evidence = {**result["evidence"], **stats,
+                    "inference_ms": inference_ms,
+                    "dropped_segments": self._segment_buffer.dropped_segments}
+        self._last_prediction = evidence
+        self._segment_count += 1
+        if persons:
+            persons[0]["verdict"] = {**persons[0]["verdict"],
+                                     "activity": result["activity"],
+                                     "evidence": evidence}
+        self._last_actions = {
+            p["id"]: (p["verdict"].get("activity") or {}).get("name")
+                     or p["verdict"].get("posture") or "unknown"
+            for p in persons}
+        self._publish(persons, emit_gestures=False,
+                      publish_skeleton=False, count_frame=False)
+        log.info(f"[pose] segment published: {act.get('name') if act else None} "
+                 f"score={score_val:.3f} frames={stats.get('received_frames', 0)} "
+                 f"obs={stats.get('processed_observations', 0)} "
+                 f"bf={self._backfill_frames} ms={inference_ms}")
+
+    def _clear_live_activity_locked(self) -> None:
+        self._live_segment_activity = None
+        self._live_segment_activity_at = 0.0
+        self._live_segment_box = None
+        self._live_segment_track_id = None
+
+    def _clear_live_activity(self) -> None:
+        with self._live_lock:
+            self._clear_live_activity_locked()
+            self._live_pending_action = None
+
+    def _reset_live_segment_state(self) -> None:
+        with self._live_lock:
+            self._live_generation += 1
+            self._live_job = None
+            self._clear_live_activity_locked()
+            self._live_pending_action = None
+            self._last_live_segment_at = 0.0
+            self._last_live_logged_name = None
+
+    @staticmethod
+    def _upper_body_visible_ratio(recent_posed: list, primary_box, min_conf: float) -> float:
+        """Fraction of window frames where at least one shoulder of the target is visible."""
+        pa = [float(v) for v in primary_box] if primary_box is not None else None
+        area_a = (max(0.0, pa[2] - pa[0]) * max(0.0, pa[3] - pa[1])) if pa is not None else 0.0
+        total = 0
+        visible = 0
+        for rec in recent_posed:
+            pose_tuple = rec[2] if len(rec) > 2 else None
+            if pose_tuple is None or len(pose_tuple) < 3:
+                continue
+            boxes, _scores, kps = pose_tuple[0], pose_tuple[1], pose_tuple[2]
+            if kps is None or len(kps) == 0:
+                continue
+            idx = 0
+            if pa is not None and boxes is not None and len(boxes) > 1:
+                best_key = (-1.0, float("-inf"))
+                for bi, pb in enumerate(boxes):
+                    ix1 = max(pa[0], float(pb[0]))
+                    iy1 = max(pa[1], float(pb[1]))
+                    ix2 = min(pa[2], float(pb[2]))
+                    iy2 = min(pa[3], float(pb[3]))
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    area_b = max(0.0, float(pb[2]) - float(pb[0])) * max(0.0, float(pb[3]) - float(pb[1]))
+                    union = area_a + area_b - inter
+                    iou = inter / union if union > 1e-6 else 0.0
+                    l1 = sum(abs(float(pb[k]) - pa[k]) for k in range(4))
+                    cand = (iou, -l1)
+                    if cand > best_key:
+                        best_key = cand
+                        idx = bi
+            kp = kps[idx]
+            if len(kp) <= 6:
+                continue
+            total += 1
+            if float(kp[5, 2]) >= min_conf or float(kp[6, 2]) >= min_conf:
+                visible += 1
+        return (visible / total) if total > 0 else 1.0
+
+    @staticmethod
+    def _select_live_person(persons: list, primary_box=None, track_id=None):
+        """Return the person dict matching `track_id` or `primary_box`."""
+        if not persons:
+            return None
+        if track_id is not None:
+            return next((p for p in persons if p.get("id") == track_id), None)
+        if primary_box is not None:
+            candidates = [p for p in persons if p.get("track") is not None] or persons
+            pa = [float(v) for v in primary_box]
+            area_a = max(0.0, pa[2] - pa[0]) * max(0.0, pa[3] - pa[1])
+
+            def _iou_and_l1(person):
+                pb = person.get("box")
+                if not pb or len(pb) < 4:
+                    return 0.0, float("inf")
+                ix1 = max(pa[0], float(pb[0]))
+                iy1 = max(pa[1], float(pb[1]))
+                ix2 = min(pa[2], float(pb[2]))
+                iy2 = min(pa[3], float(pb[3]))
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                area_b = max(0.0, float(pb[2]) - float(pb[0])) * max(0.0, float(pb[3]) - float(pb[1]))
+                union = area_a + area_b - inter
+                iou = inter / union if union > 1e-6 else 0.0
+                l1 = sum(abs(float(pb[i]) - pa[i]) for i in range(4))
+                return iou, l1
+
+            scored = [(idx, *_iou_and_l1(p), p) for idx, p in enumerate(candidates)]
+            best_iou = max(item[1] for item in scored)
+            if best_iou > 0.05:
+                return max(scored, key=lambda item: (item[1], -item[2], -item[0]))[3]
+            return min(scored, key=lambda item: (item[2], item[0]))[3]
+        return persons[0]
+
+    def _live_worker(self) -> None:
+        """Run continuous sliding-window recognition off the main pose thread."""
+        while not self._stop_event.is_set():
+            if not self._live_evt.wait(0.2):
+                continue
+            self._live_evt.clear()
+            with self._live_lock:
+                job = self._live_job
+            if job is None:
+                continue
+            try:
+                self._run_live_segment_job(job)
+            except Exception as error:  # noqa: BLE001 — never kill the background thread
+                log.warning(f"[pose] live worker error: {error}")
+            finally:
+                with self._live_lock:
+                    if self._live_job is job:
+                        self._live_job = None
+
+    def _run_live_segment_job(self, job: tuple) -> None:
+        job_gen, now_mono, recent_posed, span_s, person_refs = job
+        if self._stop_event.is_set():
+            return
+        t0 = time.perf_counter()
+        try:
+            if getattr(self._segment_backend, "supports_need_image", False):
+                result = self._segment_backend.recognize(
+                    recent_posed, self._stop_event, need_image=False)
+            else:
+                result = self._segment_backend.recognize(recent_posed, self._stop_event)
+        except Exception as error:
+            self._segment_backend.last_error = str(error)
+            with self._live_lock:
+                if job_gen == self._live_generation and not self._stop_event.is_set():
+                    self._last_prediction = {
+                        "source": "live-sliding-window",
+                        "window_s": round(span_s, 3),
+                        "observations": len(recent_posed),
+                        "segment_error": str(error),
+                    }
+            log.warning(f"[pose] live sliding-window segment failed: {error}")
+            return
+        inference_ms = round((time.perf_counter() - t0) * 1000, 2)
+        if self._stop_event.is_set():
+            return
+
+        base_pred = {
+            "source": "live-sliding-window",
+            "window_s": round(span_s, 3),
+            "observations": len(recent_posed),
+            "inference_ms": inference_ms,
+        }
+        if result is None:
+            with self._live_lock:
+                if job_gen == self._live_generation and not self._stop_event.is_set():
+                    self._last_prediction = {**base_pred, "reason": "no live decision"}
+            return
+
+        evidence = dict(result.get("evidence") or {})
+        action_id = evidence.get("best_action_id")
+        if action_id is not None:
+            from plugins.pose_segment import OFFICIAL_126_CLASSES
+            labels = OFFICIAL_126_CLASSES.get(int(action_id))
+            if labels is not None:
+                base_pred["best_action_zh"], base_pred["best_action"] = labels
+
+        primary_box = result.get("primary_box")
+        upper_ratio = self._upper_body_visible_ratio(
+            recent_posed, primary_box, self._kpt_confidence)
+        base_pred["upper_body_visible_ratio"] = round(upper_ratio, 3)
+
+        act = result.get("activity")
+        score_val = float(act.get("score") or 0.0) if act is not None else 0.0
+        act_id = (act.get("action_id") if act is not None else None)
+        if act_id is None and act is not None:
+            act_id = act.get("name")
+
+        with self._live_lock:
+            if self._stop_event.is_set() or job_gen != self._live_generation:
+                return
+            if act is None or act.get("name") == "none":
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {**evidence, **base_pred}
+                if self._last_live_logged_name is not None:
+                    log.info(f"[pose] live segment cleared (was {self._last_live_logged_name})")
+                    self._last_live_logged_name = None
+                return
+
+            if score_val < self._live_segment_min_score:
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {
+                    **evidence, **base_pred,
+                    "reason": "live score below threshold",
+                }
+                return
+
+            if (upper_ratio < self._live_segment_upper_min_ratio
+                    and score_val < self._live_segment_direct_score):
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {
+                    **evidence, **base_pred,
+                    "reason": "live cropped upper-body score below threshold",
+                }
+                return
+
+            if (score_val < self._live_segment_direct_score
+                    and self._live_segment_confirm_windows > 1):
+                prev_id, prev_cnt = (
+                    self._live_pending_action
+                    if self._live_pending_action is not None
+                    else (None, 0)
+                )
+                count = (prev_cnt + 1) if prev_id == act_id else 1
+                self._live_pending_action = (act_id, count)
+                if count < self._live_segment_confirm_windows:
+                    self._last_prediction = {
+                        **evidence, **base_pred,
+                        "reason": "awaiting live confirmation",
+                    }
+                    return
+            else:
+                self._live_pending_action = (act_id, self._live_segment_confirm_windows)
+
+            self._last_prediction = {**evidence, **base_pred}
+            live_act = {**act, "source": "segment-live"}
+            target = self._select_live_person(person_refs, primary_box=primary_box)
+            self._live_segment_activity = live_act
+            self._live_segment_activity_at = now_mono
+            self._live_segment_box = (
+                [float(v) for v in primary_box] if primary_box is not None else None
+            )
+            self._live_segment_track_id = target["id"] if target is not None else None
+            self._live_segment_count += 1
+            if live_act["name"] != self._last_live_logged_name:
+                self._last_live_logged_name = live_act["name"]
+                log.info(f"[pose] live segment: {live_act['name']} "
+                         f"score={score_val:.3f} upper={upper_ratio:.2f} "
+                         f"obs={len(recent_posed)} window={span_s:.2f}s ms={inference_ms}")
+            else:
+                log.debug(f"[pose] live segment: {live_act['name']} "
+                          f"score={score_val:.3f} ms={inference_ms}")
+
+    def _maybe_update_live_segment(self, now_mono: float, persons: list) -> None:
+        """Schedule or run periodic sliding-window recognition on continuous streams."""
+        if (self._segment_backend is None or self._segment_buffer is None
+                or self._live_segment_interval_s <= 0.0
+                or self._stop_event.is_set() or not persons):
+            return
+        with self._live_lock:
+            if (self._last_live_segment_at > 0.0
+                    and (now_mono - self._last_live_segment_at) < self._live_segment_interval_s):
+                return
+            async_active = (
+                self._live_worker_thread is not None
+                and self._live_worker_thread.is_alive()
+            )
+            if async_active and self._live_job is not None:
+                return
+            job_gen = self._live_generation
+
+        snap_recent = getattr(self._segment_buffer, "snapshot_recent_posed", None)
+        if callable(snap_recent):
+            _, recent_posed, span_s = snap_recent(now_mono, self._live_segment_window_s)
+        else:
+            cutoff = float(now_mono) - float(self._live_segment_window_s)
+            _, posed = self._segment_buffer.snapshot_posed()
+            recent_posed = [r for r in posed if r[0] >= cutoff]
+            span_s = (recent_posed[-1][0] - recent_posed[0][0]) if len(recent_posed) >= 2 else 0.0
+        if len(recent_posed) < self._live_segment_min_obs or span_s < self._live_segment_min_span_s:
+            return
+
+        person_refs = [
+            {
+                "id": p.get("id"),
+                "box": list(p["box"]) if p.get("box") is not None else None,
+                "track": p.get("track"),
+            }
+            for p in persons
+        ]
+        job = (job_gen, now_mono, recent_posed, span_s, person_refs)
+        if async_active:
+            with self._live_lock:
+                if self._live_job is not None or job_gen != self._live_generation:
+                    return
+                self._last_live_segment_at = now_mono
+                self._live_job = job
+            self._live_evt.set()
+            return
+        with self._live_lock:
+            self._last_live_segment_at = now_mono
+        self._run_live_segment_job(job)
+
+    def _apply_live_segment_activity(self, now_mono: float, persons: list) -> None:
+        """Attach non-expired sliding-window activity to its tracked person."""
+        if not persons:
+            return
+        with self._live_lock:
+            live_act = self._live_segment_activity
+            if live_act is None:
+                return
+            if (now_mono - self._live_segment_activity_at) > self._live_segment_ttl_s:
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                return
+            track_id = self._live_segment_track_id
+            live_box = self._live_segment_box
+            last_pred = dict(self._last_prediction)
+        if track_id is not None:
+            target = self._select_live_person(persons, track_id=track_id)
+        else:
+            target = self._select_live_person(persons, primary_box=live_box)
+        if target is None:
+            return
+        target["verdict"] = {
+            **target["verdict"],
+            "activity": live_act,
+            "evidence": {
+                **(target["verdict"].get("evidence") or {}),
+                **last_pred,
+            },
+        }
+        if target.get("track") is not None:
+            target["track"].activity = live_act
+        self._last_actions[target["id"]] = live_act["name"]
+
     # ── payload construction ─────────────────────────────────────────────
 
-    def _describe(self, boxes, scores, keypoints, frame, now_wall: float) -> list:
+    def _describe(self, boxes, scores, keypoints, frame, now_wall: float,
+                  primary_box=None) -> list:
         """Associate, classify, and build one record per person.
 
         The tracker is fed in confidence order and capped at `max_persons`, so
@@ -583,6 +1469,9 @@ class _PoseNode(Node):
         than whichever happened to be decoded first.
         """
         order = np.argsort(np.asarray(scores, dtype=np.float32))[::-1]
+        if primary_box is not None and len(order):
+            primary = int(np.abs(np.asarray(boxes)-primary_box).sum(axis=1).argmin())
+            order = np.array([primary]+[int(i) for i in order if i != primary])
         order = order[:self._max_persons]
         boxes = [boxes[i] for i in order]
         kept_scores = [float(scores[i]) for i in order]
@@ -615,14 +1504,18 @@ class _PoseNode(Node):
                 stagger = (track.id % 3) * self._activity_interval_s / 3.0
                 due = (now_wall - track.activity_t) >= (
                     self._activity_interval_s + stagger)
+            if self._segment_backend is not None:
+                due = False
             verdict = dict(self._classifier.classify(
                 list(track.history), want_activity=due))
             if due:
                 track.activity = verdict.get("activity")
                 track.activity_t = now_wall
                 self._last_prediction = verdict.get("evidence") or {}
-            elif track.activity is not None:
+            elif self._segment_backend is None and track.activity is not None:
                 verdict["activity"] = track.activity
+            if self._segment_backend is not None:
+                verdict["activity"] = None
             # Hysteresis, per person, per channel. Every threshold here is a
             # cliff and at the boundaries the raw answer flips on every frame —
             # a label alternating twelve times a second is worse than a stable
@@ -642,12 +1535,12 @@ class _PoseNode(Node):
 
             activity = verdict.get("activity")
             name, _ = track.activity_stabiliser.update(
-                activity["name"] if activity else "none")
+                activity["name"] if activity else "__absent__")
             if activity and name != activity["name"]:
                 verdict["evidence"] = {**(verdict.get("evidence") or {}),
                                        "raw_activity": activity["name"]}
                 verdict["activity"] = None
-            elif not activity and name != "none":
+            elif not activity and name != "__absent__":
                 # The stabiliser is still holding the previous activity; do not
                 # resurrect it with a stale score, just say nothing this frame.
                 pass
@@ -780,8 +1673,11 @@ class _PoseNode(Node):
 
     def _publish(self, persons: list, frame=None,
                  started: Optional[float] = None, *,
-                 emit_gestures: bool = True) -> None:
-        self._detect_count += 1
+                 emit_gestures: bool = True,
+                 publish_skeleton: bool = True,
+                 count_frame: bool = True) -> None:
+        if count_frame:
+            self._detect_count += 1
         self._person_count = len(persons)
         payload = {
             "timestamp": time.time(),
@@ -797,29 +1693,31 @@ class _PoseNode(Node):
         message.data = json.dumps(payload, ensure_ascii=False)
         self._pub.publish(message)
 
-        height, width = ((frame.shape[0], frame.shape[1])
-                         if frame is not None and hasattr(frame, "shape")
-                         else (0, 0))
-        skeleton = {
-            "timestamp": payload["timestamp"],
-            "count": len(persons),
-            # The renderer has no other way to know what the coordinates are
-            # relative to — keypoints are in source-frame pixels.
-            "image_size": [int(width), int(height)],
-            # The payload describes its own layout, which is what lets the
-            # renderer draw 59 keypoints with no frontend change at all —
-            # pose2d.js already prefers a payload-carried table over its copy.
-            "keypoint_names": (merged_keypoint_names(COCO_KEYPOINTS)
-                               if self._hand_channel is not None
-                               else list(COCO_KEYPOINTS)),
-            "skeleton": (merged_skeleton(COCO_SKELETON, N_KEYPOINTS)
-                         if self._hand_channel is not None
-                         else [list(edge) for edge in COCO_SKELETON]),
-            "persons": [self._skeleton_record(p) for p in persons],
-        }
-        skeleton_message = String()
-        skeleton_message.data = json.dumps(skeleton, ensure_ascii=False)
-        self._pub_skeleton.publish(skeleton_message)
+        sub_count_fn = getattr(self._pub_skeleton, "get_subscription_count", None)
+        if publish_skeleton and (sub_count_fn is None or sub_count_fn() > 0):
+            height, width = ((frame.shape[0], frame.shape[1])
+                             if frame is not None and hasattr(frame, "shape")
+                             else (0, 0))
+            skeleton = {
+                "timestamp": payload["timestamp"],
+                "count": len(persons),
+                # The renderer has no other way to know what the coordinates are
+                # relative to — keypoints are in source-frame pixels.
+                "image_size": [int(width), int(height)],
+                # The payload describes its own layout, which is what lets the
+                # renderer draw 59 keypoints with no frontend change at all —
+                # pose2d.js already prefers a payload-carried table over its copy.
+                "keypoint_names": (merged_keypoint_names(COCO_KEYPOINTS)
+                                   if self._hand_channel is not None
+                                   else list(COCO_KEYPOINTS)),
+                "skeleton": (merged_skeleton(COCO_SKELETON, N_KEYPOINTS)
+                             if self._hand_channel is not None
+                             else [list(edge) for edge in COCO_SKELETON]),
+                "persons": [self._skeleton_record(p) for p in persons],
+            }
+            skeleton_message = String()
+            skeleton_message.data = json.dumps(skeleton, ensure_ascii=False)
+            self._pub_skeleton.publish(skeleton_message)
 
         if emit_gestures:
             self._publish_gesture_events_for(persons, payload["timestamp"])
@@ -1038,6 +1936,7 @@ class PosePerceptionPlugin:
         self._plugin_cfg = dict(plugin_cfg or {})
         self._confidence = float(plugin_cfg.get("confidence", 0.4))
         self._fps = int(plugin_cfg.get("fps", 12))
+        self._max_fps = int(plugin_cfg.get("max_fps") or 0)
         self._kpt_confidence = float(
             plugin_cfg.get("kpt_confidence", DEFAULT_THRESHOLDS["kpt_confidence"]))
         self._max_persons = int(plugin_cfg.get("max_persons", 5))
@@ -1072,9 +1971,30 @@ class PosePerceptionPlugin:
             str(plugin_cfg.get("action_backend", "hybrid")))
         self._action_min_score = float(
             plugin_cfg.get("action_min_score", DEFAULT_MIN_SCORE))
+        self._prenorm_mode = str(plugin_cfg.get("prenorm_mode", PRENORM_MODE))
+        self._min_motion = float(plugin_cfg.get("min_motion", MIN_MOTION))
+        self._action_modality = str(plugin_cfg.get("action_modality", "auto"))
+        self._strict_vocabulary = (
+            bool(plugin_cfg["strict_vocabulary"])
+            if "strict_vocabulary" in plugin_cfg and plugin_cfg["strict_vocabulary"] is not None
+            else None
+        )
+        self._tracker_timeout_s = float(plugin_cfg.get("tracker_timeout_s", 1.0))
         self._label_hold = int(plugin_cfg.get("label_hold", 3))
         self._activity_interval_s = float(
             plugin_cfg.get("activity_interval_s", 0.35))
+        self._activity_idle_flush_s = max(0.0, float(
+            plugin_cfg.get("activity_idle_flush_s") or 0.0))
+        self._activity_segment_pause_s = max(0.0, float(
+            plugin_cfg.get("activity_segment_pause_s") or 0.0))
+        self._activity_stall_backfill_s = max(0.0, float(
+            plugin_cfg.get("activity_stall_backfill_s") or 0.0))
+        self._activity_mode = str(os.environ.get("POSE_ACTIVITY_MODE") or
+                                  plugin_cfg.get("activity_mode", "rolling"))
+        self._window_maturity_s = float(
+            plugin_cfg.get("window_maturity_s", 0.0))
+        self._min_window_frames = int(
+            plugin_cfg.get("min_window_frames", 1))
         # Why a temporal backend may be unavailable, kept so `info` can say it
         # instead of the card looking like it chose the geometry on purpose.
         self._backend_fallback: Optional[str] = None
@@ -1096,6 +2016,13 @@ class PosePerceptionPlugin:
         self._hand_load_error: Optional[str] = None
         self._hand_model_lock = threading.Lock()
 
+        # Shared resident ST-GCN++ TensorRT engine so stop/start cycles and
+        # multi-topic instances reuse one CUDA context and buffer allocation.
+        self._action_model = None
+        self._action_model_lock = threading.Lock()
+        self._segment_model = None
+        self._segment_model_lock = threading.Lock()
+
         self._nodes: dict[str, _PoseNode] = {}
         self._instance_configs: dict[str, dict] = {}
         # What the camera feeding each instance said about its optics. `position`
@@ -1114,9 +2041,11 @@ class PosePerceptionPlugin:
 
     def _merged_config(self, node_key: str) -> dict:
         icfg = self._instance_configs.get(node_key, {})
+        raw_fps = int(icfg.get("fps", self._fps))
+        fps = min(raw_fps, self._max_fps) if self._max_fps > 0 else raw_fps
         merged = {
             "confidence": float(icfg.get("confidence", self._confidence)),
-            "fps": int(icfg.get("fps", self._fps)),
+            "fps": fps,
             "kpt_confidence": float(icfg.get("kpt_confidence", self._kpt_confidence)),
             "max_persons": int(icfg.get("max_persons", self._max_persons)),
             "publish_keypoints": (_keypoint_level(icfg["publish_keypoints"])
@@ -1130,9 +2059,30 @@ class PosePerceptionPlugin:
                 str(icfg.get("action_backend", self._action_backend))),
             "action_min_score": float(icfg.get("action_min_score",
                                                self._action_min_score)),
+            "prenorm_mode": str(icfg.get("prenorm_mode", self._prenorm_mode)),
+            "min_motion": float(icfg.get("min_motion", self._min_motion)),
+            "action_modality": str(icfg.get("action_modality", self._action_modality)),
+            "strict_vocabulary": (
+                bool(icfg["strict_vocabulary"])
+                if "strict_vocabulary" in icfg and icfg["strict_vocabulary"] is not None
+                else self._strict_vocabulary
+            ),
+            "tracker_timeout_s": float(icfg.get("tracker_timeout_s",
+                                                self._tracker_timeout_s)),
             "label_hold": int(icfg.get("label_hold", self._label_hold)),
             "activity_interval_s": float(icfg.get(
                 "activity_interval_s", self._activity_interval_s)),
+            "activity_idle_flush_s": max(0.0, float(icfg.get(
+                "activity_idle_flush_s", self._activity_idle_flush_s) or 0.0)),
+            "activity_segment_pause_s": max(0.0, float(icfg.get(
+                "activity_segment_pause_s", self._activity_segment_pause_s) or 0.0)),
+            "activity_stall_backfill_s": max(0.0, float(icfg.get(
+                "activity_stall_backfill_s", self._activity_stall_backfill_s) or 0.0)),
+            "activity_mode": str(icfg.get("activity_mode", self._activity_mode)),
+            "window_maturity_s": float(icfg.get(
+                "window_maturity_s", self._window_maturity_s)),
+            "min_window_frames": int(icfg.get(
+                "min_window_frames", self._min_window_frames)),
             "publish_gesture_events": bool(icfg.get(
                 "publish_gesture_events", self._publish_gesture_events)),
             "gesture_whitelist": (_gesture_whitelist(icfg["gesture_whitelist"])
@@ -1253,6 +2203,18 @@ class PosePerceptionPlugin:
             min_score=merged["gesture_min_score"],
         )
 
+    def _ensure_action_model(self):
+        """Load the skeleton-action TensorRT engine once and reuse it."""
+        if self._action_model is not None:
+            return self._action_model
+        with self._action_model_lock:
+            if self._action_model is not None:
+                return self._action_model
+            from plugins.pose_stgcn import load_action_engine
+
+            self._action_model = load_action_engine()
+            return self._action_model
+
     def _classifier_for(self, merged: dict):
         """Build the configured action backend.
 
@@ -1269,6 +2231,7 @@ class PosePerceptionPlugin:
         if name == "rules":
             return build_backend("rules", thresholds=thresholds,
                                  action_window_s=merged["action_window_s"])
+
         try:
             return build_backend(
                 name,
@@ -1276,6 +2239,13 @@ class PosePerceptionPlugin:
                 action_window_s=merged["action_window_s"],
                 window_s=max(merged["action_window_s"], DEFAULT_WINDOW_S),
                 min_score=merged["action_min_score"],
+                prenorm_mode=merged["prenorm_mode"],
+                min_motion=merged["min_motion"],
+                modality=merged["action_modality"],
+                strict_vocabulary=merged["strict_vocabulary"],
+                window_maturity_s=merged["window_maturity_s"],
+                min_window_frames=merged["min_window_frames"],
+                engine_loader=self._ensure_action_model,
             )
         except Exception as error:  # noqa: BLE001 — the card must still work
             self._backend_fallback = (
@@ -1284,6 +2254,46 @@ class PosePerceptionPlugin:
             log.warning("[pose] %s", self._backend_fallback)
             return build_backend("rules", thresholds=thresholds,
                                  action_window_s=merged["action_window_s"])
+
+    def _segment_backend_for(self, merged: dict):
+        if merged["activity_mode"] != "segment" or merged["action_backend"] == "rules":
+            return None
+        from plugins.pose_segment import SegmentActionBackend
+
+        with self._segment_model_lock:
+            if self._segment_model is None:
+                prev_loading = self._model_loading
+                self._model_loading = True
+                try:
+                    directory = os.environ.get("ACTION_SEGMENT_MODEL_DIR", "").strip()
+                    if not directory:
+                        from utils.model_downloader import ensure_segment_action_model
+                        from utils.model_progress import fetch_status
+
+                        progress_cb, _ = fetch_status(
+                            lambda text: setattr(self, "_model_load_status", text),
+                            "action-segment",
+                        )
+                        paths = ensure_segment_action_model(progress_cb=progress_cb)
+                        directory = os.path.dirname(paths["models.json"])
+                    self._model_load_status = "Loading action-segment engines..."
+                    model = SegmentActionBackend.from_directory(
+                        self._model, directory)
+                    model.warmup(
+                        include_rgb=(os.environ.get("ACTION_SEGMENT_WARMUP_RGB") == "1")
+                    )
+                    self._segment_model = model
+                finally:
+                    self._model_load_status = None
+                    self._model_loading = prev_loading
+        return SegmentActionBackend(
+            self._model, self._segment_model.body._engine,
+            self._segment_model.rgb_engine,
+            min_score=merged["action_min_score"], confidence=merged["confidence"],
+            ntu_rgb_weight=self._segment_model.ntu_rgb_weight,
+            crop_mode=self._segment_model.crop_mode,
+            router=self._segment_model.router,
+            rgb_head=self._segment_model.rgb_head)
 
     # ── engine ───────────────────────────────────────────────────────────
 
@@ -1321,12 +2331,17 @@ class PosePerceptionPlugin:
                 cv2.imshow = lambda *a, **k: None
                 cv2.waitKey = lambda *a, **k: 0
                 cv2.destroyAllWindows = lambda *a, **k: None
+            if hasattr(cv2, "setNumThreads"):
+                try:
+                    cv2.setNumThreads(1)
+                except Exception:
+                    pass
 
             from plugins.vision_runtime import VisionEngineSession
 
             engine_path = self._resolve_engine()
             log.info(f"[pose] loading engine: {engine_path}")
-            self._model = VisionEngineSession(engine_path)
+            self._model = VisionEngineSession(engine_path, shared_scratch=True)
             log.info(f"[pose] engine loaded: {self._model_name} "
                      f"input={self._model.input_size}, "
                      f"{N_KEYPOINTS} keypoints")
@@ -1339,7 +2354,8 @@ class PosePerceptionPlugin:
         dropping back to PyTorch silently would cost ~8x per frame and look like
         nothing was wrong (measured for vop on an Orin NX).
         """
-        configured = (self._model_name or "").strip()
+        configured = (os.environ.get("POSE_ENGINE_PATH") or
+                      self._model_name or "").strip()
         if configured.endswith(".engine") and os.path.isfile(configured):
             return configured
 
@@ -1602,20 +2618,28 @@ class PosePerceptionPlugin:
     def _start_node(self, node_key: str, input_topic: str):
         """Create and start a _PoseNode for the given topic.
 
-        Registers the node before starting it so a concurrent stop can always
-        find and cancel it; the lock covers only the registration, never the
-        start, so a stop is not queued behind the start it is trying to abort
-        (perception/README.md § "Plugin Concurrency").
+        Builds optional model backends outside `_nodes_lock` so cold bundle
+        downloads never block `info()` or a concurrent `stop()`. Registers the
+        node before starting it so a concurrent stop can always find and cancel
+        it; the lock covers only the registration, never the start or model
+        load (perception/README.md § "Plugin Concurrency").
         """
         with self._nodes_lock:
             if node_key in self._nodes:
                 return
             merged = self._merged_config(node_key)
-            suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
+        suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
+        classifier = self._classifier_for(merged)
+        segment_backend = self._segment_backend_for(merged)
+        gesture_tracker = self._gesture_tracker_for(merged)
+        hand_channel = self._hand_channel_for(merged)
+        with self._nodes_lock:
+            if node_key in self._nodes:
+                return
             node = _PoseNode(
                 input_topic or None, self._model, merged["confidence"],
                 merged["fps"], node_suffix=suffix,
-                classifier=self._classifier_for(merged),
+                classifier=classifier,
                 kpt_confidence=merged["kpt_confidence"],
                 max_persons=merged["max_persons"],
                 publish_keypoints=merged["publish_keypoints"],
@@ -1623,9 +2647,14 @@ class PosePerceptionPlugin:
                 publish_overlay=merged["publish_overlay"],
                 label_hold=merged["label_hold"],
                 activity_interval_s=merged["activity_interval_s"],
-                gesture_tracker=self._gesture_tracker_for(merged),
+                activity_idle_flush_s=merged["activity_idle_flush_s"],
+                activity_segment_pause_s=merged["activity_segment_pause_s"],
+                activity_stall_backfill_s=merged["activity_stall_backfill_s"],
+                segment_backend=segment_backend,
+                tracker_timeout_s=merged["tracker_timeout_s"],
+                gesture_tracker=gesture_tracker,
                 publish_gesture_events=merged["publish_gesture_events"],
-                hand_channel=self._hand_channel_for(merged),
+                hand_channel=hand_channel,
                 publish_hand_keypoints=merged["publish_hand_keypoints"],
                 hand_gestures=merged["gesture_whitelist"],
             )
@@ -1653,6 +2682,9 @@ class PosePerceptionPlugin:
         # ROS node name leak and the next start trips "Publisher already
         # registered".
         dispose_node(self._executor, node, label=f"pose/{node_key}")
+        # Drop the last local reference before collecting retired ROS node cycles.
+        del node
+        gc.collect()
         return result
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
@@ -1707,12 +2739,20 @@ class PosePerceptionPlugin:
 
         elif action == "list_actions":
             effective = self._effective_backend()
+            vocab_size = 126 if self._strict_vocabulary else 60
+            with self._nodes_lock:
+                for node in self._nodes.values():
+                    learned = getattr(node._classifier, "learned", node._classifier)
+                    if getattr(learned, "vocab_size", 60) == 126:
+                        vocab_size = 126
+                        break
             return {
                 "ok": True,
                 "backend": effective,
                 # Two vocabularies, because two questions are being answered.
                 "postures": sorted(POSTURE_LABELS_ZH),
-                "activities": (action_vocabulary() if effective != "rules" else []),
+                "activities": (action_vocabulary(vocab_size)
+                               if effective != "rules" else []),
                 "backend_note": (
                     "hybrid：posture（身体是什么姿势）来自关键点几何，单帧可判；"
                     "activity（人在做什么）来自 ST-GCN++，用它自己的 NTU-60 词表，"
@@ -1797,6 +2837,10 @@ class PosePerceptionPlugin:
                 "publish_bbox": node._publish_bbox,
                 "publish_overlay": node._publish_overlay,
                 "detect_count": node._detect_count,
+                "activity_mode": "segment" if node._segment_backend is not None else "rolling",
+                "segments_recognized": node._segment_count,
+                **({"live_segments_recognized": node._live_segment_count}
+                   if node._segment_backend is not None else {}),
                 "persons_last_frame": node._person_count,
                 "last_actions": dict(node._last_actions),
                 "gesture_output": (node._gesture_topic
@@ -2015,19 +3059,21 @@ class PosePerceptionPlugin:
                 return {"state": "error",
                         "message": f"Engine failed to load: {self._model_load_error}"}
 
+            self._model_loading = True
+
             def _bg_start():
-                self._model_loading = True
                 self._model_load_error = None
                 self._model_load_status = None
                 try:
                     self._ensure_model()
-                    self._model_loading = False
                     self._model_load_status = None
                     self._start_node(node_key, input_topic)
                 except Exception as error:  # noqa: BLE001
-                    self._model_loading = False
                     self._model_load_error = str(error)
                     log.error(f"[pose] engine load failed: {error}", exc_info=True)
+                finally:
+                    self._model_load_status = None
+                    self._model_loading = False
 
             threading.Thread(target=_bg_start, daemon=True,
                              name="pose_model_load").start()
@@ -2112,10 +3158,31 @@ class PosePerceptionPlugin:
             self._action_backend = self._migrate_backend(str(cfg["action_backend"]))
         if "action_min_score" in cfg:
             self._action_min_score = float(cfg["action_min_score"])
+        if "prenorm_mode" in cfg:
+            self._prenorm_mode = str(cfg["prenorm_mode"])
+        if "min_motion" in cfg:
+            self._min_motion = float(cfg["min_motion"])
+        if "action_modality" in cfg:
+            self._action_modality = str(cfg["action_modality"])
+        if "strict_vocabulary" in cfg:
+            self._strict_vocabulary = bool(cfg["strict_vocabulary"])
+        if "tracker_timeout_s" in cfg:
+            self._tracker_timeout_s = float(cfg["tracker_timeout_s"])
         if "label_hold" in cfg:
             self._label_hold = int(cfg["label_hold"])
         if "activity_interval_s" in cfg:
             self._activity_interval_s = float(cfg["activity_interval_s"])
+        if "activity_idle_flush_s" in cfg:
+            self._activity_idle_flush_s = max(0.0, float(
+                cfg["activity_idle_flush_s"] or 0.0))
+        if "activity_segment_pause_s" in cfg:
+            self._activity_segment_pause_s = max(0.0, float(
+                cfg["activity_segment_pause_s"] or 0.0))
+        if "activity_stall_backfill_s" in cfg:
+            self._activity_stall_backfill_s = max(0.0, float(
+                cfg["activity_stall_backfill_s"] or 0.0))
+        if "activity_mode" in cfg:
+            self._activity_mode = str(cfg["activity_mode"])
         for key in _THRESHOLD_KEYS:
             if key in cfg:
                 self._plugin_cfg[key] = cfg[key]
