@@ -513,7 +513,7 @@ def recheck_detour_gap(f, r, raw_points, origin, state, *, body_length, width, m
 
 
 def foreground_heading(state, f, r, heading, lane_heading, across, *, obstacle_range, stop_line,
-                       lookahead, rear, width, margin, reversing, view_tangent):
+                       lookahead, rear, width, margin, reversing, view_tangent, outer_bounded=False):
     """Steer past the observed face between the chassis and the locked flank."""
     nearest = obstacle_range
     contact = state.near_front
@@ -554,8 +554,12 @@ def foreground_heading(state, f, r, heading, lane_heading, across, *, obstacle_r
         high = math.atan2(float(np.max(left)) + width, max(.10, nearest))
         if lane_heading < low or lane_heading > high or separate:
             state.front_pass_side = 1 if lane_heading > (low + high) / 2. else -1
+        elif outer_bounded and nearest < stop_line and state.side * middle > .05:
+            state.front_pass_side = -state.side
         else:
             state.front_pass_side = state.side
+    elif outer_bounded and nearest < stop_line and state.side * middle > .05 and state.front_pass_side == state.side:
+        state.front_pass_side = -state.side
     state.front_face = nearest, middle
     pass_side = state.front_pass_side
     edge = float(np.max(pass_side * left))
@@ -1051,10 +1055,24 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             front_range = min(obstacle_range, front_clearance)
             if remembered_stop:
                 front_range = min(front_range, state.near_front[0])
-            pressure = min(1., max(0., (stop_line - front_range) / padding))
+            outer_cov = cov_left if state.side > 0 else cov_right
+            outer_bounded = (bool(np.any((f >= -rear) & (f <= stop_line + .25) & (-state.side * r >= width)))
+                             or outer_cov < .50)
+            outer_front = False
+            if outer_bounded and front_range < stop_line:
+                front_pts = (f >= -rear) & (f <= front_range + .10) & (np.abs(r) <= width)
+                if front_pts.any():
+                    front_r = float(np.median(r[front_pts]))
+                    outer_front = -state.side * front_r > .05
+                elif remembered_stop:
+                    outer_front = state.side * state.near_front[1] > .05
+            pressure = 0. if outer_front else min(1., max(0., (stop_line - front_range) / padding))
             approach = max(along / padding, (width - flank_distance) / width)
             escape = math.atan2(width, stop_line) * pressure * min(1., max(0., approach))
             heading = state.side * (max(outward, escape) + align * min(0., outward))
+            if outer_front and state.side * heading > 0.:
+                # Never keep turning outward into a close frontal wall on the outer side.
+                heading = 0.
             # Apply repulsion from obstacles on the outer side of the detour so
             # the robot does not swing blindly into the opposite-side obstacle.
             outer_mask = (f >= -margin) & (f <= nose + reach) & (-state.side * r >= width)
@@ -1070,7 +1088,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             heading = foreground_heading(state, f, r, heading, lane_heading, across,
                                          obstacle_range=obstacle_range, stop_line=stop_line, lookahead=lookahead,
                                          rear=rear, width=width, margin=margin, reversing=measured[0] < 0.,
-                                         view_tangent=view_tangent)
+                                         view_tangent=view_tangent, outer_bounded=outer_bounded)
             if remembered_stop:
                 room = 0.
     elif (obstacle_ahead or early_choices) and state.target_heading is None:

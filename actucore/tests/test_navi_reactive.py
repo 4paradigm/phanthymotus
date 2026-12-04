@@ -2250,3 +2250,150 @@ def test_direct_clear_unlocks_detour_early_for_close_visible_person():
     )
     assert state.edge is None
     assert state.target_heading is None
+
+
+def test_detour_escape_does_not_spin_into_outer_side_wall():
+    """During a left detour (side=+1), a close frontal wall on the outer/left
+    side (r < -0.05) must suppress outward escape so the robot does not spin
+    face-first into the wall (Shanmao R1 17:09:15-16).
+    """
+    state = reactive.Avoidance(
+        side=1, axis=0.20, edge=(0.25, -0.15), edge_offset=0.32,
+        obstacle_depth=0.50, target_heading=-0.50, remaining=1.0,
+    )
+    # Left wall entering front corridor at f=0.40 m, r=-0.16..-0.30 m (outer wall for side=+1)
+    pts = np.array([[0.40, -0.16], [0.42, -0.18], [0.45, -0.25], [0.48, -0.30], [2.0, 0.30]], dtype=float)
+    vx, wz = reactive.command(
+        pts, -0.50, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.10, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert vx == 0.0
+    assert wz <= 0.0
+
+
+def test_supported_surface_rejects_flat_floor_slope_while_keeping_vertical_box():
+    """On a 480p fixed-camera depth map (use_body=False), supported_surface=True
+    rejects a gentle monocular floor slope (even with mild vertical gradient)
+    while retaining a vertical wall/box surface.
+    """
+    from plugins.navi import depth as depth_mod
+
+    h, w = 480, 640
+    dm = np.full((h, w), 2.5, dtype=np.float32)
+    # Gentle corridor floor slope across rows 320..407 (1.50 m -> 1.15 m, ~0.04 m per 10 px)
+    for row in range(320, 408):
+        dm[row, :] = 1.50 - 0.35 * (row - 320) / 87.0
+    # Vertical box at 1.80 m in rows 200..310
+    dm[200:310, 280:360] = 1.80
+    pts, _ = depth_mod.obstacle_samples(dm, 0.793, (640, 314.96, 336.65), supported_surface=True)
+    center = pts[np.abs(pts[:, 1]) <= 0.22]
+    assert len(center) > 0
+    assert float(center[:, 0].min()) > 1.70
+
+
+def test_detour_escape_does_not_spin_into_blinded_outer_wall():
+    """Even when a close outer wall (< 0.17 m) drops outer depth coverage below
+    0.50 so no returns remain beyond -width, a left detour must still steer away
+    from the close left-side face instead of spinning into it (R1 17:09:16.58).
+    """
+    state = reactive.Avoidance(
+        side=1, axis=0.15, edge=(0.20, -0.15), edge_offset=0.32,
+        obstacle_depth=0.50, target_heading=-0.59, remaining=1.8,
+    )
+    pts = np.array([[0.30, -0.12], [0.34, -0.10], [2.0, 0.30]], dtype=float)
+    vx, wz = reactive.command(
+        pts, -0.59, 2.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.38, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.10, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+        side_coverage=(0.01, 0.95),
+    )
+    assert vx == 0.0
+    assert wz < 0.0
+
+
+def test_front_hold_escape_unsticks_corner_in_045_to_stop_line_even_with_blocked_edge():
+    """When a non-target corner sits at 0.50 m (inside [0.45 m, forward_stop])
+    with an open right side and blocked_edge latched, after front_hold_escape_s
+    the robot pivots safely toward the open side instead of deadlocking.
+    """
+    from plugins.navi import policy
+
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, front_hold_escape_s=0.3,
+        reactive_intrinsics=(80, 62., 40.), floor_wz=0.25,
+    )
+    state = policy.State(target="person")
+    clear = np.full((60, 80), 2.5, dtype=np.float32)
+    person = [{"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "green"}]
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        policy.step(detections={"timestamp": t, "objects": person},
+                    depth={"map": clear, "source_ms": int(t * 1000)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+
+    # Corner at 0.50 m across left/center, open corridor on right (2.5 m).
+    corner = np.full((60, 80), 2.5, dtype=np.float32)
+    corner[:, :48] = 0.50
+    state.reactive.blocked_edge = (0.50, 0.10)
+    state.reactive.edge = (0.50, -0.10)
+    state.reactive.side = 1
+    state.reactive.target_heading = 0.0
+
+    escaped = None
+    for i in range(10):
+        t = 2.0 + i * 0.1
+        d = policy.step(detections={"timestamp": t, "objects": person},
+                        depth={"map": corner, "source_ms": int(t * 1000)},
+                        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+        if d.values and d.values[0] == 0.0 and d.values[5] < -0.20 and "脱困" in d.reason:
+            escaped = d
+            break
+    assert escaped is not None, "expected safe in-place escape pivot toward open right side"
+
+
+def test_front_hold_escape_holds_strictly_stopped_below_045_m():
+    """Hard safety bound: an obstacle/foot closer than 0.45 m (e.g. 0.35 m) must
+    NEVER trigger an in-place escape pivot, whether the target is lost
+    (_recovery_brake) or visible (_reactive_decision).
+    """
+    from plugins.navi import policy
+
+    cfg = policy.Config(
+        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        stop_distance_m=0.60, obstacle_stop_m=0.60, front_hold_escape_s=0.3,
+        reactive_intrinsics=(80, 40., 39.5), floor_wz=0.25,
+    )
+    # 1) Target lost (_recovery_brake): obstacle at 0.35 m on left/center, open on right.
+    state_lost = policy.State(target="person")
+    close_dm = np.full((60, 80), 2.5, dtype=np.float32)
+    close_dm[:, :45] = 0.35
+    for tick in range(10):
+        d = policy.step(detections={"objects": []},
+                        depth={"source_ms": 100 + tick * 100, "map": close_dm},
+                        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state_lost, dt=0.1)
+        assert "脱困" not in d.reason
+        if d.values is not None:
+            assert d.values == [0.] * 6
+
+    # 2) Target visible (_reactive_decision): obstacle at 0.35 m, distant person at 2.5 m.
+    state_vis = policy.State(target="person")
+    clear = np.full((60, 80), 2.5, dtype=np.float32)
+    person = [{"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "green"}]
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        policy.step(detections={"timestamp": t, "objects": person},
+                    depth={"map": clear, "source_ms": int(t * 1000)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state_vis, dt=0.1)
+    for i in range(10):
+        t = 2.0 + i * 0.1
+        d = policy.step(detections={"timestamp": t, "objects": person},
+                        depth={"map": close_dm, "source_ms": int(t * 1000)},
+                        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state_vis, dt=0.1)
+        assert "脱困" not in d.reason
+        assert d.values is None or d.values[0] == 0.0 and d.values[5] == 0.0
