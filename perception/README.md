@@ -3229,6 +3229,11 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
+`timestamp` is the publication time. For camera input, `image_stamp` is the
+source `CompressedImage` header stamp in seconds, so a result can be matched to
+its frame; it is absent when the camera leaves the stamp at zero, and for
+one-shot results. `latency_ms` measures the time since processing started.
+
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
 that reply is asked for once and read once, and a caller who cannot see the
@@ -4275,14 +4280,7 @@ That key is what `ZXING_WHEEL_511` names.
 
 ### ArUco / AprilTag are deliberately not here
 
-Their output is a 6-DoF pose, not text, and producing it needs the marker's
-printed size plus camera intrinsics. That is a different card with a different
-config and a different output port; `info` says so in `markers` rather than
-leaving the question open. `cv2.aruco`'s presence in the JetPack base OpenCV is
-also unverified, and the only clean way to add it would be replacing OpenCV —
-`opencv-contrib-python` from pip would shadow the base `cv2` the whole vision
-stack and rapidocr are built against (see the `pip uninstall opencv-python` step
-in `Dockerfile.jetson`).
+ArUco poses are the separate [`aruco` card](#aruco-定位-aruco); this card only decodes text.
 
 ### Verifying
 
@@ -4342,6 +4340,36 @@ at the form rather than the schema (`web/js/sidebar.js`):
 * **The config panel is English.** The LLM-facing `inputSchema` is not bound by
   this — it is read by a model, not shown in the form.
 
+
+## ArUco 定位 (`aruco`)
+
+Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one
+`data/json` message on `<camera>/aruco` listing every marker of the selected dictionary,
+sorted by ID: its `corners_px` and, when intrinsics are known, `translation_m`,
+`rotation_rvec_rad` (marker frame → camera optical frame, +X right, +Y down, +Z forward),
+`distance_m` and `reprojection_px`. `<camera>/aruco/overlay` carries the frame with the
+outlines and axes drawn when **publish_overlay** is on.
+
+Intrinsics come from the camera's `motus.camera/1` declaration, which Core passes on start;
+the message's `intrinsics` field says which was used:
+
+| `intrinsics` | Source |
+| --- | --- |
+| `camera_info` | the declared `K` (rescaled if the JPEG size differs) and plumb_bob / rational_polynomial `D` |
+| `half_fov` | focal lengths from the declared field of view, centred principal point, no distortion |
+| `none` | nothing declared — IDs and corners only, **no pose** |
+
+There is deliberately no assumed field of view: a guessed lens yields metres that look
+right and are not. Fix the camera card's declaration instead.
+
+`marker_size_m` is the outer side of the black square, white margin excluded; a wrong value
+scales the translation. Choose the dictionary the markers were printed from (`DICT_4X4_50`,
+`DICT_5X5_50`, `DICT_6X6_250`, `DICT_7X7_50`); coarser grids survive smaller, farther markers.
+A single planar marker's rotation can flip near a frontal view.
+
+The card uses the image's own OpenCV (`cv2.aruco` is in the base build on both JetPack lines,
+and `Dockerfile.jetson` fails the build if it is not). Never install `opencv-contrib-python`
+on top: it would shadow the `cv2` the other vision processors are built against.
 
 ## Camera Parameters (`camera_info`)
 

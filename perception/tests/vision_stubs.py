@@ -155,7 +155,7 @@ class _FakeHeader:
     _UNSET = object()
 
     def __init__(self):
-        self.stamp = None
+        self.stamp = types.SimpleNamespace(sec=0, nanosec=0)
         self.frame_id = ""
 
 
