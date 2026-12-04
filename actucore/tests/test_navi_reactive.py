@@ -285,8 +285,10 @@ def test_blind_drive_bypass_is_capped_when_target_is_lost():
     assert state.remaining == 0.0
     assert vx == 0.0
 
-    # In a narrow doorway passage (between_walls=True), blind_detour budget must NOT abort mid-doorway.
-    passage_state = reactive.Avoidance(side=0, target_heading=-0.8, blind_detour_m=2.0, blind_detour_s=5.0)
+    # In a narrow doorway passage (between_walls=True), blind_detour gets a
+    # wider 2.0 m / 5.0 s budget so normal doorways complete, but an empty
+    # corridor still terminates once the 2.0 m / 5.0 s budget is exhausted.
+    passage_state = reactive.Avoidance(side=0, target_heading=-0.8, blind_detour_m=1.6, blind_detour_s=4.6)
     jambs = np.array([[0.20, -0.35], [0.20, 0.35], [3.0, 0.0]], dtype=float)
     vx_p, _ = reactive.command(
         jambs, -0.8, 0.5, passage_state, front=0., rear=0.46, half_width=0.20, margin=0.02,
@@ -296,6 +298,16 @@ def test_blind_drive_bypass_is_capped_when_target_is_lost():
     )
     assert passage_state.remaining > 0.0
     assert vx_p > 0.0
+
+    exhausted_passage = reactive.Avoidance(side=0, target_heading=-0.8, blind_detour_m=2.0, blind_detour_s=5.0)
+    vx_e, _ = reactive.command(
+        jambs, -0.8, 0.5, exhausted_passage, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.25, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+    )
+    assert exhausted_passage.remaining == 0.0
+    assert vx_e == 0.0
 
 
 def test_standstill_pivot_does_not_stutter_on_measured_forward_speed():

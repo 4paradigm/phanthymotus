@@ -431,8 +431,9 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         step_dt = max(0., dt)
         state.blind_detour_s += step_dt
         state.blind_detour_m += max(0., measured[0]) * step_dt
-    blind_exhausted = (not target_observed and not in_passage
-                       and (state.blind_detour_m >= 1.5 or state.blind_detour_s >= 4.5))
+    max_blind_m, max_blind_s = (2.0, 5.0) if in_passage else (1.5, 4.5)
+    blind_exhausted = (not target_observed
+                       and (state.blind_detour_m >= max_blind_m or state.blind_detour_s >= max_blind_s))
     state.remaining = max(0., min(best_reach, 1.0)) if ((bypassing or in_passage) and not blind_exhausted) else 0.
     if bypassing or in_passage:
         if target_observed or state.target_heading is None:
