@@ -320,3 +320,57 @@ def test_command_obs_stamp_uses_host_source_ms_and_reports_unvalidated_mount():
 
     card._depth_mount_validated = False
     assert any("accuracy_validated=false" in note for note in card._degradations())
+
+
+def test_publish_failure_logging_is_throttled_and_logs_recovery(monkeypatch, caplog):
+    import logging
+    import sys
+    import types
+    import numpy as np
+    from plugins.navi import plugin, policy
+
+    fake_std = types.ModuleType("std_msgs")
+    fake_msg = types.ModuleType("std_msgs.msg")
+
+    class _Str:
+        data = ""
+
+    fake_msg.String = _Str
+    fake_std.msg = fake_msg
+    monkeypatch.setitem(sys.modules, "std_msgs", fake_std)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", fake_msg)
+
+    clock = [1000.0]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, executor=None)
+    card._config.reactive_experiment = True
+    card._state.target = "person"
+    monkeypatch.setattr(
+        policy, "decide_command",
+        lambda **_: policy.Decision([0.2, 0., 0., 0., 0., 0.], policy.APPROACHING, "go"),
+    )
+    monkeypatch.setattr(card, "observation", lambda: ({}, {"map": np.full((60, 80), 3.)}, None))
+
+    fail = [True]
+
+    class _Pub:
+        def publish(self, _msg):
+            if fail[0]:
+                raise RuntimeError("dds disconnected")
+
+    pub = _Pub()
+    with caplog.at_level(logging.INFO, logger=plugin.__name__):
+        for _ in range(105):
+            clock[0] += 0.1
+            card._state.idle_for_s = 0.0
+            card._next_command(publisher=pub)
+        fail[0] = False
+        clock[0] += 0.1
+        card._state.idle_for_s = 0.0
+        card._next_command(publisher=pub)
+
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "navi publish failed" in r.getMessage()]
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO and "navi publish recovered" in r.getMessage()]
+    assert len(warns) == 2  # 1st and 100th failures only
+    assert "count=1" in warns[0] and "count=100" in warns[1]
+    assert len(infos) == 1 and "105" in infos[0]

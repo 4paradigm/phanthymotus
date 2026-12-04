@@ -1509,3 +1509,40 @@ def test_executor_resumes_callbacks_after_a_retired_subscription(monkeypatch):
 
     main._spin_executor(Executor())
     assert len(calls) == 2
+
+
+def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monkeypatch, caplog):
+    import logging
+    import types
+
+    executors = types.ModuleType("rclpy.executors")
+    exceptions = types.ModuleType("rclpy.exceptions")
+
+    class InvalidHandle(Exception):
+        pass
+
+    exceptions.InvalidHandle = InvalidHandle
+    monkeypatch.setitem(sys.modules, "rclpy.executors", executors)
+    monkeypatch.setitem(sys.modules, "rclpy.exceptions", exceptions)
+    import main
+
+    sleeps = []
+    monkeypatch.setattr(main.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(main.time, "monotonic", lambda: 100.0)
+
+    calls = [0]
+
+    class Executor:
+        def spin(self):
+            calls[0] += 1
+            if calls[0] <= 105:
+                raise InvalidHandle("destruction requested")
+
+    with caplog.at_level(logging.WARNING, logger=main.log.name):
+        main._spin_executor(Executor())
+
+    warns = [r for r in caplog.records if "ROS handle retired" in r.getMessage()]
+    assert calls[0] == 106
+    assert len(warns) == 2  # 1st and 100th only
+    assert warns[0].exc_info and not warns[1].exc_info
+    assert len(sleeps) == 103 and max(sleeps) <= 0.2

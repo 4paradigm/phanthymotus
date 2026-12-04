@@ -155,6 +155,7 @@ class NaviPlugin:
         self._ttl_ms = 300
         self._seq = 0
         self._published = 0
+        self._publish_failures = 0
         self._published_twist = (0., 0., 0.)
         self._published_until_s = 0.
         self._last_error = ""
@@ -507,6 +508,7 @@ class NaviPlugin:
                     self._config.reactive_rear_m = 2. * length
             self._seq = 0
             self._published = 0
+            self._publish_failures = 0
             self._last_decision = None
             self._published_twist = (0., 0., 0.)
             self._published_until_s = 0.
@@ -1761,7 +1763,10 @@ class NaviPlugin:
                 if not live:
                     raise
                 self._last_error = f"{type(error).__name__}: {error}"
-                log.warning("navi publish failed: %s", error)
+                self._publish_failures += 1
+                if self._publish_failures == 1 or self._publish_failures % 100 == 0:
+                    log.warning("navi publish failed (count=%d): %s",
+                                self._publish_failures, error)
                 if not any(decision.values):
                     self._state.pending_stop = decision
                 self._state.arrived = False
@@ -1769,6 +1774,10 @@ class NaviPlugin:
                                    reason=f"ROS 发布失败：{self._last_error}")
                 message = None
             else:
+                if self._publish_failures:
+                    log.info("navi publish recovered after %d consecutive failures",
+                             self._publish_failures)
+                    self._publish_failures = 0
                 if live:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
