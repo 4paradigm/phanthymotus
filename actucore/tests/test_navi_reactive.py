@@ -2114,7 +2114,7 @@ def test_stale_edge_behind_robot_clears_for_new_frontal_obstacle_and_caps_depth(
     beyond 2.5 m or while reversing.
     """
     state = reactive.Avoidance(
-        side=1, axis=0.04, edge=(-0.90, -0.60), edge_offset=0.32,
+        side=1, axis=0.04, edge=(-1.25, -0.60), edge_offset=0.32,
         obstacle_depth=1.80, target_heading=0.0, remaining=2.0,
     )
     box = np.array([[0.80, r] for r in np.linspace(-0.20, 0.40, 10)], dtype=float)
@@ -2159,3 +2159,94 @@ def test_stale_edge_behind_robot_clears_for_new_frontal_obstacle_and_caps_depth(
         forward_stop=0.38, target_observed=True, flank_view=flank_view,
     )
     assert rev_state.obstacle_depth == pytest.approx(0.50)
+
+
+def test_lens_glare_speckle_below_17cm_filtered_and_near_front_ignores_behind_nose_and_expires():
+    """Ultra-close lens-glare speckles (<0.17 m) are filtered generically in
+    obstacle_samples; retain_front_stop ignores points behind -0.05 m and
+    expires an unverified near_front after 1.5 s of open front clearance.
+    """
+    from plugins.navi import depth as depth_mod
+
+    glare = np.full((60, 80), 2.5, dtype=np.float32)
+    glare[24:45, 38:42] = 0.16
+    pts, _ = depth_mod.obstacle_samples(glare, 0.576)
+    assert float(pts[:, 0].min()) > 2.0
+
+    # Points behind -0.05 m must not latch near_front.
+    state = reactive.Avoidance(side=1, edge=(0.5, 0.4), target_heading=0.2)
+    behind = np.array([[-0.076, -0.05], [2.0, 0.0]], dtype=float)
+    assert not reactive.retain_front_stop(behind, state, 0.33, 0.60, 0.38, dt=0.1)
+    assert state.near_front is None
+
+    # Latched near_front without depth_view clears after >= 1.5 s of open corridor (> stop_line + 0.25).
+    state.near_front = (0.10, 0.0)
+    open_pts = np.array([[2.0, 0.0]], dtype=float)
+    for _ in range(14):
+        assert reactive.retain_front_stop(open_pts, state, 0.33, 0.60, 0.38, dt=0.1)
+    assert not reactive.retain_front_stop(open_pts, state, 0.33, 0.60, 0.38, dt=0.1)
+    assert state.near_front is None
+
+
+def test_outer_wall_does_not_block_detour_exit_and_sub_deadband_creep_clamps_to_zero():
+    """A corridor wall on the outer side of a detour must not block unlocking
+    state.edge to return away from that wall, and side-limited creep below
+    0.03 m/s must clamp to 0.0 so idle/escape watchdogs can act.
+    """
+    # Detouring right (side=-1) past a chair, right corridor wall at r=+0.34 m (side_room=0.01 < 0.06),
+    # left/return side open. Chair is far behind (along=-1.8, obstacle_depth=0.5, tail=0.6 -> <=0).
+    state = reactive.Avoidance(
+        side=-1, axis=0.0, edge=(-1.8, 0.50), edge_offset=0.40,
+        obstacle_depth=0.50, target_heading=0.50, remaining=0.0,
+    )
+    # Wall at f=0.40..0.80 (outside turn_radius=0.454 so turn_clear=True) on right (r=+0.34)
+    right_wall = np.array([[0.45, 0.34], [0.65, 0.34], [0.85, 0.34]], dtype=float)
+    reactive.command(
+        right_wall, 0.50, 2.5, state, front=0., rear=0.60, half_width=0.30, margin=0.03,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.04, yaw_gain=1., measured=(0.0, 0., 0.), dt=0.1,
+        forward_stop=0.38, target_observed=False,
+    )
+    assert state.edge is None
+
+    # Sub-deadband side-limited creep (<0.03 m/s) with forward_floor=0 clamps to 0.0.
+    creep_state = reactive.Avoidance()
+    tight_side = np.array([[0.35, 0.332], [2.5, 0.0]], dtype=float)  # lateral = 0.002 -> side_speed ~0.006 m/s
+    vx, _ = reactive.command(
+        tight_side, 0.0, 2.5, creep_state, front=0., rear=0.60, half_width=0.30, margin=0.03,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.04, yaw_gain=1., measured=(0.0, 0., 0.), dt=0.1,
+        forward_stop=0.38, target_observed=True,
+    )
+    assert creep_state.side_limited
+    assert creep_state.forward_below_floor
+    assert vx == 0.0
+
+
+def test_direct_clear_unlocks_detour_early_for_close_visible_person():
+    """After passing a box (remaining <= margin, flank_clearance >= pivot_radius)
+    with a close confirmed person visible in an unobstructed corridor along
+    target_yaw, state.edge unlocks even if flank_clear_depth is None (narrow FOV).
+    """
+    mount = _tianyi_mount(pitch_rad=0.20, tx=0.076, tz=1.49)
+    h_intr = (640, 492.63, 318.41)
+    v_intr = (480, 492.63, 228.73)
+    flank_view = (np.full((480, 640), 4.0, dtype=np.float32), mount, h_intr, v_intr, None)
+    # Robot turned ~40 deg left (axis=-0.70) away from the box flank (outside narrow FOV)
+    # after passing it (along=-1.25, across=-0.55), with confirmed person close on the right.
+    axis = -0.70
+    c, s = math.cos(axis), math.sin(axis)
+    along, across = -1.25, -0.70
+    state = reactive.Avoidance(
+        side=1, axis=axis, edge=(c * along - s * across, s * along + c * across),
+        edge_offset=0.40, obstacle_depth=0.50, target_heading=-0.75, remaining=0.0,
+    )
+    clear = np.array([[3.5, 0.0]], dtype=float)
+    reactive.command(
+        clear, -0.75, 0.65, state, front=0., rear=0.60, half_width=0.30, margin=0.03,
+        speed=0.30, yaw_limit=1.0, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.04, yaw_gain=1., measured=(0.25, 0., 0.), dt=0.1,
+        forward_stop=0.38, target_observed=True, flank_view=flank_view,
+    )
+    assert state.edge is None
+    assert state.target_heading is None

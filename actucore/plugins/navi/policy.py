@@ -1473,7 +1473,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if avoid.edge is not None:
         reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
                                    depth_view=depth_view, half_fov_rad=config.half_fov_rad,
-                                   intrinsics=config.reactive_intrinsics)
+                                   intrinsics=config.reactive_intrinsics, dt=dt)
     gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
     yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
     view_origin = (0., 0.)
@@ -1528,18 +1528,19 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles, view_origin=view_origin,
         flank_view=(depth_map, mount, config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
         if use_body else None,
-        side_coverage=depth_mod.side_coverage(depth_map) if use_body else (1., 1.),
+        side_coverage=depth_mod.side_coverage(depth_map),
     )
     if avoid.target_heading is not None and not detouring and available:
         reactive.retain_front_stop(raw_obstacles, avoid, _keepout_m(config), rear, forward_stop,
                                    depth_view=depth_view, half_fov_rad=config.half_fov_rad,
-                                   intrinsics=config.reactive_intrinsics)
+                                   intrinsics=config.reactive_intrinsics, dt=dt)
         if avoid.turn_clear and avoid.near_front is not None:
             avoid.turn_clear = reactive.turning_clear(raw_obstacles, avoid.near_front, front=0., rear=rear,
                                                       half_width=config.half_width_m, padding=.10 * config.half_width_m)
     if avoid.edge is None:
         avoid.near_front = None
         avoid.near_front_elevation = None
+        avoid.near_front_clear_s = 0.
     if state.reactive.opening is not None:
         remaining = reactive.passage_obstacles(raw_obstacles, state.reactive, config.half_width_m)
         if len(remaining) != len(raw_obstacles):

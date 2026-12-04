@@ -227,7 +227,7 @@ def obstacle_samples(depth_m, half_fov_rad, intrinsics=None, *, body=None, suppo
     """Project each column once. Keep its optical pixel and depth for goal association."""
     rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics,
                                                   full_bottom=(body is not None))
-    valid = np.isfinite(rows) & (rows > 0.)
+    valid = np.isfinite(rows) & (rows >= .17)
     if body is not None:
         mount, vertical = body
         height = depth_m.shape[0]

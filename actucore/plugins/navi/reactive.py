@@ -23,6 +23,7 @@ class Avoidance:
     side_limited: bool = False
     near_front: tuple[float, float] | None = None
     near_front_elevation: float | None = None
+    near_front_clear_s: float = 0.
     low_front: tuple[float, float, float] | None = None
     low_front_age_s: float = 0.
     low_front_still_s: float = 0.
@@ -342,18 +343,20 @@ def update_low_front(obstacles, state, half_width, rear, depth_view, *,
 
 
 def retain_front_stop(obstacles, state, half_width, rear, stop_line, *,
-                      depth_view=None, half_fov_rad=None, intrinsics=None):
+                      depth_view=None, half_fov_rad=None, intrinsics=None, dt: float = .1):
     """Keep a close frontal return through a depth dropout during a detour."""
     f, r = obstacles.T
     front = (f >= -rear) & (abs(r) <= half_width)
-    closest = float(np.min(f[front], initial=math.inf))
+    latch_front = front & (f >= -.05)
+    closest = float(np.min(f[latch_front], initial=math.inf))
     if closest <= stop_line:
-        face = front & (f <= closest + .08)
+        face = latch_front & (f <= closest + .08)
         state.near_front = closest, -float(np.median(r[face]))
         state.near_front_elevation = _near_front_elevation(
             depth_view, state.near_front, rear,
             half_fov_rad=half_fov_rad, intrinsics=intrinsics,
         )
+        state.near_front_clear_s = 0.
     elif state.near_front is not None:
         distance, left = state.near_front
         same_surface = front & (abs(r + left) <= .08) & (abs(f - distance) <= .15)
@@ -361,9 +364,15 @@ def retain_front_stop(obstacles, state, half_width, rear, stop_line, *,
             depth_view, state.near_front, state.near_front_elevation, rear,
             half_fov_rad=half_fov_rad, intrinsics=intrinsics,
         )
-        if distance < -rear or abs(left) > half_width or same_surface.any() or visibly_clear:
+        if closest > stop_line + .25:
+            state.near_front_clear_s += max(0., dt)
+        else:
+            state.near_front_clear_s = 0.
+        if (distance < -rear or abs(left) > half_width or same_surface.any()
+                or visibly_clear or state.near_front_clear_s >= 1.5):
             state.near_front = None
             state.near_front_elevation = None
+            state.near_front_clear_s = 0.
     return state.near_front is not None
 
 
@@ -388,30 +397,35 @@ def detour_sides(f, r, obstacle_range, body_length, view_tangent=None, *, extend
     has_beyond = bool(np.any(f > obstacle_range + .15))
     choices = []
     for side, edge, lateral in ((1, edges[0], -r), (-1, edges[1], r)):
-        boundary = float(np.min(lateral[band & (lateral > edge + separation)], initial=math.inf))
+        b_mask = band & (lateral > edge + separation)
+        boundary = float(np.min(lateral[b_mask], initial=math.inf))
         if extend_oblique and boundary - edge < .25:
-            # An oblique/deep box's own continuing flank can appear right next
-            # to the thin `layer` edge inside `band`. Walk only 2D-connected
-            # receding points from the front face so we do not mistake the
-            # box's own side for an opposite wall 0.08 m away.
+            # Only treat `boundary` as the obstacle's own receding oblique flank
+            # when it lies strictly behind `layer` (f > obstacle_range + 0.15),
+            # never when a real side wall/jamb sits at or ahead of the front face.
+            at_boundary = b_mask & (lateral <= boundary + .02)
             front_pts = layer & (abs(lateral - edge) <= .02)
-            if front_pts.any():
+            if at_boundary.any() and np.all(f[at_boundary] > obstacle_range + .15) and front_pts.any():
                 cur_f = float(np.max(f[front_pts]))
                 cur_l = edge
-                cand_mask = ((f >= obstacle_range - .10)
+                cand_mask = ((f > obstacle_range + .15)
                              & (f <= obstacle_range + body_length)
                              & (lateral > edge))
                 if cand_mask.any():
                     cf, cl = f[cand_mask], lateral[cand_mask]
                     order = np.argsort(cl)
                     for pf, pl in zip(cf[order], cl[order]):
-                        if pl - cur_l > separation:
+                        if pl - cur_l > .04:
                             break
-                        if cur_f - .10 <= pf <= cur_f + .18:
+                        if cur_f - .02 <= pf <= cur_f + .18:
                             cur_l = float(pl)
                             cur_f = max(cur_f, float(pf))
-                    edge = max(edge, cur_l)
-                    boundary = float(np.min(lateral[band & (lateral > edge + separation)], initial=math.inf))
+                    if cur_l > edge and cur_l - edge <= .12:
+                        new_boundary = float(np.min(lateral[band & (lateral > cur_l + separation)], initial=math.inf))
+                        new_gap = min(new_boundary, visible) - cur_l
+                        if new_gap >= .70:
+                            edge = cur_l
+                            boundary = new_boundary
         bounded = math.isfinite(boundary) and boundary <= visible
         gap = min(boundary, visible) - edge
         # An unbounded void beside a wall with zero depth returns beyond the
@@ -803,7 +817,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             # Clear straight ahead while a close side post blocks stationary pivoting:
             # creep out at the minimum executable forward speed instead of deadlocking.
             forward = forward_floor
-        state.forward_below_floor = abs(angle) <= 1.05 and 0. < forward < forward_floor
+        min_forward = max(forward_floor, .03) if state.side_limited else forward_floor
+        state.forward_below_floor = abs(angle) <= 1.05 and 0. < forward < min_forward
         if abs(angle) > 1.05 or state.forward_below_floor:
             forward = 0.
         if straight:
@@ -933,8 +948,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         sample_along, sample_across = c * f - s * r, -s * f - c * r
         flank = ((abs(sample_across - across) <= .08) & (sample_along >= along - .10)
                  & (sample_along <= along + max(body_length, state.obstacle_depth) + .20))
-        if flank_view is None or measured[0] >= -.05:
-            depth_cap = 2.5 if flank_view is not None else math.inf
+        if measured[0] >= -.20:
+            depth_cap = 3.5
             state.obstacle_depth = min(depth_cap, _connected_extent(sample_along[flank] - along, state.obstacle_depth, .15))
             if flank_view is not None:
                 fx, rx = flank_returns(flank_view, rear).T
@@ -969,20 +984,35 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         stale_behind = (ef < -rear and abs(axis) >= 1.0
                         and (not target_observed or obstacle_range > stop_line + .30))
         new_front_obstacle = (
-            target_observed and state.opening is None and flank_view is not None
+            target_observed and state.opening is None
             and obstacle_ahead and not remembered_stop
-            and along < -rear and 0. < obstacle_range < stop_line + .50
-            and (along < -rear - .25 or abs(across) > width)
+            and along < -rear - body_length and 0. < obstacle_range < stop_line + .50
+            and abs(across) > width
         )
+        direct_clear = False
+        if (target_observed and state.turn_clear and state.opening is None
+                and state.remaining <= margin
+                and flank_clearance >= pivot_radius
+                and target_room <= stop_line + body_length + .30):
+            ct, st = math.cos(target_yaw), math.sin(target_yaw)
+            t_along = ct * (f + centre) - st * r - centre
+            t_cross = st * (f + centre) + ct * r
+            direct_reach = min(target_room, stop_line + body_length)
+            direct_clear = not np.any((t_along > 0.) & (t_along <= direct_reach) & (np.abs(t_cross) < width))
+        # Check clearance on the return (inner) side so a corridor wall on the
+        # outer side never blocks turning away from that wall after passing the obstacle.
+        inner_close = close_side & (side * r >= 0.)
+        return_side_room = float(np.min(
+            (lateral + .15 * np.maximum(f - shoulder, 0.))[inner_close], initial=math.inf))
         can_return = passed or (flank_view is None and flank_clearance >= pivot_radius)
-        if ((state.remaining <= margin and side_room >= .06 and can_return)
-                or ((off_course or flank_far_behind) and side_room >= .06)
-                or stale_behind or new_front_obstacle):
+        if ((state.remaining <= margin and return_side_room >= .06 and can_return)
+                or ((off_course or flank_far_behind) and (return_side_room >= .06 or state.turn_clear))
+                or stale_behind or new_front_obstacle or direct_clear):
             state.edge = None
             state.side = 0
             state.blocked_edge = None
             state.front_face = None
-            if (stale_behind and target_observed) or new_front_obstacle:
+            if (stale_behind and target_observed) or new_front_obstacle or direct_clear:
                 state.target_heading = None
         else:
             if state.blocked_edge or (obstacle_ahead and along > stop_line and
@@ -1046,7 +1076,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     elif (obstacle_ahead or early_choices) and state.target_heading is None:
         choices = early_choices or [
             choice for choice in detour_sides(f, r, obstacle_range, body_length, view_tangent,
-                                              extend_oblique=(flank_view is not None))
+                                              extend_oblique=True)
             if choice[2] >= 2. * width
         ]
         if not choices:
