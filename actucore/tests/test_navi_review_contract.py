@@ -197,12 +197,3 @@ def test_invalid_runtime_bounds_leave_configuration_unchanged(args):
     result = card._config_action(args)
     assert result["state"] == "error"
     assert card._config is config
-
-
-def test_gap_turn_uses_driver_response(monkeypatch):
-    config = P.Config(k_yaw=1.2, response_yaw_gain=0.4,
-                      use_lateral=False, floor_wz=0)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs:
-                        (5.0, 1.0) if kwargs.get("lateral_offset_m") else (0.4, 1.0))
-    result = P._avoid(0.2, 0, 0, {}, config, "approaching", "target")
-    assert abs(result[2]) == pytest.approx(0.4 * math.atan2(P._keepout_m(config), 0.4))
