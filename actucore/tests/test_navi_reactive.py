@@ -310,6 +310,25 @@ def test_blind_drive_bypass_is_capped_when_target_is_lost():
     assert vx_e == 0.0
 
 
+def test_lost_off_axis_target_pivots_in_place_when_turn_clear():
+    """When target_observed=False, desired_yaw is far off-axis (> 0.55 rad),
+    not in_passage, and turn_clear is True, reactive.command must stop and
+    pivot toward desired_yaw instead of blindly driving forward into an open pocket.
+    """
+    state = reactive.Avoidance(side=0, target_heading=-0.75)
+    # Right cabinet blocks turning right while straight ahead is open, but turn_clear=True
+    obs = np.array([[1.20, 0.45], [1.40, 0.45], [3.0, 0.0]], dtype=float)
+    vx, wz = reactive.command(
+        obs, -0.75, 0.0, state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.05, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+    )
+    assert state.turn_clear
+    assert state.remaining == 0.0
+    assert vx == 0.0 and wz < 0.0
+
+
 def test_standstill_pivot_does_not_stutter_on_measured_forward_speed():
     """When front_clearance >= pivot_floor, standstill pivot must not stutter to
     (0, 0) just because measured[0] > 0.12 m/s; when front_clearance < pivot_floor,
