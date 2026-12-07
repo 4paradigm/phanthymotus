@@ -209,6 +209,9 @@ class Config:
     #
     # Turning counts as motion. Publishing an all-zero twist does not.
     idle_timeout_s: float = 10.0
+    # Upper bound on staying in AVOIDING without translational progress (e.g.
+    # repeatedly pivoting in place at a dead-end or blocked doorway).
+    blocked_timeout_s: float = 12.0
     # Upper bound on waiting for a static front obstacle to clear while the
     # target is lost (prevents indefinite deadlock when wedged in a dead-end).
     front_hold_timeout_s: float = 20.0
@@ -408,6 +411,7 @@ class State:
     moving_for_s: float = 0.0
     close_for_s: float = 0.0
     idle_for_s: float = 0.0
+    blocked_for_s: float = 0.0
     front_hold_for_s: float = 0.0
     front_hold_escape_side: int = 0
     arrived: bool = False
@@ -1668,11 +1672,15 @@ def _account_idle(decision: Decision, state: State, config: Config,
 
     moving = decision.values is not None and any(abs(v) > 1e-6
                                                  for v in decision.values)
+    translating = decision.values is not None and (
+        abs(decision.values[0]) > 1e-6 or abs(decision.values[1]) > 1e-6
+    )
     target_live = state.tracker.track is not None and state.tracker.track.observed
     # A newly measured obstruction calls for the same stationary action.
     # Repeated/stale depth and failed publications still consume the idle timeout.
     if decision.observed_front_hold:
         state.idle_for_s = 0.0
+        state.blocked_for_s = 0.0
         if target_live:
             state.front_hold_for_s = 0.0
             state.front_hold_escape_side = 0
@@ -1685,6 +1693,16 @@ def _account_idle(decision: Decision, state: State, config: Config,
             f"while target lost ({decision.reason}); giving up")
         return Decision(None, FAILED, state.failed_reason,
                         distance_m=decision.distance_m, bearing=decision.bearing)
+    if decision.status == AVOIDING and not translating:
+        state.blocked_for_s += dt
+        if state.blocked_for_s >= config.blocked_timeout_s:
+            state.failed_reason = (
+                f"前方被挡住了 {config.blocked_timeout_s:.0f}s，绕不过去：{decision.reason}"
+            )
+            return Decision(None, FAILED, state.failed_reason,
+                            distance_m=decision.distance_m, bearing=decision.bearing)
+    else:
+        state.blocked_for_s = 0.0
     in_recovery_hold = (
         state.recovery_stop_ms is not None
         and (decision.values is None or state.front_hold_escape_side != 0)

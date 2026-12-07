@@ -669,6 +669,39 @@ def test_high_deadband_terminal_step_fires_when_proportional_speed_below_floor()
     assert dec.values[0] == pytest.approx(0.25)
 
 
+def test_persistent_yaw_only_avoidance_fails_after_blocked_timeout():
+    """Repeated yaw-only AVOIDING commands without forward/lateral progress must
+    terminate with FAILED once blocked_timeout_s elapses, even though idle_for_s
+    stays zero on nonzero yaw commands.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, obstacle_stop_m=0.60, vx_max=0.40, wz_max=0.80,
+        floor_wz=0.15, floor_wz_moving=0.0, confirm_hits=1, blocked_timeout_s=12.0,
+    )
+    state = policy.State(target="person")
+    # Wall directly ahead at 0.55 m (< obstacle_stop_m) while target is visible behind it
+    # on the right -> AVOIDING emits nonzero yaw-only commands with vx=0, vy=0.
+    dm = np.full((60, 80), 0.55, dtype=float)
+    dm[:, 60:] = 2.5
+    depth = {"map": dm, "bands": {"left": 0.55, "center": 0.55, "right": 2.5}, "age_ms": 20}
+    saw_yaw_only = False
+    last = None
+    for tick in range(130):
+        det = {"timestamp": 1.0 + tick * 0.1, "objects": [
+            {"name": "person", "confidence": 0.92, "position": [0.45, 0.0],
+             "bbox_norm": [0.60, 0.20, 0.85, 0.80]},
+        ]}
+        last = policy.step(detections=det, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+        if last.status == policy.AVOIDING and last.values and abs(last.values[0]) < 1e-6 and abs(last.values[5]) > 1e-6:
+            saw_yaw_only = True
+        if last.status == policy.FAILED:
+            break
+    assert saw_yaw_only
+    assert last is not None and last.status == policy.FAILED
+    assert "前方被挡住了" in last.reason
+
+
+
 
 
 
