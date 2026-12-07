@@ -124,6 +124,8 @@ def normalize_options(raw: dict) -> dict:
     opts = dict(raw or {})
     rooms = validate_rooms(opts.get("rooms"))
     cookie = str(opts.get("cookie") or "").strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cookie):
+        raise ValueError("cookie 不能包含换行或控制字符")
     try:
         buffer_size = int(opts.get("buffer_size", DEFAULT_BUFFER_SIZE))
     except (TypeError, ValueError):
@@ -560,7 +562,11 @@ class SimpleWebSocket:
             **self.headers,
         }
         lines = [f"GET {path} HTTP/1.1"]
-        lines.extend(f"{k}: {v}" for k, v in req_headers.items())
+        for k, v in req_headers.items():
+            ks, vs = str(k), str(v)
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ks + vs):
+                raise ValueError("WebSocket 请求头包含非法控制字符")
+            lines.append(f"{ks}: {vs}")
         lines.append("\r\n")
         sock.sendall("\r\n".join(lines).encode("utf-8"))
 
@@ -741,7 +747,7 @@ def fetch_bili_room_meta(room_id: str, cookie: str = "") -> dict:
             title = str(info.get("title") or "")
             live_status = info.get("live_status")
     except Exception as exc:
-        log.debug("get_info failed for room %s: %s", room_id, exc)
+        log.debug("get_info failed for room %s: %s", room_id, type(exc).__name__)
 
     uid, buvid3 = parse_cookie_fields(cookie)
     if not buvid3:
@@ -768,7 +774,7 @@ def fetch_bili_room_meta(room_id: str, cookie: str = "") -> dict:
             if img_key and sub_key:
                 danmu_params = sign_bili_wbi_params(danmu_params, img_key, sub_key)
         except Exception as exc:
-            log.debug("fetch wbi keys failed: %s", exc)
+            log.debug("fetch wbi keys failed: %s", type(exc).__name__)
         resp = requests.get(
             "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo",
             params=danmu_params,
@@ -785,7 +791,7 @@ def fetch_bili_room_meta(room_id: str, cookie: str = "") -> dict:
                 if host:
                     ws_urls.append(f"wss://{host}:{wss_port}/sub")
     except Exception as exc:
-        log.debug("getDanmuInfo failed for room %s: %s", real_room_id, exc)
+        log.debug("getDanmuInfo failed for room %s: %s", real_room_id, type(exc).__name__)
 
     if not ws_urls:
         ws_urls = [_BILI_FALLBACK_WS]

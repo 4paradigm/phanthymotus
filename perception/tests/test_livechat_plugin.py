@@ -395,7 +395,19 @@ def test_room_switch_clears_old_events_include_enter_updates_and_truncates():
     plugin.dispatch(CARD, {"action": "recent", "room": "111", "include_enter": True})
     assert plugin.dispatch(CARD, {"action": "info"})["include_enter"] is True
 
-    # Switching to room 222 clears room 111's buffered events
+    # Switch to room 222 clears room 111's buffered events
     r2 = plugin.dispatch(CARD, {"action": "recent", "room": "222"})
     assert r2["room_id"] == "222" and r2["events"] == []
     plugin.dispatch(CARD, {"action": "stop"})
+
+
+def test_cookie_rejects_control_chars_and_never_leaks_in_logs(caplog):
+    secret = "SESSDATA=super_secret_val\r\nX-Injected: 1"
+    with pytest.raises(ValueError, match="控制字符"):
+        normalize_options({"cookie": secret})
+
+    plugin = LivechatPlugin({}, _FakeExecutor())
+    res = plugin.dispatch(CARD, {"action": "config", "cookie": secret})
+    assert res["state"] == "error"
+    assert "super_secret_val" not in res["message"]
+    assert "super_secret_val" not in caplog.text
