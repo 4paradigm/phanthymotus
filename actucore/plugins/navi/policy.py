@@ -1449,8 +1449,14 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     distance = track.range_m if available else state.reactive.target_room + inner
     angle = -track.bearing_rad if available else 0.
     bearing = _clamp(-angle / max(1e-6, config.half_fov_rad), 1.)
-    if (live and not detouring and inner <= distance <= config.arrival_distance_m
-            and abs(bearing) <= config.arrive_align_tol
+    in_arrival_band = live and not detouring and inner <= distance <= config.arrival_distance_m
+    if in_arrival_band:
+        state.close_for_s += dt
+    else:
+        state.close_for_s = 0.0
+    if (in_arrival_band
+            and (abs(bearing) <= config.arrive_align_tol
+                 or state.close_for_s >= config.arrive_patience_s)
             and (state.unpaired_target_stop_ms is None or inner <= paired_range <= config.arrival_distance_m)):
         state.arrived = True
         return Decision(stop, ARRIVED, "目标距离和朝向已达标", distance_m=distance, bearing=bearing)

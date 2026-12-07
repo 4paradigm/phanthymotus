@@ -329,6 +329,83 @@ def test_lost_off_axis_target_pivots_in_place_when_turn_clear():
     assert vx == 0.0 and wz < 0.0
 
 
+def test_high_forward_floor_completes_terminal_step_when_obstacles_are_clear():
+    """High-deadband legged chassis (e.g. Bumi min_vx=0.25 m/s) must not stall
+    short of the arrival band when obstacles are clear and only target_room
+    dipped braking_speed below forward_floor; when an obstacle is close, it
+    must still brake to 0.
+    """
+    state = reactive.Avoidance()
+    clear_obs = np.array([[3.0, 0.0]], dtype=float)
+    vx, _ = reactive.command(
+        clear_obs, 0.0, 0.25, state, front=0., rear=0.40, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=0.83, braking=0.45, hold=0.8, forward_floor=0.25,
+        yaw_floor=0.25, standstill_floor=0.33, yaw_gain=0.6, measured=(0.0, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert vx == pytest.approx(0.25)
+
+    # Same target_room=0.25 but a close obstacle at 0.85 m (room=0.25 -> obstacle_cap < 0.25)
+    near_obs = np.array([[0.85, 0.0]], dtype=float)
+    vx_blocked, _ = reactive.command(
+        near_obs, 0.0, 0.25, reactive.Avoidance(), front=0., rear=0.40, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=0.83, braking=0.45, hold=0.8, forward_floor=0.25,
+        yaw_floor=0.25, standstill_floor=0.33, yaw_gain=0.6, measured=(0.0, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    assert vx_blocked == 0.0
+
+
+def test_arrive_patience_accepts_arrival_after_in_range_alignment_timeout():
+    """Once inside the arrival distance band, high-min_wz chassis that cannot
+    settle inside arrive_align_tol must still arrive after arrive_patience_s.
+    """
+    config = policy.Config(half_width_m=0.20, stop_distance_m=0.60, stop_tolerance_m=0.05,
+                           arrive_align_tol=0.30, arrive_patience_s=0.4, half_fov_rad=0.576)
+    state = policy.State(target="person")
+    # Person at 0.62 m (in arrival band [0.55, 0.65]), off-centre bearing=+0.50 (> 0.30)
+    dm = np.full((60, 80), 3.0, dtype=np.float32)
+    dm[15:50, 50:70] = 0.62
+    person = [{"name": "person", "confidence": 0.9, "position": [0.75, 0.50],
+               "bbox_norm": [0.62, 0.25, 0.88, 0.85]}]
+    arrived = None
+    for i in range(12):
+        d = policy.step(detections={"timestamp": 1.0 + i * 0.1, "objects": person},
+                        depth={"source_ms": 1000 + i * 100, "map": dm},
+                        odom={"vx": 0., "vy": 0., "wz": 0.}, config=config, state=state, dt=0.1)
+        if d.status == policy.ARRIVED:
+            arrived = d
+            break
+    assert arrived is not None and state.arrived
+
+
+def test_camera_mount_topic_accepts_static_mode():
+    from plugins.navi import camera as camera_mod
+
+    vendor = {
+        "frame_id": "bumi_rgb_optical",
+        "clock_id": "realsense_capture/1",
+        "timestamp_semantics": "source_capture_mapped",
+        "clock_reference": {
+            "domain_id": "host",
+            "clock_id": "host_realtime",
+            "timestamp_basis": "host_realtime",
+        },
+        "body_mount": {
+            "schema": "motus.camera_mount/1",
+            "topic": "/bumi/camera/rgbd/body_mount",
+            "mode": "static",
+            "length_unit": "m",
+            "parent_frame": "base_link",
+            "child_frame": "bumi_rgb_optical",
+            "transform_direction": "body_from_camera",
+            "epoch": "e1",
+            "version": "configured_mount_v1",
+        },
+    }
+    assert camera_mod.mount_topic(vendor) == "/bumi/camera/rgbd/body_mount"
+
+
 def test_standstill_pivot_does_not_stutter_on_measured_forward_speed():
     """When front_clearance >= pivot_floor, standstill pivot must not stutter to
     (0, 0) just because measured[0] > 0.12 m/s; when front_clearance < pivot_floor,

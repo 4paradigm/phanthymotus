@@ -151,7 +151,7 @@ def mount_topic(vendor):
             or clock.get("timestamp_basis") != "host_realtime"
             or vendor.get("timestamp_semantics") != "source_capture_mapped"
             or not isinstance(mount, dict) or mount.get("schema") != "motus.camera_mount/1"
-            or mount.get("mode") != "dynamic" or mount.get("length_unit") != "m"
+            or mount.get("mode") not in ("dynamic", "static") or mount.get("length_unit") != "m"
             or mount.get("parent_frame") not in ("base_link", "base_footprint", "body")
             or mount.get("transform_direction") != "body_from_camera"
             or mount.get("child_frame") != vendor.get("frame_id")
