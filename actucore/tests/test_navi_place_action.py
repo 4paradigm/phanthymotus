@@ -60,7 +60,7 @@ def place_card(monkeypatch, request):
 
     def grid(**updates):
         send(1, dict({"schema": "motus.navigation_map/1", "map_id": "office",
-                      "revision": 1, "frame_id": "map", "width": 80, "height": 60,
+                      "revision": 1, "segment_id": "floor", "frame_id": "map", "width": 80, "height": 60,
                       "resolution_m": .1, "origin": {"x": -2., "y": -3., "yaw": 0.},
                       "cells": base64.b64encode(zlib.compress(bytes(4800))).decode(),
                       "places": [{"name": "前台", "x": 3., "y": 0.}]}, **updates))
@@ -68,7 +68,7 @@ def place_card(monkeypatch, request):
     def pose(**updates):
         stamp = int(now[0] * 1000)
         send(2, dict({"schema": "motus.map_pose/1", "map_id": "office", "revision": 1,
-                      "frame_id": "map", "stamp_ms": stamp, "last_match_stamp_ms": stamp,
+                      "segment_id": "floor", "frame_id": "map", "stamp_ms": stamp, "last_match_stamp_ms": stamp,
                       "x": 0., "y": 0., "yaw": 0., "status": "localized"}, **updates))
 
     def depth(distance=4.):

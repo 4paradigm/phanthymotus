@@ -37,6 +37,7 @@ class NavigationMap:
             raise ValueError("invalid navigation map schema")
         self.map_id = _name(payload.get("map_id"))
         self.frame_id = _name(payload.get("frame_id"))
+        _name(payload.get("segment_id"))
         self.revision = _integer(payload.get("revision"), 1)
         self.width = _integer(payload.get("width"), 1)
         self.height = _integer(payload.get("height"), 1)

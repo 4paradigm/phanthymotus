@@ -15,7 +15,7 @@ from plugins.navi.map_planner import NavigationMap
 def snapshot(rows, **fields):
     raw = bytes({".": 0, "#": 100, "?": 255}[c] for row in rows for c in row)
     return {"schema": "motus.navigation_map/1", "map_id": "floor", "revision": 1,
-            "frame_id": "map", "width": len(rows[0]), "height": len(rows),
+            "frame_id": "map", "segment_id": "floor", "width": len(rows[0]), "height": len(rows),
             "resolution_m": 1., "origin": {"x": 0., "y": 0., "yaw": 0.},
             "cells": base64.b64encode(zlib.compress(raw)).decode(), "places": [], **fields}
 
@@ -82,7 +82,7 @@ def test_off_route_pose_on_other_side_of_wall_cannot_target_through_it():
 
 
 @pytest.mark.parametrize("fields", [
-    {"schema": "other"}, {"map_id": ""}, {"frame_id": ""}, {"height": True},
+    {"schema": "other"}, {"map_id": ""}, {"frame_id": ""}, {"segment_id": None}, {"height": True},
     {"revision": True}, {"resolution_m": 0.}, {"width": 2}, {"cells": "??="},
     {"cells": base64.b64encode(zlib.compress(bytes([99, 0, 0, 0]))).decode()},
     {"cells": base64.b64encode(zlib.compress(bytes(60000))).decode()},
