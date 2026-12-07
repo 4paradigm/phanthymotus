@@ -281,8 +281,9 @@ def test_visual_depth_keeps_the_measured_grid_after_preview_decimation(calibrate
         assert _wait_until(lambda: n.status()['forwarded_clouds'] == expected)
         message = published(n, '/sensor_data')[0].raw_messages[-1]
         assert message.laser_scan.width == 19_200
-        measured = np.frombuffer(message.right.data, dtype='<f4').reshape(h, w)
-        np.testing.assert_array_equal(measured, raw)
+        assert message.right.encoding == '16UC1' and message.right.step == 2 * w
+        measured = np.frombuffer(message.right.data, dtype='<u2').reshape(h, w)
+        np.testing.assert_array_equal(measured, np.rint(raw * 1000.).astype('<u2'))
         if silent_odom:
             assert n._pose_loss_seq == 1
             assert n.stream.pending_count == 0
@@ -307,8 +308,8 @@ def test_rgb_error_and_recovery_keep_forwarding_scan_in_same_map(calibrated_node
     assert first.left.header.stamp == original.header.stamp
     assert first.left_camera_info[0].k == rgb_camera()['K']
     assert first.left.width == first.right.width == 4
-    assert first.right.encoding == '32FC1'
-    assert np.frombuffer(first.right.data, '<f4').max() == 3
+    assert first.right.encoding == '16UC1' and first.right.step == 8
+    assert np.frombuffer(first.right.data, '<u2').max() == 3000
 
     n._measurement_clock_ns = lambda: 1_100_000_000
     image(n, 1100, b'bad')

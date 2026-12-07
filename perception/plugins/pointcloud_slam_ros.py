@@ -985,8 +985,11 @@ class RtabmapNode(Node):
         else:
             depth = project_measured_depth(measured_depth, registration, self._rgb.K,
                                            self._rgb.width, self._rgb.height)
-        if not np.any(depth):
+        valid = np.isfinite(depth) & (depth > 0.) & (depth <= 65.535)
+        if not np.any(valid):
             raise ValueError('measured scan has no depth in the RGB field of view')
+        depth_mm = np.zeros(depth.shape, dtype='<u2')
+        depth_mm[valid] = np.clip(np.rint(depth[valid] * 1000.), 1., 65535.).astype('<u2')
         left, right = Image(), Image()
         left.header = deepcopy(header)
         left.header.stamp.sec, left.header.stamp.nanosec = divmod(rgb_stamp, 10**9)
@@ -996,9 +999,11 @@ class RtabmapNode(Node):
         left.encoding, left.step = 'bgr8', left.width*3
         left.data = array('B', image.tobytes())
         right.header = deepcopy(header)
-        right.height, right.width = depth.shape
-        right.encoding, right.step = '32FC1', right.width*4
-        right.data = array('B', np.asarray(depth, dtype='<f4').tobytes())
+        right.height, right.width = depth_mm.shape
+        # 16UC1 millimeters halves DDS payload size, avoids RTAB-Map's
+        # Mem/SaveDepth16Format warning, and compresses sharply in SQLite.
+        right.encoding, right.step = '16UC1', right.width*2
+        right.data = array('B', depth_mm.tobytes())
         info = CameraInfo()
         info.header, info.height, info.width = deepcopy(left.header), left.height, left.width
         info.distortion_model, info.d = 'plumb_bob', [0.]*5
