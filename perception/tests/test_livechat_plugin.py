@@ -346,3 +346,56 @@ def test_switching_from_error_state_stops_previous_worker():
     assert first_stop.is_set()
     assert res["room_id"] == "222"
     plugin.dispatch(CARD, {"action": "stop"})
+
+
+def test_room_switch_clears_old_events_include_enter_updates_and_truncates():
+    class RoomWS:
+        def __init__(self, url, headers):
+            self.url = url
+        def connect(self):
+            pass
+        def send_binary(self, _p):
+            pass
+        def recv(self):
+            return None
+        def close(self):
+            pass
+
+    def ok_meta(rid, _cookie):
+        return {
+            "real_room_id": int(rid),
+            "title": f"Room {rid}",
+            "uid": 0,
+            "buvid3": "b3",
+            "token": "tk",
+            "ws_urls": ["wss://example.invalid/sub"],
+        }
+
+    plugin = LivechatPlugin({}, _FakeExecutor(), ws_factory=RoomWS, meta_fetcher=ok_meta)
+    plugin.dispatch(CARD, {"action": "start", "room": "111", "include_enter": False})
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "info"})["state"] == "running")
+
+    # Inject oversized danmaku into room 111
+    plugin._emit_event({
+        "platform": "bilibili",
+        "room_id": "111",
+        "event": "danmaku",
+        "user": "U" * 200,
+        "uid": "1",
+        "content": "A" * 2000,
+        "text": "X" * 2000,
+        "ts": 1.0,
+    })
+    r1 = plugin.dispatch(CARD, {"action": "recent"})
+    assert r1["count"] == 1
+    assert len(r1["events"][0]["user"]) < 70
+    assert len(r1["events"][0]["text"]) < 610
+
+    # Updating include_enter on an already-running room takes effect immediately
+    plugin.dispatch(CARD, {"action": "recent", "room": "111", "include_enter": True})
+    assert plugin.dispatch(CARD, {"action": "info"})["include_enter"] is True
+
+    # Switching to room 222 clears room 111's buffered events
+    r2 = plugin.dispatch(CARD, {"action": "recent", "room": "222"})
+    assert r2["room_id"] == "222" and r2["events"] == []
+    plugin.dispatch(CARD, {"action": "stop"})

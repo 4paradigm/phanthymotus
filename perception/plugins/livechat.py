@@ -43,6 +43,9 @@ PLATFORMS = ("bilibili", "mock")
 EVENT_TYPES = ("danmaku", "gift", "superchat", "guard", "enter")
 DEFAULT_BUFFER_SIZE = 100
 DEFAULT_RECENT_LIMIT = 20
+MAX_USER_LEN = 64
+MAX_CONTENT_LEN = 500
+MAX_TEXT_LEN = 600
 HEARTBEAT_INTERVAL_S = 30.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 5.0, 10.0)
 HTTP_TIMEOUT_S = 8.0
@@ -306,8 +309,27 @@ def _safe_float(value, default: float = 0.0) -> float:
         return default
 
 
+def _clip(text: str, limit: int) -> str:
+    s = str(text or "")
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
 def _format_user_tag(user: str, uid: str) -> str:
     return f"{user}({uid})" if uid and uid != "0" else user
+
+
+def _bounded_event(event: dict) -> dict:
+    """Cap externally sourced string fields to prevent unbounded memory/MCP payloads."""
+    out = dict(event)
+    if "user" in out:
+        out["user"] = _clip(out["user"], MAX_USER_LEN)
+    if "content" in out:
+        out["content"] = _clip(out["content"], MAX_CONTENT_LEN)
+    if "gift_name" in out:
+        out["gift_name"] = _clip(out["gift_name"], MAX_USER_LEN)
+    if "text" in out:
+        out["text"] = _clip(out["text"], MAX_TEXT_LEN)
+    return out
 
 
 def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = False) -> dict | None:
@@ -957,11 +979,12 @@ class LivechatPlugin:
                 pass
 
     def _emit_event(self, event: dict, *, session: threading.Event | None = None):
+        bounded = _bounded_event(event)
         with self._lock:
             if session is not None and self._stop_event is not session:
                 return
             self._seq += 1
-            enriched = {**event, "seq": self._seq}
+            enriched = {**bounded, "seq": self._seq}
             self._events.append(enriched)
             pub = self._pub
         if pub is not None:
@@ -1026,6 +1049,7 @@ class LivechatPlugin:
             self._room_title = ""
             self._popularity = None
             self._error = None
+            self._events.clear()
             self._state = "connecting"
 
             target = self._run_mock if platform == "mock" else self._run_bilibili
@@ -1120,6 +1144,9 @@ class LivechatPlugin:
                     if self._state == "running" and self._events:
                         break
                 time.sleep(0.05)
+        elif "include_enter" in args and args["include_enter"] is not None:
+            with self._lock:
+                self._active_include_enter = normalize_bool(args["include_enter"], default=self._active_include_enter)
 
         with self._lock:
             selected = list(self._events)[-DEFAULT_RECENT_LIMIT:]
