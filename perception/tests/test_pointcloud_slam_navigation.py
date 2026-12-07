@@ -108,6 +108,27 @@ def test_unknown_pose_projects_into_optimized_frame_and_requires_current_geometr
     assert engine.observe(26, scan, odom)['pose'] is None
 
 
+@pytest.mark.parametrize('already_localized', [False, True])
+def test_partial_current_scan_only_supports_continued_tracking(tmp_path, monkeypatch, already_localized):
+    engine, body, _ = _fixture(tmp_path, monkeypatch)
+    good_scans = 22 if already_localized else 21
+    for stamp in range(1, good_scans + 1):
+        step = navigation._planar((stamp - 22) * .025, 0., 0.)
+        engine.observe(stamp, navigation._transform(body, np.linalg.inv(step)), step)
+    # Part of the doorway view no longer agrees with the saved room.
+    scan = body.copy()
+    scan[-240:, 0] += 1.
+    result = engine.observe(good_scans + 1, scan, np.eye(4))
+    assert .64 <= result['inlier_fraction'] < .78
+    if already_localized:
+        assert result['status'] == 'localized' and result['pose'] is not None
+        return
+    assert result['global_inlier_fraction'] >= .78
+    assert result['global_inlier_fraction'] - result['alternative_fraction'] >= .12
+    assert result['status'] == 'searching' and result['pose'] is None
+    assert result['last_match_stamp_ns'] is None
+
+
 def test_equal_saved_geometry_at_distinct_locations_remains_unlocalized(tmp_path, monkeypatch):
     engine, scan, _ = _fixture(tmp_path, monkeypatch, repeated=True)
     result, odom = _observe_window(engine, scan)

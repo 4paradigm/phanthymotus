@@ -21,6 +21,7 @@ from plugins.pointcloud_slam_snapshot import _matrix, _transform, _unpack
 # Do not transfer that interpretation to other archives or live odometry.
 _MAP_SHA = '16fa34f2b42abe860acb84096e5e2a67cc158ddd27f8eda954786bed3fcc3482'
 _QUERY_SHA = 'dc236fdf824a3e8e061e75016d11a694230de4d3bcab72df90189c8f7a5d23ac'
+_GLASS_DOOR_SHA = 'a1c5db28065cc027d2cb2fc1f000bcfc789bfd170227012911e88d0ea16025cc'
 
 
 def _recording(variable, digest):
@@ -123,7 +124,7 @@ def test_sparse_native_nodes_keep_only_witnessed_motion():
 
 @pytest.mark.parametrize('variable,digest', [
     ('TIANYI_2F_ARRIVAL_DB', 'b443cd4144354f555c42dd405cac63ddfb517eb1c92d711634c3b3217e54d9f1'),
-    ('TIANYI_2F_GLASS_DOOR_DB', 'a1c5db28065cc027d2cb2fc1f000bcfc789bfd170227012911e88d0ea16025cc'),
+    ('TIANYI_2F_GLASS_DOOR_DB', _GLASS_DOOR_SHA),
 ])
 def test_sparse_approach_and_ambiguous_glass_door(variable, digest):
     if variable not in os.environ:
@@ -159,3 +160,24 @@ def test_sparse_approach_and_ambiguous_glass_door(variable, digest):
     else:
         # Measured centres on opposite sides of the glass threshold.
         assert 66 not in distances and 67 not in distances
+
+
+def test_glass_door_cold_start_rejects_a_similar_return_corridor(monkeypatch):
+    if 'TIANYI_2F_GLASS_DOOR_DB' not in os.environ:
+        pytest.skip('set TIANYI_2F_GLASS_DOOR_DB')
+    import cv2
+    from plugins import pointcloud_slam_navigation as navigation
+
+    archive = _recording('TIANYI_2F_GLASS_DOOR_DB', _GLASS_DOOR_SHA)
+    # Build a partial reference from actual return scans, disjoint from the approach.
+    with closing(sqlite3.connect(archive.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        reference = {i: p for i, p in navigation._optimized_poses(db).items() if i >= 100}
+    monkeypatch.setattr(navigation, '_optimized_poses', lambda _: reference)
+    cv2.setRNGSeed(741)
+    matcher = SavedMapNavigation(archive)
+    for node, _, seconds, pose, scan, info, _, _ in _frames(archive):
+        if 45 <= node <= 66:
+            # The old matcher accepted an alias about 17 m away at the last approach frame.
+            cloud = _transform(_unpack(scan), _matrix(info[28:]))
+            result = matcher.observe(round(seconds * 1e9), cloud, _matrix(pose))
+            assert result['status'] == 'searching' and result['pose'] is None

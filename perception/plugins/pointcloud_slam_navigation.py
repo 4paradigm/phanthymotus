@@ -299,8 +299,9 @@ class SavedMapNavigation:
         if predicted_fraction >= .78 and fraction < predicted_fraction + .04 and predicted_error - error < .012:
             refined, fraction = predicted, predicted_fraction
         result['inlier_fraction'] = fraction
-        reacquiring = odom_gap or (self._correction is not None and
-                                   (reacquiring or long_gap or previous_stamp != self._match_stamp))
+        # A global window can match earlier views even when the current scan has left the map.
+        reacquiring = (self._correction is None or reacquiring or long_gap
+                       or previous_stamp != self._match_stamp)
         if reacquiring and fraction < .78:
             refined = self._refine(sampled[::2], predicted)
             fraction, _ = self._validation(sampled[1::2], refined)
