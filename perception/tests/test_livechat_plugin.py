@@ -115,6 +115,7 @@ def test_bili_superchat_guard_and_enter_filtering():
 
 
 def test_cookie_never_leaks_and_mock_lifecycle():
+    assert LivechatPlugin.PREFIX == CARD
     executor = _FakeExecutor()
     plugin = LivechatPlugin({"cookie": "SESSDATA=top_secret_token"}, executor)
 

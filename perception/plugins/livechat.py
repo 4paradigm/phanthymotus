@@ -800,6 +800,8 @@ TOOLS = [{
 class LivechatPlugin:
     """Sensor plugin bridging live stream chat rooms into ROS2 and MCP."""
 
+    PREFIX = PREFIX
+
     def __init__(self, config: dict, executor, *, ws_factory=None, meta_fetcher=None):
         self.executor = executor
         self._ws_factory = ws_factory or (
