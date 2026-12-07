@@ -450,5 +450,105 @@ class TestMainLoopAndLoggerFixes(unittest.TestCase):
                     config.main['llm_logger'] = saved_cfg
 
 
+class TestPeerDelegationHarnessFields(unittest.TestCase):
+    def test_prepare_delegated_spec_preserves_harness_fields_and_respects_role(self):
+        from peer import delegation, identity, store
+        identity.reset_cache()
+        identity.ensure_identity()
+        store.upsert('op_peer_m1', identity.public_key_b64(), 'Op', role='operator')
+        store.upsert('vw_peer_m1', identity.public_key_b64(), 'Vw', role='viewer')
+
+        spec = SubagentSpec(
+            goal='抓取桌面物体',
+            hop_count=0,
+            allow_mcp=True,
+            max_images=6,
+            system_prompt_extra='每步不超过 3cm',
+            context_seed='目标在右侧桌面',
+        )
+        op_spec = delegation.prepare_delegated_spec('op_peer_m1', spec)
+        self.assertEqual(op_spec.hop_count, 1)
+        self.assertTrue(op_spec.allow_mcp)
+        self.assertEqual(op_spec.max_images, 6)
+        self.assertEqual(op_spec.system_prompt_extra, '每步不超过 3cm')
+        self.assertEqual(op_spec.context_seed, '目标在右侧桌面')
+
+        vw_spec = delegation.prepare_delegated_spec('vw_peer_m1', spec)
+        self.assertFalse(vw_spec.allow_mcp)
+        self.assertEqual(vw_spec.max_images, 6)
+        self.assertEqual(vw_spec.system_prompt_extra, '每步不超过 3cm')
+        self.assertEqual(vw_spec.context_seed, '目标在右侧桌面')
+
+    def test_delegate_endpoint_forwards_and_validates_harness_fields(self):
+        import fastapi
+        import subagent
+        from api import peer as peer_api
+        from peer import identity, store, transport
+        from subagent.protocol import SubagentResult
+
+        identity.reset_cache()
+        identity.ensure_identity()
+        store.upsert('op_http_m1', identity.public_key_b64(), 'OpHTTP', role='operator')
+
+        class _FakeReq:
+            def __init__(self, data: dict):
+                self.method = 'POST'
+                self.url = type('U', (), {'path': '/api/peer/delegate'})()
+                self.headers = {}
+                self.client = None
+                self._raw = json.dumps(data).encode()
+                self._data = data
+
+            async def body(self):
+                return self._raw
+
+            async def json(self):
+                return self._data
+
+        captured: list[SubagentSpec] = []
+
+        class _FakeMgr:
+            async def spawn_and_wait(self, spec, timeout=None):
+                captured.append(spec)
+                return SubagentResult(agent_id='deleg01', status='completed', output='done')
+
+        async def _call(payload):
+            with mock.patch.object(transport, 'verify_signed_request',
+                                   return_value=('op_http_m1', 'ok')), \
+                 mock.patch.object(subagent, '_manager_instance', _FakeMgr()):
+                return await peer_api.delegate_task(_FakeReq(payload))
+
+        res = asyncio.run(_call({
+            'goal': '视觉伺服抓取',
+            'hop_count': 1,
+            'allow_mcp': True,
+            'max_images': 5,
+            'system_prompt_extra': '先看腕部相机再闭合夹爪',
+            'context_seed': '蓝色积木在桌子中央',
+        }))
+        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(len(captured), 1)
+        got = captured[0]
+        self.assertEqual(got.hop_count, 2)
+        self.assertTrue(got.allow_mcp)
+        self.assertEqual(got.max_images, 5)
+        self.assertEqual(got.system_prompt_extra, '先看腕部相机再闭合夹爪')
+        self.assertEqual(got.context_seed, '蓝色积木在桌子中央')
+
+        # 合法空值兼容旧对端，不合法类型返回 HTTP 400
+        for bad_payload in (
+            {'goal': 'x', 'allow_mcp': 'yes'},
+            {'goal': 'x', 'max_images': -1},
+            {'goal': 'x', 'max_images': True},
+            {'goal': 'x', 'max_images': '8'},
+            {'goal': 'x', 'system_prompt_extra': 123},
+            {'goal': 'x', 'context_seed': ['a']},
+        ):
+            with self.subTest(payload=bad_payload):
+                with self.assertRaises(fastapi.HTTPException) as ctx:
+                    asyncio.run(_call(bad_payload))
+                self.assertEqual(ctx.exception.status_code, 400)
+
+
 if __name__ == '__main__':
     unittest.main()
