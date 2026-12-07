@@ -1,9 +1,11 @@
 """Exercise route and waypoint safety in the map frame."""
 import base64
+import json
 import math
 import os
 import sys
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -174,3 +176,20 @@ def test_off_axis_goals_are_reached_by_turning_in_the_room_before_the_door():
         assert grid.motion_clear((x, y, yaw), (0., 0., turn), 1.)
         assert grid.motion_clear((x, y, angle), (math.hypot(xx-x, yy-y), 0., 0.), 1.)
         yaw = angle
+
+
+def test_tianyi_extended_map_blocks_unverified_glass_door():
+    fixture = Path(__file__).parent / "fixtures" / "tianyi_2f_door_navigation_map.json"
+    grid = NavigationMap(json.loads(fixture.read_text()), math.hypot(.30, .30) + .03, .15,
+                         half_length_m=.30, half_width_m=.30)
+    one, two = ((grid.places[name]["x"], grid.places[name]["y"]) for name in ("1", "2"))
+    path = grid.plan(one, two, 0.)
+    assert path[0] == one and path[-1] == two
+
+    # Saved optimized base poses for source nodes 66 and 69, on opposite sides of the sill.
+    before = (-6.9515314, 5.1423249)
+    after = (-9.7125206, 5.2113457)
+    for start, yaw, goal in ((before, -3.0200233, after),
+                             (after, 3.0113101, one), (after, 3.0113101, two)):
+        with pytest.raises(ValueError, match="footprint is outside known free space"):
+            grid.plan(start, goal, yaw)

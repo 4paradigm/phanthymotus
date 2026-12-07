@@ -37,6 +37,20 @@ python3 -m pytest -q actucore/tests/test_navi_tianyi_place_recording.py
 
 For the two November 23 field cases, set `TIANYI_2F_ARRIVAL_DB` to the 17:52 session (`ea61b5b4…/revisions/1/0.db`) and `TIANYI_2F_GLASS_DOOR_DB` to the 17:56 session (`42c9bbff…/revisions/1/0.db`) before running the Perception test. The first checks that the matcher acquires a pose on approach and reports a distance within 0.20 m of place 1 at two frames with archived depth. The second checks that the ambiguous scans on both sides of the glass threshold produce no pose. A separate cold-start test uses only the return scans from node 100 onward as its reference and rejects the similar corridor seen on approach.
 
+### Tianyi 2F glass-door map extension
+
+For the offline candidate built from the original map and the 17:56 recording, extract the map bundle and run the same recording tests with the two session databases above. ActuCore's planner regression includes the exported navigation grid and runs without the native databases.
+
+```sh
+export TIANYI_2F_EXTENDED_MAP_DB=/path/to/maps/a2f744fa29054445ad7c55071f35dcb4/revisions/2/0.db
+python3 -m pytest -q perception/tests/test_saved_navigation_tianyi_recording.py -k sparse_approach
+python3 -m pytest -q actucore/tests/test_navi_map_planner.py -k tianyi_extended_map
+```
+
+The candidate preserves both saved places and all 350 original optimized poses. Adding 95 optimized nodes required a scan-verified cross-session constraint. Independent fits to two passes of the original map place the same sill 0.37 m apart. On the mapping recording, the matcher localized 124 of 145 scans, including every scan from 64 to 76. On the independent 17:52 approach, Navi reported arrival at place 1 at 0.167 m. That recording stayed on the exhibition side of the door.
+
+The default grid blocks the recorded crossing. Of 82 cells in the sill region, 64 are free, 11 occupied and 7 unknown. Node 65 has ten unknown cells inside the footprint. At node 70, all 85 obstacle returns in the 39 occupied footprint cells are 2.80–2.98 m high. The 04:44 independent recording turned back at least 2.78 m before the sill. At node 67, assuming a 0.30 m rear overhang, the left and right rear corners are 0.399–0.406 m and 0.353–0.355 m from the projected door hardware. The crossing has a 3.004 s observation gap and no measured rear overhang. An independent crossing to a saved place and minimum physical rear-corner clearance remain unverified.
+
 ## Measured body odometry for fusion and SLAM
 
 A driver publishing `motus.odom/1` can declare a measured body pose in

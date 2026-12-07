@@ -20,6 +20,7 @@ from plugins.pointcloud_slam_snapshot import _matrix, _transform, _unpack
 # was verified as body-frame external fusion for this particular recording.
 # Do not transfer that interpretation to other archives or live odometry.
 _MAP_SHA = '16fa34f2b42abe860acb84096e5e2a67cc158ddd27f8eda954786bed3fcc3482'
+_EXTENDED_MAP_SHA = 'c039deb92374348bb7128366761cc0872871349a12ded1de0f55997eb3843e0c'
 _QUERY_SHA = 'dc236fdf824a3e8e061e75016d11a694230de4d3bcab72df90189c8f7a5d23ac'
 _GLASS_DOOR_SHA = 'a1c5db28065cc027d2cb2fc1f000bcfc789bfd170227012911e88d0ea16025cc'
 
@@ -122,23 +123,27 @@ def test_sparse_native_nodes_keep_only_witnessed_motion():
                 print(json.dumps(entry, allow_nan=False), file=output)
 
 
+@pytest.mark.parametrize('map_variable,map_digest,revision', [
+    ('TIANYI_2F_MAP_DB', _MAP_SHA, 1),
+    ('TIANYI_2F_EXTENDED_MAP_DB', _EXTENDED_MAP_SHA, 2),
+])
 @pytest.mark.parametrize('variable,digest', [
     ('TIANYI_2F_ARRIVAL_DB', 'b443cd4144354f555c42dd405cac63ddfb517eb1c92d711634c3b3217e54d9f1'),
     ('TIANYI_2F_GLASS_DOOR_DB', _GLASS_DOOR_SHA),
 ])
-def test_sparse_approach_and_ambiguous_glass_door(variable, digest):
-    if variable not in os.environ:
-        pytest.skip('set TIANYI_2F_MAP_DB and ' + variable)
+def test_sparse_approach_and_ambiguous_glass_door(variable, digest, map_variable, map_digest, revision):
+    if map_variable not in os.environ or variable not in os.environ:
+        pytest.skip(f'set {map_variable} and {variable}')
     import cv2
 
-    reference = _recording('TIANYI_2F_MAP_DB', _MAP_SHA)
+    reference = _recording(map_variable, map_digest)
     frames = _frames(_recording(variable, digest))
     manifest = json.loads((reference.parents[2] / 'manifest.json').read_text())
-    target = next(p for p in manifest['tags']['1'] if p['name'] == '1')
+    target = next(p for p in manifest['tags'][str(revision)] if p['name'] == '1')
     cv2.setRNGSeed(741)
     matcher = SavedMapNavigation(reference)
     previous = 0
-    distances = {}
+    positions = {}
     for node, map_id, seconds, pose, scan, info, stat_stamp, stats in frames:
         assert map_id == 0 and seconds == stat_stamp
         # These two source sessions recorded external body odometry, with
@@ -151,15 +156,21 @@ def test_sparse_approach_and_ambiguous_glass_door(variable, digest):
         previous = stamp
         if result['pose'] is not None:
             assert result['last_match_stamp_ns'] == stamp
-            distances[node] = math.hypot(result['pose'][0, 3] - target['x'], result['pose'][1, 3] - target['y'])
+            positions[node] = result['pose'][:2, 3]
 
     if variable == 'TIANYI_2F_ARRIVAL_DB':
+        distances = {node: math.dist(xy, (target['x'], target['y'])) for node, xy in positions.items()}
         assert 24 in distances and distances[24] > 2.  # Acquisition during the approach.
-        for node in (31, 33):  # Both have archived depth images.
+        for node in ((31, 33) if revision == 1 else (33,)):  # Both have archived depth images.
             assert node in distances and distances[node] <= .20
-    else:
+    elif revision == 1:
         # Measured centres on opposite sides of the glass threshold.
-        assert 66 not in distances and 67 not in distances
+        assert 66 not in positions and 67 not in positions
+    else:
+        # The extension includes these scans. This checks replay on the mapping source.
+        assert all(node in positions for node in range(64, 77))
+        np.testing.assert_allclose(positions[66], [-6.9515314, 5.1423249], atol=.10)
+        np.testing.assert_allclose(positions[69], [-9.7125206, 5.2113457], atol=.10)
 
 
 def test_glass_door_cold_start_rejects_a_similar_return_corridor(monkeypatch):
