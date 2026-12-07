@@ -12,7 +12,6 @@ from plugins.navi import plugin, policy  # noqa: E402
 
 
 def wire_card(monkeypatch, moving_floor):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     card = plugin.NaviPlugin({"confirm_hits": 1, "vx_max": .07}, executor=None)
     card._state.target = "person"
     card._descriptor = {"limits": {
@@ -245,7 +244,6 @@ def test_new_navigation_does_not_retry_the_previous_actions_arrival(publisher_ti
 
 @pytest.mark.parametrize(("provided", "floor"), [({}, .60), ({"obstacle_stop_m": .50}, .50)])
 def test_default_stop_distance_matches_the_operating_profile(monkeypatch, provided, floor):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     card = plugin.NaviPlugin(dict(provided, confirm_hits=1), None)
     assert card._info()["config"]["obstacle_stop_m"] == floor
     card._state.target = "person"

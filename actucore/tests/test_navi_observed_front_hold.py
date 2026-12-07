@@ -6,7 +6,7 @@ from plugins.navi import policy
 
 @pytest.mark.parametrize("lost", ["reused", "absent", "older", "receipt_only"])
 def test_front_hold_stays_live_only_while_new_depth_confirms_the_obstacle(lost):
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
                            front_hold_escape_s=None)
     state = policy.State(target="person")
@@ -38,7 +38,7 @@ def test_front_hold_times_out_when_target_remains_lost_beyond_front_hold_timeout
     """A front obstacle hold with fresh depth must still fail after front_hold_timeout_s
     when the target is lost, preventing indefinite deadlock in a static corner.
     """
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
                            front_hold_timeout_s=20.0)
     state = policy.State(target="person")
@@ -62,7 +62,7 @@ def test_front_hold_escapes_toward_open_side_after_hold_delay():
     safe turning clearance, pivot in place toward the more open side (right)
     until front clearance opens beyond 0.63 m.
     """
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
                            front_hold_escape_s=2.5, floor_wz=0.25)
     state = policy.State(target="person")
@@ -94,7 +94,7 @@ def test_front_hold_escapes_smoothly_when_depth_is_slower_than_control_loop():
     trigger front_hold_escape_s=2.5 s within ~2.6 s, and keep publishing the
     escape pivot smoothly across repeated-stamp ticks until front clears.
     """
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
                            front_hold_escape_s=2.5, floor_wz=0.25)
     state = policy.State(target="person")
@@ -137,7 +137,7 @@ def test_front_hold_with_stale_depth_does_not_blind_pivot_and_hits_idle_timeout(
     turning_clear=True and front_hold_escape_s=2.5 s, the robot must not
     blind-pivot on stale depth and must fail on idle_timeout_s.
     """
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
                            front_hold_escape_s=2.5, idle_timeout_s=10.0, floor_wz=0.25)
     state = policy.State(target="person")
@@ -163,7 +163,7 @@ def test_front_hold_escape_clears_stale_target_heading_and_searches_in_escape_di
     cleared and last_seen_side updated to the escape direction so Navi does not
     whip back into the obstacle in a pendulum loop.
     """
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60,
                            front_hold_escape_s=2.5, floor_wz=0.25)
     state = policy.State(target="person", last_seen_side=-1.0, recovery_stop_ms=50)

@@ -1083,7 +1083,7 @@ def test_the_yaw_axis_does_not_chatter_around_its_threshold():
     # and the only thing that can move the gate is the gate itself.
     config.wz_max = 0.0
     config.floor_wz = 0.0
-    sim = Sim(range_m=3.0, bearing=config.align_tol, config=config)
+    sim = Sim(range_m=3.0, bearing=0.15, config=config)
     state = seed(_state(), *sim.observe(), config)
 
     turning = []
@@ -1092,7 +1092,7 @@ def test_the_yaw_axis_does_not_chatter_around_its_threshold():
         decision = P.step(detections=detections, depth=depth,
                           odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
                           config=config, state=state, dt=0.1)
-        turning.append(state.yaw_gate.on)
+        turning.append(bool(decision.values and abs(decision.values[5]) > 1e-6))
 
     switches = sum(1 for a, b in zip(turning, turning[1:]) if a != b)
     assert switches <= 1, f"the yaw axis toggled {switches} times in 2 seconds"
@@ -1215,19 +1215,15 @@ def test_a_chassis_that_declares_no_moving_floor_keeps_the_standing_one():
 def test_the_card_picks_the_floor_from_the_command_it_is_about_to_send():
     """`apply_deadband` runs after the policy and would otherwise re-inflate
     exactly the commands the policy was careful not to quantise."""
-    from plugins.navi import plugin as navi_plugin
-
-    card = navi_plugin.NaviPlugin({}, executor=None)
-    card._descriptor = _R1_COUPLED
-    assert card._deadband_for([0.4, 0.0, 0, 0, 0, 0.05])[5] == 0.05, "walking"
-    assert card._deadband_for([0.0, 0.0, 0, 0, 0, 0.05])[5] == 1.0, "standing"
+    assert P.deadband_for(_R1_COUPLED["limits"], translating=True)[5] == 0.05, "walking"
+    assert P.deadband_for(_R1_COUPLED["limits"], translating=False)[5] == 1.0, "standing"
 
 
 # ── "arrived" and "blocked" must stop impersonating each other ───────────────
 
 def test_a_corridor_that_clears_resets_the_blocked_clock():
     """A person stepping across the path is not a blockage."""
-    config = _cfg(blocked_timeout_s=1.0, stop_distance_m=0.3)
+    config = _cfg(stop_distance_m=0.3)
     blocked = _depth(map_=_solid_depth(0.4))
     clear = _depth(map_=_solid_depth(5.0))
     state = seed(_state(), _detections(_obj(x=0.0)), blocked, config)
@@ -1676,7 +1672,7 @@ def test_recovery_brake_uses_ego_registered_obstacles_when_fixed_camera_spins():
     """While spinning during recovery search, a stale unregistered depth map may not show
     the obstacle in the front strip yet, while ego-registered obstacles do.
     """
-    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
                    obstacle_stop_m=0.60, reactive_intrinsics=(80, 62., 40.))
     state = P.State(target="person")
     depth = {"map": np.full((60, 80), 2.0), "source_ms": 1000}
@@ -1691,7 +1687,7 @@ def test_close_confirmed_person_excluded_from_detour_steering():
     latched, goal_surface excludes the user's torso from steering obstacles while preserving
     the 0.60 m forward brake and holding stationary without spinning away.
     """
-    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
                    stop_distance_m=0.60, stop_tolerance_m=0.05, obstacle_stop_m=0.60,
                    reactive_intrinsics=(80, 62., 40.))
     state = P.State(target="person")
@@ -1750,7 +1746,7 @@ def test_person_torso_distance_filters_bimodal_upper_torso_foreground_bleed():
 
 def test_stale_depth_age_caps_angular_velocity():
     """When depth age exceeds 450 ms, cap angular velocity to <= 0.55 rad/s."""
-    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
                    stop_distance_m=0.60, obstacle_stop_m=0.60, wz_max=1.0, floor_wz=0.25,
                    reactive_intrinsics=(80, 62., 40.))
     state = P.State(target="person")
@@ -1771,7 +1767,7 @@ def test_reactive_branch_triggers_stuck_failure_when_odom_reports_zero_speed():
     """When reactive navigation commands forward motion while odom continuously
     measures vx=0 beyond stuck_window_s, it must fail and stop publishing.
     """
-    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
                    stop_distance_m=0.60, obstacle_stop_m=0.60, stuck_window_s=3.0,
                    reactive_intrinsics=(80, 62., 40.))
     state = P.State(target="person")
@@ -1798,7 +1794,7 @@ def test_visible_target_front_blocked_pivots_toward_open_side_after_escape_delay
     no executable forward/yaw command, after front_hold_escape_s the robot pivots
     toward the more open side if turning_clear holds with +8 cm extra padding.
     """
-    cfg = P.Config(reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
                    stop_distance_m=0.60, obstacle_stop_m=0.60, front_hold_escape_s=2.5,
                    reactive_intrinsics=(80, 62., 40.))
     state = P.State(target="person")

@@ -171,13 +171,26 @@ def capture_mount(vendor, sample):
     declared = vendor["body_mount"]
     identity = ("schema", "mode", "length_unit", "transform_direction", "parent_frame",
                 "child_frame", "epoch", "version")
-    stamp_ns = sample.get("stamp_ns")
-    if (type(stamp_ns) is not int or stamp_ns <= 0 or sample.get("stamp_source") != "measurement"
-            or sample.get("clock_id") != vendor["clock_id"]
-            or any(sample.get(key) != declared[key] for key in identity)):
+    if any(sample.get(key) != declared[key] for key in identity):
         return None
+    is_static = declared["mode"] == "static"
+    stamp_ns = sample.get("stamp_ns")
+    if is_static:
+        if stamp_ns is None:
+            stamp_ns = 0
+        elif type(stamp_ns) is not int or stamp_ns < 0:
+            return None
+        if "clock_id" in sample and sample.get("clock_id") != vendor["clock_id"]:
+            return None
+    else:
+        if (type(stamp_ns) is not int or stamp_ns <= 0
+                or sample.get("stamp_source") != "measurement"
+                or sample.get("clock_id") != vendor["clock_id"]):
+            return None
     measurement = sample
     if sample.get("status") == "unavailable":
+        if is_static:
+            return None
         # The driver may repeat a measured transform under its original stamp.
         measurement = sample.get("previous_measurement")
         if (not isinstance(measurement, dict)

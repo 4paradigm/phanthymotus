@@ -15,7 +15,7 @@ def person(hue, position):
 
 
 def test_lost_target_search_uses_confirmed_bearing_even_when_its_depth_pair_was_missing():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            reactive_vertical_intrinsics=(60, 40., 29.5), half_width_m=.20,
                            reactive_rear_m=.46)
     state = policy.State(target="person")
@@ -48,7 +48,7 @@ def test_lost_target_search_uses_confirmed_bearing_even_when_its_depth_pair_was_
 
 
 def test_returned_to_saved_heading_continues_searching_for_the_hidden_original():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            reactive_vertical_intrinsics=(60, 40., 29.5))
     state = policy.State(target="person")
     state.reactive.body_projection = True
@@ -65,7 +65,7 @@ def test_returned_to_saved_heading_continues_searching_for_the_hidden_original()
 
 
 def test_tail_clear_hands_back_to_confirmed_person_at_current_bearing():
-    config = policy.Config(reactive_experiment=True)
+    config = policy.Config()
     state = policy.State(target="person")
     for index in range(config.confirm_hits):
         policy.step(detections={"objects": [person("green", -.23)], "timestamp": index},
@@ -82,7 +82,7 @@ def test_tail_clear_hands_back_to_confirmed_person_at_current_bearing():
 
 @pytest.mark.parametrize("side", [-1., 1.])
 def test_measured_original_is_recovered_after_lateral_parallax_and_rotation(side):
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.70)
+    config = policy.Config(half_fov_rad=.70)
     state = policy.State(target="person")
     tick = 0
 
@@ -114,7 +114,7 @@ def test_measured_original_is_recovered_after_lateral_parallax_and_rotation(side
 
 
 def test_same_colour_at_different_depth_cannot_replace_the_original_or_block_it():
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.7)
+    config = policy.Config(half_fov_rad=.7)
     state = policy.State(target="person")
     tick = 0
     original = person("teal", -.14)
@@ -141,7 +141,7 @@ def test_same_colour_at_different_depth_cannot_replace_the_original_or_block_it(
 
 
 def test_torso_range_keeps_foreground_out_of_person_identity_and_arrival():
-    config = policy.Config(reactive_experiment=True, stop_distance_m=.60, stop_tolerance_m=.05)
+    config = policy.Config(stop_distance_m=.60, stop_tolerance_m=.05)
     state = policy.State(target="person")
     original = dict(person("green", 0.), bbox_norm=[.3, .1, .7, .9])
     frame = np.full((60, 80), 3.)
@@ -156,7 +156,7 @@ def test_torso_range_keeps_foreground_out_of_person_identity_and_arrival():
 
 
 def test_person_who_walked_during_occlusion_needs_consistent_measured_width():
-    config = policy.Config(reactive_experiment=True, half_fov_rad=.7)
+    config = policy.Config(half_fov_rad=.7)
     state = policy.State(target="person")
     tick = 0
 
@@ -185,7 +185,7 @@ def test_detour_uses_the_original_person_box_nearest_the_depth_time(with_capture
     from plugins.navi.track import Tracker
 
     tracker = Tracker()
-    config = policy.Config(reactive_experiment=True)
+    config = policy.Config()
     depth = {"map": np.full((60, 80), 2.)}
     boxes = []
     for i in range(config.confirm_hits + 3):
@@ -204,7 +204,7 @@ def test_detour_uses_the_original_person_box_nearest_the_depth_time(with_capture
 
 
 def test_unique_original_at_measured_position_resumes_on_first_returning_frame():
-    config = policy.Config(reactive_experiment=True)
+    config = policy.Config()
     state = policy.State(target="person")
     original = dict(person("teal", -.13), bbox_norm=[.32, .12, .55, .76])
     tick = 0
@@ -227,7 +227,7 @@ def test_unique_original_at_measured_position_resumes_on_first_returning_frame()
 
 
 def test_fixed_front_camera_can_search_only_with_its_raw_turn_clearance():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.20, reactive_rear_m=.46)
     state = policy.State(target="person")
 
@@ -249,7 +249,7 @@ def test_fixed_front_camera_can_search_only_with_its_raw_turn_clearance():
 
 
 def test_ground_only_steering_columns_do_not_veto_a_clear_checked_search():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.20, reactive_rear_m=.46)
     state = policy.State(target="person")
     state.reactive.last_target_yaw = -.30
@@ -262,7 +262,7 @@ def test_ground_only_steering_columns_do_not_veto_a_clear_checked_search():
 
 
 def test_recovery_pivot_brakes_once_until_new_measured_front_clearance():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.2, reactive_rear_m=.46, obstacle_stop_m=.60)
     state = policy.State(target="person", last_seen_side=-1.)
     state.reactive.last_target_yaw = .25
@@ -281,7 +281,7 @@ def test_recovery_pivot_brakes_once_until_new_measured_front_clearance():
 
 @pytest.mark.parametrize("side", [-1, 1])
 def test_search_centers_a_consistent_candidate_without_accepting_its_identity(side):
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_width_m=.20, reactive_rear_m=.46, half_fov_rad=.79)
     state = policy.State(target="person", last_seen_side=-side)
     # The rear has cleared. Ego-motion placed the original on the opposite
@@ -313,7 +313,7 @@ def test_search_centers_a_consistent_candidate_without_accepting_its_identity(si
 
 
 def test_moving_head_search_uses_the_mount_from_the_person_frame():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            reactive_vertical_intrinsics=(60, 40., 29.5), half_fov_rad=.79)
     mount = np.array([[0., 0., 1., .1], [-1., 0., 0., 0.],
                       [0., -1., 0., .42], [0., 0., 0., 1.]])
@@ -339,7 +339,7 @@ def test_moving_head_search_uses_the_mount_from_the_person_frame():
 
 
 def test_person_reappearing_at_the_end_of_a_sweep_can_guide_a_checked_pivot():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_fov_rad=.79)
     state = policy.State(target="person", last_seen_side=-1.)
     state.tracker.last_measured_point = np.array([1., -1.1])
@@ -355,7 +355,7 @@ def test_person_reappearing_at_the_end_of_a_sweep_can_guide_a_checked_pivot():
 
 @pytest.mark.parametrize(("side", "box"), [(1, [.846, .2, 79/80, .8]), (-1, [0., .2, .154, .8])])
 def test_post_detour_sweep_does_not_push_a_returning_edge_box_out_of_view(side, box):
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 40., 39.5),
                            half_fov_rad=.79, floor_wz=.1)
     state = policy.State(target="person", last_seen_side=-side, searching_for_s=.4)
     state.reactive.target_heading = -side * .33
@@ -370,7 +370,7 @@ def test_post_detour_sweep_does_not_push_a_returning_edge_box_out_of_view(side, 
 
 
 def test_edge_hint_uses_the_side_of_the_camera_view_with_a_turned_head():
-    config = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 60., 39.5),
+    config = policy.Config(reactive_intrinsics=(80, 60., 39.5),
                            reactive_vertical_intrinsics=(60, 60., 29.5), half_fov_rad=.6)
     angle = .65
     c, s = math.cos(angle), math.sin(angle)
@@ -390,7 +390,7 @@ def test_lone_confirmed_person_reacquires_after_multi_second_occlusion_walk():
     """After >1.2s out of view, a lone person with the already-confirmed hue walking 2m
     down the corridor must reacquire within confirm_hits, instead of staying lost forever.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.),
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.),
                         half_fov_rad=0.80, confirm_hits=3, max_coast_s=1.2)
     tracker = track.Tracker()
     depth_near = {"map": np.full((60, 80), 1.0), "source_ms": 1000}
@@ -434,7 +434,7 @@ def test_centered_unique_hue_match_reacquires_past_stale_point_with_neutral_dist
     """When search_bearing has centered on a unique hue-matched person alongside a neutral
     distractor after a long occlusion, reacquisition must not be blocked by a stale point.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.))
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.))
     tr = track.Tracker()
     tr._confirmed_hues["green"] = 5
     tr.last_measured_point = np.array([2.8, -5.6])
@@ -465,7 +465,7 @@ def test_soft_reacquisition_prefers_close_pants_only_foreground_person_over_seat
     shirt is clipped above the frame is confirmed instead of staying lost or
     locking onto a farther seated bystander.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(640, 380., 320.), reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_intrinsics=(640, 380., 320.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr._confirmed_hues["green"] = 6
     tr.last_measured_point = np.array([1.72, 0.55])
@@ -502,7 +502,7 @@ def test_soft_reacquisition_recovers_after_lighting_hue_shift_and_stale_point():
     """Default mode (strict_person_identity=False): recovers cleanly when lighting shifts
     a jacket hue or when last_measured_point is stale.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr._confirmed_hues["yellow"] = 5
     tr.last_measured_point = np.array([2.8, -5.6])
@@ -532,7 +532,7 @@ def test_soft_reacquisition_prefers_moving_human_over_static_humanoid_robot():
     """With equal distance and confidence, a walking human gets the motion bonus over
     a stationary humanoid robot labeled 'person'.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr._confirmed_hues["blue"] = 5
     tr.last_measured_point = np.array([4.0, -3.0])
@@ -575,7 +575,7 @@ def test_soft_reacquisition_waits_for_detour_and_turn_back_before_taking_over_by
     finishes, soft reacquisition may proceed after reacquire_grace_s.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25, vx_max=0.30,
         reactive_intrinsics=(80, 62., 40.),
         reacquire_grace_s=1.5,
@@ -642,7 +642,7 @@ def test_initial_person_selection_prefers_centered_target_over_edge_bystander():
     """When starting a track with multiple visible people, prefer the centered person
     directly ahead over a slightly higher-confidence bystander at the image edge.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.80)
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.80)
     tr = track.Tracker()
     dm = np.full((60, 80), 2.5)
     dets = {
@@ -666,7 +666,7 @@ def test_post_detour_turn_back_turns_toward_right_edge_hue_matched_person():
     right toward the person instead of turning left and losing them.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
         reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.80,
     )
@@ -701,7 +701,7 @@ def test_lost_target_continues_sweeping_past_single_half_fov_when_turn_clear():
     instead of stalling in '等待目标' until idle_timeout_s.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
         reactive_intrinsics=(80, 62., 40.), half_fov_rad=0.576,
     )
@@ -724,7 +724,7 @@ def test_soft_reacquire_stays_enabled_during_post_detour_search_centering():
     avoid.target_heading away from zero.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
         reactive_intrinsics=(80, 62., 40.),
         reacquire_grace_s=1.0,
@@ -753,7 +753,7 @@ def test_default_reacquisition_ignores_clothing_hue_shift():
     require matching the previous clothing hue, so a returning person at the
     expected position is reacquired immediately even if lighting shifted hue.
     """
-    config = policy.Config(reactive_experiment=True)
+    config = policy.Config()
     state = policy.State(target="person")
     objects = ([[person("green", -.23)]] * config.confirm_hits + [[]] * 20
                + [[person("yellow", -.23)]] * config.confirm_hits)
@@ -769,7 +769,7 @@ def test_lost_for_s_advances_on_reused_vop_stamps():
     (even when VOP timestamps repeat) so reacquire_grace_s=1.5s takes ~1.5s,
     not ~4.5s.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr.last_measured_point = np.array([2.5, 0.0])
     dm = np.full((60, 80), 2.5)
@@ -790,7 +790,7 @@ def test_wide_search_pauses_rotation_for_tentative_person_confirmation():
     confirming, search must pause spinning instead of sweeping them out of FOV.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+        reactive_intrinsics=(80, 40., 39.5),
         half_fov_rad=0.79, search_rate=0.6, reacquire_grace_s=0.0,
     )
     state = policy.State(target="person", last_seen_side=1., searching_for_s=1.0)
@@ -816,7 +816,7 @@ def test_soft_fallback_preserves_two_hit_tentative_track_with_multiple_people():
     track at hits=2 must confirm on hit 3 via _associate() instead of being
     replaced and wiped when the other person scores slightly higher.
     """
-    cfg = policy.Config(reactive_experiment=True, reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
+    cfg = policy.Config(reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5)
     tr = track.Tracker()
     tr.last_measured_point = np.array([4.0, -3.0])
     tr._lost_for_s = 2.0
@@ -852,7 +852,7 @@ def test_reacquire_search_pauses_on_two_hit_tentative_during_return_probe():
     track reaches hits=2, search pauses spinning so hit 3 can confirm.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_intrinsics=(80, 40., 39.5),
+        reactive_intrinsics=(80, 40., 39.5),
         half_fov_rad=0.79, search_rate=0.6, reacquire_grace_s=0.0,
     )
     state = policy.State(target="person", last_seen_side=-1., searching_for_s=1.0)
@@ -881,7 +881,7 @@ def test_prolonged_detour_loss_allows_soft_reacquire_of_lone_centered_person():
     staying lost indefinitely while target_heading > return_tolerance.
     """
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.60, obstacle_stop_m=0.60, floor_wz=0.25,
         reactive_intrinsics=(80, 62., 40.), reacquire_grace_s=1.5,
     )

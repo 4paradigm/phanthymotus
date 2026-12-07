@@ -122,7 +122,6 @@ class Config:
     stop_tolerance_m: float = 0.05
     slow_distance_m: float = 1.0
     obstacle_stop_m: float = 0.6
-    reactive_experiment: bool = True
     reactive_hold_s: float = .8
     reactive_rear_m: float | None = None
     reactive_intrinsics: tuple | None = None
@@ -132,41 +131,17 @@ class Config:
     # gates and confirm the highest-scoring person candidate via normal
     # confirm_hits continuity.
     reacquire_grace_s: float = 1.5
-    # Lateral offset that still allows full speed. **Not a gate** — past it the
-    # speed is scaled down, reaching zero at align_full_stop. See
-    # `_alignment_scale`.
-    align_tol: float = 0.15
-    # Turn only, no travel, past this: the target is near the edge of frame,
-    # and driving straight at it is driving somewhere else.
-    align_full_stop: float = 0.45
-    # Alignment tolerance for *arriving*, far looser than the one above — and
-    # it has to be.
+    # Alignment tolerance for *arriving*.
     #
     # `bearing` is a normalised lateral offset, not an angle: the same sideways
     # step barely moves the frame at 5 m and swings it several tolerances wide
-    # at 0.7 m. Requiring `align_tol` to arrive therefore asks a person standing
-    # in front of the robot to hold still. On r1_sz the distance had long since
-    # reached 0.73 m while the card kept reporting "turning in place first" and
-    # never arrived — and `idle_timeout_s` could not catch it either, because
-    # turning counts as motion and an oscillating aligner never stalls.
+    # at 0.7 m.
     arrive_align_tol: float = 0.30
     # How long to keep trying to align, once inside the stop distance, before
     # accepting arrival anyway. Spinning for ever in front of the target is a
     # far worse outcome than facing it a little off: the position is what
     # arriving means, the heading is a courtesy.
     arrive_patience_s: float = 3.0
-    # How long the corridor may stay blocked before the task gives up **naming
-    # the obstacle**. Without it a blocked robot sidesteps and turns for ever:
-    # it is commanding motion, so the idle timeout never fires, and the caller
-    # is told nothing. Generous, because stepping out from in front of something
-    # legitimately takes a few seconds.
-    blocked_timeout_s: float = 12.0
-    # Speed retained when the target is at `align_full_stop` or further off.
-    # 0.0 restores the original behaviour — stop dead and turn in place — and is
-    # the right setting for a base that cannot translate sideways. Anything
-    # above 0 keeps the robot moving through the correction, which is what makes
-    # the path an arc instead of a sequence of stops.
-    align_min_scale: float = 0.45
     k_yaw: float = 0.6
     k_fwd: float = 0.6
     adaptive_k_fwd: bool = False
@@ -404,47 +379,10 @@ class Config:
 
 
 @dataclass
-class Gate:
-    """Whether one axis is commanding motion right now.
-
-    A switch rather than a gain, because a robot with a deadband has no slow
-    regime to be proportional in. The error decides *whether* to move; `_lift`
-    decides how fast, and the answer is "at least the floor".
-
-    Hysteresis plus a minimum dwell, and both are load-bearing. Without the gap
-    between `engage` and `release`, an error sitting on the threshold turns the
-    axis on and off every tick; without the dwell, a single bad detection frame
-    ends a turn 100 ms after it started. Either one produces the same symptom —
-    a robot that judders instead of moving.
-    """
-
-    on: bool = False
-    held_s: float = 0.0
-
-    def update(self, error: float, *, engage: float, release: float,
-               dt: float, min_dwell_s: float) -> bool:
-        self.held_s += dt
-        if self.on:
-            if error <= release and self.held_s >= min_dwell_s:
-                self.on = False
-                self.held_s = 0.0
-        elif error >= engage:
-            self.on = True
-            self.held_s = 0.0
-        return self.on
-
-
-@dataclass
 class State:
     """What the policy remembers between ticks. Owned by the card, passed in."""
 
     target: str = ""
-    yaw_gate: Gate = field(default_factory=Gate)
-    fwd_gate: Gate = field(default_factory=Gate)
-    # The lateral axis needs one for the same reason the other two do — see
-    # `_approach`. It did not have one, and that is why every run began with a
-    # sidestep nobody asked for.
-    vy_gate: Gate = field(default_factory=Gate)
     # What the corridor read on the last tick. Kept so the debug overlay can
     # draw the number the decision was made from, rather than measuring the
     # depth map a second time and risking a picture that disagrees with the
@@ -467,7 +405,6 @@ class State:
     searched_rad: float = 0.0
     commanded_vx: float = 0.0
     adaptive_fwd_scale: float = 1.0
-    avoidance_yaw_override: bool = False
     moving_for_s: float = 0.0
     close_for_s: float = 0.0
     idle_for_s: float = 0.0
@@ -475,7 +412,6 @@ class State:
     front_hold_escape_side: int = 0
     arrived: bool = False
     pending_stop: Decision | None = None
-    blocked_for_s: float = 0.0
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -1053,13 +989,19 @@ def _try_front_hold_escape(config, state, points, rear, stop_line, front_clear, 
             or front_clear is None or front_clear < reactive.pivot_safety_floor(stop_line) - 1e-4):
         return None
     yaw_limit = min(config.search_rate, config.wz_max)
-    if (yaw_limit < config.floor_wz or points is None or not len(points)
-            or not reactive.turning_clear(points, state.reactive.near_front, front=0., rear=rear,
+    near = state.reactive.near_points
+    if near is not None and len(near):
+        escape_points = (np.vstack((points, near[:, :2]))
+                         if points is not None and len(points) else near[:, :2])
+    else:
+        escape_points = points
+    if (yaw_limit < config.floor_wz or escape_points is None or not len(escape_points)
+            or not reactive.turning_clear(escape_points, state.reactive.near_front, front=0., rear=rear,
                                           half_width=config.half_width_m,
                                           padding=.10 * config.half_width_m + .08)):
         return None
     if state.front_hold_escape_side == 0:
-        state.front_hold_escape_side = _open_escape_side(points, rear, state.last_seen_side)
+        state.front_hold_escape_side = _open_escape_side(escape_points, rear, state.last_seen_side)
     rate = min(yaw_limit, max(config.floor_wz, .45))
     return state.front_hold_escape_side * rate
 
@@ -1279,6 +1221,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 measured_range = person_torso_distance({"bbox_norm": box}, depth)
                 point = state.tracker.last_measured_point
                 if (person is target_obj and measured_range is not None and point is not None
+                        and avoid.target_heading is None
+                        and state.unpaired_target_stop_ms is None
                         and config.reactive_intrinsics is not None
                         and math.hypot(*point) <= config.stop_distance_m
                         and abs(_bearing(target_obj)) <= config.arrive_align_tol):
@@ -1449,7 +1393,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     distance = track.range_m if available else state.reactive.target_room + inner
     angle = -track.bearing_rad if available else 0.
     bearing = _clamp(-angle / max(1e-6, config.half_fov_rad), 1.)
-    in_arrival_band = live and not detouring and inner <= distance <= config.arrival_distance_m
+    in_arrival_band = live and not detouring and distance <= config.arrival_distance_m
     if in_arrival_band:
         state.close_for_s += dt
     else:
@@ -1457,7 +1401,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if (in_arrival_band
             and (abs(bearing) <= config.arrive_align_tol
                  or state.close_for_s >= config.arrive_patience_s)
-            and (state.unpaired_target_stop_ms is None or inner <= paired_range <= config.arrival_distance_m)):
+            and (state.unpaired_target_stop_ms is None or paired_range <= config.arrival_distance_m)):
         state.arrived = True
         return Decision(stop, ARRIVED, "目标距离和朝向已达标", distance_m=distance, bearing=bearing)
 
@@ -1539,20 +1483,25 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                    or (state.last_clearance is not None and state.last_clearance < pivot_floor - 1e-4)):
         wz = 0.
     vy = 0.
-    if (config.vy_max > 0. and avoid.front_blocked and not vx and not wz
+    if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
             and not goal_only_front_block
             and (not live or (distance is not None and distance > config.arrival_distance_m))
             and abs(avoid.last_heading) >= .20
             and state.last_clearance is not None and state.last_clearance >= pivot_floor - 1e-4):
         side_dir = 1. if avoid.last_heading > 0. else -1.
         keepout = _keepout_m(config)
-        if len(raw_obstacles):
-            rf, rr = raw_obstacles.T
-            beside_band = (rf >= -rear) & (rf <= forward_stop) & (-side_dir * rr >= keepout)
-            side_clear = float(np.min(-side_dir * rr[beside_band], initial=math.inf))
+        if len(avoid.near_points):
+            side_obs = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                        if len(raw_obstacles) else avoid.near_points[:, :2])
+        else:
+            side_obs = raw_obstacles
+        if len(side_obs):
+            rf, rr = side_obs.T
+            beside_band = (rf >= -rear - .10) & (rf <= forward_stop + .15) & (-side_dir * rr > 0.)
+            side_clear = float(np.min(-side_dir * rr[beside_band], initial=math.inf)) - keepout
         else:
             side_clear = math.inf
-        if side_clear >= keepout + .15:
+        if side_clear >= .08:
             vy = side_dir * min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
     if (avoid.front_blocked and not vx and not vy and not wz
             and not goal_only_front_block

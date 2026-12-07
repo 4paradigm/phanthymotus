@@ -82,7 +82,7 @@ TWIST_AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 _TUNING_FIELDS = ("stop_distance_m",)
 _BOOL_TUNING_FIELDS = frozenset(("use_lateral",))
 _RUNTIME_CONFIG_FIELDS = frozenset((*_TUNING_FIELDS, "obstacle_stop_m",
-                                    "slow_distance_m", "align_full_stop",
+                                    "slow_distance_m",
                                     "vx_max", "vy_max", "wz_max",
                                     "search_rate", "use_lateral"))
 # Older saved canvases still send these keys on start. Nominal gains and gain
@@ -90,7 +90,7 @@ _RUNTIME_CONFIG_FIELDS = frozenset((*_TUNING_FIELDS, "obstacle_stop_m",
 # arrival tolerance belongs to one navigate_to action.
 _IGNORED_LEGACY_FIELDS = frozenset(("k_yaw", "k_fwd", "adaptive_k_yaw",
                                     "adaptive_k_fwd", "response_yaw_gain",
-                                    "stop_tolerance_m"))
+                                    "stop_tolerance_m", "align_full_stop"))
 
 
 def _sensor_qos(depth=2):
@@ -204,6 +204,7 @@ class NaviPlugin:
         self._depth_frame_id = None
         self._depth_vendor = {}
         self._depth_mounts = {}
+        self._static_depth_mount = None
         self._depth_mount_validated: bool | None = None
         self._depth_frames = {}
         self._paired_depth = None
@@ -499,7 +500,6 @@ class NaviPlugin:
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
-            self._running = True
 
         with self._obs_lock:
             self._image_jpeg = None
@@ -557,6 +557,9 @@ class NaviPlugin:
         if interface is None:
             interface = args.get("odom_interface")
         self._adopt_odom_interface(interface, bound_topic=binding.get("odom"))
+        with self._lock:
+            self._running = True
+        self._activate_node()
         log.info("navi started: topic=%s %.1f Hz ttl=%d ms inputs=%s",
                  self._topic, rate, self._ttl_ms, binding)
         return {"state": "running", "topic": self._topic, "rate_hz": rate,
@@ -666,9 +669,17 @@ class NaviPlugin:
             self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
             self._depth_frame_id = None
             self._depth_mounts.clear()
+            self._static_depth_mount = None
             self._depth_mount_validated = None
             self._depth_frames.clear()
             self._paired_depth = None
+            declared_mount = vendor.get("body_mount")
+            if isinstance(declared_mount, dict) and declared_mount.get("mode") == "static" and "matrix" in declared_mount:
+                static_sample = dict(declared_mount)
+                static_sample.setdefault("status", "available")
+                parsed = camera_mod.capture_mount(vendor, static_sample)
+                if parsed is not None:
+                    _, self._static_depth_mount, self._depth_mount_validated = parsed
 
         objects_decl = for_topic(declarations, binding.get("objects"))
         self._objects_frame = (objects_decl.get("width") or 0,
@@ -1094,7 +1105,7 @@ class NaviPlugin:
                 "目标可能先触发避障停车而无法到达。请结合实际底盘外廓核对距离设置；"
                 "自适应P不会降低避障停车距离")
         if not self._binding.get("depth_map"):
-            out.append("仅接深度摘要，使用主线跟随。距离按目标所在的三分之一画面估计，"
+            out.append("仅接深度摘要，退化为三分区避障。距离按目标所在的三分之一画面估计，"
                        "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
         if not self._binding.get("odom"):
             out.append("没接 state/odom —— 无卡死保护，撞上东西不会自己停；"
@@ -1118,7 +1129,12 @@ class NaviPlugin:
         out.extend(self._odom_notes)
         out.extend(self._camera_notes)
         if self._depth_mount_validated is False:
-            out.append("相机动态外参未经过精度标定验证（accuracy_validated=false），高度过滤结果仅供参考")
+            mount_mode = (self._depth_vendor.get("body_mount") or {}).get("mode")
+            mount_kind = "静态外参" if mount_mode == "static" else "动态外参"
+            out.append(f"相机{mount_kind}未经过精度标定验证（accuracy_validated=false），高度过滤结果仅供参考")
+        if self._depth_vendor.get("reprojection_verified") is False or self._depth_vendor.get("calibration_warning"):
+            warning = self._depth_vendor.get("calibration_warning")
+            out.append(str(warning) if warning else "深度相机重投影标定未验证（reprojection_verified=false），测距与避障精度可能受限")
         if not all(self._objects_frame):
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
@@ -1471,18 +1487,25 @@ class NaviPlugin:
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:
                     stamp_ns, mount, validated = measurement
-                    if payload["status"] == "unavailable" and (
-                            stamp_ns in self._depth_mounts
-                            or self._depth_source_ns is not None and stamp_ns < self._depth_source_ns
-                            and stamp_ns not in self._depth_frames):
-                        return
-                    self._depth_mount_validated = validated
-                    self._depth_mounts[stamp_ns] = mount
-                    paired_received = self._pair_depth(stamp_ns)
-                    if len(self._depth_mounts) > 32:
-                        # Retain transforms for the eight buffered depth frames.
-                        oldest = next(stamp for stamp in self._depth_mounts if stamp not in self._depth_frames)
-                        self._depth_mounts.pop(oldest)
+                    is_static = (self._depth_vendor.get("body_mount") or {}).get("mode") == "static"
+                    if is_static:
+                        self._depth_mount_validated = validated
+                        self._static_depth_mount = mount
+                        if self._depth_source_ns is not None:
+                            paired_received = self._pair_depth(self._depth_source_ns)
+                    else:
+                        if payload.get("status") == "unavailable" and (
+                                stamp_ns in self._depth_mounts
+                                or self._depth_source_ns is not None and stamp_ns < self._depth_source_ns
+                                and stamp_ns not in self._depth_frames):
+                            return
+                        self._depth_mount_validated = validated
+                        self._depth_mounts[stamp_ns] = mount
+                        paired_received = self._pair_depth(stamp_ns)
+                        if len(self._depth_mounts) > 32:
+                            # Retain transforms for the eight buffered depth frames.
+                            oldest = next(stamp for stamp in self._depth_mounts if stamp not in self._depth_frames)
+                            self._depth_mounts.pop(oldest)
             elif role == "odom":
                 # All three axes the policy uses, not just `vx`. The stuck
                 # detector only ever wanted forward speed, but the tracker
@@ -1533,7 +1556,9 @@ class NaviPlugin:
 
     def _pair_depth(self, source_ns):
         frame = self._depth_frames.get(source_ns)
-        mount = self._depth_mounts.get(source_ns)
+        mount = (self._static_depth_mount
+                 if self._static_depth_mount is not None
+                 else self._depth_mounts.get(source_ns))
         if frame is not None and mount is not None and (
                 self._paired_depth is None or self._paired_depth[0] < source_ns):
             self._paired_depth = source_ns, *frame, mount
@@ -1632,8 +1657,16 @@ class NaviPlugin:
                 target=self._view_worker, args=(self._view_queue, self._view_stop, self._view_publisher),
                 daemon=True, name="navi_view")
             self._view_thread.start()
-        self._timer = node.create_timer(1.0 / max(self._rate_hz, 0.1), self._tick)
-        self._executor.add_node(node)
+
+    def _activate_node(self):
+        """Start the ROS timer and add the node to the executor after full setup."""
+        if (self._node is None or self._executor is None
+                or not hasattr(self._node, "create_timer")
+                or not hasattr(self._executor, "add_node")):
+            return
+        if self._timer is None:
+            self._timer = self._node.create_timer(1.0 / max(self._rate_hz, 0.1), self._tick)
+        self._executor.add_node(self._node)
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
@@ -1683,7 +1716,11 @@ class NaviPlugin:
                         depth["age_ms"] = now - self._depth_ms
                         depth["source_ms"] = self._depth_source_ms
                         depth["body_mount_required"] = self._depth_mount_required
-                        depth["body_from_optical"] = self._depth_mounts.get(self._depth_source_ns)
+                        depth["body_from_optical"] = (
+                            self._static_depth_mount
+                            if self._static_depth_mount is not None
+                            else self._depth_mounts.get(self._depth_source_ns)
+                        )
                         depth["planar_delta"] = delta
                         if depth["body_from_optical"] is None and self._paired_depth is not None:
                             paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
@@ -1843,15 +1880,6 @@ class NaviPlugin:
                 "joint_names": list(TWIST_AXES),
             }
         return message
-
-    def _deadband_for(self, values) -> list:
-        """The floors that apply to *this* command.
-
-        `min_magnitude_moving` is optional, so a chassis that does not declare
-        one keeps the standing floors everywhere — the old behaviour, which errs
-        towards commanding too much rather than too little.
-        """
-        return policy_mod.deadband_for((self._descriptor or {}).get("limits") or {}, values[0] or values[1])
 
     def _tick(self):
         with self._lock:

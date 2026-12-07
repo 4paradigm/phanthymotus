@@ -68,7 +68,10 @@ def axis_of(sample: dict, name: str):
     value = values[index]
     if value is None or isinstance(value, bool):
         return None
-    return float(value) if isinstance(value, (int, float)) else None
+    if isinstance(value, (int, float)):
+        result = float(value)
+        return result if math.isfinite(result) else None
+    return None
 
 
 def interface_provides(info: dict, name: str) -> bool:

@@ -176,7 +176,7 @@ def test_runtime_bounds_remain_configurable_and_driver_clamped():
         assert result["effective_config"] == {
             "vx_max": 0.2, "vy_max": 0.3, "wz_max": 1.0,
             "search_rate": 0.4, "slow_distance_m": 2.0,
-            "align_full_stop": 0.7, "use_lateral": False}
+            "use_lateral": False}
         assert card._config.vx_max == 0.2
         assert card._config.wz_max == 1.0
         assert card._config.use_lateral is False

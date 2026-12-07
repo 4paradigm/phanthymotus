@@ -39,12 +39,6 @@ def _descriptor(mode="twist", dof=6, **over):
     return out
 
 
-@pytest.fixture(autouse=True)
-def _legacy_controller_contract(monkeypatch):
-    # These expectations describe the original controller and its opt-out path.
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "0")
-
-
 def _card(**cfg):
     return NaviPlugin(cfg, executor=None)
 
@@ -274,7 +268,6 @@ def _bind(topics, graph=None):
 ])
 def test_controller_follows_wiring_and_stops_forward_at_060(
         monkeypatch, depth_topics, expected_mode, slow_distance):
-    monkeypatch.delenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", raising=False)
     now = [1000.]
     monkeypatch.setattr(navi_plugin.time, "time", lambda: now[0])
     card = _card()
@@ -321,7 +314,6 @@ def test_controller_follows_wiring_and_stops_forward_at_060(
 
 
 def test_rewiring_drops_old_depth_and_preserves_explicit_settings(monkeypatch):
-    monkeypatch.delenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", raising=False)
     card = _card(slow_distance_m=1.8)
     card._open_publisher = lambda: setattr(card, "_node", _FakeNode())
     old_callback = old_message = None
@@ -474,7 +466,6 @@ def test_subscriptions_use_best_effort_qos():
 
 
 def test_capture_mount_subscription_retains_distinct_frame_stamps(monkeypatch):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     card = _card()
     node = _FakeNode()
     mount = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
@@ -1552,7 +1543,6 @@ def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monke
 def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch):
     from plugins.navi import plugin
 
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     descriptor = {
         "control_interface": "motus.control/1",
         "mode": "twist",
@@ -1579,11 +1569,10 @@ def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch)
         "input_topics": ["/cam/objects", "/cam/depth"],
     })
     assert result["state"] == "running"
-    assert card._config.reactive_experiment is True
     assert card._config.reactive_rear_m == pytest.approx(0.84)
     assert card._config.reactive_hold_s == pytest.approx((card._ttl_ms + 1200 + 50.0) / 1000.0)
 
-    # Summary-only depth disables reactive mode and leaves reactive bounds at defaults.
+    # Summary-only depth still adopts descriptor reactive bounds.
     card_summary = plugin.NaviPlugin({}, executor=None)
     monkeypatch.setattr(card_summary, "_open_publisher", lambda: None)
     monkeypatch.setattr(card_summary, "_adopt_camera", lambda *a, **k: "")
@@ -1596,6 +1585,5 @@ def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch)
         "input_topics": ["/cam/objects", "/cam/summary"],
     })
     assert res_summary["state"] == "running"
-    assert card_summary._config.reactive_experiment is True
     assert card_summary._config.reactive_rear_m == pytest.approx(0.84)
     assert card_summary._config.reactive_hold_s == pytest.approx((card_summary._ttl_ms + 1200 + 50.0) / 1000.0)

@@ -17,7 +17,7 @@ MOUNT = np.array([[0., 0., 1., .23], [-1., 0., 0., 0.],
 
 @pytest.fixture
 def drive(monkeypatch):
-    config = policy.Config(reactive_experiment=True, obstacle_stop_m=.60, vx_max=.30,
+    config = policy.Config(obstacle_stop_m=.60, vx_max=.30,
                            half_width_m=.20, reactive_rear_m=.46, reactive_intrinsics=(640, 320., 319.5),
                            reactive_vertical_intrinsics=(480, 320., 239.5))
     state = policy.State(target="person")
@@ -89,7 +89,7 @@ def test_reactive_velocity_respects_both_feedback_and_producer_budgets(monkeypat
     (.82, 1.50, True), (1.50, .82, False), (.82, .82, True),
 ])
 def test_unpaired_target_range_can_only_veto_motion(paired_range, latest_range, arrived):
-    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+    config = policy.Config(half_width_m=.20, reactive_rear_m=.46,
                            reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
     state = policy.State(target="person")
     target = dict(name="person", confidence=.99, position=[0, 0], bbox_norm=[.45, .45, .55, .55])
@@ -123,7 +123,6 @@ def register_dynamic_camera(card):
 
 
 def test_delayed_mount_reopens_wire_only_from_recent_registered_depth(monkeypatch):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     clock = [1000000]
     monkeypatch.setattr(plugin.time, "time", lambda: clock[0] / 1000.)
     card = plugin.NaviPlugin(dict(obstacle_stop_m=.60, half_width_m=.20, reactive_rear_m=.46), None)
@@ -161,7 +160,7 @@ def test_delayed_mount_reopens_wire_only_from_recent_registered_depth(monkeypatc
 
 
 def test_registered_target_inside_standoff_still_allows_safe_alignment():
-    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+    config = policy.Config(half_width_m=.20, reactive_rear_m=.46,
                            reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
     state = policy.State(target="person")
     target = dict(name="person", confidence=.99, position=[.6, 0], bbox_norm=[.76, .45, .84, .55])
@@ -178,7 +177,7 @@ def test_registered_target_inside_standoff_still_allows_safe_alignment():
 
 @pytest.fixture
 def offset_target():
-    config = policy.Config(reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+    config = policy.Config(half_width_m=.20, reactive_rear_m=.46,
                            reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5))
     state = policy.State(target="person")
     target = dict(name="person", confidence=.99, position=[.6, 0], bbox_norm=[.76, .45, .84, .55])
@@ -296,7 +295,7 @@ def test_person_mask_checks_camera_and_time_without_host_capture_clock(monkeypat
 
 
 def test_explicitly_unregistered_depth_stops_before_tracking_and_can_resume():
-    config = policy.Config(reactive_experiment=True, reactive_unregistered_depth=True)
+    config = policy.Config(reactive_unregistered_depth=True)
     state = policy.State(target="person", commanded=(.2, 0., -.1))
     obj = dict(name="person", position=[0., 0.], bbox_norm=[.4, .25, .6, .65], confidence=.99)
     depth = {"map": np.full((60, 80), 3.)}
@@ -352,7 +351,6 @@ def test_calibrated_moving_camera_without_capture_mount_cannot_drive(monkeypatch
 ])
 def test_fresh_pair_resumes_waiting_timer_before_next_period(monkeypatch, mount_first, delay_ms,
                                                            blocked, ready, previous):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     clock = [1000.]
     monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
     pub = []
@@ -430,7 +428,6 @@ def test_fresh_pair_resumes_waiting_timer_before_next_period(monkeypatch, mount_
     ({}, {"parent_frame": "other"}, False),
 ])
 def test_previous_mount_respects_camera_identity_and_depth_registration(monkeypatch, envelope, measurement, saved):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     monkeypatch.setattr(plugin.time, "time", lambda: 1.)
     card = plugin.NaviPlugin({}, None)
     declaration = register_dynamic_camera(card)
@@ -447,7 +444,6 @@ def test_previous_mount_respects_camera_identity_and_depth_registration(monkeypa
 
 
 def test_historical_mount_keeps_its_own_accuracy_and_cannot_displace_recent_frames(monkeypatch):
-    monkeypatch.setenv("MOTUS_NAVI_REACTIVE_EXPERIMENT", "1")
     monkeypatch.setattr(plugin.time, "time", lambda: 1.)
     card = plugin.NaviPlugin({}, None)
     declaration = register_dynamic_camera(card)
@@ -483,7 +479,7 @@ def test_off_axis_close_person_aligns_before_declaring_arrival():
     """A confirmed person within stop_distance_m but off-axis must align first rather
     than returning ARRIVED prematurely on the fast path."""
     config = policy.Config(
-        reactive_experiment=True, half_width_m=.20, reactive_rear_m=.46,
+        half_width_m=.20, reactive_rear_m=.46,
         stop_distance_m=1.0, arrive_align_tol=.15,
         reactive_intrinsics=(80, 40., 39.5), reactive_vertical_intrinsics=(60, 40., 29.5),
     )

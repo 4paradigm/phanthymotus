@@ -181,7 +181,7 @@ def test_lens_glare_speckle_below_17cm_filtered_by_depth_samples():
 
 def test_person_goal_mask_allows_approach_without_self_blocking():
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.80, obstacle_stop_m=0.60, reactive_intrinsics=(80, 62., 40.),
     )
     state = policy.State(target="person")
@@ -204,7 +204,7 @@ def test_person_goal_mask_allows_approach_without_self_blocking():
 def test_reactive_accepts_mainline_depth_bands_without_depth_map():
     """Reactive controller handles summary-only (bands) inputs without camera_info or depth map."""
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.80, obstacle_stop_m=0.60, reactive_intrinsics=None,
     )
     state = policy.State(target="person")
@@ -226,7 +226,7 @@ def test_reactive_accepts_mainline_depth_bands_without_depth_map():
 
 def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
     cfg = policy.Config(
-        reactive_experiment=True, reactive_rear_m=0.46, half_width_m=0.20,
+        reactive_rear_m=0.46, half_width_m=0.20,
         stop_distance_m=0.80, obstacle_stop_m=0.60, vy_max=0.25, floor_vy=0.05,
         reactive_intrinsics=(80, 62., 40.),
     )
@@ -239,16 +239,37 @@ def test_reactive_supports_holonomic_vy_sidestep_when_chassis_declares_vy():
         policy.step(detections={"timestamp": t, "objects": person},
                     depth={"map": clear, "source_ms": int(t * 1000)},
                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
-    # Obstacle at 0.55 m on center+right, plus a rear-right post blocking in-place pivot,
-    # while the left side is wide open -> holonomic chassis sidesteps left (vy > 0).
+    # Obstacle at 0.55 m on center+right (r >= 0), plus a rear-right post blocking
+    # in-place pivot, while the left side is genuinely open -> holonomic chassis
+    # sidesteps left (vy > 0).
     wall = np.full((60, 80), 0.55, dtype=np.float32)
-    wall[:, :25] = 2.5
+    wall[:, :41] = 2.5
     state.reactive.near_points = np.array([[-0.20, 0.25, float("nan"), 0.0]])
     d = policy.step(detections={"timestamp": 2.0, "objects": person},
                     depth={"map": wall, "source_ms": 2000},
                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
     assert d is not None and d.values is not None
     assert d.values[0] == 0.0 and d.values[1] > 0.0
+
+    # If a blind-zone obstacle sits inside keepout on the left, or use_lateral=False,
+    # holonomic sidestep must be refused (vy == 0.0).
+    state.reactive.near_points = np.array([[-0.20, 0.25, float("nan"), 0.0],
+                                           [0.10, -0.18, float("nan"), 0.0]])
+    d_blocked = policy.step(detections={"timestamp": 2.1, "objects": person},
+                            depth={"map": wall, "source_ms": 2100},
+                            odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    assert d_blocked.values[0] == 0.0 and d_blocked.values[1] == 0.0
+
+    cfg_no_lat = policy.Config(
+        reactive_rear_m=0.46, half_width_m=0.20, stop_distance_m=0.80,
+        obstacle_stop_m=0.60, vy_max=0.25, floor_vy=0.05, use_lateral=False,
+        reactive_intrinsics=(80, 62., 40.),
+    )
+    state.reactive.near_points = np.array([[-0.20, 0.25, float("nan"), 0.0]])
+    d_no_lat = policy.step(detections={"timestamp": 2.2, "objects": person},
+                           depth={"map": wall, "source_ms": 2200},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg_no_lat, state=state, dt=0.1)
+    assert d_no_lat.values is None or (d_no_lat.values[0] == 0.0 and d_no_lat.values[1] == 0.0)
 
 
 def test_blind_drive_bypass_is_capped_when_target_is_lost():
@@ -443,5 +464,136 @@ def test_plugin_depth_age_uses_receipt_age_not_source_lag(monkeypatch):
     card._set_depth_map(dm, source_ms=now_ms - 600, source_ns=(now_ms - 600) * 10**6, received_ms=now_ms - 50)
     _, depth, _ = card.observation()
     assert depth is not None and depth["age_ms"] == 50
+
+
+def test_front_hold_escape_respects_blind_zone_near_points():
+    """_try_front_hold_escape must merge blind-zone near_points before checking
+    turning_clear so it never pivots into a remembered rear/side obstacle."""
+    cfg = policy.Config(reactive_rear_m=0.46, half_width_m=0.20, obstacle_stop_m=0.60,
+                        front_hold_escape_s=2.5, floor_wz=0.25)
+    state = policy.State(target="person")
+    live_pts = np.array([[0.50, 0.0], [2.5, -0.8]], dtype=float)
+    assert policy._try_front_hold_escape(cfg, state, live_pts, 0.46, 0.60, 0.50, 3.0) is not None
+
+    # A remembered blind-zone post at (-0.15, 0.25) is inside the static turn circle.
+    state.front_hold_escape_side = 0
+    state.reactive.near_points = np.array([[-0.15, 0.25, float("nan"), 0.2]], dtype=float)
+    assert policy._try_front_hold_escape(cfg, state, live_pts, 0.46, 0.60, 0.50, 3.0) is None
+
+
+def test_arrival_fast_path_respects_detour_and_main_path_allows_overshoot():
+    """Fast-path arrival must not bypass an active detour or unpaired target stop,
+    and main-path arrival must accept slight overshoot (distance < inner)."""
+    cfg = policy.Config(reactive_rear_m=0.46, half_width_m=0.20, stop_distance_m=0.80,
+                        stop_tolerance_m=0.05, obstacle_stop_m=0.40,
+                        reactive_intrinsics=(80, 62., 40.))
+    person = [{"name": "person", "confidence": 0.95, "position": [0.0, 0.0],
+               "bbox_norm": [0.40, 0.10, 0.60, 0.85]}]
+    # Distance 0.65 m < inner (0.75 m) -> slight overshoot should still arrive when not detouring.
+    dm = np.full((60, 80), 2.5, dtype=np.float32)
+    dm[6:52, 32:48] = 0.65
+    state = policy.State(target="person")
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        d = policy.step(detections={"timestamp": t, "objects": person},
+                        depth={"map": dm, "source_ms": int(t * 1000)},
+                        odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    assert d.status == policy.ARRIVED
+
+    # While detouring (avoid.target_heading is set), fast path must NOT declare ARRIVED.
+    state_detour = policy.State(target="person")
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        policy.step(detections={"timestamp": t, "objects": person},
+                    depth={"map": np.full((60, 80), 2.5, dtype=np.float32), "source_ms": int(t * 1000)},
+                    odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state_detour, dt=0.1)
+    state_detour.reactive.target_heading = 0.4
+    d_detour = policy.step(detections={"timestamp": 2.0, "objects": person},
+                           depth={"map": dm, "source_ms": 2000},
+                           odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state_detour, dt=0.1)
+    assert d_detour.status != policy.ARRIVED
+
+
+def test_static_body_mount_is_accepted_cached_and_reported_as_static(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from plugins.navi import camera as camera_mod, plugin
+
+    now_s = 1796400000.0
+    now_ms = int(now_s * 1000)
+    monkeypatch.setattr(plugin.time, "time", lambda: now_s)
+    static_mat = [
+        [0.0, 0.0, 1.0, 0.10],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.50],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    mount_decl = {
+        "schema": "motus.camera_mount/1",
+        "topic": "/rig/camera/body_mount",
+        "parent_frame": "base_link",
+        "child_frame": "optical",
+        "mode": "static",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "epoch": "e1",
+        "version": "configured_mount_v1",
+        "accuracy_validated": False,
+    }
+    vendor = {
+        "frame_id": "optical",
+        "clock_id": "host_realtime",
+        "timestamp_semantics": "source_capture_mapped",
+        "clock_reference": {
+            "domain_id": "rig",
+            "clock_id": "host_realtime",
+            "timestamp_basis": "host_realtime",
+        },
+        "body_mount": mount_decl,
+    }
+    # capture_mount accepts static sample without stamp_source=="measurement" or positive stamp_ns
+    sample = dict(mount_decl, status="available", matrix=static_mat)
+    parsed = camera_mod.capture_mount(vendor, sample)
+    assert parsed is not None
+    assert parsed[0] == 0 and np.allclose(parsed[1], static_mat) and parsed[2] is False
+
+    # Plugin caches static mount and pairs it with depth frames of any timestamp
+    card = plugin.NaviPlugin({}, None)
+    card._running = True
+    card._depth_vendor = vendor
+    card._depth_mount_required = True
+    card._on_string("body_mount", SimpleNamespace(data=json.dumps(sample)))
+    dm = np.full((60, 80), 2.0, dtype=np.float32)
+    card._set_depth_map(dm, source_ms=now_ms - 50, source_ns=(now_ms - 50) * 10**6, received_ms=now_ms - 50)
+    _, depth, _ = card.observation()
+    assert depth is not None and depth["body_from_optical"] is not None
+    assert np.allclose(depth["body_from_optical"], static_mat)
+    degraded = " ".join(card._degradations())
+    assert "静态外参" in degraded and "动态外参" not in degraded
+
+
+def test_odom_axis_of_rejects_nan_and_inf():
+    from plugins.navi import odom as odom_mod
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        sample = {"schema": odom_mod.SCHEMA, "frame": odom_mod.BODY_FRAME,
+                  "twist": [bad, 0.0, 0.0, 0.0, 0.0, 0.2]}
+        assert odom_mod.axis_of(sample, "vx") is None
+        assert odom_mod.axis_of(sample, "wz") == pytest.approx(0.2)
+
+
+def test_plugin_degradations_surfaces_s10_calibration_warning():
+    from plugins.navi import plugin
+
+    card = plugin.NaviPlugin({}, None)
+    card._running = True
+    card._binding = {"depth_map": "/s10/depth", "odom": "/s10/odom"}
+    card._depth_vendor = {"reprojection_verified": False}
+    assert any("reprojection_verified=false" in note for note in card._degradations())
+
+    card._depth_vendor = {"reprojection_verified": False,
+                          "calibration_warning": "S10 LiDAR-camera extrinsics unverified"}
+    assert "S10 LiDAR-camera extrinsics unverified" in card._degradations()
+
 
 
