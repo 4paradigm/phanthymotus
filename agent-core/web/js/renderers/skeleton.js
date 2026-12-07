@@ -197,15 +197,15 @@ export const SkeletonRenderer = {
       let origin = { x: 0, y: 0, z: 0 };
       let rpy = { x: 0, y: 0, z: 0 };
       if (originEl) {
-        const xyz = (originEl.getAttribute('xyz') || '0 0 0').split(' ').map(Number);
-        const rpyArr = (originEl.getAttribute('rpy') || '0 0 0').split(' ').map(Number);
+        const xyz = (originEl.getAttribute('xyz') || '0 0 0').trim().split(/\s+/).map(Number);
+        const rpyArr = (originEl.getAttribute('rpy') || '0 0 0').trim().split(/\s+/).map(Number);
         origin = { x: xyz[0], y: xyz[1], z: xyz[2] };
         rpy = { x: rpyArr[0], y: rpyArr[1], z: rpyArr[2] };
       }
 
-      let axis = { x: 0, y: 0, z: 1 };
+      let axis = { x: 1, y: 0, z: 0 };
       if (axisEl) {
-        const a = (axisEl.getAttribute('xyz') || '0 0 1').split(' ').map(Number);
+        const a = (axisEl.getAttribute('xyz') || '1 0 0').trim().split(/\s+/).map(Number);
         axis = { x: a[0], y: a[1], z: a[2] };
       }
 
@@ -252,8 +252,8 @@ export const SkeletonRenderer = {
         const jointGroup = new THREE.Group();
         jointGroup.position.set(j.origin.x, j.origin.y, j.origin.z);
 
-        // Apply base RPY rotation (static offset)
-        const euler = new THREE.Euler(j.rpy.x, j.rpy.y, j.rpy.z, 'XYZ');
+        // URDF fixed-axis RPY is Rz(yaw) Ry(pitch) Rx(roll).
+        const euler = new THREE.Euler(j.rpy.x, j.rpy.y, j.rpy.z, 'ZYX');
         jointGroup.rotation.copy(euler);
 
         parentObj.add(jointGroup);
@@ -267,15 +267,16 @@ export const SkeletonRenderer = {
         jointGroup.add(childGroup);
 
         // Store references
-        if (j.type === 'revolute' || j.type === 'prismatic') {
+        if (['revolute', 'continuous', 'prismatic'].includes(j.type)) {
           this._joints[j.name] = childGroup;
         }
         linkObj[j.childLink] = childGroup;
         this._links[j.childLink] = childGroup;
 
-        // Add visual geometry (bone segment) for revolute joints and significant fixed joints
-        if (j.type === 'revolute' || j.type === 'fixed') {
-          this._addBoneVisual(jointGroup, j);
+        // A lift must connect the stationary base to its moving upper body.
+        if (['revolute', 'continuous', 'prismatic', 'fixed'].includes(j.type)) {
+          const bone = this._addBoneVisual(jointGroup, j);
+          if (j.type === 'prismatic') childGroup.userData.bone = bone;
         }
 
         queue.push(j.childLink);
@@ -304,7 +305,6 @@ export const SkeletonRenderer = {
     }
 
     // Add endpoint spheres for leaf links (links with no children, e.g. feet)
-    const parentLinks = new Set(joints.map(j => j.childLink));
     for (const [name, obj] of Object.entries(this._links)) {
       if (name === rootLinkName) continue;
       const hasChildren = joints.some(j => j.parentLink === name);
@@ -353,28 +353,29 @@ export const SkeletonRenderer = {
   },
 
   _addBoneVisual(jointGroup, joint) {
-    // Draw a cylinder from parent link origin to this joint's origin
-    const len = Math.sqrt(
-      joint.origin.x ** 2 + joint.origin.y ** 2 + joint.origin.z ** 2
-    );
-    if (len < 0.005) return; // too short, skip
+    const offset = new THREE.Vector3(joint.origin.x, joint.origin.y, joint.origin.z);
+    if (offset.length() < 0.005 && joint.type !== 'prismatic') return;
 
     const isHand = joint.name.includes('hand') || joint.name.includes('thumb') ||
                    joint.name.includes('index') || joint.name.includes('middle');
     const radius = isHand ? 0.004 : 0.008;
     const color = isHand ? 0x668899 : 0xaabbcc;
+    // Unit cylinder can stretch with a prismatic joint without reallocating geometry.
+    const geometry = new THREE.CylinderGeometry(radius, radius, 1, 6);
+    geometry.translate(0, 0.5, 0);
+    const bone = new THREE.Mesh(geometry, new THREE.MeshPhongMaterial({ color }));
+    this._positionBone(bone, offset);
+    jointGroup.parent.add(bone);
+    return bone;
+  },
 
-    const geom = new THREE.CylinderGeometry(radius, radius, len, 6);
-    geom.translate(0, len / 2, 0); // bottom at origin, top at (0, len, 0)
-
-    const bone = new THREE.Mesh(geom, new THREE.MeshPhongMaterial({ color }));
-
-    // Rotate default Y-axis to point toward joint origin direction
-    const dir = new THREE.Vector3(joint.origin.x, joint.origin.y, joint.origin.z).normalize();
-    bone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-
-    // Add to parent link (static linkage, doesn't rotate with joint)
-    jointGroup.parent?.add(bone);
+  _positionBone(bone, offset) {
+    const length = offset.length();
+    bone.visible = length >= 0.005;
+    bone.scale.y = length;
+    if (bone.visible) {
+      bone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), offset.clone().normalize());
+    }
   },
 
   _buildQuadrupedSkeleton(data) {
@@ -507,6 +508,13 @@ export const SkeletonRenderer = {
         // Child pose is relative to the fixed URDF joint origin and RPY.
         if (obj.userData.jointType === 'prismatic') {
           obj.position.copy(axis).multiplyScalar(position);
+          const bone = obj.userData.bone;
+          if (bone) {
+            // Both endpoints are in the parent link's coordinates. Applying
+            // joint RPY here keeps tilted/offset lift axes connected as well.
+            const offset = obj.position.clone().applyQuaternion(obj.parent.quaternion).add(obj.parent.position);
+            this._positionBone(bone, offset);
+          }
         } else {
           obj.quaternion.setFromAxisAngle(axis, position);
         }
