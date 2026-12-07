@@ -978,7 +978,7 @@ class LivechatPlugin:
             if self._state in ("connecting", "running"):
                 return {
                     "state": self._state,
-                    "message": f"livechat 已在监听房间 {self._active_room_id}，请先 disconnect",
+                    "message": f"livechat 已在监听房间 {self._active_room_id}，请先 stop",
                     **self._info(),
                 }
             room_name = str(args.get("room") or "").strip()
@@ -1055,7 +1055,7 @@ class LivechatPlugin:
             except Exception as exc:
                 return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
             return {"state": self._state, "rooms": list(self._config["rooms"].keys()),
-                    "message": "已就绪，请调用 connect 并指定 room 或 room_id",
+                    "message": "已就绪，请调用 recent 或 start 并指定 room",
                     "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
 
     def _disconnect(self) -> dict:

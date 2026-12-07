@@ -162,7 +162,7 @@ def test_cookie_never_leaks_and_mock_lifecycle():
 
     # Reject duplicate start while active
     dup = plugin.dispatch(CARD, {"action": "start", "room": "mock"})
-    assert "请先 disconnect" in dup["message"]
+    assert "请先 stop" in dup["message"]
 
     # Runtime config update
     cfg_res = plugin.dispatch(CARD, {"action": "config", "buffer_size": 25})
