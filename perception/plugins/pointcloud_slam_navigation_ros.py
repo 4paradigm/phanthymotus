@@ -31,10 +31,12 @@ def _publish(publisher, payload):
 
 
 class SavedNavigationNode(Node):
-    def __init__(self, root, identity, places, project_stop):
+    def __init__(self, root, identity, places, project_stop, *, on_pose=None, on_status=None):
         super().__init__('pointcloud_slam_saved_navigation')
         self._root, self._identity, self._places = root, identity, places
         self._project_stop = project_stop
+        self._on_pose = on_pose
+        self._on_status = on_status
         self._condition = threading.Condition()
         self._stop_event = threading.Event()
         self._closed = False
@@ -141,6 +143,11 @@ class SavedNavigationNode(Node):
         self._status = dict(state=state, **fields)
         _publish(self._pose_pub, dict(self._identity, schema='motus.map_pose/1', status=state,
                                      stamp_ms=int(stamp // 1000000), **fields))
+        if self._on_pose is not None:
+            pose = (fields['x'], fields['y'], fields['yaw']) if state == 'localized' else None
+            self._on_pose(pose)
+        if self._on_status is not None:
+            self._on_status(dict(self._status))
 
     def _reset(self):
         had_origin = self._origin is not None

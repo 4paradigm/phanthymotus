@@ -1197,6 +1197,10 @@ class RtabmapNode(Node):
             if source is not None:
                 segment['place_anchor'] = (segment['graph_node'], graph[2], source)
 
+    def places(self):
+        with self._result_lock:
+            return deepcopy(self._active['places']) if self._active else []
+
     def change_place(self, name, *, remove):
         with self._lock, self._result_lock:
             segment = self._active

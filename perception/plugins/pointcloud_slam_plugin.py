@@ -36,15 +36,47 @@ _RETIRED = {'robot', 'input_policy', 'clock_relation_verified', 'extrinsic_calib
             'max_frames', 'max_points', 'persistent_history'}
 _ACTIONS = {
     'start_mapping': ['map_name'],
-    'resume_mapping': ['map_id'],
+    'resume_mapping': ['map_name'],
     'stop_mapping': [],
     'list_maps': [],
     'select_map': ['map_name'],
+    'load_map': ['map_name'],
+    'unload_map': [],
     'rename_map': ['map_id', 'map_name'],
     'delete_map': ['map_name'],
+    'list_tags': ['map_name'],
     'tag_place': ['tag_name'],
     'untag_place': ['tag_name'],
 }
+
+
+def _complete_acp_action(action_id: str, status: str, result: dict) -> None:
+    """Notify Agent Core asynchronously that a load_map ACP action terminated."""
+    if not action_id:
+        return
+    def _post():
+        try:
+            import ssl
+            import urllib.request
+            from urllib.parse import urlparse
+
+            agent_core_url = os.getenv('AGENT_CORE_URL', 'https://localhost:15678')
+            if urlparse(agent_core_url).scheme != 'https':
+                raise ValueError('AGENT_CORE_URL must use HTTPS')
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            payload = json.dumps({'action_id': action_id, 'status': status, 'result': result}).encode()
+            request = urllib.request.Request(
+                f'{agent_core_url}/api/acp/complete',
+                data=payload,
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            urllib.request.urlopen(request, timeout=3, context=ctx)
+        except Exception as exc:
+            log.warning('[pointcloud_slam] ACP completion callback failed: %s', exc)
+    threading.Thread(target=_post, name='slam_acp_complete', daemon=True).start()
 
 
 def _config_properties():
@@ -77,6 +109,8 @@ class PointCloudSlamPlugin:
         self._status_node = self._status_publisher = None
         self._node = self._pending = self._view = None
         self._navigation = None
+        self._map_loaded = False
+        self._load_action = None
         self._view_id = self._session_dir = self._map_name = self._save_request = None
         self._project_inputs = None
         self._topics = {}
@@ -109,7 +143,7 @@ class PointCloudSlamPlugin:
         verbs = ['start', 'stop', 'info', 'config', *_ACTIONS]
         schema = {'type': 'object', 'properties': {
             'action': {'type': 'string', 'enum': verbs,
-                       'description': 'start_mapping 用 map_name 新建地图，resume_mapping 用 map_id 续建已有地图。select_map 和 delete_map 用 map_name 选择或删除已保存地图。',
+                       'description': 'start_mapping 用 map_name 新建地图，resume_mapping 用 map_name 续建已有地图。select_map 预览已保存地图，load_map 加载地图并开启导航定位，unload_map 卸载当前地图，list_tags 查看地图标点，delete_map 删除已保存地图。',
                        'oneOf': [{'const': k, 'title': k} for k in verbs]},
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
             'input_bindings': {'type': 'object'}, 'odom_interfaces': {'type': 'object'},
@@ -118,6 +152,7 @@ class PointCloudSlamPlugin:
             **{key: {'type': 'string'} for key in ('map_id', 'map_name', 'request_id', 'tag_name')},
             'background': {'type': 'boolean'}, 'revision': {'type': 'integer'}}, 'required': ['action'],
             'x-action-params': {k: {'params': params} for k, params in _ACTIONS.items()},
+            'x-completion': {'actions': ['load_map'], 'timeout': 60},
             'x-slam-input-contract': 'motus.slam_input/1',
             'x-action-lifecycle': {'schema': 'motus.action-lifecycle/1', 'actions': {
                 'delete_map': {'confirm': '删除地图及其全部版本？'}}}}
@@ -244,15 +279,49 @@ class PointCloudSlamPlugin:
         node.close()
         dispose_node(self._executor, node, label=self.PREFIX)
 
+    def _finish_load_action(self, status: str, result: dict):
+        with self._operation_lock:
+            pending, self._load_action = self._load_action, None
+        if pending is not None:
+            _complete_acp_action(pending['action_id'], status, result)
+
+    def _on_navigation_status(self, nav_status: dict):
+        with self._operation_lock:
+            pending = self._load_action
+        if pending is None:
+            return
+        state = nav_status.get('state')
+        if state == 'localized':
+            self._finish_load_action('completed', {
+                'state': 'localized',
+                'map_id': pending['map_id'],
+                'map_name': pending['map_name'],
+                'revision': pending['revision'],
+                'navigation': nav_status,
+            })
+        elif state == 'lost' and nav_status.get('reason') and nav_status.get('reason') != 'map deselected':
+            self._finish_load_action('failed', {
+                'state': 'failed',
+                'map_id': pending['map_id'],
+                'map_name': pending['map_name'],
+                'revision': pending['revision'],
+                'reason': nav_status['reason'],
+            })
+
     def _close_navigation(self):
+        self._finish_load_action('cancelled', {'state': 'cancelled'})
         node, self._navigation = self._navigation, None
         self._dispose(node)
+        if self._view is not None:
+            self._view.set_live_pose(None)
 
     def _open_navigation(self, places):
         view = self._view.outputs()[0]['metadata']['map_view']
         identity = {k: view[k] for k in ('map_id', 'revision', 'segment_id', 'frame_id')}
         stop = self._capture_stop if self._project_inputs else threading.Event()
-        node = SavedNavigationNode(_ARCHIVE_DIR, identity, places, stop)
+        node = SavedNavigationNode(_ARCHIVE_DIR, identity, places, stop,
+                                   on_pose=self._view.set_live_pose if self._view else None,
+                                   on_status=self._on_navigation_status)
         try:
             if self._project_inputs:
                 node.bind(self._topics, self._settings(), self._resolved_inputs,
@@ -265,9 +334,11 @@ class PointCloudSlamPlugin:
         self._navigation = node
 
     def _detach_view(self):
+        self._finish_load_action('cancelled', {'state': 'cancelled'})
         navigation, self._navigation = self._navigation, None
         view, self._view = self._view, None
         self._view_id = None
+        self._map_loaded = False
         return (navigation, view)
 
     def _close_view(self):
@@ -307,6 +378,8 @@ class PointCloudSlamPlugin:
         """Use incoming common coordinates when no numeric mount is supplied."""
         if cfg.get('extrinsic_mode', 'static') != 'dynamic' and cfg.get('child_from_cloud') is None:
             cfg['child_from_cloud'] = [[1.,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,0.],[0.,0.,0.,1.]]
+        else:
+            cfg.setdefault('child_from_cloud', None)
 
     def dispatch(self, name, args):
         try:
@@ -315,7 +388,7 @@ class PointCloudSlamPlugin:
             return {'state': 'error', 'message': str(error)}
 
     def _dispatch_action(self, action, args):
-        if action in ('select_map', 'delete_map'):
+        if action in ('select_map', 'load_map', 'delete_map', 'resume_mapping'):
             from .pointcloud_slam_library import validate_map_name
             if 'map_id' in args:
                 raise ValueError(f'{action} requires map_name instead of map_id')
@@ -358,16 +431,16 @@ class PointCloudSlamPlugin:
                 return dict(self._operation)
         with self._operation_lock:
             busy = self._project_stopping or self._blocking_stops or self._save_status['state'] == 'saving'
-            if ((busy or self._operation.get('state') == 'working') and action not in ('info', 'stop', 'list_maps')
+            if ((busy or self._operation.get('state') == 'working') and action not in ('info', 'stop', 'list_maps', 'list_tags')
                     and not (action == 'config' and (self._node or self._pending))):
                 raise ValueError('map operation already in progress')
-            if action == 'select_map':
+            if action in ('select_map', 'load_map', 'unload_map'):
                 self._selecting_views += 1
                 self._views_idle.clear()
         try:
             return self._dispatch(action, args)
         finally:
-            if action == 'select_map':
+            if action in ('select_map', 'load_map', 'unload_map'):
                 with self._operation_lock:
                     self._selecting_views -= 1
                     if not self._selecting_views:
@@ -561,8 +634,8 @@ class PointCloudSlamPlugin:
         self._project_inputs = deepcopy(args)
         if legacy and 'camera_infos' not in args and isinstance(args.get('camera_info'), dict):
             self._project_inputs['camera_infos'] = self._project_inputs['camera_info']
-        if self._view is not None:
-            # A project can start with a map already selected in the library.
+        if self._view is not None and self._map_loaded:
+            # A project can start with a map already loaded in the library.
             from .pointcloud_slam_library import map_entries
             map_id, revision = self._view_id
             entry = next(e for e in map_entries(_ARCHIVE_DIR) if e['id'] == map_id)
@@ -586,10 +659,10 @@ class PointCloudSlamPlugin:
             return self._open_mapping(args, resume=resume, handoff=handoff)
 
     def _open_mapping(self, args, *, resume, handoff):
-        from .pointcloud_slam_library import map_entries, validate_map_name
-        bound = args.get('map_id') if resume else None
-        if resume and not bound:
-            raise ValueError('map_id is required for resume_mapping')
+        from .pointcloud_slam_library import entry_by_name, map_entries, validate_map_name
+        entries = map_entries(_ARCHIVE_DIR)
+        entry = entry_by_name(entries, args['map_name']) if resume else None
+        bound = entry['id'] if entry is not None else None
         # Core main passes only topic names. Learn the missing geometry from
         # fresh ROS pointcloud and tracking odometry, never a model preset.
         if not resume and self._resolved_inputs is None and any(
@@ -609,10 +682,6 @@ class PointCloudSlamPlugin:
                 **({'camera_info': camera} if camera is not None else {}),
                 **({'input_registry': self._input_registry, 'handoff': handoff} if self._input_registry else {}))
         self._validate(self._settings())
-        entries = map_entries(_ARCHIVE_DIR)
-        entry = next((e for e in entries if e['id'] == bound), None) if bound is not None else None
-        if bound is not None and entry is None:
-            raise ValueError('unknown map')
         if resume and self._rgb_input is None:
             raise ValueError('RGB is required to estimate the current pose in the saved map')
         name = entry['name'] if entry else validate_map_name(args.get('map_name'))
@@ -858,7 +927,28 @@ class PointCloudSlamPlugin:
         if action == 'list_maps':
             return {'state': 'ok', 'maps': [{k: e[k] for k in ('id', 'name', 'revision')}
                                            for e in library.map_entries(_ARCHIVE_DIR)]}
-        if action == 'select_map':
+        if action == 'list_tags':
+            map_name = args.get('map_name')
+            if isinstance(map_name, str) and map_name.strip():
+                entry = library.entry_by_name(library.map_entries(_ARCHIVE_DIR), map_name)
+                rev = revision or entry['revision']
+                tags = list(entry.get('tags', {}).get(str(rev), []))
+                return {'state': 'ok', 'map_id': entry['id'], 'map_name': entry['name'],
+                        'revision': rev, 'places': tags}
+            if self._node is not None:
+                return {'state': 'ok', 'map_name': self._map_name, 'places': self._node.places()}
+            if self._view is not None and self._view_id is not None:
+                vid, vrev = self._view_id
+                entry = next(e for e in library.map_entries(_ARCHIVE_DIR) if e['id'] == vid)
+                places = [p for p in entry.get('tags', {}).get(str(vrev), [])
+                          if p['segment_id'] == self._view.selected_segment_id]
+                return {'state': 'ok', 'map_id': vid, 'map_name': entry['name'],
+                        'revision': vrev, 'places': places}
+            raise ValueError('specify map_name, or start mapping / select or load a map first')
+        if action == 'unload_map':
+            self._close_view()
+            return {'state': 'unloaded'}
+        if action in ('select_map', 'load_map'):
             if self._executor is None:
                 raise ValueError('ROS executor unavailable')
             if self._node is not None or self._pending is not None:
@@ -886,14 +976,43 @@ class PointCloudSlamPlugin:
                     self._dispose(view)
                     raise
                 self._view, self._view_id = view, (map_id, revision)
+            if action == 'select_map':
+                self._close_navigation()
+                self._map_loaded = False
+                return {'state': 'map_selected', 'map_id': map_id, 'map_name': entry['name'],
+                        'revision': revision}
+            if self._navigation is not None and self._map_loaded:
+                nav_status = self._navigation.status()
+                if nav_status.get('state') == 'localized':
+                    return {'state': 'localized', 'map_id': map_id, 'map_name': entry['name'],
+                            'revision': revision, 'navigation': nav_status}
+                with self._operation_lock:
+                    if self._load_action is not None:
+                        return {'state': 'loading', 'action_id': self._load_action['action_id'],
+                                'map_id': map_id, 'map_name': entry['name'], 'revision': revision}
+            action_id = f'load_map-{uuid.uuid4().hex[:8]}'
+            with self._operation_lock:
+                self._load_action = {'action_id': action_id, 'map_id': map_id,
+                                     'map_name': entry['name'], 'revision': revision}
             if self._navigation is None:
-                self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])
-                                       if p['segment_id'] == self._view.selected_segment_id])
-            return {'state': 'map_selected', 'navigation': self._navigation.status(), 'map_id': map_id, 'map_name': entry['name'],
-                    'revision': revision, 'tracking': False, 'snapshot_available': True,
-                    'preview_segment_id': self._view.selected_segment_id,
-                    'preview_segment_count': self._view.segment_count,
-                    'topic_out': self._outputs()}
+                try:
+                    self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])
+                                           if p['segment_id'] == self._view.selected_segment_id])
+                except Exception:
+                    self._finish_load_action('failed', {'state': 'failed', 'map_id': map_id,
+                                                        'map_name': entry['name'], 'revision': revision})
+                    raise
+            self._map_loaded = True
+            nav_status = self._navigation.status()
+            if nav_status.get('state') == 'localized':
+                self._finish_load_action('completed', {
+                    'state': 'localized', 'map_id': map_id, 'map_name': entry['name'],
+                    'revision': revision, 'navigation': nav_status,
+                })
+                return {'state': 'localized', 'map_id': map_id, 'map_name': entry['name'],
+                        'revision': revision, 'navigation': nav_status}
+            return {'state': 'loading', 'action_id': action_id, 'map_id': map_id,
+                    'map_name': entry['name'], 'revision': revision}
         if action == 'rename_map':
             entry = library.rename_map(_ARCHIVE_DIR, map_id, args.get('map_name'))
             if self._last_stop and self._last_stop.get('map_id') == map_id:

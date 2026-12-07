@@ -241,6 +241,28 @@ class NavigationMap:
         """Check the swept base footprint between two map-frame positions."""
         return self._clear(self._grid(start), self._grid(end), self._radius)
 
+    def _nearest_clear_goal(self, goal, radius, max_shift_m=.25):
+        """Snap a free-cell goal whose safety disk grazes an obstacle to the nearest clear cell."""
+        b = self._grid(goal)
+        gx, gy = math.floor(b[0]), math.floor(b[1])
+        if not (0 <= gx < self.width and 0 <= gy < self.height) or self._blocked[gy, gx]:
+            return None
+        max_cells = int(math.ceil(max_shift_m / self.resolution))
+        candidates = []
+        for dy in range(-max_cells, max_cells + 1):
+            for dx in range(-max_cells, max_cells + 1):
+                nx, ny = gx + dx, gy + dy
+                if not (0 <= nx < self.width and 0 <= ny < self.height) or self._blocked[ny, nx]:
+                    continue
+                cand = (nx + .5, ny + .5)
+                dist_m = math.hypot(cand[0] - b[0], cand[1] - b[1]) * self.resolution
+                if dist_m <= max_shift_m:
+                    candidates.append((dist_m, cand))
+        for _, cand in sorted(candidates, key=lambda item: item[0]):
+            if self._clear(cand, cand, radius) and self._clear(cand, b, .01):
+                return self._world(cand)
+        return None
+
     def plan(self, start, goal, start_yaw=None):
         """Return a line-of-sight-checked polyline with the exact endpoints."""
         heading = None if start_yaw is None else _number(start_yaw) - self._yaw
@@ -252,10 +274,22 @@ class NavigationMap:
                 pass
         try:
             return self._plan(start, goal, self._radius)
-        except ValueError:
-            if self._rect is None or heading is None:
-                raise
-        return self._oriented_path(start, goal, heading)
+        except ValueError as err:
+            if self._rect is not None and heading is not None:
+                try:
+                    return self._oriented_path(start, goal, heading)
+                except ValueError:
+                    pass
+            b = self._grid(goal)
+            if not self._clear(b, b, self._radius):
+                snapped = self._nearest_clear_goal(goal, self._radius)
+                if snapped is not None:
+                    try:
+                        return self._plan(start, snapped, self._radius)
+                    except ValueError:
+                        if self._rect is not None and heading is not None:
+                            return self._oriented_path(start, snapped, heading)
+            raise err
 
     def _plan(self, start, goal, radius):
         a, b = self._grid(start), self._grid(goal)

@@ -78,7 +78,39 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
     if (width <= 0 or height <= 0 or width * height != len(raw) or size <= 0
             or not np.isfinite([x, y, size]).all()):
         raise ValueError('invalid saved occupancy grid')
-    data = np.frombuffer(raw, dtype=np.int8).reshape(height, width)
+    data = np.frombuffer(raw, dtype=np.int8).reshape(height, width).copy()
+    # Mark unknown (-1) blind-spot cells directly under the robot's traversed mapping
+    # trajectory as free (0), without ever overwriting detected obstacles (100).
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            poses = _optimized_poses(conn)
+        ordered = [poses[k][:2, 3] for k in sorted(poses) if k > 0]
+        if ordered:
+            clear_r = .35
+            rad = int(math.ceil(clear_r / size))
+            yy, xx = np.ogrid[-rad:rad + 1, -rad:rad + 1]
+            disk = (xx * xx + yy * yy) * (size * size) <= clear_r * clear_r
+            pts = []
+            for i, pt in enumerate(ordered):
+                pts.append(pt)
+                if i + 1 < len(ordered):
+                    nxt = ordered[i + 1]
+                    d = float(np.linalg.norm(nxt - pt))
+                    if 0. < d < 2.0:
+                        steps = max(1, int(math.ceil(d / (size * .5))))
+                        for s in range(1, steps):
+                            pts.append(pt + (nxt - pt) * (s / steps))
+            for px, py in pts:
+                gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
+                y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
+                x0, x1 = max(0, gx - rad), min(width, gx + rad + 1)
+                if y0 >= y1 or x0 >= x1:
+                    continue
+                sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
+                patch = data[y0:y1, x0:x1]
+                patch[sub & (patch == -1)] = 0
+    except sqlite3.Error:
+        pass
     return dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
 
 
@@ -228,11 +260,10 @@ class SavedMapNavigation:
         anchor = self._window[0][2]
         inv = np.linalg.inv(anchor)
         relative = [inv @ pose for _, _, pose in self._window]
-        # Near-identical stationary scans repeat the same features in both the
-        # fit and validation sets, producing confident aliases in long corridors.
-        if not any(np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or
-                   abs(_yaw(p)) >= math.radians(15) for p in relative):
-            return None, 0., 0.
+        # Stationary cold-start scans require a stricter score and margin to
+        # prevent confident aliases in long corridors.
+        moved = any(np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or
+                    abs(_yaw(p)) >= math.radians(15) for p in relative)
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0.
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
@@ -245,7 +276,12 @@ class SavedMapNavigation:
         checks.sort(key=lambda c: c[0], reverse=True)
         score, best = checks[0]
         rival = max((s for s, p in checks[1:] if not _near(best, p)), default=0.)
-        correction = best @ inv if score >= .78 and score - rival >= .12 else None
+        if moved:
+            accepted = score >= .78 and score - rival >= .12
+        else:
+            margin = score - rival
+            accepted = (score >= .88 and margin >= .12) or (score >= .94 and margin >= .06)
+        correction = best @ inv if accepted else None
         return correction, score, rival
 
     def _verify_after_odom_gap(self, fit, hold, mapped, score):
@@ -301,11 +337,16 @@ class SavedMapNavigation:
             while self._window and self._window[0][0] <= self._match_stamp:
                 self._window.popleft()
         if correction is None:
-            if len(self._window) < _WINDOW:
+            if len(self._window) < 3:
                 return result
+            if len(self._window) < _WINDOW:
+                if self._last_search is not None:
+                    last_stamp, last_pose = self._last_search
+                    if stamp_ns - last_stamp < 3_000_000_000 or _near(pose, last_pose):
+                        return result
             # The middle timestamp advances past the regular search after
             # half a window of new scans. Extra attempts must not postpone it.
-            if self._window[_WINDOW // 2 - 1][0] >= self._regular_search_stamp:
+            elif self._window[_WINDOW // 2 - 1][0] >= self._regular_search_stamp:
                 self._regular_search_stamp = stamp_ns
             else:
                 last_stamp, last_pose = self._last_search

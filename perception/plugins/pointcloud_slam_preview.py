@@ -104,3 +104,16 @@ def historical_mapping(packet):
     if not flags & (CAMERA_OPTICAL | BODY):
         flags |= HEADING_UNAVAILABLE
     return packet[:12] + bytes([flags]) + packet[13:]
+
+
+def with_live_pose(packet, x, y, yaw):
+    """Overlay a live localized body pose onto a saved map preview packet."""
+    display_yaw = -float(yaw) if float(yaw) != 0.0 else 0.0
+    flags = 3 | BODY
+    return struct.pack('<fffB', float(x), float(y), display_yaw, flags) + packet[13:]
+
+
+def without_pose(packet):
+    """Hide the robot pose marker in a saved map preview packet."""
+    flags = packet[12] | LAST_MAPPED | HEADING_UNAVAILABLE
+    return packet[:12] + bytes([flags]) + packet[13:]

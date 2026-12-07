@@ -624,9 +624,9 @@ def test_saved_view_opened_after_project_stop_is_visible_and_closes_on_repeated_
     card.stop()
     saved = call(card, 'list_maps')['maps'][0]
     selected = call(card, 'select_map', map_name=saved['name'])
-    assert selected['state'] == 'map_selected'
-    assert selected['topic_out'] and selected['topic_out'][0]['format'] == 'sensor/mapping'
-    assert call(card, 'info')['topic_out'] == selected['topic_out']
+    assert selected == {'state': 'map_selected', 'map_id': saved['id'], 'map_name': saved['name'], 'revision': saved['revision']}
+    info_out = call(card, 'info')['topic_out']
+    assert info_out and info_out[0]['format'] == 'sensor/mapping'
     view = card._view
     call(card, 'stop')
     card.stop()
@@ -687,9 +687,9 @@ def test_fresh_card_can_view_native_map_without_requiring_backend_or_live_inputs
     fresh = module.PointCloudSlamPlugin({}, _FakeExecutor())
     try:
         selected = call(fresh, 'select_map', map_name=saved['map_name'])
-        assert selected['state'] == 'map_selected' and selected['tracking'] is False
-        assert selected['snapshot_available'] is True
-        assert call(fresh, 'info')['topic_out'] == selected['topic_out']
+        assert selected['state'] == 'map_selected' and 'tracking' not in selected
+        assert fresh._view is not None
+        assert call(fresh, 'info')['topic_out'][0]['format'] == 'sensor/mapping'
     finally:
         fresh.shutdown()
 
@@ -914,8 +914,8 @@ def test_stable_mapping_output_for_live_and_saved_views(card):
     saved = call(card, 'stop_mapping')
     assert saved['state'] == 'saved'
     selected = call(card, 'select_map', map_name=saved['map_name'])
-    assert selected['topic_out'] == expected
-    assert selected['preview_segment_count'] == 1
+    assert selected['state'] == 'map_selected'
+    assert card._view.segment_count == 1
     assert card._view.publishers[0].topic == PREVIEW_TOPIC
     assert call(card, 'info')['topic_out'] == expected
     previous_view = card._view
@@ -1014,10 +1014,10 @@ def test_reselect_saved_map_is_idempotent_and_renames_without_ports(card):
     saved = call(card, 'stop_mapping')
     selected = call(card, 'select_map', map_name=saved['map_name'])
     view = card._view
-    assert call(card, 'select_map', map_name=saved['map_name'])['topic_out'] == selected['topic_out']
+    assert call(card, 'select_map', map_name=saved['map_name']) == selected
     assert card._view is view
     renamed = call(card, 'rename_map', map_id=saved['map_id'], map_name='Lobby')
-    assert renamed['topic_out'] == selected['topic_out']
+    assert renamed['topic_out'] == call(card, 'info')['topic_out']
     assert view.outputs()[0]['metadata']['map_view']['name'] == 'Lobby'
     assert 'closed_topics' not in renamed
 
@@ -1293,7 +1293,7 @@ def test_unresolved_optional_rgb_diagnostic_remains_visible_through_scan_mapping
 
 def test_canvas_declares_separate_create_and_resume_actions(card):
     schema = card.get_tools()[0]['inputSchema']
-    for action, field in [('start_mapping', 'map_name'), ('resume_mapping', 'map_id')]:
+    for action, field in [('start_mapping', 'map_name'), ('resume_mapping', 'map_name')]:
         assert action in schema['properties']['action']['enum']
         assert schema['x-action-params'][action]['params'] == [field]
 
@@ -1315,14 +1315,13 @@ def test_start_mapping_creates_a_new_map_with_a_stale_form_id(card, delete_old):
     assert (saved['map_name'], saved['revision']) == ('Other room', 1)
 
 
-def test_resume_mapping_requires_an_existing_id_even_with_a_stale_map_name(card):
+def test_resume_mapping_requires_an_existing_map_name_and_rejects_map_id(card):
     capture(card)
     first = call(card, 'stop_mapping')
     assert call(card, 'delete_map', map_name=first['map_name'])['state'] == 'deleted'
-    assert call(card, 'resume_mapping', map_name='Other room') == {
-        'state': 'error', 'message': 'map_id is required for resume_mapping'}
+    assert call(card, 'resume_mapping', map_name='Other room')['state'] == 'error'
     assert call(card, 'resume_mapping', map_id=first['map_id'], map_name='Other room') == {
-        'state': 'error', 'message': 'unknown map'}
+        'state': 'error', 'message': 'resume_mapping requires map_name instead of map_id'}
     assert card._node is None
 
 
@@ -1337,7 +1336,7 @@ def test_saved_native_map_can_resume_and_save_as_the_next_revision(card, monkeyp
         restored.append(restored_map)
         return original(*args, **kwargs)
     monkeypatch.setattr(module, 'RtabmapNode', resume)
-    result = call(card, 'resume_mapping', map_name='stale form name', map_id=first['map_id'])
+    result = call(card, 'resume_mapping', map_name=first['map_name'])
     assert result['state'] == 'running'
     assert result['map_name'] == first['map_name']
     assert restored[0]['segment_id'] == 'run'
@@ -1363,11 +1362,11 @@ def test_saved_fused_dynamic_mount_route_survives_resume(card, monkeypatch):
     original = module.RtabmapNode
     monkeypatch.setattr(module, 'RtabmapNode',
                         lambda *args, restored_map=None, **kwargs: original(*args, **kwargs))
-    assert call(card, 'resume_mapping', map_id=first['map_id'])['state'] == 'running'
+    assert call(card, 'resume_mapping', map_name=first['map_name'])['state'] == 'running'
     assert card._session_settings['extrinsic_mode'] == 'dynamic'
     assert card._session_settings['pose_capture_mount'] is True
 
-@pytest.mark.parametrize('action', ['select_map', 'delete_map'])
+@pytest.mark.parametrize('action', ['select_map', 'load_map', 'delete_map', 'resume_mapping'])
 def test_select_and_delete_require_name_and_reject_ids(card, action):
     capture(card)
     saved = call(card, 'stop_mapping')
@@ -1415,6 +1414,10 @@ def test_selected_map_drives_distinct_live_pose_and_republishes_edited_places(ca
     node.artifacts = tagged_artifacts
     saved = call(card, 'stop_mapping')
     assert call(card, 'select_map', map_name=saved['map_name'])['state'] == 'map_selected'
+    assert card._navigation is None
+    assert call(card, 'list_tags')['places'] == [dict(name='door', segment_id='run', x=1., y=2.)]
+    loaded = call(card, 'load_map', map_name=saved['map_name'])
+    assert loaded['state'] == 'loading' and loaded['action_id'].startswith('load_map-') and 'tracking' not in loaded
     nav = card._navigation
     outputs = {p.topic: p.messages for p in nav.publishers}
     grids, poses = outputs[module.MAP_TOPIC], outputs[module.POSE_TOPIC]
@@ -1440,12 +1443,15 @@ def test_selected_map_drives_distinct_live_pose_and_republishes_edited_places(ca
     assert all(current[k] == grid[k] for k in ('map_id', 'revision', 'segment_id', 'frame_id'))
     assert call(card, 'untag_place', tag_name='door')['state'] == 'ok'
     assert json.loads(grids[-1])['places'] == []
+    assert call(card, 'list_tags', map_name=saved['map_name'])['places'] == []
     feed_pose(dict(schema='motus.odom/1', pose=None))
     assert json.loads(poses[-1])['status'] == 'lost'
     assert 'x' not in json.loads(poses[-1])
-    assert call(card, 'start_mapping', map_name='Next')['state'] == 'running'
+    assert call(card, 'unload_map')['state'] == 'unloaded'
+    assert card._view is None and card._navigation is None
     assert nav.destroyed
     assert json.loads(grids[-1])['available'] is False
+    assert call(card, 'start_mapping', map_name='Next')['state'] == 'running'
 
 
 def test_saved_optical_segment_stays_viewable_and_withholds_navigation_pose(card):
@@ -1462,7 +1468,8 @@ def test_saved_optical_segment_stays_viewable_and_withholds_navigation_pose(card
 
     node.artifacts = optical_artifacts
     saved = call(card, 'stop_mapping')
-    assert call(card, 'select_map', map_name=saved['map_name'])['snapshot_available']
+    loaded = call(card, 'load_map', map_name=saved['map_name'])
+    assert loaded['state'] == 'loading' and card._view is not None
     assert _wait_until(lambda: card._navigation.status()['state'] == 'lost')
     assert 'horizontal' in card._navigation.status()['reason']
     assert not card._navigation._grid_pub.messages
