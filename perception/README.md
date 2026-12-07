@@ -22,6 +22,19 @@ The selected native map segment must contain optimized poses, 3-D scans and loca
 
 Cold localization checks a window of 22 scans against the saved segment. It requires views separated by at least 0.40 m or 15° and compares distinct location hypotheses. The card stays in `searching` when the views are too similar. After acquiring a location it checks each new scan against the map and uses measured odometry between checks. The pose expires when either the scan or the measured odometry is stale. If measured odometry expires, the next scan must distinguish the prior location from competing places across the map. Ambiguous or inconsistent geometry starts a new multi-view search. At every odometry gap, both initial and subsequent searches discard views from before that gap. After a scan outage longer than 15 s, the card can verify the previous location against new geometry if continuous measured body odometry witnessed the robot staying in place. Other long outages require new viewpoints for global localization. See the [ActuCore wiring and actions](../actucore/README.md#导航到已保存的标点).
 
+The Tianyi 2F recording regression uses the original revision-1 map and a separate native query database. Its 263 saved nodes include intermediate scans. All 23 scan gaps over two seconds end at a node with a timestamp-matched native external-motion continuity statistic. The recorded gateway used body-frame external fusion. This evidence lets the offline matcher retain measured viewpoints across those gaps. Each reported pose still requires a scan at its own timestamp. The query contains the poses paired by the original mapping gateway. The high-rate odometry packets and their receive times are unavailable for these intervals.
+
+The opt-in tests run in the Perception and ActuCore test environments, respectively. The Perception test uses the existing `motus-saved-grid` executable and exports the saved grid, places and one matcher result per recorded scan. The ActuCore test reads the original `info.json` and `live.json` beside the query DB and the 87 archived depth images with their individual camera transforms. It dispatches each saved place through Navi and checks the speed commands across expired observations and recovery.
+
+```sh
+export TIANYI_2F_MAP_DB=/path/to/2F/revisions/1/0.db
+export TIANYI_2F_QUERY_DB=/path/to/session.db
+export TIANYI_2F_MATCHES="$(mktemp -d)/matches.jsonl"
+export TIANYI_2F_CONTROL_DESCRIPTOR=/path/to/recorded-control-interface.json
+python3 -m pytest -q perception/tests/test_saved_navigation_tianyi_recording.py
+python3 -m pytest -q actucore/tests/test_navi_tianyi_place_recording.py
+```
+
 ## Measured body odometry for fusion and SLAM
 
 A driver publishing `motus.odom/1` can declare a measured body pose in
