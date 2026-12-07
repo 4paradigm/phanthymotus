@@ -802,7 +802,7 @@ TOOLS = [{
             },
             "room": {
                 "type": "string",
-                "description": "预设名（如 company_bilibili）、房间号或直播间链接；留空自动选唯一预设",
+                "description": "预设名（如 company_bilibili）、房间号、直播间链接或 mock；留空自动选唯一预设",
             },
             "include_enter": {
                 "type": "boolean",
@@ -980,39 +980,31 @@ class LivechatPlugin:
             if room_name and room_name in rooms:
                 platform = rooms[room_name]["platform"]
                 room_id = rooms[room_name]["room_id"]
+            elif room_name.lower() == "mock":
+                platform = "mock"
+                room_id = "mock"
             elif room_name:
                 # Allow `room` to carry a direct room ID or live URL as well
                 try:
                     room_id = normalize_room_id(room_name)
-                    platform = str(args.get("platform") or "bilibili").strip().lower()
-                    if platform not in PLATFORMS:
-                        return {"state": "error", "message": f"不支持的平台: {platform}"}
+                    platform = "bilibili"
                 except ValueError:
                     avail = ", ".join(rooms.keys()) if rooms else "（暂无预设）"
                     return {"state": "error",
                             "message": f"未知预设房间 {room_name!r}，可用预设: {avail}"}
             else:
-                platform = str(args.get("platform") or "bilibili").strip().lower()
-                if platform not in PLATFORMS:
-                    return {"state": "error", "message": f"不支持的平台: {platform}"}
-                raw_room = args.get("room_id")
-                try:
-                    room_id = normalize_room_id(raw_room)
-                except ValueError as exc:
-                    return {"state": "error", "message": str(exc)}
-                if not room_id and platform == "bilibili":
-                    if len(rooms) == 1:
-                        only_name, only_entry = next(iter(rooms.items()))
-                        room_name = only_name
-                        platform = only_entry["platform"]
-                        room_id = only_entry["room_id"]
-                    elif rooms:
-                        avail = ", ".join(rooms.keys())
-                        return {"state": "error",
-                                "message": f"请指定 room（可用预设: {avail}）或直接填写 room_id"}
-                    else:
-                        return {"state": "error",
-                                "message": "请在 connect/start 中填写 room_id（房间号或链接）或先在设置中配置 rooms"}
+                if len(rooms) == 1:
+                    only_name, only_entry = next(iter(rooms.items()))
+                    room_name = only_name
+                    platform = only_entry["platform"]
+                    room_id = only_entry["room_id"]
+                elif rooms:
+                    avail = ", ".join(rooms.keys())
+                    return {"state": "error",
+                            "message": f"请指定 room（可用预设: {avail}）或直接填写房间号"}
+                else:
+                    return {"state": "error",
+                            "message": "请填写 room（预设名、房间号或链接）或先在设置中配置 rooms"}
             include_enter = normalize_bool(args.get("include_enter"), default=False)
 
             try:
@@ -1048,8 +1040,6 @@ class LivechatPlugin:
         with self._lock:
             has_target = bool(
                 str(args.get("room") or "").strip()
-                or str(args.get("room_id") or "").strip()
-                or str(args.get("platform") or "").strip().lower() == "mock"
                 or len(self._config["rooms"]) == 1
             )
             if has_target:
@@ -1092,8 +1082,6 @@ class LivechatPlugin:
     def _recent(self, args: dict) -> dict:
         # Auto-connect when caller invokes recent() before connecting or switches room
         want_room = str(args.get("room") or "").strip()
-        want_room_id = str(args.get("room_id") or "").strip()
-        want_platform = str(args.get("platform") or "").strip().lower()
         need_switch = False
         with self._lock:
             idle = self._state in ("idle", "error")
@@ -1101,19 +1089,15 @@ class LivechatPlugin:
                 target = self._config["rooms"][want_room]
                 if self._active_platform != target["platform"] or self._active_room_id != target["room_id"]:
                     need_switch = True
+            elif want_room.lower() == "mock":
+                if self._active_platform != "mock":
+                    need_switch = True
             elif want_room:
                 try:
                     norm = normalize_room_id(want_room)
                 except ValueError:
                     norm = ""
-                if not norm or self._active_room_id != norm or (want_platform and self._active_platform != want_platform):
-                    need_switch = True
-            elif want_room_id:
-                try:
-                    norm = normalize_room_id(want_room_id)
-                except ValueError as exc:
-                    return {"state": "error", "message": str(exc)}
-                if norm and (self._active_room_id != norm or (want_platform and self._active_platform != want_platform)):
+                if not norm or self._active_room_id != norm or self._active_platform != "bilibili":
                     need_switch = True
             elif idle:
                 need_switch = True
@@ -1131,35 +1115,14 @@ class LivechatPlugin:
                         break
                 time.sleep(0.05)
 
-        try:
-            limit = int(args.get("limit", DEFAULT_RECENT_LIMIT))
-        except (TypeError, ValueError):
-            return {"state": "error", "message": "limit 必须是整数"}
-        limit = max(1, min(limit, 200))
-        since_seq = args.get("since_seq", 0)
-        try:
-            since_seq = int(since_seq or 0)
-        except (TypeError, ValueError):
-            return {"state": "error", "message": "since_seq 必须是整数"}
-        event_types = args.get("event_types")
-        allowed = set(event_types) if isinstance(event_types, list) and event_types else None
-        clear = bool(args.get("clear", False))
-
         with self._lock:
-            matched = [
-                ev for ev in self._events
-                if ev.get("seq", 0) > since_seq
-                and (allowed is None or ev.get("event") in allowed)
-            ]
-            selected = matched[-limit:]
-            if clear:
-                self._events.clear()
+            selected = list(self._events)[-DEFAULT_RECENT_LIMIT:]
             return {
                 "state": self._state,
                 "room_id": self._active_room_id,
                 "events": selected,
                 "count": len(selected),
-                "total_matched": len(matched),
+                "total_matched": len(self._events),
                 "last_seq": self._seq,
                 "summary": summarize_events(selected),
             }

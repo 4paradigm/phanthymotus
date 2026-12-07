@@ -4327,11 +4327,11 @@ built-in WBI signing, `zlib` decompression, and zero-dependency `*_V2` protobuf 
 exposes them in two ways:
 
 1. **Continuous stream** (`topic_out`): publishes standardized `data/json` events on `/perception/livechat/events`.
-2. **On-demand polling** (`action: "recent"`): returns buffered events (`limit`, `since_seq`, `event_types`, `clear`) plus a per-type `summary` for `agent-core` turns.
+2. **On-demand polling** (`action: "recent"`): auto-connects if needed and returns the latest buffered events (up to 20) plus a per-type `summary` for `agent-core` turns.
 
 ### Rooms preset & runtime arguments
 
-Save named rooms in `rooms` (`configSchema`) so `agent-core` can start by name without memorizing numeric IDs:
+Save named rooms in `rooms` (`configSchema`) so `agent-core` can query by name without memorizing numeric IDs:
 
 ```yaml
 livechat:
@@ -4339,8 +4339,8 @@ livechat:
     company_bilibili: {platform: bilibili, room_id: "22908869"}
 ```
 
-* `{"action": "start", "room": "company_bilibili"}` — resolves the preset name (or auto-selects when `rooms` has a single entry).
-* `{"action": "start", "platform": "bilibili", "room_id": "https://live.bilibili.com/84074", "include_enter": false}` — direct room ID or live URL override.
+* `{"action": "recent", "room": "company_bilibili"}` — resolves the preset name (or auto-selects when `rooms` has a single entry).
+* `{"action": "recent", "room": "https://live.bilibili.com/84074", "include_enter": false}` — direct room ID, live URL, or `"mock"` for offline testing.
 * `cookie` (`x-sensitive: true`, `format: "password"`) is optional; without it Bilibili masks some usernames. It is never echoed in `info`, `tools/list`, or MCP logs.
 
 
