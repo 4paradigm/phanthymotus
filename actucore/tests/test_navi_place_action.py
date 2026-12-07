@@ -875,9 +875,13 @@ def test_rear_sweep_includes_a_short_turn_packet_dropped_at_the_driver(place_car
     s.pose()
     s.depth()
     point = np.array([[-.230, -.358]])
+    grid = s.card._place_route.grid
+    for wz, clears in [(.4, True), (.5, False)]:
+        assert grid.motion_clear((0., 0., 0.), (.30, 0., wz), s.card._config.reactive_hold_s,
+                                 waypoint=(3., 0.), body_points=point) == clears
     s.card._tick()
-    # The earlier packet was allowed to arrive for one millisecond. A sink
-    # that dropped it slews to +.5 instead of +.4, sweeping the rear into the jamb.
+    # Dropping the one-millisecond packet leaves the next turn at +.5 instead of
+    # +.4. The former fails the conservative rear clearance check.
     assert s.packets[-1]["values"] == [.30, 0., 0., 0., 0., 0.]
 
 
