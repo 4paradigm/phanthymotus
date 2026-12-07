@@ -229,6 +229,8 @@ def _read_varint(buf: bytes, idx: int) -> tuple[int, int]:
         if not (b & 0x80):
             return val, idx
         shift += 7
+        if shift >= 70:
+            raise ValueError("overlong varint")
     raise ValueError("truncated varint")
 
 

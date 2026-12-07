@@ -93,7 +93,11 @@ def test_bili_superchat_guard_and_enter_filtering():
     assert parse_bili_command(enter_raw, room_id="100", include_enter=False) is None
     assert parse_bili_command(enter_raw, room_id="100", include_enter=True)["event"] == "enter"
 
-    # SEND_GIFT_V2 protobuf payload (matching live room 84074 wire layout)
+    # Overlong protobuf varint (>10 bytes) must be rejected immediately
+    from plugins.livechat import decode_proto_fields
+    assert decode_proto_fields(b"\x08" + b"\x80" * 16 + b"\x01") == {}
+
+    # Real Bilibili *_V2 protobuf payloads (matching live room 84074 wire layout)
     def _pb_varint(n: int) -> bytes:
         out = bytearray()
         while True:
