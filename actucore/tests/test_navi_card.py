@@ -1587,3 +1587,45 @@ def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch)
     assert res_summary["state"] == "running"
     assert card_summary._config.reactive_rear_m == pytest.approx(0.84)
     assert card_summary._config.reactive_hold_s == pytest.approx((card_summary._ttl_ms + 1200 + 50.0) / 1000.0)
+
+
+@pytest.mark.parametrize("fail_stage", ["bind", "camera"])
+def test_failed_start_unwinds_allocated_node_and_view_worker(monkeypatch, fail_stage):
+    events = []
+    card = _card()
+
+    class Worker:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            assert card._view_stop.is_set()
+            events.append("join view")
+
+    def fake_open():
+        node = _FakeNode()
+        node.destroy_node = lambda: events.append("destroy node")
+        card._node = node
+        card._view_stop.clear()
+        card._view_thread = Worker()
+
+    monkeypatch.setattr(card, "_open_publisher", fake_open)
+    if fail_stage == "bind":
+        monkeypatch.setattr(card, "_bind_inputs", lambda *a, **k: ({}, "bad binding"))
+    else:
+        monkeypatch.setattr(
+            card, "_bind_inputs",
+            lambda *a, **k: ({"objects": "/cam/objects", "depth_map": "/cam/depth"}, ""),
+        )
+        monkeypatch.setattr(card, "_adopt_camera", lambda *a, **k: "camera mismatch")
+
+    result = card.dispatch("navi", {
+        "action": "start",
+        "input_topics": ["/cam/objects", "/cam/depth"],
+    })
+    assert result["state"] == "error"
+    assert not card._running
+    assert card._node is None
+    assert card._view_thread is None
+    assert events == ["join view", "destroy node"]
+

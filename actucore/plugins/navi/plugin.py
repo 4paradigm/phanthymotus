@@ -911,7 +911,7 @@ class NaviPlugin:
                 self._start_cancelled = True
                 # The start owner will unwind once it has finished binding.
                 return {"state": "stopped"}
-            if not self._running:
+            if not self._running and self._node is None and self._view_thread is None:
                 return {"state": "idle"}
             self._running = False
             self._stopping = True
