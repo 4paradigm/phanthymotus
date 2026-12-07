@@ -1,0 +1,176 @@
+"""Exercise route and waypoint safety in the map frame."""
+import base64
+import math
+import os
+import sys
+import zlib
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from plugins.navi.map_planner import NavigationMap
+
+
+def snapshot(rows, **fields):
+    raw = bytes({".": 0, "#": 100, "?": 255}[c] for row in rows for c in row)
+    return {"schema": "motus.navigation_map/1", "map_id": "floor", "revision": 1,
+            "frame_id": "map", "width": len(rows[0]), "height": len(rows),
+            "resolution_m": 1., "origin": {"x": 0., "y": 0., "yaw": 0.},
+            "cells": base64.b64encode(zlib.compress(raw)).decode(), "places": [], **fields}
+
+
+@pytest.mark.parametrize("marker", ["#", "?"])
+def test_routes_around_wall_and_keeps_lookahead_on_accessible_side(marker):
+    # Wall occupies x=[4,5], y=[0,5]. The disk must travel above it.
+    grid = NavigationMap(snapshot(["...." + marker + "...."] * 5 + ["........."] * 4), .4)
+    start, goal = (1.5, 1.3), (7.5, 1.5)
+    path = grid.plan(start, goal)
+    assert path[0] == start and path[-1] == goal
+    assert max(p[1] for p in path) >= 5.4
+    position, index = start, 0
+    for _ in range(100):
+        waypoint, index = grid.lookahead(position, path, index, 20.)
+        step = math.dist(position, waypoint)
+        assert step > 0
+        alpha = min(1., .25 / step)
+        position = tuple(a + alpha * (b-a) for a, b in zip(position, waypoint))
+        dx = max(4. - position[0], 0., position[0] - 5.)
+        assert math.hypot(dx, max(0., position[1] - 5.)) > .4
+        if position == goal:
+            break
+    assert position == goal
+
+
+def test_rotated_origin_and_fractional_endpoints_are_preserved():
+    place = {"name": "dock", "x": 7.5, "y": 24.7, "yaw": .9}
+    grid = NavigationMap(snapshot(["....."] * 3, origin={"x": 10., "y": 20., "yaw": math.pi / 2},
+                                  places=[place]), .15)
+    assert (grid.map_id, grid.revision, grid.frame_id) == ("floor", 1, "map")
+    assert grid.places["dock"] == place
+    start, end = (9.2, 21.5), (7.5, 24.7)
+    path = grid.plan(start, end)
+    assert path == [start, end]
+    waypoint, index = grid.lookahead(start, path, 0, .65)
+    assert math.dist(waypoint, start) == pytest.approx(.65)
+    assert grid.lookahead(end, path, index, .65)[0] == end
+
+
+@pytest.mark.parametrize("rows,start,end,radius", [
+    ([".#", "#."], (.5, .5), (1.5, 1.5), .01),
+    ([".??.."] * 4, (.5, 1.5), (3.5, 2.5), .25),
+    ([".....", "##.##", "....."], (2.5, .5), (2.5, 2.5), .50),
+    ([".....", "...#.", "....."], (2.9, 1.5), (.5, 1.5), .2),
+    (["....."] * 4, (.2, 1.5), (3.5, 2.5), .2),
+])
+def test_no_corner_cutting_unsafe_footprint_or_endpoint_snapping(rows, start, end, radius):
+    grid = NavigationMap(snapshot(rows), radius)
+    with pytest.raises(ValueError):
+        grid.plan(start, end)
+
+
+def test_diameter_just_below_door_width_fits():
+    grid = NavigationMap(snapshot(["....."] * 2 + ["##.##"] + ["....."] * 2), .49)
+    assert grid.plan((2.5, .8), (2.5, 4.1)) == [(2.5, .8), (2.5, 4.1)]
+
+
+def test_off_route_pose_on_other_side_of_wall_cannot_target_through_it():
+    grid = NavigationMap(snapshot(["...#..."] * 5), .3)
+    path = grid.plan((1.2, 1.5), (2.1, 3.5))
+    with pytest.raises(ValueError):
+        grid.lookahead((4.5, 2.5), path, 1, .5)
+
+
+@pytest.mark.parametrize("fields", [
+    {"schema": "other"}, {"map_id": ""}, {"frame_id": ""}, {"height": True},
+    {"revision": True}, {"resolution_m": 0.}, {"width": 2}, {"cells": "??="},
+    {"cells": base64.b64encode(zlib.compress(bytes([99, 0, 0, 0]))).decode()},
+    {"cells": base64.b64encode(zlib.compress(bytes(60000))).decode()},
+    {"cells": base64.b64encode(zlib.compress(bytes(4))[:-1]).decode()},
+    {"places": [{"name": "a", "x": 0, "y": 1}] * 2},
+    {"places": [{"name": "a", "x": 1, "y": float("nan")}]},
+])
+def test_malformed_snapshot_cannot_be_used(fields):
+    with pytest.raises(ValueError):
+        NavigationMap(snapshot(["...."], **fields), .2)
+
+
+def test_local_segment_checks_the_swept_footprint_between_free_endpoints():
+    grid = NavigationMap(snapshot(["......."] * 3 + ["...?..."] + ["......."] * 3), .3)
+    assert grid.segment_clear((1., 2.6), (6., 2.6))
+    assert not grid.segment_clear((1., 2.7), (6., 2.7))
+    # Nearest point on a cell is its corner for the following diagonal pass.
+    assert grid.segment_clear((1., 4.5), (4.5, 1.))
+    assert not grid.segment_clear((1., 4.8), (4.8, 1.))
+
+
+def test_plan_prefers_tracking_room_but_lookahead_accepts_safe_tracking_error():
+    grid = NavigationMap(snapshot(["....#...."] * 4 + ["........."] * 5), .3, tracking_margin_m=.5)
+    start, end = (1.5, 1.5), (7.5, 1.5)
+    path = grid.plan(start, end)
+    wall_check = NavigationMap(snapshot(["....#...."] * 4 + ["........."] * 5), .8)
+    assert all(wall_check.segment_clear(a, b) for a, b in zip(path, path[1:]))
+    # This leg is .6 m above the wall. Tracking remains safe at a .3 m base radius.
+    position, corner = (3.7, 4.6), (5.5, 4.6)
+    assert grid.lookahead(position, [corner], 0, 5.)[0] == corner
+
+
+def test_optional_tracking_margin_does_not_close_a_door_the_chassis_fits():
+    grid = NavigationMap(snapshot(["....."] * 2 + ["##.##"] + ["....."] * 2),
+                         .42, tracking_margin_m=.15)
+    assert grid.plan((2.5, .8), (2.5, 4.1)) == [(2.5, .8), (2.5, 4.1)]
+
+
+def doorway(rows_open=9, marker="#", yaw=0.):
+    # A 1 m thick separating wall across a 4 x 4 m room; 9 rows = .90 m.
+    rows = []
+    for y in range(40):
+        neck = "." if 15 <= y < 15 + rows_open else marker
+        rows.append("." * 15 + neck * 10 + "." * 15)
+    return NavigationMap(snapshot(rows, resolution_m=.1, origin=dict(x=0., y=0., yaw=yaw)),
+                         math.hypot(.45, .30) + .03, tracking_margin_m=.15,
+                         half_length_m=.45, half_width_m=.30)
+
+
+def test_lengthwise_passage_uses_actual_heading_and_handles_a_rotated_map():
+    grid = doorway(yaw=math.pi/2)
+    start, goal = (-1.95, .8), (-1.95, 3.2)
+    assert not grid.segment_clear(start, goal)
+    path = grid.plan(start, goal, start_yaw=math.pi/2)
+    assert path == [start, goal]
+    assert grid.lookahead((-1.95, 2.), path, 1, .5, yaw=math.pi/2)[0] == pytest.approx((-1.95, 2.5))
+    assert grid.motion_clear((-1.95, 1.5, math.pi/2), (.5, 0., 0.), 2., waypoint=goal)
+    with pytest.raises(ValueError):
+        grid.plan((-1.95, 2.), goal, start_yaw=0.)
+
+
+@pytest.mark.parametrize("marker", ["#", "?"])
+def test_narrow_wall_and_unknown_openings_are_not_crossed(marker):
+    grid = doorway(rows_open=6, marker=marker)
+    with pytest.raises(ValueError):
+        grid.plan((1., 1.8), (3., 1.8), start_yaw=0.)
+
+
+def test_pivots_and_curved_packets_include_the_swept_rear_corners():
+    grid = doorway()
+    pose = (2., 1.95, 0.)
+    assert grid.motion_clear(pose, (.22, 0., 0.), .7)
+    assert not grid.motion_clear(pose, (0., 0., math.pi), 1.)
+    assert not grid.motion_clear(pose, (.3, 0., 1.), 1.)
+    assert not grid.motion_clear(pose, (0., .4, 0.), .5)
+    assert not grid.motion_clear(pose, (.2, 0., 0.), .2, waypoint=(3., 2.6))
+    assert grid.motion_clear((.75, .8, 0.), (0., 0., math.pi), 1.)
+
+
+def test_off_axis_goals_are_reached_by_turning_in_the_room_before_the_door():
+    grid = doorway()
+    start, end = (.75, .85), (3.25, 3.15)
+    path = grid.plan(start, end, start_yaw=math.pi/2)
+    assert len(path) > 2 and path[0] == start and path[-1] == end
+    yaw = math.pi/2
+    for (x,y), (xx,yy) in zip(path, path[1:]):
+        angle = math.atan2(yy-y, xx-x)
+        turn = math.remainder(angle-yaw, 2*math.pi)
+        assert grid.motion_clear((x, y, yaw), (0., 0., turn), 1.)
+        assert grid.motion_clear((x, y, angle), (math.hypot(xx-x, yy-y), 0., 0.), 1.)
+        yaw = angle

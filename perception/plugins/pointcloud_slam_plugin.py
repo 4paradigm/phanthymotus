@@ -12,6 +12,7 @@ import uuid
 
 from .pointcloud_slam_config import discover_runtime_geometry, reconcile_explicit_extrinsic
 from .pointcloud_slam_contract import InputContractError, SpatialSlamError, resolve_inputs, validate_slam_capability
+from .pointcloud_slam_navigation_ros import MAP_TOPIC, POSE_TOPIC, SavedNavigationNode
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS, PREVIEW_TOPIC
 from .pointcloud_slam_ros import RtabmapNode, discover_input_bindings
 from .pointcloud_slam_rtabmap import NativeWriterExited, require_runtime
@@ -75,6 +76,7 @@ class PointCloudSlamPlugin:
         self._executor = executor
         self._status_node = self._status_publisher = None
         self._node = self._pending = self._view = None
+        self._navigation = None
         self._view_id = self._session_dir = self._map_name = self._save_request = None
         self._project_inputs = None
         self._topics = {}
@@ -209,6 +211,8 @@ class PointCloudSlamPlugin:
                               ('visual' if recovery.get('relocalization_inliers') else None),
                 },
             }
+            if self._navigation is not None:
+                status['navigation'] = self._navigation.status()
             message = String()
             message.data = json.dumps(status, ensure_ascii=False)
             self._status_publisher.publish(message)
@@ -228,7 +232,11 @@ class PointCloudSlamPlugin:
         return [{'topic': PREVIEW_TOPIC, 'format': 'sensor/mapping',
                  'desc': 'Live or saved RTAB-Map preview'},
                 {'topic': _STATUS_TOPIC, 'format': 'data/json',
-                 'desc': 'SLAM input, mapping and relocalization status'}]
+                 'desc': 'SLAM input, mapping and relocalization status'},
+                {'topic': MAP_TOPIC, 'format': 'data/navigation-map',
+                 'desc': 'Selected occupancy grid and named places'},
+                {'topic': POSE_TOPIC, 'format': 'state/map-pose',
+                 'desc': 'Live base pose in the selected map'}]
 
     def _dispose(self, node):
         if node is None:
@@ -236,7 +244,28 @@ class PointCloudSlamPlugin:
         node.close()
         dispose_node(self._executor, node, label=self.PREFIX)
 
+    def _close_navigation(self):
+        node, self._navigation = self._navigation, None
+        self._dispose(node)
+
+    def _open_navigation(self, places):
+        view = self._view.outputs()[0]['metadata']['map_view']
+        identity = {k: view[k] for k in ('map_id', 'revision', 'segment_id', 'frame_id')}
+        stop = self._capture_stop if self._project_inputs else threading.Event()
+        node = SavedNavigationNode(_ARCHIVE_DIR, identity, places, stop)
+        try:
+            if self._project_inputs:
+                node.bind(self._topics, self._settings(), self._resolved_inputs,
+                          self._project_inputs.get('camera_infos') or {}, self._input_registry)
+            self._executor.add_node(node)
+            node.start()
+        except Exception:
+            self._dispose(node)
+            raise
+        self._navigation = node
+
     def _close_view(self):
+        self._close_navigation()
         view, self._view = self._view, None
         self._view_id = None
         self._dispose(view)
@@ -368,6 +397,7 @@ class PointCloudSlamPlugin:
                         'ready' if self._project_inputs else 'idle', 'backend': 'rtabmap',
                         'capture_stopped': self._capture_stop.is_set(), 'map_name': self._map_name,
                         'selected_map_id': self._view_id, 'last_stop': deepcopy(self._last_stop),
+                        'navigation': self._navigation.status() if self._navigation else None,
                         'save_state': save['state'], 'save_result': save,
                         'input_compatibility': {'mode': 'legacy_core' if self._legacy_core else 'explicit',
                             'role_source': 'not_resolved' if not self._topics else
@@ -527,6 +557,14 @@ class PointCloudSlamPlugin:
         self._project_inputs = deepcopy(args)
         if legacy and 'camera_infos' not in args and isinstance(args.get('camera_info'), dict):
             self._project_inputs['camera_infos'] = self._project_inputs['camera_info']
+        if self._view is not None:
+            # A project can start with a map already selected in the library.
+            from .pointcloud_slam_library import map_entries
+            map_id, revision = self._view_id
+            entry = next(e for e in map_entries(_ARCHIVE_DIR) if e['id'] == map_id)
+            self._close_navigation()
+            self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])
+                                   if p['segment_id'] == self._view.selected_segment_id])
         return {'state': 'ready', 'backend': 'rtabmap', 'topic_out': self._outputs()}
 
     def _start_mapping(self, args, *, resume):
@@ -713,6 +751,9 @@ class PointCloudSlamPlugin:
         with self._operation_lock:
             already_stopped = self._capture_stop.is_set()
             self._capture_stop.set()
+            navigation = self._navigation
+            if navigation is not None:
+                navigation.freeze()
             if self._node:
                 self._node.freeze_capture()
             if self._project_stopping or self._blocking_stops or (already_stopped and
@@ -753,6 +794,9 @@ class PointCloudSlamPlugin:
         with self._operation_lock:
             self._blocking_stops += 1
             self._capture_stop.set()
+            navigation = self._navigation
+            if navigation is not None:
+                navigation.freeze()
             if self._node:
                 self._node.freeze_capture()
             worker = self._worker
@@ -798,6 +842,8 @@ class PointCloudSlamPlugin:
             elif action == 'untag_place' and self._view:
                 places = library.remove_place(_ARCHIVE_DIR, *self._view_id, self._view.selected_segment_id, name)
                 self._view.set_places(places)
+                if self._navigation:
+                    self._navigation.set_places(places)
             else:
                 raise ValueError('mark during mapping, or select a saved map to remove a place')
             return {'state': 'ok', 'places': places}
@@ -824,14 +870,18 @@ class PointCloudSlamPlugin:
                 self._close_view()
                 try:
                     self._executor.add_node(view)
-                    view.set_places([p for p in entry.get('tags', {}).get(str(revision), [])
-                                     if p['segment_id'] == view.selected_segment_id])
+                    places = [p for p in entry.get('tags', {}).get(str(revision), [])
+                              if p['segment_id'] == view.selected_segment_id]
+                    view.set_places(places)
                     view.start()
                 except Exception:
                     self._dispose(view)
                     raise
                 self._view, self._view_id = view, (map_id, revision)
-            return {'state': 'map_selected', 'map_id': map_id, 'map_name': entry['name'],
+            if self._navigation is None:
+                self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])
+                                       if p['segment_id'] == self._view.selected_segment_id])
+            return {'state': 'map_selected', 'navigation': self._navigation.status(), 'map_id': map_id, 'map_name': entry['name'],
                     'revision': revision, 'tracking': False, 'snapshot_available': True,
                     'preview_segment_id': self._view.selected_segment_id,
                     'preview_segment_count': self._view.segment_count,

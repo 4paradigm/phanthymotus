@@ -672,6 +672,13 @@ RUN --mount=type=cache,id=perception-rtabmap-ccache-jp${JP_VERSION},target=/var/
     cmake --build /tmp/rtabmap-core-build --target install --parallel 2; \
     rm -rf /tmp/rtabmap-ws /tmp/rtabmap-core-build
 
+COPY perception/native/rtabmap/saved_grid/ /tmp/motus-saved-grid/
+RUN set -e; . /opt/ros/humble/install/setup.bash; \
+    cmake -S /tmp/motus-saved-grid -B /tmp/motus-saved-grid/build \
+      -DCMAKE_BUILD_TYPE=Release -DRTABMap_DIR=/usr/local/lib/rtabmap-0.22; \
+    cmake --build /tmp/motus-saved-grid/build --target install --parallel 2; \
+    rm -rf /tmp/motus-saved-grid
+
 ARG RTABMAP_ROS_COMMIT=2a31e433d2b072795ae90a62abcdd0c00691e04d
 # Older JP5.11 Humble bases can lack VelocityStamped; only build a pinned
 # geometry_msgs 4.2.4 overlay when it is missing. Compatible JP6.1 is unchanged.
@@ -897,6 +904,8 @@ ENV AMENT_PREFIX_PATH="/opt/rtabmap_ros:/ros_ws/install/audio_msgs:/opt/ros/humb
 # Runs directly, outside pytest and its ROS stubs, without GPU/camera access.
 # Also checks generated Python typesupport through the runtime .pth/ENV paths.
 RUN test -x /opt/rtabmap_ros/lib/rtabmap_odom/rgbd_odometry && \
+    test -x /usr/local/bin/motus-saved-grid && \
+    python3 -c "from cv2 import flann_Index, distanceTransform, filter2D" && \
     ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=127 python3 /work/tools/rtabmap_pointcloud_smoke.py
 
 # One write per log line instead of 8 KB block flushes that can tear a Docker

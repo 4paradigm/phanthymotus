@@ -451,3 +451,25 @@ def test_cloud_camera_info_lists_still_reject_duplicate_or_conflicting_formats(d
                       'camera_info': declarations}}
     with pytest.raises(SlamRoutingError, match=error):
         collect_slam_inputs([wire], info, lambda c: c['fromTopic'])
+
+
+def test_saved_map_pose_and_depth_reach_navigation_without_visual_objects(rig):
+    rig.ports['slam'] = [
+        {'topic': '/pointcloud_slam/map', 'format': 'sensor/mapping'},
+        {'topic': '/pointcloud_slam/status', 'format': 'data/json'},
+        {'topic': '/pointcloud_slam/navigation_map', 'format': 'data/navigation-map'},
+        {'topic': '/pointcloud_slam/map_pose', 'format': 'state/map-pose'},
+    ]
+    connections = [
+        dict(_wire('odom', 1, 'slam', '/slam/odom', 'state/odom'), toPortIdx='0'),
+        dict(_wire('cloud', 1, 'slam', '/lidar/native', 'sensor/pointcloud2'), toPortIdx='1'),
+        dict(_wire('depth', 0, 'nav', '/bumi/depth', 'image/depth-zlib'), toPortIdx='2'),
+        dict(_wire('odom', 1, 'nav', '/slam/odom', 'state/odom'), toPortIdx='3'),
+        dict(_wire('slam', 2, 'nav', '', 'data/navigation-map'), toPortIdx='4'),
+        dict(_wire('slam', 3, 'nav', '', 'state/map-pose'), toPortIdx='5'),
+    ]
+    cards = [_card('nav', 'navi'), _card('slam', 'pointcloud_slam'), _card('depth', 'camera_depth'),
+             _card('cloud', 'lidar_cloud'), _card('odom', 'loco_state')]
+    assert run({'cards': cards, 'connections': connections}) is True
+    assert set(rig.starts['nav']['input_topics']) == {
+        '/bumi/depth', '/slam/odom', '/pointcloud_slam/navigation_map', '/pointcloud_slam/map_pose'}

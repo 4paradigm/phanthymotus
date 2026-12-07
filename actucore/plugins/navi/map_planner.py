@@ -1,0 +1,387 @@
+"""Plan in a saved occupancy grid. All public coordinates are in its map frame."""
+import base64
+import binascii
+from functools import lru_cache
+import heapq
+import math
+import zlib
+
+import numpy as np
+
+
+_MAX_CELLS = 16 * 1024 * 1024
+_STEPS = ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+
+
+def _number(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("expected a finite map coordinate or dimension")
+    return value
+
+
+def _integer(value, minimum):
+    if type(value) is not int or value < minimum:
+        raise ValueError("invalid map revision or dimensions")
+    return value
+
+
+def _name(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("missing map, frame or place name")
+    return value
+
+
+class NavigationMap:
+    def __init__(self, payload, radius_m, tracking_margin_m=0., *, half_length_m=None, half_width_m=None):
+        if not isinstance(payload, dict) or payload.get("schema") != "motus.navigation_map/1":
+            raise ValueError("invalid navigation map schema")
+        self.map_id = _name(payload.get("map_id"))
+        self.frame_id = _name(payload.get("frame_id"))
+        self.revision = _integer(payload.get("revision"), 1)
+        self.width = _integer(payload.get("width"), 1)
+        self.height = _integer(payload.get("height"), 1)
+        size = self.width * self.height
+        if size > _MAX_CELLS:
+            raise ValueError("navigation map exceeds the cell limit")
+        self.resolution = _number(payload.get("resolution_m"))
+        if self.resolution <= 0 or _number(radius_m) <= 0:
+            raise ValueError("resolution and footprint radius must be positive")
+        self._radius = radius_m / self.resolution + 1e-10  # Treat tangency as collision.
+        if _number(tracking_margin_m) < 0:
+            raise ValueError("tracking margin must be nonnegative")
+        self._preferred_radius = self._radius + tracking_margin_m / self.resolution
+        self._rect = None
+        if half_length_m is not None or half_width_m is not None:
+            length, width = _number(half_length_m), _number(half_width_m)
+            base_radius = math.hypot(length, width)
+            if min(length, width) <= 0 or radius_m < base_radius:
+                raise ValueError("invalid chassis footprint or safety radius")
+            self._rect = (length / self.resolution, width / self.resolution)
+            self._padding = (radius_m - base_radius) / self.resolution + 1e-10
+        origin = payload.get("origin")
+        if not isinstance(origin, dict):
+            raise ValueError("invalid map origin")
+        self._x, self._y, yaw = (_number(origin.get(k)) for k in ("x", "y", "yaw"))
+        self._yaw = yaw
+        self._cos, self._sin = math.cos(yaw), math.sin(yaw)
+        data = payload.get("cells")
+        if not isinstance(data, str):
+            raise ValueError("missing encoded navigation grid")
+        try:
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(base64.b64decode(data, validate=True), size + 1)
+        except (binascii.Error, zlib.error) as exc:
+            raise ValueError("corrupt navigation grid") from exc
+        if not decoder.eof or decoder.unused_data or len(raw) != size:
+            raise ValueError("grid payload does not match dimensions")
+        cells = np.frombuffer(raw, dtype=np.int8).reshape(self.height, self.width)
+        if not ((cells == -1) | (cells == 0) | (cells == 100)).all():
+            raise ValueError("invalid occupancy value")
+        self._blocked = cells != 0
+        places = payload.get("places")
+        if not isinstance(places, list):
+            raise ValueError("invalid navigation map places")
+        self.places = {}
+        for place in places:
+            if not isinstance(place, dict):
+                raise ValueError("invalid place")
+            name = _name(place.get("name"))
+            if name in self.places:
+                raise ValueError("ambiguous place name")
+            entry = {"name": name, "x": _number(place.get("x")), "y": _number(place.get("y"))}
+            if "yaw" in place:
+                entry["yaw"] = _number(place["yaw"])
+            self.places[name] = entry
+
+    def _grid(self, point):
+        x, y = point
+        x, y = _number(x) - self._x, _number(y) - self._y
+        return ((self._cos*x + self._sin*y) / self.resolution,
+                (-self._sin*x + self._cos*y) / self.resolution)
+
+    def _world(self, point):
+        x, y = point
+        return (self._x + self.resolution * (self._cos*x - self._sin*y),
+                self._y + self.resolution * (self._sin*x + self._cos*y))
+
+    def _clear(self, a, b, radius):
+        """Check a whole swept disk against closed unit cells in grid coordinates."""
+        ax, ay = a
+        bx, by = b
+        r = radius
+        xmin, xmax = min(ax, bx), max(ax, bx)
+        ymin, ymax = min(ay, by), max(ay, by)
+        if xmin <= r or ymin <= r or xmax >= self.width-r or ymax >= self.height-r:
+            return False
+        left, bottom = math.ceil(xmin-r)-1, math.ceil(ymin-r)-1
+        row, col = np.nonzero(self._blocked[bottom:math.floor(ymax+r)+1,
+                                            left:math.floor(xmax+r)+1])
+        if not len(col):
+            return True
+        cx, cy = col + (left+.5), row + (bottom+.5)
+        dx, dy = bx-ax, by-ay
+        # A square expanded by a disk consists of two face strips and four
+        # corner disks. Test each strip on the x, y and segment-normal axes.
+        for hx, hy in ((.5+r, .5), (.5, .5+r)):
+            overlaps = ((cx+hx >= xmin) & (cx-hx <= xmax) &
+                        (cy+hy >= ymin) & (cy-hy <= ymax) &
+                        (abs((cx-ax)*dy - (cy-ay)*dx) <= hx*abs(dy) + hy*abs(dx)))
+            if overlaps.any():
+                return False
+        length2 = dx*dx + dy*dy
+        for ox, oy in ((-.5, -.5), (-.5, .5), (.5, -.5), (.5, .5)):
+            x, y = cx + ox - ax, cy + oy - ay
+            t = np.clip((x*dx + y*dy) / length2, 0., 1.) if length2 else 0.
+            if (((x-t*dx)**2 + (y-t*dy)**2) <= r*r).any():
+                return False
+        return True
+
+    def _rectangle_clear(self, a, b, heading, extra=0.):
+        """Sweep a fixed rectangle along a chord, with isotropic clearance.
+
+        The swept polygon's separating axes are the grid axes, the chassis
+        axes and the chord normal. Expanding each projection by the padding
+        conservatively includes the rounded corners of the padded footprint.
+        """
+        length, width = self._rect
+        c, s = math.cos(heading), math.sin(heading)
+        padding = self._padding + extra
+        rx = length*abs(c) + width*abs(s) + padding
+        ry = length*abs(s) + width*abs(c) + padding
+        ax, ay = a
+        bx, by = b
+        xmin, xmax = min(ax, bx)-rx, max(ax, bx)+rx
+        ymin, ymax = min(ay, by)-ry, max(ay, by)+ry
+        if xmin <= 0 or ymin <= 0 or xmax >= self.width or ymax >= self.height:
+            return False
+        left, bottom = math.ceil(xmin)-1, math.ceil(ymin)-1
+        rows, cols = np.nonzero(self._blocked[bottom:math.floor(ymax)+1,
+                                              left:math.floor(xmax)+1])
+        if not len(cols):
+            return True
+        dx, dy = bx-ax, by-ay
+        cx = cols + (left + .5 - (ax + bx)/2)
+        cy = rows + (bottom + .5 - (ay + by)/2)
+        overlap = np.ones(len(cols), dtype=bool)
+        # The crop already tests the grid x/y axes, including boundary contact.
+        for nx, ny in ((c, s), (-s, c), (-dy, dx)):
+            limit = (length*abs(nx*c + ny*s) + width*abs(-nx*s + ny*c)
+                     + .5*abs(nx*dx + ny*dy) + .5*(abs(nx)+abs(ny))
+                     + padding*math.hypot(nx, ny))
+            overlap &= abs(cx*nx + cy*ny) <= limit
+        return not overlap.any()
+
+    def _motion_clear(self, pos, heading, vx, vy, wz, duration, waypoint=None):
+        # Each interval uses the exact constant-twist endpoint. Bound the
+        # centre arc's deviation from its chord by max_acceleration * dt² / 8,
+        # and the corner rotation about the midpoint yaw by its chord length.
+        steps = max(1, math.ceil(abs(wz*duration)/math.radians(5)))
+        dt = duration / steps
+        half_turn = wz*dt/2
+        chord_time = dt * (math.sin(half_turn)/half_turn if half_turn else 1.)
+        sagitta = math.hypot(vx, vy) * abs(wz) * dt*dt/8
+        corner = 2*self._radius * math.sin(abs(half_turn)/2)
+        for _ in range(steps):
+            mid = heading + half_turn
+            c, s = math.cos(mid), math.sin(mid)
+            end = (pos[0] + chord_time*(vx*c - vy*s), pos[1] + chord_time*(vx*s + vy*c))
+            clear = self._clear(pos, end, self._radius + sagitta)
+            if not clear and self._rect is not None:
+                clear = self._rectangle_clear(pos, end, mid, sagitta + corner)
+            if not clear:
+                return False
+            pos, heading = end, heading + 2*half_turn
+        return (waypoint is None or (vx == 0 and vy == 0)
+                or self._approach_clear(pos, waypoint, heading))
+
+    def motion_clear(self, pose, twist, duration_s, *, waypoint=None):
+        """Check the whole held body twist, optionally including its onward leg."""
+        x, y, yaw = pose
+        vx, vy, wz = (_number(v) for v in twist)
+        if _number(duration_s) < 0:
+            raise ValueError("negative motion duration")
+        return self._motion_clear(self._grid((x, y)), _number(yaw) - self._yaw,
+                                  vx/self.resolution, vy/self.resolution, wz, duration_s,
+                                  self._grid(waypoint) if waypoint is not None else None)
+
+    def _approach_clear(self, a, b, heading):
+        if self._clear(a, b, self._radius):
+            return True
+        if self._rect is None or heading is None:
+            return False
+        if a == b:
+            return self._rectangle_clear(a, b, heading)
+        direction = math.atan2(b[1]-a[1], b[0]-a[0])
+        turn = math.remainder(direction-heading, 2*math.pi)
+        return (self._rectangle_clear(a, b, direction)
+                and (self._clear(a, a, self._radius)
+                     or self._motion_clear(a, heading, 0., 0., turn, 1.)))
+
+    def segment_clear(self, start, end):
+        """Check the swept base footprint between two map-frame positions."""
+        return self._clear(self._grid(start), self._grid(end), self._radius)
+
+    def plan(self, start, goal, start_yaw=None):
+        """Return a line-of-sight-checked polyline with the exact endpoints."""
+        heading = None if start_yaw is None else _number(start_yaw) - self._yaw
+        if self._preferred_radius > self._radius:
+            try:
+                return self._plan(start, goal, self._preferred_radius)
+            except ValueError:
+                # A narrow passage or endpoint may fit only the base envelope.
+                pass
+        try:
+            return self._plan(start, goal, self._radius)
+        except ValueError:
+            if self._rect is None or heading is None:
+                raise
+        return self._oriented_path(start, goal, heading)
+
+    def _plan(self, start, goal, radius):
+        a, b = self._grid(start), self._grid(goal)
+        if not self._clear(a, a, radius) or not self._clear(b, b, radius):
+            raise ValueError("start or goal footprint is outside known free space")
+        if self._clear(a, b, radius):
+            return [tuple(start), tuple(goal)]
+        source = (math.floor(a[0]), math.floor(a[1]))
+        target = (math.floor(b[0]), math.floor(b[1]))
+
+        def center(node):
+            return node[0] + .5, node[1] + .5
+
+        if not self._clear(a, center(source), radius) or not self._clear(center(target), b, radius):
+            raise ValueError("endpoint has no safe connection to its grid cell")
+
+        @lru_cache(maxsize=None)
+        def walkable(x, y):
+            point = (x + .5, y + .5)
+            return self._clear(point, point, radius)
+
+        costs, parents = {source: 0.}, {}
+        queue = [(0., 0., source)]
+        while queue:
+            _, cost, node = heapq.heappop(queue)
+            if node == target:
+                break
+            if cost != costs[node]:
+                continue
+            x, y = node
+            for dx, dy in _STEPS:
+                nxt = (x+dx, y+dy)
+                new_cost = cost + (math.sqrt(2) if dx and dy else 1.)
+                if new_cost >= costs.get(nxt, math.inf) or not walkable(*nxt):
+                    continue
+                # Between adjacent centers, every grid square is nearest to
+                # one of the rectangle's corners. Check the other two too.
+                if dx and dy and not (walkable(x+dx, y) and walkable(x, y+dy)):
+                    continue
+                costs[nxt], parents[nxt] = new_cost, node
+                hx, hy = abs(nxt[0]-target[0]), abs(nxt[1]-target[1])
+                heuristic = max(hx, hy) + (math.sqrt(2)-1) * min(hx, hy)
+                heapq.heappush(queue, (new_cost + heuristic, new_cost, nxt))
+        else:
+            raise ValueError("no footprint-safe route in known free space")
+
+        nodes = [target]
+        while nodes[-1] != source:
+            nodes.append(parents[nodes[-1]])
+        points = [a] + [center(node) for node in reversed(nodes)] + [b]
+        corners = [a]
+        for i in range(1, len(points)-1):
+            if not self._clear(corners[-1], points[i+1], radius):
+                corners.append(points[i])
+        return [tuple(start)] + [self._world(p) for p in corners[1:]] + [tuple(goal)]
+
+    def _oriented_path(self, start, goal, heading):
+        """Use straight oriented moves through necks and turn in clear space."""
+        a, b = self._grid(start), self._grid(goal)
+        if (not self._rectangle_clear(a, a, heading)
+                or not self._clear(b, b, min(self._rect) + self._padding)):
+            raise ValueError("start or goal footprint is outside known free space")
+        if self._approach_clear(a, b, heading):
+            return [tuple(start), tuple(goal)]
+
+        # Anchor the lattice at the measured point so a perfectly aligned
+        # base in a narrow corridor need not pivot to a nearby cell center.
+        def point(x, y):
+            return (a[0] + x, a[1] + y)
+
+        @lru_cache(maxsize=None)
+        def can_pivot(x, y):
+            p = point(x, y)
+            return self._clear(p, p, self._radius)
+
+        @lru_cache(maxsize=None)
+        def straight(x, y, step):
+            dx, dy = step
+            return self._rectangle_clear(point(x, y), point(x+dx, y+dy), math.atan2(dy, dx))
+
+        # A disk-clear position can accept the next heading from any arrival.
+        # In a neck, retain the approach heading and continue straight.
+        direction = {step: math.atan2(step[1], step[0]) for step in _STEPS}
+        source = (0, 0, -1)
+        costs, parents = {source: 0.}, {}
+        queue = [(math.dist(a, b), 0., source)]
+        while queue:
+            _, cost, node = heapq.heappop(queue)
+            if cost != costs[node]:
+                continue
+            x, y, incoming = node
+            p = point(x, y)
+            can_turn = can_pivot(x, y)
+            yaw = direction[_STEPS[incoming]] if incoming >= 0 else heading
+            if math.dist(p, b) <= math.sqrt(2) and self._approach_clear(p, b, yaw):
+                break
+            for k, step in enumerate(_STEPS):
+                dx, dy = step
+                nx, ny = x+dx, y+dy
+                if not can_turn and incoming >= 0 and k != incoming:
+                    continue
+                if not straight(x, y, step):
+                    continue
+                if node == source and not can_turn and not self._approach_clear(p, point(nx, ny), heading):
+                    continue
+                nxt = (nx, ny, -1 if can_pivot(nx, ny) else k)
+                new_cost = cost + math.hypot(dx,dy)
+                if new_cost < costs.get(nxt, math.inf):
+                    costs[nxt], parents[nxt] = new_cost, node
+                    heapq.heappush(queue, (new_cost + math.dist(point(nx, ny), b), new_cost, nxt))
+        else:
+            raise ValueError("no footprint-safe route in known free space")
+
+        points = [b]
+        while node != source:
+            points.append(point(*node[:2]))
+            node = parents[node]
+        points.append(a)
+        corners = [a]
+        for p in reversed(points[:-1]):
+            if math.dist(corners[-1], p) < 1e-10:
+                continue
+            if len(corners) >= 2:
+                u, v = corners[-2], corners[-1]
+                dx, dy = v[0]-u[0], v[1]-u[1]
+                ex, ey = p[0]-v[0], p[1]-v[1]
+                if abs(dx*ey - dy*ex) < 1e-12 and dx*ex + dy*ey > 0:
+                    corners.pop()
+            corners.append(p)
+        return [tuple(start)] + [self._world(p) for p in corners[1:-1]] + [tuple(goal)]
+
+    def lookahead(self, position, path, index, distance_m, yaw=None):
+        """Advance towards the furthest visible route leg within the lookahead."""
+        if _number(distance_m) <= 0 or not 0 <= index < len(path):
+            raise ValueError("invalid path lookahead")
+        robot = self._grid(position)
+        heading = None if yaw is None else _number(yaw) - self._yaw
+        if not self._approach_clear(robot, self._grid(path[index]), heading):
+            raise ValueError("no safe connection to current route waypoint")
+        while index + 1 < len(path) and math.dist(position, path[index]) <= distance_m:
+            if not self._approach_clear(robot, self._grid(path[index+1]), heading):
+                break
+            index += 1
+        end = path[index]
+        length = math.dist(position, end)
+        if length <= distance_m:
+            return end, index
+        fraction = distance_m / length
+        return tuple(a + fraction*(b-a) for a, b in zip(position, end)), index

@@ -9,6 +9,19 @@ Connects to Agent Core via MCP tool calls and exchanges
 audio, images and results over ROS2 DDS topics. On Jetson the vision models and
 the local TTS engines run on TensorRT.
 
+## Saved-map navigation outputs
+
+Select a saved map by name with `pointcloud_slam.select_map`. The two navigation outputs refer to the same `map_id`, integer `revision`, `segment_id` and `frame_id`. The first two output ports continue to provide the 3-D preview and SLAM diagnostics.
+
+| Port | Topic and format | Payload |
+|---|---|---|
+| 2 | `/pointcloud_slam/navigation_map`, `data/navigation-map` | `motus.navigation_map/1` with width, height, resolution in meters, origin (x, y, yaw), places and cells. Cells are signed bytes in row-major order (-1 unknown, 0 free, 100 occupied), zlib-compressed and Base64-encoded. The ROS String publisher retains the last map with reliable, transient-local QoS. |
+| 3 | `/pointcloud_slam/map_pose`, `state/map-pose` | `motus.map_pose/1` with localization status. A localized sample includes base x/y in meters, ROS yaw in radians, `child_frame_id`, `stamp_ms` and `last_match_stamp_ms`. The latter identifies the last geometrically verified scan. A searching or lost sample has no coordinates. |
+
+The selected native map segment must contain optimized poses, 3-D scans and local occupancy cells. Live odometry must describe the base center with x forward. Use measurement timestamps mapped to Unix epoch milliseconds on the same time base as ActuCore. Map selection is read-only.
+
+Cold localization checks a window of 22 scans against the saved segment. It requires views separated by at least 0.40 m or 15° and compares distinct location hypotheses. The card stays in `searching` when the views are too similar. After acquiring a location it checks each new scan against the map and uses measured odometry between checks. See the [ActuCore wiring and actions](../actucore/README.md#导航到已保存的标点).
+
 ## Measured body odometry for fusion and SLAM
 
 A driver publishing `motus.odom/1` can declare a measured body pose in

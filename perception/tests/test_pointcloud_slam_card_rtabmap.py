@@ -105,7 +105,8 @@ def test_card_starts_mapping_with_cloud_and_existing_odom_without_rgbd(card):
     assert call(card, 'start_mapping', map_name='Hall')['state'] == 'running'
     assert card._node.inputs == ('/pose', '/cloud')
     assert call(card, 'info')['topic_out'] == card.get_tools()[0]['topic_out']
-    assert [port['format'] for port in card.get_tools()[0]['topic_out']] == ['sensor/mapping', 'data/json']
+    assert [port['format'] for port in card.get_tools()[0]['topic_out']] == [
+            'sensor/mapping', 'data/json', 'data/navigation-map', 'state/map-pose']
 
 
 def test_duplicate_start_reports_the_current_mapping_session(card):
@@ -903,7 +904,8 @@ def test_stable_mapping_output_for_live_and_saved_views(card):
     from plugins.pointcloud_slam_preview import PREVIEW_TOPIC
     expected = card.get_tools()[0]['topic_out']
     assert [(port['topic'], port['format']) for port in expected] == [
-        (PREVIEW_TOPIC, 'sensor/mapping'), ('/pointcloud_slam/status', 'data/json')]
+        (PREVIEW_TOPIC, 'sensor/mapping'), ('/pointcloud_slam/status', 'data/json'),
+        ('/pointcloud_slam/navigation_map', 'data/navigation-map'), ('/pointcloud_slam/map_pose', 'state/map-pose')]
     assert call(card, 'info')['topic_out'] == expected
     assert card.dispatch('pointcloud_slam', arguments())['topic_out'] == expected
     running = call(card, 'start_mapping', map_name='Hall')
@@ -1038,7 +1040,8 @@ def test_core_main_topics_can_resolve_generic_geometry_without_robot_name(card, 
         assert plugin._session_settings['cloud_frame'] == 'sensor'
         assert plugin._session_settings['child_frame'] == '{segment_id}_base'
         assert call(plugin, 'info')['input_provenance']['resolution'] == 'observed_ros_messages'
-        assert [port['format'] for port in plugin.get_tools()[0]['topic_out']] == ['sensor/mapping', 'data/json']
+        assert [port['format'] for port in plugin.get_tools()[0]['topic_out']] == [
+            'sensor/mapping', 'data/json', 'data/navigation-map', 'state/map-pose']
     finally:
         plugin.shutdown()
 
@@ -1374,3 +1377,92 @@ def test_select_and_delete_require_name_and_reject_ids(card, action):
                  {'map_id': saved['map_id'], 'map_name': saved['map_name']}):
         assert call(card, action, **args)['state'] == 'error'
     assert call(card, 'list_maps')['maps'][0]['id'] == saved['map_id']
+
+
+def test_selected_map_drives_distinct_live_pose_and_republishes_edited_places(card, monkeypatch):
+    import base64
+    import zlib
+    import numpy as np
+    from std_msgs.msg import String
+    from plugins import pointcloud_slam_navigation
+    from test_pointcloud_slam_ros import cloud
+    from test_pointcloud_slam_stream import chassis
+
+    class Matcher:
+        def __init__(self, database):
+            assert database.is_file()
+            self.grid = dict(width=3, height=1, resolution=.08, origin_x=-1., origin_y=2.,
+                             data=np.array([[-1, 0, 100]], dtype=np.int8))
+
+        def observe(self, stamp, points, odom):
+            np.testing.assert_allclose(points, [[1., 2., 3.]])
+            pose = np.eye(4)
+            pose[:2, 3] = (2., 3.)
+            return dict(status='localized', stamp_ns=stamp, last_match_stamp_ns=stamp, pose=pose)
+
+    monkeypatch.setattr(pointcloud_slam_navigation, 'SavedMapNavigation', Matcher)
+    node = capture(card)
+    original_artifacts = node.artifacts
+
+    def tagged_artifacts():
+        artifacts = original_artifacts()
+        segment = artifacts['segments'][0]
+        packet = bytearray(segment['snapshot'])
+        packet[12] |= 16  # Historical base-referenced map.
+        segment.update(snapshot=bytes(packet), places=[dict(name='door', segment_id='run', x=1., y=2.)])
+        return artifacts
+
+    node.artifacts = tagged_artifacts
+    saved = call(card, 'stop_mapping')
+    assert call(card, 'select_map', map_name=saved['map_name'])['state'] == 'map_selected'
+    nav = card._navigation
+    outputs = {p.topic: p.messages for p in nav.publishers}
+    grids, poses = outputs[module.MAP_TOPIC], outputs[module.POSE_TOPIC]
+    assert _wait_until(lambda: grids)
+    grid = json.loads(grids[-1])
+    assert zlib.decompress(base64.b64decode(grid['cells'])) == bytes([255, 0, 100])
+    assert grid['places'] == [dict(name='door', x=1., y=2.)]
+    assert json.loads(poses[-1])['status'] == 'searching'
+    subs = {s.topic: s.callback for s in nav.subscriptions}
+    def feed_pose(packet):
+        msg = String()
+        msg.data = json.dumps(packet)
+        subs['/pose'](msg)
+    feed_pose(chassis(1000))
+    subs['/cloud'](cloud())
+    assert _wait_until(lambda: json.loads(poses[-1])['status'] == 'localized')
+    feed_pose(chassis(1100, x=.1))
+    current = json.loads(poses[-1])
+    assert (current['x'], current['y']) == pytest.approx((2.1, 3.))
+    assert (current['stamp_ms'], current['last_match_stamp_ms']) == (1100, 1000)
+    subs['/cloud'](cloud())  # A duplicate must not revoke or renew this fix.
+    assert nav._pending is None and nav.status()['state'] == 'localized'
+    assert all(current[k] == grid[k] for k in ('map_id', 'revision', 'segment_id', 'frame_id'))
+    assert call(card, 'untag_place', tag_name='door')['state'] == 'ok'
+    assert json.loads(grids[-1])['places'] == []
+    feed_pose(dict(schema='motus.odom/1', pose=None))
+    assert json.loads(poses[-1])['status'] == 'lost'
+    assert 'x' not in json.loads(poses[-1])
+    assert call(card, 'start_mapping', map_name='Next')['state'] == 'running'
+    assert nav.destroyed
+    assert json.loads(grids[-1])['available'] is False
+
+
+def test_saved_optical_segment_stays_viewable_and_withholds_navigation_pose(card):
+    node = capture(card)
+    original = node.artifacts
+
+    def optical_artifacts():
+        artifacts = original()
+        segment = artifacts['segments'][0]
+        packet = bytearray(segment['snapshot'])
+        packet[12] |= 8  # Optical axes.
+        segment['snapshot'] = bytes(packet)
+        return artifacts
+
+    node.artifacts = optical_artifacts
+    saved = call(card, 'stop_mapping')
+    assert call(card, 'select_map', map_name=saved['map_name'])['snapshot_available']
+    assert _wait_until(lambda: card._navigation.status()['state'] == 'lost')
+    assert 'horizontal' in card._navigation.status()['reason']
+    assert not card._navigation._grid_pub.messages

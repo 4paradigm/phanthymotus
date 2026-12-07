@@ -63,6 +63,10 @@ class SlamStream:
         self._dropped_pending = 0
 
     @property
+    def current_measured_pose(self):
+        return self._pose_anchor if self._odom_state == 'tracking' else None
+
+    @property
     def pending_count(self):
         return len(self._pending)
 

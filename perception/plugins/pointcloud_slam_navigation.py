@@ -1,0 +1,279 @@
+"""Planar global scan localization in one immutable, body-referenced RTAB-Map segment."""
+import math
+import sqlite3
+import subprocess
+from collections import deque
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+
+from .pointcloud_slam_snapshot import _matrix, _optimized_poses, _transform, _unpack
+
+
+# Fit in five height bands so a floor or a common wall alone cannot dominate XY correlation.
+_HEIGHTS = np.array([.18, .60, 1.15, 1.70, 2.25, 3.06])
+_RESOLUTION = .20  # Coarse search only. ICP and verification use the 3-D reference.
+_SCAN_RANGE = 6.
+_WINDOW = 22
+_MIN_POINTS = 60
+
+
+def _voxel(points, size):
+    if not len(points):
+        return points
+    cells = np.floor(points / size).astype(np.int32)
+    keys = cells.view(np.dtype((np.void, cells.dtype.itemsize * 3))).ravel()
+    _, indices = np.unique(keys, return_index=True)
+    return np.ascontiguousarray(points[indices], dtype=np.float32)
+
+
+def _scan(points):
+    points = np.asarray(points)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError('body scan must contain XYZ points')
+    keep = (np.isfinite(points).all(axis=1) & (points[:, 2] >= _HEIGHTS[0])
+            & (points[:, 2] < _HEIGHTS[-1]) & (np.hypot(points[:, 0], points[:, 1]) < _SCAN_RANGE))
+    return _voxel(points[keep], .11)
+
+
+def _grid(database):
+    uri = database.as_uri() + '?mode=ro&immutable=1'
+    result = subprocess.run(['motus-saved-grid', uri], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        raise ValueError('saved occupancy grid unavailable: ' +
+                         result.stderr[-500:].decode(errors='replace'))
+    header, raw = result.stdout.split(b'\n', 1)
+    width, height, x, y, size = header.split()
+    width, height = int(width), int(height)
+    x, y, size = float(x), float(y), float(size)
+    if (width <= 0 or height <= 0 or width * height != len(raw) or size <= 0
+            or not np.isfinite([x, y, size]).all()):
+        raise ValueError('invalid saved occupancy grid')
+    data = np.frombuffer(raw, dtype=np.int8).reshape(height, width)
+    return dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
+
+
+def _reference(database):
+    points = []
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+        poses = _optimized_poses(conn)
+        if not poses:
+            raise ValueError('saved optimized graph required for navigation')
+        for node_id, scan, info in conn.execute('SELECT id,scan,scan_info FROM Data WHERE scan IS NOT NULL'):
+            if node_id <= 0 or node_id not in poses or not info:
+                continue
+            mount, sensor = _matrix(info[28:]), _unpack(scan)
+            if mount is not None and sensor is not None:
+                body = _scan(_transform(sensor, mount))
+                if len(body):
+                    points.append(_transform(body, poses[node_id]))
+    if not points:
+        raise ValueError('saved optimized graph has no XYZ scans')
+    height = float(np.median([p[2, 3] for i, p in poses.items() if i > 0]))
+    reference = _voxel(np.concatenate(points), .09)
+    reference[:, 2] -= height  # Search relative to the body height of this floor.
+    return reference, height
+
+
+def _rotation(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s], [s, c]])
+
+
+def _planar(x, y, yaw):
+    pose = np.eye(4)
+    pose[:2, :2] = _rotation(yaw)
+    pose[:2, 3] = x, y
+    return pose
+
+
+def _yaw(pose):
+    return math.atan2(pose[1, 0], pose[0, 0])
+
+
+def _near(a, b):
+    return (np.linalg.norm(a[:2, 3] - b[:2, 3]) < .8 and
+            abs(math.remainder(_yaw(a) - _yaw(b), 2 * math.pi)) < math.radians(18))
+
+
+class SavedMapNavigation:
+    """Own one serial worker per selected segment. No methods perform ROS I/O."""
+
+    def __init__(self, database_path):
+        import cv2
+
+        database = Path(database_path).resolve(strict=True)
+        self.grid = _grid(database)
+        self._reference, self._height = _reference(database)
+        self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
+        self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1
+        shape = np.ceil((self._reference[:, :2].max(axis=0) + 1 - self._origin) / _RESOLUTION)
+        if shape.prod() > 2_000_000:
+            raise ValueError('saved map exceeds planar search capacity')
+        self._layers = []
+        for lo, hi in zip(_HEIGHTS, _HEIGHTS[1:]):
+            band = self._reference[(self._reference[:, 2] >= lo) & (self._reference[:, 2] < hi), :2]
+            x, y = np.rint((band - self._origin) / _RESOLUTION).astype(int).T
+            raster = np.ones(shape[::-1].astype(int), dtype=np.uint8)
+            raster[y, x] = 0
+            if len(band):
+                distance = cv2.distanceTransform(raster, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+                raster = np.exp(-.5 * (distance * _RESOLUTION / .14) ** 2)
+            else:
+                raster = np.zeros_like(raster, dtype=np.float32)
+            self._layers.append(raster)
+        self.reset()
+
+    def reset(self):
+        self._window = deque(maxlen=_WINDOW)
+        self._correction = None
+        self._stamp = 0
+        self._match_stamp = 0
+        self._match_odom = None
+
+    def _nearest(self, points):
+        indices, squared = self._tree.knnSearch(np.ascontiguousarray(points, dtype=np.float32),
+                                                1, params=dict(checks=32))
+        return indices.ravel(), np.sqrt(squared.ravel())
+
+    def _refine(self, fit, pose, steps=16):
+        # Fit XY/yaw around the predicted base centre. Preserve roll, pitch and height.
+        pose = pose.copy()
+        for _ in range(steps):
+            moved = _transform(fit, pose)
+            ids, distances = self._nearest(moved)
+            take = distances < .40
+            if np.count_nonzero(take) < 15:
+                break
+            arm = moved[take, :2] - pose[:2, 3]
+            diff = self._reference[ids[take], :2] - moved[take, :2]
+            weight = np.sqrt(np.minimum(1., .12 / np.maximum(distances[take], 1e-7)))
+            A = np.zeros((len(arm), 2, 3))
+            A[:, 0, 0] = A[:, 1, 1] = 1.
+            A[:, 0, 2], A[:, 1, 2] = -arm[:, 1], arm[:, 0]
+            delta = np.linalg.lstsq((A * weight[:, None, None]).reshape(-1, 3),
+                                    (diff * weight[:, None]).ravel(), rcond=None)[0]
+            pose[:2, 3] += delta[:2]
+            pose[:2, :3] = _rotation(delta[2]) @ pose[:2, :3]
+            if np.linalg.norm(delta) < .0004:
+                break
+        return pose
+
+    def _validation(self, points, pose):
+        distances = self._nearest(_transform(points, pose))[1]
+        return float(np.mean(distances < .15)), float(np.median(distances))
+
+    def _candidates(self, fit):
+        import cv2
+
+        bands = np.searchsorted(_HEIGHTS, fit[:, 2], side='right') - 1
+        radius = int(np.ceil(np.max(np.linalg.norm(fit[:, :2], axis=1)) / _RESOLUTION)) + 1
+        candidates = []
+        for angle in range(-180, 180, 5):
+            yaw = math.radians(angle)
+            offsets = np.rint(fit[:, :2] @ _rotation(yaw).T / _RESOLUTION).astype(int)
+            score = np.zeros_like(self._layers[0])
+            for i, layer in enumerate(self._layers):
+                xy = offsets[bands == i] + radius
+                if len(xy):
+                    kernel = np.zeros((radius * 2 + 1, radius * 2 + 1), np.float32)
+                    np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1)
+                    score += cv2.filter2D(layer, -1, kernel, borderType=cv2.BORDER_CONSTANT)
+            for _ in range(4):
+                y, x = np.unravel_index(np.argmax(score), score.shape)
+                tx, ty = self._origin + np.array([x, y]) * _RESOLUTION
+                candidates.append((score[y, x], _planar(tx, ty, yaw)))
+                score[max(0, y-5):y+6, max(0, x-5):x+6] = -np.inf
+        distinct = []
+        for _, candidate in sorted(candidates, reverse=True, key=lambda c: c[0]):
+            if not any(_near(candidate, other) for other in distinct):
+                distinct.append(candidate)
+                if len(distinct) == 8:
+                    break
+        return distinct
+
+    def _global(self):
+        anchor = self._window[0][1]
+        inv = np.linalg.inv(anchor)
+        relative = [inv @ pose for _, pose in self._window]
+        # Near-identical stationary scans repeat the same features in both the
+        # fit and validation sets, producing confident aliases in long corridors.
+        if not any(np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or
+                   abs(_yaw(p)) >= math.radians(15) for p in relative):
+            return None, 0., 0.
+        if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
+            return None, 0., 0.
+        scans = [_transform(scan, p) for (scan, _), p in zip(self._window, relative)]
+        fit = _voxel(np.concatenate(scans[::3]), .19)
+        hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
+        checks = []
+        for candidate in self._candidates(fit):
+            pose = self._refine(fit, candidate)
+            checks.append((self._validation(hold, pose)[0], pose))
+        checks.sort(key=lambda c: c[0], reverse=True)
+        score, best = checks[0]
+        rival = max((s for s, p in checks[1:] if not _near(best, p)), default=0.)
+        correction = best @ inv if score >= .78 and score - rival >= .12 else None
+        return correction, score, rival
+
+    def observe(self, stamp_ns, body_points, odom_from_body):
+        """Accept matched capture-time inputs. Every emitted pose verifies the current scan."""
+        result = dict(status='searching', pose=None, stamp_ns=stamp_ns, last_match_stamp_ns=None,
+                      inlier_fraction=0.)
+        if stamp_ns <= self._stamp:
+            return result
+        previous_stamp, self._stamp = self._stamp, stamp_ns
+        pose = np.asarray(odom_from_body, dtype=float)
+        scan = _scan(body_points)
+        if pose.shape != (4, 4) or not np.isfinite(pose).all():
+            self.reset()
+            return result
+        if len(scan) < _MIN_POINTS:
+            return result
+        # Keep at most two sensor ranges between the anchor and the newest view.
+        # A jump must not become a displacement-sized correlation kernel.
+        while self._window and np.linalg.norm(self._window[0][1][:3, 3] - pose[:3, 3]) > 2 * _SCAN_RANGE:
+            self._window.popleft()
+        self._window.append((scan, pose.copy()))
+        correction = self._correction
+        # A poor frame emits no pose. Its next neighbour may still verify the last
+        # map/odom transform. Beyond a short odometry baseline require global evidence.
+        if correction is not None and (stamp_ns - self._match_stamp > 15e9 or
+                np.linalg.norm(pose[:3, 3] - self._match_odom[:3, 3]) > _SCAN_RANGE):
+            self._correction = correction = None
+        if correction is None:
+            if len(self._window) < _WINDOW:
+                return result
+            correction, score, rival = self._global()
+            result.update(global_inlier_fraction=score, alternative_fraction=rival)
+            # Collect fresh geometry before another whole-map search.
+            for _ in range(_WINDOW // 2):
+                self._window.popleft()
+            if correction is None:
+                return result
+        predicted = correction @ pose
+        # Disjoint voxels from the current frame fit and independently check the update.
+        sampled = _voxel(scan, .17)
+        predicted_fraction, predicted_error = self._validation(sampled[1::2], predicted)
+        refined = self._refine(sampled[::2], predicted, steps=5)
+        fraction, error = self._validation(sampled[1::2], refined)
+        # Avoid ratcheting along a repeated wall on stationary scans.
+        if predicted_fraction >= .78 and fraction < predicted_fraction + .04 and predicted_error - error < .012:
+            refined, fraction = predicted, predicted_fraction
+        result['inlier_fraction'] = fraction
+        reacquiring = self._correction is not None and previous_stamp != self._match_stamp
+        if reacquiring and fraction < .78:
+            refined = self._refine(sampled[::2], predicted)
+            fraction, _ = self._validation(sampled[1::2], refined)
+            result['inlier_fraction'] = fraction
+        if fraction < (.78 if reacquiring else .64) or not _near(refined, predicted):
+            return result
+        self._match_odom = pose.copy()
+        self._match_stamp = stamp_ns
+        self._correction = refined @ np.linalg.inv(pose)
+        mapped = refined.copy()
+        mapped[2, 3] += self._height
+        result.update(status='localized', pose=mapped, last_match_stamp_ns=stamp_ns)
+        return result

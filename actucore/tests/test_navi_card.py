@@ -129,7 +129,7 @@ def test_navigate_to_declares_completion():
     """Unlike the vla card. A policy runs until stopped; arriving somewhere is
     a finite action with an answer."""
     completion = _tool()["inputSchema"]["x-completion"]
-    assert completion["actions"] == ["navigate_to"]
+    assert completion["actions"] == ["navigate_to", "navigate_to_place"]
 
 
 def test_the_interrupt_hooks_stop_navigation():
@@ -149,7 +149,7 @@ def test_the_prefix_has_no_underscore():
 def test_it_declares_every_input_format_it_accepts():
     formats = {entry["format"] for entry in _tool()["topic_in"]}
     assert formats == {"data/json", "image/depth-zlib",
-                       "state/odom",
+                       "state/odom", "data/navigation-map", "state/map-pose",
                        # The raw camera, optional and only for the overlay.
                        "image/jpeg"}
 

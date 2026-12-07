@@ -1,10 +1,8 @@
-"""The navi card — go to a thing you can see.
+"""Navigate to a visible object or a named place on a localized saved map.
 
-Three wires in (what is there, how far away it is, and optionally how fast we
-are actually going) and one command stream out. The card's own job is small:
-negotiate once at start, then run `policy.step` on a timer and publish what it
-returns. All of the behaviour is in `policy.py`, all of the geometry in
-`depth.py`, and both are ROS-free so they can be tested without a robot.
+Detections supply visual goals. The saved occupancy grid and current map pose
+supply route waypoints for place goals. Both use the same local depth policy,
+chassis limits, command publisher and asynchronous action lifecycle.
 
 Built on the same skeleton as `plugins/vla/plugin.py`, including the several
 rules in it that were learned the hard way and apply verbatim here:
@@ -39,7 +37,7 @@ import queue
 import threading
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
@@ -47,6 +45,7 @@ from . import camera as camera_mod
 from . import depth as depth_mod
 from . import odom as odom_mod
 from . import policy as policy_mod
+from .map_planner import NavigationMap
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +116,13 @@ def _sensor_qos(depth=2):
                       history=HistoryPolicy.KEEP_LAST,
                       depth=depth,
                       durability=DurabilityPolicy.VOLATILE)
+
+
+@dataclass
+class PlaceRoute:
+    grid: NavigationMap
+    path: list
+    index: int = 1  # path[0] is the pose planning started from
 
 
 class NaviPlugin:
@@ -214,6 +220,12 @@ class NaviPlugin:
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
+        self._navigation_map = None
+        self._map_pose = None
+        self._map_pose_stamp_ms = 0
+        self._map_pose_received_ms = 0
+        self._place_route = None
+
         self._acp_action_id = ""
         self._limit_notes: list = []
         self._response_notes: list = []
@@ -254,7 +266,7 @@ class NaviPlugin:
             "name": "navi",
             "type": "processor",
             "multiInstance": False,
-            "description": ("视觉导航：朝一个目标走过去。目标不在视野里时会**自行"
+            "description": ("导航：可以按已保存的地图标记前往地点，也可以朝视觉目标走过去。目标不在视野里时会**自行"
                             "原地转身搜索**，所以不需要先手动转动机器人。"
                             "路上按深度减速避障，到设定距离停下。"
                             "底盘速度范围、横移能力、搜索转速和转向响应均从"
@@ -265,8 +277,9 @@ class NaviPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "list_visible_objects",
-                                        "navigate_to", "stop_navigation",
+                                        "navigate_to", "navigate_to_place", "stop_navigation",
                                         "pause", "resume", "info", "config"]},
+                    "tag_name": {"type": "string", "description": "所选地图中的地点标记全名"},
                     "target": {"type": "string",
                                "description": "要走过去的东西。用 list_visible_objects "
                                               "返回的 key（如 chair#azure）最准；"
@@ -311,6 +324,11 @@ class NaviPlugin:
                             "「跟着那个人」），用普通名字即可，不必先 "
                             "list_visible_objects —— 那一步在这里只是多一次往返。",
                     },
+                    "navigate_to_place": {
+                        "params": ["tag_name"], "required": ["tag_name"],
+                        "description": "前往当前所选地图的标记地点。需要地图、有效定位和新鲜深度图；"
+                                       "返回 action_id，到达或失败时回调。",
+                    },
                     "stop_navigation": {"params": [],
                                         "description": "停止导航，放弃当前目标"},
                     "pause": {"params": [], "description": "暂停，保留目标"},
@@ -323,7 +341,7 @@ class NaviPlugin:
                     },
                 },
                 # Unlike the vla card, this one finishes: arriving is an answer.
-                "x-completion": {"actions": ["navigate_to"], "timeout": 300},
+                "x-completion": {"actions": ["navigate_to", "navigate_to_place"], "timeout": 300},
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
                 "x-is-dangerous": True,
@@ -361,7 +379,7 @@ class NaviPlugin:
                                    "距离、三个轴的指令。只给人看"}],
             "topic_in": [
                 {"format": "data/json",
-                 "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
+                 "desc": "VOP 检测结果（视觉目标导航必需），可同时接入 visual_depth 的深度摘要"},
                 {"format": "image/jpeg",
                  "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
                          "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
@@ -370,6 +388,8 @@ class NaviPlugin:
                  "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
+                {"format": "data/navigation-map", "desc": "地点导航所用地图及标记"},
+                {"format": "state/map-pose", "desc": "地点导航所用的当前地图定位"},
             ],
         }]
 
@@ -383,6 +403,8 @@ class NaviPlugin:
             return self._list_visible_objects()
         if action == "navigate_to":
             return self._navigate_to(args)
+        if action == "navigate_to_place":
+            return self._navigate_to_place(args)
         if action == "stop_navigation":
             return self._stop_navigation()
         if action == "pause":
@@ -500,6 +522,9 @@ class NaviPlugin:
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
+            self._navigation_map = self._map_pose = self._place_route = None
+            self._map_pose_stamp_ms = self._map_pose_received_ms = 0
+            self._acp_action_id = ""
 
         with self._obs_lock:
             self._image_jpeg = None
@@ -777,6 +802,8 @@ class NaviPlugin:
             if not self._running:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
+            if self._binding and not self._binding.get("objects"):
+                return self._error("视觉目标导航需要 VOP 检测结果")
             # Tolerance is a property of this action, not persistent card
             # configuration.  Start each target from the strict default so a
             # generous tolerance used for one approach cannot leak into the
@@ -805,7 +832,12 @@ class NaviPlugin:
             # A new target discards everything remembered about the old one —
             # the search direction and the stuck timer both refer to a target
             # that is no longer being chased.
-            self._state = policy_mod.State(target=target)
+            pending = self._state.pending_stop if not self._state.target else None
+            if self._place_route is not None:
+                pending = self._brake_place("切换至视觉目标")
+                self._cancel_acp("切换至视觉目标")
+                self._place_route = None
+            self._state = policy_mod.State(target=target, pending_stop=pending)
             self._last_tick = time.time()
             self._paused = False
             # **The card mints this, agent-core does not supply it.** The ACP
@@ -815,7 +847,7 @@ class NaviPlugin:
             # and the completion later refers back to it. Reading it out of
             # `args` — which is what this did first — finds nothing, so no
             # pending is ever registered and no completion can be matched.
-            self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
             arrival = {"stop_distance_m": self._config.stop_distance_m,
                        "stop_tolerance_m": self._config.stop_tolerance_m,
                        "arrival_distance_m": self._config.arrival_distance_m}
@@ -825,7 +857,7 @@ class NaviPlugin:
                # Without it in the reply the action completes instantly as far
                # as the barrier is concerned, and the completion POST below
                # later refers to an id nobody is waiting on.
-               "action_id": self._acp_action_id,
+               "action_id": action_id,
                **arrival,
                "degraded": self._degradations()}
 
@@ -843,6 +875,193 @@ class NaviPlugin:
                               f"若它其实就在眼前，多半是 key 抄错了")
             out["visible_now"] = visible
         return out
+
+    def _navigate_to_place(self, args):
+        name = args.get("tag_name")
+        if not isinstance(name, str) or not name.strip():
+            return self._error("navigate_to_place 需要 tag_name")
+        name = name.strip()
+        with self._lock:
+            if not self._running or self._starting:
+                return self._error("请先在画布上启动导航卡片")
+            snapshot = self._navigation_map
+            if not snapshot:
+                return self._error("等待所选地图")
+            try:
+                x, y, yaw = self._localized_xyyaw(snapshot, int(time.time() * 1000))
+            except ValueError as error:
+                return self._error(str(error))
+            _, depth, _ = self.observation()
+            if depth is None or depth.get("map") is None:
+                return self._error("地点导航需要新鲜的完整深度图")
+            previous_state, paused = self._state, self._paused
+            half_length = (self._config.reactive_rear_m or 2. * self._config.half_width_m) / 2.
+            half_width = self._config.half_width_m
+            radius = math.hypot(half_length, half_width) + .10 * half_width
+            tracking_margin = self._config.clearance_margin_m
+        # Inflate and search outside the control lock. Cancellation and the
+        # current action's command/stop timer remain responsive during A*.
+        try:
+            grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
+                                 half_length_m=half_length, half_width_m=half_width)
+            if name not in grid.places:
+                raise ValueError(f"当前地图没有地点标记 {name!r}")
+            goal = grid.places[name]
+            path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
+        except ValueError as error:
+            return self._error(str(error))
+        with self._lock:
+            if (not self._running or self._state is not previous_state or self._paused != paused
+                    or self._navigation_map is not snapshot):
+                return self._error("规划期间地图或导航动作已改变")
+            try:
+                self._localized_xyyaw(snapshot, int(time.time() * 1000))
+            except ValueError as error:
+                return self._error(str(error))
+            pending = self._state.pending_stop
+            if self._acp_action_id:
+                pending = self._brake_place("切换至地图地点")
+                self._cancel_acp("切换至地图地点")
+            self._state = policy_mod.State(target=name, pending_stop=pending)
+            self._place_route = PlaceRoute(grid, path)
+            self._last_decision = None
+            self._last_tick = time.time()
+            self._paused = False
+            self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            return {"state": "running", "action_id": self._acp_action_id,
+                    "tag_name": name, "map_id": grid.map_id, "revision": grid.revision}
+
+    def _localized_xyyaw(self, snapshot, now_ms):
+        pose = self._map_pose
+        if not snapshot or not pose or pose.get("status") != "localized":
+            raise ValueError("等待有效地图定位")
+        if (pose.get("schema") != "motus.map_pose/1" or type(pose.get("revision")) is not int
+                or any(pose.get(k) != snapshot.get(k)
+                       for k in ("map_id", "revision", "frame_id", "segment_id"))):
+            raise ValueError("定位与当前地图版本或坐标系不一致")
+        stamp = pose.get("stamp_ms")
+        match = pose.get("last_match_stamp_ms")
+        if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
+                or not stamp <= self._map_pose_received_ms <= now_ms
+                or now_ms - stamp > self._config.max_obs_age_ms):
+            raise ValueError("地图定位时间无效或已过期")
+        xyz = tuple(pose.get(k) for k in ("x", "y", "yaw"))
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in xyz):
+            raise ValueError("地图定位坐标无效")
+        return xyz
+
+    def _on_map_input(self, role, message, node):
+        try:
+            data = json.loads(message.data)
+        except (TypeError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            data = None
+        with self._lock:
+            if node is not self._node:
+                return
+            if role == "map_pose":
+                # Lost/searching vetoes even with stamp 0. Old localized packets
+                # cannot reinstate motion after a newer loss.
+                stamp = data.get("stamp_ms") if data else None
+                identity = ("map_id", "revision", "segment_id", "frame_id")
+                matching = (data and self._navigation_map and
+                            all(data.get(k) == self._navigation_map.get(k) for k in identity))
+                if (matching and data.get("status") == "localized" and type(stamp) is int
+                        and stamp <= self._map_pose_stamp_ms):
+                    return
+                self._map_pose = data
+                now_ms = self._map_pose_received_ms = int(time.time() * 1000)
+                if matching and type(stamp) is int and 0 < stamp <= now_ms:
+                    self._map_pose_stamp_ms = max(stamp, self._map_pose_stamp_ms)
+                if self._place_route and any(self._published_twist):
+                    try:
+                        self._localized_xyyaw(self._navigation_map, now_ms)
+                    except ValueError as error:
+                        self._brake_place(str(error))
+                return
+            previous = self._navigation_map
+            if data and (data.get("schema") != "motus.navigation_map/1" or data.get("available") is False):
+                data = None
+            if data == previous:
+                return
+            self._navigation_map = data
+            if not previous or not data or any(previous.get(k) != data.get(k)
+                                                for k in ("map_id", "revision", "frame_id", "segment_id")):
+                self._map_pose = None
+                self._map_pose_stamp_ms = 0
+            if self._place_route and not self._state.arrived:
+                # Place edits can update the retained snapshot without changing
+                # the SLAM revision. Only edits to this destination affect it.
+                fields = ("map_id", "revision", "segment_id", "frame_id", "cells",
+                          "width", "height", "origin", "resolution_m")
+                goal = self._place_route.grid.places[self._state.target]
+                places = data.get("places") if data else None
+                if (not previous or not data or any(previous.get(k) != data.get(k) for k in fields)
+                        or not isinstance(places, list)
+                        or [p for p in places if isinstance(p, dict) and p.get("name") == self._state.target] != [goal]):
+                    self._state.failed_reason = "所选地图、版本或目标标记已改变"
+                    if any(self._published_twist):
+                        self._brake_place(self._state.failed_reason)
+
+    def _place_decision(self, depth, odom, now, dt):
+        stop = [0.] * ACTION_DIM
+        if self._state.arrived:
+            return policy_mod.Decision(None, policy_mod.ARRIVED, "已到达地图标记地点")
+        if self._state.failed_reason:
+            sent = self._last_decision and self._last_decision.status == policy_mod.FAILED
+            return policy_mod.Decision(None if sent else stop, policy_mod.FAILED, self._state.failed_reason)
+        try:
+            x, y, yaw = self._localized_xyyaw(self._navigation_map, int(now * 1000))
+        except ValueError as error:
+            return policy_mod.Decision(stop, policy_mod.BLIND, str(error))
+        if depth is None or depth.get("map") is None:
+            return policy_mod.Decision(stop, policy_mod.BLIND, "地点导航需要新鲜的完整深度图")
+        route = self._place_route
+        lookahead_m = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
+                          2. * self._config.half_width_m)
+        try:
+            target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
+        except ValueError as error:
+            self._state.failed_reason = str(error)
+            return policy_mod.Decision(stop, policy_mod.FAILED, str(error))
+        dx, dy = target[0] - x, target[1] - y
+        distance = math.hypot(dx, dy)
+        error = math.atan2(dy, dx) - yaw
+        at_goal = target == route.path[-1] and distance <= .20
+        waypoint = policy_mod.MapWaypoint(distance, math.atan2(math.sin(error), math.cos(error)), at_goal)
+        decision = policy_mod.decide_command(detections=None, depth=depth, odom=odom, config=self._config,
+                                             state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
+                                             waypoint=waypoint)
+        if not decision.publishes:
+            # A missing mount or another local safety veto must brake the
+            # previous packet on this tick too.
+            decision.values = stop
+        elif any(decision.values):
+            vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
+            pose = (x, y, yaw)
+            hold = self._config.reactive_hold_s
+            if not route.grid.motion_clear(pose, (vx, vy, wz), hold, waypoint=route.path[route.index]):
+                # The local controller chooses a pivot that clears live depth.
+                # The rotated chassis must also clear saved walls and unknowns.
+                pivot = decision.checked_pivot_wz
+                if pivot and route.grid.motion_clear(pose, (0., 0., pivot), hold):
+                    stop[5] = pivot
+                decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图约束前进，按深度净空对准路径")
+        return decision
+
+    def _cancel_acp(self, reason):
+        action_id, self._acp_action_id = self._acp_action_id, ""
+        if action_id:
+            result = {"status": "cancelled", "reason": reason, "target": self._state.target}
+            threading.Thread(target=self._post_acp, args=(action_id, "failed", result),
+                             daemon=True, name="navi_acp").start()
+
+    def _brake_place(self, reason):
+        if self._publisher is not None and (any(self._published_twist) or self._state.pending_stop):
+            brake = policy_mod.Decision([0.] * ACTION_DIM, policy_mod.IDLE, reason)
+            self._next_command(self._publisher, override=brake)
+        return self._state.pending_stop
 
     def _stability_bar(self, frames: int) -> int:
         """How many of `frames` an object must appear in to count as really there."""
@@ -869,13 +1088,12 @@ class NaviPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle", "message": "卡片未在运行"}
-            action_id, self._acp_action_id = self._acp_action_id, ""
-            target = self._state.target
-            self._state = policy_mod.State()
-            if action_id:
-                result = {"status": "cancelled", "reason": "用户停止导航", "target": target}
-                threading.Thread(target=self._post_acp, args=(action_id, "failed", result),
-                                 daemon=True, name="navi_acp").start()
+            pending = self._state.pending_stop
+            if self._place_route:
+                pending = self._brake_place("用户停止导航")
+            self._cancel_acp("用户停止导航")
+            self._place_route = None
+            self._state = policy_mod.State(pending_stop=pending)
         return {"state": "running", "message": "已停止导航，卡片仍在运行"}
 
     def _halt(self, halted: bool):
@@ -887,28 +1105,50 @@ class NaviPlugin:
             self._state.adaptive_fwd_scale = 1.0
             if self._paused and not halted:
                 self._last_tick = time.time()
+            if halted and self._place_route:
+                self._brake_place("暂停地点导航")
             self._paused = bool(halted)
         return {"state": "paused" if halted else "running",
                 "target": self._state.target}
 
     def _stop(self, *, cancel_start=True):
         with self._lock:
+            if self._stopping:
+                return {"state": "stopping"}
             if self._starting and cancel_start:
                 self._start_cancelled = True
                 # The start owner will unwind once it has finished binding.
                 return {"state": "stopped"}
-            if not self._running:
+            if not self._running and self._node is None:
                 return {"state": "idle"}
             self._running = False
             self._stopping = True
             self._paused = False
             self._view_stop.set()
-            node, self._node = self._node, None
-            self._timer = None
-            self._publisher = None
-            self._view_publisher = None
+            pending = None
+            if self._place_route or self._state.pending_stop:
+                pending = self._brake_place("停止卡片")
+            if self._place_route:
+                self._cancel_acp("停止卡片")
+                self._place_route = None
+            # Retry only within the remaining lifetime of the last movement.
+            # A failed brake must never give that packet a fresh TTL.
+            deadline = time.monotonic() + max(0., self._published_until_s - time.time())
 
         try:
+            while pending is not None and any(self._published_twist):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.:
+                    break
+                time.sleep(min(1. / self._rate_hz, remaining))
+                if time.monotonic() < deadline:
+                    with self._lock:
+                        pending = self._brake_place("停止卡片")
+            with self._lock:
+                node, self._node = self._node, None
+                self._timer = None
+                self._publisher = None
+                self._view_publisher = None
             if node is not None and self._executor is not None:
                 try:
                     self._executor.remove_node(node)
@@ -1008,7 +1248,8 @@ class NaviPlugin:
         with self._lock:
             decision = self._last_decision
             return {
-                "state": ("running" if self._running and not self._paused else
+                "state": ("stopping" if self._stopping else
+                          "running" if self._running and not self._paused else
                           "paused" if self._running else "idle"),
                 "topic": self._topic,
                 # **agent-core registers monitored topics from here, not from
@@ -1030,6 +1271,12 @@ class NaviPlugin:
                                "format": "image/jpeg"}],
                 "target": self._state.target,
                 "controller": "reactive" if self._running else None,
+                "place_route": ({"tag_name": self._state.target,
+                                 "map_id": self._place_route.grid.map_id,
+                                 "revision": self._place_route.grid.revision,
+                                 "waypoint_index": self._place_route.index,
+                                 "waypoints": len(self._place_route.path)}
+                                if self._place_route else None),
                 "rate_hz": self._rate_hz,
                 "config": {**{key: getattr(self._config, key)
                               for key in _TUNING_FIELDS},
@@ -1135,7 +1382,7 @@ class NaviPlugin:
         if self._depth_vendor.get("reprojection_verified") is False or self._depth_vendor.get("calibration_warning"):
             warning = self._depth_vendor.get("calibration_warning")
             out.append(str(warning) if warning else "深度相机重投影标定未验证（reprojection_verified=false），测距与避障精度可能受限")
-        if not all(self._objects_frame):
+        if self._binding.get("objects") and not all(self._objects_frame):
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
             # "percentile over the whole target" to "one small patch at its
@@ -1175,6 +1422,8 @@ class NaviPlugin:
         ("/camera/depth", "depth_map"),
         ("/depth", "depth_map"),
 
+        ("/pointcloud_slam/navigation_map", "navigation_map"),
+        ("/pointcloud_slam/map_pose", "map_pose"),
         ("/objects", "objects"),
         ("/state/odom", "odom"),
     )
@@ -1232,14 +1481,15 @@ class NaviPlugin:
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
         """
         bound = {"objects": "", "depth_map": "", "depth_summary": "", "odom": "",
-                 "image": ""}
+                 "image": "", "navigation_map": "", "map_pose": ""}
         unknown = []
 
         for topic in topics:
-            role = self._role_of(topic)
+            fmt = (self._declared_format(input_bindings, topic)
+                   or self._declared_format(declarations, topic))
+            role = {"data/navigation-map": "navigation_map", "state/map-pose": "map_pose",
+                    "image/depth-zlib": "depth_map"}.get(fmt) or self._role_of(topic)
             if not role:
-                fmt = (self._declared_format(input_bindings, topic)
-                       or self._declared_format(declarations, topic))
                 # Older canvases only send topic names. VOP's /objects
                 # output names its camera even before DDS discovers it.
                 if fmt == "image/jpeg" or (
@@ -1257,8 +1507,8 @@ class NaviPlugin:
                 bound[role] = topic
 
         missing = []
-        if not bound["objects"]:
-            missing.append("vop 的检测结果")
+        if not bound["objects"] and not (bound["navigation_map"] and bound["map_pose"] and bound["depth_map"]):
+            missing.append("vop 的检测结果，或地点导航所需的地图、定位和完整深度图")
         if not bound["depth_map"] and not bound["depth_summary"]:
             missing.append("深度（深度图或深度摘要，至少一路）")
         if missing:
@@ -1383,6 +1633,16 @@ class NaviPlugin:
                 node.create_subscription(
                     String, bound[role],
                     lambda message, r=role: self._on_string(r, message, node=node), qos)
+        for role in ("map_pose", "navigation_map"):
+            if bound[role]:
+                from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+                durability = (DurabilityPolicy.TRANSIENT_LOCAL if role == "navigation_map"
+                              else DurabilityPolicy.VOLATILE)
+                profile = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                     durability=durability, history=HistoryPolicy.KEEP_LAST)
+                node.create_subscription(String, bound[role],
+                                         lambda msg, r=role: self._on_map_input(r, msg, node), profile)
         return bound, ""
 
     def _role_of(self, topic: str) -> str:
@@ -1745,7 +2005,7 @@ class NaviPlugin:
         with self._lock:
             return self._next_command()
 
-    def _next_command(self, publisher=None):
+    def _next_command(self, publisher=None, *, override=None):
         now = time.time()
         dt = (now - self._last_tick) if self._last_tick else 1.0 / self._rate_hz
         self._last_tick = now
@@ -1758,12 +2018,27 @@ class NaviPlugin:
                 inactive_s = min(max(0., dt), max(0., now - self._published_until_s))
             fraction = 1. - inactive_s / dt if dt > 0. else 0.
             self._state.commanded = tuple(v * fraction for v in self._published_twist)
-        objects, depth, odom = self.observation()
-        decide = policy_mod.decide_command if live else policy_mod.step
-        decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
-                          state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
-        if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
-            decision = self._state.pending_stop
+        if override is not None:
+            # An explicit brake must work even when the sensor path has failed.
+            depth = None
+            decision = override
+        else:
+            objects, depth, odom = self.observation()
+            if self._place_route:
+                decision = self._place_decision(depth, odom, now, dt)
+                if not live:
+                    decision = policy_mod.account_command(decision, self._state, self._config, dt)
+            else:
+                decide = policy_mod.decide_command if live else policy_mod.step
+                decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
+                                  state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
+        pending = self._state.pending_stop
+        if (live and pending is not None and override is None and decision.status != policy_mod.ARRIVED
+                and (not self._place_route or decision.publishes and any(decision.values))):
+            if self._place_route and pending.status == policy_mod.ARRIVED:
+                decision = policy_mod.Decision([0.] * ACTION_DIM, policy_mod.BLIND, "重新确认到达地点")
+            else:
+                decision = pending
         message = None
         if decision.publishes:
             try:
@@ -1805,7 +2080,10 @@ class NaviPlugin:
             if message is None and time.time() < self._published_until_s:
                 self._state.commanded = self._published_twist
             if decision.status == policy_mod.FAILED:
-                self._state.pending_stop = None
+                if self._place_route and message is None and self._state.pending_stop:
+                    decision = replace(decision, status="publish_failed")
+                else:
+                    self._state.pending_stop = None
                 if message is not None:
                     decision.values = message["values"]
         self._last_decision = decision
@@ -1826,7 +2104,9 @@ class NaviPlugin:
             # Local depth supports the detour or a retained doorway
             # while the original target is temporarily occluded.
             track = self._state.tracker.track
-            if (decision.status == policy_mod.SEARCHING
+            if self._place_route:
+                obs_ms = min(self._map_pose["stamp_ms"], depth_ms)
+            elif (decision.status == policy_mod.SEARCHING
                     or self._state.reactive.target_heading is not None
                     or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
                 obs_ms = depth_ms
@@ -1884,10 +2164,10 @@ class NaviPlugin:
     def _tick(self):
         with self._lock:
             publisher = self._publisher
-            if publisher is None or not self._running or self._paused:
+            if publisher is None or not self._running or self._paused and self._state.pending_stop is None:
                 return
             try:
-                self._next_command(publisher)
+                self._next_command(publisher, override=self._state.pending_stop if self._paused else None)
                 self._maybe_complete()
             except Exception as error:                        # noqa: BLE001
                 self._last_error = f"{type(error).__name__}: {error}"

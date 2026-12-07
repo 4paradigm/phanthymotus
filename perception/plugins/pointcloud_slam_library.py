@@ -346,6 +346,35 @@ def _verify_saved_revision(directory, revision, source_id):
         _sync_dir(path)
 
 
+def navigation_database(root, map_id, revision, segment_id):
+    """Resolve the selected preview's immutable native graph, without opening a writer."""
+    with _maps_locked(root, False) as maps:
+        _revision(maps, map_id, revision)
+        directory = maps / map_id
+        data = _read_revision(directory / f'{revision}.json')
+        if data['schema'] != 'motus.rtabmap-map/1':
+            raise ValueError('saved map has no native navigation graph')
+        segment = next((s for s in data['segments'] if s['segment_id'] == segment_id), None)
+        if segment is None:
+            raise ValueError('selected segment is missing')
+        from .pointcloud_slam_preview import BODY, CAMERA_OPTICAL
+        # Historical preview flags carry the reference axes even for archives
+        # made before map_plane was persisted. Never flatten an optical x/y plane.
+        flags = 0
+        if segment.get('snapshot'):
+            with _artifact_path(directory, segment['snapshot']).open('rb') as snapshot:
+                header = snapshot.read(17)
+                flags = header[12] if len(header) == 17 else 0
+        child = (data.get('resolved') or {}).get('child_frame') or ''
+        base_frame = child.rsplit('/', 1)[-1] in ('base_link', 'base_footprint')
+        if flags & CAMERA_OPTICAL or not (flags & BODY or base_frame or segment.get('map_plane') == 'xy'):
+            raise ValueError('saved navigation requires a horizontal base-referenced map segment')
+        path = _artifact_path(directory, segment['database'])
+        if file_digest(path) != segment['database_sha256']:
+            raise ValueError('saved navigation database checksum mismatch')
+        return path
+
+
 def copy_native_map(root, map_id, revision, destination, *,
                     max_disk_bytes=2147483648, reserve_bytes=1073741824):
     """Copy one verified native graph into a new, private mapping session."""
