@@ -332,6 +332,93 @@ def _finalize_message(msg: dict) -> dict:
     return msg
 
 
+def _normalize_image_part(part: dict) -> dict:
+    """确保 image_url 内容块符合 OpenAI Chat Completions 规范（{'url': ...} 对象）。"""
+    if isinstance(part, dict) and part.get('type') == 'image_url':
+        val = part.get('image_url')
+        if isinstance(val, str):
+            return {**part, 'image_url': {'url': val}}
+    return part
+
+
+def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
+    """把待发往 Chat Completions API 的消息整理成严格兼容的形态（不原地修改入参）。
+
+    解决两个实测 400 来源：
+    1. 历史或旧代码产生的裸字符串 `image_url: 'data:...'` → 标准 `{'url': 'data:...'}`。
+    2. 多数 OpenAI/Azure/vLLM 网关拒绝 `role: 'tool'` 消息中直接携带 `image_url`。
+       把连续一段 `role: 'tool'` 块中的图像提取出来，原 tool 消息仅保留文本回执与
+       `tool_call_id`，并在整段连续 tool 消息结束后紧跟插入（或并入下一条）`role: 'user'`
+       消息承载图像，既满足多模态规范又绝不破坏 assistant(tool_calls) → tool 配对。
+    """
+    out: list[dict] = []
+    pending_images: list[dict] = []
+
+    def _flush_images(into_user: dict | None = None) -> dict | None:
+        nonlocal pending_images
+        if not pending_images:
+            return into_user
+        header = {'type': 'text', 'text': '[工具返回图像]'}
+        hoisted = [header, *pending_images]
+        pending_images = []
+        if into_user is None:
+            out.append({'role': 'user', 'content': hoisted})
+            return None
+        existing = into_user.get('content', '')
+        if isinstance(existing, list):
+            norm_existing = [_normalize_image_part(p) for p in existing]
+            return {**into_user, 'content': hoisted + norm_existing}
+        parts = list(hoisted)
+        if existing:
+            parts.append({'type': 'text', 'text': str(existing)})
+        return {**into_user, 'content': parts}
+
+    for msg in message_list:
+        role = msg.get('role')
+        content = msg.get('content')
+        if role == 'tool':
+            if isinstance(content, list):
+                texts: list[str] = []
+                imgs: list[dict] = []
+                for p in content:
+                    if isinstance(p, dict) and p.get('type') == 'image_url':
+                        imgs.append(_normalize_image_part(p))
+                    elif isinstance(p, dict) and p.get('type') == 'text':
+                        t = p.get('text', '')
+                        if t:
+                            texts.append(str(t))
+                    elif p is not None:
+                        texts.append(str(p))
+                if imgs:
+                    pending_images.extend(imgs)
+                    note = '（附图像，见紧随的用户观测消息）' if texts else '（工具返回了图像，见紧随的用户观测消息）'
+                    tool_text = ('\n'.join(texts) + '\n' + note) if texts else note
+                    out.append({**msg, 'content': tool_text})
+                else:
+                    out.append({**msg, 'content': '\n'.join(texts)})
+            else:
+                out.append(msg)
+            continue
+
+        # 离开连续 tool 段：先把攒下的图像 flush 出来
+        if role == 'user':
+            merged = _flush_images(into_user=msg)
+            if merged is not msg:
+                out.append(merged)
+                continue
+            if isinstance(content, list):
+                out.append({**msg, 'content': [_normalize_image_part(p) for p in content]})
+            else:
+                out.append(msg)
+            continue
+
+        _flush_images()
+        out.append(msg)
+
+    _flush_images()
+    return out
+
+
 def _usage_dict(usage, elapsed: float) -> dict | None:
     if not usage:
         return None
@@ -624,6 +711,7 @@ class Client():
         reconsider_event: 'asyncio.Event | None' = None,
         model_override: 'str | None' = None,
     ) -> dict:
+        wire_messages = _normalize_messages_for_chat(message_list)
 
         def _extra(client, think_mode: bool) -> dict:
             # think_mode 只决定发哪一组：关掉，还是开着但压到最低档。两组共用
@@ -708,7 +796,7 @@ class Client():
             first_timeout = _first_token_timeout(attempt, ladder)
             kwargs = dict(
                 model=model,
-                messages=message_list,
+                messages=wire_messages,
                 tools=tool_list,
                 max_tokens=10240,
                 stream=True,
@@ -781,7 +869,7 @@ class Client():
             try:
                 response = await _create(client, model, url, dict(
                     model=model,
-                    messages=message_list,
+                    messages=wire_messages,
                     tools=tool_list,
                     max_tokens=10240,
                     stream=False,
@@ -842,8 +930,8 @@ class Client():
                     if not endpoint_dead[i]
                 ]
                 if not alive:
-                    # 全部标记为 dead，重置后再试
-                    endpoint_dead = [False] * len(client_list)
+                    # 全部标记为 dead，重置后再试（原地写回，与 docstring 保持一致）
+                    endpoint_dead[:] = [False] * len(client_list)
                     alive = [(i, client_list[i], configs[i]) for i in range(len(client_list))]
 
                 # 竞速调用所有存活 endpoint

@@ -1,0 +1,454 @@
+"""
+test_m1_multimodal_subagent.py — Milestone 1 回归与能力验证测试。
+
+覆盖范围：
+1. 多模态 `image_url` 标准对象格式（mcp_client / desktop._read_image）
+2. Chat Completions 发送前工具图像提升适配（_normalize_messages_for_chat），
+   包括并发工具块、裸字符串兼容、后续 user 消息合并、不破坏原消息
+3. Subagent 5 大缺陷修复：
+   - context_seed 第 2 轮起仍保留
+   - subagent_message (inbox) 持久化跨轮保留
+   - 原生支持 MCP / Read 多模态图片 + base64 不误触发文本压缩 + max_images 首图+近图预算
+   - MCP 发现走 present_to_llm() 与画布 canvas_binding + instance_id 注入
+   - ACP barrier 取消/超时阻断下发（MCP 与系统工具两条分支）
+   - 独立 DesktopTools 实例隔离 _python_namespace
+4. Harness 调用期参数：allow_mcp / instructions / max_images + 放行 MCP 时的安全提示切换
+5. 主循环与日志修复：_shrink_turn_for_overflow、_estimate_chars、LLMLogger 按 request_id 并发隔离
+"""
+import asyncio
+import base64
+import importlib
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
+os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test_m1.db'))
+
+import config  # noqa: E402
+import mcp_client  # noqa: E402
+from client.llm import _normalize_messages_for_chat  # noqa: E402
+from event.desktop import DesktopTools, _read_image  # noqa: E402
+from llm_logger import LLMLogger  # noqa: E402
+from subagent.agent import Subagent  # noqa: E402
+from subagent.context import (  # noqa: E402
+    SubagentContext,
+    _extract_text,
+    apply_image_budget,
+)
+from subagent.protocol import SubagentSpec  # noqa: E402
+from subagent.tools import SubagentTools  # noqa: E402
+
+_ev_llm = importlib.import_module('event.llm')
+
+
+def _img_part(tag: str = 'AAAA') -> dict:
+    return {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{tag}'}}
+
+
+class TestMultimodalProtocol(unittest.TestCase):
+    def test_read_image_returns_standard_image_url_object(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / 'sample.jpg'
+            # Minimal valid-enough bytes (< 1.5MB so no ffmpeg invoked)
+            p.write_bytes(b'\xff\xd8\xff\xe0TESTJPEG\xff\xd9')
+            parts = asyncio.run(_read_image(p))
+            self.assertIsInstance(parts, list)
+            img = next(x for x in parts if x.get('type') == 'image_url')
+            self.assertIsInstance(img['image_url'], dict)
+            self.assertTrue(img['image_url']['url'].startswith('data:image/jpeg;base64,'))
+
+    def test_mcp_call_tool_returns_standard_image_url_object(self):
+        saved_reg = dict(mcp_client.registry)
+        saved_ev = dict(config.main.get('event', {}))
+        try:
+            ev = dict(saved_ev)
+            ev['llm'] = {**ev.get('llm', {}), 'vision_input': True}
+            config.main['event'] = ev
+
+            mcp_client.registry['cam'] = {
+                'online': True,
+                'url': 'http://127.0.0.1:19999/mcp',
+                'tools': ['snap'],
+                'tool_meta': {'mcp__cam__snap': {'type': 'sensor'}},
+                'schemas': {'mcp__cam__snap': {'name': 'mcp__cam__snap'}},
+                'split_map': {},
+            }
+
+            async def _fake_jrpc(session, url, method, params):
+                return {
+                    'content': [
+                        {'type': 'text', 'text': '{"camera": "head"}'},
+                        {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'QUFB'},
+                    ]
+                }
+
+            with mock.patch.object(mcp_client, '_jrpc', side_effect=_fake_jrpc):
+                res = asyncio.run(mcp_client.call_tool('mcp__cam__snap', {}))
+
+            self.assertIsInstance(res, list)
+            self.assertEqual(res[0], {'type': 'text', 'text': '{"camera": "head"}'})
+            self.assertEqual(res[1], {
+                'type': 'image_url',
+                'image_url': {'url': 'data:image/jpeg;base64,QUFB'},
+            })
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            config.main['event'] = saved_ev
+
+    def test_normalize_messages_hoists_parallel_tool_images_after_block(self):
+        original = [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'user', 'content': 'look'},
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [
+                    {'id': 'c1', 'type': 'function', 'function': {'name': 'cam1', 'arguments': '{}'}},
+                    {'id': 'c2', 'type': 'function', 'function': {'name': 'cam2', 'arguments': '{}'}},
+                ],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'c1',
+                'content': [
+                    {'type': 'text', 'text': 'head ok'},
+                    {'type': 'image_url', 'image_url': 'data:image/jpeg;base64,LEGACY1'},
+                ],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'c2',
+                'content': [
+                    {'type': 'text', 'text': 'wrist ok'},
+                    _img_part('NEW2'),
+                ],
+            },
+        ]
+        wire = _normalize_messages_for_chat(original)
+        # 绝不修改调用方入参
+        self.assertIsInstance(original[3]['content'], list)
+        # 两条 tool 消息紧跟 assistant，且均为纯字符串
+        self.assertEqual([m['role'] for m in wire], ['system', 'user', 'assistant', 'tool', 'tool', 'user'])
+        self.assertIsInstance(wire[3]['content'], str)
+        self.assertIn('head ok', wire[3]['content'])
+        self.assertIsInstance(wire[4]['content'], str)
+        self.assertIn('wrist ok', wire[4]['content'])
+        # 提升后的 user 消息包含两张标准 dict 形状的 image_url
+        hoisted = wire[5]['content']
+        imgs = [p for p in hoisted if p.get('type') == 'image_url']
+        self.assertEqual(len(imgs), 2)
+        self.assertEqual(imgs[0]['image_url'], {'url': 'data:image/jpeg;base64,LEGACY1'})
+        self.assertEqual(imgs[1]['image_url'], {'url': 'data:image/jpeg;base64,NEW2'})
+
+    def test_normalize_messages_merges_with_following_user_message(self):
+        msgs = [
+            {'role': 'assistant', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'snap', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': [_img_part('IMG1')]},
+            {'role': 'user', 'content': '[来自主代理] 改抓右边那个'},
+        ]
+        wire = _normalize_messages_for_chat(msgs)
+        # 不产生连续两条 user 消息
+        self.assertEqual([m['role'] for m in wire], ['assistant', 'tool', 'user'])
+        user_parts = wire[2]['content']
+        self.assertTrue(any(p.get('type') == 'image_url' for p in user_parts))
+        self.assertTrue(any('改抓右边那个' in p.get('text', '') for p in user_parts if p.get('type') == 'text'))
+
+
+class TestSubagentContextAndBudget(unittest.TestCase):
+    def test_context_seed_persists_after_first_turn(self):
+        spec = SubagentSpec(goal='移动积木', context_seed='重要背景：目标在左侧')
+        ctx = SubagentContext(spec)
+        ctx.add_turn([{'role': 'assistant', 'content': '第 1 轮'}])
+        ctx.add_turn([{'role': 'assistant', 'content': '第 2 轮'}])
+        msgs = ctx.build_messages()
+        user_texts = [m['content'] for m in msgs if m['role'] == 'user']
+        self.assertTrue(any('目标在左侧' in t for t in user_texts))
+
+    def test_base64_images_do_not_trigger_text_compression(self):
+        spec = SubagentSpec(goal='看图操作', max_images=8)
+        ctx = SubagentContext(spec, compress_threshold=1000)
+        huge_b64 = 'A' * 200_000
+        ctx.add_turn([
+            {'role': 'assistant', 'content': '观察'},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': [
+                {'type': 'text', 'text': '{"pos": [0.4, 0.1, 0.2]}'},
+                {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,{huge_b64}'}},
+            ]},
+        ])
+        self.assertFalse(ctx.needs_compression())
+        extracted = _extract_text(ctx.turns[0][1]['content'])
+        self.assertIn('0.4', extracted)
+        self.assertNotIn('AAAA', extracted)
+
+    def test_image_budget_keeps_initial_and_recent_and_preserves_text(self):
+        msgs = [{'role': 'system', 'content': 'sys'}]
+        for step in range(6):
+            msgs.append({
+                'role': 'tool',
+                'tool_call_id': f'c{step}',
+                'content': [
+                    {'type': 'text', 'text': f'step={step} tcp=[0.{step}, 0, 0]'},
+                    _img_part(f'HEAD_{step}'),
+                    _img_part(f'WRIST_{step}'),
+                ],
+            })
+        # 6 步共 12 张图，预算设为 6 → 应保留 step 0 (2张) + step 4 (2张) + step 5 (2张)
+        budgeted = apply_image_budget(msgs, max_images=6)
+        kept_steps = []
+        for step in range(6):
+            m = budgeted[step + 1]
+            c = m['content']
+            has_img = isinstance(c, list) and any(p.get('type') == 'image_url' for p in c)
+            if has_img:
+                kept_steps.append(step)
+            # 无论图片是否折叠，数值文本必须 100% 保留
+            self.assertIn(f'step={step} tcp=[0.{step}, 0, 0]', _extract_text(c))
+        self.assertEqual(kept_steps, [0, 4, 5])
+
+    def test_safety_prompt_switches_when_allow_mcp_enabled(self):
+        restricted = SubagentContext(SubagentSpec(goal='调研', allow_mcp=False)).system_prompt
+        authorized = SubagentContext(SubagentSpec(goal='抓取', allow_mcp=True, system_prompt_extra='保持轻柔')).system_prompt
+        self.assertIn('请求主代理确认', restricted)
+        self.assertNotIn('请求主代理确认', authorized)
+        self.assertIn('主代理已授权你直接调用分配给你的 MCP 工具', authorized)
+        self.assertIn('保持轻柔', authorized)
+
+
+class TestSubagentHarnessAndFixes(unittest.TestCase):
+    def test_subagent_spawn_exposes_allow_mcp_instructions_max_images(self):
+        captured = {}
+
+        class _FakeMgr:
+            async def spawn(self, spec):
+                captured['spec'] = spec
+                return 'sa01'
+
+        tools = SubagentTools(_FakeMgr())
+        out = asyncio.run(tools.subagent_spawn(
+            goal='执行桌面抓取',
+            allow_mcp=True,
+            instructions='每步不超过 3cm',
+            max_images=6,
+        ))
+        self.assertIn('sa01', out)
+        spec = captured['spec']
+        self.assertTrue(spec.allow_mcp)
+        self.assertIsNone(spec.tool_deny)
+        self.assertEqual(spec.system_prompt_extra, '每步不超过 3cm')
+        self.assertEqual(spec.max_images, 6)
+
+    def test_subagent_spawn_defaults_still_deny_mcp(self):
+        captured = {}
+
+        class _FakeMgr:
+            async def spawn(self, spec):
+                captured['spec'] = spec
+                return 'sa02'
+
+        tools = SubagentTools(_FakeMgr())
+        asyncio.run(tools.subagent_spawn(goal='查资料'))
+        spec = captured['spec']
+        self.assertFalse(spec.allow_mcp)
+        self.assertEqual(spec.tool_deny, ['mcp__*'])
+
+    def test_inbox_messages_persist_across_rounds(self):
+        agent = Subagent(SubagentSpec(goal='长程任务', max_rounds=4), agent_id='inbx01')
+        seen_messages = []
+
+        async def _fake_call(message_list, tool_list, **kwargs):
+            seen_messages.append(list(message_list))
+            r = len(seen_messages)
+            if r == 1:
+                agent.send_message('改成抓蓝色胶带')
+                return {
+                    'role': 'assistant',
+                    'content': '',
+                    'tool_calls': [{'id': 't1', 'type': 'function',
+                                    'function': {'name': 'subagent_report', 'arguments': '{"progress": "step1"}'}}],
+                }
+            if r == 2:
+                return {
+                    'role': 'assistant',
+                    'content': '',
+                    'tool_calls': [{'id': 't2', 'type': 'function',
+                                    'function': {'name': 'subagent_report', 'arguments': '{"progress": "step2"}'}}],
+                }
+            return {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 't3', 'type': 'function',
+                                'function': {'name': 'subagent_finish', 'arguments': '{"output": "done"}'}}],
+            }
+
+        import client as client_mod
+        with mock.patch.object(client_mod, 'call', side_effect=_fake_call):
+            result = asyncio.run(agent.run())
+
+        self.assertEqual(result.status, 'completed')
+        self.assertEqual(len(seen_messages), 3)
+        # 第 2 轮收到 steering，第 3 轮历史里仍然保留它（修复前第 3 轮会忘光）
+        self.assertTrue(any('改成抓蓝色胶带' in str(m.get('content', '')) for m in seen_messages[1]))
+        self.assertTrue(any('改成抓蓝色胶带' in str(m.get('content', '')) for m in seen_messages[2]))
+
+    def test_subagent_mcp_uses_canvas_binding_and_present_to_llm(self):
+        saved_reg = dict(mcp_client.registry)
+        saved_layout = config.main.get('canvas_layout')
+        try:
+            mcp_client.registry.clear()
+            mcp_client.registry['actucore'] = {
+                'online': True,
+                'tool_meta': {
+                    'mcp__actucore__eef__move_by': {'type': 'processor'},
+                    'mcp__actucore__eef__start': {'type': 'processor'},
+                    'mcp__actucore__unbound__run': {'type': 'actuator'},
+                },
+                'split_map': {
+                    'mcp__actucore__eef__move_by': {'tool': 'eef', 'action': 'move_by'},
+                    'mcp__actucore__eef__start': {'tool': 'eef', 'action': 'start'},
+                },
+                'schemas': {
+                    'mcp__actucore__eef__move_by': {
+                        'name': 'mcp__actucore__eef__move_by',
+                        'parameters': {'type': 'object', 'properties': {'dx': {'type': 'number'}}},
+                    },
+                    'mcp__actucore__eef__start': {
+                        'name': 'mcp__actucore__eef__start',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                    'mcp__actucore__unbound__run': {
+                        'name': 'mcp__actucore__unbound__run',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                },
+            }
+            config.main['canvas_layout'] = {
+                'cards': [
+                    {'id': 'core-1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                    {'id': 'card-eef-1', 'mcpId': 'actucore', 'toolName': 'eef'},
+                ],
+                'execConnections': [
+                    {'fromCardId': 'core-1', 'toCardId': 'card-eef-1', 'toMcpId': 'actucore', 'toToolName': 'eef'},
+                ],
+            }
+            agent = Subagent(SubagentSpec(goal='移动末端', allow_mcp=True), agent_id='bind01')
+            schemas = agent._get_all_mcp_schemas()
+            names = {s['name'] for s in schemas}
+            self.assertEqual(names, {'mcp__actucore__eef__move_by'})
+            # present_to_llm 注入了 concurrent 参数且记录了 instance_id
+            self.assertIn('concurrent', schemas[0]['parameters']['properties'])
+            self.assertEqual(agent._bound_instance_ids.get('mcp__actucore__eef__move_by'), 'card-eef-1')
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            config.main['canvas_layout'] = saved_layout if saved_layout is not None else {}
+
+    def test_subagent_blocks_mcp_dispatch_when_barrier_cancelled(self):
+        agent = Subagent(SubagentSpec(goal='动臂', allow_mcp=True), agent_id='bar01')
+        call_mock = mock.AsyncMock(return_value='should-not-run')
+        with (
+            mock.patch.object(_ev_llm, '_needs_barrier', return_value=(True, frozenset({'arm_l'}))),
+            mock.patch.object(_ev_llm, '_acp_barrier', new=mock.AsyncMock(
+                return_value={'status': 'cancelled', 'actions': ['a1']}
+            )),
+            mock.patch.object(mcp_client, 'call_tool', new=call_mock),
+        ):
+            res = asyncio.run(agent._dispatch_tool('mcp__actucore__eef__move_by', {'dx': 0.02}))
+        call_mock.assert_not_awaited()
+        parsed = json.loads(res)
+        self.assertEqual(parsed['status'], 'not_dispatched')
+        self.assertFalse(parsed['dispatched'])
+
+    def test_subagent_preserves_multimodal_mcp_and_isolates_python_namespace(self):
+        agent = Subagent(SubagentSpec(goal='看图计算', allow_mcp=True), agent_id='mm01')
+        img_payload = [{'type': 'text', 'text': 'head'}, _img_part('CAM0')]
+        with (
+            mock.patch.object(_ev_llm, '_needs_barrier', return_value=(False, None)),
+            mock.patch.object(mcp_client, 'call_tool', new=mock.AsyncMock(return_value=img_payload)),
+        ):
+            out = asyncio.run(agent._dispatch_tool('mcp__cam__snap', {}))
+        self.assertEqual(out, img_payload)
+
+        # 验证 DesktopTools 独立实例不与主代理共享 _python_namespace
+        main_dt = DesktopTools()
+        main_dt._python_namespace['secret'] = 'from-main'
+        fake_ev = type('E', (), {
+            '_desktop_tools': main_dt,
+            '_sys_tools': {'PythonExec': {'object': main_dt.PythonExec}},
+        })()
+        with mock.patch.object(_ev_llm, '_event_instance', fake_ev):
+            asyncio.run(agent._dispatch_tool('PythonExec', {'code': 'x = 42'}))
+            main_dt.reset_python_namespace()
+            res = asyncio.run(agent._dispatch_tool('PythonExec', {'code': 'print(x)'}))
+        self.assertIn('42', res)
+        self.assertNotIn('x', main_dt._python_namespace)
+
+
+class TestMainLoopAndLoggerFixes(unittest.TestCase):
+    def test_shrink_turn_for_overflow_folds_old_images_and_keeps_recent(self):
+        turn = [
+            {'role': 'user', 'content': 'start'},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': [{'type': 'text', 'text': 's1'}, _img_part('1')]},
+            {'role': 'tool', 'tool_call_id': 'c2', 'content': [{'type': 'text', 'text': 's2'}, _img_part('2')]},
+            {'role': 'tool', 'tool_call_id': 'c3', 'content': [{'type': 'text', 'text': 's3'}, _img_part('3')]},
+        ]
+        changed = _ev_llm._shrink_turn_for_overflow(turn, keep_recent=6, keep_images=2)
+        self.assertTrue(changed)
+        self.assertIsInstance(turn[1]['content'], str)
+        self.assertIn('s1', turn[1]['content'])
+        self.assertIsInstance(turn[2]['content'], list)
+        self.assertIsInstance(turn[3]['content'], list)
+
+    def test_estimate_chars_counts_images_realistically(self):
+        turn = [{'role': 'tool', 'tool_call_id': 'c1', 'content': [{'type': 'text', 'text': 'ok'}, _img_part('X' * 50000)]}]
+        est = _ev_llm._estimate_chars([turn])
+        # 2 chars text + 3000 chars per image, NOT 200 and NOT 50000
+        self.assertEqual(est, 3002)
+
+    def test_llm_logger_correlates_concurrent_requests_by_request_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            saved_cfg = config.main.get('llm_logger')
+            try:
+                config.main['llm_logger'] = {
+                    'enabled': True,
+                    'data_dir': os.path.join(td, 'data'),
+                    'recent_dir': os.path.join(td, 'recent'),
+                    'batch_size': 500,
+                    'max_records': 5000,
+                    'recent_max_per_dir': 20,
+                }
+                logger = LLMLogger()
+
+                async def _run():
+                    # 并发交错：reqA 先发，reqB 后发，reqA 先回，reqB 后回
+                    await logger.log_request('req-aaaa-1111', 't1', {'agent_type': 'main_agent'},
+                                             [{'role': 'user', 'content': 'MAIN_REQ'}], [], 'm1')
+                    await logger.log_request('req-bbbb-2222', 't2', {'agent_type': 'subagent'},
+                                             [{'role': 'user', 'content': 'SUB_REQ'}], [], 'm2')
+                    await logger.log_response('req-aaaa-1111', 't1', {'agent_type': 'main_agent'},
+                                              {'role': 'assistant', 'content': 'MAIN_RESP'})
+                    await logger.log_response('req-bbbb-2222', 't2', {'agent_type': 'subagent'},
+                                              {'role': 'assistant', 'content': 'SUB_RESP'})
+
+                asyncio.run(_run())
+                main_files = list((pathlib.Path(td) / 'recent' / 'main_agent').glob('*.txt'))
+                sub_files = list((pathlib.Path(td) / 'recent' / 'subagent').glob('*.txt'))
+                self.assertEqual(len(main_files), 1)
+                self.assertEqual(len(sub_files), 1)
+                self.assertIn('MAIN_REQ', main_files[0].read_text())
+                self.assertIn('MAIN_RESP', main_files[0].read_text())
+                self.assertNotIn('SUB_REQ', main_files[0].read_text())
+                self.assertIn('SUB_REQ', sub_files[0].read_text())
+                self.assertIn('SUB_RESP', sub_files[0].read_text())
+            finally:
+                if saved_cfg is not None:
+                    config.main['llm_logger'] = saved_cfg
+
+
+if __name__ == '__main__':
+    unittest.main()

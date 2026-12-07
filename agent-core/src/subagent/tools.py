@@ -64,6 +64,9 @@ class SubagentTools:
         model: Annotated[str, "LLM模型覆盖,为空则用默认模型"] = '',
         max_rounds: Annotated[int, "最大推理轮数，0=用系统配置的默认值"] = 0,
         context: Annotated[str, "传递给子代理的初始上下文信息"] = '',
+        allow_mcp: Annotated[bool, "是否允许调用画布已绑定的 MCP 设备/能力工具，默认 false"] = False,
+        instructions: Annotated[str, "可选的附加指令/SOP（追加到子代理系统提示词）"] = '',
+        max_images: Annotated[int, "子代理上下文最多保留的图片数（保留首图+最近图，0=不限），默认 8"] = 8,
     ) -> str:
         """创建子代理异步执行任务。返回 agent_id 用于后续查询。适合不需要立即结果的后台任务。"""
         # priority=-1 表示自动继承: 反转映射 turn priority → subagent priority
@@ -73,13 +76,12 @@ class SubagentTools:
         else:
             priority = max(0, min(3, priority))
         context_seed = self._build_context_with_history(context, goal)
-        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',')]
+        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',') if t.strip()]
 
-        # 默认 deny MCP 工具（subagent 通常不需要 tts/asr/channel 等硬件工具）
-        # 除非 tools 参数显式包含 mcp 相关模式
-        tool_deny = None
-        if tools == '*' or (tool_filter and not any('mcp' in t for t in tool_filter)):
-            tool_deny = ['mcp__*']
+        # 默认 deny MCP 工具（subagent 通常不需要 tts/asr/channel 等硬件工具），
+        # 除非 allow_mcp=True 或 tools 显式包含 mcp 模式
+        effective_allow_mcp = bool(allow_mcp) or bool(tool_filter and any('mcp' in t for t in tool_filter))
+        tool_deny = None if effective_allow_mcp else ['mcp__*']
 
         spec = SubagentSpec(
             goal=goal,
@@ -88,7 +90,10 @@ class SubagentTools:
             tool_filter=tool_filter,
             tool_deny=tool_deny,
             max_rounds=max_rounds,
+            system_prompt_extra=instructions,
             context_seed=context_seed,
+            allow_mcp=effective_allow_mcp,
+            max_images=max(0, int(max_images)),
         )
         agent_id = await self._mgr.spawn(spec)
         return f'子代理已创建: id={agent_id}, priority={spec.priority}, 任务: {goal[:80]}'
@@ -102,15 +107,17 @@ class SubagentTools:
         max_rounds: Annotated[int, "最大推理轮数，0=用系统配置的默认值"] = 0,
         context: Annotated[str, "传递给子代理的初始上下文信息"] = '',
         timeout: Annotated[int, "等待超时秒数"] = 120,
+        allow_mcp: Annotated[bool, "是否允许调用画布已绑定的 MCP 设备/能力工具，默认 false"] = False,
+        instructions: Annotated[str, "可选的附加指令/SOP（追加到子代理系统提示词）"] = '',
+        max_images: Annotated[int, "子代理上下文最多保留的图片数（保留首图+最近图，0=不限），默认 8"] = 8,
     ) -> str:
         """创建子代理并等待结果返回。适合需要立即获得结果的查询类任务。会阻塞当前轮直到完成。"""
         context_seed = self._build_context_with_history(context, goal)
-        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',')]
+        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',') if t.strip()]
 
-        # 默认 deny MCP 工具
-        tool_deny = None
-        if tools == '*' or (tool_filter and not any('mcp' in t for t in tool_filter)):
-            tool_deny = ['mcp__*']
+        # 默认 deny MCP 工具，除非 allow_mcp=True 或 tools 显式包含 mcp 模式
+        effective_allow_mcp = bool(allow_mcp) or bool(tool_filter and any('mcp' in t for t in tool_filter))
+        tool_deny = None if effective_allow_mcp else ['mcp__*']
 
         spec = SubagentSpec(
             goal=goal,
@@ -119,7 +126,10 @@ class SubagentTools:
             tool_filter=tool_filter,
             tool_deny=tool_deny,
             max_rounds=max_rounds,
+            system_prompt_extra=instructions,
             context_seed=context_seed,
+            allow_mcp=effective_allow_mcp,
+            max_images=max(0, int(max_images)),
         )
         result = await self._mgr.spawn_and_wait(spec, timeout=float(timeout))
         if result.status == 'completed':

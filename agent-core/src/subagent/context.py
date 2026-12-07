@@ -12,7 +12,7 @@ from .protocol import SubagentSpec
 
 
 # Subagent-specific base prompt (minimal safety rules + conventions)
-_BASE_PROMPT = """\
+_BASE_PROMPT_HEAD = """\
 你是一个子代理（subagent），由主代理（coordinator）创建来执行特定任务。
 
 ## 规则
@@ -22,11 +22,21 @@ _BASE_PROMPT = """\
 - 可用 subagent_report 向主代理汇报中间进度（默认存入记忆库；urgent=true 时立即通知）
 - 你不能创建其他子代理
 - 你不能修改长期记忆或管理任务
+"""
 
+_SAFETY_RESTRICTED = """\
 ## 安全
 - 执行器/电机类命令前必须通过 subagent_report(urgent=true) 请求主代理确认
 - Sensor 读取类操作可以自由执行
+"""
 
+_SAFETY_MCP_AUTHORIZED = """\
+## 安全
+- 主代理已授权你直接调用分配给你的 MCP 工具；请严格遵循工具描述与实测回执逐步执行
+- 遇到异常、安全风险或持续无法推进时，及时通过 subagent_report(urgent=true) 或 subagent_fail 上报
+"""
+
+_BASE_PROMPT_TAIL = """\
 ## 工具使用最佳实践
 - 工具参数必须符合 schema
 - 一次只做一件事，等待结果再决定下一步
@@ -40,6 +50,119 @@ _BASE_PROMPT = """\
 - 控制在 2000 字以内，抓重点
 - 如果信息量大，用标题/列表组织
 """
+
+# 保留旧常量名供兼容引用
+_BASE_PROMPT = f'{_BASE_PROMPT_HEAD}\n{_SAFETY_RESTRICTED}\n{_BASE_PROMPT_TAIL}'
+
+
+def _extract_text(content) -> str:
+    """从 str 或多模态 content part 列表中提取纯文本（忽略 base64 图像体）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get('type') == 'text':
+                    t = p.get('text', '')
+                    if t:
+                        parts.append(str(t))
+                elif p.get('type') == 'image_url':
+                    parts.append('[图片]')
+            elif p is not None:
+                parts.append(str(p))
+        return '\n'.join(parts)
+    if content is None:
+        return ''
+    return str(content)
+
+
+def _count_images(content) -> int:
+    if not isinstance(content, list):
+        return 0
+    return sum(1 for p in content if isinstance(p, dict) and p.get('type') == 'image_url')
+
+
+def _strip_images_from_msg(msg: dict, *, keep_last_n: int = 0) -> dict:
+    """返回一份折叠掉图像块的副本，完整保留同条消息里的文本与数值回执。"""
+    content = msg.get('content')
+    if not isinstance(content, list):
+        return msg
+    img_indices = [i for i, p in enumerate(content)
+                   if isinstance(p, dict) and p.get('type') == 'image_url']
+    if not img_indices:
+        return msg
+    keep_idx = set(img_indices[-keep_last_n:]) if keep_last_n > 0 else set()
+    if len(keep_idx) == len(img_indices):
+        return msg
+    texts: list[str] = []
+    kept_parts: list[dict] = []
+    dropped = 0
+    for i, p in enumerate(content):
+        if isinstance(p, dict) and p.get('type') == 'image_url':
+            if i in keep_idx:
+                kept_parts.append(p)
+            else:
+                dropped += 1
+        elif isinstance(p, dict) and p.get('type') == 'text':
+            t = p.get('text', '')
+            if t:
+                texts.append(str(t))
+                kept_parts.append(p)
+        elif p is not None:
+            texts.append(str(p))
+            kept_parts.append({'type': 'text', 'text': str(p)})
+    placeholder = f'（此处原含 {dropped} 张历史图片，已折叠以节省上下文）'
+    if kept_parts and keep_idx:
+        kept_parts.append({'type': 'text', 'text': placeholder})
+        return {**msg, 'content': kept_parts}
+    folded = ('\n'.join(texts) + '\n' + placeholder) if texts else placeholder
+    return {**msg, 'content': folded}
+
+
+def apply_image_budget(messages: list[dict], max_images: int) -> list[dict]:
+    """视图级图片预算控制（不修改原始历史）：保留首图 + 最近图，折叠中间旧图。"""
+    if max_images <= 0:
+        return messages
+    img_entries = [(i, _count_images(m.get('content')))
+                   for i, m in enumerate(messages) if _count_images(m.get('content')) > 0]
+    total = sum(c for _, c in img_entries)
+    if total <= max_images:
+        return messages
+
+    kept: dict[int, int] = {}  # msg_idx -> number of images kept from that msg
+    remaining = max_images
+
+    # 1. 最新一条含图消息优先保留（确保当前观测永远可见）
+    newest_idx, newest_cnt = img_entries[-1]
+    take_newest = min(newest_cnt, remaining)
+    kept[newest_idx] = take_newest
+    remaining -= take_newest
+
+    # 2. 若还有额度，钉住最早一条含图消息（保留初始场景基线）
+    if remaining > 0 and len(img_entries) > 1:
+        first_idx, first_cnt = img_entries[0]
+        if first_cnt <= remaining:
+            kept[first_idx] = first_cnt
+            remaining -= first_cnt
+
+    # 3. 剩余额度从新到旧回填最近观测
+    for idx, cnt in reversed(img_entries[1:-1]):
+        if remaining <= 0:
+            break
+        if cnt <= remaining:
+            kept[idx] = cnt
+            remaining -= cnt
+
+    out = []
+    for i, msg in enumerate(messages):
+        if _count_images(msg.get('content')) == 0:
+            out.append(msg)
+        elif i in kept:
+            out.append(_strip_images_from_msg(msg, keep_last_n=kept[i]))
+        else:
+            out.append(_strip_images_from_msg(msg, keep_last_n=0))
+    return out
 
 
 class SubagentContext:
@@ -58,10 +181,12 @@ class SubagentContext:
         self._system_prompt = self._build_system(spec)
         self._turns: list[list[dict]] = []
         self._summary: str | None = None
+        self._image_cap_override: int | None = None
 
     def _build_system(self, spec: SubagentSpec) -> str:
         """Build subagent system prompt."""
-        parts = [_BASE_PROMPT]
+        safety = _SAFETY_MCP_AUTHORIZED if getattr(spec, 'allow_mcp', False) else _SAFETY_RESTRICTED
+        parts = [_BASE_PROMPT_HEAD, safety, _BASE_PROMPT_TAIL]
         parts.append(f'\n## 你的任务\n{spec.goal}')
         if spec.system_prompt_extra:
             parts.append(f'\n## 附加说明\n{spec.system_prompt_extra}')
@@ -95,8 +220,8 @@ class SubagentContext:
         """
         messages = [{'role': 'system', 'content': self._system_prompt}]
 
-        # Context seed as first user message
-        if self._spec.context_seed and not self._turns:
+        # Context seed 始终锚定在首条 user 消息，不因 _turns 非空而在第 2 轮蒸发
+        if self._spec.context_seed:
             messages.append({
                 'role': 'user',
                 'content': f'[上下文信息]\n{self._spec.context_seed}'
@@ -125,19 +250,34 @@ class SubagentContext:
                     'content': f'[来自主代理] {msg["text"]}'
                 })
 
-        return messages
+        cap = (self._image_cap_override if self._image_cap_override is not None
+               else getattr(self._spec, 'max_images', 8))
+        return apply_image_budget(messages, cap)
+
+    def tighten_image_budget(self, cap: int = 2) -> bool:
+        """上下文溢出应急：收紧视图级图片上限，返回是否进一步收紧。"""
+        current = (self._image_cap_override if self._image_cap_override is not None
+                   else getattr(self._spec, 'max_images', 8))
+        if current == 0 or current > cap:
+            self._image_cap_override = cap
+            return True
+        if cap > 0 and current > 0:
+            self._image_cap_override = max(1, current // 2) if current > 1 else 0
+            return self._image_cap_override != current
+        return False
 
     def add_turn(self, messages: list[dict]) -> None:
         """Add a completed round's messages to history."""
         self._turns.append(messages)
 
     def needs_compression(self) -> bool:
-        """Check if total history exceeds compression threshold."""
-        total = sum(
-            len(str(msg.get('content', '')))
-            for turn in self._turns
-            for msg in turn
-        )
+        """Check if total text history exceeds compression threshold (excluding raw image base64)."""
+        total = 0
+        for turn in self._turns:
+            for msg in turn:
+                total += len(_extract_text(msg.get('content', '')))
+                for tc in (msg.get('tool_calls') or []):
+                    total += len(tc.get('function', {}).get('arguments', '') or '')
         return total > self._compress_threshold
 
     async def compress(self, llm_client=None, model_override: str | None = None) -> None:
@@ -149,17 +289,17 @@ class SubagentContext:
         old_turns = self._turns[:-keep]
         self._turns = self._turns[-keep:]
 
-        # Build text representation of old turns
+        # Build text representation of old turns (skip raw base64 image payloads)
         text_parts = []
         for turn in old_turns:
             for msg in turn:
                 role = msg.get('role', 'unknown')
-                content = msg.get('content', '')
-                if content:
+                text = _extract_text(msg.get('content', ''))
+                if text:
                     # Tool results are the findings; an assistant's prose about them
                     # can be re-derived, so give the tool output the bigger window.
                     cap = 1500 if role == 'tool' else 500
-                    text_parts.append(f'[{role}] {content[:cap]}')
+                    text_parts.append(f'[{role}] {text[:cap]}')
                 tool_calls = msg.get('tool_calls', [])
                 if tool_calls:
                     for tc in tool_calls:
@@ -201,11 +341,11 @@ class SubagentContext:
             for turn in old_turns:
                 for msg in turn:
                     role = msg.get('role', '')
-                    content = msg.get('content', '')
-                    if role == 'tool' and content:
-                        fallback_parts.append(content[:500])
-                    elif role == 'assistant' and content:
-                        fallback_parts.append(content[:100])
+                    text = _extract_text(msg.get('content', ''))
+                    if role == 'tool' and text:
+                        fallback_parts.append(text[:500])
+                    elif role == 'assistant' and text:
+                        fallback_parts.append(text[:100])
             fallback = '\n'.join(fallback_parts)[:6000]
             if self._summary:
                 self._summary = f'{self._summary}\n\n[简要回顾] {fallback}'
@@ -213,9 +353,13 @@ class SubagentContext:
                 self._summary = f'[简要回顾] {fallback}'
 
     def to_checkpoint(self) -> dict:
-        """Serialize context state for persistence."""
+        """Serialize context state for persistence (fold base64 images to avoid DB bloat)."""
+        compact_turns = [
+            [_strip_images_from_msg(m, keep_last_n=0) for m in turn]
+            for turn in self._turns
+        ]
         return {
-            'turns': self._turns,
+            'turns': compact_turns,
             'summary': self._summary,
         }
 
