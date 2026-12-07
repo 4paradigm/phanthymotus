@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 import types
@@ -296,7 +297,7 @@ def test_facade_config_switches_voicepack_without_rebuild_and_preserves_speaker_
 # ── _TTSNode._text_cb payload type guard ─────────────────────────────────────
 
 
-def test_text_cb_guards_non_string_and_non_dict_payloads(monkeypatch):
+def _make_tts_node(monkeypatch, input_topic=None):
     monkeypatch.setitem(
         __import__("sys").modules,
         "audio_msgs",
@@ -307,8 +308,13 @@ def test_text_cb_guards_non_string_and_non_dict_payloads(monkeypatch):
         "audio_msgs.msg",
         types.SimpleNamespace(AudioChunk=object),
     )
-    node = tts._TTSNode(None, adapter=None)
+    node = tts._TTSNode(input_topic, adapter=None)
     node.state = "running"
+    return node
+
+
+def test_text_cb_guards_non_string_and_non_dict_payloads(monkeypatch):
+    node = _make_tts_node(monkeypatch)
 
     def send(payload):
         msg = _FakeString()
@@ -327,6 +333,23 @@ def test_text_cb_guards_non_string_and_non_dict_payloads(monkeypatch):
     while not node._text_queue.empty():
         queued.append(node._text_queue.get_nowait()[0])
     assert queued == ["你好", "纯文本测试"]
+
+
+def test_text_cb_logs_length_only_not_raw_payload(monkeypatch, caplog):
+    node = _make_tts_node(monkeypatch, input_topic="/robot/say")
+    payload = "secret-token\x00\x1b[31m payload"
+    msg = _FakeString()
+    msg.data = payload
+
+    with caplog.at_level(logging.INFO, logger="plugins.tts"):
+        node._text_cb(msg)
+
+    assert node._text_queue.get_nowait()[0] == payload
+    assert "/robot/say" in caplog.text
+    assert f"({len(payload)} chars)" in caplog.text
+    assert "secret-token" not in caplog.text
+    assert "\x00" not in caplog.text
+    assert "\x1b" not in caplog.text
 
 
 # ── ModelScope ASSETS pin integrity ──────────────────────────────────────────

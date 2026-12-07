@@ -698,7 +698,27 @@ ENV PYTHONUNBUFFERED=1
 # exactly the "garbage characters" that make `docker logs` unreadable.
 ENV RCUTILS_COLORIZED_OUTPUT=0
 
-# Kokoro Multi frontend dependencies for both JetPack Python ABIs.
+# ── Kokoro Multi TRT frontend deps (zh/en/ja/ru/de/fr/es/th) ────────────────
+# Measured layer growth on JP5 PR image release.261119.97e2878-jetson-jp5.11:
+# 112,603,396 B (~107.4 MiB) compressed on a ~14.6-16 GB Perception image
+# (~0.7%, an upper bound that also re-asserts numpy==${NUMPY_VERSION}). Runtime
+# TensorRT plans, 6 voicepacks, frontend_data/ and the spaCy en_core_web_sm model
+# (~325-330 MB compressed) stay out of the image and download lazily on use.
+#
+# Already-installed packages are reused verbatim: numpy==${NUMPY_VERSION},
+# pypinyin==0.55.0, jieba==0.42.1 (VITS2), pythainlp (same cp38/cp310 pins as
+# requirements.thai.txt) and apt espeak-ng. Existing g2p-en/janome cannot replace
+# misaki==0.9.4 + spacy/thinc/blis (English heteronyms) + fugashi/unidic-lite
+# (Japanese mora/pitch-accent) or phonemizer-fork==3.3.2 (drop-in replacement
+# matching asr_kws while satisfying misaki) because the fine-tuned Kokoro TRT
+# acoustic model is trained on that exact 119-symbol misaki phoneme inventory.
+#
+# Enabled by default (ENABLE_KOKORO_MULTI_TRT=1) to match ENABLE_VITS2_TRT=1,
+# ENABLE_THAI_TTS=1 and ENABLE_JA_TTS=1 so the shared Jetson image supports
+# runtime engine switching from the TTS card without maintaining a second image
+# flavor. Set --build-arg ENABLE_KOKORO_MULTI_TRT=0 to omit this layer and hide
+# kokoro-multi-trt (sets KOKORO_MULTI_TRT_ENABLED=0). Placed at the bottom of
+# this Dockerfile so upstream dependency layers keep their build cache.
 ARG ENABLE_KOKORO_MULTI_TRT=1
 RUN if [ "${ENABLE_KOKORO_MULTI_TRT}" = "1" ]; then \
       . /etc/jetpack.env && \

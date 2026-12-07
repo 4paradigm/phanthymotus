@@ -774,6 +774,22 @@ benchmark launcher, set both `KOKORO_MULTI_ENABLE=1` and
 `KOKORO_MULTI_BENCHMARK=1`. Benchmark mode selects the TTS-only configuration
 and unpaced output. Both variables default to `0`.
 
+For the shared Jetson image (`Dockerfile.jetson`), installing the multilingual
+frontend stack adds `112,603,396` bytes (~107.4 MiB compressed on
+`release.261119.97e2878-jetson-jp5.11`, ~0.7% of the image, including the
+re-pinned `numpy==${NUMPY_VERSION}`). Existing `numpy`, `pypinyin`, `jieba`,
+`pythainlp` (identical cp38/cp310 pins as `requirements.thai.txt`), and
+`espeak-ng` installations are reused, while `misaki`, `spacy`/`thinc`/`blis`,
+`fugashi`/`unidic-lite`, and `phonemizer-fork` cannot be substituted by
+`g2p-en` or `janome` because the fine-tuned Kokoro TensorRT model requires
+`misaki`'s exact 119-symbol phoneme inventory. This layer stays enabled by
+default (`ENABLE_KOKORO_MULTI_TRT=1`, matching `ENABLE_VITS2_TRT=1`,
+`ENABLE_THAI_TTS=1`, and `ENABLE_JA_TTS=1`) so operators can switch to
+`kokoro-multi-trt` on the TTS card without a separate image flavor; model plans
+and spaCy weights (~325–330 MB) are still downloaded lazily on first use, and
+size-constrained custom builds can opt out via
+`--build-arg ENABLE_KOKORO_MULTI_TRT=0`.
+
 ### `kokoro-multi`, the multilingual voice
 
 [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) **v1.0**, added because

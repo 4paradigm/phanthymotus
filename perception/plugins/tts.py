@@ -1612,7 +1612,8 @@ class _TTSNode(Node):
                             self._input_topic, type(parsed).__name__)
                 return
         if text:
-            log.info(f"[tts] received text from topic: {text[:50]}...")
+            log.info("[tts] received text from topic %s (%d chars)",
+                     self._input_topic or "(none)", len(text))
             self._text_queue.put((text, '', '', self._current_gen()))
 
     def _worker(self):
