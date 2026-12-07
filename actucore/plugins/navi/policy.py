@@ -1468,6 +1468,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),
+        half_fov_rad=config.half_fov_rad,
     )
     # Outermost hard safety filter:
     # 1. Once stopped, require room beyond the stop line before walking again.

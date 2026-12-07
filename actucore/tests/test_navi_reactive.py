@@ -596,4 +596,40 @@ def test_plugin_degradations_surfaces_s10_calibration_warning():
     assert "S10 LiDAR-camera extrinsics unverified" in card._degradations()
 
 
+def test_out_of_fov_void_does_not_pull_clear_direct_path_off_target():
+    """On a narrow-FOV camera (e.g. Bumi half_fov_rad=0.487) seeing uniform floor
+    at 1.50 m (> stop_line + 0.55), unmeasured void just past +-half_fov_rad
+    must NOT outscore walking straight toward the target. When a real obstacle
+    blocks the direct path (< stop_line + 0.55), out-of-FOV bypass headings
+    remain available.
+    """
+    half_fov = 0.487
+    # Uniform floor arc at 1.50 m across the entire +-0.487 rad camera FOV
+    angles = np.linspace(-half_fov, half_fov, 60)
+    floor_pts = np.column_stack((1.50 * np.cos(angles), 1.50 * np.sin(angles)))
+    state = reactive.Avoidance()
+    vx, wz = reactive.command(
+        floor_pts, 0.11, 5.0, state, front=0., rear=0.40, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=0.83, braking=0.45, hold=0.8, forward_floor=0.25,
+        yaw_floor=0.25, standstill_floor=0.33, yaw_gain=1.2, measured=(0.0, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True, half_fov_rad=half_fov,
+    )
+    assert vx > 0.25
+    assert abs(state.last_heading - 0.11) <= 0.12
+    assert state.side == 0
+
+    # Real obstacle directly ahead at 0.80 m (< stop_line + 0.55 = 1.15 m):
+    # robot must still be free to steer past +-half_fov to bypass it.
+    wall_pts = np.column_stack((0.80 * np.cos(angles), 0.80 * np.sin(angles)))
+    state_blocked = reactive.Avoidance()
+    reactive.command(
+        wall_pts, 0.0, 5.0, state_blocked, front=0., rear=0.40, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=0.83, braking=0.45, hold=0.8, forward_floor=0.25,
+        yaw_floor=0.25, standstill_floor=0.33, yaw_gain=1.2, measured=(0.0, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True, half_fov_rad=half_fov,
+    )
+    assert abs(state_blocked.last_heading) > half_fov
+
+
+
 

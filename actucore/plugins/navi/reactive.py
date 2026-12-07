@@ -283,7 +283,7 @@ _BASE_ANGLES = np.linspace(-math.pi / 2., math.pi / 2., 65, dtype=float)
 
 def _select_gap_heading(points, target_yaw, target_room, state, *,
                         front, rear, half_width, margin, cell, stop_line,
-                        side_coverage):
+                        side_coverage, half_fov_rad=None):
     """Evaluate all candidate headings with one vectorized swept-footprint pass."""
     pivot = (rear - front) / 2.
     pass_w = passage_width(half_width) + cell
@@ -344,6 +344,9 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     # empty space beyond the camera FOV edge never pulls off a clear straight path.
     need_reach = min(lookahead_max, max(stop_line + .55, target_room + front))
     score_reach = np.minimum(reach, need_reach)
+    if half_fov_rad is not None and not direct_blocked:
+        outside_fov = np.abs(thetas) > half_fov_rad
+        score_reach = np.where(outside_fov, np.minimum(score_reach, reach[t_idx]), score_reach)
     drivable = reach >= stop_line + .08
     score = (
         1.85 * score_reach
@@ -375,7 +378,8 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
-            front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.)):
+            front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
+            half_fov_rad=None):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -410,6 +414,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         combined, desired_yaw, target_room, state,
         front=front, rear=rear, half_width=half_width, margin=margin,
         cell=cell, stop_line=stop_line, side_coverage=side_coverage,
+        half_fov_rad=half_fov_rad,
     )
     if target_room <= .05 and target_observed:
         # Already at standoff distance: align cleanly toward the target.
