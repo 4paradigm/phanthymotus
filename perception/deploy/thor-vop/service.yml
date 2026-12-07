@@ -7,6 +7,8 @@ perception:
   network_mode: host
   restart: always
   environment:
+    ROS_DOMAIN_ID: "42"
+    FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
     NVIDIA_VISIBLE_DEVICES: all
     NVIDIA_DRIVER_CAPABILITIES: compute,utility
   volumes:
