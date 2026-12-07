@@ -475,9 +475,37 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
 
         vw_spec = delegation.prepare_delegated_spec('vw_peer_m1', spec)
         self.assertFalse(vw_spec.allow_mcp)
+        self.assertIn('mcp__*', vw_spec.tool_deny or [])
         self.assertEqual(vw_spec.max_images, 6)
         self.assertEqual(vw_spec.system_prompt_extra, '每步不超过 3cm')
         self.assertEqual(vw_spec.context_seed, '目标在右侧桌面')
+
+        # 确认 viewer 委派构造出的子代理在 _get_allowed_tools() 中完全拿不到本地 MCP 工具
+        saved_reg = dict(mcp_client.registry)
+        saved_layout = config.main.get('canvas_layout')
+        try:
+            config.main['canvas_layout'] = {}
+            mcp_client.registry.clear()
+            mcp_client.registry['mcp-local'] = {
+                'online': True,
+                'schemas': {
+                    'mcp__mcp-local__eef__move_by': {
+                        'name': 'mcp__mcp-local__eef__move_by',
+                        'description': 'EEF',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    }
+                },
+                'tool_meta': {
+                    'mcp__mcp-local__eef__move_by': {'type': 'actuator'}
+                },
+            }
+            vw_agent = Subagent(vw_spec, agent_id='vw01')
+            vw_tool_names = [t['function']['name'] for t in vw_agent._get_allowed_tools()]
+            self.assertFalse(any(n.startswith('mcp__') for n in vw_tool_names), vw_tool_names)
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            config.main['canvas_layout'] = saved_layout
 
     def test_delegate_endpoint_forwards_and_validates_harness_fields(self):
         import fastapi
