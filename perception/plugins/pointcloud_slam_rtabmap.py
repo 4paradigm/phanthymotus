@@ -100,12 +100,20 @@ def native_overrides(values):
     # Verified against pinned df6300e Parameters.h. Empty by
     # default: preserve native defaults and the scan-only/ICP/TORO pipeline.
     if not isinstance(values,dict):raise ValueError('native_parameters must be an object')
-    allowed={'RGBD/LinearUpdate','RGBD/AngularUpdate','Rtabmap/DetectionRate'}
+    numeric_allowed={'RGBD/LinearUpdate','RGBD/AngularUpdate','Rtabmap/DetectionRate','Optimizer/GravitySigma'}
+    bool_allowed={'Mem/UseOdomGravity'}
     result={}
     for key,value in values.items():
-        if key not in allowed or isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0:
+        if key in bool_allowed:
+            if not isinstance(value,bool):
+                raise ValueError('unsupported native parameter/value: '+str(key))
+            result[key]='true' if value else 'false'
+        elif key in numeric_allowed:
+            if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0:
+                raise ValueError('unsupported native parameter/value: '+str(key))
+            result[key]=str(value)
+        else:
             raise ValueError('unsupported native parameter/value: '+str(key))
-        result[key]=str(value)
     return result
 
 

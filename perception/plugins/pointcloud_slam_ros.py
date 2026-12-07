@@ -246,8 +246,10 @@ class RtabmapNode(Node):
                 if input_contract:
                     raise ValueError('capture mount cannot replace an explicit SLAM input contract')
                 from .pointcloud_slam_capture_mount import CaptureClouds
-                self._capture_clouds = CaptureClouds(self._settings['capture_mount'],
-                                                    max_pending=self.stream.max_pending)
+                self._capture_clouds = CaptureClouds(
+                    self._settings['capture_mount'],
+                    max_pending=self.stream.max_pending,
+                    max_dynamic_skew_ms=self._settings.get('max_dynamic_mount_skew_ms'))
                 self.create_subscription(String, self._settings['capture_mount']['declaration']['topic'],
                                          self._capture_mount, _QOS)
             self._map_pub = self.create_publisher(UInt8MultiArray, self._map_topic, _QOS)

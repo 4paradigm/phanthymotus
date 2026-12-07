@@ -64,11 +64,15 @@ class MappingMounts(CaptureMounts):
             self.packets.clear()
         return stamp
 
-    def nearest(self, stamp):
+    def nearest(self, stamp, *, max_dynamic_skew_ns=None):
         numeric = [p for p in self.packets.values() if p.get('matrix') is not None]
         if self.previous_measurement is not None:
             numeric.append(self.previous_measurement)
-        return min(numeric, key=lambda p: abs(p['stamp_ns'] - stamp), default=None)
+        best = min(numeric, key=lambda p: abs(p['stamp_ns'] - stamp), default=None)
+        if (best is not None and max_dynamic_skew_ns is not None and
+                best.get('mode') != 'static' and abs(best['stamp_ns'] - stamp) > max_dynamic_skew_ns):
+            return None
+        return best
 
     def delayed_measurement(self):
         prior = self.previous_measurement
@@ -77,13 +81,20 @@ class MappingMounts(CaptureMounts):
 
 class CaptureClouds:
     """Bounded raw-cloud waiting for the nearest supplied numeric mount."""
-    def __init__(self, config, *, max_pending):
+    def __init__(self, config, *, max_pending, max_dynamic_skew_ms=None):
         self.reference = deepcopy(config['clock_reference'])
         self.color_from_depth = config.get('color_from_depth')
         mount = config['declaration']
         self.mounts = MappingMounts(mount, mount['child_frame'], config['source_clock'])
         self.pending = OrderedDict()
         self.max_pending = max_pending
+        skew_ms = config.get('max_dynamic_mount_skew_ms') if max_dynamic_skew_ms is None else max_dynamic_skew_ms
+        if skew_ms is None:
+            self.max_dynamic_skew_ns = None
+        else:
+            if isinstance(skew_ms, bool) or not isinstance(skew_ms, (int, float)) or skew_ms <= 0:
+                raise ValueError('max_dynamic_mount_skew_ms must be a positive number')
+            self.max_dynamic_skew_ns = int(round(float(skew_ms) * 1_000_000))
 
     def validate_pose(self, sample, stream):
         return  # Numeric pose validation belongs to the stream.
@@ -100,7 +111,7 @@ class CaptureClouds:
         return matrix
 
     def matrix_at(self, stamp, frame):
-        evidence = self.mounts.nearest(stamp)
+        evidence = self.mounts.nearest(stamp, max_dynamic_skew_ns=self.max_dynamic_skew_ns)
         return self._cloud_matrix(evidence, frame) if evidence is not None else None
 
     def mount(self, packet, stream, *, now, measurement_now_ns):
@@ -122,9 +133,13 @@ class CaptureClouds:
     def _drain(self, stream, now, measurement_now_ns):
         for stamp in sorted(self.pending):
             frame, cloud, count, received = self.pending[stamp]
-            evidence = self.mounts.nearest(stamp)
+            evidence = self.mounts.nearest(stamp, max_dynamic_skew_ns=self.max_dynamic_skew_ns)
             if evidence is None:
-                stream.last_error = 'waiting for numeric capture mount'
+                if (self.max_dynamic_skew_ns is not None and
+                        self.mounts.nearest(stamp) is not None):
+                    stream.last_error = 'dynamic capture mount stale beyond max_dynamic_mount_skew_ms'
+                else:
+                    stream.last_error = 'waiting for numeric capture mount'
                 continue
             del self.pending[stamp]
             context = dict(child_from_cloud=self._cloud_matrix(evidence, frame), extrinsic=deepcopy(evidence))

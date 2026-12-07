@@ -108,3 +108,66 @@ def test_independent_declarations_keep_unverified_metadata(port):
     metadata[port]['clock'] = dict(mapping='custom', verified=False)
     result = resolve_inputs(metadata,BINDINGS)
     assert result['inputs'][port]['clock']['verified'] is False
+
+
+def test_capture_clouds_enforces_max_dynamic_mount_skew_without_blocking_static():
+    from types import SimpleNamespace
+    from plugins.pointcloud_slam_capture_mount import CaptureClouds
+
+    config = {
+        'clock_reference': {},
+        'source_clock': 'ros',
+        'declaration': {
+            'schema': 'motus.camera_mount/1',
+            'topic': '/robot/camera/rgbd/body_mount',
+            'parent_frame': 'base_link',
+            'child_frame': 'camera_optical',
+            'mode': 'dynamic',
+            'length_unit': 'm',
+            'transform_direction': 'body_from_camera',
+        },
+    }
+    eye = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]
+    admitted = []
+
+    class FakeStream:
+        _external_body_frame = None
+        last_error = ''
+
+        def _check_measurement_time(self, stamp, now):
+            pass
+
+        def cloud(self, stamp, frame, cloud, **kwargs):
+            admitted.append((stamp, kwargs['capture_context']['extrinsic']['mode']))
+
+    stream = FakeStream()
+    cc = CaptureClouds(config, max_pending=5, max_dynamic_skew_ms=25)
+    t0 = 1_000_000_000
+    cc.mount({
+        'schema': 'motus.camera_mount/1', 'parent_frame': 'base_link',
+        'child_frame': 'camera_optical', 'mode': 'dynamic', 'stamp_ns': t0, 'matrix': eye,
+    }, stream, now=1.0, measurement_now_ns=t0)
+
+    # 80 ms later (> 25 ms limit): dynamic mount is too stale -> cloud is held.
+    cc.cloud(t0 + 80_000_000, 'camera_optical', SimpleNamespace(), 100, stream,
+             now=1.08, measurement_now_ns=t0 + 80_000_000)
+    assert admitted == []
+    assert 'max_dynamic_mount_skew_ms' in stream.last_error
+
+    # Within 10 ms (<= 25 ms limit): cloud is admitted.
+    cc.mount({
+        'schema': 'motus.camera_mount/1', 'parent_frame': 'base_link',
+        'child_frame': 'camera_optical', 'mode': 'dynamic', 'stamp_ns': t0 + 70_000_000, 'matrix': eye,
+    }, stream, now=1.09, measurement_now_ns=t0 + 90_000_000)
+    assert admitted == [(t0 + 80_000_000, 'dynamic')]
+
+    # Static mount is never rejected by max_dynamic_skew_ms even across large time gaps.
+    admitted.clear()
+    cc_static = CaptureClouds(config, max_pending=5, max_dynamic_skew_ms=25)
+    cc_static.mount({
+        'schema': 'motus.camera_mount/1', 'parent_frame': 'base_link',
+        'child_frame': 'camera_optical', 'mode': 'static', 'stamp_ns': t0, 'matrix': eye,
+    }, stream, now=1.0, measurement_now_ns=t0)
+    cc_static.cloud(t0 + 5_000_000_000, 'camera_optical', SimpleNamespace(), 100, stream,
+                    now=6.0, measurement_now_ns=t0 + 5_000_000_000)
+    assert admitted == [(t0 + 5_000_000_000, 'static')]

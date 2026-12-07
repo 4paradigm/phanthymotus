@@ -272,3 +272,24 @@ def test_external_capture_mount_sends_pose_and_scan_on_one_native_input(tmp_path
     assert params['subscribe_odom'] is False
     assert params['motus_paired_sensor_odom'] is True
     assert params['Rtabmap/DetectionRate'] == '2'
+
+
+def test_native_overrides_support_gravity_constraints_and_reject_bad_types(tmp_path):
+    mod = backend()
+    params = mod.mapping_parameters(tmp_path / 'grav.db', '/private/grav', {
+        'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300,
+        'max_update_ms': 100,
+        'native_parameters': {'Optimizer/GravitySigma': 0.15, 'Mem/UseOdomGravity': True},
+    })
+    assert params['Optimizer/GravitySigma'] == '0.15'
+    assert params['Mem/UseOdomGravity'] == 'true'
+    assert mod.native_overrides({'Mem/UseOdomGravity': False}) == {'Mem/UseOdomGravity': 'false'}
+    for bad in (
+        {'Optimizer/GravitySigma': -0.1},
+        {'Optimizer/GravitySigma': True},
+        {'Optimizer/GravitySigma': float('nan')},
+        {'Mem/UseOdomGravity': 'true'},
+        {'Mem/UseOdomGravity': 1},
+    ):
+        with pytest.raises(ValueError, match='unsupported native parameter/value'):
+            mod.native_overrides(bad)
