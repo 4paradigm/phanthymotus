@@ -62,8 +62,10 @@ def test_bili_binary_pack_and_zlib_unpack():
     assert len(frames) == 2
     ev1 = parse_bili_command(json.loads(frames[0][1]), room_id="21452505")
     ev2 = parse_bili_command(json.loads(frames[1][1]), room_id="21452505")
-    assert ev1["event"] == "danmaku" and ev1["user"] == "Alice" and ev1["text"] == "你好"
+    assert ev1["event"] == "danmaku" and ev1["user"] == "Alice" and ev1["content"] == "你好"
+    assert ev1["text"] == "Alice(101): 你好"
     assert ev2["event"] == "gift" and ev2["user"] == "Bob" and ev2["gift_name"] == "辣条" and ev2["price_rmb"] == 0.0
+    assert "Bob(202)" in ev2["text"] and "辣条×3" in ev2["text"]
 
 
 def test_bili_superchat_guard_and_enter_filtering():
@@ -71,7 +73,15 @@ def test_bili_superchat_guard_and_enter_filtering():
         "cmd": "SUPER_CHAT_MESSAGE",
         "data": {"uid": 9, "user_info": {"uname": "Carol"}, "message": "加油", "price": 30, "ts": 1700000005},
     }, room_id="100")
-    assert sc["event"] == "superchat" and sc["price_rmb"] == 30.0 and sc["text"] == "加油"
+    assert sc["event"] == "superchat" and sc["price_rmb"] == 30.0 and sc["content"] == "加油"
+    assert "Carol(9)" in sc["text"] and "加油" in sc["text"]
+
+    # Malformed numeric fields must not raise ValueError
+    malformed = parse_bili_command({
+        "cmd": "SEND_GIFT",
+        "data": {"uname": "Zed", "uid": 1, "giftName": "花", "num": "bad", "coin_type": "gold", "total_coin": "not-a-number"},
+    }, room_id="100")
+    assert malformed["event"] == "gift" and malformed["price_rmb"] == 0.0 and malformed["count"] == 1
 
     guard = parse_bili_command({
         "cmd": "GUARD_BUY",
@@ -123,7 +133,7 @@ def test_cookie_never_leaks_and_mock_lifecycle():
     cfg_props = tool["configSchema"]["properties"]
     assert set(cfg_props.keys()) == {"rooms", "cookie", "buffer_size"}
     assert cfg_props["cookie"]["x-sensitive"] is True and cfg_props["cookie"]["format"] == "password"
-    assert tool["inputSchema"]["x-action-params"]["connect"]["params"] == ["room", "platform", "room_id", "include_enter"]
+    assert tool["inputSchema"]["x-action-params"]["recent"]["params"] == ["room", "platform", "room_id", "include_enter", "limit", "since_seq", "event_types", "clear"]
 
     info = plugin.dispatch(CARD, {"action": "info"})
     assert info["state"] == "idle"
@@ -160,8 +170,13 @@ def test_cookie_never_leaks_and_mock_lifecycle():
 
 
 def test_bilibili_worker_receives_messages_and_popularity():
+    bad_gift = json.dumps({"cmd": "SEND_GIFT", "data": {"uname": "X", "total_coin": "not-a-number"}}).encode("utf-8")
     msg1 = json.dumps({"cmd": "DANMU_MSG", "info": [[0, 1, 25, 16777215, 1700000000000], "测试弹幕", [1, "Frank"]]}).encode("utf-8")
-    compressed = pack_bili_frame(5, zlib.compress(pack_bili_frame(5, msg1, protover=0)), protover=2)
+    compressed = pack_bili_frame(
+        5,
+        zlib.compress(pack_bili_frame(5, bad_gift, protover=0) + pack_bili_frame(5, msg1, protover=0)),
+        protover=2,
+    )
     hb_reply = pack_bili_frame(3, struct.pack(">I", 9876), protover=1)
 
     class FakeWS:
@@ -202,7 +217,7 @@ def test_bilibili_worker_receives_messages_and_popularity():
     )
     res = plugin.dispatch(CARD, {"action": "start", "platform": "bilibili", "room_id": "https://live.bilibili.com/123456"})
     assert res["state"] == "connecting"
-    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "recent"})["count"] >= 1)
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "recent"})["count"] >= 2)
 
     info = plugin.dispatch(CARD, {"action": "info"})
     assert info["state"] == "running"
@@ -210,24 +225,23 @@ def test_bilibili_worker_receives_messages_and_popularity():
     assert info["popularity"] == 9876
 
     recent = plugin.dispatch(CARD, {"action": "recent"})
-    assert recent["events"][0]["user"] == "Frank"
-    assert recent["events"][0]["text"] == "测试弹幕"
+    assert recent["events"][1]["user"] == "Frank"
+    assert recent["events"][1]["text"] == "Frank(1): 测试弹幕"
 
     plugin.dispatch(CARD, {"action": "stop"})
     assert plugin.dispatch(CARD, {"action": "info"})["state"] == "idle"
 
-    # Named room resolution via start() ready -> connect() -> disconnect()
+    # Auto-connect directly from recent() using saved room name (no explicit connect step)
     plugin.dispatch(CARD, {"action": "config", "rooms": {
         "company_bilibili": {"platform": "bilibili", "room_id": "22908869"},
         "backup": {"platform": "bilibili", "room_id": "84074"},
     }})
     ready = plugin.dispatch(CARD, {"action": "start"})
     assert ready["state"] == "idle" and ready["rooms"] == ["company_bilibili", "backup"]
-    bad_room = plugin.dispatch(CARD, {"action": "connect", "room": "unknown_room"})
+    bad_room = plugin.dispatch(CARD, {"action": "recent", "room": "unknown_room"})
     assert bad_room["state"] == "error" and "company_bilibili" in bad_room["message"]
-    named = plugin.dispatch(CARD, {"action": "connect", "room": "company_bilibili"})
-    assert named["state"] == "connecting" and named["room_id"] == "22908869"
-    assert plugin.dispatch(CARD, {"action": "disconnect"})["state"] == "idle"
+    auto = plugin.dispatch(CARD, {"action": "recent", "room": "company_bilibili"})
+    assert auto["room_id"] == "22908869" and auto["state"] in ("connecting", "running")
     plugin.dispatch(CARD, {"action": "stop"})
 
 

@@ -278,6 +278,24 @@ def _pb_int(fields: dict[int, list], fn: int, default: int = 0) -> int:
     return int(raw) if isinstance(raw, int) else default
 
 
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_user_tag(user: str, uid: str) -> str:
+    return f"{user}({uid})" if uid and uid != "0" else user
+
+
 def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = False) -> dict | None:
     """Normalize a Bilibili live JSON command into a unified livechat event dict."""
     if not isinstance(payload, dict):
@@ -290,42 +308,49 @@ def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = Fal
         info = payload.get("info")
         if not isinstance(info, list) or len(info) < 3:
             return None
-        text = str(info[1] or "").strip()
-        if not text:
+        content = str(info[1] or "").strip()
+        if not content:
             return None
         user_info = info[2] if isinstance(info[2], list) else []
         user = str(user_info[1] if len(user_info) > 1 else "未知用户")
         uid = str(user_info[0] if len(user_info) > 0 else "")
         meta = info[0] if isinstance(info[0], list) else []
-        ts_ms = meta[4] if len(meta) > 4 and isinstance(meta[4], (int, float)) else now * 1000.0
+        ts_ms = _safe_float(meta[4], now * 1000.0) if len(meta) > 4 else now * 1000.0
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "danmaku",
             "user": user,
             "uid": uid,
-            "text": text,
-            "ts": round(float(ts_ms) / 1000.0, 3),
+            "content": content,
+            "text": f"{_format_user_tag(user, uid)}: {content}",
+            "ts": round(ts_ms / 1000.0, 3),
         }
 
     if base_cmd == "SEND_GIFT":
         data = payload.get("data")
         if not isinstance(data, dict):
             return None
+        user = str(data.get("uname") or "未知用户")
+        uid = str(data.get("uid") or "")
+        gift_name = str(data.get("giftName") or "礼物")
+        count = _safe_int(data.get("num"), 1) or 1
         coin_type = str(data.get("coin_type") or "")
-        total_coin = float(data.get("total_coin") or 0)
+        total_coin = _safe_float(data.get("total_coin"), 0.0)
         price_rmb = round(total_coin / 1000.0, 2) if coin_type == "gold" else 0.0
+        price_str = f" (¥{price_rmb})" if price_rmb > 0 else ""
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "gift",
-            "user": str(data.get("uname") or "未知用户"),
-            "uid": str(data.get("uid") or ""),
-            "gift_name": str(data.get("giftName") or "礼物"),
-            "count": int(data.get("num") or 1),
+            "user": user,
+            "uid": uid,
+            "gift_name": gift_name,
+            "count": count,
             "coin_type": coin_type,
             "price_rmb": price_rmb,
-            "ts": round(float(data.get("timestamp") or now), 3),
+            "text": f"[礼物] {_format_user_tag(user, uid)} 送出 {gift_name}×{count}{price_str}",
+            "ts": round(_safe_float(data.get("timestamp"), now), 3),
         }
 
     if base_cmd == "SEND_GIFT_V2":
@@ -338,19 +363,25 @@ def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = Fal
             return None
         detail_raw = (top.get(10) or [b""])[0]
         detail = decode_proto_fields(detail_raw) if isinstance(detail_raw, (bytes, bytearray)) else {}
+        user = _pb_str(top, 2, "未知用户")
+        uid = str(_pb_int(top, 1, 0) or "")
+        gift_name = _pb_str(detail, 2, "礼物")
+        count = _pb_int(detail, 3, 1) or 1
         coin_type = _pb_str(detail, 8, "")
         total_coin = float(_pb_int(detail, 7, 0) or _pb_int(detail, 6, 0))
         price_rmb = round(total_coin / 1000.0, 2) if coin_type == "gold" else 0.0
+        price_str = f" (¥{price_rmb})" if price_rmb > 0 else ""
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "gift",
-            "user": _pb_str(top, 2, "未知用户"),
-            "uid": str(_pb_int(top, 1, 0) or ""),
-            "gift_name": _pb_str(detail, 2, "礼物"),
-            "count": _pb_int(detail, 3, 1) or 1,
+            "user": user,
+            "uid": uid,
+            "gift_name": gift_name,
+            "count": count,
             "coin_type": coin_type,
             "price_rmb": price_rmb,
+            "text": f"[礼物] {_format_user_tag(user, uid)} 送出 {gift_name}×{count}{price_str}",
             "ts": round(float(_pb_int(detail, 10, 0) or now), 3),
         }
 
@@ -359,46 +390,60 @@ def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = Fal
         if not isinstance(data, dict):
             return None
         uinfo = data.get("user_info") if isinstance(data.get("user_info"), dict) else {}
+        user = str(uinfo.get("uname") or "未知用户")
+        uid = str(data.get("uid") or "")
+        content = str(data.get("message") or "").strip()
+        price_rmb = _safe_float(data.get("price"), 0.0)
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "superchat",
-            "user": str(uinfo.get("uname") or "未知用户"),
-            "uid": str(data.get("uid") or ""),
-            "text": str(data.get("message") or "").strip(),
-            "price_rmb": float(data.get("price") or 0.0),
-            "ts": round(float(data.get("ts") or now), 3),
+            "user": user,
+            "uid": uid,
+            "content": content,
+            "text": f"[SC ¥{price_rmb}] {_format_user_tag(user, uid)}: {content}",
+            "price_rmb": price_rmb,
+            "ts": round(_safe_float(data.get("ts"), now), 3),
         }
 
     if base_cmd == "GUARD_BUY":
         data = payload.get("data")
         if not isinstance(data, dict):
             return None
+        user = str(data.get("username") or "未知用户")
+        uid = str(data.get("uid") or "")
+        gift_name = str(data.get("gift_name") or "大航海")
+        count = _safe_int(data.get("num"), 1) or 1
+        price_rmb = round(_safe_float(data.get("price"), 0.0) / 1000.0, 2)
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "guard",
-            "user": str(data.get("username") or "未知用户"),
-            "uid": str(data.get("uid") or ""),
-            "gift_name": str(data.get("gift_name") or "大航海"),
-            "count": int(data.get("num") or 1),
-            "price_rmb": round(float(data.get("price") or 0) / 1000.0, 2),
-            "ts": round(float(data.get("start_time") or now), 3),
+            "user": user,
+            "uid": uid,
+            "gift_name": gift_name,
+            "count": count,
+            "price_rmb": price_rmb,
+            "text": f"[大航海] {_format_user_tag(user, uid)} 开通 {gift_name}×{count} (¥{price_rmb})",
+            "ts": round(_safe_float(data.get("start_time"), now), 3),
         }
 
     if base_cmd == "INTERACT_WORD" and include_enter:
         data = payload.get("data")
         if not isinstance(data, dict):
             return None
-        if int(data.get("msg_type") or 1) != 1:
+        if _safe_int(data.get("msg_type"), 1) != 1:
             return None
+        user = str(data.get("uname") or "未知用户")
+        uid = str(data.get("uid") or "")
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "enter",
-            "user": str(data.get("uname") or "未知用户"),
-            "uid": str(data.get("uid") or ""),
-            "ts": round(float(data.get("timestamp") or now), 3),
+            "user": user,
+            "uid": uid,
+            "text": f"[进房] {_format_user_tag(user, uid)} 进入直播间",
+            "ts": round(_safe_float(data.get("timestamp"), now), 3),
         }
 
     if base_cmd == "INTERACT_WORD_V2" and include_enter:
@@ -411,12 +456,15 @@ def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = Fal
             return None
         if _pb_int(top, 5, 1) != 1:
             return None
+        user = _pb_str(top, 2, "未知用户")
+        uid = str(_pb_int(top, 1, 0) or "")
         return {
             "platform": "bilibili",
             "room_id": str(room_id),
             "event": "enter",
-            "user": _pb_str(top, 2, "未知用户"),
-            "uid": str(_pb_int(top, 1, 0) or ""),
+            "user": user,
+            "uid": uid,
+            "text": f"[进房] {_format_user_tag(user, uid)} 进入直播间",
             "ts": round(float(_pb_int(top, 7, 0) or now), 3),
         }
 
@@ -730,11 +778,11 @@ TOOLS = [{
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "connect", "disconnect", "recent", "info", "config"],
+                "enum": ["start", "stop", "recent", "info", "config"],
                 "description": (
-                    "start: prepare publisher (optionally connect if room/room_id given); "
-                    "connect: join a live room; disconnect: leave room; "
-                    "recent: fetch buffered danmaku/gifts; stop: stop card; info: inspect status; config: update settings"
+                    "start: prepare publisher (and auto-connect if room/room_id given or single preset); "
+                    "recent: auto-connect to the room if needed and fetch buffered danmaku/gifts; "
+                    "stop: disconnect and stop card; info: inspect status; config: update settings"
                 ),
             },
             "room": {
@@ -785,10 +833,8 @@ TOOLS = [{
         "required": ["action"],
         "x-action-params": {
             "start": {"params": ["room", "platform", "room_id", "include_enter"]},
-            "connect": {"params": ["room", "platform", "room_id", "include_enter"]},
-            "disconnect": {"params": []},
             "stop": {"params": []},
-            "recent": {"params": ["limit", "since_seq", "event_types", "clear"]},
+            "recent": {"params": ["room", "platform", "room_id", "include_enter", "limit", "since_seq", "event_types", "clear"]},
             "info": {"params": []},
             "config": {"params": []},
         },
@@ -1054,6 +1100,41 @@ class LivechatPlugin:
         return {"state": "idle"}
 
     def _recent(self, args: dict) -> dict:
+        # Auto-connect when caller invokes recent() before connecting or switches room
+        want_room = str(args.get("room") or "").strip()
+        want_room_id = str(args.get("room_id") or "").strip()
+        want_platform = str(args.get("platform") or "").strip().lower()
+        need_switch = False
+        with self._lock:
+            idle = self._state in ("idle", "error")
+            if want_room and want_room in self._config["rooms"]:
+                target = self._config["rooms"][want_room]
+                if self._active_platform != target["platform"] or self._active_room_id != target["room_id"]:
+                    need_switch = True
+            elif want_room_id:
+                try:
+                    norm = normalize_room_id(want_room_id)
+                except ValueError as exc:
+                    return {"state": "error", "message": str(exc)}
+                if norm and (self._active_room_id != norm or (want_platform and self._active_platform != want_platform)):
+                    need_switch = True
+            elif idle:
+                need_switch = True
+
+        if need_switch:
+            if not idle:
+                self._disconnect()
+            conn_res = self._connect(args)
+            if conn_res.get("state") == "error":
+                return conn_res
+            # Brief settle window so first-time callers often get initial frames immediately
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if self._state == "running" and self._events:
+                        break
+                time.sleep(0.05)
+
         try:
             limit = int(args.get("limit", DEFAULT_RECENT_LIMIT))
         except (TypeError, ValueError):
@@ -1179,15 +1260,15 @@ class LivechatPlugin:
                         elif op == _OP_MESSAGE:
                             try:
                                 msg_json = json.loads(body.decode("utf-8", errors="replace"))
-                            except ValueError:
+                                with self._lock:
+                                    inc_enter = self._active_include_enter
+                                ev = parse_bili_command(
+                                    msg_json,
+                                    room_id=str(real_room_id),
+                                    include_enter=inc_enter,
+                                )
+                            except Exception:
                                 continue
-                            with self._lock:
-                                inc_enter = self._active_include_enter
-                            ev = parse_bili_command(
-                                msg_json,
-                                room_id=str(real_room_id),
-                                include_enter=inc_enter,
-                            )
                             if ev is not None:
                                 self._emit_event(ev)
             except Exception as exc:
@@ -1214,10 +1295,6 @@ class LivechatPlugin:
         action = (args or {}).get("action")
         if action == "start":
             return self._start(args or {})
-        if action == "connect":
-            return self._connect(args or {})
-        if action == "disconnect":
-            return self._disconnect()
         if action == "stop":
             return self._stop()
         if action == "recent":
