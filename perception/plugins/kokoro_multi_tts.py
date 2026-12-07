@@ -22,6 +22,80 @@ from .kokoro_multi_frontend import (
 
 log = logging.getLogger(__name__)
 
+VOICEPACKS = (
+    ("明亮亲和", "01_mingliang"),
+    ("温润舒缓", "02_wenrun"),
+    ("阳光活力", "03_yangguang"),
+    ("温暖从容", "04_wennuan"),
+    ("睿智轻熟", "05_ruizhi"),
+    ("沉稳青年", "06_chenwen"),
+)
+VOICEPACK_LABELS = tuple(label for label, _ in VOICEPACKS)
+VOICEPACK_SLUGS = tuple(slug for _, slug in VOICEPACKS)
+VOICEPACK_BY_LABEL = dict(VOICEPACKS)
+VOICEPACK_LABEL_BY_SLUG = {slug: label for label, slug in VOICEPACKS}
+DEFAULT_VOICEPACK_LABEL = VOICEPACKS[0][0]
+DEFAULT_VOICEPACK_SLUG = VOICEPACKS[0][1]
+_VOICEPACK_PREFIXED = {}
+for _idx, (_label, _slug) in enumerate(VOICEPACKS, start=1):
+    _prefix = f"{_idx:02d}"
+    for _sep in ("", "_", "-", " "):
+        _VOICEPACK_PREFIXED[f"{_prefix}{_sep}{_label}"] = _slug
+
+
+def resolve_voicepack(voicepack, available=None) -> str:
+    """Resolve a Chinese label, slug, prefixed label, or 0..5 index to a slug."""
+    if isinstance(voicepack, bool):
+        raise ValueError(f"Unsupported Kokoro Multi voicepack: {voicepack!r}")
+    if voicepack is None or (isinstance(voicepack, str) and not voicepack.strip()):
+        slug = DEFAULT_VOICEPACK_SLUG
+        if available is not None and slug not in available:
+            slug = next(iter(available))
+        return slug
+
+    if isinstance(voicepack, (int, np.integer)):
+        idx = int(voicepack)
+        if not 0 <= idx < len(VOICEPACK_SLUGS):
+            raise ValueError(f"Unsupported Kokoro Multi voicepack index: {voicepack}")
+        slug = VOICEPACK_SLUGS[idx]
+    else:
+        raw = str(voicepack).strip()
+        if raw.isdigit():
+            idx = int(raw)
+            if not 0 <= idx < len(VOICEPACK_SLUGS):
+                raise ValueError(f"Unsupported Kokoro Multi voicepack index: {voicepack}")
+            slug = VOICEPACK_SLUGS[idx]
+        elif raw in VOICEPACK_BY_LABEL:
+            slug = VOICEPACK_BY_LABEL[raw]
+        elif raw.lower() in VOICEPACK_LABEL_BY_SLUG:
+            slug = raw.lower()
+        elif raw in _VOICEPACK_PREFIXED:
+            slug = _VOICEPACK_PREFIXED[raw]
+        elif available is not None and raw in available:
+            slug = raw
+        else:
+            raise ValueError(f"Unsupported Kokoro Multi voicepack: {voicepack!r}")
+
+    if available is not None and slug not in available:
+        raise ValueError(
+            f"Kokoro Multi voicepack {slug!r} not in manifest: {sorted(available)}"
+        )
+    return slug
+
+
+def _load_style_table(path) -> np.ndarray:
+    """Load and validate a voicepack style tensor ([1,256] or [510,1,256] fp32)."""
+    arr = np.load(path, allow_pickle=False)
+    if (
+        arr.dtype != np.float32
+        or not np.isfinite(arr).all()
+        or arr.shape not in ((1, 256), (510, 1, 256))
+    ):
+        raise ValueError(
+            f"Kokoro Multi style tensor must be finite float32 [1,256] or [510,1,256], got {arr.shape} {arr.dtype}"
+        )
+    return arr
+
 
 class SequenceTooLong(ValueError):
     """Predicted audio exceeds the deployed decoder profile; re-split text."""
@@ -321,11 +395,12 @@ class KokoroMultiTTSAdapter(TTSAdapter):
     wait_for_audio_subscriber = True
 
     def __init__(self, model_dir, speaker_id=0, speed=1.0, device="gpu",
-                 language="auto", on_status=None, benchmark=False):
+                 language="auto", voicepack=DEFAULT_VOICEPACK_LABEL,
+                 on_status=None, benchmark=False):
         if device != "gpu":
             raise ValueError("Kokoro Multi TensorRT requires GPU")
         if speaker_id != 0:
-            raise ValueError("Kokoro Multi selects its release voice per language; speaker_id must be 0")
+            raise ValueError("Kokoro Multi selects its release voicepack by name; speaker_id must be 0")
         self.frame_interval_s = 0.0 if benchmark else PCM_FRAME_S
         self._lock = threading.RLock()
         self._runtime = None
@@ -336,17 +411,30 @@ class KokoroMultiTTSAdapter(TTSAdapter):
         if manifest["sample_rate"] != 24000 or manifest["precision"] != "float32":
             raise ValueError("Kokoro Multi requires its 24kHz FP32 release")
         self._vocab = json.loads((root / "vocab.json").read_text())
-        self._voices = {lang: np.load(root / manifest["voices"][lang], allow_pickle=False)
-                        for lang in LANGUAGES}
-        if any(v.shape != (510, 1, 256) or v.dtype != np.float32
-               or not np.isfinite(v).all() for v in self._voices.values()):
-            raise ValueError("Kokoro Multi voice packs must be finite float32 [510,1,256]")
+        if "voicepacks" in manifest:
+            entries = manifest.get("voicepacks") or {}
+            if not isinstance(entries, dict) or not entries:
+                raise ValueError("Kokoro Multi manifest voicepacks map is empty")
+            self._voicepacks = {
+                slug: _load_style_table(root / (entry["file"] if isinstance(entry, dict) else entry))
+                for slug, entry in entries.items()
+            }
+            self._voices = {}
+            default_vp = manifest.get("default_voicepack") or DEFAULT_VOICEPACK_LABEL
+            self.set_voicepack(voicepack or default_vp)
+        else:
+            self._voices = {lang: _load_style_table(root / manifest["voices"][lang])
+                            for lang in LANGUAGES}
+            if any(v.shape != (510, 1, 256) for v in self._voices.values()):
+                raise ValueError("Kokoro Multi voice packs must be finite float32 [510,1,256]")
+            self._voicepacks = {}
+            self._voicepack = resolve_voicepack(voicepack)
         if manifest.get("jetpack") == "5.1.1":
             if on_status:
                 on_status("Loading TensorRT in the JP5 GPU worker")
             ids = [self._vocab[phone] for phone in "hˈI."]
             warmup = (np.array([[0, *ids, 0]], dtype=np.int64),
-                      self._voices["en"][len(ids) - 1], np.array([self._speed], dtype=np.float32))
+                      self._style_for("en", len(ids)), np.array([self._speed], dtype=np.float32))
             self._runtime = _JP5TRTWorker(root, warmup)
             log.info("[kokoro-multi] JP5 GPU worker warmup complete")
             try:
@@ -378,6 +466,32 @@ class KokoroMultiTTSAdapter(TTSAdapter):
             raise ValueError(f"Unsupported Kokoro Multi language: {language}")
         with self._lock:
             self._language = language
+
+    @property
+    def voicepack(self) -> str:
+        with self._lock:
+            return self._voicepack
+
+    @property
+    def voicepack_label(self) -> str:
+        with self._lock:
+            return VOICEPACK_LABEL_BY_SLUG.get(self._voicepack, self._voicepack)
+
+    def set_voicepack(self, voicepack) -> None:
+        available = self._voicepacks or None
+        slug = resolve_voicepack(voicepack, available=available)
+        with self._lock:
+            self._voicepack = slug
+        log.info("[kokoro-multi] voicepack -> %s (%s)",
+                 slug, VOICEPACK_LABEL_BY_SLUG.get(slug, slug))
+
+    def _style_for(self, language, raw_token_count, voicepack_slug=None):
+        table = (self._voicepacks[voicepack_slug or self._voicepack]
+                 if self._voicepacks else self._voices[language])
+        if table.ndim == 2:
+            return table
+        index = min(max(int(raw_token_count) - 1, 0), table.shape[0] - 1)
+        return table[index]
 
     def synthesize(self, text):
         return b"".join(self.synthesize_stream(text))
@@ -415,6 +529,7 @@ class KokoroMultiTTSAdapter(TTSAdapter):
                         if reading_session is not None else
                         self._frontend.detect_language(text) if preference == "auto" else preference)
             speed = np.array([self._speed], dtype=np.float32)
+            voicepack = self._voicepack
         groups = []
         if preference == "auto" and language == "zh":
             inherited = reading_session.previous_language if reading_session is not None else None
@@ -423,24 +538,25 @@ class KokoroMultiTTSAdapter(TTSAdapter):
         for source, reading in groups or ((text, language),):
             for phones in self._frontend.iter_phonemes(source, reading):
                 frontend_done = monotonic()
-                for audio, phone_count in self._synthesize_phones(phones, reading, speed, source):
+                for audio, phone_count in self._synthesize_phones(
+                        phones, reading, speed, source, voicepack=voicepack):
                     inference_done = monotonic()
                     pcm = downsample_24k_to_16k(audio)
                     if count == 0:
                         now = monotonic()
-                        log.info("[kokoro-multi] first_pcm language=%s seconds=%.3f "
+                        log.info("[kokoro-multi] first_pcm language=%s voicepack=%s seconds=%.3f "
                                  "frontend_s=%.3f inference_s=%.3f resample_s=%.3f phones=%d",
-                                 reading, now - started, frontend_done - started,
+                                 reading, voicepack, now - started, frontend_done - started,
                                  inference_done - frontend_done, now - inference_done, phone_count)
                     samples += audio.size
                     count += 1
                     yield pcm
         if groups and reading_session is not None:
             reading_session.pending_language = groups[-1][1]
-        log.info("[kokoro-multi] complete language=%s chunks=%d audio_s=%.3f wall_s=%.3f",
-                 language, count, samples / 24000, monotonic() - started)
+        log.info("[kokoro-multi] complete language=%s voicepack=%s chunks=%d audio_s=%.3f wall_s=%.3f",
+                 language, voicepack, count, samples / 24000, monotonic() - started)
 
-    def _synthesize_phones(self, phones, language, speed, source_text):
+    def _synthesize_phones(self, phones, language, speed, source_text, *, voicepack=None):
         phones = re.sub(r"\s+", " ", phones).strip()
         unknown = set(phones) - self._vocab.keys()
         decorations = {char for char in unknown if char in source_text and (
@@ -456,7 +572,7 @@ class KokoroMultiTTSAdapter(TTSAdapter):
             part = chunks.pop(0)
             ids = [self._vocab[c] for c in part]
             tokens = np.array([[0, *ids, 0]], dtype=np.int64)
-            style = self._voices[language][len(ids) - 1]
+            style = self._style_for(language, len(ids), voicepack_slug=voicepack)
             try:
                 audio, duration = self._runtime.infer(tokens, style, speed)
             except SequenceTooLong:
@@ -484,15 +600,15 @@ class KokoroMultiTTSAdapter(TTSAdapter):
 WORK = Path(__file__).resolve().parents[1]
 ASSETS = {
     "511": (
-        "https://www.modelscope.cn/api/v1/models/lanxijiang/Kokoro-Multi-TRT-JP61/repo?Revision=e7bca89c14321c0a7537bdabf32f491736071bf7&FilePath=kokoro-multi-jp511-fp32-v19-frontend-20261120.tar.gz",
-        "d05a639b7fa4e5f4d05029537532aea0033c5fe544a7cf11aa18fd38e040c857",
-        332867664,
+        "https://www.modelscope.cn/api/v1/models/lanxijiang/Kokoro-Multi-TRT-JP61/repo?Revision=85425e9eae1961ff83f967e83cb9d998be5bf4ac&FilePath=kokoro-multi-jp511-fp32-v20-g1-6voice-20261207.tar.gz",
+        "5f912ae998fd74d086ad108e407fe8385b255bce68010331a1f61f503feceb47",
+        329957068,
         "/models/kokoro-multi-trt-jp511",
     ),
     "61": (
-        "https://www.modelscope.cn/api/v1/models/lanxijiang/Kokoro-Multi-TRT-JP61/repo?Revision=47d7360bd9cbc17b303171f0a3641facc4bd0dca&FilePath=kokoro-multi-jp61-fp32-v18-frontend-20261120.tar.gz",
-        "b9bcff9407049c3b2eb4f8e7313d9244376d06ba0dbf511a140be9614b5950ab",
-        326832852,
+        "https://www.modelscope.cn/api/v1/models/lanxijiang/Kokoro-Multi-TRT-JP61/repo?Revision=cf8cf88cc7f1990885ff1c5ffcf5f825a63cdd7a&FilePath=kokoro-multi-jp61-fp32-v20-g1-6voice-20261207.tar.gz",
+        "0cbd0eb2259686db1403468f0bf9b5311eb482713e5c51021e82c9b6e9a1e520",
+        324833157,
         "/models/kokoro-multi-trt",
     ),
 }
@@ -503,6 +619,8 @@ def enabled():
     value = os.environ.get("KOKORO_MULTI_ENABLE", "0")
     if value not in ("0", "1"):
         raise ValueError("KOKORO_MULTI_ENABLE must be 0 or 1")
+    if value == "1" and os.environ.get("KOKORO_MULTI_TRT_ENABLED", "1") != "1":
+        raise RuntimeError("Kokoro Multi TensorRT was disabled at image build time")
     if value == "1" and jp not in ASSETS:
         raise RuntimeError("Kokoro Multi requires a prepared JetPack 5.1.1 or 6.1 image")
     return value == "1"
@@ -548,6 +666,7 @@ def prepare_config():
         "language": "auto",
         "warmup": True,
         "speaker_id": 0,
+        "voicepack": os.environ.get("KOKORO_MULTI_VOICEPACK", DEFAULT_VOICEPACK_LABEL),
         "speed": 1.0,
     }
     if benchmark:

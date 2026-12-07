@@ -729,13 +729,16 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 ### `kokoro-multi-trt` on JetPack
 
 The Jetson Perception image includes the dependencies in
-`plugins/requirements.kokoro-multi.txt` so that an operator can switch to
-`kokoro-multi-trt` through the existing TTS card. Selecting the engine loads one
-FP32 TensorRT model and one voice for `zh`, `en`, `ja`, `ru`, `de`,
-`fr`, `es`, and `th`. Set `kokoro_trt_language` to `auto` for per-request
-language detection, or choose one of those language codes. The device and
-speaker fields show the options supported by the current release: GPU and
-speaker ID `0`.
+`plugins/requirements.kokoro-multi.txt` (controlled by build arg
+`ENABLE_KOKORO_MULTI_TRT=1`; set `0` to skip installing them and hide
+`kokoro-multi-trt` from `tts_engine`) so that an operator can switch to
+`kokoro-multi-trt` through the existing TTS card alongside upstream
+`kokoro-multi`. Selecting `kokoro-multi-trt` loads one shared FP32 TensorRT
+model for `zh`, `en`, `ja`, `ru`, `de`, `fr`, `es`, and `th`, together with six
+Unitree G1 male voicepacks selectable at runtime with zero reload via
+`kokoro_trt_voicepack`: `明亮亲和` (default), `温润舒缓`, `阳光活力`, `温暖从容`,
+`睿智轻熟`, and `沉稳青年`. Set `kokoro_trt_language` to `auto` for per-request
+language detection, or choose one of those language codes. Inference runs on GPU.
 
 When configuring the engine in `config.yaml`, update these fields under
 `plugins.tts`. Setting `model_dir: null` replaces the VITS2 path and selects
@@ -744,32 +747,32 @@ the JetPack-specific Kokoro cache.
 ```yaml
 engine: kokoro-multi-trt
 language: auto
+voicepack: 明亮亲和
 model_dir: null
 ```
 
-If you used TensorRT through the `kokoro-multi` entry in an earlier PR test
-image, select `kokoro-multi-trt` on that card after updating the image.
+You can also override the default standalone voicepack with
+`KOKORO_MULTI_VOICEPACK`. If you used TensorRT through the `kokoro-multi` entry
+in an earlier PR test image, select `kokoro-multi-trt` on that card after
+updating the image.
 
 The JetPack 5.1.1 and 6.1 plans are different. On first load, Perception
-downloads the pinned archive for the image's JetPack version from ModelScope,
-verifies its size and SHA-256, then extracts it under
-`/models/kokoro-multi-trt-jp511` or `/models/kokoro-multi-trt`, respectively.
-The archive includes the frontend data and the English spaCy model. Download
-and extraction progress appear in the TTS card. A verified installation is
-reused on subsequent starts.
+downloads the pinned V20 6-voicepack archive for the image's JetPack version
+from ModelScope (`lanxijiang/Kokoro-Multi-TRT-JP61`: JP5.1.1 revision
+`85425e9eae1961ff83f967e83cb9d998be5bf4ac` /
+`kokoro-multi-jp511-fp32-v20-g1-6voice-20261207.tar.gz`; JP6.1 revision
+`cf8cf88cc7f1990885ff1c5ffcf5f825a63cdd7a` /
+`kokoro-multi-jp61-fp32-v20-g1-6voice-20261207.tar.gz`), verifies its size and
+SHA-256, then extracts it under `/models/kokoro-multi-trt-jp511` or
+`/models/kokoro-multi-trt`, respectively. The archive includes the frontend
+data, all six `(1, 256)` voicepack embeddings, V20 `frontend_lexicon.json`,
+and the English spaCy model. Download and extraction progress appear in the TTS
+card. A verified installation is reused on subsequent starts.
 
 Normal Perception startup retains its configured plugins. For the standalone
 benchmark launcher, set both `KOKORO_MULTI_ENABLE=1` and
 `KOKORO_MULTI_BENCHMARK=1`. Benchmark mode selects the TTS-only configuration
 and unpaced output. Both variables default to `0`.
-
-The frontend dependencies are installed in the shared Jetson image because
-the card supports switching engines at runtime. They increase image size.
-The model archive and its frontend data are downloaded separately at runtime.
-For the JP5 PR image `release.261119.97e2878-jetson-jp5.11`, the dependency
-installation layer is 112,603,396 bytes compressed. This layer also includes
-the pinned NumPy installation, so its size is not the incremental cost of
-Kokoro dependencies alone.
 
 ### `kokoro-multi`, the multilingual voice
 

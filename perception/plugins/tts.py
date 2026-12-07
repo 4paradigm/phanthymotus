@@ -379,6 +379,10 @@ class TTSAdapter(ABC):
         """
         del language
 
+    def set_voicepack(self, voicepack: str) -> None:
+        """Change the voicepack on the resident model without reloading."""
+        del voicepack
+
 
 class MatchaTTSAdapter(TTSAdapter):
     """On-device TTS using sherpa-onnx Matcha (flow-matching, fast non-autoregressive)."""
@@ -1352,14 +1356,24 @@ def _validate_kokoro_manifest(model_dir: str) -> dict:
 
 KOKORO_TRT_ENGINE = "kokoro-multi-trt"
 _KOKORO_TRT_LANGUAGES = ("zh", "en", "ja", "ru", "de", "fr", "es", "th")
+_KOKORO_TRT_VOICEPACKS = (
+    "明亮亲和",
+    "温润舒缓",
+    "阳光活力",
+    "温暖从容",
+    "睿智轻熟",
+    "沉稳青年",
+)
 _KOKORO_TRT_CARD_FIELDS = {
     "kokoro_trt_device": ("device", {
         "type": "string", "enum": ["gpu"], "default": "gpu",
         "title": "Inference device",
     }),
-    "kokoro_trt_speaker_id": ("speaker_id", {
-        "type": "integer", "enum": [0], "default": 0,
-        "title": "Speaker ID",
+    "kokoro_trt_voicepack": ("voicepack", {
+        "type": "string", "enum": list(_KOKORO_TRT_VOICEPACKS),
+        "default": _KOKORO_TRT_VOICEPACKS[0],
+        "title": "Voicepack",
+        "description": "G1 voicepack for kokoro-multi-trt (zero-reload switching).",
     }),
     "kokoro_trt_language": ("tts_language", {
         "type": "string", "enum": ["auto", *_KOKORO_TRT_LANGUAGES], "default": "auto",
@@ -1369,7 +1383,10 @@ _KOKORO_TRT_CARD_FIELDS = {
 
 
 def _kokoro_trt_available():
-    return os.environ.get("KOKORO_MULTI_BUILT_FOR_JP") in ("511", "61")
+    return (
+        os.environ.get("KOKORO_MULTI_BUILT_FOR_JP") in ("511", "61")
+        and os.environ.get("KOKORO_MULTI_TRT_ENABLED", "1") == "1"
+    )
 
 
 def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
@@ -1389,8 +1406,9 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
     if engine == KOKORO_TRT_ENGINE:
         from plugins.kokoro_multi_tts import KokoroMultiTTSAdapter, prepare_model
         return KokoroMultiTTSAdapter(
-            prepare_model(cfg.get('model_dir'), on_status=on_status), speaker_id, speed, device,
+            prepare_model(cfg.get('model_dir'), on_status=on_status), 0, speed, device,
             language=cfg.get('tts_language') or cfg.get('language') or 'auto',
+            voicepack=cfg.get('voicepack') or cfg.get('kokoro_trt_voicepack') or _KOKORO_TRT_VOICEPACKS[0],
             on_status=on_status, benchmark=bool(cfg.get('benchmark', False)))
     if engine == 'mms-th':
         return MmsThaiTTSAdapter(
@@ -1569,10 +1587,30 @@ class _TTSNode(Node):
 
     def _text_cb(self, msg: String):
         if self.state != "running": return
+        raw = msg.data
+        if not isinstance(raw, str):
+            log.warning("[tts] ignoring non-string topic payload: %s", type(raw).__name__)
+            return
         try:
-            text = json.loads(msg.data).get("text","")
+            parsed = json.loads(raw)
         except Exception:
-            text = msg.data.strip()
+            text = raw.strip()
+        else:
+            if isinstance(parsed, dict):
+                val = parsed.get("text", "")
+                if val is None or val == "":
+                    text = ""
+                elif not isinstance(val, str):
+                    log.warning("[tts] ignoring non-string JSON text field: %s", type(val).__name__)
+                    return
+                else:
+                    text = val
+            elif isinstance(parsed, str):
+                text = parsed
+            else:
+                log.warning("[tts] ignoring non-dict JSON payload on %s: %s",
+                            self._input_topic, type(parsed).__name__)
+                return
         if text:
             log.info(f"[tts] received text from topic: {text[:50]}...")
             self._text_queue.put((text, '', '', self._current_gen()))
@@ -2169,19 +2207,22 @@ class SherpaOnnxTTSPlugin:
             incoming = _session_keys(cfg)
             speed = float(cfg['speed']) if 'speed' in cfg else None
             language = str(cfg['tts_language']) if cfg.get('tts_language') else None
+            voicepack = str(cfg['voicepack']) if cfg.get('voicepack') else None
 
             needs_rebuild = any(self._cfg.get(key) != value
                                 for key, value in incoming.items())
             self._cfg.update(incoming)
-            # Both of these have to be written back explicitly, because they are
+            # These have to be written back explicitly, because they are
             # absent from `incoming` by design and _build_tts_adapter reads them out
             # of self._cfg. Without this, a rebuild triggered by some *other* key
-            # would construct the adapter with the default language rather than the
+            # would construct the adapter with the default setting rather than the
             # one the operator selected.
             if speed is not None:
                 self._cfg['speed'] = speed
             if language is not None:
                 self._cfg['tts_language'] = language
+            if voicepack is not None:
+                self._cfg['voicepack'] = voicepack
 
             if needs_rebuild or self._adapter is None:
                 changed = sorted(incoming) if needs_rebuild else ['(no model loaded)']
@@ -2215,6 +2256,8 @@ class SherpaOnnxTTSPlugin:
                     # A no-op on every engine but Kokoro; TTSAdapter defines it so
                     # this does not need to know which one is resident.
                     self._adapter.set_language(language)
+                if voicepack is not None:
+                    self._adapter.set_voicepack(voicepack)
             return {"status": "configured", "rebuilt": bool(needs_rebuild)}
 
         elif action == "interrupt":
@@ -2410,10 +2453,13 @@ class TTSPlugin:
         if engine == KOKORO_TRT_ENGINE:
             configured = engine == self._configured_engine
             cfg["model_dir"] = (self._configured_model_dir or None) if configured else None
+            cfg["speaker_id"] = 0
             for field, (setting, schema) in _KOKORO_TRT_CARD_FIELDS.items():
                 cfg[setting] = cfg.get(field, schema["default"])
             if configured and "kokoro_trt_language" not in cfg:
                 cfg["tts_language"] = cfg.get("language") or cfg["tts_language"]
+            if configured and "kokoro_trt_voicepack" not in cfg and self._cfg.get("voicepack"):
+                cfg["voicepack"] = self._cfg["voicepack"]
             impl = SherpaOnnxTTSPlugin(cfg, self._executor, on_status=self._report_kokoro_load_status)
         else:
             cfg["model_dir"] = self._model_dir_for(engine)
@@ -2512,7 +2558,8 @@ class TTSPlugin:
             props[key]["x-keep-when-hidden"] = True
 
         # The card renders in schema order. Put each TRT field by its counterpart.
-        trt_fields = {setting: (field, schema)
+        anchor_overrides = {"voicepack": "speaker_id"}
+        trt_fields = {anchor_overrides.get(setting, setting): (field, schema)
                       for field, (setting, schema) in _KOKORO_TRT_CARD_FIELDS.items()}
         ordered_props = {}
         for key, prop in props.items():
@@ -2637,6 +2684,7 @@ class TTSPlugin:
             kokoro_trt = (requested_engine or self._engine) == KOKORO_TRT_ENGINE
             self._cfg.update(trt_config)
             if kokoro_trt:
+                forwarded.pop("speaker_id", None)
                 for setting, _ in _KOKORO_TRT_CARD_FIELDS.values():
                     forwarded.pop(setting, None)
             self._cfg.update({key: forwarded[key] for key in SHARED_CONFIG_KEYS if key in forwarded})
