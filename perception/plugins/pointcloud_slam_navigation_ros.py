@@ -36,6 +36,7 @@ class SavedNavigationNode(Node):
         self._root, self._identity, self._places = root, identity, places
         self._project_stop = project_stop
         self._condition = threading.Condition()
+        self._stop_event = threading.Event()
         self._closed = False
         self._thread = self._pending = self._grid = self._anchor = self._latest = None
         self._generation = 0
@@ -160,7 +161,8 @@ class SavedNavigationNode(Node):
             except (ValueError, TypeError):
                 packet = None
             if self._stream is None:
-                self._first_pose = (packet, context)
+                if isinstance(packet, dict):
+                    self._first_pose = (packet, context)
                 return
             self._observe_odom(packet, context)
 
@@ -301,7 +303,10 @@ class SavedNavigationNode(Node):
             from .pointcloud_slam_navigation import SavedMapNavigation
             ident = self._identity
             database = navigation_database(self._root, ident['map_id'], ident['revision'], ident['segment_id'])
-            matcher = SavedMapNavigation(database)
+            if getattr(SavedMapNavigation, '_accepts_stop_event', False):
+                matcher = SavedMapNavigation(database, stop_event=self._stop_event)
+            else:
+                matcher = SavedMapNavigation(database)
             grid = matcher.grid
             if grid['width'] * grid['height'] > 16 * 1024 * 1024:
                 raise ValueError('navigation grid exceeds 16 million cells')
@@ -349,6 +354,7 @@ class SavedNavigationNode(Node):
     def close(self):
         with self._condition:
             self._closed = True
+            self._stop_event.set()
             if self._timer is not None:
                 self._timer.cancel()
             self._condition.notify_all()

@@ -929,3 +929,112 @@ def test_sweep_checked_before_watchdog_cannot_drive_after_baseline_changes(place
     s.card._tick()
     assert s.packets[-1]["values"] == [0.] * 6
     assert s.packets[-1]["ttl_ms"] == s.card._ttl_ms
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_short_delivery_from_slow_sweep_preserves_prior_limiter_state(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._tick()
+    prior = s.card._limited_twists[0]
+    s.now[0] += .1
+    s.pose()
+    s.depth()
+    decide = s.card._place_decision
+
+    def slow_decision(*args):
+        decision = decide(*args)
+        assert any(decision.values)
+        s.now[0] += .05  # Observations stay fresh, but delivery TTL shrinks below _ttl_ms.
+        return decision
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_decision)
+    s.card._tick()
+    motion = s.packets[-1]
+    assert any(motion["values"]) and motion["ttl_ms"] == s.card._ttl_ms - 50
+    assert prior in s.card._limited_twists and s.card._uncertain_step
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_watchdog_crossing_brake_updates_limiter_from_send_time(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._descriptor["limits"]["zero_immediate"] = False
+    for _ in range(5):
+        s.pose()
+        s.depth()
+        s.card._tick()
+        s.now[0] += .1
+    assert s.card._limited_twists[0][0] > .1
+    s.now[0] += .39  # 490 ms since last send (< 500 ms watchdog) at tick start.
+    s.pose()
+    s.depth()
+    decide = s.card._place_decision
+
+    def cross_watchdog(*args):
+        decision = decide(*args)
+        assert any(decision.values)
+        s.now[0] += .03  # 520 ms at send time (> 500 ms watchdog).
+        return decision
+
+    monkeypatch.setattr(s.card, "_place_decision", cross_watchdog)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert (0., 0., 0.) in s.card._limited_twists
+
+
+def test_localized_off_route_detour_replans_instead_of_failing(place_card):
+    s = place_card
+    cells = np.zeros((100, 100), dtype=np.int8)
+    cells[45:55, 25:75] = 100  # Horizontal wall dividing y < 0 and y > 0.
+    s.grid(width=100, height=100, resolution_m=.1, origin=dict(x=-5., y=-5., yaw=0.),
+           cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "前台", "x": 3.5, "y": 2.0}])
+    s.pose(x=-3.5, y=2.0, yaw=0.)
+    s.depth()
+    assert s.start().get("action_id")
+    assert not s.card._place_route.recovery
+    # Local avoidance pushed the robot to the other side of the wall while still localized.
+    s.now[0] += .1
+    s.pose(x=0., y=-2.0, yaw=0.)
+    s.depth()
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert not s.card._state.failed_reason
+    deadline = time.monotonic() + 2.
+    while s.card._place_route.recovery == "planning" and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert s.card._place_route.recovery != "planning"
+    s.now[0] += .1
+    s.pose(x=0., y=-2.0, yaw=0.)
+    s.depth()
+    s.card._tick()
+    assert not s.card._state.failed_reason
+    assert any(s.packets[-1]["values"])
+
+
+def test_sweep_rejection_scales_down_speed_before_full_brake(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._config.floor_vx = .05
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.40, 0., 0., 0., 0., .30], "approaching",
+                                          checked_pivot_wz=0., place_body_points=np.empty((0, 2)))
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    # Full speed and pure straight fail, but 0.6x scaled arc clears.
+    monkeypatch.setattr(s.card._place_route.grid, "motion_clear",
+                        lambda pose, twist, hold, **kw: abs(twist[0]) <= .25 and abs(twist[2]) > 0.)
+    s.card._tick()
+    values = s.packets[-1]["values"]
+    assert values[0] == pytest.approx(.24) and values[5] == pytest.approx(.18)

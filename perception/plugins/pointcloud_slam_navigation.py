@@ -2,6 +2,7 @@
 import math
 import sqlite3
 import subprocess
+import time
 from collections import deque
 from contextlib import closing
 from pathlib import Path
@@ -38,14 +39,39 @@ def _scan(points):
     return _voxel(points[keep], .11)
 
 
-def _grid(database):
+def _grid(database, *, stop_event=None, timeout_s=30.):
     uri = database.as_uri() + '?mode=ro&immutable=1'
-    result = subprocess.run(['motus-saved-grid', uri], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, check=False)
-    if result.returncode:
+    process = subprocess.Popen(['motus-saved-grid', uri], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=1.)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                raise ValueError('saved occupancy grid export cancelled')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.:
+                process.kill()
+                process.wait()
+                raise ValueError('saved occupancy grid export timed out')
+            try:
+                stdout, stderr = process.communicate(timeout=min(.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    if process.returncode:
         raise ValueError('saved occupancy grid unavailable: ' +
-                         result.stderr[-500:].decode(errors='replace'))
-    header, raw = result.stdout.split(b'\n', 1)
+                         stderr[-500:].decode(errors='replace'))
+    header, raw = stdout.split(b'\n', 1)
     width, height, x, y, size = header.split()
     width, height = int(width), int(height)
     x, y, size = float(x), float(y), float(size)
@@ -101,12 +127,13 @@ def _near(a, b):
 
 class SavedMapNavigation:
     """Own one serial worker per selected segment. No methods perform ROS I/O."""
+    _accepts_stop_event = True
 
-    def __init__(self, database_path):
+    def __init__(self, database_path, *, stop_event=None):
         import cv2
 
         database = Path(database_path).resolve(strict=True)
-        self.grid = _grid(database)
+        self.grid = _grid(database, stop_event=stop_event) if stop_event is not None else _grid(database)
         self._reference, self._height = _reference(database)
         self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
         self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1

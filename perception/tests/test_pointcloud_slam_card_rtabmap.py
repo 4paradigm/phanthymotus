@@ -1635,3 +1635,76 @@ def test_resumed_odometry_reports_gap_even_before_expiry_timer(navigation_inputs
     f.cloud(13_000)
     assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 13_000)
     assert f.scans[-1][1]['odom_gap_stamp_ns'] == 13_000_000_000
+
+
+def test_stop_disposes_navigation_outside_lifecycle_lock(card, monkeypatch):
+    capture(card)
+    call(card, 'stop_mapping', request_id='dispose-lock')
+    assert call(card, 'select_map', map_name='Hall')['state'] == 'map_selected'
+    entered, release = threading.Event(), threading.Event()
+    original = card._dispose
+
+    def slow_dispose(node):
+        if node is not None and not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=2.)
+        return original(node)
+
+    monkeypatch.setattr(card, '_dispose', slow_dispose)
+    stopper = threading.Thread(target=card.stop)
+    stopper.start()
+    try:
+        assert entered.wait(timeout=2.)
+        assert card._lock.acquire(timeout=.5)
+        card._lock.release()
+    finally:
+        release.set()
+        stopper.join(timeout=2.)
+    assert not stopper.is_alive()
+
+
+def test_saved_navigation_ignores_invalid_odom_before_lazy_stream_init():
+    from plugins import pointcloud_slam_navigation_ros as ros
+    from types import SimpleNamespace
+
+    node = ros.SavedNavigationNode('', dict(map_id='m', revision=1, segment_id='s'), [], threading.Event())
+    node._first_pose = None
+    try:
+        node._odom(SimpleNamespace(data=json.dumps({'timestamp': 1.0, 'position': [0., 0., 0.]})))
+        assert isinstance(node._first_pose[0], dict)
+        node._odom(SimpleNamespace(data='not-json'))
+        assert isinstance(node._first_pose[0], dict)
+    finally:
+        node.close()
+
+
+def test_grid_export_cancels_promptly_on_stop_event(tmp_path, monkeypatch):
+    import subprocess
+    from plugins import pointcloud_slam_navigation as navigation
+
+    terminated = []
+
+    class HangingProcess:
+        returncode = -15
+
+        def poll(self):
+            return None if not terminated else self.returncode
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired('motus-saved-grid', timeout)
+
+        def terminate(self):
+            terminated.append('terminate')
+
+        def kill(self):
+            terminated.append('kill')
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: HangingProcess())
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(ValueError, match='cancelled'):
+        navigation._grid(tmp_path / 'map.db', stop_event=stop)
+    assert terminated == ['terminate']

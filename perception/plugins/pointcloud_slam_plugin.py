@@ -264,11 +264,15 @@ class PointCloudSlamPlugin:
             raise
         self._navigation = node
 
-    def _close_view(self):
-        self._close_navigation()
+    def _detach_view(self):
+        navigation, self._navigation = self._navigation, None
         view, self._view = self._view, None
         self._view_id = None
-        self._dispose(view)
+        return (navigation, view)
+
+    def _close_view(self):
+        for node in self._detach_view():
+            self._dispose(node)
 
     def _settings(self):
         return {**self._config, **(self._runtime_inputs or {}), **(self._resolved_inputs or {}).get('settings', {})}
@@ -774,9 +778,11 @@ class PointCloudSlamPlugin:
                         previous.join()
                     self._views_idle.wait()
                     with self._lock:
-                        self._close_view()
+                        detached = self._detach_view()
                         self._project_inputs = None
                         self._topics = {}
+                    for node in detached:
+                        self._dispose(node)
                     result = self._stop_mapping(request)
                     with self._operation_lock:
                         self._save_status = dict(result, state='idle' if result['state'] == 'ready' else result['state'])
@@ -805,9 +811,11 @@ class PointCloudSlamPlugin:
                 worker.join()
             self._views_idle.wait()
             with self._lock:
-                self._close_view()
+                detached = self._detach_view()
                 self._project_inputs = None
                 self._topics = {}
+            for node in detached:
+                self._dispose(node)
             with self._operation_lock:
                 error = dict(self._save_status) if self._save_status['state'] == 'error' else None
             if error:

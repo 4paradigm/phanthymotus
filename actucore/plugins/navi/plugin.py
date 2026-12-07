@@ -1127,14 +1127,13 @@ class NaviPlugin:
                           2. * self._config.half_width_m)
         try:
             target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
-        except ValueError as error:
-            if route.recovery == "reconnect":
-                route.recovery = "planning"
-                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                 daemon=True, name="navi_place_replan").start()
-                return wait_for_route("正在从恢复的定位重新规划路径")
-            self._state.failed_reason = str(error)
-            return policy_mod.Decision(stop, policy_mod.FAILED, str(error))
+        except ValueError:
+            # Local depth avoidance or a recovered pose can place the base
+            # around a corner from the current leg; replan before failing.
+            route.recovery = "planning"
+            threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                             daemon=True, name="navi_place_replan").start()
+            return wait_for_route("正在重新规划路径")
         route.recovery = ""
         dx, dy = target[0] - x, target[1] - y
         distance = math.hypot(dx, dy)
@@ -1173,7 +1172,16 @@ class NaviPlugin:
                     stop[5] = pivot
                 elif vx > 0. and wz and not vy and clear((vx, 0., 0.), onward):
                     stop[0] = vx  # The rear can clear the jamb before turning.
-                decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠")
+                elif vx > 0.:
+                    for scale in (.6, .35):
+                        svx, svy, swz = vx * scale, vy * scale, wz * scale
+                        if svx < self._config.floor_vx or (svy and abs(svy) < self._config.floor_vy):
+                            continue
+                        if clear((svx, svy, swz), onward):
+                            stop[0], stop[1], stop[5] = svx, svy, swz
+                            break
+                decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
+                                               distance_m=decision.distance_m, bearing=decision.bearing)
         return decision
 
     def _cancel_acp(self, reason):
@@ -2201,10 +2209,11 @@ class NaviPlugin:
                 if live:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
-                    short_delivery = (self._place_route is not None and
-                                      message["stamp_ms"] + message["ttl_ms"] < int(now * 1000) + self._ttl_ms)
+                    sent_at = message["stamp_ms"] / 1000. if self._place_route is not None else now
+                    short_delivery = (self._place_route is not None
+                                      and message["ttl_ms"] < self._ttl_ms)
                     self._limited_twists, self._uncertain_step = self._next_limiter_steps(
-                        self._published_twist, now, short_delivery)
+                        self._published_twist, sent_at, short_delivery)
                     # A shorter delivery TTL vetoes a late packet at the sink.
                     # An already-applied twist can keep moving until braked.
                     self._published_until_s = (message["stamp_ms"] + self._ttl_ms) / 1000.
@@ -2261,7 +2270,7 @@ class NaviPlugin:
                 deadline = min(match_deadline, depth_ms + int(depth_age), nominal_deadline)
                 remaining_ms = deadline - sent_ms
                 twist = tuple(decision.values[i] for i in (0, 1, 5))
-                steps, _ = self._next_limiter_steps(twist, now, deadline < nominal_deadline)
+                steps, _ = self._next_limiter_steps(twist, now, remaining_ms < ttl_ms)
                 limiter_ready = steps and self._step_origins(sent_at) == self._step_origins(now)
                 if remaining_ms > 0 and sent_at >= now and limiter_ready:
                     ttl_ms = min(ttl_ms, remaining_ms)
