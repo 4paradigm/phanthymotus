@@ -1193,7 +1193,7 @@ class ExternalOdometry:
         measured_norm = math.sqrt(float(measured_disp @ measured_disp))
         published_disp = pose[:3, 3] - self._output_pose[:3, 3]
         reverses_step = (measured_norm >= _LATE_STEP_MIN_M and
-                         float(published_disp @ measured_disp) < .25 * measured_norm * measured_norm)
+                         float(published_disp @ measured_disp) < 0.)
         change = _world_pose_offset(self._output_pose, pose)
         if (not self._slewing_output and not reverses_step and
                 within_measured_motion_bounds(

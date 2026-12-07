@@ -268,12 +268,9 @@ class ScanMotion:
                 if self._process.stdout is not None:self._process.stdout.close()
         finally:
             if self._log is not None:self._log.close();self._log=None
-            # Keep retired subscriptions alive until dispose_node removes self.node
-            # from the executor; _generation already gates callbacks and avoids
-            # rclpy InvalidHandle races during executor.spin().
-            if not hasattr(self, '_retired_subscriptions'):
-                self._retired_subscriptions = []
-            self._retired_subscriptions.extend(self._subscriptions)
+            for subscription in self._subscriptions:
+                try:self.node.destroy_subscription(subscription)
+                except Exception:pass
             self._subscriptions.clear()
             if self._publisher is not None:
                 self.node.destroy_publisher(self._publisher);self._publisher=None
