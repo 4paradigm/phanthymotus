@@ -640,6 +640,33 @@ private:
             map.setOptimizedPoses(previousPoses,previousLinks);
             return ImageQueryResult::Unverified;
         }
+        // Cross-check visual relocalization against 3D scan geometry when both
+        // frames carry scans to reject repeated-texture false relocalizations.
+        if(!data.laserScanRaw().empty() && map.getMemory())
+        {
+            rtabmap::LaserScan anchorScan;
+            map.getMemory()->getNodeData(anchor,false,true,false,false)
+                .uncompressDataConst(nullptr,nullptr,&anchorScan);
+            if(!anchorScan.empty())
+            {
+                rtabmap::SensorData reference;
+                reference.setLaserScan(anchorScan);
+                rtabmap::RegistrationInfo scanCheck;
+                const auto refined=revisitIcp_->computeTransformation(
+                    reference,data,measured.transform(),&scanCheck);
+                const auto diff=refined.isNull()?rtabmap::Transform():(measured.transform().inverse()*refined);
+                const bool scanConsistent=!diff.isNull() &&
+                    scanCheck.icpCorrespondences>=200 &&
+                    scanCheck.icpInliersRatio>=.15f &&
+                    diff.getNorm()<=.25 &&
+                    diff.getAngle(rtabmap::Transform::getIdentity())<=12.*CV_PI/180.;
+                if(!scanConsistent)
+                {
+                    map.setOptimizedPoses(previousPoses,previousLinks);
+                    return ImageQueryResult::Unverified;
+                }
+            }
+        }
         if(!promote(map,data,measured,location,locCovariance,statistics,poses,links,previousPoses,previousLinks))
             return ImageQueryResult::Rejected;
         recoveryInliers_=localizationInliers;
@@ -671,6 +698,14 @@ private:
                  const std::multimap<int,rtabmap::Link> & previousLinks)
     {
         const int anchor=measured.from();
+        // Reject physically implausible roll/pitch jumps relative to the anchor
+        // (e.g., inverted or heavily tilted false relocalizations in corridors).
+        const auto rel=measured.transform();
+        if(rel.isNull() || rel.r33()<static_cast<float>(std::cos(maxRelocalizationTiltDeg_*CV_PI/180.)))
+        {
+            map.setOptimizedPoses(previousPoses,previousLinks);
+            return false;
+        }
         // Pinned parseParameters clears optimized poses when returning to mapping.
         // Insert the verified observation as a leaf. A second, opportunistic
         // constraint here can move old poses or replace the measured closure.
@@ -796,7 +831,20 @@ private:
             const auto relative=inertialIcp_->computeTransformation(reference,data,guess,&result);
             if(relative.isNull() || result.icpStructuralComplexity<.02 || result.icpCorrespondences<200 ||
                !validCovariance(result.covariance)) return rtabmap::Transform();
-            if(result.icpInliersRatio>=minScanRelocalizationOverlap_) return relative;
+            if(result.icpInliersRatio>=minScanRelocalizationOverlap_)
+            {
+                // Require reciprocal ICP agreement to prevent one-way corridor false locks.
+                rtabmap::RegistrationInfo reverseInfo;
+                const auto reverse=inertialIcp_->computeTransformation(
+                    data,reference,relative.inverse(),&reverseInfo);
+                const auto loopErr=reverse.isNull()?rtabmap::Transform():(relative*reverse);
+                if(!loopErr.isNull() && reverseInfo.icpCorrespondences>=200 &&
+                   reverseInfo.icpInliersRatio>=.20f &&
+                   loopErr.getNorm()<=.05 &&
+                   loopErr.getAngle(rtabmap::Transform::getIdentity())<=3.*CV_PI/180.)
+                    return relative;
+                return rtabmap::Transform();
+            }
             // A recent chassis reset at a stationary viewpoint may have partial
             // overlap. Require a reciprocal match and a second measured scan
             // distinct from the stored keyframe, all agreeing in the old gauge.
@@ -914,6 +962,7 @@ private:
     static constexpr double maxWitnessedGap_=5.5;
     static constexpr double maxLiveScanGap_=15.;
     static constexpr float minScanRelocalizationOverlap_=.30f;
+    static constexpr double maxRelocalizationTiltDeg_=20.;
 
     struct VisualAlignment
     {
