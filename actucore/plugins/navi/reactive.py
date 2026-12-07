@@ -425,6 +425,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     beside_body = (f_all >= -rear) & (f_all <= stop_line + .35)
     near_left = float(np.min(-r_all[beside_body & (r_all < 0.)], initial=math.inf))
     near_right = float(np.min(r_all[beside_body & (r_all >= 0.)], initial=math.inf))
+    near_wall = min(near_left, near_right) <= width + .35
     between_walls = (near_left <= width + .35) and (near_right <= width + .35)
     drivable = best_reach > stop_line + .08
     bypassing = drivable and (abs(best_heading - desired_yaw) > .18 or state.side != 0)
@@ -438,7 +439,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         state.blind_detour_m += max(0., measured[0]) * step_dt
     max_blind_m, max_blind_s = (2.0, 5.0) if in_passage else (1.5, 4.5)
     pivot_to_lost = (not target_observed and state.turn_clear
-                     and not in_passage and abs(desired_yaw) > .55)
+                     and not in_passage and not near_wall and abs(desired_yaw) > .55)
     blind_exhausted = (not target_observed
                        and (pivot_to_lost or state.blind_detour_m >= max_blind_m
                             or state.blind_detour_s >= max_blind_s))

@@ -347,6 +347,19 @@ def test_lost_off_axis_target_pivots_in_place_when_turn_clear():
     )
     assert state.turn_clear
     assert state.remaining == 0.0
+
+    # Single-sided corner wall right beside the body (near_wall=True): must finish
+    # clearing the corner instead of chattering into an immediate in-place stop.
+    corner_state = reactive.Avoidance(side=1, target_heading=-0.75)
+    corner_obs = np.array([[0.30, 0.48], [0.55, 0.48], [0.80, 0.48]], dtype=float)
+    vx_c, _ = reactive.command(
+        corner_obs, -0.75, 0.5, corner_state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.25, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+    )
+    assert corner_state.remaining > 0.0
+    assert vx_c > 0.0
     assert vx == 0.0 and wz < 0.0
 
 
