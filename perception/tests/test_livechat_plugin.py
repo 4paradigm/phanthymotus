@@ -304,3 +304,43 @@ def test_websocket_handshake_caps_unterminated_headers(monkeypatch):
     ws = lc.SimpleWebSocket("ws://127.0.0.1:80/sub")
     with pytest.raises(ValueError, match="过大"):
         ws.connect()
+
+
+def test_switching_from_error_state_stops_previous_worker():
+    stops = []
+
+    def failing_meta(rid, _cookie):
+        if rid == "111":
+            raise RuntimeError("network down")
+        return {
+            "real_room_id": int(rid),
+            "title": "OK",
+            "uid": 0,
+            "buvid3": "b3",
+            "token": "tk",
+            "ws_urls": ["wss://example.invalid/sub"],
+        }
+
+    class IdleWS:
+        def __init__(self, *_a):
+            pass
+        def connect(self):
+            pass
+        def send_binary(self, _p):
+            pass
+        def recv(self):
+            return None
+        def close(self):
+            pass
+
+    plugin = LivechatPlugin({}, _FakeExecutor(), ws_factory=IdleWS, meta_fetcher=failing_meta)
+    plugin.dispatch(CARD, {"action": "start", "room": "111"})
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "info"})["state"] == "error")
+    first_stop = plugin._stop_event
+    stops.append(first_stop)
+
+    # Switching room via recent() while in error state must stop the old worker first
+    res = plugin.dispatch(CARD, {"action": "recent", "room": "222"})
+    assert first_stop.is_set()
+    assert res["room_id"] == "222"
+    plugin.dispatch(CARD, {"action": "stop"})

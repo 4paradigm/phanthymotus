@@ -197,7 +197,18 @@ def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
             elif protover == 3:
                 try:
                     import brotli  # optional runtime dependency
-                    decompressed = brotli.decompress(body)
+                    dec = brotli.Decompressor()
+                    parts = []
+                    total_out = 0
+                    for i in range(0, len(body), 65536):
+                        chunk = dec.process(body[i : i + 65536], MAX_ZLIB_BYTES - total_out)
+                        total_out += len(chunk)
+                        if total_out > MAX_ZLIB_BYTES or (not dec.is_finished() and total_out >= MAX_ZLIB_BYTES):
+                            raise ValueError("brotli payload exceeds limit")
+                        parts.append(chunk)
+                    if not dec.is_finished():
+                        continue
+                    decompressed = b"".join(parts)
                 except Exception:
                     continue
                 out.extend(unpack_bili_frames(decompressed))
@@ -939,8 +950,10 @@ class LivechatPlugin:
             except Exception:
                 pass
 
-    def _emit_event(self, event: dict):
+    def _emit_event(self, event: dict, *, session: threading.Event | None = None):
         with self._lock:
+            if session is not None and self._stop_event is not session:
+                return
             self._seq += 1
             enriched = {**event, "seq": self._seq}
             self._events.append(enriched)
@@ -1106,8 +1119,7 @@ class LivechatPlugin:
                 need_switch = True
 
         if need_switch:
-            if not idle:
-                self._disconnect()
+            self._disconnect()
             conn_res = self._connect(args)
             if conn_res.get("state") == "error":
                 return conn_res
@@ -1184,7 +1196,7 @@ class LivechatPlugin:
             "uid": "10001",
             "text": "你好机器人",
             "ts": round(time.time(), 3),
-        })
+        }, session=stop_event)
         while not stop_event.wait(0.5):
             pass
 
@@ -1254,7 +1266,7 @@ class LivechatPlugin:
                             except Exception:
                                 continue
                             if ev is not None:
-                                self._emit_event(ev)
+                                self._emit_event(ev, session=stop_event)
             except Exception as exc:
                 if stop_event.is_set():
                     break
