@@ -684,7 +684,11 @@ def prepare_config():
 
 
 def main():
-    sys.path.insert(0, str(WORK))
+    if str(WORK) not in sys.path:
+        sys.path.insert(0, str(WORK))
+    from utils import logsafe
+
+    logsafe.install()
     if not enabled():
         # No model loading, downloads, or configuration changes.
         runpy.run_path(str(WORK / "main.py"), run_name="__main__")

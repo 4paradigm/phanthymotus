@@ -352,6 +352,18 @@ def test_text_cb_logs_length_only_not_raw_payload(monkeypatch, caplog):
     assert "\x1b" not in caplog.text
 
 
+def test_main_installs_logsafe_before_startup_work(monkeypatch):
+    from utils import logsafe
+
+    events = []
+    monkeypatch.setattr(logsafe, "install", lambda *a, **kw: events.append("logsafe.install"))
+    monkeypatch.setattr(kmt, "enabled", lambda: events.append("enabled") or False)
+    monkeypatch.setattr(kmt.runpy, "run_path", lambda path, run_name=None: events.append("run_path"))
+
+    kmt.main()
+    assert events == ["logsafe.install", "enabled", "run_path"]
+
+
 # ── ModelScope ASSETS pin integrity ──────────────────────────────────────────
 
 
