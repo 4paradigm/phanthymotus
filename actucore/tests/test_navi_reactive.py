@@ -631,5 +631,32 @@ def test_out_of_fov_void_does_not_pull_clear_direct_path_off_target():
     assert abs(state_blocked.last_heading) > half_fov
 
 
+def test_high_deadband_terminal_step_fires_when_proportional_speed_below_floor():
+    """On a high-deadband chassis (vx_max=0.55, floor_vx=0.25), when target is
+    at 0.96 m (room=0.36 m -> k_fwd*room=0.216 < 0.25) with clear obstacles,
+    policy.step must still issue forward_floor=0.25 instead of stalling.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, k_fwd=0.6, vx_max=0.55, wz_max=0.83,
+        floor_vx=0.25, floor_wz=0.33, floor_wz_moving=0.25,
+        confirm_hits=1, half_fov_rad=0.487,
+    )
+    state = policy.State(target="person")
+    dm = np.full((60, 80), 3.0, dtype=float)
+    dm[10:50, 30:50] = 0.96
+    depth = {"map": dm, "bands": {"left": 3.0, "center": 0.96, "right": 3.0}, "age_ms": 20}
+    dec = None
+    for ts in (1.0, 1.1):
+        det = {"timestamp": ts, "objects": [
+            {"name": "person", "confidence": 0.92, "position": [0.02, 0.0],
+             "bbox_norm": [0.375, 0.16, 0.625, 0.84]},
+        ]}
+        dec = policy.step(detections=det, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec.publishes
+    assert dec.values[0] == pytest.approx(0.25)
+
+
+
+
 
 

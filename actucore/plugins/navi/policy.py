@@ -1458,10 +1458,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     effective_wz_max = config.wz_max
     if depth_age_ms is not None and depth_age_ms > 450:
         effective_wz_max = min(config.wz_max, max(config.floor_wz, 0.55))
+    target_speed = gain * room
+    if live and forward_floor > 0. and room > .10 and 0. < target_speed < forward_floor:
+        target_speed = forward_floor
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
         half_width=config.half_width_m, margin=.10 * config.half_width_m,
-        speed=min(config.vx_max, gain * room), yaw_limit=effective_wz_max,
+        speed=min(config.vx_max, target_speed), yaw_limit=effective_wz_max,
         braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
         yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
         yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,

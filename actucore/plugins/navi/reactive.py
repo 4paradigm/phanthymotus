@@ -482,15 +482,17 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
 
     room = min(best_reach, front_clearance) - stop_line
     obstacle_cap = braking_speed(room, braking, hold)
+    non_goal_cap = braking_speed(best_reach - stop_line, braking, hold)
     cap = min(obstacle_cap, braking_speed(target_room, braking, hold))
     forward = min(speed * max(0., math.cos(best_heading)), cap)
     if (forward_floor > 0. and target_observed and not state.side_limited
-            and abs(best_heading) <= .45 and target_room > .10
-            and 0. < forward < forward_floor <= obstacle_cap
-            and speed * max(0., math.cos(best_heading)) >= forward_floor):
-        # High-deadband legged chassis (e.g. min_vx=0.25 m/s): when obstacles are
-        # clear and only target_room dipped the braking curve below forward_floor,
-        # take an executable minimum-gait step instead of stalling short of arrival.
+            and abs(best_heading) <= .45 and target_room > .10 and room > .05
+            and 0. < forward < forward_floor <= non_goal_cap
+            and speed >= forward_floor):
+        # High-deadband legged chassis (e.g. min_vx=0.25 m/s): when non-goal
+        # obstacles are clear and only target proximity dipped speed below
+        # forward_floor, take an executable minimum-gait step instead of stalling
+        # short of arrival.
         forward = forward_floor
     if (not state.turn_clear and state.side_limited and state.near_front is None
             and forward < forward_floor <= cap and room >= .40 and abs(best_heading) <= .55
