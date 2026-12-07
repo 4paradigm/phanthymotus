@@ -136,3 +136,91 @@ def test_native_grid_reads_only_and_rejects_excessive_cell_count(tmp_path):
         db.execute('UPDATE Admin SET opt_poses=?', (_blob(matrices, matrices.size, 5),))
     with pytest.raises(ValueError, match='16 million cells'):
         navigation._grid(database)
+
+
+def test_long_gap_needs_continuously_stationary_odometry_and_new_geometry(tmp_path, monkeypatch):
+    engine, scan, saved = _fixture(tmp_path, monkeypatch)
+    result, odom = _observe_window(engine, scan)
+    assert result['status'] == 'localized'
+    resumed = 20_000_000_000
+    assert engine.observe(resumed, scan + [0, 0, 5], odom, stationary_since_ns=22)['pose'] is None
+    result = engine.observe(resumed + 1, scan, odom, stationary_since_ns=22)
+    np.testing.assert_allclose(result['pose'], saved, atol=.035)
+
+    # The robot may have left and come back between these identical endpoint poses.
+    for stamp in range(resumed + 2, resumed + 30):
+        assert engine.observe(stamp + 20_000_000_000, scan, odom,
+                              stationary_since_ns=resumed + 2)['pose'] is None
+
+
+def test_cold_reacquisition_excludes_views_from_before_the_gap(tmp_path, monkeypatch):
+    engine, scan, _ = _fixture(tmp_path, monkeypatch)
+    _, odom = _observe_window(engine, scan)
+    for stamp in range(23, 44):
+        step = navigation._planar((stamp - 22) * .035, 0, 0)
+        cloud = navigation._transform(scan, np.linalg.inv(step))
+        assert engine.observe(stamp, cloud, odom @ step)['status'] == 'localized'
+    for stamp in range(20_000_000_000, 20_000_000_030):
+        assert engine.observe(stamp, cloud, odom @ step)['pose'] is None
+
+
+def test_cold_start_does_not_combine_views_across_an_unobserved_gap(tmp_path, monkeypatch):
+    engine, scan, _ = _fixture(tmp_path, monkeypatch)
+    for stamp in range(1, 22):
+        step = navigation._planar((stamp-22) * .025, 0., 0.)
+        assert engine.observe(stamp, navigation._transform(scan, np.linalg.inv(step)), step)['pose'] is None
+    assert engine.observe(20_000_000_000, scan, np.eye(4))['pose'] is None
+
+
+@pytest.fixture
+def similar_locations(tmp_path, monkeypatch):
+    _, first, saved = _fixture(tmp_path, monkeypatch, repeated=True)
+    # Both locations have the same three walls. Each also has unique landmarks.
+    second = first.copy()
+    second[570:, :2] = -second[570:, :2]
+    database = tmp_path / 'map.db'
+    with sqlite3.connect(database) as db:
+        raw = (second - [.25, -.10, .30]).astype('<f4')
+        db.execute('UPDATE Data SET scan=? WHERE id=2', (_blob(raw, len(raw), 21),))
+    return navigation.SavedMapNavigation(database), first, second, saved
+
+
+def test_unobserved_relocation_rejects_shared_wall_then_finds_new_location(similar_locations):
+    engine, first, second, saved = similar_locations
+    result, odom = _observe_window(engine, first)
+    np.testing.assert_allclose(result['pose'], saved, atol=.035)
+    gap = 12_000_000_000
+    assert engine.observe(gap, first[:570], odom, odom_gap_stamp_ns=gap)['pose'] is None
+    for frame in range(1, 23):
+        step = navigation._planar(frame * .025, 0., 0.)
+        scan = navigation._transform(second, np.linalg.inv(step))
+        result = engine.observe(gap + frame * 100_000_000, scan, odom @ step, odom_gap_stamp_ns=gap)
+        if result['pose'] is not None:
+            break
+    expected = saved.copy()
+    expected[0, 3] += 12.
+    np.testing.assert_allclose(result['pose'], expected @ step, atol=.06)
+
+
+@pytest.mark.parametrize('previously_localized', [False, True])
+def test_each_odom_gap_excludes_pre_gap_views_from_global_search(similar_locations, previously_localized):
+    engine, first, second, _ = similar_locations
+    gap = None
+    stamp = 1_000_000_000
+    if previously_localized:
+        result, _ = _observe_window(engine, first)
+        assert result['status'] == 'localized'
+        stamp += 12_000_000_000
+        gap = stamp
+        assert engine.observe(stamp, first[:570], np.eye(4), odom_gap_stamp_ns=gap)['pose'] is None
+    count = 20 if previously_localized else 21
+    for frame in range(count):
+        stamp += 100_000_000
+        step = navigation._planar((frame + 1 - count) * .03, 0., 0.)
+        scan = navigation._transform(first, np.linalg.inv(step))
+        assert engine.observe(stamp, scan, step, odom_gap_stamp_ns=gap)['pose'] is None
+
+    # After the unobserved move, only the common walls of the other
+    # location are visible. The 21 old views cannot supply its missing evidence.
+    stamp += 12_000_000_000
+    assert engine.observe(stamp, second[:570], np.eye(4), odom_gap_stamp_ns=stamp)['pose'] is None

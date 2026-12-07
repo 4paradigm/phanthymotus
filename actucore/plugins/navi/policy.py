@@ -437,6 +437,7 @@ class Decision:
     k_yaw_effective: float | None = None
     observed_front_hold: bool = False
     checked_pivot_wz: float = 0.
+    place_body_points: np.ndarray | None = None
 
     @property
     def publishes(self) -> bool:
@@ -976,6 +977,13 @@ def _ego_twist(odom, state: State):
     return tuple(out), measured
 
 
+def advance_avoidance(odom, state, config, dt, *, place=False):
+    ego, measured = _ego_twist(odom, state)
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    reactive.advance_detour(state.reactive, ego, dt, rear, preserve_still=place and measured)
+    return ego, measured
+
+
 def _open_escape_side(points, rear: float, fallback_side: float) -> int:
     """Pick the more open lateral side (+1 left, -1 right) for a bounded escape pivot."""
     pf, pr = points.T
@@ -1119,7 +1127,15 @@ def _coasted_person_mask(obstacles: np.ndarray, track, config: Config, rear: flo
     return mask if mask.any() else None
 
 
-def _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom, waypoint=None):
+def observe_place_obstacles(depth, odom, config, state, dt):
+    ego, _ = advance_avoidance(odom, state, config, dt, place=True)
+    if depth is not None and depth.get("map") is not None:
+        _reactive_decision(None, depth, config, state, None, ego, dt, config.floor_vx, odom,
+                           observe_only=True)
+
+
+def _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom,
+                       waypoint=None, observe_only=False):
     stop = _twist(0., 0., 0.)
     rear = config.reactive_rear_m or 2. * config.half_width_m
     avoid = state.reactive
@@ -1256,7 +1272,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
             state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
         raw_obstacles = obstacles
-    if state.recovery_stop_ms is not None:
+    if state.recovery_stop_ms is not None and not observe_only:
         if live:
             state.recovery_stop_ms = None
             state.front_hold_escape_side = 0
@@ -1288,6 +1304,21 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                                                         supported_surface=True, goal_surface=goal_surface)
         if registered:
             obstacles = reactive.register_depth(obstacles, motion)
+
+    def remember_obstacles(goal_points=None):
+        reactive.update_blind_zone(
+            obstacles, avoid, rear=rear, half_width=config.half_width_m,
+            stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
+            half_fov_rad=config.half_fov_rad, goal_points=goal_points,
+        )
+        if avoid.near_front is not None:
+            nf_dist = avoid.near_front[0]
+            if state.last_clearance is None or nf_dist < state.last_clearance:
+                state.last_clearance = nf_dist
+
+    if observe_only:
+        remember_obstacles()
+        return
 
     if avoid.target_heading is not None and avoid.remaining <= 0.:
         if live:
@@ -1468,15 +1499,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                     return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
                                     distance_m=distance, bearing=bearing)
     if not bands_only:
-        reactive.update_blind_zone(
-            obstacles, avoid, rear=rear, half_width=config.half_width_m,
-            stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
-            half_fov_rad=config.half_fov_rad, goal_points=goal_points,
-        )
-        if avoid.near_front is not None:
-            nf_dist = avoid.near_front[0]
-            if state.last_clearance is None or nf_dist < state.last_clearance:
-                state.last_clearance = nf_dist
+        remember_obstacles(goal_points)
+    place_body_points = None
+    if waypoint is not None:
+        # Keep actual depth returns, including the blind-zone points still
+        # supported after ego-motion propagation and visibility pruning.
+        points = np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+        place_body_points = np.column_stack((points[:, 0] + rear / 2., -points[:, 1]))
     depth_age_ms = depth.get("age_ms")
     effective_wz_max = config.wz_max
     if depth_age_ms is not None and depth_age_ms > 450:
@@ -1536,6 +1565,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             return Decision(_twist(0., 0., esc_wz),
                             AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
                             distance_m=distance, bearing=bearing,
+                            place_body_points=place_body_points,
                             k_fwd_effective=gain, k_yaw_effective=yaw_gain)
     else:
         avoid.front_blocked_s = 0.
@@ -1567,6 +1597,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             reason += "，原地转向净空不足"
     return Decision(_twist(vx, vy, wz), status, reason, distance_m=distance, bearing=bearing,
                     k_fwd_effective=gain, k_yaw_effective=yaw_gain,
+                    place_body_points=place_body_points,
                     checked_pivot_wz=(avoid.standstill_wz or 0.) if can_pivot else 0.)
 
 
@@ -1601,10 +1632,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
     # is also the only way the coast clock advances while the card is blind —
     # otherwise a camera that stopped publishing would leave a track coasting
     # for ever, and the robot driving towards a prediction nobody is checking.
-    ego, ego_measured = _ego_twist(odom, state)
-    avoid = state.reactive
-    rear = config.reactive_rear_m or 2. * config.half_width_m
-    reactive.advance_detour(avoid, ego, dt, rear)
+    ego, ego_measured = advance_avoidance(odom, state, config, dt, place=waypoint is not None)
     track = None
     if waypoint is None:
         track = _update_visual_track(detections, depth, config, state, ego, ego_measured, dt)

@@ -99,21 +99,24 @@ def turning_clear(points, near_front, *, front, rear, half_width, padding):
     return near_front is None or math.hypot(near_front[0] + centre, near_front[1]) > radius
 
 
-def advance_detour(state, measured, dt, rear):
+def advance_detour(state, measured, dt, rear, *, preserve_still=False):
     """Propagate short-lived blind-zone points and target heading by ego motion."""
     vx, vy, wz = measured
     turn = wz * dt
     c, s = math.cos(turn), math.sin(turn)
+    moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
+    # While measured nearly stationary at a place, an unseen jamb remains
+    # beside the base. Apply the full measured twist, including slow creep.
+    age = 0. if preserve_still and not moving else max(0., dt)
     if len(state.near_points):
         pts = state.near_points
         f = pts[:, 0] + rear / 2. - vx * dt
         left = -pts[:, 1] - vy * dt
         nf = c * f + s * left - rear / 2.
         nl = c * left - s * f
-        pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + max(0., dt)))
+        pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + age))
         state.near_points = pts
-    moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
-    state.near_still_s = 0. if moving else state.near_still_s + max(0., dt)
+    state.near_still_s = 0. if moving else state.near_still_s + age
     if state.target_heading is not None:
         state.target_heading = math.remainder(state.target_heading - turn, math.tau)
 

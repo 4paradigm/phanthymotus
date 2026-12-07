@@ -41,7 +41,23 @@ def place_card(monkeypatch, request):
     profile = getattr(request, "param", None)
     if profile == "vop":
         topics.append("/cam/objects")
-    descriptor = _descriptor(footprint={"half_length": .45, "half_width": .30}) if profile == "door" else _descriptor()
+    if profile in ("door", "door_gait"):
+        topics.append("/base/state/odom")
+    descriptor = _descriptor()
+    if profile in ("door", "door_gait", "slow"):
+        descriptor["footprint"] = {"half_length": .45, "half_width": .30}
+    if profile == "door_gait":
+        descriptor["limits"]["min_magnitude"] = [0.] * 6
+        descriptor["limits"]["min_magnitude_moving"] = [0.] * 5 + [.7]
+    if profile == "slow":
+        descriptor["rate"] = {"expected_hz": 1}
+    if profile == "step_limits":
+        descriptor["footprint"] = {"half_width": .30, "source": "estimate"}
+        descriptor["rate"]["watchdog_ms"] = 500
+        descriptor["limits"].update(lower=[-.5, 0., 0., 0., 0., -1.],
+                                    upper=[.5, 0., 0., 0., 0., 1.],
+                                    max_delta_per_step=[.03, 1e-6, 1e-6, 1e-6, 1e-6, .1],
+                                    zero_immediate=True)
     reply = card.dispatch("navi", {"action": "start", "input_topics": topics,
                                   "input_bindings": {topics[1]: "data/navigation-map",
                                                      topics[2]: "state/map-pose"},
@@ -72,13 +88,21 @@ def place_card(monkeypatch, request):
                       "x": 0., "y": 0., "yaw": 0., "status": "localized"}, **updates))
 
     def depth(distance=4.):
-        card._set_depth_map(np.full((60, 80), distance), source_ms=int(now[0] * 1000))
+        stamp = int(now[0] * 1000)
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=stamp // 1000, nanosec=stamp % 1000 * 10**6))
+        row_mm = np.rint(np.broadcast_to(distance, (80,)) * 1000).astype("<u2")
+        raw = np.repeat(row_mm, 8).tobytes() * 480
+        subs[topics[0]][0](SimpleNamespace(header=header, data=zlib.compress(raw)))
+
+    def odom(vx):
+        send(topics.index("/base/state/odom"), {"schema": "motus.odom/1", "frame": "body",
+                                               "twist": [vx, 0., 0., 0., 0., 0.]})
 
     def start():
         return card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "前台"})
 
     return SimpleNamespace(card=card, now=now, grid=grid, pose=pose, depth=depth,
-                           packets=packets, completions=completions, start=start,
+                           packets=packets, completions=completions, start=start, odom=odom,
                            publisher=publisher)
 
 
@@ -219,6 +243,208 @@ def test_loss_brakes_and_old_pose_cannot_clear_it(place_card):
     s.pose()
     s.card._tick()
     assert s.packets[-1]["values"][0] > 0
+
+
+@pytest.mark.parametrize("loss_stamp", [0, 1000050])
+def test_loss_requires_new_geometric_match_even_with_fresh_odom(place_card, loss_stamp):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost", stamp_ms=loss_stamp)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.now[0] += .05
+    # Delayed odometry extrapolated from a scan before the loss.
+    s.pose(x=3., last_match_stamp_ms=1000020)
+    s.card._tick()
+    assert s.card._last_decision.status == "blind"
+    assert not s.completions
+    s.now[0] += .02
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.card._acp_action_id == action
+
+
+def test_duplicate_pose_after_unstamped_reset_cannot_clear_brake(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    s.pose(status="lost", stamp_ms=0)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.now[0] += .01
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+def test_failed_loss_brake_sent_before_reacquired_motion(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.publisher.fail = True
+    s.now[0] += .05
+    s.pose(status="lost")
+    assert len(s.packets) == 1 and s.packets[-1]["values"][0] > 0
+    s.publisher.fail = False
+    s.now[0] += .05
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.card._acp_action_id == action
+
+
+def test_reordered_loss_and_same_odom_stamp_after_new_match(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    s.now[0] += .20
+    # The odometry is newer than the most recently matched scan.
+    s.pose(last_match_stamp_ms=1000100)
+    s.pose(status="lost", stamp_ms=1000120)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.pose(last_match_stamp_ms=1000150)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    count = len(s.packets)
+    s.pose(status="lost", stamp_ms=1000120)
+    assert len(s.packets) == count
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+def test_expired_geometry_cannot_complete_action_at_goal(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += (s.card._config.max_obs_age_ms + 10) / 1000.
+    s.depth()
+    s.pose(x=3., last_match_stamp_ms=1000000)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._last_decision.status == "blind"
+    assert s.card._acp_action_id == action
+
+
+def test_long_loss_keeps_action_pending(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.pose(status="lost")
+    s.now[0] += s.card._config.idle_timeout_s + 1.
+    s.depth()
+    s.card._tick()
+    assert s.card._last_decision.status == "blind"
+    assert not s.completions
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.card._acp_action_id == action
+
+
+def test_reacquired_pose_off_route_can_reach_same_goal(place_card):
+    import math
+
+    s = place_card
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[37:39, 10:42] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode())
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost")
+    assert s.packets[-1]["values"] == [0.] * 6
+    x, y, yaw = 0., 1.8, 0.
+    for _ in range(350):
+        s.now[0] += .1
+        s.pose(x=x, y=y, yaw=yaw)
+        s.depth()
+        s.card._tick()
+        if s.card._last_decision.status == "arrived":
+            break
+        assert s.card._last_decision.status != "failed", s.card._last_decision
+        vx, vy, *_, wz = s.packets[-1]["values"]
+        x += .1 * (vx * math.cos(yaw) - vy * math.sin(yaw))
+        y += .1 * (vx * math.sin(yaw) + vy * math.cos(yaw))
+        yaw += .1 * wz
+        if any((vx, vy, wz)):
+            assert s.card._acp_action_id == action
+        else:
+            time.sleep(.001)  # Let the replacement route search run.
+    assert s.card._last_decision.status == "arrived", (x, y, s.card._last_decision)
+    assert math.hypot(3. - x, y) <= .20
+
+
+def test_stop_navigation_during_recovery_search_retires_route(place_card, monkeypatch):
+    import threading
+
+    s = place_card
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[37:39, 10:42] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode())
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost")
+    s.now[0] += .1
+    s.pose(y=1.8)
+
+    entered, release = threading.Event(), threading.Event()
+    workers = []
+    plan = plugin.NavigationMap.plan
+
+    def wait_to_plan(grid, *args, **kwargs):
+        workers.append(threading.current_thread())
+        entered.set()
+        assert release.wait(2)
+        return plan(grid, *args, **kwargs)
+
+    monkeypatch.setattr(plugin.NavigationMap, "plan", wait_to_plan)
+    s.card._tick()
+    try:
+        assert entered.wait(1)
+        assert s.packets[-1]["values"] == [0.] * 6
+        s.card.dispatch("navi", {"action": "stop_navigation"})
+    finally:
+        release.set()
+        if workers:
+            workers[0].join(2)
+    count = len(s.packets)
+    s.card._tick()
+    assert len(s.packets) == count
+    assert s.card.dispatch("navi", {"action": "info"})["place_route"] is None
+    for _ in range(50):
+        if s.completions:
+            break
+        time.sleep(.001)
+    assert [(i, status) for i, status, _ in s.completions] == [(action, "failed")]
 
 
 def test_failed_pause_brake_retries_before_resumed_navigation(place_card):
@@ -423,15 +649,15 @@ def test_whole_card_stop_publishes_even_when_observation_pipeline_fails(place_ca
     assert s.packets[-1]["values"] == [0.] * 6
 
 
-@pytest.mark.parametrize("place_card", ["door"], indirect=True)
-def test_real_depth_pivot_vetoed_with_rear_corner_inside_doorway(place_card, monkeypatch):
+@pytest.mark.parametrize("place_card,y", [("door", .10), ("slow", 0.)], indirect=["place_card"])
+def test_real_depth_pivot_vetoed_with_rear_corner_inside_doorway(place_card, monkeypatch, y):
     s = place_card
     cells = np.zeros((80, 140), dtype=np.int8)
     cells[:31, 56:84] = cells[49:, 56:84] = 100
     s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
            width=140, height=80, resolution_m=.05, origin={"x": -2., "y": -2., "yaw": 0.},
-           places=[{"name": "前台", "x": 3., "y": .10}])
-    s.pose(x=1.55, y=.10)
+           places=[{"name": "前台", "x": 3., "y": y}])
+    s.pose(x=1.55, y=y)
     depth = np.full((60, 80), 4.)
     depth[:, :36] = .48  # New obstruction on the left, steering requests a right pivot.
     s.card._set_depth_map(depth, source_ms=int(s.now[0] * 1000))
@@ -449,3 +675,126 @@ def test_real_depth_pivot_vetoed_with_rear_corner_inside_doorway(place_card, mon
     s.card._tick()
     assert local[0][0] < 0. and local[0][1] < 0.
     assert s.packets[-1]["values"] == [0.] * 6
+    if y == 0.:
+        # The centred chassis clears the first 0.8 s of this pivot. At the
+        # packet's actual 1 Hz lease the rear corner crosses the jamb.
+        assert s.packets[-1]["ttl_ms"] == 2000
+
+
+def _drive_to_unmapped_jamb(s, post_right, goal_y, last_tick, loss_tick=None, first_visible=0):
+    s.grid(places=[{"name": "前台", "x": 3.5, "y": goal_y}])
+    tangent = np.linspace(-1., 1., 80) * np.tan(s.card._config.half_fov_rad)
+    # Supply straight odometry independently of commands. The front camera
+    # first sees a right jamb 65 cm ahead of the nose, then loses it beside the base.
+    for tick in range(last_tick + 1):
+        x = .05 * tick
+        forward = .65 - x
+        scan = np.full(80, 4.)
+        if tick >= first_visible and forward >= .17 and post_right / forward <= tangent[-1]:
+            col = np.argmin(abs(tangent - post_right / forward))
+            scan[max(0, col-1):col+2] = forward
+        if tick == 29:
+            scan[:25] = .51  # A new left obstacle would induce a right sidestep.
+        s.depth(scan)
+        s.odom(.5)
+        if tick == loss_tick:
+            s.pose(status="lost")
+        elif loss_tick is None or tick < loss_tick or tick == last_tick:
+            s.pose(x=x)
+        if tick == 0:
+            assert s.start().get("action_id")
+        s.card._tick()
+        if loss_tick is not None and loss_tick <= tick < last_tick:
+            assert s.packets[-1]["values"] == [0.] * 6
+        s.now[0] += .1
+
+
+@pytest.mark.parametrize("place_card,post_right,goal_y,last_tick,loss_tick,first_visible", [
+    ("door", .45, .5, 29, None, 0), ("door_gait", .38, 1.5, 24, None, 0),
+    ("door", .45, .5, 29, 9, 0), ("door_gait", .38, 1.5, 24, 19, 0),
+    ("door_gait", .38, 1.5, 24, 1, 1),
+], indirect=["place_card"])
+def test_unmapped_jamb_still_protects_rear_when_out_of_view(
+        place_card, post_right, goal_y, last_tick, loss_tick, first_visible):
+    s = place_card
+    _drive_to_unmapped_jamb(s, post_right, goal_y, last_tick, loss_tick, first_visible)
+    vx, vy, *_, wz = s.packets[-1]["values"]
+    if last_tick == 29:
+        assert (vx, vy, wz) == (0., 0., 0.)
+    else:
+        assert vx > 0 and (vy, wz) == (0., 0.)  # Continue straight until the rear clears.
+
+
+@pytest.mark.parametrize("place_card,creep", [("door_gait", 0.), ("door_gait", .005)], indirect=["place_card"])
+def test_measured_near_stationary_place_preserves_unseen_jamb_during_long_loss(place_card, creep):
+    s = place_card
+    _drive_to_unmapped_jamb(s, .38, 1.5, 24)
+    assert s.packets[-1]["values"][5] == 0.
+    s.odom(creep)
+    s.pose(status="lost")
+    for _ in range(70):
+        s.depth()
+        s.odom(creep)
+        s.card._tick()
+        assert s.packets[-1]["values"] == [0.] * 6
+        s.now[0] += .1
+    s.pose(x=1.2 + 7.1 * creep)
+    s.depth()
+    s.odom(creep)
+    s.card._tick()
+    vx, vy, *_, wz = s.packets[-1]["values"]
+    assert vx > 0. and (vy, wz) == (0., 0.)
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_place_checks_driver_limited_reversal_after_pose_correction(place_card):
+    s = place_card
+    cells = np.zeros((200, 300), dtype=np.int8)
+    cells[118, 168] = 100  # Left jamb at x=.36, y=.36.
+    s.grid(width=300, height=200, resolution_m=.02, origin=dict(x=-3., y=-2., yaw=0.),
+           cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "前台", "x": 2., "y": -.5}])
+    s.pose(x=-.7, yaw=-.9)
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._tick()
+    assert s.packets[-1]["values"][5] > .4
+
+    s.now[0] += .1
+    s.pose(x=0., yaw=.1)
+    s.depth()
+    s.card._tick()
+    # A right arc clears the jamb, but the sink still applies a left turn
+    # (+.34 rad/s). The checked pivot releases forward speed immediately.
+    assert s.packets[-1]["values"][0] == 0. and s.packets[-1]["values"][5] < 0.
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+@pytest.mark.parametrize("warmup", [False, True])
+def test_place_checks_limiter_from_rest_on_start_and_watchdog(place_card, monkeypatch, warmup):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    points = np.empty((0, 2))
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.35, 0., 0., 0., 0., .13], "approaching",
+                                          place_body_points=points)
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    if warmup:
+        for _ in range(12):
+            s.pose()
+            s.depth()
+            s.card._tick()
+            s.now[0] += .1
+        assert s.packets[-1]["values"][5] == .13
+        s.now[0] += .5  # The receive watchdog can have reset the driver to zero.
+    points = np.array([[-.255, -.35]])
+    s.pose()
+    s.depth()
+    s.card._tick()
+    # (.35,.13) clears the jamb, but (.03,.10) consumes the 3 cm margin.
+    assert s.packets[-1]["values"] == [.35, 0., 0., 0., 0., 0.]

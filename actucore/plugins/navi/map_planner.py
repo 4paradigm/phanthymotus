@@ -105,7 +105,7 @@ class NavigationMap:
         return (self._x + self.resolution * (self._cos*x - self._sin*y),
                 self._y + self.resolution * (self._sin*x + self._cos*y))
 
-    def _clear(self, a, b, radius):
+    def _clear(self, a, b, radius, points=None):
         """Check a whole swept disk against closed unit cells in grid coordinates."""
         ax, ay = a
         bx, by = b
@@ -114,13 +114,19 @@ class NavigationMap:
         ymin, ymax = min(ay, by), max(ay, by)
         if xmin <= r or ymin <= r or xmax >= self.width-r or ymax >= self.height-r:
             return False
+        dx, dy = bx-ax, by-ay
+        length2 = dx*dx + dy*dy
+        if points is not None:
+            x, y = points[:, 0]-ax, points[:, 1]-ay
+            t = np.clip((x*dx + y*dy) / length2, 0., 1.) if length2 else 0.
+            if (((x-t*dx)**2 + (y-t*dy)**2) <= r*r).any():
+                return False
         left, bottom = math.ceil(xmin-r)-1, math.ceil(ymin-r)-1
         row, col = np.nonzero(self._blocked[bottom:math.floor(ymax+r)+1,
                                             left:math.floor(xmax+r)+1])
         if not len(col):
             return True
         cx, cy = col + (left+.5), row + (bottom+.5)
-        dx, dy = bx-ax, by-ay
         # A square expanded by a disk consists of two face strips and four
         # corner disks. Test each strip on the x, y and segment-normal axes.
         for hx, hy in ((.5+r, .5), (.5, .5+r)):
@@ -129,7 +135,6 @@ class NavigationMap:
                         (abs((cx-ax)*dy - (cy-ay)*dx) <= hx*abs(dy) + hy*abs(dx)))
             if overlaps.any():
                 return False
-        length2 = dx*dx + dy*dy
         for ox, oy in ((-.5, -.5), (-.5, .5), (.5, -.5), (.5, .5)):
             x, y = cx + ox - ax, cy + oy - ay
             t = np.clip((x*dx + y*dy) / length2, 0., 1.) if length2 else 0.
@@ -137,7 +142,7 @@ class NavigationMap:
                 return False
         return True
 
-    def _rectangle_clear(self, a, b, heading, extra=0.):
+    def _rectangle_clear(self, a, b, heading, extra=0., points=None):
         """Sweep a fixed rectangle along a chord, with isotropic clearance.
 
         The swept polygon's separating axes are the grid axes, the chassis
@@ -158,21 +163,30 @@ class NavigationMap:
         left, bottom = math.ceil(xmin)-1, math.ceil(ymin)-1
         rows, cols = np.nonzero(self._blocked[bottom:math.floor(ymax)+1,
                                               left:math.floor(xmax)+1])
-        if not len(cols):
+        cx, cy = cols + (left + .5), rows + (bottom + .5)
+        half_cell = .5
+        if points is not None:
+            px, py = points.T
+            near = (px >= xmin) & (px <= xmax) & (py >= ymin) & (py <= ymax)
+            if near.any():
+                # Depth samples have no grid quantization. Preserve their actual
+                # position through narrow openings and include the same padding.
+                half_cell = np.r_[np.full(len(cx), .5), np.zeros(near.sum())]
+                cx, cy = np.r_[cx, px[near]], np.r_[cy, py[near]]
+        if not len(cx):
             return True
         dx, dy = bx-ax, by-ay
-        cx = cols + (left + .5 - (ax + bx)/2)
-        cy = rows + (bottom + .5 - (ay + by)/2)
-        overlap = np.ones(len(cols), dtype=bool)
+        cx, cy = cx - (ax+bx)/2, cy - (ay+by)/2
+        overlap = np.ones(len(cx), dtype=bool)
         # The crop already tests the grid x/y axes, including boundary contact.
         for nx, ny in ((c, s), (-s, c), (-dy, dx)):
             limit = (length*abs(nx*c + ny*s) + width*abs(-nx*s + ny*c)
-                     + .5*abs(nx*dx + ny*dy) + .5*(abs(nx)+abs(ny))
+                     + .5*abs(nx*dx + ny*dy) + half_cell*(abs(nx)+abs(ny))
                      + padding*math.hypot(nx, ny))
             overlap &= abs(cx*nx + cy*ny) <= limit
         return not overlap.any()
 
-    def _motion_clear(self, pos, heading, vx, vy, wz, duration, waypoint=None):
+    def _motion_clear(self, pos, heading, vx, vy, wz, duration, waypoint=None, points=None):
         # Each interval uses the exact constant-twist endpoint. Bound the
         # centre arc's deviation from its chord by max_acceleration * dt² / 8,
         # and the corner rotation about the midpoint yaw by its chord length.
@@ -186,24 +200,29 @@ class NavigationMap:
             mid = heading + half_turn
             c, s = math.cos(mid), math.sin(mid)
             end = (pos[0] + chord_time*(vx*c - vy*s), pos[1] + chord_time*(vx*s + vy*c))
-            clear = self._clear(pos, end, self._radius + sagitta)
+            clear = self._clear(pos, end, self._radius + sagitta, points)
             if not clear and self._rect is not None:
-                clear = self._rectangle_clear(pos, end, mid, sagitta + corner)
+                clear = self._rectangle_clear(pos, end, mid, sagitta + corner, points)
             if not clear:
                 return False
             pos, heading = end, heading + 2*half_turn
         return (waypoint is None or (vx == 0 and vy == 0)
                 or self._approach_clear(pos, waypoint, heading))
 
-    def motion_clear(self, pose, twist, duration_s, *, waypoint=None):
-        """Check the whole held body twist, optionally including its onward leg."""
+    def motion_clear(self, pose, twist, duration_s, *, waypoint=None, body_points=None):
+        """Sweep the held twist against the map and body-frame (forward, left) points."""
         x, y, yaw = pose
         vx, vy, wz = (_number(v) for v in twist)
         if _number(duration_s) < 0:
             raise ValueError("negative motion duration")
-        return self._motion_clear(self._grid((x, y)), _number(yaw) - self._yaw,
+        pos, heading = self._grid((x, y)), _number(yaw) - self._yaw
+        points = None
+        if body_points is not None and len(body_points):
+            c, s = math.cos(heading), math.sin(heading)
+            points = body_points @ np.array([[c, s], [-s, c]]) / self.resolution + pos
+        return self._motion_clear(pos, heading,
                                   vx/self.resolution, vy/self.resolution, wz, duration_s,
-                                  self._grid(waypoint) if waypoint is not None else None)
+                                  self._grid(waypoint) if waypoint is not None else None, points)
 
     def _approach_clear(self, a, b, heading):
         if self._clear(a, b, self._radius):

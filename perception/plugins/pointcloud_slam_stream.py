@@ -21,7 +21,8 @@ class SlamStream:
                  on_frame, max_measurement_age_ms=None,
                  max_future_skew_ms=None, input_contract=None, extrinsic_mode='static',
                  on_unlocalized_frame=None, on_observation=None, on_pose_loss=None,
-                 scan_origin_recovery=False, pose_capture_mount=False, color_from_depth=None):
+                 scan_origin_recovery=False, pose_capture_mount=False, color_from_depth=None,
+                 include_frame_receipt=False):
         if any(type(v) is not int or v <= 0 for v in (max_pending, max_cloud_points)):
             raise ValueError('positive bounded capacities required')
         self.max_measurement_age_ms = max_measurement_age_ms
@@ -34,6 +35,7 @@ class SlamStream:
         self.max_gap_ms, self.max_age_s = max_gap_ms, max_age_s
         self.max_pending, self.max_cloud_points = max_pending, max_cloud_points
         self.on_frame = on_frame
+        self.include_frame_receipt = include_frame_receipt
         self.on_unlocalized_frame = on_unlocalized_frame
         self.on_observation = on_observation
         self.on_pose_loss = on_pose_loss
@@ -136,7 +138,7 @@ class SlamStream:
         if type(stamp_ns) is not int:
             raise ValueError('measurement timestamp must be integer nanoseconds')
 
-    def odom(self, sample, *, now, measurement_now_ns=None, received=None, context=None):
+    def odom(self, sample, *, now, measurement_now_ns=None, received=None, context=None, origin_key=None):
         try:
             pose = decode_slam_odom(sample)
         except ValueError as error:
@@ -149,6 +151,10 @@ class SlamStream:
         if pose.prediction_anchor_ns is None:
             previous = self._measured_run
             pose = self._track_measured_run(sample, pose, context)
+            if (origin_key is not None and self._pose_anchor is not None
+                    and pose.stamp_ns <= self._pose_anchor.stamp_ns
+                    and origin_key(pose) != origin_key(self._pose_anchor)):
+                self._clear_time_brackets()
             if self._measured_body_run:
                 # A queued measurement can still bracket a fresh scan. Detect
                 # source silence from delivered progress, not time spent queued.
@@ -279,13 +285,7 @@ class SlamStream:
                 # Discard old time brackets and queued work, keeping the spatial
                 # witness only if source time and measured motion both agree.
                 dt = (pose.device_stamp_ns - previous.device_stamp_ns) / 1e9
-                self._poses.clear()
-                self._pose_anchor = None
-                self._dropped_pending += len(self._pending) + len(self._unmatched_clouds)
-                self._pending.clear()
-                self._unmatched_clouds.clear()
-                if self.on_pose_loss is not None:
-                    self.on_pose_loss()
+                self._clear_time_brackets()
             distance = math.dist(pose.position, previous.position)
             dot = abs(sum(a*b for a, b in zip(pose.quaternion, previous.quaternion)))
             angle = 2*math.acos(min(1., dot))
@@ -306,6 +306,15 @@ class SlamStream:
                        visual_origin=(pose.segment_id, pose.frame_id) if visual else None)
         self._measured_run = origin, pose
         return pose
+
+    def _clear_time_brackets(self):
+        self._poses.clear()
+        self._pose_anchor = None
+        self._dropped_pending += len(self._pending) + len(self._unmatched_clouds)
+        self._pending.clear()
+        self._unmatched_clouds.clear()
+        if self.on_pose_loss is not None:
+            self.on_pose_loss()
 
     # The visual runtime keeps a paused segment open while native F2M still
     # re-registers to its retained local map, bounded by this same gap.
@@ -496,7 +505,11 @@ class SlamStream:
                         # Geometry can still verify this scan independently.
                         self._offer_unlocalized(pending, now)
                     continue
-                self.on_frame(stamp, cloud, pose, matrix.copy(), deepcopy(context))
+                frame = (stamp, cloud, pose, matrix.copy(), deepcopy(context))
+                if self.include_frame_receipt:
+                    self.on_frame(*frame, received=received)
+                else:
+                    self.on_frame(*frame)
                 if pose.prediction_anchor_ns is None:
                     self._last_admitted_run = pose.external_continuity
                     self._segments[pose.segment_id] = (pose.frame_id, pose.child_frame_id, pose.clock_id, pose.pose_reference)

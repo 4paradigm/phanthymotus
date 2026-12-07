@@ -17,6 +17,7 @@ _RESOLUTION = .20  # Coarse search only. ICP and verification use the 3-D refere
 _SCAN_RANGE = 6.
 _WINDOW = 22
 _MIN_POINTS = 60
+_MAX_MATCH_GAP_NS = 15_000_000_000
 
 
 def _voxel(points, size):
@@ -195,9 +196,9 @@ class SavedMapNavigation:
         return distinct
 
     def _global(self):
-        anchor = self._window[0][1]
+        anchor = self._window[0][2]
         inv = np.linalg.inv(anchor)
-        relative = [inv @ pose for _, pose in self._window]
+        relative = [inv @ pose for _, _, pose in self._window]
         # Near-identical stationary scans repeat the same features in both the
         # fit and validation sets, producing confident aliases in long corridors.
         if not any(np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or
@@ -205,7 +206,7 @@ class SavedMapNavigation:
             return None, 0., 0.
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0.
-        scans = [_transform(scan, p) for (scan, _), p in zip(self._window, relative)]
+        scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
         fit = _voxel(np.concatenate(scans[::3]), .19)
         hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
         checks = []
@@ -218,11 +219,21 @@ class SavedMapNavigation:
         correction = best @ inv if score >= .78 and score - rival >= .12 else None
         return correction, score, rival
 
-    def observe(self, stamp_ns, body_points, odom_from_body):
+    def _verify_after_odom_gap(self, fit, hold, mapped, score):
+        # Only the current scan can distinguish the predicted location from
+        # an identical corridor after an unobserved change in odometry.
+        for candidate in self._candidates(fit):
+            rival = self._refine(fit, candidate)
+            if not _near(rival, mapped) and score - self._validation(hold, rival)[0] < .12:
+                return False
+        return True
+
+    def observe(self, stamp_ns, body_points, odom_from_body, *, stationary_since_ns=None,
+                reacquiring=False, odom_gap_stamp_ns=None):
         """Accept matched capture-time inputs. Every emitted pose verifies the current scan."""
         result = dict(status='searching', pose=None, stamp_ns=stamp_ns, last_match_stamp_ns=None,
                       inlier_fraction=0.)
-        if stamp_ns <= self._stamp:
+        if stamp_ns <= self._stamp or (odom_gap_stamp_ns is not None and stamp_ns < odom_gap_stamp_ns):
             return result
         previous_stamp, self._stamp = self._stamp, stamp_ns
         pose = np.asarray(odom_from_body, dtype=float)
@@ -232,17 +243,34 @@ class SavedMapNavigation:
             return result
         if len(scan) < _MIN_POINTS:
             return result
-        # Keep at most two sensor ranges between the anchor and the newest view.
-        # A jump must not become a displacement-sized correlation kernel.
-        while self._window and np.linalg.norm(self._window[0][1][:3, 3] - pose[:3, 3]) > 2 * _SCAN_RANGE:
+        if self._window and stamp_ns - self._window[-1][0] > _MAX_MATCH_GAP_NS:
+            self._window.clear()
+        # Every global fit and its held-out views must belong to the current
+        # odometry run, including during initial acquisition or another search.
+        while self._window and odom_gap_stamp_ns is not None and self._window[0][0] < odom_gap_stamp_ns:
             self._window.popleft()
-        self._window.append((scan, pose.copy()))
+        # A jump must not become a displacement-sized correlation kernel.
+        while self._window and np.linalg.norm(self._window[0][2][:3, 3] - pose[:3, 3]) > 2 * _SCAN_RANGE:
+            self._window.popleft()
+        self._window.append((stamp_ns, scan, pose.copy()))
         correction = self._correction
+        odom_gap = (correction is not None and odom_gap_stamp_ns is not None
+                    and self._match_stamp < odom_gap_stamp_ns)
+        if odom_gap:
+            # Try the old transform once as a hypothesis. If the new scan
+            # cannot distinguish it globally, collect a fresh cold-start window.
+            self._correction = None
         # A poor frame emits no pose. Its next neighbour may still verify the last
         # map/odom transform. Beyond a short odometry baseline require global evidence.
-        if correction is not None and (stamp_ns - self._match_stamp > 15e9 or
+        long_gap = stamp_ns - self._match_stamp > _MAX_MATCH_GAP_NS
+        stayed_still = stationary_since_ns is not None and stationary_since_ns <= self._match_stamp
+        if correction is not None and ((long_gap and not stayed_still) or
                 np.linalg.norm(pose[:3, 3] - self._match_odom[:3, 3]) > _SCAN_RANGE):
             self._correction = correction = None
+            # A cold reacquisition needs new viewpoints. Pre-loss scans can
+            # otherwise decide which identical corridor the robot now occupies.
+            while self._window and self._window[0][0] <= self._match_stamp:
+                self._window.popleft()
         if correction is None:
             if len(self._window) < _WINDOW:
                 return result
@@ -263,12 +291,15 @@ class SavedMapNavigation:
         if predicted_fraction >= .78 and fraction < predicted_fraction + .04 and predicted_error - error < .012:
             refined, fraction = predicted, predicted_fraction
         result['inlier_fraction'] = fraction
-        reacquiring = self._correction is not None and previous_stamp != self._match_stamp
+        reacquiring = odom_gap or (self._correction is not None and
+                                   (reacquiring or long_gap or previous_stamp != self._match_stamp))
         if reacquiring and fraction < .78:
             refined = self._refine(sampled[::2], predicted)
             fraction, _ = self._validation(sampled[1::2], refined)
             result['inlier_fraction'] = fraction
         if fraction < (.78 if reacquiring else .64) or not _near(refined, predicted):
+            return result
+        if odom_gap and not self._verify_after_odom_gap(sampled[::2], sampled[1::2], refined, fraction):
             return result
         self._match_odom = pose.copy()
         self._match_stamp = stamp_ns

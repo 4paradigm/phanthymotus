@@ -1394,7 +1394,7 @@ def test_selected_map_drives_distinct_live_pose_and_republishes_edited_places(ca
             self.grid = dict(width=3, height=1, resolution=.08, origin_x=-1., origin_y=2.,
                              data=np.array([[-1, 0, 100]], dtype=np.int8))
 
-        def observe(self, stamp, points, odom):
+        def observe(self, stamp, points, odom, **kwargs):
             np.testing.assert_allclose(points, [[1., 2., 3.]])
             pose = np.eye(4)
             pose[:2, 3] = (2., 3.)
@@ -1466,3 +1466,172 @@ def test_saved_optical_segment_stays_viewable_and_withholds_navigation_pose(card
     assert _wait_until(lambda: card._navigation.status()['state'] == 'lost')
     assert 'horizontal' in card._navigation.status()['reason']
     assert not card._navigation._grid_pub.messages
+
+
+@pytest.fixture
+def navigation_inputs(monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from plugins import pointcloud_slam_navigation, pointcloud_slam_navigation_ros as ros
+    from test_pointcloud_slam_ros import cloud, settings as stream_settings
+    from test_pointcloud_slam_stream import chassis, external_fusion
+
+    clock = SimpleNamespace(now=1.)
+    monkeypatch.setattr(ros, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(ros, 'navigation_database', lambda *args: 'fixture')
+    scans = []
+
+    class Matcher:
+        grid = dict(width=1, height=1, resolution=.08, origin_x=0., origin_y=0., data=np.array([[0]]))
+
+        def __init__(self, database):
+            pass
+
+        def reset(self):
+            pass
+
+        def observe(self, stamp, points, odom, **kwargs):
+            scans.append((stamp, kwargs))
+            return dict(status='localized', pose=np.eye(4))
+
+    monkeypatch.setattr(pointcloud_slam_navigation, 'SavedMapNavigation', Matcher)
+    node = ros.SavedNavigationNode('', dict(map_id='m', revision=1, segment_id='s'), [], threading.Event())
+    node.bind({'/odom': 'state/odom', '/cloud': 'sensor/pointcloud2'}, stream_settings(), None, {}, None)
+    node.start()
+
+    def feed_odom(stamp, x=0., segment='a', status='tracking', fused=False, legacy=False, legacy_status=False):
+        packet = (external_fusion if fused else chassis)(stamp, x=x, segment=segment)
+        if legacy:
+            del packet['vendor']['motus_slam']['source_topic']
+        packet['vendor']['motus_slam']['status'] = status
+        if legacy_status:
+            packet['vendor']['status'] = packet['vendor']['motus_slam'].pop('status')
+        node._odom(SimpleNamespace(data=json.dumps(packet)))
+
+    def feed_cloud(stamp):
+        node._cloud(cloud(stamp * 1_000_000))
+
+    def last_pose():
+        return json.loads(node._pose_pub.messages[-1])
+
+    try:
+        yield SimpleNamespace(clock=clock, odom=feed_odom, cloud=feed_cloud, node=node, scans=scans, pose=last_pose)
+    finally:
+        node.close()
+
+
+def test_fresh_odom_and_duplicate_scan_cannot_extend_map_match(navigation_inputs):
+    f = navigation_inputs
+    f.odom(1000)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.clock.now += 1.5
+    f.odom(1100)
+    assert f.pose()['last_match_stamp_ms'] == 1000
+    f.clock.now += .6
+    f.cloud(1000)
+    f.node._expire_pose()
+    assert (f.pose()['status'], f.pose()['stamp_ms']) == ('lost', 1000)
+    f.cloud(1100)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1100)
+
+
+def test_new_gauge_keeps_its_first_aligned_scan_and_excludes_old_scans(navigation_inputs):
+    f = navigation_inputs
+    f.odom(1000)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.cloud(1100)  # The stream will align this scan inside the incoming odometry callback.
+    f.odom(1100, segment='new')
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1100)
+    f.cloud(1000)
+    f.odom(1200, segment='new')
+    assert f.pose()['last_match_stamp_ms'] == 1100
+    assert [stamp for stamp, _ in f.scans] == [1_000_000_000, 1_100_000_000]
+
+
+def test_stationary_witness_tracks_whole_measured_run(navigation_inputs):
+    f = navigation_inputs
+    for stamp in range(1000, 18_000, 250):
+        f.odom(stamp)
+        f.clock.now += .25
+    f.cloud(17_750)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    assert f.scans[-1][1]['stationary_since_ns'] == 1_000_000_000
+    for stamp, x in [(18_000, .25), (18_250, .5), (18_500, .25), (18_750, 0.)]:
+        f.odom(stamp, x)
+        f.clock.now += .25
+    f.cloud(18_750)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 18_750)
+    assert f.scans[-1][1]['stationary_since_ns'] > 17_750_000_000
+
+
+
+@pytest.mark.parametrize('legacy_status', [False, True])
+def test_explicit_lost_odometry_with_a_retained_pose_cannot_localize(navigation_inputs, legacy_status):
+    f = navigation_inputs
+    f.odom(1000, fused=True)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.odom(1100, status='lost', fused=True, legacy_status=legacy_status)
+    assert f.pose()['status'] == 'lost'
+    f.cloud(1100)
+    f.odom(1200, status='lost', fused=True, legacy_status=legacy_status)
+    f.cloud(1200)
+    f.odom(1300, fused=True)
+    f.cloud(1300)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1300)
+    assert [stamp for stamp, _ in f.scans] == [1_000_000_000, 1_300_000_000]
+
+
+def test_unwitnessed_pose_bracket_cannot_cross_declared_navigation_segments(navigation_inputs):
+    f = navigation_inputs
+    f.odom(1000, x=10., legacy=True)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.cloud(1050)
+    f.odom(1100, segment='second', legacy=True)
+    # The first valid scan in the new segment is still to arrive.
+    assert f.node._pending is None and f.pose()['status'] == 'lost'
+    f.cloud(1100)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1100)
+    assert [stamp for stamp, _ in f.scans] == [1_000_000_000, 1_100_000_000]
+
+
+def test_hard_reset_after_geometry_expiry_revokes_the_old_gauge(navigation_inputs):
+    f = navigation_inputs
+    f.odom(1000)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.clock.now += 3
+    f.node._expire_pose()
+    assert f.pose()['stamp_ms'] == 1000
+    f.odom(1100, status='lost')
+    assert (f.pose()['status'], f.pose()['stamp_ms']) == ('lost', 0)
+
+
+def test_restarted_odom_clock_revokes_before_old_stamp_is_reached(navigation_inputs):
+    f = navigation_inputs
+    f.odom(3000)
+    f.cloud(3000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.odom(1000, segment='new')
+    assert f.pose()['status'] == 'lost'
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 1000)
+
+
+@pytest.mark.parametrize('timer_first', [False, True])
+def test_resumed_odometry_reports_gap_even_before_expiry_timer(navigation_inputs, timer_first):
+    f = navigation_inputs
+    f.odom(1000, legacy=True)
+    f.cloud(1000)
+    assert _wait_until(lambda: f.pose()['status'] == 'localized')
+    f.clock.now += 12.
+    if timer_first:
+        f.node._expire_pose()
+    f.odom(13_000, legacy=True)
+    assert f.pose()['status'] == 'lost'
+    f.cloud(13_000)
+    assert _wait_until(lambda: f.pose().get('last_match_stamp_ms') == 13_000)
+    assert f.scans[-1][1]['odom_gap_stamp_ns'] == 13_000_000_000

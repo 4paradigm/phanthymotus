@@ -123,6 +123,7 @@ class PlaceRoute:
     grid: NavigationMap
     path: list
     index: int = 1  # path[0] is the pose planning started from
+    recovery: str = ""  # reconnect to the route after pose loss, or wait for a replacement plan
 
 
 class NaviPlugin:
@@ -161,6 +162,7 @@ class NaviPlugin:
         self._published = 0
         self._publish_failures = 0
         self._published_twist = (0., 0., 0.)
+        self._limited_twists = ()
         self._published_until_s = 0.
         self._last_error = ""
         self._last_decision = None
@@ -223,6 +225,7 @@ class NaviPlugin:
         self._navigation_map = None
         self._map_pose = None
         self._map_pose_stamp_ms = 0
+        self._min_map_match_ms = 0
         self._map_pose_received_ms = 0
         self._place_route = None
 
@@ -517,13 +520,14 @@ class NaviPlugin:
             self._publish_failures = 0
             self._last_decision = None
             self._published_twist = (0., 0., 0.)
+            self._limited_twists = ()
             self._published_until_s = 0.
             self._last_tick = 0.
             self._paused = False
             self._last_error = ""
             self._state = policy_mod.State()
             self._navigation_map = self._map_pose = self._place_route = None
-            self._map_pose_stamp_ms = self._map_pose_received_ms = 0
+            self._map_pose_stamp_ms = self._map_pose_received_ms = self._min_map_match_ms = 0
             self._acp_action_id = ""
 
         with self._obs_lock:
@@ -558,6 +562,8 @@ class NaviPlugin:
         watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
         if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
             self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
+        else:
+            self._config.reactive_hold_s = max(self._config.reactive_hold_s, self._ttl_ms / 1000.)
         length = (descriptor.get("footprint") or {}).get("half_length")
         if type(length) in (int, float) and math.isfinite(length) and length > 0.:
             self._config.reactive_rear_m = 2. * length
@@ -915,7 +921,7 @@ class NaviPlugin:
                     or self._navigation_map is not snapshot):
                 return self._error("规划期间地图或导航动作已改变")
             try:
-                self._localized_xyyaw(snapshot, int(time.time() * 1000))
+                current = self._localized_xyyaw(snapshot, int(time.time() * 1000))
             except ValueError as error:
                 return self._error(str(error))
             pending = self._state.pending_stop
@@ -923,7 +929,7 @@ class NaviPlugin:
                 pending = self._brake_place("切换至地图地点")
                 self._cancel_acp("切换至地图地点")
             self._state = policy_mod.State(target=name, pending_stop=pending)
-            self._place_route = PlaceRoute(grid, path)
+            self._place_route = PlaceRoute(grid, path, recovery="reconnect" if current != (x, y, yaw) else "")
             self._last_decision = None
             self._last_tick = time.time()
             self._paused = False
@@ -943,7 +949,7 @@ class NaviPlugin:
         match = pose.get("last_match_stamp_ms")
         if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
                 or not stamp <= self._map_pose_received_ms <= now_ms
-                or now_ms - stamp > self._config.max_obs_age_ms):
+                or now_ms - match > self._config.max_obs_age_ms):
             raise ValueError("地图定位时间无效或已过期")
         xyz = tuple(pose.get(k) for k in ("x", "y", "yaw"))
         if any(type(v) not in (int, float) or not math.isfinite(v) for v in xyz):
@@ -961,24 +967,38 @@ class NaviPlugin:
             if node is not self._node:
                 return
             if role == "map_pose":
-                # Lost/searching vetoes even with stamp 0. Old localized packets
-                # cannot reinstate motion after a newer loss.
+                now_ms = int(time.time() * 1000)
                 stamp = data.get("stamp_ms") if data else None
                 identity = ("map_id", "revision", "segment_id", "frame_id")
-                matching = (data and self._navigation_map and
-                            all(data.get(k) == self._navigation_map.get(k) for k in identity))
-                if (matching and data.get("status") == "localized" and type(stamp) is int
-                        and stamp <= self._map_pose_stamp_ms):
-                    return
+                matching = (data and self._navigation_map and data.get("schema") == "motus.map_pose/1"
+                            and type(data.get("revision")) is int
+                            and all(data.get(k) == self._navigation_map.get(k) for k in identity))
+                if matching and data.get("status") in ("lost", "searching"):
+                    # A rejected scan can follow newer extrapolated odometry.
+                    # Order its veto against verified scans, independently of odometry.
+                    if type(stamp) is int and 0 < stamp <= now_ms:
+                        if stamp < self._min_map_match_ms:
+                            return
+                        self._min_map_match_ms = stamp + 1
+                    else:
+                        self._min_map_match_ms = max(now_ms, self._map_pose_stamp_ms + 1,
+                                                     self._min_map_match_ms)
+                elif matching and data.get("status") == "localized" and type(stamp) is int:
+                    match = data.get("last_match_stamp_ms")
+                    if (stamp < self._map_pose_stamp_ms
+                            or type(match) is int and match < self._min_map_match_ms):
+                        return
                 self._map_pose = data
-                now_ms = self._map_pose_received_ms = int(time.time() * 1000)
-                if matching and type(stamp) is int and 0 < stamp <= now_ms:
-                    self._map_pose_stamp_ms = max(stamp, self._map_pose_stamp_ms)
-                if self._place_route and any(self._published_twist):
-                    try:
-                        self._localized_xyyaw(self._navigation_map, now_ms)
-                    except ValueError as error:
+                self._map_pose_received_ms = now_ms
+                try:
+                    self._localized_xyyaw(self._navigation_map, now_ms)
+                except ValueError as error:
+                    self._place_lost()
+                    if self._place_route and any(self._published_twist):
                         self._brake_place(str(error))
+                else:
+                    self._map_pose_stamp_ms = stamp
+                    self._min_map_match_ms = data["last_match_stamp_ms"]
                 return
             previous = self._navigation_map
             if data and (data.get("schema") != "motus.navigation_map/1" or data.get("available") is False):
@@ -989,7 +1009,7 @@ class NaviPlugin:
             if not previous or not data or any(previous.get(k) != data.get(k)
                                                 for k in ("map_id", "revision", "frame_id", "segment_id")):
                 self._map_pose = None
-                self._map_pose_stamp_ms = 0
+                self._map_pose_stamp_ms = self._min_map_match_ms = 0
             if self._place_route and not self._state.arrived:
                 # Place edits can update the retained snapshot without changing
                 # the SLAM revision. Only edits to this destination affect it.
@@ -1004,8 +1024,72 @@ class NaviPlugin:
                     if any(self._published_twist):
                         self._brake_place(self._state.failed_reason)
 
+    def _place_lost(self):
+        route = self._place_route
+        if route and not route.recovery:
+            route.recovery = "reconnect"
+
+    def _replan_place(self, route, pose):
+        try:
+            path = route.grid.plan(pose[:2], route.path[-1], start_yaw=pose[2])
+        except ValueError as error:
+            path, reason = None, str(error)
+        with self._lock:
+            if self._place_route is not route or self._state.failed_reason:
+                return
+            try:
+                current = self._localized_xyyaw(self._navigation_map, int(time.time() * 1000))
+            except ValueError:
+                route.recovery = "reconnect"
+                return
+            route.recovery = "reconnect" if current != pose else ""
+            if path is not None:
+                route.path, route.index = path, 1
+            elif current == pose:
+                self._state.failed_reason = reason
+
+    def _step_origins(self, now):
+        rest = (0., 0., 0.)
+        if not self._limited_twists:
+            # A fresh sink can accept the first tuple directly, or have been
+            # explicitly initialized to zero by the chassis driver.
+            return (None, rest)
+        watchdog = (self._descriptor.get("rate") or {}).get("watchdog_ms")
+        since_send = int(now * 1000) - (round(self._published_until_s * 1000) - self._ttl_ms)
+        if type(watchdog) in (int, float) and 0. < watchdog <= since_send:
+            # Receipt may lag publication by up to the packet TTL. Once even
+            # the latest admissible receipt expired, a watchdog-rebased sink
+            # starts at rest; a sink that retains its baseline follows [0].
+            retained = self._limited_twists
+            if since_send >= watchdog + self._ttl_ms:
+                retained = retained[:1]
+            return (*retained, rest)
+        return self._limited_twists
+
+    def _limited_step(self, twist, previous):
+        limits = self._descriptor.get("limits") or {}
+        steps = limits.get("max_delta_per_step")
+        if previous is None or not isinstance(steps, (list, tuple)) or len(steps) != ACTION_DIM:
+            return twist
+        result = []
+        for axis, want, prior in zip((0, 1, 5), twist, previous):
+            step = steps[axis]
+            if ((want == 0. and limits.get("zero_immediate") is True)
+                    or type(step) not in (int, float) or not math.isfinite(step) or step <= 0.):
+                result.append(want)
+            else:
+                result.append(max(prior-step, min(prior+step, want)))
+        return tuple(result)
+
     def _place_decision(self, depth, odom, now, dt):
         stop = [0.] * ACTION_DIM
+
+        def wait_for_route(reason):
+            # The base may coast or be pushed after a brake. Its remembered
+            # jambs must keep following body motion while map guidance waits.
+            policy_mod.observe_place_obstacles(depth, odom, self._config, self._state, dt)
+            return policy_mod.Decision(stop, policy_mod.BLIND, reason)
+
         if self._state.arrived:
             return policy_mod.Decision(None, policy_mod.ARRIVED, "已到达地图标记地点")
         if self._state.failed_reason:
@@ -1014,17 +1098,26 @@ class NaviPlugin:
         try:
             x, y, yaw = self._localized_xyyaw(self._navigation_map, int(now * 1000))
         except ValueError as error:
-            return policy_mod.Decision(stop, policy_mod.BLIND, str(error))
+            self._place_lost()
+            return wait_for_route(str(error))
         if depth is None or depth.get("map") is None:
-            return policy_mod.Decision(stop, policy_mod.BLIND, "地点导航需要新鲜的完整深度图")
+            return wait_for_route("地点导航需要新鲜的完整深度图")
         route = self._place_route
+        if route.recovery == "planning":
+            return wait_for_route("正在从恢复的定位重新规划路径")
         lookahead_m = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
                           2. * self._config.half_width_m)
         try:
             target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
         except ValueError as error:
+            if route.recovery == "reconnect":
+                route.recovery = "planning"
+                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                 daemon=True, name="navi_place_replan").start()
+                return wait_for_route("正在从恢复的定位重新规划路径")
             self._state.failed_reason = str(error)
             return policy_mod.Decision(stop, policy_mod.FAILED, str(error))
+        route.recovery = ""
         dx, dy = target[0] - x, target[1] - y
         distance = math.hypot(dx, dy)
         error = math.atan2(dy, dx) - yaw
@@ -1041,13 +1134,28 @@ class NaviPlugin:
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
             pose = (x, y, yaw)
             hold = self._config.reactive_hold_s
-            if not route.grid.motion_clear(pose, (vx, vy, wz), hold, waypoint=route.path[route.index]):
-                # The local controller chooses a pivot that clears live depth.
-                # The rotated chassis must also clear saved walls and unknowns.
+            origins = self._step_origins(now)
+            if odom:
+                origins += tuple(tuple(odom[axis] if odom.get(axis) is not None else base
+                                       for axis, base in zip(("vx", "vy", "wz"), prior or (0., 0., 0.)))
+                                 for prior in origins)
+
+            def clear(twist, onward=None):
+                # The requested curvature and the driver's per-axis limited
+                # curvature can differ, even in sign during a reversal.
+                candidates = dict.fromkeys([twist] + [self._limited_step(twist, prior) for prior in origins])
+                return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
+                                                   body_points=decision.place_body_points)
+                           for candidate in candidates)
+
+            onward = route.path[route.index]
+            if not clear((vx, vy, wz), onward):
                 pivot = decision.checked_pivot_wz
-                if pivot and route.grid.motion_clear(pose, (0., 0., pivot), hold):
+                if pivot and clear((0., 0., pivot)):
                     stop[5] = pivot
-                decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图约束前进，按深度净空对准路径")
+                elif vx > 0. and wz and not vy and clear((vx, 0., 0.), onward):
+                    stop[0] = vx  # The rear can clear the jamb before turning.
+                decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠")
         return decision
 
     def _cancel_acp(self, reason):
@@ -1930,6 +2038,11 @@ class NaviPlugin:
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
+    def _fresh_odom(self, now_ms):
+        with self._obs_lock:
+            max_age = min(self._odom_max_age_ms, self._config.max_feedback_gap_ms)
+            return self._odom if 0 <= now_ms - self._odom_ms <= max_age else None
+
     def observation(self):
         """The three inputs, with anything stale replaced by None.
 
@@ -1991,9 +2104,7 @@ class NaviPlugin:
                                     depth.update(paired_map=paired_map, body_from_optical=mount,
                                                  planar_delta=p_delta, paired_received_ms=paired_received,
                                                  paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
-            odom_age = now - self._odom_ms
-            odom = (self._odom
-                    if 0 <= odom_age <= feedback_age else None)
+            odom = self._fresh_odom(now)
         return objects, depth, odom
 
     def next_command(self):
@@ -2027,7 +2138,8 @@ class NaviPlugin:
             if self._place_route:
                 decision = self._place_decision(depth, odom, now, dt)
                 if not live:
-                    decision = policy_mod.account_command(decision, self._state, self._config, dt)
+                    decision = policy_mod.account_command(decision, self._state, self._config,
+                                                          0. if self._place_route.recovery else dt)
             else:
                 decide = policy_mod.decide_command if live else policy_mod.step
                 decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
@@ -2071,12 +2183,22 @@ class NaviPlugin:
                 if live:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
+                    self._limited_twists = tuple(dict.fromkeys(
+                        self._limited_step(self._published_twist, prior) for prior in self._step_origins(now)))
                     self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
                     self._state.pending_stop = None
                     self._state.arrived = decision.status == policy_mod.ARRIVED
+        if override is not None and self._place_route:
+            # An immediate brake splits the timer interval. Account for the
+            # motion preceding it after the zero packet has been attempted.
+            policy_mod.advance_avoidance(self._fresh_odom(int(now * 1000)), self._state,
+                                         self._config, dt, place=True)
         if live:
-            decision = policy_mod.account_command(decision, self._state, self._config,
-                                                  dt if message is not None else inactive_s)
+            # Waiting for map localization is recoverable on the same place action.
+            elapsed = dt if message is not None else inactive_s
+            if self._place_route and self._place_route.recovery:
+                elapsed = 0.
+            decision = policy_mod.account_command(decision, self._state, self._config, elapsed)
             if message is None and time.time() < self._published_until_s:
                 self._state.commanded = self._published_twist
             if decision.status == policy_mod.FAILED:

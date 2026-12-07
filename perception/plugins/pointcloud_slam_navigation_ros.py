@@ -39,8 +39,8 @@ class SavedNavigationNode(Node):
         self._closed = False
         self._thread = self._pending = self._grid = self._anchor = self._latest = None
         self._generation = 0
-        self._origin = None
-        self._last_scan_stamp = None
+        self._origin = self._origin_stamp = None
+        self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         self._leases = []
         self._timer = None
         self._grid_pub = self.create_publisher(String, MAP_TOPIC, _MAP_QOS)
@@ -83,7 +83,7 @@ class SavedNavigationNode(Node):
                 and not settings.get('manual_extrinsic')
                 and not any(d.get('extrinsic') for d in contract.get('inputs', {}).values())),
             color_from_depth=camera_parameter(camera, 'color_from_depth', settings.get('color_from_depth')),
-            on_frame=self._frame, on_pose_loss=self._reset)
+            on_frame=self._frame, include_frame_receipt=True, on_pose_loss=self._reset)
         self._stream.ingress_clock_id = registry.clock_id if registry else None
         if settings.get('capture_mount'):
             self._mounts = CaptureClouds(settings['capture_mount'], max_pending=settings['max_pending'],
@@ -113,11 +113,11 @@ class SavedNavigationNode(Node):
     def _expire_pose(self):
         with self._condition:
             if (not self._inactive() and self._anchor is not None and self._latest is not None
-                    and time.monotonic() - self._latest[3] > self._stream.max_age_s):
+                    and time.monotonic() - min(self._latest[3], self._anchor[3]) > self._stream.max_age_s):
                 # Missing observations revoke driving permission. Keep the old
                 # geometric hypothesis as a guess for the next measured scan.
+                self._pose_status('lost', self._anchor[0])
                 self._anchor = None
-                self._pose_status('lost', self._latest[0])
 
     def status(self):
         with self._condition:
@@ -142,11 +142,12 @@ class SavedNavigationNode(Node):
                                      stamp_ms=int(stamp // 1000000), **fields))
 
     def _reset(self):
+        had_origin = self._origin is not None
         self._generation += 1
         self._pending = self._anchor = self._latest = None
-        self._origin = None
-        self._last_scan_stamp = None
-        if self._status['state'] == 'localized':
+        self._origin = self._origin_stamp = None
+        self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
+        if had_origin and self._status['state'] in ('localized', 'lost'):
             self._pose_status('lost', 0)
 
     def _odom(self, msg, context=None):
@@ -164,19 +165,58 @@ class SavedNavigationNode(Node):
             self._observe_odom(packet, context)
 
     def _observe_odom(self, packet, context):
-        self._stream.odom(packet, now=time.monotonic(), context=context)
+        now = time.monotonic()
+        received = self._odom_received = self._received(context, now)
+        vendor = packet.get('vendor') if isinstance(packet, dict) else None
+        if isinstance(vendor, dict):
+            quality = vendor.get('motus_slam')
+            status = quality.get('status') if isinstance(quality, dict) else None
+            if status is None:
+                status = vendor.get('status')
+            if status is not None and status != 'tracking':
+                # A producer can retain its last numeric pose while reporting loss.
+                packet = None
+        self._stream.odom(packet, now=now, received=received, context=context, origin_key=self._pose_origin)
+        self._update_current(received)
+
+    def _received(self, context, now):
+        if context is not None and context.ingress_clock_id == self._stream.ingress_clock_id:
+            return context.ingress_monotonic_ns / 1e9
+        return now
+
+    def _update_current(self, received):
         pose = self._stream.current_measured_pose
         if pose is None or not self._body_pose(pose):
             self._reset()
             return
-        origin = (pose.segment_id, pose.frame_id, pose.child_frame_id, pose.external_continuity)
-        if self._origin is not None and self._origin != origin:
-            self._reset()
-        self._origin = origin
+        origin = self._pose_origin(pose)
+        if origin != self._origin:
+            if self._origin is not None:
+                self._reset()
+            self._origin, self._origin_stamp = origin, pose.stamp_ns
         if self._latest is None or pose.stamp_ns > self._latest[0]:
-            self._latest = (pose.stamp_ns, pose_matrix(pose), pose.child_frame_id, time.monotonic())
+            if (self._latest is not None and (received - self._latest[3] > self._stream.max_age_s
+                    or pose.stamp_ns - self._latest[0] > self._stream.max_age_s * 1e9)):
+                self._odom_gap_stamp = pose.stamp_ns
+                if self._anchor is not None:
+                    self._pose_status('lost', self._anchor[0])
+                    self._anchor = None
+            matrix = pose_matrix(pose)
+            # Bound every measured pose to about one scan voxel and one coarse
+            # search angle. Leaving the area and returning ends this witness.
+            if pose.external_continuity is None:
+                self._stationary = None
+            elif (self._stationary is None or received - self._latest[3] > self._stream.max_age_s
+                    or math.dist(pose.position, self._stationary.position) > .10
+                    or abs(np.dot(pose.quaternion, self._stationary.quaternion)) < math.cos(math.radians(5) / 2)):
+                self._stationary = pose
+            self._latest = (pose.stamp_ns, matrix, pose.child_frame_id, received)
             if self._anchor is not None:
                 self._publish_current()
+
+    @staticmethod
+    def _pose_origin(pose):
+        return (pose.segment_id, pose.frame_id, pose.child_frame_id, pose.clock_id, pose.external_continuity)
 
     @staticmethod
     def _body_pose(pose):
@@ -197,11 +237,13 @@ class SavedNavigationNode(Node):
                     return
                 if self._stream is None and not self._resolve_stream(frame, stamp):
                     return
+                now = time.monotonic()
+                received = self._received(context, now)
                 if self._mounts:
                     self._mounts.cloud(stamp, frame, points, len(points), self._stream,
-                                       now=time.monotonic(), measurement_now_ns=None)
+                                       now=now, received=received, measurement_now_ns=None)
                 else:
-                    self._stream.cloud(stamp, frame, points, now=time.monotonic())
+                    self._stream.cloud(stamp, frame, points, now=now, received=received)
         except (ValueError, TypeError) as error:
             with self._condition:
                 self._status['reason'] = str(error)
@@ -223,26 +265,31 @@ class SavedNavigationNode(Node):
                 except (ValueError, TypeError) as error:
                     self._stream.last_error = str(error)
 
-    def _frame(self, stamp, points, pose, matrix, context):
+    def _frame(self, stamp, points, pose, matrix, context, *, received):
         if pose.prediction_anchor_ns is not None or not self._body_pose(pose):
             return
-        if self._last_scan_stamp is not None and stamp <= self._last_scan_stamp:
+        # The stream can finish pairing a queued scan inside odom(). Adopt the
+        # newest measured gauge before deciding whether to enqueue its scan.
+        self._update_current(self._odom_received)
+        if (self._pose_origin(pose) != self._origin or stamp < self._origin_stamp
+                or (self._odom_gap_stamp is not None and stamp < self._odom_gap_stamp)
+                or (self._last_scan_stamp is not None and stamp <= self._last_scan_stamp)):
             return
         self._last_scan_stamp = stamp
-        self._pending = (self._generation, stamp, points, matrix, pose_matrix(pose),
-                         (pose.segment_id, pose.frame_id, pose.child_frame_id, pose.external_continuity))
+        self._pending = (self._generation, stamp, points, matrix, pose_matrix(pose), received,
+                         self._stationary.stamp_ns if self._stationary else None, self._odom_gap_stamp)
         self._condition.notify()
 
     def _publish_current(self):
         stamp, odom, child, received = self._latest
-        matched, map_from_body, odom_at_match = self._anchor
+        matched, map_from_body, odom_at_match, scan_received = self._anchor
         delta = np.linalg.solve(odom_at_match, odom)
         # Bound dead reckoning between map corrections, including stalled scans.
         if (stamp < matched or stamp - matched > self._stream.max_age_s * 1e9
-                or time.monotonic() - received > self._stream.max_age_s
+                or time.monotonic() - min(received, scan_received) > self._stream.max_age_s
                 or np.linalg.norm(delta[:2, 3]) > .4 or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(20)):
             self._anchor = None
-            self._pose_status('lost', stamp)
+            self._pose_status('lost', matched)
             return
         current = map_from_body @ delta
         self._pose_status('localized', stamp, child_frame_id=child, x=float(current[0, 3]),
@@ -272,16 +319,18 @@ class SavedNavigationNode(Node):
                     if self._inactive():
                         return
                     item, self._pending = self._pending, None
-                epoch, stamp, points, matrix, odom, origin = item
+                    reacquiring = self._anchor is None
+                epoch, stamp, points, matrix, odom, received, stationary_since, gap = item
                 if generation != epoch:
                     matcher.reset()
                     generation = epoch
-                result = matcher.observe(stamp, points @ matrix[:3, :3].T + matrix[:3, 3], odom)
+                result = matcher.observe(stamp, points @ matrix[:3, :3].T + matrix[:3, 3], odom,
+                                         stationary_since_ns=stationary_since, reacquiring=reacquiring, odom_gap_stamp_ns=gap)
                 with self._condition:
-                    if self._inactive() or epoch != self._generation or origin != self._origin:
+                    if self._inactive() or epoch != self._generation or gap != self._odom_gap_stamp:
                         continue
                     if result['status'] == 'localized' and self._latest is not None:
-                        self._anchor = (stamp, result['pose'], odom)
+                        self._anchor = (stamp, result['pose'], odom, received)
                         self._publish_current()
                     elif self._status['state'] == 'localized':
                         self._anchor = None
