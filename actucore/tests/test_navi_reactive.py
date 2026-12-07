@@ -770,6 +770,37 @@ def test_swept_footprint_honors_explicit_margin_beyond_passage_width():
     assert wz > 0.0
 
 
+def test_wide_fov_arrival_alignment_enforces_physical_angle_cap():
+    """On a wide-FOV camera (e.g. half_fov_rad=1.0 rad), bearing=0.25 is within
+    arrive_align_tol=0.30 but exceeds arrive_align_max_rad=0.20 (~11.5 deg):
+    the robot must turn toward the target instead of stopping crooked, and
+    arrive once within 0.20 rad.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, stop_tolerance_m=0.05, half_fov_rad=1.0,
+        arrive_align_tol=0.30, arrive_align_max_rad=0.20, arrive_patience_s=3.0,
+        confirm_hits=1,
+    )
+    state = policy.State(target="person")
+    depth = {"bands": {"left": 3.0, "center": 0.62, "right": 3.0}, "age_ms": 20}
+    dec = None
+    for ts in (1.0, 1.1):
+        det = {"timestamp": ts, "objects": [
+            {"name": "person", "confidence": 0.95, "position": [0.25, 0.0]},
+        ]}
+        dec = policy.step(detections=det, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec.status != policy.ARRIVED
+    assert dec.values is not None and dec.values[5] < 0.0  # turning right toward +0.25 bearing
+
+    # Once aligned within 0.20 rad (e.g. bearing=0.15 -> 0.15 rad), arrive cleanly.
+    det_aligned = {"timestamp": 1.2, "objects": [
+        {"name": "person", "confidence": 0.95, "position": [0.15, 0.0]},
+    ]}
+    dec_aligned = policy.step(detections=det_aligned, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec_aligned.status == policy.ARRIVED
+
+
+
 
 
 

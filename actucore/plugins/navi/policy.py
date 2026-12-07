@@ -137,6 +137,9 @@ class Config:
     # step barely moves the frame at 5 m and swings it several tolerances wide
     # at 0.7 m.
     arrive_align_tol: float = 0.30
+    # Physical angular cap (~11.5 deg) on arrival alignment so wide-FOV cameras
+    # (where 0.30 * half_fov_rad can exceed 17 deg) still turn to face the target.
+    arrive_align_max_rad: float = 0.20
     # How long to keep trying to align, once inside the stop distance, before
     # accepting arrival anyway. Spinning for ever in front of the target is a
     # far worse outcome than facing it a little off: the position is what
@@ -795,6 +798,11 @@ def _bearing(obj) -> float:
     return float(position[0]) if position else 0.0
 
 
+def _arrive_aligned(bearing: float, angle: float, config: Config) -> bool:
+    return (abs(bearing) <= config.arrive_align_tol
+            and abs(angle) <= config.arrive_align_max_rad)
+
+
 def person_torso_distance(obj, depth) -> float | None:
     """Sample the central upper body; a foreground box can hide the legs."""
     box = (obj or {}).get("bbox_norm")
@@ -1230,7 +1238,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                         and state.unpaired_target_stop_ms is None
                         and config.reactive_intrinsics is not None
                         and math.hypot(*point) <= config.stop_distance_m
-                        and abs(_bearing(target_obj)) <= config.arrive_align_tol):
+                        and _arrive_aligned(_bearing(target_obj),
+                                            _bearing(target_obj) * config.half_fov_rad, config)):
                     state.arrived = True
                     return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
                                     distance_m=math.hypot(*point), bearing=_bearing(target_obj))
@@ -1402,7 +1411,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if in_arrival_band:
         state.close_for_s += dt
     if (in_arrival_band
-            and (abs(bearing) <= config.arrive_align_tol
+            and (_arrive_aligned(bearing, angle, config)
                  or state.close_for_s >= config.arrive_patience_s)
             and (state.unpaired_target_stop_ms is None or paired_range <= config.arrival_distance_m)):
         state.arrived = True
@@ -1450,7 +1459,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                     if not in_arrival_band:
                         state.close_for_s += dt
                     aligned_enough = (
-                        (abs(bearing) <= config.arrive_align_tol or state.close_for_s >= config.arrive_patience_s)
+                        (_arrive_aligned(bearing, angle, config) or state.close_for_s >= config.arrive_patience_s)
                         if distance <= config.arrival_distance_m
                         else state.close_for_s >= config.arrive_patience_s
                     )
