@@ -1773,19 +1773,20 @@ class NaviPlugin:
         and "never arrived" are the same thing to the decision — both mean the
         card cannot see, and both must stop the robot.
         """
-        for _ in range(2):
+        for attempt in range(3):
             self._resolve_depth()
             now = int(time.time() * 1000)
             max_age = self._config.max_obs_age_ms
             with self._obs_lock:
-                if self._depth_map is None and self._depth_raw is not None:
+                if attempt < 2 and self._depth_map is None and self._depth_raw is not None:
                     continue
                 objects = self._objects if now - self._objects_ms <= max_age else None
                 feedback_age = self._odom_max_age_ms
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
                 depth_age = self._config.max_depth_age_ms or max_age
                 registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
-                fresh_depth = self._depth_ms > 0 and now - self._depth_ms <= registered_age
+                fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
+                               and now - self._depth_ms <= registered_age)
                 depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                          if fresh_depth else None)
                 if depth is not None:
