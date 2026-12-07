@@ -4319,6 +4319,31 @@ at the form rather than the schema (`web/js/sidebar.js`):
   this — it is read by a model, not shown in the form.
 
 
+## 直播间弹幕与礼物 (`livechat`)
+
+Sensor card (`type: sensor`, `multiInstance: False`, no `topic_in`) that reads real-time danmaku,
+gifts, superchats and guard events from a live stream room (V1: Bilibili WebSocket protocol with
+built-in WBI signing, `zlib` decompression, and zero-dependency `*_V2` protobuf decoding) and
+exposes them in two ways:
+
+1. **Continuous stream** (`topic_out`): publishes standardized `data/json` events on `/perception/livechat/events`.
+2. **On-demand polling** (`action: "recent"`): returns buffered events (`limit`, `since_seq`, `event_types`, `clear`) plus a per-type `summary` for `agent-core` turns.
+
+### Rooms preset & runtime arguments
+
+Save named rooms in `rooms` (`configSchema`) so `agent-core` can start by name without memorizing numeric IDs:
+
+```yaml
+livechat:
+  rooms:
+    company_bilibili: {platform: bilibili, room_id: "22908869"}
+```
+
+* `{"action": "start", "room": "company_bilibili"}` — resolves the preset name (or auto-selects when `rooms` has a single entry).
+* `{"action": "start", "platform": "bilibili", "room_id": "https://live.bilibili.com/84074", "include_enter": false}` — direct room ID or live URL override.
+* `cookie` (`x-sensitive: true`, `format: "password"`) is optional; without it Bilibili masks some usernames. It is never echoed in `info`, `tools/list`, or MCP logs.
+
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one

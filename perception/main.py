@@ -198,6 +198,15 @@ class PerceptionBundle:
                 log.error("PhanthyMusicPlugin failed to load; continuing without phanthy_music",
                           exc_info=True)
 
+        if plugins_cfg.get("livechat", {}).get("enabled", False):
+            try:
+                from plugins.livechat import LivechatPlugin
+                self._plugins.append(LivechatPlugin(plugins_cfg["livechat"], executor))
+                log.info("LivechatPlugin loaded")
+            except Exception:
+                log.error("LivechatPlugin failed to load; continuing without livechat",
+                          exc_info=True)
+
         if plugins_cfg.get("vop", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["vop"].get("namespace", "").strip()
@@ -574,7 +583,8 @@ def make_handler():
                     # info action is heartbeat probe — log at DEBUG to reduce noise
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
-                  or name == 'audio_mixer' or name.startswith('audio_mixer_'))
+                  or name == 'audio_mixer' or name.startswith('audio_mixer_')
+                  or name == 'livechat' or name.startswith('livechat_'))
                     if not is_info:
                         if music_call:
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")

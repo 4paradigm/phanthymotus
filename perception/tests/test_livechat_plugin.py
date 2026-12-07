@@ -1,0 +1,225 @@
+"""Unit tests for LivechatPlugin: Bilibili binary protocol, sanitization and lifecycle."""
+
+import json
+import struct
+import zlib
+
+import pytest
+
+from plugins.livechat import (
+    CARD,
+    OUTPUT_TOPIC,
+    LivechatPlugin,
+    normalize_options,
+    normalize_room_id,
+    pack_bili_auth,
+    pack_bili_frame,
+    parse_bili_command,
+    parse_cookie_fields,
+    unpack_bili_frames,
+)
+from vision_stubs import _FakeExecutor, _wait_until
+
+
+def test_option_validation_and_cookie_parsing():
+    opts = normalize_options({
+        "cookie": "SESSDATA=secret123; DedeUserID=42; buvid3=ABC-123",
+        "buffer_size": "50",
+    })
+    assert opts["buffer_size"] == 50
+    assert parse_cookie_fields(opts["cookie"]) == (42, "ABC-123")
+
+    assert normalize_room_id("0021452505") == "21452505"
+    assert normalize_room_id("https://live.bilibili.com/22908869?spm=123") == "22908869"
+    assert normalize_room_id("") == ""
+
+    for bad_room in ("abc", "-1", "https://live.bilibili.com/notanumber"):
+        with pytest.raises(ValueError):
+            normalize_room_id(bad_room)
+
+    for bad in ({"buffer_size": 5}, {"buffer_size": 2000}, {"rooms": "bad"}, {"rooms": {"a": {"room_id": "abc"}}}):
+        with pytest.raises(ValueError):
+            normalize_options(bad)
+
+    with_rooms = normalize_options({"rooms": {"company_bilibili": {"platform": "bilibili", "room_id": "https://live.bilibili.com/22908869"}}})
+    assert with_rooms["rooms"]["company_bilibili"] == {"platform": "bilibili", "room_id": "22908869"}
+
+
+def test_bili_binary_pack_and_zlib_unpack():
+    auth = pack_bili_auth(21452505, token="tok_xyz", uid=42, buvid="b3")
+    total_len, header_len, protover, op, _seq = struct.unpack_from(">IHHII", auth, 0)
+    assert total_len == len(auth) and header_len == 16 and protover == 1 and op == 7
+    body = json.loads(auth[16:].decode("utf-8"))
+    assert body["roomid"] == 21452505 and body["key"] == "tok_xyz" and body["buvid"] == "b3"
+
+    # Stacked two JSON commands compressed with zlib (protover=2)
+    msg1 = json.dumps({"cmd": "DANMU_MSG", "info": [[0, 1, 25, 16777215, 1700000000123], "你好", [101, "Alice"]]}).encode("utf-8")
+    msg2 = json.dumps({"cmd": "SEND_GIFT", "data": {"uname": "Bob", "uid": 202, "giftName": "辣条", "num": 3, "coin_type": "silver", "total_coin": 300, "timestamp": 1700000001}}).encode("utf-8")
+    stacked = pack_bili_frame(5, msg1, protover=0) + pack_bili_frame(5, msg2, protover=0)
+    outer = pack_bili_frame(5, zlib.compress(stacked), protover=2)
+
+    frames = unpack_bili_frames(outer)
+    assert len(frames) == 2
+    ev1 = parse_bili_command(json.loads(frames[0][1]), room_id="21452505")
+    ev2 = parse_bili_command(json.loads(frames[1][1]), room_id="21452505")
+    assert ev1["event"] == "danmaku" and ev1["user"] == "Alice" and ev1["text"] == "你好"
+    assert ev2["event"] == "gift" and ev2["user"] == "Bob" and ev2["gift_name"] == "辣条" and ev2["price_rmb"] == 0.0
+
+
+def test_bili_superchat_guard_and_enter_filtering():
+    sc = parse_bili_command({
+        "cmd": "SUPER_CHAT_MESSAGE",
+        "data": {"uid": 9, "user_info": {"uname": "Carol"}, "message": "加油", "price": 30, "ts": 1700000005},
+    }, room_id="100")
+    assert sc["event"] == "superchat" and sc["price_rmb"] == 30.0 and sc["text"] == "加油"
+
+    guard = parse_bili_command({
+        "cmd": "GUARD_BUY",
+        "data": {"uid": 10, "username": "Dave", "gift_name": "舰长", "num": 1, "price": 198000, "start_time": 1700000006},
+    }, room_id="100")
+    assert guard["event"] == "guard" and guard["price_rmb"] == 198.0
+
+    enter_raw = {"cmd": "INTERACT_WORD", "data": {"uid": 11, "uname": "Eve", "msg_type": 1, "timestamp": 1700000007}}
+    assert parse_bili_command(enter_raw, room_id="100", include_enter=False) is None
+    assert parse_bili_command(enter_raw, room_id="100", include_enter=True)["event"] == "enter"
+
+    # SEND_GIFT_V2 protobuf payload (matching live room 84074 wire layout)
+    def _pb_varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            out.append(b | (0x80 if n else 0))
+            if not n:
+                return bytes(out)
+
+    def _pb_bytes(fn: int, data: bytes) -> bytes:
+        return _pb_varint((fn << 3) | 2) + _pb_varint(len(data)) + data
+
+    def _pb_int(fn: int, v: int) -> bytes:
+        return _pb_varint((fn << 3) | 0) + _pb_varint(v)
+
+    detail_pb = (
+        _pb_int(1, 33988)
+        + _pb_bytes(2, "人气票".encode("utf-8"))
+        + _pb_int(3, 1)
+        + _pb_int(7, 100)
+        + _pb_bytes(8, b"gold")
+        + _pb_int(10, 1796621217)
+    )
+    gift_pb = _pb_int(1, 492923174) + _pb_bytes(2, "爱吃麻酱的小崔".encode("utf-8")) + _pb_bytes(10, detail_pb)
+    import base64
+    g2 = parse_bili_command({"cmd": "SEND_GIFT_V2", "data": {"pb": base64.b64encode(gift_pb).decode()}}, room_id="14709735")
+    assert g2["event"] == "gift" and g2["user"] == "爱吃麻酱的小崔"
+    assert g2["gift_name"] == "人气票" and g2["count"] == 1 and g2["price_rmb"] == 0.1
+
+
+def test_cookie_never_leaks_and_mock_lifecycle():
+    executor = _FakeExecutor()
+    plugin = LivechatPlugin({"cookie": "SESSDATA=top_secret_token"}, executor)
+
+    tool = plugin.get_tools()[0]
+    cfg_props = tool["configSchema"]["properties"]
+    assert set(cfg_props.keys()) == {"rooms", "cookie", "buffer_size"}
+    assert cfg_props["cookie"]["x-sensitive"] is True and cfg_props["cookie"]["format"] == "password"
+    assert tool["inputSchema"]["x-action-params"]["start"]["params"] == ["room", "platform", "room_id", "include_enter"]
+
+    info = plugin.dispatch(CARD, {"action": "info"})
+    assert info["state"] == "idle"
+    assert info["config"]["has_cookie"] is True
+    assert "top_secret_token" not in json.dumps(info)
+
+    start_res = plugin.dispatch(CARD, {"action": "start", "platform": "mock"})
+    assert start_res["state"] == "connecting"
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "recent"})["count"] >= 1)
+
+    recent = plugin.dispatch(CARD, {"action": "recent", "limit": 10})
+    assert recent["events"][0]["text"] == "你好机器人"
+    assert recent["summary"]["danmaku"] == 1
+    assert any((getattr(msg, "data", msg)) for node in executor.nodes for pub in node.publishers
+               if pub.topic == OUTPUT_TOPIC for msg in pub.messages)
+
+    # Reject duplicate start while active
+    dup = plugin.dispatch(CARD, {"action": "start", "platform": "mock"})
+    assert "请先 stop" in dup["message"]
+
+    # Runtime config update
+    cfg_res = plugin.dispatch(CARD, {"action": "config", "buffer_size": 25})
+    assert cfg_res["config"]["buffer_size"] == 25
+
+    # Incremental polling by since_seq and clear
+    seq = recent["last_seq"]
+    assert plugin.dispatch(CARD, {"action": "recent", "since_seq": seq})["count"] == 0
+    assert plugin.dispatch(CARD, {"action": "recent", "clear": True})["count"] == 1
+    assert plugin.dispatch(CARD, {"action": "recent"})["count"] == 0
+
+    stop_res = plugin.dispatch(CARD, {"action": "stop"})
+    assert stop_res["state"] == "idle"
+    plugin.shutdown()
+
+
+def test_bilibili_worker_receives_messages_and_popularity():
+    msg1 = json.dumps({"cmd": "DANMU_MSG", "info": [[0, 1, 25, 16777215, 1700000000000], "测试弹幕", [1, "Frank"]]}).encode("utf-8")
+    compressed = pack_bili_frame(5, zlib.compress(pack_bili_frame(5, msg1, protover=0)), protover=2)
+    hb_reply = pack_bili_frame(3, struct.pack(">I", 9876), protover=1)
+
+    class FakeWS:
+        def __init__(self, url, headers):
+            self.url = url
+            self.headers = headers
+            self.sent = []
+            self._queue = [(0x2, hb_reply), (0x2, compressed)]
+            self.closed = False
+
+        def connect(self):
+            pass
+
+        def send_binary(self, payload):
+            self.sent.append(payload)
+
+        def recv(self):
+            if self._queue:
+                return self._queue.pop(0)
+            return None
+
+        def close(self):
+            self.closed = True
+
+    executor = _FakeExecutor()
+    plugin = LivechatPlugin(
+        {},
+        executor,
+        ws_factory=lambda url, headers: FakeWS(url, headers),
+        meta_fetcher=lambda rid, _cookie: {
+            "real_room_id": int(rid),
+            "title": "测试直播间",
+            "uid": 0,
+            "buvid3": "b3",
+            "token": "tk",
+            "ws_urls": ["wss://example.invalid/sub"],
+        },
+    )
+    res = plugin.dispatch(CARD, {"action": "start", "platform": "bilibili", "room_id": "https://live.bilibili.com/123456"})
+    assert res["state"] == "connecting"
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "recent"})["count"] >= 1)
+
+    info = plugin.dispatch(CARD, {"action": "info"})
+    assert info["state"] == "running"
+    assert info["room_title"] == "测试直播间"
+    assert info["popularity"] == 9876
+
+    recent = plugin.dispatch(CARD, {"action": "recent"})
+    assert recent["events"][0]["user"] == "Frank"
+    assert recent["events"][0]["text"] == "测试弹幕"
+
+    plugin.dispatch(CARD, {"action": "stop"})
+    assert plugin.dispatch(CARD, {"action": "info"})["state"] == "idle"
+
+    # Named room resolution (like stream's destinations)
+    plugin.dispatch(CARD, {"action": "config", "rooms": {"company_bilibili": {"platform": "bilibili", "room_id": "22908869"}}})
+    assert plugin.dispatch(CARD, {"action": "info"})["rooms"] == ["company_bilibili"]
+    bad_room = plugin.dispatch(CARD, {"action": "start", "room": "unknown_room"})
+    assert bad_room["state"] == "error" and "company_bilibili" in bad_room["message"]
+    named = plugin.dispatch(CARD, {"action": "start", "room": "company_bilibili"})
+    assert named["state"] == "connecting" and named["room_id"] == "22908869"
+    plugin.dispatch(CARD, {"action": "stop"})
