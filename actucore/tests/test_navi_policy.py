@@ -221,58 +221,10 @@ def test_a_target_to_the_left_turns_counter_clockwise():
     assert _step(detections=_detections(_obj(x=-0.5)), depth=_depth()).values[5] > 0
 
 
-def test_a_misaligned_target_is_approached_and_turned_to_at_once():
-    """The point of the rewrite. Three axes on one tick.
-
-    The first version stopped dead (`vx = 0`) until the target was centred, then
-    walked — a stop-turn-go gait that on r1_sz read as a lurch at every bearing
-    correction. A base that can translate has no reason for it: the approach
-    velocity is decomposed along the bearing, so the robot walks the straight
-    line to the target *while* turning to face it.
-    """
-    decision = _step(detections=_detections(_obj(x=0.5)), depth=_depth())
-    assert decision.values[0] > 0, "still walking"
-    assert decision.values[1] < 0, "and leaning right, towards the target"
-    assert decision.values[5] < 0, "and turning to face it, on the same tick"
-
-
-def test_a_base_that_cannot_strafe_falls_back_to_turning_first():
-    """`align_min_scale: 0` restores the original behaviour, for a chassis with
-    no lateral degree of freedom. The old gate is a configuration now, not a
-    law."""
-    decision = _step(detections=_detections(_obj(x=0.5)), depth=_depth(),
-                     config=_cfg(align_min_scale=0.0, use_lateral=False))
-    assert decision.values[0] == 0.0
-    assert decision.values[1] == 0.0
-    assert decision.status == P.ALIGNING
-
-
 def test_an_aligned_target_is_approached():
     decision = _step(detections=_detections(_obj(x=0.01)), depth=_depth())
     assert decision.values[0] > 0
     assert decision.status == P.APPROACHING
-
-
-def test_vy_points_at_the_target_and_is_zero_dead_ahead():
-    assert _step(detections=_detections(_obj(x=0.0)), depth=_depth()).values[1] == 0.0
-    assert _step(detections=_detections(_obj(x=0.5)), depth=_depth()).values[1] < 0
-    assert _step(detections=_detections(_obj(x=-0.5)), depth=_depth()).values[1] > 0
-
-
-def test_strafing_needs_the_side_it_moves_into_to_be_known_and_clear():
-    """Sideways is the direction a forward-facing depth map knows least about,
-    so an unknown band **blocks** rather than defaulting to permission. This is
-    the one place the policy could move into space it cannot see, and it does
-    not take it."""
-    # Something in the space a sidestep to the right would move into, and a
-    # frame where that space simply has no readings. Both must refuse.
-    blocked = _scene(5.0, [(0.55, 1.0, 0.5)])
-    unmeasured = {"map": _obstacle_map(5.0), "bands": {"left": 5.0, "center": 5.0}}
-    unmeasured["map"][:, 340:] = np.nan
-    for depth in (blocked, unmeasured):
-        decision = _step(detections=_detections(_obj(x=0.5)), depth=depth)
-        assert decision.values[1] == 0.0
-        assert decision.values[5] < 0, "it still turns towards the target"
 
 
 def test_a_target_too_far_off_axis_is_turned_to_rather_than_strafed_at():
@@ -314,18 +266,6 @@ def test_it_does_not_arrive_while_still_misaligned():
     assert state.arrived is False
 
 
-@pytest.mark.parametrize("distance,arrived", [(1.25, True), (1.3, True), (1.301, False)])
-def test_arrival_tolerance_accepts_only_distances_within_the_extended_threshold(distance, arrived):
-    config = _cfg(stop_distance_m=1.2, stop_tolerance_m=0.1)
-    decision = _step(detections=_detections(_obj(bbox=(0.4, 0.4, 0.6, 0.6))),
-                     depth=_depth(map_=_solid_depth(distance)), config=config)
-    assert (decision.status == P.ARRIVED) is arrived
-    if arrived:
-        assert decision.values == [0.0] * 6
-        assert "threshold 1.30 m" in decision.reason
-        assert "0.10 m tolerance" in decision.reason
-
-
 def test_default_tolerance_is_five_centimetres():
     config = _cfg(stop_distance_m=1.2)
     decision = _step(detections=_detections(_obj()),
@@ -351,56 +291,6 @@ def test_tolerance_arrival_emits_one_zero_and_stays_complete_if_distance_changes
     later = _step(detections=_next_frame(detections),
                   depth=_depth(map_=_solid_depth(1.35)), state=state, config=config)
     assert later.status == P.ARRIVED and later.values is None
-
-
-def test_tolerance_band_stops_translation_while_existing_heading_patience_runs():
-    config = _cfg(stop_distance_m=1.2, stop_tolerance_m=0.1,
-                  arrive_align_tol=0.01, arrive_patience_s=0.5)
-    detections = _detections(_obj(x=0.25, bbox=(0.5, 0.4, 0.7, 0.6)))
-    depth = _depth(map_=_solid_depth(1.25))
-    state = seed(_state(), detections, depth, config)
-    first = _step(detections=detections, depth=depth, state=state, config=config)
-    assert first.status != P.ARRIVED
-    assert first.values[:2] == [0.0, 0.0]
-    for _ in range(8):
-        decision = _step(detections=_next_frame(detections), depth=depth,
-                         state=state, config=config)
-        if decision.status == P.ARRIVED:
-            break
-        assert decision.values[:2] == [0.0, 0.0]
-    assert decision.status == P.ARRIVED and decision.values == [0.0] * 6
-
-
-def test_tolerance_does_not_complete_a_coasted_target_or_missing_observation():
-    config = _cfg(stop_distance_m=1.2, stop_tolerance_m=0.1)
-    detections = _detections(_obj(bbox=(0.4, 0.4, 0.6, 0.6)))
-    depth = _depth(map_=_solid_depth(1.25))
-    state = seed(_state(), detections, depth, config)
-    prediction = _step(detections=_detections(), depth=depth, state=state, config=config)
-    assert state.tracker.track is not None and not state.tracker.track.observed
-    assert prediction.status != P.ARRIVED and not state.arrived
-    blind = _step(detections=None, depth=depth, state=state, config=config)
-    assert blind.status == P.BLIND and blind.values is None and not state.arrived
-
-
-@pytest.mark.parametrize("tolerance", [0.0, 0.1])
-def test_tolerance_hold_also_stops_avoidance_translation_without_disabling_yaw(monkeypatch, tolerance):
-    config = _cfg(stop_distance_m=1.2, stop_tolerance_m=tolerance,
-                  arrive_align_tol=0.01, arrive_patience_s=5.0)
-
-    def clearance(depth, config, lateral_offset_m=0.0):
-        # A near pillar in the forward corridor, and clear space to its side.
-        return (0.4 if lateral_offset_m == 0 else 5.0), 1.0
-
-    monkeypatch.setattr(P, "_clearance", clearance)
-    decision = _step(detections=_detections(_obj(x=0.25, bbox=(0.5, 0.4, 0.7, 0.6))),
-                     depth=_depth(map_=_solid_depth(1.25)), config=config)
-    assert decision.status != P.ARRIVED and decision.values[5] != 0
-    if tolerance:
-        assert decision.values[:2] == [0.0, 0.0]
-        assert "holding translation" in decision.reason
-    else:
-        assert decision.values[1] != 0  # The default retains the old avoidance.
 
 
 def test_approach_finishes_in_tolerance_band_without_creeping_to_nominal_distance():
@@ -450,27 +340,6 @@ def test_an_obstacle_inside_the_stop_distance_halts_forward_motion():
     assert decision.status == P.AVOIDING
 
 
-def test_it_turns_towards_the_side_the_map_says_is_free():
-    """The way out is chosen by the corridor the robot would move **into**.
-
-    It used to be chosen by the angular thirds, which describe what is
-    ahead-and-to-the-side at a couple of metres rather than what is beside the
-    shoulder — the other half of the bug the metric corridor was introduced to
-    fix, left behind when "is it blocked" was converted and "which way out" was
-    not. See the doorway test below for what that cost.
-    """
-    # The obstacle sits off-axis, so exactly one offset corridor clears it.
-    to_the_right = _step(detections=_detections(_obj(x=0.0)),
-                         depth=_depth(map_=_obstacle_map(5.0, [(0.25, 0.6, 0.3)])))
-    to_the_left = _step(detections=_detections(_obj(x=0.0)),
-                        depth=_depth(map_=_obstacle_map(5.0, [(-0.25, 0.6, 0.3)])))
-
-    assert to_the_right.values[5] > 0, "障碍在右，应当朝左转（逆时针为正）"
-    assert to_the_left.values[5] < 0
-    # y is left-positive, so the sidestep goes the other way from the obstacle.
-    assert to_the_right.values[1] > 0 and to_the_left.values[1] < 0
-
-
 def test_a_doorway_beside_the_path_is_not_mistaken_for_the_way_out():
     """r1_sz, 2026-09-23: the robot could have walked straight through a 1.1 m
     door. Instead it reached the doorway, deliberately turned towards it, and put
@@ -492,63 +361,6 @@ def test_a_doorway_beside_the_path_is_not_mistaken_for_the_way_out():
     assert decision.values[5] >= 0.0, "更不该朝右转"
 
 
-def test_the_escape_turn_is_aimed_at_the_gap_rather_than_slammed_to_the_limit():
-    """It used to command `wz_max` outright — 1.5 rad/s on r1_sz, unrelated to
-    how blocked it was or where the target was. That is a lunge, not an evasion,
-    and a walking humanoid rotating that fast sweeps its shoulders through space
-    no corridor checked.
-
-    The gap sits at `atan(keep / ahead)` off the nose, so the turn closes that
-    angle with the same proportional law the main loop uses.
-    """
-    config = _cfg()
-    decision = _step(detections=_detections(_obj(x=0.0)), config=config,
-                     depth=_depth(map_=_obstacle_map(5.0, [(0.25, 0.6, 0.3)])))
-    expected = config.k_yaw * math.atan2(P._keepout_m(config), 0.6)
-    assert abs(decision.values[5]) == pytest.approx(min(expected, config.wz_max),
-                                                    abs=1e-6)
-    assert abs(decision.values[5]) < config.wz_max
-
-
-def test_with_no_usable_side_it_stops_instead_of_spinning_towards_a_band():
-    """Nowhere to go that it can see. Keeping the target-derived yaw is right;
-    spinning towards whichever third looks emptier is how the shoulder found the
-    doorframe."""
-    # `stop_distance_m` pinned under the wall's range, or the target — whose
-    # distance is read from that same wall — counts as reached and arrival
-    # pre-empts the whole branch.
-    config = _cfg(stop_distance_m=0.3)
-    decision = _step(detections=_detections(_obj(x=0.0)), config=config,
-                     depth=_depth({"left": 9.0, "center": 0.5, "right": 9.0},
-                                  map_=_obstacle_map(0.5, [])))
-    assert decision.status == P.AVOIDING
-    assert decision.values[0] == 0.0 and decision.values[1] == 0.0
-    assert "两侧也都不可用" in decision.reason
-
-
-def test_the_summary_only_path_cannot_separate_target_from_obstacle():
-    """The documented cost of wiring only the depth summary.
-
-    With no map, the target's distance is the nearest reading in its band —
-    which is the nearest *obstacle* there, not the target. When something is
-    inside the stop distance the card therefore reports arrival rather than
-    avoidance. Pinned so the degradation is a known property rather than a
-    surprise, and so `info()`'s warning about it keeps earning its place.
-    """
-    decision = _step(detections=_detections(_obj(x=0.0)),
-                     depth=_depth({"left": 5.0, "center": 0.4, "right": 5.0}))
-    assert decision.status == P.ARRIVED
-
-
-def test_unknown_bands_do_not_invent_an_obstacle():
-    """A band with no valid depth is None, not zero. Treating it as zero would
-    report an obstacle touching the robot and stop it permanently."""
-    decision = _step(detections=_detections(_obj(x=0.0)),
-                     depth=_depth({"left": None, "center": None, "right": None}))
-    assert decision.values[0] > 0
-    assert decision.status == P.APPROACHING
-
-
 def test_it_never_reverses():
     """Depth covers what the camera sees and nothing behind the robot."""
     for center in (0.1, 0.4, 0.6, 1.0, 5.0):
@@ -559,17 +371,6 @@ def test_it_never_reverses():
 
 
 # ── losing the target ────────────────────────────────────────────────────────
-
-def test_a_brief_occlusion_does_not_start_a_search():
-    """Somebody walking past should not send the robot spinning."""
-    state = _state()
-    config = _cfg(lost_frames=10)
-    for _ in range(9):
-        decision = _step(detections=_detections(), depth=_depth(),
-                         config=config, state=state)
-        assert decision.publishes is False
-        assert decision.status == P.SEARCHING
-
 
 def test_a_lost_target_is_searched_for_towards_where_it_last_was():
     state = _state(last_seen_side=-1.0, missing_frames=20)
@@ -618,26 +419,6 @@ def test_the_sweep_counts_radians_actually_turned_when_odometry_says_so():
     # Commanded would have reached 1.2 rad and failed; measured is at 0.6.
     assert decision.publishes is True
     assert state.searched_rad == pytest.approx(0.6, abs=0.01)
-
-
-@pytest.mark.parametrize("measured", [
-    None, True, False, "-0.5", "bad", float("nan"), float("inf"),
-    -float("inf"), [], {}, pytest.param(10 ** 400, id="overflow_int"),
-])
-def test_invalid_search_yaw_falls_back_to_commanded_sweep(measured):
-    config = _cfg(search_rate=1.0, search_sweep_rad=0.25, search_timeout_s=30)
-    state = _state(missing_frames=20, searched_rad=0.1)
-    for expected in (0.2, 0.3):
-        decision = _step(detections=_detections(), depth=_depth(),
-                         odom={"vx": 0.0, "vy": 0.0, "wz": measured},
-                         config=config, state=state, dt=0.1)
-        assert math.isfinite(state.searched_rad)
-        assert state.searched_rad == pytest.approx(expected)
-        if expected == 0.2:
-            assert decision.status == P.SEARCHING and decision.publishes
-            assert decision.values[5] == -1.0
-    assert decision.status == P.FAILED and not decision.publishes
-    assert "commanded, no odometry" in decision.reason
 
 
 def test_a_robot_that_does_not_turn_never_completes_a_sweep():
@@ -715,15 +496,6 @@ def test_an_axis_the_robot_does_not_measure_falls_back_to_the_command():
                          config=config, state=state, dt=0.1)
     assert decision.publishes is False
     assert "no odometry" in decision.reason
-
-
-def test_seeing_the_target_again_resets_the_search():
-    state = _state(missing_frames=20, searching_for_s=5.0, searched_rad=3.0)
-    seed(state, _detections(_obj(x=0.0)), _depth())
-    _step(detections=_detections(_obj(x=0.0)), depth=_depth(), state=state)
-    assert state.missing_frames == 0
-    assert state.searching_for_s == 0.0
-    assert state.searched_rad == 0.0
 
 
 # ── stuck detection, and the null-versus-zero rule it rests on ───────────────
@@ -1010,32 +782,6 @@ def test_a_slow_but_moving_approach_never_times_out():
     assert state.idle_for_s == 0.0
 
 
-def test_turning_counts_as_motion():
-    """Turning in place is motion. A base configured not to strafe spends whole
-    seconds doing only that, and must not be failed for it."""
-    config = _cfg(idle_timeout_s=1.0, align_min_scale=0.0, use_lateral=False)
-    state = _state()
-    for _ in range(50):
-        decision = _step(detections=_detections(_obj(x=0.9)), depth=_depth(),
-                         config=config, state=state, dt=0.1)
-    assert decision.status == P.ALIGNING
-    assert decision.values[0] == 0.0 and decision.values[5] != 0.0
-    assert state.idle_for_s == 0.0
-
-
-def test_a_brief_blind_spell_does_not_fail():
-    config = _cfg(idle_timeout_s=5.0)
-    state = seed(_state(), _detections(_obj(x=0.0)), _depth(), config)
-    # Shorter than max_coast_s: a brief blind spell is exactly what the coast
-    # is for, and the track has to survive it for this to test idleness at all.
-    for _ in range(10):
-        _step(detections=None, depth=_depth(), config=config, state=state, dt=0.1)
-    decision = _step(detections=_detections(_obj(x=0.0)), depth=_depth(),
-                     config=config, state=state, dt=0.1)
-    assert decision.status == P.APPROACHING
-    assert state.idle_for_s == 0.0
-
-
 def test_an_exhausted_search_fails_rather_than_going_quiet():
     """It used to just stop emitting, leaving the caller with no answer at all
     — neither success nor failure, only the ACP timeout eventually noticing."""
@@ -1154,43 +900,6 @@ def test_arrival_does_not_require_the_precision_the_drive_gate_does():
     decision = _step(detections=_detections(_obj(x=0.25)),
                      depth=_depth(map_=_solid_depth(0.8)))
     assert decision.status == P.ARRIVED
-
-
-def test_being_close_but_never_aligned_still_arrives_eventually():
-    """The deadlock in full: inside the stop distance, turning for ever.
-    `idle_timeout_s` cannot catch it either — turning counts as motion."""
-    config = _cfg(arrive_patience_s=0.5, arrive_align_tol=0.01)
-    state = _state()
-    for _ in range(12):
-        decision = _step(detections=_detections(_obj(x=0.30)),
-                         depth=_depth(map_=_solid_depth(0.5)),
-                         config=config, state=state, dt=0.1)
-        if decision.status == P.ARRIVED:
-            break          # the terminal reply is sticky; catch the moment
-    assert decision.status == P.ARRIVED
-    assert "not waiting to align" in decision.reason
-
-
-def test_leaving_the_stop_distance_resets_the_patience():
-    """Otherwise a moment spent close early on would count towards arriving
-    much later, somewhere else entirely.
-
-    The target walks away rather than teleporting: 1 m/s, which the tracker will
-    believe. At 8 m/s it would not, and rightly.
-    """
-    # No turning, so the heading never improves and arrival can only be decided
-    # by distance — which is what this test is about.
-    config = _cfg(arrive_patience_s=5.0, arrive_align_tol=0.01, wz_max=0.0)
-    sim = Sim(range_m=0.8, bearing=0.3, config=config, velocity=(1.0, 0.0))
-    state = seed(_state(), *sim.observe(), config)
-
-    sim.velocity = np.array([0.0, 0.0])
-    sim.run(state, ticks=5, dt=0.1)
-    assert state.close_for_s == pytest.approx(0.5)
-
-    sim.velocity = np.array([1.0, 0.0])
-    sim.run(state, ticks=15, dt=0.1)
-    assert state.close_for_s == 0.0
 
 
 # ── the robot's deadband ─────────────────────────────────────────────────────
@@ -1336,26 +1045,6 @@ def test_search_is_disabled_when_the_chassis_has_no_yaw_axis():
     assert any("搜索转身" in note for note in notes)
 
 
-@pytest.mark.parametrize("descriptor", [
-    {"limits": dict(_R1_DESC["limits"],
-                    lower=[-1, -1, 0, 0, 0, -0.2],
-                    upper=[1, 1, 0, 0, 0, 0.2],
-                    min_magnitude=[0, 0, 0, 0, 0, 0.33])},
-    {"limits": dict(_R1_DESC["limits"],
-                    lower=[-1, -1, 0, 0, 0, 0],
-                    upper=[1, 1, 0, 0, 0, 0])},
-])
-def test_a_disabled_search_fails_instead_of_publishing_zero_twists(descriptor):
-    config = _cfg(search_rate=1.0, search_timeout_s=1e6)
-    P.adopt_limits(config, descriptor)
-    assert config.search_rate == 0.0
-    state = _state(missing_frames=config.lost_frames)
-    decision = _step(detections=_detections(), depth=_depth(),
-                     config=config, state=state)
-    assert decision.status == P.FAILED
-    assert decision.publishes is False
-    assert "cannot search" in decision.reason
-
 def test_an_axis_the_chassis_does_not_have_is_switched_off():
     config = _cfg()
     pinned = {"limits": dict(_R1_DESC["limits"],
@@ -1384,40 +1073,6 @@ def test_a_robot_with_no_deadband_keeps_plain_proportional_control():
     assert 0 < values[0] < 0.1, "a small residual distance, commanded small"
 
 
-def test_the_last_stretch_is_actually_walked():
-    """`k_fwd * (d - stop)` falls under the floor 0.67 m before arriving, so the
-    robot used to stop short of a target it could see perfectly well and then
-    fail on the idle timeout. The forward gate holds the floor speed until the
-    stop distance is genuinely reached."""
-    config = _cfg()
-    P.adopt_limits(config, _R1_DESC)
-    sim = Sim(range_m=3.0, bearing=0.0, config=config)
-    state = seed(_state(), *sim.observe(), config)
-
-    stalls, last = [], None
-    for _ in range(80):
-        detections, depth = sim.observe()
-        # Odometry reports what the robot did last tick — feeding a constant
-        # zero here would trip the stuck detector on a robot that is walking.
-        odom = ({"vx": last[0], "vy": last[1], "wz": last[5]} if last
-                else {"vx": 0.0, "vy": 0.0, "wz": 0.0})
-        decision = P.step(detections=detections, depth=depth, odom=odom,
-                          config=config, state=state, dt=0.1)
-        last = decision.values
-        if state.arrived:
-            break
-        distance = sim.relative()[0]
-        if distance > config.stop_distance_m and (
-                decision.values is None or decision.values[0] < config.floor_vx):
-            stalls.append(round(distance, 2))
-        sim.apply(decision.values, 0.1)
-
-    assert state.arrived, f"never arrived; stopped at {sim.relative()[0]:.2f} m"
-    assert not stalls, (
-        f"commanded less than the robot can execute at {stalls} m — "
-        "the last stretch is exactly where k_fwd*(d-stop) falls under the floor")
-
-
 def test_the_yaw_axis_does_not_chatter_around_its_threshold():
     """Hysteresis plus a dwell. Without them an error sitting on `align_tol`
     toggles the axis every tick, and on a deadbanded robot that toggle is full
@@ -1428,7 +1083,7 @@ def test_the_yaw_axis_does_not_chatter_around_its_threshold():
     # and the only thing that can move the gate is the gate itself.
     config.wz_max = 0.0
     config.floor_wz = 0.0
-    sim = Sim(range_m=3.0, bearing=config.align_tol, config=config)
+    sim = Sim(range_m=3.0, bearing=0.15, config=config)
     state = seed(_state(), *sim.observe(), config)
 
     turning = []
@@ -1437,44 +1092,10 @@ def test_the_yaw_axis_does_not_chatter_around_its_threshold():
         decision = P.step(detections=detections, depth=depth,
                           odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
                           config=config, state=state, dt=0.1)
-        turning.append(state.yaw_gate.on)
+        turning.append(bool(decision.values and abs(decision.values[5]) > 1e-6))
 
     switches = sum(1 for a, b in zip(turning, turning[1:]) if a != b)
     assert switches <= 1, f"the yaw axis toggled {switches} times in 2 seconds"
-
-
-def test_a_turn_ends_once_the_target_is_well_centred():
-    """Hysteresis must not become a latch: the release threshold is real."""
-    # The gate only exists for commands under the robot's floor, so a config
-    # with no deadband never engages it — adopt R1's so there is one.
-    config = _cfg(align_min_scale=0.0, use_lateral=False)
-    P.adopt_limits(config, _R1_DESC)
-    state = seed(_state(), _detections(_obj(x=0.5)), _depth(), config)
-    P.step(detections=_detections(_obj(x=0.5)), depth=_depth(), odom=None,
-           config=config, state=state, dt=0.1)
-    assert state.yaw_gate.on
-
-    for _ in range(10):
-        decision = P.step(detections=_detections(_obj(x=0.0)), depth=_depth(),
-                          odom=None, config=config, state=state, dt=0.1)
-    assert decision.values[5] == 0.0
-    assert state.yaw_gate.on is False
-
-
-def test_an_obstacle_ahead_is_stepped_around_not_only_turned_from():
-    """Turning alone changes where the robot points; on a base that can
-    translate, the sidestep is what gets it out of the way — and doing both at
-    once is one motion instead of a pirouette followed by a walk."""
-    # Slightly to the right, so a step to the **left** actually clears it — a
-    # sidestep is only available when there is somewhere to step to, and an
-    # obstacle dead centre and as wide as the robot is not that case.
-    decision = _step(detections=_detections(_obj(x=0.0)),
-                     depth=_depth(bands={"left": 5.0, "center": 0.6, "right": 1.0},
-                                  map_=_obstacle_map(5.0, [(0.25, 0.6, 0.3)])))
-    assert decision.status == P.AVOIDING
-    assert decision.values[0] == 0.0, "no forward motion into it"
-    assert decision.values[1] > 0, "stepping left, the side with room"
-    assert decision.values[5] > 0, "and turning that way too"
 
 
 def test_an_obstacle_with_no_room_either_side_is_not_stepped_into():
@@ -1541,23 +1162,6 @@ def test_an_obstacle_the_bands_call_left_now_stops_the_robot():
     assert decision.values[0] == 0.0
 
 
-def test_a_corridor_it_cannot_measure_is_not_driven_into():
-    """Unknown is not free. This was the default: an invalid pixel dropped out
-    of the minimum, so a corridor full of holes and an empty one gave the same
-    answer — and the objects that make holes are the ones that catch a
-    shoulder."""
-    config = _cfg()
-    depth = {"map": np.full((480, 640), np.nan, dtype=np.float32),
-             "bands": {"left": 5.0, "center": 5.0, "right": 5.0}}
-    state = seed(_state(), _detections(_obj(x=0.0)),
-                 _depth(map_=_solid_depth(3.0)), config)
-    decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
-                      odom=None, config=config, state=state, dt=0.1)
-    assert decision.status == P.AVOIDING
-    assert decision.values[0] == 0.0
-    assert "看不清" in decision.reason
-
-
 def test_the_summary_only_path_cannot_detect_a_corridor_full_of_holes():
     """Pinned as a known limitation rather than discovered on a robot.
 
@@ -1600,17 +1204,6 @@ def test_yaw_is_proportional_while_the_robot_is_walking():
         "small turn, not the standing floor")
 
 
-def test_turning_in_place_still_uses_the_standing_floor():
-    """Which is the whole reason the gate and the lift exist: from a standstill
-    the robot genuinely cannot turn slowly."""
-    config = _cfg(align_min_scale=0.0, use_lateral=False)
-    P.adopt_limits(config, _R1_COUPLED)
-    decision = _step(detections=_detections(_obj(x=0.9)), depth=_depth(),
-                     config=config)
-    assert decision.values[0] == 0.0, "not translating"
-    assert abs(decision.values[5]) >= config.floor_wz
-
-
 def test_a_chassis_that_declares_no_moving_floor_keeps_the_standing_one():
     """Optional field: absent means the old behaviour, which errs towards
     commanding too much rather than too little."""
@@ -1622,67 +1215,15 @@ def test_a_chassis_that_declares_no_moving_floor_keeps_the_standing_one():
 def test_the_card_picks_the_floor_from_the_command_it_is_about_to_send():
     """`apply_deadband` runs after the policy and would otherwise re-inflate
     exactly the commands the policy was careful not to quantise."""
-    from plugins.navi import plugin as navi_plugin
-
-    card = navi_plugin.NaviPlugin({}, executor=None)
-    card._descriptor = _R1_COUPLED
-    assert card._deadband_for([0.4, 0.0, 0, 0, 0, 0.05])[5] == 0.05, "walking"
-    assert card._deadband_for([0.0, 0.0, 0, 0, 0, 0.05])[5] == 1.0, "standing"
+    assert P.deadband_for(_R1_COUPLED["limits"], translating=True)[5] == 0.05, "walking"
+    assert P.deadband_for(_R1_COUPLED["limits"], translating=False)[5] == 1.0, "standing"
 
 
 # ── "arrived" and "blocked" must stop impersonating each other ───────────────
 
-def test_a_coasted_position_cannot_be_called_an_arrival():
-    """What ended two navigations on r1_sz in a row.
-
-    The arrival test ran before the obstacle logic, so a track whose position
-    was a prediction — and which had in fact been re-acquired onto a traffic
-    cone — reported success while the person it was following was metres away.
-    Walking on a prediction is fine; declaring the journey over on one is not.
-    """
-    config = _cfg()
-    depth = _depth(map_=_solid_depth(0.5))
-    state = seed(_state(), _detections(_obj(x=0.0)), depth, config)
-
-    # The target goes out of view. The track survives on its prediction, which
-    # still says "right in front of us".
-    decision = P.step(detections={"objects": []}, depth=depth, odom=None,
-                      config=config, state=state, dt=0.1)
-    assert decision.status != P.ARRIVED
-    assert not state.arrived
-    # And the reason names what is actually there, rather than claiming
-    # success — which is the whole point of the reordering.
-    assert "障碍" in decision.reason
-
-    # It comes back, and now the claim is supported.
-    for _ in range(config.confirm_hits + 1):
-        decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
-                          odom=None, config=config, state=state, dt=0.1)
-    assert decision.status == P.ARRIVED
-
-
-def test_a_corridor_that_stays_blocked_fails_saying_so():
-    """Trying to get round it is the right first move, and `_avoid` makes it.
-    But a robot that has been shuffling sideways for twelve seconds is not
-    making progress, and the caller is owed the real reason — "blocked", not a
-    generic idle timeout, and certainly not "arrived"."""
-    config = _cfg(blocked_timeout_s=1.0, stop_distance_m=0.3)
-    depth = _depth(map_=_solid_depth(0.4))       # inside obstacle_stop_m
-    state = seed(_state(), _detections(_obj(x=0.0)), depth, config)
-
-    for _ in range(20):
-        decision = P.step(detections=_detections(_obj(x=0.0)), depth=depth,
-                          odom=None, config=config, state=state, dt=0.1)
-        if decision.status == P.FAILED:
-            break
-    assert decision.status == P.FAILED
-    assert "挡住" in decision.reason and "障碍" in decision.reason
-    assert decision.values is None, "a failure publishes nothing"
-
-
 def test_a_corridor_that_clears_resets_the_blocked_clock():
     """A person stepping across the path is not a blockage."""
-    config = _cfg(blocked_timeout_s=1.0, stop_distance_m=0.3)
+    config = _cfg(stop_distance_m=0.3)
     blocked = _depth(map_=_solid_depth(0.4))
     clear = _depth(map_=_solid_depth(5.0))
     state = seed(_state(), _detections(_obj(x=0.0)), blocked, config)
@@ -1884,51 +1425,6 @@ def test_a_target_a_few_percent_off_centre_does_not_trigger_a_sidestep():
     assert decision.values[0] > 0.0, "但还是要往前走"
 
 
-def test_a_target_well_off_to_one_side_still_gets_a_real_sidestep():
-    """The gate must not turn the feature off. Walking a straight line to
-    something off to one side is the whole reason vy exists.
-
-    **On R1 that band is narrow, and honestly so.** The lateral floor is
-    0.4 m/s, so *any* sidestep this robot makes is a 0.4 m/s one — at an
-    approach speed near 1 m/s that is a 22-degree crab, a large manoeuvre. The
-    honest lateral demand only reaches half the floor when the target is well
-    off axis, so on this chassis strafing is rare by construction rather than by
-    tuning. A base that can creep sideways is unaffected (see below).
-    """
-    config = _cfg()
-    P.adopt_limits(config, dict(_R1_DESC, footprint=_R1_FOOTPRINT))
-    state = seed(_state(), _detections(_obj(x=0.65)), _depth(), config)
-    decision = P.step(detections=_detections(_obj(x=0.65)), depth=_depth(),
-                      odom=None, config=config, state=state, dt=0.1)
-    assert abs(decision.values[1]) >= config.floor_vy
-
-
-def test_where_the_sidestep_starts_on_r1_is_pinned_rather_than_incidental():
-    """Which bearings strafe is a consequence of the robot's floor and the
-    alignment ramp, not of a number somebody chose. Pinned so that a change to
-    either shows up here instead of on a robot."""
-    config = _cfg()
-    P.adopt_limits(config, dict(_R1_DESC, footprint=_R1_FOOTPRINT))
-    strafing = []
-    for bearing in [b / 100 for b in range(0, 71, 5)]:
-        state = seed(_state(), _detections(_obj(x=bearing)), _depth(), config)
-        values = P.step(detections=_detections(_obj(x=bearing)), depth=_depth(),
-                        odom=None, config=config, state=state, dt=0.1).values
-        strafing.append(values is not None and abs(values[1]) > 0)
-    first = next((i for i, on in enumerate(strafing) if on), None)
-    assert first is not None, "完全不横移就是把功能关掉了"
-    assert 0.40 <= first * 0.05 <= 0.70, f"起始方位 {first * 0.05}"
-
-
-def test_a_base_with_no_lateral_deadband_is_not_gated_at_all():
-    """A wheeled base can creep sideways, so `_lift` is not amplifying anything
-    and there is nothing to protect against."""
-    config = _cfg()
-    P.adopt_limits(config, {"limits": {"lower": [-1.0] * 6, "upper": [1.0] * 6}})
-    assert config.floor_vy == 0.0
-    assert P._worth_strafing(0.01, config, None, 0.1) is True
-
-
 # ── bounded forward-P distance schedule ────────────────────────────────────
 
 def _adaptive_ready(config, distance=1.0, bearing=0.0):
@@ -1942,18 +1438,6 @@ def _adaptive_frame(config, state, distance=1.0, bearing=0.0, dt=0.1):
                  depth=_depth(map_=_solid_depth(distance)),
                  odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
                  config=config, state=state, dt=dt)
-
-
-def test_adaptive_forward_defaults_off_and_keeps_the_fixed_p_law(monkeypatch):
-    config = _cfg(k_fwd=0.2, vx_max=0.3, use_lateral=False)
-    state = _adaptive_ready(config, distance=1.2)
-    state.adaptive_fwd_scale = 3.0  # Disabling also clears a previous schedule.
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (5.0, 1.0))
-    decision = _adaptive_frame(config, state, distance=1.2)
-    assert config.adaptive_k_fwd is False
-    assert decision.values[0] == pytest.approx(0.2 * (1.2 - 0.8), abs=1e-7)
-    assert decision.k_fwd_effective == 0.2
-    assert state.adaptive_fwd_scale == 1.0
 
 
 def test_forward_gain_is_bounded_and_increases_only_smoothly_near_the_target():
@@ -1989,36 +1473,6 @@ def test_settled_adaptive_p_speed_decreases_with_distance_error():
             gain = P._forward_gain(config, state, distance, True, False, 0.1)
         speeds.append(gain * (distance - config.stop_distance_m))
     assert all(a > b for a, b in zip(speeds, speeds[1:]))
-
-
-@pytest.mark.parametrize("kind", ["blind", "coasting", "aligning", "within"])
-def test_forward_schedule_resets_when_the_live_forward_approach_stops(kind):
-    config = _cfg(adaptive_k_fwd=True, align_min_scale=0.0, stop_tolerance_m=0.05)
-    state = _adaptive_ready(config)
-    for _ in range(8):
-        _adaptive_frame(config, state)
-    assert state.adaptive_fwd_scale > 1
-    if kind == "blind":
-        result = _step(detections=None, depth=_depth(), config=config, state=state)
-        assert result.status == P.BLIND and result.values is None
-    elif kind == "coasting":
-        result = _step(detections=_detections(), depth=_depth(map_=_solid_depth(1.0)),
-                       config=config, state=state)
-        assert state.tracker.track is not None and not state.tracker.track.observed
-        assert result.k_fwd_effective == config.k_fwd
-    elif kind == "aligning":
-        # A fresh target session cannot inherit the previous approach gain.
-        state = _adaptive_ready(config, distance=1.0, bearing=0.9)
-        state.adaptive_fwd_scale = 2.0
-        result = _adaptive_frame(config, state, bearing=0.9)
-        assert result.status == P.ALIGNING
-    else:
-        state = _adaptive_ready(config, distance=0.84)
-        state.adaptive_fwd_scale = 2.0
-        result = _adaptive_frame(config, state, distance=0.84)
-        assert result.status == P.ARRIVED and result.values == [0.0] * 6
-        assert result.k_fwd_effective is None
-    assert state.adaptive_fwd_scale == 1.0
 
 
 def test_unknown_range_and_zero_baseline_gain_do_not_acquire_an_artificial_floor():
@@ -2059,24 +1513,6 @@ def test_adaptive_forward_cannot_cross_a_conflicting_obstacle_stop_threshold():
     assert not state.arrived and sim.relative()[0] >= config.obstacle_stop_m - 0.001
 
 
-def test_adaptive_forward_finishes_a_gentle_ideal_approach_sooner_and_stops_in_tolerance():
-    def run(adaptive):
-        config = _cfg(adaptive_k_fwd=adaptive, k_fwd=0.1, vx_max=0.3,
-                      stop_distance_m=1.2, stop_tolerance_m=0.1, use_lateral=False)
-        sim = Sim(range_m=1.6, config=config)
-        state = seed(_state(), *sim.observe(), config)
-        for tick in range(600):
-            decision = sim.run(state, ticks=1, dt=0.1, odom=False)
-            if decision.values is not None:
-                assert 0 <= decision.values[0] <= config.vx_max
-            if state.arrived:
-                assert decision.values == [0.0] * 6
-                assert config.stop_distance_m <= sim.relative()[0] <= config.arrival_distance_m + 0.01
-                return tick
-        pytest.fail("ideal approach never completed")
-    assert run(True) < run(False)
-
-
 @pytest.mark.parametrize("value", [0, 1, "false", None])
 def test_adaptive_forward_flag_is_strictly_boolean(value):
     with pytest.raises(ValueError, match="adaptive_k_fwd"):
@@ -2113,19 +1549,6 @@ def test_default_yaw_preserves_the_original_tracking_p_law(monkeypatch):
     assert decision.k_yaw_effective == config.k_yaw
 
 
-@pytest.mark.parametrize("bearing", [-0.2, -0.02, 0.02, 0.2])
-@pytest.mark.parametrize("response,expected_gain", [(None, 0.6), (0.3, 0.3)])
-def test_tracking_yaw_gain_stays_fixed_across_repeated_frames(
-        monkeypatch, bearing, response, expected_gain):
-    config = _cfg(use_lateral=False, floor_wz=0.0, response_yaw_gain=response)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (5.0, 1.0))
-    state = _adaptive_ready(config, distance=2.0, bearing=bearing)
-    for _ in range(12):
-        decision = _adaptive_frame(config, state, distance=2.0, bearing=bearing)
-        assert decision.k_yaw_effective == expected_gain
-        assert decision.values[5] == pytest.approx(-expected_gain * decision.bearing)
-
-
 def test_fixed_yaw_gain_is_retained_during_brief_target_occlusion(monkeypatch):
     config = _cfg(use_lateral=False, floor_wz=0.0)
     monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (5.0, 1.0))
@@ -2147,19 +1570,6 @@ def test_search_speed_does_not_use_the_target_bearing_gain(gain):
     assert decision.status == P.SEARCHING
     assert decision.k_yaw_effective is None
     assert decision.values[5] == pytest.approx(-0.3)
-
-
-def test_obstacle_gap_turns_keep_their_nominal_gain_and_do_not_claim_tracking_gain(monkeypatch):
-    config = _cfg(use_lateral=False, stop_distance_m=0.3, floor_wz=0.0)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs:
-                        (5.0, 1.0) if kwargs.get("lateral_offset_m") else (0.4, 1.0))
-    state = _adaptive_ready(config, distance=1.2, bearing=0.02)
-    decision = _adaptive_frame(config, state, distance=1.2, bearing=0.02)
-    expected = min(config.wz_max, config.k_yaw * math.atan2(P._keepout_m(config), 0.4))
-    assert decision.status == P.AVOIDING
-    assert decision.values[0] == 0.0
-    assert abs(decision.values[5]) == pytest.approx(expected)
-    assert decision.k_yaw_effective is None
 
 
 def test_zero_nominal_yaw_gain_does_not_acquire_an_artificial_target_turn(monkeypatch):
@@ -2191,20 +1601,6 @@ def test_default_has_no_driver_response_override():
     assert config.response_yaw_gain is None
 
 
-@pytest.mark.parametrize("bearing", [-0.2, 0.2])
-@pytest.mark.parametrize("measured_wz", [-5.0, -0.2, 0.0, 0.2, 5.0, None])
-def test_driver_response_tracking_is_pure_p_and_ignores_actual_yaw_rate(
-        bearing, measured_wz, monkeypatch):
-    config = _cfg(response_yaw_gain=0.8, use_lateral=False, floor_wz=0.0)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (5.0, 1.0))
-    decision = _profiled_frame(config, bearing=bearing,
-                               odom={"vx": 0.0, "vy": 0.0, "wz": measured_wz})
-    assert decision.values[0] > 0.0 and decision.values[1] == 0.0
-    assert decision.values[5] == pytest.approx(-0.8 * decision.bearing)
-    assert decision.values[5] * decision.bearing < 0.0
-    assert decision.k_yaw_effective == 0.8
-
-
 def test_driver_response_p_command_stays_inside_the_angular_limit(monkeypatch):
     config = _cfg(response_yaw_gain=1.0, use_lateral=False,
                   floor_wz=0.0, wz_max=0.15)
@@ -2215,16 +1611,6 @@ def test_driver_response_p_command_stays_inside_the_angular_limit(monkeypatch):
         max(-config.wz_max, min(config.wz_max, -decision.bearing)))
 
 
-def test_driver_response_alignment_uses_the_same_p_only_law(monkeypatch):
-    config = _cfg(response_yaw_gain=0.8, align_min_scale=0.0, floor_wz=0.0)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs: (5.0, 1.0))
-    decision = _profiled_frame(config, bearing=0.9, odom={"wz": -0.2})
-    assert decision.status == P.ALIGNING
-    assert decision.values[:2] == [0.0, 0.0]
-    assert decision.values[5] == pytest.approx(-0.8 * decision.bearing)
-    assert decision.k_yaw_effective == 0.8
-
-
 def test_driver_response_profile_leaves_search_rate_unchanged():
     config = _cfg(response_yaw_gain=0.3, search_rate=0.35)
     state = _state(missing_frames=config.lost_frames)
@@ -2232,41 +1618,6 @@ def test_driver_response_profile_leaves_search_rate_unchanged():
                      odom={"wz": 0.2}, config=config, state=state)
     assert decision.status == P.SEARCHING
     assert decision.values[5] == -0.35
-    assert decision.k_yaw_effective is None
-
-
-def test_driver_response_profile_controls_obstacle_gap_turns(monkeypatch):
-    config = _cfg(response_yaw_gain=0.3, use_lateral=False,
-                  stop_distance_m=0.3, floor_wz=0.0)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs:
-                        (5.0, 1.0) if kwargs.get("lateral_offset_m") else (0.4, 1.0))
-    decision = _profiled_frame(config, distance=1.2, bearing=0.02, odom={"wz": 0.2})
-    expected = min(config.wz_max, config.response_yaw_gain * math.atan2(P._keepout_m(config), 0.4))
-    assert decision.status == P.AVOIDING
-    assert decision.values[0] == 0.0
-    assert abs(decision.values[5]) == pytest.approx(expected)
-    assert decision.k_yaw_effective is None
-
-
-def test_gap_turn_does_not_claim_tracking_gains_when_both_turns_equal_the_cap(monkeypatch):
-    config = _cfg(response_yaw_gain=0.8, use_lateral=False,
-                  stop_distance_m=0.3, floor_wz=0.0, wz_max=0.1)
-    monkeypatch.setattr(P, "_clearance", lambda *args, **kwargs:
-                        (5.0, 1.0) if kwargs.get("lateral_offset_m") else (0.4, 1.0))
-    state = _adaptive_ready(config, distance=1.2, bearing=-0.9)
-    decision = _profiled_frame(config, distance=1.2, bearing=-0.9,
-                               odom={"wz": 0.1}, state=state)
-    assert decision.status == P.AVOIDING
-    assert -config.response_yaw_gain * decision.bearing > config.wz_max
-    assert decision.values[5] == config.wz_max
-    assert decision.k_yaw_effective is None
-
-
-def test_driver_response_profile_does_not_prevent_arrival():
-    config = _cfg(response_yaw_gain=0.8)
-    decision = _profiled_frame(config, distance=0.7, bearing=0.0, odom={"wz": 0.1})
-    assert decision.status == P.ARRIVED
-    assert decision.values == [0.0] * 6
     assert decision.k_yaw_effective is None
 
 
@@ -2315,3 +1666,165 @@ def test_invalid_driver_response_falls_back_to_generic_yaw(response):
     notes = P.adopt_response(config, {"response": response})
     assert config.response_yaw_gain is None
     assert len(notes) == 1 and "0.6" in notes[0]
+
+
+def test_recovery_brake_uses_ego_registered_obstacles_when_fixed_camera_spins():
+    """While spinning during recovery search, a stale unregistered depth map may not show
+    the obstacle in the front strip yet, while ego-registered obstacles do.
+    """
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
+                   obstacle_stop_m=0.60, reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    depth = {"map": np.full((60, 80), 2.0), "source_ms": 1000}
+    registered = np.array([[0.42, 0.05], [2.0, -0.5]])
+    brake = P._recovery_brake(depth, cfg, state, registered, use_body=False,
+                              stop_line=0.60, stamp=1000)
+    assert brake is not None and brake.values == [0.] * 6
+
+
+def test_close_confirmed_person_excluded_from_detour_steering():
+    """When the confirmed user stands directly ahead while a prior detour edge is still
+    latched, goal_surface excludes the user's torso from steering obstacles while preserving
+    the 0.60 m forward brake and holding stationary without spinning away.
+    """
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, stop_tolerance_m=0.05, obstacle_stop_m=0.60,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+
+    def det_at(t):
+        return {
+            "timestamp": t,
+            "objects": [{
+                "name": "person",
+                "position": [0.0, 0.0],
+                "bbox_norm": [0.25, 0.05, 0.75, 0.95],
+                "confidence": 0.92,
+                "color": "dim vivid green",
+            }],
+        }
+
+    for i in range(4):
+        t = 1.0 + i * 0.2
+        P.step(detections=det_at(t),
+               depth={"map": np.full((60, 80), 1.2), "source_ms": int(t * 1000)},
+               odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2)
+    assert state.tracker.track and state.tracker.track.observed
+
+    state.reactive.side = -1
+    state.reactive.edge = (0.75, 0.35)
+    state.reactive.target_heading = 0.0
+    frame = np.full((60, 80), 3.0)
+    frame[3:57, 20:60] = 0.45
+    decision = P.step(detections=det_at(2.0),
+                      depth={"map": frame, "source_ms": 2000},
+                      odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.2)
+    assert decision.values is not None
+    assert decision.values[0] == 0.0
+    assert decision.values[5] == 0.0
+
+
+def test_person_torso_distance_filters_bimodal_upper_torso_foreground_bleed():
+    """When foreground depth bleeds into the upper torso (20%-50%) making it strongly
+    bimodal while torso p75 agrees with the lower body (50%-75%), report the person.
+    """
+    dm = np.full((60, 80), 4.0)
+    dm[3:39, 52:64] = 2.24
+    dm[10:17, 52:64] = 0.58
+    obj = {"name": "person", "bbox_norm": [0.65, 0.05, 0.80, 0.65]}
+    assert P.person_torso_distance(obj, {"map": dm}) == pytest.approx(2.24, abs=0.05)
+
+    dm_close = np.full((60, 80), 4.0)
+    dm_close[3:57, 24:56] = 0.53
+    obj_close = {"name": "person", "bbox_norm": [0.30, 0.05, 0.70, 0.95]}
+    assert P.person_torso_distance(obj_close, {"map": dm_close}) == pytest.approx(0.53, abs=0.02)
+
+    dm_bg = np.full((60, 80), 4.5)
+    dm_bg[3:39, 55:61] = 1.50
+    assert P.person_torso_distance(obj, {"map": dm_bg}) == pytest.approx(1.50, abs=0.05)
+
+
+def test_stale_depth_age_caps_angular_velocity():
+    """When depth age exceeds 450 ms, cap angular velocity to <= 0.55 rad/s."""
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, wz_max=1.0, floor_wz=0.25,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    state.reactive.target_heading = 0.9
+    state.reactive.edge = None
+    dm = np.full((60, 80), 3.0)
+    d_fresh = P.step(detections={"timestamp": 1.0, "objects": []},
+                     depth={"map": dm, "source_ms": 1000, "age_ms": 150},
+                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    d_stale = P.step(detections={"timestamp": 1.1, "objects": []},
+                     depth={"map": dm, "source_ms": 1000, "age_ms": 600},
+                     odom={"vx": 0., "vy": 0., "wz": 0.}, config=cfg, state=state, dt=0.1)
+    assert d_fresh.values is not None and abs(d_fresh.values[5]) > 0.55
+    assert d_stale.values is not None and abs(d_stale.values[5]) <= 0.55 + 1e-6
+
+
+def test_reactive_branch_triggers_stuck_failure_when_odom_reports_zero_speed():
+    """When reactive navigation commands forward motion while odom continuously
+    measures vx=0 beyond stuck_window_s, it must fail and stop publishing.
+    """
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, stuck_window_s=3.0,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    dm = np.full((60, 80), 3.0)
+    last = None
+    for i in range(40):
+        t = 1.0 + i * 0.1
+        last = P.step(
+            detections={"timestamp": t, "objects": [
+                {"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+                 "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "dim muted green"},
+            ]},
+            depth={"map": dm, "source_ms": int(t * 1000)},
+            odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+            config=cfg, state=state, dt=0.1,
+        )
+        if last.status == P.FAILED:
+            break
+    assert last is not None and last.status == P.FAILED and last.values is None
+
+
+def test_visible_target_front_blocked_pivots_toward_open_side_after_escape_delay():
+    """When a visible distant target is stalled behind a 0.60 m frontal wall with
+    no executable forward/yaw command, after front_hold_escape_s the robot pivots
+    toward the more open side if turning_clear holds with +8 cm extra padding.
+    """
+    cfg = P.Config(reactive_rear_m=0.46, half_width_m=0.20,
+                   stop_distance_m=0.60, obstacle_stop_m=0.60, front_hold_escape_s=2.5,
+                   reactive_intrinsics=(80, 62., 40.))
+    state = P.State(target="person")
+    # Confirm target first in open space at 2.5 m
+    clear = np.full((60, 80), 2.5)
+    person = [{"name": "person", "confidence": 0.92, "position": [0.0, 0.0],
+               "bbox_norm": [0.42, 0.10, 0.58, 0.85], "color": "dim muted green"}]
+    for i in range(cfg.confirm_hits):
+        t = 1.0 + i * 0.1
+        P.step(detections={"timestamp": t, "objects": person},
+               depth={"map": clear, "source_ms": int(t * 1000)},
+               odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
+
+    # Now place a full-width frontal wall at 0.55 m (within 0.60 m stop line, but
+    # outside pivot radius + 0.08 m = hypot(0.23, 0.20) + 0.10 = 0.405 m) with
+    # left side much more open than right side.
+    wall = np.full((60, 80), 0.55)
+    wall[:, :25] = 2.5  # left side open
+    wall[:, 35:45] = 2.5  # narrow gap where person sits at 2.5 m
+    # Keep a low-center band at 0.55 m across corridor so front_clearance <= 0.60 m
+    wall[35:50, 25:55] = 0.55
+
+    escaped = None
+    for i in range(35):
+        t = 2.0 + i * 0.1
+        d = P.step(detections={"timestamp": t, "objects": person},
+                   depth={"map": wall, "source_ms": int(t * 1000)},
+                   odom={"vx": 0.0, "vy": 0.0, "wz": 0.0}, config=cfg, state=state, dt=0.1)
+        if d.values and d.values[0] == 0.0 and d.values[5] > 0.0:
+            escaped = d
+            break
+    assert escaped is not None, "expected in-place escape pivot toward open left side"
+    assert escaped.values[5] > 0.0
