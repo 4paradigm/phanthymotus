@@ -133,7 +133,9 @@ def test_cookie_never_leaks_and_mock_lifecycle():
     cfg_props = tool["configSchema"]["properties"]
     assert set(cfg_props.keys()) == {"rooms", "cookie", "buffer_size"}
     assert cfg_props["cookie"]["x-sensitive"] is True and cfg_props["cookie"]["format"] == "password"
-    assert tool["inputSchema"]["x-action-params"]["recent"]["params"] == ["room", "platform", "room_id", "include_enter", "limit", "since_seq", "event_types", "clear"]
+    assert set(tool["inputSchema"]["properties"].keys()) == {"action", "room", "include_enter"}
+    assert tool["inputSchema"]["x-workbench"] == {"entry": "start"}
+    assert tool["inputSchema"]["x-action-params"]["start"]["params"] == ["room", "include_enter"]
 
     info = plugin.dispatch(CARD, {"action": "info"})
     assert info["state"] == "idle"
@@ -231,6 +233,11 @@ def test_bilibili_worker_receives_messages_and_popularity():
     plugin.dispatch(CARD, {"action": "stop"})
     assert plugin.dispatch(CARD, {"action": "info"})["state"] == "idle"
 
+    # Dispatch with omitted action defaults to recent() and accepts direct room ID in `room`
+    auto_direct = plugin.dispatch(CARD, {"room": "https://live.bilibili.com/123456"})
+    assert auto_direct["room_id"] == "123456" and auto_direct["state"] in ("connecting", "running")
+    plugin.dispatch(CARD, {"action": "stop"})
+
     # Auto-connect directly from recent() using saved room name (no explicit connect step)
     plugin.dispatch(CARD, {"action": "config", "rooms": {
         "company_bilibili": {"platform": "bilibili", "room_id": "22908869"},
@@ -272,3 +279,28 @@ def test_websocket_fragmented_binary_reassembly():
     ws_bad._sock = object()
     with pytest.raises(ValueError):
         ws_bad.recv()
+
+
+def test_websocket_handshake_caps_unterminated_headers(monkeypatch):
+    from plugins import livechat as lc
+
+    class EndlessSock:
+        def __init__(self):
+            self.closed = False
+
+        def settimeout(self, _t):
+            pass
+
+        def sendall(self, _data):
+            pass
+
+        def recv(self, n):
+            return b"X" * min(n, 4096)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(lc.socket, "create_connection", lambda *_a, **_kw: EndlessSock())
+    ws = lc.SimpleWebSocket("ws://127.0.0.1:80/sub")
+    with pytest.raises(ValueError, match="过大"):
+        ws.connect()

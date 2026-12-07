@@ -47,6 +47,7 @@ HEARTBEAT_INTERVAL_S = 30.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 5.0, 10.0)
 HTTP_TIMEOUT_S = 8.0
 WS_RECV_TIMEOUT_S = 1.0
+MAX_WS_HANDSHAKE_BYTES = 64 * 1024
 MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
 MAX_ZLIB_BYTES = 16 * 1024 * 1024
 
@@ -534,6 +535,8 @@ class SimpleWebSocket:
             if not chunk:
                 raise ConnectionError("WebSocket 握手连接意外关闭")
             buf.extend(chunk)
+            if len(buf) > MAX_WS_HANDSHAKE_BYTES:
+                raise ValueError("WebSocket 握手响应头过大")
         head, rest = buf.split(b"\r\n\r\n", 1)
         self._rx.extend(rest)
         status_line = head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
@@ -779,64 +782,31 @@ TOOLS = [{
             "action": {
                 "type": "string",
                 "enum": ["start", "stop", "recent", "info", "config"],
+                "default": "recent",
                 "description": (
-                    "start: prepare publisher (and auto-connect if room/room_id given or single preset); "
-                    "recent: auto-connect to the room if needed and fetch buffered danmaku/gifts; "
+                    "start: prepare publisher; "
+                    "recent: auto-connect if needed and fetch buffered danmaku/gifts; "
                     "stop: disconnect and stop card; info: inspect status; config: update settings"
                 ),
             },
             "room": {
                 "type": "string",
-                "description": (
-                    "Saved room name from settings (e.g. 'company_bilibili'). "
-                    "Check info().rooms for available names, or pass platform + room_id directly."
-                ),
-            },
-            "platform": {
-                "type": "string",
-                "enum": list(PLATFORMS),
-                "default": "bilibili",
-                "description": "Live platform when not using a saved room name (default: bilibili)",
-            },
-            "room_id": {
-                "type": "string",
-                "description": "Direct room ID or live URL when not using a saved room name",
+                "description": "预设名（如 company_bilibili）、房间号或直播间链接；留空自动选唯一预设",
             },
             "include_enter": {
                 "type": "boolean",
+                "enum": [False, True],
+                "oneOf": [
+                    {"const": False, "title": "仅弹幕与礼物（推荐）"},
+                    {"const": True, "title": "包含进房通知"},
+                ],
                 "default": False,
-                "description": "Include viewer room-entry events (off by default to reduce noise)",
-            },
-            "limit": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 200,
-                "default": DEFAULT_RECENT_LIMIT,
-                "description": "Maximum number of recent events to return",
-            },
-            "since_seq": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "Only return events with seq > since_seq",
-            },
-            "event_types": {
-                "type": "array",
-                "items": {"type": "string", "enum": list(EVENT_TYPES)},
-                "description": "Optional event type filter for recent()",
-            },
-            "clear": {
-                "type": "boolean",
-                "default": False,
-                "description": "Clear buffered events after reading them in recent()",
+                "description": "是否推送观众进房通知",
             },
         },
-        "required": ["action"],
+        "x-workbench": {"entry": "start"},
         "x-action-params": {
-            "start": {"params": ["room", "platform", "room_id", "include_enter"]},
-            "stop": {"params": []},
-            "recent": {"params": ["room", "platform", "room_id", "include_enter", "limit", "since_seq", "event_types", "clear"]},
-            "info": {"params": []},
-            "config": {"params": []},
+            "start": {"params": ["room", "include_enter"]},
         },
     },
     "configSchema": {
@@ -994,13 +964,20 @@ class LivechatPlugin:
                 }
             room_name = str(args.get("room") or "").strip()
             rooms = self._config["rooms"]
-            if room_name:
-                if room_name not in rooms:
+            if room_name and room_name in rooms:
+                platform = rooms[room_name]["platform"]
+                room_id = rooms[room_name]["room_id"]
+            elif room_name:
+                # Allow `room` to carry a direct room ID or live URL as well
+                try:
+                    room_id = normalize_room_id(room_name)
+                    platform = str(args.get("platform") or "bilibili").strip().lower()
+                    if platform not in PLATFORMS:
+                        return {"state": "error", "message": f"不支持的平台: {platform}"}
+                except ValueError:
                     avail = ", ".join(rooms.keys()) if rooms else "（暂无预设）"
                     return {"state": "error",
                             "message": f"未知预设房间 {room_name!r}，可用预设: {avail}"}
-                platform = rooms[room_name]["platform"]
-                room_id = rooms[room_name]["room_id"]
             else:
                 platform = str(args.get("platform") or "bilibili").strip().lower()
                 if platform not in PLATFORMS:
@@ -1110,6 +1087,13 @@ class LivechatPlugin:
             if want_room and want_room in self._config["rooms"]:
                 target = self._config["rooms"][want_room]
                 if self._active_platform != target["platform"] or self._active_room_id != target["room_id"]:
+                    need_switch = True
+            elif want_room:
+                try:
+                    norm = normalize_room_id(want_room)
+                except ValueError:
+                    norm = ""
+                if not norm or self._active_room_id != norm or (want_platform and self._active_platform != want_platform):
                     need_switch = True
             elif want_room_id:
                 try:
@@ -1292,7 +1276,7 @@ class LivechatPlugin:
     def dispatch(self, name: str, args: dict):
         if name != CARD:
             return None
-        action = (args or {}).get("action")
+        action = (args or {}).get("action") or "recent"
         if action == "start":
             return self._start(args or {})
         if action == "stop":
