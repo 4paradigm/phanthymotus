@@ -134,8 +134,11 @@ def test_cookie_never_leaks_and_mock_lifecycle():
     assert set(cfg_props.keys()) == {"rooms", "cookie", "buffer_size"}
     assert cfg_props["cookie"]["x-sensitive"] is True and cfg_props["cookie"]["format"] == "password"
     assert set(tool["inputSchema"]["properties"].keys()) == {"action", "room", "include_enter"}
-    assert tool["inputSchema"]["x-workbench"] == {"entry": "start"}
-    assert tool["inputSchema"]["x-action-params"]["start"]["params"] == ["room", "include_enter"]
+    actions = set(tool["inputSchema"]["properties"]["action"]["enum"])
+    action_params = tool["inputSchema"]["x-action-params"]
+    assert set(action_params.keys()) == actions
+    for entry in action_params.values():
+        assert set(entry["params"]).issubset(tool["inputSchema"]["properties"].keys())
 
     info = plugin.dispatch(CARD, {"action": "info"})
     assert info["state"] == "idle"

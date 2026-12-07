@@ -815,9 +815,13 @@ TOOLS = [{
                 "description": "是否推送观众进房通知",
             },
         },
-        "x-workbench": {"entry": "start"},
+        "required": ["action"],
         "x-action-params": {
             "start": {"params": ["room", "include_enter"]},
+            "stop": {"params": []},
+            "recent": {"params": ["room", "include_enter"]},
+            "info": {"params": []},
+            "config": {"params": []},
         },
     },
     "configSchema": {
