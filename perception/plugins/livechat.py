@@ -47,6 +47,8 @@ HEARTBEAT_INTERVAL_S = 30.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 5.0, 10.0)
 HTTP_TIMEOUT_S = 8.0
 WS_RECV_TIMEOUT_S = 1.0
+MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
+MAX_ZLIB_BYTES = 16 * 1024 * 1024
 
 _BILI_HEADERS = {
     "User-Agent": (
@@ -184,7 +186,10 @@ def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
         if op == _OP_MESSAGE:
             if protover == 2:
                 try:
-                    decompressed = zlib.decompress(body)
+                    decomp = zlib.decompressobj()
+                    decompressed = decomp.decompress(body, MAX_ZLIB_BYTES)
+                    if decomp.unconsumed_tail:
+                        continue
                 except zlib.error:
                     continue
                 out.extend(unpack_bili_frames(decompressed))
@@ -526,12 +531,12 @@ class SimpleWebSocket:
     def send_binary(self, payload: bytes):
         self.send_frame(0x2, payload)
 
-    def recv(self) -> tuple[int, bytes] | None:
-        """Read one WebSocket message, returning (opcode, payload) or None on timeout."""
+    def _read_one_frame(self) -> tuple[bool, int, bytes] | None:
         try:
             b1, b2 = self._read_exact(2)
         except socket.timeout:
             return None
+        fin = bool(b1 & 0x80)
         opcode = b1 & 0x0F
         masked = bool(b2 & 0x80)
         length = b2 & 0x7F
@@ -539,16 +544,46 @@ class SimpleWebSocket:
             length = struct.unpack(">H", self._read_exact(2))[0]
         elif length == 127:
             length = struct.unpack(">Q", self._read_exact(8))[0]
+        if length > MAX_WS_FRAME_BYTES:
+            raise ValueError(f"WebSocket 帧过大: {length} bytes")
         mask = self._read_exact(4) if masked else b""
         payload = self._read_exact(length)
         if masked:
             payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        if opcode == 0x9:  # ping -> pong
-            self.send_frame(0xA, payload)
-            return self.recv()
-        if opcode == 0x8:  # close
-            raise EOFError("服务器关闭 WebSocket 连接")
-        return opcode, payload
+        return fin, opcode, payload
+
+    def recv(self) -> tuple[int, bytes] | None:
+        """Read one WebSocket message (reassembling fragmented frames), or None on timeout."""
+        msg_opcode = None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            frame = self._read_one_frame()
+            if frame is None:
+                if msg_opcode is None:
+                    return None
+                continue
+            fin, opcode, payload = frame
+            if opcode == 0x9:  # ping -> pong (may arrive mid-fragmentation)
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                raise EOFError("服务器关闭 WebSocket 连接")
+            if opcode == 0x0:
+                if msg_opcode is None:
+                    raise ValueError("收到未预期的 WebSocket continuation 帧")
+            else:
+                if msg_opcode is not None:
+                    raise ValueError("收到未完成分片前的新 WebSocket 数据帧")
+                msg_opcode = opcode
+            total += len(payload)
+            if total > MAX_WS_FRAME_BYTES:
+                raise ValueError(f"WebSocket 分片消息过大: {total} bytes")
+            chunks.append(payload)
+            if fin:
+                return msg_opcode, b"".join(chunks)
 
     def close(self):
         sock = self._sock
@@ -695,10 +730,11 @@ TOOLS = [{
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "recent", "info", "config"],
+                "enum": ["start", "stop", "connect", "disconnect", "recent", "info", "config"],
                 "description": (
-                    "start: connect to the live room; stop: disconnect; "
-                    "recent: fetch buffered danmaku/gifts; info: inspect status; config: update settings"
+                    "start: prepare publisher (optionally connect if room/room_id given); "
+                    "connect: join a live room; disconnect: leave room; "
+                    "recent: fetch buffered danmaku/gifts; stop: stop card; info: inspect status; config: update settings"
                 ),
             },
             "room": {
@@ -749,6 +785,8 @@ TOOLS = [{
         "required": ["action"],
         "x-action-params": {
             "start": {"params": ["room", "platform", "room_id", "include_enter"]},
+            "connect": {"params": ["room", "platform", "room_id", "include_enter"]},
+            "disconnect": {"params": []},
             "stop": {"params": []},
             "recent": {"params": ["limit", "since_seq", "event_types", "clear"]},
             "info": {"params": []},
@@ -900,12 +938,12 @@ class LivechatPlugin:
             except Exception:
                 log.debug("Failed to publish livechat event", exc_info=True)
 
-    def _start(self, args: dict) -> dict:
+    def _connect(self, args: dict) -> dict:
         with self._lock:
             if self._state in ("connecting", "running"):
                 return {
                     "state": self._state,
-                    "message": f"livechat 已在监听房间 {self._active_room_id}，请先 stop",
+                    "message": f"livechat 已在监听房间 {self._active_room_id}，请先 disconnect",
                     **self._info(),
                 }
             room_name = str(args.get("room") or "").strip()
@@ -938,7 +976,7 @@ class LivechatPlugin:
                                 "message": f"请指定 room（可用预设: {avail}）或直接填写 room_id"}
                     else:
                         return {"state": "error",
-                                "message": "请在 start 参数中填写 room_id（房间号或链接）或先在设置中配置 rooms"}
+                                "message": "请在 connect/start 中填写 room_id（房间号或链接）或先在设置中配置 rooms"}
             include_enter = normalize_bool(args.get("include_enter"), default=False)
 
             try:
@@ -970,7 +1008,25 @@ class LivechatPlugin:
                     "include_enter": self._active_include_enter,
                     "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
 
-    def _stop(self) -> dict:
+    def _start(self, args: dict) -> dict:
+        with self._lock:
+            has_target = bool(
+                str(args.get("room") or "").strip()
+                or str(args.get("room_id") or "").strip()
+                or str(args.get("platform") or "").strip().lower() == "mock"
+                or len(self._config["rooms"]) == 1
+            )
+            if has_target:
+                return self._connect(args)
+            try:
+                self._ensure_publisher()
+            except Exception as exc:
+                return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
+            return {"state": self._state, "rooms": list(self._config["rooms"].keys()),
+                    "message": "已就绪，请调用 connect 并指定 room 或 room_id",
+                    "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
+
+    def _disconnect(self) -> dict:
         with self._lock:
             stop_event = self._stop_event
             ws = self._ws
@@ -990,6 +1046,10 @@ class LivechatPlugin:
             ws.close()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        return {"state": "idle"}
+
+    def _stop(self) -> dict:
+        self._disconnect()
         self._dispose_publisher()
         return {"state": "idle"}
 
@@ -1154,6 +1214,10 @@ class LivechatPlugin:
         action = (args or {}).get("action")
         if action == "start":
             return self._start(args or {})
+        if action == "connect":
+            return self._connect(args or {})
+        if action == "disconnect":
+            return self._disconnect()
         if action == "stop":
             return self._stop()
         if action == "recent":

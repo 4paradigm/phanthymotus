@@ -123,7 +123,7 @@ def test_cookie_never_leaks_and_mock_lifecycle():
     cfg_props = tool["configSchema"]["properties"]
     assert set(cfg_props.keys()) == {"rooms", "cookie", "buffer_size"}
     assert cfg_props["cookie"]["x-sensitive"] is True and cfg_props["cookie"]["format"] == "password"
-    assert tool["inputSchema"]["x-action-params"]["start"]["params"] == ["room", "platform", "room_id", "include_enter"]
+    assert tool["inputSchema"]["x-action-params"]["connect"]["params"] == ["room", "platform", "room_id", "include_enter"]
 
     info = plugin.dispatch(CARD, {"action": "info"})
     assert info["state"] == "idle"
@@ -142,7 +142,7 @@ def test_cookie_never_leaks_and_mock_lifecycle():
 
     # Reject duplicate start while active
     dup = plugin.dispatch(CARD, {"action": "start", "platform": "mock"})
-    assert "请先 stop" in dup["message"]
+    assert "请先 disconnect" in dup["message"]
 
     # Runtime config update
     cfg_res = plugin.dispatch(CARD, {"action": "config", "buffer_size": 25})
@@ -216,11 +216,45 @@ def test_bilibili_worker_receives_messages_and_popularity():
     plugin.dispatch(CARD, {"action": "stop"})
     assert plugin.dispatch(CARD, {"action": "info"})["state"] == "idle"
 
-    # Named room resolution (like stream's destinations)
-    plugin.dispatch(CARD, {"action": "config", "rooms": {"company_bilibili": {"platform": "bilibili", "room_id": "22908869"}}})
-    assert plugin.dispatch(CARD, {"action": "info"})["rooms"] == ["company_bilibili"]
-    bad_room = plugin.dispatch(CARD, {"action": "start", "room": "unknown_room"})
+    # Named room resolution via start() ready -> connect() -> disconnect()
+    plugin.dispatch(CARD, {"action": "config", "rooms": {
+        "company_bilibili": {"platform": "bilibili", "room_id": "22908869"},
+        "backup": {"platform": "bilibili", "room_id": "84074"},
+    }})
+    ready = plugin.dispatch(CARD, {"action": "start"})
+    assert ready["state"] == "idle" and ready["rooms"] == ["company_bilibili", "backup"]
+    bad_room = plugin.dispatch(CARD, {"action": "connect", "room": "unknown_room"})
     assert bad_room["state"] == "error" and "company_bilibili" in bad_room["message"]
-    named = plugin.dispatch(CARD, {"action": "start", "room": "company_bilibili"})
+    named = plugin.dispatch(CARD, {"action": "connect", "room": "company_bilibili"})
     assert named["state"] == "connecting" and named["room_id"] == "22908869"
+    assert plugin.dispatch(CARD, {"action": "disconnect"})["state"] == "idle"
     plugin.dispatch(CARD, {"action": "stop"})
+
+
+def test_websocket_fragmented_binary_reassembly():
+    from plugins.livechat import SimpleWebSocket
+
+    def _server_frame(fin: bool, opcode: int, payload: bytes) -> bytes:
+        b1 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+        ln = len(payload)
+        return bytes([b1, ln]) + payload
+
+    raw_stream = (
+        _server_frame(False, 0x2, b"hello ")
+        + _server_frame(True, 0x9, b"hb")  # interleaved ping mid-fragmentation
+        + _server_frame(True, 0x0, b"world")
+    )
+    ws = SimpleWebSocket("ws://127.0.0.1:1/sub")
+    ws._rx = bytearray(raw_stream)
+    sent = []
+    ws.send_frame = lambda op, p: sent.append((op, p))
+    ws._sock = object()
+
+    assert ws.recv() == (0x2, b"hello world")
+    assert sent == [(0xA, b"hb")]
+
+    ws_bad = SimpleWebSocket("ws://127.0.0.1:1/sub")
+    ws_bad._rx = bytearray(_server_frame(True, 0x0, b"orphan"))
+    ws_bad._sock = object()
+    with pytest.raises(ValueError):
+        ws_bad.recv()
