@@ -129,6 +129,8 @@ class SavedMapNavigation:
 
     def reset(self):
         self._window = deque(maxlen=_WINDOW)
+        self._regular_search_stamp = 0
+        self._last_search = None
         self._correction = None
         self._stamp = 0
         self._match_stamp = 0
@@ -274,11 +276,17 @@ class SavedMapNavigation:
         if correction is None:
             if len(self._window) < _WINDOW:
                 return result
+            # The middle timestamp advances past the regular search after
+            # half a window of new scans. Extra attempts must not postpone it.
+            if self._window[_WINDOW // 2 - 1][0] >= self._regular_search_stamp:
+                self._regular_search_stamp = stamp_ns
+            else:
+                last_stamp, last_pose = self._last_search
+                if stamp_ns - last_stamp < 2_000_000_000 or _near(pose, last_pose):
+                    return result
+            self._last_search = stamp_ns, pose.copy()
             correction, score, rival = self._global()
             result.update(global_inlier_fraction=score, alternative_fraction=rival)
-            # Collect fresh geometry before another whole-map search.
-            for _ in range(_WINDOW // 2):
-                self._window.popleft()
             if correction is None:
                 return result
         predicted = correction @ pose

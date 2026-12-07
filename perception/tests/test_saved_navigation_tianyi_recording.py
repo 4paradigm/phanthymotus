@@ -33,20 +33,24 @@ def _recording(variable, digest):
     return path
 
 
+def _frames(query):
+    with closing(sqlite3.connect(query.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+        return db.execute(
+            'SELECT n.id,n.map_id,n.stamp,n.pose,d.scan,d.scan_info,s.stamp,s.data '
+            'FROM Node n LEFT JOIN Data d ON n.id=d.id LEFT JOIN Statistics s ON n.id=s.id '
+            'ORDER BY n.id'
+        ).fetchall()
+
+
 def test_sparse_native_nodes_keep_only_witnessed_motion():
-    if not any(name in os.environ for name in ('TIANYI_2F_MAP_DB', 'TIANYI_2F_QUERY_DB')):
+    if 'TIANYI_2F_QUERY_DB' not in os.environ:
         pytest.skip('set TIANYI_2F_MAP_DB and TIANYI_2F_QUERY_DB to run the field recording')
 
     import cv2
 
     reference = _recording('TIANYI_2F_MAP_DB', _MAP_SHA)
     query = _recording('TIANYI_2F_QUERY_DB', _QUERY_SHA)
-    with closing(sqlite3.connect(query.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
-        frames = db.execute(
-            'SELECT n.id,n.map_id,n.stamp,n.pose,d.scan,d.scan_info,s.stamp,s.data '
-            'FROM Node n LEFT JOIN Data d ON n.id=d.id LEFT JOIN Statistics s ON n.id=s.id '
-            'ORDER BY n.id'
-        ).fetchall()
+    frames = _frames(query)
 
     # Keep real scan stamps in both arms. Removing only the witness reproduces
     # the old interpretation of each >2 s gap as an odometry outage.
@@ -115,3 +119,43 @@ def test_sparse_native_nodes_keep_only_witnessed_motion():
         with Path(os.environ['TIANYI_2F_MATCHES']).open('x') as output:
             for entry in [dict(navigation_map=navigation_map), *rows]:
                 print(json.dumps(entry, allow_nan=False), file=output)
+
+
+@pytest.mark.parametrize('variable,digest', [
+    ('TIANYI_2F_ARRIVAL_DB', 'b443cd4144354f555c42dd405cac63ddfb517eb1c92d711634c3b3217e54d9f1'),
+    ('TIANYI_2F_GLASS_DOOR_DB', 'a1c5db28065cc027d2cb2fc1f000bcfc789bfd170227012911e88d0ea16025cc'),
+])
+def test_sparse_approach_and_ambiguous_glass_door(variable, digest):
+    if variable not in os.environ:
+        pytest.skip('set TIANYI_2F_MAP_DB and ' + variable)
+    import cv2
+
+    reference = _recording('TIANYI_2F_MAP_DB', _MAP_SHA)
+    frames = _frames(_recording(variable, digest))
+    manifest = json.loads((reference.parents[2] / 'manifest.json').read_text())
+    target = next(p for p in manifest['tags']['1'] if p['name'] == '1')
+    cv2.setRNGSeed(741)
+    matcher = SavedMapNavigation(reference)
+    previous = 0
+    distances = {}
+    for node, map_id, seconds, pose, scan, info, stat_stamp, stats in frames:
+        assert map_id == 0 and seconds == stat_stamp
+        # These two source sessions recorded external body odometry, with
+        # native per-node witnesses of continuity after the first scan.
+        fields = zlib.decompress(stats).rstrip(b'\0').split(b';')
+        assert (b'Motus/MeasuredExternalContinuity/:1' in fields) == (node > 1)
+        stamp = round(seconds * 1e9)
+        result = matcher.observe(stamp, _transform(_unpack(scan), _matrix(info[28:])), _matrix(pose),
+                                 reacquiring=stamp - previous > 500_000_000)
+        previous = stamp
+        if result['pose'] is not None:
+            assert result['last_match_stamp_ns'] == stamp
+            distances[node] = math.hypot(result['pose'][0, 3] - target['x'], result['pose'][1, 3] - target['y'])
+
+    if variable == 'TIANYI_2F_ARRIVAL_DB':
+        assert 24 in distances and distances[24] > 2.  # Acquisition during the approach.
+        for node in (31, 33):  # Both have archived depth images.
+            assert node in distances and distances[node] <= .20
+    else:
+        # Measured centres on opposite sides of the glass threshold.
+        assert 66 not in distances and 67 not in distances

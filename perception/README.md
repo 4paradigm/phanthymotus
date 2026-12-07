@@ -35,6 +35,8 @@ python3 -m pytest -q perception/tests/test_saved_navigation_tianyi_recording.py
 python3 -m pytest -q actucore/tests/test_navi_tianyi_place_recording.py
 ```
 
+For the two November 23 field cases, set `TIANYI_2F_ARRIVAL_DB` to the 17:52 session (`ea61b5b4…/revisions/1/0.db`) and `TIANYI_2F_GLASS_DOOR_DB` to the 17:56 session (`42c9bbff…/revisions/1/0.db`) before running the Perception test. The first checks that the matcher acquires a pose on approach and reports a distance within 0.20 m of place 1 at two frames with archived depth. The second checks that the ambiguous scans on both sides of the glass threshold produce no pose.
+
 ## Measured body odometry for fusion and SLAM
 
 A driver publishing `motus.odom/1` can declare a measured body pose in

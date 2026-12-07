@@ -68,6 +68,26 @@ def test_stationary_views_do_not_independently_confirm_a_cold_start(tmp_path, mo
         assert result['status'] == 'searching' and result['pose'] is None
 
 
+def test_sparse_new_view_retries_cold_search_without_waiting_for_half_a_window(tmp_path, monkeypatch):
+    engine, body, saved = _fixture(tmp_path, monkeypatch)
+    for i in range(1, 23):
+        stamp = i * 100_000_000
+        result = engine.observe(stamp, body, np.eye(4))
+    assert result['status'] == 'searching' and result['global_inlier_fraction'] == 0.
+
+    # A fast stream keeps the usual search cadence, and elapsed time alone
+    # cannot turn another stationary view into evidence.
+    for delay, x in [(900_000_000, 1.), (3_000_000_000, 0.)]:
+        pose = navigation._planar(x, 0., 0.)
+        result = engine.observe(stamp + delay, navigation._transform(body, np.linalg.inv(pose)), pose)
+        assert 'global_inlier_fraction' not in result
+
+    pose = navigation._planar(1., 0., 0.)
+    result = engine.observe(stamp + 6_000_000_000, navigation._transform(body, np.linalg.inv(pose)), pose)
+    assert result['status'] == 'localized'
+    np.testing.assert_allclose(result['pose'], saved @ pose, atol=.04)
+
+
 def test_unknown_pose_projects_into_optimized_frame_and_requires_current_geometry(tmp_path, monkeypatch):
     engine, scan, saved = _fixture(tmp_path, monkeypatch)
     result, odom = _observe_window(engine, scan)
@@ -90,12 +110,17 @@ def test_unknown_pose_projects_into_optimized_frame_and_requires_current_geometr
 
 def test_equal_saved_geometry_at_distinct_locations_remains_unlocalized(tmp_path, monkeypatch):
     engine, scan, _ = _fixture(tmp_path, monkeypatch, repeated=True)
-    result, _ = _observe_window(engine, scan)
+    result, odom = _observe_window(engine, scan)
     assert result['global_inlier_fraction'] > .95
     assert result['alternative_fraction'] > .95
     assert result['status'] == 'searching'
     assert result['pose'] is None
     assert result['last_match_stamp_ns'] is None
+
+    moved = navigation._planar(1., 0., 0.)
+    result = engine.observe(3_000_000_022, navigation._transform(scan, np.linalg.inv(moved)), odom @ moved)
+    assert result['global_inlier_fraction'] > .95 and result['alternative_fraction'] > .95
+    assert result['pose'] is None and result['last_match_stamp_ns'] is None
 
 
 def test_jump_discards_old_search_frames_before_allocating_correlation(tmp_path, monkeypatch):
@@ -183,6 +208,31 @@ def similar_locations(tmp_path, monkeypatch):
         raw = (second - [.25, -.10, .30]).astype('<f4')
         db.execute('UPDATE Data SET scan=? WHERE id=2', (_blob(raw, len(raw), 21),))
     return navigation.SavedMapNavigation(database), first, second, saved
+
+
+@pytest.mark.parametrize('after_loss', [False, True])
+def test_ambiguous_early_retry_preserves_regular_search(similar_locations, after_loss):
+    engine, first, second, expected = similar_locations
+    start = 100_000_000_000
+    body = first
+    if after_loss:
+        _observe_window(engine, first)
+        body = second
+        expected = expected.copy()
+        expected[0, 3] += 12.
+    for i in range(1, 34):
+        moved = i >= 23
+        step = navigation._planar(1. if moved else 0., 0., 0.)
+        stamp = start + (i-1)*100_000_000 + (3_000_000_000 if moved else 0)
+        scan = body[:570] if i <= 23 else body
+        result = engine.observe(stamp, navigation._transform(scan, np.linalg.inv(step)), step,
+                                odom_gap_stamp_ns=start if after_loss else None)
+        if i == 23:
+            assert result['alternative_fraction'] > .95 and result['pose'] is None
+        if i < 33:
+            assert result['pose'] is None
+    # Eleven real observations after the regular search, the landmarks now distinguish the site.
+    np.testing.assert_allclose(result['pose'], expected @ step, atol=.06)
 
 
 def test_unobserved_relocation_rejects_shared_wall_then_finds_new_location(similar_locations):
