@@ -701,6 +701,77 @@ def test_persistent_yaw_only_avoidance_fails_after_blocked_timeout():
     assert "前方被挡住了" in last.reason
 
 
+def test_goal_only_front_edge_inside_stop_line_arrives_even_when_median_slightly_beyond():
+    """When only the target person is ahead and their front edge (last_clearance)
+    reaches <= forward_stop <= arrival_distance_m, arrive cleanly instead of
+    deadlocking when the person's median distance is 10-20 cm further back.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, stop_tolerance_m=0.05, obstacle_stop_m=0.60,
+        vx_max=0.30, wz_max=1.0, floor_wz=0.15, floor_wz_moving=0.0, confirm_hits=1,
+    )
+    state = policy.State(target="person")
+    # Background 3.0 m, person torso median 0.78 m, lower front edge 0.58 m.
+    dm = np.full((60, 80), 3.0, dtype=float)
+    dm[10:50, 28:52] = 0.78
+    dm[37:50, 28:52] = 0.58
+    depth = {"map": dm, "bands": {"left": 3.0, "center": 0.58, "right": 3.0}, "age_ms": 20}
+    dec = None
+    for tick in range(35):
+        det = {"timestamp": 1.0 + tick * 0.1, "objects": [
+            {"name": "person", "confidence": 0.95, "position": [0.0, 0.0],
+             "bbox_norm": [0.35, 0.16, 0.65, 0.84]},
+        ]}
+        dec = policy.step(detections=det, depth=depth, odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+                          config=cfg, state=state, dt=0.1)
+        if tick == 1:
+            assert dec.status != policy.ARRIVED and dec.values[0] == 0.0
+        if dec.status == policy.ARRIVED:
+            break
+    assert dec.status == policy.ARRIVED
+
+
+def test_stationary_micro_creep_with_zero_odom_does_not_defeat_idle_timeout():
+    """A sub-0.05 m/s forward command while wired odometry reports 0.0 m/s must
+    not reset idle_for_s indefinitely; actual measured motion still resets idle.
+    """
+    cfg = policy.Config(idle_timeout_s=2.0)
+    state = policy.State(target="person", last_odom_vx=0.0)
+    creep = policy.Decision([0.03, 0.0, 0.0, 0.0, 0.0, 0.0], policy.APPROACHING, "creep")
+    out = None
+    for _ in range(25):
+        out = policy.account_command(creep, state, cfg, 0.1)
+        if out.status == policy.FAILED:
+            break
+    assert out is not None and out.status == policy.FAILED
+
+    state_moving = policy.State(target="person", last_odom_vx=0.03)
+    for _ in range(25):
+        out_m = policy.account_command(creep, state_moving, cfg, 0.1)
+    assert out_m.status == policy.APPROACHING
+    assert state_moving.idle_for_s == 0.0
+
+
+def test_swept_footprint_honors_explicit_margin_beyond_passage_width():
+    """An obstacle between 1.1 * half_width (0.198 m) and half_width + margin
+    (0.33 m) must block straight-ahead heading selection when margin=0.15 is passed.
+    """
+    state = reactive.Avoidance()
+    # Obstacle at y=0.25 m: outside 1.1*0.18=0.198 m, inside 0.18+0.15=0.33 m.
+    obs = np.array([[0.80, 0.25]], dtype=float)
+    vx, wz = reactive.command(
+        obs, 0.0, 2.0, state, front=0., rear=0.40, half_width=0.18, margin=0.15,
+        speed=0.40, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.15, yaw_gain=1.2, measured=(0., 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    # Straight heading (0 rad) is blocked by the right-side (r=+0.25 m) obstacle -> steer left (+theta, +wz).
+    assert state.last_heading > 0.15
+    assert wz > 0.0
+
+
+
+
 
 
 

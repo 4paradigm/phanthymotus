@@ -414,6 +414,7 @@ class State:
     blocked_for_s: float = 0.0
     front_hold_for_s: float = 0.0
     front_hold_escape_side: int = 0
+    last_odom_vx: float | None = None
     arrived: bool = False
     pending_stop: Decision | None = None
     # Set once, read forever after: failure is terminal for one navigate_to.
@@ -1400,8 +1401,6 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     in_arrival_band = live and not detouring and distance <= config.arrival_distance_m
     if in_arrival_band:
         state.close_for_s += dt
-    else:
-        state.close_for_s = 0.0
     if (in_arrival_band
             and (abs(bearing) <= config.arrive_align_tol
                  or state.close_for_s >= config.arrive_patience_s)
@@ -1426,6 +1425,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         on_goal = _coasted_person_mask(obstacles, track, config, rear, use_body)
     goal_points = obstacles[on_goal] if (on_goal is not None and on_goal.any()) else None
     goal_only_front_block = False
+    front_edge_close = False
     if on_goal is not None:
         obstacles = obstacles[~on_goal]
         if (live and state.last_clearance is not None
@@ -1436,18 +1436,38 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 not non_goal_in_corridor.any()
                 or float(nf[non_goal_in_corridor].min()) > forward_stop + restart_margin
             )
-            if state.last_clearance <= forward_stop and goal_only_front_block:
-                if distance <= config.arrival_distance_m:
+            if state.last_clearance <= min(forward_stop + 0.05, config.arrival_distance_m) and goal_only_front_block:
+                near_target = (
+                    distance <= config.arrival_distance_m
+                    or (forward_stop <= config.arrival_distance_m
+                        and distance <= config.arrival_distance_m + 0.35)
+                )
+                if near_target:
+                    front_edge_close = True
                     avoid.side = 0
                     avoid.target_heading = None
                     avoid.near_front = None
-                    if abs(bearing) <= config.arrive_align_tol:
+                    if not in_arrival_band:
+                        state.close_for_s += dt
+                    aligned_enough = (
+                        (abs(bearing) <= config.arrive_align_tol or state.close_for_s >= config.arrive_patience_s)
+                        if distance <= config.arrival_distance_m
+                        else state.close_for_s >= config.arrive_patience_s
+                    )
+                    if (aligned_enough
+                            and (state.unpaired_target_stop_ms is None
+                                 or paired_range <= config.arrival_distance_m + 0.35)):
                         state.arrived = True
                         return Decision(stop, ARRIVED, "目标距离和朝向已达标",
                                         distance_m=distance, bearing=bearing)
-                else:
+                    if distance > config.arrival_distance_m and state.last_clearance <= forward_stop:
+                        return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
+                                        distance_m=distance, bearing=bearing)
+                elif state.last_clearance <= forward_stop:
                     return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
                                     distance_m=distance, bearing=bearing)
+    if not in_arrival_band and not front_edge_close:
+        state.close_for_s = 0.0
     if not bands_only:
         reactive.update_blind_zone(
             obstacles, avoid, rear=rear, half_width=config.half_width_m,
@@ -1648,6 +1668,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         state.failed_reason = stuck
         return Decision(None, FAILED, stuck,
                         distance_m=decision.distance_m, bearing=decision.bearing)
+    state.last_odom_vx = odom.get("vx") if isinstance(odom, dict) else None
     state.commanded_vx = vx
     return decision
 
@@ -1675,6 +1696,15 @@ def _account_idle(decision: Decision, state: State, config: Config,
     translating = decision.values is not None and (
         abs(decision.values[0]) > 1e-6 or abs(decision.values[1]) > 1e-6
     )
+    # If odometry is wired and confirms the chassis is physically stationary while
+    # only a sub-0.05 m/s forward micro-creep (below _check_stuck's threshold) is
+    # commanded with no lateral/yaw motion, do not let it defeat idle/blocked timeouts.
+    if (moving and decision.values is not None
+            and 0. < abs(decision.values[0]) <= 0.05
+            and abs(decision.values[1]) <= 1e-6 and abs(decision.values[5]) <= 1e-6
+            and state.last_odom_vx is not None and abs(state.last_odom_vx) < 0.01):
+        moving = False
+        translating = False
     target_live = state.tracker.track is not None and state.tracker.track.observed
     # A newly measured obstruction calls for the same stationary action.
     # Repeated/stale depth and failed publications still consume the idle timeout.

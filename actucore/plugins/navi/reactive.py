@@ -286,8 +286,7 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
                         side_coverage, half_fov_rad=None):
     """Evaluate all candidate headings with one vectorized swept-footprint pass."""
     pivot = (rear - front) / 2.
-    pass_w = passage_width(half_width) + cell
-    comfort_w = half_width + margin + cell
+    pass_w = max(passage_width(half_width), half_width + margin) + cell
     lookahead_max = min(2.5, max(1.4, target_room + .4))
 
     thetas = np.unique(np.concatenate((_BASE_ANGLES, np.array([0., target_yaw], dtype=float))))

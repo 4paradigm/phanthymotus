@@ -207,6 +207,7 @@ class NaviPlugin:
         self._recent = deque(maxlen=int(self._cfg.get("stable_frames", 10)))
         self._depth_map = None
         self._depth_raw = None
+        self._view_depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
         self._depth_source_ms = None
@@ -517,7 +518,7 @@ class NaviPlugin:
         with self._obs_lock:
             self._image_jpeg = None
             self._image_ms = 0
-            self._objects = self._odom = self._depth_map = self._depth_raw = None
+            self._objects = self._odom = self._depth_map = self._depth_raw = self._view_depth_map = None
             self._objects_ms = self._odom_ms = self._depth_ms = 0
             self._depth_bands = {}
             self._recent.clear()
@@ -1626,6 +1627,7 @@ class NaviPlugin:
                     and source_ms <= self._depth_source_ms):
                 return
             self._depth_map = depth
+            self._view_depth_map = depth
             self._depth_raw = None
             self._depth_bands = depth_mod.nearest_by_band(depth)
             self._depth_ms = received_ms
@@ -1667,6 +1669,7 @@ class NaviPlugin:
                 with self._obs_lock:
                     if self._depth_raw is raw:
                         self._depth_map = decoded
+                        self._view_depth_map = decoded
                         self._depth_bands = bands
                         self._depth_raw = None
                     if raw_ns is not None and raw_ns in self._depth_frames and self._depth_frames[raw_ns][0] is raw:
@@ -2035,7 +2038,7 @@ class NaviPlugin:
         snapshot = {
             # Arrays and payloads are *replaced* by their callbacks, never
             # mutated in place, so holding a reference is a safe snapshot.
-            "depth_m": self._depth_map,
+            "depth_m": self._depth_map if self._depth_map is not None else self._view_depth_map,
             "objects": self._objects,
             "jpeg": jpeg,
             "decision": self._last_decision,
