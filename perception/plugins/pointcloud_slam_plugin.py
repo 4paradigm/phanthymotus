@@ -131,6 +131,7 @@ class PointCloudSlamPlugin:
         self._views_idle.set()
         self._lock = threading.RLock()
         self._operation_lock = threading.Lock()
+        self._load_action_lock = threading.Lock()
         self._save_lock = threading.Lock()
         self._worker = None
         self._operation = {}
@@ -280,13 +281,13 @@ class PointCloudSlamPlugin:
         dispose_node(self._executor, node, label=self.PREFIX)
 
     def _finish_load_action(self, status: str, result: dict):
-        with self._operation_lock:
+        with self._load_action_lock:
             pending, self._load_action = self._load_action, None
         if pending is not None:
             _complete_acp_action(pending['action_id'], status, result)
 
     def _on_navigation_status(self, nav_status: dict):
-        with self._operation_lock:
+        with self._load_action_lock:
             pending = self._load_action
         if pending is None:
             return
@@ -986,12 +987,12 @@ class PointCloudSlamPlugin:
                 if nav_status.get('state') == 'localized':
                     return {'state': 'localized', 'map_id': map_id, 'map_name': entry['name'],
                             'revision': revision, 'navigation': nav_status}
-                with self._operation_lock:
+                with self._load_action_lock:
                     if self._load_action is not None:
                         return {'state': 'loading', 'action_id': self._load_action['action_id'],
                                 'map_id': map_id, 'map_name': entry['name'], 'revision': revision}
             action_id = f'load_map-{uuid.uuid4().hex[:8]}'
-            with self._operation_lock:
+            with self._load_action_lock:
                 self._load_action = {'action_id': action_id, 'map_id': map_id,
                                      'map_name': entry['name'], 'revision': revision}
             if self._navigation is None:

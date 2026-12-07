@@ -361,6 +361,7 @@ class SavedNavigationNode(Node):
     def close(self):
         with self._condition:
             self._closed = True
+            self._on_pose = self._on_status = None
             self._stop_event.set()
             if self._timer is not None:
                 self._timer.cancel()
