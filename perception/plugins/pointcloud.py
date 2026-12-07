@@ -296,7 +296,9 @@ class _PointCloudNode(Node):
                 self._input_discovery_errors = 0
                 timer, self._input_discovery_timer = self._input_discovery_timer, None
                 if timer is not None:
-                    self.destroy_timer(timer)
+                    cancel = getattr(timer, "cancel", None)
+                    if callable(cancel):
+                        cancel()
 
     def start(self) -> dict:
         with self._lifecycle_lock:

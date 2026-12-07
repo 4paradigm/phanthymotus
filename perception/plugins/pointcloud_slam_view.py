@@ -4,6 +4,7 @@ Selecting a saved map changes the contents of the same mapping output.
 Different RTAB-Map odometry segments have independent map coordinates; do not
 silently combine or replay them sequentially as if they were one map.
 """
+from array import array
 from copy import deepcopy
 import threading
 
@@ -80,7 +81,8 @@ class SavedMapView(Node):
             if self._closed or self._publisher is None:
                 return
             message = UInt8MultiArray()
-            message.data = self._packet
+            # Use typed array('B') to avoid rclpy per-byte Python validation.
+            message.data = array('B', self._packet)
             self._publisher.publish(message)
 
     def close(self):
@@ -88,5 +90,4 @@ class SavedMapView(Node):
             self._closed = True
             if self._timer:
                 self._timer.cancel()
-                self.destroy_timer(self._timer)
                 self._timer = None
