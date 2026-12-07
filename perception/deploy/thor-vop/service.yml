@@ -1,0 +1,23 @@
+perception:
+  image: __IMAGE__
+  container_name: embodied-perception
+  runtime: nvidia
+  # Required to initialize CUDA under Docker's default seccomp profile on A3 Thor.
+  cap_add: [SYS_NICE]
+  network_mode: host
+  restart: always
+  environment:
+    NVIDIA_VISIBLE_DEVICES: all
+    NVIDIA_DRIVER_CAPABILITIES: compute,utility
+  volumes:
+    - /opt/ros/jazzy:/opt/ros/jazzy:ro
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /usr/local/cuda-12.8:/usr/local/cuda-12.8:ro
+    - /usr/local/cuda-12.8/lib64/libcudart.so.12:/opt/thor/lib/libcudart.so:ro
+    - /usr/lib/aarch64-linux-gnu/libnvinfer.so.10:/opt/thor/lib/libnvinfer.so.10:ro
+    - /usr/lib/aarch64-linux-gnu/libnvinfer_plugin.so.10:/opt/thor/lib/libnvinfer_plugin.so.10:ro
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"

@@ -1,0 +1,28 @@
+mcp_port: 15720
+ws_port: 15721
+plugins:
+  echo_cancellation:
+    enabled: false
+  audio_mixer:
+    enabled: false
+  vop:
+    enabled: true
+    namespace: agibot_a3
+    model: /models/yoloe-26s-seg.engine
+    fps: 3
+  asr:
+    enabled: true
+    asr_model: sensevoice-small
+    device: cpu
+    num_threads: 2
+    warmup: true
+    language: zh-CN
+    vad:
+      model: sherpa_onnx
+      threshold: 0.5
+      silence_ms: 400
+      pre_roll_ms: 500
+    publish_background: false
+    save_vad_segments: false
+    kws:
+      trigger_mode: vad

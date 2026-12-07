@@ -1,0 +1,5 @@
+a678eb395f73aea03e55b63edcc0d31b9d34894a3bd9a05d7945ef9c8cdc6afc  yoloe-26s-seg.engine
+47818587d81fe804bd2cfe0d5b4a164f49f9fcf16fd220243e0b742ddde39168  vocab.json
+c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  sherpa-onnx/sensevoice/model.int8.onnx
+f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  sherpa-onnx/sensevoice/tokens.txt
+9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6  sherpa-onnx/vad/silero_vad.onnx

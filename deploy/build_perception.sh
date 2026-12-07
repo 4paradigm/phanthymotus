@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # build_perception.sh — 构建 perception-stack（感知层）镜像并推送
 #
-# 只有 Jetson GPU 版：感知栈跑在 Jetson 上，之前的 cpu 变体产出的镜像没人部署，
-# 而且已经 build 不过了。
+# 默认构建 Jetson GPU 版。智元 A3 Thor 使用独立的 DriveOS 构建目标。
 #
 # Usage:
 #   ./build_perception.sh                          # JetPack 5.11（默认），交互选源
 #   ./build_perception.sh --jp-version 6.1         # JetPack 6.1
 #   ./build_perception.sh --mirror tuna
+#   ./build_perception.sh --target a3-thor --models-dir /path/to/a3-models
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ "${1:-}" == --target && "${2:-}" == a3-thor ]]; then
+    shift 2
+    exec bash "${SCRIPT_DIR}/build_perception_a3_thor.sh" "$@"
+fi
 
 source "${SCRIPT_DIR}/build_common.sh"
 

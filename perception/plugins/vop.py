@@ -596,7 +596,8 @@ class VideoObjectPerceptionPlugin:
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
-        self._model_name = canonical_model_name(plugin_cfg.get("model", DEFAULT_MODEL))
+        self._configured_model = (plugin_cfg.get("model") or DEFAULT_MODEL).strip()
+        self._model_name = canonical_model_name(self._configured_model)
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
         self._model = None  # lazy load
         self._model_loading = False
@@ -647,6 +648,13 @@ class VideoObjectPerceptionPlugin:
         unknown vocabulary until then.
         """
         try:
+            engine_path = self._configured_engine_path()
+            if engine_path is not None:
+                vocab = self._read_vocab(str(Path(engine_path).with_name("vocab.json")))
+                if vocab and not self._vocabulary:
+                    self._vocabulary = vocab
+                return
+
             from utils.model_downloader import (
                 VOP_MODEL_BUNDLES, ensure_verified_bundle, require_models_subpath,
                 select_bundle_family,
@@ -745,6 +753,12 @@ class VideoObjectPerceptionPlugin:
                      f"input={self._model.input_size}, "
                      f"{len(self._vocabulary)} classes")
 
+    def _configured_engine_path(self) -> str | None:
+        configured = self._configured_model
+        if configured.endswith(".engine") and os.path.isfile(configured):
+            return configured
+        return None
+
     def _resolve_engine(self) -> tuple[str, list[str]]:
         """Return (engine path, frozen vocabulary) for the configured model.
 
@@ -753,11 +767,9 @@ class VideoObjectPerceptionPlugin:
         fetched. There is no `.pt` fallback: silently dropping back to PyTorch
         would cost 8x per frame and look like nothing was wrong.
         """
-        configured = (self._model_name or "").strip()
-        if configured.endswith(".engine") and os.path.isfile(configured):
-            return configured, self._read_vocab(
-                os.path.join(os.path.dirname(configured), "vocab.json")
-            )
+        configured = self._configured_engine_path()
+        if configured is not None:
+            return configured, self._read_vocab(str(Path(configured).with_name("vocab.json")))
 
         from utils.model_downloader import ensure_vop_model
         from utils.model_progress import fetch_status
