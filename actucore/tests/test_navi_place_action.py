@@ -798,3 +798,130 @@ def test_place_checks_limiter_from_rest_on_start_and_watchdog(place_card, monkey
     s.card._tick()
     # (.35,.13) clears the jamb, but (.03,.10) consumes the 3 cm margin.
     assert s.packets[-1]["values"] == [.35, 0., 0., 0., 0., 0.]
+
+
+@pytest.mark.parametrize("older", ["geometry", "depth"])
+def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, older):
+    s = place_card
+    s.grid()
+    s.depth()
+    s.pose()
+    assert s.start()["action_id"]
+    s.now[0] += .45
+    if older == "geometry":
+        # The propagated body pose is current, its last scan still dates from start.
+        s.pose(last_match_stamp_ms=1_000_000)
+        s.depth()
+    else:
+        s.pose()
+        s.card._config.max_depth_age_ms = 475
+    s.card._tick()
+    motion = s.packets[-1]
+    assert any(motion["values"]) and motion["obs_stamp_ms"] == 1_000_000
+    assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + (500 if older == "geometry" else 475)
+    assert s.card._published_until_s == pytest.approx((motion["stamp_ms"] + s.card._ttl_ms) / 1000.)
+
+
+@pytest.mark.parametrize("elapsed", [.500, .501, -.01])
+def test_place_brakes_if_deadline_or_clock_changes_while_planning(place_card, monkeypatch, elapsed):
+    s = place_card
+    s.grid()
+    s.depth()
+    s.pose()
+    assert s.start()["action_id"]
+    decide = s.card._place_decision
+
+    def slow_decision(*args):
+        result = decide(*args)
+        assert any(result.values)
+        s.now[0] += elapsed
+        return result
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_decision)
+    s.card._tick()
+    brake = s.packets[-1]
+    assert brake["values"] == [0.] * 6 and brake["ttl_ms"] == s.card._ttl_ms
+    assert brake["stamp_ms"] == brake["obs_stamp_ms"] == int(s.now[0] * 1000)
+    assert s.card._place_route.recovery and not s.card._state.arrived
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_rear_sweep_includes_a_short_turn_packet_dropped_at_the_driver(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    point = np.empty((0, 2))
+    yaw_rate = .6
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.30, 0., 0., 0., 0., yaw_rate], "approaching",
+                                          place_body_points=point)
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    for _ in range(12):
+        s.pose()
+        s.depth()
+        s.card._tick()
+        s.now[0] += .1
+    assert s.card._limited_twists == ((.30, 0., .6),)
+    yaw_rate = -.6
+    s.now[0] = (s.card._map_pose["last_match_stamp_ms"] + 499) / 1000.
+    s.depth()
+    s.card._tick()
+    assert s.packets[-1]["ttl_ms"] == 1 and s.packets[-1]["values"][5] == -.6
+    s.now[0] += .1
+    s.pose()
+    s.depth()
+    point = np.array([[-.230, -.358]])
+    s.card._tick()
+    # The earlier packet was allowed to arrive for one millisecond. A sink
+    # that dropped it slews to +.5 instead of +.4, sweeping the rear into the jamb.
+    assert s.packets[-1]["values"] == [.30, 0., 0., 0., 0., 0.]
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_short_packets_keep_all_limiter_states_or_brake_and_resume(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._config.max_obs_age_ms = 100
+    for _ in range(18):
+        s.pose()
+        s.depth()
+        s.card._tick()
+        assert len(s.card._limited_twists) <= plugin._MAX_LIMITER_STATES
+        s.now[0] += .05
+    assert all(p["values"][0] > 0 and p["ttl_ms"] == 100 for p in s.packets[:2])
+    stop = next(i for i, p in enumerate(s.packets) if not any(p["values"]))
+    assert s.packets[stop]["ttl_ms"] == s.card._ttl_ms
+    assert s.packets[stop + 1]["values"][0] > 0
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_sweep_checked_before_watchdog_cannot_drive_after_baseline_changes(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    s.now[0] += .49
+    s.pose()
+    s.depth()
+    decide = s.card._place_decision
+
+    def slow_sweep(*args):
+        decision = decide(*args)
+        assert any(decision.values)
+        s.now[0] += .03
+        return decision
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_sweep)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.packets[-1]["ttl_ms"] == s.card._ttl_ms

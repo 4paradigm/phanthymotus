@@ -54,6 +54,8 @@ CONTROL_MODE = "twist"
 ACTION_DIM = 6
 REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
 _DEPTH_PAIR_HISTORY = 8
+# Two possible initial limiter states and two short packets, each delivered or dropped.
+_MAX_LIMITER_STATES = 8
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
@@ -163,6 +165,7 @@ class NaviPlugin:
         self._publish_failures = 0
         self._published_twist = (0., 0., 0.)
         self._limited_twists = ()
+        self._uncertain_step = False
         self._published_until_s = 0.
         self._last_error = ""
         self._last_decision = None
@@ -521,6 +524,7 @@ class NaviPlugin:
             self._last_decision = None
             self._published_twist = (0., 0., 0.)
             self._limited_twists = ()
+            self._uncertain_step = False
             self._published_until_s = 0.
             self._last_tick = 0.
             self._paused = False
@@ -1061,7 +1065,7 @@ class NaviPlugin:
             # the latest admissible receipt expired, a watchdog-rebased sink
             # starts at rest; a sink that retains its baseline follows [0].
             retained = self._limited_twists
-            if since_send >= watchdog + self._ttl_ms:
+            if since_send >= watchdog + self._ttl_ms and not self._uncertain_step:
                 retained = retained[:1]
             return (*retained, rest)
         return self._limited_twists
@@ -1080,6 +1084,20 @@ class NaviPlugin:
             else:
                 result.append(max(prior-step, min(prior+step, want)))
         return tuple(result)
+
+    def _next_limiter_steps(self, twist, now, short_delivery):
+        origins = self._step_origins(now)
+        reached = tuple(dict.fromkeys(self._limited_step(twist, prior) for prior in origins))
+        if self._place_route is None or not (self._descriptor.get("limits") or {}).get("max_delta_per_step"):
+            return reached, False
+        if short_delivery and any(twist):
+            reached = tuple(dict.fromkeys((*reached, *origins)))
+        uncertain = (short_delivery or self._uncertain_step) and len(reached) > 1
+        if uncertain and any(twist) and len(reached) > _MAX_LIMITER_STATES:
+            # Brake instead of omitting a possible curvature or letting sweep
+            # checks grow without bound during a string of short deliveries.
+            return (), True
+        return reached, uncertain
 
     def _place_decision(self, depth, odom, now, dt):
         stop = [0.] * ACTION_DIM
@@ -2183,9 +2201,13 @@ class NaviPlugin:
                 if live:
                     values = message["values"]
                     self._published_twist = (values[0], values[1], values[5])
-                    self._limited_twists = tuple(dict.fromkeys(
-                        self._limited_step(self._published_twist, prior) for prior in self._step_origins(now)))
-                    self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
+                    short_delivery = (self._place_route is not None and
+                                      message["stamp_ms"] + message["ttl_ms"] < int(now * 1000) + self._ttl_ms)
+                    self._limited_twists, self._uncertain_step = self._next_limiter_steps(
+                        self._published_twist, now, short_delivery)
+                    # A shorter delivery TTL vetoes a late packet at the sink.
+                    # An already-applied twist can keep moving until braked.
+                    self._published_until_s = (message["stamp_ms"] + self._ttl_ms) / 1000.
                     self._state.pending_stop = None
                     self._state.arrived = decision.status == policy_mod.ARRIVED
         if override is not None and self._place_route:
@@ -2212,9 +2234,11 @@ class NaviPlugin:
         return message
 
     def _message_for(self, decision, depth, now):
-        values = decision.values
-        obs_ms = self._objects_ms or int(now * 1000)
-        if any(values) and depth:
+        sent_at = time.time() if self._place_route else now
+        sent_ms = int(sent_at * 1000)
+        ttl_ms = self._ttl_ms
+        obs_ms = self._objects_ms or sent_ms
+        if any(decision.values) and depth:
             source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
             recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
             if (self._depth_header_host_time
@@ -2227,7 +2251,30 @@ class NaviPlugin:
             # while the original target is temporarily occluded.
             track = self._state.tracker.track
             if self._place_route:
-                obs_ms = min(self._map_pose["stamp_ms"], depth_ms)
+                match_ms = self._map_pose["last_match_stamp_ms"]
+                obs_ms = min(match_ms, depth_ms)
+                match_deadline = match_ms + int(self._config.max_obs_age_ms)
+                depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
+                # Expensive sweep checks must not extend the original command lease
+                # or authorize a turn from a limiter baseline the watchdog has reset.
+                nominal_deadline = int(now * 1000) + ttl_ms
+                deadline = min(match_deadline, depth_ms + int(depth_age), nominal_deadline)
+                remaining_ms = deadline - sent_ms
+                twist = tuple(decision.values[i] for i in (0, 1, 5))
+                steps, _ = self._next_limiter_steps(twist, now, deadline < nominal_deadline)
+                limiter_ready = steps and self._step_origins(sent_at) == self._step_origins(now)
+                if remaining_ms > 0 and sent_at >= now and limiter_ready:
+                    ttl_ms = min(ttl_ms, remaining_ms)
+                else:
+                    # Planning itself may consume the final observation budget.
+                    # A brake has its ordinary delivery TTL and no stale observation.
+                    if sent_ms >= match_deadline or sent_at < now:
+                        self._place_lost()
+                    decision.values = [0.] * ACTION_DIM
+                    decision.status = policy_mod.BLIND
+                    decision.reason = ("地点导航的观测或运动指令已过期" if limiter_ready
+                                       else "等待确认底盘限幅状态")
+                    obs_ms = sent_ms
             elif (decision.status == policy_mod.SEARCHING
                     or self._state.reactive.target_heading is not None
                     or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
@@ -2235,10 +2282,10 @@ class NaviPlugin:
             else:
                 obs_ms = min(obs_ms, depth_ms)
         else:
-            obs_ms = int(now * 1000)
-        return self._command_message(values, now, obs_ms)
+            obs_ms = sent_ms
+        return self._command_message(decision.values, sent_at, obs_ms, ttl_ms)
 
-    def _command_message(self, values, now, obs_ms):
+    def _command_message(self, values, now, obs_ms, ttl_ms):
         """Build one guarded normal-navigation command."""
         self._seq += 1
         message = build_message(
@@ -2252,7 +2299,7 @@ class NaviPlugin:
             # command generated this instant from a 1100 ms old frame is the
             # characteristic failure here, and only this number catches it.
             obs_stamp_ms=obs_ms,
-            ttl_ms=self._ttl_ms,
+            ttl_ms=ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
         )
 

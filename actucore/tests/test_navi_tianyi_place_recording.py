@@ -72,7 +72,7 @@ def test_recorded_depth_drives_and_brakes_without_false_arrival(monkeypatch, req
 
     def open_publisher():
         def publish(message):
-            packets.append((now, latest_depth, latest_match, json.loads(message.data)["values"]))
+            packets.append((now, latest_depth, latest_match, json.loads(message.data)))
         card._node, card._publisher = node, SimpleNamespace(publish=publish)
 
     monkeypatch.setattr(card, "_open_publisher", open_publisher)
@@ -124,17 +124,20 @@ def test_recorded_depth_drives_and_brakes_without_false_arrival(monkeypatch, req
     now = tick + 10**9
     card._tick()
     assert action and card._acp_action_id == action["action_id"] and not completions and not card._state.arrived
-    assert any(values[0] > 0 for _, _, _, values in packets)
+    assert any(msg["values"][0] > 0 for _, _, _, msg in packets)
 
     # Compare integer milliseconds, as in Navi's wire freshness contract.
     def age_ms(packet):
         t, d, m, _ = packet
         return t // 10**6 - min(d, m) // 10**6
 
-    assert all(age_ms(p) <= 500 for p in packets if any(p[3]))
-    expired_stops = [b for a, b in zip(packets, packets[1:]) if any(a[3]) and not any(b[3]) and age_ms(b) > 500]
+    for _, d, m, msg in packets:
+        if any(msg["values"]):
+            # A sink can receive this packet at any time up to its delivery TTL.
+            assert msg["stamp_ms"] + msg["ttl_ms"] <= min(d, m) // 10**6 + 500
+    expired_stops = [b for a, b in zip(packets, packets[1:]) if any(a[3]["values"]) and not any(b[3]["values"]) and age_ms(b) > 500]
     assert expired_stops, "expected the active action to brake on expiry"
     stop_ns = expired_stops[0][0]
-    resumed = next((p for p in packets if p[0] > stop_ns and any(p[3])), None)
+    resumed = next((p for p in packets if p[0] > stop_ns and any(p[3]["values"])), None)
     assert resumed is not None and min(resumed[1:3]) > stop_ns, "resume requires new geometry and depth"
-    assert not any(packets[-1][3])
+    assert not any(packets[-1][3]["values"])
