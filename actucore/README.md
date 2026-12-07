@@ -369,6 +369,13 @@ r1_sz 上一条追人的轨迹就这样被重捕到一个灭火器/路锥上（v
   按载荷内容绑定的（刻意如此），所以把 A 相机的 vop 接到 B 相机的深度上一直是接得通的，
   会算出看起来合理但错的距离，且任何日志里都没有痕迹。两边都声明 `id` 之后，这就是
   一次比较。原来的 navi 计划承诺过这条检查，从没实现。
+- **相机外参 `motus.camera_mount/1`（`vendor.body_mount`）原点约定**：当相机声明外参
+  （`transform_direction: "body_from_camera"`，`length_unit: "m"`，支持 `mode: "static"`
+  固定外参与 `mode: "dynamic"` 逐帧配对）时，`parent_frame`（`base_footprint` / `base_link` /
+  `body`）**统一以机器人机身中心在水平地面的投影为原点（`x` 向前、`y` 向左、`z = 0` 恒为地面）**。
+  `navi` 直接按 `body_z > 0.20 m` 滤除地面像素并投影 3D 障碍/目标；若不同厂家原厂 URDF
+  将 `base_link` 定义在骨盆或躯干中心，由对应机型 Driver 在发布 `body_mount` 时完成向地面原点的
+  平移归一化，不在 `navi` 中做机型特判。
 
 ### 第二个输出口：它看到了什么、决定了什么
 
