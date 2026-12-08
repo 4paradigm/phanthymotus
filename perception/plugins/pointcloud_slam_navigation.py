@@ -238,6 +238,66 @@ def _build_layers(reference, origin, resolution, sigma, cv2):
     return layers
 
 
+def _orb_descriptors(image_or_bytes, cv2, orb):
+    if image_or_bytes is None or orb is None:
+        return None
+    if isinstance(image_or_bytes, (bytes, bytearray, memoryview)):
+        arr = np.frombuffer(image_or_bytes, dtype=np.uint8)
+        if not arr.size:
+            return None
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+    else:
+        img = np.asarray(image_or_bytes)
+        if img.ndim == 3:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        elif img.ndim == 2:
+            gray = img
+        else:
+            return None
+    if gray is None or gray.size == 0:
+        return None
+    _, des = orb.detectAndCompute(gray, None)
+    return des if des is not None and len(des) >= 8 else None
+
+
+def _visual_keyframes(database, cv2, orb, *, max_keyframes=120):
+    if orb is None or not hasattr(cv2, 'imdecode'):
+        return []
+    keyframes = []
+    try:
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+            cols = {row[1] for row in conn.execute('PRAGMA table_info(Data)')}
+            if 'image' not in cols:
+                return []
+            poses = _optimized_poses(conn)
+            if not poses:
+                return []
+            for node_id, blob in conn.execute('SELECT id, image FROM Data WHERE image IS NOT NULL ORDER BY id'):
+                if node_id <= 0 or node_id not in poses or not blob:
+                    continue
+                pose = poses[node_id]
+                planar = _planar(float(pose[0, 3]), float(pose[1, 3]), _yaw(pose))
+                if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .45
+                       and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(18)
+                       for prev, _ in keyframes):
+                    continue
+                des = _orb_descriptors(blob, cv2, orb)
+                if des is not None:
+                    keyframes.append((planar, des))
+                    if len(keyframes) >= max_keyframes:
+                        break
+    except sqlite3.Error:
+        return []
+    return keyframes
+
+
+def _orb_match_count(des_q, des_kf, bf):
+    if des_q is None or des_kf is None or len(des_q) < 2 or len(des_kf) < 2:
+        return 0
+    pairs = bf.knnMatch(des_q, des_kf, k=2)
+    return sum(1 for pair in pairs if len(pair) == 2 and pair[0].distance < .75 * pair[1].distance)
+
+
 class SavedMapNavigation:
     """Own one serial worker per selected segment. No methods perform ROS I/O."""
     _accepts_stop_event = True
@@ -259,6 +319,13 @@ class SavedMapNavigation:
             self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1
             self._layers = _build_layers(self._reference, self._origin, _RESOLUTION, .14, cv2)
             self._coarse_layers = _build_layers(self._reference, self._origin, _COARSE_RESOLUTION, .32, cv2)
+            if hasattr(cv2, 'ORB_create') and hasattr(cv2, 'BFMatcher'):
+                self._orb = cv2.ORB_create(400)
+                self._bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+                self._visual_keyframes = _visual_keyframes(database, cv2, self._orb)
+            else:
+                self._orb = self._bf = None
+                self._visual_keyframes = []
             self.grid = grid_future.result()
         self.reset()
 
@@ -388,7 +455,17 @@ class SavedMapNavigation:
                     break
         return distinct
 
-    def _global(self):
+    def _visual_scores(self, rgb_image):
+        if rgb_image is None or not self._visual_keyframes or self._orb is None or self._bf is None:
+            return []
+        import cv2
+        des_q = _orb_descriptors(rgb_image, cv2, self._orb)
+        if des_q is None:
+            return []
+        return [(_orb_match_count(des_q, des_kf, self._bf), kf_pose)
+                for kf_pose, des_kf in self._visual_keyframes]
+
+    def _global(self, *, rgb_image=None):
         anchor = self._window[0][2]
         inv = np.linalg.inv(anchor)
         relative = [inv @ pose for _, _, pose in self._window]
@@ -408,27 +485,57 @@ class SavedMapNavigation:
         if len(hold) > _MAX_GLOBAL_FIT_POINTS:
             hold = hold[::max(1, len(hold) // _MAX_GLOBAL_FIT_POINTS)]
         candidates = self._candidates(fit)
+        # Visual retrieval: inject top strong ORB keyframes as extra candidates so
+        # narrow-FOV cameras can disambiguate geometrically identical walls.
+        vis_matches = self._visual_scores(rgb_image)
+        if vis_matches:
+            # Map each visual keyframe (captured at the latest window pose) back to window[0].
+            rel_last = relative[-1]
+            rel_last_inv = np.linalg.inv(rel_last)
+            added = 0
+            for count, kf_pose in sorted(vis_matches, key=lambda c: c[0], reverse=True):
+                if count < 18:
+                    break
+                anchor_guess = kf_pose @ rel_last_inv
+                if not any(_near(anchor_guess, other) for other in candidates):
+                    candidates.append(anchor_guess)
+                    added += 1
+                    if added == 2:
+                        break
         if not candidates:
             return None, 0., 0.
-        # Refine all 8 distinct candidates in 3D before picking the best (never early-exit on a rival).
+
+        def _vis_support(anchor_pose):
+            if not vis_matches:
+                return 0.
+            latest_pose = anchor_pose @ relative[-1]
+            best_m = max(
+                (count for count, kf_pose in vis_matches
+                 if np.linalg.norm(latest_pose[:2, 3] - kf_pose[:2, 3]) < 2.5
+                 and abs(math.remainder(_yaw(latest_pose) - _yaw(kf_pose), 2 * math.pi)) < math.radians(50)),
+                default=0,
+            )
+            return min(1., best_m / 30.)
+
+        # Refine all distinct candidates in 3D before picking the best.
         stage1 = []
         for candidate in candidates:
             pose = self._refine(fit, candidate, steps=8, checks=8)
             score, med_err = self._validation(hold, pose)
-            stage1.append((score, med_err, pose))
-        stage1.sort(key=lambda c: (c[0] - .5 * c[1], c[0]), reverse=True)
-        # Polish top 3 candidates with full-accuracy FLANN checks and rank by inlier + median error.
+            stage1.append((score, med_err, _vis_support(pose), pose))
+        stage1.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
+        # Polish top 3 candidates with full-accuracy FLANN checks and rank by geometry + visual support.
         checks = []
-        for idx, (s1, e1, pose) in enumerate(stage1):
+        for idx, (s1, e1, v1, pose) in enumerate(stage1):
             if idx < 3:
                 pose = self._refine(fit, pose, steps=8, checks=16)
                 s2, e2 = self._validation(hold, pose)
-                checks.append((s2, e2, pose))
+                checks.append((s2, e2, _vis_support(pose), pose))
             else:
-                checks.append((s1, e1, pose))
-        checks.sort(key=lambda c: (c[0] - .5 * c[1], c[0]), reverse=True)
-        score, _, best = checks[0]
-        rival = max((s for s, _, p in checks[1:] if not _near(best, p)), default=0.)
+                checks.append((s1, e1, v1, pose))
+        checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
+        score, _, _, best = checks[0]
+        rival = max((s for s, _, _, p in checks[1:] if not _near(best, p)), default=0.)
         accepted = score >= .78
         correction = best @ inv if accepted else None
         return correction, score, rival
@@ -437,7 +544,7 @@ class SavedMapNavigation:
         return score >= .78
 
     def observe(self, stamp_ns, body_points, odom_from_body, *, stationary_since_ns=None,
-                reacquiring=False, odom_gap_stamp_ns=None):
+                reacquiring=False, odom_gap_stamp_ns=None, rgb_image=None):
         """Accept matched capture-time inputs. Every emitted pose verifies the current scan."""
         result = dict(status='searching', pose=None, stamp_ns=stamp_ns, last_match_stamp_ns=None,
                       inlier_fraction=0.)
@@ -502,7 +609,7 @@ class SavedMapNavigation:
                     return result
             self._last_search = stamp_ns, pose.copy()
             self._last_search_frames = self._frames_seen
-            correction, score, rival = self._global()
+            correction, score, rival = self._global(rgb_image=rgb_image)
             result.update(global_inlier_fraction=score, alternative_fraction=rival)
             if correction is None:
                 return result

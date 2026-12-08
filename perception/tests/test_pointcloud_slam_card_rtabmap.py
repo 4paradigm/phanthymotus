@@ -1957,3 +1957,42 @@ def test_load_map_acp_action_times_out_and_clears_pending(monkeypatch):
     assert result['map_name'] == '3f'
     assert 'timed out' in result['reason']
     assert plugin._load_action is None
+
+
+def test_visual_orb_reranking_disambiguates_geometrically_identical_rooms(tmp_path, monkeypatch):
+    import sys
+    import types
+    import numpy as np
+    from plugins import pointcloud_slam_navigation as navigation
+
+    fake_cv2 = _fake_cv2_module()
+    monkeypatch.setitem(sys.modules, 'cv2', fake_cv2)
+    monkeypatch.setattr(navigation, '_grid', lambda path, **kw: {})
+
+    db, body, saved = _make_nav_db(tmp_path, repeated=True)
+    second = saved.copy()
+    second[0, 3] += 12.
+
+    # Inject synthetic visual keyframes: room 1 has descriptor 0x00, room 2 has descriptor 0xFF.
+    engine = navigation.SavedMapNavigation(db)
+    des_room1 = np.zeros((30, 32), dtype=np.uint8)
+    des_room2 = np.full((30, 32), 255, dtype=np.uint8)
+
+    class _FakeOrb:
+        def detectAndCompute(self, img, _mask):
+            return [None] * 30, (des_room2 if int(img[0, 0]) == 2 else des_room1)
+
+    class _FakeBF:
+        def knnMatch(self, q, train, k=2):
+            same = bool(np.array_equal(q, train))
+            d0, d1 = (2.0, 40.0) if same else (50.0, 52.0)
+            return [[types.SimpleNamespace(distance=d0), types.SimpleNamespace(distance=d1)] for _ in range(len(q))]
+
+    engine._orb = _FakeOrb()
+    engine._bf = _FakeBF()
+    engine._visual_keyframes = [(saved, des_room1), (second, des_room2)]
+
+    # Query with room 2's image -> must pick room 2 (+12m), not room 1.
+    res = engine.observe(1_000_000_000, body, np.eye(4), rgb_image=np.full((8, 8), 2, dtype=np.uint8))
+    assert res['status'] == 'localized'
+    np.testing.assert_allclose(res['pose'][:2, 3], second[:2, 3], atol=.05)

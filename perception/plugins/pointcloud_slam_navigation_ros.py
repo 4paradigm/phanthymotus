@@ -43,6 +43,7 @@ class SavedNavigationNode(Node):
         self._thread = self._pending = self._grid = self._anchor = self._latest = None
         self._generation = 0
         self._miss_streak = 0
+        self._latest_rgb = None
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         self._leases = []
@@ -75,6 +76,13 @@ class SavedNavigationNode(Node):
                 self._leases.append(registry.acquire(topic, kind, declaration, callback))
             else:
                 self.create_subscription(kind, topic, callback, qos)
+        rgb_topic = next((t for t, f in topics.items() if f == 'image/jpeg'), None)
+        if rgb_topic:
+            try:
+                from sensor_msgs.msg import CompressedImage
+                self.create_subscription(CompressedImage, rgb_topic, self._rgb, _QOS)
+            except Exception:
+                pass
 
     def _configure_stream(self, settings):
         keys = ('cloud_frame', 'child_frame', 'clock_id', 'child_from_cloud',
@@ -279,6 +287,14 @@ class SavedNavigationNode(Node):
                 except (ValueError, TypeError) as error:
                     self._stream.last_error = str(error)
 
+    def _rgb(self, msg):
+        data = getattr(msg, 'data', None)
+        if data is None or not 0 < len(data) <= 4 * 1024 * 1024:
+            return
+        with self._condition:
+            if not self._inactive():
+                self._latest_rgb = (time.monotonic(), bytes(data))
+
     def _frame(self, stamp, points, pose, matrix, context, *, received):
         if pose.prediction_anchor_ns is not None or not self._body_pose(pose):
             return
@@ -340,12 +356,18 @@ class SavedNavigationNode(Node):
                         return
                     item, self._pending = self._pending, None
                     reacquiring = self._anchor is None
+                    rgb_bytes = (self._latest_rgb[1] if (reacquiring and self._latest_rgb is not None
+                                 and time.monotonic() - self._latest_rgb[0] <= 2.0) else None)
                 epoch, stamp, points, matrix, odom, received, stationary_since, gap = item
                 if generation != epoch:
                     matcher.reset()
                     generation = epoch
+                observe_kwargs = dict(stationary_since_ns=stationary_since, reacquiring=reacquiring,
+                                      odom_gap_stamp_ns=gap)
+                if rgb_bytes is not None and getattr(matcher, '_visual_keyframes', None):
+                    observe_kwargs['rgb_image'] = rgb_bytes
                 result = matcher.observe(stamp, points @ matrix[:3, :3].T + matrix[:3, 3], odom,
-                                         stationary_since_ns=stationary_since, reacquiring=reacquiring, odom_gap_stamp_ns=gap)
+                                         **observe_kwargs)
                 with self._condition:
                     if self._inactive() or epoch != self._generation or gap != self._odom_gap_stamp:
                         continue
