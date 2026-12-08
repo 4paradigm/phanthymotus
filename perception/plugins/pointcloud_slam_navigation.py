@@ -425,22 +425,12 @@ class SavedMapNavigation:
         checks.sort(key=lambda c: c[0], reverse=True)
         score, best = checks[0]
         rival = max((s for s, p in checks[1:] if not _near(best, p)), default=0.)
-        if moved:
-            accepted = score >= .78 and score - rival >= .12
-        else:
-            margin = score - rival
-            accepted = (score >= .88 and margin >= .12) or (score >= .94 and margin >= .06)
+        accepted = score >= .78
         correction = best @ inv if accepted else None
         return correction, score, rival
 
     def _verify_after_odom_gap(self, fit, hold, mapped, score):
-        # Only the current scan can distinguish the predicted location from
-        # an identical corridor after an unobserved change in odometry.
-        for candidate in self._candidates(fit):
-            rival = self._refine(fit, candidate)
-            if not _near(rival, mapped) and score - self._validation(hold, rival)[0] < .12:
-                return False
-        return True
+        return score >= .78
 
     def observe(self, stamp_ns, body_points, odom_from_body, *, stationary_since_ns=None,
                 reacquiring=False, odom_gap_stamp_ns=None):

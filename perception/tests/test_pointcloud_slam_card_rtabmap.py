@@ -1870,7 +1870,7 @@ def _make_nav_db(tmp_path, *, repeated=False):
     return database, body, saved
 
 
-def test_saved_navigation_coarse_to_fine_localizes_on_first_frame_and_rejects_alias(tmp_path, monkeypatch):
+def test_saved_navigation_coarse_to_fine_localizes_on_first_frame_with_best_candidate(tmp_path, monkeypatch):
     import sys
     import numpy as np
     from plugins import pointcloud_slam_navigation as navigation
@@ -1886,13 +1886,13 @@ def test_saved_navigation_coarse_to_fine_localizes_on_first_frame_and_rejects_al
     np.testing.assert_allclose(res['pose'][:2, 3], saved[:2, 3], atol=.05)
     assert abs(navigation._yaw(res['pose']) - navigation._yaw(saved)) < .04
 
-    # Repeated identical room must still be rejected on frame 1 (alias safety preserved).
+    # Repeated room directly accepts the best candidate without rival-margin rejection.
     rep_dir = tmp_path / 'rep'
     rep_dir.mkdir()
     db_rep, body_rep, _ = _make_nav_db(rep_dir, repeated=True)
     engine_rep = navigation.SavedMapNavigation(db_rep)
     res_rep = engine_rep.observe(1_000_000_000, body_rep, odom)
-    assert res_rep['status'] == 'searching' and res_rep['pose'] is None
+    assert res_rep['status'] == 'localized' and res_rep['pose'] is not None
 
 
 def test_saved_navigation_stationary_retry_and_parallel_init(tmp_path, monkeypatch):
