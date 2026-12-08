@@ -115,6 +115,8 @@ class ScanMotion:
         self._subscriptions=[]
         self._generation=0
         self._current_namespace=namespace
+        self._paused=False
+        self._reset_needed=False
         self.error=None;self.dropped=0
 
     def submit(self, stamp, points, matrix):
@@ -123,12 +125,25 @@ class ScanMotion:
         points=np.ascontiguousarray(points@matrix[:3,:3].T+matrix[:3,3],dtype='<f4')
         with self._condition:
             if self._stop.is_set() or self.error:return
+            self._paused=False
             if len(self._queue)==self._queue.maxlen:self.dropped+=1
             self._queue.append((stamp,points))
             if self._thread is None:
                 self._thread=threading.Thread(target=self._run,daemon=True,name='slam-local-scan-motion')
                 self._thread.start()
             self._condition.notify()
+
+    def pause(self):
+        with self._condition:
+            if self._thread is None or self._paused:return
+            self._paused=True
+            self._reset_needed=True
+            self._queue.clear()
+            self._inflight=None
+            self._result.set()
+            self._condition.notify_all()
+        with self.timeline.lock:
+            self.timeline.pending.clear();self.timeline.poses.clear();self.timeline._seed=None
 
     def _observe(self, kind, message, generation=None):
         stamp=message.header.stamp.sec*10**9+message.header.stamp.nanosec
@@ -184,6 +199,7 @@ class ScanMotion:
         self._log_thread.start()
         deadline=time.monotonic()+30.
         while not publisher.get_subscription_count() and not self._stop.wait(.02):
+            if self._paused:return publisher,frame
             if self._process.poll() is not None:raise RuntimeError('native scan motion exited during startup')
             if time.monotonic()>deadline:raise RuntimeError('native scan motion discovery timed out')
         return publisher,frame
@@ -194,11 +210,21 @@ class ScanMotion:
         publisher=None
         try:
             if self._stop.is_set():return
-            publisher,frame=self._start_native()
+            if not self._paused:
+                publisher,frame=self._start_native()
             while not self._stop.is_set():
                 with self._condition:
-                    self._condition.wait_for(lambda:self._queue or self._stop.is_set(),timeout=.25)
+                    should_reset=self._paused or self._reset_needed
+                    if should_reset:self._reset_needed=False
+                if should_reset and publisher is not None:
+                    self._terminate()
+                    publisher=None
+                with self._condition:
+                    self._condition.wait_for(
+                        lambda:(not self._paused and bool(self._queue)) or self._reset_needed or self._stop.is_set(),
+                        timeout=.25)
                     if self._stop.is_set():break
+                    if self._paused or self._reset_needed:continue
                     if not self._queue:
                         if publisher is not None and self._process.poll() is not None:raise RuntimeError('native scan motion exited')
                         continue
@@ -206,6 +232,13 @@ class ScanMotion:
                 if publisher is None:
                     if self._stop.is_set():break
                     publisher,frame=self._start_native()
+                    with self._condition:
+                        reset_now=self._paused or self._reset_needed
+                        if reset_now:self._reset_needed=False
+                    if reset_now:
+                        self._terminate()
+                        publisher=None
+                        continue
                 if self._stop.is_set():break
                 message=PointCloud2()
                 message.header.stamp.sec,message.header.stamp.nanosec=divmod(stamp,10**9)
@@ -217,12 +250,14 @@ class ScanMotion:
                 from array import array
                 message.data=array('B',points.tobytes())
                 with self._condition:
+                    if self._paused or self._reset_needed:continue
                     self.timeline.begin(stamp)
                     self._inflight=stamp;self._result.clear()
                 publisher.publish(message)
                 until=time.monotonic()+max(1.,self.settings['max_update_ms']/1000.)
                 timed_out=False
                 while not self._stop.is_set() and not self._result.wait(.02):
+                    if self._paused or self._reset_needed:break
                     if time.monotonic()>until:
                         with self._condition:
                             if not self._result.is_set():
@@ -231,8 +266,11 @@ class ScanMotion:
                                 timed_out=True
                         break
                     if self._process.poll() is not None:raise RuntimeError('native scan motion exited')
-                with self._condition:self._inflight=None
-                if timed_out:
+                with self._condition:
+                    self._inflight=None
+                    reset_now=timed_out or self._paused or self._reset_needed
+                    if reset_now:self._reset_needed=False
+                if reset_now:
                     self._terminate()
                     publisher=None
         except Exception as error:
@@ -289,7 +327,8 @@ class ScanMotion:
     def status(self):
         with self._condition:
             queued=len(self._queue)
-        return dict(state='unavailable' if self.error else 'estimating' if self._thread else 'waiting',
+            active=self._thread is not None and not self._paused
+        return dict(state='unavailable' if self.error else 'estimating' if active else 'waiting',
             reason=self.error,queued=queued,dropped=self.dropped,namespace=self._current_namespace,
             process_pid=self._process.pid if self._process is not None else None,
             stopped=self._stop.is_set(),worker_alive=bool(self._thread and self._thread.is_alive()),

@@ -1715,3 +1715,66 @@ def test_grid_export_cancels_promptly_on_stop_event(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='cancelled'):
         navigation._grid(tmp_path / 'map.db', stop_event=stop)
     assert terminated == ['terminate']
+
+
+def test_grid_fills_only_small_isolated_unknown_speckles():
+    import numpy as np
+    from plugins import pointcloud_slam_navigation as navigation
+
+    grid = np.zeros((20, 20), dtype=np.int8)
+    # 1. Isolated 2x2 speckle (area=4 <= 25) enclosed by 0 -> should fill to 0.
+    grid[3:5, 3:5] = -1
+    # 2. Isolated 5x6 blob (area=30 > 25) enclosed by 0 -> must remain -1.
+    grid[2:7, 10:16] = -1
+    # 3. Border-touching 2x2 speckle -> must remain -1.
+    grid[0:2, 6:8] = -1
+    # 4. Obstacle-adjacent 2x2 speckle -> must remain -1.
+    grid[12:14, 3:5] = -1
+    grid[12, 5] = 100
+
+    navigation._fill_unknown_speckles(grid)
+    assert np.all(grid[3:5, 3:5] == 0)
+    assert np.all(grid[2:7, 10:16] == -1)
+    assert np.all(grid[0:2, 6:8] == -1)
+    assert np.all(grid[12:14, 3:5] == -1)
+    assert grid[12, 5] == 100
+
+
+def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds_beyond():
+    import math
+    import numpy as np
+    from types import SimpleNamespace
+    from plugins import pointcloud_slam_navigation_ros as ros
+
+    node = ros.SavedNavigationNode('', dict(map_id='m', revision=1, segment_id='s'), [], threading.Event())
+    node._stream = SimpleNamespace(max_age_s=2.)
+    try:
+        now = time.monotonic()
+        eye = np.eye(4)
+
+        def pose_with(x, yaw_deg):
+            c, s = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+            m = np.eye(4)
+            m[0, 0], m[0, 1], m[1, 0], m[1, 1] = c, -s, s, c
+            m[0, 3] = x
+            return m
+
+        # 30 deg + 0.5 m stays localized (within 35 deg / 0.6 m).
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.5, 30.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'localized'
+
+        # 36 deg drops to lost.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(0., 36.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'lost'
+
+        # 0.65 m drops to lost.
+        node._anchor = (1_000_000_000, eye, eye, now)
+        node._latest = (1_200_000_000, pose_with(.65, 0.), 'body', now)
+        node._publish_current()
+        assert node.status()['state'] == 'lost'
+    finally:
+        node.close()

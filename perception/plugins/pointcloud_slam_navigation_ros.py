@@ -296,7 +296,7 @@ class SavedNavigationNode(Node):
         # Bound dead reckoning between map corrections, including stalled scans.
         if (stamp < matched or stamp - matched > self._stream.max_age_s * 1e9
                 or time.monotonic() - min(received, scan_received) > self._stream.max_age_s
-                or np.linalg.norm(delta[:2, 3]) > .4 or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(20)):
+                or np.linalg.norm(delta[:2, 3]) > .6 or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(35)):
             self._anchor = None
             self._pose_status('lost', matched)
             return

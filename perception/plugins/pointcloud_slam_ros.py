@@ -92,6 +92,8 @@ _MEASURED_RGB_WAIT_MS = 400
 _FIRST_MAP_RGB_WAIT_MS = _MEASURED_RGB_WAIT_MS
 # Allow one default RTAB-Map detection period for native startup and a usable root.
 _MAP_ROOT_WINDOW_S = 1.
+# Keep on-demand scan motion active briefly after an async RGB fallback.
+_MOTION_FALLBACK_WINDOW_S = 5.
 _NATIVE_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST, depth=2, durability=DurabilityPolicy.VOLATILE)
 
@@ -196,6 +198,8 @@ class RtabmapNode(Node):
         self._motion_generation = 0
         self._admission_seq = self._published_seq = self._pose_loss_seq = 0
         self._motion = None
+        self._motion_fallback_until = None
+        self._recent_clouds = deque(maxlen=2)
         self._cloud_ingress = OrderedDict()
         self._rgb_reservations = OrderedDict()
         self._map_decision = None
@@ -302,10 +306,57 @@ class RtabmapNode(Node):
     def _stopped(self):
         return self._capture_stop.is_set() or self._project_stop.is_set()
 
-    def _observe_motion(self, stamp, cloud, matrix):
+    def _should_feed_motion(self, now=None):
+        if self.stream._odom_state != 'tracking' or not self.stream._poses:
+            return True
+        if self._motion_fallback_until is not None:
+            current = self._receipt_clock() if now is None else now
+            if current < self._motion_fallback_until:
+                return True
+            self._motion_fallback_until = None
+        return False
+
+    def _submit_motion_cloud(self, stamp, cloud, matrix):
         if not self._stopped() and self._motion is not None:
-            _,_,points=decode_cloud(cloud,max_points=self.stream.max_cloud_points)
-            self._motion.submit(stamp,points,matrix)
+            _, _, points = decode_cloud(cloud, max_points=self.stream.max_cloud_points)
+            self._motion.submit(stamp, points, matrix)
+
+    def _flush_motion_buffer(self, *, exclude_stamp=None):
+        if self._stopped() or self._motion is None or not self._recent_clouds:
+            return
+        now = self._receipt_clock()
+        max_span_s = max(1.5, self.stream.max_age_s)
+        buffered = list(self._recent_clouds)
+        self._recent_clouds.clear()
+        for buf_stamp, buf_cloud, buf_matrix, buf_received in buffered:
+            if exclude_stamp is not None and buf_stamp == exclude_stamp:
+                continue
+            if now - buf_received > max_span_s:
+                continue
+            self._submit_motion_cloud(buf_stamp, buf_cloud, buf_matrix)
+
+    def _request_scan_motion(self):
+        with self._lock:
+            if self._stopped() or self._motion is None:
+                return
+            now = self._receipt_clock()
+            self._motion_fallback_until = now + _MOTION_FALLBACK_WINDOW_S
+            buffered = list(self._recent_clouds)
+            self._recent_clouds.clear()
+            max_span_s = max(1.5, self.stream.max_age_s)
+        for buf_stamp, buf_cloud, buf_matrix, buf_received in buffered:
+            if now - buf_received > max_span_s:
+                continue
+            self._submit_motion_cloud(buf_stamp, buf_cloud, buf_matrix)
+
+    def _observe_motion(self, stamp, cloud, matrix):
+        if self._stopped() or self._motion is None:
+            return
+        if not self._should_feed_motion():
+            self._recent_clouds.append((stamp, cloud, matrix.copy(), self._receipt_clock()))
+            return
+        self._flush_motion_buffer(exclude_stamp=stamp)
+        self._submit_motion_cloud(stamp, cloud, matrix)
 
     def _measurement_now(self):
         return self._measurement_clock_ns() if self.stream.max_measurement_age_ms is not None else None
@@ -333,6 +384,8 @@ class RtabmapNode(Node):
     def _retire_pose_work(self):
         # Retire work that depended on the old pose without cancelling recovery scans.
         self._pose_loss_seq = self._admission_seq
+        if self._motion is not None and self.stream._odom_state != 'tracking':
+            self._flush_motion_buffer()
 
     def _gyro(self, msg):
         try:
@@ -483,6 +536,10 @@ class RtabmapNode(Node):
                 self._motion_mounts.pop(pending[0],None)
             self._motion_waiting.clear()
             self._motion_mounts.clear()
+        if measured_frame and self._motion is not None and not self._should_feed_motion():
+            pause = getattr(self._motion, 'pause', None)
+            if pause is not None:
+                pause()
         self._wake.set()
 
     def start(self):
@@ -516,6 +573,8 @@ class RtabmapNode(Node):
             self._queue.clear()
             self._motion_waiting.clear()
             self._motion_mounts.clear()
+            self._recent_clouds.clear()
+            self._motion_fallback_until = None
             self._rgb_reservations.clear()
             self._cloud_ingress.clear()
             self.stream._pending.clear()
@@ -959,6 +1018,8 @@ class RtabmapNode(Node):
                         raise MotionPending('measured motion unavailable without external poses')
                     local = self._motion.timeline.relative(rgb_stamp,stamp) @ mount
                 except MotionPending:
+                    if self._motion is not None:
+                        self._request_scan_motion()
                     with self._lock:
                         if not self._stopped() and motion_generation == self._motion_generation:
                             self._rgb_reservations[stamp] = rgb
@@ -977,6 +1038,7 @@ class RtabmapNode(Node):
                 local = np.linalg.inv(pose_matrix(pose)) @ pose_matrix(rgb_pose) @ mount
             except ValueError:
                 if self._motion is None:raise
+                self._request_scan_motion()
                 local = self._motion.timeline.relative(rgb_stamp,stamp) @ mount
         registration = np.linalg.inv(local) @ matrix
         if measured_depth is None:

@@ -193,3 +193,58 @@ def test_tianyi_extended_map_blocks_unverified_glass_door():
                              (after, 3.0113101, one), (after, 3.0113101, two)):
         with pytest.raises(ValueError, match="footprint is outside known free space"):
             grid.plan(start, goal, yaw)
+
+
+def test_oriented_path_allows_swept_turn_in_narrow_corner_without_full_pivot():
+    # A 1.1 m-wide horizontal corridor (y in [1.4, 2.5)) bends 45 deg into a
+    # diagonal corridor. A 1.0 x 0.4 m chassis (circumscribed radius ~0.57 m,
+    # diameter ~1.14 m) has NO full-disk pivot room anywhere along the route,
+    # yet its swept 45 deg turns clear the walls.
+    rows = []
+    for y in range(40):
+        row = []
+        for x in range(40):
+            in_horiz = 14 <= y < 25 and x < 26
+            in_diag = x >= 15 and -5 <= (y - x) < 7 and x < 36 and y < 36
+            row.append("." if (in_horiz or in_diag) else "#")
+        rows.append("".join(row))
+    grid = NavigationMap(snapshot(rows, resolution_m=.1),
+                         math.hypot(.50, .20) + .03, tracking_margin_m=.15,
+                         half_length_m=.50, half_width_m=.20)
+    start, goal = (.8, 1.95), (2.8, 2.95)
+    path = grid.plan(start, goal, start_yaw=0.)
+    assert path[0] == start and path[-1] == goal
+    assert len(path) > 2
+    assert not any(grid._clear(grid._grid(p), grid._grid(p), grid._radius) for p in path)
+    yaw = 0.
+    for (x, y), (xx, yy) in zip(path, path[1:]):
+        angle = math.atan2(yy - y, xx - x)
+        turn = math.remainder(angle - yaw, 2 * math.pi)
+        assert grid.motion_clear((x, y, yaw), (0., 0., turn), 1.)
+        assert grid.motion_clear((x, y, angle), (math.hypot(xx - x, yy - y), 0., 0.), 1.)
+        yaw = angle
+
+
+def test_bounded_start_and_goal_snapping_handles_wall_jitter_safely():
+    # 0.05 m grid with a wall along x < 1.0 m (cols 0..19).
+    rows = ["#" * 20 + "." * 40 for _ in range(40)]
+    grid = NavigationMap(snapshot(rows, resolution_m=.05), .45)
+    # Start is in a free cell at x=1.35 (0.35 m from wall < 0.45 m radius,
+    # 0.125 m from nearest clear cell center at x=1.475 <= 0.20 m max_shift_m).
+    path = grid.plan((1.35, 1.0), (2.2, 1.0))
+    assert path[-1] == (2.2, 1.0)
+    assert math.dist(path[0], (1.35, 1.0)) <= .20
+    assert grid.segment_clear(path[0], path[-1])
+
+    # Goal is in a free cell at x=1.18 (0.295 m from nearest clear cell center
+    # at x=1.475: within the increased 0.35 m max_shift_m, beyond old 0.25 m).
+    goal_path = grid.plan((2.2, 1.0), (1.18, 1.0))
+    assert goal_path[0] == (2.2, 1.0)
+    assert math.dist(goal_path[-1], (1.18, 1.0)) <= .35
+    assert grid.segment_clear(goal_path[0], goal_path[-1])
+
+    # Start inside a wall cell or > 0.20 m from any clear cell must still fail.
+    with pytest.raises(ValueError):
+        grid.plan((.95, 1.0), (2.2, 1.0))
+    with pytest.raises(ValueError):
+        grid.plan((1.15, 1.0), (2.2, 1.0))

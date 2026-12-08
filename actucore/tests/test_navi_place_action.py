@@ -1043,3 +1043,35 @@ def test_sweep_rejection_scales_down_speed_before_full_brake(place_card, monkeyp
     s.card._tick()
     values = s.packets[-1]["values"]
     assert values[0] == pytest.approx(.24) and values[5] == pytest.approx(.18)
+
+
+def test_sweep_rejection_tries_reduced_wz_and_floor_vx_fallbacks(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._config.floor_vx = .25
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.35, 0., 0., 0., 0., .60], "approaching",
+                                          checked_pivot_wz=0., place_body_points=np.empty((0, 2)))
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    # 0.6x and 0.35x vx fall below floor_vx (0.25), pure straight fails,
+    # but reduced wz (<= 0.35) at full vx clears.
+    monkeypatch.setattr(s.card._place_route.grid, "motion_clear",
+                        lambda pose, twist, hold, **kw: twist[0] > 0. and 0. < abs(twist[2]) <= .35)
+    s.card._tick()
+    values = s.packets[-1]["values"]
+    assert values[0] == pytest.approx(.35) and values[5] == pytest.approx(.30)
+
+    # Now require floor_vx straight creep (all turning and faster vx fail).
+    s.now[0] += .1
+    s.pose()
+    s.depth()
+    monkeypatch.setattr(s.card._place_route.grid, "motion_clear",
+                        lambda pose, twist, hold, **kw: twist[0] <= .26 and twist[2] == 0.)
+    s.card._tick()
+    values = s.packets[-1]["values"]
+    assert values[0] == pytest.approx(.25) and values[5] == 0.

@@ -1175,9 +1175,28 @@ class NaviPlugin:
                 elif vx > 0. and wz and not vy and clear((vx, 0., 0.), onward):
                     stop[0] = vx  # The rear can clear the jamb before turning.
                 elif vx > 0.:
-                    for scale in (.6, .35):
-                        svx, svy, swz = vx * scale, vy * scale, wz * scale
-                        if svx < self._config.floor_vx or (svy and abs(svy) < self._config.floor_vy):
+                    candidates = [(vx * scale, vy * scale, wz * scale) for scale in (.6, .35)]
+                    if wz:
+                        candidates.extend([(vx, vy, wz * .5), (vx, vy, wz * .25),
+                                           (vx * .6, vy * .6, wz * .25)])
+                    fvx = self._config.floor_vx
+                    if fvx > 0. and vx > fvx:
+                        ratio = fvx / vx
+                        candidates.append((fvx, vy * ratio, wz * ratio))
+                        if wz:
+                            candidates.append((fvx, vy * ratio, wz * .25))
+                        if not vy:
+                            candidates.append((fvx, 0., 0.))
+                    elif wz and not vy:
+                        candidates.append((vx * .5, 0., 0.))
+                    seen = set()
+                    for svx, svy, swz in candidates:
+                        if (svx, svy, swz) in seen:
+                            continue
+                        seen.add((svx, svy, swz))
+                        if (svx < self._config.floor_vx
+                                or (svy and abs(svy) < self._config.floor_vy)
+                                or (swz and abs(swz) < self._config.floor_wz_moving)):
                             continue
                         if clear((svx, svy, swz), onward):
                             stop[0], stop[1], stop[5] = svx, svy, swz

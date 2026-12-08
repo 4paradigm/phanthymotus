@@ -241,7 +241,7 @@ class NavigationMap:
         """Check the swept base footprint between two map-frame positions."""
         return self._clear(self._grid(start), self._grid(end), self._radius)
 
-    def _nearest_clear_goal(self, goal, radius, max_shift_m=.25):
+    def _nearest_clear_goal(self, goal, radius, max_shift_m=.35):
         """Snap a free-cell goal whose safety disk grazes an obstacle to the nearest clear cell."""
         b = self._grid(goal)
         gx, gy = math.floor(b[0]), math.floor(b[1])
@@ -263,6 +263,33 @@ class NavigationMap:
                 return self._world(cand)
         return None
 
+    def _nearest_clear_start(self, start, radius, heading=None, max_shift_m=.20):
+        """Snap a free-cell start whose footprint grazes an obstacle to the nearest clear cell."""
+        a = self._grid(start)
+        sx, sy = math.floor(a[0]), math.floor(a[1])
+        if not (0 <= sx < self.width and 0 <= sy < self.height) or self._blocked[sy, sx]:
+            return None
+        max_cells = int(math.ceil(max_shift_m / self.resolution))
+        candidates = []
+        for dy in range(-max_cells, max_cells + 1):
+            for dx in range(-max_cells, max_cells + 1):
+                nx, ny = sx + dx, sy + dy
+                if not (0 <= nx < self.width and 0 <= ny < self.height) or self._blocked[ny, nx]:
+                    continue
+                cand = (nx + .5, ny + .5)
+                dist_m = math.hypot(cand[0] - a[0], cand[1] - a[1]) * self.resolution
+                if dist_m <= max_shift_m:
+                    candidates.append((dist_m, cand))
+        for _, cand in sorted(candidates, key=lambda item: item[0]):
+            if not self._clear(a, cand, .01):
+                continue
+            if self._clear(cand, cand, radius) or (
+                self._rect is not None and heading is not None
+                and self._rectangle_clear(cand, cand, heading)
+            ):
+                return self._world(cand)
+        return None
+
     def plan(self, start, goal, start_yaw=None):
         """Return a line-of-sight-checked polyline with the exact endpoints."""
         heading = None if start_yaw is None else _number(start_yaw) - self._yaw
@@ -272,23 +299,40 @@ class NavigationMap:
             except ValueError:
                 # A narrow passage or endpoint may fit only the base envelope.
                 pass
+
+        def solve(s, g):
+            try:
+                return self._plan(s, g, self._radius)
+            except ValueError:
+                if self._rect is not None and heading is not None:
+                    return self._oriented_path(s, g, heading)
+                raise
+
         try:
-            return self._plan(start, goal, self._radius)
+            return solve(start, goal)
         except ValueError as err:
-            if self._rect is not None and heading is not None:
+            b = self._grid(goal)
+            snapped_goal = (self._nearest_clear_goal(goal, self._radius)
+                            if not self._clear(b, b, self._radius) else None)
+            if snapped_goal is not None:
                 try:
-                    return self._oriented_path(start, goal, heading)
+                    return solve(start, snapped_goal)
                 except ValueError:
                     pass
-            b = self._grid(goal)
-            if not self._clear(b, b, self._radius):
-                snapped = self._nearest_clear_goal(goal, self._radius)
-                if snapped is not None:
+            a = self._grid(start)
+            start_clear = (self._clear(a, a, self._radius)
+                           or (self._rect is not None and heading is not None
+                               and self._rectangle_clear(a, a, heading)))
+            snapped_start = (self._nearest_clear_start(start, self._radius, heading=heading)
+                             if not start_clear else None)
+            if snapped_start is not None:
+                for g in (goal, snapped_goal):
+                    if g is None:
+                        continue
                     try:
-                        return self._plan(start, snapped, self._radius)
+                        return solve(snapped_start, g)
                     except ValueError:
-                        if self._rect is not None and heading is not None:
-                            return self._oriented_path(start, snapped, heading)
+                        pass
             raise err
 
     def _plan(self, start, goal, radius):
@@ -371,8 +415,17 @@ class NavigationMap:
             return self._rectangle_clear(point(x, y), point(x+dx, y+dy), math.atan2(dy, dx))
 
         # A disk-clear position can accept the next heading from any arrival.
-        # In a neck, retain the approach heading and continue straight.
+        # In a neck or corner without full-disk pivot room, allow turns whose
+        # actual swept rotation clears all obstacles.
         direction = {step: math.atan2(step[1], step[0]) for step in _STEPS}
+
+        @lru_cache(maxsize=None)
+        def turn_clear(x, y, incoming_k, k):
+            p = point(x, y)
+            from_yaw = direction[_STEPS[incoming_k]] if incoming_k >= 0 else heading
+            turn = math.remainder(direction[_STEPS[k]] - from_yaw, 2*math.pi)
+            return self._motion_clear(p, from_yaw, 0., 0., turn, 1.)
+
         source = (0, 0, -1)
         costs, parents = {source: 0.}, {}
         queue = [(math.dist(a, b), 0., source)]
@@ -389,11 +442,9 @@ class NavigationMap:
             for k, step in enumerate(_STEPS):
                 dx, dy = step
                 nx, ny = x+dx, y+dy
-                if not can_turn and incoming >= 0 and k != incoming:
-                    continue
                 if not straight(x, y, step):
                     continue
-                if node == source and not can_turn and not self._approach_clear(p, point(nx, ny), heading):
+                if not can_turn and (node == source or k != incoming) and not turn_clear(x, y, incoming, k):
                     continue
                 nxt = (nx, ny, -1 if can_pivot(nx, ny) else k)
                 new_cost = cost + math.hypot(dx,dy)

@@ -1366,3 +1366,68 @@ def test_freeze_interrupts_pending_root_work(calibrated_node, held_projection, p
     n.freeze_capture()
     assert _wait_until(lambda: not n._worker.is_alive(), timeout=.1)
     assert n.status()['forwarded_clouds'] == int(phase == 'native_ack')
+
+
+def test_healthy_tracking_skips_scan_motion_and_activates_on_pose_loss_and_pauses_on_recovery(calibrated_node):
+    from test_pointcloud_slam_stream import odom
+
+    n = calibrated_node
+    submitted = []
+    paused = []
+    _local_motion(n)
+    n._motion.submit = lambda stamp, points, matrix: submitted.append(stamp)
+    n._motion.pause = lambda: paused.append(True)
+
+    send(n, 1000)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+    send(n, 1100)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+    assert submitted == []
+
+    # Pose loss flushes recent buffered clouds and starts feeding incoming clouds.
+    lost = odom(1200, status='lost')
+    lost['pose'] = None
+    n._odom(NS(data=json.dumps(lost)))
+    assert submitted == [1_000_000_000, 1_100_000_000]
+    n._cloud(cloud(1_200_000_000))
+    assert submitted == [1_000_000_000, 1_100_000_000, 1_200_000_000]
+
+    # External odometry recovery pauses ScanMotion and stops feeding subsequent tracking clouds.
+    paused_before = len(paused)
+    send(n, 1300)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 4)
+    assert len(paused) > paused_before
+    assert submitted == [1_000_000_000, 1_100_000_000, 1_200_000_000]
+
+
+def test_tracking_rgb_alignment_fallback_activates_scan_motion_for_bounded_window(calibrated_node):
+    n = calibrated_node
+    clock = [1.0]
+    n._receipt_clock = lambda: clock[0]
+    submitted = []
+    paused = []
+    _local_motion(n)
+    n._motion.submit = lambda stamp, points, matrix: submitted.append(stamp)
+    n._motion.pause = lambda: paused.append(True)
+
+    # First frame has an unbracketed async RGB (1010 ms vs single pose at 1000 ms),
+    # which triggers on-demand scan motion fallback.
+    image(n, 1010)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 1)
+    send(n, 1000)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+    assert submitted == [1_000_000_000]
+
+    # Within the fallback window, incoming clouds continue feeding ScanMotion.
+    clock[0] = 2.0
+    send(n, 1100)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 2)
+    assert submitted == [1_000_000_000, 1_100_000_000]
+
+    # Once the fallback window expires under healthy tracking, feeding stops and ScanMotion pauses.
+    paused_before = len(paused)
+    clock[0] = 7.0
+    send(n, 1200)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
+    assert submitted == [1_000_000_000, 1_100_000_000]
+    assert len(paused) > paused_before

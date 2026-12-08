@@ -111,7 +111,63 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
                 patch[sub & (patch == -1)] = 0
     except sqlite3.Error:
         pass
+    _fill_unknown_speckles(data)
     return dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
+
+
+def _fill_unknown_speckles(data, *, max_area=25):
+    """Fill small isolated unknown (-1) speckles enclosed purely by free (0) cells."""
+    height, width = data.shape
+    if height < 3 or width < 3:
+        return
+    unknown = data == -1
+    if not np.any(unknown[1:-1, 1:-1]):
+        return
+    free = data == 0
+    adj_free = np.zeros_like(unknown)
+    adj_free[1:-1, 1:-1] = (
+        unknown[1:-1, 1:-1]
+        & (free[:-2, 1:-1] | free[2:, 1:-1] | free[1:-1, :-2] | free[1:-1, 2:])
+    )
+    seeds = np.argwhere(adj_free)
+    if not len(seeds):
+        return
+    visited = np.zeros((height, width), dtype=np.bool_)
+    for sy, sx in seeds:
+        sy, sx = int(sy), int(sx)
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        queue = deque([(sy, sx)])
+        component = [(sy, sx)]
+        component_set = {(sy, sx)}
+        valid = True
+        while queue:
+            cy, cx = queue.popleft()
+            if cy == 0 or cy == height - 1 or cx == 0 or cx == width - 1:
+                valid = False
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if not (0 <= ny < height and 0 <= nx < width):
+                    valid = False
+                    continue
+                val = int(data[ny, nx])
+                if val == -1:
+                    if visited[ny, nx]:
+                        if (ny, nx) not in component_set:
+                            valid = False
+                    else:
+                        visited[ny, nx] = True
+                        if len(component) < max_area:
+                            component.append((ny, nx))
+                            component_set.add((ny, nx))
+                            queue.append((ny, nx))
+                        else:
+                            valid = False
+                elif val != 0:
+                    valid = False
+        if valid:
+            for cy, cx in component:
+                data[cy, cx] = 0
 
 
 def _reference(database):

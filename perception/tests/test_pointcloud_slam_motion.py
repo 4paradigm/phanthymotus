@@ -335,3 +335,95 @@ def test_timeout_restarts_private_native_and_ignores_old_same_stamp_callbacks(tm
     assert not motion._log_thread.is_alive()
     assert motion._process.poll() is not None
     motion.close()
+
+
+def test_pause_terminates_native_process_and_submit_restarts_cleanly(tmp_path, monkeypatch):
+    import sys
+    import threading
+    import rtabmap_stubs
+    from plugins.pointcloud_slam_motion import ScanMotion
+    from vision_stubs import _wait_until
+
+    executable = tmp_path / 'lib/rtabmap_odom/icp_odometry'
+    executable.parent.mkdir(parents=True)
+    executable.write_text('#!' + sys.executable + '\nimport time\ntime.sleep(60)\n')
+    executable.chmod(0o755)
+    packages = NS(get_package_prefix=lambda name: str(tmp_path))
+    monkeypatch.setitem(sys.modules, 'ament_index_python', NS(packages=packages))
+    monkeypatch.setitem(sys.modules, 'ament_index_python.packages', packages)
+    monkeypatch.setattr(sys.modules['rtabmap_msgs.msg'], 'OdomInfo', object, raising=False)
+    monkeypatch.setattr(sys.modules['rclpy.qos'], 'qos_profile_sensor_data', object(), raising=False)
+    qos_event = NS(PublisherEventCallbacks=lambda **kw: NS(**kw),
+                   SubscriptionEventCallbacks=lambda **kw: NS(**kw))
+    monkeypatch.setitem(sys.modules, 'rclpy.qos_event', qos_event)
+    monkeypatch.setattr(sys.modules['sensor_msgs.msg'], 'PointCloud2',
+        lambda: NS(header=NS(stamp=NS(sec=0, nanosec=0), frame_id='')))
+
+    class Node:
+        def __init__(self):
+            self.callbacks = {}
+            self.publishers = []
+            self.handles = set()
+            self.processes = []
+
+        def create_subscription(self, cls, topic, callback, qos, **kw):
+            self.callbacks[topic] = callback
+            self.handles.add(topic)
+            return topic
+
+        def destroy_subscription(self, topic):
+            self.handles.remove(topic)
+
+        def destroy_publisher(self, publisher):
+            self.handles.remove(publisher.topic)
+
+        def create_publisher(self, cls, topic, qos, **kw):
+            node = self
+
+            class Publisher:
+                def get_subscription_count(self):
+                    return 1
+
+                def publish(self, message):
+                    node.processes.append(motion._process)
+                    stamp = message.header.stamp.sec * 10**9 + message.header.stamp.nanosec
+                    pose, info = result(stamp, 1., seed=True)
+                    base = self.topic.rsplit('/', 1)[0]
+                    node.callbacks[base + '/odom'](pose)
+                    node.callbacks[base + '/odom_info_lite'](info)
+
+            publisher = Publisher()
+            publisher.topic = topic
+            self.publishers.append(publisher)
+            self.handles.add(topic)
+            return publisher
+
+    node = Node()
+    motion = ScanMotion(node, '/motion', {'max_pending': 2, 'voxel_size_m': .08, 'max_update_ms': 1000},
+                        tmp_path / 'session', threading.Event())
+    try:
+        points = np.array([[1., 2., 3.]], dtype=np.float32)
+        assert motion.status()['state'] == 'waiting'
+        motion.pause()  # No-op before first submit.
+        assert motion._thread is None
+
+        motion.submit(200, points, np.eye(4))
+        assert _wait_until(lambda: motion.timeline._seed is not None and len(node.processes) == 1, timeout=3.)
+        first_proc = node.processes[0]
+        assert motion.status()['state'] == 'estimating'
+
+        motion.pause()
+        assert _wait_until(lambda: first_proc.poll() is not None, timeout=3.)
+        assert motion.status()['state'] == 'waiting'
+        assert motion.timeline._seed is None
+        assert not node.handles
+
+        motion.submit(300, points, np.eye(4))
+        assert _wait_until(lambda: len(node.publishers) == 2 and motion.timeline._seed is not None, timeout=3.)
+        assert node.publishers[1].topic != node.publishers[0].topic
+        assert motion.status()['state'] == 'estimating'
+        assert motion.error is None
+    finally:
+        motion.close()
+    assert not node.handles
+    assert motion._process.poll() is not None
