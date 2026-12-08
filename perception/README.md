@@ -655,8 +655,8 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `matcha-zh-en` | matcha-icefall-zh-en + vocos | 中 / 英 | ONNX Runtime | `/models/sherpa-onnx/tts` |
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
-| `kokoro-g1-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/kokoro-g1-multi/<jp>` |
-| `phanthyvoice-female-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU (JP5.1.1 only, see below) | `/models/phanthyvoice-female-zh-en/<jp>` |
+| `phanthyvoice-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/phanthyvoice-multi/<jp>` |
+| `phanthyvoice-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU (JP5.1.1 only, see below) | `/models/phanthyvoice-zh-en/<jp>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -725,7 +725,7 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 `number-zh.fst` reads it as a quantity. And a bare `2026.` with no `年` reads as
 `二千零二十六`; the year form needs the context character.
 
-### `kokoro-g1-multi` and `phanthyvoice-female-zh-en`, Kokoro on TensorRT
+### `phanthyvoice-multi` and `phanthyvoice-zh-en`, Kokoro on TensorRT
 
 Two fine-tunes of Kokoro-82M v1.0, both by lanxijiang, served by one runtime and
 one adapter (`plugins/kokoro_trt.py`). Each is three FP32 TensorRT plans — encoder,
@@ -739,13 +739,13 @@ nothing that has to be reloaded. Adding a third fine-tune is a row in
   by size and SHA256, picked by the running TensorRT like VITS2's. Each carries
   `vocab.json`, `manifest.json`, `voices/`, and the frontend's dictionaries and
   offline data (`frontend_lexicon.json`, `frontend_data/`, spaCy's English model).
-  `kokoro-g1-multi` is the V20 release mirrored unchanged from ModelScope
-  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-female-zh-en` is exp8k v2 from
+  `phanthyvoice-multi` is the V20 release mirrored unchanged from ModelScope
+  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-zh-en` is exp8k v2 from
   `lanxijiang/xiaoyou01`, repacked into the same layout with the V20 frontend data.
-- **The phanthyvoice-female vocoder** was exported without Kokoro's harmonic source, so it takes
+- **The phanthyvoice vocoder** was exported without Kokoro's harmonic source, so it takes
   `source_phase` and `excitation_noise`; `harmonic_excitation()` computes them from
   the acoustic stage's F0. The runtime recognises the variant by the plan's inputs.
-- **No `phanthyvoice-female-zh-en` on JetPack 6.1 yet.** Its published JP6 encoder plan embeds a
+- **No `phanthyvoice-zh-en` on JetPack 6.1 yet.** Its published JP6 encoder plan embeds a
   custom Python TensorRT plugin (`XiaoyouBiLSTMFP32`) this runtime does not carry.
   The JP5 plans have no plugin and run here, so the JP6 ones can be rebuilt the same
   way; until then the card reports that there is no `jp61` bundle.
@@ -763,9 +763,9 @@ Measured 2026-12-08 in-process, warm, one sentence of 3–6 s audio:
 
 | | first audio | RTF |
 |---|---|---|
-| `kokoro-g1-multi`, Orin 6 (JP6.1) | 0.25–0.42 s | 0.07–0.09 |
-| `kokoro-g1-multi`, Orin 5 (JP5.1.1) | 0.32–0.59 s | 0.11–0.13 |
-| `phanthyvoice-female-zh-en`, Orin 5 (JP5.1.1) | 0.36–0.60 s | 0.11–0.13 |
+| `phanthyvoice-multi`, Orin 6 (JP6.1) | 0.25–0.42 s | 0.07–0.09 |
+| `phanthyvoice-multi`, Orin 5 (JP5.1.1) | 0.32–0.59 s | 0.11–0.13 |
+| `phanthyvoice-zh-en`, Orin 5 (JP5.1.1) | 0.36–0.60 s | 0.11–0.13 |
 
 ### `kokoro-multi`, the multilingual voice
 

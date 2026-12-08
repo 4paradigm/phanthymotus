@@ -31,14 +31,19 @@ from plugins.zh_text_norm import ZhTextNormalizer
 log = logging.getLogger(__name__)
 
 # The Kokoro TensorRT engines (plugins/kokoro_trt.py): the languages the
-# multilingual release reads, and each engine's card field and voicepack labels
-# (first is the default). The labels are the release manifests' own.
+# multilingual release reads, and each engine's card field plus its voicepacks as
+# card label -> voicepack id in the release (first is the default). The labels are
+# ours, not the archive's, so renaming one or adding a voice needs no repack.
 KOKORO_TRT_LANGUAGES = ("zh", "en", "ja", "ru", "de", "fr", "es", "th")
 KOKORO_TRT_VOICEPACKS = {
-    "kokoro-g1-multi": ("kokoro_g1_voicepack",
-                         ("明亮亲和", "温润舒缓", "阳光活力", "温暖从容", "睿智轻熟", "沉稳青年")),
-    "phanthyvoice-female-zh-en": ("phanthyvoice_female_voicepack",
-                      ("台湾腔（悦文）", "知性从容", "明朗元气", "温暖柔和", "优雅知性", "清晰干练")),
+    "phanthyvoice-multi": ("phanthyvoice_multi_voicepack", {
+        "明亮亲和-男声": "01_mingliang", "温润舒缓-男声": "02_wenrun",
+        "阳光活力-男声": "03_yangguang", "温暖从容-男声": "04_wennuan",
+        "睿智轻熟-男声": "05_ruizhi", "沉稳青年-男声": "06_chenwen"}),
+    "phanthyvoice-zh-en": ("phanthyvoice_voicepack", {
+        "台湾腔（悦文）-女声": "01yuewen", "知性从容-女声": "02zhushou",
+        "明朗元气-女声": "03yuanqi", "温暖柔和-女声": "04nuantang",
+        "优雅知性-女声": "05zhilan", "清晰干练-女声": "06qingyan"}),
 }
 
 SAMPLE_RATE = 16000
@@ -250,12 +255,12 @@ TOOLS = [
                 # without rebuilding the image. Mirrors asr_model in asr.py.
                 "tts_engine": {"type": "string",
                                "enum": ["vits2-zh-en", "matcha-zh-en", "mms-th",
-                                        "kokoro-multi", "kokoro-g1-multi", "phanthyvoice-female-zh-en"],
+                                        "kokoro-multi", "phanthyvoice-multi", "phanthyvoice-zh-en"],
                                "description": "TTS engine, named <model>-<languages> to match "
                                               "asr_model (vits2-zh-en = VITS2 on TensorRT, "
                                               "matcha-zh-en = Matcha-icefall, "
                                               "mms-th = MMS Thai, "
-                                              "kokoro-multi = Kokoro-82M v1.0, kokoro-g1-multi / phanthyvoice-female-zh-en = fine-tuned Kokoro-82M on TensorRT, GPU only)",
+                                              "kokoro-multi = Kokoro-82M v1.0, phanthyvoice-multi / phanthyvoice-zh-en = fine-tuned Kokoro-82M on TensorRT, GPU only)",
                                "default": "vits2-zh-en", "scope": "shared"},
                 # matcha-zh-en, mms-th and kokoro-multi only — vits2-zh-en is a
                 # TensorRT engine and never touches ONNX Runtime, so this field does
@@ -299,17 +304,17 @@ TOOLS = [
                     "default": "en-us", "scope": "shared",
                     "x-show-when": {"tts_engine": ["kokoro-multi"]}},
                 # The TensorRT Kokoro engines (plugins/kokoro_trt.py) read plain
-                # language codes, with `auto` deciding per utterance; phanthyvoice-female-zh-en
+                # language codes, with `auto` deciding per utterance; phanthyvoice-zh-en
                 # speaks zh and en only. A voicepack is a style vector on the
                 # resident model, so changing either reloads nothing.
                 "trt_language": {
                     "type": "string", "enum": ["auto", *KOKORO_TRT_LANGUAGES],
-                    "description": "Pronunciation language (phanthyvoice-female-zh-en: zh/en only)",
+                    "description": "Pronunciation language (phanthyvoice-zh-en: zh/en only)",
                     "default": "auto", "scope": "shared",
                     "x-show-when": {"tts_engine": list(KOKORO_TRT_VOICEPACKS)}},
                 **{field: {
                     "title": "Voicepack", "type": "string", "enum": list(labels),
-                    "default": labels[0], "scope": "shared",
+                    "default": next(iter(labels)), "scope": "shared",
                     "x-show-when": {"tts_engine": engine}}
                    for engine, (field, labels) in KOKORO_TRT_VOICEPACKS.items()},
                 # Thai has no spaces between words, and MMS was trained on text
@@ -1397,11 +1402,11 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
         from utils.model_downloader import ensure_kokoro_trt_model
         from utils.model_progress import fetch_status
         progress_cb, stage_cb = fetch_status(on_status, engine)
-        field, _ = KOKORO_TRT_VOICEPACKS[engine]
+        field, labels = KOKORO_TRT_VOICEPACKS[engine]
         return KokoroTRTAdapter(
             ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb),
             speed=speed, language=cfg.get('trt_language') or 'auto',
-            voicepack=cfg.get(field), on_status=on_status)
+            voicepack=cfg.get(field), labels=labels, on_status=on_status)
     if engine == 'kokoro-multi':
         return KokoroTTSAdapter(
             model_dir, speaker_id, speed, device,
@@ -2222,8 +2227,8 @@ ENGINE_LANGUAGES = {
     "matcha-zh-en": ("zh", "en"),
     "mms-th": ("th",),
     "kokoro-multi": KokoroTTSAdapter.LANGUAGES,
-    "kokoro-g1-multi": KOKORO_TRT_LANGUAGES,
-    "phanthyvoice-female-zh-en": ("zh", "en"),
+    "phanthyvoice-multi": KOKORO_TRT_LANGUAGES,
+    "phanthyvoice-zh-en": ("zh", "en"),
 }
 # Older spellings, still accepted. `vits2_trt` and `sherpa_onnx` are not
 # decoration: both are already persisted in ConfigDB rows and in config.yaml on
@@ -2255,8 +2260,8 @@ ENGINE_MODEL_DIRS = {
     # separate downloads that must not overwrite each other.
     "kokoro-multi": "/models/kokoro-multi",
     # The archive for the running TensorRT lands in `<dir>/jp61` or `<dir>/jp511`.
-    "kokoro-g1-multi": "/models/kokoro-g1-multi",
-    "phanthyvoice-female-zh-en": "/models/phanthyvoice-female-zh-en",
+    "phanthyvoice-multi": "/models/phanthyvoice-multi",
+    "phanthyvoice-zh-en": "/models/phanthyvoice-zh-en",
 }
 # Where an engine wants to run when nothing has been configured. Only Kokoro
 # differs: it is a 310 MB fp32 graph on gpu and the CUDA provider is worth having,

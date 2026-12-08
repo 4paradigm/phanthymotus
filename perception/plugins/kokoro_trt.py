@@ -1,11 +1,11 @@
-"""Kokoro-82M on TensorRT: the `kokoro-g1-multi` and `phanthyvoice-female-zh-en` engines.
+"""Kokoro-82M on TensorRT: the `phanthyvoice-multi` and `phanthyvoice-zh-en` engines.
 
 Both are fine-tunes of Kokoro-82M v1.0 exported as the same three FP32 stages —
 encoder, acoustic network, vocoder — and differ only in data: which plans, which
 voicepacks, which languages. So one runtime and one adapter serve both, and an
 engine is a row in utils.model_downloader.KOKORO_TRT_ARCHIVES.
 
-One difference is structural. The phanthyvoice-female vocoder was exported without Kokoro's
+One difference is structural. The phanthyvoice vocoder was exported without Kokoro's
 harmonic source, so it takes the source phase and noise as two extra inputs;
 `harmonic_excitation` computes them on the host from the acoustic stage's F0.
 The runtime recognises that from the plan's input names.
@@ -284,7 +284,8 @@ class KokoroTRTAdapter(TTSAdapter):
 
     dry_run_text = "Hi."
 
-    def __init__(self, model_dir, *, speed=1.0, language="auto", voicepack=None, on_status=None):
+    def __init__(self, model_dir, *, speed=1.0, language="auto", voicepack=None, labels=None,
+                 on_status=None):
         from plugins.kokoro_trt_frontend import LANGUAGES, Frontend
 
         root = Path(model_dir)
@@ -294,9 +295,9 @@ class KokoroTRTAdapter(TTSAdapter):
         self.LANGUAGES = tuple(manifest.get("languages") or LANGUAGES)
         self._vocab = json.loads((root / "vocab.json").read_text())
         self._styles = {slug: _load_style(root / path) for slug, path in manifest["voicepacks"].items()}
-        labels = manifest.get("voicepack_labels", {})
-        self._slugs = {**{slug: slug for slug in self._styles},
-                       **{labels[slug]: slug for slug in self._styles if slug in labels}}
+        # A voicepack is chosen by its id in the release or by its card label.
+        labels = {label: slug for label, slug in (labels or {}).items() if slug in self._styles}
+        self._slugs = {**{slug: slug for slug in self._styles}, **labels}
         self._lock = threading.Lock()
         self._last_language = None
         self.set_speed(speed)
