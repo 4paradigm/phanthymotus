@@ -181,9 +181,13 @@ def test_config_refuses_a_destination_that_cannot_work():
     assert plugin._destination() == ''
 
 
-def test_unknown_action_is_reported_not_silently_ignored():
-    result = _plugin().dispatch('stream', {'action': 'reboot'})
-    assert result['state'] == 'error'
+def test_unknown_action_is_declined_for_mcp_error_reporting():
+    assert _plugin().dispatch('stream', {'action': 'reboot'}) is None
+
+
+def test_invalid_config_raises_value_error_through_dispatch():
+    with pytest.raises(ValueError):
+        _plugin().dispatch('stream', {'action': 'config', 'nonsense': 1})
 
 
 def test_dispatch_ignores_other_cards_names():
@@ -416,7 +420,7 @@ def test_a_new_stream_does_not_inherit_the_previous_error():
     plugin._stream = {'proc': proc, 'cancel': stream_module.threading.Event(),
                       'log': io.BytesIO(), 'destination': '/tmp/x.mp4',
                       'target': 'file', 'close': ()}
-    plugin._stop_locked()
+    plugin._finish_stream(plugin._detach_stream_locked())
     assert plugin._last_error == 'old failure'   # untouched by stopping
 
 # ── 复核：类型必须精确匹配，且容忍晚出现的话题 ────────────────────────────
@@ -770,3 +774,59 @@ def test_rtmp_write_budget_survives_handshake_delay_and_cancels_promptly():
     start = time.monotonic()
     assert _plugin()._write(_PrefixThenBlock(take=0), b'frame', budget=5.0, cancel=cancel) is False
     assert time.monotonic() - start < 0.5
+
+
+def test_go_live_waits_for_first_frame_even_when_monotonic_clock_is_small(monkeypatch):
+    # Simulates early boot / macOS where time.monotonic() <= _MAX_FRAME_AGE_S.
+    clock = [0.01]
+
+    def fake_monotonic():
+        clock[0] += 0.06
+        return clock[0]
+
+    monkeypatch.setattr(stream_module.time, 'monotonic', fake_monotonic)
+    monkeypatch.setattr(stream_module, 'FIRST_FRAME_TIMEOUT_S', 0.1)
+    plugin = _plugin(destinations={'local': {'kind': 'rtmp', 'url': 'rtmp://h/live/k'}})
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'local'})
+    assert result['state'] == 'error'
+    assert '画面' in result['error']
+
+
+def test_end_live_does_not_hold_lock_while_waiting_for_ffmpeg():
+    import threading
+    entered_wait = threading.Event()
+    release_wait = threading.Event()
+
+    class _SlowProc(_FakeProc):
+        def wait(self, timeout=None):
+            entered_wait.set()
+            release_wait.wait(timeout=2.0)
+            return 0
+
+    plugin = _plugin()
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    plugin._stream = {'proc': _SlowProc(), 'cancel': threading.Event(),
+                      'log': io.BytesIO(), 'destination': '/tmp/x.mp4',
+                      'target': 'file', 'close': ()}
+    t = threading.Thread(target=lambda: plugin.dispatch('stream', {'action': 'end_live'}))
+    t.start()
+    try:
+        assert entered_wait.wait(timeout=1.0)
+        # info() must acquire self._lock immediately while proc.wait() is blocking.
+        info = plugin.dispatch('stream', {'action': 'info'})
+        assert info['state'] == 'ready'
+    finally:
+        release_wait.set()
+        t.join(timeout=2.0)
+
+
+def test_go_live_does_not_commit_active_target_when_file_path_rejected(tmp_path):
+    plugin = _plugin(
+        output_dir=str(tmp_path / 'allowed'),
+        destinations={'escape': {'kind': 'file', 'url': str(tmp_path / 'outside.mp4')}},
+    )
+    plugin._inputs = stream_module._Inputs(None, '/cam', '/mic')
+    result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'escape'})
+    assert result['state'] == 'error'
+    assert plugin._destination() == ''

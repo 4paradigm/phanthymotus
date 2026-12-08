@@ -82,11 +82,6 @@ def pcm_bytes_per_tick(fps, carry):
     whole -= whole % 2                      # never split a 16-bit sample
     return whole, exact - whole
 
-def looks_like_address(value):
-    """A URL or an absolute path; anything else is a saved name."""
-    text = str(value or '')
-    return '://' in text or text.startswith('/')
-
 def validate_destinations(table):
     """Every saved target must be usable before it is stored.
 
@@ -330,7 +325,6 @@ class StreamPlugin:
         # Bumped by every stop, so a start that was still discovering the graph
         # can tell it has been superseded instead of installing its node.
         self._generation = 0
-        self._hint = ''      # one-shot note for the next go_live result
         self._stalled_writes = 0
         self._truncated_writes = 0
         self._inputs = None
@@ -458,17 +452,22 @@ class StreamPlugin:
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
-    def _stop_locked(self):
+    def _detach_stream_locked(self):
         self._generation += 1
         stream, self._stream = self._stream, None
         if stream is not None:
             stream['cancel'].set()
-            self._stop_proc(stream['proc'], stream.get('close', ()))
-            try:
-                stream['log'].close()
-            except Exception:
-                pass
         return stream
+
+    @classmethod
+    def _finish_stream(cls, stream):
+        if stream is None:
+            return
+        cls._stop_proc(stream['proc'], stream.get('close', ()))
+        try:
+            stream['log'].close()
+        except Exception:
+            pass
 
     @staticmethod
     def _stop_proc(proc, fds=()):
@@ -507,13 +506,15 @@ class StreamPlugin:
         with self._lock:
             self._generation += 1
         held = self._lifecycle_lock.acquire(timeout=15)
+        stream = None
         try:
             with self._lock:
-                self._stop_locked()
+                stream = self._detach_stream_locked()
                 self._destroy_inputs_locked()
         finally:
             if held:
                 self._lifecycle_lock.release()
+        self._finish_stream(stream)
         return {'state': 'idle'}
 
     def start(self, args):
@@ -523,8 +524,9 @@ class StreamPlugin:
         # The service calls this on SIGTERM. Without it ffmpeg is left to the
         # container teardown, and a file recording loses its moov atom.
         with self._lock:
-            self._stop_locked()
+            stream = self._detach_stream_locked()
             self._destroy_inputs_locked()
+        self._finish_stream(stream)
 
     def stop(self):
         self._stop()
@@ -541,9 +543,10 @@ class StreamPlugin:
             return {'state': 'starting', 'message': '上一次操作还在进行中，请稍候'}
         try:
             with self._lock:
-                self._stop_locked()
+                old_stream = self._detach_stream_locked()
                 self._destroy_inputs_locked()
                 generation = self._generation
+            self._finish_stream(old_stream)
             inputs = self._build_inputs(topics)
             with self._lock:
                 if generation != self._generation:
@@ -613,17 +616,15 @@ class StreamPlugin:
         """
         name = str(args.get('destination') or '').strip()
         if not name:
-            return None
+            return None, None
         resolved, error = self._resolve_named(name)
         if error:
-            return error
+            return None, error
         kind, url = resolved
         refused = self._refuse_while_live({'target': kind, 'destination': url})
         if refused:
-            return refused
-        with self._lock:
-            self._active = (kind, url)
-        return None
+            return None, refused
+        return (kind, url), None
 
     def _refuse_while_live(self, changes):
         """An outlet cannot change under a live encoder — say so instead of lying.
@@ -660,23 +661,25 @@ class StreamPlugin:
         if not self._lifecycle_lock.acquire(blocking=False):
             return {'state': 'starting', 'message': '上一次开播还在准备中，请稍候'}
         try:
-            error = self._apply_live_args(args or {})
+            candidate, error = self._apply_live_args(args or {})
             if error is not None:
                 return error
-            return self._go_live_body()
+            return self._go_live_body(candidate)
         finally:
             self._lifecycle_lock.release()
 
-    def _go_live_body(self):
+    def _go_live_body(self, candidate=None):
         with self._lock:
             # Captured before the first-frame wait: a stop landing inside that
             # wait bumps the counter, and this launch must not install itself.
             generation = self._generation
-        with self._lock:
             if self._stream is not None and self._stream['proc'].poll() is None:
                 return self._info()
-            destination = self._destination()
-            target = self._target()
+            if candidate is not None:
+                target, destination = candidate
+            else:
+                destination = self._destination()
+                target = self._target()
             if not destination:
                 return {'state': 'error',
                         'error': '还没有选择播到哪里：请在设置里填好 destinations，'
@@ -715,8 +718,12 @@ class StreamPlugin:
                 except OSError as exc:
                     return {'state': 'error', 'error': f'无法创建目录：{exc}'}
 
+        if candidate is not None:
+            with self._lock:
+                self._active = (target, destination)
+
         deadline = time.monotonic() + FIRST_FRAME_TIMEOUT_S
-        while time.monotonic() - self._jpeg_at > _MAX_FRAME_AGE_S:
+        while self._jpeg is None or (time.monotonic() - self._jpeg_at > _MAX_FRAME_AGE_S):
             if time.monotonic() > deadline:
                 return {'state': 'error', 'error': '摄像头还没有画面，无法开播'}
             time.sleep(0.05)
@@ -742,16 +749,17 @@ class StreamPlugin:
                   'destination': destination, 'target': target,
                   'close': (audio_w,)}
         with self._lock:
-            if self._generation != generation:
-                # A stop landed while this launch was waiting for its first
-                # frame: honour it instead of installing a stream nobody asked
-                # for any more.
-                self._stop_proc(proc, (audio_w,))
-                log_file.close()
-                return {'state': 'superseded', 'message': '启动已被停播取消'}
-            self._stream = stream
-            self._frames, self._started_at = 0, time.monotonic()
-            self._last_error = ''      # a new stream must not inherit an old failure
+            superseded = self._generation != generation
+            if not superseded:
+                self._stream = stream
+                self._frames, self._started_at = 0, time.monotonic()
+                self._last_error = ''      # a new stream must not inherit an old failure
+        if superseded:
+            # A stop landed while this launch was waiting for its first
+            # frame: honour it instead of installing a stream nobody asked
+            # for any more.
+            self._finish_stream(stream)
+            return {'state': 'superseded', 'message': '启动已被停播取消'}
         thread = threading.Thread(target=self._pump, args=(stream, audio_w),
                                   daemon=True, name='perception-stream')
         stream['thread'] = thread
@@ -759,13 +767,18 @@ class StreamPlugin:
 
         # Give a wrong address or a rejected key a chance to fail now rather than
         # reporting "live" and never sending a byte.
-        time.sleep(STARTUP_CHECK_S)
+        stream['cancel'].wait(STARTUP_CHECK_S)
+        with self._lock:
+            cancelled = stream['cancel'].is_set() or self._generation != generation
+        if cancelled:
+            return {'state': 'idle', 'message': '启动已被停播取消'}
         if proc.poll() is not None:
             detail = self._read_log(log_file, destination)
             code = proc.returncode
             with self._lock:
                 existing_err = self._last_error
-                self._stop_locked()
+                detached = self._detach_stream_locked() if self._stream is stream else None
+            self._finish_stream(detached)
             self._last_error = existing_err or detail or f'编码器退出（退出码 {code}）'
             return {'state': 'error', 'error': f'开播失败：{self._last_error}'}
         return self._info()
@@ -802,7 +815,7 @@ class StreamPlugin:
         try:
             while not cancel.is_set() and proc.poll() is None:
                 started = time.monotonic()
-                if started - self._jpeg_at > stall_timeout:
+                if self._jpeg is None or (started - self._jpeg_at > stall_timeout):
                     self._last_error = '摄像头超过 {} 秒没有新画面，已停止直播'.format(
                         int(round(stall_timeout)))
                     break
@@ -840,9 +853,11 @@ class StreamPlugin:
             # are still open, and `info` keeps answering `live` because the
             # process never exits. Every way out of this thread has to finish the
             # stream the same way `end_live` does.
+            detached = None
             with self._lock:
                 if self._stream is stream:
-                    self._stop_locked()
+                    detached = self._detach_stream_locked()
+            self._finish_stream(detached)
 
     def _write(self, handle, data, budget=DEFAULT_WRITE_BUDGET_S,
                allow_drop=True, cancel=None, proc=None):
@@ -936,8 +951,9 @@ class StreamPlugin:
         # answered with duration_s=672738 and frames=0 (measured on Q5).
         with self._lock:
             frames, started_at = self._frames, self._started_at
-            stream = self._stop_locked()
+            stream = self._detach_stream_locked()
             self._frames, self._started_at = 0, 0.0
+        self._finish_stream(stream)
         if stream is None:
             return {'state': 'idle', 'message': '当前没有在直播'}
         duration = round(time.monotonic() - started_at, 1) if started_at else 0.0
@@ -971,9 +987,6 @@ class StreamPlugin:
         names = sorted(self._destinations())
         if names:
             info['destinations'] = names
-        if self._hint:
-            info['warning'] = self._hint
-            self._hint = ''
         return info
 
     # ── MCP ─────────────────────────────────────────────────────────────────
@@ -983,6 +996,8 @@ class StreamPlugin:
             return None
         args = args or {}
         action = str(args.get('action') or 'info')
+        if action == 'config':
+            return self._config(args)
         try:
             if action == 'start':
                 return self._start(args)
@@ -994,9 +1009,7 @@ class StreamPlugin:
                 return self._end_live()
             if action in ('info', 'status'):
                 return self._info()
-            if action == 'config':
-                return self._config(args)
-            raise ValueError(f'未知的 stream 动作：{action}')
+            return None
         except (ValueError, TypeError) as error:
             return {'state': 'error', 'error': str(error)}
 
@@ -1007,12 +1020,6 @@ class StreamPlugin:
         unknown = [k for k in args if k not in allowed]
         if unknown:
             raise ValueError(f'未知的 stream 设置：{unknown[0]}')
-        # Validate BEFORE storing: a rejected address must not linger in memory
-        # and surprise the next go_live.
-        target = str(args.get('target') or self._target())
-        destination = args.get('destination')
-        if destination:
-            validate_destination(target, str(destination))
         with self._lock:
             for key in CONFIG_PARAMS:
                 if key in args and args[key] is not None:
