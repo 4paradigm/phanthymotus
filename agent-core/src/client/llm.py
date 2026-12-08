@@ -342,45 +342,90 @@ def _finalize_message(msg: dict) -> dict:
 
 
 def _normalize_image_part(part: dict) -> dict:
-    """确保 image_url 内容块符合 OpenAI Chat Completions 规范（{'url': ...} 对象）。"""
+    """确保 image_url 内容块符合 OpenAI Chat Completions 规范（{'url': ..., 'detail': ...} 对象），
+    并剔除内部下划线元数据键（如 `_label`），避免被严格网关拒收。"""
     if isinstance(part, dict) and part.get('type') == 'image_url':
-        val = part.get('image_url')
+        clean = {k: v for k, v in part.items() if not k.startswith('_')}
+        val = clean.get('image_url')
         if isinstance(val, str):
-            return {**part, 'image_url': {'url': val}}
+            return {**clean, 'image_url': {'url': val, 'detail': 'high'}}
+        if isinstance(val, dict):
+            if 'detail' not in val:
+                return {**clean, 'image_url': {**val, 'detail': 'high'}}
+            return clean
     return part
+
+
+def _build_hoisted_image_parts(
+    items: list[tuple[str | None, dict]],
+    batch_idx: int,
+    total_batches: int,
+) -> list[dict]:
+    """为提升到 user 消息的工具图像组生成清晰的时间顺序与逐图视角标签。"""
+    is_current = batch_idx == total_batches
+    phase = 'CURRENT' if is_current else 'HISTORICAL'
+    has_labels = any(label for label, _ in items)
+    parts: list[dict] = []
+    if not has_labels:
+        header = (
+            '[工具返回图像]'
+            if total_batches == 1
+            else (f'[当前最新工具返回图像 — observation {batch_idx}]'
+                  if is_current
+                  else f'[历史工具返回图像 — observation {batch_idx}]')
+        )
+        parts.append({'type': 'text', 'text': header})
+        for _, img in items:
+            parts.append(img)
+        return parts
+
+    for idx, (label, img) in enumerate(items):
+        tag = f'{phase} observation {batch_idx}: {label or f"image {idx}"}'
+        parts.append({'type': 'text', 'text': tag})
+        parts.append(img)
+    return parts
 
 
 def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
     """把待发往 Chat Completions API 的消息整理成严格兼容的形态（不原地修改入参）。
 
-    解决两个实测 400 来源：
-    1. 历史或旧代码产生的裸字符串 `image_url: 'data:...'` → 标准 `{'url': 'data:...'}`。
+    解决三个实测问题：
+    1. 历史或旧代码产生的裸字符串 `image_url: 'data:...'` → 标准 `{'url': '...', 'detail': 'high'}`。
     2. 多数 OpenAI/Azure/vLLM 网关拒绝 `role: 'tool'` 消息中直接携带 `image_url`。
        把连续一段 `role: 'tool'` 块中的图像提取出来，原 tool 消息仅保留文本回执与
        `tool_call_id`，并在整段连续 tool 消息结束后紧跟插入（或并入下一条）`role: 'user'`
        消息承载图像，既满足多模态规范又绝不破坏 assistant(tool_calls) → tool 配对。
+    3. 保留每张图的视角标签（`_label`）并区分 `HISTORICAL` 与 `CURRENT` 观测批次，
+       避免多视角视觉伺服时模型混淆相机视角或新旧画面。
     """
     out: list[dict] = []
-    pending_images: list[dict] = []
+    pending_images: list[tuple[str | None, dict]] = []
+    # 记录每批提升图像的插入锚点：(out_index, items, tail_parts)
+    hoisted_slots: list[tuple[int, list[tuple[str | None, dict]], list[dict]]] = []
 
     def _flush_images(into_user: dict | None = None) -> dict | None:
         nonlocal pending_images
         if not pending_images:
             return into_user
-        header = {'type': 'text', 'text': '[工具返回图像]'}
-        hoisted = [header, *pending_images]
+        items = list(pending_images)
         pending_images = []
         if into_user is None:
-            out.append({'role': 'user', 'content': hoisted})
+            slot_idx = len(out)
+            out.append({'role': 'user', 'content': []})
+            hoisted_slots.append((slot_idx, items, []))
             return None
         existing = into_user.get('content', '')
         if isinstance(existing, list):
-            norm_existing = [_normalize_image_part(p) for p in existing]
-            return {**into_user, 'content': hoisted + norm_existing}
-        parts = list(hoisted)
-        if existing:
-            parts.append({'type': 'text', 'text': str(existing)})
-        return {**into_user, 'content': parts}
+            tail = [_normalize_image_part(p) for p in existing]
+        elif existing:
+            tail = [{'type': 'text', 'text': str(existing)}]
+        else:
+            tail = []
+        slot_idx = len(out)
+        merged = {**into_user, 'content': []}
+        out.append(merged)
+        hoisted_slots.append((slot_idx, items, tail))
+        return merged
 
     for msg in message_list:
         role = msg.get('role')
@@ -388,10 +433,11 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
         if role == 'tool':
             if isinstance(content, list):
                 texts: list[str] = []
-                imgs: list[dict] = []
+                imgs: list[tuple[str | None, dict]] = []
                 for p in content:
                     if isinstance(p, dict) and p.get('type') == 'image_url':
-                        imgs.append(_normalize_image_part(p))
+                        label = p.get('_label') if isinstance(p.get('_label'), str) else None
+                        imgs.append((label, _normalize_image_part(p)))
                     elif isinstance(p, dict) and p.get('type') == 'text':
                         t = p.get('text', '')
                         if t:
@@ -413,7 +459,6 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
         if role == 'user':
             merged = _flush_images(into_user=msg)
             if merged is not msg:
-                out.append(merged)
                 continue
             if isinstance(content, list):
                 out.append({**msg, 'content': [_normalize_image_part(p) for p in content]})
@@ -425,6 +470,11 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
         out.append(msg)
 
     _flush_images()
+
+    total_batches = len(hoisted_slots)
+    for batch_num, (slot_idx, items, tail) in enumerate(hoisted_slots, start=1):
+        prefix = _build_hoisted_image_parts(items, batch_num, total_batches)
+        out[slot_idx] = {**out[slot_idx], 'content': prefix + tail}
     return out
 
 

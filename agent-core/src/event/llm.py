@@ -190,6 +190,30 @@ def _build_system_tools(named_functions: list[tuple[str, callable]]) -> dict:
 
 # ── History helpers ────────────────────────────────────────────────────────────
 
+def _compact_multimodal_tool_content(content: list, text_limit: int) -> str:
+    """折叠多模态 tool 结果里的图片体，同时保留伴随的文本/JSON 遥测回执。
+
+    直接把整条 list 替换成 `(多模态内容已省略)` 会把 `eef` 等带图工具返回的位置、
+    位移和夹爪开合 JSON 一起抹掉，导致长程视觉伺服中模型丢失历史位姿。
+    """
+    texts: list[str] = []
+    img_count = 0
+    for p in content:
+        if isinstance(p, dict) and p.get('type') == 'image_url':
+            img_count += 1
+        elif isinstance(p, dict) and p.get('type') == 'text':
+            t = p.get('text', '')
+            if t:
+                texts.append(str(t))
+        elif p is not None:
+            texts.append(str(p))
+    body = '\n'.join(texts).strip()
+    if body and text_limit > 0 and len(body) > text_limit:
+        body = body[:text_limit] + '...(compacted)'
+    note = f'（{img_count} 张历史图片已折叠）' if img_count else '(多模态内容已省略)'
+    return f'{body}\n{note}' if body else note
+
+
 def _compact_turn(turn: list[dict]) -> list[dict]:
     """返回一份截断了大 tool result 的副本，用于存历史（内存 + SQLite）。
 
@@ -206,7 +230,7 @@ def _compact_turn(turn: list[dict]) -> list[dict]:
                 out.append({**msg, 'content': content[:limit] + '...(trimmed)'})
                 continue
             if isinstance(content, list):
-                out.append({**msg, 'content': '(多模态内容已省略)'})
+                out.append({**msg, 'content': _compact_multimodal_tool_content(content, limit)})
                 continue
         out.append(msg)
     return out
@@ -1379,7 +1403,7 @@ def _degrade_turn(turn: list[dict]) -> list[dict]:
             if isinstance(content, str) and len(content) > 80:
                 msg = {**msg, 'content': content[:80] + '...'}
             elif isinstance(content, list):
-                msg = {**msg, 'content': '(多模态内容已省略)'}
+                msg = {**msg, 'content': _compact_multimodal_tool_content(content, 120)}
         elif msg.get('role') == 'assistant' and msg.get('tool_calls'):
             msg = {**msg, 'tool_calls': [
                 _elide_call(tc, value_chars=20, max_chars=80)
@@ -1407,7 +1431,7 @@ def _compact_turn_messages(turn_messages: list[dict], keep_recent: int = 12) -> 
             if isinstance(content, str) and len(content) > 150:
                 turn_messages[i] = {**msg, 'content': content[:150] + '...(compacted)'}
             elif isinstance(content, list):
-                turn_messages[i] = {**msg, 'content': '(多模态内容已省略)'}
+                turn_messages[i] = {**msg, 'content': _compact_multimodal_tool_content(content, 320)}
         elif msg.get('role') == 'assistant' and msg.get('tool_calls'):
             # 保留 tool_calls 结构（API 需要），但截短 arguments —— 按结构压，
             # 不能直接切片，切出来的半截 JSON 服务端不收。原话不压，见 `_is_utterance`。

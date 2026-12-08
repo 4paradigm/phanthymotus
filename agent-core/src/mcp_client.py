@@ -1050,11 +1050,42 @@ async def call_tool(full_name: str, args: dict) -> str:
                     f'Error: cannot parse image contents — this model does not accept '
                     f'image input. Image: [{mime} | {approx} bytes]')
             return '\n'.join(lines)
+        # 若伴随文本是含 images 元数据（如 vision_capture / eef.capture_cameras）的 JSON，
+        # 为每张图挂上内部 `_label`（发往 LLM 前由 client/llm.py 转成紧邻该图的视角标签），
+        # 避免多视角图片提升后失去相机名/裁剪区对应关系。
+        img_labels: list[str | None] = [None] * len(images)
+        if texts:
+            try:
+                parsed_meta = json.loads(texts[0])
+                if isinstance(parsed_meta, dict):
+                    meta_images = parsed_meta.get('images')
+                    if isinstance(meta_images, list) and len(meta_images) == len(images):
+                        for idx, item in enumerate(meta_images):
+                            if not isinstance(item, dict):
+                                continue
+                            cam = item.get('camera') or item.get('label')
+                            if cam:
+                                bbox = item.get('bbox')
+                                crop = f' crop={bbox}' if bbox else ''
+                                img_labels[idx] = f'{cam} RGB{crop}'
+                    elif len(images) == 1 and isinstance(parsed_meta.get('camera'), str):
+                        bbox = parsed_meta.get('bbox')
+                        crop = f' crop={bbox}' if bbox else ''
+                        img_labels[0] = f'{parsed_meta["camera"]} RGB{crop}'
+            except Exception:
+                pass
+
         parts_list = []
-        for img in images:
+        for idx, img in enumerate(images):
             data   = img.get('data', '')
             mime   = img.get('mimeType', 'image/jpeg')
-            parts_list.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}})
+            part: dict = {
+                'type': 'image_url',
+                'image_url': {'url': f'data:{mime};base64,{data}', 'detail': 'high'},
+            }
+            if img_labels[idx]:
+                part['_label'] = img_labels[idx]
+            parts_list.append(part)
         if texts:
             parts_list.insert(0, {'type': 'text', 'text': '\n'.join(texts)})
         return parts_list   # type: ignore[return-value]  — LLM client accepts list too

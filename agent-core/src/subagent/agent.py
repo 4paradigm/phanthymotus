@@ -160,6 +160,28 @@ class Subagent:
 
     # ── Tool Filtering ─────────────────────────────────────────────────────────
 
+    def _is_tool_permitted(self, name: str) -> bool:
+        """执行期工具权限闸门：与 `_get_allowed_tools()` 保持一致，防止模型幻觉调用未授权工具。"""
+        if name in ('subagent_finish', 'subagent_fail', 'subagent_report'):
+            return True
+        if name in _DENIED_TOOLS:
+            return False
+        if self.spec.tool_filter is not None:
+            if not any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_filter):
+                return False
+        if self.spec.tool_deny:
+            if any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_deny):
+                return False
+        if name.startswith('mcp__'):
+            if not getattr(self.spec, 'allow_mcp', False) and not (
+                self.spec.tool_filter and any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_filter)
+            ):
+                return False
+            enforced = getattr(self, '_enforced_mcp_names', None)
+            if enforced is not None and name not in enforced:
+                return False
+        return True
+
     def _get_allowed_tools(self) -> list[dict]:
         """Build tool list for this subagent based on spec filters."""
         # Get all bound tools from canvas (same as main agent sees)
@@ -231,6 +253,7 @@ class Subagent:
                     instance_by_parent[(to_mcp, to_tool)] = to_card
 
         self._bound_instance_ids = {}
+        self._enforced_mcp_names = set() if enforce_canvas else None
         delegated = getattr(self.spec, 'hop_count', 0) > 0
         schemas = []
         for mcp_id, info in mcp_client.registry.items():
@@ -250,6 +273,7 @@ class Subagent:
                 if presented is None:
                     continue
                 if enforce_canvas:
+                    self._enforced_mcp_names.add(name)
                     parent_tool = split_info.get('tool') or (name.split('__')[2] if len(name.split('__')) >= 3 else '')
                     card_id = instance_by_parent.get((mcp_id, parent_tool))
                     if card_id:
@@ -823,6 +847,10 @@ class Subagent:
                 except Exception as e:
                     print(f'[subagent:{self.id}] save report to DB failed: {e}')
             return 'ok'
+
+        # Execution-time authorization check (guards against unadvertised tool calls)
+        if not self._is_tool_permitted(name):
+            return f'[tool denied] 当前子代理无权调用工具 {name}'
 
         # MCP tool call
         if name.startswith('mcp__'):

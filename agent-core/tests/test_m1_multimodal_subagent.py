@@ -94,7 +94,8 @@ class TestMultimodalProtocol(unittest.TestCase):
             self.assertEqual(res[0], {'type': 'text', 'text': '{"camera": "head"}'})
             self.assertEqual(res[1], {
                 'type': 'image_url',
-                'image_url': {'url': 'data:image/jpeg;base64,QUFB'},
+                'image_url': {'url': 'data:image/jpeg;base64,QUFB', 'detail': 'high'},
+                '_label': 'head RGB',
             })
         finally:
             mcp_client.registry.clear()
@@ -143,8 +144,8 @@ class TestMultimodalProtocol(unittest.TestCase):
         hoisted = wire[5]['content']
         imgs = [p for p in hoisted if p.get('type') == 'image_url']
         self.assertEqual(len(imgs), 2)
-        self.assertEqual(imgs[0]['image_url'], {'url': 'data:image/jpeg;base64,LEGACY1'})
-        self.assertEqual(imgs[1]['image_url'], {'url': 'data:image/jpeg;base64,NEW2'})
+        self.assertEqual(imgs[0]['image_url'], {'url': 'data:image/jpeg;base64,LEGACY1', 'detail': 'high'})
+        self.assertEqual(imgs[1]['image_url'], {'url': 'data:image/jpeg;base64,NEW2', 'detail': 'high'})
 
     def test_normalize_messages_merges_with_following_user_message(self):
         msgs = [
@@ -158,6 +159,76 @@ class TestMultimodalProtocol(unittest.TestCase):
         user_parts = wire[2]['content']
         self.assertTrue(any(p.get('type') == 'image_url' for p in user_parts))
         self.assertTrue(any('改抓右边那个' in p.get('text', '') for p in user_parts if p.get('type') == 'text'))
+
+    def test_normalize_messages_labels_historical_vs_current_multiview_images(self):
+        msgs = [
+            {'role': 'assistant', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'eef', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': [
+                {'type': 'text', 'text': '{"status":"completed"}'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,H1', 'detail': 'high'}, '_label': 'head RGB'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,W1', 'detail': 'high'}, '_label': 'left_wrist RGB'},
+            ]},
+            {'role': 'assistant', 'tool_calls': [{'id': 'c2', 'type': 'function', 'function': {'name': 'eef', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c2', 'content': [
+                {'type': 'text', 'text': '{"status":"completed"}'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,H2', 'detail': 'high'}, '_label': 'head RGB'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,W2', 'detail': 'high'}, '_label': 'left_wrist RGB'},
+            ]},
+        ]
+        wire = _normalize_messages_for_chat(msgs)
+        # 历史批次标记 HISTORICAL，最新批次标记 CURRENT，且 _label 绝不泄漏到 wire
+        hist_parts = wire[2]['content']
+        curr_parts = wire[5]['content']
+        self.assertEqual(hist_parts[0], {'type': 'text', 'text': 'HISTORICAL observation 1: head RGB'})
+        self.assertEqual(hist_parts[2], {'type': 'text', 'text': 'HISTORICAL observation 1: left_wrist RGB'})
+        self.assertEqual(curr_parts[0], {'type': 'text', 'text': 'CURRENT observation 2: head RGB'})
+        self.assertEqual(curr_parts[2], {'type': 'text', 'text': 'CURRENT observation 2: left_wrist RGB'})
+        for part in hist_parts + curr_parts:
+            if part.get('type') == 'image_url':
+                self.assertNotIn('_label', part)
+                self.assertEqual(part['image_url']['detail'], 'high')
+
+    def test_mcp_call_tool_attaches_multiview_labels_from_images_metadata(self):
+        saved_reg = dict(mcp_client.registry)
+        saved_ev = dict(config.main.get('event', {}))
+        try:
+            ev = dict(saved_ev)
+            ev['llm'] = {**ev.get('llm', {}), 'vision_input': True}
+            config.main['event'] = ev
+            mcp_client.registry['tron2'] = {
+                'online': True,
+                'url': 'http://127.0.0.1:19999/mcp',
+                'tools': ['eef'],
+                'tool_meta': {'mcp__tron2__eef__move_by': {'type': 'actuator'}},
+                'schemas': {'mcp__tron2__eef__move_by': {'name': 'mcp__tron2__eef__move_by'}},
+                'split_map': {},
+            }
+
+            async def _fake_jrpc(session, url, method, params):
+                return {
+                    'content': [
+                        {'type': 'text', 'text': json.dumps({
+                            'status': 'completed',
+                            'images': [
+                                {'camera': 'head', 'bbox': None},
+                                {'camera': 'left_wrist', 'bbox': [0.1, 0.2, 0.5, 0.6]},
+                            ],
+                        })},
+                        {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'AAA'},
+                        {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'BBB'},
+                    ]
+                }
+
+            with mock.patch.object(mcp_client, '_jrpc', side_effect=_fake_jrpc):
+                res = asyncio.run(mcp_client.call_tool('mcp__tron2__eef__move_by', {}))
+            self.assertEqual(res[1]['_label'], 'head RGB')
+            self.assertEqual(res[2]['_label'], 'left_wrist RGB crop=[0.1, 0.2, 0.5, 0.6]')
+            self.assertEqual(res[1]['image_url']['detail'], 'high')
+            self.assertEqual(res[2]['image_url']['detail'], 'high')
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            config.main['event'] = saved_ev
 
 
 class TestSubagentContextAndBudget(unittest.TestCase):
@@ -388,6 +459,23 @@ class TestSubagentHarnessAndFixes(unittest.TestCase):
         self.assertIn('42', res)
         self.assertNotIn('x', main_dt._python_namespace)
 
+    def test_subagent_dispatch_enforces_allow_mcp_and_tool_filter(self):
+        denied_agent = Subagent(SubagentSpec(goal='调研', allow_mcp=False, tool_deny=['mcp__*']), agent_id='deny01')
+        call_mock = mock.AsyncMock(return_value='should-not-run')
+        with mock.patch.object(mcp_client, 'call_tool', new=call_mock):
+            res = asyncio.run(denied_agent._dispatch_tool('mcp__tron2__eef__move_by', {'arm': 'left'}))
+        call_mock.assert_not_awaited()
+        self.assertIn('tool denied', res)
+
+        scoped = Subagent(
+            SubagentSpec(goal='左臂抓放', allow_mcp=True, tool_filter=['mcp__*__eef__move_by']),
+            agent_id='scope01',
+        )
+        with mock.patch.object(mcp_client, 'call_tool', new=call_mock):
+            res2 = asyncio.run(scoped._dispatch_tool('mcp__tron2__eef__move_to', {'arm': 'left'}))
+        call_mock.assert_not_awaited()
+        self.assertIn('tool denied', res2)
+
 
 class TestMainLoopAndLoggerFixes(unittest.TestCase):
     def test_shrink_turn_for_overflow_folds_old_images_and_keeps_recent(self):
@@ -403,6 +491,39 @@ class TestMainLoopAndLoggerFixes(unittest.TestCase):
         self.assertIn('s1', turn[1]['content'])
         self.assertIsInstance(turn[2]['content'], list)
         self.assertIsInstance(turn[3]['content'], list)
+
+    def test_compaction_preserves_multimodal_tool_telemetry_text(self):
+        telemetry = '{"status":"completed","actual":{"eef":{"position_m":[0.47,0.24,-0.39]}},"opening_mm":25.4}'
+        turn = [
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': [
+                {'type': 'text', 'text': telemetry},
+                _img_part('HEAD1'),
+                _img_part('WRIST1'),
+            ]},
+        ] + [{'role': 'user', 'content': f'u{i}'} for i in range(12)]
+        _ev_llm._compact_turn_messages(turn, keep_recent=12)
+        self.assertIsInstance(turn[0]['content'], str)
+        self.assertIn('0.47', turn[0]['content'])
+        self.assertIn('25.4', turn[0]['content'])
+        self.assertIn('2 张历史图片已折叠', turn[0]['content'])
+
+        saved = _ev_llm._compact_turn([
+            {'role': 'tool', 'tool_call_id': 'c2', 'content': [
+                {'type': 'text', 'text': telemetry},
+                _img_part('HEAD2'),
+            ]}
+        ])
+        self.assertIn('0.47', saved[0]['content'])
+        self.assertIn('1 张历史图片已折叠', saved[0]['content'])
+
+        degraded = _ev_llm._degrade_turn([
+            {'role': 'tool', 'tool_call_id': 'c3', 'content': [
+                {'type': 'text', 'text': telemetry},
+                _img_part('HEAD3'),
+            ]}
+        ])
+        self.assertIn('completed', degraded[0]['content'])
+        self.assertIn('1 张历史图片已折叠', degraded[0]['content'])
 
     def test_estimate_chars_counts_images_realistically(self):
         turn = [{'role': 'tool', 'tool_call_id': 'c1', 'content': [{'type': 'text', 'text': 'ok'}, _img_part('X' * 50000)]}]
