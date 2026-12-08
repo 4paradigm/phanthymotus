@@ -337,7 +337,7 @@ def test_expired_geometry_cannot_complete_action_at_goal(place_card):
     s.depth()
     action = s.start()["action_id"]
     s.card._tick()
-    s.now[0] += (max(3000, s.card._config.max_obs_age_ms) + 10) / 1000.
+    s.now[0] += (max(5000, s.card._config.max_obs_age_ms) + 10) / 1000.
     s.depth()
     s.pose(x=3., last_match_stamp_ms=1000000)
     s.card._tick()
@@ -808,8 +808,8 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     s.pose()
     assert s.start()["action_id"]
     if older == "geometry":
-        # The propagated body pose is current, its last scan approaches the 3000 ms match budget.
-        s.now[0] += 2.95
+        # The propagated body pose is current, its last scan approaches the 5000 ms match budget.
+        s.now[0] += 4.95
         s.pose(last_match_stamp_ms=1_000_000)
         s.depth()
     else:
@@ -820,7 +820,7 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     motion = s.packets[-1]
     assert any(motion["values"])
     if older == "geometry":
-        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 3000
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 5000
     else:
         assert motion["obs_stamp_ms"] == 1_000_000
         assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 475
@@ -1075,3 +1075,23 @@ def test_sweep_rejection_tries_reduced_wz_and_floor_vx_fallbacks(place_card, mon
     s.card._tick()
     values = s.packets[-1]["values"]
     assert values[0] == pytest.approx(.25) and values[5] == 0.
+
+
+def test_fresh_map_pose_tolerates_pipeline_latency_and_minor_clock_skew(place_card):
+    s = place_card
+    s.grid()
+    s.depth()
+    now_ms = int(s.now[0] * 1000)
+    # 900 ms pipeline capture-to-publish latency + 2.5 s match age: still fresh on receipt.
+    s.pose(stamp_ms=now_ms - 900, last_match_stamp_ms=now_ms - 2500)
+    assert s.start()["state"] == "running"
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+    # Minor +30 ms hardware-clock forward skew is tolerated.
+    s.now[0] += .1
+    now_ms = int(s.now[0] * 1000)
+    s.depth()
+    s.pose(stamp_ms=now_ms + 30, last_match_stamp_ms=now_ms - 100)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0

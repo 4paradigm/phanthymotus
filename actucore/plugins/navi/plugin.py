@@ -951,10 +951,13 @@ class NaviPlugin:
             raise ValueError("定位与当前地图版本或坐标系不一致")
         stamp = pose.get("stamp_ms")
         match = pose.get("last_match_stamp_ms")
-        match_max_age_ms = max(3000, int(self._config.max_obs_age_ms))
+        pose_max_age_ms = max(2500, int(self._config.max_obs_age_ms))
+        match_max_age_ms = max(5000, int(self._config.max_obs_age_ms))
         if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
-                or not stamp <= self._map_pose_received_ms <= now_ms
-                or now_ms - stamp > self._config.max_obs_age_ms
+                or not self._map_pose_received_ms <= now_ms
+                or stamp > self._map_pose_received_ms + 100
+                or now_ms - self._map_pose_received_ms > self._config.max_obs_age_ms
+                or now_ms - stamp > pose_max_age_ms
                 or now_ms - match > match_max_age_ms):
             raise ValueError("地图定位时间无效或已过期")
         xyz = tuple(pose.get(k) for k in ("x", "y", "yaw"))
@@ -2284,9 +2287,11 @@ class NaviPlugin:
                 match_ms = self._map_pose["last_match_stamp_ms"]
                 pose_ms = self._map_pose.get("stamp_ms") or match_ms
                 obs_ms = min(pose_ms, depth_ms)
-                match_max_age_ms = max(3000, int(self._config.max_obs_age_ms))
+                pose_max_age_ms = max(2500, int(self._config.max_obs_age_ms))
+                match_max_age_ms = max(5000, int(self._config.max_obs_age_ms))
                 match_deadline = min(match_ms + match_max_age_ms,
-                                     pose_ms + int(self._config.max_obs_age_ms))
+                                     pose_ms + pose_max_age_ms,
+                                     self._map_pose_received_ms + int(self._config.max_obs_age_ms))
                 depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
                 # Expensive sweep checks must not extend the original command lease
                 # or authorize a turn from a limiter baseline the watchdog has reset.
