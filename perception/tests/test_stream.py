@@ -830,3 +830,19 @@ def test_go_live_does_not_commit_active_target_when_file_path_rejected(tmp_path)
     result = plugin.dispatch('stream', {'action': 'go_live', 'destination': 'escape'})
     assert result['state'] == 'error'
     assert plugin._destination() == ''
+
+
+def test_detach_distinguishes_user_stop_from_internal_failure():
+    import threading
+    plugin = _plugin()
+    s1 = {'proc': _FakeProc(), 'cancel': threading.Event(), 'log': io.BytesIO(),
+          'destination': '/tmp/a.mp4', 'target': 'file', 'close': ()}
+    plugin._stream = s1
+    plugin._detach_stream_locked()
+    assert not s1.get('user_stopped')
+
+    s2 = {'proc': _FakeProc(), 'cancel': threading.Event(), 'log': io.BytesIO(),
+          'destination': '/tmp/b.mp4', 'target': 'file', 'close': ()}
+    plugin._stream = s2
+    plugin._detach_stream_locked(user_stopped=True)
+    assert s2.get('user_stopped') is True

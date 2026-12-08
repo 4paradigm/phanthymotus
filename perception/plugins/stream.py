@@ -452,10 +452,12 @@ class StreamPlugin:
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
-    def _detach_stream_locked(self):
+    def _detach_stream_locked(self, *, user_stopped=False):
         self._generation += 1
         stream, self._stream = self._stream, None
         if stream is not None:
+            if user_stopped:
+                stream['user_stopped'] = True
             stream['cancel'].set()
         return stream
 
@@ -509,7 +511,7 @@ class StreamPlugin:
         stream = None
         try:
             with self._lock:
-                stream = self._detach_stream_locked()
+                stream = self._detach_stream_locked(user_stopped=True)
                 self._destroy_inputs_locked()
         finally:
             if held:
@@ -524,7 +526,7 @@ class StreamPlugin:
         # The service calls this on SIGTERM. Without it ffmpeg is left to the
         # container teardown, and a file recording loses its moov atom.
         with self._lock:
-            stream = self._detach_stream_locked()
+            stream = self._detach_stream_locked(user_stopped=True)
             self._destroy_inputs_locked()
         self._finish_stream(stream)
 
@@ -543,7 +545,7 @@ class StreamPlugin:
             return {'state': 'starting', 'message': '上一次操作还在进行中，请稍候'}
         try:
             with self._lock:
-                old_stream = self._detach_stream_locked()
+                old_stream = self._detach_stream_locked(user_stopped=True)
                 self._destroy_inputs_locked()
                 generation = self._generation
             self._finish_stream(old_stream)
@@ -769,14 +771,16 @@ class StreamPlugin:
         # reporting "live" and never sending a byte.
         stream['cancel'].wait(STARTUP_CHECK_S)
         with self._lock:
-            cancelled = stream['cancel'].is_set() or self._generation != generation
-        if cancelled:
+            user_stopped = bool(stream.get('user_stopped'))
+            still_active = self._stream is stream
+            existing_err = self._last_error
+        if user_stopped:
             return {'state': 'idle', 'message': '启动已被停播取消'}
-        if proc.poll() is not None:
+        if not still_active or proc.poll() is not None:
             detail = self._read_log(log_file, destination)
             code = proc.returncode
             with self._lock:
-                existing_err = self._last_error
+                existing_err = self._last_error or existing_err
                 detached = self._detach_stream_locked() if self._stream is stream else None
             self._finish_stream(detached)
             self._last_error = existing_err or detail or f'编码器退出（退出码 {code}）'
@@ -951,7 +955,7 @@ class StreamPlugin:
         # answered with duration_s=672738 and frames=0 (measured on Q5).
         with self._lock:
             frames, started_at = self._frames, self._started_at
-            stream = self._detach_stream_locked()
+            stream = self._detach_stream_locked(user_stopped=True)
             self._frames, self._started_at = 0, 0.0
         self._finish_stream(stream)
         if stream is None:
