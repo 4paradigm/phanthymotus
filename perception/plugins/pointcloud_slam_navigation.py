@@ -17,10 +17,9 @@ from .pointcloud_slam_snapshot import _matrix, _optimized_poses, _transform, _un
 _HEIGHTS = np.array([.18, .60, 1.15, 1.70, 2.25, 3.06])
 _RESOLUTION = .20  # Fine planar search. ICP and verification use the 3-D reference.
 _COARSE_RESOLUTION = .40  # 2x pyramid level for fast 360-deg coarse search.
-_COARSE_ANGLE_STEP = 12
+_COARSE_ANGLE_STEP = 10
 _FINE_ANGLE_OFFSETS = (-4., 0., 4.)
 _MAX_GLOBAL_FIT_POINTS = 220
-_EARLY_ACCEPT_SCORE = .90
 _SCAN_RANGE = 6.
 _WINDOW = 22
 _MIN_POINTS = 60
@@ -370,7 +369,7 @@ class SavedMapNavigation:
                        and abs(math.remainder(yaw - syaw, 2 * math.pi)) < math.radians(15)
                        for sx, sy, syaw in seeds):
                 seeds.append((tx, ty, yaw))
-                if len(seeds) == 10:
+                if len(seeds) == 20:
                     break
         fine_candidates = []
         for tx, ty, base_yaw in seeds:
@@ -385,7 +384,7 @@ class SavedMapNavigation:
         for _, candidate in sorted(fine_candidates, reverse=True, key=lambda c: c[0]):
             if not any(_near(candidate, other) for other in distinct):
                 distinct.append(candidate)
-                if len(distinct) == 4:
+                if len(distinct) == 8:
                     break
         return distinct
 
@@ -411,23 +410,25 @@ class SavedMapNavigation:
         candidates = self._candidates(fit)
         if not candidates:
             return None, 0., 0.
-        checks = []
+        # Refine all 8 distinct candidates in 3D before picking the best (never early-exit on a rival).
+        stage1 = []
         for candidate in candidates:
             pose = self._refine(fit, candidate, steps=8, checks=8)
-            score = self._validation(hold, pose)[0]
-            checks.append((score, pose))
-            if score >= _EARLY_ACCEPT_SCORE:
-                pose = self._refine(fit, pose, steps=6, checks=16)
-                score = self._validation(hold, pose)[0]
-                return (pose @ inv if score >= .78 else None), score, 0.
-        checks.sort(key=lambda c: c[0], reverse=True)
-        best_s1, best = checks[0]
-        if best_s1 >= .60:
-            best = self._refine(fit, best, steps=8, checks=16)
-            score = self._validation(hold, best)[0]
-        else:
-            score = best_s1
-        rival = max((s for s, p in checks[1:] if not _near(best, p)), default=0.)
+            score, med_err = self._validation(hold, pose)
+            stage1.append((score, med_err, pose))
+        stage1.sort(key=lambda c: (c[0] - .5 * c[1], c[0]), reverse=True)
+        # Polish top 3 candidates with full-accuracy FLANN checks and rank by inlier + median error.
+        checks = []
+        for idx, (s1, e1, pose) in enumerate(stage1):
+            if idx < 3:
+                pose = self._refine(fit, pose, steps=8, checks=16)
+                s2, e2 = self._validation(hold, pose)
+                checks.append((s2, e2, pose))
+            else:
+                checks.append((s1, e1, pose))
+        checks.sort(key=lambda c: (c[0] - .5 * c[1], c[0]), reverse=True)
+        score, _, best = checks[0]
+        rival = max((s for s, _, p in checks[1:] if not _near(best, p)), default=0.)
         accepted = score >= .78
         correction = best @ inv if accepted else None
         return correction, score, rival
