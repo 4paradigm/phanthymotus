@@ -1382,11 +1382,11 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       // Hide auto-populated topic fields for processor cards
       if ((effectiveType === 'processor' || effectiveType === 'actuator') && _TOPIC_KEY_RE.test(key)) return '';
       const isReq = required.includes(key);
-      const label = key + (isReq ? ' *' : '');
+      const label = (def['x-options-action'] ? def.title || key : key) + (isReq ? ' *' : '');
       let inputHtml;
-      if (def.enum) {
+      if (def.enum || def['x-options-action']) {
         // Filter system actions from processor cards
-        let enumVals = def.enum;
+        let enumVals = def.enum || [''];
         if (key === 'action') {
           enumVals = enumVals.filter(v => !_SYSTEM_ACTIONS.has(v));
           // The page owns internal actions; the card exposes its entry and public actions.
@@ -1396,8 +1396,11 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
         }
         if (!enumVals.length) return '';  // hide field entirely if no options left
         const titles = Object.fromEntries((def.oneOf || []).map(o => [o.const, o.title || o.const]));
+        const optionsAction = def['x-options-action'];
+        if (optionsAction) titles[''] = def['x-options-placeholder'] || '请选择';
         const opts = enumVals.map(v => `<option value="${_esc(v)}">${_esc(titles[v] || v)}</option>`).join('');
-        inputHtml = `<select class="canvas-field-input" data-key="${_esc(key)}">${opts}</select>`;
+        const source = optionsAction ? ` data-options-action="${_esc(optionsAction)}" aria-label="${_esc(label)}"` : '';
+        inputHtml = `<select class="canvas-field-input" data-key="${_esc(key)}"${source}>${opts}</select>`;
       } else if (def.format === 'file') {
         const accept = def.accept || '*/*';
         const uploadDir = def.uploadDir || '';
@@ -1479,6 +1482,10 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
             const key = field.querySelector('.canvas-field-input')?.dataset?.key;
             if (!key || key === 'action') return;
             field.style.display = paramKeys.includes(key) ? '' : 'none';
+            const select = field.querySelector('select[data-options-action]');
+            if (select && paramKeys.includes(key)) {
+              void _loadCardOptions(select, props[key], mcpId, toolName);
+            }
           });
           // Showing/hiding fields changes the card's height, which moves every
           // port on it. The card ResizeObserver (_syncGeometryObservers) now
@@ -2536,6 +2543,35 @@ async function _triggerAction(mcpId, toolName, action, extraArgs = {}) {
   }
 }
 
+async function _loadCardOptions(select, field, mcpId, toolName) {
+  if (select.disabled) return;
+  const previous = select.value;
+  const placeholder = new Option('加载中…', '');
+  select.disabled = true;
+  select.replaceChildren(placeholder);
+  try {
+    const response = await _triggerAction(mcpId, toolName, select.dataset.optionsAction);
+    const result = _parseMcpCallResult(response);
+    if (!Array.isArray(result?.options)) {
+      placeholder.textContent = field['x-options-unavailable'] || '加载失败，请重新选择操作';
+      return;
+    }
+    for (const option of result.options) {
+      if (typeof option?.const === 'string' && option.const) {
+        select.add(new Option(option.title || option.const, option.const));
+      }
+    }
+    placeholder.textContent = select.options.length > 1
+      ? field['x-options-placeholder'] || '请选择'
+      : field['x-options-empty'] || '没有可选项';
+    if (previous && Array.from(select.options).some(option => option.value === previous)) {
+      select.value = previous;
+    }
+  } finally {
+    select.disabled = false;
+  }
+}
+
 // ── Startup Modal ──────────────────────────────────────────────────────────────
 
 function _showStartupError(modalWrapper) {
@@ -2936,12 +2972,19 @@ async function _fetchInfoAndShow(mcp, toolObj, opts) {
 // ── Execute ───────────────────────────────────────────────────────────────────
 
 async function _executeCard(el, mcpId, toolName, instanceId) {
+  for (const select of el.querySelectorAll('select[data-options-action]')) {
+    if (select.closest('.canvas-field').style.display !== 'none' && !select.value) {
+      _showResult(el, select.options[0].textContent, true);
+      return;
+    }
+  }
   const btn = el.querySelector('.canvas-exec-btn');
   btn.disabled = true;
   btn.textContent = '执行中…';
 
   const args = {};
   el.querySelectorAll('.canvas-field-input').forEach(input => {
+    if (input.dataset.optionsAction && input.closest('.canvas-field').style.display === 'none') return;
     const key = input.dataset.key;
     const val = input.value.trim();
     if (val !== '') {
