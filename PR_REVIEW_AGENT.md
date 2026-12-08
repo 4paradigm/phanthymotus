@@ -108,8 +108,9 @@ In a `phanthymotus-driver` PR, request a single architecture:
 
 ARM64 remains the default and retains its existing tag. AMD64 is initially
 limited to PiPER, uses the Driver's pinned AMD64 ROS base, and appends
-`-amd64` to the actual build commit's release tag. The newer Driver build
-protocol is required; older scripts are rejected for AMD64. Distinct build
+`-amd64` to the actual build commit's release tag. The Driver PR must be merged
+before the Bot PR because the Bot passes `--arch amd64` to the existing build script.
+Distinct build
 requests have independent queue and history identities. Explicit architecture
 cannot be combined with skip-build or JetPack options.
 

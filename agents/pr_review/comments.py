@@ -454,15 +454,14 @@ def _deploy_help(built: list[BuildResult]) -> str:
     runnable = [r for r in built if r.container_name and r.variant != "amd64"]
     for r in built:
         if r.target == BuildTarget.DRIVER and r.variant == "amd64":
-            match = re.search(r"^Verified registry digest: (sha256:[0-9a-f]{64})$", r.log_tail, re.M)
-            if match:
-                digest_ref = f"{split_image_ref(r.image_tag)[0]}@{match[1]}"
+            if r.registry_digest and re.fullmatch(r"sha256:[0-9a-f]{64}", r.registry_digest):
+                digest_ref = f"{r.image_tag.rsplit(':', 1)[0]}@{r.registry_digest}"
                 out += (
-                    f"\n**{r.label()}** — registry digest `{match[1]}`; pull only until deployment compatibility is verified.\n"
+                    f"\n**{r.label()}** — independently verified Registry digest `{r.registry_digest}`; pull only until deployment compatibility is verified.\n"
                     f"\n```bash\ndocker pull {digest_ref}\ndocker image inspect {digest_ref}\n```\n"
                 )
             else:
-                out += f"\n**{r.label()}** — local build; registry publication not verified.\n\n```bash\ndocker image inspect {r.image_tag}\n```\n"
+                out += f"\n**{r.label()}** — local build; Registry publication not independently verified.\n\n```bash\ndocker image inspect {r.image_tag}\n```\n"
     for r in runnable:
         name = r.label()
         if r.target == BuildTarget.CORE:

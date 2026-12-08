@@ -165,6 +165,8 @@ class BuildResult:
     # (hit the absolute wall clock). "" for a build that ended on its own,
     # including one that failed to compile — that distinction is the point.
     timeout_kind: str = ""
+    # Set only by the Bot's independent Registry inspection; never log-derived.
+    registry_digest: str = ""
 
     def label(self) -> str:
         return build_label(self.target, self.driver_path, self.variant)
