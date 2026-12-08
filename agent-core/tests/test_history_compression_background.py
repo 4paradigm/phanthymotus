@@ -388,6 +388,46 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed['indexes'], list(range(60 - len(ev._turns), 60)))
         self.assertIn('访客第 0 句', resumed['summary'])
 
+    def test_restart_before_the_first_compression_resumes_every_turn(self):
+        # 新会话还没压缩过（或压缩一直失败）时重启：不能当成老会话只读回 10 轮
+        ev = llm_mod.Event()
+        for i in range(TRIGGER - 1):
+            _run_turn(ev, i)
+        resumed = chat_history.get_last_session_turns(limit=10, max_uncovered=30)
+        self.assertIsNone(resumed['summary'])
+        self.assertEqual(resumed['turns'], ev._turns)
+        self.assertEqual(resumed['indexes'], list(range(TRIGGER - 1)))
+        self.assertEqual(resumed['next_index'], TRIGGER - 1)
+
+    async def test_turns_arriving_during_a_slow_compression_are_not_cut(self):
+        # 一次压缩还没回来又进来 14 轮（展厅里语音 + 传感器事件）。在跑的那批算进
+        # history_turns（30）的话，先切掉这批里还没进摘要的轮次，再多就切掉更新的。
+        ev = llm_mod.Event()
+        release = asyncio.Event()
+
+        async def compress(turns):
+            await release.wait()
+            return '[摘要] ' + '、'.join(t[0]['content'] for t in turns)
+
+        total = TRIGGER + 14
+        with _Patched(compress):
+            for i in range(TRIGGER):
+                _run_turn(ev, i)
+            await ev._maybe_compress(background=True)
+            await asyncio.sleep(0)
+            for i in range(TRIGGER, total):
+                _run_turn(ev, i)
+                await ev._maybe_compress(background=True)
+            text = _history_text(ev)
+            for i in range(total):
+                self.assertIn(f'访客第 {i} 句', text, '压缩还没回来时 prompt 里缺了这一轮')
+            release.set()
+            await ev._compress_task
+
+        text = _history_text(ev)
+        for i in range(total):
+            self.assertIn(f'访客第 {i} 句', text, '压缩完成后这一轮既不在摘要里也不在历史里')
+
     async def test_bot_turn_that_was_flushed_leaves_no_row(self):
         ev = llm_mod.Event()
         _run_turn(ev, 0)
@@ -404,6 +444,9 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     def test_legacy_session_resumes_by_recency_not_index(self):
         # 修复前的库：turn_index 回退覆盖过，序号和时间对不上
         sid = chat_history.create_session()
+        with _get_conn() as conn:   # 修复前建的会话没有 summary_through
+            conn.execute('UPDATE chat_sessions SET summary_through = NULL WHERE id = ?', (sid,))
+            conn.commit()
         for idx, text in ((0, '最早'), (1, '最新'), (2, '较早')):
             chat_history.save_turn(sid, idx, [{'role': 'user', 'content': text}])
             time.sleep(0.01)

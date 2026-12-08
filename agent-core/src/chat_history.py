@@ -21,8 +21,11 @@ def create_session(kind: str = KIND_MAIN) -> str:
     """
     sid = str(uuid.uuid4())
     with _get_conn() as conn:
+        # summary_through = -1：「还没压缩过，turn_index 从 0 起单调递增」。续跑据此读回
+        # 全部未压缩轮次；NULL 只留给修复前写的老会话（序号不可信，按时间取最后几轮）。
+        # 不这样标，新会话在第一次压缩完成前重启，也会被当成老会话只读回 10 轮。
         conn.execute(
-            'INSERT INTO chat_sessions (id, started_at, kind) VALUES (?, ?, ?)',
+            'INSERT INTO chat_sessions (id, started_at, kind, summary_through) VALUES (?, ?, ?, -1)',
             (sid, time.time(), kind)
         )
         conn.commit()

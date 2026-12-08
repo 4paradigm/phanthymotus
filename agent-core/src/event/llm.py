@@ -1648,6 +1648,8 @@ class Event:
         self._history_gen = 0
         # 后台跑的历史压缩（turn 结束时发起，不挡下一个事件）。同一时间只跑一个。
         self._compress_task: asyncio.Task | None = None
+        # 在跑的压缩负责的那批轮次（id），硬上限不算它们
+        self._compressing_ids: frozenset[int] = frozenset()
         # 压缩失败后的退避：到这个时间点之前不再发起（上下文快满时除外）
         self._compress_retry_at = 0.0
         self._compress_failures = 0
@@ -2060,6 +2062,7 @@ class Event:
         self._next_index = 0
         self._current_index = None
         self._turn_index = {}
+        self._compressing_ids = frozenset()
         self._compress_retry_at = 0.0
         self._compress_failures = 0
         self._current_turn = []
@@ -2150,16 +2153,24 @@ class Event:
         # 硬上限。正常情况下压缩会把未压缩轮次控制在 tier1 + tier2 + compress_chunk_turns
         # 以内，碰不到这里；只有压缩一直失败（云端长时间不可用）才会走到。被切掉的轮次
         # 还在库里（search_history 能搜到），只是不会进摘要 —— 所以要喊出来。
+        #
+        # 正在后台压缩的那批不算、也不切：摘要写回时它们自己会离开 _turns。算上它们的话，
+        # 一次压缩还没回来又进来十来轮（展厅里语音 + 传感器事件，压缩 10–30 s）就会撞线：
+        # 先切掉的是这批里还没进摘要的轮次（prompt 里暂时缺一段），切得更多时连这批之后的
+        # 新轮次也切掉，那几轮就永远进不了摘要。
         llm_cfg = config.main.get('event', {}).get('llm', {})
         tier1 = llm_cfg.get('tier1_turns', 6)
         tier2 = llm_cfg.get('tier2_turns', 8)
         chunk = llm_cfg.get('compress_chunk_turns', 6)
         max_turns = max(llm_cfg.get('history_turns', 30), tier1 + tier2 + chunk + 1)
-        if len(self._turns) > max_turns:
-            dropped = self._turns[:-max_turns]
+        compressing = getattr(self, '_compressing_ids', frozenset())
+        pending = [t for t in self._turns if id(t) not in compressing]
+        if len(pending) > max_turns:
+            dropped = pending[:-max_turns]
+            gone = {id(t) for t in dropped}
             for t in dropped:
                 self._turn_index.pop(id(t), None)
-            self._turns = self._turns[-max_turns:]
+            self._turns = [t for t in self._turns if id(t) not in gone]
             print(f'[decision] WARNING: dropped {len(dropped)} uncompressed turns from memory '
                   f'(compression has failed {self._compress_failures} times); they remain in chat_history')
 
@@ -2271,6 +2282,9 @@ class Event:
         """
         llm_cfg = config.main.get('event', {}).get('llm', {})
         summary_budget = llm_cfg.get('summary_max_chars', 5000)
+        # 压缩期间这批轮次由本次压缩负责，_save_current_turn 的硬上限不算它们、也不切它们
+        mine = frozenset(id(t) for t in old_turns)
+        self._compressing_ids = mine
         try:
             summary = await _compress_turns(old_turns)
             if summary is None:
@@ -2314,6 +2328,10 @@ class Event:
             # 后台任务的异常没人 await，不在这里打出来就无声无息地丢了
             print(f'[decision] history compression failed: {type(e).__name__}: {e}')
             return False
+        finally:
+            # 被取消的旧任务晚些才走到这里，那时可能已经有新的压缩登记了自己的那批
+            if getattr(self, '_compressing_ids', None) is mine:
+                self._compressing_ids = frozenset()
 
     def _cancel_compression(self) -> None:
         """停掉在跑的后台压缩（清空历史、溢出强制压缩时用）。"""
