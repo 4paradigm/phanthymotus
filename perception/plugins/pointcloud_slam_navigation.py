@@ -795,61 +795,82 @@ class SavedMapNavigation:
         return result
 
 
-def _saved_nav_worker(database_path, conn):
-    """Run SavedMapNavigation in its own process so its GIL/CPU/CUDA work never starves rgbd_odometry."""
+def _write_frame(stream, obj):
+    import pickle
+    import struct
+    payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    stream.write(struct.pack('<I', len(payload)) + payload)
+    stream.flush()
+
+
+def _read_frame(stream):
+    import pickle
+    import struct
+    header = stream.read(4)
+    if len(header) < 4:
+        raise EOFError('saved map navigation worker closed')
+    (size,) = struct.unpack('<I', header)
+    data = stream.read(size)
+    if len(data) < size:
+        raise EOFError('truncated frame from saved map navigation worker')
+    return pickle.loads(data)
+
+
+def _saved_nav_worker_stdio(database_path):
+    """Run SavedMapNavigation in its own process via stdin/stdout so its GIL/CPU/CUDA work never starves rgbd_odometry."""
+    import sys
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    # Redirect stray print() to stderr so stdout stays a clean binary channel.
+    sys.stdout = sys.stderr
     try:
         matcher = SavedMapNavigation(database_path)
-        conn.send(('ready', matcher.grid, len(getattr(matcher, '_visual_keyframes', ()))))
+        _write_frame(stdout, ('ready', matcher.grid, len(getattr(matcher, '_visual_keyframes', ()))))
     except Exception as error:
         try:
-            conn.send(('error', str(error)))
+            _write_frame(stdout, ('error', str(error)))
         except Exception:
             pass
         return
-    try:
-        while True:
-            try:
-                cmd = conn.recv()
-            except (EOFError, OSError):
-                break
-            op = cmd[0]
-            if op == 'close':
-                break
-            elif op == 'reset':
-                matcher.reset()
-                conn.send(('ok', None))
-            elif op == 'observe':
-                _, stamp_ns, points, odom, kwargs = cmd
-                try:
-                    res = matcher.observe(stamp_ns, points, odom, **kwargs)
-                    conn.send(('ok', res))
-                except Exception as error:
-                    conn.send(('error', str(error)))
-    finally:
+    while True:
         try:
-            conn.close()
-        except Exception:
-            pass
+            cmd = _read_frame(stdin)
+        except (EOFError, OSError):
+            break
+        op = cmd[0]
+        if op == 'close':
+            break
+        elif op == 'reset':
+            matcher.reset()
+            _write_frame(stdout, ('ok', None))
+        elif op == 'observe':
+            _, stamp_ns, points, odom, kwargs = cmd
+            try:
+                res = matcher.observe(stamp_ns, points, odom, **kwargs)
+                _write_frame(stdout, ('ok', res))
+            except Exception as error:
+                _write_frame(stdout, ('error', str(error)))
 
 
 class SubprocessSavedMapNavigation:
-    """Proxy running SavedMapNavigation in a dedicated spawned process (own GIL & CPU core)."""
+    """Proxy running SavedMapNavigation in a dedicated child process (own GIL & CPU core)."""
     _accepts_stop_event = True
 
     def __init__(self, database_path, *, stop_event=None):
-        import multiprocessing as mp
+        import os
+        import sys
         self._stop_event = stop_event
-        ctx = mp.get_context('spawn')
-        parent_conn, child_conn = ctx.Pipe(duplex=True)
-        self._conn = parent_conn
-        self._proc = ctx.Process(
-            target=_saved_nav_worker,
-            args=(str(database_path), child_conn),
-            name='saved_map_worker',
-            daemon=True,
+        perception_root = str(Path(__file__).resolve().parents[1])
+        env = os.environ.copy()
+        prev = env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = perception_root + (os.pathsep + prev if prev else '')
+        self._proc = subprocess.Popen(
+            [sys.executable, '-m', 'plugins.pointcloud_slam_navigation', str(database_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            env=env,
         )
-        self._proc.start()
-        child_conn.close()
         try:
             reply = self._recv()
         except Exception:
@@ -862,45 +883,61 @@ class SubprocessSavedMapNavigation:
         self._visual_keyframes = [None] * int(reply[2])
 
     def _recv(self):
+        import select
+        fd = self._proc.stdout.fileno()
         while True:
             if self._stop_event is not None and self._stop_event.is_set():
                 raise ValueError('saved map navigation cancelled')
-            if self._conn.poll(.05):
-                return self._conn.recv()
-            if not self._proc.is_alive():
+            ready, _, _ = select.select([fd], [], [], .05)
+            if ready:
+                return _read_frame(self._proc.stdout)
+            if self._proc.poll() is not None:
                 raise ValueError('saved map navigation worker exited unexpectedly')
 
     def reset(self):
-        if self._conn is not None and self._proc.is_alive():
-            self._conn.send(('reset',))
+        if self._proc is not None and self._proc.poll() is None:
+            _write_frame(self._proc.stdin, ('reset',))
             self._recv()
 
     def observe(self, stamp_ns, points, odom, **kwargs):
         pts = np.ascontiguousarray(points, dtype=np.float32)
         pose = np.ascontiguousarray(odom, dtype=np.float64)
-        self._conn.send(('observe', stamp_ns, pts, pose, kwargs))
+        _write_frame(self._proc.stdin, ('observe', stamp_ns, pts, pose, kwargs))
         kind, payload = self._recv()
         if kind != 'ok':
             raise ValueError(payload)
         return payload
 
     def close(self):
-        conn, self._conn = self._conn, None
         proc, self._proc = self._proc, None
-        if conn is not None:
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                try:
+                    _write_frame(proc.stdin, ('close',))
+                except Exception:
+                    pass
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
             try:
-                conn.send(('close',))
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception:
-                pass
-        if proc is not None:
-            try:
-                proc.join(timeout=.5)
-                if proc.is_alive():
-                    proc.terminate()
-                    proc.join(timeout=.5)
-            except Exception:
-                pass
+                proc.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+if __name__ == '__main__':
+    import sys as _sys
+    if len(_sys.argv) >= 2:
+        _saved_nav_worker_stdio(_sys.argv[1])
