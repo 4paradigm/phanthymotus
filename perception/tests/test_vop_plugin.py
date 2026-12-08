@@ -866,14 +866,21 @@ def test_retire_leaves_the_executor_before_destroying_anything():
 
 # ── payload fields ───────────────────────────────────────────────────────────
 
-def test_published_payload_carries_count_and_latency():
+def _stamped(width, sec, nanosec=0, frame_id=""):
+    msg = _FakeCompressedImage(frame_bytes(width, 100))
+    msg.header.stamp.sec, msg.header.stamp.nanosec = sec, nanosec
+    msg.header.frame_id = frame_id
+    return msg
+
+
+@pytest.mark.parametrize("sec,nanosec,image_stamp", [(42, 125_000_000, 42.125), (0, 0, None)])
+def test_published_payload_carries_count_latency_and_the_frame_stamp(sec, nanosec, image_stamp):
     """Mirrors plugins/face.py: a consumer should not have to len() the list,
     and latency is the number an operator actually watches."""
     plugin, executor = _plugin(
         model=_FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]]))
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    node._image_cb(_FakeCompressedImage(frame_bytes(200, 100)))
+    node = _node_with(plugin, executor)
+    node._image_cb(_stamped(200, sec, nanosec))
 
     pub = node.publishers[0]
     assert _wait_until(lambda: bool(pub.messages))
@@ -882,9 +889,56 @@ def test_published_payload_carries_count_and_latency():
     assert payload["count"] == len(payload["objects"])
     assert isinstance(payload["latency_ms"], int)
     assert payload["latency_ms"] >= 0
-    # `timestamp` keeps its name — face calls it `ts`, but renaming vop's would
-    # break every existing reader of {topic}/objects.
-    assert "timestamp" in payload
+    # `timestamp` stays the publication time: navi/track.py dedupes on it, and
+    # an unstamped camera would make every result equal. The frame's own stamp
+    # rides beside it, and only when the camera set one.
+    assert payload["timestamp"] > 1e9
+    assert payload.get("image_stamp") == image_stamp
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
+    model = _FakeModel(rows=[[0.0, 0.0, 50.0, 50.0, 0.9, 0]])
+    inferring, release = threading.Event(), threading.Event()
+    infer = model.infer
+
+    def slow_first(frame):
+        if frame.shape[1] == 100:
+            inferring.set()
+            release.wait(timeout=5)
+        return infer(frame)
+
+    model.infer = slow_first
+    plugin, executor = _plugin(model=model)
+    node = _node_with(plugin, executor)
+    node._frame_interval = 0
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+    assert overlay_pub is not None
+    overlay_pub.subscription_count = 1
+
+    node._image_cb(_stamped(100, 1, 100_000_000, "cam_a"))
+    assert inferring.wait(timeout=2)
+    node._image_cb(_stamped(200, 2, 200_000_000, "cam_b"))
+    node._image_cb(_stamped(400, 3, 300_000_000, "cam_c"))  # Replaces frame B in the one-slot queue.
+    release.set()
+
+    pub = node.publishers[0]
+    assert _wait_until(lambda: len(pub.messages) >= 2 and len(overlay_pub.raw_messages) >= 2)
+    payloads = [json.loads(m) for m in pub.messages]
+    assert len(payloads) == 2
+    assert all(p["timestamp"] > 1e9 for p in payloads)
+    # Each JSON result carries its own frame's stamp: the 400 px frame is stamped 3.3.
+    assert [(p["image_stamp"], p["objects"][0]["position"][0])
+            for p in payloads] == [(1.1, -0.5), (3.3, -0.875)]
+    # Overlay preview messages also carry A and C's exact headers, never dropped frame B.
+    assert len(overlay_pub.raw_messages) == 2
+    assert all(m.format == "jpeg" and bool(m.data) for m in overlay_pub.raw_messages)
+    assert [(m.header.stamp.sec, m.header.stamp.nanosec, m.header.frame_id)
+            for m in overlay_pub.raw_messages] == [
+        (1, 100_000_000, "cam_a"),
+        (3, 300_000_000, "cam_c"),
+    ]
+    plugin.dispatch("vop", {"action": "stop"})
 
 
 def test_an_empty_detection_still_reports_count_zero():
@@ -954,21 +1008,29 @@ def test_stream_publishes_overlay_jpeg_with_drawn_boxes_and_preserved_header():
     plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
     node = executor.nodes[0]
 
+    json_pub = node.publishers[0]
     overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
     assert overlay_pub is not None
+    overlay_pub.subscription_count = 1
 
     blank = np.zeros((100, 200, 3), dtype=np.uint8)
     ok, raw = cv2.imencode(".jpg", blank)
     assert ok
     msg = _FakeCompressedImage(raw.tobytes())
-    msg.header.stamp = 123456
+    msg.header.stamp.sec = 123
+    msg.header.stamp.nanosec = 456_000_000
     msg.header.frame_id = "head_cam"
     node._image_cb(msg)
 
-    assert _wait_until(lambda: bool(overlay_pub.raw_messages))
+    assert _wait_until(lambda: bool(json_pub.messages) and bool(overlay_pub.raw_messages))
+    payload = json.loads(json_pub.messages[0])
+    assert payload["timestamp"] > 1e9
+    assert payload["image_stamp"] == 123.456
+
     out_msg = overlay_pub.raw_messages[0]
     assert out_msg.format == "jpeg"
-    assert out_msg.header.stamp == 123456
+    assert out_msg.header.stamp.sec == 123
+    assert out_msg.header.stamp.nanosec == 456_000_000
     assert out_msg.header.frame_id == "head_cam"
 
     decoded = cv2.imdecode(np.frombuffer(out_msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -976,6 +1038,32 @@ def test_stream_publishes_overlay_jpeg_with_drawn_boxes_and_preserved_header():
     assert decoded.shape == (100, 200, 3)
     # Drawn border along top/bottom box edge must modify the black frame.
     assert decoded[30, 90].any()
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_unstamped_frame_omits_image_stamp_and_publishes_overlay_with_frame_id():
+    plugin, executor = _plugin(
+        model=_FakeModel(rows=[[20.0, 20.0, 80.0, 80.0, 0.9, 0]])
+    )
+    node = _node_with(plugin, executor)
+    json_pub = node.publishers[0]
+    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
+    assert overlay_pub is not None
+    overlay_pub.subscription_count = 1
+
+    node._image_cb(_stamped(160, 0, 0, "unstamped_cam"))
+    assert _wait_until(lambda: bool(json_pub.messages) and bool(overlay_pub.raw_messages))
+
+    payload = json.loads(json_pub.messages[0])
+    assert "image_stamp" not in payload
+    assert payload["timestamp"] > 1e9
+
+    out_msg = overlay_pub.raw_messages[0]
+    assert out_msg.format == "jpeg" and bool(out_msg.data)
+    assert out_msg.header.stamp.sec == 0
+    assert out_msg.header.stamp.nanosec == 0
+    assert out_msg.header.frame_id == "unstamped_cam"
+    plugin.dispatch("vop", {"action": "stop"})
 
 
 def test_empty_detections_still_publish_clean_overlay_frame():

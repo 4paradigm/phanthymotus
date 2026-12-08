@@ -447,6 +447,20 @@ TOOLS = [
 
 # ── ROS2 Node (one per instance/topic) ────────────────────────────────────────
 
+def _image_stamp_from_header(header) -> Optional[float]:
+    """Extract a float capture stamp (seconds) from a ROS Header, or None.
+
+    Zero means the camera driver left the header unstamped; several do.
+    Missing headers or stamps without ROS sec/nanosec fields return None.
+    """
+    stamp = getattr(header, "stamp", None) if header is not None else None
+    sec = getattr(stamp, "sec", None)
+    nanosec = getattr(stamp, "nanosec", None)
+    if sec is None or nanosec is None:
+        return None
+    return (sec + nanosec / 1_000_000_000) or None
+
+
 class _VOPNode(Node):
     """Per-topic YOLO inference node."""
 
@@ -597,7 +611,8 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started)
+                image_stamp = _image_stamp_from_header(header)
+                self._publish_objects(objects, started, image_stamp=image_stamp)
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes, scores, classes, header)
             except Exception as e:
@@ -650,7 +665,8 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None,
+                         *, image_stamp: Optional[float] = None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -662,6 +678,12 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
+        if image_stamp is not None:
+            # The source frame's header stamp, so a reader can match a result to
+            # the picture it came from. `timestamp` stays the publication time:
+            # navi/track.py dedupes on it, and an unstamped camera would make
+            # every result look like the same one.
+            payload["image_stamp"] = image_stamp
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long
