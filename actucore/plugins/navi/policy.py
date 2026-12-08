@@ -177,26 +177,6 @@ class Config:
     # Turn it off for a base with no lateral degree of freedom — the descriptor
     # pinning vy to zero does that on its own, but this says so in one place.
     use_lateral: bool = True
-    # Scales the lateral component only. Below 1.0 the robot leans on turning
-    # more than on strafing, which is the conservative direction: the depth map
-    # is forward-facing, so sideways is the direction it knows least about.
-    lateral_scale: float = 1.0
-    # Past this offset, turn rather than strafe: the bearing estimate is worst at
-    # the frame edge, and so is the depth band that would have to clear it.
-    lateral_max_bearing: float = 0.7
-    # Strafe only when the honest lateral speed is at least this share of the
-    # robot's lateral floor — i.e. when `_lift` amplifies by no more than 1/this.
-    # See `_worth_strafing`: without it, a target a few percent off centre
-    # produced a full-speed sidestep.
-    lateral_lift_ratio: float = 0.5
-    # Hysteresis. An axis engages at its threshold and releases at this fraction
-    # of it — without the gap, an error hovering at the threshold toggles the
-    # axis at tick rate, and on a deadbanded robot that toggle is full speed to
-    # nothing and back.
-    release_frac: float = 0.4
-    # ...and stays engaged at least this long, so one noisy frame cannot end a
-    # turn that has only just started.
-    min_dwell_s: float = 0.25
     # Driver limits fit this rate to the executable bidirectional yaw envelope.
     search_rate: float = 0.6
     # Backstop only. The sweep below is what normally ends a search, because it
@@ -248,14 +228,13 @@ class Config:
     clearance_margin_m: float = 0.15
     # How much of the corridor has to carry a real depth reading before its
     # clearance is believed. Below `coverage_min` the card stops going forward
-    # and says so; between the two it slows in proportion.
+    # and says so.
     #
     # **Unknown is not free.** A depth map has holes, and the things that make
     # them — chair legs, table edges, glass — are exactly the things that catch
     # a shoulder. Without this a corridor full of holes reads as an empty one,
     # because every invalid pixel drops silently out of the minimum.
     coverage_min: float = 0.25
-    coverage_full: float = 0.60
 
     # ── tracking (see track.py) ──────────────────────────────────────────
     # A detection this dim may not create a track, but it may keep one alive if

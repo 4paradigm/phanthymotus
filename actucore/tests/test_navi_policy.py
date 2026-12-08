@@ -230,8 +230,7 @@ def test_an_aligned_target_is_approached():
 def test_a_target_too_far_off_axis_is_turned_to_rather_than_strafed_at():
     """At the frame edge the bearing is least trustworthy and so is the band
     that would have to clear the sidestep."""
-    decision = _step(detections=_detections(_obj(x=0.95)), depth=_depth(),
-                     config=_cfg(lateral_max_bearing=0.7))
+    decision = _step(detections=_detections(_obj(x=0.95)), depth=_depth())
     assert decision.values[1] == 0.0
 
 
