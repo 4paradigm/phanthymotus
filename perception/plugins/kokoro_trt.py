@@ -363,10 +363,16 @@ class KokoroTRTAdapter(TTSAdapter):
     def _synthesize_phones(self, phones, style, speed):
         from plugins.kokoro_trt_frontend import phoneme_chunks, sentence_parts, sentence_phoneme_chunks
 
-        phones = re.sub(r"\s+", " ", phones).strip()
-        unknown = set(phones) - self._vocab.keys()
+        unknown = set(phones) - self._vocab.keys() - {" "}
         if unknown:
-            raise ValueError(f"phonemes outside this model's vocabulary: {sorted(unknown)}")
+            # Markdown and other symbols the frontend passes through (`**`, `#`,
+            # `- `, a literal `\n`). Raising here silenced the whole utterance from
+            # that chunk on; reading the rest is always the better failure.
+            log.warning("[kokoro-trt] dropping symbols outside the vocabulary: %s", sorted(unknown))
+            phones = "".join(c for c in phones if c not in unknown)
+        phones = re.sub(r"\s+", " ", phones).strip()
+        if not phones:
+            return
         chunks = sentence_phoneme_chunks(phones)
         while chunks:
             part = chunks.pop(0)

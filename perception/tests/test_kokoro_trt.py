@@ -204,8 +204,17 @@ def test_a_too_long_chunk_is_split_rather_than_truncated():
     assert len(pcm) > 0
 
 
-def test_phonemes_outside_the_vocabulary_are_an_error_not_silence():
-    adapter = _adapter()
-    adapter._vocab = {"a": 1}
-    with pytest.raises(ValueError, match="vocabulary"):
-        b"".join(adapter.synthesize_stream("x"))
+def test_symbols_outside_the_vocabulary_are_dropped_and_the_rest_is_read():
+    """LLM text is markdown: `**`, `#`, `- `. Raising silenced the utterance."""
+    runtime = _Runtime()
+    adapter = _adapter(runtime=runtime)
+    adapter._frontend.iter_phonemes = lambda text, language: iter(["## ab *ab* - ab\\"])
+    pcm = b"".join(adapter.synthesize_stream("x"))
+    assert pcm and runtime.tokens == [[1, 2, 3, 1, 2, 3, 1, 2]]
+
+
+def test_nothing_speakable_is_silent_not_an_error():
+    runtime = _Runtime()
+    adapter = _adapter(runtime=runtime)
+    adapter._frontend.iter_phonemes = lambda text, language: iter(["** -- ##"])
+    assert b"".join(adapter.synthesize_stream("x")) == b"" and runtime.calls == []
