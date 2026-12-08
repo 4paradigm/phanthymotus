@@ -1329,3 +1329,164 @@ def test_overlay_publish_failure_logs_are_throttled_and_reset_on_recovery(caplog
         ]
         assert len(warnings) == 4
         assert "count=1" in warnings[3].message
+
+
+def test_warm_one_shot_blocks_concurrent_model_switch_and_preserves_vocabulary(tmp_path):
+    """A concurrent config(model=...) during a warm recognize_by_photo must be
+    refused so old-engine class IDs are never resolved through a cleared or
+    switched vocabulary and active streaming nodes are not retired."""
+    old_model = _FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
+    plugin, executor = _photo_plugin(tmp_path, rows=[])
+    plugin._model = old_model
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
+    assert len(executor.nodes) == 1
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_infer = old_model.infer
+
+    def gated_infer(frame):
+        entered.set()
+        if not release.wait(3.0):
+            raise TimeoutError("timed out waiting to release infer")
+        return orig_infer(frame)
+
+    old_model.infer = gated_infer
+    photo = _write_frame(tmp_path)
+    reply_box = {}
+    err_box = {}
+
+    def run_photo():
+        try:
+            reply_box["result"] = plugin.dispatch(
+                "vop", {"action": "recognize_by_photo", "image_path": photo}
+            )
+        except Exception as exc:  # pragma: no cover - surfaced in main thread
+            err_box["exc"] = exc
+
+    t = threading.Thread(target=run_photo)
+    t.start()
+    try:
+        assert entered.wait(2.0)
+        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+        assert switch_reply["status"] == "error"
+        assert plugin._model_name == "yoloe-26s-seg"
+        assert plugin._model is old_model
+        assert plugin._vocabulary == ["person", "door", "forklift"]
+        assert "/cam/rgb" in plugin._nodes
+        assert len(executor.nodes) == 1
+    finally:
+        release.set()
+        t.join(timeout=3.0)
+
+    assert "exc" not in err_box
+    result = reply_box["result"]
+    assert result["ok"] is True
+    assert result["objects"][0]["name"] == "door"
+    assert plugin._active_one_shots == 0
+
+    # Once the in-flight one-shot finishes, switching models succeeds normally.
+    after = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+    assert after["status"] == "configured"
+    assert after["model"] == "ovdeim-m-768"
+    assert plugin._nodes == {}
+
+
+def test_warm_recognize_by_url_shares_one_shot_switch_guard(tmp_path, monkeypatch):
+    """recognize_by_url uses the same one-shot reservation as recognize_by_photo."""
+    import plugins.image_input as image_input
+
+    monkeypatch.setattr(
+        image_input, "fetch_url", lambda url, max_bytes: frame_bytes(200, 100)
+    )
+    old_model = _FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
+    plugin, _ = _photo_plugin(tmp_path, rows=[])
+    plugin._model = old_model
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_infer = old_model.infer
+
+    def gated_infer(frame):
+        entered.set()
+        if not release.wait(3.0):
+            raise TimeoutError("timed out waiting to release infer")
+        return orig_infer(frame)
+
+    old_model.infer = gated_infer
+    reply_box = {}
+    err_box = {}
+
+    def run_url():
+        try:
+            reply_box["result"] = plugin.dispatch(
+                "vop", {"action": "recognize_by_url", "url": "https://example.com/a.jpg"}
+            )
+        except Exception as exc:  # pragma: no cover - surfaced in main thread
+            err_box["exc"] = exc
+
+    t = threading.Thread(target=run_url)
+    t.start()
+    try:
+        assert entered.wait(2.0)
+        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+        assert switch_reply["status"] == "error"
+        assert plugin._model_name == "yoloe-26s-seg"
+    finally:
+        release.set()
+        t.join(timeout=3.0)
+
+    assert "exc" not in err_box
+    assert reply_box["result"]["ok"] is True
+    assert reply_box["result"]["objects"][0]["name"] == "door"
+    assert plugin._active_one_shots == 0
+
+    after = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+    assert after["status"] == "configured"
+    assert after["model"] == "ovdeim-m-768"
+
+
+def test_failed_one_shot_infer_releases_reservation_for_subsequent_switch(tmp_path):
+    """An exception inside model.infer() must release _active_one_shots so
+    subsequent model switches are not permanently blocked."""
+    bad_model = _FakeModel()
+
+    def boom(_frame):
+        raise RuntimeError("trt boom")
+
+    bad_model.infer = boom
+    plugin, _ = _photo_plugin(tmp_path, rows=[])
+    plugin._model = bad_model
+    photo = _write_frame(tmp_path)
+
+    with pytest.raises(RuntimeError, match="trt boom"):
+        plugin.dispatch("vop", {"action": "recognize_by_photo", "image_path": photo})
+
+    assert plugin._active_one_shots == 0
+    reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+    assert reply["status"] == "configured"
+    assert reply["model"] == "ovdeim-m-768"
+
+
+def test_one_shot_refuses_during_switch_and_skips_retired_node_echo(tmp_path):
+    """One-shot requests arriving mid-switch fail cleanly without leaking a
+    reservation, and _publish_one_shot never publishes onto a retired node."""
+    plugin, executor = _photo_plugin(tmp_path, rows=[[10.0, 10.0, 50.0, 50.0, 0.9, 0]])
+    photo = _write_frame(tmp_path)
+
+    plugin._model_switching = True
+    busy = plugin.dispatch("vop", {"action": "recognize_by_photo", "image_path": photo})
+    plugin._model_switching = False
+    assert busy["ok"] is False
+    assert busy["reason"] == "engine_unavailable"
+    assert "switch in progress" in busy["detail"]
+    assert plugin._active_one_shots == 0
+
+    plugin.dispatch("vop", {"action": "start"})
+    node = executor.nodes[0]
+    pub = node.publishers[0]
+    plugin._retire_node("_default")
+    assert node._retired is True
+    node.publish_objects([{"name": "person", "position": [0.0, 0.0], "confidence": 0.9}])
+    assert pub.messages == []
+    assert plugin._publish_one_shot("_default", [{"name": "person"}]) is None

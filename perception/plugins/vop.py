@@ -497,6 +497,7 @@ class _VOPNode(Node):
         self._last_inference_time = 0.0
         self._detect_count = 0
         self._running = False
+        self._retired = False
         self._overlay_fail_count = 0
         self._overlay_last_error: Optional[str] = None
         # Serializes start/stop on this node. The plugin calls both from HTTP
@@ -663,7 +664,10 @@ class _VOPNode(Node):
     def publish_objects(self, objects: list, started: Optional[float] = None):
         """Publish a detection payload. Used by the stream worker and by
         the one-shot photo actions, so both emit the same thing."""
-        self._publish_objects(objects, started)
+        with self._lifecycle_lock:
+            if self._retired:
+                return
+            self._publish_objects(objects, started)
 
     def _publish_objects(self, objects: list, started: Optional[float] = None,
                          *, image_stamp: Optional[float] = None):
@@ -763,6 +767,7 @@ class VideoObjectPerceptionPlugin:
         self._model_switching = False
         self._model_gen = 0
         self._pending_starts = 0
+        self._active_one_shots = 0
         self._model_load_error = None
         # The downloader's progress line while the engine bundle is being
         # fetched; None once it is in. Read by the "loading" replies below, so a
@@ -771,9 +776,10 @@ class VideoObjectPerceptionPlugin:
         # `_model_lock` serializes single-flight engine loading;
         # `_model_state_lock` guards only fast in-memory state transitions
         # (`_model`, `_model_name`, `_model_loading`, `_model_switching`,
-        # `_model_gen`, `_pending_starts`, `_model_load_error`,
-        # `_model_load_status`, `_vocabulary`) and is never held across
-        # downloads, engine init, `node.start()`, or `_retire_node()`.
+        # `_model_gen`, `_pending_starts`, `_active_one_shots`,
+        # `_model_load_error`, `_model_load_status`, `_vocabulary`) and is
+        # never held across downloads, engine init, `model.infer()`,
+        # `node.start()`, or `_retire_node()`.
         # When nested with `_nodes_lock`, lock order is strictly
         # `_nodes_lock` -> `_model_state_lock`.
         self._model_lock = threading.Lock()
@@ -864,9 +870,18 @@ class VideoObjectPerceptionPlugin:
                                    f"available: {', '.join(VOP_MODELS)}"}
             if name == self._model_name:
                 return {"model": name}
-            if self._model_loading or self._model_switching or self._pending_starts > 0:
+            if (self._model_loading
+                    or self._model_switching
+                    or self._pending_starts > 0
+                    or self._active_one_shots > 0):
+                reason = (
+                    "has an active recognition request"
+                    if self._active_one_shots > 0
+                    and not (self._model_loading or self._model_switching or self._pending_starts > 0)
+                    else "is still loading"
+                )
                 return {"status": "error", "model": self._model_name,
-                        "message": f"model {self._model_name!r} is still loading; "
+                        "message": f"model {self._model_name!r} {reason}; "
                                    "retry the switch once it has finished"}
             # Claim the switch and advance `_model_gen` before retiring any node
             # so no concurrent load or start can sneak in mid-teardown and turn
@@ -1066,49 +1081,72 @@ class VideoObjectPerceptionPlugin:
                 "picture and not, say, HTML returned by a redirect", source,
             ).as_result()
 
+        with self._model_state_lock:
+            if self._model_switching:
+                return {
+                    "ok": False,
+                    "reason": "engine_unavailable",
+                    "detail": f"model {self._model_name!r} switch in progress; retry shortly",
+                }
+            self._active_one_shots += 1
         try:
-            model = self._require_engine()
-        except Exception as error:  # noqa: BLE001 — surfaced to the caller
-            log.error(f"[vop] engine load failed during recognize: {error}", exc_info=True)
-            return {"ok": False, "reason": "engine_unavailable", "detail": str(error)}
+            try:
+                model = self._require_engine()
+            except Exception as error:  # noqa: BLE001 — surfaced to the caller
+                log.error(f"[vop] engine load failed during recognize: {error}", exc_info=True)
+                return {"ok": False, "reason": "engine_unavailable", "detail": str(error)}
 
-        confidence = args.get("confidence")
-        confidence = float(confidence) if confidence not in (None, "") else self._confidence
+            with self._model_state_lock:
+                if self._model is not None:
+                    model = self._model
+                vocab_snapshot = list(self._vocabulary)
+            if model is None:
+                return {
+                    "ok": False,
+                    "reason": "engine_unavailable",
+                    "detail": f"model {self._model_name!r} is not loaded",
+                }
 
-        from plugins.vision_runtime import decode_detections
+            confidence = args.get("confidence")
+            confidence = float(confidence) if confidence not in (None, "") else self._confidence
 
-        outputs, meta = model.infer(frame)
-        boxes, scores, classes = decode_detections(outputs, meta, confidence)
+            from plugins.vision_runtime import decode_detections
 
-        # Same shape the stream publishes, so a consumer written against
-        # {topic}/objects needs no second parser — plus the pixel box, which a
-        # caller who cannot see the frame has no other way to recover.
-        height, width = frame.shape[:2]
-        half_w, half_h = width / 2.0, height / 2.0
-        objects = []
-        for (x1, y1, x2, y2), score, cls_id in zip(boxes, scores, classes):
-            cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-            objects.append({
-                "name": self._class_name_from_vocab(int(cls_id)),
-                "position": [
-                    round(float((cx - half_w) / half_w), 3),
-                    round(float((cy - half_h) / half_h), 3),
-                ],
-                "confidence": round(float(score), 2),
-                "bbox": [round(float(v), 1) for v in (x1, y1, x2, y2)],
-                "color": color_stats(frame, (x1, y1, x2, y2)),
-            })
+            outputs, meta = model.infer(frame)
+            boxes, scores, classes = decode_detections(outputs, meta, confidence)
 
-        # Echo onto the card's output topic when one is running, so a topic-less
-        # card wired into the canvas actually shows data flowing — which is the
-        # only reason it is startable without a camera. Purely additive: the
-        # answer goes back through MCP regardless, and a card that was never
-        # started publishes nothing.
-        #
-        # Deliberately not reported back. Which topic the echo went out on is
-        # not something the caller asked about, and every field in this reply is
-        # re-read by the model on every turn. Same call as visual_depth's.
-        self._publish_one_shot(args.get("instance_id", ""), objects, started)
+            # Same shape the stream publishes, so a consumer written against
+            # {topic}/objects needs no second parser — plus the pixel box, which a
+            # caller who cannot see the frame has no other way to recover.
+            height, width = frame.shape[:2]
+            half_w, half_h = width / 2.0, height / 2.0
+            objects = []
+            for (x1, y1, x2, y2), score, cls_id in zip(boxes, scores, classes):
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                objects.append({
+                    "name": self._class_name_from_vocab(int(cls_id), vocab_snapshot),
+                    "position": [
+                        round(float((cx - half_w) / half_w), 3),
+                        round(float((cy - half_h) / half_h), 3),
+                    ],
+                    "confidence": round(float(score), 2),
+                    "bbox": [round(float(v), 1) for v in (x1, y1, x2, y2)],
+                    "color": color_stats(frame, (x1, y1, x2, y2)),
+                })
+
+            # Echo onto the card's output topic when one is running, so a topic-less
+            # card wired into the canvas actually shows data flowing — which is the
+            # only reason it is startable without a camera. Purely additive: the
+            # answer goes back through MCP regardless, and a card that was never
+            # started publishes nothing.
+            #
+            # Deliberately not reported back. Which topic the echo went out on is
+            # not something the caller asked about, and every field in this reply is
+            # re-read by the model on every turn. Same call as visual_depth's.
+            self._publish_one_shot(args.get("instance_id", ""), objects, started)
+        finally:
+            with self._model_state_lock:
+                self._active_one_shots -= 1
 
         result = {
             "ok": True,
@@ -1135,8 +1173,8 @@ class VideoObjectPerceptionPlugin:
                 node = self._nodes.get(_DEFAULT_INSTANCE)
             if node is None and len(self._nodes) == 1:
                 node = next(iter(self._nodes.values()))
-        if node is None:
-            return None
+            if node is None or getattr(node, "_retired", False):
+                return None
         try:
             node.publish_objects(objects, started)
             return node._output_topic
@@ -1144,9 +1182,10 @@ class VideoObjectPerceptionPlugin:
             log.warning(f"[vop] could not echo one-shot result: {error}")
             return None
 
-    def _class_name_from_vocab(self, cls_id: int) -> str:
-        if 0 <= cls_id < len(self._vocabulary):
-            return self._vocabulary[cls_id]
+    def _class_name_from_vocab(self, cls_id: int, vocabulary: Optional[list] = None) -> str:
+        vocab = self._vocabulary if vocabulary is None else vocabulary
+        if 0 <= cls_id < len(vocab):
+            return vocab[cls_id]
         return str(cls_id)
 
     def _start_node(self, node_key: str, input_topic: str,
@@ -1213,6 +1252,8 @@ class VideoObjectPerceptionPlugin:
         """Stop, unregister and destroy one node. Returns its stop() result."""
         with self._nodes_lock:
             node = self._nodes.pop(node_key, None)
+            if node is not None:
+                node._retired = True
             # Goes with the node: a re-wired card answering info() with the
             # optics of a camera it is no longer fed by is worse than answering
             # with nothing, because downstream cannot tell the difference.
