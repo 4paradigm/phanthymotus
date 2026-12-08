@@ -438,6 +438,13 @@ plugins:
     rate_hz: 5.0
     publish_overlay: true
 
+  tray_check:
+    enabled: true
+    data_dir: /models/tray_check
+    rows: 2
+    columns: 3
+    marker_ids: "0,1,2,3"
+
   # 表格数据库：skill 用自己的库（db = skill slug）维护条目，可导入飞书发来的
   # SQLite 数据表卡片：单库表级 CRUD（tables / create_table / drop_table /
   # insert / select / update / delete）与 .csv / .xlsx 导入导出（import / export）。
