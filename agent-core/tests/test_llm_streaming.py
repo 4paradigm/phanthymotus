@@ -583,6 +583,14 @@ def test_slow_but_alive_upstream_survives_on_the_second_rung():
     assert msg['content'] == 'ok'
 
 
+def test_empty_header_chunk_does_not_bypass_first_token_ladder():
+    """回归：代理先发 1 帧空 role 头再思考超过 CHUNK_TIMEOUT_S 时，仍应受首 token 阶梯保护。"""
+    # CHUNK_TIMEOUT_S=0.3，阶梯=[0.2, 0.4, 0.8]：空头帧后等 0.35s 在第一级 0.2s 超时，
+    # 第二级 0.4s 必须放行，不能因为 chunks==1 就锁死在 0.3s 反复误杀。
+    msg = _call(_FakeClient([_chunk(''), ('wait', 0.35), _chunk('ok')]))
+    assert msg['content'] == 'ok'
+
+
 def test_ladder_does_not_stall_three_full_budgets_on_a_dead_connection():
     """真卡死时三级加起来仍然远小于原来的单次 120s。"""
     fake = _FakeClient([30.0])

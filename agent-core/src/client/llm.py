@@ -57,7 +57,7 @@ STREAM_ENABLED = os.environ.get('LLM_STREAM', '1').strip().lower() not in ('0', 
 # 真正的风险在反方向：Hermes Agent #7069 是首字超时在 prefill 期间打断请求、立刻
 # 重试同一个重请求、再次打断的永久死锁。阶梯用经验替代对 prefill 成本的建模——
 # 第一次 10s 快速探活（卡死时实测 7 秒就能恢复），真慢的话第二、三次自然放过去。
-FIRST_TOKEN_TIMEOUTS_S = _env_floats('LLM_FIRST_TOKEN_TIMEOUT', [10.0, 20.0, 60.0])
+FIRST_TOKEN_TIMEOUTS_S = _env_floats('LLM_FIRST_TOKEN_TIMEOUT', [20.0, 40.0, 90.0])
 
 
 def _first_token_timeout(attempt: int, ladder: list | None = None) -> float:
@@ -77,7 +77,7 @@ LOCAL_MAX_RETRIES = 1
 # 1 秒，所以 10 秒的静默只可能是断流。注意这一闸管的是「两帧之间」，不是总时长，
 # 长回答不受影响；唯一的误伤场景是服务端在推理阶段一帧都不发（think_mode=True
 # 且不吐 reasoning 增量），那种 endpoint 用 LLM_CHUNK_TIMEOUT 调大即可。
-CHUNK_TIMEOUT_S = _env_float('LLM_CHUNK_TIMEOUT', 10.0)
+CHUNK_TIMEOUT_S = _env_float('LLM_CHUNK_TIMEOUT', 20.0)
 # 总时长上限（放宽，只兜底）
 TOTAL_TIMEOUT_S = _env_float('LLM_TOTAL_TIMEOUT', 600.0)
 # 在飞请求的心跳日志间隔；0 关闭。事中可见，不必等失败后才蹦一行
@@ -282,6 +282,15 @@ class _StreamAccumulator:
                 slot['function']['arguments'] += args
 
     @property
+    def has_payload(self) -> bool:
+        """是否已收到实质输出（正文 / 思考 / 工具调用 / 结束标记）。
+
+        许多 OpenAI 兼容网关会在模型开始推理前立刻发 1 帧空 delta（仅带 role），
+        此时首 token 尚未产出；必须继续沿用首 token 期限阶梯而非切到 chunk 间隔超时。
+        """
+        return bool(self.content_parts or self.reasoning_parts or self.tool_calls or self.finish_reason)
+
+    @property
     def reasoning(self) -> str:
         return ''.join(self.reasoning_parts)
 
@@ -446,10 +455,10 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
     """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
     it = stream.__aiter__()
     while True:
-        first = acc.chunks == 0
+        first = not acc.has_payload
         elapsed = time.perf_counter() - t0
-        # 首 token 的期限从请求发出算起（建连和响应头也花在这段里），之后按
-        # chunk 间隔算。
+        # 首 token 的期限从请求发出算起（建连、响应头和空 role 头帧都花在这段里），
+        # 直到收到首个实质输出（正文/思考/工具调用/结束标记）后才按 chunk 间隔算。
         limit = (first_timeout - elapsed) if first else CHUNK_TIMEOUT_S
         remaining = TOTAL_TIMEOUT_S - elapsed
         if remaining <= 0:
