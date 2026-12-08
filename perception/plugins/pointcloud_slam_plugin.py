@@ -51,7 +51,7 @@ _ACTIONS = {
 }
 
 
-_LOAD_MAP_TIMEOUT_S = 15.0
+_LOAD_MAP_TIMEOUT_S = 25.0
 
 
 def _complete_acp_action(action_id: str, status: str, result: dict) -> None:
@@ -157,7 +157,7 @@ class PointCloudSlamPlugin:
             **{key: {'type': 'string'} for key in ('map_id', 'map_name', 'request_id', 'tag_name')},
             'background': {'type': 'boolean'}, 'revision': {'type': 'integer'}}, 'required': ['action'],
             'x-action-params': {k: {'params': params} for k, params in _ACTIONS.items()},
-            'x-completion': {'actions': ['load_map'], 'timeout': 20},
+            'x-completion': {'actions': ['load_map'], 'timeout': 30},
             'x-slam-input-contract': 'motus.slam_input/1',
             'x-action-lifecycle': {'schema': 'motus.action-lifecycle/1', 'actions': {
                 'delete_map': {'confirm': '删除地图及其全部版本？'}}}}

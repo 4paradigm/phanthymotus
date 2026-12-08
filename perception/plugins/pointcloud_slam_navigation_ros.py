@@ -323,11 +323,24 @@ class SavedNavigationNode(Node):
     def _publish_current(self):
         stamp, odom, child, received = self._latest
         matched, map_from_body, odom_at_match, scan_received = self._anchor
+        now = time.monotonic()
+        if stamp < matched and matched - stamp <= 250_000_000:
+            # Matched scan is slightly ahead of the newest odom tick: emit the verified scan pose directly.
+            self._pose_status('localized', matched, child_frame_id=child, x=float(map_from_body[0, 3]),
+                              y=float(map_from_body[1, 3]), yaw=math.atan2(map_from_body[1, 0], map_from_body[0, 0]),
+                              last_match_stamp_ms=int(matched // 1000000))
+            return
         delta = np.linalg.solve(odom_at_match, odom)
         # Bound dead reckoning between map corrections, including stalled scans.
+        age_odom = now - received
+        age_scan = now - scan_received
+        dist = float(np.linalg.norm(delta[:2, 3]))
+        dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
         if (stamp < matched or stamp - matched > self._stream.max_age_s * 1e9
-                or time.monotonic() - min(received, scan_received) > self._stream.max_age_s
-                or np.linalg.norm(delta[:2, 3]) > .6 or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(35)):
+                or age_odom > self._stream.max_age_s or age_scan > self._stream.max_age_s
+                or dist > .6 or dyaw > math.radians(35)):
+            log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
+                     (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))
             self._anchor = None
             self._pose_status('lost', matched)
             return
@@ -400,10 +413,10 @@ class SavedNavigationNode(Node):
                     if result['status'] == 'localized' and self._latest is not None:
                         prev_state = self._status.get('state')
                         self._miss_streak = 0
-                        self._anchor = (stamp, result['pose'], odom, received)
+                        self._anchor = (stamp, result['pose'], odom, time.monotonic())
                         self._last_localized_pose = (time.monotonic(), result['pose'].copy())
                         self._publish_current()
-                        if prev_state != 'localized':
+                        if prev_state != 'localized' and self._status.get('state') == 'localized':
                             log.info('[saved_nav] localized: inlier=%.3f med=%s glob=%s vmatch=%s pts=%s',
                                      diag['inlier_fraction'], diag['median_error'],
                                      diag.get('global_inlier_fraction'), diag.get('visual_matches'),
