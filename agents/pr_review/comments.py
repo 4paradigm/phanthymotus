@@ -867,7 +867,14 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review unitree/g1     # Build specific driver
   ```
 
-- **PiPER CPU architecture (Driver repository only)** — defaults to ARM64; request AMD64 explicitly.\n  ```\n  /request_bot_review agilex/piper amd64\n  /request_bot_review agilex/piper arm64\n  /request_bot_review agilex/piper arch=amd64 force build-only\n  ```\n\n- **JetPack Variants** — Build perception or actucore for specific JetPack
+- **PiPER CPU architecture (Driver repository only)** — defaults to ARM64; request AMD64 explicitly.
+  ```
+  /request_bot_review agilex/piper amd64
+  /request_bot_review agilex/piper arm64
+  /request_bot_review agilex/piper arch=amd64 force build-only
+  ```
+
+- **JetPack Variants** — Build perception or actucore for specific JetPack
   versions. A version on its own means perception; next to `actucore` it
   applies to actucore alone.
   ```

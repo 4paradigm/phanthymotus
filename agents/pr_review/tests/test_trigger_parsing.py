@@ -195,3 +195,23 @@ def test_every_documented_amd64_command_parses():
         assert result["cpu_arch"] == "amd64", command
         assert result["force"] == ("force" in command.split()), command
         assert result["build_only"] == ("build-only" in command.split()), command
+
+def test_piper_help_is_markdown_and_every_example_parses():
+    help_text = format_help_message()
+    section = help_text.split("- **PiPER CPU architecture", 1)[1].split("- **JetPack Variants**", 1)[0]
+    assert r"\n" not in section
+    assert section.count("  ```") == 2
+    commands = [line.strip() for line in section.splitlines()
+                if line.strip().startswith("/request_bot_review ")]
+    assert set(commands) == {
+        "/request_bot_review agilex/piper amd64",
+        "/request_bot_review agilex/piper arm64",
+        "/request_bot_review agilex/piper arch=amd64 force build-only",
+    }
+    for command in commands:
+        result = parse(command)
+        assert not result.get("error"), command
+        assert result["force_targets"] == ["agilex/piper"]
+        assert result["cpu_arch"] == ("arm64" if " arm64" in command else "amd64")
+        assert result["force"] == ("force" in command.split())
+        assert result["build_only"] == ("build-only" in command.split())
