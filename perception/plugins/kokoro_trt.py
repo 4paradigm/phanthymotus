@@ -1,0 +1,415 @@
+"""Kokoro-82M on TensorRT: the `kokoro-g1-multi` and `xiaoyou-zh-en` engines.
+
+Both are fine-tunes of Kokoro-82M v1.0 exported as the same three FP32 stages —
+encoder, acoustic network, vocoder — and differ only in data: which plans, which
+voicepacks, which languages. So one runtime and one adapter serve both, and an
+engine is a row in utils.model_downloader.KOKORO_TRT_ARCHIVES.
+
+One difference is structural. The xiaoyou vocoder was exported without Kokoro's
+harmonic source, so it takes the source phase and noise as two extra inputs;
+`harmonic_excitation` computes them on the host from the acoustic stage's F0.
+The runtime recognises that from the plan's input names.
+
+The plans run on the GPU only — there is no CPU fallback — and each JetPack line
+has its own archive, because a plan is built for one TensorRT version.
+"""
+
+import json
+import logging
+import re
+import threading
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+
+from plugins.tts import PCM_FRAME_S, TTSAdapter
+from utils.resample import downsample_24k_to_16k
+
+log = logging.getLogger(__name__)
+
+SAMPLE_RATE = 24000
+HOP = 300                 # vocoder samples per F0 frame at 24 kHz
+HARMONICS = 9             # fundamental plus eight overtones, as Kokoro's SineGen
+EXCITATION_INPUTS = ("source_phase", "excitation_noise")
+
+
+def harmonic_excitation(f0, seed=42):
+    """Source phase and noise for a vocoder exported without its harmonic source.
+
+    Same construction as the native model: per-frame phase increments of each
+    harmonic, accumulated, then linearly interpolated to sample rate. The noise
+    is seeded, so one text always renders to the same audio.
+    """
+    f0 = np.asarray(f0, dtype=np.float32).reshape(1, -1)
+    rng = np.random.default_rng(seed)
+    rng.random((1, HARMONICS), dtype=np.float32)    # initial phase: keeps the noise stream native
+    harmonics = np.arange(1, HARMONICS + 1, dtype=np.float32)
+    increments = np.remainder(f0[:, :, None] * harmonics / SAMPLE_RATE, 1.0).astype(np.float32)
+    phase = np.cumsum(increments, axis=1, dtype=np.float32) * np.float32(2 * np.pi * HOP)
+    frames = f0.shape[1]
+    at = np.maximum((np.arange(frames * HOP, dtype=np.float64) + 0.5) / HOP - 0.5, 0.0)
+    left = np.floor(at).astype(np.int64)
+    right = np.minimum(left + 1, frames - 1)
+    fraction = (at - left).astype(np.float32)[None, :, None]
+    source = phase[:, left, :] * (1 - fraction) + phase[:, right, :] * fraction
+    noise = rng.standard_normal(source.shape, dtype=np.float32)
+    return source.astype(np.float32), noise
+
+
+def _load_style(path) -> np.ndarray:
+    style = np.load(path, allow_pickle=False)
+    if style.dtype != np.float32 or style.shape != (1, 256) or not np.isfinite(style).all():
+        raise ValueError(f"{path}: a voicepack must be a finite float32 [1,256] style vector")
+    return style
+
+
+class SequenceTooLong(ValueError):
+    """Predicted audio exceeds the decoder profile; the caller re-splits the text."""
+
+
+class KokoroTRT:
+    def __init__(self, encoder_plan, acoustic_plan, *, vocoder_plan, device_id=0):
+        import tensorrt as trt
+        from utils.tensorrt_runtime import CudaRuntime, trt_dtype_to_numpy
+
+        self._lock = threading.RLock()
+        self._trt, self._numpy_dtype = trt, trt_dtype_to_numpy
+        self._buffers, self._engines, self._contexts = {}, [], []
+        paths = (encoder_plan, acoustic_plan, vocoder_plan)
+        self._profiles = [None] * len(paths)
+        self._logger = trt.Logger(trt.Logger.WARNING)
+        self._cuda = CudaRuntime(device_id)
+        try:
+            self._dynamic_activation = hasattr(trt, 'ExecutionContextAllocationStrategy')
+            if not self._dynamic_activation:
+                trt.init_libnvinfer_plugins(self._logger, '')
+            self._runtime = trt.Runtime(self._logger)
+            for path in paths:
+                engine = self._runtime.deserialize_cuda_engine(Path(path).read_bytes())
+                if engine is None:
+                    raise RuntimeError(f"Cannot deserialize TensorRT plan: {path}")
+                self._engines.append(engine)
+                context = (engine.create_execution_context(
+                    strategy=trt.ExecutionContextAllocationStrategy.USER_MANAGED)
+                    if self._dynamic_activation else engine.create_execution_context_without_device_memory())
+                if context is None:
+                    raise RuntimeError(f"Cannot create TensorRT context: {path}")
+                self._contexts.append(context)
+            # TRT8 uses one shared engine-sized arena. TRT10 sizes it on demand.
+            self._activation_bytes = 0
+            if not self._dynamic_activation:
+                self._activation_bytes = max(engine.device_memory_size for engine in self._engines)
+                if self._activation_bytes:
+                    pointer = self._buffer('activation', self._activation_bytes)
+                    for context in self._contexts:
+                        context.device_memory = pointer
+            vocoder = {'features', 'f0', 'style'}
+            contracts = [({'tokens', 'style', 'speed'}, {'d', 't_en', 'duration'}),
+                         ({'d', 't_en', 'indices', 'style'}, {'features', 'f0'}),
+                         (vocoder, {'audio'})]
+            for stage, (engine, (inputs, outputs)) in enumerate(zip(self._engines, contracts)):
+                names = {engine.get_tensor_name(i) for i in range(engine.num_io_tensors)}
+                actual = {n for n in names if engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT}
+                if stage == 2 and actual == vocoder | set(EXCITATION_INPUTS):
+                    inputs = actual            # harmonic source supplied by the host
+                if actual != inputs or names - actual != outputs:
+                    raise ValueError(f"Unexpected TensorRT I/O: {actual}, {names - actual}")
+                if any(engine.get_tensor_location(n) != trt.TensorLocation.DEVICE for n in names):
+                    raise ValueError("Kokoro plans must expose device I/O")
+            self.host_excitation = EXCITATION_INPUTS[0] in actual   # `actual` is the vocoder's
+            for name in ('d', 't_en', 'style'):
+                if self._dtype(0, name) != self._dtype(1, name):
+                    raise ValueError(f"A/B dtype mismatch for shared GPU tensor {name}")
+            for name in ('features', 'f0', 'style'):
+                if self._dtype(1, name) != self._dtype(2, name):
+                    raise ValueError(f"Acoustic/vocoder dtype mismatch for {name}")
+            limits = []
+            duration_inputs = [(self._engines[1], 'indices', 1),
+                               (self._engines[2], 'f0', 2)]
+            for engine, name, ratio in duration_inputs:
+                limits.append(max(engine.get_tensor_profile_shape(name, i)[2][-1]
+                                  for i in range(engine.num_optimization_profiles)) // ratio)
+            self.max_duration = min(limits)
+        except BaseException:
+            self.close()
+            raise
+
+    def _dtype(self, stage, name):
+        return self._numpy_dtype(self._trt, self._engines[stage].get_tensor_dtype(name))
+
+    def _shapes(self, stage, shapes):
+        engine, context = self._engines[stage], self._contexts[stage]
+        for profile in range(engine.num_optimization_profiles):
+            covered = True
+            for name, shape in shapes.items():
+                declared = tuple(engine.get_tensor_shape(name))
+                if all(d >= 0 for d in declared):
+                    covered &= tuple(shape) == declared
+                else:
+                    low, _, high = engine.get_tensor_profile_shape(name, profile)
+                    covered &= len(shape) == len(low) and all(a <= d <= b for d, a, b in zip(shape, low, high))
+            if covered:
+                break
+        else:
+            raise ValueError(f"Stage {stage} input shapes outside engine profiles: {shapes}")
+        if self._profiles[stage] != profile:
+            if not context.set_optimization_profile_async(profile, self._cuda.stream_handle):
+                raise RuntimeError(f"Cannot select stage {stage} profile {profile}")
+            self._profiles[stage] = profile
+        for name, shape in shapes.items():
+            if not context.set_input_shape(name, tuple(shape)):
+                raise ValueError(f"Stage {stage} rejected {name} shape {shape}")
+        if self._dynamic_activation:
+            required = context.update_device_memory_size_for_shapes()
+            if required <= 0:
+                raise RuntimeError(f"Stage {stage} could not size activation memory for {shapes}")
+            pointer = self._buffer('activation', required)
+            self._activation_bytes = self._buffers['activation'][1]
+            context.set_device_memory(pointer, self._activation_bytes)
+
+    def _buffer(self, name, size):
+        size = max(1, int(size))
+        pointer, capacity = self._buffers.get(name, (0, 0))
+        if size > capacity:
+            if pointer:
+                self._cuda.synchronize()
+                self._cuda.free(pointer)
+                self._buffers.pop(name)
+            pointer = self._cuda.malloc(size)
+            self._buffers[name] = (pointer, size)
+        return pointer
+
+    def _bind(self, stage, name, pointer):
+        if not self._contexts[stage].set_tensor_address(name, pointer):
+            raise RuntimeError(f"Cannot bind stage {stage} tensor {name}")
+
+    def _upload(self, stage, name, array):
+        pointer = self._buffer(f'{stage}:{name}', array.nbytes)
+        self._bind(stage, name, pointer)
+        self._cuda.copy_host_to_device(pointer, array)
+        return pointer
+
+    def _output(self, stage, name):
+        shape = tuple(self._contexts[stage].get_tensor_shape(name))
+        if any(d < 0 for d in shape):
+            raise ValueError(f"Unresolved stage {stage} output {name}: {shape}")
+        pointer = self._buffer(f'{stage}:{name}', int(np.prod(shape)) * self._dtype(stage, name).itemsize)
+        self._bind(stage, name, pointer)
+        return shape, pointer
+
+    def infer(self, tokens, style, speed):
+        """Return (audio, duration) after the synchronized GPU stages."""
+        with self._lock:
+            if self._cuda is None:
+                raise RuntimeError("Kokoro TensorRT runtime is closed")
+            try:
+                inputs = {n: np.ascontiguousarray(v, dtype=self._dtype(0, n))
+                          for n, v in (('tokens', tokens), ('style', style), ('speed', speed))}
+                if inputs['tokens'].ndim != 2 or inputs['tokens'].shape[0] != 1:
+                    raise ValueError("tokens must have shape [1,N]")
+                n = inputs['tokens'].shape[1]
+                self._shapes(0, {k: v.shape for k, v in inputs.items()})
+                input_ptrs = {k: self._upload(0, k, v) for k, v in inputs.items()}
+                outputs = {name: self._output(0, name) for name in ('d', 't_en', 'duration')}
+                duration = np.empty(outputs['duration'][0], dtype=self._dtype(0, 'duration'))
+                if not self._contexts[0].execute_async_v3(self._cuda.stream_handle):
+                    raise RuntimeError("Kokoro encoder GPU execution failed")
+                self._cuda.copy_device_to_host(duration, outputs['duration'][1])
+                self._cuda.synchronize()
+                if duration.shape != (n,) or duration.dtype.kind not in 'iu' or np.any(duration < 1):
+                    raise ValueError(f"Invalid predicted duration: {duration.shape}, {duration.dtype}")
+                if int(duration.sum()) > self.max_duration:
+                    raise SequenceTooLong(
+                        f"Predicted duration {duration.sum()} exceeds {self.max_duration}")
+                indices = np.repeat(np.arange(n, dtype=np.int32), duration)
+                indices = np.ascontiguousarray(indices, dtype=self._dtype(1, 'indices'))
+                self._shapes(1, {'d': outputs['d'][0], 't_en': outputs['t_en'][0],
+                                 'indices': indices.shape, 'style': inputs['style'].shape})
+                for name in ('d', 't_en'):
+                    self._bind(1, name, outputs[name][1])
+                self._bind(1, 'style', input_ptrs['style'])
+                self._upload(1, 'indices', indices)
+                names = ('features', 'f0')
+                decoder_outputs = {name: self._output(1, name) for name in names}
+                if not self._contexts[1].execute_async_v3(self._cuda.stream_handle):
+                    raise RuntimeError("Kokoro decoder GPU execution failed")
+                self._cuda.synchronize()  # Release the shared arena before the vocoder.
+                shapes = {**{name: decoder_outputs[name][0] for name in names},
+                          'style': inputs['style'].shape}
+                excitation = {}
+                if self.host_excitation:
+                    f0 = np.empty(decoder_outputs['f0'][0], dtype=self._dtype(1, 'f0'))
+                    self._cuda.copy_device_to_host(f0, decoder_outputs['f0'][1])
+                    self._cuda.synchronize()
+                    excitation = dict(zip(EXCITATION_INPUTS, harmonic_excitation(f0)))
+                    shapes.update({name: value.shape for name, value in excitation.items()})
+                self._shapes(2, shapes)
+                for name in names:
+                    self._bind(2, name, decoder_outputs[name][1])
+                self._bind(2, 'style', input_ptrs['style'])
+                for name, value in excitation.items():
+                    self._upload(2, name, np.ascontiguousarray(value, dtype=self._dtype(2, name)))
+                shape, pointer = self._output(2, 'audio')
+                if not self._contexts[2].execute_async_v3(self._cuda.stream_handle):
+                    raise RuntimeError("Kokoro vocoder GPU execution failed")
+                audio = np.empty(shape, dtype=self._dtype(2, 'audio'))
+                self._cuda.copy_device_to_host(audio, pointer)
+                self._cuda.synchronize()
+                if not np.isfinite(audio).all():
+                    raise ValueError("Kokoro audio contains non-finite values")
+                return audio, duration
+            except BaseException:
+                self._cuda.synchronize()
+                raise
+
+    def close(self):
+        with self._lock:
+            if self._cuda is None:
+                return
+            self._cuda.synchronize()
+            self._contexts.clear()
+            self._engines.clear()
+            self._runtime = None
+            for pointer, _ in self._buffers.values():
+                self._cuda.free(pointer)
+            self._buffers.clear()
+            self._cuda.close()
+            self._cuda = None
+
+
+
+class KokoroTRTAdapter(TTSAdapter):
+    """One Kokoro TensorRT release: its plans, voicepacks and frontend data."""
+
+    dry_run_text = "Hi."
+
+    def __init__(self, model_dir, *, speed=1.0, language="auto", voicepack=None, on_status=None):
+        from plugins.kokoro_trt_frontend import LANGUAGES, Frontend
+
+        root = Path(model_dir)
+        manifest = json.loads((root / "manifest.json").read_text())
+        if manifest["sample_rate"] != SAMPLE_RATE or manifest["precision"] != "float32":
+            raise ValueError(f"{root}: not a 24 kHz FP32 Kokoro TensorRT release")
+        self.LANGUAGES = tuple(manifest.get("languages") or LANGUAGES)
+        self._vocab = json.loads((root / "vocab.json").read_text())
+        self._styles = {slug: _load_style(root / path) for slug, path in manifest["voicepacks"].items()}
+        labels = manifest.get("voicepack_labels", {})
+        self._slugs = {**{slug: slug for slug in self._styles},
+                       **{labels[slug]: slug for slug in self._styles if slug in labels}}
+        self._lock = threading.Lock()
+        self._last_language = None
+        self.set_speed(speed)
+        self.set_language(language)
+        self.set_voicepack(voicepack or manifest["default_voicepack"])
+        if on_status:
+            on_status("Loading the text frontend")
+        self._frontend = Frontend(root)
+        if on_status:
+            on_status("Loading the TensorRT plans")
+        self._runtime = KokoroTRT(root / "encoder.plan", root / "acoustic.plan",
+                                  vocoder_plan=root / "vocoder.plan")
+
+    def set_speed(self, speed):
+        speed = float(speed)
+        if not 0.5 <= speed <= 2.0:
+            raise ValueError("speed must be between 0.5 and 2.0")
+        self._speed = speed
+
+    def set_language(self, language):
+        language = str(language or "auto").lower()
+        if language != "auto" and language not in self.LANGUAGES:
+            raise ValueError(f"language must be auto or one of {', '.join(self.LANGUAGES)}")
+        self._language = language
+
+    def set_voicepack(self, voicepack):
+        slug = self._slugs.get(str(voicepack))
+        if slug is None:
+            raise ValueError(f"unknown voicepack {voicepack!r}; this model has {sorted(self._slugs)}")
+        self._voicepack = slug
+
+    def _resolve_language(self, text):
+        if self._language != "auto":
+            return self._language
+        language = self._frontend.language_evidence(text)
+        if language is None:
+            # Digits, symbols: nothing to tell; keep reading like the last utterance.
+            language = self._last_language or self.LANGUAGES[0]
+        if language not in self.LANGUAGES:
+            language = "zh" if "zh" in self.LANGUAGES and re.search(r"[一-鿿]", text) else "en"
+        return language
+
+    def synthesize(self, text):
+        return b"".join(self.synthesize_stream(text))
+
+    def synthesize_stream(self, text):
+        started = monotonic()
+        language = self._resolve_language(text)
+        style = self._styles[self._voicepack]
+        speed = np.array([self._speed], dtype=np.float32)
+        groups = (self._frontend.bilingual_sentence_groups(text, language)
+                  if self._language == "auto" and language == "zh" and "en" in self.LANGUAGES else [])
+        first = True
+        for source, reading in groups or ((text, language),):
+            for phones in self._frontend.iter_phonemes(source, reading):
+                for audio in self._synthesize_phones(phones, style, speed):
+                    if first:
+                        log.info("[kokoro-trt] first audio after %.3f s (%s, %s)",
+                                 monotonic() - started, reading, self._voicepack)
+                        first = False
+                    yield downsample_24k_to_16k(audio)
+        self._last_language = (groups[-1][1] if groups else language)
+
+    def _synthesize_phones(self, phones, style, speed):
+        from plugins.kokoro_trt_frontend import phoneme_chunks, sentence_parts, sentence_phoneme_chunks
+
+        phones = re.sub(r"\s+", " ", phones).strip()
+        unknown = set(phones) - self._vocab.keys()
+        if unknown:
+            raise ValueError(f"phonemes outside this model's vocabulary: {sorted(unknown)}")
+        chunks = sentence_phoneme_chunks(phones)
+        while chunks:
+            part = chunks.pop(0)
+            tokens = np.array([[0, *(self._vocab[c] for c in part), 0]], dtype=np.int64)
+            try:
+                with self._lock:
+                    audio, duration = self._runtime.infer(tokens, style, speed)
+            except SequenceTooLong:
+                # Nothing of this chunk was published; split it and try again.
+                smaller = sentence_parts(part)
+                if len(smaller) == 1:
+                    if len(part) < 2:
+                        raise
+                    smaller = phoneme_chunks(part, limit=len(part) // 2, preferred=len(part) // 2)
+                chunks[:0] = smaller
+                continue
+            audio = audio.reshape(-1)
+            if audio.size != 2 * HOP * int(duration.sum()):
+                raise RuntimeError("vocoder output length differs from the predicted duration")
+            yield audio
+
+    def warmup(self):
+        # Every language once, with a time and a date: each frontend loads its
+        # dictionaries and number rules lazily. Measured on Orin 6: the first
+        # English time/date took 3.3 s in the frontend, the second 13 ms.
+        phrases = {"zh": "欢迎来到第四范式，会议在12月8日下午3:30开始。",
+                   "en": "Welcome. The meeting starts at 3:30 PM on December 8th.",
+                   "ja": "ようこそ。会議は12月8日の15時30分に始まります。",
+                   "ru": "Добро пожаловать. Встреча начнётся 8 декабря в 15:30.",
+                   "de": "Willkommen. Das Treffen beginnt am 8. Dezember um 15:30 Uhr.",
+                   "fr": "Bienvenue. La réunion commence le 8 décembre à 15 h 30.",
+                   "es": "Bienvenidos. La reunión empieza el 8 de diciembre a las 15:30.",
+                   "th": "ยินดีต้อนรับ การประชุมเริ่มวันที่ 8 ธันวาคม เวลา 15:30 น."}
+        saved = self._language
+        try:
+            total = 0
+            for language in self.LANGUAGES:
+                self._language = language
+                total += len(self.synthesize(phrases[language]))
+            return total
+        finally:
+            self._language = saved
+            self._last_language = None
+
+    def close(self):
+        self._runtime.close()

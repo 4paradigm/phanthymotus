@@ -1,0 +1,211 @@
+"""
+tests/test_kokoro_trt.py — the kokoro-g1-multi and xiaoyou-zh-en engines.
+
+What a host without TensorRT can check: the card wiring (each engine's language
+and voicepack apply without a reload), the archive table, the host-side harmonic
+source, and the adapter's text handling around a fake runtime and frontend. The
+plans themselves are exercised on Orin 5 and Orin 6; see the PR.
+
+Run: python -m pytest perception/tests -q
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from vision_stubs import _FakeExecutor  # noqa: F401
+
+import plugins.tts as tts  # noqa: E402
+from plugins import kokoro_trt  # noqa: E402
+from utils import model_downloader  # noqa: E402
+
+TRT_ENGINES = list(tts.KOKORO_TRT_VOICEPACKS)
+
+
+# ── card wiring ───────────────────────────────────────────────────────────────
+
+def test_both_engines_are_selectable_and_declare_their_languages():
+    props = tts.TOOLS[0]["configSchema"]["properties"]
+    for engine in TRT_ENGINES:
+        assert engine in props["tts_engine"]["enum"]
+        assert engine in tts.TTS_ENGINES
+    assert tts.ENGINE_LANGUAGES["xiaoyou-zh-en"] == ("zh", "en")
+    assert set(tts.ENGINE_LANGUAGES["kokoro-g1-multi"]) == {
+        "zh", "en", "ja", "ru", "de", "fr", "es", "th"}
+
+
+def test_each_engine_shows_only_its_own_voicepacks():
+    props = tts.TOOLS[0]["configSchema"]["properties"]
+    for engine, (field, labels) in tts.KOKORO_TRT_VOICEPACKS.items():
+        assert props[field]["enum"] == list(labels)
+        assert props[field]["default"] == labels[0]
+        assert props[field]["x-show-when"] == {"tts_engine": engine}
+        assert field in tts.SHARED_CONFIG_KEYS, "a switch would drop the selection"
+    assert props["trt_language"]["x-show-when"] == {"tts_engine": TRT_ENGINES}
+    assert "trt_language" in tts.SHARED_CONFIG_KEYS
+
+
+class _Recorder:
+    builds = 0
+
+    def __init__(self, cfg):
+        type(self).builds += 1
+        self.cfg, self.languages, self.voicepacks = dict(cfg), [], []
+
+    def synthesize(self, text):
+        return b"\x00" * 3200
+
+    def synthesize_stream(self, text):
+        yield b"\x00" * 3200
+
+    def warmup(self):
+        return 3200
+
+    def set_speed(self, speed):
+        pass
+
+    def set_language(self, language):
+        self.languages.append(language)
+
+    def set_voicepack(self, voicepack):
+        self.voicepacks.append(voicepack)
+
+
+@pytest.fixture
+def _xiaoyou(monkeypatch):
+    _Recorder.builds = 0
+    holder = {}
+
+    def build(cfg, on_status=None):
+        holder["adapter"] = _Recorder(cfg)
+        return holder["adapter"]
+
+    monkeypatch.setattr(tts, "_build_tts_adapter", build)
+    plugin = tts.SherpaOnnxTTSPlugin({"engine": "xiaoyou-zh-en", "speed": 1.0}, _FakeExecutor())
+    return plugin, holder
+
+
+def test_voicepack_and_language_apply_to_the_resident_model(_xiaoyou):
+    plugin, holder = _xiaoyou
+    result = plugin.dispatch("tts", {"action": "config", "xiaoyou_voicepack": "明朗元气",
+                                     "trt_language": "zh", "tts_language": "en-us",
+                                     "kokoro_g1_voicepack": "明亮亲和"})
+    assert result["rebuilt"] is False and _Recorder.builds == 1
+    assert holder["adapter"].voicepacks == ["明朗元气"], "another engine's field leaked in"
+    assert holder["adapter"].languages == ["zh"], "kokoro-multi's tts_language leaked in"
+
+
+def test_a_voicepack_chosen_earlier_survives_a_rebuild(_xiaoyou):
+    plugin, holder = _xiaoyou
+    plugin.dispatch("tts", {"action": "config", "xiaoyou_voicepack": "温暖柔和"})
+    plugin.dispatch("tts", {"action": "config", "model_dir": "/models/elsewhere"})
+    assert _Recorder.builds == 2
+    assert holder["adapter"].cfg["xiaoyou_voicepack"] == "温暖柔和"
+
+
+def test_every_engine_has_a_pinned_archive_per_supported_jetpack_line():
+    archives = model_downloader.KOKORO_TRT_ARCHIVES
+    assert set(archives) == set(TRT_ENGINES)
+    assert set(archives["kokoro-g1-multi"]) == {"jp61", "jp511"}
+    assert set(archives["xiaoyou-zh-en"]) == {"jp511"}, "jp61 needs plugin-free plans"
+    for family in archives.values():
+        for entry in family.values():
+            assert entry["size"] > 0 and len(entry["sha256"]) == 64
+
+
+# ── host-side harmonic source ─────────────────────────────────────────────────
+
+def test_harmonic_excitation_matches_the_vocoder_inputs():
+    f0 = np.linspace(0, 220, 40, dtype=np.float32)[None, :]
+    phase, noise = kokoro_trt.harmonic_excitation(f0)
+    assert phase.shape == noise.shape == (1, 40 * kokoro_trt.HOP, kokoro_trt.HARMONICS)
+    assert phase.dtype == noise.dtype == np.float32
+    assert np.all(np.diff(phase[0, :, 0]) >= -1e-3), "phase must accumulate"
+    again = kokoro_trt.harmonic_excitation(f0)
+    assert np.array_equal(phase, again[0]) and np.array_equal(noise, again[1])
+
+
+# ── adapter text handling, around a fake runtime and frontend ──────────────────
+
+class _Frontend:
+    def __init__(self, evidence=None):
+        self.evidence = evidence
+
+    def language_evidence(self, text):
+        return self.evidence
+
+    def bilingual_sentence_groups(self, text, language):
+        return []
+
+    def iter_phonemes(self, text, language):
+        yield "ab ab ab ab"
+
+
+class _Runtime:
+    def __init__(self, too_long_above=None):
+        self.calls, self.tokens, self.too_long_above = [], [], too_long_above
+
+    def infer(self, tokens, style, speed):
+        self.calls.append(tokens.shape[1])
+        self.tokens.append(tokens[0, 1:-1].tolist())
+        if self.too_long_above and tokens.shape[1] > self.too_long_above:
+            raise kokoro_trt.SequenceTooLong("too long")
+        duration = np.ones(tokens.shape[1], dtype=np.int64)
+        return np.zeros(2 * kokoro_trt.HOP * tokens.shape[1], dtype=np.float32), duration
+
+
+def _adapter(languages=("zh", "en"), evidence=None, runtime=None):
+    adapter = object.__new__(kokoro_trt.KokoroTRTAdapter)
+    adapter.LANGUAGES = languages
+    adapter._vocab = {"a": 1, "b": 2, " ": 3}
+    adapter._styles = {"01yuewen": np.zeros((1, 256), np.float32),
+                       "02zhushou": np.ones((1, 256), np.float32)}
+    adapter._slugs = {"01yuewen": "01yuewen", "02zhushou": "02zhushou", "知性从容": "02zhushou"}
+    adapter._lock = kokoro_trt.threading.Lock()
+    adapter._last_language = None
+    adapter._frontend = _Frontend(evidence)
+    adapter._runtime = runtime or _Runtime()
+    adapter.set_speed(1.0)
+    adapter.set_language("auto")
+    adapter.set_voicepack("01yuewen")
+    return adapter
+
+
+def test_voicepack_by_label_or_slug_and_unknown_is_refused():
+    adapter = _adapter()
+    adapter.set_voicepack("知性从容")
+    assert adapter._voicepack == "02zhushou"
+    with pytest.raises(ValueError):
+        adapter.set_voicepack("明亮亲和")      # kokoro-g1-multi's, not this model's
+
+
+def test_a_language_outside_the_model_is_refused_and_auto_falls_back():
+    adapter = _adapter(evidence="de")
+    with pytest.raises(ValueError):
+        adapter.set_language("de")
+    assert adapter._resolve_language("Guten Tag") == "en"
+    assert adapter._resolve_language("你好 Tag") == "zh"
+
+
+def test_text_without_language_evidence_keeps_the_last_language():
+    adapter = _adapter(evidence="en")
+    b"".join(adapter.synthesize_stream("hello"))
+    adapter._frontend.evidence = None
+    assert adapter._resolve_language("12345") == "en"
+
+
+def test_a_too_long_chunk_is_split_rather_than_truncated():
+    runtime = _Runtime(too_long_above=8)
+    pcm = b"".join(_adapter(runtime=runtime).synthesize_stream("x"))
+    assert runtime.calls[0] == 13 and all(n <= 8 for n in runtime.calls[1:])
+    spoken = [t for call in runtime.tokens[1:] for t in call if t != 3]   # 3 = space
+    assert spoken == [1, 2] * 4, "phonemes lost or repeated"
+    assert len(pcm) > 0
+
+
+def test_phonemes_outside_the_vocabulary_are_an_error_not_silence():
+    adapter = _adapter()
+    adapter._vocab = {"a": 1}
+    with pytest.raises(ValueError, match="vocabulary"):
+        b"".join(adapter.synthesize_stream("x"))

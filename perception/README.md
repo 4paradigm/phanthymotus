@@ -655,6 +655,8 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `matcha-zh-en` | matcha-icefall-zh-en + vocos | 中 / 英 | ONNX Runtime | `/models/sherpa-onnx/tts` |
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
+| `kokoro-g1-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/kokoro-g1-multi/<jp>` |
+| `xiaoyou-zh-en` | Kokoro-82M fine-tune (小优), 6 voicepacks | 中 / 英, code-switching | TensorRT, GPU (JP5.1.1 only, see below) | `/models/xiaoyou-zh-en/<jp>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -722,6 +724,48 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 `一百三十八亿零一十三万八千` — `phone-zh.fst` does not match a bare number, so
 `number-zh.fst` reads it as a quantity. And a bare `2026.` with no `年` reads as
 `二千零二十六`; the year form needs the context character.
+
+### `kokoro-g1-multi` and `xiaoyou-zh-en`, Kokoro on TensorRT
+
+Two fine-tunes of Kokoro-82M v1.0, both by lanxijiang, served by one runtime and
+one adapter (`plugins/kokoro_trt.py`). Each is three FP32 TensorRT plans — encoder,
+acoustic network, vocoder — plus six voicepacks, which are `[1,256]` style vectors
+on the resident model: the card's voicepack dropdown and `trt_language` change
+nothing that has to be reloaded. Adding a third fine-tune is a row in
+`KOKORO_TRT_ARCHIVES` (`utils/model_downloader.py`) and one in
+`KOKORO_TRT_VOICEPACKS` (`plugins/tts.py`), not code.
+
+- **Archives.** One per engine per JetPack line, on COS under `kokoro-trt/`, pinned
+  by size and SHA256, picked by the running TensorRT like VITS2's. Each carries
+  `vocab.json`, `manifest.json`, `voices/`, and the frontend's dictionaries and
+  offline data (`frontend_lexicon.json`, `frontend_data/`, spaCy's English model).
+  `kokoro-g1-multi` is the V20 release mirrored unchanged from ModelScope
+  `lanxijiang/Kokoro-Multi-TRT-JP61`; `xiaoyou-zh-en` is exp8k v2 from
+  `lanxijiang/xiaoyou01`, repacked into the same layout with the V20 frontend data.
+- **The xiaoyou vocoder** was exported without Kokoro's harmonic source, so it takes
+  `source_phase` and `excitation_noise`; `harmonic_excitation()` computes them from
+  the acoustic stage's F0. The runtime recognises the variant by the plan's inputs.
+- **No `xiaoyou-zh-en` on JetPack 6.1 yet.** Its published JP6 encoder plan embeds a
+  custom Python TensorRT plugin (`XiaoyouBiLSTMFP32`) this runtime does not carry.
+  The JP5 plans have no plugin and run here, so the JP6 ones can be rebuilt the same
+  way; until then the card reports that there is no `jp61` bundle.
+- **Frontend** (`plugins/kokoro_trt_frontend.py`): misaki phonemes for zh/en/ja,
+  espeak rules for ru/de/fr/es, FastThaiG2P for th, VITS2's number rules shared. A
+  model whose vocabulary is Kokoro's original 114 symbols gets the legacy
+  substitutions automatically. Importing `misaki.espeak` repoints phonemizer at the
+  espeak-ng bundled in `espeakng-loader`; the frontend points it straight back at the
+  system library, so `asr_kws` in the same process keeps the espeak its thresholds
+  were tuned on (checked on both Orins: identical phonemes before and after, one
+  libespeak-ng loaded). misaki is installed `--no-deps` for the same reason — it
+  pins `phonemizer-fork`, and the image keeps `phonemizer` 3.4.0.
+
+Measured 2026-12-08 in-process, warm, one sentence of 3–6 s audio:
+
+| | first audio | RTF |
+|---|---|---|
+| `kokoro-g1-multi`, Orin 6 (JP6.1) | 0.25–0.42 s | 0.07–0.09 |
+| `kokoro-g1-multi`, Orin 5 (JP5.1.1) | 0.32–0.59 s | 0.11–0.13 |
+| `xiaoyou-zh-en`, Orin 5 (JP5.1.1) | 0.36–0.60 s | 0.11–0.13 |
 
 ### `kokoro-multi`, the multilingual voice
 

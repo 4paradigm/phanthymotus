@@ -30,6 +30,17 @@ from plugins.zh_text_norm import ZhTextNormalizer
 
 log = logging.getLogger(__name__)
 
+# The Kokoro TensorRT engines (plugins/kokoro_trt.py): the languages the
+# multilingual release reads, and each engine's card field and voicepack labels
+# (first is the default). The labels are the release manifests' own.
+KOKORO_TRT_LANGUAGES = ("zh", "en", "ja", "ru", "de", "fr", "es", "th")
+KOKORO_TRT_VOICEPACKS = {
+    "kokoro-g1-multi": ("kokoro_g1_voicepack",
+                         ("明亮亲和", "温润舒缓", "阳光活力", "温暖从容", "睿智轻熟", "沉稳青年")),
+    "xiaoyou-zh-en": ("xiaoyou_voicepack",
+                      ("台湾腔（悦文）", "知性从容", "明朗元气", "温暖柔和", "优雅知性", "清晰干练")),
+}
+
 SAMPLE_RATE = 16000
 CHUNK_BYTES = 3200  # 100ms @ 16kHz 16-bit mono
 PCM_FRAME_S = CHUNK_BYTES / (SAMPLE_RATE * 2)  # 0.1s of audio per frame
@@ -239,12 +250,12 @@ TOOLS = [
                 # without rebuilding the image. Mirrors asr_model in asr.py.
                 "tts_engine": {"type": "string",
                                "enum": ["vits2-zh-en", "matcha-zh-en", "mms-th",
-                                        "kokoro-multi"],
+                                        "kokoro-multi", "kokoro-g1-multi", "xiaoyou-zh-en"],
                                "description": "TTS engine, named <model>-<languages> to match "
                                               "asr_model (vits2-zh-en = VITS2 on TensorRT, "
                                               "matcha-zh-en = Matcha-icefall, "
                                               "mms-th = MMS Thai, "
-                                              "kokoro-multi = Kokoro-82M v1.0)",
+                                              "kokoro-multi = Kokoro-82M v1.0, kokoro-g1-multi / xiaoyou-zh-en = fine-tuned Kokoro-82M on TensorRT, GPU only)",
                                "default": "vits2-zh-en", "scope": "shared"},
                 # matcha-zh-en, mms-th and kokoro-multi only — vits2-zh-en is a
                 # TensorRT engine and never touches ONNX Runtime, so this field does
@@ -287,6 +298,20 @@ TOOLS = [
                                    "voice for the non-Chinese parts of the text",
                     "default": "en-us", "scope": "shared",
                     "x-show-when": {"tts_engine": ["kokoro-multi"]}},
+                # The TensorRT Kokoro engines (plugins/kokoro_trt.py) read plain
+                # language codes, with `auto` deciding per utterance; xiaoyou-zh-en
+                # speaks zh and en only. A voicepack is a style vector on the
+                # resident model, so changing either reloads nothing.
+                "trt_language": {
+                    "type": "string", "enum": ["auto", *KOKORO_TRT_LANGUAGES],
+                    "description": "Pronunciation language (xiaoyou-zh-en: zh/en only)",
+                    "default": "auto", "scope": "shared",
+                    "x-show-when": {"tts_engine": list(KOKORO_TRT_VOICEPACKS)}},
+                **{field: {
+                    "title": "Voicepack", "type": "string", "enum": list(labels),
+                    "default": labels[0], "scope": "shared",
+                    "x-show-when": {"tts_engine": engine}}
+                   for engine, (field, labels) in KOKORO_TRT_VOICEPACKS.items()},
                 # Thai has no spaces between words, and MMS was trained on text
                 # that spaced only phrase boundaries. Segmenting every word may
                 # help prosody or hurt it — off until it has been A/B'd on device.
@@ -357,6 +382,10 @@ class TTSAdapter(ABC):
         `config` used to rebuild the session for any change at all.
         """
         del speed
+
+    def set_voicepack(self, voicepack: str) -> None:
+        """Change the voicepack on the resident model; only kokoro_trt has them."""
+        del voicepack
 
     def set_language(self, language: str) -> None:
         """Change the pronunciation language on the resident model, if it has one.
@@ -1361,6 +1390,16 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
             phrase_spacing=bool(cfg.get('thai_phrase_spacing', False)),
             on_status=on_status,
         )
+    if engine in KOKORO_TRT_VOICEPACKS:
+        from plugins.kokoro_trt import KokoroTRTAdapter
+        from utils.model_downloader import ensure_kokoro_trt_model
+        from utils.model_progress import fetch_status
+        progress_cb, stage_cb = fetch_status(on_status, engine)
+        field, _ = KOKORO_TRT_VOICEPACKS[engine]
+        return KokoroTRTAdapter(
+            ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb),
+            speed=speed, language=cfg.get('trt_language') or 'auto',
+            voicepack=cfg.get(field), on_status=on_status)
     if engine == 'kokoro-multi':
         return KokoroTTSAdapter(
             model_dir, speaker_id, speed, device,
@@ -2078,7 +2117,13 @@ class SherpaOnnxTTSPlugin:
             # dashboard would differ from a stored `1.0` and defeat the check.
             incoming = _session_keys(cfg)
             speed = float(cfg['speed']) if 'speed' in cfg else None
-            language = str(cfg['tts_language']) if cfg.get('tts_language') else None
+            # The TensorRT Kokoro engines have their own language and voicepack
+            # fields (see the configSchema); both apply without a reload.
+            trt = KOKORO_TRT_VOICEPACKS.get(str(self._cfg.get('engine', '')).lower())
+            language_key = 'trt_language' if trt else 'tts_language'
+            language = str(cfg[language_key]) if cfg.get(language_key) else None
+            voicepack_key = trt[0] if trt else None
+            voicepack = str(cfg[voicepack_key]) if cfg.get(voicepack_key) else None
 
             needs_rebuild = any(self._cfg.get(key) != value
                                 for key, value in incoming.items())
@@ -2091,7 +2136,9 @@ class SherpaOnnxTTSPlugin:
             if speed is not None:
                 self._cfg['speed'] = speed
             if language is not None:
-                self._cfg['tts_language'] = language
+                self._cfg[language_key] = language
+            if voicepack is not None:
+                self._cfg[voicepack_key] = voicepack
 
             if needs_rebuild or self._adapter is None:
                 changed = sorted(incoming) if needs_rebuild else ['(no model loaded)']
@@ -2125,6 +2172,8 @@ class SherpaOnnxTTSPlugin:
                     # A no-op on every engine but Kokoro; TTSAdapter defines it so
                     # this does not need to know which one is resident.
                     self._adapter.set_language(language)
+                if voicepack is not None:
+                    self._adapter.set_voicepack(voicepack)
             return {"status": "configured", "rebuilt": bool(needs_rebuild)}
 
         elif action == "interrupt":
@@ -2160,7 +2209,7 @@ DEFAULT_TTS_ENGINE = "vits2-zh-en"
 # `matcha` and `mms-th` both run on sherpa-onnx.
 #
 # Language codes, not country codes: `zh`, not `cn`.
-TTS_ENGINES = ("vits2-zh-en", "matcha-zh-en", "mms-th", "kokoro-multi")
+TTS_ENGINES = ("vits2-zh-en", "matcha-zh-en", "mms-th", "kokoro-multi", *KOKORO_TRT_VOICEPACKS)
 # What each engine can speak, in the codes the rest of this file uses. Answered
 # by action=support_language straight from the facade: it is a property of the
 # engine, not of a loaded model, so it works while an engine is still loading.
@@ -2171,6 +2220,8 @@ ENGINE_LANGUAGES = {
     "matcha-zh-en": ("zh", "en"),
     "mms-th": ("th",),
     "kokoro-multi": KokoroTTSAdapter.LANGUAGES,
+    "kokoro-g1-multi": KOKORO_TRT_LANGUAGES,
+    "xiaoyou-zh-en": ("zh", "en"),
 }
 # Older spellings, still accepted. `vits2_trt` and `sherpa_onnx` are not
 # decoration: both are already persisted in ConfigDB rows and in config.yaml on
@@ -2201,6 +2252,9 @@ ENGINE_MODEL_DIRS = {
     # it: the two devices load different weight files (fp32 vs int8), so they are
     # separate downloads that must not overwrite each other.
     "kokoro-multi": "/models/kokoro-multi",
+    # The archive for the running TensorRT lands in `<dir>/jp61` or `<dir>/jp511`.
+    "kokoro-g1-multi": "/models/kokoro-g1-multi",
+    "xiaoyou-zh-en": "/models/xiaoyou-zh-en",
 }
 # Where an engine wants to run when nothing has been configured. Only Kokoro
 # differs: it is a 310 MB fp32 graph on gpu and the CUDA provider is worth having,

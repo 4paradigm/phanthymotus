@@ -1120,6 +1120,55 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
     return os.path.join(model_dir, "engines", key)
 
 
+# The Kokoro TensorRT engines (plugins/kokoro_trt.py). One archive per engine and
+# JetPack line, because a plan only loads on the TensorRT it was built with; each
+# carries its plans, voicepacks and frontend data. Fine-tuned and exported by
+# lanxijiang: kokoro-g1-multi is the V20 G1 six-voice release, mirrored
+# unchanged from ModelScope lanxijiang/Kokoro-Multi-TRT-JP61; xiaoyou-zh-en is the
+# exp8k v2 six-voice release from lanxijiang/xiaoyou01, repacked into the same
+# layout (root plans, vocab.json, voices/, manifest.json) with the V20 frontend
+# data beside it.
+KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
+KOKORO_TRT_ARCHIVES = {
+    "kokoro-g1-multi": {
+        "jp61": {
+            "archive": "kokoro-multi-jp61-fp32-v20-g1-6voice-20261207.tar.gz",
+            "size": 324833157,
+            "sha256": "0cbd0eb2259686db1403468f0bf9b5311eb482713e5c51021e82c9b6e9a1e520",
+        },
+        "jp511": {
+            "archive": "kokoro-multi-jp511-fp32-v20-g1-6voice-20261207.tar.gz",
+            "size": 329957068,
+            "sha256": "5f912ae998fd74d086ad108e407fe8385b255bce68010331a1f61f503feceb47",
+        },
+    },
+    # No jp61 yet: the published JP6 encoder plan embeds a custom Python
+    # TensorRT plugin (XiaoyouBiLSTMFP32) that this runtime does not carry. The
+    # JP5 plans are plugin-free and run here, so the JP6 ones can be rebuilt the
+    # same way; until then the card says there is no jp61 bundle.
+    "xiaoyou-zh-en": {
+        "jp511": {
+            "archive": "xiaoyou-zh-en-exp8k-jp511-fp32.tar.gz",
+            "size": 328623150,
+            "sha256": "6170c4aa19d7367b1223e7f5d9d62896dbbf0a93b9cc451278eaaa680fd4eedb",
+        },
+    },
+}
+
+
+def ensure_kokoro_trt_model(engine: str, model_dir: str, progress_cb=None,
+                            stage_cb=None) -> str:
+    """Ensure the engine's release for the runtime TensorRT; return its directory."""
+    archives = KOKORO_TRT_ARCHIVES[engine]
+    key = select_bundle_family(archives)
+    entry = archives[key]
+    target = os.path.join(require_models_subpath(model_dir), key)
+    ensure_verified_archive(f"{engine}/{key}", target,
+                            f"{KOKORO_TRT_MODEL_BASE}/{entry['archive']}", entry,
+                            progress_cb=progress_cb, stage_cb=stage_cb)
+    return target
+
+
 # The Thai TTS voice: an ONNX export of VIZINTZOR/MMS-TTS-THAI-MALE-NARRATOR,
 # produced by tools/export_mms_thai_onnx.py. One pinned tarball rather than a
 # per-file bundle because the payload is a model plus its token table plus the
