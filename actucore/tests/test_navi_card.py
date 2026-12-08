@@ -1503,8 +1503,8 @@ def test_executor_resumes_callbacks_after_a_retired_subscription(monkeypatch):
     assert len(calls) == 2
 
 
-def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monkeypatch, caplog):
-    import logging
+def _spin_harness(monkeypatch, clock=None):
+    """Stub out rclpy so main._spin_executor can be driven directly."""
     import types
 
     executors = types.ModuleType("rclpy.executors")
@@ -1520,24 +1520,86 @@ def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monke
 
     sleeps = []
     monkeypatch.setattr(main.time, "sleep", lambda s: sleeps.append(s))
-    monkeypatch.setattr(main.time, "monotonic", lambda: 100.0)
+    if clock is None:
+        monkeypatch.setattr(main.time, "monotonic", lambda: 100.0)
+    else:
+        monkeypatch.setattr(main.time, "monotonic", clock)
+    return main, InvalidHandle, sleeps
 
+
+def test_executor_absorbs_the_teardown_race_and_throttles_its_warnings(monkeypatch, caplog):
+    """Humble can raise once on a take queued against a node that just left the
+    executor. That is a transient: resume, warn once, and do not spam."""
+    import logging
+
+    main, InvalidHandle, sleeps = _spin_harness(monkeypatch)
     calls = [0]
 
     class Executor:
         def spin(self):
             calls[0] += 1
-            if calls[0] <= 105:
+            if calls[0] <= 5:
                 raise InvalidHandle("destruction requested")
 
     with caplog.at_level(logging.WARNING, logger=main.log.name):
         main._spin_executor(Executor())
 
     warns = [r for r in caplog.records if "ROS handle retired" in r.getMessage()]
-    assert calls[0] == 106
-    assert len(warns) == 2  # 1st and 100th only
-    assert warns[0].exc_info and not warns[1].exc_info
-    assert len(sleeps) == 103 and max(sleeps) <= 0.2
+    assert calls[0] == 6
+    assert len(warns) == 1 and warns[0].exc_info      # first only, with traceback
+    assert len(sleeps) == 3 and max(sleeps) <= 0.2    # backs off from the 3rd
+
+
+def test_executor_gives_up_on_a_permanently_dead_handle(monkeypatch, caplog):
+    """The other case must not be absorbed.
+
+    An `InvalidHandle` that comes back immediately on every call means a handle
+    in the executor is dead for good — which is what a plugin tearing down in
+    the wrong order produces. Retrying it forever leaves the ROS layer down
+    with the HTTP server still answering `info()` cheerfully, which is the
+    failure this whole stack is worst at noticing. So the retry is bounded and
+    the exception escapes.
+    """
+    import logging
+
+    main, InvalidHandle, sleeps = _spin_harness(monkeypatch)
+    calls = [0]
+
+    class Executor:
+        def spin(self):
+            calls[0] += 1
+            raise InvalidHandle("destruction requested")
+
+    with caplog.at_level(logging.WARNING, logger=main.log.name):
+        with pytest.raises(InvalidHandle):
+            main._spin_executor(Executor())
+
+    assert calls[0] == main._SPIN_RETRY_LIMIT + 1
+    fatal = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(fatal) == 1 and "permanently dead" in fatal[0].getMessage()
+
+
+def test_executor_retry_budget_resets_after_a_second_of_real_work(monkeypatch):
+    """A race that recurs hours apart is still a race, not a wedged executor."""
+    now = [100.0]
+
+    def clock():
+        return now[0]
+
+    main, InvalidHandle, _ = _spin_harness(monkeypatch, clock=clock)
+    calls = [0]
+    budget = main._SPIN_RETRY_LIMIT
+
+    class Executor:
+        def spin(self):
+            calls[0] += 1
+            if calls[0] > budget * 3:
+                return
+            now[0] += 30.0           # spin ran for a while before the race
+            raise InvalidHandle("destruction requested")
+
+    main._spin_executor(Executor())
+    assert calls[0] == budget * 3 + 1
 
 
 def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch):
