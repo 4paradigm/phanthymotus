@@ -961,7 +961,7 @@ class NaviPlugin:
         stamp = pose.get("stamp_ms")
         match = pose.get("last_match_stamp_ms")
         pose_max_age_ms = max(2500, int(self._config.max_obs_age_ms))
-        match_max_age_ms = max(5000, int(self._config.max_obs_age_ms))
+        match_max_age_ms = max(8000, int(self._config.max_obs_age_ms))
         if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
                 or not self._map_pose_received_ms <= now_ms
                 or stamp > self._map_pose_received_ms + 100

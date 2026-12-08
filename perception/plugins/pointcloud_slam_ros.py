@@ -1034,18 +1034,19 @@ class RtabmapNode(Node):
             else:
                 local = mount
         else:
-            crossed = False
-            try:
-                rgb_pose = align_pose(poses, rgb_stamp, max_gap_ms=self.stream.max_gap_ms)
-                if crosses_origin(pose, rgb_pose):
-                    crossed = True
-                    raise ValueError('cannot compensate RGB motion across declared odometry origins')
-                local = np.linalg.inv(pose_matrix(pose)) @ pose_matrix(rgb_pose) @ mount
-            except ValueError:
-                if not crossed and abs(rgb_stamp - stamp) < 1_000_000:
-                    # Sub-millisecond hardware-synced RGB-D pair (e.g. RealSense ~18 us skew).
-                    local = mount
-                else:
+            if abs(rgb_stamp - stamp) < 1_000_000:
+                # Sub-millisecond hardware-synced RGB-D pair (e.g. RealSense ~18 us skew):
+                # avoid tiny odom-interpolation jitter that would defeat the identity depth fast path.
+                local = mount
+            else:
+                crossed = False
+                try:
+                    rgb_pose = align_pose(poses, rgb_stamp, max_gap_ms=self.stream.max_gap_ms)
+                    if crosses_origin(pose, rgb_pose):
+                        crossed = True
+                        raise ValueError('cannot compensate RGB motion across declared odometry origins')
+                    local = np.linalg.inv(pose_matrix(pose)) @ pose_matrix(rgb_pose) @ mount
+                except ValueError:
                     if self._motion is None:
                         raise
                     self._request_scan_motion()

@@ -376,6 +376,10 @@ class SavedMapNavigation:
                     try:
                         self._orb_gpu = cv2.cuda.ORB_create(400)
                         self._bf_gpu = cv2.cuda.DescriptorMatcher_createBFMatcher(cv2.NORM_HAMMING)
+                        # Warm up CUDA ORB context during parallel load so the first global search is fast.
+                        _warm = cv2.cuda_GpuMat()
+                        _warm.upload(np.zeros((64, 64), dtype=np.uint8))
+                        self._orb_gpu.detectAndComputeAsync(_warm, None)
                     except Exception:
                         self._orb_gpu = self._bf_gpu = None
                 self._visual_keyframes = _visual_keyframes(
@@ -643,7 +647,7 @@ class SavedMapNavigation:
         # Refine all distinct candidates in 3D before picking the best.
         stage1 = []
         for candidate in candidates:
-            pose = self._refine(fit, candidate, steps=8, checks=8)
+            pose = self._refine(fit, candidate, steps=6, checks=8)
             score, med_err = self._validation(hold, pose)
             vscore, vm = _vis_support(pose)
             stage1.append((score, med_err, vscore, vm, pose))

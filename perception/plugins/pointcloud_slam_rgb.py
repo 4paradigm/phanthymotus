@@ -39,8 +39,8 @@ def project_measured_depth(measured, camera_from_cloud, K, width, height):
     valid = np.isfinite(depth) & (depth > 0.) & (depth >= minimum) & (depth <= maximum)
     depth = np.where(valid, depth, 0.)
     source_K = np.array([[fx, 0., cx], [0., fy, cy], [0., 0., 1.]])
-    if (depth.shape == (height, width) and np.allclose(source_K, K, atol=1e-4, rtol=0.) and
-            np.allclose(camera_from_cloud, np.eye(4), atol=1e-4, rtol=0.)):
+    if (depth.shape == (height, width) and np.allclose(source_K, K, atol=1e-3, rtol=0.) and
+            np.allclose(camera_from_cloud, np.eye(4), atol=1e-3, rtol=0.)):
         return depth
     # Project only valid depth pixels in float32 to avoid allocating multiple
     # full-frame float64 arrays on Jetson CPUs.
