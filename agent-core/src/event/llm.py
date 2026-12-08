@@ -939,8 +939,12 @@ def _context_pressured(pressure, ratio: float) -> bool:
     return bool(context_tokens) and prompt_tokens >= ratio * context_tokens
 
 
-async def _compress_turns(turns: list[list[dict]]) -> str:
-    """用 LLM 压缩旧的 turns 为文本摘要。"""
+async def _compress_turns(turns: list[list[dict]]) -> str | None:
+    """用 LLM 压缩旧的 turns 为文本摘要。失败返回 None，调用方保留原轮次、下次再压。
+
+    以前失败时返回一句「之前有 N 轮对话，因压缩失败仅保留最近内容」当摘要，调用方
+    照常把原轮次删掉 —— 一次云端抖动就把那几轮永久换成了一句占位话。
+    """
     text = _turns_to_text(turns)
     # 截断过长的输入（避免压缩请求本身溢出）
     if len(text) > 30000:
@@ -954,11 +958,14 @@ async def _compress_turns(turns: list[list[dict]]) -> str:
             ],
             tool_list=[],
         )
-        return summary_response.get('content', '') or '[历史摘要] （压缩失败，无内容）'
+        content = (summary_response.get('content', '') or '').strip()
+        if not content:
+            print('[decision] compress failed: empty summary')
+            return None
+        return content
     except Exception as e:
-        print(f'[decision] compress failed: {e}')
-        # 压缩失败时，回退到简单截断
-        return f'[历史摘要] 之前有 {len(turns)} 轮对话，因压缩失败仅保留最近内容。'
+        print(f'[decision] compress failed: {type(e).__name__}: {e}')
+        return None
 
 
 # ── 主动播报（framework-generated progress narration）─────────────────────────
@@ -1408,14 +1415,18 @@ async def _rewrite_summary(old: str, new: str, budget: int = 5000) -> str:
             ],
             tool_list=[],
         )
-        result = resp.get('content', '') or new
+        result = resp.get('content', '') or ''
+        if not result.strip():
+            raise ValueError('empty rewrite')
         # 硬上限兜底
         if len(result) > budget * 2:
             result = result[:budget * 2]
         return result
     except Exception as e:
-        print(f'[decision] rewrite_summary failed: {e}')
-        return new  # 失败时只保留新摘要
+        # 以前失败时只留新摘要，旧摘要整段丢掉。直接拼接不丢东西，只是暂时超预算，
+        # 下一次合并会再试着重写。
+        print(f'[decision] rewrite_summary failed: {type(e).__name__}: {e} — keeping both summaries')
+        return f'{old}\n{new}'
 
 
 async def _merge_summary(old: str, new: str, budget: int = 5000) -> str:
@@ -1637,6 +1648,16 @@ class Event:
         self._history_gen = 0
         # 后台跑的历史压缩（turn 结束时发起，不挡下一个事件）。同一时间只跑一个。
         self._compress_task: asyncio.Task | None = None
+        # 压缩失败后的退避：到这个时间点之前不再发起（上下文快满时除外）
+        self._compress_retry_at = 0.0
+        self._compress_failures = 0
+        # 落库位置。turn_index 是会话里单调递增的序号，和内存窗口 _turns 的长度无关。
+        # 以前取 len(_turns)：压缩、裁剪、重启续跑都会让它回退，save_turn 又是按
+        # (session, turn_index) 覆盖写 —— 长期执勤的会话在库里被一圈圈覆盖（U1 前台一个
+        # 23 小时的会话只剩 21 行，search_history 搜不到前一天的访客）。
+        self._next_index = 0                       # 下一轮要用的 turn_index
+        self._current_index: int | None = None     # 本轮已分到的 turn_index（落过盘才有）
+        self._turn_index: dict[int, int] = {}      # id(turn) → turn_index，记摘要覆盖到哪
         self._turn_cancel: asyncio.Event | None = None   # 正在跑的 turn 的取消信号
         self._subagent_mgr = None             # SubagentManager instance
         self._bound_instance_ids: dict = {}   # full_name → card_id (canvas binding)
@@ -1712,13 +1733,19 @@ class Event:
         await self._subagent_mgr.start()
         # 重启续跑：加载上一个 session 的最近 turns
         import chat_history
-        last = chat_history.get_last_session_turns(limit=10)
+        _llm_cfg = config.main.get('event', {}).get('llm', {})
+        last = chat_history.get_last_session_turns(
+            limit=10, max_uncovered=_llm_cfg.get('history_turns', 30))
         if last:
             # 落盘的历史可能是修复之前写的：那时 tool 消息的 content 会是 dict，
             # 读回来就等于把同一个 400 一起续跑回来。所以在 restore 这一侧也过一遍。
             self._turns = [_sanitise_turn(t) for t in last['turns']]
+            self._turn_index = {id(t): i for t, i in zip(self._turns, last['indexes'])}
+            self._summary = last.get('summary')
+            self._next_index = last.get('next_index', len(self._turns))
             self._session_id = last['session_id']
-            print(f'[startup] resumed session {last["session_id"][:8]}... ({len(last["turns"])} turns)')
+            print(f'[startup] resumed session {last["session_id"][:8]}... ({len(last["turns"])} turns, '
+                  f'summary={len(self._summary or "")} chars, next turn_index={self._next_index})')
         else:
             self._session_id = None
         return self
@@ -1952,6 +1979,7 @@ class Event:
             ev = await collector.next_trigger()
             self._chat_only_active = bool(ev.get('_chat_only_channel'))
             self._current_turn = []  # 本轮消息，无论成功失败都会保存
+            self._current_index = None
             # 注册取消信号（用户消息可通过此信号中断 sensor turn）
             cancel_ev = asyncio.Event()
             collector.set_cancel_event(cancel_ev)
@@ -2010,6 +2038,11 @@ class Event:
                 if (self._current_turn and not ev.get('_bot_channel_event')
                         and turn_gen == self._history_gen):
                     self._save_current_turn(ev)
+                elif turn_gen == self._history_gen:
+                    # 进行中落过盘、却不进历史的 turn（Bot 输入）：把那一行删掉。以前它
+                    # 会被下一轮按同一个 turn_index 盖掉，现在序号不回退，不删就会留在库里，
+                    # 重启续跑时当成主对话读回来。
+                    self._discard_current_row()
                 self._chat_only_active = False
 
     def forget_conversation(self) -> None:
@@ -2024,6 +2057,11 @@ class Event:
         self._turns = []
         self._summary = None
         self._session_id = None
+        self._next_index = 0
+        self._current_index = None
+        self._turn_index = {}
+        self._compress_retry_at = 0.0
+        self._compress_failures = 0
         self._current_turn = []
         self._context_pressure = None
         if self._turn_cancel is not None:
@@ -2056,16 +2094,37 @@ class Event:
         try:
             if not self._session_id:
                 self._session_id = chat_history.create_session(chat_history.KIND_MAIN)
+                self._next_index = 0
+                self._current_index = None
             # 存盘的是截断过的副本 —— 和 turn 结束时那一份同一个规则，也避免把整轮
             # 未截断的 tool result 每轮重写一遍。原 turn 不能动，LLM 还要用完整内容。
             chat_history.save_turn(
-                self._session_id, len(self._turns), _compact_turn(self._current_turn))
+                self._session_id, self._claim_index(), _compact_turn(self._current_turn))
             if trigger_event:
                 summary_text = trigger_event.get('text', '') or trigger_event.get('source', '')
                 if summary_text:
                     chat_history.update_summary(self._session_id, summary_text)
         except Exception as e:
             print(f'[chat_history] flush_turn failed: {e}')
+
+    def _claim_index(self) -> int:
+        """本轮的 turn_index：第一次落盘时分配，之后同一轮反复写同一个序号。"""
+        if self._current_index is None:
+            self._current_index = self._next_index
+            self._next_index += 1
+        return self._current_index
+
+    def _discard_current_row(self) -> None:
+        if self._current_index is None or not self._session_id:
+            return
+        import chat_history
+        try:
+            chat_history.delete_turn(self._session_id, self._current_index)
+        except Exception as e:
+            print(f'[chat_history] delete_turn failed: {e}')
+        if self._current_index == self._next_index - 1:
+            self._next_index -= 1
+        self._current_index = None
 
     def _save_current_turn(self, trigger_event: dict):
         """保存 _current_turn 到内存历史 + SQLite。"""
@@ -2078,38 +2137,49 @@ class Event:
         try:
             if not self._session_id:
                 self._session_id = chat_history.create_session()
-            chat_history.save_turn(self._session_id, len(self._turns) - 1, turn)
+                self._next_index = 0
+                self._current_index = None
+            index = self._claim_index()
+            self._turn_index[id(turn)] = index
+            chat_history.save_turn(self._session_id, index, turn)
             summary_text = trigger_event.get('text', '') or trigger_event.get('source', '')
             if summary_text:
                 chat_history.update_summary(self._session_id, summary_text)
         except Exception as e:
             print(f'[chat_history] save_turn failed: {e}')
-        # 裁剪：保留 tier1 + tier2 + 少量缓冲（压缩在 _maybe_compress 中处理）
+        # 硬上限。正常情况下压缩会把未压缩轮次控制在 tier1 + tier2 + compress_chunk_turns
+        # 以内，碰不到这里；只有压缩一直失败（云端长时间不可用）才会走到。被切掉的轮次
+        # 还在库里（search_history 能搜到），只是不会进摘要 —— 所以要喊出来。
         llm_cfg = config.main.get('event', {}).get('llm', {})
         tier1 = llm_cfg.get('tier1_turns', 6)
         tier2 = llm_cfg.get('tier2_turns', 8)
-        max_turns = llm_cfg.get('history_turns', tier1 + tier2 + 4)
+        chunk = llm_cfg.get('compress_chunk_turns', 6)
+        max_turns = max(llm_cfg.get('history_turns', 30), tier1 + tier2 + chunk + 1)
         if len(self._turns) > max_turns:
+            dropped = self._turns[:-max_turns]
+            for t in dropped:
+                self._turn_index.pop(id(t), None)
             self._turns = self._turns[-max_turns:]
+            print(f'[decision] WARNING: dropped {len(dropped)} uncompressed turns from memory '
+                  f'(compression has failed {self._compress_failures} times); they remain in chat_history')
 
     # ── 单轮推理 ─────────────────────────────────────────────────────────────
 
     def _build_history(self) -> list[dict]:
-        """从 _turns 构建 L3 历史（tiered retention: tier1 全量 + tier2 降质 + summary）。"""
+        """从 _turns 构建 L3 历史：summary + 未压缩轮次（最近 tier1 轮全量，其余降质）。
+
+        _turns 里只有还没进摘要的轮次，这里**全部**放进去，不再按 tier1 + tier2 截窗口。
+        以前截窗口，压缩又要攒够几轮才触发，于是窗口和摘要之间总有一两轮谁都不包含；
+        后台压缩进行中这段缺口更长。现在一轮只有被摘要覆盖之后才会离开 _turns，
+        模型看到的历史始终是连续的。长度由压缩的触发条件控制
+        （tier1 + tier2 + compress_chunk_turns 轮以内）。
+        """
         llm_cfg = config.main.get('event', {}).get('llm', {})
         tier1 = llm_cfg.get('tier1_turns', 6)
-        tier2 = llm_cfg.get('tier2_turns', 8)
 
         n = len(self._turns)
         recent = self._turns[-tier1:] if n > tier1 else self._turns
-        medium_start = max(0, n - tier1 - tier2)
-        # 后台压缩还没回来时，它负责的那几轮还不在摘要里，却会被上面的窗口切掉 ——
-        # 模型恰好在处理现场语音时看不到它们。这段时间把降质层放宽到全部未压缩的
-        # 轮次；摘要写回、这些轮次从 _turns 拿掉后，窗口自然回到原样。
-        inflight = getattr(self, '_compress_task', None)
-        if inflight is not None and not inflight.done():
-            medium_start = 0
-        medium = self._turns[medium_start:max(0, n - tier1)]
+        medium = self._turns[:max(0, n - tier1)]
 
         history = []
         # 前置历史摘要（如果有）
@@ -2123,17 +2193,20 @@ class Event:
         return _sanitize(_scrub(history))
 
     async def _maybe_compress(self, *, background: bool = False):
-        """检查历史是否需要压缩（基于轮数或字符数），压缩旧轮次为 rolling summary。
+        """可见窗口（tier1 + tier2 轮）之外攒够一块，就把这一块压进 rolling summary。
 
         background=True 时（turn 结束时的调用）压缩放进后台任务，本轮立刻结束。
-        压缩是两次串行 LLM 调用，真机上 20–46 s；同步做的时候这段时间主循环停着，
-        现场语音只能排队 —— U1 前台实测访客一句话排了 8–17 s，最长 57 s。
-        本机模型的上下文快满（pressured）时仍同步压：下一轮请求等不起。
+        以前在 turn 末尾同步 await，压缩期间主循环停着，U1 前台访客一句话排了
+        8–17 s，最长 57 s。本机模型的上下文快满（pressured）时仍同步压：下一轮请求等不起。
+
+        压完之后可见窗口仍是完整的 tier1 + tier2 轮 —— 压的只是窗口之外的部分。
+        compress_chunk_turns 只决定攒几轮调一次模型，不决定模型能看到多少。
         """
         llm_cfg = config.main.get('event', {}).get('llm', {})
         tier1 = llm_cfg.get('tier1_turns', 6)
         tier2 = llm_cfg.get('tier2_turns', 8)
         max_kept = tier1 + tier2
+        chunk = max(1, int(llm_cfg.get('compress_chunk_turns', 6)))
         threshold = llm_cfg.get('compress_threshold_chars', 80000)
         pressured = _context_pressured(getattr(self, '_context_pressure', None),
                                        llm_cfg.get('context_compress_ratio', 0.75))
@@ -2148,21 +2221,20 @@ class Event:
                 await inflight
             except (asyncio.CancelledError, Exception):
                 pass
+        # 上次失败还在退避期：不发起，这些轮次留在 _turns 里照样可见
+        if not pressured and time.time() < getattr(self, '_compress_retry_at', 0.0):
+            return
 
-        # 触发条件1: 轮数超限
-        need_compress = len(self._turns) > max_kept + 2
-        # 触发条件2: 字符超限（兜底）
-        if not need_compress:
-            need_compress = _estimate_chars(self._turns) > threshold
-        # 压到多少轮。原来压回 max_kept，于是再来 3 轮就又超过 max_kept + 2，
-        # 每 3 个事件压一次（U1 前台 3 分钟压了 3 次）。压得更狠一点留出间隔；
-        # _build_history 本来只取最近 max_kept 轮，少留几轮中间层不丢可见内容。
-        keep = llm_cfg.get('compress_keep_turns', tier1 + tier2 // 2)
-        keep = max(1, min(int(keep), max_kept))
+        keep = max_kept
+        # 触发条件1: 窗口之外攒够一块
+        need_compress = len(self._turns) > max_kept + chunk
+        # 触发条件2: 字符超限（兜底）—— 轮数不多但每轮很长
+        if not need_compress and _estimate_chars(self._turns) > threshold:
+            need_compress = True
         # 触发条件3: 本机模型的上下文快满了。云端模型上下文大、溢出了再压缩（见
         # CONTEXT_OVERFLOW 分支）也来得及；本机的上下文受 KV cache 容量限制，可能只有
         # 几万 token，而且溢出那一下是一次白跑的长 prefill。所以按上一轮实际的
-        # prompt_tokens 提前压，不等撞墙。（pressured 在上面算好）
+        # prompt_tokens 提前压，不等撞墙。
         if pressured:
             need_compress = True
             # 轮数可能不多、但每轮都很长：这时最近 max_kept 轮就已经塞满了，得多压一些
@@ -2175,48 +2247,73 @@ class Event:
         if len(self._turns) <= keep:
             return  # 不够分割，跳过
 
-        # 分割：压缩旧的，保留最近的
         old_turns = self._turns[:-keep]
         gen = self._history_gen
+        bg = background and not pressured
         print(f'[decision] compressing history: {len(old_turns)} old turns, keeping {keep} recent'
-              f'{" (background)" if background and not pressured else ""}')
-        if background and not pressured:
+              f'{" (background)" if bg else ""}')
+        if bg:
             self._compress_task = asyncio.create_task(
                 self._compress_old_turns(old_turns, gen, pressured=False))
             return
         await self._compress_old_turns(old_turns, gen, pressured=pressured)
 
     async def _compress_old_turns(self, old_turns: list[list[dict]], gen: int,
-                                  *, pressured: bool) -> None:
-        """把 old_turns 压进 rolling summary，再把它们从 _turns 里拿掉。
+                                  *, pressured: bool) -> bool:
+        """把 old_turns 压进 rolling summary，落盘，再把它们从 _turns 里拿掉。
 
-        后台跑的时候 _turns 在这期间还会追加新轮次（也可能被 _save_current_turn
-        从头裁掉几轮），所以写回时按对象身份删掉 old_turns，而不是整体换成压缩前
-        切好的「最近几轮」—— 那样会把压缩期间新增的轮次一起丢掉。
+        主循环、上下文溢出的强制压缩都走这里，只有这一份写回逻辑。
+
+        - 写回按对象身份删掉 old_turns：后台跑的时候 _turns 还在追加新轮次，整体换成
+          压缩前切好的「最近几轮」会把这期间新增的丢掉。
+        - 失败时什么都不删，退避后再试；这些轮次在此期间照常出现在 prompt 里。
+        - 摘要和它覆盖到的 turn_index 一起落库，重启续跑能接上。
         """
         llm_cfg = config.main.get('event', {}).get('llm', {})
         summary_budget = llm_cfg.get('summary_max_chars', 5000)
         try:
             summary = await _compress_turns(old_turns)
+            if summary is None:
+                self._compress_failures += 1
+                backoff = min(600, 30 * 2 ** (self._compress_failures - 1))
+                self._compress_retry_at = time.time() + backoff
+                print(f'[decision] history compression failed ({self._compress_failures}x) — '
+                      f'keeping {len(old_turns)} turns uncompressed, retry in {backoff}s')
+                return False
             # Rolling summary: 合并旧摘要（放得下就直接拼接，超预算才整段重写）
             if self._summary and gen == self._history_gen:
                 summary = await _merge_summary(self._summary, summary, summary_budget)
             if gen != self._history_gen:
                 print('[decision] history cleared during compression — discarding summary')
-                return
+                return False
 
-            self._summary = summary
             compressed = {id(t) for t in old_turns}
+            through = max((self._turn_index[i] for i in compressed if i in self._turn_index),
+                          default=None)
+            self._summary = summary
             self._turns = [t for t in self._turns if id(t) not in compressed]
+            for i in compressed:
+                self._turn_index.pop(i, None)
+            self._compress_failures = 0
+            self._compress_retry_at = 0.0
             if pressured:
                 self._context_pressure = None   # 下一轮的 usage 会重新报，别拿旧数再压一次
-            print(f'[decision] compressed: kept {len(self._turns)} recent turns, summary={len(summary)} chars')
+            if self._session_id and through is not None:
+                import chat_history
+                try:
+                    chat_history.save_rolling_summary(self._session_id, summary, through)
+                except Exception as e:
+                    print(f'[chat_history] save_rolling_summary failed: {e}')
+            print(f'[decision] compressed: kept {len(self._turns)} recent turns, '
+                  f'summary={len(summary)} chars, through turn_index={through}')
+            return True
         except asyncio.CancelledError:
             print('[decision] history compression cancelled')
             raise
         except Exception as e:
             # 后台任务的异常没人 await，不在这里打出来就无声无息地丢了
             print(f'[decision] history compression failed: {type(e).__name__}: {e}')
+            return False
 
     def _cancel_compression(self) -> None:
         """停掉在跑的后台压缩（清空历史、溢出强制压缩时用）。"""
@@ -2699,17 +2796,10 @@ class Event:
                         # 这里要把除最近两轮外的全部压掉，在跑的后台压缩覆盖的是其中一段，
                         # 让它停下，免得它晚些回来把同一段再并进摘要一次
                         self._cancel_compression()
-                        gen = self._history_gen
-                        old = self._turns[:-2]
-                        summary = await _compress_turns(old)
-                        if self._summary and gen == self._history_gen:
-                            llm_cfg = config.main.get('event', {}).get('llm', {})
-                            budget = llm_cfg.get('summary_max_chars', 5000)
-                            summary = await _rewrite_summary(self._summary, summary, budget)
-                        # 压缩期间历史被清过：不写回，cancel_event 已置位，这一轮马上会停
-                        if gen == self._history_gen:
-                            self._summary = summary
-                            self._turns = self._turns[-2:]
+                        ok = await self._compress_old_turns(
+                            self._turns[:-2], self._history_gen, pressured=True)
+                        if not ok:
+                            raise   # 压不下来就没法重试，按原错误处理
                         # 重建 history 并重试（复用冻结的 system）
                         history = self._build_history()
                         current_history = history + _sanitize(_scrub(turn_messages))

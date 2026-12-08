@@ -1,17 +1,20 @@
-"""turn 结束时的历史压缩放到后台跑，不挡下一个事件。
+"""主对话历史：后台压缩、不丢轮次、落库不覆盖、重启接得上。
 
-U1 前台现场：压缩是两次串行 LLM 调用（摘要 + 合并旧摘要），每次 16–46 s；原来在
-`_one_turn` 末尾同步 `await`，这段时间主循环停着，访客说话只能排队（实测 8–17 s，
-最长 57 s）。而且压回 max_kept 轮之后再来 3 轮就又触发，3 分钟压了 3 次。
+U1 前台现场：
+- 压缩原来在 `_one_turn` 末尾同步 `await`，两次串行 LLM 调用 16–46 s，这段时间主循环
+  停着，访客说话排队 8–17 s，最长 57 s。
+- 落库的 turn_index 取 len(_turns)，压缩 / 裁剪 / 重启后回退，save_turn 又按序号覆盖
+  写：一个 23 小时的会话库里只剩 21 行，前一天的访客对话被覆盖掉，search_history 搜不到。
+- rolling summary 不落盘：重启前摘要 1976 字，重启后从 552 字重新攒。
 
 这个文件钉住：
-1. background=True 时 `_maybe_compress` 立刻返回，压缩在后台完成；
-2. 压缩期间新增的轮次不会被写回时丢掉；
-3. 压到 compress_keep_turns 轮，给下一次压缩留出间隔；
-4. 新旧摘要拼起来放得下就不再调 LLM 重写；
-5. 同一时间只跑一个后台压缩，清空历史会停掉它且不写回；
-6. 服务关闭（退出 Event 上下文）时取消并等待在跑的后台压缩；
-7. 压缩进行中，还没进摘要的轮次不会从下一轮的 prompt 里消失。
+1. background=True 时 `_maybe_compress` 立刻返回，压缩在后台完成，同一时间只跑一个；
+2. 压缩期间新增的轮次不会被写回时丢掉；清空历史会停掉压缩且不写回；退出时取消并等待；
+3. 只压可见窗口（tier1 + tier2）之外的轮次，模型看到的未压缩轮次从不少于这个窗口，
+   而且窗口和摘要之间没有缺口；
+4. 压缩失败什么都不删，退避后再试；旧摘要不会因为重写失败被丢掉；
+5. turn_index 单调递增，库里行数等于轮数；摘要和覆盖到的序号落库，续跑能接上；
+6. 新旧摘要拼起来放得下就不再调 LLM 重写。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
 """
@@ -20,14 +23,21 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
 
 import event  # noqa: E402,F401
+import chat_history  # noqa: E402
+from config import _get_conn  # noqa: E402
 
 llm_mod = sys.modules['event.llm']
+
+# 默认 tier1 = 6、tier2 = 8、compress_chunk_turns = 6：超过 20 轮才压，压掉窗口外的部分
+WINDOW = 14
+TRIGGER = 21
 
 
 def _turn(i: int) -> list[dict]:
@@ -52,10 +62,37 @@ class _Patched:
         llm_mod._compress_turns, llm_mod._rewrite_summary = self._saved
 
 
+class _FakeClient:
+    def __init__(self, result=None, error=None):
+        self.result, self.error = result, error
+
+    async def call(self, **kw):
+        if self.error:
+            raise self.error
+        return self.result
+
+
+class _ClientPatched:
+    def __init__(self, fake):
+        self.fake = fake
+
+    def __enter__(self):
+        self.saved = llm_mod.client
+        llm_mod.client = self.fake
+
+    def __exit__(self, *exc):
+        llm_mod.client = self.saved
+
+
+def _history_text(ev) -> str:
+    return '\n'.join(m['content'] for m in ev._build_history()
+                     if isinstance(m.get('content'), str))
+
+
 class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
     async def test_returns_before_compression_finishes(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
         release = asyncio.Event()
         started = asyncio.Event()
 
@@ -68,17 +105,17 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(ev._maybe_compress(background=True), timeout=1)
             await asyncio.wait_for(started.wait(), timeout=1)
             # 压缩还卡着，turn 已经可以结束；历史此时原样不动
-            self.assertEqual(len(ev._turns), 17)
+            self.assertEqual(len(ev._turns), TRIGGER)
             self.assertIsNone(ev._summary)
             release.set()
             await asyncio.wait_for(ev._compress_task, timeout=1)
 
         self.assertEqual(ev._summary, '[历史摘要] 前几位访客')
-        self.assertEqual(len(ev._turns), 10)
+        self.assertEqual(len(ev._turns), WINDOW)
 
     async def test_turns_added_during_compression_survive(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
         release = asyncio.Event()
 
         async def compress(turns):
@@ -88,22 +125,19 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
         with _Patched(compress):
             await ev._maybe_compress(background=True)
             await asyncio.sleep(0)
-            # 压缩进行中又结束了两轮；其中一次还触发了 _save_current_turn 式的头部裁剪
             new_a, new_b = _turn(100), _turn(101)
-            ev._turns.append(new_a)
-            ev._turns = ev._turns[1:]
-            ev._turns.append(new_b)
+            ev._turns += [new_a, new_b]
             release.set()
             await ev._compress_task
 
         self.assertIs(ev._turns[-1], new_b)
         self.assertIs(ev._turns[-2], new_a)
-        self.assertEqual(len(ev._turns), 12, '保留的 10 轮 + 压缩期间新增的 2 轮')
+        self.assertEqual(len(ev._turns), WINDOW + 2)
         self.assertEqual(ev._turns[0][0]['content'], '访客第 7 句')
 
     async def test_only_one_compression_in_flight(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
         release = asyncio.Event()
         calls = []
 
@@ -116,17 +150,17 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
             await ev._maybe_compress(background=True)
             first = ev._compress_task
             await asyncio.sleep(0)
-            ev._turns.append(_turn(17))
+            ev._turns.append(_turn(TRIGGER))
             await ev._maybe_compress(background=True)
             self.assertIs(ev._compress_task, first)
             release.set()
             await first
 
-        self.assertEqual(calls, [7])
+        self.assertEqual(calls, [TRIGGER - WINDOW])
 
     async def test_clear_during_background_compression_writes_nothing_back(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
         ev._summary = '旧摘要'
         started = asyncio.Event()
 
@@ -147,9 +181,40 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ev._summary)
         self.assertIsNone(ev._compress_task)
 
-    async def test_failure_in_background_keeps_history(self):
+
+class FailureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_compression_keeps_every_turn_and_backs_off(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        calls = []
+
+        async def compress(turns):
+            calls.append(len(turns))
+            return None   # _compress_turns 失败时的返回值
+
+        with _Patched(compress):
+            await ev._maybe_compress(background=True)
+            await ev._compress_task
+            self.assertEqual(len(ev._turns), TRIGGER)
+            self.assertIsNone(ev._summary)
+            self.assertGreater(ev._compress_retry_at, time.time())
+            # 退避期内不再发起
+            ev._turns.append(_turn(TRIGGER))
+            await ev._maybe_compress(background=True)
+            self.assertEqual(calls, [TRIGGER - WINDOW])
+            # 退避到期后再试
+            ev._compress_retry_at = 0.0
+            await ev._maybe_compress(background=True)
+            await ev._compress_task
+        self.assertEqual(len(calls), 2)
+        # 没压下来的轮次一直都在 prompt 里
+        text = _history_text(ev)
+        for i in range(TRIGGER + 1):
+            self.assertIn(f'访客第 {i} 句', text)
+
+    async def test_exception_in_background_keeps_history(self):
+        ev = llm_mod.Event()
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
 
         async def compress(turns):
             raise RuntimeError('router down')
@@ -158,14 +223,26 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
             await ev._maybe_compress(background=True)
             await ev._compress_task     # 异常在任务里被记下，不往外抛
 
-        self.assertEqual(len(ev._turns), 17)
+        self.assertEqual(len(ev._turns), TRIGGER)
         self.assertIsNone(ev._summary)
+
+    async def test_compress_turns_returns_none_instead_of_a_placeholder(self):
+        with _ClientPatched(_FakeClient(error=RuntimeError('timeout'))):
+            self.assertIsNone(await llm_mod._compress_turns([_turn(0)]))
+        with _ClientPatched(_FakeClient(result={'content': '  '})):
+            self.assertIsNone(await llm_mod._compress_turns([_turn(0)]))
+
+    async def test_failed_rewrite_keeps_the_old_summary(self):
+        with _ClientPatched(_FakeClient(error=RuntimeError('timeout'))):
+            merged = await llm_mod._rewrite_summary('旧摘要', '新摘要', 10)
+        self.assertIn('旧摘要', merged)
+        self.assertIn('新摘要', merged)
 
 
 class ShutdownTest(unittest.IsolatedAsyncioTestCase):
     async def test_exiting_the_event_context_cancels_and_awaits_compression(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
         started = asyncio.Event()
         cancelled = []
 
@@ -187,7 +264,7 @@ class ShutdownTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.done(), '退出时后台压缩还挂着')
         self.assertEqual(cancelled, [True])
         self.assertIsNone(ev._compress_task)
-        self.assertEqual(len(ev._turns), 17)
+        self.assertEqual(len(ev._turns), TRIGGER)
         self.assertIsNone(ev._summary)
 
     async def test_exit_without_compression_is_fine(self):
@@ -196,15 +273,18 @@ class ShutdownTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ev._compress_task)
 
 
-def _history_text(ev) -> str:
-    return '\n'.join(m['content'] for m in ev._build_history()
-                     if isinstance(m.get('content'), str))
-
-
-class HistoryVisibleDuringCompressionTest(unittest.IsolatedAsyncioTestCase):
-    async def test_no_turn_drops_out_of_the_prompt_while_compression_runs(self):
+class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
+    def test_every_uncompressed_turn_is_in_the_prompt(self):
+        # 以前窗口只取最近 14 轮，第 15、16 轮既不在窗口里也还没进摘要
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER - 1)]
+        text = _history_text(ev)
+        for i in range(TRIGGER - 1):
+            self.assertIn(f'访客第 {i} 句', text)
+
+    async def test_no_turn_drops_out_while_compression_runs(self):
+        ev = llm_mod.Event()
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
         release = asyncio.Event()
 
         async def compress(turns):
@@ -214,58 +294,38 @@ class HistoryVisibleDuringCompressionTest(unittest.IsolatedAsyncioTestCase):
         with _Patched(compress):
             await ev._maybe_compress(background=True)
             await asyncio.sleep(0)
-            # 压缩还没回来：17 轮里最早的 3 轮原本会被 14 轮窗口切掉
-            text = _history_text(ev)
-            for i in range(17):
-                self.assertIn(f'访客第 {i} 句', text)
-            # 压缩期间又来了两轮，窗口继续覆盖全部未压缩的轮次
             ev._turns += [_turn(100), _turn(101)]
             text = _history_text(ev)
-            for i in list(range(17)) + [100, 101]:
+            for i in list(range(TRIGGER)) + [100, 101]:
                 self.assertIn(f'访客第 {i} 句', text)
-
             release.set()
             await ev._compress_task
 
-        # 摘要写回后：被压缩的 7 轮由摘要代表，其余轮次仍在
         text = _history_text(ev)
         self.assertIn('[历史摘要] 前七位访客', text)
         for i in range(7):
             self.assertNotIn(f'访客第 {i} 句', text)
-        for i in list(range(7, 17)) + [100, 101]:
+        for i in list(range(7, TRIGGER)) + [100, 101]:
             self.assertIn(f'访客第 {i} 句', text)
 
-    def test_window_is_unchanged_when_no_compression_is_running(self):
+    async def test_compression_never_shrinks_the_visible_window(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(16)]
-        text = _history_text(ev)
-        # 没有压缩在跑时保持原来的 tier1 + tier2 窗口
-        self.assertNotIn('访客第 0 句', text)
-        self.assertNotIn('访客第 1 句', text)
-        self.assertIn('访客第 2 句', text)
-
-
-class CompressionSpacingTest(unittest.IsolatedAsyncioTestCase):
-    async def test_compresses_down_to_keep_turns_not_max_kept(self):
-        ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(17)]
+        ev._turns = [_turn(i) for i in range(TRIGGER)]
 
         async def compress(turns):
             return '摘要'
 
         with _Patched(compress):
             await ev._maybe_compress()
-            self.assertEqual(len(ev._turns), 10)
-            # 再来 6 轮仍不到触发线（> tier1 + tier2 + 2），不该再压
+            self.assertEqual(len(ev._turns), WINDOW)
+            # 窗口之外还没攒够一块，不再压
             ev._turns += [_turn(100 + i) for i in range(6)]
-            summary_before = ev._summary
             await ev._maybe_compress()
-            self.assertEqual(len(ev._turns), 16)
-            self.assertEqual(ev._summary, summary_before)
+            self.assertEqual(len(ev._turns), WINDOW + 6)
 
     async def test_no_compression_below_threshold(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(16)]
+        ev._turns = [_turn(i) for i in range(TRIGGER - 1)]
 
         async def compress(turns):
             raise AssertionError('不该压缩')
@@ -273,6 +333,100 @@ class CompressionSpacingTest(unittest.IsolatedAsyncioTestCase):
         with _Patched(compress):
             await ev._maybe_compress(background=True)
         self.assertIsNone(ev._compress_task)
+
+
+def _run_turn(ev, i: int, *, flushes: int = 1) -> None:
+    """像 run_forever 那样跑一轮：开头清本轮序号，进行中落盘几次，结束时保存。"""
+    ev._current_index = None
+    ev._current_turn = [{'role': 'user', 'content': f'访客第 {i} 句'}]
+    for _ in range(flushes):
+        ev._flush_current_turn({'text': f'访客第 {i} 句'})
+    ev._current_turn.append({'role': 'assistant', 'content': f'回答 {i}'})
+    ev._save_current_turn({'text': f'访客第 {i} 句'})
+
+
+def _rows(sid: str) -> list[tuple[int, str]]:
+    with _get_conn() as conn:
+        rows = conn.execute(
+            'SELECT turn_index, messages FROM chat_messages WHERE session_id=? ORDER BY turn_index',
+            (sid,)).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+class PersistenceTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        chat_history.clear_all()
+
+    async def test_long_session_keeps_every_turn_and_resumes_where_it_left_off(self):
+        ev = llm_mod.Event()
+        summaries = []
+
+        async def compress(turns):
+            text = '、'.join(t[0]['content'] for t in turns)
+            summaries.append(text)
+            return f'[摘要] {text}'
+
+        with _Patched(compress):
+            for i in range(60):
+                _run_turn(ev, i, flushes=2)
+                await ev._maybe_compress(background=True)
+                if ev._compress_task:
+                    await ev._compress_task
+
+        rows = _rows(ev._session_id)
+        self.assertEqual([r[0] for r in rows], list(range(60)), '每一轮一行、序号不回退')
+        for idx, blob in rows:
+            self.assertIn(f'访客第 {idx} 句', blob)
+        self.assertGreater(len(summaries), 3)
+
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertEqual(resumed['session_id'], ev._session_id)
+        self.assertEqual(resumed['summary'], ev._summary)
+        self.assertEqual(resumed['turns'], ev._turns)
+        self.assertEqual(resumed['next_index'], 60)
+        # 摘要 + 续跑回来的轮次恰好覆盖 0..59，不重不漏
+        self.assertEqual(resumed['indexes'], list(range(60 - len(ev._turns), 60)))
+        self.assertIn('访客第 0 句', resumed['summary'])
+
+    async def test_bot_turn_that_was_flushed_leaves_no_row(self):
+        ev = llm_mod.Event()
+        _run_turn(ev, 0)
+        ev._current_index = None
+        ev._current_turn = [{'role': 'user', 'content': 'bot 输入'}]
+        ev._flush_current_turn({'text': 'bot 输入'})
+        self.assertEqual(len(_rows(ev._session_id)), 2)
+        ev._discard_current_row()
+        _run_turn(ev, 1)
+        rows = _rows(ev._session_id)
+        self.assertEqual([r[0] for r in rows], [0, 1])
+        self.assertNotIn('bot 输入', rows[1][1])
+
+    def test_legacy_session_resumes_by_recency_not_index(self):
+        # 修复前的库：turn_index 回退覆盖过，序号和时间对不上
+        sid = chat_history.create_session()
+        for idx, text in ((0, '最早'), (1, '最新'), (2, '较早')):
+            chat_history.save_turn(sid, idx, [{'role': 'user', 'content': text}])
+            time.sleep(0.01)
+        chat_history.save_turn(sid, 1, [{'role': 'user', 'content': '最新'}])
+        resumed = chat_history.get_last_session_turns(limit=2)
+        self.assertIsNone(resumed['summary'])
+        self.assertEqual([t[0]['content'] for t in resumed['turns']], ['较早', '最新'])
+        self.assertEqual(resumed['next_index'], 3)
+
+    async def test_overflow_compression_persists_through_the_same_path(self):
+        ev = llm_mod.Event()
+        for i in range(5):
+            _run_turn(ev, i)
+
+        async def compress(turns):
+            return '[摘要] 溢出'
+
+        with _Patched(compress):
+            ok = await ev._compress_old_turns(ev._turns[:-2], ev._history_gen, pressured=True)
+        self.assertTrue(ok)
+        resumed = chat_history.get_last_session_turns()
+        self.assertEqual(resumed['summary'], '[摘要] 溢出')
+        self.assertEqual(resumed['indexes'], [3, 4])
 
 
 class MergeSummaryTest(unittest.IsolatedAsyncioTestCase):

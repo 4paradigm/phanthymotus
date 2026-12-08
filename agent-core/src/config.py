@@ -53,15 +53,15 @@ _DB_DEFAULTS = {
             'prompt_memory':  './resource/memory/prompt_memory.md',
             'trigger_interval_ms': 1000,
             'collector_max_window': 20,
-            'history_turns': 30,
+            'history_turns': 30,                # 内存里未压缩轮次的硬上限：只有压缩一直失败时才会碰到
             'max_rounds': 100,                  # 单 turn 触发截断续跑的轮数阈值
             'truncate_keep_rounds': 50,         # 截断时保留最新消息条数
             'compress_threshold_chars': 80000,  # 约 20K tokens，超过此字符数触发压缩（兜底）
-            'compress_keep_recent': 6,          # 已不再使用（旧配置兼容保留）；压缩后保留轮数见 compress_keep_turns
+            'compress_keep_recent': 6,          # 已不再使用（旧配置兼容保留）
             'tier1_turns': 6,                   # tiered retention: 全量保留最近 N 轮
             'tier2_turns': 8,                   # tiered retention: 降质保留再往前 N 轮
             'summary_max_chars': 5000,          # rolling summary 最大字符数
-            'compress_keep_turns': 10,          # 压缩后保留最近 N 轮（默认 tier1 + tier2/2），留出下次压缩前的间隔
+            'compress_chunk_turns': 6,          # 可见窗口（tier1+tier2）之外攒够 N 轮才压一次：只决定多久调一次模型，不减少可见轮数
             'turn_compact_threshold': 20,       # turn 内消息超过此数触发 compaction
             'turn_compact_keep_recent': 12,     # turn 内 compaction 保留最近 N 条完整
             'save_compact_chars': 500,          # turn 保存时 tool result 截断到此长度
@@ -163,6 +163,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     for table, column, ddl in (
         ('chat_sessions', 'kind', 'kind TEXT DEFAULT \'main\''),
         ('chat_messages', 'updated_at', 'updated_at REAL'),
+        # 主会话的 rolling summary 和它覆盖到的最后一个 turn_index，重启续跑时一起读回
+        ('chat_sessions', 'rolling_summary', 'rolling_summary TEXT'),
+        ('chat_sessions', 'summary_through', 'summary_through INTEGER'),
     ):
         try:
             conn.execute(f'ALTER TABLE {table} ADD COLUMN {ddl}')

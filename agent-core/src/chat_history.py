@@ -279,28 +279,101 @@ def search(query: str, limit: int = 10) -> list[dict]:
 
 # ── 重启续跑 ──────────────────────────────────────────────────────────────────
 
-def get_last_session_turns(limit: int = 10) -> dict | None:
-    """获取主代理最近一个 session 的最后 N 轮，用于重启续跑。
+def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | None:
+    """获取主代理最近一个 session 的历史，用于重启续跑。
 
     只认 main：子代理的对话也存在同一张表里，而"最近的一个 session"现在几乎总是
     某个后台子代理的 —— 它们每轮都落盘。续跑到那上面，主代理会把一段后台监控的
     transcript 当成自己的历史接着往下写，并且之后每个 turn 都追加进那个会话。
     老记录的 kind 列是迁移时统一填的 'main'，所以还要排掉带 `[subagent:` 前缀的。
+
+    会话存过 rolling summary（`summary_through` 非空）时，读回的是摘要 + 摘要之后
+    **全部**还没压缩的轮次（最多 max_uncovered 轮）—— 重启前后模型看到的是同一份
+    历史。以前只读回最后 `limit` 轮，摘要不落盘，重启一次压缩过的记忆就全没了
+    （U1 前台 2026-12-08：重启前摘要 1976 字，重启后从 552 字重新攒）。
+
+    没存过摘要的老会话还是取最后 `limit` 轮，但按**写入时间**而不是 turn_index 取：
+    修复之前 turn_index 取的是内存窗口长度，压缩、裁剪、重启后会回退并覆盖旧行，
+    老库里 turn_index 和时间顺序对不上（U1 上第 14 行是 15:28 的对话，15–17 行是
+    14:46 的）。
+
+    返回 {'session_id', 'turns', 'indexes', 'summary', 'next_index'}。
     """
     with _get_conn() as conn:
         row = conn.execute(
-            "SELECT id FROM chat_sessions WHERE turn_count > 0 "
+            "SELECT id, rolling_summary, summary_through FROM chat_sessions WHERE turn_count > 0 "
             "AND kind = 'main' AND summary NOT LIKE '[subagent:%' "
             'ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 1'
         ).fetchone()
         if not row:
             return None
-        session_id = row[0]
-        rows = conn.execute(
-            'SELECT messages FROM chat_messages WHERE session_id=? ORDER BY turn_index DESC LIMIT ?',
-            (session_id, limit)
-        ).fetchall()
-    if not rows:
+        session_id, summary, through = row
+        if through is not None:
+            rows = conn.execute(
+                'SELECT turn_index, messages FROM chat_messages '
+                'WHERE session_id=? AND turn_index > ? ORDER BY turn_index DESC LIMIT ?',
+                (session_id, through, max_uncovered)
+            ).fetchall()
+        else:
+            summary = None
+            rows = conn.execute(
+                'SELECT turn_index, messages FROM chat_messages WHERE session_id=? '
+                'ORDER BY COALESCE(updated_at, created_at) DESC LIMIT ?',
+                (session_id, limit)
+            ).fetchall()
+        top = conn.execute(
+            'SELECT MAX(turn_index) FROM chat_messages WHERE session_id=?', (session_id,)
+        ).fetchone()[0]
+    if not rows and not summary:
         return None
-    turns = [json.loads(r[0]) for r in reversed(rows)]
-    return {'session_id': session_id, 'turns': turns}
+    rows = list(reversed(rows))
+    return {
+        'session_id': session_id,
+        'turns': [json.loads(r[1]) for r in rows],
+        'indexes': [r[0] for r in rows],
+        'summary': summary or None,
+        'next_index': (top + 1) if top is not None else 0,
+    }
+
+
+def next_turn_index(session_id: str) -> int:
+    """这个会话下一轮该写的 turn_index：已有最大值 + 1。"""
+    with _get_conn() as conn:
+        top = conn.execute(
+            'SELECT MAX(turn_index) FROM chat_messages WHERE session_id=?', (session_id,)
+        ).fetchone()[0]
+    return (top + 1) if top is not None else 0
+
+
+def save_rolling_summary(session_id: str, summary: str, through: int) -> None:
+    """记下主会话的 rolling summary，以及它覆盖到的最后一个 turn_index。"""
+    with _get_conn() as conn:
+        conn.execute(
+            'UPDATE chat_sessions SET rolling_summary = ?, summary_through = ? WHERE id = ?',
+            (summary, through, session_id)
+        )
+        conn.commit()
+
+
+def delete_turn(session_id: str, turn_index: int) -> None:
+    """删掉一轮（turn 进行中落过盘、结束时又决定不进历史的那种）。"""
+    with _get_conn() as conn:
+        row = conn.execute(
+            'SELECT id FROM chat_messages WHERE session_id = ? AND turn_index = ?',
+            (session_id, turn_index)
+        ).fetchone()
+        if not row:
+            return
+        conn.execute('DELETE FROM chat_messages WHERE id = ?', (row[0],))
+        try:
+            _ensure_fts(conn)
+            conn.execute('DELETE FROM chat_messages_fts WHERE rowid = ?', (row[0],))
+        except Exception:
+            pass  # FTS is non-critical
+        conn.execute(
+            'UPDATE chat_sessions SET '
+            'turn_count = (SELECT COUNT(*) FROM chat_messages WHERE session_id = ?) '
+            'WHERE id = ?',
+            (session_id, session_id)
+        )
+        conn.commit()
