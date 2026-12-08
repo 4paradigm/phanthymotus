@@ -1759,21 +1759,21 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
             m[0, 3] = x
             return m
 
-        # 30 deg + 0.5 m stays localized (within 35 deg / 0.6 m).
+        # 80 deg + 0.8 m stays localized (within 95 deg / 1.0 m).
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.5, 30.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(.8, 80.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'localized'
 
-        # 36 deg drops to lost.
+        # 96 deg drops to lost.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(0., 36.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(0., 96.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
 
-        # 0.65 m drops to lost.
+        # 1.05 m drops to lost.
         node._anchor = (1_000_000_000, eye, eye, now)
-        node._latest = (1_200_000_000, pose_with(.65, 0.), 'body', now)
+        node._latest = (1_200_000_000, pose_with(1.05, 0.), 'body', now)
         node._publish_current()
         assert node.status()['state'] == 'lost'
     finally:

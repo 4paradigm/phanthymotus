@@ -198,7 +198,8 @@ class SavedNavigationNode(Node):
 
     def _observe_odom(self, packet, context):
         now = time.monotonic()
-        received = self._odom_received = self._received(context, now)
+        received = self._received(context, now)
+        self._odom_received = now
         vendor = packet.get('vendor') if isinstance(packet, dict) else None
         if isinstance(vendor, dict):
             quality = vendor.get('motus_slam')
@@ -209,7 +210,7 @@ class SavedNavigationNode(Node):
                 # A producer can retain its last numeric pose while reporting loss.
                 packet = None
         self._stream.odom(packet, now=now, received=received, context=context, origin_key=self._pose_origin)
-        self._update_current(received)
+        self._update_current(now)
 
     def _received(self, context, now):
         if context is not None and context.ingress_clock_id == self._stream.ingress_clock_id:
@@ -338,7 +339,7 @@ class SavedNavigationNode(Node):
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
         if (stamp < matched or stamp - matched > max(self._stream.max_age_s, 4.0) * 1e9
                 or age_odom > self._stream.max_age_s or age_scan > self._stream.max_age_s
-                or dist > .6 or dyaw > math.radians(35)):
+                or dist > 1.0 or dyaw > math.radians(95)):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
                      (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))
             self._anchor = None
