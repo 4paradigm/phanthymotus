@@ -1867,7 +1867,7 @@ def _session_keys(cfg: dict) -> dict:
 class SherpaOnnxTTSPlugin:
     PREFIX = "tts"
 
-    def __init__(self, plugin_cfg: dict, executor):
+    def __init__(self, plugin_cfg: dict, executor, on_status=None):
         self._cfg      = plugin_cfg
         # Normalise the session keys up front so the first `config` that repeats
         # them compares equal instead of rebuilding what was just built.
@@ -1879,10 +1879,17 @@ class SherpaOnnxTTSPlugin:
         # ThreadingHTTPServer gives every tools/call its own — so the dashboard's
         # heartbeat can show it while a rebuild is still blocked here.
         self._load_status = None
+
+        def report(text):
+            self._load_status = text
+            # The facade builds this plugin off-thread and serves `info` itself
+            # until construction returns, so a first download's progress has to
+            # reach it too or the card only says "Switching to ..." for minutes.
+            if on_status is not None:
+                on_status(text)
+
         try:
-            self._adapter  = _build_tts_adapter(
-                plugin_cfg,
-                on_status=lambda text: setattr(self, "_load_status", text))
+            self._adapter  = _build_tts_adapter(plugin_cfg, on_status=report)
         except Exception as e:
             log.error(f"[tts] failed to load model: {e}", exc_info=True)
             self._adapter = None
@@ -2314,6 +2321,7 @@ class TTSPlugin:
         self._impl_engine = ""
         self._building = ""          # engine name while a build is in flight
         self._build_error = None
+        self._load_status = None     # the in-flight build's download/load progress
         # `start` calls that arrived while a build was in flight, keyed by
         # instance_id, replayed against the new engine once it is resident. Agent
         # Core's contract for a start that answers `state: loading` is that the
@@ -2372,7 +2380,9 @@ class TTSPlugin:
         cfg["engine"] = engine
         cfg["model_dir"] = self._model_dir_for(engine)
         impl = (self._build_vits2(cfg) if engine == "vits2-zh-en"
-                else SherpaOnnxTTSPlugin(cfg, self._executor))
+                else SherpaOnnxTTSPlugin(
+                    cfg, self._executor,
+                    on_status=lambda text: self._report_load_status(engine, text)))
         # An implementation may swallow its own model-load failure and come back
         # as an object that reports error through info (sherpa does exactly
         # that). Installing it would make the facade claim ready and let a start
@@ -2384,6 +2394,11 @@ class TTSPlugin:
                 or f"engine {engine} reported an error after construction"
             )
         return impl
+
+    def _report_load_status(self, engine: str, text: str) -> None:
+        with self._lock:
+            if self._building == engine:
+                self._load_status = text
 
     def _build_vits2(self, cfg: dict):
         from plugins.vits2_tts import Vits2TTSPlugin
@@ -2466,6 +2481,7 @@ class TTSPlugin:
             building = self._building
             error = self._build_error
             engine = self._engine
+            load_status = self._load_status if building else None
         if impl is not None:
             result = impl.dispatch(name, args)
             if isinstance(result, dict) and action == "info":
@@ -2487,7 +2503,7 @@ class TTSPlugin:
             result = {
                 "name": "TTS", "manufacture": "Embodied", "model": engine,
                 "engine": engine, "state": state,
-                "desc": (f"Switching to the {building} engine..." if building
+                "desc": ((load_status or f"Switching to the {building} engine...") if building
                          else f"Engine {engine} failed to load: {error}"),
             }
             if state == "error" and error:
@@ -2567,6 +2583,7 @@ class TTSPlugin:
                     self._cfg["engine"] = engine
                     self._building = engine
                     self._build_error = None
+                    self._load_status = None
             if switching:
                 # Stop the old engine's nodes before the new one publishes on
                 # the same topics — two live TTS publishers on one topic is the
