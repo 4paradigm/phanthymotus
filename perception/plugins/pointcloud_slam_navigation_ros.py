@@ -336,7 +336,7 @@ class SavedNavigationNode(Node):
         age_scan = now - scan_received
         dist = float(np.linalg.norm(delta[:2, 3]))
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
-        if (stamp < matched or stamp - matched > self._stream.max_age_s * 1e9
+        if (stamp < matched or stamp - matched > max(self._stream.max_age_s, 4.0) * 1e9
                 or age_odom > self._stream.max_age_s or age_scan > self._stream.max_age_s
                 or dist > .6 or dyaw > math.radians(35)):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
@@ -414,7 +414,8 @@ class SavedNavigationNode(Node):
                         prev_state = self._status.get('state')
                         self._miss_streak = 0
                         self._anchor = (stamp, result['pose'], odom, time.monotonic())
-                        self._last_localized_pose = (time.monotonic(), result['pose'].copy())
+                        if diag['inlier_fraction'] >= .80 and (diag['median_error'] or 1.) <= .08:
+                            self._last_localized_pose = (time.monotonic(), result['pose'].copy())
                         self._publish_current()
                         if prev_state != 'localized' and self._status.get('state') == 'localized':
                             log.info('[saved_nav] localized: inlier=%.3f med=%s glob=%s vmatch=%s pts=%s',
