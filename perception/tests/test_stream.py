@@ -145,6 +145,8 @@ def test_tool_declaration_matches_the_simplified_canvas_contract():
 
     for expected in ('url', 'fps', 'bitrate_kbps'):
         assert expected in props
+    assert props['url']['format'] == 'password'
+    assert props['url']['x-sensitive'] is True
     assert 'destination' not in props
     assert schema['x-action-params']['start_stream']['params'] == ['url', 'fps', 'bitrate_kbps']
     assert [entry['format'] for entry in tool['topic_in']] == ['image/jpeg', 'audio/pcm-16k']

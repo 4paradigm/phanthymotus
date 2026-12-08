@@ -224,6 +224,8 @@ TOOLS = [{
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
             'url': {
                 'type': 'string',
+                'format': 'password',
+                'x-sensitive': True,
                 'description': '完整推流地址：平台 RTMP（如 rtmp://host/live/<推流码>）或局域网拉流（tcp://0.0.0.0:8600）',
             },
             'fps': {
