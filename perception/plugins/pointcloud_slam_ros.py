@@ -998,7 +998,7 @@ class RtabmapNode(Node):
             rgb_stamp, image, generation = rgb
             poses = list(self.stream._poses)
             fallback = matrix
-            if (saved_mount is None and rgb_stamp != stamp and self._rgb.mounts is None and
+            if (saved_mount is None and abs(rgb_stamp - stamp) >= 1_000_000 and self._rgb.mounts is None and
                     self.stream._external_body_frame is not None):
                 if self._capture_clouds is not None:
                     fallback = self._capture_clouds.matrix_at(rgb_stamp, self.stream.cloud_frame)
