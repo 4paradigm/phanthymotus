@@ -29,14 +29,18 @@ def validate_rgb_camera(declaration, *, topic):
 def project_measured_depth(measured, camera_from_cloud, K, width, height):
     depth, source_model, minimum, maximum = measured
     if isinstance(source_model, CameraModel):
-        points = source_model.backproject(depth, minimum=minimum, maximum=maximum)
-        return project_depth(points, camera_from_cloud, K, width, height)
-    fx, fy, cx, cy = source_model
+        if source_model.distorted or source_model.K[0, 1] != 0.:
+            points = source_model.backproject(depth, minimum=minimum, maximum=maximum)
+            return project_depth(points, camera_from_cloud, K, width, height)
+        fx, fy = float(source_model.K[0, 0]), float(source_model.K[1, 1])
+        cx, cy = float(source_model.K[0, 2]), float(source_model.K[1, 2])
+    else:
+        fx, fy, cx, cy = source_model
     valid = np.isfinite(depth) & (depth > 0.) & (depth >= minimum) & (depth <= maximum)
     depth = np.where(valid, depth, 0.)
     source_K = np.array([[fx, 0., cx], [0., fy, cy], [0., 0., 1.]])
-    if (depth.shape == (height, width) and np.allclose(source_K, K, atol=1e-8, rtol=0.) and
-            np.allclose(camera_from_cloud, np.eye(4), atol=1e-8, rtol=0.)):
+    if (depth.shape == (height, width) and np.allclose(source_K, K, atol=1e-4, rtol=0.) and
+            np.allclose(camera_from_cloud, np.eye(4), atol=1e-4, rtol=0.)):
         return depth
     # Project only valid depth pixels in float32 to avoid allocating multiple
     # full-frame float64 arrays on Jetson CPUs.
