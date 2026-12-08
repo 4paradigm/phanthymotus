@@ -241,6 +241,7 @@ def _build_layers(reference, origin, resolution, sigma, cv2):
         else:
             raster = np.zeros(grid_shape, dtype=np.float32)
         layers.append(raster)
+        time.sleep(0)
     return layers
 
 
@@ -288,7 +289,7 @@ def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
     return des if des is not None and len(des) >= 8 else None
 
 
-def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
+def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=60):
     if (orb is None and orb_gpu is None) or not hasattr(cv2, 'imdecode'):
         return []
     keyframes = []
@@ -305,11 +306,12 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
                     continue
                 pose = poses[node_id]
                 planar = _planar(float(pose[0, 3]), float(pose[1, 3]), _yaw(pose))
-                if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .45
-                       and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(18)
+                if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .75
+                       and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(22)
                        for prev, _ in keyframes):
                     continue
                 des = _orb_descriptors(blob, cv2, orb, orb_gpu=orb_gpu)
+                time.sleep(0)
                 if des is not None:
                     keyframes.append((planar, des))
                     if len(keyframes) >= max_keyframes:
@@ -665,7 +667,8 @@ class SavedMapNavigation:
         checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         score, med_err, _, best_vm, best = checks[0]
         rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
-        ambiguous_cold = (bool(self._visual_keyframes) and best_vm < 20
+        strong_geom = score >= .92 and med_err <= .06
+        ambiguous_cold = (bool(self._visual_keyframes) and best_vm < 12 and not strong_geom
                           and len(self._window) < 4 and (score - rival) < .04)
         accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN and not ambiguous_cold
         correction = best @ inv if accepted else None

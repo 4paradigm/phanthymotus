@@ -808,8 +808,8 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     s.pose()
     assert s.start()["action_id"]
     if older == "geometry":
-        # The propagated body pose is current, its last scan approaches the 5000 ms match budget.
-        s.now[0] += 4.95
+        # The propagated body pose is current, its last scan approaches the 8000 ms match budget.
+        s.now[0] += 7.95
         s.pose(last_match_stamp_ms=1_000_000)
         s.depth()
     else:
@@ -820,7 +820,7 @@ def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, ol
     motion = s.packets[-1]
     assert any(motion["values"])
     if older == "geometry":
-        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 5000
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 8000
     else:
         assert motion["obs_stamp_ms"] == 1_000_000
         assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 475

@@ -115,9 +115,9 @@ def backproject_depth(depth_m: np.ndarray, fx: float, fy: float,
 
     同 q5 CameraPointCloudPlugin 的反投影：跳步抽样 + 有效值掩码。
     """
-    if filter_far_outliers:
-        depth_m = filter_far_depth_outliers(depth_m, fx=fx, fy=fy, far_range_m=far_range_m)
     z = depth_m[::stride, ::stride]
+    if filter_far_outliers:
+        z = filter_far_depth_outliers(z, fx=fx / stride, fy=fy / stride, far_range_m=far_range_m)
     valid = np.isfinite(z) & (z >= min_depth_m) & (z <= max_depth_m)
     if not valid.any():
         return np.zeros((0, 3), dtype=np.float32)

@@ -949,6 +949,10 @@ class NaviPlugin:
             return {"state": "running", "action_id": self._acp_action_id,
                     "tag_name": name, "map_id": grid.map_id, "revision": grid.revision}
 
+    def _map_pose_age_limits(self):
+        obs_ms = int(self._config.max_obs_age_ms)
+        return max(5000, obs_ms), max(8000, obs_ms)
+
     def _localized_xyyaw(self, snapshot, now_ms):
         pose = self._map_pose
         if not snapshot or not pose or pose.get("status") != "localized":
@@ -959,8 +963,7 @@ class NaviPlugin:
             raise ValueError("定位与当前地图版本或坐标系不一致")
         stamp = pose.get("stamp_ms")
         match = pose.get("last_match_stamp_ms")
-        pose_max_age_ms = max(5000, int(self._config.max_obs_age_ms))
-        match_max_age_ms = max(8000, int(self._config.max_obs_age_ms))
+        pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits()
         if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
                 or not self._map_pose_received_ms <= now_ms
                 or stamp > self._map_pose_received_ms + 100
@@ -2357,8 +2360,7 @@ class NaviPlugin:
                 match_ms = self._map_pose["last_match_stamp_ms"]
                 pose_ms = self._map_pose.get("stamp_ms") or match_ms
                 obs_ms = min(self._map_pose_received_ms, depth_ms)
-                pose_max_age_ms = max(2500, int(self._config.max_obs_age_ms))
-                match_max_age_ms = max(5000, int(self._config.max_obs_age_ms))
+                pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits()
                 match_deadline = min(match_ms + match_max_age_ms,
                                      pose_ms + pose_max_age_ms,
                                      self._map_pose_received_ms + int(self._config.max_obs_age_ms))
