@@ -47,7 +47,7 @@ DECLARED_PATTERNS = (
 # how the driver script's output went unnoticed.
 REF_SHAPE_PATTERN = re.compile(
     r"(?<![\w./:-])"
-    r"([\w.\-]+(?::\d+)?(?:/[\w.\-]+)+:release\.\d{6}\.[0-9a-f]{7,40})"
+    r"([\w.\-]+(?::\d+)?(?:/[\w.\-]+)+:release\.\d{6}\.[0-9a-f]{7,40}(?:-amd64|-jetson-jp[0-9.]+)?)(?![\w.-])"
 )
 
 # How much of a failed build's log to carry to the PR comment. Generous on
@@ -154,19 +154,51 @@ async def build_actucore(
 
 
 async def build_driver(
-    worktree: Path, driver_path: str, config: Config, log_path: Path
+    worktree: Path, driver_path: str, config: Config, log_path: Path,
+    cpu_arch: str = "arm64",
 ) -> BuildResult:
     """Build one driver image via build.sh in CI mode."""
     env_overrides = {"IMAGE_NAMESPACE": config.image_namespace_drivers}
+    args = ["--mirror", config.mirror]
+    script = worktree / "build.sh"
+    if cpu_arch != "arm64":
+        message = ""
+        if cpu_arch != "amd64" or driver_path != "agilex/piper":
+            message = "Unsupported driver/CPU architecture combination"
+        elif not script.is_file() or 'echo "driver-build-arch-v1"' not in script.read_text(encoding="utf-8"):
+            message = "Driver build.sh lacks driver-build-arch-v1; upgrade the Driver first"
+        else:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "bash", str(script), "--arch-protocol-version", cwd=str(worktree),
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+                if proc.returncode != 0 or stdout.strip() != b"driver-build-arch-v1":
+                    message = "Driver architecture protocol handshake failed"
+            except (OSError, asyncio.TimeoutError):
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                message = "Driver architecture protocol handshake failed"
+        if message:
+            _write_log(log_path, message)
+            return BuildResult(BuildTarget.DRIVER, driver_path, False, "", message,
+                               log_path=str(log_path), variant=cpu_arch)
+        args += ["--arch", cpu_arch]
+        env_overrides["PUSH_ENABLED"] = "true" if config.push_enabled else "false"
+    args.append(driver_path)
     return await _build_with_script(
         target=BuildTarget.DRIVER,
         driver_path=driver_path,
         script=worktree / "build.sh",
-        args=["--mirror", config.mirror, driver_path],
+        args=args,
         cwd=worktree,
         config=config,
         log_path=log_path,
         env_overrides=env_overrides,
+        variant=cpu_arch if cpu_arch != "arm64" else "",
     )
 
 
@@ -212,11 +244,18 @@ async def _build_with_script(
     )
     duration = time.monotonic() - started
 
+    image_tag = _extract_image_tag(log_path)
+    if target == BuildTarget.DRIVER and variant == "amd64" and success:
+        if not image_tag.endswith("-amd64"):
+            success = False
+            logger.error("AMD64 build returned no AMD64 image reference: %s", image_tag)
+            with log_path.open("ab") as log:
+                log.write(b"\nAMD64 build returned no valid AMD64 image reference.\n")
     return BuildResult(
         target=target,
         driver_path=driver_path,
         success=success,
-        image_tag=_extract_image_tag(log_path),
+        image_tag=image_tag if success or variant != "amd64" else "",
         log_tail=_read_tail(log_path),
         log_path=str(log_path),
         variant=variant,
@@ -587,6 +626,6 @@ def log_filename(
     """
     label = driver_path or target.value
     if variant:
-        label = f"{label}-jetson-jp{variant}"
+        label = f"{label}-{variant}" if target == BuildTarget.DRIVER else f"{label}-jetson-jp{variant}"
     safe = re.sub(r"[^A-Za-z0-9._-]", "-", label)
     return f"{idx}-{safe}.log"

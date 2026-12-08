@@ -95,6 +95,29 @@ newly added vendor: that is exactly what happened to PR #166 adding
 The agent invokes the repos' existing build scripts rather than reimplementing
 the build. Image tags, mirrors, and registry handling stay in one place.
 
+### PiPER: optional AMD64 driver builds
+
+In a `phanthymotus-driver` PR, request a single architecture:
+
+```
+/request_bot_review agilex/piper
+/request_bot_review agilex/piper arm64
+/request_bot_review agilex/piper amd64
+/request_bot_review agilex/piper arch=amd64 force build-only
+```
+
+ARM64 remains the default and retains its existing tag. AMD64 is initially
+limited to PiPER, uses the Driver's pinned AMD64 ROS base, and appends
+`-amd64` to the actual build commit's release tag. The newer Driver build
+protocol is required; older scripts are rejected for AMD64. Distinct build
+requests have independent queue and history identities. Explicit architecture
+cannot be combined with skip-build or JetPack options.
+
+Build results distinguish PR HEAD from the actual merged worktree commit.
+AMD64 comments provide pull and inspect instructions only until the hosted
+deployment script and resource-center compatibility have been verified.
+Do not start another CAN controller on a live rig.
+
 ### Perception: Jetson only
 
 `build_perception.sh` defaults to `--variant cpu`, but perception runs on Jetson
@@ -839,6 +862,18 @@ matters because that prompt defaults to *tuna*, not tencent, when it cannot
 read a TTY.
 
 For a host outside the Tencent VPC, uncomment the override block in `.env`.
+
+For explicit PiPER AMD64 builds, the same `.env` can optionally set:
+
+| Variable | Behavior |
+|----------|----------|
+| `PIPER_AMD64_ROS_REPOSITORY` | Approved alternate ROS repository/tag; the Driver appends its fixed OCI digest. Default: `ros:humble-ros-base`. |
+| `PIPER_APT_MIRROR` | Approved HTTPS mirror hostname serving `/ubuntu` and `/ros2/ubuntu`; `MIRROR=tuna` selects TUNA when unset; otherwise use upstream APT. |
+| `PIPER_SDK_URL` | Approved HTTPS SDK ZIP URL without a fragment. The fixed SDK SHA256 still applies. |
+
+These variables are inherited from the existing Compose `env_file` and build subprocess environment. They do not replace the Agent image's own mirrors or ARM64 defaults. Prefer the approved project COS artifact once published; do not assume that the suggested COS object already exists.
+
+For AMD64, `PUSH_ENABLED=false` is honored even when registry credentials are configured. A local-only build is not a published image. Publication requires the Resource Center key, an actual local `linux/amd64` image, and matching registry/push digest before registration. The comment reports the verified digest, or explicitly marks an unverified local build. Do not deploy both architecture variants on the same robot.
 
 ### Setup notes
 

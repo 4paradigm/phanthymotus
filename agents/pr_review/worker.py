@@ -261,7 +261,8 @@ async def _run_once(
         await _report(
             job, github_client,
             comments.format_build_result(
-                job.pr_head_sha, results, tests_pending=planned
+                job.pr_head_sha, results, tests_pending=planned,
+                build_ref_sha=job.build_ref_sha
             ),
         )
 
@@ -477,7 +478,8 @@ def _build_plan(
     plan: list[tuple[BuildTarget, str | None, str]] = []
     for target in targets:
         if target == BuildTarget.DRIVER:
-            plan.extend((target, dp, "") for dp in driver_paths)
+            plan.extend((target, dp, job.cpu_arch if job.cpu_arch != "arm64" else "")
+                        for dp in driver_paths)
         elif target in (BuildTarget.PERCEPTION, BuildTarget.ACTUCORE):
             versions = job.perception_variants or [DEFAULT_JP_VERSION]
             plan.extend((target, None, v) for v in versions)
@@ -634,7 +636,8 @@ async def _execute_builds(
         elif target == BuildTarget.ACTUCORE:
             result = await build_actucore(worktree, config, log_path, variant)
         else:
-            result = await build_driver(worktree, driver_path, config, log_path)
+            result = await build_driver(worktree, driver_path, config, log_path,
+                                        cpu_arch=variant or "arm64")
 
         results.append(result)
 

@@ -104,6 +104,7 @@ class JobStore:
             ("perception_variants",
              "ALTER TABLE jobs ADD COLUMN perception_variants TEXT"),
             ("skip_tests", "ALTER TABLE jobs ADD COLUMN skip_tests INTEGER"),
+            ("cpu_arch", "ALTER TABLE jobs ADD COLUMN cpu_arch TEXT DEFAULT 'arm64'"),
         ):
             if column not in existing:
                 conn.execute(ddl)
@@ -167,9 +168,9 @@ class JobStore:
                   review_rounds, review_stopped_reason, review_tool_calls,
                   pr_title, pr_body, pr_context,
                   pr_author, build_ref_sha, merge_commit_sha, merged_at,
-                  perception_variants, skip_tests
+                  perception_variants, skip_tests, cpu_arch
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                          ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                          ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     job.id,
@@ -210,6 +211,7 @@ class JobStore:
                     job.merged_at,
                     json.dumps(job.perception_variants),
                     int(job.skip_tests),
+                    job.cpu_arch,
                 ),
             )
             conn.commit()
@@ -477,7 +479,7 @@ class JobStore:
                    ORDER BY created_at DESC""",
                 (repo, pr_number, head_sha),
             ).fetchall()
-            return [self._row_to_summary(r) for r in rows]
+            return [self._row_to_detail(r) for r in rows]
         finally:
             conn.close()
 
@@ -802,6 +804,7 @@ class JobStore:
                 "build_only": bool(row["build_only"]),
                 "skip_tests": bool(_col(row, "skip_tests", 0)),
                 "force_targets": _load_json(row["force_targets"], []),
+                "cpu_arch": _col(row, "cpu_arch", "arm64"),
                 "perception_variants": _load_json(
                     _col(row, "perception_variants", ""), []
                 ),
@@ -879,6 +882,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   skip_tests INTEGER DEFAULT 0,
   force_targets TEXT,
   perception_variants TEXT,
+  cpu_arch TEXT DEFAULT 'arm64',
   review_text TEXT,
   findings TEXT,
   large_files TEXT,
