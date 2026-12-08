@@ -20,6 +20,7 @@ import numpy as np
 
 from .camera_geometry import decode_depth_zlib
 
+from utils.cv2_compat import cuda_available
 from utils.dds_transport import receive_environment
 
 from .rgbd_odometry_contract import PairBuffer, SIGMA_LIMIT_M, make_sample
@@ -573,6 +574,12 @@ def estimator_parameters(calibration, segment):
     if optical:
         params.update({'Vis/CorFlowWinSize': '16', 'Vis/CorFlowMaxLevel': '3',
                        'Vis/CorFlowIterations': '30', 'Vis/CorFlowPyramidWithGuess': 'true'})
+    if cuda_available():
+        params.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true'})
+        if optical:
+            params['Vis/CorFlowGpu'] = 'true'
+        else:
+            params['Vis/CorNNType'] = '4'
     if native_imu:
         params.update(wait_imu_to_init=True, **{'Odom/GuessSmoothingDelay': '0'})
     else:

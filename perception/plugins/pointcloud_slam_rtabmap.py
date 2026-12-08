@@ -7,6 +7,7 @@ import signal
 import sqlite3
 import subprocess
 
+from utils.cv2_compat import cuda_available
 from utils.dds_transport import receive_environment
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS
 
@@ -81,6 +82,9 @@ def mapping_parameters(database_path, namespace, settings):
                            'RGBD/LoopCovLimited': 'true',
                            'RGBD/ProximityOdomGuess': 'false',
                            'Grid/RangeMax': '0'})
+        if cuda_available():
+            parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
+                               'Kp/NNStrategy': '4', 'Vis/CorNNType': '4'})
     if settings.get('rgbd_image_recovery'):
         parameters['motus_rgbd_image_recovery'] = True
     if paired_sensor_odom(settings):

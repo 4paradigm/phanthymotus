@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from utils.cv2_compat import cuda_available
 from .pointcloud_slam_snapshot import _matrix, _optimized_poses, _transform, _unpack
 
 
@@ -27,6 +28,8 @@ _GLOBAL_ACCEPT_MEDIAN = .10
 _WINDOW = 22
 _MIN_POINTS = 60
 _MAX_MATCH_GAP_NS = 15_000_000_000
+_GPU_CONV_MIN_AREA = 25_000
+_GPU_CROSS_KF_MAX_DIST = 38.
 
 
 def _voxel(points, size):
@@ -241,8 +244,8 @@ def _build_layers(reference, origin, resolution, sigma, cv2):
     return layers
 
 
-def _orb_descriptors(image_or_bytes, cv2, orb):
-    if image_or_bytes is None or orb is None:
+def _decode_gray(image_or_bytes, cv2):
+    if image_or_bytes is None:
         return None
     if isinstance(image_or_bytes, (bytes, bytearray, memoryview)):
         arr = np.frombuffer(image_or_bytes, dtype=np.uint8)
@@ -259,12 +262,34 @@ def _orb_descriptors(image_or_bytes, cv2, orb):
             return None
     if gray is None or gray.size == 0:
         return None
+    return gray
+
+
+def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
+    if image_or_bytes is None or (orb is None and orb_gpu is None):
+        return None
+    gray = _decode_gray(image_or_bytes, cv2)
+    if gray is None:
+        return None
+    if orb_gpu is not None and gray.shape[0] >= 64 and gray.shape[1] >= 64:
+        try:
+            gpu_gray = cv2.cuda_GpuMat()
+            gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
+            _, gpu_des = orb_gpu.detectAndComputeAsync(gpu_gray, None)
+            if gpu_des is None or gpu_des.empty():
+                return None
+            des = gpu_des.download()
+            return des if des is not None and len(des) >= 8 else None
+        except Exception:
+            pass
+    if orb is None:
+        return None
     _, des = orb.detectAndCompute(gray, None)
     return des if des is not None and len(des) >= 8 else None
 
 
-def _visual_keyframes(database, cv2, orb, *, max_keyframes=120):
-    if orb is None or not hasattr(cv2, 'imdecode'):
+def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
+    if (orb is None and orb_gpu is None) or not hasattr(cv2, 'imdecode'):
         return []
     keyframes = []
     try:
@@ -284,7 +309,7 @@ def _visual_keyframes(database, cv2, orb, *, max_keyframes=120):
                        and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(18)
                        for prev, _ in keyframes):
                     continue
-                des = _orb_descriptors(blob, cv2, orb)
+                des = _orb_descriptors(blob, cv2, orb, orb_gpu=orb_gpu)
                 if des is not None:
                     keyframes.append((planar, des))
                     if len(keyframes) >= max_keyframes:
@@ -322,10 +347,56 @@ class SavedMapNavigation:
             self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1
             self._layers = _build_layers(self._reference, self._origin, _RESOLUTION, .14, cv2)
             self._coarse_layers = _build_layers(self._reference, self._origin, _COARSE_RESOLUTION, .32, cv2)
+            use_cuda = cuda_available() and hasattr(cv2, 'cuda')
+            self._conv_gpu = None
+            self._coarse_layers_gpu = None
+            if (use_cuda and self._coarse_layers
+                    and self._coarse_layers[0].size >= _GPU_CONV_MIN_AREA
+                    and hasattr(cv2.cuda, 'createConvolution')
+                    and hasattr(cv2.cuda, 'copyMakeBorder')):
+                try:
+                    self._conv_gpu = cv2.cuda.createConvolution()
+                    layers_gpu = []
+                    for layer in self._coarse_layers:
+                        gm = cv2.cuda_GpuMat()
+                        gm.upload(np.ascontiguousarray(layer, dtype=np.float32))
+                        layers_gpu.append(gm)
+                    self._coarse_layers_gpu = layers_gpu
+                except Exception:
+                    self._conv_gpu = None
+                    self._coarse_layers_gpu = None
+            self._orb_gpu = self._bf_gpu = None
+            self._visual_all_des_gpu = None
+            self._visual_kf_idx = None
             if hasattr(cv2, 'ORB_create') and hasattr(cv2, 'BFMatcher'):
                 self._orb = cv2.ORB_create(400)
                 self._bf = cv2.BFMatcher(cv2.NORM_HAMMING)
-                self._visual_keyframes = _visual_keyframes(database, cv2, self._orb)
+                if (use_cuda and hasattr(cv2.cuda, 'ORB_create')
+                        and hasattr(cv2.cuda, 'DescriptorMatcher_createBFMatcher')):
+                    try:
+                        self._orb_gpu = cv2.cuda.ORB_create(400)
+                        self._bf_gpu = cv2.cuda.DescriptorMatcher_createBFMatcher(cv2.NORM_HAMMING)
+                    except Exception:
+                        self._orb_gpu = self._bf_gpu = None
+                self._visual_keyframes = _visual_keyframes(
+                    database, cv2, self._orb, orb_gpu=self._orb_gpu)
+                if self._bf_gpu is not None and self._visual_keyframes:
+                    try:
+                        all_des = np.ascontiguousarray(
+                            np.vstack([des for _, des in self._visual_keyframes]),
+                            dtype=np.uint8,
+                        )
+                        kf_idx = np.concatenate([
+                            np.full(len(des), i, dtype=np.int32)
+                            for i, (_, des) in enumerate(self._visual_keyframes)
+                        ])
+                        all_gpu = cv2.cuda_GpuMat()
+                        all_gpu.upload(all_des)
+                        self._visual_all_des_gpu = all_gpu
+                        self._visual_kf_idx = kf_idx
+                    except Exception:
+                        self._visual_all_des_gpu = None
+                        self._visual_kf_idx = None
             else:
                 self._orb = self._bf = None
                 self._visual_keyframes = []
@@ -414,16 +485,34 @@ class SavedMapNavigation:
         max_r = float(np.max(np.linalg.norm(fit[:, :2], axis=1)))
         coarse_radius = int(np.ceil(max_r / _COARSE_RESOLUTION)) + 1
         coarse_shape = self._coarse_layers[0].shape
+        padded_gpu = None
+        if self._conv_gpu is not None and self._coarse_layers_gpu is not None:
+            try:
+                r = coarse_radius
+                padded_gpu = [
+                    cv2.cuda.copyMakeBorder(lg, r, r, r, r, cv2.BORDER_CONSTANT, 0.)
+                    for lg in self._coarse_layers_gpu
+                ]
+            except Exception:
+                padded_gpu = None
         coarse_candidates = []
         for angle in range(-180, 180, _COARSE_ANGLE_STEP):
             yaw = math.radians(angle)
             rot_t = _rotation(yaw).T
             score = np.zeros(coarse_shape, dtype=np.float32)
-            for layer, pts in zip(self._coarse_layers, band_points):
+            for idx, (layer, pts) in enumerate(zip(self._coarse_layers, band_points)):
                 if len(pts):
                     xy = np.rint((pts @ rot_t) / _COARSE_RESOLUTION).astype(int) + coarse_radius
                     kernel = np.zeros((coarse_radius * 2 + 1, coarse_radius * 2 + 1), np.float32)
                     np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1.)
+                    if padded_gpu is not None:
+                        try:
+                            k_gpu = cv2.cuda_GpuMat()
+                            k_gpu.upload(kernel)
+                            score += self._conv_gpu.convolve(padded_gpu[idx], k_gpu, ccorr=True).download()
+                            continue
+                        except Exception:
+                            padded_gpu = None
                     score += cv2.filter2D(layer, -1, kernel, borderType=cv2.BORDER_CONSTANT)
             for _ in range(4):
                 y, x = np.unravel_index(np.argmax(score), score.shape)
@@ -462,6 +551,37 @@ class SavedMapNavigation:
         if rgb_image is None or not self._visual_keyframes or self._orb is None or self._bf is None:
             return []
         import cv2
+        if (self._orb_gpu is not None and self._bf_gpu is not None
+                and self._visual_all_des_gpu is not None and self._visual_kf_idx is not None):
+            gray = _decode_gray(rgb_image, cv2)
+            if gray is not None and gray.shape[0] >= 64 and gray.shape[1] >= 64:
+                try:
+                    gpu_gray = cv2.cuda_GpuMat()
+                    gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
+                    _, gpu_des = self._orb_gpu.detectAndComputeAsync(gpu_gray, None)
+                    if gpu_des is None or gpu_des.empty() or gpu_des.size()[1] < 8:
+                        return []
+                    pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 2)
+                    counts = np.zeros(len(self._visual_keyframes), dtype=np.int32)
+                    kf_idx = self._visual_kf_idx
+                    for pair in pairs:
+                        if len(pair) < 2:
+                            continue
+                        m0, m1 = pair[0], pair[1]
+                        k0 = int(kf_idx[m0.trainIdx])
+                        k1 = int(kf_idx[m1.trainIdx])
+                        if k0 == k1:
+                            if m0.distance < .75 * m1.distance:
+                                counts[k0] += 1
+                        else:
+                            if m0.distance <= _GPU_CROSS_KF_MAX_DIST:
+                                counts[k0] += 1
+                            if m1.distance <= _GPU_CROSS_KF_MAX_DIST:
+                                counts[k1] += 1
+                    return [(int(counts[i]), self._visual_keyframes[i][0])
+                            for i in range(len(self._visual_keyframes))]
+                except Exception:
+                    pass
         des_q = _orb_descriptors(rgb_image, cv2, self._orb)
         if des_q is None:
             return []
