@@ -730,10 +730,10 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 Two fine-tunes of Kokoro-82M v1.0, both by lanxijiang, served by one runtime and
 one adapter (`plugins/kokoro_trt.py`). Each is three FP32 TensorRT plans — encoder,
 acoustic network, vocoder — plus six voicepacks, which are `[1,256]` style vectors
-on the resident model: the card's voicepack dropdown and `trt_language` change
-nothing that has to be reloaded. Adding a third fine-tune is a row in
+on the resident model. Each engine has its own language and voicepack dropdowns,
+listing only what its model has, and changing either reloads nothing. Adding a third fine-tune is a row in
 `KOKORO_TRT_ARCHIVES` (`utils/model_downloader.py`) and one in
-`KOKORO_TRT_VOICEPACKS` (`plugins/tts.py`), not code.
+`KOKORO_TRT_ENGINES` (`plugins/tts.py`), not code.
 
 - **Archives.** One per engine per JetPack line, on COS under `kokoro-trt/`, pinned
   by size and SHA256, picked by the running TensorRT like VITS2's. Each carries

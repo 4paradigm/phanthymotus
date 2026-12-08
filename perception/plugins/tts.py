@@ -30,21 +30,29 @@ from plugins.zh_text_norm import ZhTextNormalizer
 
 log = logging.getLogger(__name__)
 
-# The Kokoro TensorRT engines (plugins/kokoro_trt.py): the languages the
-# multilingual release reads, and each engine's card field plus its voicepacks as
-# card label -> voicepack id in the release (first is the default). The labels are
-# ours, not the archive's, so renaming one or adding a voice needs no repack.
-KOKORO_TRT_LANGUAGES = ("zh", "en", "ja", "ru", "de", "fr", "es", "th")
-KOKORO_TRT_VOICEPACKS = {
-    "phanthyvoice-multi": ("phanthyvoice_multi_voicepack", {
-        # English labels: this is the multilingual engine, used mostly in English.
-        "Bright & Friendly - Male": "01_mingliang", "Warm & Soothing - Male": "02_wenrun",
-        "Sunny & Energetic - Male": "03_yangguang", "Warm & Composed - Male": "04_wennuan",
-        "Wise & Mature - Male": "05_ruizhi", "Steady Young - Male": "06_chenwen"}),
-    "phanthyvoice-zh-en": ("phanthyvoice_voicepack", {
-        "台湾腔（悦文）-女声": "01yuewen", "知性从容-女声": "02zhushou",
-        "明朗元气-女声": "03yuanqi", "温暖柔和-女声": "04nuantang",
-        "优雅知性-女声": "05zhilan", "清晰干练-女声": "06qingyan"}),
+# The Kokoro TensorRT engines (plugins/kokoro_trt.py), one row each: the card
+# fields' prefix, the languages the model reads, and its voicepacks as card label
+# -> voicepack id in the release (first is the default). The card shows each
+# engine its own `<prefix>_language` and `<prefix>_voicepack` dropdowns. Labels
+# are ours, not the archive's, so renaming one or adding a voice needs no repack.
+KOKORO_TRT_ENGINES = {
+    "phanthyvoice-multi": {
+        "prefix": "phanthyvoice_multi",
+        "languages": ("zh", "en", "ja", "ru", "de", "fr", "es", "th"),
+        # English labels: the multilingual engine is used mostly in English.
+        "voicepacks": {
+            "Bright & Friendly - Male": "01_mingliang", "Warm & Soothing - Male": "02_wenrun",
+            "Sunny & Energetic - Male": "03_yangguang", "Warm & Composed - Male": "04_wennuan",
+            "Wise & Mature - Male": "05_ruizhi", "Steady Young - Male": "06_chenwen"},
+    },
+    "phanthyvoice-zh-en": {
+        "prefix": "phanthyvoice",
+        "languages": ("zh", "en"),
+        "voicepacks": {
+            "台湾腔（悦文）-女声": "01yuewen", "知性从容-女声": "02zhushou",
+            "明朗元气-女声": "03yuanqi", "温暖柔和-女声": "04nuantang",
+            "优雅知性-女声": "05zhilan", "清晰干练-女声": "06qingyan"},
+    },
 }
 
 SAMPLE_RATE = 16000
@@ -296,7 +304,7 @@ TOOLS = [
                 # into "supported" and "experimental" fields because the dashboard
                 # renders one dropdown and the caveat belongs in the docs.
                 "tts_language": {
-                    "type": "string",
+                    "title": "Pronunciation language", "type": "string",
                     "enum": ["en-us", "en-gb", "zh", "ja", "es", "fr", "it",
                              "pt-br", "hi"],
                     "description": "Pronunciation language for kokoro-multi. Chinese is "
@@ -304,20 +312,23 @@ TOOLS = [
                                    "voice for the non-Chinese parts of the text",
                     "default": "en-us", "scope": "shared",
                     "x-show-when": {"tts_engine": ["kokoro-multi"]}},
-                # The TensorRT Kokoro engines (plugins/kokoro_trt.py) read plain
-                # language codes, with `auto` deciding per utterance; phanthyvoice-zh-en
-                # speaks zh and en only. A voicepack is a style vector on the
+                # The TensorRT Kokoro engines (plugins/kokoro_trt.py): each engine its
+                # own language and voicepack dropdowns, listing only what that model
+                # has. `auto` decides per utterance. Both are a setting on the
                 # resident model, so changing either reloads nothing.
-                "trt_language": {
-                    "type": "string", "enum": ["auto", *KOKORO_TRT_LANGUAGES],
-                    "description": "Pronunciation language (phanthyvoice-zh-en: zh/en only)",
-                    "default": "auto", "scope": "shared",
-                    "x-show-when": {"tts_engine": list(KOKORO_TRT_VOICEPACKS)}},
-                **{field: {
-                    "title": "Voicepack", "type": "string", "enum": list(labels),
-                    "default": next(iter(labels)), "scope": "shared",
-                    "x-show-when": {"tts_engine": engine}}
-                   for engine, (field, labels) in KOKORO_TRT_VOICEPACKS.items()},
+                **{key: value
+                   for engine, spec in KOKORO_TRT_ENGINES.items()
+                   for key, value in (
+                       (f"{spec['prefix']}_language", {
+                           "title": "Pronunciation language", "type": "string",
+                           "enum": ["auto", *spec["languages"]], "default": "auto",
+                           "description": "auto picks the language of each utterance",
+                           "scope": "shared", "x-show-when": {"tts_engine": engine}}),
+                       (f"{spec['prefix']}_voicepack", {
+                           "title": "Voicepack", "type": "string",
+                           "enum": list(spec["voicepacks"]),
+                           "default": next(iter(spec["voicepacks"])),
+                           "scope": "shared", "x-show-when": {"tts_engine": engine}}))},
                 # Thai has no spaces between words, and MMS was trained on text
                 # that spaced only phrase boundaries. Segmenting every word may
                 # help prosody or hurt it — off until it has been A/B'd on device.
@@ -329,7 +340,7 @@ TOOLS = [
                     "x-show-when": {"tts_engine": "mms-th"}},
                 "speaker_id": {"type": "integer", "description": "Speaker ID (vits2-zh-en and mms-th support 0 only; for kokoro-multi it is an index within the selected language — 0 is that language's first voice, and the voice moves with tts_language)", "default": 0, "scope": "shared",
                                # The TensorRT Kokoro engines pick a voice by voicepack.
-                               "x-hide-when": {"tts_engine": list(KOKORO_TRT_VOICEPACKS)}},
+                               "x-hide-when": {"tts_engine": list(KOKORO_TRT_ENGINES)}},
                 "speed":      {"type": "number", "description": "Speech speed (1.0 = normal)", "default": 1.0, "scope": "shared"},
             },
             "required": []
@@ -1398,16 +1409,17 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
             phrase_spacing=bool(cfg.get('thai_phrase_spacing', False)),
             on_status=on_status,
         )
-    if engine in KOKORO_TRT_VOICEPACKS:
+    if engine in KOKORO_TRT_ENGINES:
         from plugins.kokoro_trt import KokoroTRTAdapter
         from utils.model_downloader import ensure_kokoro_trt_model
         from utils.model_progress import fetch_status
         progress_cb, stage_cb = fetch_status(on_status, engine)
-        field, labels = KOKORO_TRT_VOICEPACKS[engine]
+        spec = KOKORO_TRT_ENGINES[engine]
         return KokoroTRTAdapter(
             ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb),
-            speed=speed, language=cfg.get('trt_language') or 'auto',
-            voicepack=cfg.get(field), labels=labels, on_status=on_status)
+            speed=speed, language=cfg.get(f"{spec['prefix']}_language") or 'auto',
+            voicepack=cfg.get(f"{spec['prefix']}_voicepack"), labels=spec["voicepacks"],
+            on_status=on_status)
     if engine == 'kokoro-multi':
         return KokoroTTSAdapter(
             model_dir, speaker_id, speed, device,
@@ -2134,10 +2146,10 @@ class SherpaOnnxTTSPlugin:
             speed = float(cfg['speed']) if 'speed' in cfg else None
             # The TensorRT Kokoro engines have their own language and voicepack
             # fields (see the configSchema); both apply without a reload.
-            trt = KOKORO_TRT_VOICEPACKS.get(str(self._cfg.get('engine', '')).lower())
-            language_key = 'trt_language' if trt else 'tts_language'
+            trt = KOKORO_TRT_ENGINES.get(str(self._cfg.get('engine', '')).lower())
+            language_key = f"{trt['prefix']}_language" if trt else 'tts_language'
             language = str(cfg[language_key]) if cfg.get(language_key) else None
-            voicepack_key = trt[0] if trt else None
+            voicepack_key = f"{trt['prefix']}_voicepack" if trt else None
             voicepack = str(cfg[voicepack_key]) if cfg.get(voicepack_key) else None
 
             needs_rebuild = any(self._cfg.get(key) != value
@@ -2224,7 +2236,7 @@ DEFAULT_TTS_ENGINE = "vits2-zh-en"
 # `matcha` and `mms-th` both run on sherpa-onnx.
 #
 # Language codes, not country codes: `zh`, not `cn`.
-TTS_ENGINES = ("vits2-zh-en", "matcha-zh-en", "mms-th", "kokoro-multi", *KOKORO_TRT_VOICEPACKS)
+TTS_ENGINES = ("vits2-zh-en", "matcha-zh-en", "mms-th", "kokoro-multi", *KOKORO_TRT_ENGINES)
 # What each engine can speak, in the codes the rest of this file uses. Answered
 # by action=support_language straight from the facade: it is a property of the
 # engine, not of a loaded model, so it works while an engine is still loading.
@@ -2235,8 +2247,7 @@ ENGINE_LANGUAGES = {
     "matcha-zh-en": ("zh", "en"),
     "mms-th": ("th",),
     "kokoro-multi": KokoroTTSAdapter.LANGUAGES,
-    "phanthyvoice-multi": KOKORO_TRT_LANGUAGES,
-    "phanthyvoice-zh-en": ("zh", "en"),
+    **{engine: spec["languages"] for engine, spec in KOKORO_TRT_ENGINES.items()},
 }
 # Older spellings, still accepted. `vits2_trt` and `sherpa_onnx` are not
 # decoration: both are already persisted in ConfigDB rows and in config.yaml on

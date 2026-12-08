@@ -20,7 +20,7 @@ import plugins.tts as tts  # noqa: E402
 from plugins import kokoro_trt  # noqa: E402
 from utils import model_downloader  # noqa: E402
 
-TRT_ENGINES = list(tts.KOKORO_TRT_VOICEPACKS)
+TRT_ENGINES = list(tts.KOKORO_TRT_ENGINES)
 
 
 # ── card wiring ───────────────────────────────────────────────────────────────
@@ -35,19 +35,24 @@ def test_both_engines_are_selectable_and_declare_their_languages():
         "zh", "en", "ja", "ru", "de", "fr", "es", "th"}
 
 
-def test_each_engine_shows_only_its_own_voicepacks():
+def test_each_engine_shows_only_its_own_languages_and_voicepacks():
     props = tts.TOOLS[0]["configSchema"]["properties"]
-    for engine, (field, labels) in tts.KOKORO_TRT_VOICEPACKS.items():
-        assert props[field]["enum"] == list(labels)
-        assert props[field]["default"] == next(iter(labels))
-        assert len(set(labels.values())) == len(labels), "two labels for one voicepack"
-        assert props[field]["x-show-when"] == {"tts_engine": engine}
-        assert field in tts.SHARED_CONFIG_KEYS, "a switch would drop the selection"
-    assert props["trt_language"]["x-show-when"] == {"tts_engine": TRT_ENGINES}
+    for engine, spec in tts.KOKORO_TRT_ENGINES.items():
+        language, voicepack = props[spec["prefix"] + "_language"], props[spec["prefix"] + "_voicepack"]
+        assert language["enum"] == ["auto", *spec["languages"]]
+        assert language["title"] == props["tts_language"]["title"] == "Pronunciation language"
+        assert voicepack["enum"] == list(spec["voicepacks"])
+        assert voicepack["default"] == next(iter(spec["voicepacks"]))
+        assert len(set(spec["voicepacks"].values())) == len(spec["voicepacks"]), \
+            "two labels for one voicepack"
+        for field in (language, voicepack):
+            assert field["x-show-when"] == {"tts_engine": engine}
+        assert {spec["prefix"] + "_language", spec["prefix"] + "_voicepack"} <= set(tts.SHARED_CONFIG_KEYS), \
+            "a switch would drop the selection"
+    assert props["phanthyvoice_language"]["enum"] == ["auto", "zh", "en"]
     # A voicepack is the voice; a second voice selector on the card would only conflict.
     assert props["speaker_id"]["x-hide-when"] == {"tts_engine": TRT_ENGINES}
     assert "phanthyvoice-multi" not in props["device"]["x-show-when"]["tts_engine"]
-    assert "trt_language" in tts.SHARED_CONFIG_KEYS
 
 
 class _Recorder:
@@ -93,7 +98,8 @@ def _female(monkeypatch):
 def test_voicepack_and_language_apply_to_the_resident_model(_female):
     plugin, holder = _female
     result = plugin.dispatch("tts", {"action": "config", "phanthyvoice_voicepack": "明朗元气-女声",
-                                     "trt_language": "zh", "tts_language": "en-us",
+                                     "phanthyvoice_language": "zh", "tts_language": "en-us",
+                                     "phanthyvoice_multi_language": "de",
                                      "phanthyvoice_multi_voicepack": "Bright & Friendly - Male"})
     assert result["rebuilt"] is False and _Recorder.builds == 1
     assert holder["adapter"].voicepacks == ["明朗元气-女声"], "another engine's field leaked in"
@@ -230,5 +236,5 @@ def test_card_labels_resolve_to_the_release_voicepack_ids():
                                       "04_wennuan", "05_ruizhi", "06_chenwen"},
                "phanthyvoice-zh-en": {"01yuewen", "02zhushou", "03yuanqi",
                                       "04nuantang", "05zhilan", "06qingyan"}}
-    for engine, (_, labels) in tts.KOKORO_TRT_VOICEPACKS.items():
-        assert set(labels.values()) == shipped[engine]
+    for engine, spec in tts.KOKORO_TRT_ENGINES.items():
+        assert set(spec["voicepacks"].values()) == shipped[engine]
