@@ -53,6 +53,7 @@ class SavedNavigationNode(Node):
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         self._leases = []
+        self._odom_lease = None
         self._timer = None
         self._grid_pub = self.create_publisher(String, MAP_TOPIC, _MAP_QOS)
         self._pose_pub = self.create_publisher(String, POSE_TOPIC, 1)
@@ -79,7 +80,10 @@ class SavedNavigationNode(Node):
                 elif not declaration and settings.get('time_basis', 'source_capture') == 'source_capture':
                     declaration = {'vendor': {'clock_id': settings.get('clock_id'),
                                               'timestamp_semantics': 'source_capture_mapped'}}
-                self._leases.append(registry.acquire(topic, kind, declaration, callback))
+                lease = registry.acquire(topic, kind, declaration, callback)
+                self._leases.append(lease)
+                if topic == odom:
+                    self._odom_lease = lease
             else:
                 self.create_subscription(kind, topic, callback, qos)
         rgb_topic = next((t for t, f in topics.items() if f == 'image/jpeg'), None)
@@ -244,7 +248,7 @@ class SavedNavigationNode(Node):
                     or abs(np.dot(pose.quaternion, self._stationary.quaternion)) < math.cos(math.radians(5) / 2)):
                 self._stationary = pose
             self._latest = (pose.stamp_ns, matrix, pose.child_frame_id, received)
-            if self._anchor is not None:
+            if self._anchor is not None and (self._odom_lease is None or self._odom_lease.pending_count == 0):
                 self._publish_current()
 
     @staticmethod

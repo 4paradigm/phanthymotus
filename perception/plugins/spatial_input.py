@@ -94,6 +94,10 @@ class SubscriptionLease:
             finally:
                 with self._condition:self._callback_times.append(max(0,time.monotonic_ns()-began))
 
+    @property
+    def pending_count(self):
+        return len(self._pending)
+
     def status(self):
         with self._condition:
             return dict(pending=len(self._pending), pending_bytes=self._bytes,

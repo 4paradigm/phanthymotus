@@ -167,14 +167,20 @@ class SlamStream:
             if self._pose_anchor is None or pose.stamp_ns >= self._pose_anchor.stamp_ns:
                 self._pose_anchor = pose
                 self._external_body_frame = pose.child_frame_id if pose.external_origin is not None else None
-            # Confirmed corrections supersede hypotheses beyond their capture.
-            poses = {p.stamp_ns: p for p in self._poses
-                     if p.prediction_anchor_ns is None or p.stamp_ns < pose.stamp_ns}
+        if (pose.prediction_anchor_ns is None and self._poses
+                and self._poses[-1].prediction_anchor_ns is None
+                and pose.stamp_ns > self._poses[-1].stamp_ns):
+            self._poses.append(pose)
         else:
-            self._measured_run = None
-            poses = {p.stamp_ns: p for p in self._poses}
-        poses[pose.stamp_ns] = pose
-        self._poses = deque(sorted(poses.values(), key=lambda p: p.stamp_ns)[-512:], maxlen=512)
+            if pose.prediction_anchor_ns is None:
+                # Confirmed corrections supersede hypotheses beyond their capture.
+                poses = {p.stamp_ns: p for p in self._poses
+                         if p.prediction_anchor_ns is None or p.stamp_ns < pose.stamp_ns}
+            else:
+                self._measured_run = None
+                poses = {p.stamp_ns: p for p in self._poses}
+            poses[pose.stamp_ns] = pose
+            self._poses = deque(sorted(poses.values(), key=lambda p: p.stamp_ns)[-512:], maxlen=512)
         # Derived VO retains the camera ingress time. A fresh registration is
         # evidence of a live pose producer when its result actually arrives.
         fresh_visual = self._live_visual_run and received is not None and 0 <= now-received <= self.max_age_s
