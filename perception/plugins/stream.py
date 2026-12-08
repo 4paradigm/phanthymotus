@@ -192,7 +192,9 @@ def build_command(target: str, destination: str, *, fps: int,
             muxer = 'matroska'
         else:
             muxer = 'mp4'
-        command += ['-movflags', '+faststart', '-f', muxer, destination]
+        if muxer in ('mp4', 'mov'):
+            command += ['-movflags', '+faststart']
+        command += ['-f', muxer, destination]
     else:                                        # pragma: no cover - validated earlier
         raise ValueError(f'unknown target {target!r}')
     return command

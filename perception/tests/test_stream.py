@@ -74,6 +74,10 @@ def test_each_target_only_differs_in_the_muxer_tail():
     assert 'mpegts' in tcp and any('listen=1' in a for a in tcp)
     file_command = _command('file')
     assert 'mp4' in file_command and '+faststart' in file_command
+    mov_command = stream_module.build_command('file', '/tmp/a.mov', fps=15, bitrate_kbps=2500, audio_fd=7)
+    assert 'mov' in mov_command and '+faststart' in mov_command
+    mkv_command = stream_module.build_command('file', '/tmp/a.mkv', fps=15, bitrate_kbps=2500, audio_fd=7)
+    assert 'matroska' in mkv_command and '-movflags' not in mkv_command
 
 
 def test_command_rejects_an_unknown_target_instead_of_guessing():
