@@ -23,7 +23,17 @@ def test_rtmp_needs_scheme_host_and_stream_key():
         == 'rtmp://live.example.com/live/abc'
     assert stream_module.validate_destination('rtmp', 'rtmps://a.example.com/x/y') \
         == 'rtmps://a.example.com/x/y'
-    for bad in ('http://live.example.com/live/abc', 'rtmp://live.example.com', ''):
+    assert stream_module.validate_destination(
+        'rtmp', 'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET') \
+        == 'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET'
+    for bad in (
+        'http://live.example.com/live/abc',
+        'rtmp://live.example.com',
+        'rtmp://live.example.com/live/',
+        'rtmp://live.example.com//',
+        'rtmp://live.example.com/?key=abc',
+        '',
+    ):
         with pytest.raises(ValueError):
             stream_module.validate_destination('rtmp', bad)
 
@@ -94,6 +104,9 @@ def test_redact_drops_the_stream_key():
     assert stream_module.redact('rtmp://live.example.com/live/SECRETKEY') \
         == 'rtmp://live.example.com/live/***'
     assert 'SECRETKEY' not in stream_module.redact('rtmp://live.example.com/live/SECRETKEY')
+    bili_redacted = stream_module.redact(
+        'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET')
+    assert 'SECRET' not in bili_redacted and '***' in bili_redacted
     assert stream_module.redact('') == ''
 
 

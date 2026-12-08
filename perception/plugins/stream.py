@@ -101,7 +101,12 @@ def validate_destination(target: str, value: str) -> str:
         raise ValueError('请先填写推流地址')
     if target == 'rtmp':
         parts = urlsplit(value)
-        if parts.scheme not in ('rtmp', 'rtmps') or not parts.hostname or len(parts.path) < 2:
+        # Stream keys usually live in the final path segment, except platforms
+        # like Bilibili public RTMP where `/live-bvc/?streamname=...&key=...`
+        # passes the key in the query string.
+        has_path = bool(parts.path.strip('/'))
+        has_key = bool(parts.path.rsplit('/', 1)[-1] or parts.query)
+        if parts.scheme not in ('rtmp', 'rtmps') or not parts.hostname or not (has_path and has_key):
             raise ValueError('推流地址应为 rtmp:// 或 rtmps:// 开头，并带上推流码')
         return value
     if target == 'tcp':
