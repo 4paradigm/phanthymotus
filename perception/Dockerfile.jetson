@@ -580,7 +580,7 @@ assert not any(0x4E00 <= ord(c) <= 0x9FFF for c in out), out; \
 print('[build] janome ok, no kanji left: %s' % out)"; \
     fi && rm -f /tmp/ja-requirements.txt
 
-# ── Kokoro TensorRT frontend (kokoro-g1-multi, xiaoyou-zh-en) ─────────────────
+# ── Kokoro TensorRT frontend (kokoro-g1-multi, phanthyvoice-female-zh-en) ─────────────────
 # Text-side only: plans, voicepacks, dictionaries and the spaCy English model are
 # in each engine's archive and download on first use. jieba, pypinyin, pythainlp
 # and espeak-ng are already in the image. misaki goes in with --no-deps because it

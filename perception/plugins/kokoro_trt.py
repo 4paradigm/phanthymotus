@@ -1,11 +1,11 @@
-"""Kokoro-82M on TensorRT: the `kokoro-g1-multi` and `xiaoyou-zh-en` engines.
+"""Kokoro-82M on TensorRT: the `kokoro-g1-multi` and `phanthyvoice-female-zh-en` engines.
 
 Both are fine-tunes of Kokoro-82M v1.0 exported as the same three FP32 stages —
 encoder, acoustic network, vocoder — and differ only in data: which plans, which
 voicepacks, which languages. So one runtime and one adapter serve both, and an
 engine is a row in utils.model_downloader.KOKORO_TRT_ARCHIVES.
 
-One difference is structural. The xiaoyou vocoder was exported without Kokoro's
+One difference is structural. The phanthyvoice-female vocoder was exported without Kokoro's
 harmonic source, so it takes the source phase and noise as two extra inputs;
 `harmonic_excitation` computes them on the host from the acoustic stage's F0.
 The runtime recognises that from the plan's input names.

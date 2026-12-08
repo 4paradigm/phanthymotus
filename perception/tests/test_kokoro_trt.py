@@ -1,5 +1,5 @@
 """
-tests/test_kokoro_trt.py — the kokoro-g1-multi and xiaoyou-zh-en engines.
+tests/test_kokoro_trt.py — the kokoro-g1-multi and phanthyvoice-female-zh-en engines.
 
 What a host without TensorRT can check: the card wiring (each engine's language
 and voicepack apply without a reload), the archive table, the host-side harmonic
@@ -30,7 +30,7 @@ def test_both_engines_are_selectable_and_declare_their_languages():
     for engine in TRT_ENGINES:
         assert engine in props["tts_engine"]["enum"]
         assert engine in tts.TTS_ENGINES
-    assert tts.ENGINE_LANGUAGES["xiaoyou-zh-en"] == ("zh", "en")
+    assert tts.ENGINE_LANGUAGES["phanthyvoice-female-zh-en"] == ("zh", "en")
     assert set(tts.ENGINE_LANGUAGES["kokoro-g1-multi"]) == {
         "zh", "en", "ja", "ru", "de", "fr", "es", "th"}
 
@@ -76,7 +76,7 @@ class _Recorder:
 
 
 @pytest.fixture
-def _xiaoyou(monkeypatch):
+def _female(monkeypatch):
     _Recorder.builds = 0
     holder = {}
 
@@ -85,13 +85,13 @@ def _xiaoyou(monkeypatch):
         return holder["adapter"]
 
     monkeypatch.setattr(tts, "_build_tts_adapter", build)
-    plugin = tts.SherpaOnnxTTSPlugin({"engine": "xiaoyou-zh-en", "speed": 1.0}, _FakeExecutor())
+    plugin = tts.SherpaOnnxTTSPlugin({"engine": "phanthyvoice-female-zh-en", "speed": 1.0}, _FakeExecutor())
     return plugin, holder
 
 
-def test_voicepack_and_language_apply_to_the_resident_model(_xiaoyou):
-    plugin, holder = _xiaoyou
-    result = plugin.dispatch("tts", {"action": "config", "xiaoyou_voicepack": "明朗元气",
+def test_voicepack_and_language_apply_to_the_resident_model(_female):
+    plugin, holder = _female
+    result = plugin.dispatch("tts", {"action": "config", "phanthyvoice_female_voicepack": "明朗元气",
                                      "trt_language": "zh", "tts_language": "en-us",
                                      "kokoro_g1_voicepack": "明亮亲和"})
     assert result["rebuilt"] is False and _Recorder.builds == 1
@@ -99,19 +99,19 @@ def test_voicepack_and_language_apply_to_the_resident_model(_xiaoyou):
     assert holder["adapter"].languages == ["zh"], "kokoro-multi's tts_language leaked in"
 
 
-def test_a_voicepack_chosen_earlier_survives_a_rebuild(_xiaoyou):
-    plugin, holder = _xiaoyou
-    plugin.dispatch("tts", {"action": "config", "xiaoyou_voicepack": "温暖柔和"})
+def test_a_voicepack_chosen_earlier_survives_a_rebuild(_female):
+    plugin, holder = _female
+    plugin.dispatch("tts", {"action": "config", "phanthyvoice_female_voicepack": "温暖柔和"})
     plugin.dispatch("tts", {"action": "config", "model_dir": "/models/elsewhere"})
     assert _Recorder.builds == 2
-    assert holder["adapter"].cfg["xiaoyou_voicepack"] == "温暖柔和"
+    assert holder["adapter"].cfg["phanthyvoice_female_voicepack"] == "温暖柔和"
 
 
 def test_every_engine_has_a_pinned_archive_per_supported_jetpack_line():
     archives = model_downloader.KOKORO_TRT_ARCHIVES
     assert set(archives) == set(TRT_ENGINES)
     assert set(archives["kokoro-g1-multi"]) == {"jp61", "jp511"}
-    assert set(archives["xiaoyou-zh-en"]) == {"jp511"}, "jp61 needs plugin-free plans"
+    assert set(archives["phanthyvoice-female-zh-en"]) == {"jp511"}, "jp61 needs plugin-free plans"
     for family in archives.values():
         for entry in family.values():
             assert entry["size"] > 0 and len(entry["sha256"]) == 64

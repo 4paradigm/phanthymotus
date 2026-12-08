@@ -37,7 +37,7 @@ KOKORO_TRT_LANGUAGES = ("zh", "en", "ja", "ru", "de", "fr", "es", "th")
 KOKORO_TRT_VOICEPACKS = {
     "kokoro-g1-multi": ("kokoro_g1_voicepack",
                          ("明亮亲和", "温润舒缓", "阳光活力", "温暖从容", "睿智轻熟", "沉稳青年")),
-    "xiaoyou-zh-en": ("xiaoyou_voicepack",
+    "phanthyvoice-female-zh-en": ("phanthyvoice_female_voicepack",
                       ("台湾腔（悦文）", "知性从容", "明朗元气", "温暖柔和", "优雅知性", "清晰干练")),
 }
 
@@ -250,12 +250,12 @@ TOOLS = [
                 # without rebuilding the image. Mirrors asr_model in asr.py.
                 "tts_engine": {"type": "string",
                                "enum": ["vits2-zh-en", "matcha-zh-en", "mms-th",
-                                        "kokoro-multi", "kokoro-g1-multi", "xiaoyou-zh-en"],
+                                        "kokoro-multi", "kokoro-g1-multi", "phanthyvoice-female-zh-en"],
                                "description": "TTS engine, named <model>-<languages> to match "
                                               "asr_model (vits2-zh-en = VITS2 on TensorRT, "
                                               "matcha-zh-en = Matcha-icefall, "
                                               "mms-th = MMS Thai, "
-                                              "kokoro-multi = Kokoro-82M v1.0, kokoro-g1-multi / xiaoyou-zh-en = fine-tuned Kokoro-82M on TensorRT, GPU only)",
+                                              "kokoro-multi = Kokoro-82M v1.0, kokoro-g1-multi / phanthyvoice-female-zh-en = fine-tuned Kokoro-82M on TensorRT, GPU only)",
                                "default": "vits2-zh-en", "scope": "shared"},
                 # matcha-zh-en, mms-th and kokoro-multi only — vits2-zh-en is a
                 # TensorRT engine and never touches ONNX Runtime, so this field does
@@ -299,12 +299,12 @@ TOOLS = [
                     "default": "en-us", "scope": "shared",
                     "x-show-when": {"tts_engine": ["kokoro-multi"]}},
                 # The TensorRT Kokoro engines (plugins/kokoro_trt.py) read plain
-                # language codes, with `auto` deciding per utterance; xiaoyou-zh-en
+                # language codes, with `auto` deciding per utterance; phanthyvoice-female-zh-en
                 # speaks zh and en only. A voicepack is a style vector on the
                 # resident model, so changing either reloads nothing.
                 "trt_language": {
                     "type": "string", "enum": ["auto", *KOKORO_TRT_LANGUAGES],
-                    "description": "Pronunciation language (xiaoyou-zh-en: zh/en only)",
+                    "description": "Pronunciation language (phanthyvoice-female-zh-en: zh/en only)",
                     "default": "auto", "scope": "shared",
                     "x-show-when": {"tts_engine": list(KOKORO_TRT_VOICEPACKS)}},
                 **{field: {
@@ -2223,7 +2223,7 @@ ENGINE_LANGUAGES = {
     "mms-th": ("th",),
     "kokoro-multi": KokoroTTSAdapter.LANGUAGES,
     "kokoro-g1-multi": KOKORO_TRT_LANGUAGES,
-    "xiaoyou-zh-en": ("zh", "en"),
+    "phanthyvoice-female-zh-en": ("zh", "en"),
 }
 # Older spellings, still accepted. `vits2_trt` and `sherpa_onnx` are not
 # decoration: both are already persisted in ConfigDB rows and in config.yaml on
@@ -2256,7 +2256,7 @@ ENGINE_MODEL_DIRS = {
     "kokoro-multi": "/models/kokoro-multi",
     # The archive for the running TensorRT lands in `<dir>/jp61` or `<dir>/jp511`.
     "kokoro-g1-multi": "/models/kokoro-g1-multi",
-    "xiaoyou-zh-en": "/models/xiaoyou-zh-en",
+    "phanthyvoice-female-zh-en": "/models/phanthyvoice-female-zh-en",
 }
 # Where an engine wants to run when nothing has been configured. Only Kokoro
 # differs: it is a 310 MB fp32 graph on gpu and the CUDA provider is worth having,

@@ -1124,7 +1124,7 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
 # JetPack line, because a plan only loads on the TensorRT it was built with; each
 # carries its plans, voicepacks and frontend data. Fine-tuned and exported by
 # lanxijiang: kokoro-g1-multi is the V20 G1 six-voice release, mirrored
-# unchanged from ModelScope lanxijiang/Kokoro-Multi-TRT-JP61; xiaoyou-zh-en is the
+# unchanged from ModelScope lanxijiang/Kokoro-Multi-TRT-JP61; phanthyvoice-female-zh-en is the
 # exp8k v2 six-voice release from lanxijiang/xiaoyou01, repacked into the same
 # layout (root plans, vocab.json, voices/, manifest.json) with the V20 frontend
 # data beside it.
@@ -1146,7 +1146,7 @@ KOKORO_TRT_ARCHIVES = {
     # TensorRT plugin (XiaoyouBiLSTMFP32) that this runtime does not carry. The
     # JP5 plans are plugin-free and run here, so the JP6 ones can be rebuilt the
     # same way; until then the card says there is no jp61 bundle.
-    "xiaoyou-zh-en": {
+    "phanthyvoice-female-zh-en": {
         "jp511": {
             "archive": "xiaoyou-zh-en-exp8k-jp511-fp32.tar.gz",
             "size": 328623150,
