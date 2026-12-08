@@ -14,6 +14,7 @@ The plans run on the GPU only — there is no CPU fallback — and each JetPack 
 has its own archive, because a plan is built for one TensorRT version.
 """
 
+import html
 import json
 import logging
 import re
@@ -82,6 +83,32 @@ def harmonic_excitation(f0, seed=42):
     source = phase[:, left, :] * (1 - fraction) + phase[:, right, :] * fraction
     noise = rng.standard_normal(source.shape, dtype=np.float32)
     return source.astype(np.float32), noise
+
+
+# LLM replies arrive with escapes left in: a literal backslash-n where a line
+# break was meant, `&amp;` for `&`. Read as written they come out as "N" or
+# "amp". Only these forms are touched, and never inside a path or code span:
+# `C:\new\test.txt` and `print("a\nb")` stay as they are, `\\n` is a backslash
+# and an n, and a bare `&` (R&D, AT&T) is not an entity.
+_ESCAPE = re.compile(r"(?<!\\)\\(?:r\\n|[nrt])")
+_ENTITY = re.compile(r"&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+
+
+def unescape_text(text, protected=()):
+    """Literal \\n/\\r/\\t and HTML entities to what they stand for, outside `protected`."""
+    def plain(segment):
+        segment = _ESCAPE.sub(lambda m: " " if m.group() == "\\t" else "\n", segment)
+        return _ENTITY.sub(lambda m: html.unescape(m.group()).replace("\xa0", " "), segment)
+
+    out, last = [], 0
+    for start, end in sorted(protected):
+        if end <= last:
+            continue
+        start = max(start, last)
+        out += [plain(text[last:start]), text[start:end]]
+        last = end
+    out.append(plain(text[last:]))
+    return "".join(out)
 
 
 def _load_style(path) -> np.ndarray:
@@ -374,7 +401,10 @@ class KokoroTRTAdapter(TTSAdapter):
         return b"".join(self.synthesize_stream(text))
 
     def synthesize_stream(self, text):
+        from plugins.kokoro_trt_frontend import protected_spans
+
         started = monotonic()
+        text = unescape_text(text, protected_spans(text))
         played = {"from": None, "seconds": 0.0}       # audio handed over so far
 
         def budget():

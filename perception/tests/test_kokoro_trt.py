@@ -268,3 +268,19 @@ def test_a_chunk_is_cut_to_what_the_remaining_audio_can_cover(monkeypatch):
     assert len(sizes) > 1 and max(sizes) - 2 < len(long), "the long sentence went in whole"
     spoken = [t for call in adapter._runtime.tokens[1:] for t in call if t not in (3, 4)]
     assert spoken == [1, 2] * 40, "phonemes lost or repeated"
+
+
+@pytest.mark.parametrize("given, spoken", [
+    ("重要性。\\n\\n## 行为要求\\n- 直接阅读", "重要性。\n\n## 行为要求\n- 直接阅读"),
+    ("第一行\\r\\n第二行\\t第三列", "第一行\n第二行 第三列"),
+    ("A &amp; B&nbsp;C &lt;tag&gt; &#20320;&#x597D;", "A & B C <tag> 你好"),
+    # Left alone: an escaped backslash, a bare ampersand, a path, code.
+    ("写成 \\\\n 表示换行", "写成 \\\\n 表示换行"),
+    ("R&D 和 AT&T", "R&D 和 AT&T"),
+    ("打开 C:\\new\\test.txt 看看", "打开 C:\\new\\test.txt 看看"),
+    ("运行 `print(\"a\\nb\")` 即可", "运行 `print(\"a\\nb\")` 即可"),
+])
+def test_literal_escapes_are_not_read_aloud(given, spoken):
+    from plugins.kokoro_trt_frontend import protected_spans
+
+    assert kokoro_trt.unescape_text(given, protected_spans(given)) == spoken
