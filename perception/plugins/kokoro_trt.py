@@ -433,7 +433,9 @@ class KokoroTRTAdapter(TTSAdapter):
                 except ValueError:                # one word longer than the budget
                     smaller = [part]
                 if len(smaller) > 1:
-                    chunks[:0] = smaller
+                    # Only the head is cut; the rest is judged again next turn,
+                    # when more audio is playing and it may fit whole.
+                    chunks[:0] = [smaller[0], " ".join(smaller[1:])]
                     continue
             tokens = np.array([[0, *(self._vocab[c] for c in part), 0]], dtype=np.int64)
             try:
