@@ -10,8 +10,8 @@ from .camera_geometry import CameraModel, camera_parameter, camera_transform, ne
 from .pointcloud_slam_transforms import rigid
 from .pointcloud_slam_capture_mount import CaptureMounts, validate_mount_declaration
 
-_JPEG_HISTORY_BYTES = 8 * 1024 * 1024
-_JPEG_HISTORY_FRAMES = 128
+_JPEG_HISTORY_BYTES = 16 * 1024 * 1024
+_JPEG_HISTORY_FRAMES = 180
 
 
 def validate_rgb_camera(declaration, *, topic):

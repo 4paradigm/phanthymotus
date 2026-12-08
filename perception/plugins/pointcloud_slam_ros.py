@@ -897,7 +897,7 @@ class RtabmapNode(Node):
                 if self._restored_map is None and pose is not None and self._rgb.info()['received'] else 0.)
         budget_ms = _MEASURED_RGB_WAIT_MS if pose is not None else _RGB_WAIT_MS
         if pose is not None and self._rgb_timeout_streak >= 3:
-            budget_ms = max(_RGB_WAIT_MS, 120)
+            budget_ms = max(_RGB_WAIT_MS, 250)
         if not self._root_wait_done.is_set() and time.monotonic() < self._root_deadline:
             budget_ms = _FIRST_MAP_RGB_WAIT_MS
         try:

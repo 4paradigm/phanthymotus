@@ -1,10 +1,13 @@
 """Read-only saved-map localization using the mapping card's live sensor alignment."""
 import base64
 import json
+import logging
 import math
 import threading
 import time
 import zlib
+
+log = logging.getLogger(__name__)
 
 import numpy as np
 from rclpy.node import Node
@@ -44,6 +47,9 @@ class SavedNavigationNode(Node):
         self._generation = 0
         self._miss_streak = 0
         self._latest_rgb = None
+        self._last_localized_pose = None
+        self._last_diag = {}
+        self._last_diag_log = 0.
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         self._leases = []
@@ -124,19 +130,19 @@ class SavedNavigationNode(Node):
 
     def _expire_pose(self):
         with self._condition:
-            if not self._inactive() and self._anchor is not None and self._latest is not None:
-                now = time.monotonic()
-                odom_stale = now - self._latest[3] > self._stream.max_age_s
-                scan_stale = now - self._anchor[3] > max(self._stream.max_age_s, 3.0)
-                if odom_stale or scan_stale:
-                    # Missing observations revoke driving permission. Keep the old
-                    # geometric hypothesis as a guess for the next measured scan.
-                    self._pose_status('lost', self._anchor[0])
-                    self._anchor = None
+            if (not self._inactive() and self._anchor is not None and self._latest is not None
+                    and time.monotonic() - min(self._latest[3], self._anchor[3]) > self._stream.max_age_s):
+                # Missing observations revoke driving permission. Keep the old
+                # geometric hypothesis as a guess for the next measured scan.
+                self._pose_status('lost', self._anchor[0])
+                self._anchor = None
 
     def status(self):
         with self._condition:
-            return dict(self._status)
+            out = dict(self._status)
+            if out.get('state') != 'localized' and self._last_diag:
+                out['diagnostics'] = dict(self._last_diag)
+            return out
 
     def set_places(self, places):
         with self._condition:
@@ -182,15 +188,10 @@ class SavedNavigationNode(Node):
                 packet = None
             if self._stream is None:
                 if isinstance(packet, dict):
-                    pose_dict = packet.get('pose')
                     vendor = packet.get('vendor') or {}
-                    child = pose_dict.get('child_frame_id') if isinstance(pose_dict, dict) else None
                     ref = vendor.get('pose_reference') or (vendor.get('motus_slam') or {}).get('pose_reference')
-                    if isinstance(pose_dict, dict) and (
-                        ref == 'body'
-                        or (not ref and isinstance(child, str)
-                            and child.rsplit('/', 1)[-1] in ('base_link', 'base_footprint'))
-                    ):
+                    status = (vendor.get('motus_slam') or {}).get('status') or vendor.get('status')
+                    if (ref is None or ref == 'body') and (status is None or status == 'tracking'):
                         self._first_pose = (packet, context)
                 return
             self._observe_odom(packet, context)
@@ -324,11 +325,8 @@ class SavedNavigationNode(Node):
         matched, map_from_body, odom_at_match, scan_received = self._anchor
         delta = np.linalg.solve(odom_at_match, odom)
         # Bound dead reckoning between map corrections, including stalled scans.
-        scan_max_age_s = max(self._stream.max_age_s, 3.0)
-        now = time.monotonic()
-        if (stamp < matched or stamp - matched > scan_max_age_s * 1e9
-                or now - received > self._stream.max_age_s
-                or now - scan_received > scan_max_age_s
+        if (stamp < matched or stamp - matched > self._stream.max_age_s * 1e9
+                or time.monotonic() - min(received, scan_received) > self._stream.max_age_s
                 or np.linalg.norm(delta[:2, 3]) > .6 or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(35)):
             self._anchor = None
             self._pose_status('lost', matched)
@@ -365,8 +363,12 @@ class SavedNavigationNode(Node):
                         return
                     item, self._pending = self._pending, None
                     reacquiring = self._anchor is None
+                    now_mono = time.monotonic()
                     rgb_bytes = (self._latest_rgb[1] if (reacquiring and self._latest_rgb is not None
-                                 and time.monotonic() - self._latest_rgb[0] <= 2.0) else None)
+                                 and now_mono - self._latest_rgb[0] <= 2.0) else None)
+                    prior_pose = (self._last_localized_pose[1]
+                                  if (reacquiring and self._last_localized_pose is not None
+                                      and now_mono - self._last_localized_pose[0] <= 30.0) else None)
                 epoch, stamp, points, matrix, odom, received, stationary_since, gap = item
                 if generation != epoch:
                     matcher.reset()
@@ -375,15 +377,37 @@ class SavedNavigationNode(Node):
                                       odom_gap_stamp_ns=gap)
                 if rgb_bytes is not None and getattr(matcher, '_visual_keyframes', None):
                     observe_kwargs['rgb_image'] = rgb_bytes
+                if prior_pose is not None and hasattr(matcher, '_visual_keyframes'):
+                    observe_kwargs['prior_map_pose'] = prior_pose
                 result = matcher.observe(stamp, points @ matrix[:3, :3].T + matrix[:3, 3], odom,
                                          **observe_kwargs)
                 with self._condition:
                     if self._inactive() or epoch != self._generation or gap != self._odom_gap_stamp:
                         continue
+                    diag = {
+                        'scan_points': result.get('scan_points'),
+                        'inlier_fraction': round(float(result.get('inlier_fraction') or 0.), 3),
+                        'median_error': (round(float(result['median_error']), 3)
+                                         if result.get('median_error') is not None else None),
+                    }
+                    if 'global_inlier_fraction' in result:
+                        diag['global_inlier_fraction'] = round(float(result['global_inlier_fraction']), 3)
+                    if 'global_median_error' in result:
+                        diag['global_median_error'] = round(float(result['global_median_error']), 3)
+                    if 'visual_matches' in result:
+                        diag['visual_matches'] = int(result['visual_matches'])
+                    self._last_diag = diag
                     if result['status'] == 'localized' and self._latest is not None:
+                        prev_state = self._status.get('state')
                         self._miss_streak = 0
                         self._anchor = (stamp, result['pose'], odom, received)
+                        self._last_localized_pose = (time.monotonic(), result['pose'].copy())
                         self._publish_current()
+                        if prev_state != 'localized':
+                            log.info('[saved_nav] localized: inlier=%.3f med=%s glob=%s vmatch=%s pts=%s',
+                                     diag['inlier_fraction'], diag['median_error'],
+                                     diag.get('global_inlier_fraction'), diag.get('visual_matches'),
+                                     diag['scan_points'])
                     elif self._status['state'] == 'localized':
                         self._miss_streak += 1
                         if self._miss_streak < 3 and self._anchor is not None and self._latest is not None:
@@ -391,6 +415,14 @@ class SavedNavigationNode(Node):
                         else:
                             self._anchor = None
                             self._pose_status('lost', stamp)
+                            log.warning('[saved_nav] lost after %d missed scans: %s', self._miss_streak, diag)
+                    else:
+                        now_log = time.monotonic()
+                        if 'global_inlier_fraction' in result or now_log - self._last_diag_log >= 3.0:
+                            self._last_diag_log = now_log
+                            log.info('[saved_nav] %s: %s (vkf=%d)',
+                                     self._status.get('state'), diag,
+                                     len(getattr(matcher, '_visual_keyframes', ())))
         except Exception as error:
             with self._condition:
                 if not self._inactive():

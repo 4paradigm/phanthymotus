@@ -20,7 +20,10 @@ _COARSE_RESOLUTION = .40  # 2x pyramid level for fast 360-deg coarse search.
 _COARSE_ANGLE_STEP = 10
 _FINE_ANGLE_OFFSETS = (-4., 0., 4.)
 _MAX_GLOBAL_FIT_POINTS = 220
-_SCAN_RANGE = 6.
+_SCAN_RANGE = 4.5
+_INLIER_DIST = .20
+_GLOBAL_ACCEPT_INLIER = .65
+_GLOBAL_ACCEPT_MEDIAN = .12
 _WINDOW = 22
 _MIN_POINTS = 60
 _MAX_MATCH_GAP_NS = 15_000_000_000
@@ -380,7 +383,7 @@ class SavedMapNavigation:
 
     def _validation(self, points, pose):
         distances = self._nearest(_transform(points, pose))[1]
-        return float(np.mean(distances < .15)), float(np.median(distances))
+        return float(np.mean(distances < _INLIER_DIST)), float(np.median(distances))
 
     def _sparse_score_patch(self, band_points, yaw, cx, cy, half=2):
         rot_t = _rotation(yaw).T
@@ -470,13 +473,13 @@ class SavedMapNavigation:
         inv = np.linalg.inv(anchor)
         relative = [inv @ pose for _, _, pose in self._window]
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
-            return None, 0., 0.
+            return None, 0., 0., 1., 0
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
         if len(scans) == 1:
             sampled = _voxel(scans[0], .17)
             fit, hold = sampled[::2], sampled[1::2]
             if len(fit) < 15 or len(hold) < 15:
-                return None, 0., 0.
+                return None, 0., 0., 1., 0
         else:
             fit = _voxel(np.concatenate(scans[::3]), .19)
             hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
@@ -503,11 +506,11 @@ class SavedMapNavigation:
                     if added == 2:
                         break
         if not candidates:
-            return None, 0., 0.
+            return None, 0., 0., 1., 0
 
         def _vis_support(anchor_pose):
             if not vis_matches:
-                return 0.
+                return 0., 0
             latest_pose = anchor_pose @ relative[-1]
             best_m = max(
                 (count for count, kf_pose in vis_matches
@@ -515,44 +518,47 @@ class SavedMapNavigation:
                  and abs(math.remainder(_yaw(latest_pose) - _yaw(kf_pose), 2 * math.pi)) < math.radians(50)),
                 default=0,
             )
-            return min(1., best_m / 30.)
+            return min(1., best_m / 30.), best_m
 
         # Refine all distinct candidates in 3D before picking the best.
         stage1 = []
         for candidate in candidates:
             pose = self._refine(fit, candidate, steps=8, checks=8)
             score, med_err = self._validation(hold, pose)
-            stage1.append((score, med_err, _vis_support(pose), pose))
+            vscore, vm = _vis_support(pose)
+            stage1.append((score, med_err, vscore, vm, pose))
         stage1.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         # Polish top 3 candidates with full-accuracy FLANN checks and rank by geometry + visual support.
         checks = []
-        for idx, (s1, e1, v1, pose) in enumerate(stage1):
+        for idx, (s1, e1, v1, vm1, pose) in enumerate(stage1):
             if idx < 3:
                 pose = self._refine(fit, pose, steps=8, checks=16)
                 s2, e2 = self._validation(hold, pose)
-                checks.append((s2, e2, _vis_support(pose), pose))
+                v2, vm2 = _vis_support(pose)
+                checks.append((s2, e2, v2, vm2, pose))
             else:
-                checks.append((s1, e1, v1, pose))
+                checks.append((s1, e1, v1, vm1, pose))
         checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
-        score, _, _, best = checks[0]
-        rival = max((s for s, _, _, p in checks[1:] if not _near(best, p)), default=0.)
-        accepted = score >= .78
+        score, med_err, _, best_vm, best = checks[0]
+        rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
+        accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
         correction = best @ inv if accepted else None
-        return correction, score, rival
+        return correction, score, rival, med_err, best_vm
 
     def _verify_after_odom_gap(self, fit, hold, mapped, score):
-        return score >= .78
+        return score >= _GLOBAL_ACCEPT_INLIER
 
     def observe(self, stamp_ns, body_points, odom_from_body, *, stationary_since_ns=None,
-                reacquiring=False, odom_gap_stamp_ns=None, rgb_image=None):
+                reacquiring=False, odom_gap_stamp_ns=None, rgb_image=None, prior_map_pose=None):
         """Accept matched capture-time inputs. Every emitted pose verifies the current scan."""
         result = dict(status='searching', pose=None, stamp_ns=stamp_ns, last_match_stamp_ns=None,
-                      inlier_fraction=0.)
+                      inlier_fraction=0., median_error=None, scan_points=0)
         if stamp_ns <= self._stamp or (odom_gap_stamp_ns is not None and stamp_ns < odom_gap_stamp_ns):
             return result
         previous_stamp, self._stamp = self._stamp, stamp_ns
         pose = np.asarray(odom_from_body, dtype=float)
         scan = _scan(body_points)
+        result['scan_points'] = len(scan)
         if pose.shape != (4, 4) or not np.isfinite(pose).all():
             self.reset()
             return result
@@ -587,6 +593,17 @@ class SavedMapNavigation:
             # otherwise decide which identical corridor the robot now occupies.
             while self._window and self._window[0][0] <= self._match_stamp:
                 self._window.popleft()
+        # Fast local-prior re-lock across short odometry segment resets (e.g. ESKF warm re-lock).
+        if correction is None and prior_map_pose is not None:
+            prior = np.asarray(prior_map_pose, dtype=float).copy()
+            if prior.shape == (4, 4) and np.isfinite(prior).all():
+                prior[2, 3] -= self._height
+                sampled_p = _voxel(scan, .17)
+                if len(sampled_p) >= 30:
+                    refined_p = self._refine(sampled_p[::2], prior, steps=10, checks=16)
+                    p_frac, p_err = self._validation(sampled_p[1::2], refined_p)
+                    if p_frac >= .70 and p_err <= .11 and _near(refined_p, prior):
+                        correction = refined_p @ np.linalg.inv(pose)
         if correction is None:
             if len(self._window) < _WINDOW:
                 if self._last_search is not None:
@@ -609,8 +626,9 @@ class SavedMapNavigation:
                     return result
             self._last_search = stamp_ns, pose.copy()
             self._last_search_frames = self._frames_seen
-            correction, score, rival = self._global(rgb_image=rgb_image)
-            result.update(global_inlier_fraction=score, alternative_fraction=rival)
+            correction, score, rival, med_err, vis_matches = self._global(rgb_image=rgb_image)
+            result.update(global_inlier_fraction=score, alternative_fraction=rival,
+                          global_median_error=med_err, visual_matches=vis_matches)
             if correction is None:
                 return result
         predicted = correction @ pose
@@ -620,17 +638,21 @@ class SavedMapNavigation:
         refined = self._refine(sampled[::2], predicted, steps=5)
         fraction, error = self._validation(sampled[1::2], refined)
         # Avoid ratcheting along a repeated wall on stationary scans.
-        if predicted_fraction >= .78 and fraction < predicted_fraction + .04 and predicted_error - error < .012:
-            refined, fraction = predicted, predicted_fraction
+        if predicted_fraction >= _GLOBAL_ACCEPT_INLIER and fraction < predicted_fraction + .04 and predicted_error - error < .012:
+            refined, fraction, error = predicted, predicted_fraction, predicted_error
         result['inlier_fraction'] = fraction
+        result['median_error'] = error
         # A global window can match earlier views even when the current scan has left the map.
         reacquiring = (self._correction is None or reacquiring or long_gap
                        or previous_stamp != self._match_stamp)
-        if reacquiring and fraction < .78:
+        if reacquiring and fraction < _GLOBAL_ACCEPT_INLIER:
             refined = self._refine(sampled[::2], predicted)
-            fraction, _ = self._validation(sampled[1::2], refined)
+            fraction, error = self._validation(sampled[1::2], refined)
             result['inlier_fraction'] = fraction
-        if fraction < (.78 if reacquiring else .64) or not _near(refined, predicted):
+            result['median_error'] = error
+        min_inlier = _GLOBAL_ACCEPT_INLIER if reacquiring else .55
+        max_med = .14 if reacquiring else .18
+        if fraction < min_inlier or error > max_med or not _near(refined, predicted):
             return result
         if odom_gap and not self._verify_after_odom_gap(sampled[::2], sampled[1::2], refined, fraction):
             return result
