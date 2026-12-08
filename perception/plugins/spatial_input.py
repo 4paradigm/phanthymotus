@@ -83,8 +83,10 @@ class SubscriptionLease:
             began=time.monotonic_ns()
             with self._condition:self._queue_times.append(max(0,began-offered))
             try:
-                # The canonical message is never lent to a mutating consumer.
-                self.consumer(deepcopy(message), context)
+                # Only copy when multiple consumers share the same stream; a single
+                # consumer already owns this message exclusively.
+                delivered = deepcopy(message) if len(self.stream['leases']) > 1 else message
+                self.consumer(delivered, context)
             except Exception as error:
                 with self._condition:
                     self._errors += 1
@@ -123,6 +125,7 @@ class InputAdapterRegistry:
         self.time_policy = TimePolicy(self.clock_id, max_age_ns=max_age_ns)
         self._lock = threading.RLock()
         self._streams, self._derived = {}, OrderedDict()
+        self._derived_topics = set()
         self._derived_depth = OrderedDict()
         self._raw_depth, self._decoding_depth = OrderedDict(), {}
         self._raw_depth_bytes = 0
@@ -212,7 +215,8 @@ class InputAdapterRegistry:
             try:
                 if len(_payload(message)) > self.max_bytes:
                     raise ValueError('input payload exceeds byte budget')
-                context = self._derived.get(_identity(stream['key'][1], message))
+                topic_name = stream['key'][1]
+                context = self._derived.get(_identity(topic_name, message)) if topic_name in self._derived_topics else None
                 if context is None and isinstance(getattr(message,'data',None),str):
                     sample=json.loads(message.data)
                     quality=(sample.get('vendor') or {}).get('motus_slam') or {}
@@ -233,6 +237,7 @@ class InputAdapterRegistry:
                           parent_observation_ids=(parent.observation_id,),
                           transformations=parent.transformations + (stage,))
         with self._lock:
+            self._derived_topics.add(topic)
             self._derived[_identity(topic, message)] = context
             while len(self._derived) > 256:
                 self._derived.popitem(last=False)
