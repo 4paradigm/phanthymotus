@@ -112,7 +112,7 @@ def test_every_engine_has_a_pinned_archive_per_supported_jetpack_line():
     archives = model_downloader.KOKORO_TRT_ARCHIVES
     assert set(archives) == set(TRT_ENGINES)
     assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511"}
-    assert set(archives["phanthyvoice-zh-en"]) == {"jp511"}, "jp61 needs plugin-free plans"
+    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511"}
     for family in archives.values():
         for entry in family.values():
             assert entry["size"] > 0 and len(entry["sha256"]) == 64

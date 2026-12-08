@@ -5,10 +5,10 @@ encoder, acoustic network, vocoder — and differ only in data: which plans, whi
 voicepacks, which languages. So one runtime and one adapter serve both, and an
 engine is a row in utils.model_downloader.KOKORO_TRT_ARCHIVES.
 
-One difference is structural. The phanthyvoice vocoder was exported without Kokoro's
-harmonic source, so it takes the source phase and noise as two extra inputs;
-`harmonic_excitation` computes them on the host from the acoustic stage's F0.
-The runtime recognises that from the plan's input names.
+One difference is structural. The phanthyvoice-zh-en JetPack 5 vocoder was
+exported without Kokoro's harmonic source, so it takes the source phase and noise
+as two extra inputs; `harmonic_excitation` computes them on the host from the
+acoustic stage's F0. The runtime recognises that from the plan's input names.
 
 The plans run on the GPU only — there is no CPU fallback — and each JetPack line
 has its own archive, because a plan is built for one TensorRT version.
@@ -294,7 +294,9 @@ class KokoroTRTAdapter(TTSAdapter):
             raise ValueError(f"{root}: not a 24 kHz FP32 Kokoro TensorRT release")
         self.LANGUAGES = tuple(manifest.get("languages") or LANGUAGES)
         self._vocab = json.loads((root / "vocab.json").read_text())
-        self._styles = {slug: _load_style(root / path) for slug, path in manifest["voicepacks"].items()}
+        # A voicepack entry is its file, or {"file": ..., "label": ...}.
+        self._styles = {slug: _load_style(root / (entry["file"] if isinstance(entry, dict) else entry))
+                        for slug, entry in manifest["voicepacks"].items()}
         # A voicepack is chosen by its id in the release or by its card label.
         labels = {label: slug for label, slug in (labels or {}).items() if slug in self._styles}
         self._slugs = {**{slug: slug for slug in self._styles}, **labels}

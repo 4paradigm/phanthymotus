@@ -656,7 +656,7 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
 | `phanthyvoice-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/phanthyvoice-multi/<jp>` |
-| `phanthyvoice-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU (JP5.1.1 only, see below) | `/models/phanthyvoice-zh-en/<jp>` |
+| `phanthyvoice-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU | `/models/phanthyvoice-zh-en/<jp>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -740,15 +740,16 @@ nothing that has to be reloaded. Adding a third fine-tune is a row in
   `vocab.json`, `manifest.json`, `voices/`, and the frontend's dictionaries and
   offline data (`frontend_lexicon.json`, `frontend_data/`, spaCy's English model).
   `phanthyvoice-multi` is the V20 release mirrored unchanged from ModelScope
-  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-zh-en` is exp8k v2 from
-  `lanxijiang/xiaoyou01`, repacked into the same layout with the V20 frontend data.
-- **The phanthyvoice vocoder** was exported without Kokoro's harmonic source, so it takes
-  `source_phase` and `excitation_noise`; `harmonic_excitation()` computes them from
-  the acoustic stage's F0. The runtime recognises the variant by the plan's inputs.
-- **No `phanthyvoice-zh-en` on JetPack 6.1 yet.** Its published JP6 encoder plan embeds a
-  custom Python TensorRT plugin (`XiaoyouBiLSTMFP32`) this runtime does not carry.
-  The JP5 plans have no plugin and run here, so the JP6 ones can be rebuilt the same
-  way; until then the card reports that there is no `jp61` bundle.
+  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-zh-en` is exp8k from
+  `lanxijiang/xiaoyou01` (JP6: the 2026-12-08 "unified" plans; JP5: the 2026-12-04
+  v2 plans), repacked with the V20 frontend data and one lexicon: V20's, plus all of
+  the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
+  business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
+  audit-only by its own policy and is left out.
+- **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
+  source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
+  computes them from the acoustic stage's F0. The runtime recognises the variant by
+  the plan's inputs; the JP6 plans have the source inside, like V20's.
 - **Frontend** (`plugins/kokoro_trt_frontend.py`): misaki phonemes for zh/en/ja,
   espeak rules for ru/de/fr/es, FastThaiG2P for th, VITS2's number rules shared. A
   model whose vocabulary is Kokoro's original 114 symbols gets the legacy

@@ -1123,11 +1123,12 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
 # The Kokoro TensorRT engines (plugins/kokoro_trt.py). One archive per engine and
 # JetPack line, because a plan only loads on the TensorRT it was built with; each
 # carries its plans, voicepacks and frontend data. Fine-tuned and exported by
-# lanxijiang: phanthyvoice-multi is the V20 G1 six-voice release, mirrored
-# unchanged from ModelScope lanxijiang/Kokoro-Multi-TRT-JP61; phanthyvoice-zh-en is the
-# exp8k v2 six-voice release from lanxijiang/xiaoyou01, repacked into the same
-# layout (root plans, vocab.json, voices/, manifest.json) with the V20 frontend
-# data beside it.
+# lanxijiang. phanthyvoice-multi is the V20 G1 six-voice release, mirrored
+# unchanged from ModelScope lanxijiang/Kokoro-Multi-TRT-JP61. phanthyvoice-zh-en
+# is exp8k (lanxijiang/xiaoyou01: the jp61 "unified" plans of 2026-12-08, the jp511
+# v2 plans of 2026-12-04) with the V20 frontend data, and the V20 lexicon merged
+# with the xiaoyou one: all 391 phrase readings, terms, case aliases, business
+# entries and its 13k reviewed English pronunciations (cmu_fallback is audit-only).
 KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
 KOKORO_TRT_ARCHIVES = {
     "phanthyvoice-multi": {
@@ -1142,15 +1143,16 @@ KOKORO_TRT_ARCHIVES = {
             "sha256": "5f912ae998fd74d086ad108e407fe8385b255bce68010331a1f61f503feceb47",
         },
     },
-    # No jp61 yet: the published JP6 encoder plan embeds a custom Python
-    # TensorRT plugin (XiaoyouBiLSTMFP32) that this runtime does not carry. The
-    # JP5 plans are plugin-free and run here, so the JP6 ones can be rebuilt the
-    # same way; until then the card says there is no jp61 bundle.
     "phanthyvoice-zh-en": {
+        "jp61": {
+            "archive": "phanthyvoice-zh-en-exp8k-jp61-fp32-20261208.tar.gz",
+            "size": 324636137,
+            "sha256": "450ec75d834c9ae82f98f3aa7c05631d397f30b61c73a8b76a9146574add1fad",
+        },
         "jp511": {
-            "archive": "xiaoyou-zh-en-exp8k-jp511-fp32.tar.gz",
-            "size": 328623150,
-            "sha256": "6170c4aa19d7367b1223e7f5d9d62896dbbf0a93b9cc451278eaaa680fd4eedb",
+            "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261208.tar.gz",
+            "size": 328747599,
+            "sha256": "20cc4afbfd9393962b53c582d3f224c5dc0739bc62580835bde12c04b5ffebd8",
         },
     },
 }
