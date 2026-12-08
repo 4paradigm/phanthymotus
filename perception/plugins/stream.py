@@ -23,7 +23,6 @@ stdin、音频走一个 `pass_fds` 传进去的 fd，并且必须 `-probesize 32
 
 from __future__ import annotations
 
-import logging
 import os
 import select
 import subprocess
@@ -31,8 +30,6 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
-
-log = logging.getLogger(__name__)
 
 PREFIX = 'stream'
 CARD = 'stream'
@@ -464,17 +461,11 @@ class StreamPlugin:
         self._finish_stream(stream)
         return {'state': 'idle'}
 
-    def start(self, args):
-        return self._start(args)
-
     def shutdown(self):
         with self._lock:
             stream = self._detach_stream_locked(user_stopped=True)
             self._destroy_inputs_locked()
         self._finish_stream(stream)
-
-    def stop(self):
-        self._stop()
 
     def _start(self, args):
         topics = self._topics_from(args or {})
@@ -710,7 +701,6 @@ class StreamPlugin:
         is_tcp = stream.get('target') == 'tcp'
         write_budget = TCP_WRITE_BUDGET_S if is_tcp else DEFAULT_WRITE_BUDGET_S
         failed = False
-        last_write_at = time.monotonic()
         try:
             while not cancel.is_set() and proc.poll() is None:
                 started = time.monotonic()
@@ -730,7 +720,6 @@ class StreamPlugin:
                     if not cancel.is_set():
                         failed, self._last_error = True, '写音频给编码器失败'
                     break
-                last_write_at = time.monotonic()
                 self._frames += 1
                 remaining = tick - (time.monotonic() - started)
                 if remaining > 0:
@@ -742,7 +731,6 @@ class StreamPlugin:
                     self._last_error = f'{self._last_error}：{detail}' if self._last_error else detail
                 elif not self._last_error:
                     self._last_error = '编码器已退出，推流结束'
-            stream['ended_at'] = last_write_at
             detached = None
             with self._lock:
                 if self._stream is stream:
