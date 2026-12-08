@@ -905,7 +905,7 @@ def test_stable_mapping_output_for_live_and_saved_views(card):
     expected = card.get_tools()[0]['topic_out']
     assert [(port['topic'], port['format']) for port in expected] == [
         (PREVIEW_TOPIC, 'sensor/mapping'), ('/pointcloud_slam/status', 'data/json'),
-        ('/pointcloud_slam/navigation_map', 'data/navigation-map'), ('/pointcloud_slam/map_pose', 'state/map-pose')]
+        ('/pointcloud_slam/map_pose', 'state/map-pose')]
     assert call(card, 'info')['topic_out'] == expected
     assert card.dispatch('pointcloud_slam', arguments())['topic_out'] == expected
     running = call(card, 'start_mapping', map_name='Hall')

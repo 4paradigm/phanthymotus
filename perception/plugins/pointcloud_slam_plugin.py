@@ -13,7 +13,7 @@ import uuid
 
 from .pointcloud_slam_config import discover_runtime_geometry, reconcile_explicit_extrinsic
 from .pointcloud_slam_contract import InputContractError, SpatialSlamError, resolve_inputs, validate_slam_capability
-from .pointcloud_slam_navigation_ros import MAP_TOPIC, POSE_TOPIC, SavedNavigationNode
+from .pointcloud_slam_navigation_ros import POSE_TOPIC, SavedNavigationNode
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS, PREVIEW_TOPIC
 from .pointcloud_slam_ros import RtabmapNode, discover_input_bindings
 from .pointcloud_slam_rtabmap import NativeWriterExited, require_runtime
@@ -273,10 +273,8 @@ class PointCloudSlamPlugin:
                  'desc': 'Live or saved RTAB-Map preview'},
                 {'topic': _STATUS_TOPIC, 'format': 'data/json',
                  'desc': 'SLAM input, mapping and relocalization status'},
-                {'topic': MAP_TOPIC, 'format': 'data/navigation-map',
-                 'desc': 'Selected occupancy grid and named places'},
                 {'topic': POSE_TOPIC, 'format': 'state/map-pose',
-                 'desc': 'Live base pose in the selected map'}]
+                 'desc': 'Live base pose in the selected map (paired with navigation_map)'}]
 
     def _dispose(self, node):
         if node is None:

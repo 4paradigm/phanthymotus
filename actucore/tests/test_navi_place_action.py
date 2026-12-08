@@ -1130,3 +1130,17 @@ def test_place_completes_when_blocked_right_next_to_goal(place_card):
         if s.card._last_decision.status == "arrived":
             break
     assert s.card._last_decision.status == "arrived"
+
+
+def test_place_derives_navigation_map_from_single_map_pose_wire(place_card):
+    s = place_card
+    node = s.card._node
+    bound, err = s.card._bind_inputs(
+        node,
+        ["/cam/depth", "/pointcloud_slam/map_pose"],
+        input_bindings={"/cam/depth": "image/depth-zlib",
+                        "/pointcloud_slam/map_pose": "state/map-pose"},
+    )
+    assert err == ""
+    assert bound["map_pose"] == "/pointcloud_slam/map_pose"
+    assert bound["navigation_map"] == "/pointcloud_slam/navigation_map"
