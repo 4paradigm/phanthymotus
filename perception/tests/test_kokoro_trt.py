@@ -94,7 +94,7 @@ def test_voicepack_and_language_apply_to_the_resident_model(_female):
     plugin, holder = _female
     result = plugin.dispatch("tts", {"action": "config", "phanthyvoice_voicepack": "明朗元气-女声",
                                      "trt_language": "zh", "tts_language": "en-us",
-                                     "phanthyvoice_multi_voicepack": "明亮亲和-男声"})
+                                     "phanthyvoice_multi_voicepack": "Bright & Friendly - Male"})
     assert result["rebuilt"] is False and _Recorder.builds == 1
     assert holder["adapter"].voicepacks == ["明朗元气-女声"], "another engine's field leaked in"
     assert holder["adapter"].languages == ["zh"], "kokoro-multi's tts_language leaked in"
@@ -181,7 +181,7 @@ def test_voicepack_by_label_or_slug_and_unknown_is_refused():
     adapter.set_voicepack("知性从容-女声")
     assert adapter._voicepack == "02zhushou"
     with pytest.raises(ValueError):
-        adapter.set_voicepack("明亮亲和-男声")      # phanthyvoice-multi's, not this model's
+        adapter.set_voicepack("Bright & Friendly - Male")      # phanthyvoice-multi's, not this model's
 
 
 def test_a_language_outside_the_model_is_refused_and_auto_falls_back():

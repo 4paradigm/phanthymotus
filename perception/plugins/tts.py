@@ -37,9 +37,10 @@ log = logging.getLogger(__name__)
 KOKORO_TRT_LANGUAGES = ("zh", "en", "ja", "ru", "de", "fr", "es", "th")
 KOKORO_TRT_VOICEPACKS = {
     "phanthyvoice-multi": ("phanthyvoice_multi_voicepack", {
-        "明亮亲和-男声": "01_mingliang", "温润舒缓-男声": "02_wenrun",
-        "阳光活力-男声": "03_yangguang", "温暖从容-男声": "04_wennuan",
-        "睿智轻熟-男声": "05_ruizhi", "沉稳青年-男声": "06_chenwen"}),
+        # English labels: this is the multilingual engine, used mostly in English.
+        "Bright & Friendly - Male": "01_mingliang", "Warm & Soothing - Male": "02_wenrun",
+        "Sunny & Energetic - Male": "03_yangguang", "Warm & Composed - Male": "04_wennuan",
+        "Wise & Mature - Male": "05_ruizhi", "Steady Young - Male": "06_chenwen"}),
     "phanthyvoice-zh-en": ("phanthyvoice_voicepack", {
         "台湾腔（悦文）-女声": "01yuewen", "知性从容-女声": "02zhushou",
         "明朗元气-女声": "03yuanqi", "温暖柔和-女声": "04nuantang",
