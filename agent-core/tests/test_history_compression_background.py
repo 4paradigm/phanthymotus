@@ -456,6 +456,45 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t[0]['content'] for t in resumed['turns']], ['较早', '最新'])
         self.assertEqual(resumed['next_index'], 3)
 
+    async def test_legacy_session_compressed_after_resume_loses_nothing_on_next_restart(self):
+        # 修复前的会话：序号和时间顺序对不上。续跑后先压掉一部分，再重启：摘要和每一轮
+        # 还没压缩的都要读回来。直接拿老序号算「摘要覆盖到第几号」的话，序号小、时间新
+        # 的那几轮会被当成已覆盖。
+        sid = chat_history.create_session()
+        with _get_conn() as conn:
+            conn.execute('UPDATE chat_sessions SET summary_through = NULL WHERE id = ?', (sid,))
+            conn.commit()
+        for idx, i in zip((8, 3, 9, 1, 5), range(5)):   # 按时间是第 0..4 句，序号是乱的
+            chat_history.save_turn(sid, idx, _turn(i))
+            time.sleep(0.01)
+
+        def resume():   # 同 Event.__aenter__ 里的续跑
+            ev = llm_mod.Event()
+            last = chat_history.get_last_session_turns(limit=10, max_uncovered=30)
+            ev._turns = last['turns']
+            ev._turn_index = {id(t): i for t, i in zip(ev._turns, last['indexes'])}
+            ev._summary = last['summary']
+            ev._next_index = last['next_index']
+            ev._session_id = last['session_id']
+            return ev
+
+        ev = resume()
+        self.assertEqual([t[0]['content'] for t in ev._turns],
+                         [f'访客第 {i} 句' for i in range(5)])
+
+        async def compress(turns):
+            return '[摘要] ' + '、'.join(t[0]['content'] for t in turns)
+
+        with _Patched(compress):
+            ok = await ev._compress_old_turns(ev._turns[:2], ev._history_gen, pressured=False)
+        self.assertTrue(ok)
+        _run_turn(ev, 5)
+
+        again = resume()
+        self.assertEqual(again._summary, '[摘要] 访客第 0 句、访客第 1 句')
+        self.assertEqual([t[0]['content'] for t in again._turns],
+                         [f'访客第 {i} 句' for i in range(2, 6)])
+
     async def test_overflow_compression_persists_through_the_same_path(self):
         ev = llm_mod.Event()
         for i in range(5):

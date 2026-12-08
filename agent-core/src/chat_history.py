@@ -295,10 +295,16 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
     历史。以前只读回最后 `limit` 轮，摘要不落盘，重启一次压缩过的记忆就全没了
     （U1 前台 2026-12-08：重启前摘要 1976 字，重启后从 552 字重新攒）。
 
-    没存过摘要的老会话还是取最后 `limit` 轮，但按**写入时间**而不是 turn_index 取：
-    修复之前 turn_index 取的是内存窗口长度，压缩、裁剪、重启后会回退并覆盖旧行，
-    老库里 turn_index 和时间顺序对不上（U1 上第 14 行是 15:28 的对话，15–17 行是
-    14:46 的）。
+    max_uncovered 是有意的上限，和内存里的硬上限 `history_turns` 同一个数：未压缩轮次
+    只有压缩一直失败时才会超过它，那时内存里也只留最近这么多轮；更早的仍在库里，
+    search_history 能搜到，只是不进 prompt。
+
+    修复前写的老会话（`summary_through` 为 NULL）：turn_index 取的是内存窗口长度，
+    压缩、裁剪、重启后会回退并覆盖旧行，序号和时间顺序对不上（U1 上第 14 行是
+    15:28 的对话，15–17 行是 14:46 的）。在它上面直接用「摘要覆盖到第几号」会把
+    序号小、时间新、还没压缩的轮次当成已覆盖，下次重启读不回来。所以第一次续跑时
+    就地按**写入时间**重新编号成 0..n-1，再把最后 `limit` 轮之前的标成不续跑（和
+    以前只读回最后 `limit` 轮一样）。之后它和新会话走同一套规则。
 
     返回 {'session_id', 'turns', 'indexes', 'summary', 'next_index'}。
     """
@@ -311,19 +317,14 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
         if not row:
             return None
         session_id, summary, through = row
-        if through is not None:
-            rows = conn.execute(
-                'SELECT turn_index, messages FROM chat_messages '
-                'WHERE session_id=? AND turn_index > ? ORDER BY turn_index DESC LIMIT ?',
-                (session_id, through, max_uncovered)
-            ).fetchall()
-        else:
+        if through is None:
+            through = _renumber_legacy_session(conn, session_id, limit)
             summary = None
-            rows = conn.execute(
-                'SELECT turn_index, messages FROM chat_messages WHERE session_id=? '
-                'ORDER BY COALESCE(updated_at, created_at) DESC LIMIT ?',
-                (session_id, limit)
-            ).fetchall()
+        rows = conn.execute(
+            'SELECT turn_index, messages FROM chat_messages '
+            'WHERE session_id=? AND turn_index > ? ORDER BY turn_index DESC LIMIT ?',
+            (session_id, through, max_uncovered)
+        ).fetchall()
         top = conn.execute(
             'SELECT MAX(turn_index) FROM chat_messages WHERE session_id=?', (session_id,)
         ).fetchone()[0]
@@ -337,6 +338,25 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
         'summary': summary or None,
         'next_index': (top + 1) if top is not None else 0,
     }
+
+
+def _renumber_legacy_session(conn, session_id: str, limit: int) -> int:
+    """把修复前的会话按写入时间重新编号为 0..n-1，返回续跑起点（只续最后 limit 轮）。
+
+    行的 id 不变，FTS 按 rowid 关联，不受影响。(session_id, turn_index) 上没有唯一
+    约束，逐行改写即可。
+    """
+    ids = [r[0] for r in conn.execute(
+        'SELECT id FROM chat_messages WHERE session_id=? '
+        'ORDER BY COALESCE(updated_at, created_at), id', (session_id,))]
+    for new_index, rowid in enumerate(ids):
+        conn.execute('UPDATE chat_messages SET turn_index = ? WHERE id = ?', (new_index, rowid))
+    through = max(-1, len(ids) - limit - 1)
+    conn.execute(
+        'UPDATE chat_sessions SET summary_through = ?, rolling_summary = NULL WHERE id = ?',
+        (through, session_id))
+    conn.commit()
+    return through
 
 
 def next_turn_index(session_id: str) -> int:
