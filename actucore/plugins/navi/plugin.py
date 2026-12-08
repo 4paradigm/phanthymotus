@@ -2286,7 +2286,7 @@ class NaviPlugin:
             if self._place_route:
                 match_ms = self._map_pose["last_match_stamp_ms"]
                 pose_ms = self._map_pose.get("stamp_ms") or match_ms
-                obs_ms = min(pose_ms, depth_ms)
+                obs_ms = min(self._map_pose_received_ms, depth_ms)
                 pose_max_age_ms = max(2500, int(self._config.max_obs_age_ms))
                 match_max_age_ms = max(5000, int(self._config.max_obs_age_ms))
                 match_deadline = min(match_ms + match_max_age_ms,

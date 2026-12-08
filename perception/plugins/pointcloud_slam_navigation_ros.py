@@ -42,6 +42,7 @@ class SavedNavigationNode(Node):
         self._closed = False
         self._thread = self._pending = self._grid = self._anchor = self._latest = None
         self._generation = 0
+        self._miss_streak = 0
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
         self._leases = []
@@ -115,12 +116,15 @@ class SavedNavigationNode(Node):
 
     def _expire_pose(self):
         with self._condition:
-            if (not self._inactive() and self._anchor is not None and self._latest is not None
-                    and time.monotonic() - min(self._latest[3], self._anchor[3]) > self._stream.max_age_s):
-                # Missing observations revoke driving permission. Keep the old
-                # geometric hypothesis as a guess for the next measured scan.
-                self._pose_status('lost', self._anchor[0])
-                self._anchor = None
+            if not self._inactive() and self._anchor is not None and self._latest is not None:
+                now = time.monotonic()
+                odom_stale = now - self._latest[3] > self._stream.max_age_s
+                scan_stale = now - self._anchor[3] > max(self._stream.max_age_s, 3.0)
+                if odom_stale or scan_stale:
+                    # Missing observations revoke driving permission. Keep the old
+                    # geometric hypothesis as a guess for the next measured scan.
+                    self._pose_status('lost', self._anchor[0])
+                    self._anchor = None
 
     def status(self):
         with self._condition:
@@ -152,6 +156,7 @@ class SavedNavigationNode(Node):
     def _reset(self):
         had_origin = self._origin is not None
         self._generation += 1
+        self._miss_streak = 0
         self._pending = self._anchor = self._latest = None
         self._origin = self._origin_stamp = None
         self._last_scan_stamp = self._stationary = self._odom_gap_stamp = None
@@ -294,8 +299,11 @@ class SavedNavigationNode(Node):
         matched, map_from_body, odom_at_match, scan_received = self._anchor
         delta = np.linalg.solve(odom_at_match, odom)
         # Bound dead reckoning between map corrections, including stalled scans.
-        if (stamp < matched or stamp - matched > self._stream.max_age_s * 1e9
-                or time.monotonic() - min(received, scan_received) > self._stream.max_age_s
+        scan_max_age_s = max(self._stream.max_age_s, 3.0)
+        now = time.monotonic()
+        if (stamp < matched or stamp - matched > scan_max_age_s * 1e9
+                or now - received > self._stream.max_age_s
+                or now - scan_received > scan_max_age_s
                 or np.linalg.norm(delta[:2, 3]) > .6 or abs(math.atan2(delta[1, 0], delta[0, 0])) > math.radians(35)):
             self._anchor = None
             self._pose_status('lost', matched)
@@ -342,11 +350,16 @@ class SavedNavigationNode(Node):
                     if self._inactive() or epoch != self._generation or gap != self._odom_gap_stamp:
                         continue
                     if result['status'] == 'localized' and self._latest is not None:
+                        self._miss_streak = 0
                         self._anchor = (stamp, result['pose'], odom, received)
                         self._publish_current()
                     elif self._status['state'] == 'localized':
-                        self._anchor = None
-                        self._pose_status('lost', stamp)
+                        self._miss_streak += 1
+                        if self._miss_streak < 3 and self._anchor is not None and self._latest is not None:
+                            self._publish_current()
+                        else:
+                            self._anchor = None
+                            self._pose_status('lost', stamp)
         except Exception as error:
             with self._condition:
                 if not self._inactive():
