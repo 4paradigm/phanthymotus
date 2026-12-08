@@ -25,7 +25,9 @@ CARD = "tray_check"
 DICTIONARY = "DICT_4X4_50"
 CELL_SIZE = 96
 CELL_MARGIN = 12
+MIN_CELL_PIXELS = 20
 MAX_FRAME_AGE_S = 2.0
+MAX_SOURCE_CLOCK_LEAD_S = .5
 _NODE_SEQUENCE = itertools.count()
 _CONFIG = {
     "rows": {"type": "integer", "default": 2, "minimum": 1, "maximum": 12, "title": "行数"},
@@ -111,8 +113,14 @@ def rectify(image, detect, layout: Layout):
     if any(len(points) != 1 for points in markers.values()):
         raise ValueError("需要同时看到四个不同的料盘标记。")
     source = np.asarray([markers[key][0] for key in layout.marker_ids], dtype=np.float32)
-    if not cv2.isContourConvex(source) or cv2.contourArea(source, oriented=True) < image.shape[0] * image.shape[1] * .04:
-        raise ValueError("料盘过小，或四角标记顺序不正确。")
+    area = cv2.contourArea(source, oriented=True)
+    if not cv2.isContourConvex(source) or area <= 0:
+        raise ValueError("四角标记顺序不正确。")
+    edges = np.linalg.norm(source - np.roll(source, -1, axis=0), axis=1)
+    if (min(edges[0::2]) < layout.columns * MIN_CELL_PIXELS
+            or min(edges[1::2]) < layout.rows * MIN_CELL_PIXELS
+            or area < layout.rows * layout.columns * MIN_CELL_PIXELS ** 2):
+        raise ValueError("相机画面里的格位太小，请拉近料盘或相机。")
     width, height = layout.size
     target = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
     transform = cv2.getPerspectiveTransform(source, target)
@@ -123,17 +131,29 @@ def assess(image, baseline, layout: Layout) -> list[dict]:
     border = np.ones(image.shape[:2], dtype=bool)
     for _, _, region in layout.cells():
         border[region] = False
-    delta = image.astype(np.int16) - baseline
-    shift = np.median(delta[border], axis=0)
-    changed = np.max(np.abs(delta - shift), axis=2) > 30
-    if np.max(np.abs(shift)) > 35 or float(changed[border].mean()) > .20:
+    delta = np.subtract(image, baseline, dtype=np.int16)
+    shift = np.rint(np.median(delta[border], axis=0)).astype(np.int16)
+    delta -= shift
+    np.abs(delta, out=delta)
+    changed = delta.max(axis=2) > 30
+    if np.max(np.abs(shift)) > 35 or changed[border].mean() > .20:
         raise ValueError("光照或料盘边界变化过大，请移开遮挡后重试。")
     slots = []
     for row, column, region in layout.cells():
-        fraction = float(changed[region].mean())
-        status = "empty" if fraction <= .03 else "occupied" if .12 <= fraction <= .75 else "unknown"
+        y, x = row * CELL_SIZE, column * CELL_SIZE
+        cell = changed[y:y + CELL_SIZE, x:x + CELL_SIZE]
+        fraction = changed[region].mean()
+        margin = CELL_MARGIN
+        edge_fraction = max(cell[:margin].mean(), cell[-margin:].mean(),
+                            cell[:, :margin].mean(), cell[:, -margin:].mean())
+        status = "unknown"
+        if edge_fraction <= .35:
+            if fraction <= .03:
+                status = "empty"
+            elif .12 <= fraction <= .75:
+                status = "occupied"
         slots.append({"slot": row * layout.columns + column + 1, "row": row + 1, "column": column + 1,
-                      "status": status, "changed_fraction": round(fraction, 3)})
+                      "status": status, "changed_fraction": round(float(fraction), 3)})
     return slots
 
 
@@ -156,6 +176,24 @@ def _ports(topic: str, instance: str) -> list[dict]:
         namespace += "/i_" + hashlib.sha256(instance.encode()).hexdigest()[:24]
     return [{**port, "topic": f"{namespace}/{name}"}
             for port, name in zip(TOOLS[0]["topic_out"], ("result", "overlay"))]
+
+
+@dataclass(frozen=True)
+class _CameraFrame:
+    message: CompressedImage
+    received_at: float
+    source_s: float
+
+    def age_ms(self) -> int:
+        age = time.monotonic() - self.received_at
+        if self.source_s:
+            source_age = time.time() - self.source_s
+            if source_age < -MAX_SOURCE_CLOCK_LEAD_S:
+                raise ValueError("相机画面的采集时间超前，请检查设备时钟。")
+            age = max(age, source_age)
+        if age > MAX_FRAME_AGE_S:
+            raise ValueError("相机画面已过期。")
+        return round(age * 1000)
 
 
 class _TrayNode(Node):
@@ -182,21 +220,29 @@ class _TrayNode(Node):
 
     def _receive(self, message):
         stamp = message.header.stamp
-        source_s = stamp.sec + stamp.nanosec / 1e9
+        frame = _CameraFrame(message, time.monotonic(), stamp.sec + stamp.nanosec / 1e9)
         with self._frames:
-            if self._frame and source_s > 0 and source_s == self._frame[2]:
-                return
-            self._frame = (message, time.monotonic(), source_s)
+            previous = self._frame
+            if previous and previous.source_s > 0:
+                if previous.source_s == frame.source_s:
+                    return
+                if frame.source_s < previous.source_s:
+                    try:
+                        previous.age_ms()
+                    except ValueError:
+                        # A new camera epoch or wall-clock correction may
+                        # legitimately start again with smaller timestamps.
+                        pass
+                    else:
+                        return
+            self._frame = frame
 
-    def _current(self):
+    def _current(self) -> _CameraFrame:
         with self._frames:
             frame = self._frame
         if frame is None:
             raise ValueError("等待相机画面。")
-        _, received, source_s = frame
-        if (time.monotonic() - received > MAX_FRAME_AGE_S
-                or (source_s and not -.5 <= time.time() - source_s <= MAX_FRAME_AGE_S)):
-            raise ValueError("相机画面已过期。")
+        frame.age_ms()
         return frame
 
     def _publish(self, payload: dict, image=None, header=None) -> dict:
@@ -236,7 +282,7 @@ class _TrayNode(Node):
         finally:
             self._operation.release()
 
-    def _write_reference(self, image):
+    def _write_reference(self, image, frame: _CameraFrame) -> int:
         ok, encoded = cv2.imencode(".png", image)
         if not ok:
             raise ValueError("无法编码空料盘参考图。")
@@ -246,7 +292,9 @@ class _TrayNode(Node):
             with tempfile.NamedTemporaryFile(dir=self.reference.parent, suffix=".part", delete=False) as out:
                 temporary = Path(out.name)
                 out.write(encoded.tobytes())
+            age_ms = frame.age_ms()
             temporary.replace(self.reference)
+            return age_ms
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -256,17 +304,21 @@ class _TrayNode(Node):
             if self._closed:
                 return self._unavailable("格位检查卡已停止。")
             try:
-                message, received, source_s = self._current()
+                frame = self._current()
+                message = frame.message
                 image = cv2.imdecode(np.frombuffer(bytes(message.data), dtype=np.uint8), cv2.IMREAD_COLOR)
                 if image is None:
                     raise ValueError("无法读取相机 JPEG 画面。")
                 tray = rectify(image, self.detect, self.layout)
                 if capture_empty:
-                    self._write_reference(tray)
+                    age_ms = self._write_reference(tray, frame)
                     details = {"status": "calibrated", "message": "已记录空料盘，可放入零件后检查。",
                                "slots": [], "empty_slots": [], "unknown_slots": []}
                 else:
-                    baseline = cv2.imread(str(self.reference)) if self.reference.is_file() else None
+                    baseline = None
+                    if self.reference.is_file():
+                        pixels = np.frombuffer(self.reference.read_bytes(), dtype=np.uint8)
+                        baseline = cv2.imdecode(pixels, cv2.IMREAD_COLOR) if pixels.size else None
                     if baseline is None or baseline.shape != tray.shape:
                         raise ValueError("请先在卡片上选择「记录空料盘」。")
                     slots = assess(tray, baseline, self.layout)
@@ -281,10 +333,11 @@ class _TrayNode(Node):
                                "message": "。".join(notes) if notes else "全部格位有料。",
                                "slots": slots, "empty_slots": empty, "unknown_slots": unknown}
                     tray = draw_slots(tray, slots)
+                    age_ms = frame.age_ms()
                 return self._publish(
                     {"state": "completed", "input_topic": self.topic,
-                     "source_stamp_ms": round(source_s * 1000) if source_s else None,
-                     "frame_age_ms": round((time.monotonic() - received) * 1000), **details},
+                     "source_stamp_ms": round(frame.source_s * 1000) if frame.source_s else None,
+                     "frame_age_ms": age_ms, **details},
                     tray, message.header)
             except (ValueError, cv2.error) as exc:
                 return self._publish(self._unavailable(str(exc)))
