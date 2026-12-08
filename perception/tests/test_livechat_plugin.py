@@ -347,6 +347,15 @@ def test_switching_from_error_state_stops_previous_worker():
     assert res["room_id"] == "222"
     plugin.dispatch(CARD, {"action": "stop"})
 
+    # Calling start() directly while in error state must also stop the previous worker
+    plugin.dispatch(CARD, {"action": "start", "room": "111"})
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "info"})["state"] == "error")
+    second_stop = plugin._stop_event
+    res2 = plugin.dispatch(CARD, {"action": "start", "room": "222"})
+    assert second_stop.is_set()
+    assert res2["room_id"] == "222"
+    plugin.dispatch(CARD, {"action": "stop"})
+
 
 def test_room_switch_clears_old_events_include_enter_updates_and_truncates():
     class RoomWS:

@@ -1061,8 +1061,13 @@ class LivechatPlugin:
             except Exception as exc:
                 return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
 
+            old_stop = self._stop_event
+            old_ws = self._ws
+            old_thread = self._thread
+
             stop_event = threading.Event()
             self._stop_event = stop_event
+            self._ws = None
             self._active_platform = platform
             self._active_room_id = room_id or "mock"
             self._active_include_enter = include_enter
@@ -1080,8 +1085,19 @@ class LivechatPlugin:
                 name=f"livechat-{platform}",
             )
             self._thread = thread
-            thread.start()
-            return {"state": "connecting", "platform": platform,
+
+        # Stop any lingering worker (e.g. retrying from error state) outside the lock
+        if old_stop is not None:
+            old_stop.set()
+        if old_ws is not None:
+            old_ws.close()
+        if old_thread is not None and old_thread is not threading.current_thread():
+            old_thread.join(timeout=2.0)
+
+        with self._lock:
+            if self._stop_event is stop_event and not stop_event.is_set():
+                thread.start()
+            return {"state": self._state, "platform": platform,
                     "room_id": self._active_room_id,
                     "include_enter": self._active_include_enter,
                     "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
@@ -1092,15 +1108,15 @@ class LivechatPlugin:
                 str(args.get("room") or "").strip()
                 or len(self._config["rooms"]) == 1
             )
-            if has_target:
-                return self._connect(args)
-            try:
-                self._ensure_publisher()
-            except Exception as exc:
-                return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
-            return {"state": self._state, "rooms": list(self._config["rooms"].keys()),
-                    "message": "已就绪，请调用 recent 或 start 并指定 room",
-                    "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
+            if not has_target:
+                try:
+                    self._ensure_publisher()
+                except Exception as exc:
+                    return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
+                return {"state": self._state, "rooms": list(self._config["rooms"].keys()),
+                        "message": "已就绪，请调用 recent 或 start 并指定 room",
+                        "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
+        return self._connect(args)
 
     def _disconnect(self) -> dict:
         with self._lock:
