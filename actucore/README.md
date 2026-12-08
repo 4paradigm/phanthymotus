@@ -117,7 +117,7 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 | 上游输出 | 下游输入（从 0 开始） |
 |---|---|
 | 底盘或融合里程计 `state/odom`、米制点云 `sensor/pointcloud2` | `pointcloud_slam` 的 0、1 |
-| `pointcloud_slam` 输出 2，`/pointcloud_slam/map_pose`（自动关联同前缀 `/pointcloud_slam/navigation_map`） | `navi` 输入 0，`data/json` / `state/map-pose`（可与 `vop` 共用或同时接入） |
+| `pointcloud_slam` 输出 2，`/pointcloud_slam/map_pose`（自动关联同前缀 `/pointcloud_slam/navigation_map`） | `navi` 输入 4，`state/map-pose` |
 | 实时相机深度 `image/depth-zlib` | `navi` 输入 2 |
 | 实测底盘里程计 `state/odom` | `navi` 输入 3，可选 |
 | `navi` 输出 0，`control/velocity` | 驱动的底盘命令卡片 |

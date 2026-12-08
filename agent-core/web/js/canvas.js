@@ -1177,10 +1177,8 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   // Build port HTML
   const inPortsHtml = topicIn.map((t, i) => {
     const fmt = t.format || '';
-    const fmts = Array.isArray(t.formats) && t.formats.length ? t.formats.join(',') : fmt;
     const colorCls = _fmtColorClass(fmt);
-    const fmtsAttr = fmts !== fmt ? ` data-formats="${_esc(fmts)}"` : '';
-    return `<div class="canvas-port in ${colorCls}" data-dir="in" data-format="${_esc(fmt)}"${fmtsAttr} data-topic="${_esc(t.topic || '')}" data-idx="${i}"></div>`;
+    return `<div class="canvas-port in ${colorCls}" data-dir="in" data-format="${_esc(fmt)}" data-topic="${_esc(t.topic || '')}" data-idx="${i}"></div>`;
   }).join('');
 
   const outPortsHtml = topicOut.map((t, i) => {
@@ -1732,7 +1730,7 @@ function _setupPortDrag() {
         hoverCard.classList.remove('conn-hover-mismatch');
         hoverCard.classList.add('conn-hover-match');
       } else {
-        const hasMatch = _findMatchingInPort(hoverCard, _draggingConn.format);
+        const hasMatch = hoverCard.querySelector(`.canvas-port.in[data-format="${_draggingConn.format}"]`);
         const isMatch = !!hasMatch;
         hoverCard.classList.remove('conn-hover-match', 'conn-hover-mismatch');
         hoverCard.classList.add(isMatch ? 'conn-hover-match' : 'conn-hover-mismatch');
@@ -1800,11 +1798,11 @@ function _setupPortDrag() {
       if (!inPort) {
         toCard = target?.closest('.canvas-card');
         if (toCard && toCard.dataset.cardId !== _draggingConn.fromCardId) {
-          inPort = _findMatchingInPort(toCard, _draggingConn.format);
+          inPort = toCard.querySelector(`.canvas-port.in[data-format="${_draggingConn.format}"]`);
         }
       }
 
-      if (inPort && _portAcceptsFormat(inPort, _draggingConn.format) && toCard && toCard.dataset.cardId !== _draggingConn.fromCardId) {
+      if (inPort && inPort.dataset.format === _draggingConn.format && toCard && toCard.dataset.cardId !== _draggingConn.fromCardId) {
         const connId = 'conn-' + Date.now().toString(36);
         _connections.push({
           id: connId,
@@ -1979,25 +1977,12 @@ function _syncGeometryObservers() {
  * silently skipped, because the connection stays in _connections and is still
  * persisted, so it can reappear later and looks like a flickering line.
  */
-function _portAcceptsFormat(portEl, format) {
-  if (!portEl || !format) return false;
-  const accepted = (portEl.dataset.formats || portEl.dataset.format || '')
-    .split(',').map(s => s.trim()).filter(Boolean);
-  return accepted.includes(format);
-}
-
-function _findMatchingInPort(cardEl, format) {
-  if (!cardEl || !format) return null;
-  return Array.from(cardEl.querySelectorAll('.canvas-port.in'))
-    .find(p => _portAcceptsFormat(p, format)) || null;
-}
-
 function _findPort(cardEl, dir, idx, format) {
   const ports = Array.from(cardEl.querySelectorAll(`.canvas-port.${dir}`));
   const byIdx = ports.find(p => p.dataset.idx === String(idx));
   if (byIdx) return byIdx;
   if (format) {
-    const byFmt = ports.filter(p => _portAcceptsFormat(p, format));
+    const byFmt = ports.filter(p => p.dataset.format === format);
     if (byFmt.length === 1) return byFmt[0];
   }
   return null;

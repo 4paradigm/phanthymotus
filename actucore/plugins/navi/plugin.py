@@ -391,8 +391,7 @@ class NaviPlugin:
                                    "距离、三个轴的指令。只给人看"}],
             "topic_in": [
                 {"format": "data/json",
-                 "formats": ["data/json", "state/map-pose"],
-                 "desc": "导航源（必需，可单接或双接）：VOP 检测结果（data/json，可同时接深度摘要），或 pointcloud_slam 定位输出（state/map-pose，自动关联同前缀 navigation_map）"},
+                 "desc": "VOP 检测结果（视觉目标导航必需），可同时接入 visual_depth 的深度摘要"},
                 {"format": "image/jpeg",
                  "desc": "原始相机画面（可选）—— 只用于 view 叠加图：深度按"
                          "「机器人是否在对这里做反应」做透明度，压在真实画面上，"
@@ -401,6 +400,8 @@ class NaviPlugin:
                  "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
+                {"format": "state/map-pose",
+                 "desc": "地点导航所用的当前地图定位（自动关联同前缀 navigation_map）"},
             ],
         }]
 

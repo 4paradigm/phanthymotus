@@ -147,9 +147,7 @@ def test_the_prefix_has_no_underscore():
 
 
 def test_it_declares_every_input_format_it_accepts():
-    formats = {fmt
-               for entry in _tool()["topic_in"]
-               for fmt in (entry.get("formats") or [entry["format"]])}
+    formats = {entry["format"] for entry in _tool()["topic_in"]}
     assert formats == {"data/json", "image/depth-zlib",
                        "state/odom", "state/map-pose",
                        # The raw camera, optional and only for the overlay.
