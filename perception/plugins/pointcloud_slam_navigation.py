@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -14,7 +15,10 @@ from .pointcloud_slam_snapshot import _matrix, _optimized_poses, _transform, _un
 
 # Fit in five height bands so a floor or a common wall alone cannot dominate XY correlation.
 _HEIGHTS = np.array([.18, .60, 1.15, 1.70, 2.25, 3.06])
-_RESOLUTION = .20  # Coarse search only. ICP and verification use the 3-D reference.
+_RESOLUTION = .20  # Fine planar search. ICP and verification use the 3-D reference.
+_COARSE_RESOLUTION = .40  # 2x pyramid level for fast 360-deg coarse search.
+_COARSE_ANGLE_STEP = 10
+_FINE_ANGLE_OFFSETS = (-5., -2.5, 0., 2.5, 5.)
 _SCAN_RANGE = 6.
 _WINDOW = 22
 _MIN_POINTS = 60
@@ -213,6 +217,26 @@ def _near(a, b):
             abs(math.remainder(_yaw(a) - _yaw(b), 2 * math.pi)) < math.radians(18))
 
 
+def _build_layers(reference, origin, resolution, sigma, cv2):
+    shape = np.ceil((reference[:, :2].max(axis=0) + 1 - origin) / resolution)
+    if shape.prod() > 2_000_000:
+        raise ValueError('saved map exceeds planar search capacity')
+    grid_shape = shape[::-1].astype(int)
+    layers = []
+    for lo, hi in zip(_HEIGHTS, _HEIGHTS[1:]):
+        band = reference[(reference[:, 2] >= lo) & (reference[:, 2] < hi), :2]
+        x, y = np.rint((band - origin) / resolution).astype(int).T
+        raster = np.ones(grid_shape, dtype=np.uint8)
+        raster[y, x] = 0
+        if len(band):
+            distance = cv2.distanceTransform(raster, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            raster = np.exp(-.5 * (distance * resolution / sigma) ** 2).astype(np.float32, copy=False)
+        else:
+            raster = np.zeros(grid_shape, dtype=np.float32)
+        layers.append(raster)
+    return layers
+
+
 class SavedMapNavigation:
     """Own one serial worker per selected segment. No methods perform ROS I/O."""
     _accepts_stop_event = True
@@ -221,31 +245,28 @@ class SavedMapNavigation:
         import cv2
 
         database = Path(database_path).resolve(strict=True)
-        self.grid = _grid(database, stop_event=stop_event) if stop_event is not None else _grid(database)
-        self._reference, self._height = _reference(database)
-        self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
-        self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1
-        shape = np.ceil((self._reference[:, :2].max(axis=0) + 1 - self._origin) / _RESOLUTION)
-        if shape.prod() > 2_000_000:
-            raise ValueError('saved map exceeds planar search capacity')
-        self._layers = []
-        for lo, hi in zip(_HEIGHTS, _HEIGHTS[1:]):
-            band = self._reference[(self._reference[:, 2] >= lo) & (self._reference[:, 2] < hi), :2]
-            x, y = np.rint((band - self._origin) / _RESOLUTION).astype(int).T
-            raster = np.ones(shape[::-1].astype(int), dtype=np.uint8)
-            raster[y, x] = 0
-            if len(band):
-                distance = cv2.distanceTransform(raster, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-                raster = np.exp(-.5 * (distance * _RESOLUTION / .14) ** 2)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if stop_event is not None:
+                grid_future = pool.submit(_grid, database, stop_event=stop_event)
             else:
-                raster = np.zeros_like(raster, dtype=np.float32)
-            self._layers.append(raster)
+                grid_future = pool.submit(_grid, database)
+            self._reference, self._height = _reference(database)
+            if stop_event is not None and stop_event.is_set():
+                grid_future.result()
+                raise ValueError('saved occupancy grid export cancelled')
+            self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
+            self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1
+            self._layers = _build_layers(self._reference, self._origin, _RESOLUTION, .14, cv2)
+            self._coarse_layers = _build_layers(self._reference, self._origin, _COARSE_RESOLUTION, .32, cv2)
+            self.grid = grid_future.result()
         self.reset()
 
     def reset(self):
         self._window = deque(maxlen=_WINDOW)
         self._regular_search_stamp = 0
         self._last_search = None
+        self._last_search_frames = 0
+        self._frames_seen = 0
         self._correction = None
         self._stamp = 0
         self._match_stamp = 0
@@ -253,7 +274,7 @@ class SavedMapNavigation:
 
     def _nearest(self, points):
         indices, squared = self._tree.knnSearch(np.ascontiguousarray(points, dtype=np.float32),
-                                                1, params=dict(checks=32))
+                                                1, params=dict(checks=16))
         return indices.ravel(), np.sqrt(squared.ravel())
 
     def _refine(self, fit, pose, steps=16):
@@ -267,12 +288,22 @@ class SavedMapNavigation:
                 break
             arm = moved[take, :2] - pose[:2, 3]
             diff = self._reference[ids[take], :2] - moved[take, :2]
-            weight = np.sqrt(np.minimum(1., .12 / np.maximum(distances[take], 1e-7)))
-            A = np.zeros((len(arm), 2, 3))
-            A[:, 0, 0] = A[:, 1, 1] = 1.
-            A[:, 0, 2], A[:, 1, 2] = -arm[:, 1], arm[:, 0]
-            delta = np.linalg.lstsq((A * weight[:, None, None]).reshape(-1, 3),
-                                    (diff * weight[:, None]).ravel(), rcond=None)[0]
+            w = np.minimum(1., .12 / np.maximum(distances[take], 1e-7))
+            ax, ay = arm[:, 0], arm[:, 1]
+            dx, dy = diff[:, 0], diff[:, 1]
+            sw = float(np.sum(w))
+            wax = float(np.dot(w, ax))
+            way = float(np.dot(w, ay))
+            H = np.array([[sw, 0., -way],
+                          [0., sw, wax],
+                          [-way, wax, float(np.dot(w, ax * ax + ay * ay)) + 1e-9]])
+            b = np.array([float(np.dot(w, dx)),
+                          float(np.dot(w, dy)),
+                          float(np.dot(w, ax * dy - ay * dx))])
+            try:
+                delta = np.linalg.solve(H, b)
+            except np.linalg.LinAlgError:
+                break
             pose[:2, 3] += delta[:2]
             pose[:2, :3] = _rotation(delta[2]) @ pose[:2, :3]
             if np.linalg.norm(delta) < .0004:
@@ -283,29 +314,73 @@ class SavedMapNavigation:
         distances = self._nearest(_transform(points, pose))[1]
         return float(np.mean(distances < .15)), float(np.median(distances))
 
+    def _sparse_score_patch(self, band_points, yaw, cx, cy, half=2):
+        rot_t = _rotation(yaw).T
+        offsets_1d = np.arange(-half, half + 1, dtype=int)
+        gy, gx = np.meshgrid(cy + offsets_1d, cx + offsets_1d, indexing='ij')
+        gx_flat = gx.ravel()[:, None]
+        gy_flat = gy.ravel()[:, None]
+        scores = np.zeros(gx_flat.shape[0], dtype=np.float32)
+        for layer, pts in zip(self._layers, band_points):
+            if not len(pts):
+                continue
+            h, w = layer.shape
+            oxy = np.rint((pts @ rot_t) / _RESOLUTION).astype(int)
+            xs = gx_flat + oxy[:, 0][None, :]
+            ys = gy_flat + oxy[:, 1][None, :]
+            valid = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            scores += np.where(valid, layer[np.clip(ys, 0, h - 1), np.clip(xs, 0, w - 1)], 0.).sum(axis=1)
+        best_idx = int(np.argmax(scores))
+        return float(scores[best_idx]), int(gx_flat[best_idx, 0]), int(gy_flat[best_idx, 0])
+
     def _candidates(self, fit):
         import cv2
 
+        if not len(fit):
+            return []
         bands = np.searchsorted(_HEIGHTS, fit[:, 2], side='right') - 1
-        radius = int(np.ceil(np.max(np.linalg.norm(fit[:, :2], axis=1)) / _RESOLUTION)) + 1
-        candidates = []
-        for angle in range(-180, 180, 5):
+        band_points = [fit[bands == i, :2] for i in range(len(self._layers))]
+        max_r = float(np.max(np.linalg.norm(fit[:, :2], axis=1)))
+        coarse_radius = int(np.ceil(max_r / _COARSE_RESOLUTION)) + 1
+        coarse_shape = self._coarse_layers[0].shape
+        coarse_candidates = []
+        for angle in range(-180, 180, _COARSE_ANGLE_STEP):
             yaw = math.radians(angle)
-            offsets = np.rint(fit[:, :2] @ _rotation(yaw).T / _RESOLUTION).astype(int)
-            score = np.zeros_like(self._layers[0])
-            for i, layer in enumerate(self._layers):
-                xy = offsets[bands == i] + radius
-                if len(xy):
-                    kernel = np.zeros((radius * 2 + 1, radius * 2 + 1), np.float32)
-                    np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1)
+            rot_t = _rotation(yaw).T
+            score = np.zeros(coarse_shape, dtype=np.float32)
+            for layer, pts in zip(self._coarse_layers, band_points):
+                if len(pts):
+                    xy = np.rint((pts @ rot_t) / _COARSE_RESOLUTION).astype(int) + coarse_radius
+                    kernel = np.zeros((coarse_radius * 2 + 1, coarse_radius * 2 + 1), np.float32)
+                    np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1.)
                     score += cv2.filter2D(layer, -1, kernel, borderType=cv2.BORDER_CONSTANT)
             for _ in range(4):
                 y, x = np.unravel_index(np.argmax(score), score.shape)
-                tx, ty = self._origin + np.array([x, y]) * _RESOLUTION
-                candidates.append((score[y, x], _planar(tx, ty, yaw)))
-                score[max(0, y-5):y+6, max(0, x-5):x+6] = -np.inf
+                val = float(score[y, x])
+                if not np.isfinite(val):
+                    break
+                tx, ty = self._origin + np.array([x, y]) * _COARSE_RESOLUTION
+                coarse_candidates.append((val, tx, ty, yaw))
+                score[max(0, y - 3):y + 4, max(0, x - 3):x + 4] = -np.inf
+        seeds = []
+        for val, tx, ty, yaw in sorted(coarse_candidates, reverse=True, key=lambda c: c[0]):
+            if not any(math.hypot(tx - sx, ty - sy) < .6
+                       and abs(math.remainder(yaw - syaw, 2 * math.pi)) < math.radians(15)
+                       for sx, sy, syaw in seeds):
+                seeds.append((tx, ty, yaw))
+                if len(seeds) == 24:
+                    break
+        fine_candidates = []
+        for tx, ty, base_yaw in seeds:
+            cx = int(round((tx - self._origin[0]) / _RESOLUTION))
+            cy = int(round((ty - self._origin[1]) / _RESOLUTION))
+            for d_deg in _FINE_ANGLE_OFFSETS:
+                yaw = math.remainder(base_yaw + math.radians(d_deg), 2 * math.pi)
+                fscore, fx_i, fy_i = self._sparse_score_patch(band_points, yaw, cx, cy, half=2)
+                fx, fy = self._origin + np.array([fx_i, fy_i]) * _RESOLUTION
+                fine_candidates.append((fscore, _planar(fx, fy, yaw)))
         distinct = []
-        for _, candidate in sorted(candidates, reverse=True, key=lambda c: c[0]):
+        for _, candidate in sorted(fine_candidates, reverse=True, key=lambda c: c[0]):
             if not any(_near(candidate, other) for other in distinct):
                 distinct.append(candidate)
                 if len(distinct) == 8:
@@ -323,12 +398,30 @@ class SavedMapNavigation:
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0.
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
-        fit = _voxel(np.concatenate(scans[::3]), .19)
-        hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
+        if len(scans) == 1:
+            sampled = _voxel(scans[0], .17)
+            fit, hold = sampled[::2], sampled[1::2]
+            if len(fit) < 15 or len(hold) < 15:
+                return None, 0., 0.
+        else:
+            fit = _voxel(np.concatenate(scans[::3]), .19)
+            hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
+        candidates = self._candidates(fit)
+        if not candidates:
+            return None, 0., 0.
+        stage1 = []
+        for candidate in candidates:
+            pose = self._refine(fit, candidate, steps=6)
+            stage1.append((self._validation(hold, pose)[0], pose))
+        stage1.sort(key=lambda c: c[0], reverse=True)
+        top_stage1 = stage1[0][0]
         checks = []
-        for candidate in self._candidates(fit):
-            pose = self._refine(fit, candidate)
-            checks.append((self._validation(hold, pose)[0], pose))
+        for idx, (s1, pose) in enumerate(stage1):
+            if idx < 3 or top_stage1 - s1 <= .15:
+                pose = self._refine(fit, pose, steps=10)
+                checks.append((self._validation(hold, pose)[0], pose))
+            else:
+                checks.append((s1, pose))
         checks.sort(key=lambda c: c[0], reverse=True)
         score, best = checks[0]
         rival = max((s for s, p in checks[1:] if not _near(best, p)), default=0.)
@@ -374,6 +467,7 @@ class SavedMapNavigation:
         while self._window and np.linalg.norm(self._window[0][2][:3, 3] - pose[:3, 3]) > 2 * _SCAN_RANGE:
             self._window.popleft()
         self._window.append((stamp_ns, scan, pose.copy()))
+        self._frames_seen += 1
         correction = self._correction
         odom_gap = (correction is not None and odom_gap_stamp_ns is not None
                     and self._match_stamp < odom_gap_stamp_ns)
@@ -393,12 +487,13 @@ class SavedMapNavigation:
             while self._window and self._window[0][0] <= self._match_stamp:
                 self._window.popleft()
         if correction is None:
-            if len(self._window) < 3:
-                return result
             if len(self._window) < _WINDOW:
                 if self._last_search is not None:
                     last_stamp, last_pose = self._last_search
-                    if stamp_ns - last_stamp < 3_000_000_000 or _near(pose, last_pose):
+                    dt = stamp_ns - last_stamp
+                    moved_far = not _near(pose, last_pose)
+                    if not ((moved_far and dt >= 1_000_000_000)
+                            or (dt >= 2_000_000_000 and self._frames_seen - self._last_search_frames >= 3)):
                         return result
             # The middle timestamp advances past the regular search after
             # half a window of new scans. Extra attempts must not postpone it.
@@ -406,9 +501,13 @@ class SavedMapNavigation:
                 self._regular_search_stamp = stamp_ns
             else:
                 last_stamp, last_pose = self._last_search
-                if stamp_ns - last_stamp < 2_000_000_000 or _near(pose, last_pose):
+                dt = stamp_ns - last_stamp
+                moved_far = not _near(pose, last_pose)
+                if not ((moved_far and dt >= 1_000_000_000)
+                        or (dt >= 2_000_000_000 and self._frames_seen - self._last_search_frames >= 3)):
                     return result
             self._last_search = stamp_ns, pose.copy()
+            self._last_search_frames = self._frames_seen
             correction, score, rival = self._global()
             result.update(global_inlier_fraction=score, alternative_fraction=rival)
             if correction is None:

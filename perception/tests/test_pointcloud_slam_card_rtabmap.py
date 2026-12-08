@@ -1778,3 +1778,156 @@ def test_saved_navigation_dead_reckoning_allows_30_deg_and_half_meter_but_bounds
         assert node.status()['state'] == 'lost'
     finally:
         node.close()
+
+
+def _fake_cv2_module():
+    import numpy as np
+    from types import SimpleNamespace
+
+    class _FlannIndex:
+        def __init__(self, ref, _params):
+            self._ref = np.asarray(ref, dtype=np.float32)
+
+        def knnSearch(self, query, _k, params=None):
+            q = np.asarray(query, dtype=np.float32)
+            diff = q[:, None, :] - self._ref[None, :, :]
+            sq = np.sum(diff * diff, axis=2)
+            idx = np.argmin(sq, axis=1).astype(np.int32)
+            best = sq[np.arange(len(q)), idx].astype(np.float32)
+            return idx[:, None], best[:, None]
+
+    def _distance_transform(raster, *_args):
+        zeros = np.argwhere(raster == 0)
+        h, w = raster.shape
+        yy, xx = np.mgrid[0:h, 0:w]
+        grid = np.stack((yy, xx), axis=-1).reshape(-1, 2).astype(np.float32)
+        d2 = np.min(np.sum((grid[:, None, :] - zeros[None, :, :].astype(np.float32)) ** 2, axis=2), axis=1)
+        return np.sqrt(d2).reshape(h, w).astype(np.float32)
+
+    def _filter2d(layer, _ddepth, kernel, borderType=None):
+        h, w = layer.shape
+        kh, kw = kernel.shape
+        ry, rx = kh // 2, kw // 2
+        nz = np.argwhere(kernel != 0)
+        out = np.zeros((h, w), dtype=np.float32)
+        for ky, kx in nz:
+            dy, dx = int(ky) - ry, int(kx) - rx
+            y0, y1 = max(0, -dy), min(h, h - dy)
+            x0, x1 = max(0, -dx), min(w, w - dx)
+            if y0 < y1 and x0 < x1:
+                out[y0:y1, x0:x1] += kernel[ky, kx] * layer[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+        return out
+
+    return SimpleNamespace(
+        DIST_L2=2,
+        DIST_MASK_PRECISE=0,
+        BORDER_CONSTANT=0,
+        flann_Index=_FlannIndex,
+        distanceTransform=_distance_transform,
+        filter2D=_filter2d,
+    )
+
+
+def _make_nav_db(tmp_path, *, repeated=False):
+    import math
+    import sqlite3
+    import struct
+    import zlib
+    import numpy as np
+    from plugins import pointcloud_slam_navigation as navigation
+
+    def _blob(data, cols, kind):
+        return zlib.compress(data.tobytes()) + struct.pack('<iii', 1, cols, kind)
+
+    rng = np.random.RandomState(741)
+    points = []
+    for x, y, height in [(-2.1, -1.3, .8), (.2, -2.2, 1.7), (2.7, 1.4, 2.5),
+                         (-.9, 2.8, 1.3), (1.1, -.3, 2.8), (-2.8, .3, 2.1)]:
+        width, z = rng.uniform(-.5, .5, 90), rng.uniform(.25, height, 90)
+        points.append(np.column_stack((x + width, y + .15 * width, z)))
+    body = np.vstack(points)
+    saved = navigation._planar(2.4, -3.7, math.radians(40))
+    saved[2, 3] = .35
+    poses = [saved]
+    if repeated:
+        other = saved.copy()
+        other[0, 3] += 12.
+        poses.append(other)
+    database = tmp_path / 'nav.db'
+    with sqlite3.connect(database) as db:
+        db.executescript('CREATE TABLE Admin(opt_ids BLOB, opt_poses BLOB);'
+                         'CREATE TABLE Data(id INTEGER, scan BLOB, scan_info BLOB);')
+        ids = np.arange(1, len(poses) + 1, dtype='<i4')
+        matrices = np.asarray([p[:3] for p in poses], dtype='<f4')
+        db.execute('INSERT INTO Admin VALUES(?,?)', (_blob(ids, len(ids), 4),
+                                                      _blob(matrices, matrices.size, 5)))
+        mount = np.eye(4)
+        mount[:3, 3] = [.25, -.10, .30]
+        raw = (body - mount[:3, 3]).astype('<f4')
+        for node in ids.tolist():
+            db.execute('INSERT INTO Data VALUES(?,?,?)',
+                       (node, _blob(raw, len(raw), 21), bytes(28) + mount[:3].astype('<f4').tobytes()))
+    return database, body, saved
+
+
+def test_saved_navigation_coarse_to_fine_localizes_on_first_frame_and_rejects_alias(tmp_path, monkeypatch):
+    import sys
+    import numpy as np
+    from plugins import pointcloud_slam_navigation as navigation
+
+    monkeypatch.setitem(sys.modules, 'cv2', _fake_cv2_module())
+    monkeypatch.setattr(navigation, '_grid', lambda path, **kw: {})
+
+    db, body, saved = _make_nav_db(tmp_path, repeated=False)
+    engine = navigation.SavedMapNavigation(db)
+    odom = navigation._planar(10., -5., .7)
+    res = engine.observe(1_000_000_000, body, odom)
+    assert res['status'] == 'localized'
+    np.testing.assert_allclose(res['pose'][:2, 3], saved[:2, 3], atol=.05)
+    assert abs(navigation._yaw(res['pose']) - navigation._yaw(saved)) < .04
+
+    # Repeated identical room must still be rejected on frame 1 (alias safety preserved).
+    rep_dir = tmp_path / 'rep'
+    rep_dir.mkdir()
+    db_rep, body_rep, _ = _make_nav_db(rep_dir, repeated=True)
+    engine_rep = navigation.SavedMapNavigation(db_rep)
+    res_rep = engine_rep.observe(1_000_000_000, body_rep, odom)
+    assert res_rep['status'] == 'searching' and res_rep['pose'] is None
+
+
+def test_saved_navigation_stationary_retry_and_parallel_init(tmp_path, monkeypatch):
+    import sys
+    import numpy as np
+    from plugins import pointcloud_slam_navigation as navigation
+
+    monkeypatch.setitem(sys.modules, 'cv2', _fake_cv2_module())
+    db, body, saved = _make_nav_db(tmp_path, repeated=False)
+
+    # Verify _grid and _reference overlap concurrently during __init__.
+    barrier = threading.Barrier(2, timeout=3.)
+    orig_ref = navigation._reference
+
+    def _parallel_grid(path, **kw):
+        barrier.wait()
+        return {}
+
+    def _parallel_ref(path):
+        barrier.wait()
+        return orig_ref(path)
+
+    monkeypatch.setattr(navigation, '_grid', _parallel_grid)
+    monkeypatch.setattr(navigation, '_reference', _parallel_ref)
+    engine = navigation.SavedMapNavigation(db)
+
+    # Frame 1 fails due to severe clutter/corruption; stationary retry succeeds after 2s + 3 new frames
+    # without waiting for 22 frames.
+    odom = np.eye(4)
+    occluded = body.copy()
+    occluded[::2, 0] += 2.5
+    occluded[1::2, 1] -= 2.5
+    assert engine.observe(1_000_000_000, occluded, odom)['status'] == 'searching'
+    assert engine.observe(1_700_000_000, body, odom)['status'] == 'searching'
+    assert engine.observe(2_400_000_000, body, odom)['status'] == 'searching'
+    res = engine.observe(3_100_000_000, body, odom)
+    assert res['status'] == 'localized'
+    np.testing.assert_allclose(res['pose'][:2, 3], saved[:2, 3], atol=.05)
