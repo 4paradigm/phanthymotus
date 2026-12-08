@@ -1418,6 +1418,18 @@ async def _rewrite_summary(old: str, new: str, budget: int = 5000) -> str:
         return new  # 失败时只保留新摘要
 
 
+async def _merge_summary(old: str, new: str, budget: int = 5000) -> str:
+    """把新摘要并进旧摘要。两段拼起来还在预算内就直接拼，超了才调 LLM 重写。
+
+    单次压缩的摘要要求 500 字以内，预算 5000 字，所以多数压缩只需一次 LLM 调用。
+    之前每次都重写：U1 前台实测重写一次输出 5k–8k tokens、占压缩耗时的大头。
+    """
+    merged = f'{old}\n{new}'
+    if len(merged) <= budget:
+        return merged
+    return await _rewrite_summary(old, new, budget)
+
+
 # ── detailed_info 系统工具实现 ────────────────────────────────────────────────────
 
 import datetime as _dt
@@ -1623,6 +1635,8 @@ class Event:
         # （压缩、溢出重试）和 turn 结束时的保存，都拿它判断中途有没有被清过 ——
         # 被清过就不写回，否则旧对话会和它的摘要一起回到内存里。
         self._history_gen = 0
+        # 后台跑的历史压缩（turn 结束时发起，不挡下一个事件）。同一时间只跑一个。
+        self._compress_task: asyncio.Task | None = None
         self._turn_cancel: asyncio.Event | None = None   # 正在跑的 turn 的取消信号
         self._subagent_mgr = None             # SubagentManager instance
         self._bound_instance_ids: dict = {}   # full_name → card_id (canvas binding)
@@ -1997,6 +2011,7 @@ class Event:
         不停下就会带着旧上下文把剩下的 LLM 调用和工具调用跑完。
         """
         self._history_gen += 1
+        self._cancel_compression()
         self._turns = []
         self._summary = None
         self._session_id = None
@@ -2091,57 +2106,107 @@ class Event:
             history.extend(turn)
         return _sanitize(_scrub(history))
 
-    async def _maybe_compress(self):
-        """检查历史是否需要压缩（基于轮数或字符数），压缩旧轮次为 rolling summary。"""
+    async def _maybe_compress(self, *, background: bool = False):
+        """检查历史是否需要压缩（基于轮数或字符数），压缩旧轮次为 rolling summary。
+
+        background=True 时（turn 结束时的调用）压缩放进后台任务，本轮立刻结束。
+        压缩是两次串行 LLM 调用，真机上 20–46 s；同步做的时候这段时间主循环停着，
+        现场语音只能排队 —— U1 前台实测访客一句话排了 8–17 s，最长 57 s。
+        本机模型的上下文快满（pressured）时仍同步压：下一轮请求等不起。
+        """
         llm_cfg = config.main.get('event', {}).get('llm', {})
         tier1 = llm_cfg.get('tier1_turns', 6)
         tier2 = llm_cfg.get('tier2_turns', 8)
         max_kept = tier1 + tier2
         threshold = llm_cfg.get('compress_threshold_chars', 80000)
-        summary_budget = llm_cfg.get('summary_max_chars', 5000)
+        pressured = _context_pressured(getattr(self, '_context_pressure', None),
+                                       llm_cfg.get('context_compress_ratio', 0.75))
+
+        # 上一次后台压缩还没回来：一般就不再发起，下一轮结束时再看。本机上下文已经
+        # 快满时等它做完再接着判断 —— 下一轮请求等不起，也不能两段同时压。
+        inflight = getattr(self, '_compress_task', None)
+        if inflight is not None and not inflight.done():
+            if not pressured:
+                return
+            try:
+                await inflight
+            except (asyncio.CancelledError, Exception):
+                pass
 
         # 触发条件1: 轮数超限
         need_compress = len(self._turns) > max_kept + 2
         # 触发条件2: 字符超限（兜底）
         if not need_compress:
             need_compress = _estimate_chars(self._turns) > threshold
+        # 压到多少轮。原来压回 max_kept，于是再来 3 轮就又超过 max_kept + 2，
+        # 每 3 个事件压一次（U1 前台 3 分钟压了 3 次）。压得更狠一点留出间隔；
+        # _build_history 本来只取最近 max_kept 轮，少留几轮中间层不丢可见内容。
+        keep = llm_cfg.get('compress_keep_turns', tier1 + tier2 // 2)
+        keep = max(1, min(int(keep), max_kept))
         # 触发条件3: 本机模型的上下文快满了。云端模型上下文大、溢出了再压缩（见
         # CONTEXT_OVERFLOW 分支）也来得及；本机的上下文受 KV cache 容量限制，可能只有
         # 几万 token，而且溢出那一下是一次白跑的长 prefill。所以按上一轮实际的
-        # prompt_tokens 提前压，不等撞墙。
-        pressured = _context_pressured(getattr(self, '_context_pressure', None),
-                                       llm_cfg.get('context_compress_ratio', 0.75))
+        # prompt_tokens 提前压，不等撞墙。（pressured 在上面算好）
         if pressured:
             need_compress = True
             # 轮数可能不多、但每轮都很长：这时最近 max_kept 轮就已经塞满了，得多压一些
-            max_kept = min(max_kept, max(2, len(self._turns) // 2))
+            keep = min(keep, max(2, len(self._turns) // 2))
             prompt_tokens, context_tokens = self._context_pressure
             print(f'[decision] local context {prompt_tokens}/{context_tokens} tokens — '
                   f'compressing ahead of overflow')
         if not need_compress:
             return
-        if len(self._turns) <= max_kept:
+        if len(self._turns) <= keep:
             return  # 不够分割，跳过
 
         # 分割：压缩旧的，保留最近的
-        old_turns = self._turns[:-max_kept]
-        recent_turns = self._turns[-max_kept:]
-
-        print(f'[decision] compressing history: {len(old_turns)} old turns, keeping {max_kept} recent')
+        old_turns = self._turns[:-keep]
         gen = self._history_gen
-        summary = await _compress_turns(old_turns)
-        # Rolling summary: 合并旧摘要（固定预算重写，而非无限拼接）
-        if self._summary and gen == self._history_gen:
-            summary = await _rewrite_summary(self._summary, summary, summary_budget)
-        if gen != self._history_gen:
-            print('[decision] history cleared during compression — discarding summary')
+        print(f'[decision] compressing history: {len(old_turns)} old turns, keeping {keep} recent'
+              f'{" (background)" if background and not pressured else ""}')
+        if background and not pressured:
+            self._compress_task = asyncio.create_task(
+                self._compress_old_turns(old_turns, gen, pressured=False))
             return
+        await self._compress_old_turns(old_turns, gen, pressured=pressured)
 
-        self._summary = summary
-        self._turns = recent_turns
-        if pressured:
-            self._context_pressure = None   # 下一轮的 usage 会重新报，别拿旧数再压一次
-        print(f'[decision] compressed: kept {len(recent_turns)} recent turns, summary={len(summary)} chars')
+    async def _compress_old_turns(self, old_turns: list[list[dict]], gen: int,
+                                  *, pressured: bool) -> None:
+        """把 old_turns 压进 rolling summary，再把它们从 _turns 里拿掉。
+
+        后台跑的时候 _turns 在这期间还会追加新轮次（也可能被 _save_current_turn
+        从头裁掉几轮），所以写回时按对象身份删掉 old_turns，而不是整体换成压缩前
+        切好的「最近几轮」—— 那样会把压缩期间新增的轮次一起丢掉。
+        """
+        llm_cfg = config.main.get('event', {}).get('llm', {})
+        summary_budget = llm_cfg.get('summary_max_chars', 5000)
+        try:
+            summary = await _compress_turns(old_turns)
+            # Rolling summary: 合并旧摘要（放得下就直接拼接，超预算才整段重写）
+            if self._summary and gen == self._history_gen:
+                summary = await _merge_summary(self._summary, summary, summary_budget)
+            if gen != self._history_gen:
+                print('[decision] history cleared during compression — discarding summary')
+                return
+
+            self._summary = summary
+            compressed = {id(t) for t in old_turns}
+            self._turns = [t for t in self._turns if id(t) not in compressed]
+            if pressured:
+                self._context_pressure = None   # 下一轮的 usage 会重新报，别拿旧数再压一次
+            print(f'[decision] compressed: kept {len(self._turns)} recent turns, summary={len(summary)} chars')
+        except asyncio.CancelledError:
+            print('[decision] history compression cancelled')
+            raise
+        except Exception as e:
+            # 后台任务的异常没人 await，不在这里打出来就无声无息地丢了
+            print(f'[decision] history compression failed: {type(e).__name__}: {e}')
+
+    def _cancel_compression(self) -> None:
+        """停掉在跑的后台压缩（清空历史、溢出强制压缩时用）。"""
+        task, self._compress_task = getattr(self, '_compress_task', None), None
+        if task is not None and not task.done():
+            task.cancel()
 
     async def _report_progress(self) -> None:
         """生成一句进度汇报并播出去。**唯一的触发点是沉默计时到点。**
@@ -2615,6 +2680,9 @@ class Event:
                     # 上下文溢出：强制压缩后重试一次
                     print(f'[decision] context overflow — force compressing history')
                     if len(self._turns) > 2 and not bot_restricted:
+                        # 这里要把除最近两轮外的全部压掉，在跑的后台压缩覆盖的是其中一段，
+                        # 让它停下，免得它晚些回来把同一段再并进摘要一次
+                        self._cancel_compression()
                         gen = self._history_gen
                         old = self._turns[:-2]
                         summary = await _compress_turns(old)
@@ -3084,8 +3152,9 @@ class Event:
             print(f'[decision] WARNING: {_missed_warn}')
             await push_event({'type': 'error', 'payload': {'message': f'[decision] {_missed_warn}'}})
 
-        # 检查是否需要压缩（保存由 run_forever 的 finally 统一处理）
-        await self._maybe_compress()
+        # 检查是否需要压缩（保存由 run_forever 的 finally 统一处理）。放后台跑，
+        # 不让下一个事件（尤其是现场语音）等两次 LLM 调用。
+        await self._maybe_compress(background=True)
 
         # 发布决策到 /decision_core DDS topic
         import ros2_bridge
