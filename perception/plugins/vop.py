@@ -474,16 +474,19 @@ class _VOPNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
+        stamp = msg.header.stamp
+        # Zero means the camera driver left the header unstamped; several do.
+        frame = (msg.data, stamp.sec + stamp.nanosec / 1_000_000_000 or None)
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(frame)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(frame)
             except queue.Full:
                 pass
 
@@ -493,7 +496,7 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, image_stamp = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
@@ -508,7 +511,7 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started)
+                self._publish_objects(objects, started, image_stamp=image_stamp)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -559,7 +562,8 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None,
+                         *, image_stamp: Optional[float] = None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -571,6 +575,12 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
+        if image_stamp is not None:
+            # The source frame's header stamp, so a reader can match a result to
+            # the picture it came from. `timestamp` stays the publication time:
+            # navi/track.py dedupes on it, and an unstamped camera would make
+            # every result look like the same one.
+            payload["image_stamp"] = image_stamp
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long
