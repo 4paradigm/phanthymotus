@@ -1,12 +1,8 @@
 """`control/*` must reach ControlRenderer, in every view that picks one.
 
-There is no build step and no JS test runner here, so a renderer that exists but
-was never added to a RENDERERS array fails silently and looks exactly like the
-feature not being written: the topic falls through to ActivityRenderer or the KV
-panel and shows a `values` array as one long line of numbers.
-
-The detail panel, dashboard and monitor dashboard can declare their own array
-or import a shared one. Check the array each view actually uses.
+The detail panel and monitor dashboard share renderers/registry.js; the legacy
+main dashboard still owns its list. Check the list each view actually uses,
+including the import wiring, rather than requiring duplicated registrations.
 
 The ordering assertion matters as much as the membership one: `RENDERERS.find`
 takes the first match, and TextRenderer answers to a broad enough hint that a
@@ -19,15 +15,9 @@ import re
 import unittest
 
 WEB = pathlib.Path(__file__).resolve().parents[1] / 'web' / 'js'
-VIEWS = ('detail-panel.js', 'dashboard.js', 'monitor-dashboard.js')
-
-
-def _renderer_source(view: str) -> str:
-    path = WEB / view
-    source = path.read_text()
-    shared = re.search(r"""^import\s*\{\s*RENDERERS\s*\}\s*from\s*['"]([^'"]+)['"]""",
-                       source, re.M)
-    return (path.parent / shared.group(1)).read_text() if shared else source
+SHARED_VIEWS = ('detail-panel.js', 'monitor-dashboard.js')
+REGISTRATIONS = (('renderers/registry.js', './control.js'),
+                 ('dashboard.js', './renderers/control.js'))
 
 
 def _renderers_array(source: str) -> list:
@@ -38,24 +28,25 @@ def _renderers_array(source: str) -> list:
 
 
 class ControlRendererRegistration(unittest.TestCase):
-    def test_every_view_registers_it(self):
-        for view in VIEWS:
+    def test_every_view_imports_and_lists_it(self):
+        for view in SHARED_VIEWS:
+            source = (WEB / view).read_text()
             with self.subTest(view=view):
-                source = _renderer_source(view)
-                self.assertRegex(
-                    source,
-                    r"""(?m)^import\s*\{\s*ControlRenderer\s*\}\s*from\s*"""
-                    r"""['"]\./(?:renderers/)?control\.js['"]""",
-                    f'{view} renderer list does not import ControlRenderer',
-                )
-                self.assertIn('ControlRenderer', _renderers_array(source),
-                              f'{view} renderer list omits ControlRenderer')
+                self.assertRegex(source, r"import\s*\{\s*RENDERERS\s*\}\s*from\s*['\"]\./renderers/registry\.js['\"]")
+                self.assertRegex(source, r'RENDERERS\.find\(')
+                self.assertIsNone(re.search(r'const RENDERERS\s*=', source),
+                                  f'{view} must use the shared registry')
+        for registration, import_path in REGISTRATIONS:
+            source = (WEB / registration).read_text()
+            with self.subTest(registration=registration):
+                self.assertRegex(source, r"import\s*\{\s*ControlRenderer\s*\}\s*from\s*['\"]" + re.escape(import_path) + r"['\"]")
+                self.assertIn('ControlRenderer', _renderers_array(source))
 
     def test_it_is_tried_before_the_catch_all_renderers(self):
         """`find` takes the first match; a broad renderer ahead of it wins."""
-        for view in VIEWS:
+        for view, _ in REGISTRATIONS:
+            names = _renderers_array((WEB / view).read_text())
             with self.subTest(view=view):
-                names = _renderers_array(_renderer_source(view))
                 self.assertIn('ControlRenderer', names, f'{view} renderer list omits ControlRenderer')
                 index = names.index('ControlRenderer')
                 for catch_all in ('TextRenderer', 'ActivityRenderer'):
