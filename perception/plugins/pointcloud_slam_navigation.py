@@ -17,8 +17,10 @@ from .pointcloud_slam_snapshot import _matrix, _optimized_poses, _transform, _un
 _HEIGHTS = np.array([.18, .60, 1.15, 1.70, 2.25, 3.06])
 _RESOLUTION = .20  # Fine planar search. ICP and verification use the 3-D reference.
 _COARSE_RESOLUTION = .40  # 2x pyramid level for fast 360-deg coarse search.
-_COARSE_ANGLE_STEP = 10
-_FINE_ANGLE_OFFSETS = (-5., -2.5, 0., 2.5, 5.)
+_COARSE_ANGLE_STEP = 12
+_FINE_ANGLE_OFFSETS = (-4., 0., 4.)
+_MAX_GLOBAL_FIT_POINTS = 220
+_EARLY_ACCEPT_SCORE = .90
 _SCAN_RANGE = 6.
 _WINDOW = 22
 _MIN_POINTS = 60
@@ -272,17 +274,17 @@ class SavedMapNavigation:
         self._match_stamp = 0
         self._match_odom = None
 
-    def _nearest(self, points):
+    def _nearest(self, points, *, checks=16):
         indices, squared = self._tree.knnSearch(np.ascontiguousarray(points, dtype=np.float32),
-                                                1, params=dict(checks=16))
+                                                1, params=dict(checks=checks))
         return indices.ravel(), np.sqrt(squared.ravel())
 
-    def _refine(self, fit, pose, steps=16):
+    def _refine(self, fit, pose, steps=16, *, checks=16):
         # Fit XY/yaw around the predicted base centre. Preserve roll, pitch and height.
         pose = pose.copy()
         for _ in range(steps):
             moved = _transform(fit, pose)
-            ids, distances = self._nearest(moved)
+            ids, distances = self._nearest(moved, checks=checks)
             take = distances < .40
             if np.count_nonzero(take) < 15:
                 break
@@ -368,7 +370,7 @@ class SavedMapNavigation:
                        and abs(math.remainder(yaw - syaw, 2 * math.pi)) < math.radians(15)
                        for sx, sy, syaw in seeds):
                 seeds.append((tx, ty, yaw))
-                if len(seeds) == 24:
+                if len(seeds) == 10:
                     break
         fine_candidates = []
         for tx, ty, base_yaw in seeds:
@@ -383,7 +385,7 @@ class SavedMapNavigation:
         for _, candidate in sorted(fine_candidates, reverse=True, key=lambda c: c[0]):
             if not any(_near(candidate, other) for other in distinct):
                 distinct.append(candidate)
-                if len(distinct) == 8:
+                if len(distinct) == 4:
                     break
         return distinct
 
@@ -391,10 +393,6 @@ class SavedMapNavigation:
         anchor = self._window[0][2]
         inv = np.linalg.inv(anchor)
         relative = [inv @ pose for _, _, pose in self._window]
-        # Stationary cold-start scans require a stricter score and margin to
-        # prevent confident aliases in long corridors.
-        moved = any(np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or
-                    abs(_yaw(p)) >= math.radians(15) for p in relative)
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0.
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
@@ -406,24 +404,29 @@ class SavedMapNavigation:
         else:
             fit = _voxel(np.concatenate(scans[::3]), .19)
             hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
+        if len(fit) > _MAX_GLOBAL_FIT_POINTS:
+            fit = fit[::max(1, len(fit) // _MAX_GLOBAL_FIT_POINTS)]
+        if len(hold) > _MAX_GLOBAL_FIT_POINTS:
+            hold = hold[::max(1, len(hold) // _MAX_GLOBAL_FIT_POINTS)]
         candidates = self._candidates(fit)
         if not candidates:
             return None, 0., 0.
-        stage1 = []
-        for candidate in candidates:
-            pose = self._refine(fit, candidate, steps=6)
-            stage1.append((self._validation(hold, pose)[0], pose))
-        stage1.sort(key=lambda c: c[0], reverse=True)
-        top_stage1 = stage1[0][0]
         checks = []
-        for idx, (s1, pose) in enumerate(stage1):
-            if idx < 3 or top_stage1 - s1 <= .15:
-                pose = self._refine(fit, pose, steps=10)
-                checks.append((self._validation(hold, pose)[0], pose))
-            else:
-                checks.append((s1, pose))
+        for candidate in candidates:
+            pose = self._refine(fit, candidate, steps=8, checks=8)
+            score = self._validation(hold, pose)[0]
+            checks.append((score, pose))
+            if score >= _EARLY_ACCEPT_SCORE:
+                pose = self._refine(fit, pose, steps=6, checks=16)
+                score = self._validation(hold, pose)[0]
+                return (pose @ inv if score >= .78 else None), score, 0.
         checks.sort(key=lambda c: c[0], reverse=True)
-        score, best = checks[0]
+        best_s1, best = checks[0]
+        if best_s1 >= .60:
+            best = self._refine(fit, best, steps=8, checks=16)
+            score = self._validation(hold, best)[0]
+        else:
+            score = best_s1
         rival = max((s for s, p in checks[1:] if not _near(best, p)), default=0.)
         accepted = score >= .78
         correction = best @ inv if accepted else None
