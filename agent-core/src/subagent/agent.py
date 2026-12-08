@@ -448,7 +448,7 @@ class Subagent:
 
                 try:
                     import client as _client
-                    response = await _client.call(
+                    call_kwargs = dict(
                         message_list=messages,
                         tool_list=tool_list,
                         cancel_event=self._cancel_event,
@@ -456,6 +456,10 @@ class Subagent:
                         trace_id=_trace_id,
                         caller_info={'agent_type': 'subagent'},
                     )
+                    if getattr(self.spec, 'allow_mcp', False):
+                        # 物理硬件/视觉闭环子代理每步只发一个动作，避免并行下发冲突运动
+                        call_kwargs['parallel_tool_calls'] = False
+                    response = await _client.call(**call_kwargs)
                     overflow_retries = 0
                     _spans.append({'span': f'llm_round_{round_idx}', 'component': 'subagent',
                                    'start_ts': _round_start, 'end_ts': time.time()})

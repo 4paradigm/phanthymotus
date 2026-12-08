@@ -769,6 +769,7 @@ class Client():
         cancel_event: 'asyncio.Event | None' = None,
         reconsider_event: 'asyncio.Event | None' = None,
         model_override: 'str | None' = None,
+        parallel_tool_calls: 'bool | None' = None,
     ) -> dict:
         wire_messages = _normalize_messages_for_chat(message_list)
 
@@ -804,6 +805,12 @@ class Client():
                               f'retrying without usage')
                         client._no_stream_options = True
                         kwargs.pop('stream_options')
+                        continue
+                    if 'parallel_tool_calls' in kwargs and 'parallel_tool_calls' in err:
+                        print(f'[llm] {model} @ {url} rejects parallel_tool_calls — '
+                              f'retrying without it')
+                        client._no_parallel_tool_calls = True
+                        kwargs.pop('parallel_tool_calls')
                         continue
                     extra = kwargs.get('extra_body') or {}
                     if extra and not swapped_to_min and _refuses_to_disable_thinking(err):
@@ -865,6 +872,9 @@ class Client():
             # 就记住并降级——usage 没了只是统计缺一行，不该让整次调用失败。
             if not getattr(client, '_no_stream_options', False):
                 kwargs['stream_options'] = {'include_usage': True}
+            if (parallel_tool_calls is not None and tool_list
+                    and not getattr(client, '_no_parallel_tool_calls', False)):
+                kwargs['parallel_tool_calls'] = parallel_tool_calls
 
             hb = (asyncio.create_task(_heartbeat(model, url, t0, acc))
                   if HEARTBEAT_S > 0 else None)
@@ -926,14 +936,18 @@ class Client():
             url = str(client.base_url)
             t0 = time.perf_counter()
             try:
-                response = await _create(client, model, url, dict(
+                blocking_kwargs = dict(
                     model=model,
                     messages=wire_messages,
                     tools=tool_list,
                     max_tokens=10240,
                     stream=False,
                     **_extra(client, think_mode),
-                ))
+                )
+                if (parallel_tool_calls is not None and tool_list
+                        and not getattr(client, '_no_parallel_tool_calls', False)):
+                    blocking_kwargs['parallel_tool_calls'] = parallel_tool_calls
+                response = await _create(client, model, url, blocking_kwargs)
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''

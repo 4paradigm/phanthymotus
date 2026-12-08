@@ -87,7 +87,28 @@ def test_elide_keys_only_fallback_preserves_scalars():
 
 def test_elide_nested_structures_are_replaced_not_cut():
     out = _elide_arguments(json.dumps({'items': list(range(500))}), max_chars=50)
-    json.loads(out)
+    parsed = json.loads(out)
+    assert isinstance(parsed['items'], list)
+
+
+def test_elide_preserves_short_primitive_lists_and_types():
+    """回归点：capture_cameras 等短数组若被改成字符串 "…(略)"，会教会模型输出非法类型。"""
+    args = json.dumps({
+        'arm': 'right',
+        'dx_m': 0.01,
+        'dy_m': -0.02,
+        'dz_m': -0.03,
+        'capture_cameras': ['head', 'left_wrist', 'right_wrist'],
+    })
+    # max_chars=180（_compact_turn_messages 新阈值）下完整保留
+    out_kept = json.loads(_elide_arguments(args, value_chars=30, max_chars=180))
+    assert out_kept['capture_cameras'] == ['head', 'left_wrist', 'right_wrist']
+    # 极端溢出场景下即便被折叠，仍须保持合法 list 类型，绝不变成字符串 "…(略)"
+    out_tight = json.loads(_elide_arguments(args, value_chars=30, max_chars=50))
+    assert isinstance(out_tight['capture_cameras'], list)
+    # 嵌套 dict 溢出也须保持 dict 类型
+    out_dict = json.loads(_elide_arguments(json.dumps({'cfg': {'a': 'x' * 300}}), max_chars=50))
+    assert isinstance(out_dict['cfg'], dict)
 
 
 def test_elide_unparseable_input_becomes_empty_object():

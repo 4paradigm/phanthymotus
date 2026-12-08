@@ -271,19 +271,35 @@ def _elide_arguments(args, value_chars: int = 40, max_chars: int = 400) -> str:
     def _shrink(value):
         if isinstance(value, str) and len(value) > value_chars:
             return value[:value_chars] + _ELIDED
-        if isinstance(value, (list, dict)):
-            return _ELIDED
+        if isinstance(value, list):
+            # 短的标量数组（如 capture_cameras=["head","left_wrist","right_wrist"]）
+            # 原样保留；长数组折成合法空数组 []，绝不改成字符串 "…(略)"，避免模型
+            # 从历史学到错误类型（array → string）导致后续 schema 校验失败。
+            if all(isinstance(x, (str, int, float, bool)) or x is None for x in value):
+                if len(json.dumps(value, ensure_ascii=False)) <= max(value_chars * 2, 60):
+                    return value
+            return []
+        if isinstance(value, dict):
+            return {}
         return value
 
     out = {k: _shrink(v) for k, v in parsed.items()}
     dumped = json.dumps(out, ensure_ascii=False)
     if len(dumped) > max_chars:
         # 字段太多，值再短也压不下来：只留键名。标量（数字、布尔）原样留着 ——
-        # 它们本来就短，而把 limit=5 写成 "…(略)" 等于顺手改了类型。
-        dumped = json.dumps(
-            {k: (v if isinstance(v, (int, float, bool)) or v is None else _ELIDED)
-             for k, v in out.items()},
-            ensure_ascii=False)
+        # 它们本来就短，而把 limit=5 写成 "…(略)" 等于顺手改了类型；
+        # 复合容器同样保持合法同类型空值（[] / {}），绝不改成字符串 "…(略)"。
+        def _fallback(v):
+            if isinstance(v, (int, float, bool)) or v is None:
+                return v
+            if isinstance(v, list):
+                return []
+            if isinstance(v, dict):
+                return {}
+            return _ELIDED
+
+        dumped = json.dumps({k: _fallback(v) for k, v in out.items()},
+                            ensure_ascii=False)
     return dumped
 
 
@@ -1436,7 +1452,7 @@ def _compact_turn_messages(turn_messages: list[dict], keep_recent: int = 12) -> 
             # 保留 tool_calls 结构（API 需要），但截短 arguments —— 按结构压，
             # 不能直接切片，切出来的半截 JSON 服务端不收。原话不压，见 `_is_utterance`。
             turn_messages[i] = {**msg, 'tool_calls': [
-                _elide_call(tc, value_chars=30, max_chars=100)
+                _elide_call(tc, value_chars=30, max_chars=180)
                 for tc in msg['tool_calls']
             ]}
 

@@ -357,8 +357,10 @@ class TestSubagentHarnessAndFixes(unittest.TestCase):
                                 'function': {'name': 'subagent_finish', 'arguments': '{"output": "done"}'}}],
             }
 
-        import client as client_mod
-        with mock.patch.object(client_mod, 'call', side_effect=_fake_call):
+        import types
+        fake_client = types.ModuleType('client')
+        fake_client.call = _fake_call
+        with mock.patch.dict(sys.modules, {'client': fake_client}):
             result = asyncio.run(agent.run())
 
         self.assertEqual(result.status, 'completed')
@@ -697,6 +699,38 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
                 with self.assertRaises(fastapi.HTTPException) as ctx:
                     asyncio.run(_call(bad_payload))
                 self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_subagent_spec_to_dict_preserves_hop_count_and_mcp_context_budget(self):
+        spec = SubagentSpec(goal='视觉伺服', hop_count=2, allow_mcp=True, max_images=12)
+        d = spec.to_dict()
+        self.assertEqual(d['hop_count'], 2)
+        restored = SubagentSpec.from_dict(d)
+        self.assertEqual(restored.hop_count, 2)
+        # allow_mcp=True subagent gets higher compress_threshold so 45-round telemetry isn't wiped
+        ctx = SubagentContext(spec)
+        self.assertGreaterEqual(ctx._compress_threshold, 160000)
+
+    def test_mcp_subagent_disables_parallel_tool_calls(self):
+        spec = SubagentSpec(goal='移动机械臂', allow_mcp=True, max_rounds=2)
+        agent = Subagent(spec, agent_id='ptc01')
+        seen_kwargs = []
+
+        async def _fake_call(**kwargs):
+            seen_kwargs.append(kwargs)
+            return {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'c1', 'type': 'function',
+                                'function': {'name': 'subagent_finish', 'arguments': '{"output": "ok"}'}}],
+            }
+
+        import types
+        fake_client = types.ModuleType('client')
+        fake_client.call = _fake_call
+        with mock.patch.dict(sys.modules, {'client': fake_client}):
+            res = asyncio.run(agent.run())
+        self.assertEqual(res.status, 'completed')
+        self.assertEqual(seen_kwargs[0].get('parallel_tool_calls'), False)
 
 
 if __name__ == '__main__':

@@ -96,6 +96,7 @@ class SubagentSpec:
             'tool_deny': self.tool_deny,
             'max_rounds': self.max_rounds,
             'timeout_s': self.timeout_s,
+            'hop_count': self.hop_count,
             'system_prompt_extra': self.system_prompt_extra,
             'context_seed': self.context_seed,
             'checkpoint_interval': self.checkpoint_interval,

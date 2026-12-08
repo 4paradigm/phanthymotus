@@ -177,6 +177,10 @@ class SubagentContext:
 
     def __init__(self, spec: SubagentSpec, compress_threshold: int = 40000):
         self._spec = spec
+        # 硬件视觉伺服子代理每步回传 ~2KB 数值遥测，50 轮约 100KB；若沿用 40KB 默认阈值
+        # 会在中途触发摘要压缩并抹掉初始场景与早期坐标，故在 allow_mcp=True 且未显式覆盖时放宽。
+        if getattr(spec, 'allow_mcp', False) and compress_threshold == 40000:
+            compress_threshold = 160000
         self._compress_threshold = compress_threshold
         self._system_prompt = self._build_system(spec)
         self._turns: list[list[dict]] = []
