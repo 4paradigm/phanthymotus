@@ -162,7 +162,7 @@ class _Runtime:
         if self.too_long_above and tokens.shape[1] > self.too_long_above:
             raise kokoro_trt.SequenceTooLong("too long")
         duration = np.ones(tokens.shape[1], dtype=np.int64)
-        return np.zeros(2 * kokoro_trt.HOP * tokens.shape[1], dtype=np.float32), duration
+        return np.full(2 * kokoro_trt.HOP * tokens.shape[1], 0.3, dtype=np.float32), duration
 
 
 def _adapter(languages=("zh", "en"), evidence=None, runtime=None):
@@ -238,3 +238,15 @@ def test_card_labels_resolve_to_the_release_voicepack_ids():
                                       "04nuantang", "05zhilan", "06qingyan"}}
     for engine, spec in tts.KOKORO_TRT_ENGINES.items():
         assert set(spec["voicepacks"].values()) == shipped[engine]
+
+
+def test_chunk_joins_keep_a_natural_pause_not_the_padding():
+    """Each inference pads both ends; joined raw, chunks stalled ~1 s apart."""
+    rate = kokoro_trt.SAMPLE_RATE
+    speech = np.full(rate, 0.3, np.float32)
+    padded = np.concatenate([np.zeros(rate // 2, np.float32), speech, np.zeros(rate // 2, np.float32)])
+    sentence = kokoro_trt.trim_silence(padded, "ni↓xau↓.")
+    clause = kokoro_trt.trim_silence(padded, "ni↓xau↓,")
+    assert sentence.size == rate + int(0.02 * rate) + int(0.25 * rate)
+    assert clause.size == rate + int(0.02 * rate) + int(0.12 * rate)
+    assert kokoro_trt.trim_silence(np.zeros(rate, np.float32), ".").size == 0

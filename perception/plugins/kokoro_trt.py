@@ -32,6 +32,26 @@ SAMPLE_RATE = 24000
 HOP = 300                 # vocoder samples per F0 frame at 24 kHz
 HARMONICS = 9             # fundamental plus eight overtones, as Kokoro's SineGen
 EXCITATION_INPUTS = ("source_phase", "excitation_noise")
+# Every inference returns its audio padded with silence at both ends. Chunks are
+# separate inferences, so joining them as they come stacked ~1 s of silence at
+# every join (measured on Orin 6: 962-990 ms), heard as the speech stalling. Each
+# chunk keeps a short lead-in and, after its last phoneme, the pause its closing
+# punctuation calls for.
+SILENCE = 0.01                                   # |sample| below this is silence
+LEAD_IN_S = 0.02
+PAUSE_S = {".": 0.25, "!": 0.25, "?": 0.25}      # anything else: a clause pause
+CLAUSE_PAUSE_S = 0.12
+
+
+def trim_silence(audio, phones):
+    """Bound a chunk's leading silence and set its trailing pause by punctuation."""
+    loud = np.flatnonzero(np.abs(audio) > SILENCE)
+    if loud.size == 0:
+        return audio[:0]
+    pause = PAUSE_S.get(phones.rstrip()[-1:], CLAUSE_PAUSE_S)
+    start = max(0, loud[0] - int(LEAD_IN_S * SAMPLE_RATE))
+    end = min(audio.size, loud[-1] + 1 + int(pause * SAMPLE_RATE))
+    return audio[start:end]
 
 
 def harmonic_excitation(f0, seed=42):
@@ -356,6 +376,8 @@ class KokoroTRTAdapter(TTSAdapter):
         for source, reading in groups or ((text, language),):
             for phones in self._frontend.iter_phonemes(source, reading):
                 for audio in self._synthesize_phones(phones, style, speed):
+                    if not audio.size:
+                        continue
                     if first:
                         log.info("[kokoro-trt] first audio after %.3f s (%s, %s)",
                                  monotonic() - started, reading, self._voicepack)
@@ -395,7 +417,7 @@ class KokoroTRTAdapter(TTSAdapter):
             audio = audio.reshape(-1)
             if audio.size != 2 * HOP * int(duration.sum()):
                 raise RuntimeError("vocoder output length differs from the predicted duration")
-            yield audio
+            yield trim_silence(audio, part)
 
     def warmup(self):
         # Every language once, with a time and a date: each frontend loads its
