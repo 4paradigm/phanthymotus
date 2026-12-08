@@ -126,6 +126,10 @@ class PlaceRoute:
     path: list
     index: int = 1  # path[0] is the pose planning started from
     recovery: str = ""  # reconnect to the route after pose loss, or wait for a replacement plan
+    goal_yaw: float | None = None
+    align_s: float = 0.
+    close_stalled_s: float = 0.
+    turn_sign: int = 0
 
 
 class NaviPlugin:
@@ -207,6 +211,7 @@ class NaviPlugin:
         self._depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
+        self._last_depth_decode_ms = 0
         self._depth_source_ms = None
         self._depth_header_host_time = False
         self._depth_mount_required = False
@@ -933,7 +938,11 @@ class NaviPlugin:
                 pending = self._brake_place("切换至地图地点")
                 self._cancel_acp("切换至地图地点")
             self._state = policy_mod.State(target=name, pending_stop=pending)
-            self._place_route = PlaceRoute(grid, path, recovery="reconnect" if current != (x, y, yaw) else "")
+            raw_yaw = goal.get("yaw")
+            goal_yaw = float(raw_yaw) if type(raw_yaw) in (int, float) and math.isfinite(raw_yaw) else None
+            self._place_route = PlaceRoute(
+                grid, path, recovery="reconnect" if current != (x, y, yaw) else "", goal_yaw=goal_yaw,
+            )
             self._last_decision = None
             self._last_tick = time.time()
             self._paused = False
@@ -1143,34 +1152,63 @@ class NaviPlugin:
         dx, dy = target[0] - x, target[1] - y
         distance = math.hypot(dx, dy)
         error = math.atan2(dy, dx) - yaw
-        at_goal = target == route.path[-1] and distance <= .20
-        waypoint = policy_mod.MapWaypoint(distance, math.atan2(math.sin(error), math.cos(error)), at_goal)
+        yaw_err = math.atan2(math.sin(error), math.cos(error))
+        on_final_leg = target == route.path[-1]
+        at_goal = on_final_leg and distance <= .20
+        if at_goal and route.goal_yaw is not None and route.align_s < 4.0:
+            yaw_diff = math.atan2(math.sin(route.goal_yaw - yaw), math.cos(route.goal_yaw - yaw))
+            if abs(yaw_diff) > math.radians(15):
+                rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
+                pivot_wz = math.copysign(rate, yaw_diff)
+                if route.grid.motion_clear((x, y, yaw), (0., 0., pivot_wz), self._config.reactive_hold_s):
+                    route.align_s += dt
+                    align_twist = [0.] * ACTION_DIM
+                    align_twist[5] = pivot_wz
+                    return policy_mod.Decision(align_twist, policy_mod.ALIGNING, "到达目标点，正在对齐标点朝向",
+                                               distance_m=distance, bearing=0.)
+        waypoint = policy_mod.MapWaypoint(distance, yaw_err, at_goal)
         decision = policy_mod.decide_command(detections=None, depth=depth, odom=odom, config=self._config,
                                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
                                              waypoint=waypoint)
+        pose = (x, y, yaw)
+        hold = self._config.reactive_hold_s
+        origins = self._step_origins(now)
+        if odom:
+            origins += tuple(tuple(odom[axis] if odom.get(axis) is not None else base
+                                   for axis, base in zip(("vx", "vy", "wz"), prior or (0., 0., 0.)))
+                             for prior in origins)
+
+        def clear(twist, onward=None):
+            # The requested curvature and the driver's per-axis limited
+            # curvature can differ, even in sign during a reversal.
+            candidates = dict.fromkeys([twist] + [self._limited_step(twist, prior) for prior in origins])
+            return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
+                                               body_points=decision.place_body_points)
+                       for candidate in candidates)
+
+        onward = route.path[route.index]
         if not decision.publishes:
             # A missing mount or another local safety veto must brake the
             # previous packet on this tick too.
             decision.values = stop
         elif any(decision.values):
             vx, vy, wz = decision.values[0], decision.values[1], decision.values[5]
-            pose = (x, y, yaw)
-            hold = self._config.reactive_hold_s
-            origins = self._step_origins(now)
-            if odom:
-                origins += tuple(tuple(odom[axis] if odom.get(axis) is not None else base
-                                       for axis, base in zip(("vx", "vy", "wz"), prior or (0., 0., 0.)))
-                                 for prior in origins)
-
-            def clear(twist, onward=None):
-                # The requested curvature and the driver's per-axis limited
-                # curvature can differ, even in sign during a reversal.
-                candidates = dict.fromkeys([twist] + [self._limited_step(twist, prior) for prior in origins])
-                return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
-                                                   body_points=decision.place_body_points)
-                           for candidate in candidates)
-
-            onward = route.path[route.index]
+            # Heading hysteresis for high-deadband robots: prevent small yaw errors
+            # from being silently zeroed out, and prevent chattering around 0 deg.
+            if vx > 0. and wz == 0. and self._config.floor_wz_moving > 0.:
+                enter_rad = math.radians(10)
+                exit_rad = math.radians(5)
+                if abs(yaw_err) >= enter_rad or (route.turn_sign != 0 and abs(yaw_err) >= exit_rad
+                                                 and (yaw_err > 0) == (route.turn_sign > 0)):
+                    wz_boost = math.copysign(self._config.floor_wz_moving, yaw_err)
+                    if clear((vx, vy, wz_boost), onward):
+                        wz = wz_boost
+                        decision.values[5] = wz_boost
+                        route.turn_sign = 1 if wz_boost > 0 else -1
+                elif abs(yaw_err) < exit_rad:
+                    route.turn_sign = 0
+            elif wz != 0.:
+                route.turn_sign = 1 if wz > 0 else -1
             if not clear((vx, vy, wz), onward):
                 pivot = decision.checked_pivot_wz
                 if pivot and clear((0., 0., pivot)):
@@ -1206,6 +1244,27 @@ class NaviPlugin:
                             break
                 decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
                                                distance_m=decision.distance_m, bearing=decision.bearing)
+        # Final-step deadband/front-block unsticking when already close (<= 0.45 m) to the goal.
+        if on_final_leg and distance <= .45 and not at_goal and decision.status != policy_mod.ARRIVED:
+            if not decision.values or not any(decision.values):
+                route.close_stalled_s += dt
+                fvx = self._config.floor_vx
+                if (fvx > 0. and not self._state.reactive.front_blocked
+                        and abs(yaw_err) <= math.radians(25)
+                        and clear((fvx, 0., 0.), onward)):
+                    creep = [0.] * ACTION_DIM
+                    creep[0] = fvx
+                    route.close_stalled_s = 0.
+                    decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",
+                                                   distance_m=distance, bearing=decision.bearing)
+                elif route.close_stalled_s >= 1.5:
+                    self._state.arrived = True
+                    return policy_mod.Decision(stop, policy_mod.ARRIVED, "已接近地图标记地点（前方受限停止）",
+                                               distance_m=distance, bearing=decision.bearing)
+            else:
+                route.close_stalled_s = 0.
+        else:
+            route.close_stalled_s = 0.
         return decision
 
     def _cancel_acp(self, reason):
@@ -2035,9 +2094,15 @@ class NaviPlugin:
 
     def _on_depth_map(self, message, *, node=None):
         received_ms = int(time.time() * 1000)
+        # Throttle 30 fps depth decoding to ~14 Hz (aligned with 10 Hz navi tick)
+        # without skipping zero-delta synthetic frames in unit tests.
+        min_gap_ms = min(70, max(0, int(self._config.max_obs_age_ms) // 4))
+        if self._last_depth_decode_ms and 0 < received_ms - self._last_depth_decode_ms < min_gap_ms:
+            return
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
             return
+        self._last_depth_decode_ms = received_ms
         try:
             depth = depth_mod.decode(data)
         except depth_mod.DepthError as error:

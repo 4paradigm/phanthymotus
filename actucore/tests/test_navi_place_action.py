@@ -1095,3 +1095,38 @@ def test_fresh_map_pose_tolerates_pipeline_latency_and_minor_clock_skew(place_ca
     s.pose(stamp_ms=now_ms + 30, last_match_stamp_ms=now_ms - 100)
     s.card._tick()
     assert s.packets[-1]["values"][0] > 0
+
+
+def test_place_aligns_goal_yaw_and_unsticks_final_step(place_card):
+    import math
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0., "yaw": math.pi / 2}])
+    s.depth()
+    s.pose(x=2.95, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    # At goal (0.05m <= 0.20m) with yaw=0 vs goal_yaw=pi/2 -> pivots to align before ARRIVED.
+    s.card._tick()
+    assert s.card._last_decision.status == "aligning"
+    assert s.packets[-1]["values"][5] > 0 and s.packets[-1]["values"][0] == 0.
+    # Once aligned within 15 deg -> ARRIVED.
+    s.now[0] += .1
+    s.depth()
+    s.pose(x=2.95, y=0., yaw=math.pi / 2 - math.radians(8))
+    s.card._tick()
+    assert s.card._last_decision.status == "arrived"
+
+
+def test_place_completes_when_blocked_right_next_to_goal(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
+    s.depth(distance=.35)  # Close obstacle right at the tag blocks forward motion.
+    s.pose(x=2.65, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    for _ in range(18):
+        s.now[0] += .1
+        s.depth(distance=.35)
+        s.pose(x=2.65, y=0., yaw=0.)
+        s.card._tick()
+        if s.card._last_decision.status == "arrived":
+            break
+    assert s.card._last_decision.status == "arrived"
