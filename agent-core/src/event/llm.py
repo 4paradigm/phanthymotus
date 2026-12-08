@@ -2102,7 +2102,14 @@ class Event:
 
         n = len(self._turns)
         recent = self._turns[-tier1:] if n > tier1 else self._turns
-        medium = self._turns[max(0, n - tier1 - tier2):max(0, n - tier1)]
+        medium_start = max(0, n - tier1 - tier2)
+        # 后台压缩还没回来时，它负责的那几轮还不在摘要里，却会被上面的窗口切掉 ——
+        # 模型恰好在处理现场语音时看不到它们。这段时间把降质层放宽到全部未压缩的
+        # 轮次；摘要写回、这些轮次从 _turns 拿掉后，窗口自然回到原样。
+        inflight = getattr(self, '_compress_task', None)
+        if inflight is not None and not inflight.done():
+            medium_start = 0
+        medium = self._turns[medium_start:max(0, n - tier1)]
 
         history = []
         # 前置历史摘要（如果有）

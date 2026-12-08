@@ -10,7 +10,8 @@ U1 前台现场：压缩是两次串行 LLM 调用（摘要 + 合并旧摘要）
 3. 压到 compress_keep_turns 轮，给下一次压缩留出间隔；
 4. 新旧摘要拼起来放得下就不再调 LLM 重写；
 5. 同一时间只跑一个后台压缩，清空历史会停掉它且不写回；
-6. 服务关闭（退出 Event 上下文）时取消并等待在跑的后台压缩。
+6. 服务关闭（退出 Event 上下文）时取消并等待在跑的后台压缩；
+7. 压缩进行中，还没进摘要的轮次不会从下一轮的 prompt 里消失。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
 """
@@ -193,6 +194,55 @@ class ShutdownTest(unittest.IsolatedAsyncioTestCase):
         ev = llm_mod.Event()
         await asyncio.wait_for(ev.__aexit__(None, None, None), timeout=1)
         self.assertIsNone(ev._compress_task)
+
+
+def _history_text(ev) -> str:
+    return '\n'.join(m['content'] for m in ev._build_history()
+                     if isinstance(m.get('content'), str))
+
+
+class HistoryVisibleDuringCompressionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_no_turn_drops_out_of_the_prompt_while_compression_runs(self):
+        ev = llm_mod.Event()
+        ev._turns = [_turn(i) for i in range(17)]
+        release = asyncio.Event()
+
+        async def compress(turns):
+            await release.wait()
+            return '[历史摘要] 前七位访客'
+
+        with _Patched(compress):
+            await ev._maybe_compress(background=True)
+            await asyncio.sleep(0)
+            # 压缩还没回来：17 轮里最早的 3 轮原本会被 14 轮窗口切掉
+            text = _history_text(ev)
+            for i in range(17):
+                self.assertIn(f'访客第 {i} 句', text)
+            # 压缩期间又来了两轮，窗口继续覆盖全部未压缩的轮次
+            ev._turns += [_turn(100), _turn(101)]
+            text = _history_text(ev)
+            for i in list(range(17)) + [100, 101]:
+                self.assertIn(f'访客第 {i} 句', text)
+
+            release.set()
+            await ev._compress_task
+
+        # 摘要写回后：被压缩的 7 轮由摘要代表，其余轮次仍在
+        text = _history_text(ev)
+        self.assertIn('[历史摘要] 前七位访客', text)
+        for i in range(7):
+            self.assertNotIn(f'访客第 {i} 句', text)
+        for i in list(range(7, 17)) + [100, 101]:
+            self.assertIn(f'访客第 {i} 句', text)
+
+    def test_window_is_unchanged_when_no_compression_is_running(self):
+        ev = llm_mod.Event()
+        ev._turns = [_turn(i) for i in range(16)]
+        text = _history_text(ev)
+        # 没有压缩在跑时保持原来的 tier1 + tier2 窗口
+        self.assertNotIn('访客第 0 句', text)
+        self.assertNotIn('访客第 1 句', text)
+        self.assertIn('访客第 2 句', text)
 
 
 class CompressionSpacingTest(unittest.IsolatedAsyncioTestCase):
