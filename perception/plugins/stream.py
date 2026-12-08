@@ -212,14 +212,7 @@ TOOLS = [{
         'type': 'object',
         'required': ['action'],
         'properties': {
-            'action': {
-                'type': 'string',
-                'enum': ACTIONS,
-                'oneOf': [
-                    {'const': 'start_stream', 'title': '开始推流 (start_stream)'},
-                    {'const': 'stop_stream', 'title': '停止推流 (stop_stream)'},
-                ],
-            },
+            'action': {'type': 'string', 'enum': ACTIONS},
             'input_topic': {'type': 'string'},
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
             'url': {

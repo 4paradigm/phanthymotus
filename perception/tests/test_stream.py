@@ -140,8 +140,7 @@ def test_tool_declaration_matches_the_simplified_canvas_contract():
     schema = tool['inputSchema']
     props = schema['properties']
     assert set(props['action']['enum']) == {'start', 'stop', 'start_stream', 'stop_stream', 'info'}
-    titles = {item['const']: item['title'] for item in props['action']['oneOf']}
-    assert set(titles) == {'start_stream', 'stop_stream'}
+    assert 'oneOf' not in props['action']
 
     for expected in ('url', 'fps', 'bitrate_kbps'):
         assert expected in props
