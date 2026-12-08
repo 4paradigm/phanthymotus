@@ -1029,6 +1029,9 @@ class PointCloudSlamPlugin:
                                 'map_id': map_id, 'map_name': entry['name'], 'revision': revision}
             action_id = f'load_map-{uuid.uuid4().hex[:8]}'
             self._start_load_action(action_id, map_id, entry['name'], revision)
+            if self._navigation is not None and self._navigation.status().get('state') == 'lost':
+                old_nav, self._navigation = self._navigation, None
+                self._dispose(old_nav)
             if self._navigation is None:
                 try:
                     self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])

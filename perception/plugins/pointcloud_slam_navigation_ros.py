@@ -182,7 +182,16 @@ class SavedNavigationNode(Node):
                 packet = None
             if self._stream is None:
                 if isinstance(packet, dict):
-                    self._first_pose = (packet, context)
+                    pose_dict = packet.get('pose')
+                    vendor = packet.get('vendor') or {}
+                    child = pose_dict.get('child_frame_id') if isinstance(pose_dict, dict) else None
+                    ref = vendor.get('pose_reference') or (vendor.get('motus_slam') or {}).get('pose_reference')
+                    if isinstance(pose_dict, dict) and (
+                        ref == 'body'
+                        or (not ref and isinstance(child, str)
+                            and child.rsplit('/', 1)[-1] in ('base_link', 'base_footprint'))
+                    ):
+                        self._first_pose = (packet, context)
                 return
             self._observe_odom(packet, context)
 
