@@ -1122,6 +1122,17 @@ class NaviPlugin:
         if not self._binding.get("depth_map"):
             out.append("仅接深度摘要，退化为三分区避障。距离按目标所在的三分之一画面估计，"
                        "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
+        else:
+            mount = (self._depth_vendor or {}).get("body_mount")
+            if (isinstance(mount, dict) and mount.get("schema") == "motus.camera_mount/1"
+                    and not camera_mod.ground_origin(mount)):
+                out.append(
+                    f"相机声明了 body_mount，但 parent_frame={mount.get('parent_frame')!r} "
+                    "没有声明原点在地面（`origin: \"ground_projected\"`），"
+                    "**未启用机身投影**，退回 2D 相机模式。"
+                    "机身投影把外参的 z 当作相机离地高度来滤地面；若原点其实在骨盆或底盘平面，"
+                    "地面不会被滤掉，会被当成正前方一堵墙。"
+                    "请由该机型 Driver 把外参归一化到机身中心在地面的投影，并声明 origin。")
         if not self._binding.get("odom"):
             out.append("没接 state/odom —— 无卡死保护，撞上东西不会自己停；"
                        "目标被遮挡时只能按**指令**（而非实测）推算它去了哪；"

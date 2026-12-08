@@ -469,7 +469,7 @@ def test_capture_mount_subscription_retains_distinct_frame_stamps(monkeypatch):
     card = _card()
     node = _FakeNode()
     mount = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
-                 parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                 parent_frame="base_footprint", child_frame="optical", transform_direction="body_from_camera",
                  topic="/mount", epoch="epoch", version="v1")
     vendor = dict(frame_id="optical", clock_id="camera", body_mount=mount,
                   timestamp_semantics="source_capture_mapped",

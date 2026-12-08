@@ -430,7 +430,7 @@ def test_camera_mount_topic_accepts_static_mode():
             "topic": "/bumi/camera/rgbd/body_mount",
             "mode": "static",
             "length_unit": "m",
-            "parent_frame": "base_link",
+            "parent_frame": "base_footprint",
             "child_frame": "bumi_rgb_optical",
             "transform_direction": "body_from_camera",
             "epoch": "e1",
@@ -544,7 +544,7 @@ def test_static_body_mount_is_accepted_cached_and_reported_as_static(monkeypatch
     mount_decl = {
         "schema": "motus.camera_mount/1",
         "topic": "/rig/camera/body_mount",
-        "parent_frame": "base_link",
+        "parent_frame": "base_footprint",
         "child_frame": "optical",
         "mode": "static",
         "length_unit": "m",
@@ -808,3 +808,73 @@ def test_wide_fov_arrival_alignment_enforces_physical_angle_cap():
 
 
 
+
+
+def _mount_vendor(parent_frame, **extra):
+    mount = {
+        "schema": "motus.camera_mount/1",
+        "topic": "/rig/camera/body_mount",
+        "parent_frame": parent_frame,
+        "child_frame": "optical",
+        "mode": "static",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "epoch": "e1",
+        "version": "configured_mount_v1",
+        **extra,
+    }
+    return {
+        "frame_id": "optical",
+        "clock_id": "host_realtime",
+        "timestamp_semantics": "source_capture_mapped",
+        "clock_reference": {
+            "domain_id": "rig",
+            "clock_id": "host_realtime",
+            "timestamp_basis": "host_realtime",
+        },
+        "body_mount": mount,
+    }
+
+
+def test_body_projection_requires_a_declared_ground_origin():
+    """`navi` reads the transform's z as the camera's height above the ground.
+
+    A vendor `base_link` is usually the pelvis or the chassis plate, and the
+    two differ by the robot's whole standing height. Taking that number as a
+    ground height leaves the floor unfiltered, so it reads as a wall straight
+    ahead — a permanent "front blocked" with nothing in any log. It cannot be
+    told from the matrix either: 1.4 m above the ground and 0.4 m above a
+    pelvis are both plausible head mounts. So it has to be declared.
+    """
+    from plugins.navi import camera as camera_mod
+
+    # base_footprint is ground-projected by ROS convention: no extra field.
+    assert camera_mod.mount_topic(_mount_vendor("base_footprint"))
+
+    # base_link / body are not, and silence means "don't know", not "yes".
+    assert camera_mod.mount_topic(_mount_vendor("base_link")) is None
+    assert camera_mod.mount_topic(_mount_vendor("body")) is None
+
+    # ...but the publisher can say so, having normalised the translation.
+    assert camera_mod.mount_topic(_mount_vendor("base_link", origin="ground_projected"))
+    assert camera_mod.mount_topic(_mount_vendor("body", origin="ground_projected"))
+
+    # Anything else is still refused, including a plausible-looking value.
+    assert camera_mod.mount_topic(_mount_vendor("base_link", origin="base_link")) is None
+    assert camera_mod.mount_topic(_mount_vendor("pelvis", origin="ground_projected")) is None
+
+
+def test_an_undeclared_mount_origin_degrades_loudly_instead_of_projecting():
+    """The wrong direction to be wrong in is "quietly used anyway"."""
+    from plugins.navi import plugin
+
+    card = plugin.NaviPlugin({}, None)
+    card._running = True
+    card._binding = {"depth_map": "/rig/camera/depth"}
+    card._depth_vendor = _mount_vendor("base_link")
+
+    degraded = " ".join(card._degradations())
+    assert "ground_projected" in degraded and "2D" in degraded
+
+    card._depth_vendor = _mount_vendor("base_link", origin="ground_projected")
+    assert "ground_projected" not in " ".join(card._degradations())

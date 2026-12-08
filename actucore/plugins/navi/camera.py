@@ -142,6 +142,39 @@ def camera_id(declaration: dict) -> str:
     return str(declaration.get("id") or "")
 
 
+#: Parent frames whose origin is the body centre projected onto the ground.
+#: `base_footprint` is ground-projected by ROS convention, so declaring it is
+#: already the statement we need. `base_link` and `body` are not: most vendor
+#: URDFs put them at the pelvis or the chassis plate, and the two differ by the
+#: robot's whole standing height. Those must say so with `origin`.
+_GROUND_ORIGIN_FRAMES = ("base_footprint",)
+_GROUND_ORIGIN_FRAMES_BY_DECLARATION = ("base_link", "body")
+
+
+def ground_origin(mount) -> bool:
+    """Whether the mount's parent frame has its origin on the ground.
+
+    `navi` projects depth into the body frame and drops everything below 20 cm
+    as floor, which reads the transform's `z` as *height above the ground*. If
+    the publisher's origin is the pelvis instead, that number is short by the
+    robot's standing height, the floor is never dropped, and the ground reads
+    as a wall directly ahead — a permanent "front blocked" with nothing in any
+    log. The failure is not detectable from the matrix: a head camera 1.4 m
+    above the ground and one 0.4 m above a pelvis are both plausible mounts.
+
+    So it has to be declared, not guessed. "Don't know" is treated as "not
+    ground-projected" and the card stays in 2D camera mode, which is wrong in
+    the recoverable direction.
+    """
+    if not isinstance(mount, dict):
+        return False
+    frame = mount.get("parent_frame")
+    if frame in _GROUND_ORIGIN_FRAMES:
+        return True
+    return (frame in _GROUND_ORIGIN_FRAMES_BY_DECLARATION
+            and mount.get("origin") == "ground_projected")
+
+
 def mount_topic(vendor):
     """Use a body mount only when its camera also declares a pose-pairing clock."""
     mount = vendor.get("body_mount")
@@ -152,7 +185,9 @@ def mount_topic(vendor):
             or vendor.get("timestamp_semantics") != "source_capture_mapped"
             or not isinstance(mount, dict) or mount.get("schema") != "motus.camera_mount/1"
             or mount.get("mode") not in ("dynamic", "static") or mount.get("length_unit") != "m"
-            or mount.get("parent_frame") not in ("base_link", "base_footprint", "body")
+            or mount.get("parent_frame") not in (*_GROUND_ORIGIN_FRAMES,
+                                                 *_GROUND_ORIGIN_FRAMES_BY_DECLARATION)
+            or not ground_origin(mount)
             or mount.get("transform_direction") != "body_from_camera"
             or mount.get("child_frame") != vendor.get("frame_id")
             or not all(isinstance(value, str) and value for value in

@@ -111,7 +111,7 @@ def test_unpaired_target_range_can_only_veto_motion(paired_range, latest_range, 
 
 def register_dynamic_camera(card):
     declaration = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
-                       parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                       parent_frame="base_footprint", child_frame="optical", transform_direction="body_from_camera",
                        topic="/mount", epoch="epoch", version="v1")
     vendor = dict(frame_id="optical", clock_id="camera", body_mount=declaration,
                   timestamp_semantics="source_capture_mapped",
@@ -517,7 +517,7 @@ def test_optional_body_mount_unavailable_falls_back_to_2d_camera_mode(monkeypatc
             registration="registered_rectified",
             body_mount=dict(
                 schema="motus.camera_mount/1", topic="/rig/camera/rgbd/body_mount",
-                parent_frame="base_link", child_frame="optical", mode="dynamic",
+                parent_frame="base_footprint", child_frame="optical", mode="dynamic",
                 transform_direction="body_from_camera", status="unavailable",
             ),
         ),
