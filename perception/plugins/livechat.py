@@ -832,7 +832,7 @@ TOOLS = [{
             },
             "room": {
                 "type": "string",
-                "description": "预设名（如 company_bilibili）、房间号、直播间链接或 mock；留空自动选唯一预设",
+                "description": "预设名（配置保存并刷新后变为下拉选项）、房间号、直播间链接或 mock；留空自动选唯一预设",
             },
             "include_enter": {
                 "type": "boolean",
@@ -861,7 +861,15 @@ TOOLS = [{
                 "type": "object",
                 "default": {},
                 "title": "预设直播间",
-                "description": "Named rooms: {name: {platform, room_id}} so agent-core can start by name (e.g. company_bilibili)",
+                "description": (
+                    "填写 JSON 对象，格式为 {\"预设名称\": {\"platform\": \"bilibili\", \"room_id\": \"房间号或链接\"}}。\n"
+                    "示例：\n"
+                    "{\n"
+                    "  \"company_bilibili\": {\"platform\": \"bilibili\", \"room_id\": \"22908869\"},\n"
+                    "  \"test_room\": {\"platform\": \"bilibili\", \"room_id\": \"https://live.bilibili.com/84074\"}\n"
+                    "}\n"
+                    "保存后重连/刷新页面可在 room 栏直接下拉选择预设名称。"
+                ),
                 "additionalProperties": {
                     "type": "object",
                     "properties": {
@@ -928,7 +936,13 @@ class LivechatPlugin:
         self._events: deque[dict] = deque(maxlen=self._config["buffer_size"])
 
     def get_tools(self) -> list[dict]:
-        return [dict(TOOLS[0])]
+        from copy import deepcopy
+        tool = deepcopy(TOOLS[0])
+        with self._lock:
+            names = sorted(self._config["rooms"].keys())
+        if names:
+            tool["inputSchema"]["properties"]["room"]["enum"] = names
+        return [tool]
 
     def _public_config(self) -> dict:
         return {

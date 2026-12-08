@@ -401,6 +401,18 @@ def test_room_switch_clears_old_events_include_enter_updates_and_truncates():
     plugin.dispatch(CARD, {"action": "stop"})
 
 
+def test_get_tools_exposes_configured_room_names_as_dropdown_enum():
+    plugin = LivechatPlugin({}, _FakeExecutor())
+    assert "enum" not in plugin.get_tools()[0]["inputSchema"]["properties"]["room"]
+
+    plugin.dispatch(CARD, {"action": "config", "rooms": {
+        "zeta": {"platform": "bilibili", "room_id": "84074"},
+        "company_bilibili": {"platform": "bilibili", "room_id": "22908869"},
+    }})
+    room_prop = plugin.get_tools()[0]["inputSchema"]["properties"]["room"]
+    assert room_prop["enum"] == ["company_bilibili", "zeta"]
+
+
 def test_cookie_rejects_control_chars_and_never_leaks_in_logs(caplog):
     secret = "SESSDATA=super_secret_val\r\nX-Injected: 1"
     with pytest.raises(ValueError, match="控制字符"):
