@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import select
 import subprocess
 import tempfile
 import threading
@@ -49,6 +50,8 @@ SAMPLE_RATE = 16000
 DEFAULT_FPS = 15
 DEFAULT_BITRATE_KBPS = 2500
 DEFAULT_STALL_TIMEOUT_S = 10.0
+DEFAULT_WRITE_BUDGET_S = 5.0
+TCP_WRITE_BUDGET_S = 0.5
 # Boot ordering: the driver's publisher usually appears after perception starts.
 DISCOVERY_TIMEOUT_S = 10.0
 # File recordings live under one configured root, never wherever a caller points.
@@ -247,7 +250,7 @@ TOOLS = [{
             'input_topic': {'type': 'string'},
             'input_topics': {'type': 'array', 'items': {'type': 'string'}},
             'destination': {'type': 'string',
-                            'description': '「播到哪里（可保存多个）」里的名字'},
+                            'description': '「播到哪里（可保存多个）」里的名称；配置保存并刷新后会变为下拉选项'},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30},
             'bitrate_kbps': {'type': 'integer', 'minimum': 200, 'maximum': 20000},
         },
@@ -273,9 +276,17 @@ TOOLS = [{
                                  'properties': {'kind': {'type': 'string', 'enum': list(TARGETS)},
                                                 'url': {'type': 'string'}},
                                  'required': ['kind', 'url']},
-                             'description': '名字 → {kind, url}。kind 是 rtmp/tcp/file，'
-                                            'url 是该类型的完整地址。开播时只报名字，推流码不进对话；'
-                                            '导出方案时整项清空。'},
+                             'description': (
+                                 '填写 JSON 对象，格式为 {"目标名称": {"kind": "类型", "url": "完整地址"}}，'
+                                 'kind 支持 rtmp / tcp / file。\n'
+                                 '示例：\n'
+                                 '{\n'
+                                 '  "company_bilibili": {"kind": "rtmp", "url": "rtmp://10.100.128.111:1935/livehime"},\n'
+                                 '  "lan_screen": {"kind": "tcp", "url": "tcp://0.0.0.0:8600"},\n'
+                                 '  "local_record": {"kind": "file", "url": "/models/stream/take.mp4"}\n'
+                                 '}\n'
+                                 '开播时只选名称（推流码不进对话）；保存后重连/刷新页面可在 destination 栏下拉选择。'
+                                 '导出方案时整项清空。')},
             'fps': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'default': DEFAULT_FPS,
                     'title': '帧率', 'advanced': True},
             'bitrate_kbps': {'type': 'integer', 'minimum': 200, 'maximum': 20000,
@@ -351,9 +362,14 @@ class StreamPlugin:
 
     def get_tools(self):
         from copy import deepcopy
-        # Never seed the schema with the configured address: tools/list is
-        # readable by any MCP caller, and the address carries the stream key.
-        return deepcopy(TOOLS)
+        # Never seed the schema with configured URLs/keys: tools/list is
+        # readable by any MCP caller. Expose only the saved target names so
+        # the canvas renders them as dropdown options.
+        tools = deepcopy(TOOLS)
+        names = sorted(self._destinations())
+        if names:
+            tools[0]['inputSchema']['properties']['destination']['enum'] = names
+        return tools
 
     # ── 输入 ────────────────────────────────────────────────────────────────
 
@@ -742,12 +758,13 @@ class StreamPlugin:
         # Give a wrong address or a rejected key a chance to fail now rather than
         # reporting "live" and never sending a byte.
         time.sleep(STARTUP_CHECK_S)
-        if proc.poll() not in (None, 0):
+        if proc.poll() is not None:
             detail = self._read_log(log_file, destination)
             code = proc.returncode
-            self._last_error = detail or f'编码器退出（退出码 {code}）'
             with self._lock:
+                existing_err = self._last_error
                 self._stop_locked()
+            self._last_error = existing_err or detail or f'编码器退出（退出码 {code}）'
             return {'state': 'error', 'error': f'开播失败：{self._last_error}'}
         return self._info()
 
@@ -776,10 +793,8 @@ class StreamPlugin:
         pcm_carry = 0.0
         stall_timeout = clamp_float(self._cfg.get('stall_timeout_s'), 1.0, 600.0,
                                     DEFAULT_STALL_TIMEOUT_S)
-        # One threshold, not two. Skipping only the video between the stale limit
-        # and the stall timeout left up to seven seconds of audio with no matching
-        # pictures, and still counted those ticks as frames.
-        stall_timeout = min(stall_timeout, _MAX_FRAME_AGE_S)
+        is_tcp = stream.get('target') == 'tcp'
+        write_budget = TCP_WRITE_BUDGET_S if is_tcp else DEFAULT_WRITE_BUDGET_S
         failed = False
         last_write_at = time.monotonic()
         try:
@@ -789,19 +804,23 @@ class StreamPlugin:
                     self._last_error = '摄像头超过 {} 秒没有新画面，已停止直播'.format(
                         int(round(stall_timeout)))
                     break
-                if not self._write(proc.stdin, self._jpeg):
-                    failed, self._last_error = True, '写视频给编码器失败'
+                if not self._write(proc.stdin, self._jpeg, budget=write_budget,
+                                   allow_drop=is_tcp, cancel=cancel, proc=proc):
+                    if not cancel.is_set():
+                        failed, self._last_error = True, '写视频给编码器失败'
                     break
                 pcm_per_tick, pcm_carry = pcm_bytes_per_tick(self._fps(), pcm_carry)
                 pcm = self._take_pcm(pcm_per_tick)
-                if not self._write_fd(audio_w, pcm):
-                    failed, self._last_error = True, '写音频给编码器失败'
+                if not self._write_fd(audio_w, pcm, budget=write_budget,
+                                      allow_drop=is_tcp, cancel=cancel, proc=proc):
+                    if not cancel.is_set():
+                        failed, self._last_error = True, '写音频给编码器失败'
                     break
                 last_write_at = time.monotonic()
                 self._frames += 1
                 remaining = tick - (time.monotonic() - started)
                 if remaining > 0:
-                    time.sleep(remaining)
+                    cancel.wait(remaining)
         finally:
             # An encoder that stops without `end_live` must say so; otherwise
             # `info` shows neither live nor a reason. Exit code 0 counts too — a
@@ -823,21 +842,39 @@ class StreamPlugin:
                 if self._stream is stream:
                     self._stop_locked()
 
-    def _write(self, handle, data, budget=0.5):
+    def _write(self, handle, data, budget=DEFAULT_WRITE_BUDGET_S,
+               allow_drop=True, cancel=None, proc=None):
         """Write the whole frame or fail the stream — never leave half of one.
 
         A pipe only guarantees atomicity up to PIPE_BUF, and a JPEG is far
         larger, so a nonblocking write can accept a prefix. Dropping the rest
         would corrupt the MJPEG byte stream while the frame counter still moved;
-        instead the remainder is retried for a bounded time, and if it cannot be
-        finished the stream is torn down rather than poisoned.
+        instead the remainder is retried for a bounded time (5s for RTMP/file
+        to survive handshake and encoder warmup), and if it cannot be finished
+        the stream is torn down rather than poisoned.
         """
         if not data:
             return True
+        fd = None
+        if hasattr(handle, 'fileno'):
+            try:
+                cand = handle.fileno()
+                if isinstance(cand, int) and cand >= 0:
+                    fd = cand
+            except Exception:
+                fd = None
+        if fd is not None:
+            return self._write_fd(fd, data, budget=budget,
+                                  allow_drop=allow_drop, cancel=cancel, proc=proc)
+
         view = memoryview(data)
         sent = 0
         deadline = time.monotonic() + budget
         while sent < len(data):
+            if cancel is not None and cancel.is_set():
+                return False
+            if proc is not None and proc.poll() is not None:
+                return False
             try:
                 wrote = handle.write(view[sent:]) or 0
             except BlockingIOError:
@@ -849,27 +886,38 @@ class StreamPlugin:
                 continue
             if time.monotonic() > deadline:
                 if sent:
-                    # A prefix of this JPEG is already on the wire. It cannot be
-                    # taken back, and the next frame would be appended straight
-                    # after it — a truncated MJPEG frame poisons the stream. This
-                    # has to fail rather than be "dropped".
                     self._truncated_writes += 1
                     return False
-                # Nothing was written: the encoder is simply not reading yet (a
-                # listening tcp outlet reads only once a client connects), so
-                # dropping this frame is safe.
                 self._stalled_writes += 1
-                return True
+                return bool(allow_drop)
             time.sleep(0.002)
         return True
 
-    def _write_fd(self, fd, data, budget=0.5):
+    def _write_fd(self, fd, data, budget=DEFAULT_WRITE_BUDGET_S,
+                  allow_drop=True, cancel=None, proc=None):
         if not data:
             return True
         view = memoryview(data)
         sent = 0
         deadline = time.monotonic() + budget
         while sent < len(data):
+            if cancel is not None and cancel.is_set():
+                return False
+            if proc is not None and proc.poll() is not None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if sent:
+                    self._truncated_writes += 1
+                    return False        # half a chunk would misalign the samples
+                self._stalled_writes += 1
+                return bool(allow_drop)
+            try:
+                _, ready, _ = select.select([], [fd], [], min(0.1, remaining))
+            except (OSError, ValueError):
+                ready = [fd]
+            if not ready:
+                continue
             try:
                 wrote = os.write(fd, view[sent:])
             except BlockingIOError:
@@ -878,14 +926,6 @@ class StreamPlugin:
                 return False
             if wrote:
                 sent += wrote
-                continue
-            if time.monotonic() > deadline:
-                if sent:
-                    self._truncated_writes += 1
-                    return False        # half a chunk would misalign the samples
-                self._stalled_writes += 1
-                return True
-            time.sleep(0.002)
         return True
 
     def _end_live(self):

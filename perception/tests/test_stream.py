@@ -740,3 +740,29 @@ def test_a_raw_url_is_not_accepted_as_an_outlet_any_more():
                                         'destination': 'rtmp://other/live/x'})
     assert result['state'] == 'error'
     assert 'company' in result['error']
+
+
+def test_get_tools_exposes_saved_destination_names_as_enum_without_keys():
+    plugin = _plugin()
+    assert 'enum' not in plugin.get_tools()[0]['inputSchema']['properties']['destination']
+
+    plugin.dispatch('stream', {'action': 'config', 'destinations': {
+        'lan_screen': {'kind': 'tcp', 'url': 'tcp://0.0.0.0:8600'},
+        'company_bilibili': {'kind': 'rtmp', 'url': 'rtmp://h/live/TOP_SECRET_KEY'},
+    }})
+    tools = plugin.get_tools()
+    dest_prop = tools[0]['inputSchema']['properties']['destination']
+    assert dest_prop['enum'] == ['company_bilibili', 'lan_screen']
+    assert 'TOP_SECRET_KEY' not in json.dumps(tools)
+
+
+def test_rtmp_write_budget_survives_handshake_delay_and_cancels_promptly():
+    import threading
+    import time
+    assert stream_module.DEFAULT_WRITE_BUDGET_S >= 5.0
+    cancel = threading.Event()
+    cancel.set()
+    # Cancelled write exits immediately instead of waiting out the full 5s budget.
+    start = time.monotonic()
+    assert _plugin()._write(_PrefixThenBlock(take=0), b'frame', budget=5.0, cancel=cancel) is False
+    assert time.monotonic() - start < 0.5
