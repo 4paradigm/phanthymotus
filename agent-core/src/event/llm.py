@@ -2238,7 +2238,7 @@ class Event:
 
         keep = max_kept
         # 触发条件1: 窗口之外攒够一块
-        need_compress = len(self._turns) > max_kept + chunk
+        need_compress = len(self._turns) >= max_kept + chunk
         # 触发条件2: 字符超限（兜底）—— 轮数不多但每轮很长
         if not need_compress and _estimate_chars(self._turns) > threshold:
             need_compress = True

@@ -35,9 +35,9 @@ from config import _get_conn  # noqa: E402
 
 llm_mod = sys.modules['event.llm']
 
-# 默认 tier1 = 6、tier2 = 8、compress_chunk_turns = 6：超过 20 轮才压，压掉窗口外的部分
+# 默认 tier1 = 6、tier2 = 8、compress_chunk_turns = 6：窗口外攒够 6 轮（共 20 轮）就压，压掉窗口外的部分
 WINDOW = 14
-TRIGGER = 21
+TRIGGER = 20
 
 
 def _turn(i: int) -> list[dict]:
@@ -133,7 +133,7 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(ev._turns[-1], new_b)
         self.assertIs(ev._turns[-2], new_a)
         self.assertEqual(len(ev._turns), WINDOW + 2)
-        self.assertEqual(ev._turns[0][0]['content'], '访客第 7 句')
+        self.assertEqual(ev._turns[0][0]['content'], f'访客第 {TRIGGER - WINDOW} 句')
 
     async def test_only_one_compression_in_flight(self):
         ev = llm_mod.Event()
@@ -289,7 +289,7 @@ class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
 
         async def compress(turns):
             await release.wait()
-            return '[历史摘要] 前七位访客'
+            return '[历史摘要] 前六位访客'
 
         with _Patched(compress):
             await ev._maybe_compress(background=True)
@@ -302,10 +302,10 @@ class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
             await ev._compress_task
 
         text = _history_text(ev)
-        self.assertIn('[历史摘要] 前七位访客', text)
-        for i in range(7):
+        self.assertIn('[历史摘要] 前六位访客', text)
+        for i in range(TRIGGER - WINDOW):
             self.assertNotIn(f'访客第 {i} 句', text)
-        for i in list(range(7, TRIGGER)) + [100, 101]:
+        for i in list(range(TRIGGER - WINDOW, TRIGGER)) + [100, 101]:
             self.assertIn(f'访客第 {i} 句', text)
 
     async def test_compression_never_shrinks_the_visible_window(self):
@@ -319,9 +319,13 @@ class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
             await ev._maybe_compress()
             self.assertEqual(len(ev._turns), WINDOW)
             # 窗口之外还没攒够一块，不再压
-            ev._turns += [_turn(100 + i) for i in range(6)]
+            ev._turns += [_turn(100 + i) for i in range(5)]
             await ev._maybe_compress()
-            self.assertEqual(len(ev._turns), WINDOW + 6)
+            self.assertEqual(len(ev._turns), WINDOW + 5)
+            # 攒够 compress_chunk_turns（6）轮就压，不多等一轮
+            ev._turns.append(_turn(105))
+            await ev._maybe_compress()
+            self.assertEqual(len(ev._turns), WINDOW)
 
     async def test_no_compression_below_threshold(self):
         ev = llm_mod.Event()
