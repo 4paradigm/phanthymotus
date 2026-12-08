@@ -868,7 +868,8 @@ For explicit PiPER AMD64 builds, the same `.env` can optionally set:
 | Variable | Behavior |
 |----------|----------|
 | `PIPER_AMD64_ROS_REPOSITORY` | Approved alternate ROS repository/tag; the Driver appends its fixed OCI digest. Default: `ros:humble-ros-base`. |
-| `PIPER_APT_MIRROR` | Approved HTTPS mirror hostname serving `/ubuntu` and `/ros2/ubuntu`; `MIRROR=tuna` selects TUNA when unset; otherwise use upstream APT. |
+| `PIPER_APT_MIRROR` | Approved HTTPS Ubuntu mirror hostname serving `/ubuntu`; `MIRROR=tuna` selects TUNA when unset; otherwise use upstream Ubuntu APT. |
+| `PIPER_ROS_APT_MIRROR` | Independent, explicitly approved HTTPS ROS repository URL (e.g. `https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu` where verified). Unset preserves the signed upstream ROS source. |
 | `PIPER_SDK_URL` | Approved HTTPS SDK ZIP URL without a fragment. The fixed SDK SHA256 still applies. |
 
 These variables are inherited from the existing Compose `env_file` and build subprocess environment. They do not replace the Agent image's own mirrors or ARM64 defaults. Prefer the approved project COS artifact once published; do not assume that the suggested COS object already exists.
