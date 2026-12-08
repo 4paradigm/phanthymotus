@@ -661,7 +661,9 @@ class SavedMapNavigation:
         checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         score, med_err, _, best_vm, best = checks[0]
         rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
-        accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
+        ambiguous_cold = (bool(self._visual_keyframes) and best_vm < 20
+                          and len(self._window) < 4 and (score - rival) < .04)
+        accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN and not ambiguous_cold
         correction = best @ inv if accepted else None
         return correction, score, rival, med_err, best_vm
 

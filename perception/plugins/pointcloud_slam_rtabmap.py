@@ -61,6 +61,8 @@ def mapping_parameters(database_path, namespace, settings):
         'Reg/Strategy': '1', 'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
         'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
+        'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
+        'Grid/RayTracing': 'true',
         'RGBD/ProximityBySpace': 'true', 'RGBD/NeighborLinkRefining': 'true',
         # Scan-only one-to-one registration needs a non-null pose guess.
         'RGBD/ProximityOdomGuess': 'true', 'RGBD/ProximityPathMaxNeighbors': '1',

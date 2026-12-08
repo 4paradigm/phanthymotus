@@ -1007,6 +1007,9 @@ class RtabmapNode(Node):
                     fallback = capture['child_from_cloud'] if capture is not None else None
             mount = (saved_mount if saved_mount is not None else
                      self._rgb.capture_mount(rgb_stamp, fallback, now_ns))
+            if mount is None and abs(rgb_stamp - stamp) < 1_000_000 and fallback is not None:
+                mount = (fallback if self._rgb.depth_from_color is None
+                         else fallback @ self._rgb.depth_from_color)
             if mount is None:
                 return None
         # Express the camera at its real capture time relative to the scan's

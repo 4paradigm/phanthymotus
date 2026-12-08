@@ -117,7 +117,7 @@ TOOLS = [
                 "max_points": {"type": "integer", "description": "每帧最多点数（上限 40000，由渲染器决定）", "default": 20000, "scope": "instance"},
                 "min_depth_m": {"type": "number", "description": "最近有效距离（米）", "default": 0.1, "scope": "instance"},
                 "max_depth_m": {"type": "number", "description": "最远有效距离（米）", "default": 10.0, "scope": "instance"},
-                "far_outlier_filter": {"type": "boolean", "description": "是否启用远距飞点与掠射角离群过滤", "default": False, "scope": "instance"},
+                "far_outlier_filter": {"type": "boolean", "description": "是否启用远距飞点与掠射角离群过滤", "default": True, "scope": "instance"},
                 "far_range_m": {"type": "number", "description": "远距离群过滤起始距离（米）", "default": 4.5, "scope": "instance"},
             },
         },
@@ -188,7 +188,7 @@ class _PointCloudNode(Node):
                  fps: float, max_points: int, min_depth_m: float,
                  max_depth_m: float,
                  node_suffix: str,
-                 *, far_outlier_filter: bool = False, far_range_m: float = 4.5):
+                 *, far_outlier_filter: bool = True, far_range_m: float = 4.5):
         super().__init__(f"pointcloud_{node_suffix}" if node_suffix else "pointcloud")
         self._mode = "depth"
         self._input_topic = input_topic or ''
@@ -625,7 +625,7 @@ class PointCloudPerceptionPlugin:
         self._max_points = max(100, min(MAX_POINTS, int(plugin_cfg.get("max_points", 20000))))
         self._min_depth_m = float(plugin_cfg.get("min_depth_m", 0.1))
         self._max_depth_m = float(plugin_cfg.get("max_depth_m", 10.0))
-        self._far_outlier_filter = bool(plugin_cfg.get("far_outlier_filter", False))
+        self._far_outlier_filter = bool(plugin_cfg.get("far_outlier_filter", True))
         self._far_range_m = float(plugin_cfg.get("far_range_m", 4.5))
         self._nodes: dict[str, _PointCloudNode] = {}
         self._instance_configs: dict[str, dict] = {}
