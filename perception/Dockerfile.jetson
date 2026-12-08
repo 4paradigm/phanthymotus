@@ -14,7 +14,7 @@ ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG JP_VERSION=511
 ARG ENABLE_VITS2_TRT=1
 
-FROM bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp${JP_VERSION}-torch
+FROM bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp${JP_VERSION}-torch AS runtime-base
 ARG PYPI_MIRROR APT_MIRROR JP_VERSION ENABLE_VITS2_TRT
 
 # ── Everything that differs per JetPack line, resolved once ──────────────────
@@ -579,6 +579,9 @@ assert not any(0x4E00 <= ord(c) <= 0x9FFF for c in out), out; \
 print('[build] janome ok, no kanji left: %s' % out)"; \
     fi && rm -f /tmp/ja-requirements.txt
 
+# ── Native RTAB-Map builder stage (keeps compilers and -dev packages out of runtime) ──
+FROM runtime-base AS rtabmap-builder
+ARG JP_VERSION
 # Native dependencies are cached independently of application changes.
 WORKDIR /work
 # Native RTAB-Map 0.22.1 + its Humble wrapper, built against each image's ROS,
@@ -785,7 +788,40 @@ RUN set -e; \
     printf '%s\n' 'motus_scan_origin_recovery/1' > /opt/rtabmap_ros/share/rtabmap_slam/motus_scan_origin_recovery_v1; \
     printf '%s\n' 'motus_chassis_origin_recovery/1' > /opt/rtabmap_ros/share/rtabmap_slam/motus_chassis_origin_recovery_v1; \
     printf '%s\n' 'motus_temporal_ground_height/1' > /opt/rtabmap_ros/share/rtabmap_slam/motus_temporal_ground_height_v1; \
+    mkdir -p /opt/rtabmap_stage/lib /opt/rtabmap_stage/bin; \
+    cp -a /usr/local/lib/librtabmap*.so* /opt/rtabmap_stage/lib/; \
+    cp -a /usr/local/bin/motus-saved-grid /opt/rtabmap_stage/bin/; \
     cd /work; rm -rf /tmp/rtabmap-ws /tmp/build_rtabmap_ros_group.sh
+
+# ── Final runtime stage ────────────────────────────────────────────
+FROM runtime-base AS runtime
+ARG JP_VERSION ENABLE_THAI_TTS
+WORKDIR /work
+
+# Copy only the compiled RTAB-Map runtime libraries, motus-saved-grid binary,
+# and /opt/rtabmap_ros overlay from rtabmap-builder (no compilers or -dev headers).
+COPY --from=rtabmap-builder /opt/rtabmap_stage/lib/ /usr/local/lib/
+COPY --from=rtabmap-builder /opt/rtabmap_stage/bin/ /usr/local/bin/
+COPY --from=rtabmap-builder /opt/rtabmap_ros/ /opt/rtabmap_ros/
+
+# Install only the runtime shared libraries required by RTAB-Map/PCL/Boost/SQLite.
+RUN set -e; \
+    mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig; \
+    printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig; chmod +x /usr/sbin/ldconfig; \
+    apt-get update; apt-get install -y --no-install-recommends --no-upgrade \
+      libpcl-common* libpcl-io* libpcl-filters* libpcl-kdtree* libpcl-octree* \
+      libpcl-registration* libpcl-sample-consensus* libpcl-search* libpcl-segmentation* \
+      libpcl-surface* libpcl-features* \
+      libsqlite3-0 zlib1g libssl3 || \
+    apt-get install -y --no-install-recommends --no-upgrade \
+      libpcl-common* libpcl-io* libpcl-filters* libpcl-kdtree* libpcl-octree* \
+      libpcl-registration* libpcl-sample-consensus* libpcl-search* libpcl-segmentation* \
+      libpcl-surface* libpcl-features* \
+      libsqlite3-0 zlib1g libssl1.1; \
+    mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig; \
+    ldconfig || echo '[build] ldconfig skipped under emulation'; \
+    apt-get clean; \
+    rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*
 
 # ── Application code ───────────────────────────────────────────────
 COPY perception/main.py    /work/main.py

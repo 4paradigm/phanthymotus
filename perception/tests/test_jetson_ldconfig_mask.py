@@ -14,14 +14,14 @@ DOCKERFILE = Path(__file__).parents[1] / 'Dockerfile.jetson'
 def mask_commands(index):
     recipe = DOCKERFILE.read_text().replace('\\\n', ' ')
     starts = list(re.finditer(r'(?:mv|cp -a) /usr/sbin/ldconfig ', recipe))
-    assert len(starts) == 4
+    assert len(starts) == 5
     commands = recipe[starts[index].start():]
     restore = re.search(r'\bmv(?: -f)? \S+ /usr/sbin/ldconfig(?=[ ;&])', commands)
     assert restore is not None
     return commands[:restore.end()]
 
 
-@pytest.mark.parametrize('index', range(4), ids=['system', 'espeak', 'python-dev', 'rtabmap'])
+@pytest.mark.parametrize('index', range(5), ids=['system', 'espeak', 'python-dev', 'rtabmap-builder', 'rtabmap-runtime'])
 @pytest.mark.parametrize('wrapped', [False, True], ids=['native-binary', 'usrmerge-wrapper'])
 def test_mask_restores_executable_without_overwriting_real_binary(tmp_path, index, wrapped):
     sbin = tmp_path / 'usr/sbin'
