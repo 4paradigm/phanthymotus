@@ -194,7 +194,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         exec(compile(module, llm_module.__file__, 'exec'), namespace)
         return namespace['_dispatch']
 
-    async def test_system_tool_advertisement_is_read_only_even_for_unrestricted_operator(self):
+    async def test_system_tool_advertisement_allows_only_reads_and_scoped_skills(self):
         tree = ast.parse(pathlib.Path(llm_module.__file__).read_text())
         registration = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
                             and isinstance(n.func, ast.Name) and n.func.id == '_build_system_tools')
@@ -202,7 +202,8 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
         # Include an unrecognised future system tool: new persistent execution
         # paths must not become available just because a peer has '*'.
         names.append('future_background_executor')
-        expected = {'finish', 'WebSearch', 'search_history', 'memory_recall', 'raw_input_info'}
+        expected = {'finish', 'WebSearch', 'search_history', 'memory_recall', 'raw_input_info',
+                    'activate_skill', 'deactivate_skill', 'skill_file'}
         turn = next(n for n in ast.walk(tree)
                     if isinstance(n, ast.AsyncFunctionDef) and n.name == '_one_turn')
         start = next(i for i, n in enumerate(turn.body) if isinstance(n, ast.Assign)
@@ -222,7 +223,7 @@ class LanAuthorizationTest(unittest.IsolatedAsyncioTestCase):
     async def test_no_scheduled_or_background_work_survives_peer_revocation(self):
         for tool in ('schedule_create', 'subagent_spawn', 'subagent_spawn_sync',
                      'subagent_message', 'peer_call', 'peer_delegate', 'task_create',
-                     'task_update', 'update_memory', 'activate_skill', 'Bash',
+                     'task_update', 'update_memory', 'Bash',
                      'PythonExec', 'Write', 'Edit', 'WebFetch'):
             with self.subTest(tool=tool):
                 deferred = []

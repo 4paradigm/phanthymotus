@@ -1,16 +1,10 @@
 """
 channel/adapters/lan.py — peer-to-peer messaging over the local network.
 
-The design decision worth understanding: LAN A2A is implemented as a
-**ChannelAdapter**, not as a parallel messaging stack. `channel/` already solved
-the hard parts — the unified InboundMessage/OutboundMessage shape, ACL roles,
-`expect_reply` loop guarding, the proactive-mention rate limit, collector
-batching by trust class, and canvas `channel_request` routing. Reusing it means
-Feishu and LAN present *identical* semantics to the agent, so:
-
-  * not a line of prompt changes;
-  * "internet when there is one, LAN when there isn't" is two configured
-    channels, not a fallback mechanism anyone had to write.
+LAN A2A uses the normal Channel canvas and peer authorization. Requests and
+final replies have explicit correlation IDs; final replies cannot request
+another reply. A local caller may wait for its requested result without
+transferring its execution authority to the remote agent.
 
 Unlike every other adapter this one opens no socket. Inbound messages arrive at
 `POST /api/peer/inbox/message` on the Agent Core's existing FastAPI server
@@ -25,6 +19,8 @@ to get out of sync with that.
 
 import asyncio
 import time
+from collections import OrderedDict
+from uuid import uuid4
 
 from channel.adapter import (
     ChannelAdapter, InboundMessage, OnMessageCallback, OutboundMessage,
@@ -52,12 +48,18 @@ async def deliver(peer_id: str, payload: dict) -> tuple[bool, str]:
     Called from api/peer.py. The signature is already checked there; this only
     decides which channel should own the message.
     """
+    if not isinstance(payload, dict):
+        return False, 'message must be an object'
+    if not isinstance(payload.get('channel_id', ''), str):
+        return False, 'invalid channel_id'
     adapters = active_adapters()
     if not adapters:
         return False, 'no lan channel is running on this agent'
 
     target = payload.get('channel_id', '')
     adapter = _active.get(target) if target else None
+    if target and adapter is None:
+        return False, 'unknown LAN channel_id'
     if adapter is None:
         # A peer does not necessarily know our channel ids. One running lan
         # channel is the common case, so route there rather than reject; with
@@ -81,6 +83,10 @@ class LanAdapter(ChannelAdapter):
                  on_message: OnMessageCallback):
         super().__init__(channel_id, platform, config, on_message)
         self._last_error = ''
+        self._seen: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._inbound_rate: dict[str, list[float]] = {}
+        self._requests: dict[str, tuple[str, float]] = {}
+        self._waiters: dict[str, asyncio.Future] = {}
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -94,6 +100,10 @@ class LanAdapter(ChannelAdapter):
     async def stop(self) -> None:
         _active.pop(self.channel_id, None)
         self._running = False
+        for future in self._waiters.values():
+            if not future.done():
+                future.set_result({'status': 'disconnected'})
+        self._requests.clear()
 
     async def health_check(self) -> tuple[bool, str]:
         """Probe every paired peer, not just our own flag.
@@ -158,15 +168,59 @@ class LanAdapter(ChannelAdapter):
         message so collection and tool dispatch can enforce the paired peer's
         current role and tool_filter instead of the Feishu bot allowlist.
         """
-        text = (payload.get('text') or '').strip()
-        if not text:
-            return False, 'empty text'
+        if not self._running:
+            return False, 'adapter not running'
+        if not isinstance(payload, dict):
+            return False, 'message must be an object'
+        text = payload.get('text')
+        if not isinstance(text, str) or not text.strip() or len(text) > 32000:
+            return False, 'text must contain 1..32000 characters'
+        for key in ('message_id', 'reply_to_message_id', 'reply_channel_id'):
+            if not isinstance(payload.get(key, ''), str) or len(payload.get(key, '')) > 256:
+                return False, f'invalid {key}'
+        if not isinstance(payload.get('expect_reply', False), bool):
+            return False, 'expect_reply must be a boolean'
+        wire_id = payload.get('message_id') or uuid4().hex
+        reply_to = payload.get('reply_to_message_id', '')
+        if reply_to and payload.get('expect_reply'):
+            return False, 'a final reply cannot request another reply'
 
-        peer = store.get(peer_id)
+        peer = await asyncio.to_thread(store.get, peer_id)
         if peer is None:
             return False, 'unknown peer'
         if peer['role'] == 'blocked':
             return False, 'blocked'
+
+        now = time.monotonic()
+        self._seen = OrderedDict((key, expiry) for key, expiry in self._seen.items() if expiry > now)
+        key = (peer_id, wire_id)
+        if key in self._seen:
+            return True, 'duplicate'
+        rate_window = [stamp for stamp in self._inbound_rate.get(peer_id, [])
+                       if now - stamp < 60]
+        if len(rate_window) >= 60:
+            self._inbound_rate[peer_id] = rate_window
+            return False, 'peer message rate limit exceeded'
+        rate_window.append(now)
+        self._inbound_rate[peer_id] = rate_window
+        if reply_to:
+            request = self._requests.get(reply_to)
+            if not request or request[0] != peer_id or request[1] <= now:
+                # Late/unsolicited results must not start a new autonomous turn.
+                return False, 'unknown or expired request'
+        self._seen[key] = now + 600
+        while len(self._seen) > 4096:
+            self._seen.popitem(last=False)
+
+        # A synchronous request's response goes back to its waiting local turn,
+        # not the main event queue (which is occupied by that same turn).
+        if reply_to and reply_to in self._waiters:
+            future = self._waiters[reply_to]
+            if not future.done():
+                future.set_result({'status': 'replied', 'peer_id': peer_id,
+                                   'message_id': reply_to, 'text': text})
+            self._requests.pop(reply_to, None)
+            return True, ''
 
         msg = InboundMessage(
             platform='lan',
@@ -175,14 +229,74 @@ class LanAdapter(ChannelAdapter):
             chat_id=peer_id,  # one conversation per peer
             display_name=peer['display_name'] or peer_id[:12],
             text=text,
-            message_id=payload.get('message_id') or f'{peer_id}:{time.time():.6f}',
+            message_id=f'{peer_id}:{wire_id}',
             sender_type='bot',
             chat_type='p2p',
             expect_reply=bool(payload.get('expect_reply')),
+            lan_message_id=wire_id,
+            lan_reply_channel_id=payload.get('reply_channel_id', ''),
+            in_reply_to=reply_to,
         )
-        store.touch(peer_id)
-        await self._on_message(msg)
+        try:
+            accepted = await self._on_message(msg)
+        except BaseException:
+            # The callback may already have published to the event bus before
+            # failing. Keep the dedupe marker: retrying physical work is worse
+            # than asking the sender to resolve an uncertain delivery manually.
+            raise
+        if accepted is False:
+            self._seen.pop(key, None)
+            return False, 'channel input is inactive or peer permission was revoked'
+        if reply_to:
+            self._requests.pop(reply_to, None)
+        await asyncio.to_thread(store.touch, peer_id)
         return True, ''
+
+    async def request(self, peer_id: str, text: str, *, expect_reply: bool = False,
+                      target_channel_id: str = '', wait_timeout_s: float = 0,
+                      cancel_event: asyncio.Event | None = None) -> dict:
+        """Send once; acceptance is not completion. Never retry physical work here."""
+        if isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float)) \
+                or not 0 <= wait_timeout_s <= 300:
+            raise ValueError('wait_timeout_s must be between 0 and 300 seconds')
+        if wait_timeout_s and not expect_reply:
+            raise ValueError('waiting for a result requires expect_reply=true')
+        if cancel_event is not None and cancel_event.is_set():
+            return {'status': 'cancelled', 'peer_id': peer_id,
+                    'warning': 'Message was not sent because the local task was cancelled.'}
+        message_id = uuid4().hex
+        future = asyncio.get_running_loop().create_future() if wait_timeout_s else None
+        if future is not None:
+            self._waiters[message_id] = future
+        cancel_task = None
+        try:
+            await self.send_message(OutboundMessage(
+                chat_id=peer_id, text=text, expect_reply=expect_reply,
+                message_id=message_id, target_channel_id=target_channel_id,
+                cancel_event=cancel_event))
+            if future is None:
+                return {'status': 'accepted', 'peer_id': peer_id, 'message_id': message_id}
+            waiting = {future}
+            if cancel_event is not None:
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                waiting.add(cancel_task)
+            done, _ = await asyncio.wait(waiting, timeout=wait_timeout_s,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if future in done:
+                return future.result()
+            return {'status': 'cancelled' if cancel_task in done else 'timeout',
+                    'peer_id': peer_id, 'message_id': message_id,
+                    'warning': 'No final result received. The peer may still be executing; '
+                               'do not assume completion or retry the action blindly.'}
+        finally:
+            self._waiters.pop(message_id, None)
+            if future is not None:
+                self._requests.pop(message_id, None)
+                if not future.done():
+                    future.cancel()
+            if cancel_task is not None:
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
 
     # ── outbound ─────────────────────────────────────────────────────────────
 
@@ -193,12 +307,24 @@ class LanAdapter(ChannelAdapter):
         message did not land rather than assume it did.
         """
         peer_id = msg.chat_id
+        if not self._running:
+            raise RuntimeError('lan channel is not running')
+        if msg.reply_to_message_id and msg.expect_reply:
+            raise ValueError('a final reply cannot request another reply')
+        if not isinstance(msg.expect_reply, bool):
+            raise ValueError('expect_reply must be a boolean')
+        if not isinstance(msg.target_channel_id, str) or len(msg.target_channel_id) > 256:
+            raise ValueError('invalid target channel id')
+        if msg.cancel_event is not None and msg.cancel_event.is_set():
+            raise RuntimeError('cancelled before LAN message was sent')
         if not peer_id:
             raise ValueError('lan channel requires chat_id = peer_id')
         if msg.files:
             raise ValueError('lan channel does not support attachments yet')
 
-        peer = store.get(peer_id)
+        if not isinstance(msg.text, str) or not msg.text.strip() or len(msg.text) > 32000:
+            raise ValueError('text must contain 1..32000 characters')
+        peer = await asyncio.to_thread(store.get, peer_id)
         if peer is None:
             raise ValueError(f'unknown peer "{peer_id}" — pair it first (Settings → Peers)')
         if peer['role'] == 'blocked':
@@ -213,16 +339,33 @@ class LanAdapter(ChannelAdapter):
             )
 
         payload = {
-            'channel_id': self.channel_id,
+            'channel_id': msg.target_channel_id,
+            'reply_channel_id': self.channel_id,
             'text': msg.text,
             'expect_reply': bool(msg.expect_reply),
-            'message_id': f'{self.channel_id}:{time.time():.6f}',
+            'message_id': msg.message_id or uuid4().hex,
+            'reply_to_message_id': msg.reply_to_message_id,
         }
-        result, err = await transport.post_json(endpoints, INBOX_MESSAGE_PATH, payload)
+        now = time.monotonic()
+        self._requests = {key: value for key, value in self._requests.items() if value[1] > now}
+        if msg.expect_reply:
+            if len(self._requests) >= 256:
+                raise RuntimeError('too many outstanding LAN requests')
+            self._requests[payload['message_id']] = (peer_id, now + 600)
+        try:
+            result, err = await transport.post_json(
+                endpoints, INBOX_MESSAGE_PATH, payload, cancel_event=msg.cancel_event)
+        except BaseException:
+            self._requests.pop(payload['message_id'], None)
+            raise
         if result is None:
-            raise RuntimeError(f'lan send to "{peer_id}" failed: {err}')
+            self._requests.pop(payload['message_id'], None)
+            if err == 'cancelled':
+                raise RuntimeError('cancelled while awaiting LAN acceptance; delivery may be unknown')
+            raise RuntimeError(f'lan send to "{peer_id}" failed; delivery may be unknown: {err}')
         if not result.get('accepted', False):
+            self._requests.pop(payload['message_id'], None)
             raise RuntimeError(
                 f'peer "{peer_id}" rejected the message: {result.get("reason", "unknown")}'
             )
-        store.touch(peer_id)
+        await asyncio.to_thread(store.touch, peer_id)

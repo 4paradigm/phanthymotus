@@ -233,23 +233,53 @@ the current verified message's channel and peer; they cannot forward to another
 conversation or initiate a Feishu bot request.
 
 LAN system tools are limited to `finish`, `WebSearch`, `search_history`,
-`memory_recall`, and `raw_input_info`, including for `operator` with
-`tool_filter: "*"`. Scheduled tasks, subagent creation/messaging, peer handoff,
-shell/Python execution, file writes, memory updates, and other persistent system
-changes are denied both in tool advertisement and dispatch. Synthetic peer MCP
-tools are also denied, so they cannot bypass the handoff restriction. These paths do not
-retain the originating peer's authority, so accepting them would allow work to
-execute after the peer was revoked. New system tools are denied by default.
+`memory_recall`, `raw_input_info`, and the scoped skill tools
+`activate_skill`, `deactivate_skill`, and `skill_file` for an `operator` peer.
+Skill activation is held in the current LAN turn only and is discarded on success,
+failure, or cancellation; it never changes the operator's local skill state.
+Scheduled tasks, subagent creation/messaging, peer handoff, shell/Python execution,
+file writes, memory updates, and other persistent system changes are denied both in
+tool advertisement and dispatch. Synthetic peer MCP tools are also denied, so they
+cannot bypass the handoff restriction. These paths do not retain the originating
+peer's authority, so accepting them would allow work to execute after the peer was
+revoked. New system tools are denied by default.
 Automatic thinking hooks, progress narration, and interrupt-hook fan-out to
 other devices are also suppressed for LAN turns; physical output must use an
-explicitly authorized local tool call. Only the canonical, conversation-scoped
-channel reply is allowed among internal MCP tools.
+explicitly authorized local tool call. `channel_reply` is the only internal MCP
+route exposed to LAN turns; incoming LAN turns can use it only for a text reply to
+their verified request, while local turns can use its `peer` target to start a
+new paired-peer request.
 
 This does not cancel actions already accepted by a device, or background work
 created using an earlier version. Before upgrading an installation that used
 those old LAN paths, review existing schedules and subagents and cancel any
 work that should not continue. Supporting LAN scheduling/delegation again
 requires persisting peer authority and revalidating it at downstream dispatch.
+
+### Proactive LAN requests and replies
+
+Add and connect a `Channel / channel_reply` output card to a `lan` channel on the
+originating robot. The local agent can call `channel_reply` with `peer` set to the
+paired robot's name or ID:
+
+```json
+{
+  "action": "send",
+  "peer": "Scout",
+  "text": "执行巡点侦察，完成后报告目标和 ACP 结果",
+  "expect_reply": true,
+  "wait_timeout_s": 120
+}
+```
+
+`wait_timeout_s: 0` sends and returns `accepted`; a positive value waits in the
+current local turn for a correlated final text reply. A timeout or cancellation
+does not cancel the remote work and must not be treated as success. If the caller
+needs to continue while the peer works, omit waiting (`wait_timeout_s: 0`) and let
+the peer send one final result. Replies carry the original request ID and are
+accepted only from the authenticated requesting peer; final replies cannot request
+another reply, preventing accidental ping-pong. LAN messages are text-only for now;
+each robot needs its own LAN input and output channel cards.
 
 ### 5. Call a Tool on Another Peer
 

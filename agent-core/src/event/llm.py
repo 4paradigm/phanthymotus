@@ -29,6 +29,7 @@ import mcp_client
 import perf_log
 import prompt as prompt_mod
 from api.motus_stream import push_event
+from event.skills import isolate_lan_skills
 
 
 # 活动面板里一条触发事件能有多长。
@@ -681,7 +682,8 @@ def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
     Compare the selected output card and persisted routing context as well as
     the message ID: IDs alone need not be unique across channels or peers.
     """
-    if any(args.get(key) for key in ('files', 'trusted_bot_id', 'mention_open_id', 'expect_reply')):
+    if any(args.get(key) for key in ('files', 'trusted_bot_id', 'mention_open_id', 'expect_reply',
+                                     'peer', 'target_channel_id', 'wait_timeout_s')):
         return False
     from channel.manager import manager
     channel_id, error = manager.resolve_target_channel(args.get('instance_id', ''))
@@ -692,7 +694,8 @@ def _lan_channel_reply_allowed(args: dict, trigger_event: dict) -> bool:
     current = (contexts.get(channel_id, {}) or {}).get(message_id)
     if not current:
         current = manager._get_last_context().get(channel_id)
-    if not current or current.get('message_id') != message_id:
+    if (not current or current.get('message_id') != message_id
+            or current.get('expect_reply') is False):
         return False
     return any(
         context['channel_id'] == channel_id and context['message_id'] == message_id
@@ -729,7 +732,9 @@ def _lan_peer_tool_allowed(name: str, peers: list) -> bool:
                 return False
             if not tools.check_tool_permission_for_peer(peer, name)[0]:
                 return False
-        elif name not in _VIEWER_READ_ONLY_SYSTEM_TOOLS:
+        elif (name not in _VIEWER_READ_ONLY_SYSTEM_TOOLS
+              and not (peer['role'] == 'operator'
+                       and name in {'activate_skill', 'deactivate_skill', 'skill_file'})):
             return False
     return True
 
@@ -2413,6 +2418,7 @@ class Event:
     def _bound_tool_names(self) -> set:
         return {s['name'] for s in self._get_bound_tool_schemas()}
 
+    @isolate_lan_skills
     async def _one_turn(self, trigger_event: dict, cancel_event: asyncio.Event | None = None,
                         reconsider_event: asyncio.Event | None = None):
         import time as _time
@@ -2847,6 +2853,9 @@ class Event:
                         f'Error: this turn is tool-restricted ({reason}) and cannot call '
                         'mutating, actuator, processor, or delegated execution tools.'
                     )
+                elif (tool_restricted and name == 'mcp__channel__channel_reply'
+                      and any(args.get(k) for k in ('peer', 'target_channel_id', 'wait_timeout_s'))):
+                    result = 'Error: restricted channel turns cannot initiate LAN requests.'
                 elif (bot_restricted and name == 'mcp__channel__channel_reply'
                       and not _bot_channel_reply_allowed(args, bot_reply_source_ids)):
                     result = (

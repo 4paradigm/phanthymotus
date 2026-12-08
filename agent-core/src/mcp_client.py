@@ -1210,7 +1210,7 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
             from channel.manager import manager as channel_mgr
             # instance_id 由 llm.py 从画布绑定注入（_bound_instance_ids），
             # 用它解析卡片上选的 channel —— 卡片配置必须真正决定回复去向
-            return await channel_mgr.send_reply(
+            reply_kwargs = dict(
                 instance_id=args.get('instance_id', ''),
                 text=text,
                 files=files,
@@ -1219,6 +1219,12 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
                 expect_reply=args.get('expect_reply', False),
                 trusted_bot_id=args.get('trusted_bot_id', ''),
             )
+            if args.get('peer'):
+                reply_kwargs.update(peer=args['peer'],
+                                    target_channel_id=args.get('target_channel_id', ''),
+                                    wait_timeout_s=args.get('wait_timeout_s', 0),
+                                    cancel_event=args.get('_cancel_event'))
+            return await channel_mgr.send_reply(**reply_kwargs)
         return f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".'
 
     # Default: return info for other internal tools
