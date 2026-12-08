@@ -174,6 +174,7 @@ def _adapter(languages=("zh", "en"), evidence=None, runtime=None):
     adapter._slugs = {"01yuewen": "01yuewen", "02zhushou": "02zhushou", "知性从容-女声": "02zhushou"}
     adapter._lock = kokoro_trt.threading.Lock()
     adapter._last_language = None
+    adapter._phoneme_s = None
     adapter._frontend = _Frontend(evidence)
     adapter._runtime = runtime or _Runtime()
     adapter.set_speed(1.0)
@@ -247,6 +248,23 @@ def test_chunk_joins_keep_a_natural_pause_not_the_padding():
     padded = np.concatenate([np.zeros(rate // 2, np.float32), speech, np.zeros(rate // 2, np.float32)])
     sentence = kokoro_trt.trim_silence(padded, "ni↓xau↓.")
     clause = kokoro_trt.trim_silence(padded, "ni↓xau↓,")
+    word = kokoro_trt.trim_silence(padded, "ni↓xau↓")
     assert sentence.size == rate + int(0.02 * rate) + int(0.25 * rate)
     assert clause.size == rate + int(0.02 * rate) + int(0.12 * rate)
+    assert word.size == rate + int(0.02 * rate) + int(0.03 * rate)
     assert kokoro_trt.trim_silence(np.zeros(rate, np.float32), ".").size == 0
+
+
+def test_a_chunk_is_cut_to_what_the_remaining_audio_can_cover(monkeypatch):
+    """After a short first clause, a long sentence must not arrive after playback ran dry."""
+    adapter = _adapter(runtime=_Runtime())
+    long = " ".join(["ab"] * 40) + "."
+    adapter._frontend.iter_phonemes = lambda text, language: iter(["ab.", long])
+    clock = iter(range(0, 10_000))
+    monkeypatch.setattr(kokoro_trt, "monotonic", lambda: next(clock) * 0.01)
+    adapter._phoneme_s = 0.02          # slow: 40 words cannot fit after a 3-phoneme clause
+    b"".join(adapter.synthesize_stream("x"))
+    sizes = adapter._runtime.calls[1:]
+    assert len(sizes) > 1 and max(sizes) - 2 < len(long), "the long sentence went in whole"
+    spoken = [t for call in adapter._runtime.tokens[1:] for t in call if t not in (3, 4)]
+    assert spoken == [1, 2] * 40, "phonemes lost or repeated"

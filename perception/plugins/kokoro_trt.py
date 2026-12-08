@@ -39,8 +39,15 @@ EXCITATION_INPUTS = ("source_phase", "excitation_noise")
 # punctuation calls for.
 SILENCE = 0.01                                   # |sample| below this is silence
 LEAD_IN_S = 0.02
-PAUSE_S = {".": 0.25, "!": 0.25, "?": 0.25}      # anything else: a clause pause
-CLAUSE_PAUSE_S = 0.12
+PAUSE_S = {".": 0.25, "!": 0.25, "?": 0.25, ",": 0.12, ":": 0.12, ";": 0.12}
+WORD_PAUSE_S = 0.03                              # a chunk split between words
+# Chunks play back to back, so each must be synthesized before the audio already
+# handed over runs out. A short first clause followed by a long sentence did not
+# make it (Orin 6: 0.69 s late, beyond the node's 0.5 s prebuffer). A chunk is cut
+# down, at a word boundary, to what the measured per-phoneme synthesis time fits
+# into that much of the remaining audio.
+BUDGET_SHARE = 0.7
+MIN_CHUNK_PHONEMES = 24
 
 
 def trim_silence(audio, phones):
@@ -48,7 +55,7 @@ def trim_silence(audio, phones):
     loud = np.flatnonzero(np.abs(audio) > SILENCE)
     if loud.size == 0:
         return audio[:0]
-    pause = PAUSE_S.get(phones.rstrip()[-1:], CLAUSE_PAUSE_S)
+    pause = PAUSE_S.get(phones.rstrip()[-1:], WORD_PAUSE_S)
     start = max(0, loud[0] - int(LEAD_IN_S * SAMPLE_RATE))
     end = min(audio.size, loud[-1] + 1 + int(pause * SAMPLE_RATE))
     return audio[start:end]
@@ -322,6 +329,7 @@ class KokoroTRTAdapter(TTSAdapter):
         self._slugs = {**{slug: slug for slug in self._styles}, **labels}
         self._lock = threading.Lock()
         self._last_language = None
+        self._phoneme_s = None      # measured synthesis seconds per phoneme
         self.set_speed(speed)
         self.set_language(language)
         self.set_voicepack(voicepack or manifest["default_voicepack"])
@@ -367,6 +375,15 @@ class KokoroTRTAdapter(TTSAdapter):
 
     def synthesize_stream(self, text):
         started = monotonic()
+        played = {"from": None, "seconds": 0.0}       # audio handed over so far
+
+        def budget():
+            """Phonemes the next chunk may hold, or None while nothing is playing."""
+            if played["from"] is None or not self._phoneme_s:
+                return None
+            left = played["from"] + played["seconds"] - monotonic()
+            return max(MIN_CHUNK_PHONEMES, int(BUDGET_SHARE * left / self._phoneme_s))
+
         language = self._resolve_language(text)
         style = self._styles[self._voicepack]
         speed = np.array([self._speed], dtype=np.float32)
@@ -375,9 +392,11 @@ class KokoroTRTAdapter(TTSAdapter):
         first = True
         for source, reading in groups or ((text, language),):
             for phones in self._frontend.iter_phonemes(source, reading):
-                for audio in self._synthesize_phones(phones, style, speed):
+                for audio in self._synthesize_phones(phones, style, speed, budget):
                     if not audio.size:
                         continue
+                    played["from"] = played["from"] or monotonic()
+                    played["seconds"] += audio.size / SAMPLE_RATE
                     if first:
                         log.info("[kokoro-trt] first audio after %.3f s (%s, %s)",
                                  monotonic() - started, reading, self._voicepack)
@@ -385,8 +404,8 @@ class KokoroTRTAdapter(TTSAdapter):
                     yield downsample_24k_to_16k(audio)
         self._last_language = (groups[-1][1] if groups else language)
 
-    def _synthesize_phones(self, phones, style, speed):
-        from plugins.kokoro_trt_frontend import phoneme_chunks, sentence_parts, sentence_phoneme_chunks
+    def _synthesize_phones(self, phones, style, speed, budget=lambda: None):
+        from plugins.kokoro_trt_frontend import phoneme_chunks, sentence_parts
 
         unknown = set(phones) - self._vocab.keys() - {" "}
         if unknown:
@@ -398,13 +417,31 @@ class KokoroTRTAdapter(TTSAdapter):
         phones = re.sub(r"\s+", " ", phones).strip()
         if not phones:
             return
-        chunks = sentence_phoneme_chunks(phones)
+        # One sentence per inference, not several packed to 220 phonemes: chunks
+        # play back to back, and a short first clause followed by a packed 9 s
+        # chunk ran dry before that chunk was synthesized (Orin 6: it arrived
+        # 0.75 s after its slot, beyond the 0.5 s prebuffer). A sentence takes a
+        # fraction of the previous one's playing time to synthesize.
+        chunks = [part for sentence in sentence_parts(phones)
+                  for part in (phoneme_chunks(sentence) if len(sentence) > 220 else [sentence])]
         while chunks:
             part = chunks.pop(0)
+            limit = budget()
+            if limit is not None and len(part) > limit:
+                try:
+                    smaller = phoneme_chunks(part, limit=limit, preferred=limit)
+                except ValueError:                # one word longer than the budget
+                    smaller = [part]
+                if len(smaller) > 1:
+                    chunks[:0] = smaller
+                    continue
             tokens = np.array([[0, *(self._vocab[c] for c in part), 0]], dtype=np.int64)
             try:
                 with self._lock:
+                    began = monotonic()
                     audio, duration = self._runtime.infer(tokens, style, speed)
+                    took = (monotonic() - began) / max(1, len(part))
+                    self._phoneme_s = took if not self._phoneme_s else 0.7 * self._phoneme_s + 0.3 * took
             except SequenceTooLong:
                 # Nothing of this chunk was published; split it and try again.
                 smaller = sentence_parts(part)
