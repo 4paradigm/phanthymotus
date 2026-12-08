@@ -57,7 +57,7 @@ _DB_DEFAULTS = {
             'max_rounds': 100,                  # 单 turn 触发截断续跑的轮数阈值
             'truncate_keep_rounds': 50,         # 截断时保留最新消息条数
             'compress_threshold_chars': 80000,  # 约 20K tokens，超过此字符数触发压缩（兜底）
-            'compress_keep_recent': 6,          # 压缩时保留最近 N 轮不动（旧逻辑兼容）
+            'compress_keep_recent': 6,          # 已不再使用（旧配置兼容保留）；压缩后保留轮数见 compress_keep_turns
             'tier1_turns': 6,                   # tiered retention: 全量保留最近 N 轮
             'tier2_turns': 8,                   # tiered retention: 降质保留再往前 N 轮
             'summary_max_chars': 5000,          # rolling summary 最大字符数

@@ -9,7 +9,8 @@ U1 前台现场：压缩是两次串行 LLM 调用（摘要 + 合并旧摘要）
 2. 压缩期间新增的轮次不会被写回时丢掉；
 3. 压到 compress_keep_turns 轮，给下一次压缩留出间隔；
 4. 新旧摘要拼起来放得下就不再调 LLM 重写；
-5. 同一时间只跑一个后台压缩，清空历史会停掉它且不写回。
+5. 同一时间只跑一个后台压缩，清空历史会停掉它且不写回；
+6. 服务关闭（退出 Event 上下文）时取消并等待在跑的后台压缩。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
 """
@@ -158,6 +159,40 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(ev._turns), 17)
         self.assertIsNone(ev._summary)
+
+
+class ShutdownTest(unittest.IsolatedAsyncioTestCase):
+    async def test_exiting_the_event_context_cancels_and_awaits_compression(self):
+        ev = llm_mod.Event()
+        ev._turns = [_turn(i) for i in range(17)]
+        started = asyncio.Event()
+        cancelled = []
+
+        async def compress(turns):
+            started.set()
+            try:
+                await asyncio.Event().wait()   # 一直挂着，模拟还在等 LLM
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            return '不该出现'
+
+        with _Patched(compress):
+            await ev._maybe_compress(background=True)
+            task = ev._compress_task
+            await started.wait()
+            await asyncio.wait_for(ev.__aexit__(None, None, None), timeout=1)
+
+        self.assertTrue(task.done(), '退出时后台压缩还挂着')
+        self.assertEqual(cancelled, [True])
+        self.assertIsNone(ev._compress_task)
+        self.assertEqual(len(ev._turns), 17)
+        self.assertIsNone(ev._summary)
+
+    async def test_exit_without_compression_is_fine(self):
+        ev = llm_mod.Event()
+        await asyncio.wait_for(ev.__aexit__(None, None, None), timeout=1)
+        self.assertIsNone(ev._compress_task)
 
 
 class CompressionSpacingTest(unittest.IsolatedAsyncioTestCase):

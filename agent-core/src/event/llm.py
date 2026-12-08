@@ -1724,6 +1724,15 @@ class Event:
         return self
 
     async def __aexit__(self, *args):
+        # 后台历史压缩是独立的 task，lifespan 只取消 run_forever()，不会顺带停它。
+        # 这里取消并等它收尾，别让它在服务拆除时还在调 LLM、或在事件循环关闭时挂着。
+        task = getattr(self, '_compress_task', None)
+        self._cancel_compression()
+        if task is not None:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
         # 关闭子代理管理器（checkpoint all running）
         if self._subagent_mgr:
             await self._subagent_mgr.shutdown()
