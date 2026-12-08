@@ -130,6 +130,7 @@ class PlaceRoute:
     align_s: float = 0.
     close_stalled_s: float = 0.
     turn_sign: int = 0
+    replan_failures: int = 0
 
 
 class NaviPlugin:
@@ -1053,7 +1054,10 @@ class NaviPlugin:
         try:
             path = route.grid.plan(pose[:2], route.path[-1], start_yaw=pose[2])
         except ValueError as error:
-            path, reason = None, str(error)
+            try:
+                path = route.grid.plan(pose[:2], route.path[-1], start_yaw=None)
+            except ValueError:
+                path, reason = None, str(error)
         with self._lock:
             if self._place_route is not route or self._state.failed_reason:
                 return
@@ -1062,11 +1066,15 @@ class NaviPlugin:
             except ValueError:
                 route.recovery = "reconnect"
                 return
-            route.recovery = "reconnect" if current != pose else ""
+            same_spot = (math.hypot(current[0] - pose[0], current[1] - pose[1]) < .05
+                         and abs(math.remainder(current[2] - pose[2], 2. * math.pi)) < math.radians(5))
+            route.recovery = "reconnect" if not same_spot else ""
             if path is not None:
-                route.path, route.index = path, 1
-            elif current == pose:
-                self._state.failed_reason = reason
+                route.path, route.index, route.replan_failures = path, 1, 0
+            else:
+                route.replan_failures += 1
+                if same_spot or route.replan_failures >= 3:
+                    self._state.failed_reason = reason
 
     def _step_origins(self, now):
         rest = (0., 0., 0.)
@@ -1144,12 +1152,15 @@ class NaviPlugin:
         try:
             target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
         except ValueError:
-            # Local depth avoidance or a recovered pose can place the base
-            # around a corner from the current leg; replan before failing.
-            route.recovery = "planning"
-            threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                             daemon=True, name="navi_place_replan").start()
-            return wait_for_route("正在重新规划路径")
+            try:
+                target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=None)
+            except ValueError:
+                # Local depth avoidance or a recovered pose can place the base
+                # around a corner from the current leg; replan before failing.
+                route.recovery = "planning"
+                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                 daemon=True, name="navi_place_replan").start()
+                return wait_for_route("正在重新规划路径")
         route.recovery = ""
         dx, dy = target[0] - x, target[1] - y
         distance = math.hypot(dx, dy)

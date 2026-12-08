@@ -351,11 +351,14 @@ class SavedNavigationNode(Node):
                           last_match_stamp_ms=int(matched // 1000000))
 
     def _run(self):
+        matcher = None
         try:
-            from .pointcloud_slam_navigation import SavedMapNavigation
+            from .pointcloud_slam_navigation import SavedMapNavigation, SubprocessSavedMapNavigation
             ident = self._identity
             database = navigation_database(self._root, ident['map_id'], ident['revision'], ident['segment_id'])
-            if getattr(SavedMapNavigation, '_accepts_stop_event', False):
+            if getattr(SavedMapNavigation, '_supports_subprocess', False):
+                matcher = SubprocessSavedMapNavigation(database, stop_event=self._stop_event)
+            elif getattr(SavedMapNavigation, '_accepts_stop_event', False):
                 matcher = SavedMapNavigation(database, stop_event=self._stop_event)
             else:
                 matcher = SavedMapNavigation(database)
@@ -443,6 +446,9 @@ class SavedNavigationNode(Node):
                 if not self._inactive():
                     self._anchor = None
                     self._pose_status('lost', 0, reason=str(error))
+        finally:
+            if matcher is not None and hasattr(matcher, 'close'):
+                matcher.close()
 
     def freeze(self):
         # Stop the output immediately, even when saving or a search is in flight.

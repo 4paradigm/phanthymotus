@@ -331,6 +331,7 @@ def _orb_match_count(des_q, des_kf, bf):
 class SavedMapNavigation:
     """Own one serial worker per selected segment. No methods perform ROS I/O."""
     _accepts_stop_event = True
+    _supports_subprocess = True
 
     def __init__(self, database_path, *, stop_event=None):
         import cv2
@@ -792,3 +793,114 @@ class SavedMapNavigation:
         mapped[2, 3] += self._height
         result.update(status='localized', pose=mapped, last_match_stamp_ns=stamp_ns)
         return result
+
+
+def _saved_nav_worker(database_path, conn):
+    """Run SavedMapNavigation in its own process so its GIL/CPU/CUDA work never starves rgbd_odometry."""
+    try:
+        matcher = SavedMapNavigation(database_path)
+        conn.send(('ready', matcher.grid, len(getattr(matcher, '_visual_keyframes', ()))))
+    except Exception as error:
+        try:
+            conn.send(('error', str(error)))
+        except Exception:
+            pass
+        return
+    try:
+        while True:
+            try:
+                cmd = conn.recv()
+            except (EOFError, OSError):
+                break
+            op = cmd[0]
+            if op == 'close':
+                break
+            elif op == 'reset':
+                matcher.reset()
+                conn.send(('ok', None))
+            elif op == 'observe':
+                _, stamp_ns, points, odom, kwargs = cmd
+                try:
+                    res = matcher.observe(stamp_ns, points, odom, **kwargs)
+                    conn.send(('ok', res))
+                except Exception as error:
+                    conn.send(('error', str(error)))
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class SubprocessSavedMapNavigation:
+    """Proxy running SavedMapNavigation in a dedicated spawned process (own GIL & CPU core)."""
+    _accepts_stop_event = True
+
+    def __init__(self, database_path, *, stop_event=None):
+        import multiprocessing as mp
+        self._stop_event = stop_event
+        ctx = mp.get_context('spawn')
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        self._conn = parent_conn
+        self._proc = ctx.Process(
+            target=_saved_nav_worker,
+            args=(str(database_path), child_conn),
+            name='saved_map_worker',
+            daemon=True,
+        )
+        self._proc.start()
+        child_conn.close()
+        try:
+            reply = self._recv()
+        except Exception:
+            self.close()
+            raise
+        if reply[0] != 'ready':
+            self.close()
+            raise ValueError(reply[1])
+        self.grid = reply[1]
+        self._visual_keyframes = [None] * int(reply[2])
+
+    def _recv(self):
+        while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise ValueError('saved map navigation cancelled')
+            if self._conn.poll(.05):
+                return self._conn.recv()
+            if not self._proc.is_alive():
+                raise ValueError('saved map navigation worker exited unexpectedly')
+
+    def reset(self):
+        if self._conn is not None and self._proc.is_alive():
+            self._conn.send(('reset',))
+            self._recv()
+
+    def observe(self, stamp_ns, points, odom, **kwargs):
+        pts = np.ascontiguousarray(points, dtype=np.float32)
+        pose = np.ascontiguousarray(odom, dtype=np.float64)
+        self._conn.send(('observe', stamp_ns, pts, pose, kwargs))
+        kind, payload = self._recv()
+        if kind != 'ok':
+            raise ValueError(payload)
+        return payload
+
+    def close(self):
+        conn, self._conn = self._conn, None
+        proc, self._proc = self._proc, None
+        if conn is not None:
+            try:
+                conn.send(('close',))
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                proc.join(timeout=.5)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=.5)
+            except Exception:
+                pass
