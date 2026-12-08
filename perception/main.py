@@ -587,9 +587,8 @@ def make_handler():
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
                   or name == 'audio_mixer' or name.startswith('audio_mixer_'))
-                    # stream carries stream keys in `destinations`. The schema
-                    # marks it sensitive, but that only protects Solution
-                    # exports; a log line would still be plain text on disk.
+                    # stream carries a stream key in `url`. Omit its arguments
+                    # from the MCP log so the key never lands in plain text on disk.
                     stream_call = (name == 'stream' or name.startswith('stream_'))
                     if not is_info:
                         if music_call:
