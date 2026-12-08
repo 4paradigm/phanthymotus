@@ -50,6 +50,9 @@ _ACTIONS = {
 }
 
 
+_LOAD_MAP_TIMEOUT_S = 15.0
+
+
 def _complete_acp_action(action_id: str, status: str, result: dict) -> None:
     """Notify Agent Core asynchronously that a load_map ACP action terminated."""
     if not action_id:
@@ -153,7 +156,7 @@ class PointCloudSlamPlugin:
             **{key: {'type': 'string'} for key in ('map_id', 'map_name', 'request_id', 'tag_name')},
             'background': {'type': 'boolean'}, 'revision': {'type': 'integer'}}, 'required': ['action'],
             'x-action-params': {k: {'params': params} for k, params in _ACTIONS.items()},
-            'x-completion': {'actions': ['load_map'], 'timeout': 60},
+            'x-completion': {'actions': ['load_map'], 'timeout': 20},
             'x-slam-input-contract': 'motus.slam_input/1',
             'x-action-lifecycle': {'schema': 'motus.action-lifecycle/1', 'actions': {
                 'delete_map': {'confirm': '删除地图及其全部版本？'}}}}
@@ -280,11 +283,43 @@ class PointCloudSlamPlugin:
         node.close()
         dispose_node(self._executor, node, label=self.PREFIX)
 
-    def _finish_load_action(self, status: str, result: dict):
+    def _finish_load_action(self, status: str, result: dict, *, expected_action_id=None):
         with self._load_action_lock:
-            pending, self._load_action = self._load_action, None
-        if pending is not None:
-            _complete_acp_action(pending['action_id'], status, result)
+            pending = self._load_action
+            if pending is None:
+                return
+            if expected_action_id is not None and pending['action_id'] != expected_action_id:
+                return
+            self._load_action = None
+        timer = pending.get('timer')
+        if timer is not None:
+            timer.cancel()
+        _complete_acp_action(pending['action_id'], status, result)
+
+    def _start_load_action(self, action_id: str, map_id: str, map_name: str, revision: int):
+        timeout_s = float(self._config.get('load_map_timeout_s', _LOAD_MAP_TIMEOUT_S))
+
+        def _on_timeout():
+            self._finish_load_action('failed', {
+                'state': 'timeout',
+                'map_id': map_id,
+                'map_name': map_name,
+                'revision': revision,
+                'reason': (f'relocalization timed out after {timeout_s:g}s; '
+                           'move or rotate the robot to disambiguate views'),
+            }, expected_action_id=action_id)
+
+        timer = threading.Timer(timeout_s, _on_timeout)
+        timer.daemon = True
+        with self._load_action_lock:
+            previous = self._load_action
+            self._load_action = {
+                'action_id': action_id, 'map_id': map_id,
+                'map_name': map_name, 'revision': revision, 'timer': timer,
+            }
+        if previous is not None and previous.get('timer') is not None:
+            previous['timer'].cancel()
+        timer.start()
 
     def _on_navigation_status(self, nav_status: dict):
         with self._load_action_lock:
@@ -992,9 +1027,7 @@ class PointCloudSlamPlugin:
                         return {'state': 'loading', 'action_id': self._load_action['action_id'],
                                 'map_id': map_id, 'map_name': entry['name'], 'revision': revision}
             action_id = f'load_map-{uuid.uuid4().hex[:8]}'
-            with self._load_action_lock:
-                self._load_action = {'action_id': action_id, 'map_id': map_id,
-                                     'map_name': entry['name'], 'revision': revision}
+            self._start_load_action(action_id, map_id, entry['name'], revision)
             if self._navigation is None:
                 try:
                     self._open_navigation([p for p in entry.get('tags', {}).get(str(revision), [])

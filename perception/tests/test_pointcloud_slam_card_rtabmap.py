@@ -1931,3 +1931,29 @@ def test_saved_navigation_stationary_retry_and_parallel_init(tmp_path, monkeypat
     res = engine.observe(3_100_000_000, body, odom)
     assert res['status'] == 'localized'
     np.testing.assert_allclose(res['pose'][:2, 3], saved[:2, 3], atol=.05)
+
+
+def test_load_map_acp_action_times_out_and_clears_pending(monkeypatch):
+    from plugins import pointcloud_slam_plugin as plugin_mod
+
+    completed = []
+    done = threading.Event()
+
+    def _capture(action_id, status, result):
+        completed.append((action_id, status, result))
+        done.set()
+
+    monkeypatch.setattr(plugin_mod, '_complete_acp_action', _capture)
+    monkeypatch.setattr(plugin_mod, '_LOAD_MAP_TIMEOUT_S', 0.05)
+
+    plugin = plugin_mod.PointCloudSlamPlugin({}, executor=None)
+    plugin._start_load_action('load_map-test1', 'map-1', '3f', 1)
+    assert done.wait(timeout=1.0)
+    assert len(completed) == 1
+    action_id, status, result = completed[0]
+    assert action_id == 'load_map-test1'
+    assert status == 'failed'
+    assert result['state'] == 'timeout'
+    assert result['map_name'] == '3f'
+    assert 'timed out' in result['reason']
+    assert plugin._load_action is None
