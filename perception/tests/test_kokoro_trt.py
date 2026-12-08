@@ -43,6 +43,9 @@ def test_each_engine_shows_only_its_own_voicepacks():
         assert props[field]["x-show-when"] == {"tts_engine": engine}
         assert field in tts.SHARED_CONFIG_KEYS, "a switch would drop the selection"
     assert props["trt_language"]["x-show-when"] == {"tts_engine": TRT_ENGINES}
+    # A voicepack is the voice; a second voice selector on the card would only conflict.
+    assert props["speaker_id"]["x-hide-when"] == {"tts_engine": TRT_ENGINES}
+    assert "kokoro-g1-multi" not in props["device"]["x-show-when"]["tts_engine"]
     assert "trt_language" in tts.SHARED_CONFIG_KEYS
 
 
