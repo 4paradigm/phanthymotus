@@ -14,7 +14,7 @@ U1 前台现场：
    而且窗口和摘要之间没有缺口；
 4. 压缩失败什么都不删，退避后再试；旧摘要不会因为重写失败被丢掉；
 5. turn_index 单调递增，库里行数等于轮数；摘要和覆盖到的序号落库，续跑能接上；
-   摘要在线程里落库，SQLite 慢的时候不卡主循环；
+   摘要在线程里落库，SQLite 慢的时候不卡主循环；落库失败就不从内存删轮次，退避后再压；
 6. 新旧摘要拼起来放得下就不再调 LLM 重写。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
@@ -552,6 +552,51 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
             chat_history.save_rolling_summary = real_save
         self.assertGreater(ticks, 10, '写摘要的 0.5 秒里主循环应该一直在跑')
         self.assertEqual(chat_history.get_last_session_turns()['summary'], '[摘要] 慢写')
+
+
+    async def test_failed_summary_write_keeps_the_turns_until_it_lands(self):
+        # 摘要没写进库（比如 database is locked）就不能把这批轮次从内存里拿掉：
+        # 否则重启时库里还是旧的 summary_through，后面再多攒几轮这批就既不在摘要里也读不回来
+        ev = llm_mod.Event()
+        for i in range(TRIGGER):
+            _run_turn(ev, i)
+        before = list(ev._turns)
+        real_save = chat_history.save_rolling_summary
+
+        def locked(*args):
+            raise RuntimeError('database is locked')
+
+        async def compress(turns):
+            return '[摘要] ' + '、'.join(t[0]['content'] for t in turns)
+
+        chat_history.save_rolling_summary = locked
+        try:
+            with _Patched(compress):
+                await ev._maybe_compress(background=True)
+                await ev._compress_task
+        finally:
+            chat_history.save_rolling_summary = real_save
+        self.assertEqual(ev._turns, before, '写库失败时一轮都不能少')
+        self.assertIsNone(ev._summary)
+        self.assertEqual(ev._compress_failures, 1)
+        self.assertGreater(ev._compress_retry_at, time.time())
+
+        # 这时候重启：库里没有摘要，全部轮次都读得回来
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertIsNone(resumed['summary'])
+        self.assertEqual(resumed['indexes'], list(range(TRIGGER)))
+
+        # 退避过后库好了：压缩照常落库，摘要 + 续跑轮次覆盖全部
+        ev._compress_retry_at = 0.0
+        with _Patched(compress):
+            await ev._maybe_compress(background=True)
+            await ev._compress_task
+        self.assertEqual(ev._compress_failures, 0)
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertEqual(resumed['summary'], ev._summary)
+        self.assertEqual(resumed['turns'], ev._turns)
+        covered = [i for i in range(TRIGGER) if f'访客第 {i} 句' in resumed['summary']]
+        self.assertEqual(covered + resumed['indexes'], list(range(TRIGGER)))
 
 
 class MergeSummaryTest(unittest.IsolatedAsyncioTestCase):

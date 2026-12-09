@@ -2304,6 +2304,23 @@ class Event:
             compressed = {id(t) for t in old_turns}
             through = max((self._turn_index[i] for i in compressed if i in self._turn_index),
                           default=None)
+            # 先落库再动内存：库没写进去就把这批轮次留在内存里，否则重启后它们既不在
+            # 摘要里也读不回来。线程里写：SQLite 被别处占着时最多等 5 秒，不能卡住事件循环。
+            if self._session_id and through is not None:
+                import chat_history
+                try:
+                    await asyncio.to_thread(chat_history.save_rolling_summary,
+                                            self._session_id, summary, through)
+                except Exception as e:
+                    self._compress_failures += 1
+                    backoff = min(600, 30 * 2 ** (self._compress_failures - 1))
+                    self._compress_retry_at = time.time() + backoff
+                    print(f'[chat_history] save_rolling_summary failed: {e} — '
+                          f'keeping {len(old_turns)} turns uncompressed, retry in {backoff}s')
+                    return False
+                if gen != self._history_gen:
+                    print('[decision] history cleared during compression — discarding summary')
+                    return False
             self._summary = summary
             self._turns = [t for t in self._turns if id(t) not in compressed]
             for i in compressed:
@@ -2312,14 +2329,6 @@ class Event:
             self._compress_retry_at = 0.0
             if pressured:
                 self._context_pressure = None   # 下一轮的 usage 会重新报，别拿旧数再压一次
-            if self._session_id and through is not None:
-                import chat_history
-                try:
-                    # 放到线程里写：SQLite 被别处占着时最多会等 5 秒，不能卡住事件循环
-                    await asyncio.to_thread(chat_history.save_rolling_summary,
-                                            self._session_id, summary, through)
-                except Exception as e:
-                    print(f'[chat_history] save_rolling_summary failed: {e}')
             print(f'[decision] compressed: kept {len(self._turns)} recent turns, '
                   f'summary={len(summary)} chars, through turn_index={through}')
             return True
