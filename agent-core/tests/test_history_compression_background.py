@@ -14,6 +14,7 @@ U1 前台现场：
    而且窗口和摘要之间没有缺口；
 4. 压缩失败什么都不删，退避后再试；旧摘要不会因为重写失败被丢掉；
 5. turn_index 单调递增，库里行数等于轮数；摘要和覆盖到的序号落库，续跑能接上；
+   摘要在线程里落库，SQLite 慢的时候不卡主循环；
 6. 新旧摘要拼起来放得下就不再调 LLM 重写。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
@@ -513,6 +514,44 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         resumed = chat_history.get_last_session_turns()
         self.assertEqual(resumed['summary'], '[摘要] 溢出')
         self.assertEqual(resumed['indexes'], [3, 4])
+
+    async def test_slow_summary_write_does_not_block_the_event_loop(self):
+        # 库被别处占着时 SQLite 最多等 5 秒；摘要落库要在线程里做，主循环照常处理访客
+        ev = llm_mod.Event()
+        for i in range(TRIGGER):
+            _run_turn(ev, i)
+        real_save = chat_history.save_rolling_summary
+        writing = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow_save(*args):
+            loop.call_soon_threadsafe(writing.set)
+            time.sleep(0.5)
+            real_save(*args)
+
+        async def compress(turns):
+            return '[摘要] 慢写'
+
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal ticks
+            await writing.wait()
+            while True:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        chat_history.save_rolling_summary = slow_save
+        try:
+            with _Patched(compress):
+                beat = asyncio.create_task(heartbeat())
+                await ev._maybe_compress(background=True)
+                await ev._compress_task
+                beat.cancel()
+        finally:
+            chat_history.save_rolling_summary = real_save
+        self.assertGreater(ticks, 10, '写摘要的 0.5 秒里主循环应该一直在跑')
+        self.assertEqual(chat_history.get_last_session_turns()['summary'], '[摘要] 慢写')
 
 
 class MergeSummaryTest(unittest.IsolatedAsyncioTestCase):

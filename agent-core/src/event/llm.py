@@ -2315,7 +2315,9 @@ class Event:
             if self._session_id and through is not None:
                 import chat_history
                 try:
-                    chat_history.save_rolling_summary(self._session_id, summary, through)
+                    # 放到线程里写：SQLite 被别处占着时最多会等 5 秒，不能卡住事件循环
+                    await asyncio.to_thread(chat_history.save_rolling_summary,
+                                            self._session_id, summary, through)
                 except Exception as e:
                     print(f'[chat_history] save_rolling_summary failed: {e}')
             print(f'[decision] compressed: kept {len(self._turns)} recent turns, '
