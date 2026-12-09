@@ -336,7 +336,9 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
         'turns': [json.loads(r[1]) for r in rows],
         'indexes': [r[0] for r in rows],
         'summary': summary or None,
-        'next_index': (top + 1) if top is not None else 0,
+        # 摘要覆盖到的序号也算用过：那几轮的行可能没写进库（save_turn 失败），只在摘要里。
+        # 只按现存的行算，新轮次会拿到 ≤ summary_through 的序号，下次重启被当成已压缩。
+        'next_index': max(top if top is not None else -1, through) + 1,
     }
 
 

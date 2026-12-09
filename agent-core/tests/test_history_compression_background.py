@@ -15,6 +15,8 @@ U1 前台现场：
 4. 压缩失败什么都不删，退避后再试；旧摘要不会因为重写失败被丢掉；
 5. turn_index 单调递增，库里行数等于轮数；摘要和覆盖到的序号落库，续跑能接上；
    摘要在线程里落库，SQLite 慢的时候不卡主循环；落库失败就不从内存删轮次，退避后再压；
+   摘要没落进库（写失败、或这批轮次没有会话/序号）就不删；被取消的压缩晚到的写库
+   盖不掉更新的摘要；摘要覆盖过的序号重启后不会再发出去；
 6. 新旧摘要拼起来放得下就不再调 LLM 重写。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
@@ -44,6 +46,12 @@ TRIGGER = 20
 def _turn(i: int) -> list[dict]:
     return [{'role': 'user', 'content': f'访客第 {i} 句'},
             {'role': 'assistant', 'content': f'回答 {i}'}]
+
+
+def _seed(ev, n: int) -> None:
+    """像线上那样攒 n 轮：每轮落库、分到 turn_index。只有这样的轮次才能被压进落库的摘要。"""
+    for i in range(n):
+        _run_turn(ev, i)
 
 
 class _Patched:
@@ -93,7 +101,7 @@ def _history_text(ev) -> str:
 class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
     async def test_returns_before_compression_finishes(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         release = asyncio.Event()
         started = asyncio.Event()
 
@@ -116,7 +124,7 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_turns_added_during_compression_survive(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         release = asyncio.Event()
 
         async def compress(turns):
@@ -138,7 +146,7 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_one_compression_in_flight(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         release = asyncio.Event()
         calls = []
 
@@ -151,7 +159,7 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
             await ev._maybe_compress(background=True)
             first = ev._compress_task
             await asyncio.sleep(0)
-            ev._turns.append(_turn(TRIGGER))
+            _run_turn(ev, TRIGGER)
             await ev._maybe_compress(background=True)
             self.assertIs(ev._compress_task, first)
             release.set()
@@ -161,7 +169,7 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_clear_during_background_compression_writes_nothing_back(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         ev._summary = '旧摘要'
         started = asyncio.Event()
 
@@ -186,7 +194,7 @@ class BackgroundCompressionTest(unittest.IsolatedAsyncioTestCase):
 class FailureTest(unittest.IsolatedAsyncioTestCase):
     async def test_failed_compression_keeps_every_turn_and_backs_off(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         calls = []
 
         async def compress(turns):
@@ -200,7 +208,7 @@ class FailureTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(ev._summary)
             self.assertGreater(ev._compress_retry_at, time.time())
             # 退避期内不再发起
-            ev._turns.append(_turn(TRIGGER))
+            _run_turn(ev, TRIGGER)
             await ev._maybe_compress(background=True)
             self.assertEqual(calls, [TRIGGER - WINDOW])
             # 退避到期后再试
@@ -215,7 +223,7 @@ class FailureTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_exception_in_background_keeps_history(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
 
         async def compress(turns):
             raise RuntimeError('router down')
@@ -243,7 +251,7 @@ class FailureTest(unittest.IsolatedAsyncioTestCase):
 class ShutdownTest(unittest.IsolatedAsyncioTestCase):
     async def test_exiting_the_event_context_cancels_and_awaits_compression(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         started = asyncio.Event()
         cancelled = []
 
@@ -278,14 +286,14 @@ class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
     def test_every_uncompressed_turn_is_in_the_prompt(self):
         # 以前窗口只取最近 14 轮，第 15、16 轮既不在窗口里也还没进摘要
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER - 1)]
+        _seed(ev, TRIGGER - 1)
         text = _history_text(ev)
         for i in range(TRIGGER - 1):
             self.assertIn(f'访客第 {i} 句', text)
 
     async def test_no_turn_drops_out_while_compression_runs(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
         release = asyncio.Event()
 
         async def compress(turns):
@@ -311,7 +319,7 @@ class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_compression_never_shrinks_the_visible_window(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER)]
+        _seed(ev, TRIGGER)
 
         async def compress(turns):
             return '摘要'
@@ -324,13 +332,13 @@ class VisibleHistoryTest(unittest.IsolatedAsyncioTestCase):
             await ev._maybe_compress()
             self.assertEqual(len(ev._turns), WINDOW + 5)
             # 攒够 compress_chunk_turns（6）轮就压，不多等一轮
-            ev._turns.append(_turn(105))
+            _run_turn(ev, 105)
             await ev._maybe_compress()
             self.assertEqual(len(ev._turns), WINDOW)
 
     async def test_no_compression_below_threshold(self):
         ev = llm_mod.Event()
-        ev._turns = [_turn(i) for i in range(TRIGGER - 1)]
+        _seed(ev, TRIGGER - 1)
 
         async def compress(turns):
             raise AssertionError('不该压缩')
@@ -597,6 +605,139 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed['turns'], ev._turns)
         covered = [i for i in range(TRIGGER) if f'访客第 {i} 句' in resumed['summary']]
         self.assertEqual(covered + resumed['indexes'], list(range(TRIGGER)))
+
+    async def test_turns_with_no_row_stay_until_a_summary_can_hold_them(self):
+        # 建会话时库就坏了：这几轮没有行、也没分到序号，摘要无处落库。这时把它们从内存
+        # 拿掉，重启后就哪里都没有了 —— 要留着，等库好了和后面有序号的轮次一起进摘要
+        ev = llm_mod.Event()
+        real_create = chat_history.create_session
+
+        def broken(*args, **kw):
+            raise RuntimeError('database is locked')
+
+        chat_history.create_session = broken
+        try:
+            for i in range(3):
+                _run_turn(ev, i)
+        finally:
+            chat_history.create_session = real_create
+        self.assertIsNone(ev._session_id)
+        unsaved = list(ev._turns)
+
+        async def compress(turns):
+            return '[摘要] ' + '、'.join(t[0]['content'] for t in turns)
+
+        with _Patched(compress):
+            ok = await ev._compress_old_turns(list(unsaved), ev._history_gen, pressured=False)
+        self.assertFalse(ok)
+        self.assertEqual(ev._turns, unsaved, '摘要落不了库时一轮都不能少')
+        self.assertIsNone(ev._summary)
+        self.assertEqual(ev._compress_failures, 1)
+
+        # 库好了：后面的轮次建出会话、分到序号，一起压进摘要并落库
+        for i in range(3, 8):
+            _run_turn(ev, i)
+        with _Patched(compress):
+            ok = await ev._compress_old_turns(ev._turns[:5], ev._history_gen, pressured=False)
+        self.assertTrue(ok)
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertEqual(resumed['summary'], ev._summary)
+        self.assertEqual(resumed['turns'], ev._turns)
+        for i in range(5):
+            self.assertIn(f'访客第 {i} 句', resumed['summary'])
+        self.assertEqual([t[0]['content'] for t in resumed['turns']],
+                         [f'访客第 {i} 句' for i in range(5, 8)])
+
+    async def test_turn_whose_row_failed_lives_on_in_the_summary_and_its_index_is_not_reused(self):
+        # save_turn 失败的轮次已经分到序号、只是没有行。摘要覆盖到它之后，重启得接着
+        # 摘要之后编号；只看现存的行会把序号发回去，下一轮被当成已压缩，下次重启读不回来
+        ev = llm_mod.Event()
+        for i in range(4):
+            _run_turn(ev, i)
+        real_save_turn = chat_history.save_turn
+
+        def locked(*args):
+            raise RuntimeError('database is locked')
+
+        chat_history.save_turn = locked
+        try:
+            for i in range(4, 6):
+                _run_turn(ev, i)
+        finally:
+            chat_history.save_turn = real_save_turn
+
+        async def compress(turns):
+            return '[摘要] ' + '、'.join(t[0]['content'] for t in turns)
+
+        with _Patched(compress):
+            ok = await ev._compress_old_turns(list(ev._turns), ev._history_gen, pressured=False)
+        self.assertTrue(ok)
+        for i in range(6):
+            self.assertIn(f'访客第 {i} 句', ev._summary)
+
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertEqual(resumed['summary'], ev._summary)
+        self.assertEqual(resumed['turns'], [])
+        self.assertEqual(resumed['next_index'], 6)
+
+        # 重启后接着跑一轮，再重启：这一轮要读得回来
+        ev2 = llm_mod.Event()
+        ev2._session_id = resumed['session_id']
+        ev2._summary = resumed['summary']
+        ev2._next_index = resumed['next_index']
+        _run_turn(ev2, 6)
+        again = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertEqual([t[0]['content'] for t in again['turns']], ['访客第 6 句'])
+
+    async def test_cancelled_compressions_late_write_cannot_overwrite_a_newer_summary(self):
+        # 后台压缩正在写库时被取消（溢出强制压缩接替它），线程不会停。它晚写完的话，
+        # 库里就成了较旧的摘要、覆盖到的序号也更小，和内存对不上
+        import threading
+        ev = llm_mod.Event()
+        for i in range(TRIGGER):
+            _run_turn(ev, i)
+        real_save = chat_history.save_rolling_summary
+        loop = asyncio.get_running_loop()
+        writing = asyncio.Event()
+        gate = threading.Event()
+        first_done = threading.Event()
+        calls = []
+
+        def save(sid, summary, through):
+            calls.append(summary)
+            if len(calls) == 1:
+                loop.call_soon_threadsafe(writing.set)
+                gate.wait(2)
+                real_save(sid, summary, through)
+                first_done.set()
+            else:
+                real_save(sid, summary, through)
+
+        n = 0
+
+        async def compress(turns):
+            nonlocal n
+            n += 1
+            return f'[摘要{n}] ' + '、'.join(t[0]['content'] for t in turns)
+
+        chat_history.save_rolling_summary = save
+        try:
+            with _Patched(compress):
+                await ev._maybe_compress(background=True)
+                await writing.wait()
+                ev._cancel_compression()
+                loop.call_later(0.2, gate.set)
+                ok = await ev._compress_old_turns(ev._turns[:-2], ev._history_gen, pressured=True)
+            await asyncio.to_thread(first_done.wait, 2)
+        finally:
+            gate.set()
+            chat_history.save_rolling_summary = real_save
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertEqual(resumed['summary'], ev._summary, '库里必须是较新的那份摘要')
+        self.assertTrue(ev._summary.startswith('[摘要2]'))
+        self.assertEqual(resumed['turns'], ev._turns)
 
 
 class MergeSummaryTest(unittest.IsolatedAsyncioTestCase):

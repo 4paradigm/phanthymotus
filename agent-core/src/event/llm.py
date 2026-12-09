@@ -1648,6 +1648,8 @@ class Event:
         self._history_gen = 0
         # 后台跑的历史压缩（turn 结束时发起，不挡下一个事件）。同一时间只跑一个。
         self._compress_task: asyncio.Task | None = None
+        # 摘要落库的那个线程。压缩被取消时线程不会跟着停，下一次写库前要等它写完
+        self._summary_write: asyncio.Future | None = None
         # 在跑的压缩负责的那批轮次（id），硬上限不算它们
         self._compressing_ids: frozenset[int] = frozenset()
         # 压缩失败后的退避：到这个时间点之前不再发起（上下文快满时除外）
@@ -1761,6 +1763,13 @@ class Event:
             try:
                 await task
             except (asyncio.CancelledError, Exception):
+                pass
+        # 被取消的压缩可能还有写库线程在跑，等它写完，别在关库时写一半
+        write = getattr(self, '_summary_write', None)
+        if write is not None:
+            try:
+                await asyncio.shield(write)
+            except Exception:
                 pass
         # 关闭子代理管理器（checkpoint all running）
         if self._subagent_mgr:
@@ -2304,23 +2313,25 @@ class Event:
             compressed = {id(t) for t in old_turns}
             through = max((self._turn_index[i] for i in compressed if i in self._turn_index),
                           default=None)
-            # 先落库再动内存：库没写进去就把这批轮次留在内存里，否则重启后它们既不在
-            # 摘要里也读不回来。线程里写：SQLite 被别处占着时最多等 5 秒，不能卡住事件循环。
-            if self._session_id and through is not None:
-                import chat_history
-                try:
-                    await asyncio.to_thread(chat_history.save_rolling_summary,
-                                            self._session_id, summary, through)
-                except Exception as e:
-                    self._compress_failures += 1
-                    backoff = min(600, 30 * 2 ** (self._compress_failures - 1))
-                    self._compress_retry_at = time.time() + backoff
-                    print(f'[chat_history] save_rolling_summary failed: {e} — '
-                          f'keeping {len(old_turns)} turns uncompressed, retry in {backoff}s')
-                    return False
-                if gen != self._history_gen:
-                    print('[decision] history cleared during compression — discarding summary')
-                    return False
+            # 先落库再动内存：摘要连同它覆盖到的 turn_index 写进库，才把这批轮次从内存里
+            # 拿掉，否则重启后它们既不在摘要里也读不回来。没有会话、或这批里一轮都没分到
+            # 序号（建会话时库就坏了）时摘要无处可落，同样算失败：轮次留着，退避后再压。
+            # 等库好了、这批之后的轮次分到序号，下一次压缩会把它们一起写进摘要。
+            # 线程里写：SQLite 被别处占着时最多等 5 秒，不能卡住事件循环。
+            try:
+                if not self._session_id or through is None:
+                    raise RuntimeError('no session row to hold the summary')
+                await self._save_summary(summary, through)
+            except Exception as e:
+                self._compress_failures += 1
+                backoff = min(600, 30 * 2 ** (self._compress_failures - 1))
+                self._compress_retry_at = time.time() + backoff
+                print(f'[chat_history] save_rolling_summary failed: {e} — '
+                      f'keeping {len(old_turns)} turns uncompressed, retry in {backoff}s')
+                return False
+            if gen != self._history_gen:
+                print('[decision] history cleared during compression — discarding summary')
+                return False
             self._summary = summary
             self._turns = [t for t in self._turns if id(t) not in compressed]
             for i in compressed:
@@ -2343,6 +2354,26 @@ class Event:
             # 被取消的旧任务晚些才走到这里，那时可能已经有新的压缩登记了自己的那批
             if getattr(self, '_compressing_ids', None) is mine:
                 self._compressing_ids = frozenset()
+
+    async def _save_summary(self, summary: str, through: int) -> None:
+        """在线程里写 rolling summary；同一时间只有一个写库线程。
+
+        压缩被取消时（清空历史、溢出强制压缩）它的写库线程不会停，可能比接替它的压缩
+        晚写完，把较旧的摘要盖到较新的上面。所以先等上一个写完再写自己的。
+        """
+        prev = getattr(self, '_summary_write', None)
+        if prev is not None and not prev.done():
+            try:
+                await asyncio.shield(prev)
+            except Exception:
+                pass   # 上一次写失败由它自己的压缩处理
+        import chat_history
+        write = asyncio.ensure_future(asyncio.to_thread(
+            chat_history.save_rolling_summary, self._session_id, summary, through))
+        # 调用方被取消后没人 await 它，异常在这里取走，免得打出 never retrieved
+        write.add_done_callback(lambda f: f.cancelled() or f.exception())
+        self._summary_write = write
+        await asyncio.shield(write)
 
     def _cancel_compression(self) -> None:
         """停掉在跑的后台压缩（清空历史、溢出强制压缩时用）。"""
