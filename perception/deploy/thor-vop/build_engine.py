@@ -38,11 +38,6 @@ def build_engine(onnx: Path, engine: Path, *, profile=None, metadata=None):
     config.set_flag(trt.BuilderFlag.FP16)
     if profile is not None:
         tensor = network.get_input(0)
-        # Some Paddle exports use the same literal "?" placeholder for
-        # independent dimensions. TensorRT treats identical names as equal.
-        for axis in range(len(tensor.shape)):
-            if tensor.get_dimension_name(axis) == "?":
-                tensor.set_dimension_name(axis, f"{tensor.name}_axis_{axis}")
         shapes = [
             tuple(actual if actual > 0 else requested
                   for actual, requested in zip(tensor.shape, bound))

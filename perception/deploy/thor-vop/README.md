@@ -18,7 +18,7 @@ Run on Linux ARM64 with Docker, the board's ROS Jazzy installation and `colcon`.
 
 The original five files total 251.4 MiB (263,627,986 bytes). Docker reported 2.23 GiB (2,389,354,179 bytes) for the original ASR/VOP image at `f0a4433`. The full image adds the six files below and the runtime dependencies for the new cards. Embedding the TensorRT engines and their dictionaries ties the artifacts to the release. The build copies only the manifest entries and uses the ADU's mounted CUDA and TensorRT libraries.
 
-Compile depth, pose and OCR from ONNX on Thor with TensorRT 10.13 using `build_engine.py`. Use batch-one, fixed-size YOLO depth and pose exports. For OCR, use the PP-OCRv6 Small detector and recognizer and a compatible mobile orientation classifier, with `--ocr-profile det`, `rec` or `cls` respectively. Use the character dictionary that corresponds to the recognizer. From the model directory, record the compiled release files with:
+Compile depth, pose and OCR from ONNX on Thor with TensorRT 10.13 using `build_engine.py`. Use batch-one, fixed-size YOLO depth and pose exports. For OCR, use the PP-OCRv6 Small detector and recognizer and a compatible mobile orientation classifier, with `--ocr-profile det`, `rec` or `cls` respectively. For legacy classifier exports with anonymous shape dimensions, run `python prepare_ocr_classifier.py legacy.onnx cls.onnx` in a Conda environment containing ONNX before building the engine. Use the character dictionary that corresponds to the recognizer. From the model directory, record the compiled release files with:
 
 ```sh
 sha256sum thor/depth/yolo26n-depth.engine thor/pose/yolo26s-pose.engine \
