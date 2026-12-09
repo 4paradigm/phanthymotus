@@ -1126,34 +1126,34 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
 # lanxijiang's: phanthyvoice-multi is the V20 G1 six-voice release (JP6.1 rebuilt
 # 2026-12-08 for the vocoder's SineGen F0 rate), phanthyvoice-zh-en is exp8k
 # (JP6.1: the 2026-12-08 unified plans; JP5.1.1: the 2026-12-04 v2 plans). All
-# four carry the same lexicon, v9 `unified-v20-xiaoyou-20261208`: V20's, plus the
-# xiaoyou one, plus ~1.2k curated Chinese polyphone and pronunciation fixes, 400
-# misaki US-Gold hijacks removed, ~380 more business and formula terms, and 167
-# units with 104 aliases.
+# four carry the same lexicon, v13 `unified-v20-xiaoyou-20261208-v13`: V20's, plus
+# the xiaoyou one, plus curated polyphone, toponym, AI, new-energy, unit, math
+# symbol and tech-brand fixes - 2283 Chinese readings, 18898 English overrides,
+# 850 entries, 176 units with 132 aliases.
 KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
 KOKORO_TRT_ARCHIVES = {
     "phanthyvoice-multi": {
         "jp61": {
-            "archive": "phanthyvoice-multi-v20-jp61-fp32-20261209.tar.gz",
-            "size": 324578073,
-            "sha256": "50015d977f5dc222a19adcb9e1407f8d521623c510768171aae8927ee8227ea8",
+            "archive": "phanthyvoice-multi-v20-jp61-fp32-20261209b.tar.gz",
+            "size": 324592116,
+            "sha256": "ee8edfa90fa2383ac5fddca14fa196cb334e4fc58edf758cb64b5f74109fce4b",
         },
         "jp511": {
-            "archive": "phanthyvoice-multi-v20-jp511-fp32-20261209.tar.gz",
-            "size": 330044336,
-            "sha256": "f6741ff6844ef41cdb5ba55b9aadc6d31c6b581bb10f8ea6479a5ce606bba3d7",
+            "archive": "phanthyvoice-multi-v20-jp511-fp32-20261209b.tar.gz",
+            "size": 330056471,
+            "sha256": "eabd58809929d9bc39d9370cc537f0051f77368064658ccb1b876135cd3d76f5",
         },
     },
     "phanthyvoice-zh-en": {
         "jp61": {
-            "archive": "phanthyvoice-zh-en-exp8k-jp61-fp32-20261209.tar.gz",
-            "size": 324718609,
-            "sha256": "cc80c297791f54c874cda5370a2439bae3c001bd9a899cd04da488c11c25ebfc",
+            "archive": "phanthyvoice-zh-en-exp8k-jp61-fp32-20261209b.tar.gz",
+            "size": 324730892,
+            "sha256": "991b6678245ff40adcfcf9dfe97ee4d46e1bdd6eca91b9505ca6fb99741a2da4",
         },
         "jp511": {
-            "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261209.tar.gz",
-            "size": 328824482,
-            "sha256": "946178b419dc21d8336ff8117b9895007fa8a5f2f7ca3cee11446135b1f63638",
+            "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261209b.tar.gz",
+            "size": 328839039,
+            "sha256": "0761d21f6cf49f485be81b5152394edf45ba3a055a586c65c379a34f46685a7c",
         },
     },
 }
