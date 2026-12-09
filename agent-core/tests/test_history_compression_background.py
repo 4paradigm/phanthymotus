@@ -16,7 +16,7 @@ U1 前台现场：
 5. turn_index 单调递增，库里行数等于轮数；摘要和覆盖到的序号落库，续跑能接上；
    摘要在线程里落库，SQLite 慢的时候不卡主循环；落库失败就不从内存删轮次，退避后再压；
    摘要没落进库（写失败、或这批轮次没有会话/序号）就不删；被取消的压缩晚到的写库
-   盖不掉更新的摘要；摘要覆盖过的序号重启后不会再发出去；
+   盖不掉更新的摘要；摘要覆盖过的序号重启后不会再发出去；只有摘要、没有行的会话也能续跑；
 6. 新旧摘要拼起来放得下就不再调 LLM 重写。
 
 Run: cd agent-core && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_history_compression_background.py
@@ -688,6 +688,38 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         _run_turn(ev2, 6)
         again = chat_history.get_last_session_turns(max_uncovered=30)
         self.assertEqual([t[0]['content'] for t in again['turns']], ['访客第 6 句'])
+
+    async def test_session_with_only_a_summary_still_resumes(self):
+        # 会话建好了，但库被锁、每轮 save_turn 都失败；之后库好了，摘要落库成功、内存里的轮次
+        # 删掉。库里这个会话一行都没有（turn_count = 0），只有摘要 —— 重启也得把它接回来
+        ev = llm_mod.Event()
+        real_save_turn = chat_history.save_turn
+
+        def locked(*args):
+            raise RuntimeError('database is locked')
+
+        chat_history.save_turn = locked
+        try:
+            for i in range(6):
+                _run_turn(ev, i)
+        finally:
+            chat_history.save_turn = real_save_turn
+        self.assertEqual(_rows(ev._session_id), [])
+
+        async def compress(turns):
+            return '[摘要] ' + '、'.join(t[0]['content'] for t in turns)
+
+        with _Patched(compress):
+            ok = await ev._compress_old_turns(list(ev._turns), ev._history_gen, pressured=False)
+        self.assertTrue(ok)
+        self.assertEqual(ev._turns, [])
+
+        resumed = chat_history.get_last_session_turns(max_uncovered=30)
+        self.assertIsNotNone(resumed, '只有摘要的会话被跳过了，这 6 轮对话就没了')
+        self.assertEqual(resumed['session_id'], ev._session_id)
+        self.assertEqual(resumed['summary'], ev._summary)
+        self.assertEqual(resumed['turns'], [])
+        self.assertEqual(resumed['next_index'], 6)
 
     async def test_cancelled_compressions_late_write_cannot_overwrite_a_newer_summary(self):
         # 后台压缩正在写库时被取消（溢出强制压缩接替它），线程不会停。它晚写完的话，

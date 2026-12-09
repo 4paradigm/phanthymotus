@@ -306,11 +306,15 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
     就地按**写入时间**重新编号成 0..n-1，再把最后 `limit` 轮之前的标成不续跑（和
     以前只读回最后 `limit` 轮一样）。之后它和新会话走同一套规则。
 
+    只有摘要、一行都没有的会话也要续跑：库被锁时每轮 save_turn 都失败、之后摘要落库成功，
+    这些对话只存在于摘要里，按 turn_count 筛会把它们整个漏掉。
+
     返回 {'session_id', 'turns', 'indexes', 'summary', 'next_index'}。
     """
     with _get_conn() as conn:
         row = conn.execute(
-            "SELECT id, rolling_summary, summary_through FROM chat_sessions WHERE turn_count > 0 "
+            "SELECT id, rolling_summary, summary_through FROM chat_sessions "
+            "WHERE (turn_count > 0 OR COALESCE(rolling_summary, '') != '') "
             "AND kind = 'main' AND summary NOT LIKE '[subagent:%' "
             'ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 1'
         ).fetchone()
@@ -359,15 +363,6 @@ def _renumber_legacy_session(conn, session_id: str, limit: int) -> int:
         (through, session_id))
     conn.commit()
     return through
-
-
-def next_turn_index(session_id: str) -> int:
-    """这个会话下一轮该写的 turn_index：已有最大值 + 1。"""
-    with _get_conn() as conn:
-        top = conn.execute(
-            'SELECT MAX(turn_index) FROM chat_messages WHERE session_id=?', (session_id,)
-        ).fetchone()[0]
-    return (top + 1) if top is not None else 0
 
 
 def save_rolling_summary(session_id: str, summary: str, through: int) -> None:
