@@ -1133,9 +1133,10 @@ KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
 KOKORO_TRT_ARCHIVES = {
     "phanthyvoice-multi": {
         "jp61": {
-            "archive": "kokoro-multi-jp61-fp32-v20-g1-6voice-20261207.tar.gz",
-            "size": 324833157,
-            "sha256": "0cbd0eb2259686db1403468f0bf9b5311eb482713e5c51021e82c9b6e9a1e520",
+            # 2026-12-08 rebuild: only vocoder.plan differs (SineGen F0 rate fix).
+            "archive": "kokoro-multi-jp61-fp32-v20-g1-6voice-20261208.tar.gz",
+            "size": 324576358,
+            "sha256": "2231fb49ba9d9e79777b1e40a1a9ebea3037675ad4fd17407eab0cd61f319465",
         },
         "jp511": {
             "archive": "kokoro-multi-jp511-fp32-v20-g1-6voice-20261207.tar.gz",
