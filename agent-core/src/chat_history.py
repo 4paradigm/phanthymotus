@@ -114,8 +114,16 @@ def update_summary(session_id: str, text: str):
         conn.commit()
 
 
+# 有轮次，或者有 rolling summary（轮次全没写进库、只剩摘要的会话）
+_NON_EMPTY = "(turn_count > 0 OR COALESCE(rolling_summary, '') != '')"
+
+
 def list_sessions(limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
-    """Return recent sessions and total count. Excludes empty (0-turn) sessions.
+    """Return recent sessions and total count. Excludes empty sessions.
+
+    A session with no turn rows but a rolling summary is not empty: if every save_turn
+    failed while SQLite was locked and the summary landed later, the summary is the
+    only record of that conversation. It is listed, and its detail shows the summary.
 
     Ordered by last activity, not by start: a long-running session that just spoke
     belongs at the top, and ordering by `started_at` buried it under subagents that
@@ -123,10 +131,10 @@ def list_sessions(limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
     """
     with _get_conn() as conn:
         conn.row_factory = None
-        total = conn.execute('SELECT COUNT(*) FROM chat_sessions WHERE turn_count > 0').fetchone()[0]
+        total = conn.execute(f'SELECT COUNT(*) FROM chat_sessions WHERE {_NON_EMPTY}').fetchone()[0]
         rows = conn.execute(
             'SELECT id, started_at, ended_at, summary, turn_count, kind '
-            'FROM chat_sessions WHERE turn_count > 0 '
+            f'FROM chat_sessions WHERE {_NON_EMPTY} '
             'ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ? OFFSET ?',
             (limit, offset)
         ).fetchall()
@@ -314,7 +322,7 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
     with _get_conn() as conn:
         row = conn.execute(
             "SELECT id, rolling_summary, summary_through FROM chat_sessions "
-            "WHERE (turn_count > 0 OR COALESCE(rolling_summary, '') != '') "
+            f"WHERE {_NON_EMPTY} "
             "AND kind = 'main' AND summary NOT LIKE '[subagent:%' "
             'ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 1'
         ).fetchone()
@@ -363,6 +371,15 @@ def _renumber_legacy_session(conn, session_id: str, limit: int) -> int:
         (through, session_id))
     conn.commit()
     return through
+
+
+def get_rolling_summary(session_id: str) -> str | None:
+    """会话已压缩部分的摘要（没有就是 None）。历史页面展示用。"""
+    with _get_conn() as conn:
+        row = conn.execute(
+            'SELECT rolling_summary FROM chat_sessions WHERE id = ?', (session_id,)
+        ).fetchone()
+    return (row[0] or None) if row else None
 
 
 def save_rolling_summary(session_id: str, summary: str, through: int) -> None:
