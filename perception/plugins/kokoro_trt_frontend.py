@@ -172,6 +172,43 @@ def _config():
     return cfg
 
 
+# Chinese counts large quantities in 万/亿: "100亿 kWh". The shared number rules
+# read "100亿" first and leave the unit with no number before it, so it was
+# spelled out letter by letter ("K W H"). Read the whole quantity here instead.
+_ZH_MAGNITUDES = ("万亿", "千亿", "百亿", "十亿", "千万", "百万", "十万", "亿", "万")
+
+
+@lru_cache(maxsize=1)
+def _zh_magnitude_unit_pattern():
+    cfg = _config()
+    symbols = {unit for unit, forms in cfg["units"].items()
+               if "zh" in forms and unit not in {"hour", "minute", "second"}
+               and unit not in cfg.get("quantity_templates", {})
+               and unit not in cfg.get("contextual_units", {})}
+    symbols |= {alias for alias, unit in cfg["unit_symbol_aliases"].items() if unit in symbols}
+    names = "|".join(re.escape(symbol) for symbol in sorted(symbols, key=len, reverse=True))
+    magnitudes = "|".join(_ZH_MAGNITUDES)
+    return re.compile(r"(?<![A-Za-z0-9_.\-−])(?P<n>" + _NUM + r")[ \t]*(?P<mag>" + magnitudes +
+                      r")[ \t]*(?P<u>" + names + r")(?![A-Za-z0-9_/^²³]|[.\-][A-Za-z0-9_])")
+
+
+_ZH_NUMERALS = "零〇一二两三四五六七八九十百千万亿"
+
+
+def _numeral_yi(word, phones):
+    """一 leading a number changes tone like any other 一: yì before 千/百, yí before 万/亿.
+
+    misaki leaves 一 in any all-numeral word at yī - right for digit strings like
+    一二三, wrong for 一千亿, read yī qiān. 十一万 keeps its yī: that 一 is a digit.
+    """
+    phones = list(phones)
+    for index, char in enumerate(word[:-1]):
+        if (char == "一" and phones[index] == "yi1" and word[index + 1] in "千百万亿"
+                and (index == 0 or word[index - 1] not in _ZH_NUMERALS)):
+            phones[index] = "yi4" if word[index + 1] in "千百" else "yi2"
+    return phones
+
+
 @lru_cache(maxsize=8)
 def _unit_pattern(language=""):
     cfg = _config()
@@ -803,6 +840,13 @@ def normalize_notation(text: str, language: str, *, lexical_spans=()) -> tuple[s
                         r"(?:" + _ALPHANUMERIC_CODE_CUES[language] + r")[ \t:：#=]*$", prefix, re.I))):
                 add(match.start(), match.end(), "quantity_or_identifier_requires_context",
                     lambda m=match: m.group())
+    if language == "zh":
+        for match in _zh_magnitude_unit_pattern().finditer(text):
+            unit = cfg["unit_symbol_aliases"].get(match["u"], match["u"])
+            add(match.start(), match.end(), "magnitude_quantity",
+                lambda m=match, u=unit: _join([
+                    _number(m["n"], "zh", cfg) + m["mag"],
+                    _unit_form(cfg["units"][u]["zh"], m["n"], "zh")], "zh"))
     if language in {"zh", "en"} and re.search(r"\d", text):
         def read_number(value, lang):
             return _number(value, lang.lower(), cfg)
@@ -1764,6 +1808,7 @@ class Frontend:
                 offset += len(word)
                 phones = self._sandhi._bu_sandhi(word, phones)
                 phones = self._sandhi._yi_sandhi(word, phones)
+                phones = _numeral_yi(word, phones)
                 phones = self._sandhi._three_sandhi(word, phones)
                 rendered.append("".join(ZHG2P.py2ipa(phone) for phone in phones))
             parts.append(" ".join(rendered))

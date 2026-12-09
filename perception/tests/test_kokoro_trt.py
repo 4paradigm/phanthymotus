@@ -327,3 +327,36 @@ def test_warmup_leaves_the_configured_language_alone():
     adapter.set_language("en")
     adapter.warmup()
     assert adapter._language == "en" and adapter._last_language is None
+
+
+def test_a_quantity_counted_in_wan_or_yi_keeps_its_unit(monkeypatch):
+    """"100亿 kWh": the number rules used to take "100亿" and leave kWh spelled K-W-H."""
+    from plugins import kokoro_trt_frontend as fe
+
+    cfg = {"units": {"kWh": {"zh": ["千瓦时"]}, "%": {"zh": ["百分之"]}, "m": {"zh": ["米"]}},
+           "unit_symbol_aliases": {"千瓦时": "kWh"}, "quantity_templates": {"%": {"zh": "百分之{number}"}},
+           "contextual_units": {"m": {}}}
+    monkeypatch.setattr(fe, "_config", lambda: cfg)
+    fe._zh_magnitude_unit_pattern.cache_clear()
+    try:
+        pattern = fe._zh_magnitude_unit_pattern()
+        match = pattern.search("运送了100亿 kWh电力到灾区")
+        assert (match["n"], match["mag"], match["u"]) == ("100", "亿", "kWh")
+        assert pattern.search("1.5万kWh")["mag"] == "万"
+        assert pattern.search("100亿 m") is None, "a contextual unit is left to its own rules"
+        assert pattern.search("100亿 kWh/年") is None, "a compound unit is left alone"
+    finally:
+        fe._zh_magnitude_unit_pattern.cache_clear()
+
+
+@pytest.mark.parametrize("word, phones, expected", [
+    ("一千亿", ["yi1", "qian1", "yi4"], ["yi4", "qian1", "yi4"]),
+    ("一百", ["yi1", "bai3"], ["yi4", "bai3"]),
+    ("一万", ["yi1", "wan4"], ["yi2", "wan4"]),
+    ("十一万", ["shi2", "yi1", "wan4"], ["shi2", "yi1", "wan4"]),
+    ("一二三", ["yi1", "er4", "san1"], ["yi1", "er4", "san1"]),
+])
+def test_a_leading_yi_in_a_number_changes_tone(word, phones, expected):
+    from plugins.kokoro_trt_frontend import _numeral_yi
+
+    assert _numeral_yi(word, phones) == expected
