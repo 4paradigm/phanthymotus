@@ -115,20 +115,26 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
     det = {"objects": [{"name": "person", "position": [0.8, -0.4],
                         "bbox_norm": [0.75, 0.1, 0.95, 0.9], "confidence": 0.95}]}
 
-    # During AVOIDING: desired yaw clamps to -0.42 rad (~-24 deg), head turns right (wz < 0).
+    # During AVOIDING: desired yaw clamps to -0.42 rad (~-24 deg), head turns right (wz < 0),
+    # and actively pitches down (wy > 0) toward ~43 deg to inspect near-field obstacles.
     avoid_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.3], P.AVOIDING, "detour")
     head_dec = P.head_command(decision=avoid_dec, detections=det, depth=depth,
                               config=cfg, state=state, dt=0.1)
-    assert head_dec.mode == "gaze"
+    assert head_dec.mode == "obstacle_look"
     assert head_dec.desired_yaw_rad == pytest.approx(-0.42)
     assert head_dec.values[5] < 0.0
-    assert head_dec.values[4] < 0.0  # person upper 25% is above center -> pitch up (wy < 0)
+    assert head_dec.values[4] > 0.0  # actively pitches down for near-field obstacles
 
-    # During APPROACHING: desired yaw clamps tighter to -0.26 rad (~-15 deg).
+    # During open APPROACHING: desired yaw clamps tighter to -0.26 rad (~-15 deg)
+    # and pitches toward the person's upper-25% aim point (wy < 0).
+    state.last_clearance = 3.0
+    state.last_coverage = 0.9
     app_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "go")
     head_dec2 = P.head_command(decision=app_dec, detections=det, depth=depth,
                                config=cfg, state=state, dt=0.1)
+    assert head_dec2.mode == "gaze"
     assert head_dec2.desired_yaw_rad == pytest.approx(-0.26)
+    assert head_dec2.values[4] < 0.0
 
     # If head somehow exceeded safety envelope (+55 deg), it immediately recenters toward 0.
     depth_far = {"body_from_optical": _mount_for(yaw_left_rad=0.96)}
@@ -148,10 +154,12 @@ def test_avoiding_gazes_toward_tracked_body_bearing_during_brief_occlusion():
 
     head_dec = P.head_command(decision=avoid_dec, detections={"objects": []},
                               depth=depth, config=cfg, state=state, dt=0.1)
-    assert head_dec.mode == "gaze"
-    # Tracked target is to the left (+yaw in base_link) -> head turns left (wz > 0).
+    assert head_dec.mode == "obstacle_look"
+    # Tracked target is to the left (+yaw in base_link) -> head turns left (wz > 0)
+    # and pitches down (wy > 0) to inspect near-field obstacles.
     assert head_dec.desired_yaw_rad > 0.0
     assert head_dec.values[5] > 0.0
+    assert head_dec.values[4] > 0.0
 
 
 def test_unwired_head_port_leaves_head_coordination_inactive(monkeypatch):
@@ -170,3 +178,40 @@ def test_unwired_head_port_leaves_head_coordination_inactive(monkeypatch):
     info = card.dispatch("navi", {"action": "info"})
     assert info["head_active"] is False
     assert info["last_head"] is None
+
+
+def test_forward_coverage_allows_obstacle_pitch_down_with_yaw_and_rejects_extremes():
+    cfg_head = P.Config(head_wy_max=0.6, head_wz_max=1.0)
+    cfg_base_only = P.Config()
+
+    # 43 deg pitch-down + 24 deg yaw -> mount[0,2] = 0.668 < 0.75.
+    # Accepted with head coordination active, rejected on legacy base-only path.
+    m_look = _mount_for(yaw_left_rad=math.radians(24.0), pitch_down_rad=math.radians(43.0))
+    assert P._camera_covers_forward(m_look, cfg_head) is True
+    assert P._camera_covers_forward(m_look, cfg_base_only) is False
+
+    # Extreme sideways yaw (45 deg), extreme pitch-down (60 deg), or looking up (-20 deg) rejected.
+    assert P._camera_covers_forward(_mount_for(yaw_left_rad=math.radians(45.0)), cfg_head) is False
+    assert P._camera_covers_forward(_mount_for(pitch_down_rad=math.radians(60.0)), cfg_head) is False
+    assert P._camera_covers_forward(_mount_for(pitch_down_rad=math.radians(-20.0)), cfg_head) is False
+
+
+def test_obstacle_look_triggers_on_tight_clearance_and_guards_top_edge():
+    cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, slow_distance_m=1.2)
+    state = P.State(target="person", last_clearance=0.9, last_coverage=0.8)
+    depth = {"body_from_optical": _mount_for(yaw_left_rad=0.0, pitch_down_rad=math.radians(29.35))}
+    app_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "slow")
+
+    # Tight clearance (< slow_distance_m) triggers active pitch-down (wy > 0).
+    dec = P.head_command(decision=app_dec, detections={"objects": []},
+                         depth=depth, config=cfg, state=state, dt=0.1)
+    assert dec.mode == "obstacle_look"
+    assert dec.values[4] > 0.0
+
+    # If visible target is already near the top edge (aim_y < -0.6), do not pitch further down.
+    top_det = {"objects": [{"name": "person", "position": [0.0, -0.75],
+                            "bbox_norm": [0.4, 0.02, 0.6, 0.50], "confidence": 0.9}]}
+    dec2 = P.head_command(decision=app_dec, detections=top_det,
+                          depth=depth, config=cfg, state=state, dt=0.1)
+    assert dec2.mode == "obstacle_look"
+    assert dec2.values[4] == 0.0

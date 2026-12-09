@@ -173,10 +173,15 @@ class Config:
     head_floor_wy: float = 0.0
     head_floor_wz: float = 0.0
     head_approach_yaw_rad: float = 0.26   # ~15 deg during normal approach
-    head_avoid_yaw_rad: float = 0.42      # ~24 deg during obstacle avoidance (keeps mount[0,2] > 0.78)
+    head_avoid_yaw_rad: float = 0.42      # ~24 deg during obstacle avoidance
+    head_obstacle_pitch_down_rad: float = 0.75  # ~43 deg total camera pitch-down for near-field obstacles
+    head_forward_max_yaw_rad: float = 0.61      # ~35 deg max yaw for forward corridor coverage
+    head_forward_max_pitch_down_rad: float = 0.91  # ~52 deg max pitch-down for forward corridor coverage
     head_k_yaw: float = 1.2
     head_k_pitch: float = 0.6
+    head_k_pitch_rad: float = 1.0
     head_yaw_deadband_rad: float = 0.04
+    head_pitch_deadband_rad: float = 0.04
     half_vfov_rad: float = 0.666
     # The one place a normalised bearing becomes an angle.
     #
@@ -1174,6 +1179,26 @@ def _camera_yaw_pitch(depth) -> tuple[float | None, float | None]:
     return cam_yaw, cam_pitch_down
 
 
+def _camera_covers_forward(mount, config: Config) -> bool:
+    """Whether the camera still covers the forward obstacle corridor.
+
+    Without head coordination, preserves the original `mount[0, 2] >= 0.75`
+    check. With head coordination active, separates yaw coverage from
+    pitch-down inspection so pitching down to ~43-48 deg for low near-field
+    obstacles while yawed ~24 deg does not trip a false forward-blind stop.
+    """
+    if config.head_wy_max <= 0.0 and config.head_wz_max <= 0.0:
+        return float(mount[0, 2]) >= 0.75
+    cam_yaw, cam_pitch = _camera_yaw_pitch({"body_from_optical": mount})
+    if cam_yaw is None or cam_pitch is None:
+        return False
+    return (
+        float(mount[0, 2]) > 0.0
+        and abs(cam_yaw) <= config.head_forward_max_yaw_rad
+        and -0.15 <= cam_pitch <= config.head_forward_max_pitch_down_rad
+    )
+
+
 def head_command(*, decision: Decision, detections, depth, config: Config,
                  state: State, dt: float) -> HeadDecision:
     """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]` alongside base navigation.
@@ -1262,11 +1287,17 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
 
     # Outside forward safety envelope or blind: recenter head toward 0 so
     # forward corridor coverage is restored while chassis turns to face target.
-    if abs(cam_yaw) > config.head_avoid_yaw_rad + 0.03 or decision.status == BLIND:
+    pitch_out = (cam_pitch is not None
+                 and (cam_pitch > config.head_forward_max_pitch_down_rad - 0.04
+                      or cam_pitch < -0.10))
+    if abs(cam_yaw) > config.head_avoid_yaw_rad + 0.03 or pitch_out or decision.status == BLIND:
         wz = 0.0
         if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
-        return HeadDecision(_rotate_twist(0.0, wz), "recenter",
+        wy = 0.0
+        if pitch_out and config.head_wy_max > 0.0 and cam_pitch is not None:
+            wy = _clamp(config.head_k_pitch_rad * (0.52 - cam_pitch), config.head_wy_max)
+        return HeadDecision(_rotate_twist(wy, wz), "recenter",
                             "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
 
     # Constrained active gaze within forward-corridor safety envelope.
@@ -1293,11 +1324,37 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
         if config.head_floor_wz > 0.0 and 0.0 < abs(wz) < config.head_floor_wz:
             wz = math.copysign(min(config.head_floor_wz, config.head_wz_max), wz)
 
+    # Pitch policy: actively pitch down to inspect near-field floor obstacles
+    # during avoidance, tight clearance, or sparse depth coverage; otherwise
+    # track the target vertically.
+    need_obstacle_look = (
+        decision.status == AVOIDING
+        or (state.last_clearance is not None
+            and state.last_clearance < config.slow_distance_m)
+        or state.last_coverage < 0.40
+    )
     wy = 0.0
+    if need_obstacle_look and cam_pitch is not None and config.head_wy_max > 0.0:
+        pitch_err = config.head_obstacle_pitch_down_rad - cam_pitch
+        # Do not pitch further down if doing so would push a visible target out
+        # of the top edge of the image.
+        if aim_y is not None and aim_y < -0.60 and pitch_err > 0.0:
+            pitch_err = 0.0
+        if abs(pitch_err) > config.head_pitch_deadband_rad:
+            wy = _clamp(config.head_k_pitch_rad * pitch_err, config.head_wy_max)
+            if config.head_floor_wy > 0.0 and 0.0 < abs(wy) < config.head_floor_wy:
+                wy = math.copysign(min(config.head_floor_wy, config.head_wy_max), wy)
+        return HeadDecision(
+            _rotate_twist(wy, wz), "obstacle_look",
+            f"低头看近场障碍并安全角内注视目标 (yaw={cam_yaw:+.2f}->{desired_yaw:+.2f}, pitch={cam_pitch:+.2f})",
+            cam_yaw, cam_pitch, desired_yaw,
+        )
+
     if aim_y is not None and config.head_wy_max > 0.0 and abs(aim_y) > config.pitch_align_tol:
         wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
-        # Keep pitch_down bounded so cos(pitch_down)*cos(yaw) stays safely >= 0.75.
-        if cam_pitch is not None and cam_pitch > 0.65 and wy > 0.0:
+        if (cam_pitch is not None
+                and cam_pitch > config.head_forward_max_pitch_down_rad - 0.08
+                and wy > 0.0):
             wy = 0.0
 
     return HeadDecision(
@@ -1676,7 +1733,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
         return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
-    if use_body and mount[0, 2] < .75:
+    if use_body and not _camera_covers_forward(mount, config):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if use_body and not state.reactive.body_projection:
         avoid = state.reactive = reactive.Avoidance(body_projection=True,
