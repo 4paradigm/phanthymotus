@@ -1504,8 +1504,11 @@ class Frontend:
         self._opening_clause_terms = set()
         for index, entry in enumerate(entries):
             default = self._dictionary_phonemes(entry)
+            # Only for the languages loaded: a reading for one this model does
+            # not speak can never be used, and its G2P is not there to make it.
             native = {language: self._native(reading, language)
-                      for language, reading in entry.get("native_readings", {}).items()}
+                      for language, reading in entry.get("native_readings", {}).items()
+                      if language in self._languages}
             if languages := lexicon.get("initialism_group_stress", ()):
                 grouped = self._dictionary_phonemes(entry, group_stress=True)
                 native = {**dict.fromkeys(languages, grouped), **native}
