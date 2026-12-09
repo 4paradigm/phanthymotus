@@ -427,6 +427,8 @@ class NaviPlugin:
                  "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
+                {"format": "data/json",
+                 "desc": "2D 激光雷达扫描（可选，接 laser_scan；提供水平 360° 避障并解锁大角度转头盯目标）"},
             ],
         }]
 

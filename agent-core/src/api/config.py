@@ -1002,7 +1002,10 @@ async def _do_start_project_impl():
             mcp_id, tool_name = target.get('mcpId', ''), target.get('toolName', '')
             if not mcp_id or not tool_name:
                 continue
-            port_idx = int(conn.get('fromPortIndex') or 0)
+            raw_port = conn.get('fromPortIdx')
+            if raw_port is None:
+                raw_port = conn.get('fromPortIndex', 0)
+            port_idx = int(raw_port or 0)
             try:
                 info = await mcp_call_tool(mcp_id, MCPCallRequest(
                     tool=tool_name,

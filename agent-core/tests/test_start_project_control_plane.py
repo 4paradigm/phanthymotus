@@ -435,8 +435,8 @@ def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(
     }
     driver.descriptors[ARM] = loco_desc
     driver.descriptors[ARM2] = head_desc
-    conn_base = {**_conn(VLA, ARM, fmt='control/velocity'), 'fromPortIndex': 0}
-    conn_head = {**_conn(VLA, ARM2, fmt='control/velocity'), 'fromPortIndex': 2}
+    conn_base = {**_conn(VLA, ARM, fmt='control/velocity'), 'fromPortIdx': 0}
+    conn_head = {**_conn(VLA, ARM2, fmt='control/velocity'), 'fromPortIdx': 2}
     layout = {
         'cards': [_card(VLA, 'navi'), _card(ARM, 'loco_servo'), _card(ARM2, 'head_servo')],
         'connections': [conn_base, conn_head],
