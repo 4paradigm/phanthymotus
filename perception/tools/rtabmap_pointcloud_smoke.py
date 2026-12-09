@@ -34,17 +34,18 @@ def native_command(executable, database, namespace, settings):
 
 def synthetic_points(pose_x):
     # Three room surfaces and an asymmetric pillar, expressed in the moving body.
-    # Sample at <= 0.06m so interior points have >= 8 neighbors within the 0.10m
-    # Grid/NoiseFilteringRadius (min 5 neighbors) used by mapping_parameters().
+    # Sample at 0.0625m (1/16m) so interior points have 8 neighbors within the
+    # 0.10m Grid/NoiseFilteringRadius (min 5), z hits {0., 1., 2.} exactly, and
+    # the total stays below the 10,000-point smoke gateway cap.
     points = []
-    for a in range(81):
-        for b in range(41):
-            y, z = -2. + a * .05, b * .05
+    for a in range(65):
+        for b in range(33):
+            y, z = -2. + a * .0625, b * .0625
             points.append((3. - pose_x, y, z))
-            points.append((-1. + a * .05 - pose_x, 2., z))
-    for a in range(81):
-        for b in range(81):
-            points.append((-1. + a * .05 - pose_x, -2. + b * .05, 0.))
+            points.append((-1. + a * .0625 - pose_x, 2., z))
+    for a in range(65):
+        for b in range(65):
+            points.append((-1. + a * .0625 - pose_x, -2. + b * .0625, 0.))
     for a in range(11):
         for b in range(21):
             points.append((1.1 - pose_x, -.7 + a * .03, .2 + b * .05))
