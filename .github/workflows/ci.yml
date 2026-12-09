@@ -1,0 +1,109 @@
+# Fast checks on every PR: lint plus the unit-test suites that run without a
+# robot, ROS 2 or a GPU.
+#
+# This does not replace `/request_bot_review`, which builds the real images and
+# runs the suites inside them (agents/pr_review/tester.py). It answers the
+# question that comes before that one: does the change break anything the tests
+# already know about? Every suite here finishes in a few minutes.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # A globally installed pytest plugin must not be able to change the result;
+  # the same setting the PR review agent uses.
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+  # The committed lockfiles and requirements name mainland mirrors. Hosted
+  # runners reach PyPI directly; the files themselves stay as they are.
+  PYPI: https://pypi.org/simple
+
+jobs:
+  lint:
+    name: ruff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff@0.17.6 check --output-format=github .
+
+  agent-core:
+    name: agent-core (Python 3.10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install the locked dependencies
+        # From uv.lock, with its hashes: the same versions the image resolves,
+        # fetched from PyPI instead of the mirror the lockfile names.
+        working-directory: agent-core
+        run: |
+          uv venv --python 3.10 "$RUNNER_TEMP/venv"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          uv export --frozen --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.txt"
+          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --index-url "$PYPI" \
+            -r "$RUNNER_TEMP/requirements.txt" pytest==8.3.5
+      - name: pytest
+        working-directory: agent-core
+        run: python -m pytest tests -q
+
+  agent-core-web:
+    name: agent-core web (node --test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test "agent-core/web/js/*.test.mjs"
+
+  python-stack:
+    # perception and actucore each define a top-level `plugins` package, so they
+    # cannot share one pytest process; they are separate jobs. Both run on the
+    # Python of each Jetson line: 3.8 (JetPack 5.1.1) and 3.10 (JetPack 6.1).
+    name: ${{ matrix.component }} (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [perception, actucore]
+        python: ["3.8", "3.10"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install ffmpeg
+        # test_music decodes real audio through it and skips without it.
+        if: matrix.component == 'perception'
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+      - name: Install test dependencies
+        run: |
+          uv venv --python "${{ matrix.python }}" "$RUNNER_TEMP/venv"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          extra=""
+          if [ "${{ matrix.component }}" = perception ]; then
+            # The optional language frontends, from the files the image build
+            # installs. Without them ~30 tests skip themselves and the run still
+            # reports green, which is the failure mode to avoid.
+            extra="-r perception/plugins/requirements.thai.txt \
+                   -r perception/plugins/requirements.ja.txt \
+                   -r perception/plugins/vits2_tts_trt/requirements.jetson.txt"
+          fi
+          VIRTUAL_ENV="$RUNNER_TEMP/venv" uv pip install --index-url "$PYPI" \
+            -r .github/ci/requirements-tests.txt $extra
+      - name: pytest
+        working-directory: ${{ matrix.component }}
+        # -rs lists every skip with its reason, so a suite that quietly starts
+        # skipping more is visible in the log.
+        run: python -m pytest tests -q -rs
