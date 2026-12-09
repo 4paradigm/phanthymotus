@@ -959,9 +959,17 @@ async def call_tool(full_name: str, args: dict) -> str:
             return transfer_error
 
     # ── 参数校验：按工具声明的 inputSchema 验证 LLM 生成的参数 ──────────────
+    # `_trace_id` 与 `instance_id` 由 Core 框架在调用前自动注入，不应触发工具的
+    # `additionalProperties: false` 校验失败（除非 schema 本身显式声明了它们）。
     if input_schema:
         try:
-            jsonschema.validate(instance=args, schema=input_schema)
+            schema_props = input_schema.get('properties') if isinstance(input_schema, dict) else None
+            declared = schema_props if isinstance(schema_props, dict) else {}
+            validate_args = {
+                k: v for k, v in args.items()
+                if k not in ('_trace_id', 'instance_id') or k in declared
+            }
+            jsonschema.validate(instance=validate_args, schema=input_schema)
         except jsonschema.ValidationError as ve:
             msg = f'参数校验失败: {ve.message}'
             if ve.schema_path:

@@ -147,13 +147,13 @@ def apply_image_budget(messages: list[dict], max_images: int) -> list[dict]:
             kept[first_idx] = first_cnt
             remaining -= first_cnt
 
-    # 3. 剩余额度从新到旧回填最近观测
+    # 3. 剩余额度从新到旧连续回填最近观测；遇装不下的近期多图帧立即停止，
+    #    绝不跳过近期多图帧去回填更早的陈旧单图裁剪帧。
     for idx, cnt in reversed(img_entries[1:-1]):
-        if remaining <= 0:
+        if remaining <= 0 or cnt > remaining:
             break
-        if cnt <= remaining:
-            kept[idx] = cnt
-            remaining -= cnt
+        kept[idx] = cnt
+        remaining -= cnt
 
     out = []
     for i, msg in enumerate(messages):
@@ -216,14 +216,18 @@ def _compact_tool_text(text: str, max_chars: int = 680) -> str:
             if isinstance(parsed, dict):
                 compact = _compact_json_node(parsed, depth=0) or {}
                 serialized = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
-                # 若仍超长，按值体积从大到小裁剪非标量嵌套键，保证永远输出合法 JSON
+                # 若仍超长，优先裁剪冗余/计划类嵌套键，尽量保留 actual/result/data 等实测结果，保证合法 JSON
+                _keep_last = {'actual', 'result', 'data', 'error'}
                 while len(serialized) > max_chars and compact:
                     nested_keys = [k for k, v in compact.items() if isinstance(v, (dict, list))]
                     if not nested_keys:
                         break
                     heaviest = max(
                         nested_keys,
-                        key=lambda k: len(json.dumps(compact[k], ensure_ascii=False, separators=(',', ':'))),
+                        key=lambda k: (
+                            0 if k in _keep_last else 1,
+                            len(json.dumps(compact[k], ensure_ascii=False, separators=(',', ':'))),
+                        ),
                     )
                     compact.pop(heaviest, None)
                     serialized = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))

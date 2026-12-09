@@ -776,10 +776,71 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             self.assertEqual(parsed['status'], 'completed')
             self.assertEqual(parsed['target_reached'], True)
             self.assertEqual(parsed['measured_translation_m'], [0.01, -0.02, -0.03])
+            # 必须保留 actual 实测位姿而不是被 target/arms 挤掉
+            self.assertIn('actual', parsed)
+            self.assertEqual(parsed['actual']['eef']['position_m'], [0.5123, 0.0412, -0.3012])
+            self.assertEqual(parsed['actual']['gripper']['opening_mm'], 12.34)
         for recent_msg in tool_msgs[-4:]:
             self.assertEqual(recent_msg['content'], big_payload)
         # 原始历史未被破坏
         self.assertEqual(ctx.turns[0][1]['content'], big_payload)
+
+    def test_apply_image_budget_never_skips_recent_multiview_to_backfill_stale_crops(self):
+        # 基线(3图) + 陈旧单图裁切(1图) + 近期三视角(3图) + 近期单图裁切(1图) + 当前三视角(3图)
+        # 预算 max_images=10：保留最新(3) + 基线(3) + 近期单图(1) + 近期三视角(3) = 10；
+        # 预算 max_images=9：保留最新(3) + 基线(3) + 近期单图(1) = 7，剩余 2 装不下近期三视角(3)，
+        # 必须停止，绝不能跳过近期三视角去把陈旧单图裁切(1图)塞回来。
+        msgs = [
+            {'role': 'tool', 'content': [_img_part('B1'), _img_part('B2'), _img_part('B3')]},
+            {'role': 'tool', 'content': [_img_part('STALE_CROP')]},
+            {'role': 'tool', 'content': [_img_part('R1'), _img_part('R2'), _img_part('R3')]},
+            {'role': 'tool', 'content': [_img_part('RECENT_CROP')]},
+            {'role': 'tool', 'content': [_img_part('CUR1'), _img_part('CUR2'), _img_part('CUR3')]},
+        ]
+        out = apply_image_budget(msgs, max_images=9)
+        counts = [sum(1 for p in m['content'] if isinstance(p, dict) and p.get('type') == 'image_url')
+                  if isinstance(m['content'], list) else 0 for m in out]
+        self.assertEqual(counts, [3, 0, 0, 1, 3])
+
+    def test_mcp_validation_ignores_core_injected_trace_and_instance_id_under_strict_schema(self):
+        saved_reg = dict(mcp_client.registry)
+        try:
+            mcp_client.registry['bot'] = {
+                'online': True,
+                'url': 'http://127.0.0.1:19999/mcp',
+                'tools': ['move_head'],
+                'tool_meta': {'mcp__bot__move_head': {'type': 'actuator'}},
+                'schemas': {'mcp__bot__move_head': {'name': 'mcp__bot__move_head'}},
+                'input_schemas': {
+                    'mcp__bot__move_head': {
+                        'type': 'object',
+                        'additionalProperties': False,
+                        'properties': {
+                            'pitch_deg': {'type': 'number'},
+                            'yaw_deg': {'type': 'number'},
+                        },
+                        'required': ['pitch_deg', 'yaw_deg'],
+                    },
+                },
+                'split_map': {},
+            }
+            captured_args = {}
+
+            async def _fake_jrpc(session, url, method, params):
+                captured_args.update(params.get('arguments') or {})
+                return {'content': [{'type': 'text', 'text': '{"status": "accepted"}'}]}
+
+            with mock.patch.object(mcp_client, '_jrpc', side_effect=_fake_jrpc):
+                res = asyncio.run(mcp_client.call_tool(
+                    'mcp__bot__move_head',
+                    {'pitch_deg': -50, 'yaw_deg': 0, 'instance_id': 'card_1', '_trace_id': 'subagent:test'},
+                ))
+            self.assertNotIn('参数校验失败', str(res))
+            self.assertEqual(captured_args.get('pitch_deg'), -50)
+            self.assertEqual(captured_args.get('_trace_id'), 'subagent:test')
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
 
 
 if __name__ == '__main__':
