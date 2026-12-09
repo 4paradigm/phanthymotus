@@ -1085,6 +1085,7 @@ class NaviPlugin:
         # normal camera/depth paths and namespaced head cameras.
         ("/camera/head/depth", "depth_map"),
         ("/camera/depth", "depth_map"),
+        ("/camera_chest_front_d457_depth", "depth_map"),
         ("/depth", "depth_map"),
 
         ("/objects", "objects"),
@@ -1137,8 +1138,8 @@ class NaviPlugin:
         连线完全正确，报错却说没连上。
 
         所以角色按**话题名**判定：后缀由 perception 自己的 `output_topic_for` /
-        `output_topics_for` 决定，是个确定的契约，不依赖时序。消息类型只在名字
-        认不出来时作为兜底 —— 那时图里有没有发布者才真的有参考价值。
+        `output_topics_for` 或硬件驱动决定，是个确定的契约，不依赖时序。
+        名字认不出来时，才查 ROS 图上的消息类型。
 
         还没有数据不是错误：`observation()` 的过期检查已经覆盖它，而那条路径的
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。

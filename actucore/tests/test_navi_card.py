@@ -279,6 +279,21 @@ def test_a_driver_camera_depth_topic_binds_as_metric_depth():
     assert bound["depth_map"] == "/ubuntu/camera/depth"
 
 
+@pytest.mark.parametrize("publisher_visible", [False, True])
+def test_a3_chest_depth_binds_without_canvas_format_metadata(publisher_visible):
+    objects = "/agibot_a3/camera_chest_front_d457_rgb/objects"
+    depth = "/agibot_a3/camera_chest_front_d457_depth"
+    graph = {depth: ["sensor_msgs/msg/CompressedImage"]} if publisher_visible else {}
+    node = _FakeNode(graph)
+
+    bound, problem = _card()._bind_inputs(node, [objects, depth])
+
+    assert problem == ""
+    assert bound["depth_map"] == depth
+    assert bound["image"] == ""
+    assert (depth in node.subscriptions) == publisher_visible
+    assert bool(node.timers) != publisher_visible
+
 
 def test_the_summary_suffix_is_not_swallowed_by_the_depth_map_suffix():
     """`/visual_depth_summary` starts with `/visual_depth`; matched in the

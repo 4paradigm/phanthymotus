@@ -43,7 +43,7 @@ curl -fsS http://127.0.0.1:15730/mcp -H 'Content-Type: application/json' \
 预期清单含 `navi`，未接线时返回 `state: idle`。在画布上接线：
 
 - A3 胸前 D457 RGB → VOP → `navi` 的物体检测输入。
-- 同一 D457 的深度 → `navi` 的深度输入。
+- 同一 D457 的深度 → `navi` 的 `image/depth-zlib` 输入。A3 Driver 的话题名默认是 `/agibot_a3/camera_chest_front_d457_depth`，在 `navi.info` 检查 `inputs.depth_map` 是否为这条话题。
 - `navi` 的 `control/velocity` → A3 的 `loco_servo`。
 
 确认 VOP 能持续出目标框、目标区域有有效深度，且 `loco_servo.info` 显示
