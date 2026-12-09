@@ -201,3 +201,81 @@ def test_skill_state_tool_requires_an_activated_skill(state_db, monkeypatch):
     got = json.loads(run(tools.skill_state('front_desk', 'get', 'queue')))
     assert got['queue']['value'] == ['张三'] and len(got['queue']['updated_at']) == 19
     assert '不是合法的 JSON' in run(tools.skill_state('front_desk', 'set', 'queue', '张三'))
+
+
+# ── 3b. 整条超限时短值也不能被抹掉（天轶 12-09 导航卡死） ────────────────────
+
+LEVELS = ((30, 100), (20, 80))     # 轮内 _compact_turn_messages / 跨轮 _degrade_turn
+
+
+@pytest.mark.parametrize('value_chars, max_chars', LEVELS)
+def test_navigate_to_tag_keeps_its_tag_name(value_chars, max_chars):
+    args = {'fail_retry_count': 3, 'ignore_dynamic_obstacles': True, 'mode': 0,
+            'speed': 1, 'tag_name': 'diantikou'}
+    raw = json.dumps(args)                            # 模型写出来就是带空格的，105 字
+    assert len(raw) > max_chars                       # 确实会进压缩
+    assert json.loads(_elide_arguments(raw, value_chars, max_chars)) == args
+
+
+@pytest.mark.parametrize('value_chars, max_chars', LEVELS)
+def test_edit_keeps_its_path_and_only_shortens_the_long_text(value_chars, max_chars):
+    path = '/work/resource/frontdesk/interview_queue.json'
+    args = {'file_path': path,
+            'old_string': '"waiting": ["张三"]',
+            'new_string': '"waiting": ["张三", "刘简恺"], "handoff": "五楼考位已确认，等候通知上楼"'}
+    out = json.loads(_elide_arguments(json.dumps(args, ensure_ascii=False), value_chars, max_chars))
+    assert out['file_path'] == path
+    assert out['old_string'] == args['old_string']
+    assert out['new_string'].endswith(_ELIDED) and len(out['new_string']) < len(args['new_string'])
+
+
+def test_no_short_value_is_ever_replaced_by_the_placeholder():
+    args = {f'k{i}': f'v{i}' for i in range(12)} | {'text': '一段很长的说明，' * 30}
+    out = json.loads(_elide_arguments(json.dumps(args, ensure_ascii=False), 20, 80))
+    assert all(out[f'k{i}'] == f'v{i}' for i in range(12))
+    assert out['text'].endswith(_ELIDED)
+
+
+# ── 2b. steer 模式下连续来话不能让一轮永远做不完（U1 12-09 卡 63 s） ─────────
+
+def _asr(**fields):
+    return {'source': 'dds:/remote_control/mic/asr', 'text': json.dumps({'text': '…', **fields})}
+
+
+def test_only_addressed_speech_and_messages_void_the_round_in_flight():
+    assert collector._worth_reconsidering(_asr(kws_triggered=True))
+    assert collector._worth_reconsidering({'source': 'remote_message', 'text': '帮我打印'})
+    assert collector._worth_reconsidering({'source': 'channel:feishu', 'text': '在吗'})
+    # 免唤醒追问：只排队
+    assert not collector._worth_reconsidering(_asr(kws_triggered=False, followup=True))
+    # 机器的事件：只排队
+    assert not collector._worth_reconsidering(_receipt('error'))
+    assert not collector._worth_reconsidering({'source': 'scheduler:task-1', 'text': 'check'})
+    assert not collector._worth_reconsidering({'source': 'subagent:ab12', 'text': 'report'})
+
+
+def test_steer_branch_asks_before_setting_reconsider():
+    source = open(collector.__file__).read()
+    steer = source[source.index("if _interrupt_mode == 'steer':"):]
+    steer = steer[:steer.index("elif _interrupt_mode == 'interrupt':")]
+    assert '_reconsider_event.set()' in steer
+    assert '_worth_reconsidering(ev)' in steer
+
+
+def test_the_agent_loop_caps_consecutive_reconsiders():
+    """两条作废路径（在飞的 LLM 调用、等 barrier 的整轮）都要计数、到上限后停止
+    接受打断；一轮正常做完时恢复。"""
+    import event.llm  # noqa: F401
+    loop = sys.modules['event.llm']
+    assert loop._MAX_CONSECUTIVE_RECONSIDERS == 2
+    source = open(loop.__file__).read()
+    turn = source[source.index('    async def _one_turn('):]
+    for marker in ("print(f'[decision] llm call reconsidered",
+                   "print(f'[decision] round voided by reconsider"):
+        path = turn[turn.index(marker):]
+        path = path[:path.index('continue')]
+        assert '_reconsider_streak += 1' in path
+        assert 'reconsider_event = None' in path
+    steering = turn.index('# ── Steering: 检查是否有用户消息需要注入')
+    restore = turn.index('reconsider_event = _reconsider_source')
+    assert restore < steering             # 轮末恢复，且在带入新消息之前

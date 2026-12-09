@@ -105,6 +105,36 @@ def _completion_is_silent(data: dict) -> bool:
     return aid.startswith('speak-') or aid.startswith('tts-')
 
 
+# 这些来源的事件在 steer 模式下只排队、不作废在飞的推理：它们不是有人在跟机器人
+# 说话，晚一轮看到没有损失。
+_QUEUE_ONLY_SOURCES = ('acp', 'scheduler', 'subagent')
+
+
+def _worth_reconsidering(ev: dict) -> bool:
+    """steer 模式下这条新事件值不值得让正在进行的推理作废重来。
+
+    作废重来是为「人对机器人说了句新的话」准备的：带着新话重想一遍，比按旧的
+    想法做完再改要好。别的东西不值得这个代价 —— U1 前台 12-09 免唤醒追问把旁边
+    的闲聊每 3–5 s 送进来一条，每条都让当前推理作废，访客等了 63 s。
+
+    所以只认：叫了唤醒词的语音、人发来的消息。追问（`followup`）、动作回执、
+    定时检查、子代理汇报一律只排队，在这一轮结束时一起带进去。
+    """
+    source = (ev.get('source') or '').lower()
+    if any(key in source for key in _QUEUE_ONLY_SOURCES):
+        return False
+    data = ev.get('payload') if isinstance(ev.get('payload'), dict) else None
+    text = ev.get('text', '')
+    if data is None and isinstance(text, str) and text.startswith('{'):
+        try:
+            data = _json.loads(text)
+        except (ValueError, TypeError):
+            data = None
+    if isinstance(data, dict) and data.get('followup'):
+        return False
+    return True
+
+
 def _is_action_receipt(ev: dict) -> bool:
     """这条事件是不是 ACP 的 action_complete 回执（不论走 text 还是 payload）。"""
     payload = ev.get('payload')
@@ -972,7 +1002,7 @@ async def _drain_loop():
                     # turn（那是 _cancel_event 的事），只是让主循环别等到自然结束才
                     # 看到这条消息。消息内容本身已经在 steering_queue 里了，这里只
                     # 是个"该回头看看了"的信号。
-                    if _reconsider_event:
+                    if _reconsider_event and _worth_reconsidering(ev):
                         _reconsider_event.set()
                 elif _interrupt_mode == 'interrupt':
                     # Interrupt: 缓存事件并触发 cancel

@@ -217,12 +217,15 @@ _ELIDED = '…(略)'
 # 路径和 URL 多长以内在历史里原样保留。
 _IDENTIFIER_KEEP_CHARS = 300
 
+# 压完仍超过这个长度才动短值 —— 只为字段多到病态的调用兜底，正常工具碰不到。
+_ELIDE_HARD_CAP = 2000
+
 
 def _is_identifier(value: str) -> bool:
     """路径 / URL：截一半就指向一个不存在的东西。
 
     不按「有没有空格」判断：中文正文本来就没有空格，那样会把整段讲解词当成
-    标识符原样留下。ID 一般短于 value_chars，本来就不会被截。
+    标识符原样留下。
     """
     return (value.startswith(('/', '~/')) or '://' in value) and not any(
         ch.isspace() for ch in value)
@@ -242,9 +245,16 @@ def _elide_arguments(args, value_chars: int = 40, max_chars: int = 400) -> str:
     （见 `_one_turn` 里的 alias），压缩是原地改的，改完随 turn 一起进内存历史和
     SQLite，之后每一轮请求都把它再带回去一次。
 
-    这里改成按结构压：解析出来，逐个字段留键、截值，再 dump 回去。省下来的字数
-    和粗暴切片相当，但结果永远能被解析。解析不出来的（模型自己就写歪了）退回
-    `{}` —— 一个空对象是合法的，坏掉的半截不是。
+    所以按结构压：解析出来，逐个字段留键、截值，再 dump 回去。解析不出来的（模型
+    自己就写歪了）退回 `{}` —— 一个空对象是合法的，坏掉的半截不是。
+
+    **只压长的自由文本，短值一律原样留下。** 历史里的调用就是模型下一次的样例，
+    样例里是什么它就照抄什么。原先压完还超 `max_chars`（轮内 100、跨轮 80，几乎
+    每个多字段调用都超）就把所有非数字值换成 `…(略)`，于是天轶 12-09 的历史里
+    是 `navigate_to_tag({"tag_name": "…(略)", ...})`，模型照抄了约 30 次，
+    导航一直去不了电梯口，一轮跑了 402 秒；U1 的 `Edit` 也因此丢了 `file_path`。
+    点名、ID、路径这些值本来就短，留着几乎不占字数，而换掉它们就把一条正确的
+    调用变成了错误的样例。`max_chars` 现在只决定「要不要压」，不再决定压多狠。
     """
     if not isinstance(args, str):
         return '{}'
@@ -258,22 +268,24 @@ def _elide_arguments(args, value_chars: int = 40, max_chars: int = 400) -> str:
         return '{}'
 
     def _shrink(value):
-        if isinstance(value, str) and len(value) > value_chars:
+        if isinstance(value, str):
+            if len(value) <= value_chars:
+                return value
             if _is_identifier(value):
-                # 路径、ID 截一半就成了一个看着能用、其实不存在的值：U1 前台的
-                # 模型照着历史写出 `/work/…(略)`，报找不到文件。要么整个留，
-                # 要么整个换掉，不能留半截。
+                # 路径截一半就成了一个看着能用、其实不存在的值：U1 前台的模型照着
+                # 历史写出 `/work/…(略)`，报找不到文件。要么整个留，要么整个换掉。
                 return value if len(value) <= _IDENTIFIER_KEEP_CHARS else _ELIDED
             return value[:value_chars] + _ELIDED
         if isinstance(value, (list, dict)):
-            return _ELIDED
+            small = json.dumps(value, ensure_ascii=False)
+            return value if len(small) <= value_chars else _ELIDED
         return value
 
     out = {k: _shrink(v) for k, v in parsed.items()}
     dumped = json.dumps(out, ensure_ascii=False)
-    if len(dumped) > max_chars:
-        # 字段太多，值再短也压不下来：只留键名。标量（数字、布尔）原样留着 ——
-        # 它们本来就短，而把 limit=5 写成 "…(略)" 等于顺手改了类型。
+    if len(dumped) > _ELIDE_HARD_CAP:
+        # 字段多到病态（几十个短值）：只能只留键名了。标量原样留着 —— 把 limit=5
+        # 写成 "…(略)" 等于顺手改了类型。
         dumped = json.dumps(
             {k: (v if isinstance(v, (int, float, bool)) or v is None else _ELIDED)
              for k, v in out.items()},
@@ -614,6 +626,14 @@ async def _acp_barrier(name: str, cancel_event, *,
                                            reconsider_event=reconsider_event)
     _acp_barrier_log(name, result)
     return result
+
+
+# 一轮最多连续作废重来几次。steer 模式下新消息到达会让在飞的 LLM 调用（或还在等
+# barrier 的整轮动作）作废、带着新消息重来 —— 这本身是对的，但原先没有上限：U1 前台
+# 12-09 旁边同事的闲聊每 3–5 s 一条，一轮推理要 3–9 s，于是第 8–17 轮全部作废，
+# 包括一轮已经写好了「播提示 + 打印」的，访客等了 63 s 什么也没发生。
+# 到上限后这一轮照常做完（动作照常执行），期间的消息在轮末一起带进来。
+_MAX_CONSECUTIVE_RECONSIDERS = 2
 
 
 _BOT_READ_ONLY_SYSTEM_TOOLS = frozenset({'finish'})
@@ -2585,6 +2605,9 @@ class Event:
         chat_only_turn = bool(trigger_event.get('_chat_only_channel'))
         if chat_only_turn:
             reconsider_event = None
+        # 连续作废重来的次数。见 _MAX_CONSECUTIVE_RECONSIDERS。
+        _reconsider_source = reconsider_event
+        _reconsider_streak = 0
         tool_restricted = chat_only_turn or bot_restricted or viewer_restricted
         bot_reply_source_ids = set(trigger_event.get('_bot_channel_message_ids', []))
         replied_message_ids: set[str] = set()
@@ -2862,6 +2885,11 @@ class Event:
                         turn_messages.append({'role': 'user', 'content':
                             f'[system notification source={sev.get("source", "")}]\n{sev.get("text", "")}'})
                     print(f'[decision] llm call reconsidered, steered {len(_steered_inflight)} message(s) into retry')
+                _reconsider_streak += 1
+                if _reconsider_streak >= _MAX_CONSECUTIVE_RECONSIDERS:
+                    reconsider_event = None
+                    print(f'[decision] reconsidered {_reconsider_streak} times in a row — '
+                          f'finishing the next round before taking new messages')
                 round_idx += 1
                 total_rounds += 1
                 continue
@@ -3175,6 +3203,11 @@ class Event:
                     print(f'[decision] round voided by reconsider, steered {len(_steered_void)} message(s) into retry')
                 if reconsider_event is not None:
                     reconsider_event.clear()
+                _reconsider_streak += 1
+                if _reconsider_streak >= _MAX_CONSECUTIVE_RECONSIDERS:
+                    reconsider_event = None
+                    print(f'[decision] reconsidered {_reconsider_streak} times in a row — '
+                          f'finishing the next round before taking new messages')
                 round_idx += 1
                 total_rounds += 1
                 continue
@@ -3268,6 +3301,14 @@ class Event:
             skill_tools = {'activate_skill', 'deactivate_skill'}
             if any(c['function']['name'] in skill_tools for c in tool_calls):
                 frozen_system = prompt_mod.build_system(mcp_client.registry, bound_tool_names)
+
+            # 这一轮做完了：作废计数清零，恢复「新消息可以打断」。期间到的消息就在
+            # 下面这一步被带进来，不会丢。
+            if _reconsider_streak:
+                _reconsider_streak = 0
+                if _reconsider_source is not None:
+                    _reconsider_source.clear()
+                    reconsider_event = _reconsider_source
 
             # ── Steering: 检查是否有用户消息需要注入 ─────────────────────────
             steered = [] if chat_only_turn else await collector.drain_steering()

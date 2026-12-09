@@ -268,7 +268,7 @@ def test_background_is_published_from_the_unmatched_branch():
     """
     source = (PERCEPTION_ROOT / "plugins" / "asr.py").read_text()
     # 未匹配、也不在追问窗口里的那个分支
-    branch = source[source.index("elif time.time() < followup_until"):]
+    branch = source[source.index("elif followup_ok:"):]
     branch = branch[branch.index("else:"):]
     branch = branch[:branch.index("_kws_was_triggered")]
     assert "_publish_background" in branch
@@ -475,17 +475,76 @@ def test_every_info_return_carries_topic_out():
 
 def test_followup_window_is_off_by_default_and_clamped():
     assert asr_module._followup_window_s({}) == 0.0
-    assert asr_module._followup_window_s({'asr_kws_followup_s': 30}) == 30.0
-    assert asr_module._followup_window_s({'asr_kws_followup_s': 9999}) == 300.0
+    assert asr_module._followup_window_s({'asr_kws_followup_s': 8}) == 8.0
+    assert asr_module._followup_window_s({'asr_kws_followup_s': 9999}) == 60.0
     assert asr_module._followup_window_s({'asr_kws_followup_s': -5}) == 0.0
     # 坏值按关闭处理，不能把旁人说的话全当成对机器人说的
     assert asr_module._followup_window_s({'asr_kws_followup_s': 'abc'}) == 0.0
 
 
-def test_followup_utterances_are_published_as_addressed_and_extend_the_window():
+def _verdict(start, *, wake_at=100.0, window_s=8.0, wake_speaker='p-1', speaker='p-1',
+             during=False, last_end=0.0):
+    return asr_module._followup_verdict(
+        start=start, end=start + 1.5, wake_at=wake_at, window_s=window_s,
+        wake_speaker=wake_speaker, speaker=speaker,
+        robot_spoke_during=during, robot_last_end=last_end)
+
+
+def test_window_counts_from_the_end_of_the_robots_answer():
+    # 唤醒 100 s；机器人 102–110 s 在回答；窗口 8 s → 到 118 s
+    assert _verdict(115.0, last_end=110.0) == (True, 'followup')
+    assert _verdict(119.0, last_end=110.0) == (False, 'expired')
+    # 没听到机器人说话：从唤醒那句算
+    assert _verdict(107.0) == (True, 'followup')
+    assert _verdict(109.0) == (False, 'expired')
+
+
+def test_a_followup_does_not_extend_the_window():
+    """U1 12-09：每 3–5 s 一句闲聊，每句都顺延，窗口开了 6 分半。"""
+    accepted = [t for t in range(101, 500, 4) if _verdict(float(t))[0]]
+    assert accepted and max(accepted) <= 108
+
+
+def test_the_robots_own_voice_is_not_a_followup():
+    """U1 12-09：自己播的「刘简恺，您好」回声被转成「刘建凯，你好」又回了一句。"""
+    assert _verdict(103.0, during=True) == (False, 'robot_speaking')
+
+
+def test_only_the_person_who_woke_it_may_follow_up():
+    assert _verdict(103.0, speaker='p-2') == (False, 'other_speaker')
+    assert _verdict(103.0, speaker=None) == (False, 'unknown_speaker')
+    # 唤醒那句没认出人：这条管不了，靠其它几条
+    assert _verdict(103.0, wake_speaker=None, speaker=None) == (True, 'followup')
+
+
+def test_one_wake_word_covers_at_most_a_minute():
+    limit = asr_module.FOLLOWUP_MAX_TOTAL_S
+    assert _verdict(100.0 + limit + 1, last_end=100.0 + limit) == (False, 'total_limit')
+
+
+def test_off_or_never_woken_accepts_nothing():
+    assert _verdict(101.0, window_s=0) == (False, 'off')
+    assert _verdict(101.0, wake_at=0.0) == (False, 'off')
+
+
+def test_playback_clock_spans():
+    from plugins import playback_clock as clock
+    clock.reset()
+    clock.mark(10.0, 10.1)
+    clock.mark(10.1, 12.0)            # 连续帧并成一段
+    clock.mark(20.0, 21.0)
+    assert clock.overlaps(11.0, 11.5)
+    assert not clock.overlaps(14.0, 15.0)
+    assert clock.last_end_before(15.0) == 12.0
+    assert clock.last_end_before(25.0) == 21.0
+    assert clock.last_end_before(5.0) == 0.0
+    clock.reset()
+
+
+def test_followups_are_published_as_addressed_not_dropped():
     source = (PERCEPTION_ROOT / "plugins" / "asr.py").read_text()
-    branch = source[source.index("elif time.time() < followup_until"):]
+    branch = source[source.index("elif followup_ok:"):]
     branch = branch[:branch.index("else:")]
-    assert "followup_until = time.time() + followup_s" in branch
     assert '"followup": True' in branch
     assert "continue" not in branch          # 追问要走下面的 publish，不能被丢掉
+    assert "wake_at =" not in branch         # 追问不顺延窗口
