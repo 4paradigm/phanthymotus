@@ -141,7 +141,14 @@ def _register_core_mcp(silent=False):
                         'search_base_url': {'type': 'string', 'description': '搜索服务 URL (带 /v1)', 'x-show-when': {'search_type': 'baidu_search'}},
                         'search_api_key': {'type': 'string', 'description': '搜索服务 API Key', 'format': 'password', 'x-show-when': {'search_type': 'baidu_search'}},
                         'trigger_interval_ms': {'type': 'integer', 'description': '采集触发间隔（毫秒）', 'default': 1000},
-                        'think_mode': {'type': 'boolean', 'description': '思考模式：开启后模型会先推理再回答，但只给各家支持的最低推理档位（延迟仍高于关闭）；关闭则完全不推理，响应最快', 'default': False},
+                        'think_mode': {'type': 'boolean', 'description': '思考模式：开启后模型会先推理再回答，但只给各家支持的最低推理档位；关闭则要求不推理。有的线路关不掉思考、关了反而想得更多，检测到这种情况会自动改用最低档', 'default': False},
+                        # 访客在机器人忙的时候说话怎么处理。原先只能改数据库。
+                        'interrupt_mode': {'type': 'string', 'title': '打断模式',
+                                           'description': 'steer：新的话插进当前这一轮，模型马上看到；interrupt：中止当前这一轮重新处理；followup：等当前这一轮做完再处理（访客可能要等几十秒）',
+                                           'oneOf': [{'const': 'steer', 'title': 'steer — 插入当前轮（推荐）'},
+                                                     {'const': 'interrupt', 'title': 'interrupt — 中止当前轮'},
+                                                     {'const': 'followup', 'title': 'followup — 等当前轮结束'}],
+                                           'default': 'steer'},
                         'vision_input': {'type': 'boolean', 'description': '模型支持图片输入（关闭时图片只以文件信息形式给模型，不内联图像内容）', 'default': False},
                         'auto_narration': {'type': 'boolean', 'description': '自动播报：模型长时间不出声时，由系统自动生成一句进展汇报并通过已注册的语音/灯效等输出播报给用户', 'default': True},
                         'narration_silence_seconds': {'type': 'integer', 'description': '主动播报：距上次对用户说话多少秒后自动汇报一次进展（0 = 关闭）', 'default': 15, 'x-show-when': {'auto_narration': 'true'}},
@@ -390,6 +397,8 @@ def _register_core_mcp(silent=False):
                         },
                     },
                     'required': ['action'],
+                    # 一条聊天消息不占机器人的任何身体通道，只和别的渠道回复互斥。
+                    'x-resource': 'channel',
                 },
                 'configSchema': {
                     'type': 'object',

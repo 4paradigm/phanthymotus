@@ -195,7 +195,7 @@ def test_identify_is_called_before_the_kws_gate_in_source():
     source = (PERCEPTION_ROOT / "plugins" / "asr.py").read_text()
     start_at = source.index("_start_identify(utterance")
     collect_at = source.index("_collect_identity(_identity)")
-    gate_at = source.index("if not matched:")
+    gate_at = source.index("if matched:")
     assert start_at < collect_at < gate_at, (
         "identify 跑到 KWS 门后面去了 —— 未触发的话语将不再被记录"
     )
@@ -267,8 +267,10 @@ def test_background_is_published_from_the_unmatched_branch():
     都不会有任何异样。
     """
     source = (PERCEPTION_ROOT / "plugins" / "asr.py").read_text()
-    branch = source[source.index("if not matched:"):]
-    branch = branch[:branch.index("# Extract text after keyword")]
+    # 未匹配、也不在追问窗口里的那个分支
+    branch = source[source.index("elif time.time() < followup_until"):]
+    branch = branch[branch.index("else:"):]
+    branch = branch[:branch.index("_kws_was_triggered")]
     assert "_publish_background" in branch
     assert branch.index("_publish_background") < branch.index("continue")
 
@@ -467,3 +469,23 @@ def test_every_info_return_carries_topic_out():
     assert returns == topic_out_count, (
         f"info 有 {returns} 个 return，但只有 {topic_out_count} 个带 topic_out"
     )
+
+
+# ── 追问免唤醒窗口 ───────────────────────────────────────────────────────────
+
+def test_followup_window_is_off_by_default_and_clamped():
+    assert asr_module._followup_window_s({}) == 0.0
+    assert asr_module._followup_window_s({'asr_kws_followup_s': 30}) == 30.0
+    assert asr_module._followup_window_s({'asr_kws_followup_s': 9999}) == 300.0
+    assert asr_module._followup_window_s({'asr_kws_followup_s': -5}) == 0.0
+    # 坏值按关闭处理，不能把旁人说的话全当成对机器人说的
+    assert asr_module._followup_window_s({'asr_kws_followup_s': 'abc'}) == 0.0
+
+
+def test_followup_utterances_are_published_as_addressed_and_extend_the_window():
+    source = (PERCEPTION_ROOT / "plugins" / "asr.py").read_text()
+    branch = source[source.index("elif time.time() < followup_until"):]
+    branch = branch[:branch.index("else:")]
+    assert "followup_until = time.time() + followup_s" in branch
+    assert '"followup": True' in branch
+    assert "continue" not in branch          # 追问要走下面的 publish，不能被丢掉

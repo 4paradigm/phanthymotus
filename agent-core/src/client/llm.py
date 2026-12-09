@@ -545,6 +545,34 @@ THINKING_MIN_EXTRA = {
 }
 
 
+# 关了思考却仍然想了这么多字，算一次「关闭被无视」；攒够次数就认定这个 endpoint
+# 关不掉。阈值取在两档之间：2026-11-04 用天轶真实 payload 实测 zhipu/glm-5.3，
+# 关闭档平均想 824 字，最低档 143 字；U1 前台 12-09 关闭档单次最多想了 3.5 万字。
+IGNORED_OFF_REASONING_CHARS = 400
+IGNORED_OFF_STRIKES = 3
+
+
+def _note_ignored_thinking_off(client, model: str, think_mode: bool, reasoning: str) -> None:
+    """think_mode 关着，模型却照样长篇思考：改发最低档。
+
+    有的线路（router 上的 zhipu/glm-5.3）收下了全部关闭参数、不报 400，然后照想不误，
+    而且比最低档想得**更多** —— 「关」在这条线上是最慢的一档，`_refuses_to_disable_thinking`
+    那条靠报错文案识别的路完全碰不到它。思考内容本来就记在 `_reasoning` 里，这里只是
+    据此换档：记在 client 上，和报错识别出来的「关不掉」走同一个开关。
+    """
+    if think_mode or not reasoning or getattr(client, '_thinking_cannot_disable', False):
+        return
+    if len(reasoning) < IGNORED_OFF_REASONING_CHARS:
+        return
+    strikes = getattr(client, '_thinking_off_ignored', 0) + 1
+    client._thinking_off_ignored = strikes
+    if strikes >= IGNORED_OFF_STRIKES:
+        client._thinking_cannot_disable = True
+        print(f'[llm] {model} @ {client.base_url} ignores thinking-off '
+              f'({strikes} replies with >= {IGNORED_OFF_REASONING_CHARS} chars of reasoning) — '
+              f'sending the lowest reasoning setting from now on', flush=True)
+
+
 def _refuses_to_disable_thinking(err: str) -> bool:
     """400 的文案像不像「这个模型关不掉思考」。
 
@@ -763,6 +791,7 @@ class Client():
                 msg = _finalize_message(acc.message())
                 if usage:
                     msg['_usage'] = usage
+                _note_ignored_thinking_off(client, model, think_mode, acc.reasoning)
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
@@ -813,8 +842,8 @@ class Client():
                             pass
                     print(f'[llm] WARNING: message.to_dict() failed ({parse_err}), using fallback parse')
                 msg = _finalize_message(msg)
-                _attach_reasoning(msg, _attr(response.choices[0].message,
-                                             'reasoning_content', '') or '')
+                _attach_reasoning(msg, _r)
+                _note_ignored_thinking_off(client, model, think_mode, _r)
                 # 附加 token 用量信息（内部字段，下划线前缀）
                 if usage:
                     msg['_usage'] = usage
