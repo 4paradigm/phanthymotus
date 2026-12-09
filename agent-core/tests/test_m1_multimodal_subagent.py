@@ -732,6 +732,55 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
         self.assertEqual(res.status, 'completed')
         self.assertEqual(seen_kwargs[0].get('parallel_tool_calls'), False)
 
+    def test_mcp_subagent_compacts_old_bulky_tool_results_but_keeps_recent_verbatim(self):
+        spec = SubagentSpec(goal='视觉伺服', allow_mcp=True, max_images=6)
+        ctx = SubagentContext(spec)
+        big_payload = json.dumps({
+            'status': 'completed',
+            'action': 'move_by',
+            'arm': 'left',
+            'target_reached': True,
+            'actual': {
+                'eef': {
+                    'frame': 'base_Link',
+                    'position_m': [0.512345, 0.041234, -0.301234],
+                    'axes_in_reference': {'x': [1, 0, 0], 'y': [0, 1, 0], 'z': [0, 0, 1]},
+                },
+                'gripper': {'opening_mm': 12.34},
+            },
+            'arms': {
+                'left': {
+                    'eef': {'frame': 'base_Link', 'position_m': [0.512345, 0.041234, -0.301234]},
+                    'gripper': {'opening_mm': 12.34},
+                },
+                'right': {
+                    'eef': {'frame': 'base_Link', 'position_m': [0.47, -0.37, -0.28]},
+                    'gripper': {'opening_mm': 30.0},
+                },
+            },
+            'capture': {'ok': True, 'images': [{'camera': c, 'bytes': 80000} for c in ('head', 'left_wrist', 'right_wrist')]},
+            'measured_translation_m': [0.01, -0.02, -0.03],
+        })
+        for step in range(7):
+            ctx.add_turn([
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'c{step}', 'type': 'function', 'function': {'name': 'eef__move_by', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'c{step}', 'content': big_payload},
+            ])
+        built = ctx.build_messages()
+        tool_msgs = [m for m in built if m.get('role') == 'tool']
+        self.assertEqual(len(tool_msgs), 7)
+        # 最早 3 条被视图级精简（合法 JSON 且保留核心状态），最近 4 条完全原文保留
+        for old_msg in tool_msgs[:3]:
+            self.assertLessEqual(len(old_msg['content']), 680)
+            parsed = json.loads(old_msg['content'])
+            self.assertEqual(parsed['status'], 'completed')
+            self.assertEqual(parsed['target_reached'], True)
+            self.assertEqual(parsed['measured_translation_m'], [0.01, -0.02, -0.03])
+        for recent_msg in tool_msgs[-4:]:
+            self.assertEqual(recent_msg['content'], big_payload)
+        # 原始历史未被破坏
+        self.assertEqual(ctx.turns[0][1]['content'], big_payload)
+
 
 if __name__ == '__main__':
     unittest.main()

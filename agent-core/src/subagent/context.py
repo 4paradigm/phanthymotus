@@ -6,6 +6,7 @@ completely separate from the main agent's context window.
 """
 
 from __future__ import annotations
+import json
 import pathlib
 
 from .protocol import SubagentSpec
@@ -165,6 +166,98 @@ def apply_image_budget(messages: list[dict], max_images: int) -> list[dict]:
     return out
 
 
+def _compact_json_node(value, depth: int = 0):
+    """通用 JSON 节点精简：保留标量、短数值向量与核心嵌套摘要，剔除冗长数组/矩阵元数据。"""
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return round(value, 4)
+    if isinstance(value, str):
+        return value if len(value) <= 80 else value[:77] + '...'
+    if isinstance(value, list):
+        if len(value) <= 6 and all(isinstance(x, (int, float, bool)) for x in value):
+            return [round(x, 4) if isinstance(x, float) else x for x in value]
+        if len(value) <= 4 and all(isinstance(x, str) and len(x) <= 24 for x in value):
+            return list(value)
+        return None
+    if isinstance(value, dict):
+        if depth >= 3:
+            return None
+        # 若字典的值几乎全是向量/列表（如 3x3 旋转矩阵），在历史回合折叠掉
+        if value and all(isinstance(v, list) for v in value.values()):
+            return None
+        out = {}
+        seen_serialized: set[str] = set()
+        for k, v in value.items():
+            compacted = _compact_json_node(v, depth + 1)
+            if compacted is None or compacted == {} or compacted == []:
+                continue
+            if isinstance(compacted, dict):
+                sig = json.dumps(compacted, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+                if sig in seen_serialized:
+                    continue
+                seen_serialized.add(sig)
+            out[k] = compacted
+        return out or None
+    return None
+
+
+def _compact_tool_text(text: str, max_chars: int = 680) -> str:
+    """把过长的历史工具回执文本（尤其是嵌套 JSON 遥测）精简为紧凑可读摘要。"""
+    if len(text) <= max_chars:
+        return text
+    # 分离 apply_image_budget 追加的折叠占位行，避免破坏 JSON 解析
+    marker = '\n（此处原含 '
+    body, suffix = (text.split(marker, 1)[0], marker + text.split(marker, 1)[1]) if marker in text else (text, '')
+    stripped = body.strip()
+    if stripped.startswith('{') and stripped.endswith('}'):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                compact = _compact_json_node(parsed, depth=0) or {}
+                serialized = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
+                # 若仍超长，按值体积从大到小裁剪非标量嵌套键，保证永远输出合法 JSON
+                while len(serialized) > max_chars and compact:
+                    nested_keys = [k for k, v in compact.items() if isinstance(v, (dict, list))]
+                    if not nested_keys:
+                        break
+                    heaviest = max(
+                        nested_keys,
+                        key=lambda k: len(json.dumps(compact[k], ensure_ascii=False, separators=(',', ':'))),
+                    )
+                    compact.pop(heaviest, None)
+                    serialized = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
+                if len(serialized) <= max_chars:
+                    return f'{serialized}{suffix}'
+        except (ValueError, TypeError):
+            pass
+    return f'{body[:max_chars]}…(历史回执已精简){suffix}'
+
+
+def compact_old_tool_results(
+    messages: list[dict],
+    *,
+    keep_recent_tools: int = 4,
+    max_old_chars: int = 680,
+) -> list[dict]:
+    """视图级历史工具回执精简（不修改原始历史）：保留最近 N 条工具回执完整原文，精简更早的长文本/JSON。"""
+    tool_indices = [i for i, m in enumerate(messages) if m.get('role') == 'tool']
+    if len(tool_indices) <= keep_recent_tools:
+        return messages
+    protected = set(tool_indices[-keep_recent_tools:])
+    out = []
+    for i, msg in enumerate(messages):
+        if msg.get('role') != 'tool' or i in protected or _count_images(msg.get('content')) > 0:
+            out.append(msg)
+            continue
+        content = msg.get('content')
+        if isinstance(content, str) and len(content) > max_old_chars:
+            out.append({**msg, 'content': _compact_tool_text(content, max_chars=max_old_chars)})
+        else:
+            out.append(msg)
+    return out
+
+
 class SubagentContext:
     """Manages isolated context for a single subagent."""
 
@@ -256,7 +349,10 @@ class SubagentContext:
 
         cap = (self._image_cap_override if self._image_cap_override is not None
                else getattr(self._spec, 'max_images', 8))
-        return apply_image_budget(messages, cap)
+        viewed = apply_image_budget(messages, cap)
+        if getattr(self._spec, 'allow_mcp', False):
+            viewed = compact_old_tool_results(viewed)
+        return viewed
 
     def tighten_image_budget(self, cap: int = 2) -> bool:
         """上下文溢出应急：收紧视图级图片上限，返回是否进一步收紧。"""

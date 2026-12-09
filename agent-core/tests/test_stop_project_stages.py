@@ -360,3 +360,41 @@ def test_the_endpoint_returns_before_the_teardown_finishes(rig):
         api_config._stop_teardown_task.cancel()
 
     run(scenario())
+
+
+def test_stop_project_agent_discards_subagents_and_closes_non_schedule_tasks(rig, monkeypatch):
+    """停止智能控制必须一并丢弃活跃子代理、取消在飞 turn，并关闭非定时活跃任务（保留周期定时）。"""
+    import types
+    import task_store
+
+    discarded = []
+
+    class _FakeMgr:
+        async def discard_all(self, reason=''):
+            discarded.append(reason)
+            return 1
+
+    cancel_ev = asyncio.Event()
+    fake_llm = types.SimpleNamespace(_turn_cancel=cancel_ev, _subagent_mgr=_FakeMgr())
+    fake_ev_pkg = types.ModuleType('event')
+    fake_ev_pkg.llm = fake_llm
+    monkeypatch.setitem(sys.modules, 'event', fake_ev_pkg)
+
+    saved_tasks = dict(task_store._tasks)
+    task_store._tasks.clear()
+    try:
+        plain = task_store.create(goal='把桌面充电头放进竹篮')
+        sched = task_store.create(
+            goal='每天巡逻',
+            metadata={'schedule': {'days': [0, 1, 2, 3, 4, 5, 6], 'time': '09:00'}},
+        )
+        run(api_config._do_stop_project_agent())
+
+        assert cancel_ev.is_set() is True
+        assert discarded == ['project stopped']
+        remaining_ids = [t.id for t in task_store.active_tasks()]
+        assert plain.id not in remaining_ids, '非定时活跃任务未关闭，重启后可能被 ACP 事件误唤醒'
+        assert sched.id in remaining_ids, '周期定时事项不应被停止控制误删'
+    finally:
+        task_store.clear_all()
+        task_store._tasks.update(saved_tasks)
