@@ -200,12 +200,17 @@ def _numeral_yi(word, phones):
 
     misaki leaves 一 in any all-numeral word at yī - right for digit strings like
     一二三, wrong for 一千亿, read yī qiān. 十一万 keeps its yī: that 一 is a digit.
+    And it gives 一点五 yì, as for 一点儿; a decimal point is followed by a digit.
     """
     phones = list(phones)
     for index, char in enumerate(word[:-1]):
-        if (char == "一" and phones[index] == "yi1" and word[index + 1] in "千百万亿"
-                and (index == 0 or word[index - 1] not in _ZH_NUMERALS)):
+        if char != "一" or (index and word[index - 1] in _ZH_NUMERALS):
+            continue
+        if phones[index] == "yi1" and word[index + 1] in "千百万亿":
             phones[index] = "yi4" if word[index + 1] in "千百" else "yi2"
+        elif word[index + 1] == "点" and word[index + 2:index + 3] in tuple(_ZH_NUMERALS):
+            # A decimal reads its digits: 一点五 is yī diǎn wǔ. 一点儿 is untouched.
+            phones[index] = "yi1"
     return phones
 
 

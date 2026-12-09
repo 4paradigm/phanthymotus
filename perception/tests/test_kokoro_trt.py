@@ -355,6 +355,8 @@ def test_a_quantity_counted_in_wan_or_yi_keeps_its_unit(monkeypatch):
     ("一万", ["yi1", "wan4"], ["yi2", "wan4"]),
     ("十一万", ["shi2", "yi1", "wan4"], ["shi2", "yi1", "wan4"]),
     ("一二三", ["yi1", "er4", "san1"], ["yi1", "er4", "san1"]),
+    ("一点五万", ["yi4", "dian3", "wu3", "wan4"], ["yi1", "dian3", "wu3", "wan4"]),
+    ("一点儿", ["yi4", "dian3", "er5"], ["yi4", "dian3", "er5"]),
 ])
 def test_a_leading_yi_in_a_number_changes_tone(word, phones, expected):
     from plugins.kokoro_trt_frontend import _numeral_yi
