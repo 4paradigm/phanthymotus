@@ -94,10 +94,29 @@ def _completion_is_silent(data: dict) -> bool:
     全靠 action_id 拼写成什么样，一个把 id 叫 `music-…` 的播放卡于是每放完一首歌就
     唤醒一个 turn。申报比拼写可靠，但删掉前缀会让没升级的驱动突然开始刷 turn。
     """
+    # 静默只管「顺利结束」：播报失败、超时是主 agent 该知道的事。原先失败的回执
+    # 也按 P=0 进后台批，现在回执不再进后台（见 `_is_action_receipt`），不在这里
+    # 放行就会被悄悄丢掉。
+    if data.get('status') not in (None, 'completed', 'cancelled'):
+        return False
     if data.get('silent'):
         return True
     aid = data.get('action_id', '') or ''
     return aid.startswith('speak-') or aid.startswith('tts-')
+
+
+def _is_action_receipt(ev: dict) -> bool:
+    """这条事件是不是 ACP 的 action_complete 回执（不论走 text 还是 payload）。"""
+    payload = ev.get('payload')
+    if isinstance(payload, dict) and payload.get('type') == 'action_complete':
+        return True
+    text = ev.get('text', '')
+    if isinstance(text, str) and text.startswith('{') and '"action_complete"' in text:
+        try:
+            return _json.loads(text).get('type') == 'action_complete'
+        except (ValueError, TypeError, AttributeError):
+            return False
+    return False
 
 
 def _extract_priority(ev: dict) -> int:
@@ -968,6 +987,12 @@ async def _drain_loop():
                         _cancel_event.set()
         else:
             # ── P=0: 送 bg buffer ──
+            # 自己动作的静默回执（播报念完了）不交给后台：它不是外界的新信息，
+            # barrier 已经消费过它。交过去不但每句话白起一个 subagent，后者还会
+            # 把 `silent:true` 读成「没出声」，上报「音箱可能坏了」—— U1 前台
+            # 12-09 一次打印流程起了 5 次，其中一次让主 agent 想了 54 秒。
+            if _is_action_receipt(ev):
+                continue
             _bg_buffer_add(ev)
             # 旁人说的话还要进活动流 —— 见 _push_asr_background 里为什么只有它进。
             await _push_asr_background(ev)

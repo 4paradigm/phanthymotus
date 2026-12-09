@@ -935,6 +935,7 @@ async def _handle_agentcore_call(req: MCPCallRequest):
             'topic_in': topic_in_list,
             'topic_out': [{'topic': '/decision_core', 'format': 'data/json'}],
             'trigger_interval_ms': trigger_interval_ms,
+            'interrupt_mode': llm_cfg.get('interrupt_mode', 'steer'),
             'vision_input': bool(llm_cfg.get('vision_input', False)),
             'auto_narration': bool(llm_cfg.get('auto_narration', True)),
             'narration_silence_seconds': int(llm_cfg.get('narration_silence_seconds', 15)),
@@ -994,6 +995,16 @@ async def _handle_agentcore_call(req: MCPCallRequest):
             llm_cfg['trigger_interval_ms'] = int(trigger_interval)
             event_cfg['llm'] = llm_cfg
             config.main['event'] = event_cfg
+        # 打断模式：存配置的同时立刻生效，不用重启
+        interrupt_mode = req.arguments.get('interrupt_mode')
+        if interrupt_mode in ('steer', 'interrupt', 'followup'):
+            event_cfg = config.main.get('event', {})
+            llm_cfg = event_cfg.get('llm', {})
+            llm_cfg['interrupt_mode'] = interrupt_mode
+            event_cfg['llm'] = llm_cfg
+            config.main['event'] = event_cfg
+            import collector
+            collector.set_interrupt_mode(interrupt_mode)
         # 图片输入开关：模型不支持时把图像内容内联进请求，只会换来一个 400 和一轮失败
         vision_input = req.arguments.get('vision_input')
         if vision_input is not None:

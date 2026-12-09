@@ -681,6 +681,7 @@ TOOLS = [
                 "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching)", "default": "asr_kws", "scope": "shared"},
                 "asr_kws_keyword": {"type": "string", "description": "唤醒词文本（如'小范小范'、'little fancy'）", "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
                 "asr_kws_threshold": {"type": "number", "description": "音素匹配阈值（0-1，越小越严格，推荐0.3）", "default": 0.3, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
+                "asr_kws_followup_s": {"type": "integer", "description": "追问免唤醒窗口（秒，0 = 关闭）：叫过唤醒词之后这么多秒内说的话不用再叫唤醒词，每说一句窗口往后顺延。从上一句话说完开始计时，所以要比机器人回答一轮的时间长。只在接了回声消除时打开，否则机器人自己的声音会被当成追问", "default": 0, "minimum": 0, "maximum": 300, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
                 "vad_threshold": {"type": "number", "description": "VAD speech threshold (0-1, higher = stricter)", "default": 0.5, "scope": "shared"},
                 "vad_silence_ms":{"type": "integer", "description": "Silence duration (ms) before sentence end", "default": 400, "scope": "shared"},
                 "vad_pre_roll_ms":{"type": "integer", "description": "Audio retained before detected speech (ms)", "default": 500, "scope": "shared"},
@@ -1130,6 +1131,16 @@ DEFAULT_TRIGGER_MODE = "asr_kws"
 # silently start responding to every utterance in the room. So it maps to
 # `asr_kws`, and the wake word comes across with it.
 REMOVED_TRIGGER_MODES = {"kws": "asr_kws"}
+
+
+def _followup_window_s(kws_cfg: dict) -> float:
+    """追问免唤醒窗口长度（秒）。配置坏了按关闭处理，不能因为一个坏值让机器人
+    把旁边所有人说的话都当成对它说的。"""
+    try:
+        value = float(kws_cfg.get('asr_kws_followup_s', 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(max(value, 0.0), 300.0)
 
 
 def _wake_word_from_kws_keywords(kws_cfg: dict) -> str:
@@ -1986,6 +1997,8 @@ class _ASRNode(Node):
     def _worker_inner(self):
         # Pre-compute keyword IPA if in asr_kws mode
         _kws_triggered = False  # track whether current utterance was KWS-triggered
+        # 追问窗口截止时刻（墙钟）。叫过唤醒词、或在窗口内又说了话，就往后顺延。
+        followup_until = 0.0
         trigger_mode = resolve_trigger_mode(
             self._kws_cfg.get('trigger_mode', DEFAULT_TRIGGER_MODE), self._kws_cfg)
         keyword_ipa = None
@@ -2095,7 +2108,27 @@ class _ASRNode(Node):
                                    "meta": {"matched": matched}})
 
                     log.info(f"[asr] asr_kws: text='{text}' ipa={text_ipa} dist_matched={matched} end={end_pos}")
-                    if not matched:
+                    followup_s = _followup_window_s(self._kws_cfg)
+                    if matched:
+                        direction_fields = _wake_direction_fields(
+                            text, text_char_ends, end_pos, len(keyword_ipa),
+                            start_ts, pre_roll_bytes, windows,
+                            bool(self._direction_topic), trusted_audio, alignment)
+                        # Extract text after keyword
+                        remaining = _text_after_phoneme(text, text_char_ends, end_pos)
+                        log.info(f"[asr] asr_kws TRIGGERED: '{text}' → '{remaining}'")
+                        _kws_triggered = True
+                        followup_until = time.time() + followup_s
+                        if not remaining.strip():
+                            continue
+                        text = remaining
+                    elif time.time() < followup_until:
+                        # 追问：刚和机器人说过话，这句不用唤醒词也算对它说的，
+                        # 窗口顺延。不带方位：方位只能从唤醒词那一刻对齐。
+                        followup_until = time.time() + followup_s
+                        direction_fields = {"followup": True}
+                        log.info(f"[asr] asr_kws followup: '{text}'")
+                    else:
                         # 没有唤醒词 —— 不是对机器人说的，所以不进主 agent。但也
                         # 不是没有用：旁边说的话里有间接指令、和当前任务相关的
                         # 信息、值得记住的事实。发到独立 topic 上、标 priority 0，
@@ -2105,17 +2138,6 @@ class _ASRNode(Node):
                                                 utterance, _speaker_fields,
                                                 _audio_tags)
                         continue
-                    direction_fields = _wake_direction_fields(
-                        text, text_char_ends, end_pos, len(keyword_ipa),
-                        start_ts, pre_roll_bytes, windows,
-                        bool(self._direction_topic), trusted_audio, alignment)
-                    # Extract text after keyword
-                    remaining = _text_after_phoneme(text, text_char_ends, end_pos)
-                    log.info(f"[asr] asr_kws TRIGGERED: '{text}' → '{remaining}'")
-                    _kws_triggered = True
-                    if not remaining.strip():
-                        continue
-                    text = remaining
 
                 _kws_was_triggered = _kws_triggered
                 _kws_triggered = False
@@ -2545,6 +2567,8 @@ class ASRPlugin:
                 self._kws_cfg['asr_kws_keyword'] = cfg['asr_kws_keyword']
             if 'asr_kws_threshold' in cfg:
                 self._kws_cfg['asr_kws_threshold'] = float(cfg['asr_kws_threshold'])
+            if 'asr_kws_followup_s' in cfg:
+                self._kws_cfg['asr_kws_followup_s'] = cfg['asr_kws_followup_s']
             if 'publish_background' in cfg:
                 self._publish_background_enabled = bool(cfg['publish_background'])
             if 'emit_audio_tags' in cfg:

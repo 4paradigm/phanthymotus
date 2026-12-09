@@ -139,6 +139,48 @@ class Tools:
                      f'续读请用 offset={info["next_offset"]}]')
         return text
 
+    async def skill_state(self,
+        slug: typing.Annotated[str, '技能 slug（必须是已激活的技能）'],
+        action: typing.Annotated[str, 'get = 读（不给 key 读全部）；set = 写一个键；delete = 删一个键（不给 key 清空全部）'],
+        key: typing.Annotated[str, '键名，例如 queue、handoff、printed_today'] = '',
+        value: typing.Annotated[str, 'set 时要存的值，JSON 文本，例如 {"waiting": ["张三"]} 或 3'] = '',
+    ):
+        """读写技能自己的业务状态（排队、交接、计数等），跨轮、跨重启保留。
+
+        按键读写，不用读整份文件再写回；每个键带 updated_at（本地时间），据此判断是不是
+        今天的数据。技能要记的状态用这个，不要用 Read/Write 维护 JSON 文件，也不要自己备份。
+        """
+        import json as _json
+        import time as _time
+        import skill_state as store
+        if not any(s['slug'] == slug for s in get_active_skills()):
+            active = ', '.join(s['slug'] for s in get_active_skills()) or '（无）'
+            return f'技能 "{slug}" 未激活。已激活的技能：{active}。先调用 activate_skill。'
+        if action == 'get':
+            entries = store.get(slug, key)
+            if key and not entries:
+                return f'"{key}" 还没有存过。'
+            for entry in entries.values():
+                entry['updated_at'] = _time.strftime('%Y-%m-%d %H:%M:%S',
+                                                     _time.localtime(entry['updated_at']))
+            return _json.dumps(entries, ensure_ascii=False)
+        if action == 'set':
+            if not key:
+                return 'set 需要 key。'
+            try:
+                parsed = _json.loads(value) if value.strip() else None
+            except ValueError:
+                return f'value 不是合法的 JSON：{value[:80]}。字符串要加引号，例如 "\"张三\""。'
+            try:
+                store.set(slug, key, parsed)
+            except ValueError as error:
+                return str(error)
+            return f'已保存 {key}。'
+        if action == 'delete':
+            n = store.delete(slug, key)
+            return f'已删除 {n} 条。'
+        return f'未知 action "{action}"，可用 get / set / delete。'
+
     async def set_auto_narration(self,
         enabled: typing.Annotated[bool, '是否允许系统在你长时间不出声时自动替你播报进展'],
     ):

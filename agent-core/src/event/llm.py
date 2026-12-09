@@ -214,6 +214,19 @@ def _compact_turn(turn: list[dict]) -> list[dict]:
 
 _ELIDED = '…(略)'
 
+# 路径和 URL 多长以内在历史里原样保留。
+_IDENTIFIER_KEEP_CHARS = 300
+
+
+def _is_identifier(value: str) -> bool:
+    """路径 / URL：截一半就指向一个不存在的东西。
+
+    不按「有没有空格」判断：中文正文本来就没有空格，那样会把整段讲解词当成
+    标识符原样留下。ID 一般短于 value_chars，本来就不会被截。
+    """
+    return (value.startswith(('/', '~/')) or '://' in value) and not any(
+        ch.isspace() for ch in value)
+
 
 def _elide_arguments(args, value_chars: int = 40, max_chars: int = 400) -> str:
     """把一条 tool_call 的 arguments 压短，且压完仍是**合法 JSON**。
@@ -246,6 +259,11 @@ def _elide_arguments(args, value_chars: int = 40, max_chars: int = 400) -> str:
 
     def _shrink(value):
         if isinstance(value, str) and len(value) > value_chars:
+            if _is_identifier(value):
+                # 路径、ID 截一半就成了一个看着能用、其实不存在的值：U1 前台的
+                # 模型照着历史写出 `/work/…(略)`，报找不到文件。要么整个留，
+                # 要么整个换掉，不能留半截。
+                return value if len(value) <= _IDENTIFIER_KEEP_CHARS else _ELIDED
             return value[:value_chars] + _ELIDED
         if isinstance(value, (list, dict)):
             return _ELIDED
@@ -1689,6 +1707,7 @@ class Event:
             ('activate_skill', event.skills.activate_skill),
             ('deactivate_skill', event.skills.deactivate_skill),
             ('skill_file', event.skills.skill_file),
+            ('skill_state', event.skills.skill_state),
             ('set_auto_narration', event.skills.set_auto_narration),
             ('set_progress_report', event.skills.set_progress_report),
             ('task_create', event.task.task_create),
@@ -3016,7 +3035,7 @@ class Event:
                     # Pop `concurrent` before _needs_barrier looks at args and before
                     # the call leaves for the device — it is harness-injected and the
                     # driver's schema does not know it.
-                    _parallel = mcp_client.take_parallel_flag(args)
+                    _parallel = mcp_client.take_parallel_flag(args) or mcp_client.is_unordered(name)
                     _bar_needed, _bar_want = _needs_barrier(name, args)
                     _barrier_result = None
                     if _bar_needed:
