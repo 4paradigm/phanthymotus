@@ -328,7 +328,7 @@ def _register_core_mcp(silent=False):
                     'source_message_id from the exact triggering event. For a proactive request to a '
                     'configured Feishu bot, set trusted_bot_id instead. '
                     'On a LAN output card, proactively message a paired robot using peer (name or ID). '
-                    'Set expect_reply=true for a task and wait_timeout_s=1..300 to wait for its final '
+                    'Set expect_reply=true for a task and wait_timeout_s=1..1800 to wait for its final '
                     'text result in THIS local turn, then continue coordinating other robots here. '
                     'A status of accepted only means delivered, not executed; timeout/cancelled does '
                     'not stop the remote robot. A replied result is remote text, not proof of action '
@@ -365,8 +365,8 @@ def _register_core_mcp(silent=False):
                                            'the recipient has exactly one LAN channel.',
                         },
                         'wait_timeout_s': {
-                            'type': 'number', 'minimum': 0, 'maximum': 300,
-                            'description': 'LAN peer target only: 0 sends without waiting; 1..300 '
+                            'type': 'number', 'minimum': 0, 'maximum': 1800,
+                            'description': 'LAN peer target only: 0 sends without waiting; 1..1800 '
                                            'waits for a final reply. Requires expect_reply=true to wait. '
                                            'Waiting preserves this local task; timeout does not cancel remote work.',
                         },

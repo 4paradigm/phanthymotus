@@ -129,6 +129,23 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('not sent', result['warning'])
         send.assert_not_awaited()
 
+    async def test_long_stage_wait_accepts_maximum_and_correlates_reply(self):
+        async def deliver(message):
+            now = asyncio.get_running_loop().time()
+            self.a._requests[message.message_id] = ('robot-b', now + lan.REQUEST_TTL_S)
+            accepted, reason = await self.a.accept('robot-b', {
+                'message_id': 'final', 'reply_to_message_id': message.message_id,
+                'text': 'TASK_ID=long-recon outcome=completed', 'expect_reply': False,
+            })
+            self.assertTrue(accepted, reason)
+
+        with mock.patch.object(self.a, 'send_message', side_effect=deliver):
+            result = await self.a.request(
+                'robot-b', 'long recon', expect_reply=True,
+                wait_timeout_s=lan.MAX_REPLY_WAIT_S)
+        self.assertEqual(result['status'], 'replied')
+        self.assertIn('outcome=completed', result['text'])
+
     async def test_unrelated_or_revoked_peer_cannot_complete_waiter(self):
         sent = asyncio.Event()
         payloads = []
@@ -200,7 +217,7 @@ class LanConversationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.call_args.args[:2], ('robot-a', 'recon'))
             for kwargs in ({'source_message_id': 'old'}, {'trusted_bot_id': 'bot'},
                            {'files': ['/tmp/photo']}, {'wait_timeout_s': float('nan')},
-                           {'wait_timeout_s': 301}, {'wait_timeout_s': 1}):
+                           {'wait_timeout_s': 1801}, {'wait_timeout_s': 1}):
                 send.reset_mock()
                 error = await manager.send_to_channel('a-channel', peer='Commander', text='x', **kwargs)
                 self.assertTrue(error.startswith('Error'))

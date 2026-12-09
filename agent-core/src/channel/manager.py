@@ -868,9 +868,12 @@ class ChannelManager:
             if not adapter or adapter.platform != 'lan' or not adapter.is_running:
                 return 'Error: select a running LAN channel on the output card.'
             import math
+            from channel.adapters.lan import MAX_REPLY_WAIT_S
             if (isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float))
-                    or not math.isfinite(wait_timeout_s) or not 0 <= wait_timeout_s <= 300):
-                return 'Error: wait_timeout_s must be between 0 and 300 seconds.'
+                    or not math.isfinite(wait_timeout_s)
+                    or not 0 <= wait_timeout_s <= MAX_REPLY_WAIT_S):
+                return (f'Error: wait_timeout_s must be between 0 and '
+                        f'{MAX_REPLY_WAIT_S} seconds.')
             if wait_timeout_s and not expect_reply:
                 return 'Error: waiting for a LAN result requires expect_reply=true.'
             if (not isinstance(target_channel_id, str) or len(target_channel_id) > 256

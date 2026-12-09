@@ -272,8 +272,9 @@ paired robot's name or ID:
 }
 ```
 
-`wait_timeout_s: 0` sends and returns `accepted`; a positive value waits in the
-current local turn for a correlated final text reply. A timeout or cancellation
+`wait_timeout_s: 0` sends and returns `accepted`; a positive value up to 1800
+seconds waits in the current local turn for a correlated final text reply. The
+request correlation is retained for up to 24 hours. A timeout or cancellation
 does not cancel the remote work and must not be treated as success. If the caller
 needs to continue while the peer works, omit waiting (`wait_timeout_s: 0`) and let
 the peer send one final result. Replies carry the original request ID and are

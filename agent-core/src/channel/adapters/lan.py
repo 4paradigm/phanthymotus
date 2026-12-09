@@ -31,6 +31,8 @@ from peer import store, transport
 
 INBOX_MESSAGE_PATH = '/api/peer/inbox/message'
 INBOX_PING_PATH = '/api/peer/inbox/ping'
+MAX_REPLY_WAIT_S = 30 * 60
+REQUEST_TTL_S = 24 * 60 * 60
 
 # channel_id → adapter, so api/peer.py can route a verified inbound request to
 # the right channel. Module-level because the HTTP handler has no other handle
@@ -257,8 +259,8 @@ class LanAdapter(ChannelAdapter):
                       cancel_event: asyncio.Event | None = None) -> dict:
         """Send once; acceptance is not completion. Never retry physical work here."""
         if isinstance(wait_timeout_s, bool) or not isinstance(wait_timeout_s, (int, float)) \
-                or not 0 <= wait_timeout_s <= 300:
-            raise ValueError('wait_timeout_s must be between 0 and 300 seconds')
+                or not 0 <= wait_timeout_s <= MAX_REPLY_WAIT_S:
+            raise ValueError(f'wait_timeout_s must be between 0 and {MAX_REPLY_WAIT_S} seconds')
         if wait_timeout_s and not expect_reply:
             raise ValueError('waiting for a result requires expect_reply=true')
         if cancel_event is not None and cancel_event.is_set():
@@ -351,7 +353,7 @@ class LanAdapter(ChannelAdapter):
         if msg.expect_reply:
             if len(self._requests) >= 256:
                 raise RuntimeError('too many outstanding LAN requests')
-            self._requests[payload['message_id']] = (peer_id, now + 600)
+            self._requests[payload['message_id']] = (peer_id, now + REQUEST_TTL_S)
         try:
             result, err = await transport.post_json(
                 endpoints, INBOX_MESSAGE_PATH, payload, cancel_event=msg.cancel_event)
