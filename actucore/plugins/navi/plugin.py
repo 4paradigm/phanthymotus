@@ -506,9 +506,8 @@ class NaviPlugin:
         descriptor = args.get("control_interface") or {}
         per_port = args.get("control_interfaces") or {}
         head_descriptor = {}
-        if isinstance(per_port, dict):
-            if "0" in per_port and isinstance(per_port["0"], dict):
-                descriptor = per_port["0"]
+        if isinstance(per_port, dict) and per_port:
+            descriptor = per_port.get("0") if isinstance(per_port.get("0"), dict) else {}
             if "2" in per_port and isinstance(per_port["2"], dict):
                 head_descriptor = per_port["2"]
         if not head_descriptor and isinstance(args.get("head_control_interface"), dict):
@@ -974,6 +973,10 @@ class NaviPlugin:
             has_primary_head = (self._config.wy_max > 0 and self._config.vx_max <= 0
                                 and self._config.vy_max <= 0)
             has_secondary_head = (self._config.head_wz_max > 0 or self._config.head_wy_max > 0)
+            # If only port 2 (head_cmd) is wired with no primary chassis on port 0,
+            # auto-route rotate_to to the secondary head actuator.
+            if actuator == "auto" and has_secondary_head and not self._descriptor:
+                actuator = "head"
             if actuator == "head" and not (has_primary_head or has_secondary_head):
                 return self._error("未连接 head_servo，无法指定 actuator='head'")
             if actuator == "base" and (has_primary_head or self._config.wz_max <= 0):
@@ -1487,9 +1490,10 @@ class NaviPlugin:
                 bound[role] = topic
 
         rotation_only = (
-            bool(self._descriptor)
-            and self._config.vx_max <= 0 and self._config.vy_max <= 0
-            and (self._config.wy_max > 0 or self._config.wz_max > 0)
+            (bool(self._descriptor)
+             and self._config.vx_max <= 0 and self._config.vy_max <= 0
+             and (self._config.wy_max > 0 or self._config.wz_max > 0))
+            or (not self._descriptor and bool(self._head_descriptor))
         )
         missing = []
         if not bound["objects"]:
