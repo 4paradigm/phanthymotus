@@ -1395,8 +1395,14 @@ def _hint_tokens(tokenize, subtokenize, text, words, features):
 class Frontend:
     """Load dictionaries once; expose stateless per-utterance language evidence."""
 
-    def __init__(self, model_dir):
+    def __init__(self, model_dir, languages=LANGUAGES):
+        """Load the frontends for `languages` only: a zh/en model needs neither
+        Cutlet, the espeak voices nor the Thai tokenizer and their dictionaries."""
         model_dir = Path(model_dir)
+        unknown = set(languages) - set(LANGUAGES)
+        if unknown:
+            raise ValueError(f"unsupported frontend languages: {sorted(unknown)}")
+        self._languages = tuple(lang for lang in LANGUAGES if lang in languages)
         vocab_path = model_dir / "vocab.json"
         vocab = json.loads(vocab_path.read_text()) if vocab_path.is_file() else {}
         self._native_symbols = all(vocab.get(symbol) == token for symbol, token in
@@ -1436,8 +1442,6 @@ class Frontend:
         if os.environ.get("PHONEMIZER_ESPEAK_LIBRARY"):
             EspeakWrapper.set_library(os.environ["PHONEMIZER_ESPEAK_LIBRARY"])
             EspeakWrapper.set_data_path(None)
-        from fastthaig2p import G2P as ThaiG2P
-        from pythainlp.tokenize import Tokenizer
 
         class EnglishWithHints(EnglishG2P):
             def tokenize(self, text, tokens, features):
@@ -1447,7 +1451,7 @@ class Frontend:
             raise RuntimeError("Kokoro TRT requires the pinned offline en_core_web_sm model")
         self._lock = threading.RLock()
         self._identifier = LanguageIdentifier.from_modelstring(model, norm_probs=False)
-        self._identifier.set_languages(LANGUAGES)
+        self._identifier.set_languages(self._languages)
         self._lexicon_path = model_dir / "frontend_lexicon.json"
         lexicon = json.loads(self._lexicon_path.read_text(encoding="utf-8"))
         cfg = lexicon["normalization"]
@@ -1474,17 +1478,25 @@ class Frontend:
             self._english.lexicon.golds[word].update(overrides)
         self._read_present = self._english.lexicon.golds["read"]["DEFAULT"]
         self._lead_metal = self._english.lexicon.golds["led"]
-        self._japanese, self._sandhi = Cutlet(), ToneSandhi()
-        available = EspeakBackend.supported_languages()
-        french = next(code for code in ("fr-fr", "fr") if code in available)
+        self._sandhi = ToneSandhi()
+        self._japanese = Cutlet() if "ja" in self._languages else None
+        espeak_languages = [lang for lang in ("ru", "de", "fr", "es") if lang in self._languages]
+        if espeak_languages:
+            available = EspeakBackend.supported_languages()
+            french = next(code for code in ("fr-fr", "fr") if code in available)
         self._espeak = {lang: espeak.EspeakG2P(language=french if lang == "fr" else lang)
-                        for lang in ("ru", "de", "fr", "es")}
-        self._thai = ThaiG2P()
-        overrides = lexicon.get("thai_ipa_overrides", {})
-        self._thai._ipa.update(overrides)
-        self._thai._tokenizer._dict = self._thai._tokenizer.vocab | set(overrides)
-        self._thai._tokenizer._engine = Tokenizer(
-            custom_dict=self._thai._tokenizer.vocab, engine="newmm")
+                        for lang in espeak_languages}
+        self._thai = None
+        if "th" in self._languages:
+            from fastthaig2p import G2P as ThaiG2P
+            from pythainlp.tokenize import Tokenizer
+
+            self._thai = ThaiG2P()
+            overrides = lexicon.get("thai_ipa_overrides", {})
+            self._thai._ipa.update(overrides)
+            self._thai._tokenizer._dict = self._thai._tokenizer.vocab | set(overrides)
+            self._thai._tokenizer._engine = Tokenizer(
+                custom_dict=self._thai._tokenizer.vocab, engine="newmm")
         entries = [entry for entry in lexicon["entries"] if entry["enabled"]]
         alternatives, self._entries, self._native_entries = [], {}, {}
         self._entry_languages = {}
@@ -1519,7 +1531,8 @@ class Frontend:
         for language, text in zip(LANGUAGES, (
                 "你好", "Hello", "こんにちは", "Здравствуйте", "Guten Tag",
                 "Bonjour", "Buenos días", "สวัสดี")):
-            self.convert(text, language)
+            if language in self._languages:
+                self.convert(text, language)
 
     def detect_language(self, text):
         return self.language_evidence(text) or "en"
@@ -1826,7 +1839,7 @@ class Frontend:
     def _prepare_text(self, text, language):
         if language == "auto":
             language = self.detect_language(text)
-        if language not in LANGUAGES:
+        if language not in self._languages:
             raise ValueError(f"Unsupported Kokoro TRT language: {language}")
         flattened = re.sub(r"[\r\n]", " ", text)
         protected_lines = (protected_spans(flattened)

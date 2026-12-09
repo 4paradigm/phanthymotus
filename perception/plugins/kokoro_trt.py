@@ -40,8 +40,14 @@ EXCITATION_INPUTS = ("source_phase", "excitation_noise")
 # punctuation calls for.
 SILENCE = 0.01                                   # |sample| below this is silence
 LEAD_IN_S = 0.02
-PAUSE_S = {".": 0.25, "!": 0.25, "?": 0.25, ",": 0.12, ":": 0.12, ";": 0.12}
+PAUSE_S = {
+    ".": 0.25, "!": 0.25, "?": 0.25, "…": 0.25,
+    "。": 0.25, "！": 0.25, "？": 0.25,
+    ",": 0.12, ":": 0.12, ";": 0.12,
+    "，": 0.12, "：": 0.12, "；": 0.12, "、": 0.12,
+}
 WORD_PAUSE_S = 0.03                              # a chunk split between words
+FADE_S = 0.003                                   # short edge taper to avoid boundary clicks
 # Chunks play back to back, so each must be synthesized before the audio already
 # handed over runs out. A short first clause followed by a long sentence did not
 # make it (Orin 6: 0.69 s late, beyond the node's 0.5 s prebuffer). A chunk is cut
@@ -56,10 +62,17 @@ def trim_silence(audio, phones):
     loud = np.flatnonzero(np.abs(audio) > SILENCE)
     if loud.size == 0:
         return audio[:0]
-    pause = PAUSE_S.get(phones.rstrip()[-1:], WORD_PAUSE_S)
+    closing = phones.rstrip(" \t\r\n\"'”’)]}」』）》")
+    pause = PAUSE_S.get(closing[-1:], WORD_PAUSE_S)
     start = max(0, loud[0] - int(LEAD_IN_S * SAMPLE_RATE))
     end = min(audio.size, loud[-1] + 1 + int(pause * SAMPLE_RATE))
-    return audio[start:end]
+    out = np.array(audio[start:end], copy=True)
+    fade = min(int(FADE_S * SAMPLE_RATE), out.size // 2)
+    if fade > 0 and out.dtype.kind == "f":
+        ramp = np.linspace(0.0, 1.0, fade, endpoint=True, dtype=out.dtype)
+        out[:fade] *= ramp
+        out[-fade:] *= ramp[::-1]
+    return out
 
 
 def harmonic_excitation(f0, seed=42):
@@ -313,8 +326,12 @@ class KokoroTRT:
                 if not np.isfinite(audio).all():
                     raise ValueError("Kokoro audio contains non-finite values")
                 return audio, duration
-            except BaseException:
-                self._cuda.synchronize()
+            except BaseException as exc:
+                if not isinstance(exc, SequenceTooLong) and self._cuda is not None:
+                    try:
+                        self._cuda.synchronize()
+                    except Exception:
+                        pass
                 raise
 
     def close(self):
@@ -355,6 +372,7 @@ class KokoroTRTAdapter(TTSAdapter):
         labels = {label: slug for label, slug in (labels or {}).items() if slug in self._styles}
         self._slugs = {**{slug: slug for slug in self._styles}, **labels}
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._last_language = None
         self._phoneme_s = None      # measured synthesis seconds per phoneme
         self.set_speed(speed)
@@ -362,7 +380,7 @@ class KokoroTRTAdapter(TTSAdapter):
         self.set_voicepack(voicepack or manifest["default_voicepack"])
         if on_status:
             on_status("Loading the text frontend")
-        self._frontend = Frontend(root)
+        self._frontend = Frontend(root, languages=self.LANGUAGES)
         if on_status:
             on_status("Loading the TensorRT plans")
         self._runtime = KokoroTRT(root / "encoder.plan", root / "acoustic.plan",
@@ -372,35 +390,47 @@ class KokoroTRTAdapter(TTSAdapter):
         speed = float(speed)
         if not 0.5 <= speed <= 2.0:
             raise ValueError("speed must be between 0.5 and 2.0")
-        self._speed = speed
+        with self._state_lock:
+            self._speed = speed
 
     def set_language(self, language):
         language = str(language or "auto").lower()
         if language != "auto" and language not in self.LANGUAGES:
             raise ValueError(f"language must be auto or one of {', '.join(self.LANGUAGES)}")
-        self._language = language
+        with self._state_lock:
+            self._language = language
 
     def set_voicepack(self, voicepack):
         slug = self._slugs.get(str(voicepack))
         if slug is None:
             raise ValueError(f"unknown voicepack {voicepack!r}; this model has {sorted(self._slugs)}")
-        self._voicepack = slug
+        with self._state_lock:
+            self._voicepack = slug
 
-    def _resolve_language(self, text):
-        if self._language != "auto":
-            return self._language
+    def _resolve_language(self, text, active_language=None):
+        if active_language is None:
+            with self._state_lock:
+                active_language = self._language
+        if active_language != "auto":
+            return active_language
         language = self._frontend.language_evidence(text)
         if language is None:
             # Digits, symbols: nothing to tell; keep reading like the last utterance.
-            language = self._last_language or self.LANGUAGES[0]
+            with self._state_lock:
+                language = self._last_language or self.LANGUAGES[0]
         if language not in self.LANGUAGES:
-            language = "zh" if "zh" in self.LANGUAGES and re.search(r"[一-鿿]", text) else "en"
+            if "zh" in self.LANGUAGES and re.search(r"[\u4e00-\u9fff]", text):
+                language = "zh"
+            elif "en" in self.LANGUAGES:
+                language = "en"
+            else:
+                language = self.LANGUAGES[0]
         return language
 
-    def synthesize(self, text):
-        return b"".join(self.synthesize_stream(text))
+    def synthesize(self, text, *, language_override=None):
+        return b"".join(self.synthesize_stream(text, language_override=language_override))
 
-    def synthesize_stream(self, text):
+    def synthesize_stream(self, text, *, language_override=None):
         from plugins.kokoro_trt_frontend import protected_spans
 
         started = monotonic()
@@ -409,16 +439,23 @@ class KokoroTRTAdapter(TTSAdapter):
 
         def budget():
             """Phonemes the next chunk may hold, or None while nothing is playing."""
-            if played["from"] is None or not self._phoneme_s:
+            with self._state_lock:
+                phoneme_s = self._phoneme_s
+            if played["from"] is None or not phoneme_s:
                 return None
             left = played["from"] + played["seconds"] - monotonic()
-            return max(MIN_CHUNK_PHONEMES, int(BUDGET_SHARE * left / self._phoneme_s))
+            return max(MIN_CHUNK_PHONEMES, int(BUDGET_SHARE * left / phoneme_s))
 
-        language = self._resolve_language(text)
-        style = self._styles[self._voicepack]
-        speed = np.array([self._speed], dtype=np.float32)
+        with self._state_lock:
+            active_language = self._language if language_override is None else language_override
+            speed_val = self._speed
+            voicepack_slug = self._voicepack
+            style = self._styles[voicepack_slug]
+        language = self._resolve_language(text, active_language=active_language)
+        speed = np.array([speed_val], dtype=np.float32)
         groups = (self._frontend.bilingual_sentence_groups(text, language)
-                  if self._language == "auto" and language == "zh" and "en" in self.LANGUAGES else [])
+                  if active_language == "auto" and language in ("zh", "en")
+                  and "zh" in self.LANGUAGES and "en" in self.LANGUAGES else [])
         first = True
         for source, reading in groups or ((text, language),):
             for phones in self._frontend.iter_phonemes(source, reading):
@@ -429,10 +466,12 @@ class KokoroTRTAdapter(TTSAdapter):
                     played["seconds"] += audio.size / SAMPLE_RATE
                     if first:
                         log.info("[kokoro-trt] first audio after %.3f s (%s, %s)",
-                                 monotonic() - started, reading, self._voicepack)
+                                 monotonic() - started, reading, voicepack_slug)
                         first = False
                     yield downsample_24k_to_16k(audio)
-        self._last_language = (groups[-1][1] if groups else language)
+        if language_override is None:
+            with self._state_lock:
+                self._last_language = groups[-1][1] if groups else language
 
     def _synthesize_phones(self, phones, style, speed, budget=lambda: None):
         from plugins.kokoro_trt_frontend import phoneme_chunks, sentence_parts
@@ -473,14 +512,21 @@ class KokoroTRTAdapter(TTSAdapter):
                     began = monotonic()
                     audio, duration = self._runtime.infer(tokens, style, speed)
                     took = (monotonic() - began) / max(1, len(part))
+                with self._state_lock:
                     self._phoneme_s = took if not self._phoneme_s else 0.7 * self._phoneme_s + 0.3 * took
             except SequenceTooLong:
                 # Nothing of this chunk was published; split it and try again.
                 smaller = sentence_parts(part)
-                if len(smaller) == 1:
+                if len(smaller) <= 1:
                     if len(part) < 2:
                         raise
-                    smaller = phoneme_chunks(part, limit=len(part) // 2, preferred=len(part) // 2)
+                    mid = len(part) // 2
+                    try:
+                        smaller = phoneme_chunks(part, limit=mid, preferred=mid)
+                    except ValueError:
+                        smaller = []
+                    if len(smaller) <= 1 or smaller == [part]:
+                        smaller = [part[:mid], part[mid:]]
                 chunks[:0] = smaller
                 continue
             audio = audio.reshape(-1)
@@ -500,16 +546,10 @@ class KokoroTRTAdapter(TTSAdapter):
                    "fr": "Bienvenue. La réunion commence le 8 décembre à 15 h 30.",
                    "es": "Bienvenidos. La reunión empieza el 8 de diciembre a las 15:30.",
                    "th": "ยินดีต้อนรับ การประชุมเริ่มวันที่ 8 ธันวาคม เวลา 15:30 น."}
-        saved = self._language
-        try:
-            total = 0
-            for language in self.LANGUAGES:
-                self._language = language
-                total += len(self.synthesize(phrases[language]))
-            return total
-        finally:
-            self._language = saved
-            self._last_language = None
+        total = 0
+        for language in self.LANGUAGES:
+            total += len(self.synthesize(phrases[language], language_override=language))
+        return total
 
     def close(self):
         self._runtime.close()

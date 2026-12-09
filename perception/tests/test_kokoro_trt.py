@@ -173,6 +173,7 @@ def _adapter(languages=("zh", "en"), evidence=None, runtime=None):
                        "02zhushou": np.ones((1, 256), np.float32)}
     adapter._slugs = {"01yuewen": "01yuewen", "02zhushou": "02zhushou", "知性从容-女声": "02zhushou"}
     adapter._lock = kokoro_trt.threading.Lock()
+    adapter._state_lock = kokoro_trt.threading.Lock()
     adapter._last_language = None
     adapter._phoneme_s = None
     adapter._frontend = _Frontend(evidence)
@@ -284,3 +285,45 @@ def test_literal_escapes_are_not_read_aloud(given, spoken):
     from plugins.kokoro_trt_frontend import protected_spans
 
     assert kokoro_trt.unescape_text(given, protected_spans(given)) == spoken
+
+
+@pytest.mark.parametrize("tail, pause", [("ni↓xau↓。", 0.25), ("ni↓xau↓，", 0.12),
+                                         ("ni↓xau↓…", 0.25), ("ni↓xau↓.」", 0.25)])
+def test_cjk_punctuation_and_closing_quotes_keep_their_pause(tail, pause):
+    rate = kokoro_trt.SAMPLE_RATE
+    padded = np.concatenate([np.zeros(rate // 2, np.float32),
+                             np.full(rate, 0.3, np.float32), np.zeros(rate // 2, np.float32)])
+    assert kokoro_trt.trim_silence(padded, tail).size == rate + int(0.02 * rate) + int(pause * rate)
+
+
+def test_chunk_edges_fade_so_joins_do_not_click():
+    rate = kokoro_trt.SAMPLE_RATE
+    out = kokoro_trt.trim_silence(np.concatenate([np.zeros(rate // 2, np.float32),
+                                                  np.full(rate, 0.3, np.float32),
+                                                  np.zeros(rate // 2, np.float32)]), "a.")
+    assert abs(float(out[0])) < 1e-2 and abs(float(out[-1])) < 1e-2
+
+
+def test_a_bilingual_utterance_starting_in_english_is_grouped_too():
+    adapter = _adapter(evidence="en")
+    calls = []
+    adapter._frontend.bilingual_sentence_groups = lambda text, language: calls.append(language) or []
+    b"".join(adapter.synthesize_stream("Hello. 我们用的是 Jetson。"))
+    assert calls == ["en"]
+
+
+def test_an_unspaced_too_long_chunk_still_makes_progress():
+    """phoneme_chunks() raises on phonemes with no word boundary; splitting in half must not."""
+    runtime = _Runtime(too_long_above=6)
+    adapter = _adapter(runtime=runtime)
+    adapter._frontend.iter_phonemes = lambda text, language: iter(["a" * 20])
+    pcm = b"".join(adapter.synthesize_stream("x"))
+    played = [t for call in runtime.tokens if len(call) + 2 <= 6 for t in call]
+    assert pcm and played == [1] * 20, "phonemes lost, repeated or never split small enough"
+
+
+def test_warmup_leaves_the_configured_language_alone():
+    adapter = _adapter()
+    adapter.set_language("en")
+    adapter.warmup()
+    assert adapter._language == "en" and adapter._last_language is None

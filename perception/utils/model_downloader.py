@@ -1122,38 +1122,38 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
 
 # The Kokoro TensorRT engines (plugins/kokoro_trt.py). One archive per engine and
 # JetPack line, because a plan only loads on the TensorRT it was built with; each
-# carries its plans, voicepacks and frontend data. Fine-tuned and exported by
-# lanxijiang. phanthyvoice-multi is the V20 G1 six-voice release, mirrored
-# unchanged from ModelScope lanxijiang/Kokoro-Multi-TRT-JP61. phanthyvoice-zh-en
-# is exp8k (lanxijiang/xiaoyou01: the jp61 "unified" plans of 2026-12-08, the jp511
-# v2 plans of 2026-12-04) with the V20 frontend data, and the V20 lexicon merged
-# with the xiaoyou one: all 391 phrase readings, terms, case aliases, business
-# entries and its 13k reviewed English pronunciations (cmu_fallback is audit-only).
+# carries its plans, voicepacks and frontend data. Plans and voicepacks are
+# lanxijiang's: phanthyvoice-multi is the V20 G1 six-voice release (JP6.1 rebuilt
+# 2026-12-08 for the vocoder's SineGen F0 rate), phanthyvoice-zh-en is exp8k
+# (JP6.1: the 2026-12-08 unified plans; JP5.1.1: the 2026-12-04 v2 plans). All
+# four carry the same lexicon, v9 `unified-v20-xiaoyou-20261208`: V20's, plus the
+# xiaoyou one, plus ~1.2k curated Chinese polyphone and pronunciation fixes, 400
+# misaki US-Gold hijacks removed, ~380 more business and formula terms, and 167
+# units with 104 aliases.
 KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
 KOKORO_TRT_ARCHIVES = {
     "phanthyvoice-multi": {
         "jp61": {
-            # 2026-12-08 rebuild: only vocoder.plan differs (SineGen F0 rate fix).
-            "archive": "kokoro-multi-jp61-fp32-v20-g1-6voice-20261208.tar.gz",
-            "size": 324576358,
-            "sha256": "2231fb49ba9d9e79777b1e40a1a9ebea3037675ad4fd17407eab0cd61f319465",
+            "archive": "phanthyvoice-multi-v20-jp61-fp32-20261209.tar.gz",
+            "size": 324578073,
+            "sha256": "50015d977f5dc222a19adcb9e1407f8d521623c510768171aae8927ee8227ea8",
         },
         "jp511": {
-            "archive": "kokoro-multi-jp511-fp32-v20-g1-6voice-20261207.tar.gz",
-            "size": 329957068,
-            "sha256": "5f912ae998fd74d086ad108e407fe8385b255bce68010331a1f61f503feceb47",
+            "archive": "phanthyvoice-multi-v20-jp511-fp32-20261209.tar.gz",
+            "size": 330044336,
+            "sha256": "f6741ff6844ef41cdb5ba55b9aadc6d31c6b581bb10f8ea6479a5ce606bba3d7",
         },
     },
     "phanthyvoice-zh-en": {
         "jp61": {
-            "archive": "phanthyvoice-zh-en-exp8k-jp61-fp32-20261208.tar.gz",
-            "size": 324636137,
-            "sha256": "450ec75d834c9ae82f98f3aa7c05631d397f30b61c73a8b76a9146574add1fad",
+            "archive": "phanthyvoice-zh-en-exp8k-jp61-fp32-20261209.tar.gz",
+            "size": 324718609,
+            "sha256": "cc80c297791f54c874cda5370a2439bae3c001bd9a899cd04da488c11c25ebfc",
         },
         "jp511": {
-            "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261208.tar.gz",
-            "size": 328747599,
-            "sha256": "20cc4afbfd9393962b53c582d3f224c5dc0739bc62580835bde12c04b5ffebd8",
+            "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261209.tar.gz",
+            "size": 328824482,
+            "sha256": "946178b419dc21d8336ff8117b9895007fa8a5f2f7ca3cee11446135b1f63638",
         },
     },
 }
