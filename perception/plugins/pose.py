@@ -372,6 +372,7 @@ TOOLS = [
 class _PoseNode(Node):
     """Per-topic pose inference node."""
 
+    _LIVE_HOUSEHOLD_ACTION_IDS = frozenset(range(13, 29))
     _segment_backend = None
     _live_segment_interval_s = 0.0
     _live_segment_window_s = 2.5
@@ -379,8 +380,11 @@ class _PoseNode(Node):
     _live_segment_min_obs = 8
     _live_segment_ttl_s = 3.0
     _live_segment_min_score = 0.55
-    _live_segment_direct_score = 0.68
+    _live_segment_direct_score = 0.64
     _live_segment_confirm_windows = 2
+    _live_segment_hh_min_score = 0.60
+    _live_segment_hh_direct_score = 0.80
+    _live_segment_hh_confirm_windows = 2
     _live_segment_upper_min_ratio = 0.5
     _live_segment_rebind_min_iou = 0.35
     _live_segment_async = True
@@ -465,7 +469,7 @@ class _PoseNode(Node):
             def _env_val(key: str, default: str) -> str:
                 return (os.environ.get(key) or "").strip() or default
             self._live_segment_interval_s = max(
-                0.0, float(_env_val("ACTION_SEGMENT_LIVE_INTERVAL_S", "1.0"))
+                0.0, float(_env_val("ACTION_SEGMENT_LIVE_INTERVAL_S", "0.5"))
             )
             self._live_segment_window_s = max(
                 0.5, float(_env_val("ACTION_SEGMENT_LIVE_WINDOW_S", "2.5"))
@@ -484,10 +488,20 @@ class _PoseNode(Node):
             )
             self._live_segment_direct_score = max(
                 self._live_segment_min_score,
-                min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_DIRECT_SCORE", "0.68"))),
+                min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_DIRECT_SCORE", "0.64"))),
             )
             self._live_segment_confirm_windows = max(
                 1, int(_env_val("ACTION_SEGMENT_LIVE_CONFIRM_WINDOWS", "2"))
+            )
+            self._live_segment_hh_min_score = max(
+                0.0, min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_HH_MIN_SCORE", "0.60")))
+            )
+            self._live_segment_hh_direct_score = max(
+                self._live_segment_hh_min_score,
+                min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_HH_DIRECT_SCORE", "0.80"))),
+            )
+            self._live_segment_hh_confirm_windows = max(
+                1, int(_env_val("ACTION_SEGMENT_LIVE_HH_CONFIRM_WINDOWS", "2"))
             )
             self._live_segment_upper_min_ratio = max(
                 0.0, min(1.0, float(_env_val("ACTION_SEGMENT_LIVE_UPPER_MIN_RATIO", "0.5")))
@@ -1264,12 +1278,14 @@ class _PoseNode(Node):
         if self._stop_event.is_set():
             return
         t0 = time.perf_counter()
+        recognize_kwargs = {}
+        if getattr(self._segment_backend, "supports_need_image", False):
+            recognize_kwargs["need_image"] = False
+        if getattr(self._segment_backend, "supports_neutralize_low_fps", False):
+            recognize_kwargs["neutralize_low_fps"] = True
         try:
-            if getattr(self._segment_backend, "supports_need_image", False):
-                result = self._segment_backend.recognize(
-                    recent_posed, self._stop_event, need_image=False)
-            else:
-                result = self._segment_backend.recognize(recent_posed, self._stop_event)
+            result = self._segment_backend.recognize(
+                recent_posed, self._stop_event, **recognize_kwargs)
         except Exception as error:
             self._segment_backend.last_error = str(error)
             with self._live_lock:
@@ -1329,7 +1345,41 @@ class _PoseNode(Node):
                     self._last_live_logged_name = None
                 return
 
-            if score_val < self._live_segment_min_score:
+            raw_act_id = act.get("action_id")
+            try:
+                is_household = (
+                    raw_act_id is not None
+                    and int(raw_act_id) in self._LIVE_HOUSEHOLD_ACTION_IDS
+                )
+            except (TypeError, ValueError):
+                is_household = False
+
+            if is_household and upper_ratio < self._live_segment_upper_min_ratio:
+                self._clear_live_activity_locked()
+                self._live_pending_action = None
+                self._last_prediction = {
+                    **evidence, **base_pred,
+                    "reason": "live cropped upper-body household suppressed",
+                }
+                return
+
+            eff_min_score = (
+                self._live_segment_hh_min_score
+                if is_household
+                else self._live_segment_min_score
+            )
+            eff_direct_score = (
+                self._live_segment_hh_direct_score
+                if is_household
+                else self._live_segment_direct_score
+            )
+            eff_confirm_windows = (
+                self._live_segment_hh_confirm_windows
+                if is_household
+                else self._live_segment_confirm_windows
+            )
+
+            if score_val < eff_min_score:
                 self._clear_live_activity_locked()
                 self._live_pending_action = None
                 self._last_prediction = {
@@ -1339,7 +1389,7 @@ class _PoseNode(Node):
                 return
 
             if (upper_ratio < self._live_segment_upper_min_ratio
-                    and score_val < self._live_segment_direct_score):
+                    and score_val < eff_direct_score):
                 self._clear_live_activity_locked()
                 self._live_pending_action = None
                 self._last_prediction = {
@@ -1348,8 +1398,7 @@ class _PoseNode(Node):
                 }
                 return
 
-            if (score_val < self._live_segment_direct_score
-                    and self._live_segment_confirm_windows > 1):
+            if score_val < eff_direct_score and eff_confirm_windows > 1:
                 prev_id, prev_cnt = (
                     self._live_pending_action
                     if self._live_pending_action is not None
@@ -1357,14 +1406,14 @@ class _PoseNode(Node):
                 )
                 count = (prev_cnt + 1) if prev_id == act_id else 1
                 self._live_pending_action = (act_id, count)
-                if count < self._live_segment_confirm_windows:
+                if count < eff_confirm_windows:
                     self._last_prediction = {
                         **evidence, **base_pred,
                         "reason": "awaiting live confirmation",
                     }
                     return
             else:
-                self._live_pending_action = (act_id, self._live_segment_confirm_windows)
+                self._live_pending_action = (act_id, eff_confirm_windows)
 
             self._last_prediction = {**evidence, **base_pred}
             live_act = {**act, "source": "segment-live"}

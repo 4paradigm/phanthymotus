@@ -803,6 +803,7 @@ class SegmentActionBackend:
 
     supports_need_image = True
     supports_precomputed_rgb = True
+    supports_neutralize_low_fps = True
 
     def warmup(self, *, include_rgb=True):
         """Run one dummy pass per segment TensorRT engine so case 1 sees warm latency.
@@ -1079,7 +1080,8 @@ class SegmentActionBackend:
             return None
         return rgb, len(received)
 
-    def recognize(self, received, stop_event=None, *, need_image=True, precomputed_rgb=None):
+    def recognize(self, received, stop_event=None, *, need_image=True,
+                  precomputed_rgb=None, neutralize_low_fps=False):
         import cv2
         from plugins.vision_runtime import decode_poses, letterbox
         if len(received) < 4:
@@ -1206,8 +1208,11 @@ class SegmentActionBackend:
         if body.shape != (126,) or rgb.shape != (126,):
             raise ValueError('segment action heads must both emit 126 classes')
         if self.router is not None:
-            span_s = float(received[-1][0] - received[0][0]) if len(received) > 1 else 0.0
-            obs_fps = (len(received) - 1)/span_s if span_s > 1e-3 else 30.0
+            if neutralize_low_fps:
+                obs_fps = None
+            else:
+                span_s = float(received[-1][0] - received[0][0]) if len(received) > 1 else 0.0
+                obs_fps = (len(received) - 1)/span_s if span_s > 1e-3 else 30.0
             probabilities = fuse_calibrated_router(body, rgb, self.router, observation_fps=obs_fps)
         else:
             probabilities = fuse_probabilities(body, rgb, self.ntu_rgb_weight)

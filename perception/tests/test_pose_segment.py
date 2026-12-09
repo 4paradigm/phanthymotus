@@ -1425,16 +1425,24 @@ def test_live_sliding_window_emits_126_class_activity_without_pause(monkeypatch)
                 assert _wait_until(
                     lambda: node._live_segment_count == 1 and node._live_job is None
                 )
-            elif idx == 20:
+            elif idx == 16:
                 assert _wait_until(
                     lambda: node._live_segment_count == 2 and node._live_job is None
                 )
+            elif idx == 20:
+                assert _wait_until(
+                    lambda: node._live_segment_count == 3 and node._live_job is None
+                )
+            elif idx == 24:
+                assert _wait_until(
+                    lambda: node._live_segment_count == 4 and node._live_job is None
+                )
 
-        # Fired at ~1.50s (span>=1.5s, obs>=8) and ~2.50s (interval>=1.0s), without pausing.
-        assert len(backend.calls) == 2
+        # Fired at ~1.50s, 2.00s, 2.50s, and 3.00s (interval>=0.5s), without pausing.
+        assert len(backend.calls) == 4
         assert backend.calls[0][1] - backend.calls[0][0] >= 1.5
-        assert backend.calls[1][1] - backend.calls[1][0] <= 2.5 + 1e-6
-        assert node._live_segment_count == 2
+        assert backend.calls[-1][1] - backend.calls[-1][0] <= 2.5 + 1e-6
+        assert node._live_segment_count == 4
         assert node._segment_count == 0
         assert node._last_prediction['source'] == 'live-sliding-window'
         assert node._last_prediction['best_action'] == 'brush teeth'
@@ -1688,11 +1696,11 @@ def test_live_sliding_window_suppresses_low_score_unconfirmed_and_cropped_upper_
     assert node._live_segment_activity is not None
     assert node._live_segment_activity['name'] == 'drink water'
 
-    # 3. Cropped upper body (missing shoulders) rejects medium-band 0.62 even across 2 windows.
+    # 3. Cropped upper body (missing shoulders) rejects medium-band non-household 0.62 even across 2 windows.
     node._reset_live_segment_state()
     buf.reset()
     push_window(200.0, cropped_row)
-    backend.next_act = {'action_id': 16, 'name': 'opening refrigerator', 'name_zh': '打开冰箱', 'score': 0.62}
+    backend.next_act = {'action_id': 1, 'name': 'drink water', 'name_zh': '喝水', 'score': 0.62}
     node._maybe_update_live_segment(201.8, [person])
     assert node._live_segment_activity is None
     push_window(202.0, cropped_row, n=6)
@@ -1937,3 +1945,251 @@ def test_live_sliding_window_prefers_exact_track_id_over_overlapping_neighbor():
         assert node._live_segment_track_id == 1
     finally:
         node.stop()
+
+
+def test_live_sliding_window_suppresses_cropped_household_even_at_high_score():
+    full_row = np.array(_standing_row(), np.float32)
+    cropped_row = full_row.copy()
+    cropped_row[6:].reshape(17, 3)[:7, 2] = 0.0  # missing head & shoulders
+
+    class _Backend:
+        supports_need_image = True
+        supports_neutralize_low_fps = True
+        last_error = None
+
+        def __init__(self):
+            self.next_act = None
+
+        def recognize(self, received, stop_event, *, need_image=True, neutralize_low_fps=False):
+            act = self.next_act
+            return {
+                'primary_box': full_row[:4],
+                'activity': act,
+                'evidence': {'best_action_id': act['action_id'], 'best_score': act['score']},
+            }
+
+    backend = _Backend()
+    node = pose._PoseNode(
+        '/cam/live_hh_crop', None, .4, 12., 'live_hh_crop',
+        classifier=_FinalClassifier(), segment_backend=backend,
+    )
+    try:
+        buf = node._segment_buffer
+        for i in range(10):
+            t = 100.0 + i * 0.2
+            buf.append(b'', t)
+            buf.record_pose(
+                t, cropped_row[None, :4], cropped_row[None, 4],
+                cropped_row[6:].reshape(1, 17, 3), (480, 640),
+            )
+        person = {
+            'id': 1, 'track': SimpleNamespace(activity=None),
+            'box': [float(v) for v in full_row[:4]], 'verdict': {'posture': 'standing'},
+        }
+
+        # Cropped upper body suppresses household class 27 even at high score 0.85.
+        backend.next_act = {'action_id': 27, 'name': 'sweeping floor', 'name_zh': '扫地', 'score': 0.85}
+        node._maybe_update_live_segment(101.8, [person])
+        assert node._live_segment_activity is None
+        assert node._last_prediction.get('reason') == 'live cropped upper-body household suppressed'
+
+        # Non-household action (45 kicking something) at 0.85 is NOT suppressed by household rule.
+        backend.next_act = {'action_id': 45, 'name': 'kicking something', 'name_zh': '踢东西', 'score': 0.85}
+        node._maybe_update_live_segment(102.4, [person])
+        assert node._live_segment_activity is not None
+        assert node._live_segment_activity['name'] == 'kicking something'
+    finally:
+        node.stop()
+
+
+def test_live_sliding_window_household_full_body_gates_and_2hz_direct_defaults():
+    full_row = np.array(_standing_row(), np.float32)
+
+    class _Backend:
+        supports_need_image = True
+        supports_neutralize_low_fps = True
+        last_error = None
+
+        def __init__(self):
+            self.next_act = None
+
+        def recognize(self, received, stop_event, *, need_image=True, neutralize_low_fps=False):
+            act = self.next_act
+            return {
+                'primary_box': full_row[:4],
+                'activity': act,
+                'evidence': {'best_action_id': act['action_id'], 'best_score': act['score']},
+            }
+
+    backend = _Backend()
+    node = pose._PoseNode(
+        '/cam/live_hh_full', None, .4, 12., 'live_hh_full',
+        classifier=_FinalClassifier(), segment_backend=backend,
+    )
+    try:
+        assert node._live_segment_interval_s == pytest.approx(0.5)
+        assert node._live_segment_direct_score == pytest.approx(0.64)
+        assert node._live_segment_hh_min_score == pytest.approx(0.60)
+        assert node._live_segment_hh_direct_score == pytest.approx(0.80)
+        assert node._live_segment_hh_confirm_windows == 2
+
+        buf = node._segment_buffer
+
+        def push(t0, n=10, dt=0.2):
+            for i in range(n):
+                t = t0 + i * dt
+                buf.append(b'', t)
+                buf.record_pose(
+                    t, full_row[None, :4], full_row[None, 4],
+                    full_row[6:].reshape(1, 17, 3), (480, 640),
+                )
+
+        person = {
+            'id': 1, 'track': SimpleNamespace(activity=None),
+            'box': [float(v) for v in full_row[:4]], 'verdict': {'posture': 'standing'},
+        }
+
+        # 1. Full-body household class 15 below 0.60 (0.58) is rejected.
+        push(100.0)
+        backend.next_act = {'action_id': 15, 'name': 'cooking something', 'name_zh': '烹饪', 'score': 0.58}
+        node._maybe_update_live_segment(101.8, [person])
+        assert node._live_segment_activity is None
+        assert node._last_prediction.get('reason') == 'live score below threshold'
+
+        # 2. Full-body household class 15 in [0.60, 0.80) (0.70) awaits 2 windows at 0.5s cadence.
+        backend.next_act = {'action_id': 15, 'name': 'cooking something', 'name_zh': '烹饪', 'score': 0.70}
+        push(102.0, n=4, dt=0.1)
+        node._maybe_update_live_segment(102.3, [person])
+        assert node._live_segment_activity is None
+        assert node._last_prediction.get('reason') == 'awaiting live confirmation'
+        push(102.5, n=4, dt=0.1)
+        node._maybe_update_live_segment(102.8, [person])
+        assert node._live_segment_activity is not None
+        assert node._live_segment_activity['name'] == 'cooking something'
+
+        # 3. Full-body household class 15 >= 0.80 (0.82) emits immediately on window 1.
+        node._reset_live_segment_state()
+        backend.next_act = {'action_id': 15, 'name': 'cooking something', 'name_zh': '烹饪', 'score': 0.82}
+        node._maybe_update_live_segment(102.8, [person])
+        assert node._live_segment_activity is not None
+        assert node._live_segment_activity['name'] == 'cooking something'
+
+        # 4. Non-household class 94 at 0.65 (>= 0.64 direct score) emits immediately on window 1.
+        node._reset_live_segment_state()
+        backend.next_act = {'action_id': 94, 'name': 'hand waving', 'name_zh': '挥手', 'score': 0.65}
+        node._maybe_update_live_segment(102.8, [person])
+        assert node._live_segment_activity is not None
+        assert node._live_segment_activity['name'] == 'hand waving'
+    finally:
+        node.stop()
+
+
+def test_live_sliding_window_neutralizes_low_fps_while_closed_segment_preserves_obs_fps(monkeypatch):
+    full_row = np.array(_standing_row(), np.float32)
+
+    class _SpyBackend:
+        supports_need_image = True
+        supports_neutralize_low_fps = True
+        last_error = None
+
+        def __init__(self):
+            self.flags = []
+
+        def recognize(self, received, stop_event, *, need_image=True, neutralize_low_fps=False):
+            self.flags.append((need_image, neutralize_low_fps))
+            return {
+                'image': np.zeros((480, 640, 3), np.uint8),
+                'boxes': full_row[None, :4],
+                'scores': full_row[None, 4],
+                'keypoints': full_row[6:].reshape(1, 17, 3),
+                'primary_box': full_row[:4],
+                'activity': {'action_id': 94, 'name': 'hand waving', 'name_zh': '挥手',
+                             'score': 0.85, 'source': 'segment-dual'},
+                'evidence': {'best_action_id': 94, 'best_score': 0.85},
+            }
+
+    now_t = 100.0
+    monkeypatch.setattr(pose, 'time', SimpleNamespace(
+        monotonic=lambda: now_t, perf_counter=time.perf_counter, time=time.time))
+    spy = _SpyBackend()
+    node = pose._PoseNode(
+        '/cam/live_fps_flag', None, .4, 12., 'live_fps_flag',
+        classifier=_FinalClassifier(), segment_backend=spy,
+    )
+    try:
+        buf = node._segment_buffer
+        for i in range(12):
+            t = 100.0 + i / 12.0
+            buf.append(b'', t)
+            buf.record_pose(
+                t, full_row[None, :4], full_row[None, 4],
+                full_row[6:].reshape(1, 17, 3), (480, 640),
+            )
+        # Ensure span >= 1.5s for live window
+        for i in range(12, 20):
+            t = 100.0 + i / 12.0
+            buf.append(b'', t)
+            buf.record_pose(
+                t, full_row[None, :4], full_row[None, 4],
+                full_row[6:].reshape(1, 17, 3), (480, 640),
+            )
+        person = {
+            'id': 1, 'track': SimpleNamespace(activity=None),
+            'box': [float(v) for v in full_row[:4]], 'verdict': {'posture': 'standing'},
+        }
+        now_t = 100.0 + 19 / 12.0
+        node._maybe_update_live_segment(now_t, [person])
+        assert spy.flags[-1] == (False, True)
+
+        now_t += 2.0
+        node._flush_received_segment()
+        assert spy.flags[-1][1] is False
+    finally:
+        node.stop()
+
+    # Also verify real SegmentActionBackend.recognize(..., neutralize_low_fps=True/False)
+    # against fuse_calibrated_router at 12 fps.
+    body_probs = np.full(126, 1.0 / 126.0, dtype=np.float32)
+    rgb_probs = np.full(126, 0.55 / 125.0, dtype=np.float32)
+    rgb_probs[14] = 0.45  # class 15 cooking something
+
+    class _BodyEng:
+        input_shape = (1, 2, 100, 17, 6)
+        output_shape = (1, 126)
+
+        def infer(self, blob):
+            return [body_probs[None, :]]
+
+    class _RgbEng:
+        input_shape = (1, 16, 3, 192, 192)
+        output_shape = (1, 126)
+
+        def infer(self, blob):
+            return [rgb_probs[None, :]]
+
+    router = {
+        'mode': 'poe_gate',
+        'theta': [1.504, 1.7426, -1.3646, -1.1609, 0.503, -0.8419, -1.6053, 1.1291, 0.3767, 0.2691],
+    }
+    real_backend = SegmentActionBackend(
+        None, _BodyEng(), _RgbEng(), min_score=0.02, confidence=0.40, router=router,
+    )
+    assert real_backend.supports_neutralize_low_fps is True
+    received = [
+        (i / 12.0, b'', (full_row[None, :4], full_row[None, 4], full_row[6:].reshape(1, 17, 3), (480, 640)))
+        for i in range(19)
+    ]
+    from plugins import pose_segment
+    seen_fps = []
+    orig_router = pose_segment.fuse_calibrated_router
+
+    def _spy_router(b, r, cfg, observation_fps=None):
+        seen_fps.append(observation_fps)
+        return orig_router(b, r, cfg, observation_fps=observation_fps)
+
+    monkeypatch.setattr(pose_segment, 'fuse_calibrated_router', _spy_router)
+    res_closed = real_backend.recognize(received, need_image=False, precomputed_rgb=rgb_probs, neutralize_low_fps=False)
+    res_live = real_backend.recognize(received, need_image=False, precomputed_rgb=rgb_probs, neutralize_low_fps=True)
+    assert seen_fps[0] == pytest.approx(12.0, abs=0.1)
+    assert seen_fps[1] is None
+    assert float(res_live['probabilities'][14]) < float(res_closed['probabilities'][14])

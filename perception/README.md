@@ -3964,16 +3964,20 @@ bounded stall backfill via `activity_stall_backfill_s`, chunked at batch size
 - **Continuous live sliding window**: while frames keep arriving without a
   pause, `segment` mode evaluates a rolling window periodically on a dedicated
   background worker (`_live_worker`, so pose frame rate is never blocked by
-  window classification; defaults: `ACTION_SEGMENT_LIVE_INTERVAL_S=1.0`,
+  window classification; defaults: `ACTION_SEGMENT_LIVE_INTERVAL_S=0.5`,
   `WINDOW_S=2.5`, `MIN_SPAN_S=1.5`, `MIN_OBS=8`, `TTL_S=3.0`,
-  `LIVE_MIN_SCORE=0.55`, `LIVE_DIRECT_SCORE=0.68`, `LIVE_CONFIRM_WINDOWS=2`,
-  `LIVE_UPPER_MIN_RATIO=0.5`, `LIVE_ASYNC=1`; set
-  `ACTION_SEGMENT_LIVE_INTERVAL_S=0` to disable). Medium-band scores require
-  two consecutive agreeing windows (and cropped frames missing shoulders require
-  the direct score bar), suppressing out-of-vocabulary false positives while
-  keeping high-confidence actions immediate, protecting recent RGB patches
-  across long streams, and releasing stale raw JPEGs from already-patched
-  frames so high-bitrate cameras retain their full temporal window.
+  `LIVE_MIN_SCORE=0.55`, `LIVE_DIRECT_SCORE=0.64`, `LIVE_CONFIRM_WINDOWS=2`,
+  `LIVE_HH_MIN_SCORE=0.60`, `LIVE_HH_DIRECT_SCORE=0.80`,
+  `LIVE_HH_CONFIRM_WINDOWS=2`, `LIVE_UPPER_MIN_RATIO=0.5`, `LIVE_ASYNC=1`; set
+  `ACTION_SEGMENT_LIVE_INTERVAL_S=0` to disable). Live windows neutralize the
+  router's low-fps RGB bias (leaving closed-segment pause confirmation
+  unchanged), require two consecutive agreeing windows in the medium score band,
+  and apply stricter full-body gates plus cropped-upper-body suppression to
+  household/kitchen classes (`13..28`), while rebinding live activity on brief
+  tracker ID jumps when the person remains in place (`IoU >= 0.35`). Recent RGB
+  patches are protected across long streams and stale raw JPEGs are released
+  from already-patched frames so high-bitrate cameras retain their full temporal
+  window.
 
 ### Occlusion is `unknown`, and that is the point
 
