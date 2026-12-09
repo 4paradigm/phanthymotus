@@ -63,7 +63,11 @@ def _extract_polar(payload: dict) -> tuple[np.ndarray, np.ndarray]:
             dtype=np.float64,
         )
         raw_a = float(angle_min) + np.arange(len(ranges), dtype=np.float64) * float(angle_inc)
-        valid = np.isfinite(raw_d) & (raw_d > 0.0)
+        valid = np.isfinite(raw_d) & np.isfinite(raw_a) & (raw_d > 0.0)
+        for name, op in (("range_min", np.greater_equal), ("range_max", np.less_equal)):
+            bound = payload.get(name)
+            if type(bound) in (int, float) and math.isfinite(bound):
+                valid &= op(raw_d, bound)
         return raw_a[valid], raw_d[valid]
 
     return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
@@ -93,10 +97,12 @@ def parse_scan(
     mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
     my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
     myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
-    verified_mount = bool(
+    verified_mount = (
         iface.get("schema") == "motus.scan/1"
         and mount.get("source") in ("measured", "slamtec_chassis", "urdf")
-    )
+        and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
+                for k in ("x", "y", "yaw"))
+    ) or (not mount and payload.get("frame_id") in ("base_link", "base_footprint"))
 
     box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else None
     if box is None:
@@ -105,10 +111,12 @@ def parse_scan(
     rear_self = max(0.0, float(box.get("rear", DEFAULT_SELF_FILTER_BOX["rear"])))
     half_w_self = max(0.0, float(box.get("half_width", DEFAULT_SELF_FILTER_BOX["half_width"])))
 
-    # Range filter.
-    in_range = (dists >= min_range_m) & (dists <= max_range_m)
-    angles = angles[in_range]
-    dists = dists[in_range]
+    # A valid distant return also observes the near corridor along that ray,
+    # although it must not be inserted as a near-field obstacle.
+    usable = dists >= min_range_m
+    angles = angles[usable]
+    dists = dists[usable]
+    near = dists <= max_range_m
     if dists.size == 0:
         return empty, {"raw_count": raw_count, "kept_count": 0, "verified_mount": verified_mount}
 
@@ -127,6 +135,7 @@ def parse_scan(
     keep = ~inside_self
     forward = forward[keep]
     right = right[keep]
+    near = near[keep]
     if forward.size == 0:
         return empty, {"raw_count": raw_count, "kept_count": 0, "verified_mount": verified_mount}
 
@@ -145,13 +154,47 @@ def parse_scan(
         picked = order[first]
         forward = forward[picked]
         right = right[picked]
+        near = near[picked]
 
     points = np.column_stack((forward, right)).astype(np.float64, copy=False)
-    return points, {
-        "raw_count": raw_count,
-        "kept_count": int(points.shape[0]),
-        "verified_mount": verified_mount,
+    obstacles = points[near]
+    return obstacles, {
+        "raw_count": raw_count, "kept_count": len(obstacles),
+        "verified_mount": verified_mount, "far_returns": points[~near],
     }
+
+
+def nose_points(depth: dict | None, rear: float) -> np.ndarray:
+    """Express a scan in the nose frame used by swept-footprint checks."""
+    points = (depth or {}).get("lidar_points")
+    if points is None or not len(points):
+        return np.empty((0, 2), dtype=float)
+    return points - np.array([rear / 2., 0.])
+
+
+def covers_forward(depth: dict | None, *, half_width: float, stop_m: float) -> bool:
+    """Does this body-aligned scan sample across the forward stopping corridor?
+
+    An observed obstacle remains useful even on a partial scan, but widening
+    head gaze needs additional evidence on both sides and through the middle.
+    Use the current, motion-compensated points, not the advertised scanner FOV.
+    """
+    if not depth or not depth.get("lidar_verified_mount"):
+        return False
+    points = depth.get("lidar_points")
+    if points is None:
+        return False
+    far_returns = depth.get("lidar_far_returns")
+    if far_returns is not None and len(far_returns):
+        points = np.vstack((points, far_returns))
+    if len(points) < 6:
+        return False
+    half_angle = math.atan2(half_width, stop_m)
+    angles = np.arctan2(points[:, 1], points[:, 0])
+    # Each sixth of the corridor needs a return. A rear/side scan or a gap
+    # around the forward axis must not grant wider camera travel.
+    counts, _ = np.histogram(angles, bins=6, range=(-half_angle, half_angle))
+    return bool(counts.all())
 
 
 def mask_target_legs(points: np.ndarray, target_forward: float, target_right: float,

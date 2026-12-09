@@ -65,7 +65,7 @@ it is being driven. Silence is the one signal a broken upstream cannot fake.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -396,6 +396,21 @@ class Config:
 
 
 @dataclass
+class HeadSearch:
+    # The base holds during both sweeps and the return to neutral.
+    phase: str = "ready"
+    first_side: float = 1.0
+    yaw: float = 0.0
+    last_rate: float = 0.0
+    elapsed: float = 0.0
+    had_feedback: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self.phase in ("first", "second", "center")
+
+
+@dataclass
 class State:
     """What the policy remembers between ticks. Owned by the card, passed in."""
 
@@ -444,13 +459,15 @@ class State:
     rotate_bearing: float | None = None
     rotate_pitch: float | None = None
     rotate_switch_count: int = 0
+    rotate_challenger: tuple | None = None
+    rotate_frame: dict | None = None
+    rotate_best_error: float = math.inf
+    rotate_stalled_s: float = 0.0
+    rotate_deadline: float | None = None
     rotate_search_leg_rad: float = 0.0
     rotate_search_dir: float = 0.0
     # Coordinated head-base search state (`head_cmd` secondary output).
-    head_scan_done: bool = False
-    head_scan_rad: float = 0.0
-    head_scan_leg_rad: float = 0.0
-    head_scan_dir: float = 0.0
+    head_search: HeadSearch = field(default_factory=HeadSearch)
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -469,6 +486,8 @@ class Decision:
     k_fwd_effective: float | None = None
     k_yaw_effective: float | None = None
     observed_front_hold: bool = False
+    # rotate_to decides both outlets from one observation and one target lock.
+    head_values: list | None = None
 
     @property
     def publishes(self) -> bool:
@@ -960,7 +979,7 @@ def _rotate_candidate_distance(obj, depth, config: Config) -> float | None:
     return target_distance(obj, depth, config)
 
 
-def _select_rotate_target(objects, name: str, depth, config: Config, state: State):
+def _select_rotate_target(objects, name: str, depth, config: Config, state: State, *, new_frame):
     """Pick the best matching target for rotation-only following.
 
     Returns `(obj, distance_m)`:
@@ -1019,7 +1038,16 @@ def _select_rotate_target(objects, name: str, depth, config: Config, state: Stat
         near_dist = dists[id(nearest)]
         if (nearest is not current and cur_dist is not None
                 and near_dist < cur_dist - config.rotate_switch_margin_m):
-            state.rotate_switch_count += 1
+            if new_frame:
+                aim = _rotate_aim_point(nearest)
+                challenger = state.rotate_challenger
+                if challenger is not None and state.rotate_switch_count:
+                    old_key, old_aim = challenger
+                    closest = min(pool, key=lambda o: math.dist(_rotate_aim_point(o), old_aim))
+                    if closest is not nearest or object_key(nearest) != old_key:
+                        state.rotate_switch_count = 0
+                state.rotate_switch_count += 1
+                state.rotate_challenger = (object_key(nearest), aim)
             if state.rotate_switch_count >= config.rotate_switch_hits:
                 state.rotate_switch_count = 0
                 return nearest, near_dist
@@ -1038,7 +1066,7 @@ def _hysteresis(error: float, active: bool, engage: float, release: float) -> bo
     return mag > engage
 
 
-def _decide_rotate(detections, depth, config: Config, state: State,
+def _decide_rotate(detections, depth, odom, config: Config, state: State,
                    dt: float) -> Decision:
     """Rotation-only target following (`rotate_to`).
 
@@ -1046,20 +1074,55 @@ def _decide_rotate(detections, depth, config: Config, state: State,
     actuator opens `wy`, also `wy` (vertical pitch, down-positive). Linear
     axes `vx`, `vy`, `vz` and roll `wx` are always zero.
     """
+    head_only = state.rotate_actuator == "head" and (
+        config.head_wz_max > 0.0 or config.head_wy_max > 0.0)
+    split_pitch = state.rotate_actuator == "auto" and config.head_wy_max > 0.0
+    steer = config
+    if head_only or split_pitch:
+        steer = replace(config, wy_max=config.head_wy_max, floor_wy=config.head_floor_wy,
+                        k_pitch=config.k_pitch if head_only else config.head_k_pitch)
+        if head_only:
+            steer.wz_max = config.head_wz_max
+            steer.floor_wz = config.head_floor_wz
+            steer.response_yaw_gain = None
+    turn = _rotate_alignment(detections, depth, odom, steer, state, dt,
+                             head_search=head_only or config.wy_max > 0.0)
+    if head_only:
+        turn.head_values = turn.values
+        turn.values = _rotate_twist(0.0, 0.0)
+    elif split_pitch and turn.values is not None:
+        turn.head_values = _rotate_twist(turn.values[4], 0.0)
+        turn.values[4] = 0.0
+    return turn
+
+
+def _rotate_alignment(detections, depth, odom, config, state, dt, *, head_search):
     stop = _rotate_twist(0.0, 0.0)
-    if state.rotate_actuator == "head" and (
-            config.head_wz_max > 0.0 or config.head_wy_max > 0.0):
-        # Secondary head_servo owns rotation; keep base stationary.
-        return Decision(stop, ALIGNING, "仅头部旋转跟随，底盘保持静止")
     if detections is None:
-        return Decision(stop if any(state.commanded) else None, BLIND,
-                        "等待视觉检测结果")
+        braking = any(state.commanded) or state.rotate_yaw_active or state.rotate_pitch_active
+        state.rotate_hits = 0
+        state.rotate_switch_count = 0
+        state.rotate_frame = None
+        state.rotate_best_error = math.inf
+        state.rotate_stalled_s = 0.0
+        state.rotate_yaw_active = state.rotate_pitch_active = False
+        return Decision(stop if braking else None, BLIND, "等待视觉检测结果")
+
+    previous = state.rotate_frame
+    new_frame = detections is not previous
+    if new_frame and previous is not None:
+        stamp = detections.get("capture_stamp_ns") or detections.get("timestamp")
+        last_stamp = previous.get("capture_stamp_ns") or previous.get("timestamp")
+        new_frame = stamp is None or stamp != last_stamp
+    state.rotate_frame = detections
 
     obj, distance = _select_rotate_target(
-        detections.get("objects"), state.target, depth, config, state)
+        detections.get("objects"), state.target,
+        None if config.reactive_unregistered_depth else depth, config, state, new_frame=new_frame)
     if obj is not None:
         bearing, pitch_err = _rotate_aim_point(obj)
-        state.rotate_hits = min(state.rotate_hits + 1, config.confirm_hits + 1)
+        if new_frame:
+            state.rotate_hits = min(state.rotate_hits + 1, config.confirm_hits + 1)
         state.rotate_coast_s = 0.0
         state.searching_for_s = 0.0
         state.searched_rad = 0.0
@@ -1114,6 +1177,22 @@ def _decide_rotate(detections, depth, config: Config, state: State,
             return Decision(stop, ALIGNING, "已对准目标，保持跟随",
                             distance_m=distance, bearing=bearing, pitch=pitch_err)
 
+        if wz and not head_search and _rotate_turn_blocked(depth, config, state):
+            return Decision(_rotate_twist(wy, 0.0), AVOIDING, "原地转向净空不足",
+                            distance_m=distance, bearing=bearing, pitch=pitch_err)
+        if not state.rotate_continuous:
+            error = math.hypot(0.0 if yaw_ok else bearing, 0.0 if pitch_ok else pitch_err)
+            # Accumulate small improvements; debounce noise using the existing release bands.
+            improvement = .25 * min(config.rotate_yaw_release, config.pitch_align_release)
+            if new_frame and error < state.rotate_best_error - improvement:
+                state.rotate_best_error = error
+                state.rotate_stalled_s = 0.0
+            else:
+                state.rotate_stalled_s += max(0.0, dt)
+            if state.rotate_stalled_s >= config.idle_timeout_s:
+                state.failed_reason = f"目标对准误差已连续 {config.idle_timeout_s:g} 秒没有改善"
+                return Decision(stop, FAILED, state.failed_reason,
+                                distance_m=distance, bearing=bearing, pitch=pitch_err)
         return Decision(
             _rotate_twist(wy, wz), ALIGNING,
             f"旋转跟随目标 (bearing={bearing:+.2f}, pitch={pitch_err:+.2f})",
@@ -1128,12 +1207,16 @@ def _decide_rotate(detections, depth, config: Config, state: State,
     # Lost lock -> active search (ping-pong head scan or 360-deg chassis turn).
     state.rotate_hits = 0
     state.rotate_switch_count = 0
+    state.rotate_best_error = math.inf
+    state.rotate_stalled_s = 0.0
     state.rotate_yaw_active = False
     state.rotate_pitch_active = False
     if state.rotate_search and config.wz_max > 0.0:
+        if not head_search and _rotate_turn_blocked(depth, config, state):
+            return Decision(stop, AVOIDING, "原地转向净空不足")
         step_dt = max(0.0, dt)
         state.searching_for_s += step_dt
-        if config.wy_max > 0.0:
+        if head_search:
             # Head / pan-tilt actuator with physical yaw limits: ping-pong scan.
             rate = min(config.head_search_rate, config.wz_max)
             if state.rotate_search_dir == 0.0:
@@ -1155,12 +1238,17 @@ def _decide_rotate(detections, depth, config: Config, state: State,
         if config.search_rate > 0.0:
             # Planar chassis (`loco_servo`): continuous 360-degree in-place turn.
             wz = -state.last_seen_side * min(config.search_rate, config.wz_max)
-            state.searched_rad += abs(wz) * step_dt
-            if not state.rotate_continuous and (
-                    state.searched_rad >= config.search_sweep_rad
-                    or state.searching_for_s >= config.search_timeout_s):
-                state.failed_reason = f"旋转搜索一圈未找到目标 {state.target!r}"
-                return Decision(stop, FAILED, state.failed_reason)
+            measured = _measured_yaw_rate(odom)
+            rate = state.commanded[2] if measured is None else measured
+            state.searched_rad = max(0.0, state.searched_rad + math.copysign(1.0, wz) * rate * step_dt)
+            if not state.rotate_continuous:
+                if state.searched_rad >= config.search_sweep_rad:
+                    source = "实测" if measured is not None else "指令估算"
+                    state.failed_reason = f"旋转搜索一圈（{source}）未找到目标 {state.target!r}"
+                elif state.searching_for_s >= config.search_timeout_s:
+                    state.failed_reason = f"搜索超时，未完成一圈：{state.target!r}"
+                if state.failed_reason:
+                    return Decision(stop, FAILED, state.failed_reason)
             return Decision(_rotate_twist(0.0, wz), SEARCHING, "原地转身搜索目标")
 
     return Decision(stop, SEARCHING, "等待目标出现在视野中")
@@ -1209,6 +1297,54 @@ def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) 
     )
 
 
+def _scan_head(state, cam_yaw, cam_pitch, config, dt):
+    scan = state.head_search
+    dt = max(0.0, dt)
+    scan.elapsed += dt
+    if cam_yaw is not None:
+        scan.yaw = cam_yaw
+        scan.had_feedback = True
+    elif not scan.had_feedback:
+        # A summary-only camera has no FK. Integrate the previous head command,
+        # including the return leg, in the same signed frame as live feedback.
+        scan.yaw += scan.last_rate * dt
+
+    limit = min(1.2, config.head_search_sweep_rad)
+    tolerance = config.head_yaw_deadband_rad
+    if scan.phase in ("first", "second"):
+        side = scan.first_side if scan.phase == "first" else -scan.first_side
+        if scan.elapsed >= config.search_timeout_s or (scan.had_feedback and cam_yaw is None):
+            scan.phase = "center"
+        elif side * scan.yaw >= limit - tolerance:
+            scan.phase = "second" if scan.phase == "first" else "center"
+        if scan.phase == "center":
+            scan.elapsed = 0.0
+
+    if scan.phase == "center":
+        error = -scan.yaw
+        feedback_ok = cam_yaw is not None or not scan.had_feedback
+        if feedback_ok and abs(error) <= tolerance:
+            scan.phase = "body"
+            scan.last_rate = 0.0
+            return HeadDecision(_rotate_twist(0., 0.), "recenter", "头部已回正", cam_yaw, cam_pitch, 0.)
+        if scan.elapsed >= config.search_timeout_s:
+            state.failed_reason = "头部未能回正，已停止搜索"
+            return HeadDecision(_rotate_twist(0., 0.), FAILED, state.failed_reason, cam_yaw, cam_pitch)
+        mode, reason = "recenter", "等待头部回正后交由底盘搜索"
+    else:
+        side = scan.first_side if scan.phase == "first" else -scan.first_side
+        error = side * limit - scan.yaw
+        mode, reason = "scan", "头部优先左右扫视寻找目标"
+
+    speed = min(config.head_search_rate, config.head_wz_max)
+    rate = _clamp(config.head_k_yaw * error, speed)
+    if rate and config.head_floor_wz:
+        rate = math.copysign(min(speed, max(abs(rate), config.head_floor_wz)), rate)
+    # With interrupted FK we cannot tell whether we have crossed neutral.
+    scan.last_rate = 0.0 if scan.had_feedback and cam_yaw is None else rate
+    return HeadDecision(_rotate_twist(0., scan.last_rate), mode, reason, cam_yaw, cam_pitch)
+
+
 def head_command(*, decision: Decision, detections, depth, config: Config,
                  state: State, dt: float) -> HeadDecision:
     """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]` alongside base navigation.
@@ -1233,98 +1369,40 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
     cam_yaw, cam_pitch = _camera_yaw_pitch(depth)
 
     if decision.status in (IDLE, ARRIVED, FAILED) or not state.target:
-        state.head_scan_done = False
-        state.head_scan_rad = 0.0
-        state.head_scan_leg_rad = 0.0
-        state.head_scan_dir = 0.0
         return HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)
 
     # Explicit `rotate_to` while both base and head_servo are wired.
     if state.mode == "rotate":
         if state.rotate_actuator == "head":
-            # Run full rotation-only follow (nearest-target depth, person aim
-            # point, ping-pong scan, continuous/one-shot) directly on head_servo.
-            from dataclasses import replace as _dc_replace
-            head_cfg = _dc_replace(
-                config,
-                wy_max=config.head_wy_max,
-                wz_max=config.head_wz_max,
-                floor_wy=config.head_floor_wy,
-                floor_wz=config.head_floor_wz,
-            )
-            head_state_proxy = _dc_replace(state, rotate_actuator="auto")
-            dec = _decide_rotate(detections, depth, head_cfg, head_state_proxy, dt)
-            # Propagate updated rotate tracking state back to the real State.
-            for attr in (
-                "rotate_hits", "rotate_coast_s", "rotate_bearing", "rotate_pitch",
-                "rotate_yaw_active", "rotate_pitch_active", "rotate_switch_count",
-                "rotate_search_leg_rad", "rotate_search_dir", "last_seen_side",
-                "searching_for_s", "searched_rad", "arrived", "failed_reason",
-            ):
-                setattr(state, attr, getattr(head_state_proxy, attr))
-            return HeadDecision(
-                dec.values, dec.status, dec.reason, cam_yaw, cam_pitch)
-
+            return HeadDecision(decision.head_values, decision.status, decision.reason,
+                                cam_yaw, cam_pitch)
         wz = 0.0
         if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
-        wy = 0.0
-        if state.rotate_actuator != "base" and config.head_wy_max > 0.0 and detections is not None:
-            obj = select_target(detections.get("objects"), state.target, config)
-            if obj is not None:
-                _, aim_y = _rotate_aim_point(obj)
-                if abs(aim_y) > config.pitch_align_tol:
-                    wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
+        wy = decision.head_values[4] if decision.head_values is not None else 0.0
         reason = ("底盘旋转时头部保持正前" if state.rotate_actuator == "base"
                   else "底盘旋转时头部保持正前并微调俯仰")
-        return HeadDecision(_rotate_twist(wy, wz), "gaze", reason,
-                            cam_yaw, cam_pitch, 0.0)
+        mode = "recenter" if wz and not wy else "gaze"
+        return HeadDecision(_rotate_twist(wy, wz), mode, reason, cam_yaw, cam_pitch, 0.0)
 
-    if decision.status == SEARCHING:
-        if not state.head_scan_done and config.head_wz_max > 0.0:
-            rate = min(config.head_search_rate, config.head_wz_max)
-            if state.head_scan_dir == 0.0:
-                state.head_scan_dir = -state.last_seen_side
-            # Reverse early if live FK shows head already near ±70 deg.
-            if cam_yaw is not None:
-                if state.head_scan_dir > 0.0 and cam_yaw >= 1.2:
-                    state.head_scan_dir = -1.0
-                    state.head_scan_leg_rad = 0.0
-                elif state.head_scan_dir < 0.0 and cam_yaw <= -1.2:
-                    state.head_scan_dir = 1.0
-                    state.head_scan_leg_rad = 0.0
-            wz = state.head_scan_dir * rate
-            delta = abs(wz) * max(0.0, dt)
-            state.head_scan_leg_rad += delta
-            state.head_scan_rad += delta
-            if state.head_scan_leg_rad >= config.head_search_sweep_rad:
-                state.head_scan_dir = -state.head_scan_dir
-                state.head_scan_leg_rad = 0.0
-            if state.head_scan_rad >= config.head_search_sweep_rad * 2.2:
-                state.head_scan_done = True
-            return HeadDecision(_rotate_twist(0.0, wz), "scan",
-                                "头部优先左右扫视寻找目标", cam_yaw, cam_pitch)
-        # Head scan finished -> recenter head while chassis spins 360 deg.
+    if state.head_search.active:
+        return _scan_head(state, cam_yaw, cam_pitch, config, dt)
+
+    if decision.status == SEARCHING and state.head_search.phase == "body":
         wz = 0.0
-        if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
+        if cam_yaw is not None and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
-        return HeadDecision(_rotate_twist(0.0, wz), "recenter",
-                            "头部回正，交由底盘原地转身搜索", cam_yaw, cam_pitch, 0.0)
-
-    # Active target tracking (APPROACHING / AVOIDING / ALIGNING / BLIND).
-    state.head_scan_done = False
-    state.head_scan_rad = 0.0
-    state.head_scan_leg_rad = 0.0
-    state.head_scan_dir = 0.0
+        return HeadDecision(_rotate_twist(0., wz), "recenter", "底盘搜索时头部保持正前",
+                            cam_yaw, cam_pitch, 0.)
 
     if cam_yaw is None:
         return HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
 
-    lidar_pts = (depth or {}).get("lidar_points")
-    lidar_fresh = lidar_pts is not None and len(lidar_pts) > 0
+    lidar_covers_front = lidar_mod.covers_forward(
+        depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
     max_avoid_yaw = (
         min(config.head_lidar_max_yaw_rad - 0.10, 1.05)
-        if lidar_fresh else config.head_avoid_yaw_rad
+        if lidar_covers_front else config.head_avoid_yaw_rad
     )
 
     # Outside forward safety envelope or blind: recenter head toward 0 so
@@ -1348,8 +1426,12 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
                 else config.head_approach_yaw_rad)
     target_yaw_body = 0.0
     aim_y = None
-    live_obj = (select_target(detections.get("objects"), state.target, config)
-                if detections is not None else None)
+    objects = (detections or {}).get("objects") or []
+    if state.tracker.track is None:
+        live_obj = select_target(objects, state.target, config)
+    else:
+        matched = state.tracker.matched_object
+        live_obj = matched if any(o is matched for o in objects) else None
     if live_obj is not None:
         aim_x, aim_y = _rotate_aim_point(live_obj)
         # aim_x > 0 is right of image center; cam_yaw > 0 is left in base_link.
@@ -1627,6 +1709,49 @@ def _try_front_hold_escape(config, state, points, rear, stop_line, front_clear, 
     return state.front_hold_escape_side * rate
 
 
+def _rotate_turn_blocked(depth, config: Config, state: State) -> bool:
+    """Veto a chassis pivot on measured obstacles in its swept footprint."""
+    depth = depth or {}
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    points = lidar_mod.nose_points(depth, rear)
+    stop_line = config.obstacle_stop_m
+    depth_map = depth.get("paired_map", depth.get("map"))
+    if depth_map is None:
+        camera = reactive.obstacles_from_bands(depth.get("bands"), config.half_fov_rad)
+    else:
+        mount = depth.get("body_from_optical")
+        body = None
+        if (mount is not None and config.reactive_intrinsics is not None
+                and config.reactive_vertical_intrinsics is not None):
+            body = (mount, config.reactive_vertical_intrinsics)
+        # A moving camera with no paired mount cannot place its returns in
+        # the chassis frame. Independent LiDAR returns can still veto a turn.
+        if body is None and depth.get("body_mount_required"):
+            camera = np.empty((0, 2), dtype=float)
+        else:
+            camera = depth_mod.obstacle_columns(
+                depth_map, config.half_fov_rad, config.reactive_intrinsics, body=body)
+            delta = depth.get("planar_delta")
+            if delta is not None and any(delta):
+                camera = reactive.register_depth(camera, delta)
+            if body is not None:
+                camera[:, 0] -= rear / 2.
+                stop_line = max(0., stop_line + mount[0, 3] - rear / 2.)
+    if len(camera):
+        points = np.vstack((points, camera))
+    near = state.reactive.near_points
+    if len(near):
+        points = np.vstack((points, near[:, :2]))
+    if not len(points):
+        return False
+    forward, right = points.T
+    in_front = (forward >= 0.) & (np.abs(right) <= _keepout_m(config))
+    return (np.any(forward[in_front] < reactive.pivot_safety_floor(stop_line))
+            or not reactive.turning_clear(points, state.reactive.near_front,
+                                          front=0., rear=rear, half_width=config.half_width_m,
+                                          padding=.10 * config.half_width_m))
+
+
 def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
     """Latch only a near frontal surface during a stationary recovery manoeuvre."""
     held = state.recovery_stop_ms
@@ -1755,6 +1880,28 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
     live = available and track.observed and not state.tracker.bearing_only_on_reused_depth
     target_obj = state.tracker.matched_object if live else None
+    if (config.head_wz_max > 0.0 and config.head_search_rate > 0.0
+            and config.head_search_sweep_rad > config.head_yaw_deadband_rad):
+        scan = state.head_search
+        objects = (detections or {}).get("objects")
+        if scan.active:
+            if (scan.phase != "center" and (available or objects is None
+                    or select_target(objects, state.target, config) is not None)):
+                scan.phase = "center"
+                scan.elapsed = 0.0
+            return Decision(stop, SEARCHING, "等待头部扫视并回正")
+        if live and scan.phase == "body":
+            state.head_search = HeadSearch()
+        if scan.phase == "ready" and not available and isinstance(objects, list):
+            # Let a committed detour finish before interrupting the base.
+            detour_complete = (avoid.remaining <= 0. and avoid.target_heading is not None
+                               and (state.searching_for_s > 0. or
+                                    abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
+            seeking = (avoid.target_heading is None and (avoid.remaining <= 0. or avoid.target_room <= 0.))
+            if (seeking or detour_complete) and select_target(objects, state.target, config) is None:
+                scan.phase = "first"
+                scan.first_side = -state.last_seen_side
+                return Decision(stop, SEARCHING, "等待头部优先扫视寻找目标")
     current_target_close = False
     if waiting_for_mount or "paired_map" in depth:
         # This frame can veto an older pair. Only a registered frame at
@@ -1775,9 +1922,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
         return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
-    lidar_pts = (depth or {}).get("lidar_points")
-    lidar_fresh = lidar_pts is not None and len(lidar_pts) > 0
-    if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_fresh):
+    lidar_covers_front = use_body and lidar_mod.covers_forward(
+        depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
+    if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if use_body and not state.reactive.body_projection:
         avoid = state.reactive = reactive.Avoidance(body_projection=True,
@@ -1872,6 +2019,21 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
             in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
             state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
         raw_obstacles = obstacles
+    # Both swept-footprint checks and braking distances use the nose as
+    # origin. Fuse every hit before search or recovery can issue a pivot.
+    scan = lidar_mod.nose_points(depth, rear)
+    steering_scan = scan
+    if len(scan):
+        raw_obstacles = np.vstack((raw_obstacles, scan))
+        if available and track.name.lower() == "person":
+            steering_scan = lidar_mod.mask_target_legs(
+                scan, float(track.position[0]) - rear / 2., -float(track.position[1]))
+        forward, right = steering_scan.T
+        ahead = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
+        if ahead.size:
+            nearest = float(ahead.min())
+            if state.last_clearance is None or nearest < state.last_clearance:
+                state.last_clearance = nearest
     if state.recovery_stop_ms is not None:
         if live:
             state.recovery_stop_ms = None
@@ -2047,6 +2209,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     front_edge_close = False
     if on_goal is not None:
         obstacles = obstacles[~on_goal]
+    if len(steering_scan):
+        obstacles = np.vstack((obstacles, steering_scan))
+    if on_goal is not None:
         if (live and state.last_clearance is not None
                 and state.last_clearance <= forward_stop + restart_margin and on_goal.any()):
             nf, nr = obstacles.T
@@ -2105,34 +2270,10 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if live and forward_floor > 0. and room > .10 and 0. < target_speed < forward_floor:
         target_speed = forward_floor
 
-    # Fuse fresh 2D LiDAR points in base_link with depth obstacles for 360-deg
-    # near-field clearance and turning safety; mask the tracked person's legs
-    # so approaching a person does not prematurely trigger an obstacle stop.
-    if lidar_fresh:
-        raw_obstacles = (np.vstack((raw_obstacles, lidar_pts))
-                         if len(raw_obstacles) else lidar_pts)
-        filtered_lidar = lidar_pts
-        if (track is not None and track.range_known
-                and track.name.lower() == "person"):
-            filtered_lidar = lidar_mod.mask_target_legs(
-                lidar_pts, float(track.position[0]), -float(track.position[1]),
-                radius_m=0.40)
-        if len(filtered_lidar):
-            obstacles = (np.vstack((obstacles, filtered_lidar))
-                         if len(obstacles) else filtered_lidar)
-            in_corridor = (
-                (filtered_lidar[:, 0] > 0.0)
-                & (np.abs(filtered_lidar[:, 1]) <= _keepout_m(config))
-            )
-            if in_corridor.any():
-                lidar_min = float(filtered_lidar[in_corridor, 0].min())
-                if state.last_clearance is None or lidar_min < state.last_clearance:
-                    state.last_clearance = lidar_min
-        if use_body:
-            cam_yaw_now, _ = _camera_yaw_pitch(depth)
-            if (cam_yaw_now is not None
-                    and abs(cam_yaw_now) > config.head_forward_max_yaw_rad):
-                target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
+    if lidar_covers_front:
+        cam_yaw_now, _ = _camera_yaw_pitch(depth)
+        if cam_yaw_now is not None and abs(cam_yaw_now) > config.head_forward_max_yaw_rad:
+            target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
 
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
@@ -2246,7 +2387,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         return Decision(None, IDLE, "no navigation target")
 
     if state.mode == "rotate":
-        return _decide_rotate(detections, depth, config, state, dt)
+        return _decide_rotate(detections, depth, odom, config, state, dt)
 
     if config.reactive_unregistered_depth:
         stop = _twist(0., 0., 0.) if any(state.commanded) else None
@@ -2345,13 +2486,13 @@ def _account_idle(decision: Decision, state: State, config: Config,
     if state.mode == "rotate" and state.rotate_continuous:
         state.idle_for_s = 0.0
         return decision
-    if (decision.status == SEARCHING and config.head_wz_max > 0.0
-            and not state.head_scan_done):
+    if state.mode != "rotate" and decision.status == SEARCHING and state.head_search.active:
         state.idle_for_s = 0.0
         return decision
 
-    moving = decision.values is not None and any(abs(v) > 1e-6
-                                                 for v in decision.values)
+    moving = any(abs(v) > 1e-6 for v in (decision.values or ()))
+    if decision.head_values:
+        moving = moving or any(abs(v) > 1e-6 for v in decision.head_values)
     translating = decision.values is not None and (
         abs(decision.values[0]) > 1e-6 or abs(decision.values[1]) > 1e-6
     )
@@ -2506,10 +2647,6 @@ def _search(config: Config, state: State, dt: float, odom=None, *, initial=False
         # something that has not actually gone.
         return Decision(None, SEARCHING,
                         f"target briefly out of sight ({state.missing_frames}/{config.lost_frames} frames)")
-
-    if config.head_wz_max > 0.0 and not state.head_scan_done:
-        return Decision(_twist(0.0, 0.0, 0.0), SEARCHING,
-                        "等待头部优先扫视寻找目标")
 
     # ``adopt_limits`` has already established that no yaw command can clear
     # this chassis's limits/deadband.  Publishing a zero twist here would keep

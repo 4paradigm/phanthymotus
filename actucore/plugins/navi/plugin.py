@@ -57,6 +57,8 @@ CONTROL_MODE = "twist"
 ACTION_DIM = 6
 REACTIVE_DEPTH_MAX_TRANSPORT_MS = 1200
 _DEPTH_PAIR_HISTORY = 8
+_ACP_TIMEOUT_S = 300
+_ACP_CALLBACK_TIMEOUT_S = 10
 
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
@@ -378,7 +380,7 @@ class NaviPlugin:
                     },
                 },
                 # Unlike the vla card, this one finishes: arriving is an answer.
-                "x-completion": {"actions": ["navigate_to", "rotate_to"], "timeout": 300},
+                "x-completion": {"actions": ["navigate_to", "rotate_to"], "timeout": _ACP_TIMEOUT_S},
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
                 "x-is-dangerous": True,
@@ -874,6 +876,8 @@ class NaviPlugin:
                         "message": "卡片未在运行，请先在画布上启动"}
             if self._binding and not self._binding.get("objects"):
                 return self._error("视觉目标导航需要 VOP 检测结果")
+            if self._head_descriptor and not self._descriptor:
+                return self._error("仅连接头部执行器，无法执行 navigate_to；请改用 rotate_to")
             if self._config.vx_max <= 0 and self._config.vy_max <= 0:
                 return self._error(
                     "下游执行器没有平移自由度（vx/vy 均为 0），无法执行 navigate_to；"
@@ -981,7 +985,8 @@ class NaviPlugin:
                 actuator = "head"
             if actuator == "head" and not (has_primary_head or has_secondary_head):
                 return self._error("未连接 head_servo，无法指定 actuator='head'")
-            if actuator == "base" and (has_primary_head or self._config.wz_max <= 0):
+            if actuator == "base" and (has_primary_head or self._config.wz_max <= 0
+                                       or (self._head_descriptor and not self._descriptor)):
                 return self._error("当前未连接支持旋转的底盘执行器，无法指定 actuator='base'")
             if self._config.wz_max <= 0 and self._config.wy_max <= 0 and not has_secondary_head:
                 return self._error("下游执行器没有旋转自由度（wy/wz 均为 0），无法执行 rotate_to")
@@ -1017,6 +1022,7 @@ class NaviPlugin:
             self._paused = False
             action_id = ""
             if not continuous:
+                self._state.rotate_deadline = time.monotonic() + _ACP_TIMEOUT_S - _ACP_CALLBACK_TIMEOUT_S
                 action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
             if actuator == "head" and has_secondary_head:
                 axes = [axis for axis, cap in (("wy", self._config.head_wy_max),
@@ -2082,6 +2088,11 @@ class NaviPlugin:
                     if depth is None:
                         depth = {"map": None, "bands": {}}
                     depth["lidar_points"] = lpts
+                    far = self._lidar_meta.get("far_returns")
+                    if far is not None and len(far):
+                        depth["lidar_far_returns"] = (
+                            reactive_mod.register_depth(far, ldelta) if ldelta is not None else far
+                        )
                     depth["lidar_verified_mount"] = bool(
                         self._lidar_meta.get("verified_mount"))
                 return objects, depth, odom
@@ -2111,8 +2122,14 @@ class NaviPlugin:
             self._state.commanded = tuple(v * fraction for v in self._published_twist)
         objects, depth, odom = self.observation()
         decide = policy_mod.decide_command if live else policy_mod.step
-        decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
-                          state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
+        if (self._state.rotate_deadline is not None
+                and time.monotonic() >= self._state.rotate_deadline
+                and not self._state.failed_reason and not self._state.arrived):
+            self._state.failed_reason = "单次对准超时"
+            decision = policy_mod.Decision([0.0] * ACTION_DIM, policy_mod.FAILED, self._state.failed_reason)
+        else:
+            decision = decide(detections=objects, depth=depth, odom=odom, config=self._config,
+                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"))
         if live and self._state.pending_stop is not None and decision.status != policy_mod.ARRIVED:
             decision = self._state.pending_stop
         message = None
@@ -2150,6 +2167,16 @@ class NaviPlugin:
                     self._published_until_s = (message["stamp_ms"] + message["ttl_ms"]) / 1000.
                     self._state.pending_stop = None
                     self._state.arrived = decision.status == policy_mod.ARRIVED
+        rotating = self._state.mode == "rotate"
+        if rotating:
+            head_ok = self._step_head(decision=decision, detections=objects, depth=depth,
+                                      now=now, dt=dt, live=live)
+            if not head_ok:
+                if decision.status in (policy_mod.ARRIVED, policy_mod.FAILED):
+                    self._state.pending_stop = decision
+                    self._state.arrived = False
+                decision = replace(decision, status="publish_failed", head_values=None,
+                                   reason="头部指令发布失败")
         if live:
             decision = policy_mod.account_command(decision, self._state, self._config,
                                                   dt if message is not None else inactive_s)
@@ -2160,30 +2187,34 @@ class NaviPlugin:
                 if message is not None:
                     decision.values = message["values"]
         self._last_decision = decision
-        self._step_head(decision=decision, detections=objects, depth=depth,
-                        now=now, dt=dt, live=live)
+        if not rotating:
+            self._step_head(decision=decision, detections=objects, depth=depth,
+                            now=now, dt=dt, live=live)
         return message
 
     def _step_head(self, *, decision, detections, depth, now: float, dt: float,
-                   live: bool):
+                   live: bool) -> bool:
         if self._config.head_wz_max <= 0.0 and self._config.head_wy_max <= 0.0:
             self._last_head_decision = None
             self._last_head_message = None
-            return
+            return True
         head_dec = policy_mod.head_command(
             decision=decision, detections=detections, depth=depth,
             config=self._config, state=self._state, dt=dt,
         )
         self._last_head_decision = head_dec
-        if (self._state.mode == "rotate"
-                and self._state.rotate_actuator == "head"
-                and head_dec.mode in (policy_mod.ARRIVED, policy_mod.FAILED)):
-            self._last_decision = replace(
-                self._last_decision, status=head_dec.mode, reason=head_dec.reason)
         if not head_dec.publishes:
             self._last_head_message = None
-            return
-        obs_ms = self._objects_ms or int(now * 1000)
+            return True
+        now_ms = int(now * 1000)
+        obs_ms = self._objects_ms or now_ms
+        if not any(head_dec.values):
+            obs_ms = now_ms
+        elif head_dec.mode == "recenter" and (depth or {}).get("body_from_optical") is not None:
+            # Recentring uses the camera pose even when VOP has stopped.
+            obs_ms = depth.get("paired_received_ms") or depth.get("received_ms") or obs_ms
+            if self._depth_header_host_time:
+                obs_ms = depth.get("paired_source_ms") or depth.get("source_ms") or obs_ms
         self._head_seq += 1
         head_msg = build_message(
             seq=self._head_seq,
@@ -2204,7 +2235,9 @@ class NaviPlugin:
                 "joint_names": list(TWIST_AXES),
             }
         self._last_head_message = head_msg
-        if live and self._head_publisher is not None:
+        if live:
+            if self._head_publisher is None:
+                return False
             try:
                 from std_msgs.msg import String
                 payload = String()
@@ -2213,13 +2246,15 @@ class NaviPlugin:
                 self._head_published += 1
             except Exception as error:                        # noqa: BLE001
                 log.warning("navi head_cmd publish failed: %s", error)
+                return False
+        return True
 
     def _message_for(self, decision, depth, now):
         values = decision.values
         obs_ms = self._objects_ms or int(now * 1000)
-        if self._state.mode == "rotate":
-            obs_ms = self._objects_ms or int(now * 1000)
-        elif any(values) and depth:
+        if not any(values):
+            obs_ms = int(now * 1000)
+        elif self._state.mode != "rotate" and depth:
             source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
             recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
             if (self._depth_header_host_time
@@ -2237,7 +2272,7 @@ class NaviPlugin:
                 obs_ms = depth_ms
             else:
                 obs_ms = min(obs_ms, depth_ms)
-        else:
+        elif self._state.mode != "rotate":
             obs_ms = int(now * 1000)
         return self._command_message(values, now, obs_ms)
 
@@ -2527,7 +2562,7 @@ class NaviPlugin:
         request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
                                   headers={"Content-Type": "application/json"})
         try:
-            _urllib.urlopen(request, timeout=10, context=context).read()
+            _urllib.urlopen(request, timeout=_ACP_CALLBACK_TIMEOUT_S, context=context).read()
             log.info("navi ACP %s: %s", status, result.get("reason"))
         except Exception as error:                            # noqa: BLE001
             log.warning("navi ACP callback failed: %s", error)

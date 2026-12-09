@@ -142,9 +142,13 @@ def test_lidar_unlocks_wide_head_yaw_in_avoiding_and_forward_coverage():
 
     # In AVOIDING with fresh LiDAR, head_command allows wide gaze beyond 24 deg.
     state = P.State(target="person")
+    scan, meta = lidar_mod.parse_scan({
+        "frame_id": "base_link", "angle_min": -math.pi,
+        "angle_increment": math.pi / 180., "ranges": [2.] * 360,
+    })
     depth = {
         "body_from_optical": _mount_for(yaw_left_rad=math.radians(30.0)),
-        "lidar_points": np.array([[2.0, 0.0]], dtype=np.float64),
+        "lidar_points": scan, "lidar_verified_mount": meta["verified_mount"],
     }
     det = {"objects": [{"name": "person", "position": [-0.8, 0.0],
                         "bbox_norm": [0.05, 0.2, 0.25, 0.8], "confidence": 0.9}]}
@@ -153,3 +157,109 @@ def test_lidar_unlocks_wide_head_yaw_in_avoiding_and_forward_coverage():
                               config=cfg, state=state, dt=0.1)
     assert head_dec.desired_yaw_rad > cfg.head_avoid_yaw_rad
     assert head_dec.values[5] > 0.0
+
+# A valid RGB-D transform with optical x-right/y-down/z-forward. This models
+# the Tianyi camera 7 cm ahead of the base centre.
+def _body_depth(scan, *, yaw=0., verified=True):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return {"map": np.full((60, 80), 3., dtype=np.float32),
+            "body_from_optical": np.array([[s, 0., c, .070], [-c, 0., s, .007],
+                                           [0., -1., 0., 1.3], [0., 0., 0., 1.]]),
+            "lidar_points": scan, "lidar_verified_mount": verified}
+
+
+def _approach(depth, *, head=False):
+    cfg = P.Config(vx_max=.30, vy_max=0., half_width_m=.275,
+                   head_wy_max=.6 if head else 0., head_wz_max=1. if head else 0.,
+                   reactive_intrinsics=(80, 70., 39.5),
+                   reactive_vertical_intrinsics=(60, 70., 29.5))
+    state = P.State(target="chair")
+    for tick in range(6):
+        depth["source_ms"] = 1000000 + 100 * tick
+        detections = {"timestamp": depth["source_ms"] / 1000.,
+                      "objects": [{"name": "chair", "confidence": .95,
+                                   "position": [.8 if head else 0., 0.]}]}
+        decision = P.step(detections=detections, depth=depth, odom={"vx": 0., "vy": 0., "wz": 0.},
+                          config=cfg, state=state, dt=.1)
+    return state, decision
+
+
+def test_lidar_braking_uses_distance_from_the_nose():
+    # Tianyi's measured half-width is .275 m; without a declared half-length
+    # the model uses the same nose offset. Its .60 m camera stop line is .395 m
+    # in front of the nose. The single LiDAR return is .325 m from the nose.
+    points = np.array([[.60, 0.]])
+    state, decision = _approach(_body_depth(points))
+    assert state.last_clearance == pytest.approx(.325)
+    assert decision.values[0] == 0.
+    assert points[0, 0] == .60  # The observation remains in base_link.
+
+
+def test_initial_search_checks_a_lidar_only_rear_obstacle():
+    cfg = P.Config()
+    for distance, blocked in [(-.40, True), (-1.5, False)]:
+        depth = {"map": None, "bands": {"left": 3., "center": 3., "right": 3.},
+                 "lidar_points": np.array([[distance, .05]]),
+                 "lidar_verified_mount": True}
+        decision = P.step(detections={"objects": []}, depth=depth, odom=None,
+                          config=cfg, state=P.State(target="chair"), dt=.1)
+        if blocked:
+            assert decision.status == P.BLIND
+            assert decision.values is None or not any(decision.values)
+        else:
+            assert decision.status == P.SEARCHING
+            assert abs(decision.values[5]) > 0.
+
+
+def test_wide_gaze_requires_measured_forward_coverage():
+    yaw = math.radians(55.)
+    full, _ = lidar_mod.parse_scan({"frame_id": "base_link", "angle_min": -math.pi,
+                                    "angle_increment": math.pi/180., "ranges": [2.] * 360})
+    rear = full[full[:, 0] < 0.]
+    outside_center = full[np.abs(np.arctan2(full[:, 1], full[:, 0])) > .35]
+    for rays, verified in ((full[:1], True), (rear, True), (outside_center, True),
+                           (full, False)):
+        _, decision = _approach(_body_depth(rays, yaw=yaw, verified=verified), head=True)
+        assert decision.status == P.BLIND
+        assert not any(decision.values)
+    _, decision = _approach(_body_depth(full, yaw=yaw), head=True)
+    assert decision.values[0] > 0.
+
+
+def test_valid_distant_scan_covers_forward_without_inventing_near_obstacles():
+    scan = {"frame_id": "base_link", "angle_min": -math.pi,
+            "angle_increment": math.pi / 180., "range_max": 12.}
+    for distance, expected in [(8., True), (14., False), (None, False)]:
+        points, meta = lidar_mod.parse_scan(dict(scan, ranges=[distance] * 360))
+        assert not len(points)
+        depth = {"lidar_points": points, "lidar_verified_mount": meta["verified_mount"],
+                 "lidar_far_returns": meta.get("far_returns")}
+        assert lidar_mod.covers_forward(depth, half_width=.30, stop_m=.60) is expected
+
+
+def test_base_rotation_waits_for_lidar_obstacle_without_counting_sweep():
+    state = P.State(target="chair", mode="rotate", rotate_continuous=False,
+                    rotate_search=True, rotate_actuator="base")
+    cfg = P.Config()
+    depth = {"bands": {"left": 3., "center": 3., "right": 3.},
+             "lidar_points": np.array([[-.40, .05]]), "lidar_verified_mount": True}
+    for _ in range(10):
+        decision = P.step(detections={"objects": []}, depth=depth, odom={"wz": 0.},
+                          config=cfg, state=state, dt=.1)
+        assert decision.values is None or not any(decision.values)
+    assert state.searched_rad == 0.
+    depth["lidar_points"] = np.array([[-1.5, .05]])
+    decision = P.step(detections={"objects": []}, depth=depth, odom={"wz": 0.},
+                      config=cfg, state=state, dt=.1)
+    assert decision.status == P.SEARCHING
+    assert abs(decision.values[5]) > 0.
+
+
+def test_head_servo_scan_independent_of_chassis_pivot_clearance():
+    cfg = P.Config(vx_max=0., vy_max=0., wy_max=.6, wz_max=1.)
+    state = P.State(target="chair", mode="rotate", rotate_search=True)
+    depth = {"bands": {"left": .25, "center": .25, "right": .25},
+             "lidar_points": np.array([[-.40, .05]]), "lidar_verified_mount": True}
+    decision = P.step(detections={"objects": []}, depth=depth, odom=None,
+                      config=cfg, state=state, dt=.1)
+    assert abs(decision.values[5]) > 0.

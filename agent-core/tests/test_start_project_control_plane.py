@@ -145,7 +145,7 @@ def driver(monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
     return types.SimpleNamespace(starts=starts, events=events, infos=infos,
-                                 offline=offline)
+                                 offline=offline, descriptors=descriptors, topic_outs=topic_outs)
 
 
 def _run(layout) -> bool:
@@ -420,7 +420,12 @@ def test_a_second_start_while_one_is_in_flight_is_still_refused(monkeypatch):
     asyncio.run(_run())
 
 
-def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(driver):
+@pytest.mark.parametrize('head_port', [
+    {'fromPortIdx': '2'},
+    {'fromPortIndex': 2},
+    {'fromPortIdx': '2', 'fromPortIndex': 0},
+], ids=['canvas', 'alias', 'canonical-wins'])
+def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(driver, head_port):
     """Port 0 -> loco_servo and Port 2 -> head_servo carry distinct descriptors
     without tripping the same-port conflict guard."""
     loco_desc = {
@@ -433,15 +438,26 @@ def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(
         'limits': {'lower': [0, 0, 0, 0, -0.6, -1.0],
                    'upper': [0, 0, 0, 0, 0.6, 1.0]},
     }
-    driver.descriptors[ARM] = loco_desc
-    driver.descriptors[ARM2] = head_desc
-    conn_base = {**_conn(VLA, ARM, fmt='control/velocity'), 'fromPortIdx': 0}
-    conn_head = {**_conn(VLA, ARM2, fmt='control/velocity'), 'fromPortIdx': 2}
+    navi, loco, head = 'card-navi', 'card-loco', 'card-head'
+    base_topic = '/actucore/navi/cmd'
+    head_topic = '/actucore/navi/head_cmd'
+    driver.descriptors.update({loco: loco_desc, head: head_desc})
+    driver.topic_outs[navi] = [
+        {'topic': base_topic, 'format': 'control/velocity'},
+        {'topic': '/actucore/navi/view', 'format': 'image/jpeg'},
+        {'topic': head_topic, 'format': 'control/velocity'},
+    ]
     layout = {
-        'cards': [_card(VLA, 'navi'), _card(ARM, 'loco_servo'), _card(ARM2, 'head_servo')],
-        'connections': [conn_base, conn_head],
+        'cards': [_card(navi, 'navi'), _card(loco, 'loco_servo'), _card(head, 'head_servo')],
+        'connections': [
+            _conn(navi, loco, fmt='control/velocity', topic=base_topic),
+            {'fromCardId': navi, 'toCardId': head, 'toPortIdx': '0',
+             'format': 'control/velocity', 'fromTopic': head_topic, **head_port},
+        ],
     }
 
     assert _run(layout) is True
-    assert driver.starts[VLA]['control_interface'] == loco_desc
-    assert driver.starts[VLA]['control_interfaces'] == {'0': loco_desc, '2': head_desc}
+    assert driver.starts[navi]['control_interface'] == loco_desc
+    assert driver.starts[navi]['control_interfaces'] == {'0': loco_desc, '2': head_desc}
+    assert driver.starts[loco]['input_topic'] == base_topic
+    assert driver.starts[head]['input_topic'] == head_topic

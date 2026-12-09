@@ -839,6 +839,15 @@ async def _do_start_project_impl():
             return out_list[port_idx].get('topic') or ''
         return (out_list[0].get('topic') or '') if len(out_list) == 1 else ''
 
+    def _source_port_index(conn: dict) -> int:
+        raw = conn.get('fromPortIdx')
+        if raw is None:
+            raw = conn.get('fromPortIndex')
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def _topic_of_connection(conn: dict) -> str:
         """The topic carried by one connection, best answer first.
 
@@ -849,10 +858,7 @@ async def _do_start_project_impl():
         and blocked both fallbacks.
         """
         from_card_id = conn.get('fromCardId', '')
-        try:
-            port_idx = int(conn.get('fromPortIdx', 0) or 0)
-        except (TypeError, ValueError):
-            port_idx = 0
+        port_idx = _source_port_index(conn)
         # Live info() answer from the source, which the start order guarantees
         # has already run.
         topic = _port_topic(resolved_topics.get(from_card_id) or [], port_idx)
@@ -967,10 +973,10 @@ async def _do_start_project_impl():
                     out[topic] = entry
         return out
 
-    async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
+    async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
-        Returns `(descriptor, error)`; both empty when the card drives nothing.
+        Returns `(primary, per_port, error)`; all empty when the card drives nothing.
 
         This runs *against* the start order on purpose. Everywhere else in this
         function a card learns from its sources, which dependency order has
@@ -1002,10 +1008,7 @@ async def _do_start_project_impl():
             mcp_id, tool_name = target.get('mcpId', ''), target.get('toolName', '')
             if not mcp_id or not tool_name:
                 continue
-            raw_port = conn.get('fromPortIdx')
-            if raw_port is None:
-                raw_port = conn.get('fromPortIndex', 0)
-            port_idx = int(raw_port or 0)
+            port_idx = _source_port_index(conn)
             try:
                 info = await mcp_call_tool(mcp_id, MCPCallRequest(
                     tool=tool_name,

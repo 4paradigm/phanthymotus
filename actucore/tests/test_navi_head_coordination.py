@@ -73,34 +73,25 @@ def test_head_scans_first_then_hands_off_to_chassis_spin():
     depth = {"bands": {"left": 3.0, "center": 3.0, "right": 3.0},
              "body_from_optical": _mount_for(yaw_left_rad=0.0)}
 
-    # Phase A: head scans left & right while chassis holds still.
-    head_signs = []
-    for _ in range(25):
+    yaw = 0.0
+    min_yaw = max_yaw = 0.0
+    for _ in range(200):
+        depth["body_from_optical"] = _mount_for(yaw_left_rad=yaw)
         base_dec = P.step(detections={"objects": []}, depth=depth, odom=None,
                           config=cfg, state=state, dt=0.1)
         head_dec = P.head_command(decision=base_dec, detections={"objects": []},
                                   depth=depth, config=cfg, state=state, dt=0.1)
-        if not state.head_scan_done:
-            assert base_dec.status == P.SEARCHING
-            assert base_dec.values == [0.0] * 6
-            assert head_dec.mode == "scan"
-            head_signs.append(1 if head_dec.values[5] > 0 else -1)
-        else:
+        assert base_dec.status == P.SEARCHING
+        if base_dec.values[5]:
+            assert abs(yaw) <= cfg.head_yaw_deadband_rad
             break
-    assert state.head_scan_done is True
-    assert -1 in head_signs and 1 in head_signs
-
-    # Phase B: after head scan completes, head recenters and chassis spins.
-    depth_off = {"bands": {"left": 3.0, "center": 3.0, "right": 3.0},
-                 "body_from_optical": _mount_for(yaw_left_rad=0.5)}
-    base_dec = P.step(detections={"objects": []}, depth=depth_off, odom=None,
-                      config=cfg, state=state, dt=0.1)
-    head_dec = P.head_command(decision=base_dec, detections={"objects": []},
-                              depth=depth_off, config=cfg, state=state, dt=0.1)
-    assert base_dec.status == P.SEARCHING
-    assert abs(base_dec.values[5]) > 0.0
-    assert head_dec.mode == "recenter"
-    assert head_dec.values[5] < 0.0  # recenter from +0.5 rad back toward 0
+        assert base_dec.values == [0.0] * 6
+        yaw += head_dec.values[5] * 0.1
+        min_yaw, max_yaw = min(min_yaw, yaw), max(max_yaw, yaw)
+    else:
+        pytest.fail("head did not hand off to chassis")
+    assert min_yaw <= -cfg.head_search_sweep_rad + cfg.head_yaw_deadband_rad
+    assert max_yaw >= cfg.head_search_sweep_rad - cfg.head_yaw_deadband_rad
 
 
 def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
@@ -275,3 +266,51 @@ def test_rotate_to_actuator_head_drives_only_head_while_base_stays_still(monkeyp
         base_msg = card.next_command()
     assert base_msg["values"][5] < 0.0
     assert card._last_head_message["values"][4] == 0.0
+
+
+def test_secondary_head_without_chassis_only_accepts_head_actions():
+    card = _card()
+    node = _FakeNode()
+    card._open_publisher = lambda: setattr(card, "_node", node)
+    started = card.dispatch("navi", {
+        "action": "start",
+        "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        "control_interfaces": {"2": _head_servo_descriptor()},
+    })
+    assert started["state"] == "running"
+
+    for action in (
+        {"action": "navigate_to"},
+        {"action": "rotate_to", "actuator": "base"},
+    ):
+        assert card.dispatch("navi", {**action, "target": "person"})["state"] == "error"
+    follow = card.dispatch("navi", {"action": "rotate_to", "target": "person"})
+    assert follow["state"] == "running"
+    assert follow["actuator"] == "head"
+
+
+def test_head_recenters_from_paired_mount_after_detections_go_stale():
+    card = _card()
+    card._config.head_wz_max = 1.0
+    card._state.target = "person"
+    card._objects_ms = 98000
+    card._depth_header_host_time = True
+    depth = {"body_from_optical": _mount_for(0.65), "source_ms": 99900,
+             "paired_source_ms": 99800, "paired_received_ms": 99830}
+    blind = P.Decision(None, P.BLIND, "waiting for detections")
+    card._step_head(decision=blind, detections=None, depth=depth, now=100., dt=0.1, live=False)
+    assert card._last_head_message["values"][5] < 0
+    assert card._last_head_message["obs_stamp_ms"] == 99800
+
+    card._state.mode = "rotate"
+    for actuator in ("base", "auto"):
+        card._state.rotate_actuator = actuator
+        card._step_head(decision=blind, detections=None, depth=depth, now=100., dt=0.1, live=False)
+        assert card._last_head_message["values"][5] < 0
+        assert card._last_head_message["obs_stamp_ms"] == 99800
+
+    terminal = P.Decision([0.] * 6, P.FAILED, "stopped")
+    card._step_head(decision=terminal, detections=None, depth=depth, now=100., dt=0.1, live=False)
+    assert card._last_head_message["values"] == [0.] * 6
+    assert card._last_head_message["obs_stamp_ms"] == 100000
+    assert card._message_for(terminal, None, 100.)["obs_stamp_ms"] == 100000
