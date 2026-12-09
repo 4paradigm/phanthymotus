@@ -580,6 +580,31 @@ assert not any(0x4E00 <= ord(c) <= 0x9FFF for c in out), out; \
 print('[build] janome ok, no kanji left: %s' % out)"; \
     fi && rm -f /tmp/ja-requirements.txt
 
+# ── Kokoro TensorRT frontend (phanthyvoice-multi, phanthyvoice-zh-en) ─────────────────
+# Text-side only: plans, voicepacks, dictionaries and the spaCy English model are
+# in each engine's archive and download on first use. jieba, pypinyin, pythainlp
+# and espeak-ng are already in the image. misaki goes in with --no-deps because it
+# pins phonemizer-fork; the installed phonemizer is the one asr_kws was tuned on,
+# and plugins/kokoro_trt_frontend.py points phonemizer back at the system espeak
+# after misaki's import redirects it. numpy is restated so spaCy cannot move it.
+# Image growth, measured on release.261209.ed46252: 362 MB installed / 86 MB
+# compressed on JP6.1, 394 MB / 101 MB on JP5.11. 249 MB of that is unidic-lite,
+# the Japanese dictionary behind misaki's Cutlet; spaCy is 27 MB, espeakng-loader
+# 21 MB, misaki 15 MB. ENABLE_KOKORO_TRT=0 omits the layer.
+ARG ENABLE_KOKORO_TRT=1
+COPY perception/plugins/requirements.kokoro-trt.txt /tmp/kokoro-trt-requirements.txt
+RUN if [ "${ENABLE_KOKORO_TRT}" = "1" ]; then \
+      . /etc/jetpack.env && \
+      pip3 install --no-cache-dir -i "${PYPI_MIRROR}" "numpy==${NUMPY_VERSION}" \
+        -r /tmp/kokoro-trt-requirements.txt && \
+      pip3 install --no-cache-dir -i "${PYPI_MIRROR}" --no-deps misaki==0.9.4 && \
+      python3 -c "import numpy, phonemizer; \
+assert numpy.__version__ == '${NUMPY_VERSION}', numpy.__version__; \
+assert phonemizer.__version__.startswith('3.4'), phonemizer.__version__; \
+import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy; \
+print('[build] kokoro-trt frontend ok')"; \
+    fi && rm -f /tmp/kokoro-trt-requirements.txt
+
 # ── Application code ───────────────────────────────────────────────
 WORKDIR /work
 COPY perception/main.py    /work/main.py

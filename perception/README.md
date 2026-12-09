@@ -655,6 +655,8 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `matcha-zh-en` | matcha-icefall-zh-en + vocos | 中 / 英 | ONNX Runtime | `/models/sherpa-onnx/tts` |
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
+| `phanthyvoice-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/phanthyvoice-multi/<jp>` |
+| `phanthyvoice-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU | `/models/phanthyvoice-zh-en/<jp>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -722,6 +724,57 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 `一百三十八亿零一十三万八千` — `phone-zh.fst` does not match a bare number, so
 `number-zh.fst` reads it as a quantity. And a bare `2026.` with no `年` reads as
 `二千零二十六`; the year form needs the context character.
+
+### `phanthyvoice-multi` and `phanthyvoice-zh-en`, Kokoro on TensorRT
+
+Two fine-tunes of Kokoro-82M v1.0, both by lanxijiang, served by one runtime and
+one adapter (`plugins/kokoro_trt.py`). Each is three FP32 TensorRT plans — encoder,
+acoustic network, vocoder — plus six voicepacks, which are `[1,256]` style vectors
+on the resident model. Each engine has its own language and voicepack dropdowns,
+listing only what its model has, and changing either reloads nothing. Adding a third fine-tune is a row in
+`KOKORO_TRT_ARCHIVES` (`utils/model_downloader.py`) and one in
+`KOKORO_TRT_ENGINES` (`plugins/tts.py`), not code.
+
+- **Archives.** One per engine per JetPack line, on COS under `kokoro-trt/`, pinned
+  by size and SHA256, picked by the running TensorRT like VITS2's. Each carries
+  `vocab.json`, `manifest.json`, `voices/`, and the frontend's dictionaries and
+  offline data (`frontend_lexicon.json`, `frontend_data/`, spaCy's English model).
+  `phanthyvoice-multi` is the V20 release mirrored unchanged from ModelScope
+  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-zh-en` is exp8k from
+  `lanxijiang/xiaoyou01` (JP6: the 2026-12-08 "unified" plans; JP5: the 2026-12-04
+  v2 plans), repacked with the V20 frontend data and one lexicon: V20's, plus all of
+  the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
+  business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
+  audit-only by its own policy and is left out.
+- **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
+  source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
+  computes them from the acoustic stage's F0. The runtime recognises the variant by
+  the plan's inputs; the JP6 plans have the source inside, like V20's.
+- **Frontend** (`plugins/kokoro_trt_frontend.py`): misaki phonemes for zh/en/ja,
+  espeak rules for ru/de/fr/es, FastThaiG2P for th, VITS2's number rules shared. A
+  model whose vocabulary is Kokoro's original 114 symbols gets the legacy
+  substitutions automatically. Importing `misaki.espeak` repoints phonemizer at the
+  espeak-ng bundled in `espeakng-loader`; the frontend points it straight back at the
+  system library, so `asr_kws` in the same process keeps the espeak its thresholds
+  were tuned on (checked on both Orins: identical phonemes before and after, one
+  libespeak-ng loaded). misaki is installed `--no-deps` for the same reason — it
+  pins `phonemizer-fork`, and the image keeps `phonemizer` 3.4.0.
+
+**Image cost.** The frontend's Python dependencies are one Dockerfile layer
+(`requirements.kokoro-trt.txt`, `ENABLE_KOKORO_TRT=0` to omit it). Measured on
+`release.261209.ed46252`: **362 MB installed / 86 MB compressed on JP6.1, 394 MB /
+101 MB on JP5.11.** 249 MB of it is `unidic-lite`, the Japanese dictionary behind
+misaki's Cutlet, needed only by `phanthyvoice-multi`; spaCy is 27 MB,
+`espeakng-loader` 21 MB, misaki 15 MB. Weights, voicepacks and the lexicon are not
+in the image - they download with the model.
+
+Measured 2026-12-08 in-process, warm, one sentence of 3–6 s audio:
+
+| | first audio | RTF |
+|---|---|---|
+| `phanthyvoice-multi`, Orin 6 (JP6.1) | 0.25–0.42 s | 0.07–0.09 |
+| `phanthyvoice-multi`, Orin 5 (JP5.1.1) | 0.32–0.59 s | 0.11–0.13 |
+| `phanthyvoice-zh-en`, Orin 5 (JP5.1.1) | 0.36–0.60 s | 0.11–0.13 |
 
 ### `kokoro-multi`, the multilingual voice
 
