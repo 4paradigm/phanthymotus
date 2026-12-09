@@ -34,6 +34,27 @@ FILES = {
 }
 
 
+@pytest.mark.parametrize(("ensure", "kind", "filenames"), [
+    (md.ensure_depth_model, "depth", ("yolo26n-depth.engine",)),
+    (md.ensure_pose_model, "pose", ("yolo26s-pose.engine",)),
+    (md.ensure_ocr_model, "ocr", ("det.engine", "rec.engine", "cls.engine", "keys.txt")),
+])
+def test_thor_engines_use_only_the_bundled_models(monkeypatch, tmp_path, ensure, kind, filenames):
+    require_models_subpath = md.require_models_subpath
+    monkeypatch.setattr(md, "require_models_subpath",
+                        lambda path: require_models_subpath(path, root=str(tmp_path)))
+    monkeypatch.setenv("PERCEPTION_TRT_BUNDLE_DIR", str(tmp_path))
+    model_dir = tmp_path / kind
+    model_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="Missing bundled TensorRT models"):
+        ensure(str(model_dir))
+    for filename in filenames:
+        (model_dir / filename).touch()
+    assert ensure(str(model_dir)) == {
+        filename: str(model_dir / filename) for filename in filenames
+    }
+
+
 # ── building a URL ───────────────────────────────────────────────────────────
 
 def test_a_plain_base_url_is_joined():

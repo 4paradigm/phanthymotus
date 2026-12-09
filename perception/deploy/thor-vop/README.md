@@ -1,10 +1,14 @@
 # A3 Thor Perception
 
-This target packages the existing Perception service for the A3 ADU with Ubuntu 24.04 ARM64, ROS Jazzy, CUDA 12.8 and TensorRT 10.13. The initial configuration enables CPU SenseVoice ASR and TensorRT VOP. ASR requires ROS `audio_msgs/msg/AudioChunk` messages with mono 16 kHz signed 16-bit little-endian PCM and `format` set to `audio/pcm-16k`. Each message must carry at least 1,024 bytes of PCM. The VAD silently discards smaller chunks. See [Audio Requirements for ASR](../../README.md#audio-requirements-for-asr).
+This target packages the existing Perception service for the A3 ADU with Ubuntu 24.04 ARM64, ROS Jazzy, CUDA 12.8 and TensorRT 10.13. It enables the cards from the shared Perception configuration, including ASR, TTS, VOP, visual depth, pose, OCR, barcode, ArUco, table database, sound event detection, echo cancellation, speaker and face recognition, music, audio mixing, and measurement.
+
+Thor defaults to CPU SenseVoice ASR, CPU Matcha TTS, CPU face and speaker recognition, TensorRT vision, and rule-based pose actions. The model-backed CPU cards use the standard Perception model downloaders. JetPack-specific variants such as VITS2 TensorRT, DepthART, and learned pose actions require separate Thor artifacts.
+
+ASR requires ROS `audio_msgs/msg/AudioChunk` messages with mono 16 kHz signed 16-bit little-endian PCM and `format` set to `audio/pcm-16k`. Each message must carry at least 1,024 bytes of PCM. The VAD silently discards smaller chunks. See [Audio Requirements for ASR](../../README.md#audio-requirements-for-asr).
 
 ## Build
 
-Run on Linux ARM64 with Docker, the board's ROS Jazzy installation and `colcon`. Pass the model bundle directory to `--models-dir`. The reference ADU staged it at `/agibot/phanthy-perception-vop/models`. The build verifies the five staged files against [`models.sha256`](models.sha256), embeds them, builds the Jazzy `AudioChunk` overlay, and embeds the service definition.
+Run on Linux ARM64 with Docker, the board's ROS Jazzy installation and `colcon`. Pass the model bundle directory to `--models-dir`. The reference ADU staged it at `/agibot/phanthy-perception-vop/models`. The build verifies the original five files against [`models.sha256`](models.sha256), verifies the additional models against the supplied `thor.sha256`, builds the Jazzy `AudioChunk` overlay, and embeds the service definition.
 
 | Staged files | Source | Size |
 | --- | --- | ---: |
@@ -12,11 +16,19 @@ Run on Linux ARM64 with Docker, the board's ROS Jazzy installation and `colcon`.
 | `sherpa-onnx/sensevoice/model.int8.onnx` and `tokens.txt` in the same directory | Sherpa-ONNX `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17` bundle | 228.5 MiB |
 | `sherpa-onnx/vad/silero_vad.onnx` | Perception's Silero VAD asset pinned by SHA-256 in the manifest | 0.6 MiB |
 
-The five files total 251.4 MiB (263,627,986 bytes). Docker reported 2.23 GiB (2,389,354,179 bytes) for the reference A3 Thor image built at `f0a4433`. This is the local image size reported by `docker image inspect`, which differs from the compressed registry transfer size. The release embeds the exact engine, vocabulary and ASR models so the deployed service can start from a single image without downloading models or depending on a separately staged model directory. The build copies only the manifest entries and uses the ADU's mounted CUDA and TensorRT libraries.
+The original five files total 251.4 MiB (263,627,986 bytes). Docker reported 2.23 GiB (2,389,354,179 bytes) for the original ASR/VOP image at `f0a4433`. The full image adds the six files below and the runtime dependencies for the new cards. Embedding the TensorRT engines and their dictionaries ties the artifacts to the release. The build copies only the manifest entries and uses the ADU's mounted CUDA and TensorRT libraries.
+
+Compile depth, pose and OCR from ONNX on Thor with TensorRT 10.13 using `build_engine.py`. Use batch-one, fixed-size YOLO depth and pose exports. For OCR, use the PP-OCRv6 Small detector and recognizer and a compatible mobile orientation classifier, with `--ocr-profile det`, `rec` or `cls` respectively. Use the character dictionary that corresponds to the recognizer. From the model directory, record the compiled release files with:
+
+```sh
+sha256sum thor/depth/yolo26n-depth.engine thor/pose/yolo26s-pose.engine \
+  thor/ocr/det.engine thor/ocr/rec.engine thor/ocr/cls.engine thor/ocr/keys.txt \
+  > thor.sha256
+```
 
 ```sh
 ./deploy/build_perception.sh --target a3-thor \
-  --models-dir /agibot/a3-perception-models \
+  --models-dir /agibot/phanthy-perception-vop/models \
   --work-dir /agibot/a3-perception-build
 ```
 

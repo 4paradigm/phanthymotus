@@ -91,11 +91,46 @@ while read -r _ asset; do
 done < "$recipe/models.sha256"
 (cd "$context/models" && sha256sum -c "$recipe/models.sha256")
 
+thor_manifest="$models_dir/thor.sha256"
+thor_models=(
+    thor/depth/yolo26n-depth.engine
+    thor/pose/yolo26s-pose.engine
+    thor/ocr/det.engine
+    thor/ocr/rec.engine
+    thor/ocr/cls.engine
+    thor/ocr/keys.txt
+)
+if [[ ! -f "$thor_manifest" ]]; then
+    printf 'Missing Thor engine manifest: %s\n' "$thor_manifest" >&2
+    exit 2
+fi
+for asset in "${thor_models[@]}"; do
+    install -D -m 0644 "$models_dir/$asset" "$context/models/$asset"
+done
+# Only the staged files may be read by sha256sum. Validate the paths and
+# require one pinned hash for every engine and the OCR vocabulary.
+awk '
+    NR == FNR { required[$0] = 1; next }
+    NF != 2 || length($1) != 64 || $1 ~ /[^[:xdigit:]]/ || !($2 in required) { exit 1 }
+    { delete required[$2] }
+    END { if (length(required)) exit 1 }
+' <(printf '%s\n' "${thor_models[@]}") "$thor_manifest" || {
+    printf 'Invalid Thor engine manifest: %s\n' "$thor_manifest" >&2
+    exit 2
+}
+(cd "$context/models" && sha256sum --strict -c "$thor_manifest")
+
 while read -r sha url; do
     file="$cache/${url##*/}"
     fetch "$url" "$sha" "$file"
     python3 -m zipfile -e "$file" "$context/runtime-python"
 done < "$recipe/wheels.lock"
+pyvips="$cache/pyvips-3.1.0.tar.gz"
+fetch "https://files.pythonhosted.org/packages/98/ed/612a836f3d5617ca9674b0d0d99249fc07cc016a7420789ad85bf5ad6999/pyvips-3.1.0.tar.gz" \
+    f03013391164ba358ca8f61299ce9c4f7d127a8957c31614dbb229ddb3afaebb "$pyvips"
+tar -xzf "$pyvips" -C "$context/runtime-python" --strip-components=1 pyvips-3.1.0/pyvips
+tar -xOf "$pyvips" pyvips-3.1.0/LICENSE.txt > "$context/runtime-python/pyvips/LICENSE.txt"
+find "$context/runtime-python/rapidocr/models" -type f -name '*.onnx' -delete
 cp "$recipe/tensorrt.py" "$context/runtime-python/tensorrt.py"
 
 (
@@ -110,7 +145,7 @@ cp "$recipe/tensorrt.py" "$context/runtime-python/tensorrt.py"
     python3 -c 'from audio_msgs.msg import AudioChunk; AudioChunk.__class__.__import_type_support__()'
 )
 cp -R "$repo_root/perception" "$context/perception"
-cp "$recipe"/{Dockerfile,config.yaml,service.yml,entrypoint.sh} "$context/"
+cp "$recipe"/{Dockerfile,config.yaml,merge_config.py,service.yml,entrypoint.sh} "$context/"
 cat > "$context/.dockerignore" <<'IGNORE'
 ros-build/
 ros-log/
@@ -133,6 +168,11 @@ import json
 import sys
 
 image = sys.argv[1]
+processors = (
+    "asr", "tts", "vop", "visual_depth", "pose", "ocr", "aruco", "table_db",
+    "soundevent", "echo_cancellation", "face_recognition", "audio_mixer", "measure",
+)
+actuators = ("barcode", "phanthy_music", "speaker_recognition")
 print(json.dumps({
     "imageRef": image,
     "registryImage": "perception",
@@ -141,8 +181,12 @@ print(json.dumps({
     "cpu_arch": "arm64",
     "acc_arch": "a3-thor",
     "name": "Perception Stack (A3 Thor)",
-    "description": "A3 Thor Perception with CPU ASR and TensorRT VOP",
-    "cards": [{"name": name, "type": "processor"} for name in ("asr", "vop")],
+    "description": "Perception cards for A3 Thor with CPU audio and TensorRT vision",
+    "cards": [
+        {"name": name, "type": kind}
+        for kind, names in (("processor", processors), ("actuator", actuators))
+        for name in names
+    ],
 }))
 PY
 )"

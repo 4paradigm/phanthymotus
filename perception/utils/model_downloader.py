@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
+from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen, urlretrieve
@@ -819,10 +820,29 @@ OCR_MODEL_BUNDLES = {
 }
 
 
+def _bundled_tensorrt_models(kind: str, *files: str) -> dict[str, str] | None:
+    root = os.environ.get("PERCEPTION_TRT_BUNDLE_DIR")
+    if not root:
+        return None
+    directory = Path(require_models_subpath(os.path.join(root, kind)))
+    paths = {name: directory / name for name in files}
+    missing = [str(path) for path in paths.values() if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing bundled TensorRT models: {', '.join(missing)}")
+    return {name: str(path) for name, path in paths.items()}
+
+
 def ensure_ocr_model(model_dir: str, family: str | None = None,
                      progress_cb=None) -> dict[str, str]:
     """Ensure the OCR TensorRT bundle matching the runtime TensorRT is present."""
     model_dir = require_models_subpath(model_dir)
+    if family is None:
+        bundled = _bundled_tensorrt_models("ocr", "det.engine", "rec.engine", "cls.engine", "keys.txt")
+        if bundled is not None:
+            bundled_dir = Path(bundled["det.engine"]).parent
+            if Path(model_dir) != bundled_dir:
+                raise ValueError(f"OCR model_dir must point to the bundled engines: {bundled_dir}")
+            return bundled
     key = select_bundle_family(OCR_MODEL_BUNDLES, family)
     entry = OCR_MODEL_BUNDLES[key]
     log.info(f"[model_downloader] ocr: using {key} bundle")
@@ -1577,6 +1597,10 @@ def ensure_vop_model(model_dir: str, family: str | None = None,
 def ensure_depth_model(model_dir: str, family: str | None = None,
                        progress_cb=None) -> dict[str, str]:
     """Ensure the monocular depth engine matching the runtime TensorRT is present."""
+    if family is None:
+        bundled = _bundled_tensorrt_models("depth", "yolo26n-depth.engine")
+        if bundled is not None:
+            return bundled
     return _ensure_vision_bundle("depth", DEPTH_MODEL_BUNDLES, model_dir, family,
                                  progress_cb=progress_cb)
 
@@ -1638,5 +1662,9 @@ def ensure_pose_model(model_dir: str, family: str | None = None,
     all. A pose card on a machine without the bundle reports `state: error` with
     that message, and ASR/TTS/VOP/OCR are untouched.
     """
+    if family is None:
+        bundled = _bundled_tensorrt_models("pose", "yolo26s-pose.engine")
+        if bundled is not None:
+            return bundled
     return _ensure_vision_bundle("pose", POSE_MODEL_BUNDLES, model_dir, family,
                                  progress_cb=progress_cb)

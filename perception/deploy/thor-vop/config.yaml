@@ -1,10 +1,26 @@
 mcp_port: 15720
 ws_port: 15721
 plugins:
-  echo_cancellation:
-    enabled: false
-  audio_mixer:
-    enabled: false
+  tts:
+    engine: matcha-zh-en
+    available_engines: [matcha-zh-en]
+    model_dir: /models/sherpa-onnx/tts
+    device: cpu
+    warmup: false
+    japanese_worker_device: cpu
+  face_recognition:
+    device: cpu
+    warmup: false
+  speaker_recognition:
+    device: cpu
+    warmup: false
+  visual_depth:
+    namespace: agibot_a3
+  pose:
+    namespace: agibot_a3
+    action_backend: rules
+  ocr:
+    model_dir: /models/thor/ocr
   vop:
     enabled: true
     namespace: agibot_a3
