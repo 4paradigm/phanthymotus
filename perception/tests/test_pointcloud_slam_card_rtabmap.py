@@ -901,11 +901,12 @@ def test_retired_robot_selector_is_ignored_on_replay(card):
         plugin.shutdown()
 
 def test_stable_mapping_output_for_live_and_saved_views(card):
+    from plugins.pointcloud_slam_navigation_ros import MAP_TOPIC
     from plugins.pointcloud_slam_preview import PREVIEW_TOPIC
     expected = card.get_tools()[0]['topic_out']
     assert [(port['topic'], port['format']) for port in expected] == [
         (PREVIEW_TOPIC, 'sensor/mapping'), ('/pointcloud_slam/status', 'data/json'),
-        ('/pointcloud_slam/map_pose', 'state/map-pose')]
+        (MAP_TOPIC, 'data/navigation-map'), ('/pointcloud_slam/map_pose', 'state/map-pose')]
     assert call(card, 'info')['topic_out'] == expected
     assert card.dispatch('pointcloud_slam', arguments())['topic_out'] == expected
     running = call(card, 'start_mapping', map_name='Hall')
@@ -1870,6 +1871,26 @@ def _make_nav_db(tmp_path, *, repeated=False):
     return database, body, saved
 
 
+def _attach_visual_matcher(engine, keyframes):
+    import types
+    import numpy as np
+
+    class _FakeOrb:
+        def detectAndCompute(self, img, _mask):
+            val = int(img[0, 0])
+            return [None] * 30, np.full((30, 32), val, dtype=np.uint8)
+
+    class _FakeBF:
+        def knnMatch(self, q, train, k=2):
+            same = bool(np.array_equal(q, train))
+            d0, d1 = (2.0, 40.0) if same else (50.0, 52.0)
+            return [[types.SimpleNamespace(distance=d0), types.SimpleNamespace(distance=d1)] for _ in range(len(q))]
+
+    engine._orb = _FakeOrb()
+    engine._bf = _FakeBF()
+    engine._visual_keyframes = [(pose, np.full((30, 32), tag, dtype=np.uint8)) for pose, tag in keyframes]
+
+
 def test_saved_navigation_coarse_to_fine_localizes_on_first_frame_with_best_candidate(tmp_path, monkeypatch):
     import sys
     import numpy as np
@@ -1880,19 +1901,20 @@ def test_saved_navigation_coarse_to_fine_localizes_on_first_frame_with_best_cand
 
     db, body, saved = _make_nav_db(tmp_path, repeated=False)
     engine = navigation.SavedMapNavigation(db)
+    _attach_visual_matcher(engine, [(saved, 7)])
     odom = navigation._planar(10., -5., .7)
-    res = engine.observe(1_000_000_000, body, odom)
+    res = engine.observe(1_000_000_000, body, odom, rgb_image=np.full((8, 8), 7, dtype=np.uint8))
     assert res['status'] == 'localized'
     np.testing.assert_allclose(res['pose'][:2, 3], saved[:2, 3], atol=.05)
     assert abs(navigation._yaw(res['pose']) - navigation._yaw(saved)) < .04
 
-    # Repeated room directly accepts the best candidate without rival-margin rejection.
+    # Without visual disambiguation, a repeated room stays unlocalized rather than guessing.
     rep_dir = tmp_path / 'rep'
     rep_dir.mkdir()
     db_rep, body_rep, _ = _make_nav_db(rep_dir, repeated=True)
     engine_rep = navigation.SavedMapNavigation(db_rep)
     res_rep = engine_rep.observe(1_000_000_000, body_rep, odom)
-    assert res_rep['status'] == 'localized' and res_rep['pose'] is not None
+    assert res_rep['status'] == 'searching' and res_rep['pose'] is None
 
 
 def test_saved_navigation_stationary_retry_and_parallel_init(tmp_path, monkeypatch):
@@ -1918,17 +1940,19 @@ def test_saved_navigation_stationary_retry_and_parallel_init(tmp_path, monkeypat
     monkeypatch.setattr(navigation, '_grid', _parallel_grid)
     monkeypatch.setattr(navigation, '_reference', _parallel_ref)
     engine = navigation.SavedMapNavigation(db)
+    _attach_visual_matcher(engine, [(saved, 7)])
 
-    # Frame 1 fails due to severe clutter/corruption; stationary retry succeeds after 2s + 3 new frames
-    # without waiting for 22 frames.
+    # Frame 1 fails due to severe clutter/corruption; visual-aided stationary retry succeeds
+    # after 2s + 3 new frames without waiting for 22 frames.
     odom = np.eye(4)
+    rgb = np.full((8, 8), 7, dtype=np.uint8)
     occluded = body.copy()
     occluded[::2, 0] += 2.5
     occluded[1::2, 1] -= 2.5
-    assert engine.observe(1_000_000_000, occluded, odom)['status'] == 'searching'
-    assert engine.observe(1_700_000_000, body, odom)['status'] == 'searching'
-    assert engine.observe(2_400_000_000, body, odom)['status'] == 'searching'
-    res = engine.observe(3_100_000_000, body, odom)
+    assert engine.observe(1_000_000_000, occluded, odom, rgb_image=rgb)['status'] == 'searching'
+    assert engine.observe(1_700_000_000, body, odom, rgb_image=rgb)['status'] == 'searching'
+    assert engine.observe(2_400_000_000, body, odom, rgb_image=rgb)['status'] == 'searching'
+    res = engine.observe(3_100_000_000, body, odom, rgb_image=rgb)
     assert res['status'] == 'localized'
     np.testing.assert_allclose(res['pose'][:2, 3], saved[:2, 3], atol=.05)
 

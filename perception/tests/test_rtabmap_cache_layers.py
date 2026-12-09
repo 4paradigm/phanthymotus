@@ -84,10 +84,14 @@ def shell_fixture(tmp_path):
     header.parent.mkdir(parents=True)
     header.write_text('// JP6.1 compatible underlay fixture\n')
     (tmp_path / 'lib').mkdir()
+    (tmp_path / 'local/lib').mkdir(parents=True)
+    (tmp_path / 'local/bin').mkdir(parents=True)
     (tmp_path / 'work').mkdir()
     for path in (ros / 'lib/librcutils.so',
                  ros / 'lib/libbuiltin_interfaces__rosidl_generator_c.so',
-                 tmp_path / 'lib/libcrypto.so'):
+                 tmp_path / 'lib/libcrypto.so',
+                 tmp_path / 'local/lib/librtabmap_core.so',
+                 tmp_path / 'local/bin/motus-saved-grid'):
         path.touch()
     (ros / 'setup.bash').write_text('''export TEST_ROS_READY=1
 ros2() {
@@ -134,7 +138,9 @@ def run_layer(script, tmp_path, prelude, *, missing=(), build_status=0):
         ('/opt/ros/humble/install', tmp_path / 'ros'),
         ('/usr/lib/aarch64-linux-gnu', tmp_path / 'lib'),
         ('/usr/local/lib', tmp_path / 'local/lib'),
+        ('/usr/local/bin', tmp_path / 'local/bin'),
         ('/opt/rtabmap_ros', tmp_path / 'install'),
+        ('/opt/rtabmap_stage', tmp_path / 'stage'),
         ('/var/cache/rtabmap-ccache', tmp_path / 'ccache'),
         ('/tmp/rtabmap-core-build', tmp_path / 'core-build'),
         ('/tmp/rtabmap-ws', tmp_path / 'workspace'),

@@ -599,7 +599,20 @@ class SavedMapNavigation:
         anchor = self._window[0][2]
         inv = np.linalg.inv(anchor)
         relative = [inv @ pose for _, _, pose in self._window]
+        has_visual_query = bool(self._visual_keyframes) and rgb_image is not None
+        moved_parallax = any(
+            np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or abs(_yaw(p)) >= math.radians(15)
+            for p in relative
+        )
+        # Near-identical stationary scans repeat the same features in both the
+        # fit and validation sets, producing confident aliases in long corridors.
+        # Only bypass the parallax requirement when live RGB matches saved visual keyframes.
+        if not moved_parallax and not has_visual_query:
+            return None, 0., 0., 1., 0
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
+            return None, 0., 0., 1., 0
+        vis_matches = self._visual_scores(rgb_image) if has_visual_query else []
+        if not moved_parallax and max((c for c, _ in vis_matches), default=0) < 18:
             return None, 0., 0., 1., 0
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
         if len(scans) == 1:
@@ -617,7 +630,6 @@ class SavedMapNavigation:
         candidates = self._candidates(fit)
         # Visual retrieval: inject top strong ORB keyframes as extra candidates so
         # narrow-FOV cameras can disambiguate geometrically identical walls.
-        vis_matches = self._visual_scores(rgb_image)
         if vis_matches:
             # Map each visual keyframe (captured at the latest window pose) back to window[0].
             rel_last = relative[-1]
@@ -668,15 +680,29 @@ class SavedMapNavigation:
         checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         score, med_err, _, best_vm, best = checks[0]
         rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
-        strong_geom = score >= .92 and med_err <= .06
-        ambiguous_cold = (bool(self._visual_keyframes) and best_vm < 12 and not strong_geom
-                          and len(self._window) < 4 and (score - rival) < .04)
-        accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN and not ambiguous_cold
+        rival_vm = max(
+            (vm for _, _, _, vm, p in checks[1:]
+             if np.linalg.norm(p[:2, 3] - best[:2, 3]) >= 2.5
+             or abs(math.remainder(_yaw(p) - _yaw(best), 2 * math.pi)) >= math.radians(50)),
+            default=0,
+        )
+        visual_confirmed = has_visual_query and best_vm >= 18 and best_vm >= int(rival_vm * 1.5)
+        if visual_confirmed:
+            accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
+        else:
+            accepted = (moved_parallax and score >= .78 and (score - rival) >= .12
+                        and med_err <= _GLOBAL_ACCEPT_MEDIAN)
         correction = best @ inv if accepted else None
         return correction, score, rival, med_err, best_vm
 
     def _verify_after_odom_gap(self, fit, hold, mapped, score):
-        return score >= _GLOBAL_ACCEPT_INLIER
+        # Only the current scan can distinguish the predicted location from
+        # an identical corridor after an unobserved change in odometry.
+        for candidate in self._candidates(fit):
+            rival = self._refine(fit, candidate, steps=8, checks=16)
+            if not _near(rival, mapped) and score - self._validation(hold, rival)[0] < .12:
+                return False
+        return True
 
     def observe(self, stamp_ns, body_points, odom_from_body, *, stationary_since_ns=None,
                 reacquiring=False, odom_gap_stamp_ns=None, rgb_image=None, prior_map_pose=None):
@@ -734,8 +760,11 @@ class SavedMapNavigation:
                     p_frac, p_err = self._validation(sampled_p[1::2], refined_p)
                     if p_frac >= .70 and p_err <= .11 and _near(refined_p, prior):
                         correction = refined_p @ np.linalg.inv(pose)
+        has_visual_query = bool(self._visual_keyframes) and rgb_image is not None
         if correction is None:
             if len(self._window) < _WINDOW:
+                if not has_visual_query:
+                    return result
                 if self._last_search is not None:
                     last_stamp, last_pose = self._last_search
                     dt = stamp_ns - last_stamp
@@ -751,8 +780,11 @@ class SavedMapNavigation:
                 last_stamp, last_pose = self._last_search
                 dt = stamp_ns - last_stamp
                 moved_far = not _near(pose, last_pose)
-                if not ((moved_far and dt >= 1_000_000_000)
-                        or (dt >= 2_000_000_000 and self._frames_seen - self._last_search_frames >= 3)):
+                if has_visual_query:
+                    if not ((moved_far and dt >= 1_000_000_000)
+                            or (dt >= 2_000_000_000 and self._frames_seen - self._last_search_frames >= 3)):
+                        return result
+                elif dt < 2_000_000_000 or not moved_far:
                     return result
             self._last_search = stamp_ns, pose.copy()
             self._last_search_frames = self._frames_seen
@@ -768,19 +800,21 @@ class SavedMapNavigation:
         refined = self._refine(sampled[::2], predicted, steps=5)
         fraction, error = self._validation(sampled[1::2], refined)
         # Avoid ratcheting along a repeated wall on stationary scans.
-        if predicted_fraction >= _GLOBAL_ACCEPT_INLIER and fraction < predicted_fraction + .04 and predicted_error - error < .012:
+        reacquire_min = _GLOBAL_ACCEPT_INLIER if has_visual_query else .78
+        track_min = .55 if has_visual_query else .64
+        if predicted_fraction >= reacquire_min and fraction < predicted_fraction + .04 and predicted_error - error < .012:
             refined, fraction, error = predicted, predicted_fraction, predicted_error
         result['inlier_fraction'] = fraction
         result['median_error'] = error
         # A global window can match earlier views even when the current scan has left the map.
         reacquiring = (self._correction is None or reacquiring or long_gap
                        or previous_stamp != self._match_stamp)
-        if reacquiring and fraction < _GLOBAL_ACCEPT_INLIER:
+        min_inlier = reacquire_min if reacquiring else track_min
+        if reacquiring and fraction < min_inlier:
             refined = self._refine(sampled[::2], predicted)
             fraction, error = self._validation(sampled[1::2], refined)
             result['inlier_fraction'] = fraction
             result['median_error'] = error
-        min_inlier = _GLOBAL_ACCEPT_INLIER if reacquiring else .55
         max_med = .14 if reacquiring else .18
         if fraction < min_inlier or error > max_med or not _near(refined, predicted):
             return result

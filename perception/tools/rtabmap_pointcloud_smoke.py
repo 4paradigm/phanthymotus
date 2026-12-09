@@ -37,14 +37,14 @@ def synthetic_points(pose_x):
     # Sample at <= 0.06m so interior points have >= 8 neighbors within the 0.10m
     # Grid/NoiseFilteringRadius (min 5 neighbors) used by mapping_parameters().
     points = []
-    for a in range(67):
-        for b in range(34):
-            y, z = -2. + a * .06, b * .06
+    for a in range(81):
+        for b in range(41):
+            y, z = -2. + a * .05, b * .05
             points.append((3. - pose_x, y, z))
-            points.append((-1. + a * .06 - pose_x, 2., z))
-    for a in range(67):
-        for b in range(67):
-            points.append((-1. + a * .06 - pose_x, -2. + b * .06, 0.))
+            points.append((-1. + a * .05 - pose_x, 2., z))
+    for a in range(81):
+        for b in range(81):
+            points.append((-1. + a * .05 - pose_x, -2. + b * .05, 0.))
     for a in range(11):
         for b in range(21):
             points.append((1.1 - pose_x, -.7 + a * .03, .2 + b * .05))
