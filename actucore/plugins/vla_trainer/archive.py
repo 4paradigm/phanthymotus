@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
 from heapq import nsmallest
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -643,14 +644,27 @@ def _decode(path, camera, dimensions, budget):
     fmt = "PNG" if path.suffix == ".png" else "JPEG"
     if fmt != _FORMATS[camera["format"]]:
         raise ValueError("image extension disagrees with camera declaration")
-    with Image.open(path, formats=(fmt,)) as frame:
+    options = {}
+    if "formats" in signature(Image.open).parameters:
+        options["formats"] = (fmt,)
+    else:
+        # Older Pillow cannot restrict identification to a single decoder.
+        magic = b"\x89PNG\r\n\x1a\n" if fmt == "PNG" else b"\xff\xd8\xff"
+        with path.open("rb") as raw:
+            if raw.read(len(magic)) != magic:
+                raise ValueError("decoded image format disagrees with camera declaration")
+    with Image.open(path, **options) as frame:
+        if frame.format != fmt:
+            raise ValueError("decoded image format disagrees with camera declaration")
         w, h = size = frame.size
         if w * h > min(16 << 20, budget):
             raise ValueError("decoded frame or episode exceeds the pixel budget")
         if any(type(v) is not int or v != {"width": w, "height": h}[key] for key, v in dimensions.items()):
             raise ValueError("journal image dimensions disagree with pixels")
         frame.verify()
-    with Image.open(path, formats=(fmt,)) as frame:
+    with Image.open(path, **options) as frame:
+        if frame.format != fmt:
+            raise ValueError("decoded image format disagrees with camera declaration")
         frame.load()
     return size
 

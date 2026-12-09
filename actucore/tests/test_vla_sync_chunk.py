@@ -20,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from plugins.vla import negotiate
 from plugins.vla.plugin import Observation, VLAPlugin
 from plugins.vla.providers.vla_cloud import VLACloudProvider
 
@@ -41,6 +42,33 @@ DESC = dict(control_interface='motus.control/1', mode='joint_position', dof=1, j
             limits=dict(lower=[-1], upper=[1], max_delta_per_step=[0.5], max_velocity=[2]),
             rate=dict(max_hz=50, expected_hz=30, watchdog_ms=200, max_obs_age_ms=400),
             sync_chunk=dict(schema=SYNC, ready_topic=READY, receipt_topic=RECEIPT, **BUDGET))
+
+@pytest.mark.parametrize(('model_count', 'driver_count'), [(0, 2), (2, 0), (2, 2), (0, 1), (1, 0), (0, 0)])
+def test_sync_requires_both_sides_to_declare_multi_group_actions(model_count, driver_count):
+    joints = [f'joint{i}' for i in range(1, 8)] + ['gripper']
+    arm = dict(name='arm', mode='joint_position', offset=0, count=7)
+    gripper = dict(name='gripper', mode='joint_position', offset=7, count=1)
+    model_groups = [arm, gripper] if model_count == 2 else [dict(arm, count=8)] * model_count
+    driver_groups = [dict(arm, unit='rad', resource='arm'),
+                     dict(gripper, unit='normalized', resource='gripper')]
+    if driver_count < 2:
+        driver_groups = [dict(driver_groups[0], count=8)] * driver_count
+    budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
+                  max_exec_steps=20, chunk_deadline_ms=15000)
+    cfg = dict(execution_mode='sync_chunk', sync_chunk=dict(budget, exec_steps=10))
+    caps = dict(CAPS, action_dim=8, state_dim=8, state_names=joints, action_names=joints,
+                chunk_size=50, control_groups=model_groups)
+    desc = dict(DESC, dof=8, joint_names=joints, sync_chunk=dict(DESC['sync_chunk'], **budget))
+    if driver_count:
+        desc['groups'] = driver_groups
+
+    if max(model_count, driver_count) > 1 and min(model_count, driver_count) == 0:
+        with pytest.raises(ValueError, match='action groups on both sides'):
+            negotiate.sync_options(cfg, caps, desc)
+        assert negotiate.sync_options(dict(cfg, execution_mode='continuous'), caps, desc) is None
+    else:
+        assert negotiate.sync_options(cfg, caps, desc)['exec_steps'] == 10
+
 
 HARD_MS = 120
 DRIPS, DRIP_S = 30, 0.020  # a valid JSON body can finish only after at least 600 ms
@@ -323,22 +351,28 @@ def rig(http, bench, monkeypatch):
     def start(task):
         out = card.dispatch('start', dict(control_interface=DESC, input_topics=[STATE, CAMERA],
                                           input_bindings=wires, task=task))
-        assert out['state'] in ('loading', 'running'), out
+        assert out['state'] in ('loading', 'paused'), out
         assert out['execution_mode'] == 'sync_chunk'
 
-    def observe():
-        ns = time.time_ns()
+    def execute(task):
+        out = bench.fast('execute', card.dispatch, 'execute', {'task': task})
+        assert out['state'] in ('loading', 'running') and out['task'] == task, out
+
+    def observe(ns=None, *, ready=True):
+        ns = time.time_ns() if ns is None else ns
         stamp = SimpleNamespace(sec=ns // 10**9, nanosec=ns % 10**9)
         subs[CAMERA](SimpleNamespace(header=SimpleNamespace(stamp=stamp), data=b'fixture-frame'))
         for topic, data in [(STATE, dict(names=NAMES)),
                             (READY, dict(schema=SYNC, kind='state', stationary=True, ready=True, holder=None))]:
-            subs[topic](SimpleNamespace(data=json.dumps(dict(values=[0.], stamp_ms=ns // 10**6, **data))))
+            if topic != READY or ready:
+                subs[topic](SimpleNamespace(data=json.dumps(dict(values=[0.], stamp_ms=ns // 10**6, **data))))
+        return ns
 
     def tick():
         bench.fast('tick', card._tick)
 
     try:
-        yield SimpleNamespace(card=card, start=start, observe=observe, tick=tick, messages=messages)
+        yield SimpleNamespace(card=card, start=start, execute=execute, observe=observe, tick=tick, messages=messages)
     finally:
         for reply in [http.health, *http.replies]:
             reply.release.set()
@@ -370,7 +404,15 @@ def test_current_synchronous_rtt_versus_nonblocking_ticks(http, bench, rig):
     assert bench.fast('info_during_slow_health', rig.card.dispatch, 'info', {})['state'] == 'loading'
     assert not rig.messages and len(http.requests) == 5
     http.health.release.set()
-    bench.call('release_to_first_publish', until, lambda: bool(rig.messages),
+    until(lambda: rig.card.dispatch('info', {})['state'] == 'paused', pump=rig.tick,
+          why='health did not settle to standby')
+    rig.observe()
+    burst(rig.tick, 12)
+    assert not rig.card.dispatch('info', {})['inference_in_flight']
+    assert not rig.messages and len(http.requests) == 5
+    rig.execute('latency-reference')
+    rig.observe()  # Refresh state and ready after slow CI/health probing.
+    bench.call('execute_to_first_publish', until, lambda: bool(rig.messages),
                pump=rig.tick, why='no output for current timing comparison')
     assert rig.messages[0]['values'] == OLD[0] and len(http.requests) == 6
     assert min(bench.raw['synchronous_infer']) >= delay * 1000
@@ -381,6 +423,7 @@ def test_lifecycle_during_a_real_inflight_inference(http, bench, rig, action):
     old, new = Reply(held=True, actions=OLD), Reply(held=True, actions=NEW)
     http.replies.extend([old, new])
     rig.start('old-task')
+    rig.execute('old-task')
     rig.observe()
     until(old.arrived.is_set, pump=rig.tick, why='first HTTP inference was never issued')
     burst(rig.tick, 16)
@@ -396,6 +439,7 @@ def test_lifecycle_during_a_real_inflight_inference(http, bench, rig, action):
     burst(rig.tick, 4)
     if action == 'stop':
         rig.start('new-task')  # restarting the card cannot free the old physical slot
+        rig.execute('new-task')
     rig.observe()
     burst(rig.tick, 10)
     assert len(http.requests) == 1 and not rig.messages and not old.finished.is_set()
@@ -425,6 +469,7 @@ def test_partly_published_sync_chunk_leaves_no_residual_step(http, bench, rig, a
     old = Reply(held=True)
     http.replies.append(old)
     rig.start('old-task')
+    rig.execute('old-task')
     rig.observe()
     until(old.arrived.is_set, pump=rig.tick, why='no inference for initial chunk')
     old.release.set()
@@ -437,7 +482,80 @@ def test_partly_published_sync_chunk_leaves_no_residual_step(http, bench, rig, a
         assert bench.fast('resume', rig.card.dispatch, 'resume', {})['state'] == 'running'
     elif action == 'stop':
         rig.start('new-task')
+        rig.execute('new-task')
     rig.observe()
     burst(rig.tick, 24)  # longer than two 30 Hz periods; deliberately no terminal feedback
     bench.facts['residual_publications'] = len(rig.messages) - 1
     assert len(rig.messages) == len(http.requests) == 1
+
+
+@pytest.mark.parametrize('halt', ['pause', 'stop'])
+def test_reset_sync_recovers_lost_receipt_without_replaying_old_work(http, rig, halt):
+    old, new = Reply(held=True), Reply(actions=NEW)
+    http.replies.extend([old, new])
+    call = rig.card.dispatch
+    rig.start('recover')
+    rig.execute('recover')
+    rig.observe()
+    until(old.arrived.is_set, pump=rig.tick, why='no initial HTTP request')
+    confirm = {'confirm_stopped': True}
+    assert 'paused' in call('reset_sync', confirm)['message']
+    # Publish only the first step, then simulate a disconnected receipt path.
+    old.release.set()
+    until(lambda: bool(rig.messages), pump=rig.tick, why='no leased step')
+    first, = rig.messages
+    mode = 'paused' if halt == 'pause' else 'idle'
+    assert call(halt, {})['state'] == mode
+    until(lambda: call('info', {})['sync_phase'] == 'blocked', why='the physical lease did not expire')
+    before = call('info', {})
+    assert before['sync_lease_pending'] and before['error']
+    for bad in ({}, {'confirm_stopped': False}, {'confirm_stopped': 1}, {'confirm_stopped': 'true'}):
+        assert call('reset_sync', bad)['state'] == 'error'
+    assert call('info', {})['generation'] == before['generation']
+    assert call('info', {})['error'] == before['error']
+    queued = time.time_ns()
+    result = call('reset_sync', confirm)
+    assert result['state'] == mode and result['generation'] > before['generation']
+    assert not call('info', {})['sync_lease_pending']
+    burst(rig.tick, 4)
+    assert call('info', {})['state'] == mode and len(rig.messages) == 1
+    if halt == 'stop':
+        rig.start('recover')
+        rig.execute('recover')
+    terminal = dict(schema=SYNC, kind='terminal', status='completed', stationary=True,
+                    stamp_ms=time.time_ns() // 10**6,
+                    **{k: first[k] for k in ('source', 'session_id', 'generation', 'chunk_id')})
+    assert not rig.card.ingest_feedback(terminal, 'terminal')
+    rig.observe(queued)
+    if halt == 'pause':
+        assert call('resume', {})['state'] == 'running'
+    burst(rig.tick, 4)
+    assert len(rig.messages) == len(http.requests) == 1
+    rig.observe(ready=False)
+    burst(rig.tick, 4)
+    assert len(rig.messages) == len(http.requests) == 1
+    rig.observe()
+    until(lambda: len(rig.messages) == 2, pump=rig.tick, why='fresh observation did not resume')
+    recovered = rig.messages[-1]
+    assert recovered['generation'] > first['generation']
+    assert recovered['chunk']['index'] == 0 and recovered['values'] == NEW[0]
+
+
+@pytest.mark.parametrize('halt', ['pause', 'stop'])
+def test_reset_sync_refuses_still_running_worker_after_invalidation(http, rig, halt):
+    old = Reply(held=True)
+    http.replies.append(old)
+    rig.start('retire')
+    rig.execute('retire')
+    rig.observe()
+    until(old.arrived.is_set, pump=rig.tick, why='no initial HTTP request')
+    call = rig.card.dispatch
+    mode = 'paused' if halt == 'pause' else 'idle'
+    assert call(halt, {})['state'] == mode
+    confirm = {'confirm_stopped': True}
+    assert 'inference worker' in call('reset_sync', confirm)['message']
+    assert not old.finished.is_set() and not rig.messages
+    old.release.set()
+    # No timer calls here: reset must reap the exited slot, even when stopped.
+    until(lambda: call('reset_sync', confirm)['state'] == mode, why='inference worker did not retire')
+    assert not call('info', {})['inference_in_flight'] and not rig.messages

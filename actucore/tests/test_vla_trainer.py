@@ -302,8 +302,8 @@ def test_recorder_v2_classifies_camera_and_complete_action_topic_segments(card, 
         camera, joints = m['streams']
         camera.pop('format')
         joints.pop('format')
-        joints.update(topic='/franka/action_states_right/state/joints', joint_messages_empty=1)
-        for topic, written, empty in (('/franka/action_states_right/action/joints', 5, 1), ('/bench/action', 3, 0),
+        joints.update(topic='/fixture/action_states_right/state/joints', joint_messages_empty=1)
+        for topic, written, empty in (('/fixture/action_states_right/action/joints', 5, 1), ('/bench/action', 3, 0),
                                       ('/action/bench/joints', 7, 0), ('/bench/Control/joints', 13, 0),
                                       ('/bench/control//joints', 17, 0)):
             m['streams'].append(dict(joints, topic=topic, written=written, received=written,
@@ -649,11 +649,12 @@ def test_upload_never_follows_links(card, wire, tmp_path, name):
     raw = sealed(tmp_path / 'raw')
     paths = {'episode': raw, 'images': raw / 'images', 'camera': raw / 'images/top',
              'manifest': raw / 'manifest.json', 'journal': raw / 'events.jsonl', 'frame': raw / 'images/top/000000.png'}
-    path = paths[name.removeprefix('hardlinked-')]
+    hardlinked = name.startswith('hardlinked-')
+    path = paths[name[len('hardlinked-'):] if hardlinked else name]
     outside = tmp_path / 'outside'
     # Keep identical, valid contents: only the trust-boundary check can reject them.
     path.rename(outside)
-    if name.startswith('hardlinked-'):
+    if hardlinked:
         os.link(outside, path)
     else:
         path.symlink_to(outside, target_is_directory=outside.is_dir())
@@ -761,7 +762,12 @@ def test_upload_rechecks_image_decoding_even_for_unused_final_view(card, wire, t
         with Image.new('RGB', (8, 6)) as pixels:
             pixels.save(frame, format='PNG')
     else:
-        frame.write_bytes(frame.read_bytes()[:-2])  # Remove JPEG EOI, but leave the header readable.
+        # Keep the JPEG scan header, but remove all entropy-coded pixel data.
+        jpeg = frame.read_bytes()
+        scan_length_at = jpeg.index(b'\xff\xda') + 2  # Start of Scan marker, then its length field.
+        scan_data_at = scan_length_at + int.from_bytes(jpeg[scan_length_at:scan_length_at + 2], 'big')
+        assert scan_data_at < len(jpeg) - 2
+        frame.write_bytes(jpeg[:scan_data_at])
     with Image.open(frame) as header:
         assert header.size == (8, 6)
         if damage == 'truncated-pixels':
@@ -769,6 +775,26 @@ def test_upload_rechecks_image_decoding_even_for_unused_final_view(card, wire, t
                 header.load()
     error(call(card, 'upload_episode', episode_id=raw.name))
     assert not wire.HTTP.called and not wire.HTTPS.called
+
+
+def test_upload_checks_decoded_format_with_legacy_pillow(card, wire, tmp_path, monkeypatch):
+    raw = sealed(tmp_path / 'raw')  # includes both JPEG and PNG cameras
+    modern_open = Image.open
+
+    def legacy_open(fp, mode='r'):
+        return modern_open(fp, mode)
+
+    monkeypatch.setattr(Image, 'open', legacy_open)
+    wire.reply = lambda *_: response(201, {'episode_id': raw.name})
+    assert call(card, 'upload_episode', episode_id=raw.name) == {'episode_id': raw.name}
+    assert len(wire.calls) == 1
+
+    frame = raw / 'images/wrist/000002.jpg'
+    with Image.new('RGB', (8, 6)) as pixels:
+        pixels.save(frame, format='GIF')
+    denied = call(card, 'upload_episode', episode_id=raw.name)
+    error(denied)
+    assert len(wire.calls) == 1
 
 
 @pytest.mark.parametrize('action,fields', [

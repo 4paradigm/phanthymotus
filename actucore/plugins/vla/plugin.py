@@ -261,7 +261,10 @@ class VLAPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "execute", "interrupt",
-                                        "pause", "resume", "info", "config"]},
+                                        "pause", "resume", "reset_sync", "info", "config"]},
+                    "confirm_stopped": {"type": "boolean",
+                                        "description": "仅用于 reset_sync：操作员确认下游设备已停稳且不会继续执行旧块，"
+                                                       "须显式传 true。只清本卡租约，不停止设备或自动恢复。"},
                     "task": {"type": "string", "description": "自然语言指令"},
                     # Handed over by agent-core from the card wired downstream.
                     # Not operator-editable: it is a reading of the other card,
@@ -281,7 +284,7 @@ class VLAPlugin:
                 # deliberately — they belong to the project lifecycle, and
                 # `start` needs the downstream `control_interface`, which only
                 # agent-core can supply. A model that stopped this card could
-                # not start it again.
+                # not start it again. reset_sync is also operator-only.
                 #
                 # The three that are here are the levers over a policy that is
                 # already running, and the two halts are genuinely different
@@ -320,6 +323,7 @@ class VLAPlugin:
                     "execution_mode": {"type": "string", "enum": ["continuous", "sync_chunk"],
                                        "default": "continuous", "scope": "instance"},
                     "sync_chunk": {"type": "object", "scope": "instance", "additionalProperties": False,
+                                   "x-show-when": {"execution_mode": ["sync_chunk"]},
                                    "properties": {
                                        "max_infer_wait_ms": {"type": "integer", "minimum": 1},
                                        "max_state_drift": {"type": "array", "items": {"type": "number", "minimum": 0}},
@@ -328,6 +332,9 @@ class VLAPlugin:
                                        "chunk_deadline_ms": {"type": "integer", "minimum": 1},
                                    }, "required": ["max_infer_wait_ms", "max_state_drift", "max_exec_steps",
                                                    "chunk_deadline_ms"]},
+                    "task": {"type": "string", "scope": "instance", "default": "",
+                              "title": "默认任务指令",
+                              "description": "默认自然语言指令（启动后保持待命，点击执行/execute 时默认使用）"},
                     "camera_map": {"type": "object", "scope": "instance", "default": {},
                                    "description": "按实际输入 topic 配置 camera_id、role、cam_key"},
                     # Built from what was discovered, not written down — adding
@@ -415,6 +422,8 @@ class VLAPlugin:
                     "cloud_model_name": {"type": "string", "scope": "shared",
                                          "x-show-when": {"provider": remote_providers}},
                     "timeout_ms": {"type": "number", "default": 500,
+                                   "description": "云端 HTTP 超时（毫秒），跨机云端建议 >=5000 毫秒；"
+                                                  "同步推理使用协商后的 max_infer_wait_ms，健康探测最多等待 500 毫秒。",
                                    "scope": "shared",
                                    "x-show-when": {"provider": remote_providers}},
                     "topic": {"type": "string", "default": DEFAULT_TOPIC,
@@ -466,6 +475,8 @@ class VLAPlugin:
             return self._halt(drop_chunk=True)
         if action == "resume":
             return self._resume()
+        if action == "reset_sync":
+            return self._reset_sync(args)
         if action == "info":
             return self._info()
         if action == "config":
@@ -607,13 +618,7 @@ class VLAPlugin:
                     raise RuntimeError("start cancelled")
                 if self._sync is not None:
                     self._sync.rearm()
-                with self._obs_lock:
-                    self._images.clear()
-                    self._image_ms.clear()
-                    self._image_ns.clear()
-                    self._image_mono.clear()
-                    self._proprio = self._eef = self._state_ns = self._state_mono = None
-                    self._state_ms = 0
+                self._clear_observation()
                 self._binding = binding
                 request_ms = self._cfg.get("timeout_ms") if provider_name == "vla_cloud" else None
                 default_ms = 500 if provider_name == "vla_cloud" else 5000
@@ -621,9 +626,11 @@ class VLAPlugin:
                                             request_ms if self._finite(request_ms) and request_ms > 0 else default_ms)
                 self._provider_ready = not callable(probe) and capabilities.get("ready", True) is not False
                 self._capabilities = capabilities
-                self._task = args.get("task") or self._cfg.get("task") or ""
+                task, default = args.get("task"), self._cfg.get("task")
+                self._task = (task.strip() if isinstance(task, str) else
+                              default.strip() if isinstance(default, str) else "")
                 self._clear_chunk()
-                self._paused = False
+                self._paused = True
                 self._published = 0
                 self._last_error = ""
                 self._starved_since = 0.0
@@ -649,7 +656,9 @@ class VLAPlugin:
             # agent-core keeps the card visibly starting and polls info() until
             # it settles. Reporting ready here is how an operator ends up with a
             # card that claims ready seconds before it can act.
-            result["message"] = "模型加载中，就绪后自动开始发布"
+            result["message"] = "模型加载中，就绪后进入待命状态，请调用 execute 开始执行"
+        elif result["state"] == "paused":
+            result["message"] = "已就绪待命，请调用 execute 开始执行"
         return result
 
     def _execute(self, args: dict):
@@ -662,17 +671,26 @@ class VLAPlugin:
 
         同时解除暂停：说"去把杯子递给我"的人，意思不会是"记下但先别动"。
         """
-        task = args.get("task")
-        task = task.strip() if isinstance(task, str) else ""
-        if not task:
-            return self._error("execute 需要 task —— 一句自然语言指令")
         with self._lock:
+            task = args.get("task")
+            if task is None:
+                task = self._task or self._cfg.get("task")
+            task = task.strip() if isinstance(task, str) else ""
+            if not task:
+                return self._error("execute 需要 task —— 一句自然语言指令")
             if not self._running:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
+            self._sync_expiry(self._wall_ms(), time.monotonic())
+            if self._sync is not None and self._sync.blocked:
+                self._paused = True
+                return {"state": "error", "sync_phase": self._sync.phase,
+                        "task": task, "topic": self._topic,
+                        "message": "sync_chunk is blocked; require verified terminal and explicit restart "
+                                   "or reset_sync(confirm_stopped=true)"}
             self._task = task
             self._invalidate(drop_chunk=True)
-            self._paused = self._sync is not None and self._sync.blocked
+            self._paused = False
         log.info("vla execute: task=%r", task)
         return {"state": self._state(), "task": task, "topic": self._topic}
 
@@ -709,8 +727,39 @@ class VLAPlugin:
             if self._sync is not None and self._sync.blocked:
                 return {"state": "error", "sync_phase": self._sync.phase,
                         "message": "sync_chunk is blocked; require verified terminal and explicit restart"}
+            if not self._task.strip():
+                return self._error("resume 需要先通过 execute 下达非空 task 指令")
             self._paused = False
         return {"state": "running", "topic": self._topic}
+
+    def _reset_sync(self, args):
+        if args.get("confirm_stopped") is not True:
+            return {"state": "error", "message": "reset_sync requires confirm_stopped=true (boolean)"}
+        with self._lock:
+            if self._starting or self._stopping or (self._running and not self._paused):
+                return {"state": "error", "message": "reset_sync requires a stopped or paused card"}
+            if self._sync is None:
+                return {"state": "error", "message": "reset_sync requires a negotiated sync_chunk card"}
+            self._worker.poll()  # Idle cards have no timer to reap an exited inference thread.
+            if self._inflight_provider is not None or self._worker.busy:
+                return {"state": "error", "message": "reset_sync requires the inference worker to exit"}
+            self._invalidate(drop_chunk=True)
+            self._sync.reset_after_confirmed_stop(self._wall_ms(), time.monotonic())
+            self._clear_observation()
+            self._chunk_obs_ms, self._chunk_refs, self._chunk_expiry = 0, None, 0.
+            self._last_error = ""
+            self._starved_since = 0.
+            return {"state": "paused" if self._running else "idle", "generation": self._generation,
+                    "sync_phase": self._sync.phase}
+
+    def _clear_observation(self):
+        with self._obs_lock:
+            self._images.clear()
+            self._image_ms.clear()
+            self._image_ns.clear()
+            self._image_mono.clear()
+            self._proprio = self._eef = self._state_ns = self._state_mono = None
+            self._state_ms = 0
 
     def _clear_chunk(self):
         self._chunk = []
@@ -888,6 +937,8 @@ class VLAPlugin:
             bound['named_cameras'] = any(v['id_source'] != 'legacy_single' for v in cameras.values())
         bound['images'] = {key: view['topic'] for key, view in cameras.items()}
         expected_keys = capabilities.get('camera_keys')
+        if self._cfg.get('execution_mode') == 'sync_chunk' and len(cameras) > 1 and expected_keys is None:
+            return None, 'sync_chunk with multiple cameras requires explicit model camera_keys'
         if bound.get('named_cameras') and expected_keys is not None and (
                 not isinstance(expected_keys, list) or not all(isinstance(k, str) for k in expected_keys)
                 or len(expected_keys) != len(cameras) or set(expected_keys) != set(cameras)):
@@ -1307,9 +1358,6 @@ class VLAPlugin:
             return
         gate = self._sync
         if gate is not None:
-            if not gate.can_start(obs, wall, mono):
-                self._last_error = "sync_chunk ready/authority/drift changed during inference"
-                return
             actions = actions[:gate.options["exec_steps"]]
         self._set_chunk(actions, obs, stamp, obs_expiry)
         self._last_error = ""
@@ -1323,7 +1371,13 @@ class VLAPlugin:
     def _advance(self, wall, mono):
         self._collect(wall, mono)
         self._sync_expiry(wall, mono)
-        if self._publisher is None or not self._running or self._paused:
+        if self._publisher is None or not self._running:
+            return
+        if self._paused:
+            if not self._provider_ready:
+                self._submit(None, wall, mono)
+            return
+        if not self._task.strip():
             return
         gate = self._sync
         if gate is not None and gate.active is not None and not gate.can_step(wall, mono):
@@ -1354,8 +1408,11 @@ class VLAPlugin:
             return
         if gate is not None and gate.active is None:
             self._chunk_id += 1
+            # State ingestion and this tick both hold _lock.
+            measured = self._proprio, self._state_ms, self._state_mono
             if not gate.begin(self._session_id, self._generation, self._chunk_id, self._chunk_observation,
-                              wall, mono, len(self._chunk)):
+                              wall, mono, len(self._chunk), measured=measured):
+                self._last_error = "sync_chunk first step refused: state/joint, ready, authority or drift"
                 self._clear_chunk()
                 return
         from std_msgs.msg import String

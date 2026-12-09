@@ -1327,7 +1327,8 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             # Also send config for non-system actions (set_*/get_*) so driver can resolve device_path after restart
             action = req.arguments.get('action')
             _SYSTEM_ACTIONS_NO_CONFIG = {'info', 'stop', 'config'}
-            if action and action not in _SYSTEM_ACTIONS_NO_CONFIG:
+            operator_reset = req.tool == 'vla' and action == 'reset_sync'
+            if action and action not in _SYSTEM_ACTIONS_NO_CONFIG and not operator_reset:
                 tools = target.get('tools') or []
                 tool_obj = next((t for t in tools if isinstance(t, dict) and t.get('name') == req.tool), None)
 

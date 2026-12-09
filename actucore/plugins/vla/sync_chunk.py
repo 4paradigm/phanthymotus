@@ -1,5 +1,7 @@
 """Producer half of motus.sync_chunk/1. The caller serializes these calls with publish."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 from .negotiate import SYNC_SCHEMA, _finite
@@ -119,7 +121,7 @@ class SyncGate:
         status = payload.get("status")
         if status == "aborted":
             # A matching physical abort can release an expired identity, but
-            # must not enable inference. Only deliberate re-start can rearm it.
+            # must not enable inference. Rearming needs a separate explicit action.
             self.blocked = True
         elif status != "completed" or expired or lease.sent != lease.size:
             return False
@@ -143,14 +145,20 @@ class SyncGate:
         return all(abs(a - b) <= limit for a, b, limit in zip(values, state.values, self.options["max_state_drift"]))
 
     def can_infer(self, obs, wall_ms, mono_s) -> bool:
-        return self._can_use(obs, wall_ms, mono_s, exact=True)
+        return self._can_use(obs, wall_ms, mono_s)
 
-    def can_start(self, obs, wall_ms, mono_s) -> bool:
-        return self._can_use(obs, wall_ms, mono_s, exact=False)
-
-    def _can_use(self, obs, wall_ms, mono_s, *, exact):
-        if (self.active is not None or self.blocked or not self._fresh_state(wall_ms, mono_s) or
-                not self._at_rest(getattr(obs, "state", None), exact=exact)):
+    def _can_use(self, obs, wall_ms, mono_s, *, measured=None):
+        if self.active is not None or self.blocked or not self._fresh_state(wall_ms, mono_s):
+            return False
+        if measured is not None:
+            values, stamp, received = measured
+            window = self.options["watchdog_ms"]
+            if not (_positive_int(stamp) and stamp > self.completion_ms and 0 <= wall_ms - stamp < window and
+                    _finite(received) and 0 <= mono_s - received < window / 1000 and
+                    (self._completion_mono is None or received > self._completion_mono) and
+                    self._at_rest(values, exact=True)):
+                return False
+        if not self._at_rest(getattr(obs, "state", None), exact=measured is None):
             return False
         refs, images = getattr(obs, "obs_stamps_ns", None), getattr(obs, "images", None)
         if not isinstance(images, dict) or not self._channels_match(refs, images):
@@ -172,10 +180,10 @@ class SyncGate:
         return (isinstance(refs, dict) and refs.keys() == {"state", "images"} and
                 isinstance(refs["images"], dict) and refs["images"].keys() == images.keys())
 
-    def begin(self, session_id, generation, chunk_id, obs, wall_ms, mono_s, size) -> bool:
+    def begin(self, session_id, generation, chunk_id, obs, wall_ms, mono_s, size, *, measured) -> bool:
         if (not isinstance(session_id, str) or not session_id.strip() or not _positive_int(generation) or
                 not _positive_int(chunk_id) or not _positive_int(size) or size > self.options["exec_steps"] or
-                not self.can_start(obs, wall_ms, mono_s)):
+                measured is None or not self._can_use(obs, wall_ms, mono_s, measured=measured)):
             return False
         budget = self.options["chunk_deadline_ms"]
         self.active = _Lease((self.source, session_id, generation, chunk_id), tuple(obs.state), size,
@@ -216,6 +224,13 @@ class SyncGate:
             else:
                 self.active = None
                 self.blocked = False
+
+    def reset_after_confirmed_stop(self, wall_ms, mono_s):
+        """Forget the local lease, but disallow queued pre-reset measurements."""
+        self.active = self._state = None
+        self.blocked = False
+        self.completion_ms = max(self.completion_ms, wall_ms)
+        self._completion_mono = mono_s
 
     def rearm(self):
         """Explicit restart can clear a confirmed abort, never an unconfirmed lease."""

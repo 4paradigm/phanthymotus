@@ -78,9 +78,10 @@ class Plant:
         self.applied.append(list(values))
 
     def sample(self, *, stationary=True, **fields):
-        return dict(schema=SCHEMA, kind='state', stamp_ms=self.clock.wall,
-                    values=list(self.measured), ready=True, stationary=stationary,
-                    holder=None) | fields
+        payload = dict(schema=SCHEMA, kind='state', stamp_ms=self.clock.wall,
+                       values=list(self.measured), ready=True, stationary=stationary, holder=None)
+        payload.update(fields)
+        return payload
 
     def settle(self, token):
         assert token is not None and self.applied
@@ -202,9 +203,15 @@ def rig(monkeypatch, request):
                            subscriptions=subscriptions, pump_until=pump_until, no_infer=no_infer)
 
 
+def start_and_execute(rig):
+    assert rig.start()['state'] == 'paused'
+    out = rig.card.dispatch('execute', {'task': 'first-task'})
+    assert out['state'] == 'running' and out['task'] == 'first-task', out
+
+
 def start_with_plant(rig, driver):
     plant = Plant(driver, rig.clock, deepcopy(DESCRIPTOR))
-    assert rig.start()['state'] == 'running'
+    start_and_execute(rig)
     assert {READY, RECEIPT, STATE, *VIEWS.values()} == rig.subscriptions.keys()
     return plant
 
@@ -257,7 +264,7 @@ def send_block(rig, plant):
 @pytest.mark.parametrize('bad', ['not-ready', 'moving', 'holder', 'old-ready',
                                   'old-camera', 'missing-camera', 'old-state', 'joint-order', 'drift'])
 def test_first_infer_requires_fresh_stationary_measured_observation(rig, bad):
-    assert rig.start()['state'] == 'running'
+    start_and_execute(rig)
     x = rig.clock
     q = [0.01, -0.01]
     if bad == 'old-state':
@@ -281,7 +288,7 @@ def test_first_infer_requires_fresh_stationary_measured_observation(rig, bad):
 
 
 def test_started_inference_cannot_publish_after_measured_drift(rig):
-    assert rig.start()['state'] == 'running'
+    start_and_execute(rig)
     q = [0.01, -0.01]
     rig.observe(q)
     ready = dict(schema=SCHEMA, kind='state', values=q, stamp_ms=rig.clock.wall,
@@ -292,7 +299,7 @@ def test_started_inference_cannot_publish_after_measured_drift(rig):
     assert rig.provider.entered.wait(0.5)
     rig.clock.advance(10)
     q_now = [q[0] + 0.05, q[1]]
-    rig.emit(READY, ready | dict(stamp_ms=rig.clock.wall, values=q_now))
+    rig.emit(READY, dict(ready, stamp_ms=rig.clock.wall, values=q_now))
     rig.provider.release.set()
     # Leave q_obs frozen; an immediate retry with mismatched ready/state is
     # also forbidden. Wait across scheduling cycles for the late result.
@@ -343,7 +350,7 @@ def test_next_inference_needs_real_terminal_and_every_post_completion_sample(rig
     for field, wrong in dict(source='other-source', session_id='wrong-session',
                              generation=first['generation'] + 1, chunk_id=999,
                              stationary=False, stamp_ms=first['stamp_ms'] - 1).items():
-        rig.emit(RECEIPT, terminal | {field: wrong})
+        rig.emit(RECEIPT, {**terminal, field: wrong})
         rig.clock.advance(1)
         rig.emit(READY, plant.sink.sync_feedback(plant.sample()))
         rig.observe(plant.measured)
@@ -374,7 +381,7 @@ def test_next_inference_needs_real_terminal_and_every_post_completion_sample(rig
     assert next_terminal['chunk_id'] == next_first['chunk_id']
     # Even with a fresh wire stamp and all new data, the duplicate for the
     # old block must not substitute for the newer block's own receipt.
-    rig.emit(RECEIPT, terminal | {'stamp_ms': next_terminal['stamp_ms']})
+    rig.emit(RECEIPT, dict(terminal, stamp_ms=next_terminal['stamp_ms']))
     rig.clock.advance(1)
     rig.emit(READY, plant.sink.sync_feedback(plant.sample()))
     rig.observe(plant.measured)
@@ -425,7 +432,7 @@ def test_watchdog_is_not_replaced_by_chunk_deadline(rig, driver):
     plant.sink.tick()
     assert plant.holds
     assert plant.sink.drain_receipts() == []
-    assert not plant.sink.submit(final | {'stamp_ms': rig.clock.wall, 'seq': final['seq'] + 1}).applied
+    assert not plant.sink.submit(dict(final, stamp_ms=rig.clock.wall, seq=final['seq'] + 1)).applied
     terminal = plant.confirm_hold()
     assert terminal['chunk_id'] == final['chunk_id']
 
@@ -437,12 +444,11 @@ def test_continuous_observation_age_and_ttl_keep_their_legacy_limits(driver):
     continuous = dict(schema='motus.control/1', source=SOURCE, mode='joint_position', dof=2,
                       seq=1, priority=50, ttl_ms=100, values=plant.measured.copy())
     clean_sink = plant.sink
-    assert not clean_sink.submit(continuous | {'stamp_ms': clock.wall,
-                                              'obs_stamp_ms': clock.wall - 301}).applied
-    assert not clean_sink.submit(continuous | {'stamp_ms': clock.wall - 40,
-                                              'obs_stamp_ms': clock.wall - 40, 'ttl_ms': 39}).applied
-    assert clean_sink.submit(continuous | {'stamp_ms': clock.wall,
-                                          'obs_stamp_ms': clock.wall - 300}).applied
+    assert not clean_sink.submit(dict(continuous, stamp_ms=clock.wall,
+                                      obs_stamp_ms=clock.wall - 301)).applied
+    assert not clean_sink.submit(dict(continuous, stamp_ms=clock.wall - 40,
+                                      obs_stamp_ms=clock.wall - 40, ttl_ms=39)).applied
+    assert clean_sink.submit(dict(continuous, stamp_ms=clock.wall, obs_stamp_ms=clock.wall - 300)).applied
     assert plant.applied == [plant.measured]
 
 
@@ -457,7 +463,7 @@ def test_expired_wire_step_cannot_use_remaining_block_budget(rig, driver):
     plant.sink.sync_feedback(plant.sample(stationary=False))
     rig.pump_until(lambda: len(rig.published) == 2)
     step = rig.published[-1]
-    step = step | {'stamp_ms': rig.clock.wall - 40, 'ttl_ms': 39}
+    step = dict(step, stamp_ms=rig.clock.wall - 40, ttl_ms=39)
     assert rig.clock.wall <= step['chunk_deadline_ms']
     assert not plant.sink.submit(step).applied and len(plant.applied) == 1
 
@@ -478,7 +484,7 @@ def test_malformed_followup_cannot_apply_inside_live_lease(rig, driver, wrong):
                'seq-repeat': {'seq': first['seq']},
                'obs-state-changed': {'obs_state': [0, 0]},
                'obs-stamp-changed': {'obs_stamp_ms': step['obs_stamp_ms'] + 1}}
-    assert not plant.sink.submit(step | patches[wrong]).applied
+    assert not plant.sink.submit({**step, **patches[wrong]}).applied
     assert len(plant.applied) == 1
     assert all(receipt['status'] != 'completed' for receipt in plant.sink.drain_receipts())
 
@@ -546,9 +552,9 @@ def test_driver_wrong_new_generation_aborts_instead_of_replacing_live_block(rig,
     plant = start_with_plant(rig, driver)
     first, final, token = send_block(rig, plant)
     rig.clock.advance(50)
-    command = first | dict(generation=first['generation'] + 1, seq=final['seq'] + 1,
-                           chunk_id=final['chunk_id'] + 1, stamp_ms=rig.clock.wall,
-                           obs_stamp_ms=rig.clock.wall, chunk_deadline_ms=rig.clock.wall + 500)
+    command = dict(first, generation=first['generation'] + 1, seq=final['seq'] + 1,
+                   chunk_id=final['chunk_id'] + 1, stamp_ms=rig.clock.wall,
+                   obs_stamp_ms=rig.clock.wall, chunk_deadline_ms=rig.clock.wall + 500)
     assert not plant.sink.submit(command).applied
     assert len(plant.applied) == 2 and not plant.sink.drain_receipts()
     rig.clock.advance(1)

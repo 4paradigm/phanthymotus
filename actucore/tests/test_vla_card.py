@@ -62,7 +62,7 @@ def make_card(**cfg):
 
 
 def _started_card(**cfg):
-    """A card in the state `start` leaves it in, without a ROS node.
+    """An already executing card, without a ROS node.
 
     `_start` would build a publisher and a timer; these tests are about what is
     emitted and when, which `next_command` and `_tick` answer on their own.
@@ -72,6 +72,7 @@ def _started_card(**cfg):
     card._provider = MOCK(DESCRIPTOR, {"chunk_size": 5})
     card._ttl_ms = 100
     card._running = True
+    assert card.dispatch("execute", {"task": "fixture task"})["state"] == "running"
     return card
 
 
@@ -652,7 +653,23 @@ def test_the_model_gets_the_levers_and_not_start_or_stop():
     assert set(schema["x-action-params"]) == {"execute", "pause", "interrupt",
                                               "resume"}
     # Still dispatchable by the canvas, just not offered to the model.
-    assert {"start", "stop"} <= set(schema["properties"]["action"]["enum"])
+    assert {"start", "stop", "reset_sync"} <= set(schema["properties"]["action"]["enum"])
+    confirm = schema["properties"]["confirm_stopped"]
+    assert confirm["type"] == "boolean" and "操作员" in confirm["description"]
+    assert "confirm_stopped" not in schema["required"]
+
+
+def test_sync_config_fields_are_scoped_and_keep_the_cloud_timeout_default():
+    schema = make_card().get_tools()[0]["configSchema"]
+    props = schema["properties"]
+    assert props["execution_mode"]["default"] == "continuous"
+    assert props["sync_chunk"]["x-show-when"] == {"execution_mode": ["sync_chunk"]}
+    assert props["task"]["type"] == "string" and props["task"]["scope"] == "instance"
+    assert props["task"]["default"] == "" and props["task"]["title"] == "默认任务指令"
+    assert "task" not in schema["required"]
+    assert props["timeout_ms"]["default"] == 500
+    assert all(text in props["timeout_ms"]["description"]
+               for text in (">=5000 毫秒", "max_infer_wait_ms", "健康探测"))
 
 
 def test_pause_keeps_the_planned_chunk_and_interrupt_throws_it_away():
@@ -854,6 +871,24 @@ def test_roles_come_from_the_message_type_not_the_topic_name():
     assert problem == ""
     assert binding["state"] == "/st"
     assert list(binding["images"].values()) == ["/cam"]
+
+
+@pytest.mark.parametrize("mode,count,accepted", [
+    ("sync_chunk", 2, False), ("sync_chunk", 1, True), ("continuous", 2, True),
+])
+def test_only_sync_multiple_cameras_require_the_model_to_name_each_view(mode, count, accepted):
+    _stub_ros_messages()
+    camera_map = {f"/{view}": dict(camera_id=view, role=view, cam_key=f"{view}_rgb")
+                  for view in ("top", "wrist")[:count]}
+    card = make_card(execution_mode=mode, camera_map=camera_map)
+    node = _Graph({topic: ["sensor_msgs/msg/CompressedImage"] for topic in camera_map})
+    binding, problem = card._bind_inputs(node, list(camera_map), _caps(n_cameras=count))
+    if accepted:
+        assert problem == ""
+        assert set(binding["images"]) == {v["cam_key"] for v in camera_map.values()}
+    else:
+        assert binding is None and "requires explicit model camera_keys" in problem
+        assert node.subscribed == []
 
 
 def test_observations_are_subscribed_best_effort():
@@ -1724,10 +1759,13 @@ def _offline_card(monkeypatch, *providers, **cfg):
     return card
 
 
-def _start_offline(card, task, descriptor=DESCRIPTOR, *, stamp=None, received_mono=None):
+def _start_offline(card, task, descriptor=DESCRIPTOR, *, stamp=None, received_mono=None, execute=True):
     reply = card.dispatch("start", {"task": task, "control_interface": descriptor,
                                     "input_topics": ["/camera", "/state"]})
-    assert reply["state"] in ("running", "loading"), reply
+    assert reply["state"] in ("paused", "loading"), reply
+    if execute:
+        reply = card.dispatch("execute", {"task": task})
+        assert reply["state"] in ("running", "loading"), reply
     _feed_observation(card, int(time.time() * 1000) if stamp is None else stamp,
                       received_mono=received_mono)
     return card._publisher
@@ -1740,6 +1778,78 @@ def _feed_observation(card, stamp, value=0.0, *, received_mono=None):
     assert card.ingest_state_payload({"schema": "motus.control/1", "kind": "joint_state",
                                       "stamp_ms": stamp, "stamp_ns": stamp * 10**6 + 20,
                                       "names": DESCRIPTOR["joint_names"], "values": [value] * 7})
+
+
+@pytest.mark.parametrize("mode", ["continuous", "sync_chunk"])
+@pytest.mark.parametrize("default, start_task", [("", None), ("  default task  ", None),
+                                                 ("  default task  ", "  ")])
+def test_loading_card_becomes_paused_and_needs_explicit_task_control(monkeypatch, mode, default, start_task):
+    wall, mono = 1_800_000_000_000, 10.0
+    monkeypatch.setattr("plugins.vla.plugin.time",
+                        SimpleNamespace(time=lambda: wall / 1000, monotonic=lambda: mono))
+
+    class LoadingProvider(_OfflineProvider):
+        def capabilities(self):
+            return dict(super().capabilities(), ready=False)
+
+    provider = LoadingProvider()
+    budget = dict(max_infer_wait_ms=500, chunk_deadline_ms=750, max_exec_steps=2, max_state_drift=[.01] * 7)
+    descriptor = DESCRIPTOR
+    if mode == "sync_chunk":
+        descriptor = dict(DESCRIPTOR, sync_chunk=dict(schema="motus.sync_chunk/1", ready_topic="/ready",
+                                                      receipt_topic="/receipt", **budget))
+    card = _offline_card(monkeypatch, provider, execution_mode=mode, sync_chunk=budget, task=default)
+    try:
+        publisher = _start_offline(card, start_task, descriptor, stamp=wall, received_mono=mono, execute=False)
+        assert card.dispatch("info", {})["state"] == "loading"
+        staged_task = default.strip() if start_task is None else ""
+        assert card.dispatch("info", {})["task"] == staged_task
+
+        def ready():
+            if mode == "sync_chunk":
+                assert card.ingest_feedback(dict(schema="motus.sync_chunk/1", kind="state", ready=True,
+                                                 stationary=True, holder=None, stamp_ms=wall, values=[0.] * 7))
+
+        ready()
+        card._tick()
+        _join_worker(provider.health_calls.get(timeout=2))
+        for _ in range(3):
+            card._tick()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert provider.inferences.empty() and publisher.messages == []
+
+        for invalid in ("", "  ", 3):
+            assert card.dispatch("execute", {"task": invalid})["state"] == "error"
+        if not default:
+            assert card.dispatch("execute", {})["state"] == "error"
+            assert card.dispatch("execute", {"task": None})["state"] == "error"
+        if not staged_task:
+            assert card.dispatch("resume", {})["state"] == "error"
+        card._tick()
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert provider.inferences.empty() and publisher.messages == []
+
+        if staged_task:
+            assert card.dispatch("resume", {})["state"] == "running"
+            assert card.dispatch("pause", {})["state"] == "paused"
+        if default:
+            assert card.dispatch("execute", {})["task"] == default.strip()
+            assert card.dispatch("pause", {})["state"] == "paused"
+            assert card.dispatch("execute", {"task": None})["task"] == default.strip()
+        assert card.dispatch("execute", {"task": "  new task  "})["task"] == "new task"
+        # A task change clears the old sync authority sample; feed a fresh sample normally.
+        wall, mono = wall + 1, mono + .001
+        _feed_observation(card, wall, received_mono=mono)
+        ready()
+        card._tick()
+        obs, worker = provider.inferences.get(timeout=2)
+        _join_worker(worker)
+        assert obs.prompt == "new task"
+        assert publisher.messages == []
+        card._tick()
+        assert len(publisher.messages) == 1
+    finally:
+        card.dispatch("stop", {})
 
 
 def test_continuous_tick_keeps_the_frozen_observation_across_pause(monkeypatch):
@@ -1926,7 +2036,8 @@ def test_sync_rejects_each_channel_on_either_completion_boundary(modality, bound
 
     ready(10000, 10.)
     assert gate.can_infer(obs(10000, 10000, 10., 10.), 10000, 10.)
-    assert gate.begin("s", 1, 1, obs(10000, 10000, 10., 10.), 10000, 10., 1)
+    assert gate.begin("s", 1, 1, obs(10000, 10000, 10., 10.), 10000, 10., 1,
+                      measured=(q, 10000, 10.))
     gate.sent(0, 10000, 10.)
     assert gate.feedback(dict(schema="motus.sync_chunk/1", kind="terminal", status="completed",
                               source=VLAPlugin.SOURCE, session_id="s", generation=1, chunk_id=1,
@@ -1976,7 +2087,7 @@ def test_restarted_subscription_can_confirm_expired_abort_but_cannot_rearm_it(mo
     assert card.dispatch("stop", {})["state"] == "idle"
     wall, mono = wall + 300, mono + .30
     assert card.dispatch("info", {})["sync_phase"] == "blocked"
-    new_out = _start_offline(card, "new", desc, stamp=wall, received_mono=mono)
+    new_out = _start_offline(card, "new", desc, stamp=wall, received_mono=mono, execute=False)
     terminal = dict(schema="motus.sync_chunk/1", kind="terminal", stationary=True, stamp_ms=wall,
                     **{k: first[k] for k in ("source", "session_id", "generation", "chunk_id")})
     assert not route("/receipt")(_Message(json.dumps(dict(terminal, status="completed"))))

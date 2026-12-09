@@ -2,8 +2,10 @@
 import base64
 import io
 import json
+import sys
 from types import SimpleNamespace as NS
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -122,7 +124,8 @@ def test_required_names_must_match_even_when_camera_counts_match():
     assert g.subscribed == []
 
 
-def test_smolvla_uses_training_keys_not_order_or_legacy_aliases():
+def test_smolvla_uses_training_keys_not_order_or_legacy_aliases(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'torch', NS(as_tensor=lambda value: NS(to=lambda _: np.asarray(value))))
     policy = object.__new__(SmolVLAProvider)  # real _batch, no model loading
     policy._feature_map, policy._device = {}, 'cpu'
     policy._config = {'input_features': {f'observation.images.{k}': {} for k in ['top', 'left']}}
@@ -130,8 +133,8 @@ def test_smolvla_uses_training_keys_not_order_or_legacy_aliases():
     batch = policy._batch(obs)
     for i, key in enumerate(['top', 'left']):
         image = batch['observation.images.' + key]
+        assert np.unique(image).tolist() == pytest.approx([40 * (i+1) / 255])
         assert tuple(image.shape) == (3, 9+i, 10+i)
-        assert image.unique().tolist() == pytest.approx([40 * (i+1) / 255])
     policy._feature_map['left'] = 'observation.images.top'
     with pytest.raises(ValueError, match='conflicts'):
         policy._batch(obs)
