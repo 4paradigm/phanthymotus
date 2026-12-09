@@ -1116,20 +1116,20 @@ def test_place_aligns_goal_yaw_and_unsticks_final_step(place_card):
     assert s.card._last_decision.status == "arrived"
 
 
-def test_place_completes_when_blocked_right_next_to_goal(place_card):
+def test_place_does_not_complete_when_blocked_outside_arrival_radius(place_card):
     s = place_card
     s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
-    s.depth(distance=.35)  # Close obstacle right at the tag blocks forward motion.
+    s.depth(distance=.35)  # Close obstacle blocks forward motion at 0.35 m (> 0.20 m at_goal).
     s.pose(x=2.65, y=0., yaw=0.)
     assert s.start()["state"] == "running"
-    for _ in range(18):
+    for _ in range(20):
         s.now[0] += .1
         s.depth(distance=.35)
         s.pose(x=2.65, y=0., yaw=0.)
         s.card._tick()
-        if s.card._last_decision.status == "arrived":
-            break
-    assert s.card._last_decision.status == "arrived"
+    assert s.card._last_decision.status != "arrived"
+    assert not s.card._state.arrived
+    assert not any(s.packets[-1]["values"])
 
 
 def test_place_derives_navigation_map_from_single_map_pose_wire(place_card):
