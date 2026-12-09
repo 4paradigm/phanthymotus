@@ -85,8 +85,8 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
         "jp511/bin/whisper_turbo_worker", "jp511/bin/whisper_turbo_worker.native",
         "jp61/bin/whisper_turbo_worker",
         "jp511/lib/libwhisper.so.1.8.3", "jp61/lib/libwhisper.so.1.8.3",
-        install.MODEL_FILE, "lora/ja.wslr", "numeric.json",
-        "numeric-itn/lexicon.json", "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]}
+        install.MODEL_FILE, "lora/ja.wslr",
+        "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]}
     manifest = {"files": [{"path": name, **metadata(data)} for name, data in blobs.items()],
                 "cuda_runtime_packages": {"jp511": [
                     {"filename": "cuda.deb", "url": "https://nvidia.test/cuda.deb", **metadata(b"cuda")}]}}
@@ -110,6 +110,7 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     if jp == "511":
         assert worker.with_name("whisper_turbo_worker.native").stat().st_mode & 0o111
     assert (tmp_path / install.MODEL_FILE).read_bytes() == b"data"
+    assert (tmp_path / "model/lora").resolve() == tmp_path / "lora"
     assert (worker.parent.parent / "lib/libwhisper.so").resolve().name == "libwhisper.so.1.8.3"
     assert not (tmp_path / ("jp61" if jp == "511" else "jp511")).exists()
     assert len(extractions) == (1 if jp == "511" else 0)
@@ -238,7 +239,6 @@ def fake_worker(tmp_path, body):
     worker = tmp_path / "worker"
     worker.write_text("#!/usr/bin/env python3\nimport json,sys,time,pathlib\n" + body)
     worker.chmod(0o755)
-    (tmp_path / "numeric.json").write_text(json.dumps({"grammar_dir": "numeric-itn"}))
     adapter = WhisperTurboAdapter(str(tmp_path))
     adapter._worker = worker          # skip the release download
     return adapter
@@ -262,6 +262,8 @@ def test_worker_protocol_reuses_one_process_and_returns_language(tmp_path):
         assert adapter.transcribe_rich(wav_bytes()) == ("auto", {"lang": "ja"})
         assert adapter.transcribe_rich(wav_bytes(), "th") == ("th", {"lang": "th"})
         assert adapter.transcribe_rich(wav_bytes(), "zh-CN") == ("zh", {"lang": "zh"})
+        with pytest.raises(ValueError, match="Unsupported Whisper Turbo language"):
+            adapter.transcribe(wav_bytes(), "xx")
         assert adapter._process.pid == pid
     finally:
         adapter.release()

@@ -11,9 +11,9 @@ import os
 from pathlib import Path
 import subprocess
 
-REVISION = "8d3418f062777d4ebdf8a828edfa1023119038db"
-MANIFEST_SHA256 = "b1736556b6e86b8ce4dd3865ed6ee341c58b1718bf57993918e4456bc7f29646"
-MANIFEST_SIZE = 7790
+REVISION = "de38ee8d9f5ae6399194a19a92028448ed26ab78"
+MANIFEST_SHA256 = "330f6882f40a92d091eccccf53b7c1a0f535f8708b9f47343aed68069864f46f"
+MANIFEST_SIZE = 8095
 BASE_URL = ("https://www.modelscope.cn/models/"
             "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/resolve/" + REVISION)
 MODEL_DIR = "/models/whisper-turbo/" + REVISION
@@ -53,8 +53,8 @@ def ensure_release(model_dir, jetpack, on_status=None):
         if worker not in files:
             raise RuntimeError("Whisper release has no worker for JetPack " + jetpack)
         wanted = [name for name in files
-                  if name.startswith(("jp" + jetpack + "/", "lora/", "numeric-itn/"))]
-        wanted += [MODEL_FILE, "numeric.json",
+                  if name.startswith(("jp" + jetpack + "/", "lora/"))]
+        wanted += [MODEL_FILE,
                    "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
         ensure_verified_bundle(
             "whisper-turbo", str(root), sources,
@@ -63,6 +63,11 @@ def ensure_release(model_dir, jetpack, on_status=None):
             progress_cb=progress)
         for program in (runtime / "bin").iterdir():
             program.chmod(0o755)
+        # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.
+        lora_link = (root / MODEL_FILE).parent / "lora"
+        if (root / "lora").is_dir() and not (lora_link.is_symlink() and os.readlink(lora_link) == "../lora"):
+            lora_link.unlink(missing_ok=True)
+            lora_link.symlink_to("../lora")
         # Releases carry canonical libraries; recreate loader aliases locally.
         for real in sorted((runtime / "lib").glob("*.so.*.*")):
             library, version = real.name.split(".so.", 1)

@@ -16,7 +16,6 @@ import time
 import wave
 
 from plugins.asr_base import ASRAdapter
-from plugins.asr_numeric import NumericOutputNormalizer
 from utils.install_whisper_turbo import MODEL_FILE, ensure_release
 
 log = logging.getLogger(__name__)
@@ -48,7 +47,6 @@ class WhisperTurboAdapter(ASRAdapter):
         self._model = self._root / MODEL_FILE
         self._jetpack = os.environ.get("WHISPER_TURBO_JP_VERSION", "")
         self._worker = None        # set by the first prepare(), once verified
-        self._numeric = None
         self._lock = threading.RLock()
         self._process = None
         self._stderr = None
@@ -61,9 +59,6 @@ class WhisperTurboAdapter(ASRAdapter):
         with self._lock:
             if self._worker is None:
                 self._worker = ensure_release(self._root, self._jetpack, on_status)
-            if self._numeric is None:
-                config = json.loads((self._root / "numeric.json").read_text())
-                self._numeric = NumericOutputNormalizer(self._root / config["grammar_dir"])
             self._active = True
             if self._process is None and on_status:
                 on_status("Loading Whisper Turbo on GPU")
@@ -156,7 +151,7 @@ class WhisperTurboAdapter(ASRAdapter):
         if detected == "auto" or detected not in LANGUAGE_OPTIONS:
             detected = ""
         text = str(reply.get("raw_text") or "").strip()
-        return self._numeric.normalize(text, detected), detected
+        return text, detected
 
     def transcribe(self, wav_bytes, language="auto"):
         return self._transcribe(wav_bytes, language)[0]

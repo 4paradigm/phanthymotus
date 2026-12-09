@@ -14,14 +14,16 @@ The ASR plugin (VAD + speech recognition) has strict requirements on the audio s
 
 ### Whisper Turbo Q5
 
-Select `asr_model: whisper-turbo-q5` with `device: gpu` to use the optional
-whisper.cpp CUDA backend. The first valid `start` downloads any missing pinned
-runtime/model files and initializes the worker; `info` and `config` do not
-preload it. In the ASR configuration, `Whisper 识别语种`
-(`whisper_language`) defaults to automatic detection per speech segment.
-Select a language to use it for decoding and skip language detection. One base
-model and the Japanese, Thai and Russian adapters stay loaded, and the selected
-or detected language chooses the corresponding adapter when available.
+`sensevoice-small` remains the default ASR model. Select
+`asr_model: whisper-turbo-q5` with `device: gpu` to use the optional
+multilingual whisper.cpp CUDA backend (8 languages: `zh`, `en`, `ja`, `fr`,
+`de`, `es`, `ru`, `th`, with Japanese, Thai and Russian LoRA adapters). The
+pinned runtime/model bundle downloads on first load and releases its GPU
+worker once the last instance stops. In the ASR configuration, `Whisper 识别语种`
+(`whisper_language`) defaults to automatic detection per speech segment, and
+automatic detection reuses base encoder features for non-LoRA languages to
+avoid redundant encoding. Select a fixed language to decode directly and skip
+language detection.
 
 ### ROS2 Message Type
 
