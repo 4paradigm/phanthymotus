@@ -418,3 +418,30 @@ def test_a_second_start_while_one_is_in_flight_is_still_refused(monkeypatch):
         await task
 
     asyncio.run(_run())
+
+
+def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(driver):
+    """Port 0 -> loco_servo and Port 2 -> head_servo carry distinct descriptors
+    without tripping the same-port conflict guard."""
+    loco_desc = {
+        'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
+        'limits': {'lower': [-0.3, 0, 0, 0, 0, -1.0],
+                   'upper': [0.3, 0, 0, 0, 0, 1.0]},
+    }
+    head_desc = {
+        'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
+        'limits': {'lower': [0, 0, 0, 0, -0.6, -1.0],
+                   'upper': [0, 0, 0, 0, 0.6, 1.0]},
+    }
+    driver.descriptors[ARM] = loco_desc
+    driver.descriptors[ARM2] = head_desc
+    conn_base = {**_conn(VLA, ARM, fmt='control/velocity'), 'fromPortIndex': 0}
+    conn_head = {**_conn(VLA, ARM2, fmt='control/velocity'), 'fromPortIndex': 2}
+    layout = {
+        'cards': [_card(VLA, 'navi'), _card(ARM, 'loco_servo'), _card(ARM2, 'head_servo')],
+        'connections': [conn_base, conn_head],
+    }
+
+    assert _run(layout) is True
+    assert driver.starts[VLA]['control_interface'] == loco_desc
+    assert driver.starts[VLA]['control_interfaces'] == {'0': loco_desc, '2': head_desc}

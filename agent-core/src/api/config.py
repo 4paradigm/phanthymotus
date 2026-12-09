@@ -662,6 +662,7 @@ async def _do_start_project_impl():
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
                                  control_interface: dict = None,
+                                 control_interfaces: dict = None,
                                  camera_info: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
@@ -707,6 +708,11 @@ async def _do_start_project_impl():
             # producer can reconcile against it and refuse — not on `info`,
             # which must stay answerable by a card that has not been given one.
             args['control_interface'] = control_interface
+        if control_interfaces:
+            # Per-output-port descriptors (keyed by stringified fromPortIndex)
+            # when a card drives multiple distinct control outputs (e.g. navi
+            # port 0 -> loco_servo and port 2 -> head_servo).
+            args['control_interfaces'] = control_interfaces
 
         if camera_info:
             # The optics behind each input, keyed by topic. Sent on `start` for
@@ -983,7 +989,8 @@ async def _do_start_project_impl():
         costs one extra `info()` per command link and nothing at all on a canvas
         without one.
         """
-        descriptors, sources, unreachable = [], [], []
+        by_port: dict[int, tuple[list, list]] = {}
+        unreachable = []
         for conn in connections:
             if conn.get('fromCardId') != card_id:
                 continue
@@ -995,6 +1002,7 @@ async def _do_start_project_impl():
             mcp_id, tool_name = target.get('mcpId', ''), target.get('toolName', '')
             if not mcp_id or not tool_name:
                 continue
+            port_idx = int(conn.get('fromPortIndex') or 0)
             try:
                 info = await mcp_call_tool(mcp_id, MCPCallRequest(
                     tool=tool_name,
@@ -1010,12 +1018,13 @@ async def _do_start_project_impl():
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
                 reachable, descriptor = False, None
             if isinstance(descriptor, dict) and descriptor:
-                descriptors.append(descriptor)
-                sources.append(tool_name)
+                descs, srcs = by_port.setdefault(port_idx, ([], []))
+                descs.append(descriptor)
+                srcs.append(tool_name)
             elif not reachable:
                 unreachable.append(tool_name)
 
-        if not descriptors:
+        if not by_port:
             # A consumer that cannot be reached and a consumer that simply
             # has no action space used to produce the same (empty) error, which
             # the producer card then reported as "nothing is connected" —
@@ -1023,15 +1032,23 @@ async def _do_start_project_impl():
             # Tianyi: the downstream driver's container happened to be
             # restarting, info() threw, and the canvas blamed the canvas.
             if unreachable:
-                return {}, (f'下游卡片 {", ".join(unreachable)} 没有应答，拿不到'
-                            f'动作空间。连线是对的 —— 请检查该卡片所在的设备是否'
-                            f'在线、是否刚重启。')
-            return {}, ''
-        if _descriptor_conflict(descriptors):
-            return {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
-                        f'{", ".join(sources)}。一路指令流无法同时满足两种动作空间，'
-                        f'请分开连线')
-        return descriptors[0], ''
+                return {}, {}, (f'下游卡片 {", ".join(unreachable)} 没有应答，拿不到'
+                                f'动作空间。连线是对的 —— 请检查该卡片所在的设备是否'
+                                f'在线、是否刚重启。')
+            return {}, {}, ''
+
+        per_port: dict[str, dict] = {}
+        for port_idx in sorted(by_port):
+            descs, srcs = by_port[port_idx]
+            if _descriptor_conflict(descs):
+                return {}, {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
+                                f'{", ".join(srcs)}。一路指令流无法同时满足两种动作空间，'
+                                f'请分开连线')
+            per_port[str(port_idx)] = descs[0]
+
+        primary = per_port.get('0') or next(iter(per_port.values()))
+        multi = per_port if (len(per_port) > 1 or '0' not in per_port) else {}
+        return primary, multi, ''
 
     def _unresolved_message(card: dict, unresolved: list) -> str:
         """Name the upstream cards whose topic could not be found."""
@@ -1075,7 +1092,7 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
-        descriptor, descriptor_error = await _downstream_descriptor(card.get('id', ''))
+        descriptor, descriptors_by_port, descriptor_error = await _downstream_descriptor(card.get('id', ''))
         if descriptor_error:
             tool_name = card.get('toolName', '')
             print(f'[start-project] {tool_name}: {descriptor_error}')
@@ -1088,6 +1105,7 @@ async def _do_start_project_impl():
 
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
+                                 control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')))
 
     # 有 card 失败 → 全部回滚，不标记 running

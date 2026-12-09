@@ -143,6 +143,8 @@ class NaviPlugin:
         # given a custom one keeps the pair together.
         self._view_topic = str(self._cfg.get("view_topic") or
                                (self._topic.rsplit("/", 1)[0] + "/view"))
+        self._head_topic = str(self._cfg.get("head_topic") or
+                               (self._topic.rsplit("/", 1)[0] + "/head_cmd"))
         self._view_hz = float(self._cfg.get("view_hz", 5.0))
         # How much of the depth colour is mixed over the camera frame, 0..1.
         self._view_blend = max(0.0, min(1.0, float(
@@ -153,8 +155,10 @@ class NaviPlugin:
         # other plugin here that holds per-instance state.
         self._lock = threading.RLock()
         self._descriptor: dict = {}
+        self._head_descriptor: dict = {}
         self._node = None
         self._publisher = None
+        self._head_publisher = None
         self._timer = None
         self._running = False
         self._starting = False
@@ -163,13 +167,18 @@ class NaviPlugin:
         self._paused = False
         self._rate_hz = 10.0
         self._ttl_ms = 300
+        self._head_ttl_ms = 300
         self._seq = 0
+        self._head_seq = 0
         self._published = 0
+        self._head_published = 0
         self._publish_failures = 0
         self._published_twist = (0., 0., 0.)
         self._published_until_s = 0.
         self._last_error = ""
         self._last_decision = None
+        self._last_head_decision = None
+        self._last_head_message = None
         self._last_tick = 0.0
 
         self._config = policy_mod.Config(**{
@@ -230,6 +239,7 @@ class NaviPlugin:
         self._binding = {}
         self._acp_action_id = ""
         self._limit_notes: list = []
+        self._head_limit_notes: list = []
         self._response_notes: list = []
         self._odom_notes: list = []
         # What `_adopt_camera` had to change or assume. Separate from
@@ -297,6 +307,7 @@ class NaviPlugin:
                     # Not operator-editable: it is a reading of another card,
                     # and a hand-typed copy is a copy that goes stale.
                     "control_interface": {"type": "object"},
+                    "control_interfaces": {"type": "object"},
                 },
                 "required": ["action"],
                 "x-action-params": {
@@ -385,10 +396,12 @@ class NaviPlugin:
             # the moment this one fails to start, which reads like a wiring
             # problem on a canvas that is wired correctly.
             "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT,
-                           "desc": "motus.control/1 twist 指令流"},
+                           "desc": "motus.control/1 twist 主控速度流（接 loco_servo 或单独接 head_servo）"},
                           {"topic": self._view_topic, "format": "image/jpeg",
                            "desc": "这张卡片看到的与决定的：深度图、走廊、目标框与"
-                                   "距离、三个轴的指令。只给人看"}],
+                                   "距离、三个轴的指令。只给人看"},
+                          {"topic": self._head_topic, "format": TOPIC_FORMAT,
+                           "desc": "头部协调角速度流（可选，接 head_servo，与 loco_servo 联动实现先转头找目标及避障中安全盯目标）"}],
             "topic_in": [
                 {"format": "data/json",
                  "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
@@ -477,6 +490,15 @@ class NaviPlugin:
         # where hardware moves, and a mismatched action space has to be refused
         # at start rather than failing one command at a time at 10 Hz.
         descriptor = args.get("control_interface") or {}
+        per_port = args.get("control_interfaces") or {}
+        head_descriptor = {}
+        if isinstance(per_port, dict):
+            if "0" in per_port and isinstance(per_port["0"], dict):
+                descriptor = per_port["0"]
+            if "2" in per_port and isinstance(per_port["2"], dict):
+                head_descriptor = per_port["2"]
+        if not head_descriptor and isinstance(args.get("head_control_interface"), dict):
+            head_descriptor = args["head_control_interface"]
         capabilities = self._capabilities()
 
         if descriptor:
@@ -489,6 +511,15 @@ class NaviPlugin:
                 return self._error(
                     f"下游 mode 是 {mode!r}，这张卡片只会产生 {CONTROL_MODE!r} —— "
                     "它输出的是底盘速度，不是关节角")
+
+        if head_descriptor:
+            head_problems = negotiate.check(capabilities, head_descriptor, label="头部协调策略")
+            if head_problems:
+                return self._error("头部协调输出与下游动作空间不匹配："
+                                   + "；".join(head_problems))
+            if head_descriptor.get("mode") != CONTROL_MODE:
+                return self._error(
+                    f"头部协调下游 mode 是 {head_descriptor.get('mode')!r}，只接受 {CONTROL_MODE!r}")
 
         # Fit the policy's ceilings to the robot before the first tick.
         #
@@ -506,10 +537,13 @@ class NaviPlugin:
                 and k != "stop_tolerance_m")
         })
         self._limit_notes = policy_mod.adopt_limits(self._config, descriptor)
+        self._head_limit_notes = policy_mod.adopt_head_limits(self._config, head_descriptor)
         self._response_notes = policy_mod.adopt_response(self._config, descriptor)
 
         rate = negotiate.effective_rate(capabilities, descriptor,
                                         self._cfg.get("rate_hz"))
+        if head_descriptor:
+            rate = min(rate, negotiate.effective_rate(capabilities, head_descriptor, rate))
 
         inputs = list(args.get("input_topics") or [])
         single = args.get("input_topic")
@@ -520,12 +554,19 @@ class NaviPlugin:
             if self._running:
                 return self._error("already running")
             self._descriptor = descriptor
+            self._head_descriptor = head_descriptor
             self._rate_hz = rate
             self._ttl_ms = negotiate.ttl_ms(rate, descriptor)
+            self._head_ttl_ms = (negotiate.ttl_ms(rate, head_descriptor)
+                                 if head_descriptor else self._ttl_ms)
             self._seq = 0
+            self._head_seq = 0
             self._published = 0
+            self._head_published = 0
             self._publish_failures = 0
             self._last_decision = None
+            self._last_head_decision = None
+            self._last_head_message = None
             self._published_twist = (0., 0., 0.)
             self._published_until_s = 0.
             self._last_tick = 0.
@@ -1139,7 +1180,20 @@ class NaviPlugin:
                 # invisible in the panel.
                 "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT},
                               {"topic": self._view_topic,
-                               "format": "image/jpeg"}],
+                               "format": "image/jpeg"},
+                              {"topic": self._head_topic, "format": TOPIC_FORMAT}],
+                "head_topic": self._head_topic,
+                "head_active": bool(self._config.head_wz_max > 0 or self._config.head_wy_max > 0),
+                "head_published": self._head_published,
+                "last_head": (
+                    {"mode": self._last_head_decision.mode,
+                     "reason": self._last_head_decision.reason,
+                     "values": self._last_head_decision.values,
+                     "cam_yaw_rad": self._last_head_decision.cam_yaw_rad,
+                     "cam_pitch_rad": self._last_head_decision.cam_pitch_rad,
+                     "desired_yaw_rad": self._last_head_decision.desired_yaw_rad}
+                    if self._last_head_decision else None
+                ),
                 "target": self._state.target,
                 "mode": self._state.mode if self._state.target else None,
                 "controller": "reactive" if self._running else None,
@@ -1257,6 +1311,7 @@ class NaviPlugin:
             out.append("没有接驱动的底盘命令卡片 —— 指令只发到话题上，"
                        "不会驱动任何硬件（想看它算什么的话，这是对的）")
         out.extend(self._limit_notes)
+        out.extend(self._head_limit_notes)
         out.extend(self._response_notes)
         out.extend(self._odom_notes)
         out.extend(self._camera_notes)
@@ -1865,6 +1920,7 @@ class NaviPlugin:
         with self._lock:
             self._node = node
         self._publisher = node.create_publisher(String, self._topic, 10)
+        self._head_publisher = node.create_publisher(String, self._head_topic, 10)
         if self._view_hz > 0:
             self._view_failed = False
             self._view_publisher = node.create_publisher(
@@ -2038,7 +2094,54 @@ class NaviPlugin:
                 if message is not None:
                     decision.values = message["values"]
         self._last_decision = decision
+        self._step_head(decision=decision, detections=objects, depth=depth,
+                        now=now, dt=dt, live=live)
         return message
+
+    def _step_head(self, *, decision, detections, depth, now: float, dt: float,
+                   live: bool):
+        if self._config.head_wz_max <= 0.0 and self._config.head_wy_max <= 0.0:
+            self._last_head_decision = None
+            self._last_head_message = None
+            return
+        head_dec = policy_mod.head_command(
+            decision=decision, detections=detections, depth=depth,
+            config=self._config, state=self._state, dt=dt,
+        )
+        self._last_head_decision = head_dec
+        if not head_dec.publishes:
+            self._last_head_message = None
+            return
+        obs_ms = self._objects_ms or int(now * 1000)
+        self._head_seq += 1
+        head_msg = build_message(
+            seq=self._head_seq,
+            values=head_dec.values,
+            mode=CONTROL_MODE,
+            dof=ACTION_DIM,
+            source=f"mcp__actucore__{self.PREFIX}_head",
+            stamp_ms=int(now * 1000),
+            obs_stamp_ms=obs_ms,
+            ttl_ms=self._head_ttl_ms,
+            priority=int(self._cfg.get("priority", 50)),
+        )
+        if self._head_seq % _DESCRIPTOR_EVERY == 1:
+            head_msg["control_interface"] = self._head_descriptor or {
+                "control_interface": negotiate.SCHEMA,
+                "mode": CONTROL_MODE,
+                "dof": ACTION_DIM,
+                "joint_names": list(TWIST_AXES),
+            }
+        self._last_head_message = head_msg
+        if live and self._head_publisher is not None:
+            try:
+                from std_msgs.msg import String
+                payload = String()
+                payload.data = json.dumps(head_msg, ensure_ascii=False)
+                self._head_publisher.publish(payload)
+                self._head_published += 1
+            except Exception as error:                        # noqa: BLE001
+                log.warning("navi head_cmd publish failed: %s", error)
 
     def _message_for(self, decision, depth, now):
         values = decision.values

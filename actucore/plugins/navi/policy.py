@@ -166,6 +166,17 @@ class Config:
     rotate_switch_hits: int = 3
     head_search_sweep_rad: float = 1.4
     head_search_rate: float = 0.45
+    # Optional secondary head actuator (`head_cmd` -> `head_servo`) for
+    # coordinated head-base navigation. Disabled (0.0) when unwired.
+    head_wy_max: float = 0.0
+    head_wz_max: float = 0.0
+    head_floor_wy: float = 0.0
+    head_floor_wz: float = 0.0
+    head_approach_yaw_rad: float = 0.26   # ~15 deg during normal approach
+    head_avoid_yaw_rad: float = 0.42      # ~24 deg during obstacle avoidance (keeps mount[0,2] > 0.78)
+    head_k_yaw: float = 1.2
+    head_k_pitch: float = 0.6
+    head_yaw_deadband_rad: float = 0.04
     half_vfov_rad: float = 0.666
     # The one place a normalised bearing becomes an angle.
     #
@@ -426,6 +437,11 @@ class State:
     rotate_switch_count: int = 0
     rotate_search_leg_rad: float = 0.0
     rotate_search_dir: float = 0.0
+    # Coordinated head-base search state (`head_cmd` secondary output).
+    head_scan_done: bool = False
+    head_scan_rad: float = 0.0
+    head_scan_leg_rad: float = 0.0
+    head_scan_dir: float = 0.0
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -444,6 +460,22 @@ class Decision:
     k_fwd_effective: float | None = None
     k_yaw_effective: float | None = None
     observed_front_hold: bool = False
+
+    @property
+    def publishes(self) -> bool:
+        return self.values is not None
+
+
+@dataclass
+class HeadDecision:
+    """One tick's coordinated head command (`head_cmd` -> `head_servo`)."""
+
+    values: list | None
+    mode: str
+    reason: str = ""
+    cam_yaw_rad: float | None = None
+    cam_pitch_rad: float | None = None
+    desired_yaw_rad: float | None = None
 
     @property
     def publishes(self) -> bool:
@@ -764,6 +796,45 @@ def adopt_limits(config: Config, descriptor: dict) -> list[str]:
     return notes
 
 
+def adopt_head_limits(config: Config, descriptor: dict) -> list[str]:
+    """Adopt angular-velocity bounds for an optional secondary `head_servo`."""
+    notes: list[str] = []
+    if not isinstance(descriptor, dict) or not descriptor:
+        config.head_wy_max = 0.0
+        config.head_wz_max = 0.0
+        config.head_floor_wy = 0.0
+        config.head_floor_wz = 0.0
+        return notes
+
+    limits = descriptor.get("limits") or {}
+    lower = list(limits.get("lower") or [])
+    upper = list(limits.get("upper") or [])
+    floors = list(limits.get("min_magnitude") or [])
+
+    def _bound(idx: int) -> float:
+        vals = []
+        for row in (lower, upper):
+            try:
+                vals.append(abs(float(row[idx])))
+            except (IndexError, TypeError, ValueError):
+                pass
+        return min(vals) if vals else 0.0
+
+    def _floor(idx: int) -> float:
+        try:
+            return abs(float(floors[idx]))
+        except (IndexError, TypeError, ValueError):
+            return 0.0
+
+    config.head_wy_max = _bound(4)
+    config.head_wz_max = _bound(5)
+    config.head_floor_wy = _floor(4)
+    config.head_floor_wz = _floor(5)
+    if config.head_wz_max <= 0.0 and config.head_wy_max <= 0.0:
+        notes.append("头部协调输出下游未开放 wy/wz 自由度，已停用头部协调")
+    return notes
+
+
 def adopt_response(config: Config, descriptor: dict) -> list[str]:
     """Adopt the Driver-owned yaw response declaration, when present.
 
@@ -1080,6 +1151,160 @@ def _decide_rotate(detections, depth, config: Config, state: State,
             return Decision(_rotate_twist(0.0, wz), SEARCHING, "原地转身搜索目标")
 
     return Decision(stop, SEARCHING, "等待目标出现在视野中")
+
+
+def _camera_yaw_pitch(depth) -> tuple[float | None, float | None]:
+    """Extract live camera `(yaw_left_rad, pitch_down_rad)` in `base_link` from `body_from_optical`."""
+    mount = (depth or {}).get("body_from_optical")
+    if mount is None:
+        return None, None
+    try:
+        vx = float(mount[0, 2])
+        vy = float(mount[1, 2])
+        vz = float(mount[2, 2])
+    except (IndexError, TypeError, ValueError):
+        return None, None
+    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+        return None, None
+    horiz = math.hypot(vx, vy)
+    if horiz < 1e-6 and abs(vz) < 1e-6:
+        return None, None
+    cam_yaw = math.atan2(vy, vx)
+    cam_pitch_down = math.atan2(-vz, horiz)
+    return cam_yaw, cam_pitch_down
+
+
+def head_command(*, decision: Decision, detections, depth, config: Config,
+                 state: State, dt: float) -> HeadDecision:
+    """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]` alongside base navigation.
+
+    Unifies three behaviours under one body-frame representation:
+    1. `SEARCHING`: head scans left/right first (faster & safer than spinning
+       the chassis); once one full sweep finishes without finding the target,
+       head recenters to `0` while the chassis takes over the 360-degree turn.
+    2. Off-envelope recovery (`|cam_yaw| > head_avoid_yaw_rad` or `BLIND`):
+       recenter `cam_yaw -> 0` so the camera regains forward-corridor coverage
+       while the chassis turns toward the target (VOR handoff).
+    3. `APPROACHING` / `AVOIDING` / `ALIGNING`: constrained active gaze — tracks
+       the target in `base_link` clamped to `±head_avoid_yaw_rad` (~24 deg)
+       during obstacle avoidance and `±head_approach_yaw_rad` (~15 deg) during
+       normal approach, keeping the target in view without violating the
+       forward-corridor `mount[0, 2] >= 0.75` safety check.
+    """
+    if config.head_wz_max <= 0.0 and config.head_wy_max <= 0.0:
+        return HeadDecision(None, "idle", "未连接头部协调执行器")
+
+    stop = _rotate_twist(0.0, 0.0)
+    cam_yaw, cam_pitch = _camera_yaw_pitch(depth)
+
+    if decision.status in (IDLE, ARRIVED, FAILED) or not state.target:
+        state.head_scan_done = False
+        state.head_scan_rad = 0.0
+        state.head_scan_leg_rad = 0.0
+        state.head_scan_dir = 0.0
+        return HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)
+
+    # Explicit base `rotate_to` while head is also wired: keep head centered
+    # in yaw (so head and base never fight) and optionally track vertical pitch.
+    if state.mode == "rotate":
+        wz = 0.0
+        if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
+            wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
+        wy = 0.0
+        if config.head_wy_max > 0.0 and detections is not None:
+            obj = select_target(detections.get("objects"), state.target, config)
+            if obj is not None:
+                _, aim_y = _rotate_aim_point(obj)
+                if abs(aim_y) > config.pitch_align_tol:
+                    wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
+        return HeadDecision(_rotate_twist(wy, wz), "gaze", "底盘旋转时头部保持正前并微调俯仰",
+                            cam_yaw, cam_pitch, 0.0)
+
+    if decision.status == SEARCHING:
+        if not state.head_scan_done and config.head_wz_max > 0.0:
+            rate = min(config.head_search_rate, config.head_wz_max)
+            if state.head_scan_dir == 0.0:
+                state.head_scan_dir = -state.last_seen_side
+            # Reverse early if live FK shows head already near ±70 deg.
+            if cam_yaw is not None:
+                if state.head_scan_dir > 0.0 and cam_yaw >= 1.2:
+                    state.head_scan_dir = -1.0
+                    state.head_scan_leg_rad = 0.0
+                elif state.head_scan_dir < 0.0 and cam_yaw <= -1.2:
+                    state.head_scan_dir = 1.0
+                    state.head_scan_leg_rad = 0.0
+            wz = state.head_scan_dir * rate
+            delta = abs(wz) * max(0.0, dt)
+            state.head_scan_leg_rad += delta
+            state.head_scan_rad += delta
+            if state.head_scan_leg_rad >= config.head_search_sweep_rad:
+                state.head_scan_dir = -state.head_scan_dir
+                state.head_scan_leg_rad = 0.0
+            if state.head_scan_rad >= config.head_search_sweep_rad * 2.2:
+                state.head_scan_done = True
+            return HeadDecision(_rotate_twist(0.0, wz), "scan",
+                                "头部优先左右扫视寻找目标", cam_yaw, cam_pitch)
+        # Head scan finished -> recenter head while chassis spins 360 deg.
+        wz = 0.0
+        if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
+            wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
+        return HeadDecision(_rotate_twist(0.0, wz), "recenter",
+                            "头部回正，交由底盘原地转身搜索", cam_yaw, cam_pitch, 0.0)
+
+    # Active target tracking (APPROACHING / AVOIDING / ALIGNING / BLIND).
+    state.head_scan_done = False
+    state.head_scan_rad = 0.0
+    state.head_scan_leg_rad = 0.0
+    state.head_scan_dir = 0.0
+
+    if cam_yaw is None:
+        return HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
+
+    # Outside forward safety envelope or blind: recenter head toward 0 so
+    # forward corridor coverage is restored while chassis turns to face target.
+    if abs(cam_yaw) > config.head_avoid_yaw_rad + 0.03 or decision.status == BLIND:
+        wz = 0.0
+        if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
+            wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
+        return HeadDecision(_rotate_twist(0.0, wz), "recenter",
+                            "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
+
+    # Constrained active gaze within forward-corridor safety envelope.
+    envelope = (config.head_avoid_yaw_rad
+                if decision.status == AVOIDING
+                else config.head_approach_yaw_rad)
+    target_yaw_body = 0.0
+    aim_y = None
+    live_obj = (select_target(detections.get("objects"), state.target, config)
+                if detections is not None else None)
+    if live_obj is not None:
+        aim_x, aim_y = _rotate_aim_point(live_obj)
+        # aim_x > 0 is right of image center; cam_yaw > 0 is left in base_link.
+        target_yaw_body = cam_yaw - aim_x * config.half_fov_rad
+    elif state.tracker.track is not None:
+        # Tracker bearing is right-positive in base_link -> negate for left-positive yaw.
+        target_yaw_body = -state.tracker.track.bearing_rad
+
+    desired_yaw = _clamp(target_yaw_body, envelope)
+    yaw_err = desired_yaw - cam_yaw
+    wz = 0.0
+    if config.head_wz_max > 0.0 and abs(yaw_err) > config.head_yaw_deadband_rad:
+        wz = _clamp(config.head_k_yaw * yaw_err, config.head_wz_max)
+        if config.head_floor_wz > 0.0 and 0.0 < abs(wz) < config.head_floor_wz:
+            wz = math.copysign(min(config.head_floor_wz, config.head_wz_max), wz)
+
+    wy = 0.0
+    if aim_y is not None and config.head_wy_max > 0.0 and abs(aim_y) > config.pitch_align_tol:
+        wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
+        # Keep pitch_down bounded so cos(pitch_down)*cos(yaw) stays safely >= 0.75.
+        if cam_pitch is not None and cam_pitch > 0.65 and wy > 0.0:
+            wy = 0.0
+
+    return HeadDecision(
+        _rotate_twist(wy, wz), "gaze",
+        f"安全角内注视目标 (cam_yaw={cam_yaw:+.2f}->{desired_yaw:+.2f})",
+        cam_yaw, cam_pitch, desired_yaw,
+    )
 
 
 def _arrive_aligned(bearing: float, angle: float, config: Config) -> bool:
@@ -1989,6 +2214,10 @@ def _account_idle(decision: Decision, state: State, config: Config,
     if state.mode == "rotate" and state.rotate_continuous:
         state.idle_for_s = 0.0
         return decision
+    if (decision.status == SEARCHING and config.head_wz_max > 0.0
+            and not state.head_scan_done):
+        state.idle_for_s = 0.0
+        return decision
 
     moving = decision.values is not None and any(abs(v) > 1e-6
                                                  for v in decision.values)
@@ -2146,6 +2375,10 @@ def _search(config: Config, state: State, dt: float, odom=None, *, initial=False
         # something that has not actually gone.
         return Decision(None, SEARCHING,
                         f"target briefly out of sight ({state.missing_frames}/{config.lost_frames} frames)")
+
+    if config.head_wz_max > 0.0 and not state.head_scan_done:
+        return Decision(_twist(0.0, 0.0, 0.0), SEARCHING,
+                        "等待头部优先扫视寻找目标")
 
     # ``adopt_limits`` has already established that no yaw command can clear
     # this chassis's limits/deadband.  Publishing a zero twist here would keep

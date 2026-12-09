@@ -620,7 +620,9 @@ def test_info_returns_topic_out_so_the_dashboard_can_subscribe():
                    # The human-only overlay is a port like any other: a card
                    # that publishes it without declaring it is invisible in the
                    # panel while being perfectly healthy everywhere else.
-                   {"topic": "/actucore/navi/view", "format": "image/jpeg"}]
+                   {"topic": "/actucore/navi/view", "format": "image/jpeg"},
+                   {"topic": "/actucore/navi/head_cmd",
+                    "format": "control/velocity"}]
 
 
 def test_info_and_the_schema_agree_about_the_output_topic():
