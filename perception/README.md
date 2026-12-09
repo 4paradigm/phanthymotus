@@ -760,6 +760,14 @@ listing only what its model has, and changing either reloads nothing. Adding a t
   libespeak-ng loaded). misaki is installed `--no-deps` for the same reason — it
   pins `phonemizer-fork`, and the image keeps `phonemizer` 3.4.0.
 
+**Image cost.** The frontend's Python dependencies are one Dockerfile layer
+(`requirements.kokoro-trt.txt`, `ENABLE_KOKORO_TRT=0` to omit it). Measured on
+`release.261209.ed46252`: **362 MB installed / 86 MB compressed on JP6.1, 394 MB /
+101 MB on JP5.11.** 249 MB of it is `unidic-lite`, the Japanese dictionary behind
+misaki's Cutlet, needed only by `phanthyvoice-multi`; spaCy is 27 MB,
+`espeakng-loader` 21 MB, misaki 15 MB. Weights, voicepacks and the lexicon are not
+in the image - they download with the model.
+
 Measured 2026-12-08 in-process, warm, one sentence of 3–6 s audio:
 
 | | first audio | RTF |

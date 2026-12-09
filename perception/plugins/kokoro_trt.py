@@ -46,6 +46,7 @@ PAUSE_S = {
     ",": 0.12, ":": 0.12, ";": 0.12,
     "，": 0.12, "：": 0.12, "；": 0.12, "、": 0.12,
 }
+LOG_SAMPLE = 8                                   # unknown symbols shown in a warning
 WORD_PAUSE_S = 0.03                              # a chunk split between words
 FADE_S = 0.003                                   # short edge taper to avoid boundary clicks
 # Chunks play back to back, so each must be synthesized before the audio already
@@ -481,7 +482,10 @@ class KokoroTRTAdapter(TTSAdapter):
             # Markdown and other symbols the frontend passes through (`**`, `#`,
             # `- `, a literal `\n`). Raising here silenced the whole utterance from
             # that chunk on; reading the rest is always the better failure.
-            log.warning("[kokoro-trt] dropping symbols outside the vocabulary: %s", sorted(unknown))
+            # Request text: log a count and a short escaped sample, never the set.
+            sample = "".join(sorted(unknown)[:LOG_SAMPLE]).encode("unicode_escape").decode("ascii")
+            log.warning("[kokoro-trt] dropping %d symbol(s) outside the vocabulary, e.g. %s",
+                        len(unknown), sample)
             phones = "".join(c for c in phones if c not in unknown)
         phones = re.sub(r"\s+", " ", phones).strip()
         if not phones:

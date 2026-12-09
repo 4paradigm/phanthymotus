@@ -362,3 +362,15 @@ def test_a_leading_yi_in_a_number_changes_tone(word, phones, expected):
     from plugins.kokoro_trt_frontend import _numeral_yi
 
     assert _numeral_yi(word, phones) == expected
+
+
+def test_dropped_symbols_are_logged_bounded_and_escaped(caplog):
+    """The text comes from the request; one warning must not carry all of it."""
+    adapter = _adapter()
+    junk = "".join(chr(0x4E00 + i) for i in range(500))
+    adapter._frontend.iter_phonemes = lambda text, language: iter(["ab " + junk + " ab"])
+    with caplog.at_level("WARNING", logger=kokoro_trt.log.name):
+        b"".join(adapter.synthesize_stream("x"))
+    (record,) = [r for r in caplog.records if "outside the vocabulary" in r.getMessage()]
+    message = record.getMessage()
+    assert "dropping 500 symbol(s)" in message and len(message) < 200 and message.isascii()
