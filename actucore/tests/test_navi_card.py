@@ -469,7 +469,7 @@ def test_capture_mount_subscription_retains_distinct_frame_stamps(monkeypatch):
     card = _card()
     node = _FakeNode()
     mount = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
-                 parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                 parent_frame="base_footprint", child_frame="optical", transform_direction="body_from_camera",
                  topic="/mount", epoch="epoch", version="v1")
     vendor = dict(frame_id="optical", clock_id="camera", body_mount=mount,
                   timestamp_semantics="source_capture_mapped",
@@ -1503,8 +1503,8 @@ def test_executor_resumes_callbacks_after_a_retired_subscription(monkeypatch):
     assert len(calls) == 2
 
 
-def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monkeypatch, caplog):
-    import logging
+def _spin_harness(monkeypatch, clock=None):
+    """Stub out rclpy so main._spin_executor can be driven directly."""
     import types
 
     executors = types.ModuleType("rclpy.executors")
@@ -1520,24 +1520,86 @@ def test_executor_throttles_repeated_invalid_handle_warnings_and_backs_off(monke
 
     sleeps = []
     monkeypatch.setattr(main.time, "sleep", lambda s: sleeps.append(s))
-    monkeypatch.setattr(main.time, "monotonic", lambda: 100.0)
+    if clock is None:
+        monkeypatch.setattr(main.time, "monotonic", lambda: 100.0)
+    else:
+        monkeypatch.setattr(main.time, "monotonic", clock)
+    return main, InvalidHandle, sleeps
 
+
+def test_executor_absorbs_the_teardown_race_and_throttles_its_warnings(monkeypatch, caplog):
+    """Humble can raise once on a take queued against a node that just left the
+    executor. That is a transient: resume, warn once, and do not spam."""
+    import logging
+
+    main, InvalidHandle, sleeps = _spin_harness(monkeypatch)
     calls = [0]
 
     class Executor:
         def spin(self):
             calls[0] += 1
-            if calls[0] <= 105:
+            if calls[0] <= 5:
                 raise InvalidHandle("destruction requested")
 
     with caplog.at_level(logging.WARNING, logger=main.log.name):
         main._spin_executor(Executor())
 
     warns = [r for r in caplog.records if "ROS handle retired" in r.getMessage()]
-    assert calls[0] == 106
-    assert len(warns) == 2  # 1st and 100th only
-    assert warns[0].exc_info and not warns[1].exc_info
-    assert len(sleeps) == 103 and max(sleeps) <= 0.2
+    assert calls[0] == 6
+    assert len(warns) == 1 and warns[0].exc_info      # first only, with traceback
+    assert len(sleeps) == 3 and max(sleeps) <= 0.2    # backs off from the 3rd
+
+
+def test_executor_gives_up_on_a_permanently_dead_handle(monkeypatch, caplog):
+    """The other case must not be absorbed.
+
+    An `InvalidHandle` that comes back immediately on every call means a handle
+    in the executor is dead for good — which is what a plugin tearing down in
+    the wrong order produces. Retrying it forever leaves the ROS layer down
+    with the HTTP server still answering `info()` cheerfully, which is the
+    failure this whole stack is worst at noticing. So the retry is bounded and
+    the exception escapes.
+    """
+    import logging
+
+    main, InvalidHandle, sleeps = _spin_harness(monkeypatch)
+    calls = [0]
+
+    class Executor:
+        def spin(self):
+            calls[0] += 1
+            raise InvalidHandle("destruction requested")
+
+    with caplog.at_level(logging.WARNING, logger=main.log.name):
+        with pytest.raises(InvalidHandle):
+            main._spin_executor(Executor())
+
+    assert calls[0] == main._SPIN_RETRY_LIMIT + 1
+    fatal = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(fatal) == 1 and "permanently dead" in fatal[0].getMessage()
+
+
+def test_executor_retry_budget_resets_after_a_second_of_real_work(monkeypatch):
+    """A race that recurs hours apart is still a race, not a wedged executor."""
+    now = [100.0]
+
+    def clock():
+        return now[0]
+
+    main, InvalidHandle, _ = _spin_harness(monkeypatch, clock=clock)
+    calls = [0]
+    budget = main._SPIN_RETRY_LIMIT
+
+    class Executor:
+        def spin(self):
+            calls[0] += 1
+            if calls[0] > budget * 3:
+                return
+            now[0] += 30.0           # spin ran for a while before the race
+            raise InvalidHandle("destruction requested")
+
+    main._spin_executor(Executor())
+    assert calls[0] == budget * 3 + 1
 
 
 def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch):
@@ -1587,3 +1649,45 @@ def test_reactive_start_applies_descriptor_half_length_and_watchdog(monkeypatch)
     assert res_summary["state"] == "running"
     assert card_summary._config.reactive_rear_m == pytest.approx(0.84)
     assert card_summary._config.reactive_hold_s == pytest.approx((card_summary._ttl_ms + 1200 + 50.0) / 1000.0)
+
+
+@pytest.mark.parametrize("fail_stage", ["bind", "camera"])
+def test_failed_start_unwinds_allocated_node_and_view_worker(monkeypatch, fail_stage):
+    events = []
+    card = _card()
+
+    class Worker:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            assert card._view_stop.is_set()
+            events.append("join view")
+
+    def fake_open():
+        node = _FakeNode()
+        node.destroy_node = lambda: events.append("destroy node")
+        card._node = node
+        card._view_stop.clear()
+        card._view_thread = Worker()
+
+    monkeypatch.setattr(card, "_open_publisher", fake_open)
+    if fail_stage == "bind":
+        monkeypatch.setattr(card, "_bind_inputs", lambda *a, **k: ({}, "bad binding"))
+    else:
+        monkeypatch.setattr(
+            card, "_bind_inputs",
+            lambda *a, **k: ({"objects": "/cam/objects", "depth_map": "/cam/depth"}, ""),
+        )
+        monkeypatch.setattr(card, "_adopt_camera", lambda *a, **k: "camera mismatch")
+
+    result = card.dispatch("navi", {
+        "action": "start",
+        "input_topics": ["/cam/objects", "/cam/depth"],
+    })
+    assert result["state"] == "error"
+    assert not card._running
+    assert card._node is None
+    assert card._view_thread is None
+    assert events == ["join view", "destroy node"]
+

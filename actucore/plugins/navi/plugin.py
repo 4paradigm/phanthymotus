@@ -94,6 +94,18 @@ _IGNORED_LEGACY_FIELDS = frozenset(("k_yaw", "k_fwd", "adaptive_k_yaw",
                                     "stop_tolerance_m", "align_full_stop"))
 
 
+def _new_callback_group(node):
+    """Allocate an isolated ROS2 callback group on real rclpy nodes."""
+    if not hasattr(node, "default_callback_group"):
+        return None
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+    return MutuallyExclusiveCallbackGroup()
+
+
+def _cb_kwargs(group):
+    return {"callback_group": group} if group is not None else {}
+
+
 def _sensor_qos(depth=2):
     """BEST_EFFORT, to match what every producer this card reads actually uses.
 
@@ -210,6 +222,8 @@ class NaviPlugin:
         from collections import deque
         self._recent = deque(maxlen=int(self._cfg.get("stable_frames", 10)))
         self._depth_map = None
+        self._depth_raw = None
+        self._view_depth_map = None
         self._depth_bands = {}
         self._depth_ms = 0
         self._last_depth_decode_ms = 0
@@ -543,7 +557,7 @@ class NaviPlugin:
         with self._obs_lock:
             self._image_jpeg = None
             self._image_ms = 0
-            self._objects = self._odom = self._depth_map = None
+            self._objects = self._odom = self._depth_map = self._depth_raw = self._view_depth_map = None
             self._objects_ms = self._odom_ms = self._depth_ms = 0
             self._depth_bands = {}
             self._recent.clear()
@@ -751,6 +765,7 @@ class NaviPlugin:
         每一项都带 `key`，那是 navigate_to 应当收到的东西：名字区分不了两把不同
         颜色的椅子，而 key 可以。
         """
+        self._resolve_depth()
         with self._obs_lock:
             frames = list(self._recent)
             depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
@@ -1350,7 +1365,7 @@ class NaviPlugin:
                 self._start_cancelled = True
                 # The start owner will unwind once it has finished binding.
                 return {"state": "stopped"}
-            if not self._running and self._node is None:
+            if not self._running and self._node is None and self._view_thread is None:
                 return {"state": "idle"}
             self._running = False
             self._stopping = True
@@ -1585,6 +1600,17 @@ class NaviPlugin:
         if not self._binding.get("depth_map"):
             out.append("仅接深度摘要，退化为三分区避障。距离按目标所在的三分之一画面估计，"
                        "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
+        else:
+            mount = (self._depth_vendor or {}).get("body_mount")
+            if (isinstance(mount, dict) and mount.get("schema") == "motus.camera_mount/1"
+                    and not camera_mod.ground_origin(mount)):
+                out.append(
+                    f"相机声明了 body_mount，但 parent_frame={mount.get('parent_frame')!r} "
+                    "没有声明原点在地面（`origin: \"ground_projected\"`），"
+                    "**未启用机身投影**，退回 2D 相机模式。"
+                    "机身投影把外参的 z 当作相机离地高度来滤地面；若原点其实在骨盆或底盘平面，"
+                    "地面不会被滤掉，会被当成正前方一堵墙。"
+                    "请由该机型 Driver 把外参归一化到机身中心在地面的投影，并声明 origin。")
         if not self._binding.get("odom"):
             out.append("没接 state/odom —— 无卡死保护，撞上东西不会自己停；"
                        "目标被遮挡时只能按**指令**（而非实测）推算它去了哪；"
@@ -1810,7 +1836,10 @@ class NaviPlugin:
                     selected = CompressedImage
                 if selected is None:
                     return False
-                node.create_subscription(selected, topic, lambda msg: self._on_depth_map(msg, node=node), qos)
+                node.create_subscription(
+                    selected, topic, lambda msg: self._on_depth_map(msg, node=node), qos,
+                    **_cb_kwargs(_new_callback_group(node)),
+                )
                 self._cancel_pending_depth_bind(node)
                 with self._lock:
                     if self._last_error.startswith(f"深度话题 {topic} 等待超过"):
@@ -1854,14 +1883,20 @@ class NaviPlugin:
             mount = camera_mod.mount_topic(vendor) if isinstance(vendor, dict) else None
             if mount:
                 bound["body_mount"] = mount
-                node.create_subscription(String, mount, lambda m: self._on_string("body_mount", m, node=node),
-                                         _sensor_qos(depth=_DEPTH_PAIR_HISTORY))
+                node.create_subscription(
+                    String, mount, lambda m: self._on_string("body_mount", m, node=node),
+                    _sensor_qos(depth=_DEPTH_PAIR_HISTORY),
+                    **_cb_kwargs(_new_callback_group(node)),
+                )
         if bound["image"]:
             # Kept as bytes and decoded only when a frame is drawn: the camera
             # runs at 15 fps and the overlay at 5, so decoding on arrival would
             # spend two thirds of the work on frames nobody looks at.
-            node.create_subscription(CompressedImage, bound["image"],
-                                     self._on_image, qos)
+            node.create_subscription(
+                CompressedImage, bound["image"], self._on_image, qos,
+                **_cb_kwargs(_new_callback_group(node)),
+            )
+        obs_group = _new_callback_group(node)
         for role in ("objects", "depth_summary", "odom"):
             # A summary has its own receipt time and cannot refresh a wired depth map.
             if role == "depth_summary" and bound["depth_map"]:
@@ -1869,7 +1904,9 @@ class NaviPlugin:
             if bound[role]:
                 node.create_subscription(
                     String, bound[role],
-                    lambda message, r=role: self._on_string(r, message, node=node), qos)
+                    lambda message, r=role: self._on_string(r, message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
         for role in ("map_pose", "navigation_map"):
             if bound[role]:
                 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -1879,7 +1916,8 @@ class NaviPlugin:
                 profile = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                      durability=durability, history=HistoryPolicy.KEEP_LAST)
                 node.create_subscription(String, bound[role],
-                                         lambda msg, r=role: self._on_map_input(r, msg, node), profile)
+                                         lambda msg, r=role: self._on_map_input(r, msg, node), profile,
+                                         **_cb_kwargs(obs_group))
         return bound, ""
 
     def _role_of(self, topic: str) -> str:
@@ -1962,6 +2000,8 @@ class NaviPlugin:
         return payload
 
     def _on_string(self, role, message, *, node=None):
+        if role == "body_mount" and self._static_depth_mount is not None:
+            return
         try:
             payload = json.loads(message.data)
         except Exception:                                     # noqa: BLE001
@@ -2096,6 +2136,8 @@ class NaviPlugin:
                     and source_ms <= self._depth_source_ms):
                 return
             self._depth_map = depth
+            self._view_depth_map = depth
+            self._depth_raw = None
             self._depth_bands = depth_mod.nearest_by_band(depth)
             self._depth_ms = received_ms
             self._depth_source_ms = source_ms
@@ -2112,23 +2154,62 @@ class NaviPlugin:
         if paired_received is not None:
             self._resume_on_depth_pair(paired_received)
 
+    def _resolve_depth(self):
+        """Decode the latest compressed depth frame on demand, outside `_obs_lock`."""
+        with self._obs_lock:
+            raw = self._depth_raw if self._depth_map is None else None
+            raw_ns = self._depth_source_ns
+            paired = self._paired_depth
+            paired_raw = (paired[1] if paired is not None
+                          and isinstance(paired[1], (bytes, bytearray)) else None)
+            paired_ns = paired[0] if paired_raw is not None else None
+        if raw is not None:
+            try:
+                decoded = depth_mod.decode(raw)
+                bands = depth_mod.nearest_by_band(decoded)
+            except depth_mod.DepthError as error:
+                with self._obs_lock:
+                    if self._depth_raw is raw:
+                        self._depth_raw = None
+                        self._depth_ms = 0
+                with self._lock:
+                    self._last_error = f"深度图解码失败：{error}"
+            else:
+                with self._obs_lock:
+                    if self._depth_raw is raw:
+                        self._depth_map = decoded
+                        self._view_depth_map = decoded
+                        self._depth_bands = bands
+                        self._depth_raw = None
+                    if raw_ns is not None and raw_ns in self._depth_frames and self._depth_frames[raw_ns][0] is raw:
+                        _, rec_ms, fid = self._depth_frames[raw_ns]
+                        self._depth_frames[raw_ns] = (decoded, rec_ms, fid)
+                    if self._paired_depth is not None and self._paired_depth[1] is raw:
+                        p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                        self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                        if paired_raw is raw:
+                            paired_raw = None
+        if paired_raw is not None:
+            try:
+                decoded = depth_mod.decode(paired_raw)
+            except depth_mod.DepthError:
+                with self._obs_lock:
+                    if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                        self._paired_depth = None
+            else:
+                with self._obs_lock:
+                    if self._paired_depth is not None and self._paired_depth[1] is paired_raw:
+                        p_ns, _, p_rec, p_fid, p_mount = self._paired_depth
+                        self._paired_depth = (p_ns, decoded, p_rec, p_fid, p_mount)
+                    if paired_ns is not None and paired_ns in self._depth_frames and self._depth_frames[paired_ns][0] is paired_raw:
+                        _, rec_ms, fid = self._depth_frames[paired_ns]
+                        self._depth_frames[paired_ns] = (decoded, rec_ms, fid)
+
     def _on_depth_map(self, message, *, node=None):
+        """Store compressed depth bytes in the ROS callback; decode lazily on tick."""
         received_ms = int(time.time() * 1000)
-        # Throttle 30 fps depth decoding to ~14 Hz (aligned with 10 Hz navi tick)
-        # without skipping zero-delta synthetic frames in unit tests.
-        min_gap_ms = min(70, max(0, int(self._config.max_obs_age_ms) // 4))
-        if self._last_depth_decode_ms and 0 < received_ms - self._last_depth_decode_ms < min_gap_ms:
-            return
         data = bytes(getattr(message, "data", b"") or b"")
         if not data:
-            return
-        self._last_depth_decode_ms = received_ms
-        try:
-            depth = depth_mod.decode(data)
-        except depth_mod.DepthError as error:
-            with self._lock:
-                if node is None or node is self._node:
-                    self._last_error = f"深度图解码失败：{error}"
             return
         header = getattr(message, "header", None)
         stamp = getattr(header, "stamp", None)
@@ -2139,8 +2220,29 @@ class NaviPlugin:
             capture_ms = ns / 1e6
             if self._depth_header_host_time and 0 < ns // 10**6 <= received_ms:
                 source_ms, source_ns = ns // 10**6, ns
-        self._set_depth_map(depth, received_ms=received_ms, source_ms=source_ms, source_ns=source_ns,
-                            capture_ms=capture_ms, frame_id=getattr(header, "frame_id", None), node=node)
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            if (source_ms is not None and self._depth_source_ms is not None
+                    and source_ms <= self._depth_source_ms):
+                return
+            self._depth_raw = data
+            self._depth_map = None
+            self._depth_bands = {}
+            self._depth_ms = received_ms
+            self._depth_source_ms = source_ms
+            self._depth_source_ns = source_ns
+            self._depth_capture_ms = capture_ms if capture_ms is not None else source_ms
+            self._depth_frame_id = getattr(header, "frame_id", None) or self._depth_vendor.get("frame_id")
+            if source_ns is not None and camera_mod.mount_topic(self._depth_vendor):
+                self._depth_frames[source_ns] = (data, received_ms, self._depth_frame_id)
+                if len(self._depth_frames) > _DEPTH_PAIR_HISTORY:
+                    self._depth_frames.pop(next(iter(self._depth_frames)))
+                paired_received = self._pair_depth(source_ns)
+            else:
+                paired_received = None
+        if paired_received is not None:
+            self._resume_on_depth_pair(paired_received)
     def _open_publisher(self):
         from rclpy.node import Node
         from sensor_msgs.msg import CompressedImage
@@ -2168,7 +2270,10 @@ class NaviPlugin:
                 or not hasattr(self._executor, "add_node")):
             return
         if self._timer is None:
-            self._timer = self._node.create_timer(1.0 / max(self._rate_hz, 0.1), self._tick)
+            self._timer = self._node.create_timer(
+                1.0 / max(self._rate_hz, 0.1), self._tick,
+                **_cb_kwargs(_new_callback_group(self._node)),
+            )
         self._executor.add_node(self._node)
 
     # ── the loop ─────────────────────────────────────────────────────────────
@@ -2185,62 +2290,72 @@ class NaviPlugin:
         and "never arrived" are the same thing to the decision — both mean the
         card cannot see, and both must stop the robot.
         """
-        now = int(time.time() * 1000)
-        max_age = self._config.max_obs_age_ms
-        with self._obs_lock:
-            objects = self._objects if now - self._objects_ms <= max_age else None
-            feedback_age = self._odom_max_age_ms
-            feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
-            depth_age = self._config.max_depth_age_ms or max_age
-            registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
-            fresh_depth = self._depth_ms > 0 and now - self._depth_ms <= registered_age
-            depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
-                     if fresh_depth else None)
-            if depth is not None:
-                stamp = self._depth_source_ms or self._depth_ms
-                # Receipt freshness is checked above. Check transport age
-                # when the frame arrived, and enforce total capture-to-now age
-                # when the depth header uses host wall-clock time so outgoing
-                # commands never exceed downstream staleness gates.
-                if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
-                    depth = None
-                else:
-                    delta = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
-                    # Uncompensated depth and head-mounted RGB-D (body_mount)
-                    # must satisfy total capture-to-now age <= registered_age
-                    # so outgoing commands stay below downstream staleness gates.
-                    # Ego-registered LiDAR depth bridges carry 300-1100ms
-                    # projection latency compensated by planar_delta and stay
-                    # bounded by receipt age <= registered_age + transport <= 1200ms.
-                    if ((now - self._depth_ms > depth_age and delta is None)
-                            or (self._depth_header_host_time
-                                and (delta is None or self._depth_mount_required)
-                                and now - stamp > registered_age)):
+        for attempt in range(3):
+            self._resolve_depth()
+            now = int(time.time() * 1000)
+            max_age = self._config.max_obs_age_ms
+            with self._obs_lock:
+                if attempt < 2 and self._depth_map is None and self._depth_raw is not None:
+                    continue
+                objects = self._objects if now - self._objects_ms <= max_age else None
+                feedback_age = self._odom_max_age_ms
+                feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
+                depth_age = self._config.max_depth_age_ms or max_age
+                registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
+                fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
+                               and now - self._depth_ms <= registered_age)
+                depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
+                         if fresh_depth else None)
+                if depth is not None:
+                    stamp = self._depth_source_ms or self._depth_ms
+                    # Receipt freshness is checked above. Check transport age
+                    # when the frame arrived, and enforce total capture-to-now age
+                    # when the depth header uses host wall-clock time so outgoing
+                    # commands never exceed downstream staleness gates.
+                    if self._depth_ms - stamp > REACTIVE_DEPTH_MAX_TRANSPORT_MS:
                         depth = None
                     else:
-                        depth["frame_id"] = self._depth_frame_id
-                        depth["capture_ms"] = self._depth_capture_ms
-                        depth["received_ms"] = self._depth_ms
-                        depth["age_ms"] = now - self._depth_ms
-                        depth["source_ms"] = self._depth_source_ms
-                        depth["body_mount_required"] = self._depth_mount_required
-                        depth["body_from_optical"] = (
-                            self._static_depth_mount
-                            if self._static_depth_mount is not None
-                            else self._depth_mounts.get(self._depth_source_ns)
-                        )
-                        depth["planar_delta"] = delta
-                        if depth["body_from_optical"] is None and self._paired_depth is not None:
-                            paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
-                            paired_ms = paired_ns // 10**6
-                            if now - paired_received <= registered_age and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS:
-                                p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
-                                if p_delta is not None:
-                                    depth.update(paired_map=paired_map, body_from_optical=mount,
-                                                 planar_delta=p_delta, paired_received_ms=paired_received,
-                                                 paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
-            odom = self._fresh_odom(now)
-        return objects, depth, odom
+                        delta = odom_mod.planar_delta(self._motion_samples, stamp, now, feedback_age)
+                        # Uncompensated depth and head-mounted RGB-D (body_mount)
+                        # must satisfy total capture-to-now age <= registered_age
+                        # so outgoing commands stay below downstream staleness gates.
+                        # Ego-registered LiDAR depth bridges carry 300-1100ms
+                        # projection latency compensated by planar_delta and stay
+                        # bounded by receipt age <= registered_age + transport <= 1200ms.
+                        if ((now - self._depth_ms > depth_age and delta is None)
+                                or (self._depth_header_host_time
+                                    and (delta is None or self._depth_mount_required)
+                                    and now - stamp > registered_age)):
+                            depth = None
+                        else:
+                            depth["frame_id"] = self._depth_frame_id
+                            depth["capture_ms"] = self._depth_capture_ms
+                            depth["received_ms"] = self._depth_ms
+                            depth["age_ms"] = now - self._depth_ms
+                            depth["source_ms"] = self._depth_source_ms
+                            depth["body_mount_required"] = self._depth_mount_required
+                            depth["body_from_optical"] = (
+                                self._static_depth_mount
+                                if self._static_depth_mount is not None
+                                else self._depth_mounts.get(self._depth_source_ns)
+                            )
+                            depth["planar_delta"] = delta
+                            if depth["body_from_optical"] is None and self._paired_depth is not None:
+                                paired_ns, paired_map, paired_received, paired_frame_id, mount = self._paired_depth
+                                paired_ms = paired_ns // 10**6
+                                if (not isinstance(paired_map, (bytes, bytearray))
+                                        and now - paired_received <= registered_age
+                                        and paired_received - paired_ms <= REACTIVE_DEPTH_MAX_TRANSPORT_MS):
+                                    p_delta = odom_mod.planar_delta(self._motion_samples, paired_ms, now, feedback_age)
+                                    if p_delta is not None:
+                                        depth.update(paired_map=paired_map, body_from_optical=mount,
+                                                     planar_delta=p_delta, paired_received_ms=paired_received,
+                                                     paired_source_ms=paired_ms, paired_frame_id=paired_frame_id)
+                odom_age = now - self._odom_ms
+                odom = (self._odom
+                        if 0 <= odom_age <= feedback_age else None)
+                return objects, depth, odom
+        return None, None, None
 
     def next_command(self):
         """One tick of the policy, as a message or None.
@@ -2502,7 +2617,7 @@ class NaviPlugin:
         snapshot = {
             # Arrays and payloads are *replaced* by their callbacks, never
             # mutated in place, so holding a reference is a safe snapshot.
-            "depth_m": self._depth_map,
+            "depth_m": self._depth_map if self._depth_map is not None else self._view_depth_map,
             "objects": self._objects,
             "jpeg": jpeg,
             "decision": self._last_decision,

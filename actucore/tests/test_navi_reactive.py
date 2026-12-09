@@ -347,6 +347,19 @@ def test_lost_off_axis_target_pivots_in_place_when_turn_clear():
     )
     assert state.turn_clear
     assert state.remaining == 0.0
+
+    # Single-sided corner wall right beside the body (near_wall=True): must finish
+    # clearing the corner instead of chattering into an immediate in-place stop.
+    corner_state = reactive.Avoidance(side=1, target_heading=-0.75)
+    corner_obs = np.array([[0.30, 0.48], [0.55, 0.48], [0.80, 0.48]], dtype=float)
+    vx_c, _ = reactive.command(
+        corner_obs, -0.75, 0.5, corner_state, front=0., rear=0.46, half_width=0.20, margin=0.02,
+        speed=0.35, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.25, yaw_gain=1., measured=(0.25, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=False,
+    )
+    assert corner_state.remaining > 0.0
+    assert vx_c > 0.0
     assert vx == 0.0 and wz < 0.0
 
 
@@ -417,7 +430,7 @@ def test_camera_mount_topic_accepts_static_mode():
             "topic": "/bumi/camera/rgbd/body_mount",
             "mode": "static",
             "length_unit": "m",
-            "parent_frame": "base_link",
+            "parent_frame": "base_footprint",
             "child_frame": "bumi_rgb_optical",
             "transform_direction": "body_from_camera",
             "epoch": "e1",
@@ -531,7 +544,7 @@ def test_static_body_mount_is_accepted_cached_and_reported_as_static(monkeypatch
     mount_decl = {
         "schema": "motus.camera_mount/1",
         "topic": "/rig/camera/body_mount",
-        "parent_frame": "base_link",
+        "parent_frame": "base_footprint",
         "child_frame": "optical",
         "mode": "static",
         "length_unit": "m",
@@ -596,4 +609,272 @@ def test_plugin_degradations_surfaces_s10_calibration_warning():
     assert "S10 LiDAR-camera extrinsics unverified" in card._degradations()
 
 
+def test_out_of_fov_void_does_not_pull_clear_direct_path_off_target():
+    """On a narrow-FOV camera (e.g. Bumi half_fov_rad=0.487) seeing uniform floor
+    at 1.50 m (> stop_line + 0.55), unmeasured void just past +-half_fov_rad
+    must NOT outscore walking straight toward the target. When a real obstacle
+    blocks the direct path (< stop_line + 0.55), out-of-FOV bypass headings
+    remain available.
+    """
+    half_fov = 0.487
+    # Uniform floor arc at 1.50 m across the entire +-0.487 rad camera FOV
+    angles = np.linspace(-half_fov, half_fov, 60)
+    floor_pts = np.column_stack((1.50 * np.cos(angles), 1.50 * np.sin(angles)))
+    state = reactive.Avoidance()
+    vx, wz = reactive.command(
+        floor_pts, 0.11, 5.0, state, front=0., rear=0.40, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=0.83, braking=0.45, hold=0.8, forward_floor=0.25,
+        yaw_floor=0.25, standstill_floor=0.33, yaw_gain=1.2, measured=(0.0, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True, half_fov_rad=half_fov,
+    )
+    assert vx > 0.25
+    assert abs(state.last_heading - 0.11) <= 0.12
+    assert state.side == 0
 
+    # Real obstacle directly ahead at 0.80 m (< stop_line + 0.55 = 1.15 m):
+    # robot must still be free to steer past +-half_fov to bypass it.
+    wall_pts = np.column_stack((0.80 * np.cos(angles), 0.80 * np.sin(angles)))
+    state_blocked = reactive.Avoidance()
+    reactive.command(
+        wall_pts, 0.0, 5.0, state_blocked, front=0., rear=0.40, half_width=0.20, margin=0.02,
+        speed=0.55, yaw_limit=0.83, braking=0.45, hold=0.8, forward_floor=0.25,
+        yaw_floor=0.25, standstill_floor=0.33, yaw_gain=1.2, measured=(0.0, 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True, half_fov_rad=half_fov,
+    )
+    assert abs(state_blocked.last_heading) > half_fov
+
+
+def test_high_deadband_terminal_step_fires_when_proportional_speed_below_floor():
+    """On a high-deadband chassis (vx_max=0.55, floor_vx=0.25), when target is
+    at 0.96 m (room=0.36 m -> k_fwd*room=0.216 < 0.25) with clear obstacles,
+    policy.step must still issue forward_floor=0.25 instead of stalling.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, k_fwd=0.6, vx_max=0.55, wz_max=0.83,
+        floor_vx=0.25, floor_wz=0.33, floor_wz_moving=0.25,
+        confirm_hits=1, half_fov_rad=0.487,
+    )
+    state = policy.State(target="person")
+    dm = np.full((60, 80), 3.0, dtype=float)
+    dm[10:50, 30:50] = 0.96
+    depth = {"map": dm, "bands": {"left": 3.0, "center": 0.96, "right": 3.0}, "age_ms": 20}
+    dec = None
+    for ts in (1.0, 1.1):
+        det = {"timestamp": ts, "objects": [
+            {"name": "person", "confidence": 0.92, "position": [0.02, 0.0],
+             "bbox_norm": [0.375, 0.16, 0.625, 0.84]},
+        ]}
+        dec = policy.step(detections=det, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec.publishes
+    assert dec.values[0] == pytest.approx(0.25)
+
+
+def test_persistent_yaw_only_avoidance_fails_after_blocked_timeout():
+    """Repeated yaw-only AVOIDING commands without forward/lateral progress must
+    terminate with FAILED once blocked_timeout_s elapses, even though idle_for_s
+    stays zero on nonzero yaw commands.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, obstacle_stop_m=0.60, vx_max=0.40, wz_max=0.80,
+        floor_wz=0.15, floor_wz_moving=0.0, confirm_hits=1, blocked_timeout_s=12.0,
+    )
+    state = policy.State(target="person")
+    # Wall directly ahead at 0.55 m (< obstacle_stop_m) while target is visible behind it
+    # on the right -> AVOIDING emits nonzero yaw-only commands with vx=0, vy=0.
+    dm = np.full((60, 80), 0.55, dtype=float)
+    dm[:, 60:] = 2.5
+    depth = {"map": dm, "bands": {"left": 0.55, "center": 0.55, "right": 2.5}, "age_ms": 20}
+    saw_yaw_only = False
+    last = None
+    for tick in range(130):
+        det = {"timestamp": 1.0 + tick * 0.1, "objects": [
+            {"name": "person", "confidence": 0.92, "position": [0.45, 0.0],
+             "bbox_norm": [0.60, 0.20, 0.85, 0.80]},
+        ]}
+        last = policy.step(detections=det, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+        if last.status == policy.AVOIDING and last.values and abs(last.values[0]) < 1e-6 and abs(last.values[5]) > 1e-6:
+            saw_yaw_only = True
+        if last.status == policy.FAILED:
+            break
+    assert saw_yaw_only
+    assert last is not None and last.status == policy.FAILED
+    assert "前方被挡住了" in last.reason
+
+
+def test_goal_only_front_edge_inside_stop_line_arrives_even_when_median_slightly_beyond():
+    """When only the target person is ahead and their front edge (last_clearance)
+    reaches <= forward_stop <= arrival_distance_m, arrive cleanly instead of
+    deadlocking when the person's median distance is 10-20 cm further back.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, stop_tolerance_m=0.05, obstacle_stop_m=0.60,
+        vx_max=0.30, wz_max=1.0, floor_wz=0.15, floor_wz_moving=0.0, confirm_hits=1,
+    )
+    state = policy.State(target="person")
+    # Background 3.0 m, person torso median 0.78 m, lower front edge 0.58 m.
+    dm = np.full((60, 80), 3.0, dtype=float)
+    dm[10:50, 28:52] = 0.78
+    dm[37:50, 28:52] = 0.58
+    depth = {"map": dm, "bands": {"left": 3.0, "center": 0.58, "right": 3.0}, "age_ms": 20}
+    dec = None
+    for tick in range(35):
+        det = {"timestamp": 1.0 + tick * 0.1, "objects": [
+            {"name": "person", "confidence": 0.95, "position": [0.0, 0.0],
+             "bbox_norm": [0.35, 0.16, 0.65, 0.84]},
+        ]}
+        dec = policy.step(detections=det, depth=depth, odom={"vx": 0.0, "vy": 0.0, "wz": 0.0},
+                          config=cfg, state=state, dt=0.1)
+        if tick == 1:
+            assert dec.status != policy.ARRIVED and dec.values[0] == 0.0
+        if dec.status == policy.ARRIVED:
+            break
+    assert dec.status == policy.ARRIVED
+
+
+def test_stationary_micro_creep_with_zero_odom_does_not_defeat_idle_timeout():
+    """A sub-0.05 m/s forward command while wired odometry reports 0.0 m/s must
+    not reset idle_for_s indefinitely; actual measured motion still resets idle.
+    """
+    cfg = policy.Config(idle_timeout_s=2.0)
+    state = policy.State(target="person", last_odom_vx=0.0)
+    creep = policy.Decision([0.03, 0.0, 0.0, 0.0, 0.0, 0.0], policy.APPROACHING, "creep")
+    out = None
+    for _ in range(25):
+        out = policy.account_command(creep, state, cfg, 0.1)
+        if out.status == policy.FAILED:
+            break
+    assert out is not None and out.status == policy.FAILED
+
+    state_moving = policy.State(target="person", last_odom_vx=0.03)
+    for _ in range(25):
+        out_m = policy.account_command(creep, state_moving, cfg, 0.1)
+    assert out_m.status == policy.APPROACHING
+    assert state_moving.idle_for_s == 0.0
+
+
+def test_swept_footprint_honors_explicit_margin_beyond_passage_width():
+    """An obstacle between 1.1 * half_width (0.198 m) and half_width + margin
+    (0.33 m) must block straight-ahead heading selection when margin=0.15 is passed.
+    """
+    state = reactive.Avoidance()
+    # Obstacle at y=0.25 m: outside 1.1*0.18=0.198 m, inside 0.18+0.15=0.33 m.
+    obs = np.array([[0.80, 0.25]], dtype=float)
+    vx, wz = reactive.command(
+        obs, 0.0, 2.0, state, front=0., rear=0.40, half_width=0.18, margin=0.15,
+        speed=0.40, yaw_limit=0.80, braking=0.45, hold=0.8, forward_floor=0.,
+        yaw_floor=0.05, standstill_floor=0.15, yaw_gain=1.2, measured=(0., 0., 0.),
+        dt=0.1, forward_stop=0.60, target_observed=True,
+    )
+    # Straight heading (0 rad) is blocked by the right-side (r=+0.25 m) obstacle -> steer left (+theta, +wz).
+    assert state.last_heading > 0.15
+    assert wz > 0.0
+
+
+def test_wide_fov_arrival_alignment_enforces_physical_angle_cap():
+    """On a wide-FOV camera (e.g. half_fov_rad=1.0 rad), bearing=0.25 is within
+    arrive_align_tol=0.30 but exceeds arrive_align_max_rad=0.20 (~11.5 deg):
+    the robot must turn toward the target instead of stopping crooked, and
+    arrive once within 0.20 rad.
+    """
+    cfg = policy.Config(
+        stop_distance_m=0.60, stop_tolerance_m=0.05, half_fov_rad=1.0,
+        arrive_align_tol=0.30, arrive_align_max_rad=0.20, arrive_patience_s=3.0,
+        confirm_hits=1,
+    )
+    state = policy.State(target="person")
+    depth = {"bands": {"left": 3.0, "center": 0.62, "right": 3.0}, "age_ms": 20}
+    dec = None
+    for ts in (1.0, 1.1):
+        det = {"timestamp": ts, "objects": [
+            {"name": "person", "confidence": 0.95, "position": [0.25, 0.0]},
+        ]}
+        dec = policy.step(detections=det, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec.status != policy.ARRIVED
+    assert dec.values is not None and dec.values[5] < 0.0  # turning right toward +0.25 bearing
+
+    # Once aligned within 0.20 rad (e.g. bearing=0.15 -> 0.15 rad), arrive cleanly.
+    det_aligned = {"timestamp": 1.2, "objects": [
+        {"name": "person", "confidence": 0.95, "position": [0.15, 0.0]},
+    ]}
+    dec_aligned = policy.step(detections=det_aligned, depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec_aligned.status == policy.ARRIVED
+
+
+
+
+
+
+
+
+
+
+
+
+def _mount_vendor(parent_frame, **extra):
+    mount = {
+        "schema": "motus.camera_mount/1",
+        "topic": "/rig/camera/body_mount",
+        "parent_frame": parent_frame,
+        "child_frame": "optical",
+        "mode": "static",
+        "length_unit": "m",
+        "transform_direction": "body_from_camera",
+        "epoch": "e1",
+        "version": "configured_mount_v1",
+        **extra,
+    }
+    return {
+        "frame_id": "optical",
+        "clock_id": "host_realtime",
+        "timestamp_semantics": "source_capture_mapped",
+        "clock_reference": {
+            "domain_id": "rig",
+            "clock_id": "host_realtime",
+            "timestamp_basis": "host_realtime",
+        },
+        "body_mount": mount,
+    }
+
+
+def test_body_projection_requires_a_declared_ground_origin():
+    """`navi` reads the transform's z as the camera's height above the ground.
+
+    A vendor `base_link` is usually the pelvis or the chassis plate, and the
+    two differ by the robot's whole standing height. Taking that number as a
+    ground height leaves the floor unfiltered, so it reads as a wall straight
+    ahead — a permanent "front blocked" with nothing in any log. It cannot be
+    told from the matrix either: 1.4 m above the ground and 0.4 m above a
+    pelvis are both plausible head mounts. So it has to be declared.
+    """
+    from plugins.navi import camera as camera_mod
+
+    # base_footprint is ground-projected by ROS convention: no extra field.
+    assert camera_mod.mount_topic(_mount_vendor("base_footprint"))
+
+    # base_link / body are not, and silence means "don't know", not "yes".
+    assert camera_mod.mount_topic(_mount_vendor("base_link")) is None
+    assert camera_mod.mount_topic(_mount_vendor("body")) is None
+
+    # ...but the publisher can say so, having normalised the translation.
+    assert camera_mod.mount_topic(_mount_vendor("base_link", origin="ground_projected"))
+    assert camera_mod.mount_topic(_mount_vendor("body", origin="ground_projected"))
+
+    # Anything else is still refused, including a plausible-looking value.
+    assert camera_mod.mount_topic(_mount_vendor("base_link", origin="base_link")) is None
+    assert camera_mod.mount_topic(_mount_vendor("pelvis", origin="ground_projected")) is None
+
+
+def test_an_undeclared_mount_origin_degrades_loudly_instead_of_projecting():
+    """The wrong direction to be wrong in is "quietly used anyway"."""
+    from plugins.navi import plugin
+
+    card = plugin.NaviPlugin({}, None)
+    card._running = True
+    card._binding = {"depth_map": "/rig/camera/depth"}
+    card._depth_vendor = _mount_vendor("base_link")
+
+    degraded = " ".join(card._degradations())
+    assert "ground_projected" in degraded and "2D" in degraded
+
+    card._depth_vendor = _mount_vendor("base_link", origin="ground_projected")
+    assert "ground_projected" not in " ".join(card._degradations())

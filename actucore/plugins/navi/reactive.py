@@ -286,11 +286,10 @@ _BASE_ANGLES = np.linspace(-math.pi / 2., math.pi / 2., 65, dtype=float)
 
 def _select_gap_heading(points, target_yaw, target_room, state, *,
                         front, rear, half_width, margin, cell, stop_line,
-                        side_coverage):
+                        side_coverage, half_fov_rad=None):
     """Evaluate all candidate headings with one vectorized swept-footprint pass."""
     pivot = (rear - front) / 2.
-    pass_w = passage_width(half_width) + cell
-    comfort_w = half_width + margin + cell
+    pass_w = max(passage_width(half_width), half_width + margin) + cell
     lookahead_max = min(2.5, max(1.4, target_room + .4))
 
     thetas = np.unique(np.concatenate((_BASE_ANGLES, np.array([0., target_yaw], dtype=float))))
@@ -347,6 +346,9 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     # empty space beyond the camera FOV edge never pulls off a clear straight path.
     need_reach = min(lookahead_max, max(stop_line + .55, target_room + front))
     score_reach = np.minimum(reach, need_reach)
+    if half_fov_rad is not None and not direct_blocked:
+        outside_fov = np.abs(thetas) > half_fov_rad
+        score_reach = np.where(outside_fov, np.minimum(score_reach, reach[t_idx]), score_reach)
     drivable = reach >= stop_line + .08
     score = (
         1.85 * score_reach
@@ -378,7 +380,8 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
 def command(obstacles, target_yaw, target_room, state, *, front, rear, half_width, margin,
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
-            front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.)):
+            front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
+            half_fov_rad=None):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -413,6 +416,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         combined, desired_yaw, target_room, state,
         front=front, rear=rear, half_width=half_width, margin=margin,
         cell=cell, stop_line=stop_line, side_coverage=side_coverage,
+        half_fov_rad=half_fov_rad,
     )
     if target_room <= .05 and target_observed:
         # Already at standoff distance: align cleanly toward the target.
@@ -423,6 +427,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     beside_body = (f_all >= -rear) & (f_all <= stop_line + .35)
     near_left = float(np.min(-r_all[beside_body & (r_all < 0.)], initial=math.inf))
     near_right = float(np.min(r_all[beside_body & (r_all >= 0.)], initial=math.inf))
+    near_wall = min(near_left, near_right) <= width + .35
     between_walls = (near_left <= width + .35) and (near_right <= width + .35)
     drivable = best_reach > stop_line + .08
     bypassing = drivable and (abs(best_heading - desired_yaw) > .18 or state.side != 0)
@@ -436,7 +441,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         state.blind_detour_m += max(0., measured[0]) * step_dt
     max_blind_m, max_blind_s = (2.0, 5.0) if in_passage else (1.5, 4.5)
     pivot_to_lost = (not target_observed and state.turn_clear
-                     and not in_passage and abs(desired_yaw) > .55)
+                     and not in_passage and not near_wall and abs(desired_yaw) > .55)
     blind_exhausted = (not target_observed
                        and (pivot_to_lost or state.blind_detour_m >= max_blind_m
                             or state.blind_detour_s >= max_blind_s))
@@ -480,15 +485,17 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
 
     room = min(best_reach, front_clearance) - stop_line
     obstacle_cap = braking_speed(room, braking, hold)
+    non_goal_cap = braking_speed(best_reach - stop_line, braking, hold)
     cap = min(obstacle_cap, braking_speed(target_room, braking, hold))
     forward = min(speed * max(0., math.cos(best_heading)), cap)
     if (forward_floor > 0. and target_observed and not state.side_limited
-            and abs(best_heading) <= .45 and target_room > .10
-            and 0. < forward < forward_floor <= obstacle_cap
-            and speed * max(0., math.cos(best_heading)) >= forward_floor):
-        # High-deadband legged chassis (e.g. min_vx=0.25 m/s): when obstacles are
-        # clear and only target_room dipped the braking curve below forward_floor,
-        # take an executable minimum-gait step instead of stalling short of arrival.
+            and abs(best_heading) <= .45 and target_room > .10 and room > .05
+            and 0. < forward < forward_floor <= non_goal_cap
+            and speed >= forward_floor):
+        # High-deadband legged chassis (e.g. min_vx=0.25 m/s): when non-goal
+        # obstacles are clear and only target proximity dipped speed below
+        # forward_floor, take an executable minimum-gait step instead of stalling
+        # short of arrival.
         forward = forward_floor
     if (not state.turn_clear and state.side_limited and state.near_front is None
             and forward < forward_floor <= cap and room >= .40 and abs(best_heading) <= .55

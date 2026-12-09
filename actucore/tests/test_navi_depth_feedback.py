@@ -111,7 +111,7 @@ def test_unpaired_target_range_can_only_veto_motion(paired_range, latest_range, 
 
 def register_dynamic_camera(card):
     declaration = dict(schema="motus.camera_mount/1", mode="dynamic", length_unit="m",
-                       parent_frame="base_link", child_frame="optical", transform_direction="body_from_camera",
+                       parent_frame="base_footprint", child_frame="optical", transform_direction="body_from_camera",
                        topic="/mount", epoch="epoch", version="v1")
     vendor = dict(frame_id="optical", clock_id="camera", body_mount=declaration,
                   timestamp_semantics="source_capture_mapped",
@@ -517,7 +517,7 @@ def test_optional_body_mount_unavailable_falls_back_to_2d_camera_mode(monkeypatc
             registration="registered_rectified",
             body_mount=dict(
                 schema="motus.camera_mount/1", topic="/rig/camera/rgbd/body_mount",
-                parent_frame="base_link", child_frame="optical", mode="dynamic",
+                parent_frame="base_footprint", child_frame="optical", mode="dynamic",
                 transform_direction="body_from_camera", status="unavailable",
             ),
         ),
@@ -535,5 +535,55 @@ def test_optional_body_mount_unavailable_falls_back_to_2d_camera_mode(monkeypatc
         packet = card.next_command()
     assert not card.observation()[1]["body_mount_required"]
     assert packet is not None and packet["values"][0] > 0.
+
+
+def test_depth_map_decodes_lazily_on_observation(monkeypatch):
+    import zlib
+    clock = [1000.0]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
+    card = plugin.NaviPlugin({}, None)
+    decode_calls = []
+    real_decode = plugin.depth_mod.decode
+
+    def spy_decode(payload):
+        decode_calls.append(len(payload))
+        return real_decode(payload)
+
+    monkeypatch.setattr(plugin.depth_mod, "decode", spy_decode)
+    frame = np.full((480, 640), 2500, "<u2")
+    raw = zlib.compress(frame.tobytes())
+    for _ in range(5):
+        card._on_depth_map(SimpleNamespace(data=raw, header=None))
+    # High-rate depth callbacks must not decompress until observation() consumes the latest frame.
+    assert decode_calls == []
+    _, depth, _ = card.observation()
+    assert len(decode_calls) == 1
+    assert depth is not None and depth["map"].shape == (480, 640)
+    # Repeated observation() on the same frame reuses the cached decode.
+    _, depth2, _ = card.observation()
+    assert len(decode_calls) == 1
+    assert depth2 is not None
+
+    # Corrupt compressed depth reports an error and yields depth=None.
+    card._on_depth_map(SimpleNamespace(data=b"not-zlib", header=None))
+    _, bad_depth, _ = card.observation()
+    assert bad_depth is None
+    assert "深度图解码失败" in card._last_error
+
+
+def test_static_body_mount_skips_redundant_json_parsing(monkeypatch):
+    card = plugin.NaviPlugin({}, None)
+    card._static_depth_mount = np.eye(4)
+    parse_calls = []
+    real_loads = plugin.json.loads
+
+    def spy_loads(text):
+        parse_calls.append(text)
+        return real_loads(text)
+
+    monkeypatch.setattr(plugin.json, "loads", spy_loads)
+    card._on_string("body_mount", SimpleNamespace(data='{"mode":"static"}'))
+    assert parse_calls == []
+
 
 
