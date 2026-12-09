@@ -61,6 +61,9 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
     from api import canvas, config as config_api, mcp_manage
 
     monkeypatch.setattr(config, 'DB_PATH', str(tmp_path / 'canvas.db'))
+    # An earlier test may leave config.main as a plain dict. Restore SQLite backing
+    # here so PUT /tool-config and GET /tool-configs use the same test database.
+    monkeypatch.setattr(config, 'main', config.ConfigDB())
     monkeypatch.setattr(canvas, '_editor_session', None)
     monkeypatch.setattr(canvas, '_layout_rev', 0)
     monkeypatch.setattr(config_api, '_start_project_task', None)
