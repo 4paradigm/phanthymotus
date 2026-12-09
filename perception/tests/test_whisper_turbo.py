@@ -251,7 +251,7 @@ def no_cuda_preload(monkeypatch):
 
 def test_worker_protocol_reuses_one_process_and_returns_language(tmp_path):
     adapter = fake_worker(tmp_path,
-        "print(json.dumps({'ready':True,'gpu':True}),flush=True)\n"
+        "print(json.dumps({'ready':True,'gpu':True,'lora_adapters':0}),flush=True)\n"
         "for line in sys.stdin:\n"
         " language=json.loads(line).get('language')\n"
         " print(json.dumps({'raw_text':language or 'auto',"
@@ -293,7 +293,7 @@ def test_release_interrupts_busy_worker_and_queued_calls_cannot_restart_it(tmp_p
     import subprocess
     marker = tmp_path / "received"
     adapter = fake_worker(tmp_path,
-        "print(json.dumps({'ready':True,'gpu':True}),flush=True)\n"
+        "print(json.dumps({'ready':True,'gpu':True,'lora_adapters':0}),flush=True)\n"
         "for line in sys.stdin:\n"
         f" pathlib.Path({str(marker)!r}).write_text('received')\n"
         " time.sleep(30)\n")
@@ -345,12 +345,23 @@ def test_release_interrupts_busy_worker_and_queued_calls_cannot_restart_it(tmp_p
         adapter.release()
 
 
+def test_worker_missing_language_adapters_fails_to_start(tmp_path):
+    (tmp_path / "lora").mkdir()
+    (tmp_path / "lora" / "ja.wslr").write_bytes(b"adapter")
+    adapter = fake_worker(tmp_path,
+        "print(json.dumps({'ready':True,'gpu':True,'lora_adapters':0}),flush=True)\n"
+        "for line in sys.stdin: pass\n")
+    with pytest.raises(RuntimeError, match="0 of 1 language adapters"):
+        adapter.prepare()
+    assert adapter._process is None
+
+
 def test_transient_worker_failure_recovers_but_release_is_final_until_prepare(tmp_path):
     marker = tmp_path / "booted"
     adapter = fake_worker(tmp_path,
         f"marker=pathlib.Path({str(marker)!r})\n"
         "first=not marker.exists()\nmarker.touch()\n"
-        "print(json.dumps({'ready':True,'gpu':True}),flush=True)\n"
+        "print(json.dumps({'ready':True,'gpu':True,'lora_adapters':0}),flush=True)\n"
         "for line in sys.stdin:\n"
         " print(json.dumps({'error':'temporary'} if first else "
         "{'raw_text':'recovered','predicted_language':'en'}),flush=True)\n")

@@ -88,6 +88,12 @@ class WhisperTurboAdapter(ASRAdapter):
             ready = self._read(60.0)
             if not ready.get("ready") or not ready.get("gpu"):
                 raise RuntimeError("Whisper Turbo failed CUDA initialization")
+            # A worker that finds no adapters still starts, and then quietly
+            # transcribes ja/th/ru with the base model.
+            expected = len(list((self._root / "lora").glob("*.wslr")))
+            if ready.get("lora_adapters") != expected:
+                raise RuntimeError(f"Whisper Turbo loaded {ready.get('lora_adapters')} "
+                                   f"of {expected} language adapters")
         except Exception:
             self._close_worker()
             raise
