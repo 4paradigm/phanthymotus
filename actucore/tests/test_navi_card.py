@@ -1056,6 +1056,17 @@ def test_a_camera_that_never_said_its_resolution_is_reported():
     assert any("像素框无法归一化" in n for n in card._degradations())
 
 
+def test_normalised_vop_boxes_work_without_a_camera_size_declaration():
+    card = _card()
+    card._running = True
+    card._descriptor = _descriptor()
+    card._binding = {"objects": "/o", "depth_map": "/d", "odom": "/a3/odom"}
+    card._state.target = "chair"
+    card._objects = {"objects": [{"name": "chair", "bbox_norm": [0.2, 0.3, 0.5, 0.7]}]}
+    assert card._box_stats()["target_has_box"] == 1
+    assert not any("像素框无法归一化" in note for note in card._degradations())
+
+
 def test_the_box_counters_localise_a_missing_overlay_box():
     """Four things have to line up for the overlay to draw a box, and "no box"
     used to be one symptom for all four. These counters say which."""

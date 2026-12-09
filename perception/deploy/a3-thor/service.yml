@@ -1,0 +1,18 @@
+perception:
+  image: __IMAGE__
+  container_name: embodied-perception
+  network_mode: host
+  volumes:
+    - /opt/phanthy-motus/models:/models
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - VOP_MODEL_DIR=/models/vop
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: always

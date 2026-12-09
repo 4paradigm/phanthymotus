@@ -248,7 +248,8 @@ def test_objects_are_published_with_center_relative_coordinates():
     # `bbox` rides along because publish_bbox defaults to on. No colour: this
     # path is given a bare shape tuple rather than pixels.
     assert objects == [{"name": "person", "position": [0.5, -0.5],
-                        "confidence": 0.9, "bbox": [100.0, 0.0, 200.0, 50.0]}]
+                        "confidence": 0.9, "bbox": [100.0, 0.0, 200.0, 50.0],
+                        "bbox_norm": [0.5, 0.0, 1.0, 0.5]}]
 
 
 def test_bbox_can_be_switched_off():
@@ -318,6 +319,7 @@ def test_the_full_frame_path_publishes_decoded_objects():
     assert payload["objects"] == [
         {"name": "door", "position": [0.5, -0.5], "confidence": 0.9,
          "bbox": [100.0, 0.0, 200.0, 50.0],
+         "bbox_norm": [0.5, 0.0, 1.0, 0.5],
          "color": "black gray neutral", "brightness": 0.0}
     ]
 
@@ -398,6 +400,7 @@ def test_recognize_by_photo_reports_objects_without_any_instance(tmp_path):
     # The caller cannot see the frame, so the pixel box is the only way back
     # to where in the image this was.
     assert obj["bbox"] == [100.0, 0.0, 200.0, 50.0]
+    assert obj["bbox_norm"] == [0.5, 0.0, 1.0, 0.5]
     assert result["image_size"] == [200, 100]
 
 

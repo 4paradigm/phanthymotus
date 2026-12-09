@@ -978,8 +978,7 @@ class NaviPlugin:
                 "odom_timing": {"max_age_ms": self._odom_max_age_ms,
                                 "interface": dict(self._odom_interface)},
                 # (width, height) of the frame vop's boxes are in. (0, 0) means
-                # no declaration arrived and boxes cannot be used — see
-                # `_degradations`.
+                # no declaration arrived. Pre-normalised VOP boxes are still usable.
                 "objects_frame": list(self._objects_frame),
                 "image_age_ms": (int(time.time() * 1000) - self._image_ms
                                  if self._image_ms else None),
@@ -1048,7 +1047,7 @@ class NaviPlugin:
         out.extend(self._response_notes)
         out.extend(self._odom_notes)
         out.extend(self._camera_notes)
-        if not all(self._objects_frame):
+        if not all(self._objects_frame) and not self._box_stats()["with_bbox_norm"]:
             # **Not a cosmetic loss.** Without the frame size vop's pixel boxes
             # cannot be normalised, and `target_distance` silently drops from
             # "percentile over the whole target" to "one small patch at its
