@@ -162,6 +162,10 @@ class Config:
     rotate_yaw_release: float = 0.06
     pitch_align_tol: float = 0.12
     pitch_align_release: float = 0.06
+    rotate_switch_margin_m: float = 0.35
+    rotate_switch_hits: int = 3
+    head_search_sweep_rad: float = 1.4
+    head_search_rate: float = 0.45
     half_vfov_rad: float = 0.666
     # The one place a normalised bearing becomes an angle.
     #
@@ -419,6 +423,9 @@ class State:
     rotate_coast_s: float = 0.0
     rotate_bearing: float | None = None
     rotate_pitch: float | None = None
+    rotate_switch_count: int = 0
+    rotate_search_leg_rad: float = 0.0
+    rotate_search_dir: float = 0.0
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -839,17 +846,53 @@ def _pitch_offset(obj) -> float:
     return float(position[1]) if len(position) > 1 else 0.0
 
 
-def _select_rotate_target(objects, name: str, config: Config, state: State):
+def _rotate_aim_point(obj) -> tuple[float, float]:
+    """Return normalised `(bearing, pitch)` aim point in [-1, 1].
+
+    For `person` with a valid `bbox_norm`, aim at horizontal centre and 25%
+    down from the top edge (face / upper-chest region) rather than box centre
+    (waist/hips), which is both more natural for head tracking and immune to
+    lower-body occlusion jitter. Other classes use the geometric centre.
+    """
+    bbox = obj.get("bbox_norm")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        try:
+            x1, y1, x2, y2 = (float(v) for v in bbox)
+        except (TypeError, ValueError):
+            x1 = y1 = x2 = y2 = -1.0
+        if 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0:
+            name = str(obj.get("name") or "").strip().lower()
+            v_ratio = 0.25 if name == "person" else 0.5
+            aim_x = (x1 + x2) - 1.0
+            aim_y = 2.0 * (y1 + v_ratio * (y2 - y1)) - 1.0
+            return _clamp(aim_x, 1.0), _clamp(aim_y, 1.0)
+    return _clamp(_bearing(obj), 1.0), _clamp(_pitch_offset(obj), 1.0)
+
+
+def _rotate_candidate_distance(obj, depth, config: Config) -> float | None:
+    if depth is None:
+        return None
+    name = str(obj.get("name") or "").strip().lower()
+    if name == "person":
+        dist = person_torso_distance(obj, depth)
+        if dist is not None:
+            return dist
+    return target_distance(obj, depth, config)
+
+
+def _select_rotate_target(objects, name: str, depth, config: Config, state: State):
     """Pick the best matching target for rotation-only following.
 
-    When already locked, lower-confidence detections (down to
-    `sustain_confidence`) may keep the lock alive, and candidates closest to
-    the previous image-plane position are preferred to avoid jumping between
-    same-class objects.
+    Returns `(obj, distance_m)`:
+    - When depth is available, acquisition prefers the **nearest** matching
+      target, and a locked track switches to a nearer target only after it
+      stays closer by `rotate_switch_margin_m` for `rotate_switch_hits` frames.
+    - Without depth, acquisition falls back to confidence + centrality, and
+      locked tracking maintains image-plane continuity.
     """
     wanted = (name or "").strip().lower()
     if not wanted:
-        return None
+        return None, None
     locked = (state.rotate_hits >= config.confirm_hits
               and state.rotate_bearing is not None)
     min_conf = config.sustain_confidence if locked else config.min_confidence
@@ -863,16 +906,48 @@ def _select_rotate_target(objects, name: str, config: Config, state: State):
         pool = exact or [o for o in candidates
                          if wanted in str(o.get("name", "")).lower()]
     if not pool:
-        return None
-    if locked:
-        prev_b = state.rotate_bearing or 0.0
-        prev_p = state.rotate_pitch or 0.0
-        return min(pool, key=lambda o: (
-            math.hypot(_bearing(o) - prev_b, _pitch_offset(o) - prev_p),
-            -round(float(o.get("confidence") or 0), 2),
-        ))
-    return max(pool, key=lambda o: (round(float(o.get("confidence") or 0), 2),
-                                    -abs(_bearing(o))))
+        state.rotate_switch_count = 0
+        return None, None
+
+    dists = {id(o): _rotate_candidate_distance(o, depth, config) for o in pool}
+    with_dist = [o for o in pool if dists[id(o)] is not None]
+
+    if not locked:
+        state.rotate_switch_count = 0
+        if with_dist:
+            best = min(with_dist, key=lambda o: (
+                dists[id(o)],
+                -round(float(o.get("confidence") or 0), 2),
+                abs(_bearing(o)),
+            ))
+            return best, dists[id(best)]
+        best = max(pool, key=lambda o: (round(float(o.get("confidence") or 0), 2),
+                                        -abs(_bearing(o))))
+        return best, None
+
+    prev_b = state.rotate_bearing or 0.0
+    prev_p = state.rotate_pitch or 0.0
+    current = min(pool, key=lambda o: (
+        math.hypot(_rotate_aim_point(o)[0] - prev_b,
+                   _rotate_aim_point(o)[1] - prev_p),
+        -round(float(o.get("confidence") or 0), 2),
+    ))
+    cur_dist = dists[id(current)]
+
+    if with_dist:
+        nearest = min(with_dist, key=lambda o: dists[id(o)])
+        near_dist = dists[id(nearest)]
+        if (nearest is not current and cur_dist is not None
+                and near_dist < cur_dist - config.rotate_switch_margin_m):
+            state.rotate_switch_count += 1
+            if state.rotate_switch_count >= config.rotate_switch_hits:
+                state.rotate_switch_count = 0
+                return nearest, near_dist
+        else:
+            state.rotate_switch_count = 0
+    else:
+        state.rotate_switch_count = 0
+    return current, cur_dist
 
 
 def _hysteresis(error: float, active: bool, engage: float, release: float) -> bool:
@@ -883,7 +958,7 @@ def _hysteresis(error: float, active: bool, engage: float, release: float) -> bo
     return mag > engage
 
 
-def _decide_rotate(detections, config: Config, state: State,
+def _decide_rotate(detections, depth, config: Config, state: State,
                    dt: float) -> Decision:
     """Rotation-only target following (`rotate_to`).
 
@@ -896,15 +971,16 @@ def _decide_rotate(detections, config: Config, state: State,
         return Decision(stop if any(state.commanded) else None, BLIND,
                         "等待视觉检测结果")
 
-    obj = _select_rotate_target(detections.get("objects"), state.target,
-                                config, state)
+    obj, distance = _select_rotate_target(
+        detections.get("objects"), state.target, depth, config, state)
     if obj is not None:
-        bearing = _clamp(_bearing(obj), 1.0)
-        pitch_err = _clamp(_pitch_offset(obj), 1.0)
+        bearing, pitch_err = _rotate_aim_point(obj)
         state.rotate_hits = min(state.rotate_hits + 1, config.confirm_hits + 1)
         state.rotate_coast_s = 0.0
         state.searching_for_s = 0.0
         state.searched_rad = 0.0
+        state.rotate_search_leg_rad = 0.0
+        state.rotate_search_dir = 0.0
         state.rotate_bearing = bearing
         state.rotate_pitch = pitch_err
         state.last_seen_side = 1.0 if bearing >= 0.0 else -1.0
@@ -913,7 +989,7 @@ def _decide_rotate(detections, config: Config, state: State,
             return Decision(
                 stop, ALIGNING,
                 f"确认目标中 ({state.rotate_hits}/{config.confirm_hits})",
-                bearing=bearing, pitch=pitch_err)
+                distance_m=distance, bearing=bearing, pitch=pitch_err)
 
         wz = 0.0
         yaw_ok = True
@@ -950,14 +1026,14 @@ def _decide_rotate(detections, config: Config, state: State,
             if not state.rotate_continuous:
                 state.arrived = True
                 return Decision(stop, ARRIVED, "已对准目标",
-                                bearing=bearing, pitch=pitch_err)
+                                distance_m=distance, bearing=bearing, pitch=pitch_err)
             return Decision(stop, ALIGNING, "已对准目标，保持跟随",
-                            bearing=bearing, pitch=pitch_err)
+                            distance_m=distance, bearing=bearing, pitch=pitch_err)
 
         return Decision(
             _rotate_twist(wy, wz), ALIGNING,
             f"旋转跟随目标 (bearing={bearing:+.2f}, pitch={pitch_err:+.2f})",
-            bearing=bearing, pitch=pitch_err)
+            distance_m=distance, bearing=bearing, pitch=pitch_err)
 
     # Target not seen in this frame.
     if state.rotate_hits >= config.confirm_hits and state.rotate_coast_s < config.max_coast_s:
@@ -965,20 +1041,43 @@ def _decide_rotate(detections, config: Config, state: State,
         return Decision(stop, ALIGNING, "目标短暂丢失，保持当前朝向",
                         bearing=state.rotate_bearing, pitch=state.rotate_pitch)
 
-    # Lost lock.
+    # Lost lock -> active search (ping-pong head scan or 360-deg chassis turn).
     state.rotate_hits = 0
+    state.rotate_switch_count = 0
     state.rotate_yaw_active = False
     state.rotate_pitch_active = False
-    if state.rotate_search and config.search_rate > 0.0 and config.wz_max > 0.0:
-        wz = -state.last_seen_side * min(config.search_rate, config.wz_max)
-        state.searching_for_s += max(0.0, dt)
-        state.searched_rad += abs(wz) * max(0.0, dt)
-        if not state.rotate_continuous and (
-                state.searched_rad >= config.search_sweep_rad
-                or state.searching_for_s >= config.search_timeout_s):
-            state.failed_reason = f"旋转搜索一圈未找到目标 {state.target!r}"
-            return Decision(stop, FAILED, state.failed_reason)
-        return Decision(_rotate_twist(0.0, wz), SEARCHING, "旋转搜索目标")
+    if state.rotate_search and config.wz_max > 0.0:
+        step_dt = max(0.0, dt)
+        state.searching_for_s += step_dt
+        if config.wy_max > 0.0:
+            # Head / pan-tilt actuator with physical yaw limits: ping-pong scan.
+            rate = min(config.head_search_rate, config.wz_max)
+            if state.rotate_search_dir == 0.0:
+                state.rotate_search_dir = -state.last_seen_side
+            wz = state.rotate_search_dir * rate
+            delta = abs(wz) * step_dt
+            state.rotate_search_leg_rad += delta
+            state.searched_rad += delta
+            if state.rotate_search_leg_rad >= config.head_search_sweep_rad:
+                state.rotate_search_dir = -state.rotate_search_dir
+                state.rotate_search_leg_rad = 0.0
+            if not state.rotate_continuous and (
+                    state.searched_rad >= config.head_search_sweep_rad * 2.5
+                    or state.searching_for_s >= config.search_timeout_s):
+                state.failed_reason = f"左右转头搜索未找到目标 {state.target!r}"
+                return Decision(stop, FAILED, state.failed_reason)
+            return Decision(_rotate_twist(0.0, wz), SEARCHING, "左右转头搜索目标")
+
+        if config.search_rate > 0.0:
+            # Planar chassis (`loco_servo`): continuous 360-degree in-place turn.
+            wz = -state.last_seen_side * min(config.search_rate, config.wz_max)
+            state.searched_rad += abs(wz) * step_dt
+            if not state.rotate_continuous and (
+                    state.searched_rad >= config.search_sweep_rad
+                    or state.searching_for_s >= config.search_timeout_s):
+                state.failed_reason = f"旋转搜索一圈未找到目标 {state.target!r}"
+                return Decision(stop, FAILED, state.failed_reason)
+            return Decision(_rotate_twist(0.0, wz), SEARCHING, "原地转身搜索目标")
 
     return Decision(stop, SEARCHING, "等待目标出现在视野中")
 
@@ -1791,7 +1890,7 @@ def _decide(detections, depth, odom, config: Config, state: State,
         return Decision(None, IDLE, "no navigation target")
 
     if state.mode == "rotate":
-        return _decide_rotate(detections, config, state, dt)
+        return _decide_rotate(detections, depth, config, state, dt)
 
     if config.reactive_unregistered_depth:
         stop = _twist(0., 0., 0.) if any(state.commanded) else None

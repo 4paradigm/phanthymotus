@@ -913,6 +913,9 @@ class NaviPlugin:
             if self._config.wz_max <= 0 and self._config.wy_max <= 0:
                 return self._error("下游执行器没有旋转自由度（wy/wz 均为 0），无法执行 rotate_to")
             if raw_search is None:
+                # Default: actively search when target is absent — ping-pong
+                # head scan on head_servo (wy_max > 0) or 360-degree turn on
+                # loco_servo (wz_max > 0).
                 search = self._config.wz_max > 0 and (
                     self._config.wy_max > 0 or self._config.search_rate > 0
                 )

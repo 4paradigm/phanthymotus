@@ -247,3 +247,72 @@ def test_view_render_with_pitch():
         clearance=None, coverage=0.0, config=cfg,
     )
     assert frame.shape == (480, 640, 3)
+
+
+def test_rotate_to_picks_nearest_target_with_depth_and_hysteresis():
+    import numpy as np
+
+    cfg = P.Config(wy_max=0.6, wz_max=1.0, rotate_switch_margin_m=0.35, rotate_switch_hits=3)
+    state = P.State(target="person", mode="rotate", rotate_continuous=True)
+
+    # Depth map: left half is 3.0 m (far person), right half is 1.5 m (near person).
+    depth_map = np.full((100, 100), 3.0, dtype=np.float32)
+    depth_map[:, 55:] = 1.5
+    depth = {"map": depth_map}
+
+    far_person = {"name": "person", "position": [-0.5, 0.0],
+                  "bbox_norm": [0.10, 0.10, 0.40, 0.90], "confidence": 0.95}
+    near_person = {"name": "person", "position": [0.5, 0.0],
+                   "bbox_norm": [0.60, 0.10, 0.90, 0.90], "confidence": 0.80}
+
+    # Acquisition picks near_person (1.5 m) despite far_person having higher confidence.
+    for _ in range(3):
+        dec = P.step(detections={"objects": [far_person, near_person]},
+                     depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec.distance_m == pytest.approx(1.5, abs=0.05)
+    assert dec.bearing > 0.0  # right side (near_person)
+    assert dec.values[5] < 0.0  # turn right
+
+    # Now left person walks even closer (1.0 m, >0.35 m closer than 1.5 m):
+    # holds lock for 2 frames, then switches on the 3rd consecutive frame.
+    depth_map[:, :45] = 1.0
+    for _ in range(2):
+        dec = P.step(detections={"objects": [far_person, near_person]},
+                     depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+        assert dec.bearing > 0.0  # still locked to right person
+    dec = P.step(detections={"objects": [far_person, near_person]},
+                 depth=depth, odom=None, config=cfg, state=state, dt=0.1)
+    assert dec.bearing < 0.0  # switched to closer left person
+    assert dec.distance_m == pytest.approx(1.0, abs=0.05)
+
+
+def test_head_servo_ping_pong_scan_reverses_direction_when_target_missing():
+    cfg = P.Config(wy_max=0.6, wz_max=1.0, head_search_rate=0.5, head_search_sweep_rad=0.5)
+    state = P.State(target="person", mode="rotate", rotate_continuous=True, rotate_search=True)
+
+    signs = []
+    for _ in range(25):
+        dec = P.step(detections={"objects": []}, depth=None, odom=None,
+                     config=cfg, state=state, dt=0.1)
+        assert dec.status == P.SEARCHING
+        assert dec.values[:5] == [0.0, 0.0, 0.0, 0.0, 0.0]
+        assert abs(dec.values[5]) == pytest.approx(0.5)
+        signs.append(1 if dec.values[5] > 0 else -1)
+    # Must sweep one way, then reverse to the opposite direction.
+    assert -1 in signs and 1 in signs
+
+
+def test_person_aim_point_uses_upper_quarter_of_bbox_while_objects_use_center():
+    # Full-body person box y in [0.1, 0.9] -> center is 0.5 (pitch=0.0),
+    # upper 25% is 0.1 + 0.25*0.8 = 0.3 -> pitch = 2*0.3 - 1 = -0.4 (aim up at face/chest).
+    person = {"name": "person", "position": [0.0, 0.0],
+              "bbox_norm": [0.3, 0.1, 0.7, 0.9], "confidence": 0.9}
+    bx, by = P._rotate_aim_point(person)
+    assert bx == pytest.approx(0.0)
+    assert by == pytest.approx(-0.4)
+
+    chair = {"name": "chair", "position": [0.0, 0.0],
+             "bbox_norm": [0.3, 0.1, 0.7, 0.9], "confidence": 0.9}
+    cx, cy = P._rotate_aim_point(chair)
+    assert cx == pytest.approx(0.0)
+    assert cy == pytest.approx(0.0)
