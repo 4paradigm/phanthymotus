@@ -382,6 +382,7 @@ class _PoseNode(Node):
     _live_segment_direct_score = 0.68
     _live_segment_confirm_windows = 2
     _live_segment_upper_min_ratio = 0.5
+    _live_segment_rebind_min_iou = 0.35
     _live_segment_async = True
     _live_segment_activity = None
     _live_segment_activity_at = 0.0
@@ -1197,12 +1198,15 @@ class _PoseNode(Node):
         return (visible / total) if total > 0 else 1.0
 
     @staticmethod
-    def _select_live_person(persons: list, primary_box=None, track_id=None):
+    def _select_live_person(persons: list, primary_box=None, track_id=None,
+                            min_iou: Optional[float] = None):
         """Return the person dict matching `track_id` or `primary_box`."""
         if not persons:
             return None
         if track_id is not None:
-            return next((p for p in persons if p.get("id") == track_id), None)
+            matched = next((p for p in persons if p.get("id") == track_id), None)
+            if matched is not None or min_iou is None:
+                return matched
         if primary_box is not None:
             candidates = [p for p in persons if p.get("track") is not None] or persons
             pa = [float(v) for v in primary_box]
@@ -1210,7 +1214,7 @@ class _PoseNode(Node):
 
             def _iou_and_l1(person):
                 pb = person.get("box")
-                if not pb or len(pb) < 4:
+                if pb is None or len(pb) < 4:
                     return 0.0, float("inf")
                 ix1 = max(pa[0], float(pb[0]))
                 iy1 = max(pa[1], float(pb[1]))
@@ -1225,9 +1229,15 @@ class _PoseNode(Node):
 
             scored = [(idx, *_iou_and_l1(p), p) for idx, p in enumerate(candidates)]
             best_iou = max(item[1] for item in scored)
+            if min_iou is not None:
+                if best_iou < float(min_iou):
+                    return None
+                return max(scored, key=lambda item: (item[1], -item[2], -item[0]))[3]
             if best_iou > 0.05:
                 return max(scored, key=lambda item: (item[1], -item[2], -item[0]))[3]
             return min(scored, key=lambda item: (item[2], item[0]))[3]
+        if min_iou is not None:
+            return None
         return persons[0]
 
     def _live_worker(self) -> None:
@@ -1361,8 +1371,13 @@ class _PoseNode(Node):
             target = self._select_live_person(person_refs, primary_box=primary_box)
             self._live_segment_activity = live_act
             self._live_segment_activity_at = now_mono
+            box_src = primary_box
+            if box_src is None or len(box_src) < 4:
+                box_src = target.get("box") if target is not None else None
             self._live_segment_box = (
-                [float(v) for v in primary_box] if primary_box is not None else None
+                [float(v) for v in box_src[:4]]
+                if box_src is not None and len(box_src) >= 4
+                else None
             )
             self._live_segment_track_id = target["id"] if target is not None else None
             self._live_segment_count += 1
@@ -1440,12 +1455,35 @@ class _PoseNode(Node):
             track_id = self._live_segment_track_id
             live_box = self._live_segment_box
             last_pred = dict(self._last_prediction)
+        rebound = False
         if track_id is not None:
             target = self._select_live_person(persons, track_id=track_id)
+            if target is None and live_box is not None:
+                target = self._select_live_person(
+                    persons, primary_box=live_box,
+                    min_iou=self._live_segment_rebind_min_iou,
+                )
+                rebound = target is not None
+        elif live_box is not None:
+            target = self._select_live_person(
+                persons, primary_box=live_box,
+                min_iou=self._live_segment_rebind_min_iou,
+            )
+            rebound = target is not None
         else:
-            target = self._select_live_person(persons, primary_box=live_box)
+            target = self._select_live_person(persons)
         if target is None:
             return
+        target_box = target.get("box")
+        has_valid_box = target_box is not None and len(target_box) >= 4
+        if rebound or has_valid_box:
+            with self._live_lock:
+                if (self._live_segment_activity is live_act
+                        and self._live_segment_track_id == track_id):
+                    if rebound:
+                        self._live_segment_track_id = target.get("id")
+                    if has_valid_box:
+                        self._live_segment_box = [float(v) for v in target_box[:4]]
         target["verdict"] = {
             **target["verdict"],
             "activity": live_act,

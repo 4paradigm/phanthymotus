@@ -1800,3 +1800,140 @@ def test_live_sliding_window_runs_off_pose_thread_without_blocking_frames(monkey
     finally:
         release.set()
         node.stop()
+
+
+def _make_live_track_node(primary_box=None, action=None):
+    row = np.array(_standing_row(), np.float32)
+    act = action or {
+        'action_id': 47, 'name': 'phone call', 'name_zh': '打电话',
+        'score': 0.96, 'source': 'segment-dual',
+    }
+
+    class _StubBackend:
+        supports_need_image = True
+        last_error = None
+
+        def __init__(self):
+            self.primary_box = primary_box
+            self.activity = act
+
+        def recognize(self, received, stop_event, *, need_image=True):
+            return {
+                'primary_box': self.primary_box,
+                'activity': self.activity,
+                'evidence': {'best_action_id': self.activity['action_id'], 'best_score': self.activity['score']},
+            }
+
+    backend = _StubBackend()
+    node = pose._PoseNode(
+        '/cam/live_rebind', None, .35, 10., 'live_rebind',
+        classifier=_FinalClassifier(), segment_backend=backend,
+    )
+    buf = node._segment_buffer
+    for i in range(10):
+        t = 100.0 + i * 0.2
+        buf.append(b'', t)
+        buf.record_pose(t, row[None, :4], row[None, 4], row[6:].reshape(1, 17, 3), (480, 640))
+    return node, backend, row
+
+
+def test_live_sliding_window_rebinds_on_track_id_jump_with_high_iou():
+    box = [200.0, 100.0, 360.0, 420.0]
+    node, backend, _ = _make_live_track_node(primary_box=np.array(box, np.float32))
+    try:
+        p1 = {'id': 1, 'track': SimpleNamespace(activity=None), 'box': list(box), 'verdict': {'posture': 'standing'}}
+        node._maybe_update_live_segment(101.8, [p1])
+        assert node._live_segment_track_id == 1
+        assert node._live_segment_box == pytest.approx(box)
+
+        # Tracker reassigns a new track_id to the same person in place (IoU > 0.85 >= 0.35).
+        shifted_box = [206.0, 102.0, 366.0, 422.0]
+        p2_same = {
+            'id': 2, 'track': SimpleNamespace(activity=None),
+            'box': list(shifted_box), 'verdict': {'posture': 'standing'},
+        }
+        node._apply_live_segment_activity(102.0, [p2_same])
+        assert p2_same['verdict']['activity']['name'] == 'phone call'
+        assert p2_same['verdict']['activity']['score'] == 0.96
+        assert p2_same['verdict']['activity']['source'] == 'segment-live'
+        assert p2_same['track'].activity['name'] == 'phone call'
+        assert node._last_actions[2] == 'phone call'
+        assert node._live_segment_track_id == 2
+        assert node._live_segment_box == pytest.approx(shifted_box)
+
+        # Even when backend returns primary_box=None, _live_segment_box falls back to target['box']
+        # so a subsequent track_id jump still rebinds cleanly.
+        node._reset_live_segment_state()
+        backend.primary_box = None
+        p_init = {'id': 10, 'track': SimpleNamespace(activity=None), 'box': list(box), 'verdict': {'posture': 'standing'}}
+        node._maybe_update_live_segment(101.8, [p_init])
+        assert node._live_segment_track_id == 10
+        assert node._live_segment_box == pytest.approx(box)
+
+        p_rebound = {
+            'id': 11, 'track': SimpleNamespace(activity=None),
+            'box': [204.0, 100.0, 364.0, 420.0], 'verdict': {'posture': 'standing'},
+        }
+        node._apply_live_segment_activity(102.0, [p_rebound])
+        assert p_rebound['verdict']['activity']['name'] == 'phone call'
+        assert node._live_segment_track_id == 11
+    finally:
+        node.stop()
+
+
+def test_live_sliding_window_does_not_leak_to_distant_bystander_on_low_iou():
+    box = [200.0, 100.0, 360.0, 420.0]
+    node, _, _ = _make_live_track_node(primary_box=np.array(box, np.float32))
+    try:
+        p1 = {'id': 1, 'track': SimpleNamespace(activity=None), 'box': list(box), 'verdict': {'posture': 'standing'}}
+        node._maybe_update_live_segment(101.8, [p1])
+        assert node._live_segment_track_id == 1
+
+        # Person 1 leaves; only a distant bystander (IoU = 0.0) remains.
+        far_bystander = {
+            'id': 2, 'track': SimpleNamespace(activity=None),
+            'box': [440.0, 100.0, 600.0, 420.0], 'verdict': {'posture': 'standing'},
+        }
+        node._apply_live_segment_activity(102.0, [far_bystander])
+        assert 'activity' not in far_bystander['verdict']
+        assert far_bystander['track'].activity is None
+        assert node._live_segment_track_id == 1
+
+        # Even a slightly overlapping neighbor below IoU 0.35 (here IoU ~ 0.103) must not inherit it.
+        low_iou_neighbor = {
+            'id': 3, 'track': SimpleNamespace(activity=None),
+            'box': [330.0, 100.0, 490.0, 420.0], 'verdict': {'posture': 'standing'},
+        }
+        node._apply_live_segment_activity(102.1, [low_iou_neighbor])
+        assert 'activity' not in low_iou_neighbor['verdict']
+        assert low_iou_neighbor['track'].activity is None
+        assert node._live_segment_track_id == 1
+    finally:
+        node.stop()
+
+
+def test_live_sliding_window_prefers_exact_track_id_over_overlapping_neighbor():
+    box = [200.0, 100.0, 360.0, 420.0]
+    node, _, _ = _make_live_track_node(primary_box=np.array(box, np.float32))
+    try:
+        p1 = {'id': 1, 'track': SimpleNamespace(activity=None), 'box': list(box), 'verdict': {'posture': 'standing'}}
+        node._maybe_update_live_segment(101.8, [p1])
+        assert node._live_segment_track_id == 1
+
+        # Person 1 moves slightly while person 2 steps closer to the old live_box.
+        # Because track_id=1 is still present, exact track_id must strictly win.
+        p1_moved = {
+            'id': 1, 'track': SimpleNamespace(activity=None),
+            'box': [230.0, 100.0, 390.0, 420.0], 'verdict': {'posture': 'standing'},
+        }
+        p2_closer = {
+            'id': 2, 'track': SimpleNamespace(activity=None),
+            'box': [202.0, 100.0, 362.0, 420.0], 'verdict': {'posture': 'standing'},
+        }
+        node._apply_live_segment_activity(102.0, [p2_closer, p1_moved])
+        assert p1_moved['verdict']['activity']['name'] == 'phone call'
+        assert 'activity' not in p2_closer['verdict']
+        assert p2_closer['track'].activity is None
+        assert node._live_segment_track_id == 1
+    finally:
+        node.stop()
