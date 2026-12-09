@@ -45,8 +45,10 @@ from ..control_stream import build as build_message
 from ..control_stream import negotiate
 from . import camera as camera_mod
 from . import depth as depth_mod
+from . import lidar as lidar_mod
 from . import odom as odom_mod
 from . import policy as policy_mod
+from . import reactive as reactive_mod
 
 log = logging.getLogger(__name__)
 
@@ -234,6 +236,9 @@ class NaviPlugin:
         self._motion_samples = deque(maxlen=256)
         self._odom = None
         self._odom_ms = 0
+        self._lidar_points = None
+        self._lidar_ms = 0
+        self._lidar_meta = {}
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
@@ -579,6 +584,9 @@ class NaviPlugin:
             self._image_ms = 0
             self._objects = self._odom = self._depth_map = self._depth_raw = self._view_depth_map = None
             self._objects_ms = self._odom_ms = self._depth_ms = 0
+            self._lidar_points = None
+            self._lidar_ms = 0
+            self._lidar_meta = {}
             self._depth_bands = {}
             self._recent.clear()
         try:
@@ -1234,6 +1242,10 @@ class NaviPlugin:
                 "objects_frame": list(self._objects_frame),
                 "image_age_ms": (int(time.time() * 1000) - self._image_ms
                                  if self._image_ms else None),
+                "lidar_age_ms": (int(time.time() * 1000) - self._lidar_ms
+                                 if self._lidar_ms else None),
+                "lidar_points": (int(len(self._lidar_points))
+                                 if self._lidar_points is not None else 0),
                 # Why the overlay has a box or has not, without guessing: how
                 # many detections arrived, how many carry a usable box, and how
                 # many of those are the thing being chased.
@@ -1364,6 +1376,7 @@ class NaviPlugin:
 
         ("/objects", "objects"),
         ("/state/odom", "odom"),
+        ("/state/laser_scan", "lidar"),
     )
 
     @staticmethod
@@ -1419,7 +1432,7 @@ class NaviPlugin:
         结论是「什么都不发，让下游 watchdog 停住底盘」，正是此时该做的事。
         """
         bound = {"objects": "", "depth_map": "", "depth_summary": "", "odom": "",
-                 "image": ""}
+                 "image": "", "lidar": ""}
         unknown = []
 
         for topic in topics:
@@ -1576,7 +1589,7 @@ class NaviPlugin:
                 **_cb_kwargs(_new_callback_group(node)),
             )
         obs_group = _new_callback_group(node)
-        for role in ("objects", "depth_summary", "odom"):
+        for role in ("objects", "depth_summary", "odom", "lidar"):
             # A summary has its own receipt time and cannot refresh a wired depth map.
             if role == "depth_summary" and bound["depth_map"]:
                 continue
@@ -1688,6 +1701,11 @@ class NaviPlugin:
             elif role == "depth_summary":
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
+            elif role == "lidar":
+                pts, meta = lidar_mod.parse_scan(payload)
+                self._lidar_points = pts
+                self._lidar_meta = meta
+                self._lidar_ms = now
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:
@@ -2018,6 +2036,18 @@ class NaviPlugin:
                 odom_age = now - self._odom_ms
                 odom = (self._odom
                         if 0 <= odom_age <= feedback_age else None)
+                if (self._lidar_points is not None
+                        and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms):
+                    lpts = self._lidar_points
+                    ldelta = odom_mod.planar_delta(
+                        self._motion_samples, self._lidar_ms, now, feedback_age)
+                    if ldelta is not None and len(lpts):
+                        lpts = reactive_mod.register_depth(lpts, ldelta)
+                    if depth is None:
+                        depth = {"map": None, "bands": {}}
+                    depth["lidar_points"] = lpts
+                    depth["lidar_verified_mount"] = bool(
+                        self._lidar_meta.get("verified_mount"))
                 return objects, depth, odom
         return None, None, None
 

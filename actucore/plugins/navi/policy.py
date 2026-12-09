@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import depth as depth_mod, reactive
+from . import depth as depth_mod, lidar as lidar_mod, reactive
 from .camera import half_fov as _resolve_half_fov
 from .camera import half_vfov as _resolve_half_vfov
 from .track import TENTATIVE, Tracker
@@ -177,6 +177,9 @@ class Config:
     head_obstacle_pitch_down_rad: float = 0.75  # ~43 deg total camera pitch-down for near-field obstacles
     head_forward_max_yaw_rad: float = 0.61      # ~35 deg max yaw for forward corridor coverage
     head_forward_max_pitch_down_rad: float = 0.91  # ~52 deg max pitch-down for forward corridor coverage
+    head_lidar_max_yaw_rad: float = 1.15        # ~66 deg max yaw when fresh 360-deg LiDAR guards chassis
+    head_lidar_offaxis_vx_max: float = 0.20     # m/s cap when head is >35 deg off-axis on LiDAR guard
+    max_lidar_age_ms: int = 600
     head_k_yaw: float = 1.2
     head_k_pitch: float = 0.6
     head_k_pitch_rad: float = 1.0
@@ -1179,22 +1182,24 @@ def _camera_yaw_pitch(depth) -> tuple[float | None, float | None]:
     return cam_yaw, cam_pitch_down
 
 
-def _camera_covers_forward(mount, config: Config) -> bool:
+def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) -> bool:
     """Whether the camera still covers the forward obstacle corridor.
 
     Without head coordination, preserves the original `mount[0, 2] >= 0.75`
     check. With head coordination active, separates yaw coverage from
     pitch-down inspection so pitching down to ~43-48 deg for low near-field
     obstacles while yawed ~24 deg does not trip a false forward-blind stop.
+    When fresh 360-deg LiDAR is fused, unlocks wider head yaw (`head_lidar_max_yaw_rad`).
     """
     if config.head_wy_max <= 0.0 and config.head_wz_max <= 0.0:
         return float(mount[0, 2]) >= 0.75
     cam_yaw, cam_pitch = _camera_yaw_pitch({"body_from_optical": mount})
     if cam_yaw is None or cam_pitch is None:
         return False
+    max_yaw = config.head_lidar_max_yaw_rad if lidar_fresh else config.head_forward_max_yaw_rad
     return (
         float(mount[0, 2]) > 0.0
-        and abs(cam_yaw) <= config.head_forward_max_yaw_rad
+        and abs(cam_yaw) <= max_yaw
         and -0.15 <= cam_pitch <= config.head_forward_max_pitch_down_rad
     )
 
@@ -1285,12 +1290,19 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
     if cam_yaw is None:
         return HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
 
+    lidar_pts = (depth or {}).get("lidar_points")
+    lidar_fresh = lidar_pts is not None and len(lidar_pts) > 0
+    max_avoid_yaw = (
+        min(config.head_lidar_max_yaw_rad - 0.10, 1.05)
+        if lidar_fresh else config.head_avoid_yaw_rad
+    )
+
     # Outside forward safety envelope or blind: recenter head toward 0 so
     # forward corridor coverage is restored while chassis turns to face target.
     pitch_out = (cam_pitch is not None
                  and (cam_pitch > config.head_forward_max_pitch_down_rad - 0.04
                       or cam_pitch < -0.10))
-    if abs(cam_yaw) > config.head_avoid_yaw_rad + 0.03 or pitch_out or decision.status == BLIND:
+    if abs(cam_yaw) > max_avoid_yaw + 0.03 or pitch_out or decision.status == BLIND:
         wz = 0.0
         if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
@@ -1301,7 +1313,7 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
                             "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
 
     # Constrained active gaze within forward-corridor safety envelope.
-    envelope = (config.head_avoid_yaw_rad
+    envelope = (max_avoid_yaw
                 if decision.status == AVOIDING
                 else config.head_approach_yaw_rad)
     target_yaw_body = 0.0
@@ -1733,7 +1745,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
         return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
-    if use_body and not _camera_covers_forward(mount, config):
+    lidar_pts = (depth or {}).get("lidar_points")
+    lidar_fresh = lidar_pts is not None and len(lidar_pts) > 0
+    if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_fresh):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if use_body and not state.reactive.body_projection:
         avoid = state.reactive = reactive.Avoidance(body_projection=True,
@@ -2060,6 +2074,36 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     target_speed = gain * room
     if live and forward_floor > 0. and room > .10 and 0. < target_speed < forward_floor:
         target_speed = forward_floor
+
+    # Fuse fresh 2D LiDAR points in base_link with depth obstacles for 360-deg
+    # near-field clearance and turning safety; mask the tracked person's legs
+    # so approaching a person does not prematurely trigger an obstacle stop.
+    if lidar_fresh:
+        raw_obstacles = (np.vstack((raw_obstacles, lidar_pts))
+                         if len(raw_obstacles) else lidar_pts)
+        filtered_lidar = lidar_pts
+        if (track is not None and track.range_known
+                and track.name.lower() == "person"):
+            filtered_lidar = lidar_mod.mask_target_legs(
+                lidar_pts, float(track.position[0]), -float(track.position[1]),
+                radius_m=0.40)
+        if len(filtered_lidar):
+            obstacles = (np.vstack((obstacles, filtered_lidar))
+                         if len(obstacles) else filtered_lidar)
+            in_corridor = (
+                (filtered_lidar[:, 0] > 0.0)
+                & (np.abs(filtered_lidar[:, 1]) <= _keepout_m(config))
+            )
+            if in_corridor.any():
+                lidar_min = float(filtered_lidar[in_corridor, 0].min())
+                if state.last_clearance is None or lidar_min < state.last_clearance:
+                    state.last_clearance = lidar_min
+        if use_body:
+            cam_yaw_now, _ = _camera_yaw_pitch(depth)
+            if (cam_yaw_now is not None
+                    and abs(cam_yaw_now) > config.head_forward_max_yaw_rad):
+                target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
+
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
         half_width=config.half_width_m, margin=.10 * config.half_width_m,
