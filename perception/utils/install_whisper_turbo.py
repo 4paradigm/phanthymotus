@@ -22,6 +22,26 @@ API_URL = ("https://modelscope.cn/api/v1/models/"
            "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/repo?Revision="
            + REVISION + "&FilePath={file}")
 
+# This revision's JetPack 5 libwhisper and worker link against glibc 2.34, and
+# the JP5 image has 2.31: the worker exits before printing anything. These two
+# are the same sources (the release's source/whisper.cpp and
+# source/whisper_turbo_worker.cc, headers from whisper.cpp 2eeeba5) rebuilt in
+# the jp5.11 perception image, with the GGML_USE_CUDA/GGML_USE_CPU that ggml's
+# CMake hands its dependents. They reproduce the previous working JP5 runtime
+# on every clip measured. Drop this once the release ships its own fix.
+OVERRIDES_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
+                 "public/whisper-turbo/de38ee8-jp511-glibc231")
+OVERRIDES = {
+    "511": {
+        "jp511/lib/libwhisper.so.1.8.3": {
+            "size": 555016,
+            "sha256": "48c993a507b1d678814957722fae5130f732c2c92b6d7a3c57a036eeb3da2c21"},
+        "jp511/bin/whisper_turbo_worker.native": {
+            "size": 204376,
+            "sha256": "99a8343cd8c763340a112fb807306a64f85d6bcf3dded836604c719d369832df"},
+    },
+}
+
 
 def _sources():
     # Match other bundles: an operator's verified mirror replaces the first
@@ -56,11 +76,15 @@ def ensure_release(model_dir, jetpack, on_status=None):
                   if name.startswith(("jp" + jetpack + "/", "lora/"))]
         wanted += [MODEL_FILE,
                    "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
+        overrides = OVERRIDES.get(jetpack, {})
         ensure_verified_bundle(
             "whisper-turbo", str(root), sources,
             {name: {"size": files[name]["size"], "sha256": files[name]["sha256"]}
-             for name in wanted},
+             for name in wanted if name not in overrides},
             progress_cb=progress)
+        if overrides:
+            ensure_verified_bundle("whisper-turbo-overrides", str(root), OVERRIDES_URL,
+                                   overrides, progress_cb=progress)
         for program in (runtime / "bin").iterdir():
             program.chmod(0o755)
         # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.

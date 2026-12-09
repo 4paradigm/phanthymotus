@@ -95,9 +95,15 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     monkeypatch.setattr(install, "MANIFEST_SIZE", len(raw))
     monkeypatch.setattr(install, "MANIFEST_SHA256", hashlib.sha256(raw).hexdigest())
     monkeypatch.setattr(install, "_sources", lambda: ["https://release.test"])
+    rebuilt = b"rebuilt for glibc 2.31"
+    monkeypatch.setattr(install, "OVERRIDES_URL", "https://override.test")
+    monkeypatch.setattr(install, "OVERRIDES", {
+        "511": {"jp511/bin/whisper_turbo_worker.native": metadata(rebuilt)}})
     calls, extractions = [], []
     def open_url(url, **kwargs):
         calls.append(url)
+        if urlsplit(url).hostname == "override.test":
+            return io.BytesIO(rebuilt)
         return io.BytesIO(blobs[urlsplit(url).path.lstrip("/")])
     def extract(command, **kwargs):
         extractions.append(command)
@@ -108,7 +114,11 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     assert worker == tmp_path / ("jp" + jp) / "bin/whisper_turbo_worker"
     assert worker.stat().st_mode & 0o111
     if jp == "511":
-        assert worker.with_name("whisper_turbo_worker.native").stat().st_mode & 0o111
+        native = worker.with_name("whisper_turbo_worker.native")
+        assert native.stat().st_mode & 0o111 and native.read_bytes() == rebuilt
+        assert "https://override.test/jp511/bin/whisper_turbo_worker.native" in calls
+    else:
+        assert not any("override.test" in url for url in calls)
     assert (tmp_path / install.MODEL_FILE).read_bytes() == b"data"
     assert (tmp_path / "model/lora").resolve() == tmp_path / "lora"
     assert (worker.parent.parent / "lib/libwhisper.so").resolve().name == "libwhisper.so.1.8.3"
@@ -119,6 +129,13 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     calls.clear()
     install.ensure_release(tmp_path, jp)
     assert calls == []
+
+
+def test_binary_overrides_only_replace_files_of_their_own_jetpack():
+    for jetpack, files in install.OVERRIDES.items():
+        for name, pin in files.items():
+            assert name.startswith("jp" + jetpack + "/")
+            assert pin["size"] > 0 and len(pin["sha256"]) == 64
 
 
 def test_verified_mirror_override_retains_public_fallback(monkeypatch):
