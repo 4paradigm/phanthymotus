@@ -358,11 +358,12 @@ def _normalize_image_part(part: dict) -> dict:
 
 def _build_hoisted_image_parts(
     items: list[tuple[str | None, dict]],
-    batch_idx: int,
+    obs_num: int,
+    *,
+    is_current: bool,
     total_batches: int,
 ) -> list[dict]:
     """为提升到 user 消息的工具图像组生成清晰的时间顺序与逐图视角标签。"""
-    is_current = batch_idx == total_batches
     phase = 'CURRENT' if is_current else 'HISTORICAL'
     has_labels = any(label for label, _ in items)
     parts: list[dict] = []
@@ -370,9 +371,9 @@ def _build_hoisted_image_parts(
         header = (
             '[工具返回图像]'
             if total_batches == 1
-            else (f'[当前最新工具返回图像 — observation {batch_idx}]'
+            else (f'[当前最新工具返回图像 — observation {obs_num}]'
                   if is_current
-                  else f'[历史工具返回图像 — observation {batch_idx}]')
+                  else f'[历史工具返回图像 — observation {obs_num}]')
         )
         parts.append({'type': 'text', 'text': header})
         for _, img in items:
@@ -380,7 +381,7 @@ def _build_hoisted_image_parts(
         return parts
 
     for idx, (label, img) in enumerate(items):
-        tag = f'{phase} observation {batch_idx}: {label or f"image {idx}"}'
+        tag = f'{phase} observation {obs_num}: {label or f"image {idx}"}'
         parts.append({'type': 'text', 'text': tag})
         parts.append(img)
     return parts
@@ -396,23 +397,28 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
        `tool_call_id`，并在整段连续 tool 消息结束后紧跟插入（或并入下一条）`role: 'user'`
        消息承载图像，既满足多模态规范又绝不破坏 assistant(tool_calls) → tool 配对。
     3. 保留每张图的视角标签（`_label`）并区分 `HISTORICAL` 与 `CURRENT` 观测批次，
-       避免多视角视觉伺服时模型混淆相机视角或新旧画面。
+       同时按真实历史观测序号（计入已折叠的历史图片轮次）稳定编号，避免多视角视觉伺服时
+       模型混淆相机视角或新旧画面时间跨度。
     """
     out: list[dict] = []
     pending_images: list[tuple[str | None, dict]] = []
-    # 记录每批提升图像的插入锚点：(out_index, items, tail_parts)
-    hoisted_slots: list[tuple[int, list[tuple[str | None, dict]], list[dict]]] = []
+    pending_obs_num: int | None = None
+    obs_counter = 0
+    # 记录每批提升图像的插入锚点：(out_index, obs_num, items, tail_parts)
+    hoisted_slots: list[tuple[int, int, list[tuple[str | None, dict]], list[dict]]] = []
 
     def _flush_images(into_user: dict | None = None) -> dict | None:
-        nonlocal pending_images
+        nonlocal pending_images, pending_obs_num
         if not pending_images:
             return into_user
         items = list(pending_images)
+        obs_num = pending_obs_num if pending_obs_num is not None else obs_counter
         pending_images = []
+        pending_obs_num = None
         if into_user is None:
             slot_idx = len(out)
             out.append({'role': 'user', 'content': []})
-            hoisted_slots.append((slot_idx, items, []))
+            hoisted_slots.append((slot_idx, obs_num, items, []))
             return None
         existing = into_user.get('content', '')
         if isinstance(existing, list):
@@ -424,7 +430,7 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
         slot_idx = len(out)
         merged = {**into_user, 'content': []}
         out.append(merged)
-        hoisted_slots.append((slot_idx, items, tail))
+        hoisted_slots.append((slot_idx, obs_num, items, tail))
         return merged
 
     for msg in message_list:
@@ -445,13 +451,21 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
                     elif p is not None:
                         texts.append(str(p))
                 if imgs:
+                    if not pending_images:
+                        obs_counter += 1
+                        pending_obs_num = obs_counter
                     pending_images.extend(imgs)
                     note = '（附图像，见紧随的用户观测消息）' if texts else '（工具返回了图像，见紧随的用户观测消息）'
                     tool_text = ('\n'.join(texts) + '\n' + note) if texts else note
                     out.append({**msg, 'content': tool_text})
                 else:
-                    out.append({**msg, 'content': '\n'.join(texts)})
+                    joined = '\n'.join(texts)
+                    if '张历史图片，已折叠' in joined:
+                        obs_counter += 1
+                    out.append({**msg, 'content': joined})
             else:
+                if isinstance(content, str) and '张历史图片，已折叠' in content:
+                    obs_counter += 1
                 out.append(msg)
             continue
 
@@ -472,8 +486,13 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
     _flush_images()
 
     total_batches = len(hoisted_slots)
-    for batch_num, (slot_idx, items, tail) in enumerate(hoisted_slots, start=1):
-        prefix = _build_hoisted_image_parts(items, batch_num, total_batches)
+    for idx_slot, (slot_idx, obs_num, items, tail) in enumerate(hoisted_slots):
+        prefix = _build_hoisted_image_parts(
+            items,
+            obs_num,
+            is_current=(idx_slot == total_batches - 1),
+            total_batches=total_batches,
+        )
         out[slot_idx] = {**out[slot_idx], 'content': prefix + tail}
     return out
 

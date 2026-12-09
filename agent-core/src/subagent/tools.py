@@ -83,6 +83,8 @@ class SubagentTools:
         effective_allow_mcp = bool(allow_mcp) or bool(tool_filter and any('mcp' in t for t in tool_filter))
         tool_deny = None if effective_allow_mcp else ['mcp__*']
 
+        if isinstance(max_images, bool) or not isinstance(max_images, int) or max_images < 0:
+            return '参数错误: max_images 必须为非负整数'
         spec = SubagentSpec(
             goal=goal,
             priority=priority,
@@ -93,7 +95,7 @@ class SubagentTools:
             system_prompt_extra=instructions,
             context_seed=context_seed,
             allow_mcp=effective_allow_mcp,
-            max_images=max(0, int(max_images)),
+            max_images=max_images,
         )
         agent_id = await self._mgr.spawn(spec)
         return f'子代理已创建: id={agent_id}, priority={spec.priority}, 任务: {goal[:80]}'
@@ -119,6 +121,8 @@ class SubagentTools:
         effective_allow_mcp = bool(allow_mcp) or bool(tool_filter and any('mcp' in t for t in tool_filter))
         tool_deny = None if effective_allow_mcp else ['mcp__*']
 
+        if isinstance(max_images, bool) or not isinstance(max_images, int) or max_images < 0:
+            return '参数错误: max_images 必须为非负整数'
         spec = SubagentSpec(
             goal=goal,
             priority=max(0, min(3, priority)),
@@ -129,7 +133,7 @@ class SubagentTools:
             system_prompt_extra=instructions,
             context_seed=context_seed,
             allow_mcp=effective_allow_mcp,
-            max_images=max(0, int(max_images)),
+            max_images=max_images,
         )
         result = await self._mgr.spawn_and_wait(spec, timeout=float(timeout))
         if result.status == 'completed':

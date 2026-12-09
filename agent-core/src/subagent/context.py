@@ -55,7 +55,7 @@ _BASE_PROMPT_TAIL = """\
 _BASE_PROMPT_TAIL_MCP = """\
 ## 工具使用最佳实践
 - 工具参数必须符合 schema，每次只发起一个动作，等待实测回执与新画面再决定下一步
-- 调工具时正文可留空或只写一句简短观察（<= 20 字），避免在对话中堆砌冗长猜测
+- 调动作工具时正文留空（不要每步输出猜测性文字或估算坐标以免误导后续判断）；仅在遇到异常或调用 subagent_finish / subagent_fail 时输出简洁实测结论
 - 如果一个工具调用失败或无位移，换一种方式尝试，不要重复相同调用
 - subagent_finish 的 output 简洁有结构，突出实测视觉结果与交接要点
 """
@@ -92,8 +92,13 @@ def _count_images(content) -> int:
     return sum(1 for p in content if isinstance(p, dict) and p.get('type') == 'image_url')
 
 
-def _strip_images_from_msg(msg: dict, *, keep_last_n: int = 0) -> dict:
-    """返回一份折叠掉图像块的副本，完整保留同条消息里的文本与数值回执。"""
+def _strip_images_from_msg(
+    msg: dict,
+    *,
+    keep_last_n: int = 0,
+    keep_image_indices: set[int] | None = None,
+) -> dict:
+    """返回一份折叠掉未选中图像块的副本，完整保留同条消息里的文本与数值回执。"""
     content = msg.get('content')
     if not isinstance(content, list):
         return msg
@@ -101,7 +106,12 @@ def _strip_images_from_msg(msg: dict, *, keep_last_n: int = 0) -> dict:
                    if isinstance(p, dict) and p.get('type') == 'image_url']
     if not img_indices:
         return msg
-    keep_idx = set(img_indices[-keep_last_n:]) if keep_last_n > 0 else set()
+    if keep_image_indices is not None:
+        keep_idx = {img_indices[pos] for pos in keep_image_indices if 0 <= pos < len(img_indices)}
+    elif keep_last_n > 0:
+        keep_idx = set(img_indices[-keep_last_n:])
+    else:
+        keep_idx = set()
     if len(keep_idx) == len(img_indices):
         return msg
     texts: list[str] = []
@@ -129,8 +139,76 @@ def _strip_images_from_msg(msg: dict, *, keep_last_n: int = 0) -> dict:
     return {**msg, 'content': folded}
 
 
+def _find_keyframe_pair(
+    messages: list[dict],
+    img_entries: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """在首尾之外的历史图像消息中定位最近一次夹爪闭合/关键状态切换的前后单视角关键帧。
+
+    返回 [(msg_idx, image_pos_within_msg), ...]，最多 2 项（动作前 + 动作后各 1 张作业腕图），
+    用于对齐 03-RUA 的 jaws_narrowed 关键帧记忆：抓空重试时让模型直观看到上次两指真实闭合位置。
+    """
+    if len(img_entries) < 4:
+        return []
+    for entry_pos in range(len(img_entries) - 2, 0, -1):
+        msg_idx, _ = img_entries[entry_pos]
+        msg = messages[msg_idx]
+        content = msg.get('content')
+        if not isinstance(content, list):
+            continue
+        img_parts = [p for p in content if isinstance(p, dict) and p.get('type') == 'image_url']
+        if not img_parts:
+            continue
+
+        # 方式 1：显式 _keyframe 标记
+        explicit_pos = next((k for k, p in enumerate(img_parts) if p.get('_keyframe')), None)
+        if explicit_pos is not None:
+            pair = [(msg_idx, explicit_pos)]
+            prev_idx = img_entries[entry_pos - 1][0]
+            if prev_idx != img_entries[0][0]:
+                pair.insert(0, (prev_idx, min(explicit_pos, img_entries[entry_pos - 1][1] - 1)))
+            return pair
+
+        # 方式 2：通用的夹爪收窄回执（如 set_gripper 闭爪）
+        txt = '\n'.join(
+            str(p.get('text', '')) for p in content
+            if isinstance(p, dict) and p.get('type') == 'text'
+        ).strip()
+        if not (txt.startswith('{') and txt.endswith('}')):
+            continue
+        try:
+            parsed = json.loads(txt)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(parsed, dict) or parsed.get('action') != 'set_gripper':
+            continue
+        if parsed.get('motion_sent') is not True:
+            continue
+        req_mm = parsed.get('requested_opening_mm')
+        if not isinstance(req_mm, (int, float)) or req_mm > 35.0:
+            continue
+        arm = parsed.get('arm')
+        preferred = f'{arm}_wrist' if isinstance(arm, str) and arm else ''
+
+        def _pick_cam(m_idx: int) -> int:
+            parts = [p for p in (messages[m_idx].get('content') or [])
+                     if isinstance(p, dict) and p.get('type') == 'image_url']
+            if preferred:
+                for k, p in enumerate(parts):
+                    if str(p.get('_label') or '').startswith(preferred):
+                        return k
+            return 0
+
+        pair = [(msg_idx, _pick_cam(msg_idx))]
+        prev_idx = img_entries[entry_pos - 1][0]
+        if prev_idx != img_entries[0][0]:
+            pair.insert(0, (prev_idx, _pick_cam(prev_idx)))
+        return pair
+    return []
+
+
 def apply_image_budget(messages: list[dict], max_images: int) -> list[dict]:
-    """视图级图片预算控制（不修改原始历史）：保留首图 + 最近图，折叠中间旧图。"""
+    """视图级图片预算控制（不修改原始历史）：保留首图 + 最近连续观测 + 关键闭合帧，折叠中间旧图。"""
     if max_images <= 0:
         return messages
     img_entries = [(i, _count_images(m.get('content')))
@@ -139,42 +217,69 @@ def apply_image_budget(messages: list[dict], max_images: int) -> list[dict]:
     if total <= max_images:
         return messages
 
-    kept: dict[int, int] = {}  # msg_idx -> number of images kept from that msg
+    kept_counts: dict[int, int] = {}
+    kept_specific: dict[int, set[int]] = {}
     remaining = max_images
 
     # 1. 最新一条含图消息优先保留（确保当前观测永远可见）
     newest_idx, newest_cnt = img_entries[-1]
     take_newest = min(newest_cnt, remaining)
-    kept[newest_idx] = take_newest
+    kept_counts[newest_idx] = take_newest
     remaining -= take_newest
 
     # 2. 若还有额度，钉住最早一条含图消息（保留初始场景基线）
     if remaining > 0 and len(img_entries) > 1:
         first_idx, first_cnt = img_entries[0]
         if first_cnt <= remaining:
-            kept[first_idx] = first_cnt
+            kept_counts[first_idx] = first_cnt
             remaining -= first_cnt
 
-    # 3. 剩余额度从新到旧连续回填最近观测；遇装不下的近期多图帧立即停止，
+    # 3. 若预算充裕（保留至少 2 轮近端完整观测后仍有余量），为最近一次夹爪闭合保留前后单视角关键帧
+    keyframe_pair = _find_keyframe_pair(messages, img_entries)
+    recent_tail_indices = [idx for idx, _ in img_entries[-3:-1]]
+    need_kf = [item for item in keyframe_pair if item[0] not in kept_counts and item[0] not in recent_tail_indices]
+    # 估算紧邻最新的 2 轮近端完整帧所需额度（如 2 * 3 = 6 张），仅在不会挤掉它们时预留关键帧槽位
+    recent_two_cost = sum(cnt for idx, cnt in img_entries[-3:-1] if idx not in kept_counts)
+    reserved_kf: list[tuple[int, int]] = []
+    if need_kf and remaining >= recent_two_cost + len(need_kf):
+        reserved_kf = need_kf
+        remaining -= len(reserved_kf)
+
+    # 4. 剩余额度从新到旧连续回填最近观测；遇装不下的近期多图帧立即停止，
     #    绝不跳过近期多图帧去回填更早的陈旧单图裁剪帧。
     for idx, cnt in reversed(img_entries[1:-1]):
         if remaining <= 0 or cnt > remaining:
             break
-        kept[idx] = cnt
+        kept_counts[idx] = cnt
         remaining -= cnt
+
+    # 5. 将未被完整尾窗覆盖的预留关键帧以单张作业腕图形式写入
+    for kf_idx, cam_pos in reserved_kf:
+        if kf_idx not in kept_counts:
+            kept_specific.setdefault(kf_idx, set()).add(cam_pos)
 
     out = []
     for i, msg in enumerate(messages):
         if _count_images(msg.get('content')) == 0:
             out.append(msg)
-        elif i in kept:
-            out.append(_strip_images_from_msg(msg, keep_last_n=kept[i]))
+        elif i in kept_counts:
+            out.append(_strip_images_from_msg(msg, keep_last_n=kept_counts[i]))
+        elif i in kept_specific:
+            out.append(_strip_images_from_msg(msg, keep_image_indices=kept_specific[i]))
         else:
             out.append(_strip_images_from_msg(msg, keep_last_n=0))
     return out
 
 
-def _compact_json_node(value, depth: int = 0):
+# 历史工具回执精简时直接剥离的静态/冗余键（绝不影响最近原文保留区）
+_COMPACT_DROP_KEYS = frozenset({
+    'image_order_note', 'reference_label', 'frame', 'eef_frame',
+    'workspace_m', 'opening_range_m', 'opening_range_mm',
+    'tip_frames', 'motion_readiness', 'images', 'capture',
+})
+
+
+def _compact_json_node(value, depth: int = 0, drop_keys: frozenset[str] = frozenset()):
     """通用 JSON 节点精简：保留标量、短数值向量与核心嵌套摘要，剔除冗长数组/矩阵元数据。"""
     if value is None or isinstance(value, (bool, int)):
         return value
@@ -197,7 +302,9 @@ def _compact_json_node(value, depth: int = 0):
         out = {}
         seen_serialized: set[str] = set()
         for k, v in value.items():
-            compacted = _compact_json_node(v, depth + 1)
+            if k in drop_keys:
+                continue
+            compacted = _compact_json_node(v, depth + 1, drop_keys)
             if compacted is None or compacted == {} or compacted == []:
                 continue
             if isinstance(compacted, dict):
@@ -222,7 +329,7 @@ def _compact_tool_text(text: str, max_chars: int = 680) -> str:
         try:
             parsed = json.loads(stripped)
             if isinstance(parsed, dict):
-                compact = _compact_json_node(parsed, depth=0) or {}
+                compact = _compact_json_node(parsed, depth=0, drop_keys=_COMPACT_DROP_KEYS) or {}
                 serialized = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
                 # 若仍超长，优先裁剪冗余/计划类嵌套键，尽量保留 actual/result/data 等实测结果，保证合法 JSON
                 _keep_last = {'actual', 'result', 'data', 'error'}

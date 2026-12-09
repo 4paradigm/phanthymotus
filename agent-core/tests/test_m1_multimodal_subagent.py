@@ -842,6 +842,135 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             mcp_client.registry.clear()
             mcp_client.registry.update(saved_reg)
 
+    def test_compact_old_tool_results_keeps_actual_when_reason_and_metadata_present(self):
+        # 复现 Run 10 [55]/[57]：含 reason、image_order_note、target、arms 与 opening_error 时，
+        # 精简必须先剔除静态冗余字段，绝不可把 actual 实测位姿挤掉。
+        spec = SubagentSpec(goal='视觉伺服', allow_mcp=True, max_images=12)
+        ctx = SubagentContext(spec)
+        payload = json.dumps({
+            'status': 'completed',
+            'action': 'move_by',
+            'arm': 'left',
+            'frame': 'base_Link',
+            'motion_sent': True,
+            'target_reached': False,
+            'displacement_observed': True,
+            'clipped': False,
+            'segments_sent': 4,
+            'elapsed_s': 2.404,
+            'actual': {
+                'eef': {
+                    'frame': 'base_Link',
+                    'eef_frame': 'MoveP_left_TCP',
+                    'reference_label': 'TCP MoveP_left_TCP in base_Link',
+                    'position_m': [0.470012, 0.222411, -0.373215],
+                    'quaternion_xyzw': [0.01, -0.02, -0.58, 0.81],
+                    'axes_in_reference': {'x': [0.3, -0.9, 0.0], 'y': [0.9, 0.3, 0.1], 'z': [0.0, -0.02, 1.0]},
+                },
+                'gripper': {'opening_m': 0.058777, 'opening_mm': 58.78},
+            },
+            'arms': {
+                'left': {
+                    'eef': {'frame': 'base_Link', 'eef_frame': 'MoveP_left_TCP', 'reference_label': 'TCP MoveP_left_TCP in base_Link', 'position_m': [0.47, 0.2224, -0.3732]},
+                    'gripper': {'opening_m': 0.058777, 'opening_mm': 58.78},
+                },
+                'right': {
+                    'eef': {'frame': 'base_Link', 'eef_frame': 'MoveP_right_TCP', 'reference_label': 'TCP MoveP_right_TCP in base_Link', 'position_m': [0.47, -0.37, -0.28]},
+                    'gripper': {'opening_m': 0.0, 'opening_mm': 0.0},
+                },
+            },
+            'target': {'eef': {'frame': 'base_Link', 'eef_frame': 'MoveP_left_TCP', 'reference_label': 'TCP MoveP_left_TCP in base_Link', 'position_m': [0.4495, 0.2195, -0.3911]}},
+            'measured_translation_m': [0.0205, 0.0029, -0.0221],
+            'position_error_m': 0.0274,
+            'angle_error_rad': 0.0519,
+            'reason': 'Command executed with residual offset from target; proceed from measured state',
+            'image_order_note': 'Attached images follow this exact order: [0] head, [1] left_wrist, [2] right_wrist.',
+            'images': [{'camera': c, 'width': 848, 'height': 480} for c in ('head', 'left_wrist', 'right_wrist')],
+        })
+        for step in range(6):
+            ctx.add_turn([
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'r{step}', 'type': 'function', 'function': {'name': 'eef__move_by', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'r{step}', 'content': payload + '\n（此处原含 3 张历史图片，已折叠以节省上下文）'},
+            ])
+        built = ctx.build_messages()
+        old_tool = [m for m in built if m.get('role') == 'tool'][0]['content']
+        body = old_tool.split('\n（此处原含 ', 1)[0]
+        self.assertLessEqual(len(body), 680)
+        parsed = json.loads(body)
+        self.assertIn('actual', parsed)
+        self.assertEqual(parsed['actual']['eef']['position_m'], [0.47, 0.2224, -0.3732])
+        self.assertEqual(parsed['actual']['gripper']['opening_mm'], 58.78)
+        self.assertEqual(parsed['target_reached'], False)
+        self.assertIn('residual offset', parsed['reason'])
+        self.assertNotIn('image_order_note', parsed)
+
+    def test_apply_image_budget_pins_grasp_close_wrist_keyframes_and_stable_obs_numbers(self):
+        def _mv(step: int, *, action: str = 'move_by', req_mm: float | None = None):
+            meta = {'status': 'completed', 'action': action, 'arm': 'left', 'motion_sent': True, 'step': step}
+            if req_mm is not None:
+                meta['requested_opening_mm'] = req_mm
+            return {
+                'role': 'tool',
+                'tool_call_id': f't{step}',
+                'content': [
+                    {'type': 'text', 'text': json.dumps(meta)},
+                    {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,H{step}'}, '_label': 'head RGB'},
+                    {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,L{step}'}, '_label': 'left_wrist RGB'},
+                    {'type': 'image_url', 'image_url': {'url': f'data:image/jpeg;base64,R{step}'}, '_label': 'right_wrist RGB'},
+                ],
+            }
+
+        msgs = [{'role': 'system', 'content': 'sys'}]
+        for s in range(8):
+            msgs.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': f't{s}', 'type': 'function', 'function': {'name': 'eef', 'arguments': '{}'}}]})
+            if s == 3:
+                msgs.append(_mv(s, action='set_gripper', req_mm=20.0))
+            else:
+                msgs.append(_mv(s))
+
+        # 8 步×3 图 = 24 图；max_images=15 应保留：
+        # step 0 (3图) + step 2 闭爪前 left_wrist (1图) + step 3 闭爪后 left_wrist (1图) + step 5/6/7 (9图) = 14 图
+        budgeted = apply_image_budget(msgs, max_images=15)
+        tool_msgs = [m for m in budgeted if m.get('role') == 'tool']
+        counts = [
+            sum(1 for p in m['content'] if isinstance(p, dict) and p.get('type') == 'image_url')
+            if isinstance(m['content'], list) else 0
+            for m in tool_msgs
+        ]
+        self.assertEqual(counts, [3, 0, 1, 1, 0, 3, 3, 3])
+        # 验证保留下来的关键帧确实是作业臂的 left_wrist
+        for idx in (2, 3):
+            kept_imgs = [p for p in tool_msgs[idx]['content'] if isinstance(p, dict) and p.get('type') == 'image_url']
+            self.assertEqual(kept_imgs[0]['_label'], 'left_wrist RGB')
+
+        # 经过 _normalize_messages_for_chat 后，observation 编号应保持真实历史序号（1, 3, 4, 6, 7, 8）
+        wire = _normalize_messages_for_chat(budgeted)
+        obs_tags = [
+            p['text']
+            for m in wire if m.get('role') == 'user' and isinstance(m.get('content'), list)
+            for p in m['content'] if isinstance(p, dict) and p.get('type') == 'text'
+        ]
+        self.assertIn('HISTORICAL observation 1: head RGB', obs_tags)
+        self.assertIn('HISTORICAL observation 3: left_wrist RGB', obs_tags)
+        self.assertIn('HISTORICAL observation 4: left_wrist RGB', obs_tags)
+        self.assertIn('HISTORICAL observation 6: head RGB', obs_tags)
+        self.assertIn('HISTORICAL observation 7: head RGB', obs_tags)
+        self.assertIn('CURRENT observation 8: head RGB', obs_tags)
+
+    def test_subagent_spawn_validates_max_images(self):
+        class _FakeMgr:
+            async def spawn(self, spec):
+                return 'never'
+            async def spawn_and_wait(self, spec, timeout=120.0):
+                raise AssertionError('should not spawn on invalid max_images')
+
+        tools = SubagentTools(_FakeMgr())
+        for bad in (-1, True, 'abc'):
+            res1 = asyncio.run(tools.subagent_spawn(goal='x', max_images=bad))  # type: ignore[arg-type]
+            res2 = asyncio.run(tools.subagent_spawn_sync(goal='x', max_images=bad))  # type: ignore[arg-type]
+            self.assertIn('参数错误', res1)
+            self.assertIn('参数错误', res2)
+
 
 if __name__ == '__main__':
     unittest.main()
