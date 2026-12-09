@@ -21,7 +21,6 @@ import threading
 import time
 import wave
 from collections import deque
-from abc import ABC, abstractmethod
 from typing import Optional
 
 import rclpy
@@ -30,6 +29,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPo
 from std_msgs.msg import String
 
 from plugins.vad_preroll import PcmHistory
+from plugins.asr_base import ASRAdapter
 from plugins.whisper_turbo import LANGUAGE_OPTIONS as WHISPER_LANGUAGE_OPTIONS, WhisperTurboAdapter
 from utils.install_whisper_turbo import MODEL_DIR as WHISPER_TURBO_MODEL_DIR
 
@@ -817,37 +817,6 @@ def _audio_tag_fields(lang: str = "", emotion: str = "",
     return fields
 
 
-class ASRAdapter(ABC):
-    @abstractmethod
-    def transcribe(self, wav_bytes: bytes, language: str) -> str: ...
-
-    def transcribe_aligned(self, wav_bytes: bytes, language: str,
-                           include_emotion: bool = False) -> tuple[str, dict, dict | None]:
-        text, tags = self.transcribe_rich(wav_bytes, language, include_emotion)
-        return text, tags, None
-
-    def transcribe_rich(self, wav_bytes: bytes, language: str,
-                        include_emotion: bool = False) -> tuple[str, dict]:
-        """转写，外加这个模型顺带算出的非文字信息（情绪 / 音频事件 / 语种）。
-
-        返回 `(text, extras)`，`extras` 直接合进发布的 payload。默认是空 dict：
-        SenseVoice 提供情绪与音频事件，Whisper 提供语种；不支持的 key 不出现，
-        而不是出现一个空值让 LLM 以为「这句话判断过、没有情绪」。
-
-        为什么是返回值，而不是适配器上记一个 `self._last_emotion`：
-        `ASRPlugin._adapter` 是 **plugin 级的单个实例**，被所有 _ASRNode 共用
-        （见 `_apply_shared`），而每个 node 有自己的 worker 线程。挂在实例上的
-        状态在两个输入 topic 同时转写时会互相串，而串出来的结果是「情绪对了但
-        配到了另一句话上」—— 不会报错，也不会有任何日志。
-        """
-        return self.transcribe(wav_bytes, language), {}
-
-
-# The native adapter lives in a separate module; virtual registration avoids
-# importing this module back from it while retaining the shared interface.
-ASRAdapter.register(WhisperTurboAdapter)
-
-
 class SherpaOnnxSenseVoiceAdapter(ASRAdapter):
     """Offline non-autoregressive ASR using SenseVoice-Small (zh/en/ja/ko/cantonese).
 
@@ -1021,11 +990,12 @@ class SherpaOnnxXASRAdapter(ASRAdapter):
 # evidence: streaming paraformer fp16 on CUDA was fast, identical across thread
 # counts, and emitted nothing but `</s>`. See utils/onnx_provider.py for the
 # measurements and perception/README.md for the admission checklist.
+WHISPER_MODEL = "whisper-turbo-q5"
+
 ASR_MODELS = {
-    "whisper-turbo-q5": {
+    WHISPER_MODEL: {
         "label": "Whisper Turbo Q5 (multilingual, GPU)",
         "adapter": WhisperTurboAdapter,
-        "lazy": True,
         "devices": {"gpu": {"dir": WHISPER_TURBO_MODEL_DIR, "dtype": "q5_0",
                             "runtime": "whisper.cpp"}},
     },
@@ -1210,6 +1180,15 @@ _REGISTRY_DIRS = {spec["dir"]
                   for spec in info["devices"].values()}
 
 
+def _usable_device(model_name: str, device: str) -> str:
+    """The device `model_name` will really load on: the one asked for if it has
+    weights there, else cpu, else the only device it has (Whisper is gpu-only)."""
+    devices = ASR_MODELS.get(model_name, {}).get("devices", {})
+    if not devices or device in devices:
+        return device
+    return "cpu" if "cpu" in devices else next(iter(devices))
+
+
 def _model_dir_for(cfg: dict, spec: dict) -> str:
     """Honour an explicit `model_dir`, unless it is another entry's default.
 
@@ -1253,48 +1232,46 @@ def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
         model_info = ASR_MODELS[model_name]
 
     device = normalize_device(cfg.get('device'), cfg.get('hw_provider'))
-    if model_info.get("lazy") and device not in model_info["devices"]:
-        raise ValueError("Whisper Turbo Q5 requires device=gpu")
     if device not in model_info["devices"]:
         # Degrade rather than refuse to boot: a baked config.yaml asking for a
         # device this model has no verified weights for should still come up on
         # CPU. The `config` action validates up front and reports the error there,
         # where someone is watching.
         log.warning("[asr] model '%s' has no '%s' weights — it was either measured "
-                    "slower there or never verified. Using cpu. Models with %s "
-                    "support: %s", model_name, device, device,
-                    ", ".join(asr_models_supporting(device)) or "(none)")
-        device = "cpu"
+                    "slower there or never verified. Using %s. Models with %s "
+                    "support: %s", model_name, device, _usable_device(model_name, device),
+                    device, ", ".join(asr_models_supporting(device)) or "(none)")
+        device = _usable_device(model_name, device)
     spec = model_info["devices"][device]
 
     model_dir = _model_dir_for(cfg, spec)
-    if model_info.get("lazy"):
-        return model_info["adapter"](model_dir, device, int(cfg.get("num_threads", 2)))
-    _status(f"正在获取模型 '{model_name}' ({device}) …")
-    # Same callback on both paths. The gpu bundles are the largest downloads in
-    # the stack — parakeet's fp32 weights are 437 MB and took 81 s on an Orin —
-    # and until this was threaded through, the gpu branch showed the static
-    # "正在获取模型" line above for that entire time, which an operator reads as
-    # hung. (Note this only fires while bytes are moving: an already-verified
-    # bundle returns in ~2 s and the caller never sees a percentage.)
-    from utils.model_progress import fetch_status
-    _on_progress, _on_stage = fetch_status(
-        None if on_status is None else _status, model_name)
-    if device == "gpu":
-        # Size/SHA256-pinned: these are the largest downloads in the stack.
-        from utils.model_downloader import ensure_gpu_model
-        ensure_gpu_model(spec["download"], model_dir, progress_cb=_on_progress)
-    else:
-        from utils.model_downloader import ensure_model
-        # The cpu weights arrive as an archive, so this path has a second wait
-        # after 100%: stage_cb is what stops the card freezing on the last
-        # percentage while a 229 MB tarball unpacks.
-        ensure_model(spec["download"], model_dir, progress_cb=_on_progress,
-                     stage_cb=_on_stage)
+    if "download" in spec:
+        _status(f"正在获取模型 '{model_name}' ({device}) …")
+        # Same callback on both paths. The gpu bundles are the largest downloads in
+        # the stack — parakeet's fp32 weights are 437 MB and took 81 s on an Orin —
+        # and until this was threaded through, the gpu branch showed the static
+        # "正在获取模型" line above for that entire time, which an operator reads as
+        # hung. (Note this only fires while bytes are moving: an already-verified
+        # bundle returns in ~2 s and the caller never sees a percentage.)
+        from utils.model_progress import fetch_status
+        _on_progress, _on_stage = fetch_status(
+            None if on_status is None else _status, model_name)
+        if device == "gpu":
+            # Size/SHA256-pinned: these are the largest downloads in the stack.
+            from utils.model_downloader import ensure_gpu_model
+            ensure_gpu_model(spec["download"], model_dir, progress_cb=_on_progress)
+        else:
+            from utils.model_downloader import ensure_model
+            # The cpu weights arrive as an archive, so this path has a second wait
+            # after 100%: stage_cb is what stops the card freezing on the last
+            # percentage while a 229 MB tarball unpacks.
+            ensure_model(spec["download"], model_dir, progress_cb=_on_progress,
+                         stage_cb=_on_stage)
 
     num_threads = int(cfg.get('num_threads', 2))
     _status(f"正在加载模型 '{model_name}' 到内存 …")
     adapter = model_info["adapter"](model_dir, device, num_threads)
+    adapter.prepare(_status)
     if cfg.get('warmup', True):
         _status(f"正在预热模型 '{model_name}' …")
         _warmup_adapter(adapter, model_name, device)
@@ -2183,8 +2160,8 @@ class ASRPlugin:
         from utils.onnx_provider import normalize_device
         self._language     = plugin_cfg.get('language', 'zh-CN')
         self._whisper_language = plugin_cfg.get('whisper_language', 'auto')
-        if not isinstance(self._whisper_language, str) or self._whisper_language not in WHISPER_LANGUAGE_OPTIONS:
-            log.warning("[asr] Unrecognized saved Whisper language %r; using automatic detection", self._whisper_language)
+        if self._whisper_language not in WHISPER_LANGUAGE_OPTIONS:
+            log.warning("[asr] unknown saved whisper_language %r; using auto", self._whisper_language)
             self._whisper_language = 'auto'
         self._asr_model    = plugin_cfg.get('asr_model', DEFAULT_ASR_MODEL)
         # Mirrors what _build_asr_adapter resolved, including its fall back to cpu
@@ -2192,8 +2169,7 @@ class ASRPlugin:
         # next `config` comparison report what is actually loaded.
         self._device       = normalize_device(plugin_cfg.get('device'),
                                              plugin_cfg.get('hw_provider'))
-        if self._device not in ASR_MODELS.get(self._asr_model, {}).get("devices", {}):
-            self._device = ("gpu" if ASR_MODELS.get(self._asr_model, {}).get("lazy") else "cpu")
+        self._device = _usable_device(self._asr_model, self._device)
         self._plugin_cfg   = plugin_cfg
         self._loading      = False
         self._load_error   = None
@@ -2210,14 +2186,7 @@ class ASRPlugin:
         # threads — a plain attribute assignment is atomic enough for that and
         # needs no lock.
         self._load_status  = ""
-        self._lazy_load_requested = False
-        # Keys cover both pending starts and active nodes; stop/error retires
-        # the key so one instance cannot close a peer's shared backend.
-        self._lazy_start_requests = set()
-        self._lazy_stop_generation = 0
-        self._lazy_instance_stops = {}
-        self._adapter      = (None if ASR_MODELS.get(self._asr_model, {}).get("lazy")
-                              else _build_asr_adapter(plugin_cfg))
+        self._adapter      = _build_asr_adapter(plugin_cfg)
         vad_cfg            = plugin_cfg.get('vad', {})
         self._vad_backend  = vad_cfg.get('model', 'sherpa_onnx') or 'sherpa_onnx'
         self._vad_threshold = float(vad_cfg.get('threshold', SPEECH_THRESH))
@@ -2260,22 +2229,6 @@ class ASRPlugin:
     def get_tools(self) -> list:
         return TOOLS
 
-    def _retire_lazy_request(self, key=None, generation=None):
-        """Detach an unused lazy backend; close it outside the node lock."""
-        with self._nodes_lock:
-            if generation is not None and generation != (
-                    self._lazy_stop_generation, self._lazy_instance_stops.get(key, 0)):
-                return None
-            if key is None:
-                self._lazy_start_requests.clear()
-            else:
-                self._lazy_start_requests.discard(key)
-            self._lazy_load_requested = bool(self._lazy_start_requests)
-            if not self._lazy_load_requested and isinstance(self._adapter, WhisperTurboAdapter):
-                adapter, self._adapter = self._adapter, None
-                return adapter
-        return None
-
     def _dispose_node(self, node: _ASRNode, key: str = "") -> dict:
         """Stop a node and release its ROS endpoints.
 
@@ -2301,7 +2254,7 @@ class ASRPlugin:
         return result
 
     def _recognition_language(self) -> str:
-        return self._whisper_language if self._asr_model == 'whisper-turbo-q5' else self._language
+        return self._whisper_language if self._asr_model == WHISPER_MODEL else self._language
 
     def _sync_cfg(self, node: _ASRNode) -> None:
         """Push current shared plugin config into an existing node."""
@@ -2336,35 +2289,24 @@ class ASRPlugin:
         def _do_load():
             while True:
                 with self._nodes_lock:
-                    # A superseded iteration must resolve the target and its
-                    # lazy preparation policy again, before building anything.
                     model, device = self._load_target
-                    lazy = ASR_MODELS.get(model, {}).get("lazy", False)
-                    load = not lazy or self._lazy_load_requested
-                adapter = None
                 try:
-                    if load:
-                        log.info(f"[asr] downloading/loading model '{model}' ({device})...")
-                        adapter = _build_asr_adapter(
-                            {**self._plugin_cfg, 'asr_model': model, 'device': device},
-                            on_status=lambda text: setattr(self, "_load_status", text))
-                        if lazy:
-                            adapter.prepare(on_status=lambda text: setattr(self, "_load_status", text))
+                    log.info(f"[asr] downloading/loading model '{model}' ({device})...")
+                    adapter = _build_asr_adapter(
+                        {**self._plugin_cfg, 'asr_model': model, 'device': device},
+                        on_status=lambda text: setattr(self, "_load_status", text))
                     error = None
                 except Exception as e:
                     log.error(f"[asr] failed to load model '{model}': {e}", exc_info=True)
-                    if isinstance(adapter, WhisperTurboAdapter):
-                        adapter.close()
                     adapter, error = None, str(e)
                 with self._nodes_lock:
-                    if (self._load_target != (model, device)
-                            or (lazy and load != self._lazy_load_requested)):
+                    if self._load_target != (model, device):
                         # Superseded while we were loading — drop this result,
                         # including its error, and load what was asked for last.
                         log.info("[asr] load of '%s' (%s) superseded by '%s' (%s)",
                                  model, device, *self._load_target)
-                        if isinstance(adapter, WhisperTurboAdapter):
-                            adapter.close()
+                        if adapter is not None:
+                            adapter.release()
                         continue
                     if adapter is not None:
                         self._adapter = adapter
@@ -2389,17 +2331,6 @@ class ASRPlugin:
                         log.info("[asr] running the start deferred behind the load "
                                  "of '%s'", model)
                         self.dispatch("asr", start_args)
-                    elif lazy:
-                        with self._nodes_lock:
-                            if self._pending_starts.get(key) is start_args:
-                                input_topic, _ = _resolve_asr_inputs(start_args)
-                                unused = self._retire_lazy_request(
-                                    start_args.get("instance_id") or input_topic,
-                                    start_args.get("_lazy_start_generation"))
-                            else:
-                                unused = None
-                        if unused is not None:
-                            unused.close()
                 except Exception as e:
                     log.error(f"[asr] deferred start failed: {e}", exc_info=True)
                 finally:
@@ -2504,31 +2435,6 @@ class ASRPlugin:
             }
 
         elif action == "start":
-            lazy_start = args.get("_lazy_start_generation")
-            if lazy_start is not None:
-                # A deferred Whisper start can outlive a switch to a non-lazy
-                # model too. It still belongs to the cancelled generation.
-                input_topic, _ = _resolve_asr_inputs(args)
-                lazy_key = instance_id or input_topic
-                with self._nodes_lock:
-                    if lazy_start != (self._lazy_stop_generation,
-                                      self._lazy_instance_stops.get(lazy_key, 0)):
-                        return {"state": "idle"}
-            if ASR_MODELS.get(self._asr_model, {}).get("lazy"):
-                input_topic, _ = _resolve_asr_inputs(args)
-                if not input_topic:
-                    raise ValueError("input_topic is required")
-                with self._nodes_lock:
-                    lazy_key = instance_id or input_topic
-                    current_generation = (self._lazy_stop_generation,
-                                          self._lazy_instance_stops.get(lazy_key, 0))
-                    lazy_start = args.get("_lazy_start_generation", current_generation)
-                    if lazy_start != current_generation:
-                        return {"state": "idle"}
-                    self._lazy_start_requests.add(lazy_key)
-                    self._lazy_load_requested = True
-                    if self._adapter is None:
-                        self._load_model_async(self._asr_model)
             if self._loading:
                 # Short grace wait, then hand back. A warm model is ready within
                 # a second or two, and waiting for it keeps `start` synchronous
@@ -2546,49 +2452,30 @@ class ASRPlugin:
                 while self._loading:
                     if time.monotonic() > deadline:
                         with self._nodes_lock:
-                            # The load can finish between the loop condition
-                            # and acquiring this lock; do not queue too late.
-                            if not self._loading:
-                                break
-                            if lazy_start is not None and lazy_start != (
-                                    self._lazy_stop_generation,
-                                    self._lazy_instance_stops.get(lazy_key, 0)):
-                                return {"state": "idle"}
-                            deferred_args = dict(args)
-                            if lazy_start is not None:
-                                deferred_args["_lazy_start_generation"] = lazy_start
                             self._pending_starts[instance_id or
-                                                 args.get("input_topic", "")] = deferred_args
+                                                 args.get("input_topic", "")] = dict(args)
                         return {"state": "loading", "asr_model": self._asr_model,
                                 "message": (self._load_status or
                                             f"模型 '{self._asr_model}' 仍在加载")}
                     time.sleep(0.1)
-            with self._nodes_lock:
-                if lazy_start is not None and lazy_start != (
-                        self._lazy_stop_generation,
-                        self._lazy_instance_stops.get(lazy_key, 0)):
-                    return {"state": "idle"}
-            if self._load_error or not self._adapter:
-                message = (f"Model failed to load: {self._load_error}"
-                           if self._load_error else "ASR model not loaded")
-                if lazy_start is not None:
-                    unused = self._retire_lazy_request(lazy_key, lazy_start)
-                    if unused is not None:
-                        unused.close()
-                return {"state": "error", "message": message}
+            if self._load_error:
+                return {"state": "error", "message": f"Model failed to load: {self._load_error}"}
+            if not self._adapter:
+                return {"state": "error", "message": "ASR model not loaded"}
             input_topic, direction_topic = _resolve_asr_inputs(args)
             if not input_topic:
                 raise ValueError("input_topic is required")
+            try:
+                self._adapter.prepare()
+            except Exception as error:
+                log.error("[asr] %s failed to prepare: %s", self._asr_model, error, exc_info=True)
+                return {"state": "error", "message": f"Model failed to start: {error}"}
             node_key = instance_id or input_topic
             # Atomic get-or-create. Two concurrent starts used to both pass a
             # bare `not in` check and each build an _ASRNode with the same ROS
             # node name; the dict kept only the last, orphaning a live node whose
             # subscription and VAD subprocess nothing could ever stop.
             with self._nodes_lock:
-                if lazy_start is not None and lazy_start != (
-                        self._lazy_stop_generation,
-                        self._lazy_instance_stops.get(lazy_key, 0)):
-                    return {"state": "idle"}
                 node = self._nodes.get(node_key)
                 if node is None:
                     node = _ASRNode(input_topic, self._adapter, self._recognition_language(),
@@ -2624,19 +2511,10 @@ class ASRPlugin:
                     if self._nodes.get(node_key) is node:
                         del self._nodes[node_key]
                 self._dispose_node(node, node_key)
-                if lazy_start is not None:
-                    unused = self._retire_lazy_request(lazy_key, lazy_start)
-                    if unused is not None:
-                        unused.close()
             return result
 
         elif action == "stop":
             with self._nodes_lock:
-                if instance_id:
-                    self._lazy_instance_stops[instance_id] = (
-                        self._lazy_instance_stops.get(instance_id, 0) + 1)
-                else:
-                    self._lazy_stop_generation += 1
                 # A start deferred behind a model load has to be dropped here
                 # too, or it fires minutes after the operator stopped the card.
                 if instance_id:
@@ -2647,16 +2525,17 @@ class ASRPlugin:
                     keys = list(self._nodes.keys())
                     self._pending_starts.clear()
                 nodes = [(k, self._nodes.pop(k)) for k in keys]
-                unused = self._retire_lazy_request(instance_id or None)
             # request_stop() before disposing: it is non-blocking and unblocks an
             # in-flight start() so _dispose_node does not sit behind it.
             for _, node in nodes:
                 node.request_stop()
-            if unused is not None:
-                unused.close()
             result = {"state": "idle"}
             for key, node in nodes:
                 result = self._dispose_node(node, key)
+            with self._nodes_lock:
+                idle = not self._nodes and not self._pending_starts
+            if idle and self._adapter is not None:
+                self._adapter.release()
             if instance_id:
                 return result
             if keys:
@@ -2665,15 +2544,12 @@ class ASRPlugin:
 
         elif action == "config":
             cfg = {k: v for k, v in args.items() if k not in ('action', 'instance_id') and v is not None and v != ''}
-            # Resolve old saved model names before interpreting model-specific fields.
-            new_model = resolve_asr_model(cfg.get('asr_model', self._asr_model))
             whisper_language = cfg.get('whisper_language', self._whisper_language)
-            if new_model == 'whisper-turbo-q5' and (
-                not isinstance(whisper_language, str) or whisper_language not in WHISPER_LANGUAGE_OPTIONS
-            ):
+            if whisper_language not in WHISPER_LANGUAGE_OPTIONS:
                 return {"status": "error", "asr_model": self._asr_model,
-                        "message": f"Unknown Whisper language {whisper_language!r}; "
+                        "message": f"Unknown whisper_language {whisper_language!r}; "
                                    f"available: {', '.join(WHISPER_LANGUAGE_OPTIONS)}"}
+            self._whisper_language = self._plugin_cfg['whisper_language'] = whisper_language
             # Shared config update
             self._language = cfg.get('language', self._language)
             if 'vad_threshold' in cfg:
@@ -2709,21 +2585,15 @@ class ASRPlugin:
             # because a request can change both at once, and whether a device is
             # allowed depends on the model.
             from utils.onnx_provider import normalize_device
+            # Resolve before validating, so a card still holding a removed name
+            # reconfigures onto the replacement instead of erroring out.
+            new_model = resolve_asr_model(cfg.get('asr_model', self._asr_model))
             new_device = (normalize_device(cfg['device']) if 'device' in cfg
                           else self._device)
             if new_model not in ASR_MODELS:
                 return {"status": "error", "asr_model": self._asr_model,
                         "message": f"Unknown asr_model '{new_model}'; "
                                    f"available: {', '.join(sorted(ASR_MODELS))}"}
-            if new_device not in ASR_MODELS[new_model]["devices"]:
-                if ASR_MODELS[new_model].get("lazy"):
-                    # A saved CPU device belongs to the previous model. The
-                    # newly selected model has only a CUDA implementation.
-                    if 'device' not in cfg or new_device == self._device:
-                        new_device = "gpu"
-                    else:
-                        return {"status": "error", "asr_model": self._asr_model,
-                                "message": "Whisper Turbo Q5 requires device=gpu"}
             if new_device not in ASR_MODELS[new_model]["devices"]:
                 # Two different situations reach here, and only one of them is a
                 # user error.
@@ -2756,44 +2626,23 @@ class ASRPlugin:
                                 f"{', '.join(supported) or '(none)'}")}
                 log.warning("[asr] model '%s' has no '%s' weights and the request did "
                             "not ask to change device — carrying over the previous "
-                            "value would fail, so using cpu.", new_model, new_device)
-                new_device = "cpu"
-
-            language_info = {}
-            if new_model == 'whisper-turbo-q5':
-                self._whisper_language = whisper_language
-                self._plugin_cfg['whisper_language'] = whisper_language
-                language_info['whisper_language'] = whisper_language
+                            "value would fail, so using %s.", new_model, new_device,
+                            _usable_device(new_model, new_device))
+                new_device = _usable_device(new_model, new_device)
 
             if (new_model, new_device) != (self._asr_model, self._device):
                 # Stop all running nodes first
                 with self._nodes_lock:
-                    self._lazy_stop_generation += 1
-                    self._pending_starts.clear()
-                    # Retire the old demand before slow node disposal gives
-                    # the loader another chance to prepare a cancelled model.
-                    self._lazy_load_requested = False
-                    self._lazy_start_requests.clear()
                     nodes = [(k, self._nodes.pop(k)) for k in list(self._nodes.keys())]
                 for _, node in nodes:
                     node.request_stop()
                 for key, node in nodes:
                     self._dispose_node(node, key)
-                if isinstance(self._adapter, WhisperTurboAdapter):
-                    self._adapter.close()
-                if isinstance(self._adapter, WhisperTurboAdapter) or ASR_MODELS[new_model].get("lazy"):
-                    self._adapter = None
+                if self._adapter is not None:
+                    self._adapter.release()
                 self._asr_model = new_model
                 self._device = new_device
                 self._plugin_cfg['device'] = new_device
-                self._plugin_cfg['asr_model'] = new_model
-                if ASR_MODELS[new_model].get("lazy"):
-                    with self._nodes_lock:
-                        self._load_target = (new_model, new_device)
-                        self._load_error = None
-                        self._load_status = ""
-                    return {"status": "configured", "asr_model": new_model,
-                            "device": new_device, **language_info}
                 self._load_model_async(self._asr_model)
                 return {"status": "loading", "asr_model": self._asr_model,
                         "device": self._device,
@@ -2814,10 +2663,11 @@ class ASRPlugin:
                 # the wire. Reporting "configured" here ended the dashboard's
                 # progress text mid-download and left it on a bare spinner.
                 return {"status": "loading", "asr_model": self._asr_model,
-                        "device": self._device, **language_info,
+                        "device": self._device,
                         "message": self._load_status or
                                    f"正在加载模型 '{self._asr_model}' ({self._device})"}
-            return {"status": "configured", "asr_model": self._asr_model, **language_info}
+            return {"status": "configured", "asr_model": self._asr_model,
+                    "whisper_language": self._whisper_language}
 
         return None
 

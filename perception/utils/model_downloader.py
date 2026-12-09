@@ -357,9 +357,6 @@ def ensure_verified_bundle(
     a base URL or a template containing `{file}`. They are probed once per
     bundle and tried fastest-first, falling through on failure; the pinned
     size and SHA256 are what make that safe.
-
-    A file's optional ``source_path`` maps its cache name to a different
-    relative path at the source; existing callers use the cache name for both.
     """
     paths = {
         filename: os.path.join(model_dir, filename) for filename in files
@@ -535,7 +532,6 @@ _MIN_USEFUL_BPS = 50 * 1024
 
 
 def _source_url(source: str, filename: str) -> str:
-    _check_bundle_relpath(filename)
     quoted = "/".join(quote(part) for part in filename.split("/"))
     if "{file}" in source:
         return source.replace("{file}", quoted)
@@ -588,8 +584,7 @@ def _order_sources(name: str, sources: list, files: dict) -> list:
         # Nothing here is big enough to measure with. Whichever source we pick,
         # the transfer is over before the choice could have mattered.
         return list(sources)
-    probe_file = files[biggest].get("source_path", biggest)
-    scored = [(_probe_source(source, probe_file), source) for source in sources]
+    scored = [(_probe_source(source, biggest), source) for source in sources]
     usable = [source for rate, source in sorted(scored, reverse=True) if rate > 0]
     if not usable:
         # Every probe failed. Rather than give up here, hand back the original
@@ -630,7 +625,7 @@ def _download_verified_bundle(
             last_error = None
             for index, source in enumerate(sources):
                 try:
-                    _fetch_pinned_file(name, _source_url(source, metadata.get("source_path", filename)),
+                    _fetch_pinned_file(name, _source_url(source, filename),
                                        destination, metadata, label=filename,
                                        progress_cb=progress_cb,
                                        done_bytes=done_bytes,

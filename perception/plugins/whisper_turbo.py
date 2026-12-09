@@ -15,8 +15,9 @@ import threading
 import time
 import wave
 
-from plugins.numeric_dictation import normalize_long_numeric_dictation
+from plugins.asr_base import ASRAdapter
 from plugins.asr_numeric import NumericOutputNormalizer
+from utils.install_whisper_turbo import MODEL_FILE, ensure_release
 
 log = logging.getLogger(__name__)
 LANGUAGE_OPTIONS = {
@@ -32,57 +33,47 @@ LANGUAGE_OPTIONS = {
 }
 
 
-class WhisperTurboAdapter:
-    """One Q5 model with language LoRA; token alignment is unavailable.
+class WhisperTurboAdapter(ASRAdapter):
+    """One Q5 model with language LoRA in a native worker process.
 
-    Text wake-word gating remains available. Direction matching follows the
-    node's existing no-alignment rules rather than invented token times.
+    There is no token alignment, so `transcribe_aligned` keeps the base class's
+    `None`: text wake-word gating still works, and direction matching follows
+    the node's existing no-alignment rules rather than invented token times.
     """
 
     def __init__(self, model_dir, device="gpu", num_threads=2):
         if device != "gpu":
             raise ValueError("Whisper Turbo Q5 requires CUDA")
         self._root = Path(model_dir)
-        self._model = self._root / "model.bin"
+        self._model = self._root / MODEL_FILE
         self._jetpack = os.environ.get("WHISPER_TURBO_JP_VERSION", "")
-        self._override = os.environ.get("WHISPER_TURBO_WORKER")
-        self._worker = Path(self._override) if self._override else (
-            self._root / "runtime" / ("jp" + self._jetpack) / "bin" / "whisper_turbo_worker")
+        self._worker = None        # set by the first prepare(), once verified
+        self._numeric = None
         self._lock = threading.RLock()
         self._process = None
-        self._closed = False
         self._stderr = None
-        self._numeric = None
-        self._supports_fixed_language = False
-        self.last_language = None
-        self.last_language_probability = None
+        # Cleared by release() before it takes the lock, so a recognition queued
+        # behind the one being interrupted cannot start the worker again.
+        self._active = False
 
     def prepare(self, on_status=None):
-        """Download and initialize only after a valid start request."""
+        """Fetch the release once, then (re)start the worker."""
         with self._lock:
-            if self._closed:
-                raise RuntimeError("Whisper Turbo backend is closed")
-            if self._process is not None and self._process.poll() is None:
-                return
-            if not self._override:
-                from utils.install_whisper_turbo import ensure_release
+            if self._worker is None:
                 self._worker = ensure_release(self._root, self._jetpack, on_status)
-            if on_status:
+            if self._numeric is None:
+                config = json.loads((self._root / "numeric.json").read_text())
+                self._numeric = NumericOutputNormalizer(self._root / config["grammar_dir"])
+            self._active = True
+            if self._process is None and on_status:
                 on_status("Loading Whisper Turbo on GPU")
-            manifest = self._root / "numeric.json"
-            if manifest.is_file():
-                config = json.loads(manifest.read_text())
-                self._numeric = NumericOutputNormalizer(
-                    self._root / config["grammar_dir"], config.get("model_names", ()))
             self._start()
 
     def _start(self):
-        if self._closed:
-            raise RuntimeError("Whisper Turbo backend is closed")
+        if not self._active:
+            raise RuntimeError("Whisper Turbo worker was released")
         if self._process is not None and self._process.poll() is None:
             return
-        if not self._worker.is_file() or not self._model.is_file():
-            raise FileNotFoundError("Whisper Turbo worker/model missing; call prepare() first")
         env = dict(os.environ)
         library_dir = self._worker.parent.parent / "lib"
         env["LD_LIBRARY_PATH"] = str(library_dir) + ":" + env.get("LD_LIBRARY_PATH", "")
@@ -98,13 +89,10 @@ class WhisperTurboAdapter:
             self._process = subprocess.Popen(
                 [str(self._worker), str(self._model)], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=self._stderr, text=True, bufsize=1, env=env)
-            if self._closed:
-                raise RuntimeError("Whisper Turbo backend is closed")
-            atexit.register(self.close)
+            atexit.register(self.release)
             ready = self._read(60.0)
             if not ready.get("ready") or not ready.get("gpu"):
                 raise RuntimeError("Whisper Turbo failed CUDA initialization")
-            self._supports_fixed_language = ready.get("supports_fixed_language") is True
         except Exception:
             self._close_worker()
             raise
@@ -114,9 +102,7 @@ class WhisperTurboAdapter:
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Whisper Turbo worker response timeout")
-            readable, _, _ = select.select([self._process.stdout], [], [], remaining)
+            readable, _, _ = select.select([self._process.stdout], [], [], max(remaining, 0))
             if not readable:
                 raise TimeoutError("Whisper Turbo worker response timeout")
             line = self._process.stdout.readline()
@@ -135,27 +121,22 @@ class WhisperTurboAdapter:
             return reply
 
     def _transcribe(self, wav_bytes, language="auto"):
+        # The node passes the card's whisper_language; the generic warmup passes
+        # a locale such as zh-CN, which means the same as zh here.
+        language = language.split("-")[0].lower()
         if language not in LANGUAGE_OPTIONS:
             raise ValueError(f"Unsupported Whisper Turbo language: {language!r}")
         with wave.open(io.BytesIO(wav_bytes), "rb") as audio:
             if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, 16000):
                 raise ValueError("ASR expects mono 16kHz PCM16 WAV audio")
-            pcm = audio.readframes(audio.getnframes())
-        if not pcm:
-            self.last_language = None
-            return "", ""
+            if not audio.getnframes():
+                return "", ""
         with self._lock:
             self._start()
-            if language != "auto" and not self._supports_fixed_language:
-                raise RuntimeError("Whisper Turbo worker does not support fixed language; update the runtime")
             handle, path = tempfile.mkstemp(prefix="whisper-turbo-", suffix=".wav")
-            os.close(handle)
             try:
-                with wave.open(path, "wb") as out:
-                    out.setnchannels(1)
-                    out.setsampwidth(2)
-                    out.setframerate(16000)
-                    out.writeframes(pcm)
+                with os.fdopen(handle, "wb") as out:
+                    out.write(wav_bytes)
                 request = {"audio": path}
                 if language != "auto":
                     request["language"] = language
@@ -171,14 +152,11 @@ class WhisperTurboAdapter:
                 raise
             finally:
                 os.unlink(path)
-            detected = str(reply.get("predicted_language") or "").strip().lower()
-            if detected == "auto" or detected not in LANGUAGE_OPTIONS:
-                detected = ""
-            self.last_language = detected or None
-            text = str(reply.get("raw_text") or "").strip()
-            rendered = (self._numeric.normalize(text, detected) if self._numeric is not None
-                        else normalize_long_numeric_dictation(text, detected))
-            return rendered, detected
+        detected = str(reply.get("predicted_language") or "").strip().lower()
+        if detected == "auto" or detected not in LANGUAGE_OPTIONS:
+            detected = ""
+        text = str(reply.get("raw_text") or "").strip()
+        return self._numeric.normalize(text, detected), detected
 
     def transcribe(self, wav_bytes, language="auto"):
         return self._transcribe(wav_bytes, language)[0]
@@ -187,12 +165,8 @@ class WhisperTurboAdapter:
         text, detected = self._transcribe(wav_bytes, language)
         return text, ({"lang": detected} if detected else {})
 
-    def transcribe_aligned(self, wav_bytes, language="auto", include_emotion=False):
-        text, tags = self.transcribe_rich(wav_bytes, language, include_emotion)
-        return text, tags, None
-
-    def close(self):
-        self._closed = True
+    def release(self):
+        self._active = False
         self._close_worker()
 
     def _close_worker(self):
@@ -208,7 +182,7 @@ class WhisperTurboAdapter:
             self._lock.acquire()
         try:
             process, self._process = self._process, None
-            atexit.unregister(self.close)
+            atexit.unregister(self.release)
             if process is not None:
                 try:
                     process.stdin.close()
@@ -217,12 +191,8 @@ class WhisperTurboAdapter:
                 try:
                     process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=5)
+                    process.kill()
+                    process.wait(timeout=5)
                 process.stdout.close()
             if self._stderr is not None:
                 self._stderr.close()

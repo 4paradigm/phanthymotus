@@ -10,17 +10,23 @@ import unicodedata
 from plugins.numeric_dictation import normalize_long_numeric_dictation
 
 log = logging.getLogger(__name__)
-_EN_DIGITS = dict(zip("0123456789", "zero one two three four five six seven eight nine".split()))
+
+
+def _placeholder(number):
+    """Letters-only token for the n-th protected span (a, b, …, z, aa, …)."""
+    suffix = ""
+    while number:
+        number, digit = divmod(number - 1, 26)
+        suffix = chr(97 + digit) + suffix
+    return "zzasrprotected" + suffix + "zz"
 
 
 class NumericOutputNormalizer:
-    def __init__(self, grammar_dir, model_names=()):
+    def __init__(self, grammar_dir):
         self.root = Path(grammar_dir)
-        self.model_names = tuple(model_names)
         self._lexicon = None
         self._graphs = OrderedDict()
         self._patterns = {}
-        self._cache = OrderedDict()
         self._warned = set()
 
     def _warn(self, language, error):
@@ -53,43 +59,17 @@ class NumericOutputNormalizer:
             result = bytes(labels).decode("utf-8").strip()
         return text if "tokens {" in result or result.lower() == text.lower() else result
 
-    @staticmethod
-    def _name_pattern(name):
-        chars = [c for c in name if not c.isspace() and c not in "-_"]
-        return r"(?<![A-Za-z0-9])" + r"[\s_-]*".join(re.escape(c) for c in chars) + r"(?![A-Za-z0-9])"
-
     def _protect(self, text):
         protected = []
 
         def save(match):
             protected.append(match.group())
-            number = len(protected)
-            suffix = ""
-            while number:
-                number, digit = divmod(number - 1, 26)
-                suffix = chr(97 + digit) + suffix
-            return "zzasrprotected" + suffix + "zz"
+            return _placeholder(len(protected))
 
-        if self.model_names:
-            pattern = "|".join(self._name_pattern(n) for n in sorted(self.model_names, key=len, reverse=True))
-            text = re.sub(pattern, save, text, flags=re.I)
         text = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]+\b|https?://\S+|"
                       r"\b(?=[A-Za-z0-9_.+-]*[0-9])(?=[A-Za-z0-9_.+-]*[A-Za-z])[A-Za-z0-9_][A-Za-z0-9_.+-]*\b",
                       save, text)
         return text, protected
-
-    def _model_numbers(self, text):
-        variants = []
-        for name in self.model_names:
-            if not any(c.isdigit() for c in name):
-                continue
-            spoken = re.sub(r"(?<=\d)\.(?=\d)", " point ", name)
-            spoken = re.sub(r"\d", lambda m: " " + _EN_DIGITS[m.group()] + " ", spoken)
-            spoken = " ".join(spoken.replace("-", " ").split())
-            variants.append((spoken, name))
-        for spoken, name in sorted(variants, key=lambda x: len(x[0]), reverse=True):
-            text = re.sub(self._name_pattern(spoken), lambda _: name, text, flags=re.I)
-        return text
 
     def _digit_runs(self, text, language):
         aliases = self._load()["digits"][language]
@@ -293,10 +273,6 @@ class NumericOutputNormalizer:
         return sign + value
 
     def normalize(self, text, language):
-        key = (text, language)
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
         if language not in ("en", "zh", "ja", "fr", "de", "es", "ru", "th") or not text:
             return text
         original = text
@@ -310,7 +286,6 @@ class NumericOutputNormalizer:
             # Preserve prose orthography (notably Thai); normalize digits only.
             text = text.replace("−", "-")
             text = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
-            text = self._model_numbers(text)
             text, protected = self._protect(text)
             text = self._digit_runs(text, language)
             if language != "en":
@@ -323,18 +298,11 @@ class NumericOutputNormalizer:
             text = re.sub(r"(?<=\d)\s*" + percent + (r"\b" if language in ("en", "fr", "de", "es", "ru") else ""), "%", text, flags=re.I)
             text = re.sub(r"(?<=\d)\s+%", "%", text)
             for index, value in enumerate(protected, 1):
-                suffix, number = "", index
-                while number:
-                    number, digit = divmod(number - 1, 26)
-                    suffix = chr(97 + digit) + suffix
-                text = text.replace("zzasrprotected" + suffix + "zz", value)
+                text = text.replace(_placeholder(index), value)
             core = text.strip().rstrip(".!?。！？").strip()
             if core.isdigit() and len(core) >= 7:
                 text = core
         except (ImportError, OSError, RuntimeError, ValueError, UnicodeError, AttributeError) as error:
             self._warn(language, error)
             text = normalize_long_numeric_dictation(original, language)
-        self._cache[key] = text
-        while len(self._cache) > 256:
-            self._cache.popitem(last=False)
         return text

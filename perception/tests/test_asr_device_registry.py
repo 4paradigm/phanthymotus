@@ -41,6 +41,11 @@ from utils import model_downloader  # noqa: E402
 VALID_DTYPES = {"int8", "fp32", "fp16", "q5_0"}
 
 
+class _StubAdapter(asr.ASRAdapter):
+    def transcribe(self, wav_bytes, language):
+        return ""
+
+
 def _device_specs():
     for model, info in asr.ASR_MODELS.items():
         for device, spec in info["devices"].items():
@@ -50,8 +55,7 @@ def _device_specs():
 def test_every_model_has_a_cpu_entry():
     """ONNX backends retain CPU fallback; the native CUDA backend is explicit."""
     for model, info in asr.ASR_MODELS.items():
-        if info.get("lazy"):
-            assert model == "whisper-turbo-q5"
+        if model == asr.WHISPER_MODEL:
             assert set(info["devices"]) == {"gpu"}
             continue
         assert "cpu" in info["devices"], f"{model} has no cpu weights"
@@ -207,7 +211,7 @@ def test_build_warms_up_unless_disabled(monkeypatch, cfg, expect_warm):
     monkeypatch.setattr("utils.model_downloader.ensure_model",
                         lambda *a, **k: None)
     monkeypatch.setitem(asr.ASR_MODELS["sensevoice-small"], "adapter",
-                        lambda model_dir, device, num_threads: object())
+                        lambda model_dir, device, num_threads: _StubAdapter())
 
     asr._build_asr_adapter({"asr_model": "sensevoice-small", "device": "cpu", **cfg})
     assert bool(warmed) is expect_warm
@@ -225,7 +229,7 @@ def test_warmup_failure_does_not_propagate():
 
 def _plugin_with(monkeypatch, model, device):
     """An ASRPlugin whose model load is stubbed out, for dispatch-level tests."""
-    monkeypatch.setattr(asr, "_build_asr_adapter", lambda *a, **k: object())
+    monkeypatch.setattr(asr, "_build_asr_adapter", lambda *a, **k: _StubAdapter())
     plugin = asr.ASRPlugin({"asr_model": model, "device": device}, executor=None)
     loads = []
     monkeypatch.setattr(plugin, "_load_model_async", lambda name: loads.append(name))
@@ -332,7 +336,7 @@ def test_a_device_change_mid_load_supersedes_the_load_in_flight(monkeypatch):
     """
     import threading
 
-    monkeypatch.setattr(asr, "_build_asr_adapter", lambda *a, **k: object())
+    monkeypatch.setattr(asr, "_build_asr_adapter", lambda *a, **k: _StubAdapter())
     plugin = asr.ASRPlugin({"asr_model": "sensevoice-small", "device": "cpu"},
                            executor=None)
 
@@ -343,7 +347,7 @@ def test_a_device_change_mid_load_supersedes_the_load_in_flight(monkeypatch):
         if len(built) == 1:
             started.set()
             assert release.wait(5), "test deadlock"
-        return object()
+        return _StubAdapter()
 
     monkeypatch.setattr(asr, "_build_asr_adapter", _fake_build)
 
@@ -411,14 +415,14 @@ def test_a_start_deferred_behind_a_load_runs_when_the_model_is_ready(monkeypatch
     """
     import threading
 
-    monkeypatch.setattr(asr, "_build_asr_adapter", lambda *a, **k: object())
+    monkeypatch.setattr(asr, "_build_asr_adapter", lambda *a, **k: _StubAdapter())
     plugin = asr.ASRPlugin({"asr_model": "sensevoice-small", "device": "cpu"},
                            executor=types.SimpleNamespace(add_node=lambda node: None))
     monkeypatch.setattr(asr, "MODEL_LOAD_GRACE_S", 0.05)
 
     release = threading.Event()
     monkeypatch.setattr(asr, "_build_asr_adapter",
-                        lambda cfg, on_status=None: (release.wait(5), object())[1])
+                        lambda cfg, on_status=None: (release.wait(5), _StubAdapter())[1])
 
     plugin._load_model_async("parakeet-en")
     result = plugin.dispatch("asr", {"action": "start", "instance_id": "card-1",

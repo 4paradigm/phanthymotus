@@ -1,8 +1,10 @@
-#!/usr/bin/env python3
-"""Fetch the fixed CUDA Whisper runtime and Q5 model on first use."""
+"""Fetch the fixed CUDA Whisper runtime and Q5 model on first use.
+
+The cache keeps the release's own layout (`jp61/bin/…`, `model/…`), so every
+file is fetched under the name it has at the source.
+"""
 from __future__ import annotations
 
-import argparse
 import fcntl
 import json
 import os
@@ -15,6 +17,7 @@ MANIFEST_SIZE = 7790
 BASE_URL = ("https://www.modelscope.cn/models/"
             "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/resolve/" + REVISION)
 MODEL_DIR = "/models/whisper-turbo/" + REVISION
+MODEL_FILE = "model/ggml-large-v3-turbo-q5_0.bin"
 API_URL = ("https://modelscope.cn/api/v1/models/"
            "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/repo?Revision="
            + REVISION + "&FilePath={file}")
@@ -38,40 +41,28 @@ def ensure_release(model_dir, jetpack, on_status=None):
     progress, _ = fetch_status(on_status, "Whisper Turbo")
     root = Path(model_dir)
     root.mkdir(parents=True, exist_ok=True)
-    runtime = root / "runtime" / ("jp" + jetpack)
+    runtime = root / ("jp" + jetpack)
     with (root / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        manifest_path = root / "release.json"
         ensure_verified_bundle("whisper-turbo-manifest", str(root), sources,
                                {"release.json": {"size": MANIFEST_SIZE,
                                                  "sha256": MANIFEST_SHA256}})
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads((root / "release.json").read_text())
         files = {item["path"]: item for item in manifest["files"]}
-        prefix = "jp" + jetpack + "/"
-        wanted = [name for name in files if name.startswith(prefix)]
-        worker_name = prefix + "bin/whisper_turbo_worker"
-        if worker_name not in files:
+        worker = "jp" + jetpack + "/bin/whisper_turbo_worker"
+        if worker not in files:
             raise RuntimeError("Whisper release has no worker for JetPack " + jetpack)
-        wanted += ["model/ggml-large-v3-turbo-q5_0.bin"]
-        wanted += sorted(name for name in files if name.startswith("lora/"))
-        wanted += sorted(name for name in files if name.startswith("numeric-itn/"))
-        wanted += ["numeric.json"]
-        wanted += ["LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
-        payload = {}
-        for name in wanted:
-            item = files[name]
-            if name.startswith(prefix):
-                target = runtime / name[len(prefix):]
-            elif name.startswith("model/"):
-                target = root / "model.bin"
-            else:
-                target = root / name
-            payload[target.relative_to(root).as_posix()] = {
-                "size": item["size"], "sha256": item["sha256"], "source_path": name}
-        ensure_verified_bundle("whisper-turbo", str(root), sources, payload, progress_cb=progress)
-        for name in wanted:
-            if name.startswith(prefix + "bin/"):
-                (runtime / name[len(prefix):]).chmod(0o755)
+        wanted = [name for name in files
+                  if name.startswith(("jp" + jetpack + "/", "lora/", "numeric-itn/"))]
+        wanted += [MODEL_FILE, "numeric.json",
+                   "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
+        ensure_verified_bundle(
+            "whisper-turbo", str(root), sources,
+            {name: {"size": files[name]["size"], "sha256": files[name]["sha256"]}
+             for name in wanted},
+            progress_cb=progress)
+        for program in (runtime / "bin").iterdir():
+            program.chmod(0o755)
         # Releases carry canonical libraries; recreate loader aliases locally.
         for real in sorted((runtime / "lib").glob("*.so.*.*")):
             library, version = real.name.split(".so.", 1)
@@ -100,17 +91,3 @@ def ensure_release(model_dir, jetpack, on_status=None):
                 archive.unlink()
             marker.write_text(MANIFEST_SHA256)
     return runtime / "bin" / "whisper_turbo_worker"
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jp", required=True, choices=["511", "61"])
-    parser.add_argument("--model-dir", default=MODEL_DIR)
-    args = parser.parse_args()
-    ensure_release(args.model_dir, args.jp, on_status=lambda value: print(value, flush=True))
-
-
-if __name__ == "__main__":
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    main()
