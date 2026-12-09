@@ -215,3 +215,63 @@ def test_obstacle_look_triggers_on_tight_clearance_and_guards_top_edge():
                           depth=depth, config=cfg, state=state, dt=0.1)
     assert dec2.mode == "obstacle_look"
     assert dec2.values[4] == 0.0
+
+
+def test_rotate_to_actuator_head_drives_only_head_while_base_stays_still(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: now[0])
+    card = _card()
+    node = _FakeNode()
+    card._open_publisher = lambda: setattr(card, "_node", node)
+
+    started = card.dispatch("navi", {
+        "action": "start",
+        "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        "control_interface": _loco_servo_descriptor(max_vx=0.3, max_wz=1.0),
+        "control_interfaces": {
+            "0": _loco_servo_descriptor(max_vx=0.3, max_wz=1.0),
+            "2": _head_servo_descriptor(max_wy=0.6, max_wz=1.0),
+        },
+    })
+    assert started["state"] == "running"
+    inputs = {topic: cb for _, topic, cb, _ in node.subscription_details}
+
+    res = card.dispatch("navi", {
+        "action": "rotate_to", "target": "person", "actuator": "head",
+    })
+    assert res["state"] == "running"
+    assert res["actuator"] == "head"
+    assert res["axes"] == ["wy", "wz"]
+
+    for _ in range(3):
+        now[0] += 0.1
+        inputs["/cam/objects"](SimpleNamespace(data=json.dumps({
+            "timestamp": now[0],
+            "objects": [{"name": "person", "position": [0.5, 0.4], "confidence": 0.9}],
+        })))
+        base_msg = card.next_command()
+
+    # Base stays completely stationary [0]*6; head tracks both wy > 0 and wz < 0.
+    assert base_msg is not None
+    assert base_msg["values"] == [0.0] * 6
+    head_msg = card._last_head_message
+    assert head_msg is not None
+    assert head_msg["values"][:4] == [0.0, 0.0, 0.0, 0.0]
+    assert head_msg["values"][4] > 0.0
+    assert head_msg["values"][5] < 0.0
+
+    # Switching to actuator="base" rotates base wz and keeps head wy == 0.
+    res_base = card.dispatch("navi", {
+        "action": "rotate_to", "target": "person", "actuator": "base",
+    })
+    assert res_base["state"] == "running"
+    assert res_base["actuator"] == "base"
+    for _ in range(3):
+        now[0] += 0.1
+        inputs["/cam/objects"](SimpleNamespace(data=json.dumps({
+            "timestamp": now[0],
+            "objects": [{"name": "person", "position": [0.5, 0.4], "confidence": 0.9}],
+        })))
+        base_msg = card.next_command()
+    assert base_msg["values"][5] < 0.0
+    assert card._last_head_message["values"][4] == 0.0

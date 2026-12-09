@@ -305,7 +305,14 @@ class NaviPlugin:
                                                   "stop_navigation；false 对准一次即完成回调"},
                     "search": {"type": "boolean",
                                "description": "rotate_to 丢失目标时是否原地旋转搜索。"
-                                              "接 head_servo 时因头部有限位默认关闭"},
+                                              "接 head_servo 时自动左右往复扫视"},
+                    "actuator": {"type": "string",
+                                 "enum": ["auto", "head", "base"],
+                                 "default": "auto",
+                                 "description": "rotate_to 执行器选择（同时接 loco_servo 与 head_servo 时生效）："
+                                                "auto=底盘水平对准+头部上下俯仰；"
+                                                "head=仅转头跟随（底盘静止）；"
+                                                "base=仅转底盘（头部回正）。"},
                     **{key: dict(spec) for key, spec in tuning_properties.items()},
                     "stop_tolerance_m": dict(stop_tolerance_spec),
                     # Handed over by agent-core from the card wired downstream.
@@ -348,12 +355,14 @@ class NaviPlugin:
                             "list_visible_objects —— 那一步在这里只是多一次往返。",
                     },
                     "rotate_to": {
-                        "params": ["target", "continuous", "search"],
+                        "params": ["target", "continuous", "search", "actuator"],
                         "required": ["target"],
                         "description":
                             "仅旋转对准或持续跟随视觉目标（不前进也不横移）。"
-                            "接 loco_servo 时输出 wz 控制机器人底盘旋转；"
-                            "接 head_servo 时输出 wy + wz 控制头部上下和左右旋转跟随。"
+                            "单接 loco_servo 时输出 wz 控制机器人底盘旋转；"
+                            "单接 head_servo 时输出 wy + wz 控制头部上下和左右旋转跟随；"
+                            "同时接 loco_servo 与 head_servo 时可通过 actuator 选择 "
+                            "auto（底盘水平+头部俯仰）/ head（仅转头，底盘不动）/ base（仅转底盘）。"
                             "默认 continuous=true 持续跟随直到调用 stop_navigation；"
                             "设为 continuous=false 时对准后即完成并回调。",
                     },
@@ -951,6 +960,9 @@ class NaviPlugin:
         raw_search = args.get("search", None)
         if raw_search is not None and not isinstance(raw_search, bool):
             return self._error("rotate_to 的 search 必须是布尔值")
+        actuator = str(args.get("actuator") or "auto").strip().lower()
+        if actuator not in ("auto", "head", "base"):
+            return self._error("rotate_to 的 actuator 必须是 auto / head / base 之一")
         with self._lock:
             if self._starting:
                 return self._error("卡片正在启动，请稍后再试")
@@ -959,17 +971,30 @@ class NaviPlugin:
                         "message": "卡片未在运行，请先在画布上启动"}
             if self._binding and not self._binding.get("objects"):
                 return self._error("rotate_to 需要 VOP 检测结果")
-            if self._config.wz_max <= 0 and self._config.wy_max <= 0:
+            has_primary_head = (self._config.wy_max > 0 and self._config.vx_max <= 0
+                                and self._config.vy_max <= 0)
+            has_secondary_head = (self._config.head_wz_max > 0 or self._config.head_wy_max > 0)
+            if actuator == "head" and not (has_primary_head or has_secondary_head):
+                return self._error("未连接 head_servo，无法指定 actuator='head'")
+            if actuator == "base" and (has_primary_head or self._config.wz_max <= 0):
+                return self._error("当前未连接支持旋转的底盘执行器，无法指定 actuator='base'")
+            if self._config.wz_max <= 0 and self._config.wy_max <= 0 and not has_secondary_head:
                 return self._error("下游执行器没有旋转自由度（wy/wz 均为 0），无法执行 rotate_to")
             if raw_search is None:
                 # Default: actively search when target is absent — ping-pong
                 # head scan on head_servo (wy_max > 0) or 360-degree turn on
                 # loco_servo (wz_max > 0).
-                search = self._config.wz_max > 0 and (
-                    self._config.wy_max > 0 or self._config.search_rate > 0
-                )
+                if actuator == "head" and has_secondary_head:
+                    search = self._config.head_wz_max > 0
+                else:
+                    search = self._config.wz_max > 0 and (
+                        self._config.wy_max > 0 or self._config.search_rate > 0
+                    )
             else:
-                search = raw_search and self._config.wz_max > 0
+                can_yaw = (self._config.head_wz_max > 0
+                           if (actuator == "head" and has_secondary_head)
+                           else self._config.wz_max > 0)
+                search = raw_search and can_yaw
             old_action_id, self._acp_action_id = self._acp_action_id, ""
             old_target = self._state.target
             if old_action_id:
@@ -981,19 +1006,24 @@ class NaviPlugin:
                 mode="rotate",
                 rotate_continuous=continuous,
                 rotate_search=search,
+                rotate_actuator=actuator,
             )
             self._last_tick = time.time()
             self._paused = False
             action_id = ""
             if not continuous:
                 action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
-            axes = [axis for axis, cap in (("wy", self._config.wy_max),
-                                           ("wz", self._config.wz_max)) if cap > 0]
-        log.info("navi rotate_to: target=%r continuous=%s search=%s axes=%s",
-                 target, continuous, search, axes)
+            if actuator == "head" and has_secondary_head:
+                axes = [axis for axis, cap in (("wy", self._config.head_wy_max),
+                                               ("wz", self._config.head_wz_max)) if cap > 0]
+            else:
+                axes = [axis for axis, cap in (("wy", self._config.wy_max),
+                                               ("wz", self._config.wz_max)) if cap > 0]
+        log.info("navi rotate_to: target=%r continuous=%s search=%s actuator=%s axes=%s",
+                 target, continuous, search, actuator, axes)
         out = {"state": "running", "mode": "rotate", "target": target,
-               "continuous": continuous, "search": search, "axes": axes,
-               "topic": self._topic, "degraded": self._degradations()}
+               "continuous": continuous, "search": search, "actuator": actuator,
+               "axes": axes, "topic": self._topic, "degraded": self._degradations()}
         if action_id:
             out["action_id"] = action_id
         visible = self._visible_keys()
@@ -2139,6 +2169,11 @@ class NaviPlugin:
             config=self._config, state=self._state, dt=dt,
         )
         self._last_head_decision = head_dec
+        if (self._state.mode == "rotate"
+                and self._state.rotate_actuator == "head"
+                and head_dec.mode in (policy_mod.ARRIVED, policy_mod.FAILED)):
+            self._last_decision = replace(
+                self._last_decision, status=head_dec.mode, reason=head_dec.reason)
         if not head_dec.publishes:
             self._last_head_message = None
             return

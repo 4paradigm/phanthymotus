@@ -436,6 +436,7 @@ class State:
     mode: str = "navigate"
     rotate_continuous: bool = True
     rotate_search: bool = False
+    rotate_actuator: str = "auto"
     rotate_yaw_active: bool = False
     rotate_pitch_active: bool = False
     rotate_hits: int = 0
@@ -1046,6 +1047,10 @@ def _decide_rotate(detections, depth, config: Config, state: State,
     axes `vx`, `vy`, `vz` and roll `wx` are always zero.
     """
     stop = _rotate_twist(0.0, 0.0)
+    if state.rotate_actuator == "head" and (
+            config.head_wz_max > 0.0 or config.head_wy_max > 0.0):
+        # Secondary head_servo owns rotation; keep base stationary.
+        return Decision(stop, ALIGNING, "仅头部旋转跟随，底盘保持静止")
     if detections is None:
         return Decision(stop if any(state.commanded) else None, BLIND,
                         "等待视觉检测结果")
@@ -1234,20 +1239,45 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
         state.head_scan_dir = 0.0
         return HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)
 
-    # Explicit base `rotate_to` while head is also wired: keep head centered
-    # in yaw (so head and base never fight) and optionally track vertical pitch.
+    # Explicit `rotate_to` while both base and head_servo are wired.
     if state.mode == "rotate":
+        if state.rotate_actuator == "head":
+            # Run full rotation-only follow (nearest-target depth, person aim
+            # point, ping-pong scan, continuous/one-shot) directly on head_servo.
+            from dataclasses import replace as _dc_replace
+            head_cfg = _dc_replace(
+                config,
+                wy_max=config.head_wy_max,
+                wz_max=config.head_wz_max,
+                floor_wy=config.head_floor_wy,
+                floor_wz=config.head_floor_wz,
+            )
+            head_state_proxy = _dc_replace(state, rotate_actuator="auto")
+            dec = _decide_rotate(detections, depth, head_cfg, head_state_proxy, dt)
+            # Propagate updated rotate tracking state back to the real State.
+            for attr in (
+                "rotate_hits", "rotate_coast_s", "rotate_bearing", "rotate_pitch",
+                "rotate_yaw_active", "rotate_pitch_active", "rotate_switch_count",
+                "rotate_search_leg_rad", "rotate_search_dir", "last_seen_side",
+                "searching_for_s", "searched_rad", "arrived", "failed_reason",
+            ):
+                setattr(state, attr, getattr(head_state_proxy, attr))
+            return HeadDecision(
+                dec.values, dec.status, dec.reason, cam_yaw, cam_pitch)
+
         wz = 0.0
         if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
         wy = 0.0
-        if config.head_wy_max > 0.0 and detections is not None:
+        if state.rotate_actuator != "base" and config.head_wy_max > 0.0 and detections is not None:
             obj = select_target(detections.get("objects"), state.target, config)
             if obj is not None:
                 _, aim_y = _rotate_aim_point(obj)
                 if abs(aim_y) > config.pitch_align_tol:
                     wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
-        return HeadDecision(_rotate_twist(wy, wz), "gaze", "底盘旋转时头部保持正前并微调俯仰",
+        reason = ("底盘旋转时头部保持正前" if state.rotate_actuator == "base"
+                  else "底盘旋转时头部保持正前并微调俯仰")
+        return HeadDecision(_rotate_twist(wy, wz), "gaze", reason,
                             cam_yaw, cam_pitch, 0.0)
 
     if decision.status == SEARCHING:
