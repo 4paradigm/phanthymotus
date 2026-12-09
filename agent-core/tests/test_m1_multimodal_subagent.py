@@ -971,6 +971,72 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             self.assertIn('参数错误', res1)
             self.assertIn('参数错误', res2)
 
+    def test_subagent_spawn_injects_skill_instruction_verbatim(self):
+        saved_skills = config.main.get('skills')
+        captured = {}
+
+        class _FakeMgr:
+            async def spawn(self, spec):
+                captured['spec'] = spec
+                return 'sk01'
+
+            async def spawn_and_wait(self, spec, timeout=120.0):
+                captured['sync_spec'] = spec
+                from subagent.protocol import SubagentResult
+                return SubagentResult(agent_id='sk02', status='completed', output='ok')
+
+        try:
+            config.main['skills'] = {
+                'installed': [
+                    {
+                        'slug': 'tron2-rua-manipulation',
+                        'name': 'TRON2 RUA',
+                        'version': '3.2.0',
+                        'active': True,
+                        'instruction': 'VERBATIM_PARALLAX_RULE_XYZ',
+                    },
+                    {
+                        'slug': 'disabled-skill',
+                        'name': 'Disabled',
+                        'version': '1.0.0',
+                        'active': False,
+                        'instruction': 'SHOULD_NOT_LOAD',
+                    },
+                ]
+            }
+            tools = SubagentTools(_FakeMgr())
+            out = asyncio.run(tools.subagent_spawn(
+                goal='左臂抓充电头',
+                allow_mcp=True,
+                skill='tron2-rua-manipulation',
+                instructions='阶段1：只动左臂',
+                max_images=15,
+            ))
+            self.assertIn('sk01', out)
+            self.assertIn('VERBATIM_PARALLAX_RULE_XYZ', captured['spec'].system_prompt_extra)
+            self.assertIn('阶段1：只动左臂', captured['spec'].system_prompt_extra)
+            self.assertEqual(captured['spec'].max_images, 15)
+
+            out_sync = asyncio.run(tools.subagent_spawn_sync(
+                goal='右臂取充电头',
+                allow_mcp=True,
+                skill='tron2-rua-manipulation',
+                max_images=15,
+            ))
+            self.assertIn('[子代理完成]', out_sync)
+            self.assertIn('VERBATIM_PARALLAX_RULE_XYZ', captured['sync_spec'].system_prompt_extra)
+
+            # 未知或未启用的技能应报错拒绝
+            err1 = asyncio.run(tools.subagent_spawn(goal='x', skill='nonexistent'))
+            err2 = asyncio.run(tools.subagent_spawn_sync(goal='x', skill='disabled-skill'))
+            self.assertIn('参数错误', err1)
+            self.assertIn('参数错误', err2)
+        finally:
+            if saved_skills is None:
+                config.main.pop('skills', None)
+            else:
+                config.main['skills'] = saved_skills
+
 
 if __name__ == '__main__':
     unittest.main()
