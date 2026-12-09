@@ -610,6 +610,7 @@ class _PoseNode(Node):
         # both pass the running check and the second orphans the first's worker.
         # perception/README.md § "Plugin Concurrency".
         self._lifecycle_lock = threading.RLock()
+        self._retired = False
 
     def request_stop(self) -> None:
         """Signal the worker to wind down without taking the lifecycle lock.
@@ -618,6 +619,13 @@ class _PoseNode(Node):
         the cancellation flag has to be settable while that start holds the lock.
         """
         self._stop_event.set()
+
+    def retire(self) -> dict:
+        """Permanently stop this node so a late start() cannot revive it."""
+        self._stop_event.set()
+        with self._lifecycle_lock:
+            self._retired = True
+            return self.stop()
 
     def _status(self) -> dict:
         return {
@@ -634,7 +642,7 @@ class _PoseNode(Node):
 
     def start(self) -> dict:
         with self._lifecycle_lock:
-            if self._running:
+            if self._retired or self._running:
                 return self._status()
             self._stop_event.clear()
             if self._input_topic and self._sub is None:
@@ -2111,17 +2119,18 @@ class PosePerceptionPlugin:
         self._segment_model_lock = threading.Lock()
 
         self._nodes: dict[str, _PoseNode] = {}
+        self._pending_starts: dict[str, threading.Event] = {}
         self._instance_configs: dict[str, dict] = {}
         # What the camera feeding each instance said about its optics. `position`
         # here is a normalised lateral offset, so without a field of view it is
         # dimensionless to everyone downstream; passing the declaration on is
         # what lets a consumer turn it into an angle. Guarded by _nodes_lock.
         self._upstream_camera: dict[str, dict] = {}
-        # Guards _nodes, _instance_configs and _upstream_camera. Every dispatch()
-        # runs on its own ThreadingHTTPServer thread, so an unguarded
-        # read-modify-write of _nodes can leave a started node unreachable —
-        # perception/README.md § "Plugin Concurrency". Never held across
-        # node.start()/stop() or a model load.
+        # Guards _nodes, _pending_starts, _instance_configs and _upstream_camera.
+        # Every dispatch() runs on its own ThreadingHTTPServer thread, so an
+        # unguarded read-modify-write of _nodes can leave a started node
+        # unreachable — perception/README.md § "Plugin Concurrency". Never held
+        # across node.start()/stop() or a model load.
         self._nodes_lock = threading.RLock()
 
     # ── config → objects ─────────────────────────────────────────────────
@@ -2702,66 +2711,116 @@ class PosePerceptionPlugin:
 
     # ── node lifecycle ───────────────────────────────────────────────────
 
-    def _start_node(self, node_key: str, input_topic: str):
+    def _register_pending_start(self, node_key: str) -> threading.Event:
+        """Register a fresh cancellation token for an in-flight start."""
+        cancel_event = threading.Event()
+        with self._nodes_lock:
+            prev = self._pending_starts.get(node_key)
+            if prev is not None:
+                prev.set()
+            self._pending_starts[node_key] = cancel_event
+        return cancel_event
+
+    def _clear_pending_start(self, node_key: str, cancel_event: threading.Event) -> None:
+        """Remove a pending-start token only if it is still the active one."""
+        with self._nodes_lock:
+            if self._pending_starts.get(node_key) is cancel_event:
+                self._pending_starts.pop(node_key, None)
+
+    def _cancel_all_pending_starts(self) -> None:
+        """Cancel and clear every pending start across all instances."""
+        with self._nodes_lock:
+            pending_events = list(self._pending_starts.values())
+            self._pending_starts.clear()
+        for pending in pending_events:
+            pending.set()
+
+    def _start_node(self, node_key: str, input_topic: str,
+                    cancel_event: Optional[threading.Event] = None) -> Optional[_PoseNode]:
         """Create and start a _PoseNode for the given topic.
 
         Builds optional model backends outside `_nodes_lock` so cold bundle
-        downloads never block `info()` or a concurrent `stop()`. Registers the
-        node before starting it so a concurrent stop can always find and cancel
-        it; the lock covers only the registration, never the start or model
-        load (perception/README.md § "Plugin Concurrency").
+        downloads never block `info()` or a concurrent `stop()`. Registers a
+        cancellable pending-start token before slow model work and checks it
+        again atomically before node registration so a concurrent `stop()`
+        cancels an in-flight cold start without leaking a node or ROS
+        subscription (perception/README.md § "Plugin Concurrency").
         """
         with self._nodes_lock:
             if node_key in self._nodes:
-                return
+                if (cancel_event is not None
+                        and self._pending_starts.get(node_key) is cancel_event):
+                    self._pending_starts.pop(node_key, None)
+                return self._nodes[node_key]
+            if cancel_event is None:
+                cancel_event = threading.Event()
+                prev = self._pending_starts.get(node_key)
+                if prev is not None:
+                    prev.set()
+                self._pending_starts[node_key] = cancel_event
+            elif (cancel_event.is_set()
+                  or self._pending_starts.get(node_key) is not cancel_event):
+                return None
             merged = self._merged_config(node_key)
         suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
-        classifier = self._classifier_for(merged)
-        segment_backend = self._segment_backend_for(merged)
-        gesture_tracker = self._gesture_tracker_for(merged)
-        hand_channel = self._hand_channel_for(merged)
-        with self._nodes_lock:
-            if node_key in self._nodes:
-                return
-            node = _PoseNode(
-                input_topic or None, self._model, merged["confidence"],
-                merged["fps"], node_suffix=suffix,
-                classifier=classifier,
-                kpt_confidence=merged["kpt_confidence"],
-                max_persons=merged["max_persons"],
-                publish_keypoints=merged["publish_keypoints"],
-                publish_bbox=merged["publish_bbox"],
-                publish_overlay=merged["publish_overlay"],
-                label_hold=merged["label_hold"],
-                activity_interval_s=merged["activity_interval_s"],
-                activity_idle_flush_s=merged["activity_idle_flush_s"],
-                activity_segment_pause_s=merged["activity_segment_pause_s"],
-                activity_stall_backfill_s=merged["activity_stall_backfill_s"],
-                segment_backend=segment_backend,
-                tracker_timeout_s=merged["tracker_timeout_s"],
-                gesture_tracker=gesture_tracker,
-                publish_gesture_events=merged["publish_gesture_events"],
-                hand_channel=hand_channel,
-                publish_hand_keypoints=merged["publish_hand_keypoints"],
-                hand_gestures=merged["gesture_whitelist"],
-            )
-            self._executor.add_node(node)
-            self._nodes[node_key] = node
+        try:
+            classifier = self._classifier_for(merged)
+            segment_backend = self._segment_backend_for(merged)
+            gesture_tracker = self._gesture_tracker_for(merged)
+            hand_channel = self._hand_channel_for(merged)
+            if cancel_event.is_set():
+                return None
+            with self._nodes_lock:
+                if (cancel_event.is_set()
+                        or self._pending_starts.get(node_key) is not cancel_event
+                        or node_key in self._nodes):
+                    return None
+                node = _PoseNode(
+                    input_topic or None, self._model, merged["confidence"],
+                    merged["fps"], node_suffix=suffix,
+                    classifier=classifier,
+                    kpt_confidence=merged["kpt_confidence"],
+                    max_persons=merged["max_persons"],
+                    publish_keypoints=merged["publish_keypoints"],
+                    publish_bbox=merged["publish_bbox"],
+                    publish_overlay=merged["publish_overlay"],
+                    label_hold=merged["label_hold"],
+                    activity_interval_s=merged["activity_interval_s"],
+                    activity_idle_flush_s=merged["activity_idle_flush_s"],
+                    activity_segment_pause_s=merged["activity_segment_pause_s"],
+                    activity_stall_backfill_s=merged["activity_stall_backfill_s"],
+                    segment_backend=segment_backend,
+                    tracker_timeout_s=merged["tracker_timeout_s"],
+                    gesture_tracker=gesture_tracker,
+                    publish_gesture_events=merged["publish_gesture_events"],
+                    hand_channel=hand_channel,
+                    publish_hand_keypoints=merged["publish_hand_keypoints"],
+                    hand_gestures=merged["gesture_whitelist"],
+                )
+                self._executor.add_node(node)
+                self._nodes[node_key] = node
+                self._pending_starts.pop(node_key, None)
+        finally:
+            self._clear_pending_start(node_key, cancel_event)
         node.start()
         log.info(f"[pose] node started (background): {input_topic}")
+        return node
 
     def _retire_node(self, node_key: str) -> Optional[dict]:
         """Stop, unregister and destroy one node. Returns its stop() result."""
         with self._nodes_lock:
+            pending = self._pending_starts.pop(node_key, None)
             node = self._nodes.pop(node_key, None)
             # Goes with the node: a re-wired card answering info() with the
             # optics of a camera it is no longer fed by is worse than answering
             # with nothing, because downstream cannot tell the difference.
             self._upstream_camera.pop(node_key, None)
+        if pending is not None:
+            pending.set()
         if node is None:
             return None
         node.request_stop()
-        result = node.stop()
+        result = node.retire()
         # remove-then-destroy via the shared helper: the node must leave the
         # executor before any handle is destroyed, or the spin thread dies on
         # InvalidHandle and takes every subscription in the process with it. It
@@ -2773,6 +2832,14 @@ class PosePerceptionPlugin:
         del node
         gc.collect()
         return result
+
+    def shutdown(self) -> None:
+        """Cancel all pending starts and retire running nodes on bundle exit."""
+        self._cancel_all_pending_starts()
+        with self._nodes_lock:
+            keys = list(self._nodes.keys())
+        for key in keys:
+            self._retire_node(key)
 
     def _loading_camera_info(self, args: dict, instance_id: str) -> dict:
         """`{"camera_info": [...]}` for an `info()` answered while loading.
@@ -2815,6 +2882,7 @@ class PosePerceptionPlugin:
             if instance_id:
                 result = self._retire_node(instance_id)
                 return result if result is not None else {"state": "idle"}
+            self._cancel_all_pending_starts()
             with self._nodes_lock:
                 keys = list(self._nodes.keys())
             stopped = [key for key in keys if self._retire_node(key) is not None]
@@ -3146,6 +3214,7 @@ class PosePerceptionPlugin:
                 return {"state": "error",
                         "message": f"Engine failed to load: {self._model_load_error}"}
 
+            cancel_event = self._register_pending_start(node_key)
             self._model_loading = True
 
             def _bg_start():
@@ -3154,11 +3223,14 @@ class PosePerceptionPlugin:
                 try:
                     self._ensure_model()
                     self._model_load_status = None
-                    self._start_node(node_key, input_topic)
+                    if not cancel_event.is_set():
+                        self._start_node(
+                            node_key, input_topic, cancel_event=cancel_event)
                 except Exception as error:  # noqa: BLE001
                     self._model_load_error = str(error)
                     log.error(f"[pose] engine load failed: {error}", exc_info=True)
                 finally:
+                    self._clear_pending_start(node_key, cancel_event)
                     self._model_load_status = None
                     self._model_loading = False
 
@@ -3168,11 +3240,13 @@ class PosePerceptionPlugin:
                     "output": output_topic_for(input_topic),
                     "message": "Engine loading in background, will start automatically"}
 
-        self._start_node(node_key, input_topic)
+        node = self._start_node(node_key, input_topic)
+        if node is None:
+            return {"state": "idle", "input": input_topic}
         with self._nodes_lock:
             running = self._nodes.get(node_key)
-        if running is None:
-            # A concurrent stop retired it between start and lookup.
+        if running is not node:
+            # A concurrent stop retired or replaced it between start and lookup.
             return {"state": "idle", "input": input_topic}
         return running.start()
 
@@ -3182,11 +3256,12 @@ class PosePerceptionPlugin:
         if instance_id:
             with self._nodes_lock:
                 self._instance_configs[instance_id] = cfg
-                running = instance_id in self._nodes
-            # A running instance is retired; the next start picks the new config
-            # up. Rebuilding thresholds under a live worker would change what
-            # the rules mean halfway through a window.
-            if running:
+                active = (instance_id in self._nodes
+                          or instance_id in self._pending_starts)
+            # A running or pending instance is retired; the next start picks the
+            # new config up. Rebuilding thresholds under a live worker would
+            # change what the rules mean halfway through a window.
+            if active:
                 self._retire_node(instance_id)
             return {"status": "configured", "instance_id": instance_id, "config": cfg}
 

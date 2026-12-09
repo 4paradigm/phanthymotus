@@ -2193,3 +2193,195 @@ def test_live_sliding_window_neutralizes_low_fps_while_closed_segment_preserves_
     assert seen_fps[0] == pytest.approx(12.0, abs=0.1)
     assert seen_fps[1] is None
     assert float(res_live['probabilities'][14]) < float(res_closed['probabilities'][14])
+
+
+def test_concurrent_stop_cancels_pending_segment_cold_start(monkeypatch, tmp_path):
+    """Concurrent stop during segment model download/build creates no node or subscription."""
+    from plugins import pose_segment as ps
+    import utils.model_downloader as md
+
+    plugin, executor = _plugin({'fps': 12, 'activity_mode': 'segment'})
+    plugin._classifier_for = lambda cfg: _FinalClassifier()
+    monkeypatch.delenv('ACTION_SEGMENT_MODEL_DIR', raising=False)
+
+    entered = threading.Event()
+    release = threading.Event()
+    stub_backend = _SegmentModel()
+    stub_backend.body = SimpleNamespace(_engine=object())
+    stub_backend.rgb_engine = object()
+    stub_backend.ntu_rgb_weight = 0.08
+    stub_backend.crop_mode = 'E'
+    stub_backend.router = None
+    stub_backend.rgb_head = None
+    stub_backend.warmup = lambda include_rgb=False: None
+
+    def _blocking_download(progress_cb=None):
+        entered.set()
+        release.wait(3.0)
+        manifest = tmp_path / 'models.json'
+        manifest.write_text('{}', encoding='utf-8')
+        return {'models.json': str(manifest)}
+
+    monkeypatch.setattr(md, 'ensure_segment_action_model', _blocking_download)
+
+    class _FakeSegCls:
+        @classmethod
+        def from_directory(cls, model, directory):
+            return stub_backend
+
+        def __new__(cls, *args, **kwargs):
+            return stub_backend
+
+    monkeypatch.setattr(ps, 'SegmentActionBackend', _FakeSegCls)
+
+    out = {}
+
+    def _run_start():
+        try:
+            out['res'] = plugin.dispatch(
+                'pose', {'action': 'start', 'instance_id': 'cam_a', 'input_topic': '/cam/a'},
+            )
+        except Exception as exc:  # pragma: no cover - surfaced to main thread
+            out['err'] = exc
+
+    t = threading.Thread(target=_run_start, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(2.0), 'segment download did not begin'
+        # Info stays responsive and reports loading while download is in progress.
+        info_loading = plugin.dispatch('pose', {'action': 'info', 'instance_id': 'cam_a'})
+        assert info_loading['state'] == 'loading'
+
+        stop_res = plugin.dispatch('pose', {'action': 'stop', 'instance_id': 'cam_a'})
+        assert stop_res['state'] == 'idle'
+    finally:
+        release.set()
+        t.join(timeout=3.0)
+
+    assert not t.is_alive()
+    assert 'err' not in out
+    assert out['res']['state'] == 'idle'
+    assert plugin._nodes == {}
+    assert executor.nodes == []
+    assert plugin._pending_starts == {}
+    assert plugin.dispatch('pose', {'action': 'info'})['state'] == 'idle'
+
+
+def test_stop_all_and_backend_error_clean_pending_segment_starts():
+    plugin, executor = _plugin({'fps': 12, 'activity_mode': 'segment'})
+    plugin._classifier_for = lambda cfg: _FinalClassifier()
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_backend(cfg):
+        entered.set()
+        release.wait(3.0)
+        return _SegmentModel()
+
+    plugin._segment_backend_for = _blocking_backend
+    out = {}
+
+    def _run_start():
+        try:
+            out['res'] = plugin.dispatch(
+                'pose', {'action': 'start', 'instance_id': 'cam_b', 'input_topic': '/cam/b'},
+            )
+        except Exception as exc:  # pragma: no cover
+            out['err'] = exc
+
+    t = threading.Thread(target=_run_start, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(2.0)
+        stop_res = plugin.dispatch('pose', {'action': 'stop'})  # stop-all (no instance_id)
+        assert stop_res['state'] == 'idle'
+    finally:
+        release.set()
+        t.join(timeout=3.0)
+
+    assert not t.is_alive()
+    assert 'err' not in out
+    assert out['res']['state'] == 'idle'
+    assert plugin._nodes == {}
+    assert executor.nodes == []
+    assert plugin._pending_starts == {}
+
+    # Backend construction error cleans up _pending_starts so a later start succeeds cleanly.
+    def _failing_backend(cfg):
+        raise RuntimeError('segment bundle download failed')
+
+    plugin._segment_backend_for = _failing_backend
+    with pytest.raises(RuntimeError, match='segment bundle download failed'):
+        plugin.dispatch('pose', {'action': 'start', 'instance_id': 'cam_b', 'input_topic': '/cam/b'})
+    assert plugin._pending_starts == {}
+    assert plugin._nodes == {}
+    assert executor.nodes == []
+
+    plugin._segment_backend_for = lambda cfg: _SegmentModel()
+    try:
+        ok_res = plugin.dispatch('pose', {'action': 'start', 'instance_id': 'cam_b', 'input_topic': '/cam/b'})
+        assert ok_res['state'] == 'running'
+        assert 'cam_b' in plugin._nodes
+        assert len(executor.nodes) == 1
+        assert plugin._pending_starts == {}
+    finally:
+        plugin.dispatch('pose', {'action': 'stop'})
+
+
+def test_cancel_then_immediate_restart_isolates_old_pending_start():
+    plugin, executor = _plugin({'fps': 12, 'activity_mode': 'segment'})
+    plugin._classifier_for = lambda cfg: _FinalClassifier()
+
+    old_entered = threading.Event()
+    old_release = threading.Event()
+    calls = {'n': 0}
+
+    def _backend_for(cfg):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            old_entered.set()
+            old_release.wait(3.0)
+        return _SegmentModel()
+
+    plugin._segment_backend_for = _backend_for
+    old_out = {}
+
+    def _run_old_start():
+        try:
+            old_out['res'] = plugin.dispatch(
+                'pose', {'action': 'start', 'instance_id': 'cam_c', 'input_topic': '/cam/c'},
+            )
+        except Exception as exc:  # pragma: no cover
+            old_out['err'] = exc
+
+    t_old = threading.Thread(target=_run_old_start, daemon=True)
+    t_old.start()
+    try:
+        assert old_entered.wait(2.0)
+        # Cancel the slow first start, then immediately start a fresh instance.
+        assert plugin.dispatch('pose', {'action': 'stop', 'instance_id': 'cam_c'})['state'] == 'idle'
+        new_res = plugin.dispatch(
+            'pose', {'action': 'start', 'instance_id': 'cam_c', 'input_topic': '/cam/c'},
+        )
+        assert new_res['state'] == 'running'
+        new_node = plugin._nodes['cam_c']
+        assert len(executor.nodes) == 1
+        assert executor.nodes[0] is new_node
+
+        # Release the old cancelled start: it must not overwrite or disturb new_node.
+        old_release.set()
+        t_old.join(timeout=3.0)
+
+        assert not t_old.is_alive()
+        assert 'err' not in old_out
+        assert old_out['res']['state'] == 'idle'
+        assert plugin._nodes['cam_c'] is new_node
+        assert len(executor.nodes) == 1
+        assert executor.nodes[0] is new_node
+        assert new_node._running is True
+        assert plugin._pending_starts == {}
+    finally:
+        old_release.set()
+        t_old.join(timeout=3.0)
+        plugin.dispatch('pose', {'action': 'stop'})
