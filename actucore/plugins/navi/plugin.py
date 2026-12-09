@@ -279,12 +279,18 @@ class NaviPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "list_visible_objects",
-                                        "navigate_to", "stop_navigation",
+                                        "navigate_to", "rotate_to", "stop_navigation",
                                         "pause", "resume", "info", "config"]},
                     "target": {"type": "string",
-                               "description": "要走过去的东西。用 list_visible_objects "
+                               "description": "目标物体名称。用 list_visible_objects "
                                               "返回的 key（如 chair#azure）最准；"
                                               "也接受纯名字，但同名多个时挑哪一个不保证"},
+                    "continuous": {"type": "boolean", "default": True,
+                                   "description": "rotate_to 模式：true 持续跟随目标旋转直到 "
+                                                  "stop_navigation；false 对准一次即完成回调"},
+                    "search": {"type": "boolean",
+                               "description": "rotate_to 丢失目标时是否原地旋转搜索。"
+                                              "接 head_servo 时因头部有限位默认关闭"},
                     **{key: dict(spec) for key, spec in tuning_properties.items()},
                     "stop_tolerance_m": dict(stop_tolerance_spec),
                     # Handed over by agent-core from the card wired downstream.
@@ -325,8 +331,18 @@ class NaviPlugin:
                             "「跟着那个人」），用普通名字即可，不必先 "
                             "list_visible_objects —— 那一步在这里只是多一次往返。",
                     },
+                    "rotate_to": {
+                        "params": ["target", "continuous", "search"],
+                        "required": ["target"],
+                        "description":
+                            "仅旋转对准或持续跟随视觉目标（不前进也不横移）。"
+                            "接 loco_servo 时输出 wz 控制机器人底盘旋转；"
+                            "接 head_servo 时输出 wy + wz 控制头部上下和左右旋转跟随。"
+                            "默认 continuous=true 持续跟随直到调用 stop_navigation；"
+                            "设为 continuous=false 时对准后即完成并回调。",
+                    },
                     "stop_navigation": {"params": [],
-                                        "description": "停止导航，放弃当前目标"},
+                                        "description": "停止导航或旋转跟随，放弃当前目标"},
                     "pause": {"params": [], "description": "暂停，保留目标"},
                     "resume": {"params": [], "description": "继续"},
                     "config": {
@@ -337,7 +353,7 @@ class NaviPlugin:
                     },
                 },
                 # Unlike the vla card, this one finishes: arriving is an answer.
-                "x-completion": {"actions": ["navigate_to"], "timeout": 300},
+                "x-completion": {"actions": ["navigate_to", "rotate_to"], "timeout": 300},
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
                 "x-is-dangerous": True,
@@ -397,6 +413,8 @@ class NaviPlugin:
             return self._list_visible_objects()
         if action == "navigate_to":
             return self._navigate_to(args)
+        if action == "rotate_to":
+            return self._rotate_to(args)
         if action == "stop_navigation":
             return self._stop_navigation()
         if action == "pause":
@@ -665,7 +683,11 @@ class NaviPlugin:
 
         depth_topic = binding.get("depth_map") or binding.get("depth_summary")
         depth_decl = for_topic(declarations, depth_topic) if depth_topic else {}
-        self._camera_notes = policy_mod._adopt_camera(self._config, depth_decl)
+        objects_decl = for_topic(declarations, binding.get("objects"))
+        # Rotation-only cards (e.g. head_servo) may run without depth; fall back
+        # to the RGB camera declaration carried on VOP's objects topic.
+        fov_decl = depth_decl if depth_topic else objects_decl
+        self._camera_notes = policy_mod._adopt_camera(self._config, fov_decl)
         self._config.reactive_intrinsics = horizontal_intrinsics(depth_decl)
         vendor = depth_decl.get("vendor")
         vendor = vendor if isinstance(vendor, dict) else {}
@@ -695,7 +717,6 @@ class NaviPlugin:
                 if parsed is not None:
                     _, self._static_depth_mount, self._depth_mount_validated = parsed
 
-        objects_decl = for_topic(declarations, binding.get("objects"))
         self._objects_frame = (objects_decl.get("width") or 0,
                                objects_decl.get("height") or 0)
         depth_id, objects_id = camera_id(depth_decl), camera_id(objects_decl)
@@ -792,6 +813,18 @@ class NaviPlugin:
             if not self._running:
                 return {"state": "idle",
                         "message": "卡片未在运行，请先在画布上启动"}
+            if self._binding and not self._binding.get("objects"):
+                return self._error("视觉目标导航需要 VOP 检测结果")
+            if self._config.vx_max <= 0 and self._config.vy_max <= 0:
+                return self._error(
+                    "下游执行器没有平移自由度（vx/vy 均为 0），无法执行 navigate_to；"
+                    "请改用 rotate_to")
+            if self._binding and not (
+                    self._binding.get("depth_map")
+                    or self._binding.get("depth_summary")):
+                return self._error(
+                    "navigate_to 需要深度输入（深度图或深度摘要）；"
+                    "若只需旋转跟随目标，请改用 rotate_to")
             # Tolerance is a property of this action, not persistent card
             # configuration.  Start each target from the strict default so a
             # generous tolerance used for one approach cannot leak into the
@@ -856,6 +889,67 @@ class NaviPlugin:
         if visible and not self._matches_anything(target, visible):
             out["warning"] = (f"目标 {target!r} 不在当前可见列表里，将转身搜索；"
                               f"若它其实就在眼前，多半是 key 抄错了")
+            out["visible_now"] = visible
+        return out
+
+    def _rotate_to(self, args: dict):
+        target = (args.get("target") or "").strip()
+        if not target:
+            return self._error("rotate_to 需要 target —— 一个 vop 认得的名字")
+        continuous = args.get("continuous", True)
+        if not isinstance(continuous, bool):
+            return self._error("rotate_to 的 continuous 必须是布尔值")
+        raw_search = args.get("search", None)
+        if raw_search is not None and not isinstance(raw_search, bool):
+            return self._error("rotate_to 的 search 必须是布尔值")
+        with self._lock:
+            if self._starting:
+                return self._error("卡片正在启动，请稍后再试")
+            if not self._running:
+                return {"state": "idle",
+                        "message": "卡片未在运行，请先在画布上启动"}
+            if self._binding and not self._binding.get("objects"):
+                return self._error("rotate_to 需要 VOP 检测结果")
+            if self._config.wz_max <= 0 and self._config.wy_max <= 0:
+                return self._error("下游执行器没有旋转自由度（wy/wz 均为 0），无法执行 rotate_to")
+            if raw_search is None:
+                search = self._config.wz_max > 0 and (
+                    self._config.wy_max > 0 or self._config.search_rate > 0
+                )
+            else:
+                search = raw_search and self._config.wz_max > 0
+            old_action_id, self._acp_action_id = self._acp_action_id, ""
+            old_target = self._state.target
+            if old_action_id:
+                result = {"status": "cancelled", "reason": "切换至旋转跟随目标", "target": old_target}
+                threading.Thread(target=self._post_acp, args=(old_action_id, "failed", result),
+                                 daemon=True, name="navi_acp").start()
+            self._state = policy_mod.State(
+                target=target,
+                mode="rotate",
+                rotate_continuous=continuous,
+                rotate_search=search,
+            )
+            self._last_tick = time.time()
+            self._paused = False
+            action_id = ""
+            if not continuous:
+                action_id = self._acp_action_id = f"navi_{uuid.uuid4().hex[:12]}"
+            axes = [axis for axis, cap in (("wy", self._config.wy_max),
+                                           ("wz", self._config.wz_max)) if cap > 0]
+        log.info("navi rotate_to: target=%r continuous=%s search=%s axes=%s",
+                 target, continuous, search, axes)
+        out = {"state": "running", "mode": "rotate", "target": target,
+               "continuous": continuous, "search": search, "axes": axes,
+               "topic": self._topic, "degraded": self._degradations()}
+        if action_id:
+            out["action_id"] = action_id
+        visible = self._visible_keys()
+        if visible and not self._matches_anything(target, visible):
+            out["warning"] = (
+                f"目标 {target!r} 不在当前可见列表里"
+                + ("，将主动旋转搜索" if search else "，将等待目标进入视野")
+                + "；若它其实就在眼前，多半是 key 抄错了")
             out["visible_now"] = visible
         return out
 
@@ -1044,6 +1138,7 @@ class NaviPlugin:
                               {"topic": self._view_topic,
                                "format": "image/jpeg"}],
                 "target": self._state.target,
+                "mode": self._state.mode if self._state.target else None,
                 "controller": "reactive" if self._running else None,
                 "rate_hz": self._rate_hz,
                 "config": {**{key: getattr(self._config, key)
@@ -1057,6 +1152,7 @@ class NaviPlugin:
                            "response_yaw_gain": self._config.response_yaw_gain,
                            "vx_max": self._config.vx_max,
                            "vy_max": self._config.vy_max,
+                           "wy_max": self._config.wy_max,
                            "wz_max": self._config.wz_max,
                            "search_rate": self._config.search_rate,
                            "use_lateral": self._config.use_lateral,
@@ -1094,6 +1190,7 @@ class NaviPlugin:
                           "values": decision.values,
                           "distance_m": decision.distance_m,
                           "bearing": decision.bearing,
+                          "pitch": getattr(decision, "pitch", None),
                           "k_fwd_effective": getattr(decision, "k_fwd_effective", None),
                           "k_yaw_effective": getattr(decision, "k_yaw_effective", None)}
                          if decision else None),
@@ -1113,16 +1210,22 @@ class NaviPlugin:
         if not self._running:
             return []
         out = []
-        if self._config.obstacle_stop_m >= self._config.arrival_distance_m:
+        rotation_only_downstream = (
+            self._config.vx_max <= 0 and self._config.vy_max <= 0
+            and (self._config.wy_max > 0 or self._config.wz_max > 0)
+        )
+        if not rotation_only_downstream and self._config.obstacle_stop_m >= self._config.arrival_distance_m:
             out.append(
                 f"障碍停车距离 obstacle_stop_m={self._config.obstacle_stop_m:g} m "
                 f"达到或超过到达阈值 arrival_distance_m={self._config.arrival_distance_m:g} m；"
                 "目标可能先触发避障停车而无法到达。请结合实际底盘外廓核对距离设置；"
                 "自适应P不会降低避障停车距离")
-        if not self._binding.get("depth_map"):
+        if not self._binding.get("depth_map") and self._binding.get("depth_summary"):
             out.append("仅接深度摘要，退化为三分区避障。距离按目标所在的三分之一画面估计，"
                        "避障依据左、中、右分区的最近距离，无法从摘要判断门框和车侧净距。")
-        else:
+        elif not self._binding.get("depth_map") and not rotation_only_downstream:
+            out.append("未连接深度输入，仅支持 rotate_to（无法执行 navigate_to）。")
+        elif self._binding.get("depth_map"):
             mount = (self._depth_vendor or {}).get("body_mount")
             if (isinstance(mount, dict) and mount.get("schema") == "motus.camera_mount/1"
                     and not camera_mod.ground_origin(mount)):
@@ -1282,10 +1385,15 @@ class NaviPlugin:
             if not bound[role]:
                 bound[role] = topic
 
+        rotation_only = (
+            bool(self._descriptor)
+            and self._config.vx_max <= 0 and self._config.vy_max <= 0
+            and (self._config.wy_max > 0 or self._config.wz_max > 0)
+        )
         missing = []
         if not bound["objects"]:
             missing.append("vop 的检测结果")
-        if not bound["depth_map"] and not bound["depth_summary"]:
+        if not rotation_only and not bound["depth_map"] and not bound["depth_summary"]:
             missing.append("深度（深度图或深度摘要，至少一路）")
         if missing:
             return bound, ("导航需要的观测没有连上：" + "、".join(missing)
@@ -1932,7 +2040,9 @@ class NaviPlugin:
     def _message_for(self, decision, depth, now):
         values = decision.values
         obs_ms = self._objects_ms or int(now * 1000)
-        if any(values) and depth:
+        if self._state.mode == "rotate":
+            obs_ms = self._objects_ms or int(now * 1000)
+        elif any(values) and depth:
             source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
             recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
             if (self._depth_header_host_time
@@ -2056,7 +2166,9 @@ class NaviPlugin:
             "track": self._state.tracker.describe(),
             # The scalar, not the Track: that object is mutated in place by the
             # tick and reading it from another thread would tear.
-            "bearing": track.bearing_rad if track is not None else None,
+            "bearing": (track.bearing_rad if track is not None
+                        else (self._state.rotate_bearing * self._config.half_fov_rad
+                              if self._state.rotate_bearing is not None else None)),
             "target": (self._state.target or "").strip().lower(),
             "clearance": self._state.last_clearance,
             "coverage": self._state.last_coverage,

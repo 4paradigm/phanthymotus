@@ -71,6 +71,7 @@ import numpy as np
 
 from . import depth as depth_mod, reactive
 from .camera import half_fov as _resolve_half_fov
+from .camera import half_vfov as _resolve_half_vfov
 from .track import TENTATIVE, Tracker
 
 # Status values. `arrived` and `stuck` are terminal for one `navigate_to`;
@@ -146,6 +147,7 @@ class Config:
     # arriving means, the heading is a courtesy.
     arrive_patience_s: float = 3.0
     k_yaw: float = 0.6
+    k_pitch: float = 0.6
     k_fwd: float = 0.6
     adaptive_k_fwd: bool = False
     # Optional effective P derived from the downstream Driver's declared yaw
@@ -154,7 +156,13 @@ class Config:
     response_yaw_gain: float | None = None
     vx_max: float = 1.0
     vy_max: float = 1.0
+    wy_max: float = 0.0
     wz_max: float = 1.5
+    rotate_yaw_tol: float = 0.12
+    rotate_yaw_release: float = 0.06
+    pitch_align_tol: float = 0.12
+    pitch_align_release: float = 0.06
+    half_vfov_rad: float = 0.666
     # The one place a normalised bearing becomes an angle.
     #
     # `position[0]` from vop is a fraction of the image half-width, **not** a
@@ -300,6 +308,7 @@ class Config:
     # copy is a copy that goes stale. See `adopt_limits`.
     floor_vx: float = 0.0
     floor_vy: float = 0.0
+    floor_wy: float = 0.0
     floor_wz: float = 0.0
     # **The yaw floor while the robot is already translating**, which on a
     # legged robot is a different number entirely: a gait cycle that is running
@@ -399,6 +408,17 @@ class State:
     last_odom_vx: float | None = None
     arrived: bool = False
     pending_stop: Decision | None = None
+    # Rotation-only follow mode (`rotate_to`): drives wy (if available) and wz
+    # with vx=vy=vz=wx=0.
+    mode: str = "navigate"
+    rotate_continuous: bool = True
+    rotate_search: bool = False
+    rotate_yaw_active: bool = False
+    rotate_pitch_active: bool = False
+    rotate_hits: int = 0
+    rotate_coast_s: float = 0.0
+    rotate_bearing: float | None = None
+    rotate_pitch: float | None = None
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -413,6 +433,7 @@ class Decision:
     reason: str = ""
     distance_m: float | None = None
     bearing: float | None = None
+    pitch: float | None = None
     k_fwd_effective: float | None = None
     k_yaw_effective: float | None = None
     observed_front_hold: bool = False
@@ -480,6 +501,11 @@ def _twist(vx: float, vy: float, wz: float) -> list:
     zero. The policy does not need to know which kind of robot it is on.
     """
     return [vx, vy, 0.0, 0.0, 0.0, wz]
+
+
+def _rotate_twist(wy: float, wz: float) -> list:
+    """A rotation-only twist in `motus.control/1` order: [0, 0, 0, 0, wy, wz]."""
+    return [0.0, 0.0, 0.0, 0.0, wy, wz]
 
 
 def _clamp(value: float, limit: float) -> float:
@@ -550,6 +576,9 @@ def _adopt_camera(config: Config, declaration: dict) -> list[str]:
 
     previous = config.half_fov_rad
     config.half_fov_rad = angle
+    vangle, _ = _resolve_half_vfov(declaration)
+    if vangle is not None:
+        config.half_vfov_rad = vangle
     # Report the adoption whenever it moved the number enough to change a
     # decision. Silence would repeat the original mistake from the other side:
     # an operator who set this by hand is owed the news that the camera
@@ -698,6 +727,33 @@ def adopt_limits(config: Config, descriptor: dict) -> list[str]:
                 notes.append(f"search_rate 已按下游死区和双向上限调整为 {candidate:g}")
                 config.search_rate = candidate
 
+    # Pitch angular velocity (wy, index 4): disabled by default (wy_max=0.0)
+    # for planar chassis, and automatically enabled when a downstream head/pan-tilt
+    # actuator opens wy in its descriptor.
+    wy_floor = at(floors, 4) or 0.0
+    wy_lower = at(lower, 4)
+    wy_upper = at(upper, 4)
+    wy_bound = (min(wy_lower, wy_upper)
+                if wy_lower is not None and wy_upper is not None
+                else (wy_upper if wy_upper is not None else wy_lower))
+    if wy_bound is not None and wy_bound > 0.0:
+        config.floor_wy = wy_floor
+        if config.wy_max <= 0.0:
+            config.wy_max = wy_bound
+        else:
+            if wy_floor and config.wy_max < wy_floor * _CEILING_HEADROOM:
+                raised = min(wy_floor * _CEILING_HEADROOM, wy_bound)
+                if raised > config.wy_max:
+                    config.wy_max = raised
+                    notes.append(
+                        f"wy_max 低于下游最小可执行量 {wy_floor:g}，已提到 {raised:g}")
+            if config.wy_max > wy_bound:
+                notes.append(f"wy_max 超过下游允许的 {wy_bound:g}，已压回")
+                config.wy_max = wy_bound
+    else:
+        config.wy_max = 0.0
+        config.floor_wy = 0.0
+
     return notes
 
 
@@ -775,6 +831,156 @@ def select_target(objects, name: str, config: Config):
 def _bearing(obj) -> float:
     position = obj.get("position") or [0.0, 0.0]
     return float(position[0]) if position else 0.0
+
+
+def _pitch_offset(obj) -> float:
+    """Normalised vertical offset in [-1, 1], down-positive (matches vop)."""
+    position = obj.get("position") or [0.0, 0.0]
+    return float(position[1]) if len(position) > 1 else 0.0
+
+
+def _select_rotate_target(objects, name: str, config: Config, state: State):
+    """Pick the best matching target for rotation-only following.
+
+    When already locked, lower-confidence detections (down to
+    `sustain_confidence`) may keep the lock alive, and candidates closest to
+    the previous image-plane position are preferred to avoid jumping between
+    same-class objects.
+    """
+    wanted = (name or "").strip().lower()
+    if not wanted:
+        return None
+    locked = (state.rotate_hits >= config.confirm_hits
+              and state.rotate_bearing is not None)
+    min_conf = config.sustain_confidence if locked else config.min_confidence
+    candidates = [o for o in (objects or [])
+                  if float(o.get("confidence") or 0) >= min_conf]
+    keyed = [o for o in candidates if object_key(o).lower() == wanted]
+    if keyed:
+        pool = keyed
+    else:
+        exact = [o for o in candidates if str(o.get("name", "")).lower() == wanted]
+        pool = exact or [o for o in candidates
+                         if wanted in str(o.get("name", "")).lower()]
+    if not pool:
+        return None
+    if locked:
+        prev_b = state.rotate_bearing or 0.0
+        prev_p = state.rotate_pitch or 0.0
+        return min(pool, key=lambda o: (
+            math.hypot(_bearing(o) - prev_b, _pitch_offset(o) - prev_p),
+            -round(float(o.get("confidence") or 0), 2),
+        ))
+    return max(pool, key=lambda o: (round(float(o.get("confidence") or 0), 2),
+                                    -abs(_bearing(o))))
+
+
+def _hysteresis(error: float, active: bool, engage: float, release: float) -> bool:
+    """Two-threshold deadband hysteresis to prevent chatter around center."""
+    mag = abs(error)
+    if active:
+        return mag > release
+    return mag > engage
+
+
+def _decide_rotate(detections, config: Config, state: State,
+                   dt: float) -> Decision:
+    """Rotation-only target following (`rotate_to`).
+
+    Drives `wz` (horizontal yaw, left-positive) and, when the downstream
+    actuator opens `wy`, also `wy` (vertical pitch, down-positive). Linear
+    axes `vx`, `vy`, `vz` and roll `wx` are always zero.
+    """
+    stop = _rotate_twist(0.0, 0.0)
+    if detections is None:
+        return Decision(stop if any(state.commanded) else None, BLIND,
+                        "等待视觉检测结果")
+
+    obj = _select_rotate_target(detections.get("objects"), state.target,
+                                config, state)
+    if obj is not None:
+        bearing = _clamp(_bearing(obj), 1.0)
+        pitch_err = _clamp(_pitch_offset(obj), 1.0)
+        state.rotate_hits = min(state.rotate_hits + 1, config.confirm_hits + 1)
+        state.rotate_coast_s = 0.0
+        state.searching_for_s = 0.0
+        state.searched_rad = 0.0
+        state.rotate_bearing = bearing
+        state.rotate_pitch = pitch_err
+        state.last_seen_side = 1.0 if bearing >= 0.0 else -1.0
+
+        if state.rotate_hits < config.confirm_hits:
+            return Decision(
+                stop, ALIGNING,
+                f"确认目标中 ({state.rotate_hits}/{config.confirm_hits})",
+                bearing=bearing, pitch=pitch_err)
+
+        wz = 0.0
+        yaw_ok = True
+        if config.wz_max > 0.0:
+            state.rotate_yaw_active = _hysteresis(
+                bearing, state.rotate_yaw_active,
+                engage=config.rotate_yaw_tol, release=config.rotate_yaw_release)
+            if state.rotate_yaw_active:
+                yaw_gain = (config.response_yaw_gain
+                            if config.response_yaw_gain is not None
+                            else config.k_yaw)
+                raw_wz = -yaw_gain * bearing
+                wz = _clamp(raw_wz, config.wz_max)
+                if config.floor_wz > 0.0 and 0.0 < abs(wz) < config.floor_wz:
+                    wz = math.copysign(min(config.floor_wz, config.wz_max), wz)
+            yaw_ok = (not state.rotate_yaw_active) and (
+                abs(bearing) <= config.rotate_yaw_tol)
+
+        wy = 0.0
+        pitch_ok = True
+        if config.wy_max > 0.0:
+            state.rotate_pitch_active = _hysteresis(
+                pitch_err, state.rotate_pitch_active,
+                engage=config.pitch_align_tol, release=config.pitch_align_release)
+            if state.rotate_pitch_active:
+                raw_wy = config.k_pitch * pitch_err
+                wy = _clamp(raw_wy, config.wy_max)
+                if config.floor_wy > 0.0 and 0.0 < abs(wy) < config.floor_wy:
+                    wy = math.copysign(min(config.floor_wy, config.wy_max), wy)
+            pitch_ok = (not state.rotate_pitch_active) and (
+                abs(pitch_err) <= config.pitch_align_tol)
+
+        if yaw_ok and pitch_ok:
+            if not state.rotate_continuous:
+                state.arrived = True
+                return Decision(stop, ARRIVED, "已对准目标",
+                                bearing=bearing, pitch=pitch_err)
+            return Decision(stop, ALIGNING, "已对准目标，保持跟随",
+                            bearing=bearing, pitch=pitch_err)
+
+        return Decision(
+            _rotate_twist(wy, wz), ALIGNING,
+            f"旋转跟随目标 (bearing={bearing:+.2f}, pitch={pitch_err:+.2f})",
+            bearing=bearing, pitch=pitch_err)
+
+    # Target not seen in this frame.
+    if state.rotate_hits >= config.confirm_hits and state.rotate_coast_s < config.max_coast_s:
+        state.rotate_coast_s += max(0.0, dt)
+        return Decision(stop, ALIGNING, "目标短暂丢失，保持当前朝向",
+                        bearing=state.rotate_bearing, pitch=state.rotate_pitch)
+
+    # Lost lock.
+    state.rotate_hits = 0
+    state.rotate_yaw_active = False
+    state.rotate_pitch_active = False
+    if state.rotate_search and config.search_rate > 0.0 and config.wz_max > 0.0:
+        wz = -state.last_seen_side * min(config.search_rate, config.wz_max)
+        state.searching_for_s += max(0.0, dt)
+        state.searched_rad += abs(wz) * max(0.0, dt)
+        if not state.rotate_continuous and (
+                state.searched_rad >= config.search_sweep_rad
+                or state.searching_for_s >= config.search_timeout_s):
+            state.failed_reason = f"旋转搜索一圈未找到目标 {state.target!r}"
+            return Decision(stop, FAILED, state.failed_reason)
+        return Decision(_rotate_twist(0.0, wz), SEARCHING, "旋转搜索目标")
+
+    return Decision(stop, SEARCHING, "等待目标出现在视野中")
 
 
 def _arrive_aligned(bearing: float, angle: float, config: Config) -> bool:
@@ -1584,6 +1790,9 @@ def _decide(detections, depth, odom, config: Config, state: State,
     if not state.target:
         return Decision(None, IDLE, "no navigation target")
 
+    if state.mode == "rotate":
+        return _decide_rotate(detections, config, state, dt)
+
     if config.reactive_unregistered_depth:
         stop = _twist(0., 0., 0.) if any(state.commanded) else None
         return Decision(stop, BLIND, "深度与目标图像的配准未确认，等待相机标定")
@@ -1677,6 +1886,9 @@ def _account_idle(decision: Decision, state: State, config: Config,
     confirms its front obstruction. Arrival is a successful terminal stop.
     """
     if decision.status in (ARRIVED, FAILED, IDLE):
+        return decision
+    if state.mode == "rotate" and state.rotate_continuous:
+        state.idle_for_s = 0.0
         return decision
 
     moving = decision.values is not None and any(abs(v) > 1e-6
