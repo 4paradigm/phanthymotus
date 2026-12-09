@@ -1289,10 +1289,12 @@ async def _do_stop_project_agent() -> None:
             sub_pkg = _sys.modules.get('subagent')
             mgr = getattr(sub_pkg, '_manager_instance', None) if sub_pkg is not None else None
         if mgr is not None:
+            # 传 wait_timeout=1.0 让 discard_all 自身有界等待并照常完成 DB 清理，
+            # 避免外部 wait_for 取消 discard_all 导致持久化记录残留。
             try:
-                await _aio.wait_for(mgr.discard_all('project stopped'), timeout=1.5)
-            except _aio.TimeoutError:
-                print('[stop-project] subagent discard_all timed out after 1.5s')
+                await mgr.discard_all('project stopped', wait_timeout=1.0)
+            except TypeError:
+                await mgr.discard_all('project stopped')
     except Exception as exc:
         print(f'[stop-project] stop subagents warning: {exc}')
 

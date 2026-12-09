@@ -517,7 +517,11 @@ class Subagent:
                         # subagent that called nothing looked exactly like one that
                         # worked, and diagnosing the four silent peer delegations on
                         # Orin6 meant inferring absence from an unrelated log line.
-                        print(f'[subagent:{self.id}]   tool_call: {fn_name}({fn_args_str[:300]})')
+                        safe_args = ''.join(
+                            ch if (ch >= ' ' and ch != '\x7f') else f'\\x{ord(ch):02x}'
+                            for ch in fn_args_str[:300]
+                        )
+                        print(f'[subagent:{self.id}]   tool_call: {fn_name}({safe_args})')
 
                         # Dispatch
                         result_payload = await self._dispatch_tool(fn_name, fn_args)

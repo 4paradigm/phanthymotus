@@ -52,6 +52,14 @@ _BASE_PROMPT_TAIL = """\
 - 如果信息量大，用标题/列表组织
 """
 
+_BASE_PROMPT_TAIL_MCP = """\
+## 工具使用最佳实践
+- 工具参数必须符合 schema，每次只发起一个动作，等待实测回执与新画面再决定下一步
+- 调工具时正文可留空或只写一句简短观察（<= 20 字），避免在对话中堆砌冗长猜测
+- 如果一个工具调用失败或无位移，换一种方式尝试，不要重复相同调用
+- subagent_finish 的 output 简洁有结构，突出实测视觉结果与交接要点
+"""
+
 # 保留旧常量名供兼容引用
 _BASE_PROMPT = f'{_BASE_PROMPT_HEAD}\n{_SAFETY_RESTRICTED}\n{_BASE_PROMPT_TAIL}'
 
@@ -286,8 +294,10 @@ class SubagentContext:
 
     def _build_system(self, spec: SubagentSpec) -> str:
         """Build subagent system prompt."""
-        safety = _SAFETY_MCP_AUTHORIZED if getattr(spec, 'allow_mcp', False) else _SAFETY_RESTRICTED
-        parts = [_BASE_PROMPT_HEAD, safety, _BASE_PROMPT_TAIL]
+        allow_mcp = getattr(spec, 'allow_mcp', False)
+        safety = _SAFETY_MCP_AUTHORIZED if allow_mcp else _SAFETY_RESTRICTED
+        tail = _BASE_PROMPT_TAIL_MCP if allow_mcp else _BASE_PROMPT_TAIL
+        parts = [_BASE_PROMPT_HEAD, safety, tail]
         parts.append(f'\n## 你的任务\n{spec.goal}')
         if spec.system_prompt_extra:
             parts.append(f'\n## 附加说明\n{spec.system_prompt_extra}')
