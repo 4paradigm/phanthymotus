@@ -50,7 +50,6 @@ TCP_WRITE_BUDGET_S = 0.5
 DISCOVERY_TIMEOUT_S = 10.0
 FIRST_FRAME_TIMEOUT_S = 5.0
 STARTUP_CHECK_S = 3.0
-TARGETS = ('rtmp', 'tcp')
 
 # 0.5 s of PCM; older audio is dropped rather than growing without bound.
 _MAX_AUDIO_BACKLOG = SAMPLE_RATE // 2   # samples; 0.5 s of S16LE mono
@@ -91,47 +90,35 @@ def pick_inputs(graph, topics):
     return image_topic, audio_topic
 
 
-def validate_destination(target: str, value: str) -> str:
-    """Reject a stream URL that cannot work before ffmpeg is ever started."""
-    value = str(value or '').strip()
-    if not value:
-        raise ValueError('请先填写推流地址')
-    if target == 'rtmp':
-        parts = urlsplit(value)
+def parse_stream_url(value: str) -> tuple[str, str]:
+    """The outlet kind and the URL, or a `ValueError` saying what is missing.
+
+    One place decides what a usable address is: the scheme picks the outlet and
+    the same call rejects it, so nothing downstream has to re-check.
+    """
+    url = str(value or '').strip()
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme in ('rtmp', 'rtmps'):
         # Stream keys usually live in the final path segment, except platforms
         # like Bilibili public RTMP where `/live-bvc/?streamname=...&key=...`
         # passes the key in the query string.
-        has_path = bool(parts.path.strip('/'))
         has_key = bool(parts.path.rsplit('/', 1)[-1] or parts.query)
-        if parts.scheme not in ('rtmp', 'rtmps') or not parts.hostname or not (has_path and has_key):
+        if not parts.hostname or not parts.path.strip('/') or not has_key:
             raise ValueError('推流地址应为 rtmp:// 或 rtmps:// 开头，并带上推流码')
-        return value
-    if target == 'tcp':
+        return 'rtmp', url
+    if scheme == 'tcp':
         # MPEG-TS over TCP, because this image's ffmpeg is 4.4 and its rtsp
         # *muxer* has no listen mode at all (`-h muxer=rtsp` lists no rtsp_flags),
         # so "this machine serves rtsp" cannot be done with the binary we ship.
         # A client opens `tcp://<host>:<port>`; nothing else has to run.
-        parts = urlsplit(value)
-        if parts.scheme != 'tcp' or not parts.hostname or not parts.port:
+        if not parts.hostname or not parts.port:
             raise ValueError('局域网地址应为 tcp://host:port，例如 tcp://0.0.0.0:8600')
         if parts.query:
             # ?listen=1 is appended for the listener; a query already in the
             # address would produce '?listen=0?listen=1', which enables nothing.
             raise ValueError('局域网地址不要带查询参数，监听开关由本卡控制')
-        return value
-    raise ValueError(f'未知的推流协议 {target!r}；可用：{list(TARGETS)}')
-
-
-def parse_stream_url(value: str) -> tuple[str, str]:
-    """Infer target kind ('rtmp' or 'tcp') from the user-entered URL and validate it."""
-    url = str(value or '').strip()
-    if not url:
-        raise ValueError('请先填写推流地址（rtmp://.../<推流码> 或 tcp://0.0.0.0:8600）')
-    scheme = urlsplit(url).scheme.lower()
-    if scheme in ('rtmp', 'rtmps'):
-        return 'rtmp', validate_destination('rtmp', url)
-    if scheme == 'tcp':
-        return 'tcp', validate_destination('tcp', url)
+        return 'tcp', url
     raise ValueError('推流地址仅支持 rtmp://、rtmps://（含推流码）或 tcp://host:port')
 
 
@@ -294,8 +281,6 @@ class StreamPlugin:
         # Bumped by every stop, so a start that was still discovering the graph
         # can tell it has been superseded instead of installing its node.
         self._generation = 0
-        self._stalled_writes = 0
-        self._truncated_writes = 0
         self._inputs = None
         self._stream = None
         self._jpeg = None
@@ -617,10 +602,6 @@ class StreamPlugin:
                 # call itself live.
                 return {'state': 'error',
                         'error': '还没有接入麦克风：先启动本卡（start）再开始推流'}
-        try:
-            destination = validate_destination(target, destination)
-        except ValueError as exc:
-            return {'state': 'error', 'error': str(exc)}
 
         if candidate is not None:
             with self._lock:
@@ -707,6 +688,7 @@ class StreamPlugin:
     def _pump(self, stream, audio_w):
         """One clock feeds both pipes: fixed cadence, silence padded, frames repeated."""
         proc = stream['proc']
+        video_fd = proc.stdin.fileno()
         cancel = stream['cancel']
         fps = stream.get('fps', self._fps())
         tick = 1.0 / fps
@@ -723,15 +705,15 @@ class StreamPlugin:
                     self._last_error = '摄像头超过 {} 秒没有新画面，已停止推流'.format(
                         int(round(stall_timeout)))
                     break
-                if not self._write(proc.stdin, self._jpeg, budget=write_budget,
-                                   allow_drop=is_tcp, cancel=cancel, proc=proc):
+                if not self._write_fd(video_fd, self._jpeg, write_budget,
+                                      is_tcp, cancel, proc):
                     if not cancel.is_set():
                         failed, self._last_error = True, '写视频给编码器失败'
                     break
                 pcm_per_tick, pcm_carry = pcm_bytes_per_tick(fps, pcm_carry)
                 pcm = self._take_pcm(pcm_per_tick)
-                if not self._write_fd(audio_w, pcm, budget=write_budget,
-                                      allow_drop=is_tcp, cancel=cancel, proc=proc):
+                if not self._write_fd(audio_w, pcm, write_budget,
+                                      is_tcp, cancel, proc):
                     if not cancel.is_set():
                         failed, self._last_error = True, '写音频给编码器失败'
                     break
@@ -752,57 +734,18 @@ class StreamPlugin:
                     detached = self._detach_stream_locked()
             self._finish_stream(detached)
 
-    def _write(self, handle, data, budget=DEFAULT_WRITE_BUDGET_S,
-               allow_drop=True, cancel=None, proc=None):
-        """Write the whole frame or fail the stream — never leave half of one.
+    @staticmethod
+    def _write_fd(fd, data, budget, allow_drop, cancel, proc):
+        """Write all of it or fail the stream — never leave half a frame behind.
 
-        A pipe only guarantees atomicity up to PIPE_BUF, and a JPEG is far
-        larger, so a nonblocking write can accept a prefix. Dropping the rest
-        would corrupt the MJPEG byte stream while the frame counter still moved;
-        instead the remainder is retried for a bounded time (5s for RTMP to
-        survive handshake and encoder warmup), and if it cannot be finished the
-        stream is torn down rather than poisoned.
+        A pipe is only atomic up to PIPE_BUF and a JPEG is far larger, so a
+        nonblocking write can accept a prefix. Dropping the rest would corrupt
+        the MJPEG byte stream while the frame counter still moved; the remainder
+        is retried for a bounded time instead (5 s on RTMP, to survive the
+        handshake and the encoder warming up) and the stream is torn down rather
+        than poisoned. A tick that got nowhere at all is backpressure, not
+        corruption, so on the LAN outlet it is dropped and the clock goes on.
         """
-        if not data:
-            return True
-        fd = None
-        if hasattr(handle, 'fileno'):
-            try:
-                fd = handle.fileno()
-            except Exception:
-                fd = None
-        if isinstance(fd, int) and fd >= 0:
-            return self._write_fd(fd, data, budget=budget, allow_drop=allow_drop,
-                                  cancel=cancel, proc=proc)
-        view = memoryview(data)
-        sent = 0
-        deadline = time.monotonic() + budget
-        while sent < len(view):
-            if cancel is not None and cancel.is_set():
-                return False
-            if proc is not None and proc.poll() is not None:
-                return False
-            try:
-                wrote = handle.write(view[sent:])
-            except BlockingIOError:
-                wrote = 0
-            except OSError:
-                return False
-            if wrote:
-                sent += wrote
-                continue
-            if time.monotonic() >= deadline:
-                if sent == 0 and allow_drop:
-                    self._stalled_writes += 1
-                    return True
-                self._truncated_writes += 1
-                return False
-            time.sleep(0.01)
-        return True
-
-    def _write_fd(self, fd, data, budget=DEFAULT_WRITE_BUDGET_S,
-                  allow_drop=True, cancel=None, proc=None):
-        """Nonblocking write to a raw fd, waiting for writability via select."""
         if not data:
             return True
         view = memoryview(data)
@@ -815,11 +758,7 @@ class StreamPlugin:
                 return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if sent == 0 and allow_drop:
-                    self._stalled_writes += 1
-                    return True
-                self._truncated_writes += 1
-                return False
+                return sent == 0 and allow_drop
             try:
                 _, ready, _ = select.select([], [fd], [], min(0.05, remaining))
             except (OSError, ValueError):

@@ -43,15 +43,12 @@ def test_parse_stream_url_infers_rtmp_and_tcp_and_rejects_local_files(tmp_path):
         == ('rtmp', 'rtmps://a.example.com/x/y')
     assert stream_module.parse_stream_url('tcp://0.0.0.0:8600') \
         == ('tcp', 'tcp://0.0.0.0:8600')
+    assert stream_module.parse_stream_url(
+        'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET') \
+        == ('rtmp', 'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET')
     for bad in ('', str(tmp_path / 'take.mp4'), 'http://example.com/x', 'udp://0.0.0.0:8600'):
         with pytest.raises(ValueError):
             stream_module.parse_stream_url(bad)
-
-
-def test_unknown_target_is_rejected_rather_than_guessed():
-    for bad in ('file', 'udp'):
-        with pytest.raises(ValueError):
-            stream_module.validate_destination(bad, 'something')
 
 
 # ── ffmpeg 命令行 ───────────────────────────────────────────────────────────
@@ -232,6 +229,29 @@ def test_audio_backlog_is_bounded():
     assert len(plugin._pcm) <= stream_module._MAX_AUDIO_BACKLOG * 2
 
 
+def _pipe_with_no_reader():
+    """The write end of a pipe whose reader has exited: writing raises EPIPE."""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    return write_fd
+
+
+class _Fd:
+    """A write end of a pipe, shaped like `Popen.stdin`."""
+
+    def __init__(self, fd):
+        self._fd = fd
+        self.closed = False
+
+    def fileno(self):
+        return self._fd
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            os.close(self._fd)
+
+
 class _FakeProc:
     """Just enough of subprocess.Popen for the stop path."""
 
@@ -320,56 +340,67 @@ def test_info_never_leaks_the_stream_key():
 
 # ── 写管道 / 断流恢复 ───────────────────────────────────────────────────────
 
-class _ShortWriteHandle:
-    """Accepts only part of each buffer, exactly like a pipe that is behind."""
-
-    def __init__(self, accept=3, then_close=False):
-        self.accept = accept
-        self.buffer = bytearray()
-        self.then_close = then_close
-
-    def write(self, data):
-        if self.then_close:
-            return 0
-        chunk = bytes(data)[:self.accept]
-        self.buffer += chunk
-        return len(chunk)
+def _full_pipe():
+    """A pipe with nothing left to accept, and its reader, to be closed."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        while True:
+            os.write(write_fd, b'x' * 65536)
+    except BlockingIOError:
+        pass
+    return read_fd, write_fd
 
 
 def test_a_short_write_is_finished_not_silently_truncated():
-    handle = _ShortWriteHandle(accept=3)
-    assert _plugin()._write(handle, b'0123456789') is True
-    assert bytes(handle.buffer) == b'0123456789'
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    payload = b'0123456789' * 40000          # far past any pipe buffer
+    drained = []
+    reader = threading.Thread(target=lambda: drained.append(_drain(read_fd, len(payload))))
+    reader.start()
+    try:
+        assert _write(write_fd, payload) is True
+    finally:
+        reader.join(5)
+        os.close(read_fd)
+        os.close(write_fd)
+    assert drained == [payload]
 
 
-class _PrefixThenBlock:
-    """Takes a few bytes once, then never accepts another one."""
+def _drain(fd, total):
+    out = b''
+    while len(out) < total:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        out += chunk
+    return out
 
-    def __init__(self, take=4):
-        self.take = take
-        self.taken = 0
 
-    def write(self, data):
-        if self.taken:
-            return 0
-        chunk = bytes(data)[:self.take]
-        self.taken = len(chunk)
-        return self.taken
+def _write(fd, data, budget=5.0, allow_drop=False, cancel=None, proc=None):
+    return stream_module.StreamPlugin._write_fd(fd, data, budget, allow_drop, cancel, proc)
 
 
 def test_a_half_written_frame_fails_instead_of_being_dropped():
-    plugin = _plugin()
-    handle = _PrefixThenBlock(take=4)
-    assert plugin._write(handle, b'0123456789', budget=0.01) is False
-    assert plugin._truncated_writes == 1
-    assert handle.taken == 4
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        # Bigger than the pipe and nobody reading: the prefix lands, the rest
+        # cannot, and a half-written JPEG must fail rather than corrupt the stream.
+        assert _write(write_fd, b'x' * 400000, budget=0.05) is False
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def test_a_write_timeout_is_backpressure_not_a_failure():
-    plugin = _plugin()
-    handle = _ShortWriteHandle(accept=0, then_close=True)
-    assert plugin._write(handle, b'0123456789', budget=0.01) is True
-    assert plugin._stalled_writes >= 1
+    read_fd, write_fd = _full_pipe()
+    try:
+        assert _write(write_fd, b'frame', budget=0.05, allow_drop=True) is True
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def test_ffmpeg_stderr_cannot_leak_the_stream_key():
@@ -385,7 +416,7 @@ def test_ffmpeg_stderr_cannot_leak_the_stream_key():
 def test_a_stalled_camera_finishes_the_stream_instead_of_leaving_it_live():
     plugin = _plugin(stall_timeout_s=1)
     proc = _FakeProc()
-    proc.stdin = io.BytesIO()
+    proc.stdin = _Fd(_pipe_with_no_reader())
     proc.poll = lambda: None
     read_fd, write_fd = os.pipe()
     stream = {'proc': proc, 'cancel': threading.Event(),
@@ -474,17 +505,10 @@ def test_url_fps_and_bitrate_cannot_change_under_a_live_encoder():
     assert plugin._destination() == 'rtmp://h/live/old'
 
 
-class _DeadPipeHandle:
-    """Raises like a pipe whose reader has exited."""
-
-    def write(self, data):
-        raise BrokenPipeError()
-
-
 def test_an_encoder_that_dies_mid_stream_says_why():
     plugin = _plugin()
     proc = _FakeProc()
-    proc.stdin = _DeadPipeHandle()
+    proc.stdin = _Fd(_pipe_with_no_reader())
     proc.poll = lambda: None
     read_fd, write_fd = os.pipe()
     log = io.BytesIO(b'rtmp://h/live/SECRET: Connection reset by peer\n')
@@ -497,6 +521,7 @@ def test_an_encoder_that_dies_mid_stream_says_why():
         plugin._pump(stream, write_fd)
     finally:
         os.close(read_fd)
+        proc.stdin.close()
     assert plugin._last_error
     assert 'SECRET' not in plugin._last_error
 
@@ -635,8 +660,13 @@ def test_rtmp_write_budget_survives_handshake_delay_and_cancels_promptly():
     assert stream_module.DEFAULT_WRITE_BUDGET_S >= 5.0
     cancel = threading.Event()
     cancel.set()
+    read_fd, write_fd = _full_pipe()
     start = time.monotonic()
-    assert _plugin()._write(_PrefixThenBlock(take=0), b'frame', budget=5.0, cancel=cancel) is False
+    try:
+        assert _write(write_fd, b'frame', budget=5.0, cancel=cancel) is False
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
     assert time.monotonic() - start < 0.5
 
 
