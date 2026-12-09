@@ -57,7 +57,7 @@ STREAM_ENABLED = os.environ.get('LLM_STREAM', '1').strip().lower() not in ('0', 
 # 真正的风险在反方向：Hermes Agent #7069 是首字超时在 prefill 期间打断请求、立刻
 # 重试同一个重请求、再次打断的永久死锁。阶梯用经验替代对 prefill 成本的建模——
 # 第一次 10s 快速探活（卡死时实测 7 秒就能恢复），真慢的话第二、三次自然放过去。
-FIRST_TOKEN_TIMEOUTS_S = _env_floats('LLM_FIRST_TOKEN_TIMEOUT', [10.0, 20.0, 60.0])
+FIRST_TOKEN_TIMEOUTS_S = _env_floats('LLM_FIRST_TOKEN_TIMEOUT', [20.0, 40.0, 90.0])
 
 
 def _first_token_timeout(attempt: int, ladder: list | None = None) -> float:
@@ -77,7 +77,7 @@ LOCAL_MAX_RETRIES = 1
 # 1 秒，所以 10 秒的静默只可能是断流。注意这一闸管的是「两帧之间」，不是总时长，
 # 长回答不受影响；唯一的误伤场景是服务端在推理阶段一帧都不发（think_mode=True
 # 且不吐 reasoning 增量），那种 endpoint 用 LLM_CHUNK_TIMEOUT 调大即可。
-CHUNK_TIMEOUT_S = _env_float('LLM_CHUNK_TIMEOUT', 10.0)
+CHUNK_TIMEOUT_S = _env_float('LLM_CHUNK_TIMEOUT', 20.0)
 # 总时长上限（放宽，只兜底）
 TOTAL_TIMEOUT_S = _env_float('LLM_TOTAL_TIMEOUT', 600.0)
 # 在飞请求的心跳日志间隔；0 关闭。事中可见，不必等失败后才蹦一行
@@ -282,6 +282,15 @@ class _StreamAccumulator:
                 slot['function']['arguments'] += args
 
     @property
+    def has_payload(self) -> bool:
+        """是否已收到实质输出（正文 / 思考 / 工具调用 / 结束标记）。
+
+        许多 OpenAI 兼容网关会在模型开始推理前立刻发 1 帧空 delta（仅带 role），
+        此时首 token 尚未产出；必须继续沿用首 token 期限阶梯而非切到 chunk 间隔超时。
+        """
+        return bool(self.content_parts or self.reasoning_parts or self.tool_calls or self.finish_reason)
+
+    @property
     def reasoning(self) -> str:
         return ''.join(self.reasoning_parts)
 
@@ -332,6 +341,154 @@ def _finalize_message(msg: dict) -> dict:
     return msg
 
 
+def _normalize_image_part(part: dict) -> dict:
+    """确保 image_url 内容块符合 OpenAI Chat Completions 规范（{'url': ..., 'detail': ...} 对象），
+    并剔除内部下划线元数据键（如 `_label`），避免被严格网关拒收。"""
+    if isinstance(part, dict) and part.get('type') == 'image_url':
+        clean = {k: v for k, v in part.items() if not k.startswith('_')}
+        val = clean.get('image_url')
+        if isinstance(val, str):
+            return {**clean, 'image_url': {'url': val, 'detail': 'high'}}
+        if isinstance(val, dict):
+            if 'detail' not in val:
+                return {**clean, 'image_url': {**val, 'detail': 'high'}}
+            return clean
+    return part
+
+
+def _build_hoisted_image_parts(
+    items: list[tuple[str | None, dict]],
+    obs_num: int,
+    *,
+    is_current: bool,
+    total_batches: int,
+) -> list[dict]:
+    """为提升到 user 消息的工具图像组生成清晰的时间顺序与逐图视角标签。"""
+    phase = 'CURRENT' if is_current else 'HISTORICAL'
+    has_labels = any(label for label, _ in items)
+    parts: list[dict] = []
+    if not has_labels:
+        header = (
+            '[工具返回图像]'
+            if total_batches == 1
+            else (f'[当前最新工具返回图像 — observation {obs_num}]'
+                  if is_current
+                  else f'[历史工具返回图像 — observation {obs_num}]')
+        )
+        parts.append({'type': 'text', 'text': header})
+        for _, img in items:
+            parts.append(img)
+        return parts
+
+    for idx, (label, img) in enumerate(items):
+        tag = f'{phase} observation {obs_num}: {label or f"image {idx}"}'
+        parts.append({'type': 'text', 'text': tag})
+        parts.append(img)
+    return parts
+
+
+def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
+    """把待发往 Chat Completions API 的消息整理成严格兼容的形态（不原地修改入参）。
+
+    解决三个实测问题：
+    1. 历史或旧代码产生的裸字符串 `image_url: 'data:...'` → 标准 `{'url': '...', 'detail': 'high'}`。
+    2. 多数 OpenAI/Azure/vLLM 网关拒绝 `role: 'tool'` 消息中直接携带 `image_url`。
+       把所有 `role: 'tool'` 消息中的图像提取出来，原 tool 消息仅保留文本回执与
+       `tool_call_id`（不打断连续的 `assistant → tool → assistant → tool` 链），
+       最后将所有保留的历史与当前观测图像按时间顺序相邻汇聚到末尾单条 `role: 'user'`
+       视觉时间线消息中（若末尾已是 `user` 消息则合并在正文之前）。
+    3. 保留每张图的视角标签（`_label`）并区分 `HISTORICAL` 与 `CURRENT` 观测批次，
+       同时按真实历史观测序号（计入已折叠的历史图片轮次）稳定编号，让多模态模型
+       可以紧挨着对比相邻帧的像素变化（对齐 03-RUA 的相邻多视角时间线布局）。
+    """
+    out: list[dict] = []
+    # 收集所有工具返回图像批次：(obs_num, [(label, normalized_img_part), ...])
+    collected_batches: list[tuple[int, list[tuple[str | None, dict]]]] = []
+    pending_images: list[tuple[str | None, dict]] = []
+    pending_obs_num: int | None = None
+    obs_counter = 0
+
+    def _seal_batch() -> None:
+        nonlocal pending_images, pending_obs_num
+        if not pending_images:
+            return
+        obs_num = pending_obs_num if pending_obs_num is not None else obs_counter
+        collected_batches.append((obs_num, list(pending_images)))
+        pending_images = []
+        pending_obs_num = None
+
+    for msg in message_list:
+        role = msg.get('role')
+        content = msg.get('content')
+        if role == 'tool':
+            if isinstance(content, list):
+                texts: list[str] = []
+                imgs: list[tuple[str | None, dict]] = []
+                for p in content:
+                    if isinstance(p, dict) and p.get('type') == 'image_url':
+                        label = p.get('_label') if isinstance(p.get('_label'), str) else None
+                        imgs.append((label, _normalize_image_part(p)))
+                    elif isinstance(p, dict) and p.get('type') == 'text':
+                        t = p.get('text', '')
+                        if t:
+                            texts.append(str(t))
+                    elif p is not None:
+                        texts.append(str(p))
+                if imgs:
+                    if not pending_images:
+                        obs_counter += 1
+                        pending_obs_num = obs_counter
+                    pending_images.extend(imgs)
+                    obs_tag = pending_obs_num
+                    note = f'（图像见末尾视觉观测时间线 observation {obs_tag}）'
+                    tool_text = ('\n'.join(texts) + '\n' + note) if texts else note
+                    out.append({**msg, 'content': tool_text})
+                else:
+                    joined = '\n'.join(texts)
+                    if '张历史图片，已折叠' in joined:
+                        obs_counter += 1
+                    out.append({**msg, 'content': joined})
+            else:
+                if isinstance(content, str) and '张历史图片，已折叠' in content:
+                    obs_counter += 1
+                out.append(msg)
+            continue
+
+        _seal_batch()
+        if role == 'user' and isinstance(content, list):
+            out.append({**msg, 'content': [_normalize_image_part(p) for p in content]})
+        else:
+            out.append(msg)
+
+    _seal_batch()
+
+    if not collected_batches:
+        return out
+
+    total_batches = len(collected_batches)
+    timeline_parts: list[dict] = []
+    for idx_batch, (obs_num, items) in enumerate(collected_batches):
+        timeline_parts.extend(_build_hoisted_image_parts(
+            items,
+            obs_num,
+            is_current=(idx_batch == total_batches - 1),
+            total_batches=total_batches,
+        ))
+
+    if out and out[-1].get('role') == 'user':
+        existing = out[-1].get('content', '')
+        if isinstance(existing, list):
+            tail = list(existing)
+        elif existing:
+            tail = [{'type': 'text', 'text': str(existing)}]
+        else:
+            tail = []
+        out[-1] = {**out[-1], 'content': timeline_parts + tail}
+    else:
+        out.append({'role': 'user', 'content': timeline_parts})
+    return out
+
+
 def _usage_dict(usage, elapsed: float) -> dict | None:
     if not usage:
         return None
@@ -359,10 +516,10 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
     """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
     it = stream.__aiter__()
     while True:
-        first = acc.chunks == 0
+        first = not acc.has_payload
         elapsed = time.perf_counter() - t0
-        # 首 token 的期限从请求发出算起（建连和响应头也花在这段里），之后按
-        # chunk 间隔算。
+        # 首 token 的期限从请求发出算起（建连、响应头和空 role 头帧都花在这段里），
+        # 直到收到首个实质输出（正文/思考/工具调用/结束标记）后才按 chunk 间隔算。
         limit = (first_timeout - elapsed) if first else CHUNK_TIMEOUT_S
         remaining = TOTAL_TIMEOUT_S - elapsed
         if remaining <= 0:
@@ -623,7 +780,9 @@ class Client():
         cancel_event: 'asyncio.Event | None' = None,
         reconsider_event: 'asyncio.Event | None' = None,
         model_override: 'str | None' = None,
+        parallel_tool_calls: 'bool | None' = None,
     ) -> dict:
+        wire_messages = _normalize_messages_for_chat(message_list)
 
         def _extra(client, think_mode: bool) -> dict:
             # think_mode 只决定发哪一组：关掉，还是开着但压到最低档。两组共用
@@ -657,6 +816,12 @@ class Client():
                               f'retrying without usage')
                         client._no_stream_options = True
                         kwargs.pop('stream_options')
+                        continue
+                    if 'parallel_tool_calls' in kwargs and 'parallel_tool_calls' in err:
+                        print(f'[llm] {model} @ {url} rejects parallel_tool_calls — '
+                              f'retrying without it')
+                        client._no_parallel_tool_calls = True
+                        kwargs.pop('parallel_tool_calls')
                         continue
                     extra = kwargs.get('extra_body') or {}
                     if extra and not swapped_to_min and _refuses_to_disable_thinking(err):
@@ -708,7 +873,7 @@ class Client():
             first_timeout = _first_token_timeout(attempt, ladder)
             kwargs = dict(
                 model=model,
-                messages=message_list,
+                messages=wire_messages,
                 tools=tool_list,
                 max_tokens=10240,
                 stream=True,
@@ -718,6 +883,9 @@ class Client():
             # 就记住并降级——usage 没了只是统计缺一行，不该让整次调用失败。
             if not getattr(client, '_no_stream_options', False):
                 kwargs['stream_options'] = {'include_usage': True}
+            if (parallel_tool_calls is not None and tool_list
+                    and not getattr(client, '_no_parallel_tool_calls', False)):
+                kwargs['parallel_tool_calls'] = parallel_tool_calls
 
             hb = (asyncio.create_task(_heartbeat(model, url, t0, acc))
                   if HEARTBEAT_S > 0 else None)
@@ -779,14 +947,18 @@ class Client():
             url = str(client.base_url)
             t0 = time.perf_counter()
             try:
-                response = await _create(client, model, url, dict(
+                blocking_kwargs = dict(
                     model=model,
-                    messages=message_list,
+                    messages=wire_messages,
                     tools=tool_list,
                     max_tokens=10240,
                     stream=False,
                     **_extra(client, think_mode),
-                ))
+                )
+                if (parallel_tool_calls is not None and tool_list
+                        and not getattr(client, '_no_parallel_tool_calls', False)):
+                    blocking_kwargs['parallel_tool_calls'] = parallel_tool_calls
+                response = await _create(client, model, url, blocking_kwargs)
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''
@@ -842,8 +1014,8 @@ class Client():
                     if not endpoint_dead[i]
                 ]
                 if not alive:
-                    # 全部标记为 dead，重置后再试
-                    endpoint_dead = [False] * len(client_list)
+                    # 全部标记为 dead，重置后再试（原地写回，与 docstring 保持一致）
+                    endpoint_dead[:] = [False] * len(client_list)
                     alive = [(i, client_list[i], configs[i]) for i in range(len(client_list))]
 
                 # 竞速调用所有存活 endpoint

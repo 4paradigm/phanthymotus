@@ -1263,13 +1263,58 @@ async def _do_stop_project():
 
 
 async def _do_stop_project_agent() -> None:
-    """第 1 段：关掉 agent loop。一个本地赋值加一次广播,不可能失败。"""
+    """第 1 段：关掉 agent loop，同时中止在飞 turn、丢弃活跃子代理、关闭非定时活跃任务。"""
+    import asyncio as _aio
+    import sys as _sys
     from api.motus_stream import push_event
 
     core = config.main.get('core', {})
     core['project_running'] = False
     config.main['core'] = core
     await push_event({'type': 'project_state', 'payload': {'running': False}})
+
+    # 中止主代理在飞 turn 并丢弃所有活跃/排队子代理，防止子代理在停止后继续下发硬件指令
+    try:
+        ev_pkg = _sys.modules.get('event')
+        llm_inst = getattr(ev_pkg, 'llm', None) if ev_pkg is not None else None
+        if llm_inst is None:
+            ev_llm_mod = _sys.modules.get('event.llm')
+            llm_inst = getattr(ev_llm_mod, '_event_instance', None) if ev_llm_mod is not None else None
+        if llm_inst is not None:
+            cancel_ev = getattr(llm_inst, '_turn_cancel', None)
+            if cancel_ev is not None:
+                cancel_ev.set()
+            mgr = getattr(llm_inst, '_subagent_mgr', None)
+        else:
+            sub_pkg = _sys.modules.get('subagent')
+            mgr = getattr(sub_pkg, '_manager_instance', None) if sub_pkg is not None else None
+        if mgr is not None:
+            # 传 wait_timeout=1.0 让 discard_all 自身有界等待并照常完成 DB 清理，
+            # 避免外部 wait_for 取消 discard_all 导致持久化记录残留。
+            try:
+                await mgr.discard_all('project stopped', wait_timeout=1.0)
+            except TypeError:
+                await mgr.discard_all('project stopped')
+    except Exception as exc:
+        print(f'[stop-project] stop subagents warning: {exc}')
+
+    # 关闭非周期定时类的活跃任务，避免后续手动操作触发 ACP 回调时自动续跑已中止的旧任务
+    try:
+        import schedules as _schedules
+        import scheduler as _scheduler
+        import task_store as _task_store
+        closed = 0
+        for task in list(_task_store.active_tasks()):
+            if _schedules.is_schedule(task):
+                continue
+            _scheduler.remove_job(f'task:{task.id}')
+            _task_store.fail(task.id, reason='智能控制已停止')
+            closed += 1
+        if closed:
+            print(f'[stop-project] closed {closed} active non-schedule task(s)')
+    except Exception as exc:
+        print(f'[stop-project] close active tasks warning: {exc}')
+
     print('[stop-project] agent loop stopped')
 
 

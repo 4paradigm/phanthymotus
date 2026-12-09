@@ -81,12 +81,20 @@ class Subagent:
         # Tracking
         self._tool_calls_made: list[dict] = []
         self._progress_reports: list[str] = []
+        self._bound_instance_ids: dict[str, str] = {}
+        self._desktop_tools = None  # 懒初始化独立 DesktopTools 实例，隔离 _python_namespace
         # ACP action_ids this run started, in order. A tool call that *begins* an
         # asynchronous action is not evidence the action happened — the terminal
         # state has to be looked up afterwards (mcp_client.action_outcome). This is
         # what lets a delegator tell "spoke the line" from "queued it and the
         # callback never came".
         self._action_ids: list[str] = []
+
+    def _get_desktop_tools(self):
+        if self._desktop_tools is None:
+            from event.desktop import DesktopTools
+            self._desktop_tools = DesktopTools()
+        return self._desktop_tools
 
     @property
     def context(self) -> SubagentContext:
@@ -98,6 +106,7 @@ class Subagent:
             return
         try:
             import chat_history
+            from event.llm import _compact_turn
             if not self.history_session_id:
                 kind = (chat_history.KIND_BG_SUBAGENT
                         if self.spec.goal.startswith('[bg]')
@@ -108,7 +117,7 @@ class Subagent:
                     f'[subagent:{self.id}] {self.spec.goal[:80]}',
                 )
             chat_history.save_turn(
-                self.history_session_id, self._history_turn_index, messages)
+                self.history_session_id, self._history_turn_index, _compact_turn(messages))
             self._history_turn_index += 1
         except Exception as e:
             print(f'[subagent:{self.id}] save history failed: {e}')
@@ -151,6 +160,28 @@ class Subagent:
 
     # ── Tool Filtering ─────────────────────────────────────────────────────────
 
+    def _is_tool_permitted(self, name: str) -> bool:
+        """执行期工具权限闸门：与 `_get_allowed_tools()` 保持一致，防止模型幻觉调用未授权工具。"""
+        if name in ('subagent_finish', 'subagent_fail', 'subagent_report'):
+            return True
+        if name in _DENIED_TOOLS:
+            return False
+        if self.spec.tool_filter is not None:
+            if not any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_filter):
+                return False
+        if self.spec.tool_deny:
+            if any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_deny):
+                return False
+        if name.startswith('mcp__'):
+            if not getattr(self.spec, 'allow_mcp', False) and not (
+                self.spec.tool_filter and any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_filter)
+            ):
+                return False
+            enforced = getattr(self, '_enforced_mcp_names', None)
+            if enforced is not None and name not in enforced:
+                return False
+        return True
+
     def _get_allowed_tools(self) -> list[dict]:
         """Build tool list for this subagent based on spec filters."""
         # Get all bound tools from canvas (same as main agent sees)
@@ -188,26 +219,41 @@ class Subagent:
         return tool_list
 
     def _get_all_mcp_schemas(self) -> list[dict]:
-        """Get all online MCP tool schemas (unfiltered by canvas binding for subagent).
+        """Get online MCP tool schemas through `present_to_llm()` and canvas binding.
+
+        当画布存在 decision_core 卡片时，严格按 `canvas_binding` 闸门放行并记录
+        multiInstance 的 `instance_id`；未配置画布（如离线单元测试）时回退到全量在线注册表。
+        无论哪种情况，都统一经 `mcp_client.present_to_llm()` 滤掉 processor 的系统
+        action（start/stop/config/info）并注入 `concurrent` 参数。
 
         A subagent working on a *peer's* behalf (hop_count > 0) does not get peer
         tools. It was asked to do something **here**; reaching back out to another
         robot's hardware is a trust inversion — the delegator's actuator moves
         without the delegator's own agent deciding — and it produces nonsense.
-
-        Observed on Orin6: asked to be the straight man in a comedy routine, the
-        delegated subagent picked `mcp__peer:dd398c73177a__tts` — *Orin5's* mouth —
-        to deliver its line, so Orin5's speaker said "你好Orin5，我是Orin6". From the
-        room it sounds exactly like one robot repeating the other's words. Its own
-        `tts` and the peer's are two entries in the same flat list with near-identical
-        descriptions, so there was nothing to tell it apart by.
-
-        Chained delegation is unaffected: `peer_delegate` stays available (see
-        _get_desktop_tool_schemas) and carries the hop counter and role re-clipping,
-        so handing work onward still works — it just goes through the peer's own agent
-        instead of driving its hardware directly.
         """
+        import config as _cfg
+        import canvas_binding
         from peer import mcp_bridge
+
+        layout = _cfg.main.get('canvas_layout', {}) or {}
+        cards = layout.get('cards', []) or []
+        exec_conns = layout.get('execConnections', []) or []
+        core_card_ids = {c['id'] for c in cards if c.get('mcpId') == 'agentcore'}
+        enforce_canvas = bool(core_card_ids)
+
+        instance_by_parent: dict[tuple[str, str], str] = {}
+        if enforce_canvas:
+            for ec in exec_conns:
+                if ec.get('fromCardId') not in core_card_ids:
+                    continue
+                to_mcp = ec.get('toMcpId', '')
+                to_tool = ec.get('toToolName', '')
+                to_card = ec.get('toCardId', '')
+                if to_mcp and to_tool and to_card:
+                    instance_by_parent[(to_mcp, to_tool)] = to_card
+
+        self._bound_instance_ids = {}
+        self._enforced_mcp_names = set() if enforce_canvas else None
         delegated = getattr(self.spec, 'hop_count', 0) > 0
         schemas = []
         for mcp_id, info in mcp_client.registry.items():
@@ -215,8 +261,24 @@ class Subagent:
                 continue
             if delegated and mcp_bridge.is_peer_mcp(mcp_id):
                 continue
+            tool_meta = info.get('tool_meta', {})
+            split_map = info.get('split_map', {})
             for name, schema in info.get('schemas', {}).items():
-                schemas.append(schema)
+                if enforce_canvas and not canvas_binding.is_bound(name):
+                    continue
+                split_info = split_map.get(name) or {}
+                split_action = split_info.get('action') if split_info else None
+                presented = mcp_client.present_to_llm(
+                    schema, tool_meta.get(name), split_action=split_action)
+                if presented is None:
+                    continue
+                if enforce_canvas:
+                    self._enforced_mcp_names.add(name)
+                    parent_tool = split_info.get('tool') or (name.split('__')[2] if len(name.split('__')) >= 3 else '')
+                    card_id = instance_by_parent.get((mcp_id, parent_tool))
+                    if card_id:
+                        self._bound_instance_ids[name] = card_id
+                schemas.append(presented)
         return schemas
 
     def _get_desktop_tool_schemas(self) -> list[dict]:
@@ -341,6 +403,9 @@ class Subagent:
         fail_reason: str | None = None
         _spans = []
 
+        pending_inbox: list[dict] = []
+        overflow_retries = 0
+
         try:
             for round_idx in range(self.spec.max_rounds):
                 # Check cancel/pause signals
@@ -367,16 +432,15 @@ class Subagent:
                     # Return None to indicate pause (manager handles)
                     return None
 
-                # Drain inbox
-                inbox_msgs = []
+                # Drain inbox（与溢出重试留存的 pending_inbox 合并，确保中途纠偏不丢失）
                 while not self._inbox.empty():
                     try:
-                        inbox_msgs.append(self._inbox.get_nowait())
+                        pending_inbox.append(self._inbox.get_nowait())
                     except asyncio.QueueEmpty:
                         break
 
                 # Build messages
-                messages = self._context.build_messages(inbox_msgs if inbox_msgs else None)
+                messages = self._context.build_messages(pending_inbox if pending_inbox else None)
 
                 # Call LLM
                 print(f'[subagent:{self.id}] round {round_idx} | msgs={len(messages)} tools={len(tool_list)}')
@@ -384,7 +448,7 @@ class Subagent:
 
                 try:
                     import client as _client
-                    response = await _client.call(
+                    call_kwargs = dict(
                         message_list=messages,
                         tool_list=tool_list,
                         cancel_event=self._cancel_event,
@@ -392,19 +456,31 @@ class Subagent:
                         trace_id=_trace_id,
                         caller_info={'agent_type': 'subagent'},
                     )
+                    if getattr(self.spec, 'allow_mcp', False):
+                        # 物理硬件/视觉闭环子代理每步只发一个动作，避免并行下发冲突运动
+                        call_kwargs['parallel_tool_calls'] = False
+                    response = await _client.call(**call_kwargs)
+                    overflow_retries = 0
                     _spans.append({'span': f'llm_round_{round_idx}', 'component': 'subagent',
                                    'start_ts': _round_start, 'end_ts': time.time()})
                 except Exception as e:
                     from client.llm import LLMErrorKind, _classify_error
                     kind, _ = _classify_error(e)
-                    if kind == LLMErrorKind.CONTEXT_OVERFLOW:
-                        # Try compression
+                    if kind == LLMErrorKind.CONTEXT_OVERFLOW and overflow_retries < 2:
+                        overflow_retries += 1
+                        shrunk = self._context.tighten_image_budget(2)
+                        before_turns = len(self._context.turns)
                         await self._context.compress(None, self.spec.model)
-                        continue
+                        if shrunk or len(self._context.turns) < before_turns:
+                            continue
                     raise
 
-                # Process response
-                round_messages = []
+                # Process response: 先把本轮消费的 inbox 消息持久化进 round_messages
+                round_messages = [
+                    {'role': 'user', 'content': f'[来自主代理] {m["text"]}'}
+                    for m in pending_inbox
+                ]
+                pending_inbox = []
                 content = response.get('content', '')
                 tool_calls = response.get('tool_calls', [])
 
@@ -420,6 +496,7 @@ class Subagent:
 
                 # Dispatch tool calls
                 if tool_calls:
+                    from event.llm import _tool_content
                     for tc in tool_calls:
                         tc_id = tc.get('id', '')
                         fn = tc.get('function', {})
@@ -440,22 +517,26 @@ class Subagent:
                         # subagent that called nothing looked exactly like one that
                         # worked, and diagnosing the four silent peer delegations on
                         # Orin6 meant inferring absence from an unrelated log line.
-                        print(f'[subagent:{self.id}]   tool_call: {fn_name}({fn_args_str[:300]})')
+                        safe_args = ''.join(
+                            ch if (ch >= ' ' and ch != '\x7f') else f'\\x{ord(ch):02x}'
+                            for ch in fn_args_str[:300]
+                        )
+                        print(f'[subagent:{self.id}]   tool_call: {fn_name}({safe_args})')
 
                         # Dispatch
-                        result_text = await self._dispatch_tool(fn_name, fn_args)
+                        result_payload = await self._dispatch_tool(fn_name, fn_args)
 
                         # Check for terminal tools
                         if fn_name == 'subagent_finish':
-                            finish_output = fn_args.get('output', result_text)
+                            finish_output = fn_args.get('output', result_payload if isinstance(result_payload, str) else 'done')
                         elif fn_name == 'subagent_fail':
-                            fail_reason = fn_args.get('reason', result_text)
+                            fail_reason = fn_args.get('reason', result_payload if isinstance(result_payload, str) else 'failed')
 
-                        # Record tool result
+                        # Record tool result (supports str and multimodal content list)
                         round_messages.append({
                             'role': 'tool',
                             'tool_call_id': tc_id,
-                            'content': result_text,
+                            'content': _tool_content(result_payload),
                         })
 
                         # Track
@@ -775,33 +856,34 @@ class Subagent:
                     print(f'[subagent:{self.id}] save report to DB failed: {e}')
             return 'ok'
 
+        # Execution-time authorization check (guards against unadvertised tool calls)
+        if not self._is_tool_permitted(name):
+            return f'[tool denied] 当前子代理无权调用工具 {name}'
+
         # MCP tool call
         if name.startswith('mcp__'):
             try:
-                # ACP barrier, same judgement the main loop uses. Without it a
-                # subagent's `speak` returned at *enqueue* time, so the subagent
-                # reported "completed / 已排队播放" and `peer_delegate` returned
-                # before a single word had been played — which is why turn-taking
-                # between two robots never lined up.
-                #
-                # Scoped by physical resource, not global. This is load-bearing: a
-                # global barrier here would make one subagent's speech block every
-                # other subagent's every actuator call, on unrelated hardware,
-                # collapsing N concurrent agents into an effective 1. Concurrency
-                # only looked fine before because this path had no barrier at all.
-                #
-                # `self._cancel_event` so a cancelled subagent stops waiting rather
-                # than holding its slot for the full playback.
-                from event.llm import _acp_barrier, _needs_barrier
+                from event.llm import _acp_barrier, _needs_barrier, _not_dispatched
                 _parallel = mcp_client.take_parallel_flag(args)
                 _bar_needed, _bar_want = _needs_barrier(name, args)
+                _barrier_result = None
                 if _bar_needed:
-                    await _acp_barrier(f'subagent:{self.id}/{name}',
-                                       self._cancel_event,
-                                       want=_bar_want, scoped=True,
-                                       concurrent=_parallel)
+                    _barrier_result = await _acp_barrier(
+                        f'subagent:{self.id}/{name}',
+                        self._cancel_event,
+                        want=_bar_want, scoped=True,
+                        concurrent=_parallel)
+                if (_barrier_result is not None
+                        and _barrier_result.get('status') not in ('completed', 'no_pending')):
+                    return json.dumps(_not_dispatched(name, _barrier_result), ensure_ascii=False)
+                args['_trace_id'] = f'subagent:{self.id}'
+                args['_cancel_event'] = self._cancel_event
+                if name in self._bound_instance_ids and 'instance_id' not in args:
+                    args['instance_id'] = self._bound_instance_ids[name]
                 result = await mcp_client.call_tool(name, args)
                 self._note_action_id(result)
+                if isinstance(result, list):
+                    return result
                 if isinstance(result, dict):
                     return json.dumps(result, ensure_ascii=False)
                 return str(result)
@@ -812,28 +894,24 @@ class Subagent:
         from event.llm import _event_instance
         if _event_instance and name in _event_instance._sys_tools:
             try:
-                # Hand-off tools need the ACP barrier here too. Phase 1 added it only
-                # to the `mcp__` branch above, so a subagent calling `peer_call` never
-                # waited for its own audio — the barrier the main loop applies to that
-                # exact tool was bypassed entirely by going one level down.
-                #
-                # Measured on Orin6, its delegated subagent alternating both mouths:
-                #   16:32:24.343  own pending speak-de3a6c33 (plays to 16:32:40)
-                #   16:32:27.296  peer_call(make Orin5 speak)   <- 2.9s in, no wait
-                # Same shape as the main-loop bug, one layer lower.
-                from event.llm import _acp_barrier, _sys_tool_needs_barrier
+                from event.llm import _acp_barrier, _sys_tool_needs_barrier, _not_dispatched
+                _barrier_result = None
                 if _sys_tool_needs_barrier(name):
-                    await _acp_barrier(f'subagent:{self.id}/{name}',
-                                       self._cancel_event, scoped=False)
+                    _barrier_result = await _acp_barrier(
+                        f'subagent:{self.id}/{name}',
+                        self._cancel_event, scoped=False)
+                if (_barrier_result is not None
+                        and _barrier_result.get('status') not in ('completed', 'no_pending')):
+                    return json.dumps(_not_dispatched(name, _barrier_result), ensure_ascii=False)
                 fn = _event_instance._sys_tools[name]['object']
+                # 若挂的是主代理单例 DesktopTools 的方法，切到本子代理独立实例，隔离 _python_namespace
+                main_dt = getattr(_event_instance, '_desktop_tools', None)
+                if main_dt is not None and getattr(fn, '__self__', None) is main_dt:
+                    fn = getattr(self._get_desktop_tools(), name)
                 result = await fn(**args)
                 if isinstance(result, list):
-                    # 多模态结果（如 Read 读图片）——子代理的消息装配是纯文本的，
-                    # 直接 str() 会把整段 base64 塞进上下文，只保留文字部分
-                    texts = [p.get('text', '') for p in result
-                             if isinstance(p, dict) and p.get('type') == 'text']
-                    return ('\n'.join(t for t in texts if t) +
-                            '\n(图片内容无法在子代理中查看，请把该路径交给主代理处理)')
+                    # 多模态结果（如 Read 读图片，继承全局 vision_input）原样透传
+                    return result
                 result_str = str(result) if result else '(no output)'
                 # 截断大结果（WebSearch/WebFetch 等可能返回 6K+ chars）
                 _MAX_TOOL_RESULT = 2500

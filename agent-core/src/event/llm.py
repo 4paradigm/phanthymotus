@@ -190,6 +190,30 @@ def _build_system_tools(named_functions: list[tuple[str, callable]]) -> dict:
 
 # ── History helpers ────────────────────────────────────────────────────────────
 
+def _compact_multimodal_tool_content(content: list, text_limit: int) -> str:
+    """折叠多模态 tool 结果里的图片体，同时保留伴随的文本/JSON 遥测回执。
+
+    直接把整条 list 替换成 `(多模态内容已省略)` 会把 `eef` 等带图工具返回的位置、
+    位移和夹爪开合 JSON 一起抹掉，导致长程视觉伺服中模型丢失历史位姿。
+    """
+    texts: list[str] = []
+    img_count = 0
+    for p in content:
+        if isinstance(p, dict) and p.get('type') == 'image_url':
+            img_count += 1
+        elif isinstance(p, dict) and p.get('type') == 'text':
+            t = p.get('text', '')
+            if t:
+                texts.append(str(t))
+        elif p is not None:
+            texts.append(str(p))
+    body = '\n'.join(texts).strip()
+    if body and text_limit > 0 and len(body) > text_limit:
+        body = body[:text_limit] + '...(compacted)'
+    note = f'（{img_count} 张历史图片已折叠）' if img_count else '(多模态内容已省略)'
+    return f'{body}\n{note}' if body else note
+
+
 def _compact_turn(turn: list[dict]) -> list[dict]:
     """返回一份截断了大 tool result 的副本，用于存历史（内存 + SQLite）。
 
@@ -206,7 +230,7 @@ def _compact_turn(turn: list[dict]) -> list[dict]:
                 out.append({**msg, 'content': content[:limit] + '...(trimmed)'})
                 continue
             if isinstance(content, list):
-                out.append({**msg, 'content': '(多模态内容已省略)'})
+                out.append({**msg, 'content': _compact_multimodal_tool_content(content, limit)})
                 continue
         out.append(msg)
     return out
@@ -247,19 +271,35 @@ def _elide_arguments(args, value_chars: int = 40, max_chars: int = 400) -> str:
     def _shrink(value):
         if isinstance(value, str) and len(value) > value_chars:
             return value[:value_chars] + _ELIDED
-        if isinstance(value, (list, dict)):
-            return _ELIDED
+        if isinstance(value, list):
+            # 短的标量数组（如 capture_cameras=["head","left_wrist","right_wrist"]）
+            # 原样保留；长数组折成合法空数组 []，绝不改成字符串 "…(略)"，避免模型
+            # 从历史学到错误类型（array → string）导致后续 schema 校验失败。
+            if all(isinstance(x, (str, int, float, bool)) or x is None for x in value):
+                if len(json.dumps(value, ensure_ascii=False)) <= max(value_chars * 2, 60):
+                    return value
+            return []
+        if isinstance(value, dict):
+            return {}
         return value
 
     out = {k: _shrink(v) for k, v in parsed.items()}
     dumped = json.dumps(out, ensure_ascii=False)
     if len(dumped) > max_chars:
         # 字段太多，值再短也压不下来：只留键名。标量（数字、布尔）原样留着 ——
-        # 它们本来就短，而把 limit=5 写成 "…(略)" 等于顺手改了类型。
-        dumped = json.dumps(
-            {k: (v if isinstance(v, (int, float, bool)) or v is None else _ELIDED)
-             for k, v in out.items()},
-            ensure_ascii=False)
+        # 它们本来就短，而把 limit=5 写成 "…(略)" 等于顺手改了类型；
+        # 复合容器同样保持合法同类型空值（[] / {}），绝不改成字符串 "…(略)"。
+        def _fallback(v):
+            if isinstance(v, (int, float, bool)) or v is None:
+                return v
+            if isinstance(v, list):
+                return []
+            if isinstance(v, dict):
+                return {}
+            return _ELIDED
+
+        dumped = json.dumps({k: _fallback(v) for k, v in out.items()},
+                            ensure_ascii=False)
     return dumped
 
 
@@ -878,16 +918,47 @@ def _bot_channel_reply_allowed(args: dict, source_message_ids: set[str]) -> bool
     )
 
 
+def _content_chars(content) -> int:
+    """估算单条消息 content 的字符预算（图像按 ~1000 tokens ≈ 3000 字符计，不拿 base64 长度算）。"""
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for p in content:
+            if isinstance(p, dict):
+                if p.get('type') == 'image_url':
+                    total += 3000
+                elif p.get('type') == 'text':
+                    total += len(str(p.get('text', '') or ''))
+            elif p is not None:
+                total += len(str(p))
+        return total
+    return 0
+
+
+def _content_preview(content, limit: int = 200) -> str:
+    """单条消息的日志预览，避免把多模态 list/base64 整段打到 stdout。"""
+    if isinstance(content, str):
+        return content[:limit]
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict) and p.get('type') == 'text':
+                t = p.get('text', '')
+                if t:
+                    parts.append(str(t))
+            elif isinstance(p, dict) and p.get('type') == 'image_url':
+                parts.append('[image]')
+        return ' '.join(parts)[:limit]
+    return str(content or '')[:limit]
+
+
 def _estimate_chars(turns: list[list[dict]]) -> int:
     """粗估 turns 的总字符数（用于判断是否需要压缩）。"""
     total = 0
     for turn in turns:
         for msg in turn:
-            content = msg.get('content', '')
-            if isinstance(content, str):
-                total += len(content)
-            elif isinstance(content, list):
-                total += 200  # multimodal 粗估
+            total += _content_chars(msg.get('content', ''))
             # tool_calls 的 arguments 也计入
             for tc in (msg.get('tool_calls') or []):
                 total += len(tc.get('function', {}).get('arguments', ''))
@@ -1348,7 +1419,7 @@ def _degrade_turn(turn: list[dict]) -> list[dict]:
             if isinstance(content, str) and len(content) > 80:
                 msg = {**msg, 'content': content[:80] + '...'}
             elif isinstance(content, list):
-                msg = {**msg, 'content': '(多模态内容已省略)'}
+                msg = {**msg, 'content': _compact_multimodal_tool_content(content, 120)}
         elif msg.get('role') == 'assistant' and msg.get('tool_calls'):
             msg = {**msg, 'tool_calls': [
                 _elide_call(tc, value_chars=20, max_chars=80)
@@ -1376,14 +1447,51 @@ def _compact_turn_messages(turn_messages: list[dict], keep_recent: int = 12) -> 
             if isinstance(content, str) and len(content) > 150:
                 turn_messages[i] = {**msg, 'content': content[:150] + '...(compacted)'}
             elif isinstance(content, list):
-                turn_messages[i] = {**msg, 'content': '(多模态内容已省略)'}
+                turn_messages[i] = {**msg, 'content': _compact_multimodal_tool_content(content, 320)}
         elif msg.get('role') == 'assistant' and msg.get('tool_calls'):
             # 保留 tool_calls 结构（API 需要），但截短 arguments —— 按结构压，
             # 不能直接切片，切出来的半截 JSON 服务端不收。原话不压，见 `_is_utterance`。
             turn_messages[i] = {**msg, 'tool_calls': [
-                _elide_call(tc, value_chars=30, max_chars=100)
+                _elide_call(tc, value_chars=30, max_chars=180)
                 for tc in msg['tool_calls']
             ]}
+
+
+def _shrink_turn_for_overflow(turn_messages: list[dict],
+                              keep_recent: int = 6,
+                              keep_images: int = 2) -> bool:
+    """中轮上下文溢出时的原地瘦身：先折叠旧图，再压缩早期 tool results。返回是否有缩减。"""
+    changed = False
+    img_indices = [
+        i for i, m in enumerate(turn_messages)
+        if isinstance(m.get('content'), list)
+        and any(isinstance(p, dict) and p.get('type') == 'image_url' for p in m['content'])
+    ]
+    if len(img_indices) > keep_images:
+        drop_set = set(img_indices[:-keep_images] if keep_images > 0 else img_indices)
+        for i in drop_set:
+            msg = turn_messages[i]
+            texts = [str(p.get('text', '')) for p in msg['content']
+                     if isinstance(p, dict) and p.get('type') == 'text' and p.get('text')]
+            placeholder = '（历史图片已折叠以解除上下文溢出）'
+            folded = ('\n'.join(texts) + '\n' + placeholder) if texts else placeholder
+            turn_messages[i] = {**msg, 'content': folded}
+            changed = True
+
+    before = [m.get('content') for m in turn_messages]
+    before_args = [
+        [tc.get('function', {}).get('arguments') for tc in (m.get('tool_calls') or [])]
+        for m in turn_messages
+    ]
+    _compact_turn_messages(turn_messages, keep_recent=keep_recent)
+    if (any(turn_messages[i].get('content') != before[i] for i in range(len(turn_messages)))
+            or any(
+                [tc.get('function', {}).get('arguments') for tc in (turn_messages[i].get('tool_calls') or [])]
+                != before_args[i]
+                for i in range(len(turn_messages))
+            )):
+        changed = True
+    return changed
 
 
 _REWRITE_SUMMARY_PROMPT = """将以下两段历史摘要合并为一段简洁摘要。
@@ -2474,6 +2582,8 @@ class Event:
 
         round_idx = 0
         total_rounds = 0
+        _trigger_injected = False
+        _overflow_retried_round = -1
         channel_reply_retry_consumed = False
 
         async def _no_output_guard(text: str) -> bool:
@@ -2528,8 +2638,9 @@ class Event:
             # 本轮已产生的消息也要加入历史（多轮工具调用场景）
             current_history = history + _sanitize(_scrub(turn_messages))
 
-            if round_idx == 0:
-                # 首轮：加入 L4 触发事件（含 L2 动态快照）
+            if not _trigger_injected:
+                # 首轮：加入 L4 触发事件（含 L2 动态快照），用独立标志防止
+                # max_rounds 重置或首轮 reconsider_event 重复注入 trigger_user_msg
                 messages = prompt_mod.build(
                     system_msg    = frozen_system,
                     message_list  = current_history,
@@ -2538,6 +2649,7 @@ class Event:
                 # 把 trigger user message 记入 turn_messages，后续轮次能看到
                 trigger_user_msg = messages[-1]  # build() 最后一条是 L4 user
                 turn_messages.append(trigger_user_msg)
+                _trigger_injected = True
             else:
                 # 后续轮：不加新的 user message，复用冻结的 system
                 messages = prompt_mod.build_continuation(
@@ -2560,8 +2672,8 @@ class Event:
             msg_count = len(messages)
             tool_count = len(all_tool_list)
             # Estimate prompt size (rough: 1 token ≈ 3 chars for CJK)
-            prompt_chars = sum(len(m.get('content') or '') for m in messages)
-            last_user = next((m.get('content', '')[:200] for m in reversed(messages) if m.get('role') == 'user'), '')
+            prompt_chars = sum(_content_chars(m.get('content') or '') for m in messages)
+            last_user = next((_content_preview(m.get('content', '')) for m in reversed(messages) if m.get('role') == 'user'), '')
             print(f'[decision] llm request: round={round_idx} messages={msg_count} tools={tool_count} ~chars={prompt_chars} last_user={last_user}')
 
             # ── 调用 LLM（含上下文溢出恢复 + 取消检查）──────────────────────
@@ -2611,9 +2723,11 @@ class Event:
             except Exception as e:
                 from client.llm import LLMErrorKind, _classify_error
                 kind, _ = _classify_error(e)
-                if kind == LLMErrorKind.CONTEXT_OVERFLOW and round_idx == 0:
-                    # 上下文溢出：强制压缩后重试一次
-                    print(f'[decision] context overflow — force compressing history')
+                if kind == LLMErrorKind.CONTEXT_OVERFLOW and _overflow_retried_round != total_rounds:
+                    # 上下文溢出（首轮与中轮均支持）：优先压缩旧历史和折叠本轮旧图/大结果后重试一次
+                    _overflow_retried_round = total_rounds
+                    print(f'[decision] context overflow at round={round_idx} — force compressing')
+                    reduced = False
                     if len(self._turns) > 2 and not bot_restricted:
                         gen = self._history_gen
                         old = self._turns[:-2]
@@ -2626,22 +2740,24 @@ class Event:
                         if gen == self._history_gen:
                             self._summary = summary
                             self._turns = self._turns[-2:]
-                        # 重建 history 并重试（复用冻结的 system）
-                        history = self._build_history()
+                            reduced = True
+                    if _shrink_turn_for_overflow(turn_messages, keep_recent=6, keep_images=2):
+                        reduced = True
+                    if reduced:
+                        # 重建 history 并重试（turn_messages[0] 已含 trigger_user_msg，走 build_continuation 不重复拼接）
+                        history = [] if bot_restricted else self._build_history()
                         current_history = history + _sanitize(_scrub(turn_messages))
-                        messages = prompt_mod.build(
-                            system_msg    = frozen_system,
-                            message_list  = current_history,
-                            trigger_event = trigger_event,
+                        messages = prompt_mod.build_continuation(
+                            system_msg   = frozen_system,
+                            message_list = current_history,
                         )
-                        trigger_user_msg = messages[-1]
-                        turn_messages.clear()
-                        turn_messages.append(trigger_user_msg)
                         response = await client.call(
-                            message_list = messages,
-                            tool_list    = all_tool_list,
-                            trace_id     = _trace_id,
-                            caller_info  = {'agent_type': 'main_agent'},
+                            message_list     = messages,
+                            tool_list        = all_tool_list,
+                            cancel_event     = cancel_event,
+                            reconsider_event = reconsider_event,
+                            trace_id         = _trace_id,
+                            caller_info      = {'agent_type': 'main_agent'},
                         )
                     else:
                         raise

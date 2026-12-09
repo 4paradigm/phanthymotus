@@ -56,6 +56,30 @@ class SubagentTools:
 
         return '\n\n'.join(sections) if sections else ''
 
+    @staticmethod
+    def _resolve_skill_instructions(skill: str, instructions: str) -> tuple[str | None, str | None]:
+        """按 slug 读取已启用技能的完整 instruction 原文，与额外 instructions 拼接。
+
+        返回 (combined_instructions, error_message)。
+        """
+        slug = (skill or '').strip()
+        if not slug:
+            return instructions, None
+        import sys as _sys
+        skills_mod = _sys.modules.get('event.skills')
+        if skills_mod is None:
+            import event.skills as skills_mod  # type: ignore[no-redef]
+        avail = skills_mod.visible_skills()
+        matched = next((s for s in avail if s.get('slug') == slug), None)
+        if not matched:
+            avail_slugs = ', '.join(s.get('slug', '') for s in avail) or '（无）'
+            return None, f'参数错误: 未找到已启用的技能 "{slug}"（可用: {avail_slugs}）'
+        body = str(matched.get('instruction') or '').strip()
+        header = f'[技能规范: {matched.get("name") or slug} (v{matched.get("version", "")})]\n{body}'
+        extra = (instructions or '').strip()
+        combined = f'{header}\n\n{extra}' if extra else header
+        return combined, None
+
     async def subagent_spawn(
         self,
         goal: Annotated[str, "子代理的任务目标描述"],
@@ -64,6 +88,10 @@ class SubagentTools:
         model: Annotated[str, "LLM模型覆盖,为空则用默认模型"] = '',
         max_rounds: Annotated[int, "最大推理轮数，0=用系统配置的默认值"] = 0,
         context: Annotated[str, "传递给子代理的初始上下文信息"] = '',
+        allow_mcp: Annotated[bool, "是否允许调用画布已绑定的 MCP 设备/能力工具，默认 false"] = False,
+        instructions: Annotated[str, "可选的附加指令/SOP（追加到子代理系统提示词）"] = '',
+        max_images: Annotated[int, "子代理上下文最多保留的图片数（保留首图+最近图，0=不限），默认 8"] = 8,
+        skill: Annotated[str, "可选：按 slug 原样注入已启用技能的完整指令到子代理系统提示词（避免手动转述遗漏要点）"] = '',
     ) -> str:
         """创建子代理异步执行任务。返回 agent_id 用于后续查询。适合不需要立即结果的后台任务。"""
         # priority=-1 表示自动继承: 反转映射 turn priority → subagent priority
@@ -73,14 +101,18 @@ class SubagentTools:
         else:
             priority = max(0, min(3, priority))
         context_seed = self._build_context_with_history(context, goal)
-        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',')]
+        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',') if t.strip()]
 
-        # 默认 deny MCP 工具（subagent 通常不需要 tts/asr/channel 等硬件工具）
-        # 除非 tools 参数显式包含 mcp 相关模式
-        tool_deny = None
-        if tools == '*' or (tool_filter and not any('mcp' in t for t in tool_filter)):
-            tool_deny = ['mcp__*']
+        # 默认 deny MCP 工具（subagent 通常不需要 tts/asr/channel 等硬件工具），
+        # 除非 allow_mcp=True 或 tools 显式包含 mcp 模式
+        effective_allow_mcp = bool(allow_mcp) or bool(tool_filter and any('mcp' in t for t in tool_filter))
+        tool_deny = None if effective_allow_mcp else ['mcp__*']
 
+        if isinstance(max_images, bool) or not isinstance(max_images, int) or max_images < 0:
+            return '参数错误: max_images 必须为非负整数'
+        combined_instructions, skill_err = self._resolve_skill_instructions(skill, instructions)
+        if skill_err:
+            return skill_err
         spec = SubagentSpec(
             goal=goal,
             priority=priority,
@@ -88,7 +120,10 @@ class SubagentTools:
             tool_filter=tool_filter,
             tool_deny=tool_deny,
             max_rounds=max_rounds,
+            system_prompt_extra=combined_instructions or '',
             context_seed=context_seed,
+            allow_mcp=effective_allow_mcp,
+            max_images=max_images,
         )
         agent_id = await self._mgr.spawn(spec)
         return f'子代理已创建: id={agent_id}, priority={spec.priority}, 任务: {goal[:80]}'
@@ -102,16 +137,24 @@ class SubagentTools:
         max_rounds: Annotated[int, "最大推理轮数，0=用系统配置的默认值"] = 0,
         context: Annotated[str, "传递给子代理的初始上下文信息"] = '',
         timeout: Annotated[int, "等待超时秒数"] = 120,
+        allow_mcp: Annotated[bool, "是否允许调用画布已绑定的 MCP 设备/能力工具，默认 false"] = False,
+        instructions: Annotated[str, "可选的附加指令/SOP（追加到子代理系统提示词）"] = '',
+        max_images: Annotated[int, "子代理上下文最多保留的图片数（保留首图+最近图，0=不限），默认 8"] = 8,
+        skill: Annotated[str, "可选：按 slug 原样注入已启用技能的完整指令到子代理系统提示词（避免手动转述遗漏要点）"] = '',
     ) -> str:
         """创建子代理并等待结果返回。适合需要立即获得结果的查询类任务。会阻塞当前轮直到完成。"""
         context_seed = self._build_context_with_history(context, goal)
-        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',')]
+        tool_filter = None if tools == '*' else [t.strip() for t in tools.split(',') if t.strip()]
 
-        # 默认 deny MCP 工具
-        tool_deny = None
-        if tools == '*' or (tool_filter and not any('mcp' in t for t in tool_filter)):
-            tool_deny = ['mcp__*']
+        # 默认 deny MCP 工具，除非 allow_mcp=True 或 tools 显式包含 mcp 模式
+        effective_allow_mcp = bool(allow_mcp) or bool(tool_filter and any('mcp' in t for t in tool_filter))
+        tool_deny = None if effective_allow_mcp else ['mcp__*']
 
+        if isinstance(max_images, bool) or not isinstance(max_images, int) or max_images < 0:
+            return '参数错误: max_images 必须为非负整数'
+        combined_instructions, skill_err = self._resolve_skill_instructions(skill, instructions)
+        if skill_err:
+            return skill_err
         spec = SubagentSpec(
             goal=goal,
             priority=max(0, min(3, priority)),
@@ -119,7 +162,10 @@ class SubagentTools:
             tool_filter=tool_filter,
             tool_deny=tool_deny,
             max_rounds=max_rounds,
+            system_prompt_extra=combined_instructions or '',
             context_seed=context_seed,
+            allow_mcp=effective_allow_mcp,
+            max_images=max_images,
         )
         result = await self._mgr.spawn_and_wait(spec, timeout=float(timeout))
         if result.status == 'completed':
