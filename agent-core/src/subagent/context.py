@@ -356,22 +356,34 @@ def _compact_tool_text(text: str, max_chars: int = 680) -> str:
 def compact_old_tool_results(
     messages: list[dict],
     *,
-    keep_recent_tools: int = 4,
+    keep_recent_tools: int = 1,
     max_old_chars: int = 680,
 ) -> list[dict]:
-    """视图级历史工具回执精简（不修改原始历史）：保留最近 N 条工具回执完整原文，精简更早的长文本/JSON。"""
+    """视图级历史工具回执精简（不修改原始历史）：保留最近 N 条工具回执完整原文，精简更早的长文本/JSON（含附图消息中的冗长文本）。"""
     tool_indices = [i for i, m in enumerate(messages) if m.get('role') == 'tool']
     if len(tool_indices) <= keep_recent_tools:
         return messages
-    protected = set(tool_indices[-keep_recent_tools:])
+    protected = set(tool_indices[-keep_recent_tools:]) if keep_recent_tools > 0 else set()
     out = []
     for i, msg in enumerate(messages):
-        if msg.get('role') != 'tool' or i in protected or _count_images(msg.get('content')) > 0:
+        if msg.get('role') != 'tool' or i in protected:
             out.append(msg)
             continue
         content = msg.get('content')
         if isinstance(content, str) and len(content) > max_old_chars:
             out.append({**msg, 'content': _compact_tool_text(content, max_chars=max_old_chars)})
+        elif isinstance(content, list):
+            changed = False
+            new_parts = []
+            for p in content:
+                if isinstance(p, dict) and p.get('type') == 'text':
+                    t = p.get('text', '')
+                    if isinstance(t, str) and len(t) > max_old_chars:
+                        new_parts.append({**p, 'text': _compact_tool_text(t, max_chars=max_old_chars)})
+                        changed = True
+                        continue
+                new_parts.append(p)
+            out.append({**msg, 'content': new_parts} if changed else msg)
         else:
             out.append(msg)
     return out

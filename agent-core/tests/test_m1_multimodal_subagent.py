@@ -176,14 +176,15 @@ class TestMultimodalProtocol(unittest.TestCase):
             ]},
         ]
         wire = _normalize_messages_for_chat(msgs)
-        # 历史批次标记 HISTORICAL，最新批次标记 CURRENT，且 _label 绝不泄漏到 wire
-        hist_parts = wire[2]['content']
-        curr_parts = wire[5]['content']
-        self.assertEqual(hist_parts[0], {'type': 'text', 'text': 'HISTORICAL observation 1: head RGB'})
-        self.assertEqual(hist_parts[2], {'type': 'text', 'text': 'HISTORICAL observation 1: left_wrist RGB'})
-        self.assertEqual(curr_parts[0], {'type': 'text', 'text': 'CURRENT observation 2: head RGB'})
-        self.assertEqual(curr_parts[2], {'type': 'text', 'text': 'CURRENT observation 2: left_wrist RGB'})
-        for part in hist_parts + curr_parts:
+        # 所有历史与当前图像按顺序相邻汇聚到末尾单条 user 视觉时间线，
+        # 既不打断 assistant→tool 链，又支持模型紧邻对比相邻帧；_label 绝不泄漏到 wire
+        self.assertEqual([m['role'] for m in wire], ['assistant', 'tool', 'assistant', 'tool', 'user'])
+        timeline = wire[4]['content']
+        self.assertEqual(timeline[0], {'type': 'text', 'text': 'HISTORICAL observation 1: head RGB'})
+        self.assertEqual(timeline[2], {'type': 'text', 'text': 'HISTORICAL observation 1: left_wrist RGB'})
+        self.assertEqual(timeline[4], {'type': 'text', 'text': 'CURRENT observation 2: head RGB'})
+        self.assertEqual(timeline[6], {'type': 'text', 'text': 'CURRENT observation 2: left_wrist RGB'})
+        for part in timeline:
             if part.get('type') == 'image_url':
                 self.assertNotIn('_label', part)
                 self.assertEqual(part['image_url']['detail'], 'high')
@@ -769,8 +770,8 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
         built = ctx.build_messages()
         tool_msgs = [m for m in built if m.get('role') == 'tool']
         self.assertEqual(len(tool_msgs), 7)
-        # 最早 3 条被视图级精简（合法 JSON 且保留核心状态），最近 4 条完全原文保留
-        for old_msg in tool_msgs[:3]:
+        # 最早 6 条被视图级精简（合法 JSON 且保留核心状态），最新 1 条完全原文保留（对齐 03-RUA 单态当前帧）
+        for old_msg in tool_msgs[:-1]:
             self.assertLessEqual(len(old_msg['content']), 680)
             parsed = json.loads(old_msg['content'])
             self.assertEqual(parsed['status'], 'completed')
@@ -780,8 +781,7 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             self.assertIn('actual', parsed)
             self.assertEqual(parsed['actual']['eef']['position_m'], [0.5123, 0.0412, -0.3012])
             self.assertEqual(parsed['actual']['gripper']['opening_mm'], 12.34)
-        for recent_msg in tool_msgs[-4:]:
-            self.assertEqual(recent_msg['content'], big_payload)
+        self.assertEqual(tool_msgs[-1]['content'], big_payload)
         # 原始历史未被破坏
         self.assertEqual(ctx.turns[0][1]['content'], big_payload)
 

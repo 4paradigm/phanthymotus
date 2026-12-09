@@ -393,45 +393,29 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
     解决三个实测问题：
     1. 历史或旧代码产生的裸字符串 `image_url: 'data:...'` → 标准 `{'url': '...', 'detail': 'high'}`。
     2. 多数 OpenAI/Azure/vLLM 网关拒绝 `role: 'tool'` 消息中直接携带 `image_url`。
-       把连续一段 `role: 'tool'` 块中的图像提取出来，原 tool 消息仅保留文本回执与
-       `tool_call_id`，并在整段连续 tool 消息结束后紧跟插入（或并入下一条）`role: 'user'`
-       消息承载图像，既满足多模态规范又绝不破坏 assistant(tool_calls) → tool 配对。
+       把所有 `role: 'tool'` 消息中的图像提取出来，原 tool 消息仅保留文本回执与
+       `tool_call_id`（不打断连续的 `assistant → tool → assistant → tool` 链），
+       最后将所有保留的历史与当前观测图像按时间顺序相邻汇聚到末尾单条 `role: 'user'`
+       视觉时间线消息中（若末尾已是 `user` 消息则合并在正文之前）。
     3. 保留每张图的视角标签（`_label`）并区分 `HISTORICAL` 与 `CURRENT` 观测批次，
-       同时按真实历史观测序号（计入已折叠的历史图片轮次）稳定编号，避免多视角视觉伺服时
-       模型混淆相机视角或新旧画面时间跨度。
+       同时按真实历史观测序号（计入已折叠的历史图片轮次）稳定编号，让多模态模型
+       可以紧挨着对比相邻帧的像素变化（对齐 03-RUA 的相邻多视角时间线布局）。
     """
     out: list[dict] = []
+    # 收集所有工具返回图像批次：(obs_num, [(label, normalized_img_part), ...])
+    collected_batches: list[tuple[int, list[tuple[str | None, dict]]]] = []
     pending_images: list[tuple[str | None, dict]] = []
     pending_obs_num: int | None = None
     obs_counter = 0
-    # 记录每批提升图像的插入锚点：(out_index, obs_num, items, tail_parts)
-    hoisted_slots: list[tuple[int, int, list[tuple[str | None, dict]], list[dict]]] = []
 
-    def _flush_images(into_user: dict | None = None) -> dict | None:
+    def _seal_batch() -> None:
         nonlocal pending_images, pending_obs_num
         if not pending_images:
-            return into_user
-        items = list(pending_images)
+            return
         obs_num = pending_obs_num if pending_obs_num is not None else obs_counter
+        collected_batches.append((obs_num, list(pending_images)))
         pending_images = []
         pending_obs_num = None
-        if into_user is None:
-            slot_idx = len(out)
-            out.append({'role': 'user', 'content': []})
-            hoisted_slots.append((slot_idx, obs_num, items, []))
-            return None
-        existing = into_user.get('content', '')
-        if isinstance(existing, list):
-            tail = [_normalize_image_part(p) for p in existing]
-        elif existing:
-            tail = [{'type': 'text', 'text': str(existing)}]
-        else:
-            tail = []
-        slot_idx = len(out)
-        merged = {**into_user, 'content': []}
-        out.append(merged)
-        hoisted_slots.append((slot_idx, obs_num, items, tail))
-        return merged
 
     for msg in message_list:
         role = msg.get('role')
@@ -455,7 +439,8 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
                         obs_counter += 1
                         pending_obs_num = obs_counter
                     pending_images.extend(imgs)
-                    note = '（附图像，见紧随的用户观测消息）' if texts else '（工具返回了图像，见紧随的用户观测消息）'
+                    obs_tag = pending_obs_num
+                    note = f'（图像见末尾视觉观测时间线 observation {obs_tag}）'
                     tool_text = ('\n'.join(texts) + '\n' + note) if texts else note
                     out.append({**msg, 'content': tool_text})
                 else:
@@ -469,31 +454,38 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
                 out.append(msg)
             continue
 
-        # 离开连续 tool 段：先把攒下的图像 flush 出来
-        if role == 'user':
-            merged = _flush_images(into_user=msg)
-            if merged is not msg:
-                continue
-            if isinstance(content, list):
-                out.append({**msg, 'content': [_normalize_image_part(p) for p in content]})
-            else:
-                out.append(msg)
-            continue
+        _seal_batch()
+        if role == 'user' and isinstance(content, list):
+            out.append({**msg, 'content': [_normalize_image_part(p) for p in content]})
+        else:
+            out.append(msg)
 
-        _flush_images()
-        out.append(msg)
+    _seal_batch()
 
-    _flush_images()
+    if not collected_batches:
+        return out
 
-    total_batches = len(hoisted_slots)
-    for idx_slot, (slot_idx, obs_num, items, tail) in enumerate(hoisted_slots):
-        prefix = _build_hoisted_image_parts(
+    total_batches = len(collected_batches)
+    timeline_parts: list[dict] = []
+    for idx_batch, (obs_num, items) in enumerate(collected_batches):
+        timeline_parts.extend(_build_hoisted_image_parts(
             items,
             obs_num,
-            is_current=(idx_slot == total_batches - 1),
+            is_current=(idx_batch == total_batches - 1),
             total_batches=total_batches,
-        )
-        out[slot_idx] = {**out[slot_idx], 'content': prefix + tail}
+        ))
+
+    if out and out[-1].get('role') == 'user':
+        existing = out[-1].get('content', '')
+        if isinstance(existing, list):
+            tail = list(existing)
+        elif existing:
+            tail = [{'type': 'text', 'text': str(existing)}]
+        else:
+            tail = []
+        out[-1] = {**out[-1], 'content': timeline_parts + tail}
+    else:
+        out.append({'role': 'user', 'content': timeline_parts})
     return out
 
 
