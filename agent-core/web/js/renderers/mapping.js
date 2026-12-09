@@ -16,6 +16,7 @@
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { MapRelocalization } from './map-relocalization.js';
 
 const MAX_POINTS = 80000;
 
@@ -38,11 +39,12 @@ export const MappingRenderer = {
   _followRobot: true,
   _robotPos: new THREE.Vector3(0, 0.2, 0),
 
-  mount(container) {
+  mount(container, mcpId) {
     this._el = document.createElement('div');
     this._el.className = 'renderer-mapping';
     this._el.style.cssText = 'width:100%;height:100%;position:relative;overflow:hidden';
     container.appendChild(this._el);
+    this._relocalization = new MapRelocalization(this._el, mcpId);
 
     const w = this._el.clientWidth || 400;
     const h = this._el.clientHeight || 300;
@@ -200,6 +202,7 @@ export const MappingRenderer = {
     const expectedBody = headerSize + numPoints * bytesPerPoint;
     if (byteLen < expectedBody) return;
 
+    this._relocalization.onFrame(view, hasZ ? numPoints : 0);
     const count = Math.min(numPoints, MAX_POINTS);
 
     // Parse points and compute Z range for coloring
@@ -291,6 +294,7 @@ export const MappingRenderer = {
     this._followBtn?.remove();
     this._el?.remove();
     this._el = null;
+    this._relocalization = null;
     this._renderer = null;
     this._scene = null;
     this._camera = null;
