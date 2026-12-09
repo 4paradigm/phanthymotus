@@ -190,23 +190,36 @@ def clamp_float(raw, low: float, high: float, default: float) -> float:
 
 
 def redact(destination: str) -> str:
-    """Anything after the last path segment is a stream key: never log it."""
-    if not destination:
-        return ''
-    parts = urlsplit(destination)
-    if parts.scheme and parts.hostname:
-        return f'{parts.scheme}://{parts.hostname}{parts.path.rsplit("/", 1)[0]}/***'
-    return '***'
+    """Mask an RTMP stream key — and only that.
+
+    `tcp://host:port` carries no secret, and its port is the one thing a viewer
+    has to be told, so it is reported as entered. Masking it too left `info`
+    saying `tcp://0.0.0.0/***`, which nobody can pull from.
+    """
+    parts = urlsplit(destination or '')
+    if parts.scheme not in ('rtmp', 'rtmps'):
+        return destination or ''
+    host = parts.hostname or ''
+    if parts.port:                      # userinfo is dropped, not masked
+        host = f'{host}:{parts.port}'
+    return f'{parts.scheme}://{host}{parts.path.rsplit("/", 1)[0]}/***'
 
 
 # ── MCP 声明 ────────────────────────────────────────────────────────────────
 
 ACTIONS = ['start', 'stop', 'start_stream', 'stop_stream', 'info']
 
+# `readOnly` per action, because `peer/tools.py` takes the whole perception layer
+# as read-only to a `viewer` peer — true of ASR/TTS/OCR, which only compute on
+# data, and false here: `start_stream` sends this robot's live camera and
+# microphone to an address the caller chooses. Without these flags a viewer —
+# the default role for a newly paired peer — could start that with no local LLM
+# and no human in the path. Same reason `table_db` declares them.
 TOOLS = [{
     'name': CARD,
     'type': 'actuator',
     'multiInstance': False,
+    'annotations': {'readOnlyHint': False},
     'description': ('直播推流 — 把连到本卡的摄像头画面和麦克风声音推到直播平台（RTMP/RTMPS）'
                     '或开启局域网 TCP 拉流。接法：相机 → 本卡、麦克风 → 本卡，'
                     '填写推流地址后执行 start_stream 开播，stop_stream 停播。'),
@@ -239,14 +252,16 @@ TOOLS = [{
             },
         },
         'x-action-params': {
-            'start': {'params': ['input_topics'], 'description': '接上画布连进来的画面和声音，但不开播。'},
+            'start': {'params': ['input_topics'], 'readOnly': False,
+                      'description': '接上画布连进来的画面和声音，但不开播。'},
             'start_stream': {
-                'params': ['url', 'fps', 'bitrate_kbps'],
+                'params': ['url', 'fps', 'bitrate_kbps'], 'readOnly': False,
                 'description': '开始推流。填写完整推流地址（rtmp://.../<推流码> 或 tcp://0.0.0.0:8600），可选指定帧率与码率。',
             },
-            'stop_stream': {'params': [], 'description': '停止推流。'},
-            'info': {'params': [], 'description': '查看推流状态、已播时长、两路输入是否在更新。'},
-            'stop': {'params': [], 'description': '停止推流并断开输入。'},
+            'stop_stream': {'params': [], 'readOnly': False, 'description': '停止推流。'},
+            'info': {'params': [], 'readOnly': True,
+                     'description': '查看推流状态、已播时长、两路输入是否在更新。'},
+            'stop': {'params': [], 'readOnly': False, 'description': '停止推流并断开输入。'},
         },
     },
     'topic_in': [{'format': IMAGE_FORMAT, 'desc': '摄像头画面'},

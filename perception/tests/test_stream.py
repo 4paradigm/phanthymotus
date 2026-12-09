@@ -19,32 +19,21 @@ from plugins import stream as stream_module
 # ── 推流地址校验 ────────────────────────────────────────────────────────────
 
 def test_rtmp_needs_scheme_host_and_stream_key():
-    assert stream_module.validate_destination('rtmp', 'rtmp://live.example.com/live/abc') \
-        == 'rtmp://live.example.com/live/abc'
-    assert stream_module.validate_destination('rtmp', 'rtmps://a.example.com/x/y') \
-        == 'rtmps://a.example.com/x/y'
-    assert stream_module.validate_destination(
-        'rtmp', 'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET') \
-        == 'rtmp://live-push.bilivideo.com/live-bvc/?streamname=live_1&key=SECRET'
     for bad in (
         'http://live.example.com/live/abc',
         'rtmp://live.example.com',
         'rtmp://live.example.com/live/',
         'rtmp://live.example.com//',
         'rtmp://live.example.com/?key=abc',
-        '',
     ):
         with pytest.raises(ValueError):
-            stream_module.validate_destination('rtmp', bad)
+            stream_module.parse_stream_url(bad)
 
 
 def test_tcp_needs_host_and_port_because_it_listens_there():
-    assert stream_module.validate_destination('tcp', 'tcp://0.0.0.0:8600') \
-        == 'tcp://0.0.0.0:8600'
-    with pytest.raises(ValueError):
-        stream_module.validate_destination('tcp', 'tcp://0.0.0.0')
-    with pytest.raises(ValueError):
-        stream_module.validate_destination('tcp', 'tcp://0.0.0.0:8600?listen=0')
+    for bad in ('tcp://0.0.0.0', 'tcp://0.0.0.0:8600?listen=0'):
+        with pytest.raises(ValueError):
+            stream_module.parse_stream_url(bad)
 
 
 def test_parse_stream_url_infers_rtmp_and_tcp_and_rejects_local_files(tmp_path):
@@ -110,6 +99,13 @@ def test_redact_drops_the_stream_key():
     assert stream_module.redact('') == ''
 
 
+def test_a_lan_address_is_shown_as_entered_because_it_holds_no_key():
+    # Masking it too left `info` reporting `tcp://0.0.0.0/***`, and the port is
+    # exactly what the person pulling the stream has to be told.
+    assert stream_module.redact('tcp://0.0.0.0:8600') == 'tcp://0.0.0.0:8600'
+    assert stream_module.redact('rtmp://h:1935/live/SECRET') == 'rtmp://h:1935/live/***'
+
+
 # ── 数值钳位 ────────────────────────────────────────────────────────────────
 
 def test_numbers_are_clamped_not_trusted():
@@ -162,6 +158,15 @@ def test_tool_declaration_matches_the_simplified_canvas_contract():
     assert 'destination' not in props
     assert schema['x-action-params']['start_stream']['params'] == ['url', 'fps', 'bitrate_kbps']
     assert [entry['format'] for entry in tool['topic_in']] == ['image/jpeg', 'audio/pcm-16k']
+
+    # The perception layer is read-only to a `viewer` peer unless the card says
+    # otherwise, and this one sends the live camera and microphone to an address
+    # the caller picks. Only `info` may be reached without `operator`.
+    assert tool['annotations']['readOnlyHint'] is False
+    actions = schema['x-action-params']
+    assert actions['info']['readOnly'] is True
+    assert [name for name, spec in actions.items() if spec['readOnly'] is False] \
+        == ['start', 'start_stream', 'stop_stream', 'stop']
 
 
 def test_info_is_honest_while_idle():

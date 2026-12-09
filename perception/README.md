@@ -4335,7 +4335,13 @@ Which input is the picture and which is the sound is decided from the ROS graph 
 type**, never by topic name or by wiring order — the canvas does not carry port order through
 to `start`, so any "first one is the camera" rule would be a coin flip.
 
-`info`, `stop_stream`, and error logs always replace the last path segment of the URL with `***`, and the MCP call log omits this card's arguments entirely so stream keys never land on disk.
+`info`, `stop_stream`, and error logs replace an RTMP URL's last path segment with `***` (a
+`tcp://host:port` has no key, and its port is what a viewer has to be told, so it is shown as
+entered), and the MCP call log omits this card's arguments entirely so stream keys never land
+on disk. Every action but `info` declares `readOnly: false`: `peer/tools.py` treats the whole
+perception layer as read-only to a `viewer` peer, which is true of ASR/TTS/OCR and false here,
+so without that declaration a viewer peer could start a stream to an address of its own
+choosing with no local LLM and no human in the path.
 
 Both pipes share one clock. Every tick writes the newest frame and exactly that tick's worth of
 PCM — the last frame is repeated when the camera is late, silence is padded when the microphone
