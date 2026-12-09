@@ -1,0 +1,44 @@
+mcp_port: 15720
+ws_port: 15721
+
+plugins:
+  speaker_recognition:
+    enabled: false
+  asr:
+    enabled: false
+  tts:
+    enabled: false
+  echo_cancellation:
+    enabled: false
+  audio_mixer:
+    enabled: false
+  phanthy_music:
+    enabled: false
+  vop:
+    enabled: true
+    namespace: ""
+    backend: onnx
+    model: /models/vop/yoloe-26s-seg.onnx
+    verify_onnx_bundle: true
+    confidence: 0.3
+    fps: 3
+    publish_bbox: true
+    publish_color: name
+  visual_depth:
+    enabled: false
+  measure:
+    enabled: false
+  pose:
+    enabled: false
+  ocr:
+    enabled: false
+  barcode:
+    enabled: false
+  aruco:
+    enabled: false
+  table_db:
+    enabled: false
+  soundevent:
+    enabled: false
+  face_recognition:
+    enabled: false
