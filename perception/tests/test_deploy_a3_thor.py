@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -21,6 +22,7 @@ def test_config_enables_only_the_onnx_vop_card():
     assert plugins["vop"]["enabled"] is True
     assert plugins["vop"]["backend"] == "onnx"
     assert plugins["vop"]["model"].endswith(".onnx")
+    assert plugins["vop"]["verify_onnx_bundle"] is True
     for name in ("echo_cancellation", "audio_mixer", "asr", "tts", "visual_depth"):
         assert plugins[name]["enabled"] is False
 
@@ -39,4 +41,10 @@ def test_image_is_jazzy_and_ships_onnxruntime():
     dockerfile = _read("Dockerfile")
     assert "ros:jazzy-ros-base-noble" in dockerfile
     assert "onnxruntime" in dockerfile
+    assert "--require-hashes -r /tmp/a3-perception-requirements.lock" in dockerfile
+    entries = [line for line in _read("requirements.lock").splitlines()
+               if line and not line.startswith("#")]
+    assert any(line.startswith("onnxruntime==") for line in entries)
+    assert any(line.startswith("numpy==") for line in entries)
+    assert all(re.fullmatch(r"[\w-]+==[\d.]+ --hash=sha256:[0-9a-f]{64}", line) for line in entries)
     assert "VOP_MODEL_DIR=/models/vop" in dockerfile

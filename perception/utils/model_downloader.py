@@ -5,6 +5,7 @@ utils/model_downloader.py — Auto-download sherpa-onnx models from COS if missi
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import tarfile
@@ -440,6 +441,21 @@ def _verify_pinned_file(path: str, metadata: dict) -> None:
             f"SHA256 mismatch for {os.path.basename(path)}: "
             f"expected {metadata['sha256']}, got {actual_sha256}"
         )
+
+
+def verify_vop_onnx_bundle(model_path: str) -> None:
+    """Check a hand-carried ONNX export against its release manifest."""
+    model_dir, model_name = os.path.split(model_path)
+    manifest_path = os.path.join(model_dir, "manifest.json")
+    with open(manifest_path, encoding="utf-8") as stream:
+        manifest = json.load(stream)
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(files, dict) or set(files) != {model_name, "vocab.json"}:
+        raise ValueError(f"{manifest_path} must describe {model_name} and vocab.json")
+    for name, metadata in files.items():
+        if not isinstance(metadata, dict) or not {"size", "sha256"} <= metadata.keys():
+            raise ValueError(f"{manifest_path} has missing size or SHA256 for {name}")
+        _verify_pinned_file(os.path.join(model_dir, name), metadata)
 
 
 def _fetch_pinned_file(

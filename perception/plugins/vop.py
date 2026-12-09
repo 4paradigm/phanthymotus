@@ -524,6 +524,7 @@ class _VOPNode(Node):
         import cv2
         from plugins.vision_runtime import decode_detections
 
+        consecutive_errors = 0
         while not self._stop_event.is_set():
             try:
                 jpeg_bytes, image_stamp = self._frame_queue.get(timeout=1.0)
@@ -542,8 +543,12 @@ class _VOPNode(Node):
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
                 self._publish_objects(objects, started, image_stamp=image_stamp)
+                consecutive_errors = 0
             except Exception as e:
-                log.error(f"[vop] inference error: {e}", exc_info=True)
+                consecutive_errors += 1
+                if consecutive_errors == 1 or consecutive_errors % 100 == 0:
+                    log.error("[vop] inference error (%d consecutive): %s",
+                              consecutive_errors, e, exc_info=True)
 
     def _class_name(self, cls_id: int) -> str:
         """Resolve a class id through the engine's frozen vocabulary.
@@ -640,6 +645,7 @@ class VideoObjectPerceptionPlugin:
         self._onnx_model = str(
             plugin_cfg.get("onnx_model") or os.environ.get("VOP_ONNX_MODEL") or ""
         ).strip()
+        self._verify_onnx_bundle = bool(plugin_cfg.get("verify_onnx_bundle", False))
         self._model_name = canonical_model_name(plugin_cfg.get("model", DEFAULT_MODEL))
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
         self._model = None  # lazy load
@@ -693,10 +699,7 @@ class VideoObjectPerceptionPlugin:
         """
         if self._backend == "onnx":
             try:
-                path = self._onnx_model_path()
-                vocab = self._read_vocab(
-                    os.path.join(os.path.dirname(path), "vocab.json")
-                )
+                _, vocab = self._resolve_engine()
                 if vocab and not self._vocabulary:
                     self._vocabulary = vocab
                     log.info("[vop] vocabulary available before load: %d classes",
@@ -828,9 +831,15 @@ class VideoObjectPerceptionPlugin:
         """
         if self._backend == "onnx":
             path = self._onnx_model_path()
-            return path, self._read_vocab(
-                os.path.join(os.path.dirname(path), "vocab.json")
-            )
+            vocab_path = os.path.join(os.path.dirname(path), "vocab.json")
+            if self._verify_onnx_bundle:
+                from utils.model_downloader import verify_vop_onnx_bundle
+
+                verify_vop_onnx_bundle(path)
+            vocab = self._read_vocab(vocab_path)
+            if self._verify_onnx_bundle and not vocab:
+                raise ValueError(f"No class names in verified vocabulary: {vocab_path}")
+            return path, vocab
 
         configured = (self._model_name or "").strip()
         if configured.endswith(".engine") and os.path.isfile(configured):

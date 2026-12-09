@@ -17,9 +17,11 @@ score filter and the rest of vop stays backend-neutral.
 from __future__ import annotations
 
 import os
+from uuid import uuid4
 
 import numpy as np
 
+from .ort_worker import get_worker
 from .vision_runtime import (
     LetterboxMeta,
     VisionDecodeError,
@@ -149,16 +151,19 @@ class OnnxDetectionSession:
         class_names: list[str] | None = None,
         providers: list[str] | None = None,
     ):
-        import onnxruntime as ort
-
         self._model_path = model_path
-        self._providers = list(providers or providers_from_env())
-        self._session = ort.InferenceSession(model_path, providers=self._providers)
-        self._input = self._session.get_inputs()[0]
-        shape = list(self._input.shape)
-        self._in_h = int(shape[2]) if len(shape) > 3 and isinstance(shape[2], int) else 640
-        self._in_w = int(shape[3]) if len(shape) > 3 and isinstance(shape[3], int) else 640
         self._class_names = [str(name) for name in (class_names or [])]
+        self._session = get_worker().load(
+            f"vop:{uuid4().hex}", model_path, providers or providers_from_env()
+        )
+        try:
+            self._input = self._session.get_inputs()[0]
+            shape = list(self._input.shape)
+            self._in_h = int(shape[2]) if len(shape) > 3 and isinstance(shape[2], int) else 640
+            self._in_w = int(shape[3]) if len(shape) > 3 and isinstance(shape[3], int) else 640
+        except Exception:
+            self.close()
+            raise
 
     @property
     def input_size(self) -> tuple[int, int]:
@@ -178,8 +183,11 @@ class OnnxDetectionSession:
             "backend": "onnxruntime",
             "model": self._model_path,
             "input": [self._in_w, self._in_h],
-            "providers": list(self._providers),
+            "providers": self._session.get_providers(),
         }
+
+    def close(self) -> None:
+        self._session.unload()
 
     def infer(self, frame: np.ndarray) -> tuple[list, LetterboxMeta]:
         canvas, meta = letterbox(frame, self._in_w, self._in_h)

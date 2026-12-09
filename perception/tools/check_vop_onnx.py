@@ -24,7 +24,9 @@ def main():
         import cv2
         from plugins.vision_onnx import OnnxDetectionSession
         from plugins.vision_runtime import decode_detections
+        from utils.model_downloader import verify_vop_onnx_bundle
 
+        verify_vop_onnx_bundle(str(args.model))
         vocab_path = args.model.with_name("vocab.json")
         metadata = json.loads(vocab_path.read_text(encoding="utf-8"))
         classes = metadata["classes"]
@@ -38,9 +40,13 @@ def main():
             parser.error(f"Could not decode {args.image}")
         model = OnnxDetectionSession(str(args.model), class_names=classes,
                                      providers=["CPUExecutionProvider"])
-        started = time.perf_counter()
-        outputs, geometry = model.infer(frame)
-        boxes, scores, detected = decode_detections(outputs, geometry, args.confidence)
+        try:
+            started = time.perf_counter()
+            outputs, geometry = model.infer(frame)
+            boxes, scores, detected = decode_detections(outputs, geometry, args.confidence)
+            inference_ms = (time.perf_counter() - started) * 1000
+        finally:
+            model.close()
     except Exception as exc:
         parser.exit(1, f"ONNX preflight error: {exc}\n")
 
@@ -53,7 +59,7 @@ def main():
     print(json.dumps({
         "ok": found,
         "expected": args.expect,
-        "inference_and_decode_ms": round((time.perf_counter() - started) * 1000, 1),
+        "inference_and_decode_ms": round(inference_ms, 1),
         "objects": objects,
     }, ensure_ascii=False))
     return 0 if found else 1

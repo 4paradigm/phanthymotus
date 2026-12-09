@@ -6,7 +6,7 @@
 D457 RGB → vop → navi
 ```
 
-它不依赖 TensorRT 或 Orin 的 engine bundle，使用 ONNX Runtime CPU 推理。
+它不依赖 TensorRT 或 Orin 的 engine bundle，在 Perception 的独立 ORT worker 中使用 ONNX Runtime CPU 推理。
 `navi` 由 `actucore/deploy/a3-thor` 单独部署。这条路线帧率低，适合先打通
 链路，不是最终性能方案。
 
@@ -18,18 +18,22 @@ D457 RGB → vop → navi
 python3 perception/tools/export_vop_onnx.py --out ./vop-onnx
 ```
 
-默认导出 `yoloe-26s-seg.onnx` 和 `vocab.json`。CPU 上更轻量的选择：
+默认导出 `yoloe-26s-seg.onnx`、`vocab.json` 和 `manifest.json`。CPU 上更轻量的选择：
 
 ```sh
 python3 perception/tools/export_vop_onnx.py --weights yolov8n.pt --out ./vop-onnx
 ```
 
-把产物复制到 A3 主机：
+每轮验收使用同一份导出。在构建机或导出机上记录 `manifest.json` 的 SHA256，随验收记录保存。
+通过公司文件存储或已授权的 SSH 把三份文件作为一组交付。对照源端记录检查 manifest 的哈希，再放进 A3 的模型目录：
 
 ```sh
 mkdir -p /opt/phanthy-motus/models/vop
-cp vop-onnx/yoloe-26s-seg.onnx vop-onnx/vocab.json /opt/phanthy-motus/models/vop/
+sha256sum vop-onnx/manifest.json
+cp vop-onnx/yoloe-26s-seg.onnx vop-onnx/vocab.json vop-onnx/manifest.json /opt/phanthy-motus/models/vop/
 ```
+
+VOP 加载前按 manifest 检查模型和词表的字节数与 SHA256。模型或词表损坏时会报告具体文件。
 
 如果使用 `yolov8n.onnx`，把 `config.yaml` 里的
 `model: /models/vop/yoloe-26s-seg.onnx` 改成对应文件名。
@@ -44,7 +48,11 @@ docker build --platform linux/arm64 \
   -t perception-a3-vop:local .
 ```
 
+ROS 2 Jazzy 基础镜像不含 ONNX Runtime。额外的 pip 依赖使用 ARM64 Python 3.12 wheel 和 SHA256 锁文件，下载体积约 33 MB。OpenCV 和 NumPy 负责图像解码和预处理，GL/GLib 是发行版 OpenCV 的运行时依赖，WebSockets 支持 Perception 的实时接口，Fast DDS 和 ROS 消息包负责与 A3 通信。实际镜像大小以 ARM64 构建结果为准。
+
 ## 3. 启动
+
+镜像把 A3 配置打包到 `/deploy/service.yml`，Motus 部署器从该路径读取服务配置。手动在已装 Motus 的测试机上联调时，先确认没有同名 Perception 容器或端口占用。
 
 ```sh
 test -s /opt/phanthy-motus/dds-local.xml &&

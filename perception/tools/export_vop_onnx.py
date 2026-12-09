@@ -2,8 +2,8 @@
 """Export the vop model to ONNX for the A3 Thor CPU fallback.
 
 Run this on any machine with `ultralytics` and internet access to fetch the
-weights. The resulting `.onnx` and `vocab.json` are portable; copy them to the
-A3 host and point `VOP_MODEL_DIR` / `plugins.vop.model` at them.
+weights. Transfer the exported `.onnx`, `vocab.json`, and `manifest.json`
+together and point `VOP_MODEL_DIR` / `plugins.vop.model` at the model.
 
     python3 perception/tools/export_vop_onnx.py --out ./vop-onnx
     python3 perception/tools/export_vop_onnx.py --weights yolov8n.pt --out ./vop-onnx
@@ -16,6 +16,7 @@ export (`yolov8n.pt`) is smaller and faster on CPU, and still detects `chair`,
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -70,8 +71,22 @@ def main() -> int:
             indent=1,
         )
 
+    manifest = {}
+    for path in (target, vocab_path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        manifest[os.path.basename(path)] = {
+            "size": os.path.getsize(path), "sha256": digest.hexdigest(),
+        }
+    manifest_path = os.path.join(args.out, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as stream:
+        json.dump({"files": manifest}, stream, indent=2)
+
     print(f"[export] model: {target}")
     print(f"[export] vocab: {vocab_path} ({len(classes)} classes)")
+    print(f"[export] manifest: {manifest_path}")
     return 0
 
 

@@ -19,6 +19,7 @@ plugins:
     namespace: ""
     backend: onnx
     model: /models/vop/yoloe-26s-seg.onnx
+    verify_onnx_bundle: true
     confidence: 0.3
     fps: 3
     publish_bbox: true

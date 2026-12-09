@@ -21,6 +21,7 @@ docker build --platform linux/arm64 -f actucore/deploy/a3-thor/Dockerfile -t act
 
 镜像内置 `/deploy/service.yml`，可按现有 ActuCore 部署流程使用。
 请使用上面的 Dockerfile 单独构建这个测试镜像。通用 ActuCore 的构建脚本仍使用原有 Jetson 目标。
+这个 Jazzy 镜像只打包 Navi 和它的控制流模块。Fast DDS 及 ROS 消息包用于连接本机 ROS 2，NumPy 和 OpenCV 用于解码深度和计算目标距离，PyYAML 用于读取服务配置。实际增加的镜像大小以 ARM64 构建结果为准。
 在已装 Motus 的 A3 测试机上手动联调时，确认 `/opt/phanthy-motus/dds-local.xml`
 存在。以下命令使用标准 ActuCore 容器名和端口，适用于尚未运行 ActuCore 的测试机：
 

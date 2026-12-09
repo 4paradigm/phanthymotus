@@ -6,8 +6,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-jazzy-rmw-fastrtps-cpp ros-jazzy-sensor-msgs ros-jazzy-std-msgs \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --no-cache-dir --break-system-packages \
-    "numpy<2" "onnxruntime>=1.18,<2"
+COPY perception/deploy/a3-thor/requirements.lock /tmp/a3-perception-requirements.lock
+RUN python3 -m pip install --no-cache-dir --break-system-packages --only-binary=:all: \
+    --require-hashes -r /tmp/a3-perception-requirements.lock && \
+    rm -f /tmp/a3-perception-requirements.lock
 
 WORKDIR /work
 COPY perception/main.py /work/main.py

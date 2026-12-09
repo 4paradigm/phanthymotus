@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -50,6 +53,50 @@ def test_onnx_backend_reads_the_sidecar_vocabulary(tmp_path, monkeypatch):
     path, vocab = plugin._resolve_engine()
     assert path == str(model)
     assert vocab == ["chair", "person"]
+
+
+def test_a3_model_and_vocabulary_must_match_the_release_manifest(tmp_path):
+    model = tmp_path / "chair.onnx"
+    vocab = tmp_path / "vocab.json"
+    model.write_bytes(b"chosen model")
+    vocab.write_text('{"classes": ["chair"]}', encoding="utf-8")
+    files = {
+        path.name: {"size": path.stat().st_size,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path in (model, vocab)
+    }
+    manifest = tmp_path / "manifest.json"
+    cfg = {"backend": "onnx", "model": str(model), "verify_onnx_bundle": True}
+    manifest.write_text(json.dumps({"files": files}), encoding="utf-8")
+    plugin = vop_plugin.VideoObjectPerceptionPlugin(cfg, "testns", _FakeExecutor())
+    assert plugin._resolve_engine() == (str(model), ["chair"])
+    vocab.write_text('{"classes": ["table"]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA256 mismatch for vocab.json"):
+        plugin._resolve_engine()
+    vocab.write_bytes(b"")
+    with pytest.raises(ValueError, match="size mismatch for vocab.json"):
+        plugin._resolve_engine()
+
+
+def test_onnx_session_runs_in_the_shared_worker(monkeypatch):
+    worker = Mock()
+    session = worker.load.return_value
+    session.get_inputs.return_value = [SimpleNamespace(name="images", shape=[1, 3, 32, 64])]
+    session.get_providers.return_value = ["CPUExecutionProvider"]
+    session.run.return_value = [np.asarray([[[1, 1, 10, 10, 0.9, 0]]], dtype=np.float32)]
+    monkeypatch.setattr(onnx_runtime, "get_worker", lambda: worker)
+    model = onnx_runtime.OnnxDetectionSession("chair.onnx", providers=["CPUExecutionProvider"])
+    key, path, providers = worker.load.call_args.args
+    assert key.startswith("vop:")
+    assert path == "chair.onnx"
+    assert providers == ["CPUExecutionProvider"]
+    assert model.input_size == (64, 32)
+    assert model.metadata["providers"] == ["CPUExecutionProvider"]
+    outputs, _ = model.infer(np.zeros((32, 64, 3), dtype=np.uint8))
+    assert outputs[0].shape == (1, 6)
+    assert session.run.call_args.args[1]["images"].shape == (1, 3, 32, 64)
+    model.close()
+    session.unload.assert_called_once_with()
 
 
 def test_nms_free_rows_are_passed_through():
