@@ -686,7 +686,7 @@ function _platformIcon(platform) {
     case 'slack':    return '◆';
     case 'feishu':   return '飞';
     case 'lan':      return '⇄';
-    case 'wecom':    return '企';
+    case 'wecom':    return '企业微信';
     case 'whatsapp': return '◉';
     default:         return '◇';
   }
