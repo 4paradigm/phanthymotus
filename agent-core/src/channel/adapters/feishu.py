@@ -59,9 +59,6 @@ _TEXT_CHUNK = 3500
 _PROBE_TTL = 15
 _BOT_ID_LOG_INTERVAL = 60
 
-# 去重窗口：飞书可能重投递同一事件
-_DEDUP_MAX = 512
-
 _BOT_REQUEST_LABEL = '【机器人协作请求·需要回复】'
 _BOT_FINAL_LABEL = '【机器人协作答复·无需回复】'
 _BOT_OPEN_ID_RE = re.compile(r'^ou_[A-Za-z0-9_-]+$')
@@ -123,9 +120,6 @@ class FeishuAdapter(ChannelAdapter):
         self._probe_err = ''
         self._probe_ts = 0.0
         self._last_event_ts = 0.0
-        self._seen_ids: list[str] = []
-        self._seen_set: set[str] = set()
-        self._duplicate_drops = 0
         self._attachment_send_failures = 0
         self._bot_open_id = ''
         self._missing_bot_id_drops = 0
@@ -571,23 +565,6 @@ class FeishuAdapter(ChannelAdapter):
             print('  1. Event "im.message.receive_v1" is subscribed in Feishu Developer Console')
             print('  2. Subscription mode is set to "长连接" (WebSocket long connection)')
             print('  3. App has "im:message" permission and is published')
-
-    def _is_duplicate(self, message_id: str) -> bool:
-        """飞书可能重投递同一事件；用有界 LRU 去重。"""
-        if not message_id:
-            return False
-        if message_id in self._seen_set:
-            self._duplicate_drops += 1
-            if self._duplicate_drops == 1 or self._duplicate_drops % 100 == 0:
-                safe_id = str(message_id)[:128]
-                print('[feishu] duplicate messages dropped: '
-                      f'count={self._duplicate_drops} latest_id={safe_id!r}')
-            return True
-        self._seen_set.add(message_id)
-        self._seen_ids.append(message_id)
-        if len(self._seen_ids) > _DEDUP_MAX:
-            self._seen_set.discard(self._seen_ids.pop(0))
-        return False
 
     async def _process_event(self, raw: dict) -> None:
         """在主 loop 上解析消息、下载附件、回调 manager。"""

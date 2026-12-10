@@ -5,7 +5,7 @@ channel/adapters/wecom.py — 企业微信智能机器人 API 模式长连接适
 ACL 与会话路由由 ChannelManager 管理，普通断线由 watchdog 重连。
 
 配置：bot_id、secret（长连接凭据），可选 bot_name（清理群聊 @ 前缀）。
-依赖：wecom-aibot-python-sdk >= 1.0.2。
+依赖：wecom-aibot-python-sdk == 1.0.2（已验证的长连接及回执行为）。
 接入说明与限制见 docs/wecom-channel-setup.md。
 """
 
@@ -29,7 +29,6 @@ from channel.adapter import (
 SUBSCRIBE_TIMEOUT = 15           # 等订阅 ACK 的超时
 REPLY_ACK_TIMEOUT = 10           # SDK 自带 5s ACK 超时；此处限制整个调用
 DISCONNECT_TIMEOUT = 6           # SDK 的 WebSocket close_timeout 为 5s
-DEDUP_MAX = 512                  # 去重窗口，照抄 feishu.py
 REQ_ID_MAX = 512                 # msgid → req_id 映射容量
 REPLY_WINDOW = 24 * 60 * 60      # 24 小时回复窗口
 TEXT_MAX_BYTES = 20480           # stream.content 的 UTF-8 字节上限
@@ -179,11 +178,6 @@ class WecomAdapter(ChannelAdapter):
         self._message_failures = 0
         self._invalid_message_drops = 0
         self._received_counts: dict[tuple[str, str], int] = {}
-
-        # 去重（照抄 feishu.py:575-590 的有界 LRU）
-        self._seen_ids: list[str] = []
-        self._seen_set: set[str] = set()
-        self._duplicate_drops = 0
 
         # Transport metadata only: ACL, conversation recap and reply routing remain
         # in ChannelManager, as they do for Feishu.
@@ -371,21 +365,6 @@ class WecomAdapter(ChannelAdapter):
               'Stop the other process, then Restart this channel.')
         if self._client is not None:
             self._client.disconnect()
-
-    def _is_duplicate(self, message_id: str) -> bool:
-        if not message_id:
-            return False
-        if message_id in self._seen_set:
-            self._duplicate_drops += 1
-            if self._duplicate_drops == 1 or self._duplicate_drops % 100 == 0:
-                print(f'[wecom] duplicate messages dropped: '
-                      f'count={self._duplicate_drops} latest_id={str(message_id)[:128]!r}')
-            return True
-        self._seen_set.add(message_id)
-        self._seen_ids.append(message_id)
-        if len(self._seen_ids) > DEDUP_MAX:
-            self._seen_set.discard(self._seen_ids.pop(0))
-        return False
 
     def _extract_inbound(self, body: dict) -> dict:
         """Normalize the official SDK message payload, without guessed aliases."""

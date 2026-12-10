@@ -517,7 +517,7 @@ requires-dist = [
     { name = "qqbot-agent-sdk", specifier = "==1.2.2" },
     { name = "qrcode", specifier = ">=7.4.2" },
     { name = "slack-sdk", specifier = ">=3.27" },
-    { name = "wecom-aibot-python-sdk", specifier = ">=1.0.2" },
+    { name = "wecom-aibot-python-sdk", specifier = "==1.0.2" },
     { name = "yarl", specifier = ">=1.17.0,<2" },
     { name = "zeroconf", specifier = ">=0.136.0" },
 ]
