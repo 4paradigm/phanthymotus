@@ -349,7 +349,7 @@ def render(*, depth_m, decision, track, box, clearance, coverage, config,
 
     # ── the command ──────────────────────────────────────────────────────────
     values = (decision.values if decision is not None else None) or [0.0] * 6
-    vx, vy, wz = values[0], values[1], values[5]
+    vx, vy, wy, wz = values[0], values[1], values[4], values[5]
     base = (width // 2, height - 30)
     cv2.circle(frame, base, 6, _CASING, -1)
     cv2.circle(frame, base, 4, _ARROW, -1)
@@ -358,6 +358,17 @@ def render(*, depth_m, decision, track, box, clearance, coverage, config,
     if abs(vy) > 1e-6:
         # y is left-positive, so a positive command draws to the left.
         _arrow(frame, base, -vy * 90, 0, _ARROW, f"vy {vy:+.2f}")
+    if abs(wy) > 1e-6:
+        # Pitch: positive wy pitches down (+y in image coordinates).
+        wy_cap = max(getattr(config, "wy_max", 0.0), 1e-6)
+        vspan = int(np.clip(wy / wy_cap, -1, 1) * 50)
+        anchor = (base[0] + 60, base[1] - 40)
+        cv2.arrowedLine(frame, anchor, (anchor[0], anchor[1] + vspan),
+                        _CASING, 6, tipLength=0.3)
+        cv2.arrowedLine(frame, anchor, (anchor[0], anchor[1] + vspan),
+                        _ARROW, 3, tipLength=0.3)
+        _text(frame, f"wy {wy:+.2f}", (anchor[0] + 8, anchor[1] + vspan),
+              _ARROW, 0.45)
     if abs(wz) > 1e-6:
         # Yaw has no direction in the image plane; drawn as a bar above the
         # origin, leaning the way the robot is turning.
