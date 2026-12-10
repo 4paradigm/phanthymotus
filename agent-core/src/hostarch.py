@@ -1,8 +1,8 @@
 """hostarch.py — 在容器内探测宿主的加速器 / CPU 架构。
 
 用途：向 resource-center 请求镜像目录时带上本机架构，让它只返回能在本机运行的镜像
-（perception / actucore 是 Jetson 专用镜像，按 JetPack 大版本分别构建，不能混装；
-ModelHub 在 JetPack 7 上还要分小版本，见 _jp7_line）。
+（perception / actucore 是 GPU 平台专用镜像，按 JetPack 大版本 / DRIVE OS 大版本分别
+构建，不能混装；ModelHub 在 JetPack 7 上还要分小版本，见 _jp7_line）。
 
 为什么读 /proc/version：已在 JetPack 6 真机（L4T 36.4）验证，agent-core 容器内
 /proc/device-tree 和 /etc/nv_tegra_release **都不存在**，但 /proc/version 仍显示
@@ -32,6 +32,11 @@ _TEGRA_KERNEL_TO_ACC = {
     '5.10': 'jetson-jp5',   # L4T 35.x
     '5.15': 'jetson-jp6',   # L4T 36.x
     '6.8': 'jetson-jp7',    # L4T 38.x / 39.x，小版本见 _jp7_line
+    # 不是 JetPack：NVIDIA DRIVE OS 7（Thor）。智元 A3 的 ADU 实测
+    # 6.1.132-rt49-prod-rt-tegra，DRIVE OS 7.0.4.0，Ubuntu 24.04 / CUDA 12.8 / TRT 10.13。
+    # 同样是 Thor，但和 JetPack 7（CUDA 13.x）的镜像互不兼容，所以单独一条线。
+    # 没有哪条 JetPack 线用 6.1 内核，靠内核大小版本就分得开。
+    '6.1': 'driveos-7',
 }
 
 # JetPack 7 的两条线内核都是 6.8（Thor 实测：R39.2.1 是 6.8.12-1021-tegra，星源智 N4
@@ -80,7 +85,7 @@ def _jp7_line() -> str:
 
 @functools.cache
 def acc_arch() -> str:
-    """加速器架构：jetson-jp5 / jetson-jp6 / jetson-jp7.1 / jetson-jp7.2 / none。
+    """加速器架构：jetson-jp5 / jetson-jp6 / jetson-jp7.1 / jetson-jp7.2 / driveos-7 / none。
 
     JetPack 7 报到小版本（见 _jp7_line），其余报大版本。
 
@@ -94,7 +99,7 @@ def acc_arch() -> str:
 
     m = _TEGRA_RE.search(_kernel_string())
     if not m:
-        return ACC_NONE  # 不是 Jetson BSP 内核
+        return ACC_NONE  # 不是 NVIDIA BSP 内核（Jetson 和 DRIVE OS 都带 -tegra 后缀）
 
     line = f'{m.group(1)}.{m.group(2)}'
     acc = _TEGRA_KERNEL_TO_ACC.get(line)

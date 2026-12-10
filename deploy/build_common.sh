@@ -169,3 +169,24 @@ jetpack_vars() {
     esac
     export JP_ARG ACC_ARCH
 }
+
+# ── DRIVE OS 线 ───────────────────────────────────────────────────────
+# driveos_vars <7.0> —— NVIDIA DRIVE OS 上的 Thor（智元 A3 的 ADU）。不是 JetPack：
+# Ubuntu 24.04 / Python 3.12 / ROS Jazzy / CUDA 12.8 / TensorRT 10.13，和 JetPack 7 的
+# Thor（CUDA 13.x）是两套系统，镜像互不兼容，所以单独一条线、单独的 base 和 Dockerfile
+# （JetPack 线的 Dockerfile.jetson 到处写着 Humble 和 cp38/cp310，硬塞进去只会让两边都难读）。
+# 设置：
+#   DOS_ARG     driveos-base 的 tag 前缀（70 → driveos-base:dos70-jazzy）
+#   ACC_ARCH    resource-center 的过滤依据，driveos-7（见 resource-center/lib/arch.ts，
+#               agent-core 在 6.1-tegra 内核上上报同一个值，见 agent-core/src/hostarch.py）
+#   TAG_SUFFIX  镜像 tag 后缀，driveos7.0 —— 和 -jetson-jp7.1 一样带小版本，留给以后分线
+driveos_vars() {
+    case "$1" in
+        7.0) DOS_ARG=70; ACC_ARCH="driveos-7"; TAG_SUFFIX="driveos7.0" ;;
+        *)
+            echo "Unknown DRIVE OS version: $1 (support: 7.0)" >&2
+            return 1
+            ;;
+    esac
+    export DOS_ARG ACC_ARCH TAG_SUFFIX
+}

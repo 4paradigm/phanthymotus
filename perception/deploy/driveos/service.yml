@@ -1,0 +1,35 @@
+perception:
+  image: __IMAGE__
+  container_name: embodied-perception
+  # The nvidia runtime injects the host's GPU driver (libcuda and the nvgpu
+  # userland); everything else — CUDA runtime, TensorRT, ROS Jazzy — is in the
+  # image (driveos-base). No host library mounts: the first A3 image bind-mounted
+  # /opt/ros/jazzy, /usr/local/cuda-12.8 and libnvinfer* from the host, which
+  # made it run only on a machine with exactly that install.
+  runtime: nvidia
+  # CUDA initialization fails under Docker's default seccomp profile on DRIVE OS
+  # 7 without it (measured on the A3 ADU, phanthymotus #463). privileged below
+  # already implies it; kept explicit so dropping privileged does not regress it.
+  cap_add: [SYS_NICE]
+  network_mode: host
+  ipc: host
+  pid: host
+  privileged: true
+  volumes:
+    - /dev:/dev
+    - /opt/embodied/models:/models
+    # DDS profile 只读挂载。必须与其它 DDS 容器加载同一份，
+    # 否则本容器会与本机其余部分失联。
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  # always: after a reboot the robot must come back on its own (see
+  # perception/deploy/service.yml).
+  restart: always

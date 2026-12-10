@@ -1,0 +1,36 @@
+actucore:
+  image: __IMAGE__
+  container_name: embodied-actucore
+  # DRIVE OS 7 line (see actucore/Dockerfile.driveos). Remote providers only for
+  # now, so nothing here touches the GPU yet; the runtime and SYS_NICE are kept
+  # so a later local-inference image needs no compose change. SYS_NICE: CUDA
+  # init fails under the default seccomp profile on DRIVE OS 7 without it
+  # (measured by perception on the A3 ADU).
+  runtime: nvidia
+  cap_add: [SYS_NICE]
+  network_mode: host
+  ipc: host
+  pid: host
+  privileged: true
+  volumes:
+    - /dev:/dev
+    - /opt/embodied/models:/models
+    # DDS profile 只读挂载。必须与其它 DDS 容器加载同一份，
+    # 否则本容器会与本机其余部分失联。
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  # always, not unless-stopped: after a host reboot the robot must come back
+  # on its own. G1 came up from a reboot with every container still exited —
+  # somebody had to SSH in and start them, and until they did the robot was
+  # simply gone, with nothing to distinguish that from a broken deployment.
+  # The cost is that a container stopped by hand also returns after a reboot;
+  # here that is the lesser surprise.
+  restart: always

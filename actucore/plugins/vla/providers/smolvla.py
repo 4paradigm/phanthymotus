@@ -271,7 +271,9 @@ class SmolVLAProvider:
                 "expected and permanent: CUDA 11.4 cannot host torch >= 2.2.1, "
                 "which lerobot requires — use a remote provider there. On "
                 "JetPack 6.1 the actucore base image carries it; check the image "
-                "was built from jetson-base-actucore."
+                "was built from jetson-base-actucore. On DRIVE OS 7 (AgiBot A3) "
+                "the image is remote-only for now: torch on that line's CUDA 12.8 "
+                "Thor has not been validated."
             )
 
     def _ensure_checkpoint(self):
