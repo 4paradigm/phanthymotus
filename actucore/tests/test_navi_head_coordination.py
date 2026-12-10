@@ -314,3 +314,42 @@ def test_head_recenters_from_paired_mount_after_detections_go_stale():
     assert card._last_head_message["values"] == [0.] * 6
     assert card._last_head_message["obs_stamp_ms"] == 100000
     assert card._message_for(terminal, None, 100.)["obs_stamp_ms"] == 100000
+
+
+def test_head_exits_obstacle_look_and_faces_target_in_arrival_zone():
+    cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, stop_distance_m=0.8,
+                   obstacle_stop_m=0.6, slow_distance_m=1.5)
+    state = P.State(target="person")
+    state.last_coverage = 0.85
+    # Person visible in the upper part of the frame (needs upward pitch wy < 0).
+    detections = {"objects": [
+        {"name": "person", "bbox_norm": [0.40, 0.05, 0.65, 0.55], "confidence": 0.9},
+    ]}
+    # Head currently yawed left (+0.20 rad) and pitched down (+0.75 rad).
+    depth = {"body_from_optical": _mount_for(0.20, 0.75)}
+
+    # 1) Far from target with moderate clearance (1.2 m > obstacle_stop_m + 0.35):
+    #    should NOT stay stuck in obstacle_look during normal APPROACHING.
+    state.last_clearance = 1.20
+    dec_far = P.Decision([0.25, 0, 0, 0, 0, 0], P.APPROACHING, "接近目标", distance_m=2.0)
+    head_far = P.head_command(decision=dec_far, detections=detections, depth=depth,
+                              config=cfg, state=state, dt=0.1)
+    assert head_far.mode == "gaze"
+    assert head_far.values[4] < 0.0  # looks up toward person instead of pitching down
+
+    # 2) Tight clearance (0.85 m < 0.95 m) outside arrival zone -> enters obstacle_look.
+    state.last_clearance = 0.85
+    head_tight = P.head_command(decision=dec_far, detections=detections, depth=depth,
+                                config=cfg, state=state, dt=0.1)
+    assert head_tight.mode == "obstacle_look"
+
+    # 3) Inside arrival zone (distance=1.0 m <= arrival_distance_m + 0.40):
+    #    even with tight clearance from the target itself, exits obstacle_look,
+    #    recenters desired_yaw to 0.0, and pitches up toward the person.
+    dec_near = P.Decision([0.10, 0, 0, 0, 0, 0], P.APPROACHING, "即将到达", distance_m=1.0)
+    head_near = P.head_command(decision=dec_near, detections=detections, depth=depth,
+                               config=cfg, state=state, dt=0.1)
+    assert head_near.mode == "gaze"
+    assert head_near.desired_yaw_rad == pytest.approx(0.0)
+    assert head_near.values[5] < 0.0  # recenters yaw back to 0 from +0.20
+    assert head_near.values[4] < 0.0  # pitches up to look at person

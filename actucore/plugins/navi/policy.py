@@ -1436,8 +1436,16 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
                             "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
 
     # Constrained active gaze within forward-corridor safety envelope.
-    envelope = (max_avoid_yaw
-                if decision.status == AVOIDING
+    target_dist = decision.distance_m
+    if target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
+        target_dist = state.tracker.track.range_m
+    in_arrival_zone = (
+        decision.status != AVOIDING
+        and target_dist is not None
+        and target_dist <= config.arrival_distance_m + 0.40
+    )
+    envelope = (0.0 if in_arrival_zone
+                else max_avoid_yaw if decision.status == AVOIDING
                 else config.head_approach_yaw_rad)
     target_yaw_body = 0.0
     aim_y = None
@@ -1464,13 +1472,18 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
             wz = math.copysign(min(config.head_floor_wz, config.head_wz_max), wz)
 
     # Pitch policy: actively pitch down to inspect near-field floor obstacles
-    # during avoidance, tight clearance, or sparse depth coverage; otherwise
-    # track the target vertically.
+    # during avoidance, very tight clearance, or sparse depth coverage (outside
+    # the final arrival zone); otherwise track the target vertically so the head
+    # looks up at the person when approaching and arriving.
+    tight_clearance_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
     need_obstacle_look = (
-        decision.status == AVOIDING
-        or (state.last_clearance is not None
-            and state.last_clearance < config.slow_distance_m)
-        or state.last_coverage < 0.40
+        not in_arrival_zone
+        and (
+            decision.status == AVOIDING
+            or (state.last_clearance is not None
+                and state.last_clearance < tight_clearance_m)
+            or state.last_coverage < 0.40
+        )
     )
     wy = 0.0
     if need_obstacle_look and cam_pitch is not None and config.head_wy_max > 0.0:
@@ -2009,12 +2022,17 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                         and avoid.target_heading is None
                         and state.unpaired_target_stop_ms is None
                         and config.reactive_intrinsics is not None
-                        and math.hypot(*point) <= config.stop_distance_m
-                        and _arrive_aligned(_bearing(target_obj),
-                                            _bearing(target_obj) * config.half_fov_rad, config)):
-                    state.arrived = True
-                    return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
-                                    distance_m=math.hypot(*point), bearing=_bearing(target_obj))
+                        and math.hypot(*point) <= config.stop_distance_m):
+                    if use_body and track is not None:
+                        body_angle = -track.bearing_rad
+                        body_bearing = _clamp(-body_angle / max(1e-6, config.half_fov_rad), 1.)
+                    else:
+                        body_bearing = _bearing(target_obj)
+                        body_angle = body_bearing * config.half_fov_rad
+                    if _arrive_aligned(body_bearing, body_angle, config):
+                        state.arrived = True
+                        return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
+                                        distance_m=math.hypot(*point), bearing=body_bearing)
                 if measured_range is not None:
                     near = max(0., measured_range - config.stop_distance_m)
                     far = measured_range + max(config.stop_tolerance_m, 0.35)
