@@ -47,7 +47,7 @@ Perception 的 `tts` 是音频合成处理卡。要在 A3 上出声，将其 PCM
 | `mms-th` | CPU MMS Thai，使用与通用版本相同的泰语前端 | `/models/mms-th` |
 | `kokoro-multi` | CPU Kokoro INT8，多语种合成，日语使用 Janome 和 CPU ONNX Runtime worker | `/models/kokoro-multi/cpu` |
 
-三个模型复用通用 Perception 的权重和模型下载逻辑。画布通过 TTS 卡的 `tts_engine` 选择模型，Kokoro 通过 `tts_language` 选择语言。离线运行需要提前缓存所用模型。人脸、声纹和 YAMNet 也沿用项目原有下载逻辑。
+三个模型复用通用 Perception 的权重和模型下载逻辑。Matcha 和 Kokoro 的中文数字、日期和单位归一化使用 Kaldifst 与模型包中的规则。画布通过 TTS 卡的 `tts_engine` 选择模型，Kokoro 通过 `tts_language` 选择语言。离线运行需要提前缓存所用模型。人脸、声纹和 YAMNet 也沿用项目原有下载逻辑。
 
 ### 2.2 内置模型及来源
 
