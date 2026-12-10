@@ -571,6 +571,17 @@ def test_waving_event_carries_the_source_frame_and_box():
     assert event["bbox"] == persons[0]["box"]
 
 
+def test_gesture_without_a_current_person_is_published_without_frame_metadata(monkeypatch):
+    _, node = _started()
+    event = {"event": "gesture_start", "gesture": "hand waving", "track": 99}
+    monkeypatch.setattr(node._gesture_tracker, "update", lambda persons, now: [event.copy()])
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=500),
+                             frame_id="camera")
+    node._publish([_gesture_person()], source_header=header)
+    published = _publisher(node, "/cam/rgb/poses/gesture")
+    assert json.loads(published.messages[0]) == event
+
+
 def test_the_gesture_event_carries_a_priority_on_the_wire():
     """collector._PRIORITY_SOURCES has no `dds` entry, so this field is the
     only thing that makes a wave reach the main agent rather than a background

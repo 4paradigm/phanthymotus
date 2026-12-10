@@ -847,8 +847,8 @@ class _PoseNode(Node):
             if event["event"] == "gesture_start":
                 stamp = getattr(source_header, "stamp", None)
                 stamp_ns = getattr(stamp, "sec", 0) * 10**9 + getattr(stamp, "nanosec", 0)
-                if stamp_ns > 0:
-                    person = next(p for p in persons if p["id"] == event["track"])
+                person = next((p for p in persons if p["id"] == event.get("track")), None)
+                if stamp_ns > 0 and person is not None:
                     event["bbox"] = [round(float(value), 1) for value in person["box"]]
                     event["source_stamp_ns"] = str(stamp_ns)
                     event["source_frame_id"] = source_header.frame_id
