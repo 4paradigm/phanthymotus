@@ -885,6 +885,122 @@ html, body {
   box-shadow: 0 0 0 3px var(--accent-dim);
 }
 
+/* Instance VLA: use native controls, with the same parchment tokens as the modal. */
+#tool-config-overlay select.tool-config-input {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='m3 5 4 4 4-4' fill='none' stroke='currentColor' stroke-opacity='.58' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 10px center;
+  background-repeat: no-repeat;
+}
+#tool-config-overlay select.tool-config-input::picker-icon {
+  display: none;
+}
+#tool-config-overlay select.tool-config-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+#tool-config-overlay select.tool-config-input:disabled {
+  opacity: .65;
+  cursor: not-allowed;
+}
+@media (forced-colors: active) {
+  #tool-config-overlay select.tool-config-input {
+    appearance: auto;
+    padding-right: 12px;
+    background-image: none;
+  }
+  #tool-config-overlay select.tool-config-input::picker-icon { display: revert; }
+  #tool-config-overlay select.tool-config-input:focus-visible { outline: auto; }
+}
+
+.vla-config-card {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+}
+.vla-config-head,
+.vla-cam-row-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.vla-config-head { flex-wrap: wrap; align-items: center; }
+.vla-config-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.vla-config-head :is(h3, h4, strong) { font-size: 13px; }
+.vla-config-head .vla-probe-btn { height: 30px; margin-left: auto; }
+.vla-status-pill,
+.vla-fmt-pill {
+  display: inline-block;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.vla-status-pill { background: var(--bg-input); color: var(--text); }
+.vla-status-pill[data-state="ready"] { background: var(--green-bg); color: var(--green); }
+.vla-status-pill[data-state="error"] { background: var(--red-bg); color: var(--red); }
+.vla-status-pill:is([data-state="loading"], [data-state="dirty"]) {
+  background: var(--yellow-bg);
+  color: var(--text);
+}
+.vla-fmt-pill {
+  flex: none;
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+.vla-fmt-pill[data-format="image/depth-zlib"] {
+  background: var(--purple-bg);
+  color: var(--purple);
+}
+.vla-cam-list { display: flex; flex-direction: column; gap: 8px; }
+.vla-cam-row {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+.vla-cam-row > .tool-config-label { display: block; margin: 0; }
+.vla-cam-row .tool-config-input { margin-top: 4px; }
+.vla-cam-meta { min-width: 0; }
+.vla-cam-id,
+.vla-cam-topic {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.vla-cam-id { font-size: 12px; }
+.vla-cam-topic { font-size: 11px; color: var(--text-dim); }
+.vla-cam-err {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--red);
+  overflow-wrap: anywhere;
+}
+.vla-advanced-json.tool-config-advanced { margin-top: 10px; padding-top: 8px; }
+.vla-advanced-json.tool-config-advanced > summary { color: var(--text-muted); }
+.vla-advanced-json.tool-config-advanced > summary:hover { color: var(--text); }
+.vla-json-textarea {
+  height: auto;
+  min-height: 92px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
 /* ── 决策核心的「大模型」：云端 / 本机 ──────────────────────────────────────
    一个二选一的切换，和输入框同高、同底色，放在表单里不显得是另一套控件。
    选本机时下面一行状态：现在跑的是哪个模型、上下文多长，或者为什么用不了。 */

@@ -909,6 +909,12 @@ async def call_tool(full_name: str, args: dict) -> str:
                     tool_name = candidate_tool
                     args = {**args, 'action': candidate_action}
 
+    # Hiding a schema action is not an access check: both the fallback above
+    # and the bundle's underscore alias can still resolve the operator verb.
+    prefix, _, alias = tool_name.partition('_')
+    if prefix == 'vla' and (args.get('action') or alias) == 'reset_sync':
+        return '[vla] reset_sync 只能由操作员通过本地控制台发起。'
+
     info = registry.get(mcp_id)
     if not info:
         return f'MCP {mcp_id} 未注册'

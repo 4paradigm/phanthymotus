@@ -137,6 +137,52 @@ def test_a_cycle_is_reported_rather_than_dropped_or_hung():
     assert sorted(c['toolName'] for c in cyclic) == ['asr', 'tts']
 
 
+def test_single_control_edge_is_still_an_acyclic_dependency():
+    cards = [card('servo', 'servo'), card('unrelated', 'mic'), card('policy', 'vla')]
+    command = dict(conn('policy', 'servo', '/cmd'), format='control/joint')
+    assert order(cards, [command]) == ['mic', 'vla', 'servo']
+
+
+@pytest.mark.parametrize('pair', [('vla', 'servo'), ('servo', 'vla')])
+def test_joint_feedback_starts_servo_before_policy_in_either_layout_order(pair):
+    cards = [card(tool, tool) for tool in (*pair, 'camera', 'downstream')]
+    conns = [dict(conn('vla', 'servo', '/cmd'), format='control/joint'),
+             dict(conn('servo', 'vla', '/joints'), format='state/joint'),
+             dict(conn('camera', 'vla', '/image'), format='image/jpeg'),
+             conn('vla', 'downstream', '/display')]
+    assert order(cards, conns) == ['servo', 'camera', 'vla', 'downstream']
+
+
+@pytest.mark.parametrize('has_output', [False, True], ids=['passive', 'with-output'])
+def test_recorder_tap_preserves_feedback_order_only_if_passive(has_output):
+    cards = [card(tool, tool) for tool in ('recorder', 'vla', 'servo', 'camera')]
+    conns = [dict(conn('vla', 'servo', '/cmd'), format='control/joint'),
+             dict(conn('servo', 'vla', '/joints'), format='state/joint'),
+             dict(conn('vla', 'recorder', '/cmd'), format='control/joint'),
+             dict(conn('servo', 'recorder', '/joints'), format='state/joint'),
+             dict(conn('camera', 'recorder', '/image'), format='image/jpeg')]
+    if has_output:
+        conns.append(conn('recorder', 'vla', '/recorded'))
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    if has_output:
+        assert [c['id'] for c in ordered] == ['camera']
+        assert [c['id'] for c in cyclic] == ['recorder', 'vla', 'servo']
+    else:
+        assert not cyclic
+        assert [c['id'] for c in ordered] == ['servo', 'camera', 'vla', 'recorder']
+
+
+@pytest.mark.parametrize('pair', [('vla', 'servo'), ('servo', 'vla')])
+def test_non_joint_feedback_cycle_keeps_layout_order_in_leftovers(pair):
+    cards = [card(tool, tool) for tool in (*pair, 'camera', 'downstream')]
+    conns = [dict(conn('vla', 'servo', '/cmd'), format='control/joint'),
+             dict(conn('servo', 'vla', '/pose'), format='state/eef'),
+             conn('vla', 'downstream', '/cmd')]
+    ordered, cyclic = order_cards_by_dependency(cards, conns)
+    assert [c['id'] for c in ordered] == ['camera']
+    assert [c['id'] for c in cyclic] == [*pair, 'downstream']
+
+
 def test_a_self_loop_does_not_strand_its_own_card():
     cards = [card('a', 'vop')]
     assert order(cards, [conn('a', 'a')]) == ['vop']
