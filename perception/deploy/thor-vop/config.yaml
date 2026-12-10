@@ -3,7 +3,7 @@ ws_port: 15721
 plugins:
   tts:
     engine: matcha-zh-en
-    available_engines: [matcha-zh-en]
+    available_engines: [matcha-zh-en, mms-th, kokoro-multi]
     model_dir: /models/sherpa-onnx/tts
     device: cpu
     warmup: false

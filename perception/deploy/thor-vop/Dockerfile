@@ -21,6 +21,12 @@ ARG REVISION
 LABEL org.opencontainers.image.revision=${REVISION} \
       org.opencontainers.image.title="Phanthymotus Perception for A3 Thor"
 COPY perception/ /app/
+RUN cd /app && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/thor/python \
+    python3 -m plugins.thai_frontend
+RUN PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/thor/python python3 -c '\
+from janome.tokenizer import Tokenizer; \
+reading = "".join(token.reading if token.reading != "*" else token.surface for token in Tokenizer().tokenize("今日は日本です")); \
+assert reading.startswith("キョウハ") and not any(0x4E00 <= ord(char) <= 0x9FFF for char in reading), reading'
 COPY ros-audio/ /opt/ros-audio/
 COPY models/ /models/
 COPY config.yaml merge_config.py /opt/thor/config/

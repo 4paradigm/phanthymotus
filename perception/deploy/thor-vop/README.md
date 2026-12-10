@@ -2,7 +2,7 @@
 
 This target packages the existing Perception service for the A3 ADU with Ubuntu 24.04 ARM64, ROS Jazzy, CUDA 12.8 and TensorRT 10.13. It enables the cards from the shared Perception configuration, including ASR, TTS, VOP, visual depth, pose, OCR, barcode, ArUco, table database, sound event detection, echo cancellation, speaker and face recognition, music, audio mixing, and measurement.
 
-Thor defaults to CPU SenseVoice ASR, CPU Matcha TTS, CPU face and speaker recognition, TensorRT vision, and rule-based pose actions. The model-backed CPU cards use the standard Perception model downloaders. JetPack-specific variants such as VITS2 TensorRT, DepthART, and learned pose actions require separate Thor artifacts.
+Thor defaults to CPU SenseVoice ASR, CPU Matcha TTS, CPU face and speaker recognition, TensorRT vision, and rule-based pose actions. TTS also offers the shared Thai MMS and CPU INT8 Kokoro models. Kokoro's Japanese worker uses CPU ONNX Runtime and Janome. The model-backed CPU cards use the standard Perception model downloaders. VITS2 TensorRT, DepthART, and learned pose actions require separate Thor artifacts.
 
 ASR requires ROS `audio_msgs/msg/AudioChunk` messages with mono 16 kHz signed 16-bit little-endian PCM and `format` set to `audio/pcm-16k`. Each message must carry at least 1,024 bytes of PCM. The VAD silently discards smaller chunks. See [Audio Requirements for ASR](../../README.md#audio-requirements-for-asr).
 
