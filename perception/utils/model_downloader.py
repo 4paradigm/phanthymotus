@@ -1574,30 +1574,6 @@ def ensure_vop_model(model_dir: str, family: str | None = None,
                                  progress_cb=progress_cb)
 
 
-VOP_960_MODEL_BUNDLES = {
-    "jp511": {
-        "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-jp511-trt8.5-orin-960",
-        "files": {
-            "yoloe-26s-seg.engine": {
-                "size": 23635797,
-                "sha256": "f0e3ae3f83c93bb3072cc0b992a0186b6cd0478cbd4cb96071ee07d35ba43d90",
-            },
-            "vocab.json": {
-                "size": 1969,
-                "sha256": "24c73c94f0a8896f5897825cfca0d52f3f9f2bcdf69f774c5fe3af4a3a34c422",
-            },
-        },
-    },
-}
-
-
-def ensure_vop_960_model(model_dir: str = "/models/vop-960", family: str | None = None,
-                         progress_cb=None) -> dict[str, str]:
-    """Download the optional JP5.1.1 engine without touching the default bundle."""
-    return _ensure_vision_bundle("vop-960", VOP_960_MODEL_BUNDLES, model_dir,
-                                 family, progress_cb=progress_cb)
-
-
 def ensure_depth_model(model_dir: str, family: str | None = None,
                        progress_cb=None) -> dict[str, str]:
     """Ensure the monocular depth engine matching the runtime TensorRT is present."""
