@@ -752,9 +752,11 @@ def test_the_suppressor_ramps_instead_of_stepping():
 
 # ── cancellation through the node ────────────────────────────────────────────
 
-def _cancelling_node(delay=0.45, strength="gentle", measured=True):
+def _cancelling_node(delay=0.45, strength="gentle", measured=True,
+                     mute_while_talking=False):
     node = ec._EchoCancellationNode('/mic/audio', '/tts/audio', node_suffix='aec',
-                                    removal_strength=strength)
+                                    removal_strength=strength,
+                                    mute_while_talking=mute_while_talking)
     node.start()
     if measured:
         # The tracker needs seconds of audio to measure; the cancellation path
@@ -858,8 +860,9 @@ def test_a_lost_coupling_passes_audio_through_rather_than_muting_forever():
     """No measurable echo means there is nothing to remove.
 
     Muting here would be a permanently half-duplex microphone, which is the one
-    behaviour this card must not have — it is why muting is not offered as a
-    mode at all. The warmup mute is bounded and ends; this would not.
+    behaviour this card must not have — it is why muting is never the default
+    (`mute_while_talking` is an explicit opt-in). The warmup mute is bounded and
+    ends; this would not.
 
     It is also where the no-coupling protection lives: with the reference
     playing and no echo in the mic the tracker accepts nothing, so the filter is
@@ -880,6 +883,89 @@ def test_a_lost_coupling_passes_audio_through_rather_than_muting_forever():
     assert diagnostics["waiting_for_delay"] is False
     assert diagnostics["cancel_chunks_after_coupling_lost"] == 1
     node.retire()
+
+
+def _voice(seconds: float, seed: int) -> np.ndarray:
+    """A person talking without pauses, so an all-zero chunk can only mean muted."""
+    rng = np.random.default_rng(seed)
+    return rng.normal(0, 3000, int(seconds * ec.SAMPLE_RATE)).astype(np.int16)
+
+
+def _stamps_and_silence(node):
+    return [(message.header.stamp.sec + message.header.stamp.nanosec * 1e-9,
+             _silent(bytes(bytearray(message.data))))
+            for message in node._pub.raw_messages]
+
+
+def test_by_default_a_measured_delay_lets_the_microphone_stay_open():
+    """Cancellation, not muting, once the delay is known — unchanged default."""
+    node = _cancelling_node()
+    speech = _voice(0.032 * 20, seed=60)
+    _say(node, 1.0, BASE_T)
+    for index in range(20):
+        part = speech[index * MIC_CHUNK_SAMPLES:(index + 1) * MIC_CHUNK_SAMPLES]
+        _hear(node, part.tobytes(), BASE_T + 0.2 + index * 0.032)
+    assert not any(silent for _, silent in _stamps_and_silence(node))
+    assert node.diagnostics()["mute_while_talking"] is False
+    node.retire()
+
+
+def test_mute_while_talking_silences_until_the_echo_has_left_the_room():
+    """Half-duplex on request: U1 front desk, 12-10.
+
+    The robot's question and the visitor's immediate answer were reaching VAD
+    as one utterance, which ASR then dropped as echo. Muting from the robot's
+    first frame until its last frame + the measured delay + 0.2 s gives VAD the
+    silence it needs to cut the answer off on its own.
+    """
+    delay = 0.45
+    node = _cancelling_node(delay=delay, mute_while_talking=True)
+    _say(node, 1.0, BASE_T)                     # reference ends at BASE_T + 1.0
+    reopen = BASE_T + 1.0 + delay + ec.AUTO_TAIL_MARGIN_S
+    speech = _voice(2.5, seed=61)
+    count = int(2.5 / 0.032)
+    for index in range(count):
+        part = speech[index * MIC_CHUNK_SAMPLES:(index + 1) * MIC_CHUNK_SAMPLES]
+        _hear(node, part.tobytes(), BASE_T + 0.1 + index * 0.032)
+
+    published = _stamps_and_silence(node)
+    inside = [silent for stamp, silent in published if stamp < reopen - 0.05]
+    after = [silent for stamp, silent in published if stamp > reopen + 0.05]
+    assert inside and all(inside), "nothing of the robot's turn reaches ASR"
+    assert after and not any(after), "the visitor's answer after it does"
+    diagnostics = node.diagnostics()
+    assert diagnostics["mute_while_talking"] is True
+    assert diagnostics["muted_fraction"] > 0
+    node.retire()
+
+
+def test_mute_while_talking_also_covers_a_lost_coupling():
+    """No measurable echo is exactly the robot it is meant for; still muted."""
+    node = _cancelling_node(mute_while_talking=True)
+    with node._tracker_lock:
+        node._tracker.note_far_active(ec.DELAY_STALE_AFTER_FAR_ACTIVE_S + 1.0)
+    speech = _bursts(0.032, seed=62).tobytes()
+    _say(node, 1.0, BASE_T)
+    _hear(node, speech, BASE_T + 0.5)
+    assert _silent(_published(node)[0])
+    node.retire()
+
+
+def test_mute_while_talking_is_a_card_setting_and_switches_live(plugin):
+    prop = ec.TOOLS[0]["configSchema"]["properties"]["mute_while_talking"]
+    assert prop["type"] == "boolean" and prop["default"] is False
+
+    plugin.dispatch("echo_cancellation", {"action": "start", "instance_id": "c1",
+                                       "input_topic": "/mic/audio"})
+    node = plugin._nodes["c1"]
+    assert node._mute_while_talking is False
+    plugin.dispatch("echo_cancellation", {"action": "config", "instance_id": "c1",
+                                       "mute_while_talking": "true"})
+    assert plugin._nodes["c1"] is node, "a flag, not a rebuild"
+    assert node._mute_while_talking is True
+    plugin.dispatch("echo_cancellation", {"action": "config", "instance_id": "c1",
+                                       "mute_while_talking": False})
+    assert node._mute_while_talking is False
 
 
 def test_changing_the_strength_keeps_the_converged_filter():
