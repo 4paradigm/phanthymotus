@@ -825,3 +825,19 @@ def test_live_head_mount_vor_saturation_fov_arrival_and_lidar_hold(monkeypatch):
 
 
 
+
+
+def test_searching_candidate_locks_head_gaze_instead_of_recentering():
+    """When chassis pauses during SEARCHING because a candidate target is visible,
+    the head must gaze/center on the candidate instead of pulling away to 0 deg."""
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    st = P.State(target="person", mode="navigate")
+    depth_left = {"body_from_optical": _mount_for(0.15, 0.50)}
+    cand_left = {"objects": [
+        {"name": "person", "bbox_norm": [0.10, 0.20, 0.30, 0.80], "confidence": 0.92},
+    ]}
+    pause_dec = P.Decision([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], P.SEARCHING, "候选人可见，暂停旋转等待确认")
+    h = P.head_command(decision=pause_dec, detections=cand_left, depth=depth_left,
+                       config=cfg, state=st, dt=0.1)
+    assert h.mode == "gaze"
+    assert h.values[5] > 0.0  # turns left to center the candidate, not recenter right to 0

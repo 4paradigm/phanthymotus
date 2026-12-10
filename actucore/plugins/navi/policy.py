@@ -1336,6 +1336,13 @@ def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) 
     When fresh 360-deg LiDAR is fused, unlocks wider head yaw (`head_lidar_max_yaw_rad`).
     """
     if config.head_wy_max <= 0.0 and config.head_wz_max <= 0.0:
+        if lidar_fresh:
+            cam_yaw, _ = _camera_yaw_pitch({"body_from_optical": mount})
+            return (
+                cam_yaw is not None
+                and float(mount[0, 2]) > 0.0
+                and abs(cam_yaw) <= config.head_lidar_max_yaw_rad
+            )
         return float(mount[0, 2]) >= 0.75
     cam_yaw, cam_pitch = _camera_yaw_pitch({"body_from_optical": mount})
     if cam_yaw is None or cam_pitch is None:
@@ -1794,12 +1801,15 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if live and scan.phase == "body":
             state.head_search = HeadSearch()
         if scan.phase == "ready" and not available and isinstance(objects, list):
-            # Let a committed detour finish before interrupting the base.
+            # Let a committed detour or an already-started chassis search
+            # finish without interrupting it for a redundant head scan.
             detour_complete = (avoid.remaining <= 0. and avoid.target_heading is not None
                                and (state.searching_for_s > 0. or
                                     abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
             seeking = (avoid.target_heading is None and (avoid.remaining <= 0. or avoid.target_room <= 0.))
-            if (seeking or detour_complete) and select_target(objects, state.target, config) is None:
+            if (state.searching_for_s == 0.0
+                    and (seeking or detour_complete)
+                    and select_target(objects, state.target, config) is None):
                 scan.phase = "first"
                 scan.first_side = -state.last_seen_side
                 return Decision(stop, SEARCHING, "等待头部优先扫视寻找目标")
@@ -2188,8 +2198,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 state.last_clearance = nf_dist
     depth_age_ms = depth.get("age_ms")
     effective_wz_max = config.wz_max
+    if config.head_wz_max > 0.0:
+        # Kinematic head-base yaw speed coupling: keep chassis yaw rate below
+        # head_wz_max (leaving >= 35% headroom) so fast chassis turns never
+        # outrun VOR stabilization and yank the camera off the target.
+        effective_wz_max = min(effective_wz_max, max(config.floor_wz, 0.65 * config.head_wz_max))
     if depth_age_ms is not None and depth_age_ms > 450:
-        effective_wz_max = min(config.wz_max, max(config.floor_wz, 0.55))
+        effective_wz_max = min(effective_wz_max, max(config.floor_wz, 0.55))
     target_speed = gain * room
     if live and forward_floor > 0. and room > .10 and 0. < target_speed < forward_floor:
         target_speed = forward_floor

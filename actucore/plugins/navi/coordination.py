@@ -56,7 +56,7 @@ def scan_head(state, cam_yaw, cam_pitch, config, dt: float):
         # including the return leg, in the same signed frame as live feedback.
         scan.yaw += scan.last_rate * dt
 
-    limit = min(1.25, config.head_search_sweep_rad)
+    limit = min(1.22, config.head_search_sweep_rad)
     tolerance = config.head_yaw_deadband_rad
     if scan.phase in ("first", "second"):
         side = scan.first_side if scan.phase == "first" else -scan.first_side
@@ -86,11 +86,11 @@ def scan_head(state, cam_yaw, cam_pitch, config, dt: float):
         mode, reason = "scan", "头部优先左右扫视寻找目标"
 
     speed = min(config.head_search_rate, config.head_wz_max)
-    if scan.phase == "center" and abs(error) <= 0.25:
-        raw_rate = config.head_k_yaw * error if abs(error) > tolerance else 0.0
+    # Crisp constant speed during travel, proportional ramp-down in the final
+    # ~12 deg so the head neither crawls nor overshoots the sweep boundary.
+    if abs(error) <= 0.22:
+        raw_rate = max(config.head_k_yaw, 2.0) * error if abs(error) > tolerance else 0.0
     else:
-        # Constant crisp speed during sweep legs and far recenter (> 14 deg)
-        # instead of exponentially crawling to a halt before turnaround/zero.
         raw_rate = math.copysign(speed, error) if abs(error) > tolerance else 0.0
     rate = _bounded_rate(raw_rate, speed, config.head_floor_wz)
     # With interrupted FK we cannot tell whether we have crossed neutral.
@@ -131,6 +131,29 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
 
     if decision.status == P.SEARCHING:
         state.head_obstacle_look = False
+        objects = (detections or {}).get("objects") or []
+        cand = P.select_target(objects, state.target, config)
+        base_paused = not (decision.values and abs(decision.values[5]) > 1e-3)
+        if cand is not None and base_paused and cam_yaw is not None:
+            # Candidate spotted while chassis paused to confirm: center the
+            # candidate in the camera instead of pulling away to 0 deg so VOP
+            # and depth confirm them immediately.
+            aim_x, aim_y = P._rotate_aim_point(cand)
+            lidar_ok = P.lidar_mod.covers_forward(
+                depth, half_width=P._keepout_m(config), stop_m=config.obstacle_stop_m)
+            cand_env = (min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
+                        if lidar_ok else config.head_avoid_yaw_rad)
+            desired_yaw = _clamp(cam_yaw - aim_x * config.half_fov_rad, cand_env)
+            yaw_err = desired_yaw - cam_yaw
+            wz = 0.0
+            if config.head_wz_max > 0.0 and abs(yaw_err) > config.head_yaw_deadband_rad:
+                wz = _clamp(config.head_k_yaw * yaw_err, config.head_wz_max)
+            wy = 0.0
+            if aim_y is not None and config.head_wy_max > 0.0 and abs(aim_y) > config.pitch_align_tol:
+                wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
+            return P.HeadDecision(_rotate_twist(wy, wz), "gaze",
+                                  "搜索发现候选目标，头部对准辅助确认",
+                                  cam_yaw, cam_pitch, desired_yaw)
         wz = 0.0
         if cam_yaw is not None and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
@@ -240,9 +263,9 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     vor_wz = 0.0
     if (live_obj is not None and abs(desired_yaw) > 0.05
             and not in_arrival_zone and not saturated):
-        vor_wz = ((0.55 if bypassing else 0.85) * measured_wz
+        vor_wz = ((0.80 if bypassing else 1.00) * measured_wz
                   if measured_wz is not None
-                  else (0.40 if bypassing else 0.60) * cmd_wz)
+                  else (0.50 if bypassing else 0.65) * cmd_wz)
 
     yaw_deadband = (max(config.head_yaw_deadband_rad, 0.08)
                     if bypassing else config.head_yaw_deadband_rad)
