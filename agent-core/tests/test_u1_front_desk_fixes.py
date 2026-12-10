@@ -279,3 +279,18 @@ def test_the_agent_loop_caps_consecutive_reconsiders():
     steering = turn.index('# ── Steering: 检查是否有用户消息需要注入')
     restore = turn.index('reconsider_event = _reconsider_source')
     assert restore < steering             # 轮末恢复，且在带入新消息之前
+
+
+def test_the_agent_loop_retries_a_runaway_once_with_a_hint():
+    """思考跑飞（U1 前台 12-10，两轮各 71 s 无动作）：主循环带提示重问一次，
+    再跑飞才按错误结束这一轮。"""
+    import event.llm  # noqa: F401
+    loop = sys.modules['event.llm']
+    assert '不要长时间思考' in loop._RUNAWAY_RETRY_HINT
+    source = open(loop.__file__).read()
+    turn = source[source.index('    async def _one_turn('):]
+    assert '_runaway_retry_used = False' in turn
+    path = turn[turn.index('kind == LLMErrorKind.THINKING_RUNAWAY and not _runaway_retry_used'):]
+    path = path[:path.index('continue')]
+    assert '_runaway_retry_used = True' in path
+    assert 'turn_messages.append(' in path and '_RUNAWAY_RETRY_HINT' in path
