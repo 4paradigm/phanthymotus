@@ -519,7 +519,8 @@ def test_only_the_person_who_woke_it_may_follow_up():
     assert _verdict(103.0, wake_speaker=None, speaker=None) == (True, 'followup')
 
 
-def test_one_wake_word_covers_at_most_a_minute():
+def test_one_wake_word_covers_at_most_two_minutes():
+    assert asr_module.FOLLOWUP_MAX_TOTAL_S == 120.0
     limit = asr_module.FOLLOWUP_MAX_TOTAL_S
     assert _verdict(100.0 + limit + 1, last_end=100.0 + limit) == (False, 'total_limit')
 
