@@ -682,7 +682,7 @@ TOOLS = [
                 "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching)", "default": "asr_kws", "scope": "shared"},
                 "asr_kws_keyword": {"type": "string", "description": "唤醒词文本（如'小范小范'、'little fancy'）", "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
                 "asr_kws_threshold": {"type": "number", "description": "音素匹配阈值（0-1，越小越严格，推荐0.3）", "default": 0.3, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
-                "asr_kws_followup_s": {"type": "integer", "description": "追问免唤醒（秒，0 = 关闭）：叫过唤醒词后，机器人每次说完话的这么多秒内，同一个人不用再叫唤醒词。机器人说话时听到的不算（可能是回声），别人说的不算，追问本身不延长窗口，叫一次唤醒词最多管 60 秒。建议 5–10", "default": 0, "minimum": 0, "maximum": 60, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
+                "asr_kws_followup_s": {"type": "integer", "description": "追问免唤醒（秒，0 = 关闭）：叫过唤醒词后，机器人每次说完话的这么多秒内，同一个人不用再叫唤醒词。机器人说话时听到的不算（可能是回声），别人说的不算，追问本身不延长窗口，叫一次唤醒词最多管 120 秒。建议 5–10", "default": 0, "minimum": 0, "maximum": 60, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
                 "vad_threshold": {"type": "number", "description": "VAD speech threshold (0-1, higher = stricter)", "default": 0.5, "scope": "shared"},
                 "vad_silence_ms":{"type": "integer", "description": "Silence duration (ms) before sentence end", "default": 400, "scope": "shared"},
                 "vad_pre_roll_ms":{"type": "integer", "description": "Audio retained before detected speech (ms)", "default": 500, "scope": "shared"},
@@ -1145,7 +1145,8 @@ def _followup_window_s(kws_cfg: dict) -> float:
 
 
 # 叫一次唤醒词，追问窗口最多开这么久（从唤醒那句算），不管中间机器人说了几轮。
-FOLLOWUP_MAX_TOTAL_S = 60.0
+# U1 前台 12-10：访客来回答几轮，60 s 不够用（第 72 s 的「给我讲个笑话」被丢），改 120 s。
+FOLLOWUP_MAX_TOTAL_S = 120.0
 
 
 def _followup_verdict(*, start: float, end: float, wake_at: float, window_s: float,
@@ -2181,7 +2182,7 @@ class _ASRNode(Node):
                         log.info(f"[asr] asr_kws followup: '{text}'")
                     else:
                         if (followup_s > 0 and followup_reason != 'off'
-                                and 0 < utt_start - wake_at <= FOLLOWUP_MAX_TOTAL_S):
+                                and 0 < utt_start - wake_at <= FOLLOWUP_MAX_TOTAL_S + followup_s):
                             log.info(f"[asr] asr_kws followup rejected ({followup_reason}): '{text}'")
                         # 没有唤醒词 —— 不是对机器人说的，所以不进主 agent。但也
                         # 不是没有用：旁边说的话里有间接指令、和当前任务相关的
