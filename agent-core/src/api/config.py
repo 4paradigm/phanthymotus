@@ -121,9 +121,30 @@ async def get_project_running():
 
 # ── Start / Stop Project (统一入口) ─────────────────────────────────────────────
 
+def _is_passive_recorder_card(card: dict | None, connections=(), *, require_registered: bool = False) -> bool:
+    if not isinstance(card, dict) or card.get('toolName') != 'recorder' or not card.get('id'):
+        return False
+    if (card.get('topicOut')
+            or any(conn.get('fromCardId') == card['id'] for conn in connections or [])
+            or any(str(port.get('format') or '').startswith('control/')
+                   for port in card.get('topicIn') or [] if isinstance(port, dict))):
+        return False
+    tool = find_tool(card.get('mcpId') or '', 'recorder')
+    if not tool:
+        return not require_registered
+    if tool.get('type') != 'processor' or tool.get('topic_out'):
+        return False
+    schema = tool.get('inputSchema')
+    if isinstance(schema, dict) and (schema.get('x-is-dangerous') or schema.get('x-resource')):
+        return False
+    ports = [port for port in tool.get('topic_in') or [] if isinstance(port, dict)]
+    return (any(port.get('format') == '*' for port in ports)
+            and not any(str(port.get('format') or '').startswith('control/') for port in ports))
+
+
 def _vla_servo_feedback_links(cards, connections):
     """Find direct feedback pairs whose ordering is fixed by dropping only the command dependency."""
-    tools = {c.get('id'): c.get('toolName') for c in cards if c.get('id')}
+    by_id = {c.get('id'): c for c in cards if c.get('id')}
     incoming, controls = {}, {}
     for conn in connections or []:
         src, dst = conn.get('fromCardId'), conn.get('toCardId')
@@ -133,11 +154,15 @@ def _vla_servo_feedback_links(cards, connections):
 
     pairs = []
     for src, links in controls.items():
-        if tools.get(src) != 'vla' or len(links) != 1:
+        if (by_id.get(src) or {}).get('toolName') != 'vla':
             continue
-        command, = links
+        commands = [link for link in links if not _is_passive_recorder_card(
+            by_id.get(link.get('toCardId')), connections)]
+        if len(commands) != 1:
+            continue
+        command, = commands
         dst = command.get('toCardId')
-        if tools.get(dst) != 'servo' or len(incoming[dst]) != 1:
+        if (by_id.get(dst) or {}).get('toolName') != 'servo' or len(incoming[dst]) != 1:
             continue
         feedback = [conn for conn in incoming.get(src, [])
                     if conn.get('fromCardId') == dst and conn.get('format') == 'state/joint']
@@ -624,6 +649,7 @@ async def _do_start_project_impl():
     if not cards:
         return
 
+    cards_by_id = {c.get('id'): c for c in cards if c.get('id')}
     feedback_pairs = _vla_servo_feedback_links(cards, connections)
     to_servo = {cmd['toCardId']: (cmd, feedback) for cmd, feedback in feedback_pairs}
     to_vla = {cmd['fromCardId']: (cmd, feedback) for cmd, feedback in feedback_pairs}
@@ -1017,12 +1043,22 @@ async def _do_start_project_impl():
                 out.setdefault(entry['topic'], entry)
         return out
 
-    def _exclusive_command_link(link: dict) -> bool:
+    def _exclusive_command_link(link: dict, verified_passive: set[int] | None = None) -> bool:
         # Edges are snapshots: a stale format cannot hide a second wire on
         # either command port, or another consumer/producer of the DDS topic.
         topic = _binding_of_connection(link, False)[0]['topic']
         from_port = _port_index(link.get('fromPortIdx'))
         to_port = _port_index(link.get('toPortIdx'))
+        def _is_exempt_passive(other):
+            if (other.get('fromCardId') != link.get('fromCardId')
+                    or other.get('toCardId') == link.get('toCardId')
+                    or not str(other.get('format') or '').startswith('control/')):
+                return False
+            if verified_passive is not None:
+                return id(other) in verified_passive
+            return _is_passive_recorder_card(cards_by_id.get(other.get('toCardId')), connections,
+                                             require_registered=True)
+
         return not any(
             (other.get('fromCardId') == link.get('fromCardId')
              and _port_index(other.get('fromPortIdx')) == from_port)
@@ -1030,7 +1066,7 @@ async def _do_start_project_impl():
                 and (_port_index(other.get('toPortIdx')) == to_port
                      or str(other.get('format') or '').startswith('control/')))
             or (topic and _binding_of_connection(other, False)[0]['topic'] == topic)
-            for other in connections if other is not link
+            for other in connections if other is not link and not _is_exempt_passive(other)
         )
 
     def _feedback_command_topic(command: dict) -> str:
@@ -1078,6 +1114,9 @@ async def _do_start_project_impl():
         if (info.get('state') not in ('running', 'loading', 'paused')
                 or port.get('topic') != topic or port.get('format') != command['format']):
             raise ValueError(f'VLA 实际指令输出不匹配 Servo 订阅的 {topic}')
+        if not info.get('topic_out'):
+            # Legacy VLA info reports its sole output at the top level.
+            resolved_topics[command['fromCardId']] = [{'topic': port['topic'], 'format': port['format']}]
 
     async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
@@ -1103,10 +1142,12 @@ async def _do_start_project_impl():
         keeps only the continuous descriptor, never a single sink's receipt.
         """
         descriptors, sources, unreachable = [], [], []
+        verified_passive: set[int] = set()
+        pair = to_vla.get(card_id)
         control_links = [conn for conn in connections if conn.get('fromCardId') == card_id
                          and str(conn.get('format') or '').startswith('control/')]
         for conn in control_links:
-            target = next((c for c in cards if c.get('id') == conn.get('toCardId')), None)
+            target = cards_by_id.get(conn.get('toCardId'))
             if not target:
                 continue
             mcp_id, tool_name = target.get('mcpId', ''), target.get('toolName', '')
@@ -1123,16 +1164,20 @@ async def _do_start_project_impl():
                 # one of those must not fail a start.
                 reachable = (info or {}).get('code') == 200
                 payload = payload_of(info)
-                if card_id in to_vla:
-                    _verify_servo(payload, *to_vla[card_id])
+                if pair is not None and conn is pair[0]:
+                    _verify_servo(payload, *pair)
                 descriptor = payload.get('control_interface')
             except Exception as error:
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
-                reachable, descriptor = False, None
+                reachable, descriptor, payload = False, None, {}
             if isinstance(descriptor, dict) and descriptor:
                 descriptors.append(descriptor)
                 sources.append(tool_name)
-            elif not reachable:
+            elif reachable:
+                if (payload and not descriptor and not payload.get('topic_out')
+                        and _is_passive_recorder_card(target, connections, require_registered=True)):
+                    verified_passive.add(id(conn))
+            else:
                 unreachable.append(tool_name)
 
         if not descriptors:
@@ -1152,7 +1197,9 @@ async def _do_start_project_impl():
                         f'{", ".join(sources)}。一路指令流无法同时满足两种动作空间，'
                         f'请分开连线')
         descriptor = descriptors[0]
-        if 'sync_chunk' in descriptor and (len(control_links) != 1 or not _exclusive_command_link(control_links[0])):
+        command_links = [conn for conn in control_links if id(conn) not in verified_passive]
+        if 'sync_chunk' in descriptor and (len(command_links) != 1
+                                           or not _exclusive_command_link(command_links[0], verified_passive)):
             # An unknown/offline edge still counts; one sink cannot attest another stopped.
             descriptor = {key: value for key, value in descriptor.items() if key != 'sync_chunk'}
         return descriptor, ''

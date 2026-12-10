@@ -145,7 +145,7 @@ def driver(monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
     return types.SimpleNamespace(starts=starts, events=events, infos=infos,
-                                 offline=offline, descriptors=descriptors)
+                                 offline=offline, descriptors=descriptors, topic_outs=topic_outs)
 
 
 def _run(layout) -> bool:
@@ -287,6 +287,44 @@ def test_sync_extension_only_reaches_a_single_control_link(driver, wiring):
         sent = driver.starts[VLA]['control_interface']
         assert sent == (driver.descriptors[ARM] if wiring == 'single' else ARM_DESCRIPTOR)
     assert driver.descriptors[ARM]['sync_chunk'] == extension
+
+
+@pytest.mark.parametrize('tap', [
+    'passive', 'unregistered', 'offline', 'live-descriptor', 'live-output', 'actuator',
+    'dangerous', 'resource', 'teleop', 'non-control',
+])
+def test_only_a_verified_recorder_tap_preserves_sync_extension(driver, monkeypatch, tap):
+    recorder = 'card-recorder'
+    servo = {**ARM_DESCRIPTOR, 'sync_chunk': {'schema': 'motus.sync_chunk/1'}}
+    driver.descriptors[ARM] = servo
+    registration = {'name': 'recorder', 'type': 'processor', 'topic_in': [{'format': '*'}],
+                    'inputSchema': {'type': 'object'}}
+    if tap == 'actuator':
+        registration['type'] = 'actuator'
+    elif tap == 'dangerous':
+        registration['inputSchema']['x-is-dangerous'] = True
+    elif tap == 'resource':
+        registration['inputSchema']['x-resource'] = 'arm'
+    elif tap == 'offline':
+        driver.offline.add(recorder)
+    elif tap == 'live-descriptor':
+        driver.descriptors[recorder] = ARM_DESCRIPTOR
+    elif tap == 'live-output':
+        driver.topic_outs[recorder] = [{'topic': '/fixture/trace', 'format': 'data/json'}]
+    monkeypatch.setattr(config_api, 'find_tool', lambda mcp, tool:
+                        registration if (mcp, tool) == ('mcp-recorder', 'recorder') and tap != 'unregistered' else {})
+    cards = [_card(VLA, 'vla'), _card(ARM, 'servo'), _card(recorder, 'recorder')]
+    links = [_conn(VLA, ARM), _conn(VLA, recorder, fmt='data/json' if tap == 'non-control' else 'control/joint')]
+    if tap == 'teleop':
+        cards.append(_card(TELEOP, 'teleop'))
+        links.append(_conn(TELEOP, recorder))
+
+    assert _run({'cards': cards, 'connections': links}) is True
+    assert _errors(driver.events) == []
+    if tap != 'non-control':
+        assert recorder in driver.infos
+    assert driver.starts[VLA]['control_interface'] == (servo if tap == 'passive' else ARM_DESCRIPTOR)
+    assert 'sync_chunk' in driver.descriptors[ARM]
 
 
 @pytest.mark.parametrize('direction', ['outgoing', 'incoming'])

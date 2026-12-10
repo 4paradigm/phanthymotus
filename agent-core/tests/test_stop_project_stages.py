@@ -391,11 +391,14 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
     vla = {'id': 'paired-vla', 'mcpId': 'actu', 'toolName': 'vla'}
     servo = {'id': 'paired-servo', 'mcpId': 'driver', 'toolName': 'servo'}
     other = {'id': 'unrelated-servo', 'mcpId': 'driver', 'toolName': 'servo'}
+    recorder = {'id': 'passive-recorder', 'mcpId': 'trace', 'toolName': 'recorder'}
     pair = [servo, vla] if reverse else [vla, servo]
-    cards = pair + [other]
+    cards = pair + [other, recorder]
     config_mod.main['canvas_layout'] = {'cards': cards, 'connections': [
         {'fromCardId': vla['id'], 'toCardId': servo['id'], 'format': 'control/joint'},
         {'fromCardId': servo['id'], 'toCardId': vla['id'], 'format': 'state/joint'},
+        {'fromCardId': vla['id'], 'toCardId': recorder['id'], 'format': 'control/joint'},
+        {'fromCardId': servo['id'], 'toCardId': recorder['id'], 'format': 'state/joint'},
     ]}
     calls = []
     servo_idle = False
@@ -451,10 +454,12 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
     statuses = {r['card_id']: r['ok'] for r in results}
     assert statuses == {vla['id']: outcome in ('delivered', 'late'),
                         servo['id']: outcome not in ('servo-error', 'servo-unknown', 'servo-timeout'),
-                        other['id']: True}
+                        other['id']: True, recorder['id']: True}
+    assert [action for instance, action in calls if instance == recorder['id']] == ['stop']
     assert calls.index((vla['id'], 'interrupt')) < calls.index((servo['id'], 'stop'))
     if statuses[servo['id']]:
         assert calls.index((other['id'], 'stop')) < calls.index((servo['id'], 'info'))
+        assert calls.index((recorder['id'], 'stop')) < calls.index((servo['id'], 'info'))
     if not statuses[vla['id']]:
         assert (vla['id'], 'stop') not in calls
         assert '保留 VLA 回执订阅' in next(r['error'] for r in results if r['card_id'] == vla['id'])

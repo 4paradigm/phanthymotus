@@ -33,6 +33,8 @@ def _mcp_server(actucore):
     (('vla', 'servo'), 'registered-topic'),
     (('vla', 'servo'), 'blank-topic'),
     (('vla', 'servo'), 'mixed-depth'),
+    (('vla', 'recorder', 'servo'), 'recorder-tap'),
+    (('vla', 'recorder', 'servo'), 'recorder-offline'),
     (('vla', 'servo'), 'no-confirmation'),
     (('vla', 'servo'), 'shared-confirmation'),
     (('vla', 'servo'), 'wrong-live-input'),
@@ -90,7 +92,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 camera_keys=['top_rgb', 'wrist_rgb'])
     budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
                   max_exec_steps=20, chunk_deadline_ms=15000)
-    positive = case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth'}
+    positive = case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth', 'recorder-tap'}
     missing_instance_confirm = case in {'no-confirmation', 'shared-confirmation'}
     initial_topic = '/fixture/registered'
     command = {'registered-topic': initial_topic, 'blank-topic': '/actucore/vla/cmd'}.get(case, '/fixture/command')
@@ -118,6 +120,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
     provider_args, infer_timeouts, subscriptions, starts = [], [], [], []
     servo_configs, servo_starts, lifecycle, publisher_topics = [], [], [], []
     servo_input = None
+    recorder_inputs = []
 
     def make_provider(desc, cfg, **kwargs):
         provider_args.append((desc, dict(cfg)))
@@ -182,6 +185,16 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                             topic_in=[dict(topic=live_input, format='control/joint')],
                             topic_out=[dict(topic=state, format='state/joint')])
             return info
+        if tool == 'recorder':
+            if case == 'recorder-offline':
+                return None  # Loopback MCP returns a JSON-RPC error for this unavailable tool.
+            if action == 'start':
+                lifecycle.append('recorder-start')
+                recorder_inputs.extend(args['input_topics'])
+            elif action == 'stop':
+                recorder_inputs.clear()
+            return {'state': 'running' if recorder_inputs else 'idle',
+                    'topic_in': [dict(topic=topic) for topic in recorder_inputs], 'topic_out': []}
         if action != 'info':
             return {'state': 'idle' if action == 'stop' else 'running'}
         if tool == 'teleop':
@@ -216,12 +229,17 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
     elif case == 'second-source':
         cards.append(dict(id='fixture-teleop', mcpId='fixture', toolName='teleop'))
         connections.append(wire('teleop', 'servo', command, 'control/joint'))
+    if 'recorder' in save_order:
+        connections.extend([wire('vla', 'recorder', '', 'control/joint'),
+                            wire('servo', 'recorder', '', 'state/joint', '1')])
     layout = dict(cards=cards, connections=connections, execConnections=[], transform={})
 
     servo_tool = dict(name='servo', multiInstance=True,
                       topic_out=[dict(format='state/joint')], topic_in=[dict(format='control/joint')],
                       inputSchema={'properties': {'action': {'enum': ['info', 'config', 'start', 'stop']}}},
                       configSchema={'properties': {'confirm_motion': {'type': 'boolean', 'scope': 'instance'}}})
+    recorder_tool = dict(name='recorder', type='processor', topic_in=[dict(format='*')], topic_out=[],
+                         inputSchema={'properties': {'action': {'enum': ['info', 'start', 'stop']}}})
 
     async def save_and_start():
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://core.test') as client:
@@ -258,7 +276,8 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
 
     try:
         with _mcp_server(actucore) as url:
-            config.main['services'] = {'mcp': [dict(id='fixture', url=url, tools=[*bundle.get_all_tools(), servo_tool])]}
+            tools = [*bundle.get_all_tools(), servo_tool, recorder_tool]
+            config.main['services'] = {'mcp': [dict(id='fixture', url=url, tools=tools)]}
             info = asyncio.run(save_and_start())
         assert all('confirm_motion' not in args for args in servo_starts)
         if not positive:
@@ -279,7 +298,11 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 invalid_start, = starts
                 assert invalid_start['control_interface'] == {k: v for k, v in descriptor.items() if k != 'sync_chunk'}
             return
-        assert lifecycle == ['servo-start', 'servo-live', 'vla-start']
+        expected_lifecycle = ['servo-start', 'servo-live', 'vla-start']
+        if case == 'recorder-tap':
+            expected_lifecycle.append('recorder-start')
+            assert recorder_inputs == [command, state]
+        assert lifecycle == expected_lifecycle
         assert servo_configs == [dict(action='config', instance_id='fixture-servo', confirm_motion=True)]
         assert servo_input == command
         start, = starts
