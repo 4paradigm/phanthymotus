@@ -184,20 +184,6 @@ Agent 应从本轮触发事件复制 `source_message_id`，不要选用其他会
 - `channel_reply` 是 Agent 向企业微信发送回复的统一出口，回复目标由公共路由根据当前消息 ID 确定。
 - 入站图片在准入与 ACL 检查后下载，只允许 HTTPS 素材主机且不跟随跳转；出站文件继续通过公共媒体层校验路径、类别和大小。
 
-### SDK 与镜像依赖
-
-企微适配器复用官方 SDK 的连接鉴权、心跳、回执及文件解密，版本固定为 `wecom-aibot-python-sdk==1.0.2`。`pyee` 是 SDK 的必需依赖；`aiohttp`、`websockets`、`cryptography`、`certifi` 和 `yarl` 等已在主分支依赖中。
-
-相对主分支 `ad2b1956`，Python 3.10 分支新增依赖的安装文件测量如下：
-
-| 依赖 | 版本 | 安装文件大小 |
-|------|------|--------------|
-| `wecom-aibot-python-sdk` | `1.0.2` | 64,450 字节 |
-| `pyee` | `13.0.1` | 40,355 字节 |
-| 合计 | | 104,805 字节，约 102.3 KiB |
-
-测量方式是在 Windows 上安装 Linux ARM64/Python 3.10 解析分支所选的纯 Python wheel，统计安装文件及元数据，不含 `.pyc`。该数值不是完整 Docker 镜像层或压缩后的增量；Python 3.12+ 分支另计。代码或依赖更新后，需要重新构建并部署镜像。
-
 ## 官方参考
 
 - [智能机器人 Bot ID/Secret](https://open.work.weixin.qq.com/help2/pc/21677)
