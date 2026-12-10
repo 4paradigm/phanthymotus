@@ -49,6 +49,8 @@ from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 
 from utils.ros_lifecycle import dispose_node
+from plugins.vop_gesture import GestureLock
+from plugins.vop_tracking import LOW_CONFIDENCE, VOPTracker
 
 from plugins.image_input import BadInput, load_image_bytes
 
@@ -316,10 +318,11 @@ TOOLS = [
                     "enum": [
                         "start", "stop", "info", "config",
                         "recognize_by_photo", "recognize_by_url",
-                        "list_recognizable_objects",
+                        "list_recognizable_objects", "lock_from_gesture",
                     ],
                     "description": "Action to perform"
                 },
+                "gesture": {"type": "string", "description": "Pose 动作标签，例如 hand waving 或 taking a selfie"},
                 "input_topic": {
                     "type": "string",
                     "description": "ROS2 image topic to subscribe (e.g. /hostname/camera/rgb). 可选：不填则卡片以按需模式启动，不订阅摄像头，只服务 recognize_by_photo / recognize_by_url"
@@ -335,6 +338,7 @@ TOOLS = [
             },
             "required": ["action"],
             "x-action-params": {
+                "lock_from_gesture": {"params": ["gesture"], "description": "等待指定 Pose 动作，匹配后锁定对应目标"},
                 "start":  {"params": ["input_topic"], "description": "启动。给 input_topic 则持续检测该摄像头话题；不给则以按需模式启动，只服务单张图片的识别"},
                 "stop":   {"params": [], "description": "Stop detection"},
                 "info":   {"params": ["input_topic"], "description": "Report state, topics and the frozen class list"},
@@ -364,11 +368,16 @@ TOOLS = [
                 # caller who cannot see the frame has no other way to get the
                 # pixel box back.
                 "publish_bbox":  {"type": "boolean", "description": "在流式结果里带上像素框 [x1,y1,x2,y2]。关掉只剩中心点，下游想按目标区域采样另一张对齐的图（如深度图）就只能取一小块", "default": True, "scope": "instance"},
+                "publish_overlay": {"type": "boolean", "title": "跟踪预览", "description": "输出带检测框、类别和跟踪 ID 的视频。每帧额外编码一次 JPEG。", "default": False, "scope": "instance"},
+                "gesture_topic": {"type": "string", "description": "可选。默认读取同一路 RGB 的 Pose 手势事件。", "default": "", "scope": "instance", "advanced": True},
                 "publish_color": {"type": "string", "enum": list(COLOR_LEVELS), "description": "流式结果里的颜色详略：name=三元组+亮度（默认），full=全部 16 个字段，off=不发。每个对象每帧的差别是 27 B 与 239 B", "default": "name", "scope": "instance"},
             },
         },
         "topic_in":  [{"format": "image/jpeg", "desc": "camera image input"}],
-        "topic_out": [{"format": "data/json",  "desc": "detected objects with positions"}],
+        "topic_out": [
+            {"format": "data/json", "desc": "detected objects with positions"},
+            {"format": "image/jpeg", "desc": "跟踪预览（启用 publish_overlay 后输出）"},
+        ],
     }
 ]
 
@@ -380,7 +389,8 @@ class _VOPNode(Node):
 
     def __init__(self, input_topic: Optional[str], model, confidence: float, fps: float,
                  node_suffix: str, vocabulary: Optional[list] = None,
-                 publish_bbox: bool = True, publish_color: str = "name"):
+                 publish_bbox: bool = True, publish_color: str = "name",
+                 gesture_topic: str = "", publish_overlay: bool = False):
         super().__init__(f"vop_{node_suffix}" if node_suffix else "vop")
         # Topic-less is a supported mode, as in plugins/tts.py: a card driven
         # only by recognize_by_photo has no camera to subscribe to, but still
@@ -388,8 +398,11 @@ class _VOPNode(Node):
         # output is fixed because there is no input topic to derive it from.
         self._input_topic = input_topic or ''
         self._output_topic = output_topic_for(input_topic)
+        self._gesture_topic = gesture_topic or f"{self._input_topic}/poses/gesture"
         self._model = model
         self._vocabulary = list(vocabulary or [])
+        self._person_class_ids = tuple(
+            index for index, label in enumerate(self._vocabulary) if label == "person")
         self._confidence = confidence
         self._fps = fps
         self._publish_bbox = bool(publish_bbox)
@@ -397,12 +410,21 @@ class _VOPNode(Node):
         self._frame_interval = 1.0 / max(fps, 0.1)
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
+        self._pub_overlay = (
+            self.create_publisher(CompressedImage, f"{self._output_topic}/overlay_img", _PUB_QOS)
+            if input_topic and publish_overlay else None
+        )
         self._sub: Optional[object] = None
         self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._last_inference_time = 0.0
         self._detect_count = 0
+        self._tracker = VOPTracker()
+        self._tracking_lock = threading.Lock()
+        self._gesture_lock = GestureLock()
+        self._gesture_changed = threading.Condition(self._tracking_lock)
+        self._gesture_action_lock = threading.Lock()
         self._running = False
         # Serializes start/stop on this node. The plugin calls both from HTTP
         # handler threads, and the canvas routinely does config→start→stop→start
@@ -418,6 +440,8 @@ class _VOPNode(Node):
         the cancellation flag must be settable while that start holds the lock.
         """
         self._stop_event.set()
+        with self._gesture_changed:
+            self._gesture_changed.notify_all()
 
     def _status(self) -> dict:
         return {
@@ -435,6 +459,10 @@ class _VOPNode(Node):
             if self._input_topic and self._sub is None:
                 self._sub = self.create_subscription(
                     CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
+                )
+                self.create_subscription(
+                    String, self._gesture_topic, self._gesture_cb,
+                    QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE),
                 )
                 self._worker = threading.Thread(target=self._inference_worker, daemon=True,
                                                 name=f"vop_worker_{self._input_topic}")
@@ -460,7 +488,7 @@ class _VOPNode(Node):
         """
         # Flag first, lock second: a start() holding the lock will see the flag
         # as soon as it releases, instead of this call queueing behind it.
-        self._stop_event.set()
+        self.request_stop()
         with self._lifecycle_lock:
             if self._worker and self._worker.is_alive():
                 self._worker.join(timeout=3.0)
@@ -474,21 +502,57 @@ class _VOPNode(Node):
         if now - self._last_inference_time < self._frame_interval:
             return
         self._last_inference_time = now
-        stamp = msg.header.stamp
-        # Zero means the camera driver left the header unstamped; several do.
-        frame = (msg.data, stamp.sec + stamp.nanosec / 1_000_000_000 or None)
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(frame)
+            self._frame_queue.put_nowait(msg)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(frame)
+                self._frame_queue.put_nowait(msg)
             except queue.Full:
                 pass
+
+    def _gesture_cb(self, msg: String):
+        try:
+            event = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        with self._tracking_lock:
+            self._gesture_lock.remember(event, time.monotonic())
+
+    def lock_from_gesture(self, gesture: str) -> dict:
+        if not self._gesture_action_lock.acquire(blocking=False):
+            return {"state": "busy", "message": "已有手势锁定请求在等待"}
+        try:
+            with self._gesture_changed:
+                now = time.monotonic()
+                self._gesture_lock.arm(gesture, now)
+                # Allow the tracker a short time after selection to acquire a
+                # clean appearance reference, independently of frame delivery.
+                deadline = self._gesture_lock.deadline + 2.0
+                while not self._stop_event.is_set():
+                    result = self._gesture_lock.status(time.monotonic())
+                    state = result["state"]
+                    if state == "selected":
+                        track_id = result["track_id"]
+                        if self._tracker.locked_id == track_id and self._tracker.lock_state == "locked":
+                            return {**result, "state": "locked", "vop_id": track_id,
+                                    "message": f"已捕捉到内容，对vop_id={track_id}进行track"}
+                    if state == "timed_out":
+                        return {**result, "message": "未匹配到指定动作的目标"}
+                    remaining = (self._gesture_lock.deadline if state == "waiting"
+                                 else deadline) - time.monotonic()
+                    if remaining <= 0:
+                        if state == "waiting":
+                            continue
+                        return {**result, "state": "pending", "message": "已匹配目标，外观记忆尚未建立"}
+                    self._gesture_changed.wait(remaining)
+                return {"state": "cancelled", "message": "VOP 已停止，未完成锁定"}
+        finally:
+            self._gesture_action_lock.release()
 
     def _inference_worker(self):
         import cv2
@@ -496,24 +560,115 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes, image_stamp = self._frame_queue.get(timeout=1.0)
+                image_msg = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
+            frame_time = time.monotonic()
             try:
                 frame = cv2.imdecode(
-                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(image_msg.data, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
                 outputs, meta = self._model.infer(frame)
+                confidence = self._confidence
                 boxes, scores, classes = decode_detections(
-                    outputs, meta, self._confidence
+                    outputs, meta, min(confidence, LOW_CONFIDENCE)
                 )
-                objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started, image_stamp=image_stamp)
+                if self._person_class_ids:
+                    keep = self._distinct_people(boxes, scores, classes)
+                    boxes, scores, classes = boxes[keep], scores[keep], classes[keep]
+                with self._tracking_lock:
+                    feature = (lambda box: self._appearance_descriptor(frame, box)
+                               ) if self._tracker.locked_id is not None else None
+                    tracks = self._tracker.update(
+                        boxes, scores, classes, frame_time, confidence,
+                        feature=feature)
+                visible = sorted(tracks)
+                objects = self._extract_objects(boxes[visible], scores[visible], classes[visible], frame)
+                for obj, index in zip(objects, visible):
+                    obj["track_id"] = tracks[index]
+                self._publish_objects(objects, started, image_msg.header, boxes[visible])
+                if self._pub_overlay is not None:
+                    self._publish_overlay_frame(frame, boxes[visible], objects, image_msg.header)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
+
+    def _distinct_people(self, boxes, scores, classes):
+        """Suppress near-identical person boxes before association."""
+        keep = np.ones(len(boxes), dtype=bool)
+        candidates = np.flatnonzero(np.isin(classes, self._person_class_ids))
+        areas = np.prod(boxes[:, 2:] - boxes[:, :2], axis=1)
+        accepted = []
+        for index in sorted(candidates, key=lambda i: -scores[i]):
+            previous = boxes[accepted]
+            intersection = np.maximum(
+                0, np.minimum(boxes[index, 2:], previous[:, 2:])
+                - np.maximum(boxes[index, :2], previous[:, :2]),
+            ).prod(axis=1)
+            union = areas[index] + areas[accepted] - intersection
+            if np.any((union > 0) & (intersection >= .85 * union)):
+                keep[index] = False
+            else:
+                accepted.append(index)
+        return keep
+
+    @staticmethod
+    def _appearance_descriptor(frame, box):
+        """Small spatial HSV histogram for the opt-in appearance prototype."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = map(int, box)
+        inset = max(0, (x2 - x1) // 8)
+        crop = frame[max(0, y1):min(h, y2), max(0, x1 + inset):min(w, x2 - inset)]
+        if crop.shape[0] < 12 or crop.shape[1] < 8:
+            return None
+        hsv = cv2.cvtColor(cv2.resize(crop, (32, 48)), cv2.COLOR_BGR2HSV)
+        parts = []
+        for part in np.array_split(hsv, 3):
+            hs = cv2.calcHist([part], [0, 1], None, [12, 4], [0, 180, 0, 256]).ravel()
+            value = cv2.calcHist([part], [2], None, [8], [0, 256]).ravel()
+            parts.extend((hs, value))
+        descriptor = np.sqrt(np.concatenate(parts))
+        return descriptor / np.linalg.norm(descriptor)
+
+    def _publish_overlay_frame(self, frame, boxes, objects, source_header):
+        import cv2
+
+        # Boxes and pixels come from the same inference call.
+        palette = ((67, 220, 250), (230, 167, 71), (110, 225, 110),
+                   (190, 114, 244), (250, 190, 95), (112, 148, 255))
+        height, width = frame.shape[:2]
+        if width > 960:
+            preview_height = max(1, round(height * 960 / width))
+            frame = cv2.resize(frame, (960, preview_height), interpolation=cv2.INTER_AREA)
+            boxes = boxes * np.array([960 / width, preview_height / height] * 2)
+            height, width = preview_height, 960
+        scale = max(0.5, width / 1920)
+        stroke = max(2, round(scale * 3))
+        for box, obj in zip(boxes, objects):
+            left, top, right, bottom = (int(round(value)) for value in box)
+            track_id = obj["track_id"]
+            color = palette[(track_id - 1) % len(palette)]
+            cv2.rectangle(frame, (left, top), (right, bottom), color, stroke)
+            label = f"{obj['name']} #{track_id}"
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            (text_width, text_height), baseline = cv2.getTextSize(label, font, scale, stroke)
+            x = max(0, min(left, width - text_width - 8))
+            y = max(text_height + 6, min(top, height - baseline - 4))
+            cv2.rectangle(frame, (x, y - text_height - 6),
+                          (x + text_width + 8, y + baseline + 2), color, cv2.FILLED)
+            cv2.putText(frame, label, (x + 4, y), font, scale, (0, 0, 0), stroke,
+                        cv2.LINE_AA)
+        ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            message = CompressedImage()
+            message.header = source_header
+            message.format = "jpeg"
+            message.data = encoded.tobytes()
+            self._pub_overlay.publish(message)
 
     def _class_name(self, cls_id: int) -> str:
         """Resolve a class id through the engine's frozen vocabulary.
@@ -563,7 +718,7 @@ class _VOPNode(Node):
         self._publish_objects(objects, started)
 
     def _publish_objects(self, objects: list, started: Optional[float] = None,
-                         *, image_stamp: Optional[float] = None):
+                         source_header=None, source_boxes=None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -575,12 +730,29 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
-        if image_stamp is not None:
-            # The source frame's header stamp, so a reader can match a result to
-            # the picture it came from. `timestamp` stays the publication time:
-            # navi/track.py dedupes on it, and an unstamped camera would make
-            # every result look like the same one.
-            payload["image_stamp"] = image_stamp
+        if source_header is not None:
+            stamp = source_header.stamp
+            seconds = getattr(stamp, "sec", 0)
+            nanoseconds = getattr(stamp, "nanosec", 0)
+            stamp_ns = seconds * 10**9 + nanoseconds
+            if stamp_ns > 0:
+                # Keep the upstream capture time in seconds for consumers such
+                # as navigation, and the exact stamp for Pose association.
+                payload["image_stamp"] = seconds + nanoseconds / 10**9
+                payload["source_stamp_ns"] = str(stamp_ns)
+                payload["source_frame_id"] = getattr(source_header, "frame_id", "")
+        if source_boxes is not None:
+            frame = payload if self._publish_bbox else {
+                **payload, "objects": [{**obj, "bbox": box.tolist()}
+                                       for obj, box in zip(objects, source_boxes)],
+            }
+            with self._gesture_changed:
+                selected = self._gesture_lock.observe(
+                    frame, time.monotonic(), self._tracker.lock)
+                self._gesture_changed.notify_all()
+            if selected:
+                log.info("[vop] gesture %s matched pose_id=%s to track_id=%s",
+                         selected["gesture"], selected["pose_id"], selected["track_id"])
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long
@@ -605,6 +777,8 @@ class VideoObjectPerceptionPlugin:
         self._confidence = float(plugin_cfg.get("confidence", 0.3))
         self._fps = int(plugin_cfg.get("fps", 5))
         self._publish_bbox = bool(plugin_cfg.get("publish_bbox", True))
+        self._publish_overlay = bool(plugin_cfg.get("publish_overlay", False))
+        self._gesture_topic = str(plugin_cfg.get("gesture_topic") or "").strip()
         self._publish_color = _color_level(plugin_cfg.get("publish_color"))
         self._model_name = canonical_model_name(plugin_cfg.get("model", DEFAULT_MODEL))
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
@@ -931,13 +1105,16 @@ class VideoObjectPerceptionPlugin:
             confidence = float(icfg.get("confidence", self._confidence))
             fps = int(icfg.get("fps", self._fps))
             publish_bbox = bool(icfg.get("publish_bbox", self._publish_bbox))
+            publish_overlay = bool(icfg.get("publish_overlay", self._publish_overlay))
             publish_color = (_color_level(icfg["publish_color"])
                              if "publish_color" in icfg else self._publish_color)
+            gesture_topic = str(icfg.get("gesture_topic") or "").strip() or self._gesture_topic
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             input_for_node = input_topic or None
             node = _VOPNode(input_for_node, self._model, confidence, fps,
                             node_suffix=suffix, vocabulary=self._vocabulary,
-                            publish_bbox=publish_bbox, publish_color=publish_color)
+                            publish_bbox=publish_bbox, publish_color=publish_color,
+                            gesture_topic=gesture_topic, publish_overlay=publish_overlay)
             self._executor.add_node(node)
             self._nodes[node_key] = node
         node.start()
@@ -1042,12 +1219,19 @@ class VideoObjectPerceptionPlugin:
                 nodes = dict(self._nodes)
             instances = {}
             for key, node in nodes.items():
+                with node._tracking_lock:
+                    lock_info = {
+                        "locked_track_id": node._tracker.locked_id,
+                        "lock_state": node._tracker.lock_state,
+                        "gesture_lock": node._gesture_lock.status(time.monotonic()),
+                    }
                 instances[key] = {
                     "input": node._input_topic,
                     "output": node._output_topic,
                     "confidence": node._confidence,
                     "fps": node._fps,
                     "publish_bbox": node._publish_bbox,
+                    **lock_info,
                     "publish_color": node._publish_color,
                     "detect_count": node._detect_count,
                 }
@@ -1066,6 +1250,17 @@ class VideoObjectPerceptionPlugin:
             topics_in = [{"topic": input_topic, "format": "image/jpeg"}] if input_topic else []
             topics_out = ([{"topic": output_topic_for(input_topic), "format": "data/json"}]
                           if (input_topic or nodes) else [])
+            with self._nodes_lock:
+                overlay_enabled = self._instance_configs.get(instance_id, {}).get(
+                    "publish_overlay", self._publish_overlay
+                )
+            if instance_id in nodes:
+                overlay_enabled = nodes[instance_id]._pub_overlay is not None
+            if input_topic and overlay_enabled:
+                topics_out.append({
+                    "topic": f"{output_topic_for(input_topic)}/overlay_img",
+                    "format": "image/jpeg",
+                })
             state = "running" if instances else "idle"
             info = {
                 "name": "VideoObjectPerception", "manufacture": "Embodied", "model": self._model_name,
@@ -1185,6 +1380,18 @@ class VideoObjectPerceptionPlugin:
             results = [key for key in keys if self._retire_node(key) is not None]
             return {"state": "idle", "stopped_instances": results} if results else {"state": "idle"}
 
+        elif action == "lock_from_gesture":
+            gesture = args.get("gesture")
+            if not isinstance(gesture, str) or not gesture.strip():
+                raise ValueError("gesture must be a non-empty Pose action label")
+            with self._nodes_lock:
+                node = self._nodes.get(instance_id)
+                if node is None and not instance_id and len(self._nodes) == 1:
+                    node = next(iter(self._nodes.values()))
+            if node is None or not node._input_topic or not node._running:
+                raise ValueError("Select a running VOP stream instance")
+            return node.lock_from_gesture(gesture.strip())
+
         elif action == "recognize_by_photo":
             return self._recognize_image(args, url_action="recognize_by_url")
 
@@ -1248,6 +1455,8 @@ class VideoObjectPerceptionPlugin:
                     self._fps = int(cfg["fps"])
                 if "publish_bbox" in cfg:
                     self._publish_bbox = bool(cfg["publish_bbox"])
+                if "publish_overlay" in cfg:
+                    self._publish_overlay = bool(cfg["publish_overlay"])
                 if "publish_color" in cfg:
                     self._publish_color = _color_level(cfg["publish_color"])
                 return {"status": "configured", "config": cfg}

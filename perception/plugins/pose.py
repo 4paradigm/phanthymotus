@@ -536,15 +536,16 @@ class _PoseNode(Node):
             return
         self._last_inference_time = now
         # Drop the old frame if the queue is full (no backpressure).
+        frame = (msg.data, getattr(msg, "header", None))
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(frame)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(frame)
             except queue.Full:
                 pass
 
@@ -554,7 +555,7 @@ class _PoseNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                jpeg_bytes, source_header = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
@@ -569,7 +570,7 @@ class _PoseNode(Node):
                     outputs, meta, self._confidence
                 )
                 persons = self._describe(boxes, scores, keypoints, frame, started)
-                self._publish(persons, frame, started)
+                self._publish(persons, frame, started, source_header=source_header)
             except Exception as e:
                 log.error(f"[pose] inference error: {e}", exc_info=True)
 
@@ -780,7 +781,7 @@ class _PoseNode(Node):
 
     def _publish(self, persons: list, frame=None,
                  started: Optional[float] = None, *,
-                 emit_gestures: bool = True) -> None:
+                 emit_gestures: bool = True, source_header=None) -> None:
         self._detect_count += 1
         self._person_count = len(persons)
         payload = {
@@ -822,12 +823,13 @@ class _PoseNode(Node):
         self._pub_skeleton.publish(skeleton_message)
 
         if emit_gestures:
-            self._publish_gesture_events_for(persons, payload["timestamp"])
+            self._publish_gesture_events_for(persons, payload["timestamp"], source_header)
 
         if self._pub_overlay is not None and frame is not None:
             self._publish_overlay_frame(persons, frame)
 
-    def _publish_gesture_events_for(self, persons: list, now: float) -> None:
+    def _publish_gesture_events_for(self, persons: list, now: float,
+                                    source_header=None) -> None:
         """Emit whatever transitions this frame caused, if anything.
 
         The tracker is advanced even when there is no publisher, so that
@@ -842,6 +844,14 @@ class _PoseNode(Node):
             log.warning(f"[pose] gesture tracking failed: {error}")
             return
         for event in events:
+            if event["event"] == "gesture_start":
+                stamp = getattr(source_header, "stamp", None)
+                stamp_ns = getattr(stamp, "sec", 0) * 10**9 + getattr(stamp, "nanosec", 0)
+                person = next((p for p in persons if p["id"] == event.get("track")), None)
+                if stamp_ns > 0 and person is not None:
+                    event["bbox"] = [round(float(value), 1) for value in person["box"]]
+                    event["source_stamp_ns"] = str(stamp_ns)
+                    event["source_frame_id"] = source_header.frame_id
             self._gesture_count += 1
             self._recent_gestures.append(event)
             if self._pub_gesture is None:
