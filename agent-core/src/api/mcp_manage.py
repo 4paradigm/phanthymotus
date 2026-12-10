@@ -855,6 +855,7 @@ async def mcp_get_tools(mcp_id: str):
 class MCPCallRequest(BaseModel):
     tool:      str
     arguments: dict = {}
+    replay_config: bool = False
 
 
 async def _handle_agentcore_call(req: MCPCallRequest):
@@ -1328,7 +1329,10 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
             action = req.arguments.get('action')
             _SYSTEM_ACTIONS_NO_CONFIG = {'info', 'stop', 'config'}
             operator_reset = req.tool == 'vla' and action == 'reset_sync'
-            if action and action not in _SYSTEM_ACTIONS_NO_CONFIG and not operator_reset:
+            auto_config = action and action not in _SYSTEM_ACTIONS_NO_CONFIG and not operator_reset
+            replay = (req.replay_config and action == 'info'
+                      and not (config.main.get('core') or {}).get('project_running', False))
+            if auto_config or replay:
                 tools = target.get('tools') or []
                 tool_obj = next((t for t in tools if isinstance(t, dict) and t.get('name') == req.tool), None)
 
@@ -1338,18 +1342,17 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                 if instance_id:
                     saved_instance = config.main.get(f'tool_config:{mcp_id}:{req.tool}:{instance_id}', None) or {}
 
-                # Partition both rows by declared scope, dropping keys the
-                # current schema no longer advertises. Either row can hold
-                # either kind of key: older UI builds saved without filtering.
-                shared_cfg, instance_cfg = split_config_by_scope(tool_obj, saved_shared)
-                inst_shared, inst_own = split_config_by_scope(tool_obj, saved_instance)
-                merged_for_required = {**shared_cfg, **inst_shared, **instance_cfg, **inst_own}
+                if auto_config:
+                    # Older rows can contain fields from either scope.
+                    shared_cfg, instance_cfg = split_config_by_scope(tool_obj, saved_shared)
+                    inst_shared, inst_own = split_config_by_scope(tool_obj, saved_instance)
+                    merged_for_required = {**shared_cfg, **inst_shared, **instance_cfg, **inst_own}
 
-                missing = missing_required_config(tool_obj, merged_for_required)
-                if missing:
-                    return {'code': 400,
-                            'message': f'[{req.tool}] 尚未配置：缺少 {"、".join(missing)}，请先在卡片配置里填写后再启动。',
-                            'data': None}
+                    missing = missing_required_config(tool_obj, merged_for_required)
+                    if missing:
+                        return {'code': 400,
+                                'message': f'[{req.tool}] 尚未配置：缺少 {"、".join(missing)}，请先在卡片配置里填写后再启动。',
+                                'data': None}
 
                 for cfg_body, extra_args in plan_config_calls(
                         tool_obj, saved_shared, saved_instance, instance_id):
@@ -1359,6 +1362,19 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
                         'params': {'name': req.tool,
                                    'arguments': {'action': 'config', **cfg_body, **extra_args}},
                     }
+                    if replay:
+                        # Recheck after each await: the project may have started mid-replay.
+                        if (config.main.get('core') or {}).get('project_running', False):
+                            break
+                        try:
+                            # Best effort; neither forward the reply nor follow redirects with secrets.
+                            replay_timeout = aiohttp.ClientTimeout(total=min(timeout_s or 2.0, 2.0))
+                            async with session.post(url, json=cfg_payload, headers=headers,
+                                                    timeout=replay_timeout, allow_redirects=False):
+                                pass
+                        except Exception:
+                            pass
+                        continue
                     async with session.post(url, json=cfg_payload, headers=headers) as resp:
                         cfg_data = await resp.json(content_type=None)
                         cfg_error = cfg_data.get('error')

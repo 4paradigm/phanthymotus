@@ -14,7 +14,7 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
 @pytest.mark.parametrize('scenario', [
     'prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden',
     'mixed', 'mixed-dynamic', 'mixed-depth', 'depth-first', 'single', 'manual', 'duplicate',
-    'probe', 'probe-error', 'late-probe',
+    'probe', 'probe-clean', 'probe-error', 'late-probe', 'budget-update', 'budget-clamp',
 ])
 def test_instance_preview_and_save(scenario):
     result = subprocess.run(
@@ -83,9 +83,10 @@ globalThis.CustomEvent ||= class extends Event { constructor(type, {detail}) { s
 const deferred = () => {
   let resolve; const promise = new Promise(r => resolve = r); return {promise, resolve};
 };
-const pending = deferred(), pendingPut = deferred(), pendingConfig = deferred();
+const pending = deferred(), pendingPut = deferred();
 const flush = () => new Promise(r => setImmediate(r));
-const probeScenario = ['probe', 'probe-error', 'late-probe'].includes(scenario);
+const probeScenario = ['probe', 'probe-clean', 'probe-error', 'late-probe'].includes(scenario);
+const budgetScenario = ['budget-update', 'budget-clamp'].includes(scenario);
 const depth = ['mixed-depth', 'depth-first'].includes(scenario);
 const card = (id, mcpId, toolName) => ({id, mcpId, toolName});
 const edge = (fromCardId, toCardId, fromPortIdx, toPortIdx, format) => (
@@ -100,6 +101,9 @@ const camera = {topic_out: [{format: 'image/jpeg', topic: '/wrong'}, {format: 'i
 const budget = {schema: 'motus.sync_chunk/1', ready_topic: '/servo/ready', receipt_topic: '/servo/terminal',
                 max_infer_wait_ms: 5000, max_state_drift: [.03], max_exec_steps: 6, chunk_deadline_ms: 15000};
 if (scenario === 'malformed') budget.max_state_drift = ['0.03'];
+const oldBudget = {max_infer_wait_ms: 4000, max_state_drift: [.04], max_exec_steps: 20, chunk_deadline_ms: 15000};
+const newBudget = {max_infer_wait_ms: 6000, max_state_drift: [.02], max_exec_steps: 50, chunk_deadline_ms: 45000};
+if (budgetScenario) Object.assign(budget, newBudget);
 const layout = {cards: [card('v', 'actu', 'vla'), card('c', 'driver', 'camera'), card('s', 'driver', 'servo')],
   connections: [edge('c', 'v', 1, 0, 'image/jpeg'), edge('c', 'v', 1, 0, 'image/jpeg'),
                 edge('c', 'v', 0, 1, 'image/jpeg'), edge('c', 'v', 2, 0, 'image/jpeg'),
@@ -129,17 +133,12 @@ globalThis.fetch = async (url, opt) => {
   if (opt?.method === 'PUT') {
     writes.push([url, JSON.parse(opt.body)]);
     if (probeScenario) await pendingPut.promise;
-    return rpc({code: 200});
+    return scenario === 'probe-error' ? rpc({code: 400, message: secret}) : rpc({code: 200});
   }
   if (url === '/api/canvas/layout') return rpc({code: 200, data: layout});
-  const {tool, arguments: args} = JSON.parse(opt.body);
-  reads.push([tool, args]);
-  if (args.action === 'config') {
-    assert(probeScenario);
-    await pendingConfig.promise;
-    return scenario === 'probe-error' ? rpc({code: 400, message: secret}) : reply({state: 'idle', config: {}});
-  }
-  assert.equal(args.action, 'info');
+  const {tool, arguments: args, replay_config} = JSON.parse(opt.body);
+  reads.push([tool, args, replay_config]);
+  assert.equal(args.action, 'info', 'the browser must not replay config itself');
   if (tool === 'vla') {
     if (args.refresh) assert(probeScenario);
     if (!probeScenario) await pending.promise;
@@ -175,6 +174,9 @@ if (scenario === 'saved') {
   saved.camera_map['/actual'] = {camera_id: 'opaque<id>&', role: 'custom', cam_key: 'manual_rgb'};
 }
 if (scenario === 'empty' || scenario === 'hidden') saved.sync_chunk = {};
+if (budgetScenario) saved.sync_chunk = {
+  ...oldBudget, exec_steps: scenario === 'budget-clamp' ? 55 : 12, extension: 'preserve',
+};
 const shared = {provider: 'vla_cloud', endpoint: 'http://old.invalid', api_key: 'old-fake-key',
                 cloud_model_name: 'old-model', timeout_ms: 900};
 modal.seed(saved, shared);
@@ -199,38 +201,42 @@ const choose = async (topic, value) => {
 };
 if (scenario === 'closed') { assert.equal(sync.value, ''); assert.equal(writes.length, 0); }
 else if (probeScenario) {
-  const button = body.querySelector('.vla-probe-btn');
-  assert.equal(button.textContent, '探测模型');
-  if (scenario === 'late-probe') pending.resolve(); // Allow downstream camera/Servo lookups to answer.
+  const button = body.querySelectorAll('.vla-probe-btn').find(e => e.textContent === '探测模型');
+  if (scenario === 'late-probe') pending.resolve();
   await flush();
   assert.equal(selectFor('/actual').value, '');
-  field('cloud_model_name').value = 'new-model';
-  await field('cloud_model_name').fire('input');
-  const probe = button.fire('click');
-  await flush();
-  const latest = {...shared, cloud_model_name: 'new-model'};
-  assert.deepEqual(writes, [['/api/canvas/tool-config/actu/vla', latest]]);
   const vlaActions = () => reads.filter(([tool]) => tool === 'vla').map(([, args]) => args);
-  assert.deepEqual(vlaActions().map(a => [a.action, a.probe, a.refresh]), [['info', true, undefined]]);
-  pendingPut.resolve();
+  const actions = () => vlaActions().map(a => [a.action, a.probe, a.refresh]);
+  const initial = ['info', true, undefined];
+  assert.deepEqual(actions(), [initial]);
+  if (scenario === 'probe-clean') {
+    await button.fire('click');
+    assert.deepEqual(writes, []);
+  } else {
+    field('cloud_model_name').value = 'new-model';
+    await field('cloud_model_name').fire('input');
+    const probe = button.fire('click');
+    await flush();
+    assert.deepEqual(writes, [['/api/canvas/tool-config/actu/vla', {...shared, cloud_model_name: 'new-model'}]]);
+    assert.deepEqual(actions(), [initial], 'a pending PUT must not refresh');
+    if (scenario === 'late-probe') await ids['tool-config-close'].fire('click');
+    pendingPut.resolve();
+    await probe;
+  }
   await flush();
-  assert.deepEqual(vlaActions().map(a => a.action), ['info', 'config']);
-  assert.deepEqual(vlaActions()[1], {action: 'config', ...latest});
-  if (scenario === 'late-probe') await ids['tool-config-close'].fire('click');
-  pendingConfig.resolve();
-  await probe;
-  await flush();
-  if (scenario === 'probe') {
-    assert.deepEqual(vlaActions().map(a => [a.action, a.probe, a.refresh]),
-      [['info', true, undefined], ['config', undefined, undefined], ['info', true, true]]);
-    for (const args of vlaActions().filter(a => a.action === 'info')) {
-      for (const name of Object.keys(shared)) assert(!(name in args));
+  if (scenario === 'probe' || scenario === 'probe-clean') {
+    assert.deepEqual(actions(), [initial, ['info', true, true]]);
+    for (const tool of ['vla', 'camera', 'servo']) {
+      assert.equal(reads.filter(([name]) => name === tool).length, 2);
     }
     assert.equal(field('rate_hz').value, '');
     assert.equal(field('rate_hz').placeholder, '19');
     assert.equal(selectFor('/actual').value, 'fresh_rgb');
   } else {
-    assert.equal(vlaActions().length, 2);
+    assert.deepEqual(actions(), [initial]);
+    if (scenario === 'probe-error') {
+      assert(body.querySelectorAll('.vla-status-pill').some(e => e.dataset.state === 'error'));
+    }
     assert(!JSON.stringify([...body.all().map(e => [e.textContent, e.title]), ...alerts]).includes(secret));
   }
 } else {
@@ -312,6 +318,25 @@ else if (probeScenario) {
     assert.equal(selectFor('/actual').value, 'top_rgb');
     assert.deepEqual(JSON.parse(map.value), {...saved.camera_map,
       '/actual': {camera_id: 'opaque<id>&', role: 'top', cam_key: 'top_rgb'}});
+  } else if (budgetScenario) {
+    const status = wrapper.querySelector('.vla-status-pill');
+    const button = wrapper.querySelector('.vla-probe-btn');
+    const steps = wrapper.all().find(e => e.type === 'number');
+    assert.equal(status.dataset.state, 'dirty');
+    assert.equal(status.textContent, '驱动预算已更新（上限 50 步）');
+    assert.equal(button.textContent, '同步驱动预算');
+    assert.equal(button.hidden, false);
+    assert.deepEqual(JSON.parse(sync.value), saved.sync_chunk);
+    assert.deepEqual(writes, []);
+    await button.fire('click');
+    const execSteps = Math.min(50, saved.sync_chunk.exec_steps);
+    assert.deepEqual(JSON.parse(sync.value), {...saved.sync_chunk, ...newBudget, exec_steps: execSteps});
+    assert.equal(String(steps.max), '50');
+    assert.equal(String(steps.value), String(execSteps));
+    assert.equal(status.dataset.state, 'ready');
+    assert.equal(status.textContent, '已核实 Servo 同步预算');
+    assert.equal(button.hidden, true);
+    assert.deepEqual(writes, []);
   } else if (scenario === 'saved') {
     assert.deepEqual(JSON.parse(sync.value), saved.sync_chunk);
     assert.equal(selectFor('/actual').value, 'manual_rgb');
@@ -330,5 +355,11 @@ else if (probeScenario) {
   if (scenario === 'hidden') payload.sync_chunk = {};
   else if (sync.value) payload.sync_chunk = JSON.parse(sync.value);
   assert.deepEqual(writes, [['/api/canvas/tool-config/actu/vla/v', payload]]);
+}
+assert(reads.length > 0);
+for (const [, args, replay] of reads) {
+  assert.equal(replay, true);
+  assert.equal(args.action, 'info');
+  for (const key of [...Object.keys(shared), 'replay_config']) assert(!(key in args));
 }
 """

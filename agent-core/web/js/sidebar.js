@@ -1377,7 +1377,10 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
     try {
       const reply = await fetch('/api/mcp/' + encodeURIComponent(entry.mcpId) + '/call', {
         signal, method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tool: entry.toolName, arguments: { action: 'info', instance_id: entry.id, ...flags } }),
+        body: JSON.stringify({
+          tool: entry.toolName, ...(!isProjectRunning() ? { replay_config: true } : {}),
+          arguments: { action: 'info', instance_id: entry.id, ...flags },
+        }),
       });
       const result = await reply.json();
       return reply.ok && result?.code === 200 ? parseToolReply(result.data) : null;
@@ -1877,17 +1880,18 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       wrapper.append(head);
       const field = { wrapper, status, input, advanced, dirty: false };
       input.addEventListener('input', () => { field.dirty = true; field.auto = false; });
+      field.button = _vlaPreviewElement('button', key === 'camera_map' ? '探测模型' : '同步驱动预算');
+      field.button.type = 'button';
+      field.button.className = 'tool-config-options-btn vla-probe-btn';
+      head.append(field.button);
       if (key === 'camera_map') {
         camera = field;
         camera.list = document.createElement('div');
         camera.list.className = 'vla-cam-list';
-        camera.button = _vlaPreviewElement('button', '探测模型');
-        camera.button.type = 'button';
-        camera.button.className = 'tool-config-options-btn vla-probe-btn';
-        head.append(camera.button);
         wrapper.append(camera.list);
       } else {
         sync = field;
+        sync.button.hidden = true;
         sync.steps = _vlaSyncEditor(wrapper, input);
       }
       wrapper.append(advanced);
@@ -2024,19 +2028,51 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   if (camera || sync) {
     const card = { mcpId, id: instanceId };
     let previewRevision = 0, budget;
+    const readBudgetDraft = () => {
+      try {
+        const current = JSON.parse(sync.input.value || '{}');
+        return _vlaObject(current) ? current : null;
+      } catch { return null; }
+    };
+    const updateBudgetStatus = () => {
+      if (!budget) return;
+      const draft = readBudgetDraft();
+      const differs = draft && Object.keys(draft).length > 0 && _vlaBudgetKeys.some(key => {
+        const wanted = budget[key], actual = draft[key];
+        return Array.isArray(wanted)
+          ? !Array.isArray(actual) || actual.length !== wanted.length || wanted.some((n, i) => n !== actual[i])
+          : actual !== wanted;
+      });
+      sync.button.hidden = !differs;
+      if (differs) {
+        _vlaStatus(sync.status, 'dirty', '驱动预算已更新（上限 ' + budget.max_exec_steps + ' 步）');
+      } else {
+        _vlaStatus(sync.status, 'ready', '已核实 Servo 同步预算');
+      }
+    };
+    const writeBudget = value => {
+      sync.input.value = JSON.stringify(value, null, 2);
+      sync.input.dispatchEvent(new Event('input'));
+    };
     const updateSync = () => {
       if (!sync) return;
       sync.wrapper.hidden = mode?.value !== 'sync_chunk';
       if (!stillOpen() || saving || sync.wrapper.hidden || sync.dirty || !budget) return;
-      try {
-        const current = JSON.parse(sync.input.value || '{}');
-        if (!_vlaObject(current) || Object.keys(current).length) return;
-      } catch { return; }
-      sync.input.value = JSON.stringify(budget, null, 2);
-      sync.input.dispatchEvent(new Event('input'));
+      const current = readBudgetDraft();
+      if (!current || Object.keys(current).length) return;
+      writeBudget(budget);
       sync.auto = true;
     };
     mode?.addEventListener('change', updateSync);
+    sync?.input.addEventListener('input', updateBudgetStatus);
+    sync?.button.addEventListener('click', () => {
+      if (!stillOpen() || saving || isProjectRunning() || sync.button.hidden || !budget) return;
+      const current = readBudgetDraft();
+      if (!current) return;
+      const exec_steps = _vlaPositive(current.exec_steps)
+        ? Math.min(current.exec_steps, budget.max_exec_steps) : budget.exec_steps;
+      writeBudget({ ...current, ...budget, exec_steps });
+    });
     updateSync();
     const probePreview = async (refresh = false) => {
       const request = ++previewRevision, revision = cloudRevision;
@@ -2061,11 +2097,14 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
       }
       if (!sync) return;
       budget = preview?.budget;
-      _vlaStatus(sync.status, budget ? 'ready' : 'empty', budget
-        ? '已核实 Servo 同步预算'
-        : '未核实到唯一 Servo 的同步预算，请使用高级 JSON。');
-      if (!budget && !sync.dirty) sync.advanced.open = true;
-      updateSync();
+      if (budget) {
+        updateSync();
+        updateBudgetStatus();
+      } else {
+        sync.button.hidden = true;
+        _vlaStatus(sync.status, 'empty', '未核实到唯一 Servo 的同步预算，请使用高级 JSON。');
+        if (!sync.dirty) sync.advanced.open = true;
+      }
     };
     camera?.button.addEventListener('click', async () => {
       if (saving || probing || _vlaSharedWrites.has(sharedKey) || !stillOpen()) return;
@@ -2081,19 +2120,9 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
           if (!(await ensureEdit()) || !stillOpen() || isProjectRunning()) return;
           const revision = cloudRevision;
           const stored = { ..._toolConfigs[sharedKey], ...readValues(sharedHost.querySelectorAll('[data-key]'), true) };
-          const shared = Object.fromEntries(sharedKeys.filter(key => Object.hasOwn(stored, key))
-            .map(key => [key, stored[key]]));
           const disk = await fetch(base, { ...put, body: JSON.stringify(stored) });
           if (!disk.ok || (await disk.json())?.code !== 200) throw new Error();
           _toolConfigs[sharedKey] = stored;
-          if (!stillOpen() || revision !== cloudRevision) return;
-          const rpc = await fetch('/api/mcp/' + encodeURIComponent(mcpId) + '/call', {
-            ...put, method: 'POST',
-            body: JSON.stringify({ tool: toolName, arguments: { ...shared, action: 'config' } }),
-          });
-          const result = await rpc.json();
-          const data = parseToolReply(result?.data);
-          if (!rpc.ok || result?.code !== 200 || data.error || !['idle', 'running', 'paused'].includes(data.state)) throw new Error();
           if (!stillOpen() || revision !== cloudRevision) return;
           cloudDirty = false;
         }
