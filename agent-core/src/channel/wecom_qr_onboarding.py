@@ -115,7 +115,8 @@ async def _run(session):
         session.state = 'connected' if adapter and adapter.status() == 'connected' else 'saved'
     except Exception as exc:
         print(f'[wecom] QR setup failed: phase={session.state} error_type={type(exc).__name__}')
-        session.state = ('saved' if session.channel_id else 'expired' if isinstance(exc, TimeoutError)
+        session.state = ('saved' if session.channel_id
+                         else 'expired' if isinstance(exc, (asyncio.TimeoutError, TimeoutError))
                          else 'id_conflict' if session.state == 'configuring' and isinstance(exc, ValueError)
                          else 'failed')
     finally:

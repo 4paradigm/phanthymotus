@@ -164,7 +164,8 @@ class WecomAdapter(ChannelAdapter):
             if isinstance(error, (WecomError, asyncio.CancelledError)):
                 raise
             detail = ('subscription timed out; check wss://openws.work.weixin.qq.com:443 and API mode'
-                      if isinstance(error, TimeoutError) else f'SDK startup failed ({_sdk_error_detail(error)})')
+                      if isinstance(error, (asyncio.TimeoutError, TimeoutError))
+                      else f'SDK startup failed ({_sdk_error_detail(error)})')
             raise WecomError(f'WeCom {detail}.') from None
         print(f'[wecom] adapter started: {self.channel_id}')
 
@@ -435,7 +436,7 @@ class WecomAdapter(ChannelAdapter):
                 raise WecomError('Cannot send: WeCom adapter is not connected.')
             try:
                 ack = await asyncio.wait_for(send(client), REPLY_ACK_TIMEOUT)
-            except (TimeoutError, asyncio.CancelledError) as error:
+            except (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError) as error:
                 cancelled = isinstance(error, asyncio.CancelledError)
                 if not cancelled or self._client is client:
                     reason = 'cancelled before its ACK' if cancelled else 'ACK timed out'

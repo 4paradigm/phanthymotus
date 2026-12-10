@@ -159,7 +159,7 @@ class TestProtocol:
         await asyncio.sleep(0)
         if mode != 'ack-timeout':
             task.cancel()
-        await client.closed.wait()
+        await asyncio.wait_for(client.closed.wait(), timeout=5)
         if mode == 'repeated-cancel':
             task.cancel()
             await asyncio.sleep(0.01)
@@ -215,6 +215,27 @@ class TestProtocol:
             assert 'delivery is unknown' in str(caught.value) and channel.status() == 'disconnected'
         if failure != 'image':
             channel._upload_reply_image.assert_not_awaited()
+
+    async def test_python310_timeouts(self, monkeypatch):
+        class LegacyTimeoutError(Exception):
+            pass
+        # Python 3.10's asyncio timeout is distinct from the built-in exception.
+        monkeypatch.setattr(asyncio, 'TimeoutError', LegacyTimeoutError)
+        channel = adapter()
+        client = channel._client
+        with pytest.raises(w.WecomError, match='delivery is unknown'):
+            await channel._send_request('request', AsyncMock(side_effect=LegacyTimeoutError()))
+        assert channel._client is None
+        client.on = lambda *args: None
+        client.connect = AsyncMock(side_effect=LegacyTimeoutError())
+        channel.config.update(CFG['config'])
+        monkeypatch.setattr(channel, '_create_client', lambda *args: client)
+        with pytest.raises(w.WecomError, match='subscription timed out'):
+            await channel.start()
+        monkeypatch.setattr(qr, '_scan', AsyncMock(side_effect=LegacyTimeoutError()))
+        session = qr.Session('timeout')
+        await qr._run(session)
+        assert session.state == 'expired'
 
 
 @pytest.fixture
