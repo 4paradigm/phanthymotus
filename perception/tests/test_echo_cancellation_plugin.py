@@ -1234,3 +1234,29 @@ def test_the_callback_cost_is_reported(plugin):
     cost = node.diagnostics()["callback_wall_ms_per_audio_s"]
     assert cost is not None and cost >= 0.0
     assert "cpu_ms_per_audio_s" not in node.diagnostics()
+
+
+def test_published_stamps_follow_the_microphone_through_gaps():
+    """12-10 U1: the browser mic arrives in pieces that are not a multiple of the
+    16 ms block, and 8% of them never arrive. The published stamps used to be a
+    running sum re-anchored only when the output buffer happened to be empty —
+    which with those sizes it never was — so every gap was lost from the sum and
+    the stamps fell tens of seconds behind. ASR dates utterances from them."""
+    node = _cancelling_node()
+    rng = np.random.default_rng(7)
+    pieces = (1024, 1024, 682)          # one browser message, as agent-core splits it
+    wall = BASE_T
+    last_in = None
+    for _ in range(1200):               # ~90 s of audio
+        message_s = sum(pieces) / (ec.SAMPLE_RATE * ec.BYTES_PER_SAMPLE)
+        wall += message_s
+        if rng.random() < 0.08:
+            continue                    # lost on the way
+        for size in pieces:
+            pcm = (rng.normal(0, 300, size // 2)).astype('<i2').tobytes()
+            node._mic_cb(_chunk(pcm, wall))
+            last_in = wall
+    last = node._pub.raw_messages[-1].header.stamp
+    last_out = last.sec + last.nanosec * 1e-9
+    assert abs(last_in - last_out) < 0.2, f"stamps drifted by {last_in - last_out:.2f} s"
+    node.retire()

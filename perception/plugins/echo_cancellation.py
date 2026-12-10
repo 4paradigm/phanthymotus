@@ -1123,7 +1123,10 @@ class _EchoCancellationNode(Node):
         self._pending = b''        # mic samples not yet a whole block
         self._pending_t = 0.0      # time of the first pending sample
         self._out = b''            # cancelled samples not yet published
-        self._out_t = 0.0
+        # Mic-timeline time just past the last sample in `_out`. Every published
+        # stamp is derived from it (see `_cancel`), so a resync of the timeline
+        # reaches the output at once instead of never.
+        self._out_end_t = 0.0
 
         self._stats_lock = threading.Lock()
         self._stats: Dict[str, int] = {
@@ -1420,7 +1423,6 @@ class _EchoCancellationNode(Node):
 
             block_bytes = AEC_BLOCK * BYTES_PER_SAMPLE
             produced = bytearray()
-            produced_t = self._pending_t
             while len(self._pending) >= block_bytes:
                 block = np.frombuffer(self._pending[:block_bytes],
                                       dtype='<i2').astype(np.float32)
@@ -1431,15 +1433,23 @@ class _EchoCancellationNode(Node):
                 self._pending_t += AEC_BLOCK / SAMPLE_RATE
 
             if produced:
-                if not self._out:
-                    self._out_t = produced_t
                 self._out += bytes(produced)
+                # `_pending_t` now sits just past the last produced sample.
+                self._out_end_t = self._pending_t
 
             if len(self._out) < len(pcm):
                 return                      # not a whole chunk's worth yet
+            # Stamp by distance from the end of what has been produced, never by
+            # adding up what has been published. The running sum was re-anchored
+            # only when `_out` happened to be empty, and with chunks that are not
+            # a multiple of AEC_BLOCK it never is: from then on every gap in the
+            # microphone stream (12-10 U1, browser mic: 8% of chunks) was lost
+            # from the sum, and after half an hour the stamps ran tens of seconds
+            # behind the audio. ASR dates utterances from these stamps, so the
+            # robot's own sentences no longer overlapped its playback and a
+            # visitor's reply landed inside an old playback window.
+            stamp = self._out_end_t - len(self._out) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
             chunk, self._out = self._out[:len(pcm)], self._out[len(pcm):]
-            stamp = self._out_t
-            self._out_t += len(chunk) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
 
         if self._muted_by_choice(stamp):
             self._publish(b'\x00' * len(chunk), source, True, stamp=stamp)
