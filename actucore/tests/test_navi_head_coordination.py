@@ -601,3 +601,25 @@ def test_lidar_glitch_single_point_frame_is_ignored():
     assert plugin._lidar_points is prev_pts
     assert plugin._lidar_ms == prev_ms
 
+
+def test_tracker_converts_camera_bearing_to_body_frame_when_head_yawed():
+    """When the head is yawed left (+0.5 rad) and a person is centered in the
+    camera, the tracker must report the person at -0.5 rad (left) in base_link
+    so the chassis turns toward the person instead of walking straight past."""
+    from plugins.navi.track import Tracker
+
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    tracker = Tracker()
+    depth_left = {"body_from_optical": _mount_for(0.50, 0.50), "bands": {"center": 2.0}}
+    centered = {"objects": [
+        {"name": "person", "bbox_norm": [0.40, 0.20, 0.60, 0.80], "confidence": 0.95},
+    ]}
+    for _ in range(3):
+        track = tracker.step(detections=centered, depth=depth_left, target="person",
+                             config=cfg, ego=(0.0, 0.0, 0.0), dt=0.1)
+    assert track is not None
+    # Right-positive bearing_rad in base_link must be ~ -0.50 rad (target is left of body).
+    assert track.bearing_rad == pytest.approx(-0.50, abs=0.05)
+    assert track.position[1] > 0.8  # +y is left in base_link (~2.0 * sin(0.5) = 0.96 m)
+
+
