@@ -1161,8 +1161,10 @@ def _followup_verdict(*, start: float, end: float, wake_at: float, window_s: flo
     2. **从机器人说完开始计时。** 截止 = max(唤醒那句结束, 机器人最近一次说完) +
        window_s。机器人回答一轮要 6–10 s，从问句算起窗口只能设很长。
     3. **机器人说话时听到的不算**，那可能是它自己的回声。真要插话就叫唤醒词。
-    4. **同一个人。** 唤醒那句认出了说话人，追问必须是同一个 speaker_id；认不出
-       来的也不收。唤醒那句本身没认出人，这条就管不了，只靠前三条。
+    4. **不是别人。** 唤醒那句认出了说话人，追问认出是另一个 speaker_id 就不收；
+       认不出来的照收。U1 前台 12-10 机身麦实测：短句（「没有」「怎么应用？」）
+       多半认不出人，按「认不出不收」访客自己的回答被成批丢掉；回声已由前三条
+       和回声消除管住，这里只需挡住认得出的旁人。唤醒那句没认出人，这条不起作用。
 
     外加总时长上限 FOLLOWUP_MAX_TOTAL_S，从唤醒算起。
     """
@@ -1175,8 +1177,8 @@ def _followup_verdict(*, start: float, end: float, wake_at: float, window_s: flo
     deadline = max(wake_at, robot_last_end) + window_s
     if start > deadline:
         return False, 'expired'
-    if wake_speaker and speaker != wake_speaker:
-        return False, 'other_speaker' if speaker else 'unknown_speaker'
+    if wake_speaker and speaker and speaker != wake_speaker:
+        return False, 'other_speaker'
     return True, 'followup'
 
 
