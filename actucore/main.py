@@ -142,17 +142,6 @@ class ActuCoreBundle:
             self._plugins.append(NaviPlugin(plugins_cfg["navi"], executor))
             log.info("NaviPlugin loaded")
 
-        trainer_cfg = plugins_cfg.get("vla_trainer") or {}
-        if isinstance(trainer_cfg, dict) and trainer_cfg.get("enabled", True):
-            from plugins.vla_trainer import VLATrainerPlugin
-            try:
-                trainer = VLATrainerPlugin(trainer_cfg, executor)
-            except ValueError:
-                log.error("vlatrainer management settings invalid; registering unconfigured card")
-                trainer = VLATrainerPlugin({}, executor)
-            self._plugins.append(trainer)
-            log.info("VLATrainerPlugin loaded")
-
         if not self._plugins:
             log.info("no cards enabled — ActuCore is running as an empty MCP host")
 
@@ -291,15 +280,13 @@ def make_handler():
                     args   = params.get("arguments") or {}
                     # info action is heartbeat probe — log at DEBUG to reduce noise
                     is_info = isinstance(args, dict) and args.get('action') == 'info'
-                    # Management arguments can be sensitive even when rejected by the card.
-                    log_payload = not is_info and name.partition('_')[0] != 'vlatrainer'
-                    if log_payload:
+                    if not is_info:
                         log.info(f"[mcp] tools/call: {name}({_brief(args)})")
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        if log_payload:
+                        if not is_info:
                             log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                 else:

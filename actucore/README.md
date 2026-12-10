@@ -9,11 +9,7 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 
 执行模型（VLA 策略、导航、抓取策略、locomotion、whole-body control）以**卡片**的形式挂在这里，聚合成一个 MCP HTTP server，由 Agent Core 通过 MCP JSON-RPC 调用。
 
-**当前提供 `vla`、`navi` 和 `vlatrainer`，均默认注册。** `enabled` 只决定卡片是否出现在工具列表里；执行仍受画布连线、协商和驱动保护约束。训练管理卡在未配置 Worker 时不会发请求，也不发布 ROS 指令。
-
-## `vlatrainer` 训练管理卡
-
-管理已封存的外部原始 episode、训练作业和候选部署，不负责采集或执行。`plugins.vla_trainer.recording_root` 默认 `/recordings/vla`；部署片段将宿主机的 `VLA_RECORDING_DIR` 只读挂到该路径，上传在独立的临时目录打包。通过管理配置指定 Worker origin 与 Bearer；没有设置时 `info` 返回 `configured: false`。配置与协议详见 [vlatrainer README](plugins/vla_trainer/README.md)。
+**当前提供 `vla` 与 `navi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
 
 ## `vla` 卡片
 

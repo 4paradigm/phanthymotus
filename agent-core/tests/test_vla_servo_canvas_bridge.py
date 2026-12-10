@@ -134,7 +134,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
 
     monkeypatch.setattr(vla.VLAPlugin, '_open_publisher', open_publisher)
     bundle = actucore.ActuCoreBundle({'plugins': {
-        'vla': {'enabled': True, 'topic': initial_topic}, 'vla_trainer': {'enabled': False},
+        'vla': {'enabled': True, 'topic': initial_topic},
     }})
     card, = bundle._plugins
     real_dispatch = bundle.dispatch

@@ -5,14 +5,6 @@
 mcp_port: 15730
 
 plugins:
-  vla_trainer:
-    enabled: true        # 默认注册；start/stop 只改变卡片状态，不启动 Worker 或取消作业。
-    endpoint: ""        # 宿主默认 HTTPS origin；明文仅回环或显式 RFC1918 IPv4。
-    # 录制目录独立只读挂载，默认宿主 /opt/embodied/models/recorder，可用 VLA_RECORDING_DIR 覆盖。
-    recording_root: /recordings/vla  # 未绑定 Worker 也可用 list_episodes 查询 M1 raw 与 Recorder ZIP。
-    api_key: ""         # 宿主管理 Bearer；留空从 ACTUCORE_VLA_TRAINER_API_KEY 读取。
-    # 受信画布可用 config 共享覆盖 endpoint/api_key；该动作不暴露给 LLM。
-
   vla:
     # enabled 只决定这张卡片**出不出现**在工具列表和侧边栏里，不决定它动不动。
     # 关掉后只有这张卡片不出现在画布上，不影响其他卡片。
