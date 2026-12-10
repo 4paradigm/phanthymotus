@@ -71,7 +71,7 @@ mistake. Reach for boxmot then, and revisit the licence question with it.
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -137,6 +137,7 @@ class Track:
     # track decides what the robot chases, exactly as creating one does, so it
     # is held to the same evidence — see `_hit`.
     reacquire_hits: int = 0
+    initial_hue: str = ""
 
     @property
     def drivable(self) -> bool:
@@ -202,11 +203,41 @@ def _measurement_std(range_m: float, config) -> float:
     return max(config.range_std_m, range_m * config.bearing_std_rad)
 
 
+@dataclass
+class SearchHint:
+    stamp: float
+    yaw: float
+    width: float
+    frames: int
+    border_turn: float
+    age_s: float = 0.
+
+
 class Tracker:
     """Holds the single track and the whole lifecycle. One instance per target."""
 
     def __init__(self):
         self.track: Track | None = None
+        self.matched_object = None
+        self.bearing_only_on_reused_depth = False
+        self._person_boxes = deque(maxlen=32)
+        self._confirmed_hues = Counter()
+        self.search_hint: SearchHint | None = None
+        self.last_measured_point = None
+        self._last_target_speed = 0.
+        self._last_scaled_width = None
+        self._scaled_widths = deque(maxlen=9)
+        self._last_range_source = None
+        self._last_visual_depth = None
+        self._last_obs_stamp = None
+        self._occluded_since_obs = False
+        self._visible_person = None
+        self._visible_yaw = 0.
+        self._odom_pos_drift = 0.
+        self._odom_yaw_drift = 0.
+        self._lost_for_s = 0.
+        self._soft_tentative = False
+        self._prev_people: tuple[float, list[np.ndarray]] | None = None
         # The payload stamp the lifecycle last counted. See `step`.
         self._last_stamp = None
         # Why the last tick did what it did — surfaced in info(), because a
@@ -214,10 +245,120 @@ class Tracker:
         # outside to a camera with nothing in front of it.
         self.last_reason = ""
 
+    @property
+    def person_continuously_visible(self) -> bool:
+        return self._visible_person is not None
+
+    def search_bearing(self, detections, depth, config, yaw_rate, dt):
+        """Guide a checked pivot from image bearings without updating identity or range."""
+        previous = self.search_hint
+        self.search_hint = None
+        detections = detections or {}
+        frame = detections.get("capture_frame_id")
+        optical_frame = depth.get("paired_frame_id", depth.get("frame_id"))
+        if frame and optical_frame and frame != optical_frame:
+            return None
+        stamp = detections.get("timestamp")
+        capture_ns = detections.get("capture_stamp_ns")
+        capture_ms = None
+        if type(capture_ns) is int and capture_ns > 0:
+            stamp = capture_ns / 1e9
+            capture_ms = capture_ns // 10**6
+        if (self.last_measured_point is None or config.reactive_intrinsics is None
+                or type(stamp) not in (int, float) or not math.isfinite(stamp)):
+            return None
+
+        mount = depth.get("body_from_optical") if config.reactive_vertical_intrinsics else None
+        optical_yaw = math.atan2(mount[1, 2], mount[0, 2]) if mount is not None else 0.
+        max_age = config.max_obs_age_ms / 1000.
+        required = max(3, config.confirm_hits)
+        if previous is not None:
+            previous.yaw = math.remainder(previous.yaw - yaw_rate * dt, math.tau)
+            previous.age_s += dt
+            if previous.age_s > max_age:
+                previous.frames = 0
+                previous.border_turn = 0.
+            if stamp <= previous.stamp:
+                self.search_hint = previous
+                if stamp == previous.stamp and previous.frames >= required:
+                    return math.remainder(previous.yaw - optical_yaw, math.tau)
+                return None
+        if mount is not None and depth.get("body_mount_required"):
+            # A new colour bearing needs the head pose at that exposure.
+            mount_ms = depth.get("paired_source_ms", depth.get("source_ms"))
+            if not frame or frame != optical_frame or capture_ms is None or capture_ms != mount_ms:
+                return None
+        width, fx, cx = config.reactive_intrinsics
+        origin = mount[:2, 3] if mount is not None else ((config.reactive_rear_m or 0.) / 2., 0.)
+        forward, left = self.last_measured_point - origin
+        expected = math.atan2(left, forward)
+        distance = float(np.linalg.norm(self.last_measured_point))
+        yaw_drift = min(.85 * config.half_fov_rad,
+                        self._odom_yaw_drift + (math.atan2(self._odom_pos_drift, max(distance, .5))
+                                                if self._odom_pos_drift > 0. else 0.))
+        yaw_gate = .65 * config.half_fov_rad + yaw_drift
+        for obj in detections.get("objects") or []:
+            box = obj.get("bbox_norm")
+            if (str(obj.get("name")).lower() != "person" or float(obj.get("confidence") or 0.) < config.min_confidence
+                    or not box or not 0. <= box[0] < box[2] <= 1.):
+                continue
+            u, v = obj.get("position") or (box[0] + box[2] - 1., box[1] + box[3] - 1.)
+            right = ((u + 1.) * (width - 1.) / 2. - cx) / fx
+            yaw = -math.atan(right)
+            if mount is not None:
+                height, fy, cy = config.reactive_vertical_intrinsics
+                down = ((v + 1.) * (height - 1.) / 2. - cy) / fy
+                x, y = mount[:2, :3] @ (right, down, 1.)
+                yaw = math.atan2(y, x)
+            if abs(math.remainder(yaw - expected, math.tau)) > yaw_gate:
+                continue
+            if self.search_hint is not None:
+                self.search_hint = None
+                return None
+            span = box[2] - box[0]
+            border = min(box[0], 1. - box[2])
+            # Some detectors report the last pixel as (width - 1) / width.
+            # A truncated box may keep the old bearing in view, but its
+            # apparent width cannot confirm a new bearing.
+            frames = int(border > 1. / width)
+            if frames and previous is not None and previous.frames:
+                elapsed = stamp - previous.stamp
+                drift = math.remainder(yaw - previous.yaw, math.tau)
+                if (elapsed <= max_age
+                        and abs(drift) <= 2. * config.bearing_std_rad + math.atan(span * width / fx)
+                        and min(span, previous.width) * 1.5 >= max(span, previous.width)):
+                    frames = previous.frames + 1
+            border_turn = math.remainder(yaw - optical_yaw, math.tau) if border <= span else 0.
+            self.search_hint = SearchHint(stamp, yaw, span, frames, border_turn)
+        if self.search_hint is not None and self.search_hint.frames >= required:
+            return math.remainder(self.search_hint.yaw - optical_yaw, math.tau)
+        return None
+
+    def person_at_depth(self, source_ms, max_age_ms, frame_id=None, *, host_ms=None):
+        """Match capture clocks, or host times for older VOP payloads."""
+        if host_ms is None:
+            host_ms = source_ms
+        best, best_age = None, math.inf
+        for capture, published, frame, obj in self._person_boxes:
+            if (capture is not None or frame) and (not frame or frame != frame_id):
+                continue
+            if capture is not None and source_ms is not None:
+                age = abs(capture - source_ms)
+            elif published is not None and host_ms is not None:
+                age = abs(published - host_ms)
+            elif source_ms is None and host_ms is None and not frame and obj is self.matched_object:
+                return obj  # Untimed, same-tick input from a standalone policy caller.
+            else:
+                continue
+            if age < best_age and age <= max_age_ms:
+                best, best_age = obj, age
+        return best
+
     # ── the tick ─────────────────────────────────────────────────────────────
 
     def step(self, *, detections, depth, target: str, config, ego, dt: float,
-             ego_measured: bool = True):
+             ego_measured: bool = True, reacquire_yaw=None, reacquire_hue="",
+             allow_delayed_bearing: bool = True, allow_soft_reacquire: bool = True):
         """Predict, associate, update. Returns the track if it may drive, else None.
 
         `ego` is our own twist as (vx, vy, wz) in the body frame. `ego_measured`
@@ -226,10 +367,16 @@ class Tracker:
         `detections` may be None (no fresh payload), which counts as a miss
         rather than as nothing happening.
         """
-        if self.track is not None:
+        if self.track is not None or self.last_measured_point is not None:
             self._predict(ego, dt, config, ego_measured)
+        if self.track is not None:
             self.track.age_s += dt
             self.track.since_obs_s += dt
+        if reacquire_yaw is not None and (self.track is None or not self.track.observed):
+            if allow_soft_reacquire and (self.track is None or self.track.state == TENTATIVE):
+                self._lost_for_s += dt
+            elif not allow_soft_reacquire:
+                self._lost_for_s = 0.
 
         # **One payload is one piece of evidence, however many times it is read.**
         #
@@ -244,20 +391,330 @@ class Tracker:
         #
         # Prediction still runs above: our own motion continues whether or not
         # a new picture arrived. Only the *evidence* is skipped.
+        if self._visible_person is not None:
+            self._visible_yaw += float(ego[2] or 0.) * dt
         stamp = (detections or {}).get("timestamp")
         if detections is not None and stamp is not None and stamp == self._last_stamp:
             return self.track if (self.track and self.track.drivable) else None
         self._last_stamp = stamp
 
         candidates = self._candidates(detections, depth, target, config)
-        matched = self._associate(candidates, config)
+        capture_ns = (detections or {}).get("capture_stamp_ns")
+        image_stamp = capture_ns / 1e9 if type(capture_ns) is int and capture_ns > 0 else stamp
+        # Only a fixed camera supplies a box displacement from chassis yaw.
+        lone_person = None
+        if (config.reactive_intrinsics and len(candidates) == 1
+                and (depth or {}).get("body_from_optical") is None and type(image_stamp) in (int, float)
+                and math.isfinite(image_stamp)):
+            candidate = candidates[0]
+            if (candidate["confidence"] >= config.min_confidence and candidate["box_width"] is not None
+                    and not any(obj is not candidate["obj"] and str(obj.get("name", "")).lower() == "person"
+                                for obj in detections["objects"])):
+                lone_person = candidate
+        visual_person, visual_motion = self._continue_visible_person(
+            detections, depth, image_stamp, candidates, config)
+        self._visible_yaw = 0.
+        if not candidates and not any(str(o.get("name", "")).lower() == "person"
+                                      for o in (detections or {}).get("objects") or []):
+            self._occluded_since_obs = True
+
+        recognised = False
+        soft_fallback = False
+        if reacquire_yaw is not None and (self.track is None or not self.track.observed):
+            single_visible = len(candidates) == 1
+            qualified = [c for c in candidates if c["range_measured"] and c["confidence"] >= config.min_confidence]
+            candidates = list(qualified)
+            known_hues = {hue for hue, hits in self._confirmed_hues.items() if hits >= config.confirm_hits}
+            if reacquire_hue not in ("", "neutral"):
+                known_hues.add(reacquire_hue)
+            yaw_gate = .65 * config.half_fov_rad
+            if self.last_measured_point is not None:
+                distance, bearing = polar_of(self.last_measured_point)
+                reacquire_yaw = -bearing
+                sigma = math.sqrt(config.gate_chi2) * _measurement_std(distance, config)
+                coast = config.max_coast_s
+                if self.track is not None and self.track.state != TENTATIVE:
+                    coast = min(coast, self.track.since_obs_s)
+                reach = sigma + self._last_target_speed * coast
+                # A lone known person can start walking while hidden. The
+                # width of an unclipped box times optical z is invariant to
+                # range for the same physical width and camera intrinsics.
+                if len(candidates) == 1:
+                    candidate = candidates[0]
+                    span = candidate["box_width"]
+                    width_matches = self._width_matches_range(span, candidate["range_m"], sigma)
+                    size_matches = width_matches
+                    offset = np.linalg.norm(candidate["body_point"] - self.last_measured_point)
+                    # Two independent position readings have sqrt(2) times
+                    # one reading's noise. A unique familiar person there,
+                    # or at the predicted reach with matching measured width,
+                    # already has the evidence of the original track.
+                    recognised = (single_visible and candidate["name"].lower() == "person"
+                                  and candidate["hue"] in known_hues
+                                  and bool(candidate["obj"].get("bbox_norm"))
+                                  and (offset <= math.sqrt(2.) * _measurement_std(distance, config)
+                                       or (size_matches and offset <= reach)))
+                    if size_matches:
+                        reach += .5 * config.target_accel_std * coast ** 2
+                        # After a multi-second occlusion/detour (track already lost, no
+                        # competing person in view), allow a lone person with matching
+                        # hue AND physical width on a fresh depth frame to reacquire
+                        # within plausible walking distance.
+                        source_ms = (depth or {}).get("source_ms")
+                        if (single_visible and self._occluded_since_obs
+                                and (self.track is None or self.track.state == TENTATIVE)
+                                and source_ms is not None and self._last_range_source is not None
+                                and source_ms > self._last_range_source
+                                and self._last_obs_stamp is not None
+                                and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
+                            elapsed = image_stamp - self._last_obs_stamp
+                            if elapsed > coast:
+                                walk = config.max_target_speed * min(elapsed, 6.)
+                                reach = max(reach, sigma + walk)
+                                yaw_gate = min(config.half_fov_rad,
+                                               yaw_gate + math.atan2(walk, max(distance, .5)))
+                source_ms = (depth or {}).get("source_ms")
+                if (visual_motion and visual_person["range_measured"]
+                        and visual_person["range_m"] > config.arrival_distance_m
+                        and self._width_matches_range(visual_person["box_width"], visual_person["range_m"], sigma)
+                        and source_ms is not None and self._last_range_source is not None
+                        and source_ms > self._last_range_source
+                        and (single_visible or self._last_visual_depth is None or source_ms > self._last_visual_depth)):
+                    if not single_visible:
+                        self._last_visual_depth = source_ms
+                    # Extend reach only for the one person continuously located in the images.
+                    candidates = [visual_person]
+                    elapsed, visual_yaw = visual_motion
+                    reach = max(reach, sigma + config.max_target_speed * elapsed)
+                    if not recognised:
+                        reacquire_yaw = visual_yaw
+                    known_hues.add(visual_person["hue"])
+                if single_visible and self._odom_pos_drift > 0.:
+                    reach += self._odom_pos_drift
+                    yaw_drift = min(.85 * config.half_fov_rad,
+                                    self._odom_yaw_drift + math.atan2(self._odom_pos_drift, max(distance, .5)))
+                    yaw_gate += yaw_drift
+                # When search_bearing has already centered the robot on a unique
+                # person after a long occlusion, do not reject them solely
+                # because the old last_measured_point is stale.
+                if ((self.track is None or self.track.state == TENTATIVE)
+                        and self.search_hint is not None
+                        and source_ms is not None and self._last_range_source is not None
+                        and source_ms > self._last_range_source
+                        and self._last_obs_stamp is not None
+                        and type(image_stamp) in (int, float) and math.isfinite(image_stamp)):
+                    elapsed = image_stamp - self._last_obs_stamp
+                    centered_lim = max(config.bearing_std_rad, config.arrive_align_tol * config.half_fov_rad)
+                    pool = [c for c in candidates
+                            if abs(math.atan2(c["body_point"][1], c["body_point"][0])) <= config.bearing_std_rad]
+                    if elapsed >= 6. and len(pool) == 1:
+                        only = pool[0]
+                        only_yaw = math.atan2(only["body_point"][1], only["body_point"][0])
+                        if (abs(only_yaw) <= centered_lim
+                                and self._width_matches_range(only["box_width"], only["range_m"], sigma)):
+                            walk = config.max_target_speed * min(elapsed, 25.)
+                            reach = max(reach, sigma + walk)
+                            reacquire_yaw = only_yaw
+                            candidates = [only]
+                candidates = [c for c in candidates
+                              if np.linalg.norm(c["body_point"] - self.last_measured_point) <= reach]
+            candidates = [c for c in candidates if
+                          abs(math.remainder(math.atan2(c["body_point"][1], c["body_point"][0]) - reacquire_yaw,
+                                             math.tau)) <= yaw_gate]
+            if len(candidates) > 1:
+                candidates = []
+            if ((not candidates or len(qualified) > 1)
+                    and qualified and allow_soft_reacquire
+                    and self._lost_for_s >= config.reacquire_grace_s
+                    and (self.track is None or self.track.state == TENTATIVE)):
+                if self.track is not None and self.track.state == TENTATIVE and self.track.hits >= 2:
+                    candidates = list(qualified)
+                else:
+                    candidates = [self._select_soft_candidate(qualified, known_hues, image_stamp, config)]
+                soft_fallback = True
+            if (qualified and type(image_stamp) in (int, float) and math.isfinite(image_stamp)
+                    and (self._prev_people is None or image_stamp > self._prev_people[0])):
+                self._prev_people = (image_stamp, [c["body_point"].copy() for c in qualified])
+        matched = candidates[0] if recognised and candidates else self._associate(candidates, config)
+        self.bearing_only_on_reused_depth = False
+        if (matched is None and allow_delayed_bearing and len(candidates) == 1
+                and self.track is not None and self.track.observed):
+            matched = self._bearing_on_delayed_depth(candidates[0], detections, depth, config)
+            self.bearing_only_on_reused_depth = matched is not None
+        self.matched_object = matched["obj"] if matched is not None else None
 
         if matched is None:
+            if (reacquire_yaw is not None and self.track is not None and self.track.state == TENTATIVE
+                    and not self._soft_tentative):
+                self.track = None   # An ambiguous frame breaks confirmation of the saved target.
+                self._soft_tentative = False
             self._miss(dt, config, candidates)
         else:
-            self._hit(matched, config)
+            starting = self.track is None or self.track.state == TENTATIVE
+            self._hit(matched, config, recognised=recognised)
+            if soft_fallback and not self.track.observed:
+                self._soft_tentative = True
+            if self.track.observed:
+                self._lost_for_s = 0.
+                if starting and self._soft_tentative:
+                    self._soft_tentative = False
+                    if matched["hue"] not in self._confirmed_hues:
+                        self._confirmed_hues.clear()
+                        self._scaled_widths.clear()
+            hue = matched["hue"]
+            if starting:
+                # RGB can establish a person's hue before the first depth arrives.
+                # Count only an unambiguous hue present throughout confirmation.
+                if matched is not lone_person or hue in ("", "neutral"):
+                    self.track.initial_hue = ""
+                elif self.track.hits == 1:
+                    self.track.initial_hue = hue
+                elif self.track.initial_hue != hue:
+                    self.track.initial_hue = ""
+                if self.track.initial_hue and self.track.hits >= config.confirm_hits:
+                    self._confirmed_hues[hue] = max(self._confirmed_hues[hue], self.track.hits)
+            if self.track.observed:
+                obj = matched["obj"]
+                if obj.get("name", "").lower() == "person" and obj.get("bbox_norm"):
+                    capture = capture_ns / 1e6 if type(capture_ns) is int and capture_ns > 0 else None
+                    published = stamp * 1000. if type(stamp) in (int, float) and math.isfinite(stamp) else None
+                    self._person_boxes.append((capture, published, detections.get("capture_frame_id"), obj))
+            if self.track.observed and matched["range_measured"]:
+                if (matched is lone_person or matched is visual_person) and hue not in ("", "neutral"):
+                    self._visible_person = (image_stamp, image_stamp, matched["obj"]["bbox_norm"], hue)
+                self._last_range_source = (depth or {}).get("source_ms")
+                if type(image_stamp) in (int, float) and math.isfinite(image_stamp):
+                    self._last_obs_stamp = image_stamp
+                self._occluded_since_obs = False
+                self.last_measured_point = matched["body_point"]
+                self._odom_pos_drift = 0.
+                self._odom_yaw_drift = 0.
+                self._last_target_speed = float(np.linalg.norm(self.track.mean[2:]))
+                if matched["box_width"]:
+                    self._scaled_widths.append(matched["box_width"] * matched["range_m"])
+                    self._last_scaled_width = float(np.median(self._scaled_widths))
+                if hue not in ("", "neutral"):
+                    self._confirmed_hues[hue] += 1
 
         return self.track if (self.track and self.track.drivable) else None
+
+    def _continue_visible_person(self, detections, depth, stamp, candidates, config):
+        """Continue the last fixed-camera box only if it has one unambiguous successor."""
+        visible = self._visible_person
+        self._visible_person = None
+        if (visible is None or not candidates or not config.reactive_intrinsics
+                or type(stamp) not in (int, float) or (depth or {}).get("body_from_optical") is not None):
+            return None, None
+        last_stamp, measured_stamp, old, hue = visible
+        if not 0. < stamp - last_stamp <= config.max_obs_age_ms / 1000.:
+            return None, None
+        width, fx, cx = config.reactive_intrinsics
+        before = math.atan(((old[0] + old[2]) * width / 2. - cx) / fx) + self._visible_yaw
+        old_span = old[2] - old[0]
+        people = [obj for obj in detections["objects"] if str(obj.get("name", "")).lower() == "person"]
+        successor = None
+        for obj in people:
+            box = obj.get("bbox_norm")
+            if not box:
+                return None, None
+            after = math.atan(((box[0] + box[2]) * width / 2. - cx) / fx)
+            new_span = box[2] - box[0]
+            span = min(old_span, new_span)
+            angle_limit = math.atan(span * width / (2. * fx)) + 2. * config.bearing_std_rad
+            if (abs(math.remainder(after - before, math.tau)) <= angle_limit
+                    and min(old[3], box[3]) > max(old[1], box[1])
+                    and max(old_span, new_span) <= 1.5 * span):
+                if successor is not None:
+                    return None, None
+                successor = obj
+        candidate = next((c for c in candidates if c["obj"] is successor), None)
+        if (candidate is None or not candidate["box_width"] or candidate["confidence"] < config.min_confidence
+                or (candidate["hue"] != hue and self._confirmed_hues[candidate["hue"]] < config.confirm_hits)):
+            return None, None
+        box = successor["bbox_norm"]
+        center = (box[0] + box[2]) / 2.
+        for obj in people:
+            if obj is successor:
+                continue
+            other = obj["bbox_norm"]
+            other_center = (other[0] + other[2]) / 2.
+            # An overlapping centre can indicate a crossing, even when the
+            # other person's colour or apparent width differs.
+            if (min(box[3], other[3]) > max(box[1], other[1]) and
+                    (box[0] <= other_center <= box[2] or other[0] <= center <= other[2])):
+                return None, None
+        self._visible_person = (stamp, measured_stamp, box, hue)
+        return candidate, (stamp - measured_stamp, -before)
+
+    def _bearing_on_delayed_depth(self, candidate, detections, depth, config):
+        """A moved box on the same old depth frame supplies only a new bearing."""
+        from . import policy
+
+        source = (depth or {}).get("source_ms")
+        if (source is None or source != self._last_range_source or not candidate["range_measured"]
+                or candidate["name"].lower() != "person" or candidate["range_m"] <= config.arrival_distance_m
+                or not self.matched_object or candidate["hue"] in ("", "neutral")
+                or candidate["hue"] != self.track.hue):
+            return None
+        frame = detections.get("capture_frame_id")
+        capture = detections.get("capture_stamp_ns")
+        if frame or capture is not None:
+            if not frame or frame != depth.get("frame_id") or type(capture) is not int or capture <= 0:
+                return None
+            image_ms = capture / 1e6
+            source = depth.get("capture_ms")
+        else:
+            stamp = detections.get("timestamp")
+            image_ms = stamp * 1000. if type(stamp) in (int, float) else None
+        if source is None or image_ms is None or not (image_ms - source > config.max_obs_age_ms):
+            return None
+        box = candidate["obj"].get("bbox_norm")
+        last = self.matched_object.get("bbox_norm")
+        if (not box or not last or min(box[2], last[2]) <= max(box[0], last[0])
+                or min(box[3], last[3]) <= max(box[1], last[1])):
+            return None
+        expected = self.track.range_m
+        sigma = math.sqrt(config.gate_chi2) * _measurement_std(expected, config)
+        if not self._width_matches_range(candidate["box_width"], expected, sigma):
+            return None
+        bearing = policy._bearing(candidate["obj"]) * config.half_fov_rad
+        visual = dict(candidate, point=point_of(expected, bearing), range_m=expected, range_measured=False)
+        return visual if self._gate_cost(visual, config) is not None else None
+
+    def _width_matches_range(self, span, distance, sigma):
+        return (span is not None and self._last_scaled_width is not None
+                and abs(span * distance - self._last_scaled_width) <= max(span * sigma, .25 * self._last_scaled_width))
+
+    def _neutral_width_compatible(self, candidate) -> bool:
+        """Require a neutral fallback to match the confirmed person's physical width."""
+        span = candidate["box_width"]
+        if span is None or self._last_scaled_width is None or not candidate["range_measured"]:
+            return True
+        scaled = span * candidate["range_m"]
+        return min(scaled, self._last_scaled_width) * 1.8 >= max(scaled, self._last_scaled_width)
+
+    def _select_soft_candidate(self, qualified, hues, image_stamp, config):
+        """Soft-preference takeover after grace period: prefer closer, centered,
+        high-confidence people, with soft bonuses for confirmed hue and ego-compensated motion."""
+        prev = self._prev_people
+        has_stamp = type(image_stamp) in (int, float) and math.isfinite(image_stamp)
+        dt_p = image_stamp - prev[0] if (prev is not None and has_stamp) else None
+        prev_pts = prev[1] if (dt_p is not None and 0.05 <= dt_p <= 1.0 and prev[1]) else None
+
+        def score(c):
+            dist_score = 1.5 / max(0.5, float(c["range_m"]))
+            yaw = abs(math.atan2(float(c["body_point"][1]), float(c["body_point"][0])))
+            center_pen = 0.8 * yaw / max(1e-3, config.half_fov_rad)
+            conf_score = 1.2 * float(c["confidence"])
+            hue_bonus = 0.6 if c["hue"] in hues else 0.0
+            motion_bonus = 0.0
+            if prev_pts is not None:
+                d_min = min(float(np.linalg.norm(c["body_point"] - p)) for p in prev_pts)
+                if 0.08 * dt_p <= d_min <= config.max_target_speed * dt_p + 0.35:
+                    motion_bonus = 0.7
+            return dist_score - center_pen + conf_score + hue_bonus + motion_bonus
+
+        return max(qualified, key=score)
 
     # ── 1. predict: mostly a statement about our own motion ──────────────────
 
@@ -274,6 +731,24 @@ class Tracker:
                       float(ego[2] or 0.0))
         rotation = _rotation(-wz * dt)
         translation = np.array([vx * dt, vy * dt], dtype=float)
+
+        if self._prev_people is not None:
+            stamp_p, pts_p = self._prev_people
+            self._prev_people = (stamp_p, [rotation @ (p - translation) for p in pts_p])
+        if self.last_measured_point is not None:
+            self.last_measured_point = rotation @ (self.last_measured_point - translation)
+            if track is None or not track.observed:
+                step_dist = math.hypot(vx, vy) * dt
+                step_yaw = abs(wz) * dt
+                if step_dist > 0. or step_yaw > 0.:
+                    radius = float(np.linalg.norm(self.last_measured_point))
+                    self._odom_pos_drift = min(2.0, self._odom_pos_drift + .15 * step_dist + .15 * step_yaw * radius)
+                    self._odom_yaw_drift = min(.75 * config.half_fov_rad, self._odom_yaw_drift + .15 * step_yaw)
+        if track is None:
+            return
+        if track.last_obs is not None:
+            # Both observations in the velocity re-update must share a body frame.
+            track.last_obs = rotation @ (track.last_obs - translation)
 
         # p' = R(p + v·dt − d),  v' = R·v
         transition = np.zeros((4, 4))
@@ -336,7 +811,10 @@ class Tracker:
                 continue
 
             bearing_rad = policy_mod._bearing(obj) * config.half_fov_rad
-            range_m = policy_mod.target_distance(obj, depth, config)
+            range_m = (policy_mod.person_torso_distance(obj, depth)
+                       if name == "person" else None)
+            if range_m is None:
+                range_m = policy_mod.target_distance(obj, depth, config)
             measured = range_m is not None
             if not measured:
                 # No depth at this object — a hole in the map, or the summary
@@ -346,9 +824,27 @@ class Tracker:
                 # must not be allowed to claim anything about how far.
                 range_m = (self.track.range_m if self.track is not None
                            else config.assumed_range_m)
+            point = point_of(range_m, bearing_rad)
+            body_point = point
+            if config.reactive_intrinsics and measured:
+                # Depth is optical z, not the length of an off-axis ray.
+                width, fx, cx = config.reactive_intrinsics
+                u, v = obj.get("position") or (0., 0.)
+                right = ((u + 1.) * (width - 1.) / 2. - cx) * range_m / fx
+                mount = depth.get("body_from_optical")
+                if mount is not None and config.reactive_vertical_intrinsics:
+                    height, fy, cy = config.reactive_vertical_intrinsics
+                    down = ((v + 1.) * (height - 1.) / 2. - cy) * range_m / fy
+                    body_point = mount[:2, :3] @ (right, down, range_m) + mount[:2, 3]
+                else:
+                    body_point = np.array([range_m + (config.reactive_rear_m or 0.) / 2., -right])
+            box = obj.get("bbox_norm") if name == "person" else None
+            box_width = box[2] - box[0] if box and 0. < box[0] < box[2] < 1. else None
             out.append({
                 "obj": obj,
-                "point": point_of(range_m, bearing_rad),
+                "box_width": box_width,
+                "body_point": body_point,
+                "point": point,
                 "confidence": confidence,
                 "hue": policy_mod.hue_of(obj),
                 "name": obj.get("name") or "",
@@ -377,6 +873,13 @@ class Tracker:
                          if c["confidence"] >= config.min_confidence]
             if not confident:
                 return None
+            if len(confident) > 1:
+                fov = max(1e-3, config.half_fov_rad)
+                return max(
+                    confident,
+                    key=lambda c: c["confidence"] - 0.55 * abs(
+                        math.atan2(float(c["point"][1]), float(c["point"][0]))) / fov,
+                )
             return max(confident, key=lambda c: c["confidence"])
 
         high = [c for c in candidates if c["confidence"] >= config.min_confidence]
@@ -428,6 +931,10 @@ class Tracker:
                  + 3.0 * std)
         if float(np.hypot(*residual)) > reach:
             return None
+        if (track.hue not in ("", "neutral")
+                and candidate["hue"] in ("", "neutral")
+                and not self._neutral_width_compatible(candidate)):
+            return None
         # Colour is a tie-break, never a gate. `object_key` already excludes
         # brightness because it swings with the lighting; hue is steadier but
         # still flickers, and rejecting on it would drop a track for a cloud
@@ -438,10 +945,14 @@ class Tracker:
 
     # ── 3. update ────────────────────────────────────────────────────────────
 
-    def _hit(self, candidate, config):
+    def _hit(self, candidate, config, *, recognised=False):
         point = candidate["point"]
         if self.track is None:
             self._create(candidate, config)
+            if recognised:
+                self.track.state = CONFIRMED
+                self.last_reason = "实测位置和外观吻合，原目标轨迹恢复"
+                return
             self.last_reason = (f"看到 {candidate['name']!r}，建立候选轨迹"
                                 f"（需 {config.confirm_hits} 帧确认）")
             return
@@ -463,7 +974,7 @@ class Tracker:
             # `describe()` should say so. It also bounds this state — at most
             # `confirm_hits` ticks can pass before the track is either accepted
             # or dropped by the coast budget.
-            if track.reacquire_hits < config.confirm_hits:
+            if not recognised and track.reacquire_hits < config.confirm_hits:
                 track.state = REACQUIRING
                 self.last_reason = (
                     f"疑似重新看到目标（{track.reacquire_hits}/{config.confirm_hits}）"
@@ -504,7 +1015,7 @@ class Tracker:
         track.since_obs_s = 0.0
 
         if track.state == TENTATIVE:
-            if track.hits >= config.confirm_hits:
+            if recognised or track.hits >= config.confirm_hits:
                 track.state = CONFIRMED
                 self.last_reason = f"轨迹确认（{track.hits} 帧）"
             else:

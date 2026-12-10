@@ -98,7 +98,7 @@ def _fake_engines(monkeypatch):
     # hardcoded name silently filed a Thai engine under "matcha-zh-en".
     monkeypatch.setattr(
         tts, "SherpaOnnxTTSPlugin",
-        lambda cfg, executor: _FakeEngine(cfg.get("engine", "matcha-zh-en"), cfg, executor,
+        lambda cfg, executor, on_status=None: _FakeEngine(cfg.get("engine", "matcha-zh-en"), cfg, executor,
                                           engines.add, delay=0.3),
     )
     monkeypatch.setattr(
@@ -196,7 +196,7 @@ def test_config_gives_up_waiting_and_reports_loading(monkeypatch, _fake_engines)
 
 def test_config_reports_a_build_failure_instead_of_loading(monkeypatch):
     class _Boom:
-        def __init__(self, cfg, executor):
+        def __init__(self, cfg, executor, on_status=None):
             raise RuntimeError("Protobuf parsing failed")
 
     monkeypatch.setattr(tts, "SherpaOnnxTTSPlugin", _Boom)
@@ -222,6 +222,28 @@ def test_info_reports_loading_while_the_new_engine_builds(monkeypatch, _fake_eng
     assert "matcha-zh-en" in info["desc"]
     # Other actions answer loading too, rather than hanging or lying.
     assert plugin.dispatch("tts", {"action": "speak", "text": "hi"})["state"] == "loading"
+
+
+def test_info_shows_the_download_progress_of_a_building_engine(monkeypatch):
+    """A first switch to a Kokoro engine downloads ~325 MB inside the build, while
+    the facade answers `info` itself; the downloader's line has to reach it, or the
+    card says only "Switching to ..." for minutes."""
+    release, reported = threading.Event(), threading.Event()
+
+    def build(cfg, executor, on_status=None):
+        on_status("Downloading phanthyvoice-zh-en: 42%")
+        reported.set()
+        release.wait(5)
+        return _FakeEngine(cfg["engine"], cfg, executor, lambda impl: None)
+
+    monkeypatch.setattr(tts, "SherpaOnnxTTSPlugin", build)
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "phanthyvoice-zh-en"})
+    assert reported.wait(5)
+    info = plugin.dispatch("tts", {"action": "info"})
+    assert info["state"] == "loading" and info["desc"] == "Downloading phanthyvoice-zh-en: 42%"
+    release.set()
 
 
 def test_switching_back_and_forth_keeps_one_engine_live(_fake_engines):
@@ -361,7 +383,7 @@ def test_engines_are_named_after_the_model_not_the_runtime():
     visible.
     """
     assert set(tts.TTS_ENGINES) == {"vits2-zh-en", "matcha-zh-en", "mms-th",
-                                    "kokoro-multi"}
+                                    "kokoro-multi", "phanthyvoice-multi", "phanthyvoice-zh-en"}
     assert tts.DEFAULT_TTS_ENGINE == "vits2-zh-en"
     for engine in tts.TTS_ENGINES:
         assert "_" not in engine, "asr_model uses hyphens; do not mix separators"
@@ -454,7 +476,7 @@ def test_engine_that_reports_error_after_construction_is_not_installed(monkeypat
             raise RuntimeError("no model")
 
     monkeypatch.setattr(tts, "SherpaOnnxTTSPlugin",
-                        lambda cfg, executor: _BrokenEngine())
+                        lambda cfg, executor, on_status=None: _BrokenEngine())
     plugin = tts.TTSPlugin({"engine": "matcha-zh-en"}, _FakeExecutor())
 
     info = plugin.dispatch("tts", {"action": "info"})
@@ -560,7 +582,7 @@ def test_a_deferred_start_that_fails_is_reported(monkeypatch, caplog):
 
     monkeypatch.setattr(
         tts, "SherpaOnnxTTSPlugin",
-        lambda cfg, executor: _FailingStart(cfg.get("engine", "matcha-zh-en"), cfg,
+        lambda cfg, executor, on_status=None: _FailingStart(cfg.get("engine", "matcha-zh-en"), cfg,
                                             executor, engines.add, delay=0.3),
     )
     monkeypatch.setattr(

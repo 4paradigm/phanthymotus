@@ -21,8 +21,11 @@ def create_session(kind: str = KIND_MAIN) -> str:
     """
     sid = str(uuid.uuid4())
     with _get_conn() as conn:
+        # summary_through = -1：「还没压缩过，turn_index 从 0 起单调递增」。续跑据此读回
+        # 全部未压缩轮次；NULL 只留给修复前写的老会话（序号不可信，按时间取最后几轮）。
+        # 不这样标，新会话在第一次压缩完成前重启，也会被当成老会话只读回 10 轮。
         conn.execute(
-            'INSERT INTO chat_sessions (id, started_at, kind) VALUES (?, ?, ?)',
+            'INSERT INTO chat_sessions (id, started_at, kind, summary_through) VALUES (?, ?, ?, -1)',
             (sid, time.time(), kind)
         )
         conn.commit()
@@ -111,8 +114,16 @@ def update_summary(session_id: str, text: str):
         conn.commit()
 
 
+# 有轮次，或者有 rolling summary（轮次全没写进库、只剩摘要的会话）
+_NON_EMPTY = "(turn_count > 0 OR COALESCE(rolling_summary, '') != '')"
+
+
 def list_sessions(limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
-    """Return recent sessions and total count. Excludes empty (0-turn) sessions.
+    """Return recent sessions and total count. Excludes empty sessions.
+
+    A session with no turn rows but a rolling summary is not empty: if every save_turn
+    failed while SQLite was locked and the summary landed later, the summary is the
+    only record of that conversation. It is listed, and its detail shows the summary.
 
     Ordered by last activity, not by start: a long-running session that just spoke
     belongs at the top, and ordering by `started_at` buried it under subagents that
@@ -120,10 +131,10 @@ def list_sessions(limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
     """
     with _get_conn() as conn:
         conn.row_factory = None
-        total = conn.execute('SELECT COUNT(*) FROM chat_sessions WHERE turn_count > 0').fetchone()[0]
+        total = conn.execute(f'SELECT COUNT(*) FROM chat_sessions WHERE {_NON_EMPTY}').fetchone()[0]
         rows = conn.execute(
             'SELECT id, started_at, ended_at, summary, turn_count, kind '
-            'FROM chat_sessions WHERE turn_count > 0 '
+            f'FROM chat_sessions WHERE {_NON_EMPTY} '
             'ORDER BY COALESCE(ended_at, started_at) DESC LIMIT ? OFFSET ?',
             (limit, offset)
         ).fetchall()
@@ -279,28 +290,127 @@ def search(query: str, limit: int = 10) -> list[dict]:
 
 # ── 重启续跑 ──────────────────────────────────────────────────────────────────
 
-def get_last_session_turns(limit: int = 10) -> dict | None:
-    """获取主代理最近一个 session 的最后 N 轮，用于重启续跑。
+def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | None:
+    """获取主代理最近一个 session 的历史，用于重启续跑。
 
     只认 main：子代理的对话也存在同一张表里，而"最近的一个 session"现在几乎总是
     某个后台子代理的 —— 它们每轮都落盘。续跑到那上面，主代理会把一段后台监控的
     transcript 当成自己的历史接着往下写，并且之后每个 turn 都追加进那个会话。
     老记录的 kind 列是迁移时统一填的 'main'，所以还要排掉带 `[subagent:` 前缀的。
+
+    会话存过 rolling summary（`summary_through` 非空）时，读回的是摘要 + 摘要之后
+    **全部**还没压缩的轮次（最多 max_uncovered 轮）—— 重启前后模型看到的是同一份
+    历史。以前只读回最后 `limit` 轮，摘要不落盘，重启一次压缩过的记忆就全没了
+    （U1 前台 2026-12-08：重启前摘要 1976 字，重启后从 552 字重新攒）。
+
+    max_uncovered 是有意的上限，和内存里的硬上限 `history_turns` 同一个数：未压缩轮次
+    只有压缩一直失败时才会超过它，那时内存里也只留最近这么多轮；更早的仍在库里，
+    search_history 能搜到，只是不进 prompt。
+
+    修复前写的老会话（`summary_through` 为 NULL）：turn_index 取的是内存窗口长度，
+    压缩、裁剪、重启后会回退并覆盖旧行，序号和时间顺序对不上（U1 上第 14 行是
+    15:28 的对话，15–17 行是 14:46 的）。在它上面直接用「摘要覆盖到第几号」会把
+    序号小、时间新、还没压缩的轮次当成已覆盖，下次重启读不回来。所以第一次续跑时
+    就地按**写入时间**重新编号成 0..n-1，再把最后 `limit` 轮之前的标成不续跑（和
+    以前只读回最后 `limit` 轮一样）。之后它和新会话走同一套规则。
+
+    只有摘要、一行都没有的会话也要续跑：库被锁时每轮 save_turn 都失败、之后摘要落库成功，
+    这些对话只存在于摘要里，按 turn_count 筛会把它们整个漏掉。
+
+    返回 {'session_id', 'turns', 'indexes', 'summary', 'next_index'}。
     """
     with _get_conn() as conn:
         row = conn.execute(
-            "SELECT id FROM chat_sessions WHERE turn_count > 0 "
+            "SELECT id, rolling_summary, summary_through FROM chat_sessions "
+            f"WHERE {_NON_EMPTY} "
             "AND kind = 'main' AND summary NOT LIKE '[subagent:%' "
             'ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 1'
         ).fetchone()
         if not row:
             return None
-        session_id = row[0]
+        session_id, summary, through = row
+        if through is None:
+            through = _renumber_legacy_session(conn, session_id, limit)
+            summary = None
         rows = conn.execute(
-            'SELECT messages FROM chat_messages WHERE session_id=? ORDER BY turn_index DESC LIMIT ?',
-            (session_id, limit)
+            'SELECT turn_index, messages FROM chat_messages '
+            'WHERE session_id=? AND turn_index > ? ORDER BY turn_index DESC LIMIT ?',
+            (session_id, through, max_uncovered)
         ).fetchall()
-    if not rows:
+        top = conn.execute(
+            'SELECT MAX(turn_index) FROM chat_messages WHERE session_id=?', (session_id,)
+        ).fetchone()[0]
+    if not rows and not summary:
         return None
-    turns = [json.loads(r[0]) for r in reversed(rows)]
-    return {'session_id': session_id, 'turns': turns}
+    rows = list(reversed(rows))
+    return {
+        'session_id': session_id,
+        'turns': [json.loads(r[1]) for r in rows],
+        'indexes': [r[0] for r in rows],
+        'summary': summary or None,
+        # 摘要覆盖到的序号也算用过：那几轮的行可能没写进库（save_turn 失败），只在摘要里。
+        # 只按现存的行算，新轮次会拿到 ≤ summary_through 的序号，下次重启被当成已压缩。
+        'next_index': max(top if top is not None else -1, through) + 1,
+    }
+
+
+def _renumber_legacy_session(conn, session_id: str, limit: int) -> int:
+    """把修复前的会话按写入时间重新编号为 0..n-1，返回续跑起点（只续最后 limit 轮）。
+
+    行的 id 不变，FTS 按 rowid 关联，不受影响。(session_id, turn_index) 上没有唯一
+    约束，逐行改写即可。
+    """
+    ids = [r[0] for r in conn.execute(
+        'SELECT id FROM chat_messages WHERE session_id=? '
+        'ORDER BY COALESCE(updated_at, created_at), id', (session_id,))]
+    for new_index, rowid in enumerate(ids):
+        conn.execute('UPDATE chat_messages SET turn_index = ? WHERE id = ?', (new_index, rowid))
+    through = max(-1, len(ids) - limit - 1)
+    conn.execute(
+        'UPDATE chat_sessions SET summary_through = ?, rolling_summary = NULL WHERE id = ?',
+        (through, session_id))
+    conn.commit()
+    return through
+
+
+def get_rolling_summary(session_id: str) -> str | None:
+    """会话已压缩部分的摘要（没有就是 None）。历史页面展示用。"""
+    with _get_conn() as conn:
+        row = conn.execute(
+            'SELECT rolling_summary FROM chat_sessions WHERE id = ?', (session_id,)
+        ).fetchone()
+    return (row[0] or None) if row else None
+
+
+def save_rolling_summary(session_id: str, summary: str, through: int) -> None:
+    """记下主会话的 rolling summary，以及它覆盖到的最后一个 turn_index。"""
+    with _get_conn() as conn:
+        conn.execute(
+            'UPDATE chat_sessions SET rolling_summary = ?, summary_through = ? WHERE id = ?',
+            (summary, through, session_id)
+        )
+        conn.commit()
+
+
+def delete_turn(session_id: str, turn_index: int) -> None:
+    """删掉一轮（turn 进行中落过盘、结束时又决定不进历史的那种）。"""
+    with _get_conn() as conn:
+        row = conn.execute(
+            'SELECT id FROM chat_messages WHERE session_id = ? AND turn_index = ?',
+            (session_id, turn_index)
+        ).fetchone()
+        if not row:
+            return
+        conn.execute('DELETE FROM chat_messages WHERE id = ?', (row[0],))
+        try:
+            _ensure_fts(conn)
+            conn.execute('DELETE FROM chat_messages_fts WHERE rowid = ?', (row[0],))
+        except Exception:
+            pass  # FTS is non-critical
+        conn.execute(
+            'UPDATE chat_sessions SET '
+            'turn_count = (SELECT COUNT(*) FROM chat_messages WHERE session_id = ?) '
+            'WHERE id = ?',
+            (session_id, session_id)
+        )
+        conn.commit()

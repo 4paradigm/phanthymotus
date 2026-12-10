@@ -267,19 +267,19 @@ async function _fetchSession(sessionId) {
     const res = await fetch(`/api/history/sessions/${sessionId}`);
     const data = await res.json();
     if (sessionId !== _activeSessionId) return;  // 期间切走了
-    _renderChat(data.messages, data.turn_times || []);
+    _renderChat(data.messages, data.turn_times || [], data.rolling_summary || '');
   } catch (e) {
     if (!_chatSig) _chat.innerHTML = '<div class="history-placeholder">读不到这段对话。确认机器在线后点「刷新」重试。</div>';
   }
 }
 
-function _renderChat(turns, turnTimes) {
-  if (!turns.length) {
+function _renderChat(turns, turnTimes, rollingSummary = '') {
+  if (!turns.length && !rollingSummary) {
     _chat.innerHTML = '<div class="history-placeholder">此会话无消息</div>';
     _chatSig = '';
     return;
   }
-  const sig = JSON.stringify([_activeSessionId, turns, turnTimes]);
+  const sig = JSON.stringify([_activeSessionId, turns, turnTimes, rollingSummary]);
   if (sig === _chatSig) return;
   const firstRender = !_chatSig;
   _chatSig = sig;
@@ -292,7 +292,12 @@ function _renderChat(turns, turnTimes) {
   const openCards = new Set();
   _chat.querySelectorAll('details[open]').forEach(d => openCards.add(d.dataset.key));
 
-  const summaryHtml = _renderUsageSummary(turns);
+  // 已压缩部分的摘要：轮次都在库里时它只是重复，收起；轮次没写进库时它是唯一的记录，展开
+  const rollingHtml = rollingSummary
+    ? `<details class="history-rolling-summary" data-key="rolling"${turns.length && !openCards.has('rolling') ? '' : ' open'}>
+        <summary>已压缩对话的摘要</summary><div>${_escape(rollingSummary)}</div></details>`
+    : '';
+  const summaryHtml = rollingHtml + _renderUsageSummary(turns);
   const html = turns.map((turn, i) => {
     const msgs = turn.map((msg, j) => _renderMessage(msg, `${i}-${j}`, openCards)).join('');
     const usage = _extractTurnUsage(turn);

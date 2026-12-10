@@ -905,14 +905,20 @@ def test_retire_leaves_the_executor_before_destroying_anything():
 
 # ── payload fields ───────────────────────────────────────────────────────────
 
-def test_published_payload_carries_count_and_latency():
+def _stamped(width, sec, nanosec=0):
+    msg = _FakeCompressedImage(frame_bytes(width, 100))
+    msg.header.stamp.sec, msg.header.stamp.nanosec = sec, nanosec
+    return msg
+
+
+@pytest.mark.parametrize("sec,nanosec,image_stamp", [(42, 125_000_000, 42.125), (0, 0, None)])
+def test_published_payload_carries_count_latency_and_the_frame_stamp(sec, nanosec, image_stamp):
     """Mirrors plugins/face.py: a consumer should not have to len() the list,
     and latency is the number an operator actually watches."""
     plugin, executor = _plugin(
         model=_FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]]))
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    node._image_cb(_FakeCompressedImage(frame_bytes(200, 100)))
+    node = _node_with(plugin, executor)
+    node._image_cb(_stamped(200, sec, nanosec))
 
     pub = node.publishers[0]
     assert _wait_until(lambda: bool(pub.messages))
@@ -921,9 +927,41 @@ def test_published_payload_carries_count_and_latency():
     assert payload["count"] == len(payload["objects"])
     assert isinstance(payload["latency_ms"], int)
     assert payload["latency_ms"] >= 0
-    # `timestamp` keeps its name — face calls it `ts`, but renaming vop's would
-    # break every existing reader of {topic}/objects.
-    assert "timestamp" in payload
+    # `timestamp` stays the publication time: navi/track.py dedupes on it, and
+    # an unstamped camera would make every result equal. The frame's own stamp
+    # rides beside it, and only when the camera set one.
+    assert payload["timestamp"] > 1e9
+    assert payload.get("image_stamp") == image_stamp
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
+    model = _FakeModel(rows=[[0.0, 0.0, 50.0, 50.0, 0.9, 0]])
+    inferring, release = threading.Event(), threading.Event()
+    infer = model.infer
+
+    def slow_first(frame):
+        if frame.shape[1] == 100:
+            inferring.set()
+            release.wait(timeout=5)
+        return infer(frame)
+
+    model.infer = slow_first
+    plugin, executor = _plugin(model=model)
+    node = _node_with(plugin, executor)
+    node._frame_interval = 0
+    node._image_cb(_stamped(100, 1))
+    assert inferring.wait(timeout=2)
+    node._image_cb(_stamped(200, 2))
+    node._image_cb(_stamped(400, 3))  # Replaces frame 2 in the one-slot queue.
+    release.set()
+
+    pub = node.publishers[0]
+    assert _wait_until(lambda: len(pub.messages) >= 2)
+    # Each result carries its own frame's stamp: the 400 px frame is stamped 3.
+    assert [(m["image_stamp"], m["objects"][0]["position"][0])
+            for m in map(json.loads, pub.messages)] == [(1.0, -0.5), (3.0, -0.875)]
+    plugin.dispatch("vop", {"action": "stop"})
 
 
 def test_an_empty_detection_still_reports_count_zero():

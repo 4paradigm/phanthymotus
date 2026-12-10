@@ -732,8 +732,13 @@ class _VOPNode(Node):
         }
         if source_header is not None:
             stamp = source_header.stamp
-            stamp_ns = getattr(stamp, "sec", 0) * 10**9 + getattr(stamp, "nanosec", 0)
+            seconds = getattr(stamp, "sec", 0)
+            nanoseconds = getattr(stamp, "nanosec", 0)
+            stamp_ns = seconds * 10**9 + nanoseconds
             if stamp_ns > 0:
+                # Keep the upstream capture time in seconds for consumers such
+                # as navigation, and the exact stamp for Pose association.
+                payload["image_stamp"] = seconds + nanoseconds / 10**9
                 payload["source_stamp_ns"] = str(stamp_ns)
                 payload["source_frame_id"] = getattr(source_header, "frame_id", "")
         if source_boxes is not None:

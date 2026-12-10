@@ -374,10 +374,12 @@ def ensure_verified_bundle(
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            if _bundle_matches(model_dir, files):
+            pending = {filename: metadata for filename, metadata in files.items()
+                       if not _file_matches(os.path.join(model_dir, filename), metadata)}
+            if not pending:
                 log.info(f"[model_downloader] {name}: verified by another instance")
                 return paths
-            _download_verified_bundle(name, base_url, model_dir, files,
+            _download_verified_bundle(name, base_url, model_dir, pending,
                                       progress_cb=progress_cb)
         finally:
             if fcntl is not None:
@@ -640,7 +642,7 @@ def _download_verified_bundle(
                     cause = error.__cause__ if error.__cause__ is not None else error
                     log.warning(
                         f"[model_downloader] {name}: {filename} failed from "
-                        f"{source}: {error} ({type(cause).__name__})"
+                        f"{source}: {error} ({type(cause).__name__}): {cause}"
                         + (f"; {remaining} source(s) left" if remaining else "")
                     )
             if last_error is not None:
@@ -1118,6 +1120,58 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
         stage_cb=stage_cb,
     )
     return os.path.join(model_dir, "engines", key)
+
+
+# The Kokoro TensorRT engines (plugins/kokoro_trt.py). One archive per engine and
+# JetPack line, because a plan only loads on the TensorRT it was built with; each
+# carries its plans, voicepacks and frontend data. Plans and voicepacks are
+# lanxijiang's: phanthyvoice-multi is the V20 G1 six-voice release (JP6.1 rebuilt
+# 2026-12-08 for the vocoder's SineGen F0 rate), phanthyvoice-zh-en is exp8k
+# (JP6.1: the 2026-12-08 unified plans; JP5.1.1: the 2026-12-04 v2 plans). All
+# four carry the same lexicon, v13 `unified-v20-xiaoyou-20261208-v13`: V20's, plus
+# the xiaoyou one, plus curated polyphone, toponym, AI, new-energy, unit, math
+# symbol and tech-brand fixes - 2283 Chinese readings, 18898 English overrides,
+# 850 entries, 176 units with 132 aliases.
+KOKORO_TRT_MODEL_BASE = f"{COS_BASE}/kokoro-trt"
+KOKORO_TRT_ARCHIVES = {
+    "phanthyvoice-multi": {
+        "jp61": {
+            "archive": "phanthyvoice-multi-v20-jp61-fp32-20261209b.tar.gz",
+            "size": 324592116,
+            "sha256": "ee8edfa90fa2383ac5fddca14fa196cb334e4fc58edf758cb64b5f74109fce4b",
+        },
+        "jp511": {
+            "archive": "phanthyvoice-multi-v20-jp511-fp32-20261209b.tar.gz",
+            "size": 330056471,
+            "sha256": "eabd58809929d9bc39d9370cc537f0051f77368064658ccb1b876135cd3d76f5",
+        },
+    },
+    "phanthyvoice-zh-en": {
+        "jp61": {
+            "archive": "phanthyvoice-zh-en-exp8k-jp61-fp32-20261209b.tar.gz",
+            "size": 324730892,
+            "sha256": "991b6678245ff40adcfcf9dfe97ee4d46e1bdd6eca91b9505ca6fb99741a2da4",
+        },
+        "jp511": {
+            "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261209b.tar.gz",
+            "size": 328839039,
+            "sha256": "0761d21f6cf49f485be81b5152394edf45ba3a055a586c65c379a34f46685a7c",
+        },
+    },
+}
+
+
+def ensure_kokoro_trt_model(engine: str, model_dir: str, progress_cb=None,
+                            stage_cb=None) -> str:
+    """Ensure the engine's release for the runtime TensorRT; return its directory."""
+    archives = KOKORO_TRT_ARCHIVES[engine]
+    key = select_bundle_family(archives)
+    entry = archives[key]
+    target = os.path.join(require_models_subpath(model_dir), key)
+    ensure_verified_archive(f"{engine}/{key}", target,
+                            f"{KOKORO_TRT_MODEL_BASE}/{entry['archive']}", entry,
+                            progress_cb=progress_cb, stage_cb=stage_cb)
+    return target
 
 
 # The Thai TTS voice: an ONNX export of VIZINTZOR/MMS-TTS-THAI-MALE-NARRATOR,
