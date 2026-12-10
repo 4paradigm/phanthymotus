@@ -129,6 +129,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
     discover.errors = {}
     monkeypatch.setattr(vla, 'discover', discover)
     monkeypatch.setattr(vla, '_sensor_qos', object)
+    monkeypatch.setattr(vla, '_receipt_qos', lambda node, topic: object())
     graph = {topic: ['sensor_msgs/msg/CompressedImage'] for topic in views.values()}
     monkeypatch.setattr(vla.VLAPlugin, 'GRAPH_DISCOVERY_S', 0)
 

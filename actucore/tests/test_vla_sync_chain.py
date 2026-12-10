@@ -146,6 +146,7 @@ class Rig:
     def __init__(self, cloud):
         self.cloud = cloud
         self.graph = deepcopy(GRAPH)
+        self.receipt_reliabilities = ()
         self.wires = [dict(topic=topic, format="image/jpeg", camera_info=dict(
             schema="motus.camera/1", id=CAMERA_IDS[key], topic=topic))
             for key, topic in CAMERAS.items()]
@@ -225,9 +226,9 @@ class Rig:
         payload.update(extra)
         return self.emit(READY, **payload)
 
-    def receipt(self, command, stamp, status="completed"):
+    def receipt(self, command, stamp, status="completed", **extra):
         return self.emit(RECEIPT, schema=SYNC, kind="terminal", stamp_ms=stamp,
-                         stationary=True, status=status, **{k: command[k] for k in IDENTITY})
+                         stationary=True, status=status, **{k: command[k] for k in IDENTITY}, **extra)
 
     def camera(self, key, stamp, frame):
         sec, ms = divmod(stamp, 1000)
@@ -243,10 +244,10 @@ class Rig:
         assert self.state(stamp, measured)
         assert self.ready(stamp, measured)
 
-    def send_prefix(self, start=0):
+    def send_prefix(self, start=0, *, count=EXEC_STEPS):
         self.until(lambda: len(self.commands) > start)
         first = self.servo.apply_next()
-        for index in range(start + 1, start + EXEC_STEPS):
+        for index in range(start + 1, start + count):
             time.sleep(self.node.period)
             assert self.ready(measured=self.servo.measured, stationary=False, holder=first["source"])
             self.node.timer()
@@ -268,12 +269,21 @@ def rig(monkeypatch, cloud):
     class Node:
         def __init__(self, _):
             self.subscriptions = {}
+            self.subscription_qos = {}
 
         def get_topic_names_and_types(self):
             return list(session.graph.items())
 
+        def get_publishers_info_by_topic(self, topic):
+            assert topic == RECEIPT
+            if session.receipt_reliabilities is None:
+                raise RuntimeError("simulated graph lookup failure")
+            return [SimpleNamespace(qos_profile=SimpleNamespace(reliability=reliability))
+                    for reliability in session.receipt_reliabilities]
+
         def create_subscription(self, _, topic, callback, qos):
             self.subscriptions[topic] = callback
+            self.subscription_qos[topic] = qos
 
         def create_publisher(self, _, topic, qos):
             assert topic == "/actucore/vla/cmd"
@@ -292,7 +302,7 @@ def rig(monkeypatch, cloud):
     qos = SimpleNamespace(QoSProfile=SimpleNamespace,
                           DurabilityPolicy=SimpleNamespace(VOLATILE=0),
                           HistoryPolicy=SimpleNamespace(KEEP_LAST=0),
-                          ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=0))
+                          ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best-effort", RELIABLE="reliable"))
     for name, module in {"rclpy.node": SimpleNamespace(Node=Node), "rclpy.qos": qos,
                          "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
                          "sensor_msgs.msg": SimpleNamespace(CompressedImage=SimpleNamespace,
@@ -301,6 +311,21 @@ def rig(monkeypatch, cloud):
     yield session
     session.cloud.release.set()
     session.card.stop()
+
+
+@pytest.mark.parametrize(("publishers", "reliability"), [
+    (("reliable", "reliable"), "reliable"),
+    (("reliable", "best-effort"), "best-effort"),
+    ((), "best-effort"),
+    (None, "best-effort"),
+])
+def test_sync_receipt_qos_matches_discovered_publishers(rig, publishers, reliability):
+    rig.receipt_reliabilities = publishers
+    rig.run()
+    receipt = rig.node.subscription_qos[RECEIPT]
+    ready = rig.node.subscription_qos[READY]
+    assert (receipt.reliability, receipt.depth, receipt.durability) == (reliability, 10, 0)
+    assert (ready.reliability, ready.depth, ready.durability) == ("best-effort", 1, 0)
 
 
 @pytest.mark.parametrize(("bad", "message"), [
@@ -418,6 +443,47 @@ def test_sync_two_chunks_need_terminal_and_strictly_new_samples(rig, stale):
         assert {key: base64.b64decode(data) for key, data in request["images"].items()} == frames
 
 
+def test_sync_accepts_delayed_mid_chunk_abort_and_preserves_clean_reason(rig):
+    rig.run()
+    rig.feed(wall_ms())
+    first, second = rig.send_prefix(count=2)
+    assert first["chunk"]["size"] >= 3
+    assert first["stamp_ms"] < second["stamp_ms"]
+    assert not rig.receipt(first, first["stamp_ms"] - 1, status="aborted", reason="too early")
+    assert "too early" not in rig.action("info")["error"]
+
+    reason = " \tservo\r\nstopped \x1b\u202e  " + "x" * 200
+    assert rig.receipt(first, first["stamp_ms"], status="aborted", reason=reason)
+    info = rig.action("info")
+    assert info["sync_phase"] == "blocked" and not info["sync_lease_pending"]
+    error = info["error"]
+    cleaned = "servo stopped "
+    cleaned += "x" * (160 - len(cleaned))
+    assert error == f"sync_chunk stopped: downstream aborted ({cleaned})"
+    assert error.splitlines() == [error] and "\x1b" not in error and "\u202e" not in error
+    rig.feed(rig.after(second["stamp_ms"]), MEASURED_NEXT, rig.next_images)
+    assert not rig.receipt(first, first["stamp_ms"], status="aborted", reason="duplicate")
+    assert rig.action("resume")["state"] == "error"
+    rig.quiet(calls=1, commands=2)
+    assert rig.action("info")["error"] == error
+
+
+@pytest.mark.parametrize("count", [2, EXEC_STEPS], ids=["incomplete", "not-newer"])
+def test_sync_completed_requires_all_steps_and_a_newer_stamp(rig, count):
+    rig.run()
+    rig.feed(wall_ms())
+    last = rig.send_prefix(count=count)[-1]
+    stamp = rig.after(last["stamp_ms"]) if count == 2 else last["stamp_ms"]
+    assert not rig.receipt(last, stamp, reason="rejected completion")
+    info = rig.action("info")
+    assert info["sync_phase"] == ("executing" if count == 2 else "awaiting_terminal")
+    assert info["sync_lease_pending"] and "rejected completion" not in info["error"]
+    assert len(rig.commands) == count and len(rig.cloud.calls) == 1
+    if count == EXEC_STEPS:
+        assert rig.receipt(last, rig.after(stamp))
+        assert not rig.action("info")["sync_lease_pending"]
+
+
 @pytest.mark.parametrize("action", ["pause", "interrupt"])
 def test_sync_halt_retires_wire_block_and_aborted_requires_restart(rig, action):
     rig.run()
@@ -434,6 +500,7 @@ def test_sync_halt_retires_wire_block_and_aborted_requires_restart(rig, action):
     rig.quiet(calls=1, commands=1)
     assert not rig.receipt(first, wall_ms())  # an incomplete block cannot be completed
     assert rig.receipt(first, wall_ms(), status="aborted")
+    assert rig.action("info")["error"] == "sync_chunk stopped: downstream abort or unconfirmed lease"
     assert rig.action("info")["sync_phase"] == "blocked"
     assert not rig.action("info")["sync_lease_pending"]
     assert rig.action("resume")["state"] == "error"

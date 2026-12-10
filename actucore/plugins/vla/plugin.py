@@ -31,6 +31,7 @@ import logging
 import math
 import threading
 import time
+from unicodedata import category
 from uuid import uuid4
 
 from ..camera_bindings import resolve_cameras
@@ -100,6 +101,20 @@ def _sensor_qos():
         depth=1,
         durability=DurabilityPolicy.VOLATILE,
     )
+
+
+def _receipt_qos(node, topic):
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+
+    reliability = ReliabilityPolicy.BEST_EFFORT
+    try:
+        publishers = node.get_publishers_info_by_topic(topic)
+        if publishers and all(p.qos_profile.reliability == ReliabilityPolicy.RELIABLE for p in publishers):
+            reliability = ReliabilityPolicy.RELIABLE
+    except Exception:  # Older graph APIs or unknown offers must stay compatible.
+        pass
+    return QoSProfile(reliability=reliability, history=HistoryPolicy.KEEP_LAST,
+                      depth=10, durability=DurabilityPolicy.VOLATILE)
 
 
 def _model_label(provider_name: str, capabilities: dict) -> str:
@@ -1070,8 +1085,9 @@ class VLAPlugin:
         for kind, topic in topics.items():
             if set(graph.get(topic) or []) != {"std_msgs/msg/String"}:
                 raise ValueError(f"sync feedback {topic} is not a ROS String topic")
+            qos = _receipt_qos(node, topic) if kind == "terminal" else _sensor_qos()
             node.create_subscription(
-                String, topic, lambda msg, k=kind: self._current_wire(token, self._on_feedback, msg, k), _sensor_qos())
+                String, topic, lambda msg, k=kind: self._current_wire(token, self._on_feedback, msg, k), qos)
 
     def _on_feedback(self, message, kind):
         try:
@@ -1089,7 +1105,17 @@ class VLAPlugin:
             if self._sync.blocked:
                 self._clear_chunk()
                 self._job = None
-                self._last_error = "sync_chunk stopped: downstream abort or unconfirmed lease"
+                fallback = "sync_chunk stopped: downstream abort or unconfirmed lease"
+                if accepted and payload.get("kind") == "terminal" and payload.get("status") == "aborted":
+                    reason = payload.get("reason")
+                    if isinstance(reason, str):
+                        reason = " ".join("".join(" " if c.isspace() else c for c in reason
+                                                  if c.isspace() or not category(c).startswith("C")).split())[:160].rstrip()
+                    self._last_error = (
+                        f"sync_chunk stopped: downstream aborted ({reason})" if isinstance(reason, str) and reason
+                        else fallback)
+                elif self._sync.active is not None or not self._last_error:
+                    self._last_error = fallback
             return accepted
 
     def _on_image(self, name, message):

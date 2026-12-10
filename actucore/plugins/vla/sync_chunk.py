@@ -39,6 +39,8 @@ class _Lease:
     expires: float
     last_wall: int
     last_mono: float
+    first_wall: int = 0
+    first_mono: float = 0.
     sent: int = 0
     retired: bool = False
 
@@ -114,18 +116,22 @@ class SyncGate:
         session, generation, chunk = (payload.get(k) for k in ("session_id", "generation", "chunk_id"))
         if (not _positive_int(generation) or not _positive_int(chunk) or
                 (payload.get("source"), session, generation, chunk) != lease.identity or
-                not lease.sent or not _positive_int(stamp) or not lease.last_wall < stamp <= wall_ms or
-                mono_s < lease.last_mono or
+                not lease.sent or not _positive_int(stamp) or stamp > wall_ms or
                 payload.get("stationary") is not True):
             return False
         status = payload.get("status")
         if status == "aborted":
-            # A matching physical abort can release an expired identity, but
-            # must not enable inference. Rearming needs a separate explicit action.
+            # The driver may have aborted the first step while later steps were still in flight.
+            if stamp < lease.first_wall or mono_s < lease.first_mono:
+                return False
             self.blocked = True
-        elif status != "completed" or expired or lease.sent != lease.size:
+            self.completion_ms = max(self.completion_ms, stamp)
+            self._completion_mono = max(self._completion_mono or 0., mono_s)
+        elif (status == "completed" and not expired and lease.sent == lease.size and
+              lease.last_wall < stamp and lease.last_mono <= mono_s):
+            self.completion_ms, self._completion_mono = stamp, mono_s
+        else:
             return False
-        self.completion_ms, self._completion_mono = stamp, mono_s
         self.active = self._state = None
         return True
 
@@ -213,6 +219,8 @@ class SyncGate:
         """Record a dispatch attempt, even if the transport subsequently fails ambiguously."""
         if not self.can_step(wall_ms, mono_s) or type(index) is not int or index != self.active.sent:
             raise ValueError("sync step is not authorized or is out of order")
+        if not self.active.sent:
+            self.active.first_wall, self.active.first_mono = wall_ms, mono_s
         self.active.sent += 1
         self.active.last_wall, self.active.last_mono = wall_ms, mono_s
 
