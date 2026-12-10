@@ -1341,7 +1341,7 @@ _VOP_VOCAB = {
     "sha256": "5aaa0f34df07fff0037318c4100f40bf55b62beb439b89f60b6641924f17fd3b",
 }
 
-VOP_OVDEIM_REVISION = "0498423d7ac0588529dd208a9c42925b375700d4"
+VOP_OVDEIM_REVISION = "4a65b0ff183ba9c768e7a2f782ecdba92d0684f4"
 VOP_OVDEIM_BASE = os.environ.get(
     "VOP_OVDEIM_MODEL_BASE_URL",
     "https://www.modelscope.cn/models/Flame4pd/"
@@ -1378,6 +1378,8 @@ VOP_MODEL_BUNDLES = {
     },
     # 220 classes, 768x768 OV-DEIM-M (17.95M exported params), NMS-free
     # end-to-end (1, 300, 6) output decoded by the same decode_detections path.
+    # Matching build-time opset-16 ONNX sources live under `onnx/` at
+    # VOP_OVDEIM_REVISION so either JetPack engine can be rebuilt offline.
     "ovdeim-m-768": {
         "jp61": {
             "base_url": f"{VOP_OVDEIM_BASE}/tensorrt-jp61-trt10.4-orin-768",
@@ -1389,12 +1391,15 @@ VOP_MODEL_BUNDLES = {
                 "vocab.json": _VOP_OVDEIM_VOCAB,
             },
         },
+        # Re-exported with aligned MHA (N=2305->2312 padded once with exact key
+        # mask + precomputed RoPE) so TensorRT 8.5 Myelin fuses the 12-block ViT
+        # backbone into a single ForeignNode (~78 ms vs ~153 ms unfused).
         "jp511": {
-            "base_url": f"{VOP_OVDEIM_BASE}/tensorrt-jp511-trt8.5-orin-768",
+            "base_url": f"{VOP_OVDEIM_BASE}/tensorrt-jp511-trt8.5-orin-768-mha",
             "files": {
                 "ovdeim-m-768-vop220.engine": {
-                    "size": 42025482,
-                    "sha256": "9f2686285d8a142769e71bcaea22e0e4350991dcc748d8dcaee05a8c14a6cb68",
+                    "size": 43307438,
+                    "sha256": "25cab0f382cf32e4d17f887c70b1710d253183b219d2fed3963b09d26a0c8b4a",
                 },
                 "vocab.json": _VOP_OVDEIM_VOCAB,
             },

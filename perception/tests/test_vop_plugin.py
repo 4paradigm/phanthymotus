@@ -854,3 +854,75 @@ def test_a_topic_less_card_never_publishes_an_overlay():
     plugin, executor = _plugin(cfg={"publish_overlay": True}, model=_FakeModel())
     plugin.dispatch("vop", {"action": "start"})
     assert executor.nodes[0]._pub_overlay is None
+
+
+def test_overlay_skips_draw_and_encode_without_subscribers(monkeypatch):
+    import cv2
+    from plugins import vop
+
+    draw_calls = []
+    encode_calls = []
+    real_draw = vop.draw_detections
+    real_imencode = cv2.imencode
+
+    def spy_draw(*args, **kwargs):
+        draw_calls.append(args)
+        return real_draw(*args, **kwargs)
+
+    def spy_imencode(*args, **kwargs):
+        encode_calls.append(args)
+        return real_imencode(*args, **kwargs)
+
+    msg1 = _stamped(200, 10, 0)
+
+    monkeypatch.setattr(vop, "draw_detections", spy_draw)
+    monkeypatch.setattr(cv2, "imencode", spy_imencode)
+
+    plugin, node = _overlay_node({"publish_overlay": True})
+    objects_pub, overlay_pub = node.publishers[0], node.publishers[1]
+    overlay_pub.subscription_count = 0
+
+    node._image_cb(msg1)
+    assert _wait_until(lambda: len(objects_pub.messages) == 1)
+    # Stop joins the inference worker thread so frame 1's overlay path is
+    # guaranteed to have finished before we assert zero draw/encode work.
+    plugin.dispatch("vop", {"action": "stop"})
+
+    assert overlay_pub.raw_messages == []
+    assert draw_calls == []
+    assert encode_calls == []
+
+    # Once a subscriber attaches, drawing, JPEG encoding and publishing resume.
+    overlay_pub.subscription_count = 1
+    node._publish_overlay_frame(
+        np.zeros((100, 200, 3), dtype=np.uint8),
+        np.array([[10.0, 10.0, 80.0, 60.0]], dtype=np.float32),
+        np.array([0.9], dtype=np.float32),
+        np.array([1], dtype=np.int32),
+        msg1.header,
+    )
+    assert len(draw_calls) == 1
+    assert len(encode_calls) == 1
+    assert len(overlay_pub.raw_messages) == 1
+    assert overlay_pub.raw_messages[0].header is msg1.header
+
+
+def test_ovdeim_jp511_bundle_pins_mha_engine_and_preserves_jp61():
+    from utils import model_downloader
+
+    assert model_downloader.VOP_OVDEIM_REVISION == "4a65b0ff183ba9c768e7a2f782ecdba92d0684f4"
+    bundle = model_downloader.VOP_MODEL_BUNDLES["ovdeim-m-768"]
+    jp511 = bundle["jp511"]
+    jp61 = bundle["jp61"]
+
+    assert jp511["base_url"].endswith("/tensorrt-jp511-trt8.5-orin-768-mha")
+    assert jp511["files"]["ovdeim-m-768-vop220.engine"] == {
+        "size": 43307438,
+        "sha256": "25cab0f382cf32e4d17f887c70b1710d253183b219d2fed3963b09d26a0c8b4a",
+    }
+    assert jp61["base_url"].endswith("/tensorrt-jp61-trt10.4-orin-768")
+    assert jp61["files"]["ovdeim-m-768-vop220.engine"] == {
+        "size": 45065692,
+        "sha256": "0d4dfecd578548e057169099c0b7b290af32df8108c67e6b9405819ac4ccbe1e",
+    }
+    assert jp511["files"]["vocab.json"] == jp61["files"]["vocab.json"]
