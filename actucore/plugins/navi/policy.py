@@ -1752,10 +1752,10 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
             if spotted:
                 # Target spotted during head scan: if current camera pose is
-                # already within forward-coverage envelope (e.g. LiDAR guard),
-                # hand off immediately to head-leads-base tracking instead of
-                # turning the head away to 0 deg and losing the person again.
-                if use_body and lidar_ok and _camera_covers_forward(mount, config, lidar_fresh=True):
+                # already within the safe forward-coverage envelope (with or
+                # without LiDAR), hand off immediately to head-leads-base
+                # tracking instead of forcing a recenter detour.
+                if use_body and _camera_covers_forward(mount, config, lidar_fresh=lidar_ok):
                     state.head_search = HeadSearch()
                 elif scan.phase != "center":
                     scan.phase = "center"
@@ -2182,6 +2182,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if not lidar_covers_front:
             return Decision(stop, BLIND, "反应式避障：等待有效深度")
         target_speed = min(target_speed, 0.15)
+    elif depth.get("depth_stale_open_coast"):
+        target_speed = min(target_speed, 0.12)
 
     if lidar_covers_front:
         cam_yaw_now, _ = _camera_yaw_pitch(depth)

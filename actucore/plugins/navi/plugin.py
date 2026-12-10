@@ -2040,7 +2040,13 @@ class NaviPlugin:
                     and 0 <= now - self._lidar_ms <= 300
                     and bool(self._lidar_meta.get("verified_mount"))
                 )
-                bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
+                open_corridor = (
+                    self._state.last_clearance is not None
+                    and self._state.last_clearance > 1.4
+                )
+                open_coast_age = min(depth_age + 200, 720) if open_corridor else registered_age
+                bridge_age = (max(registered_age, 1000) if fresh_verified_lidar
+                              else max(registered_age, open_coast_age))
                 fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
                                and now - self._depth_ms <= bridge_age)
                 depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
@@ -2073,11 +2079,21 @@ class NaviPlugin:
                                 and (delta is None or self._depth_mount_required)
                                 and now - stamp > bridge_age)
                         )
-                        if stale_beyond_bridge or (stale_beyond_normal and not fresh_verified_lidar):
+                        allow_open_coast = (
+                            not fresh_verified_lidar
+                            and open_corridor
+                            and not stale_beyond_bridge
+                            and now - self._depth_ms <= open_coast_age
+                        )
+                        if stale_beyond_bridge or (
+                                stale_beyond_normal and not fresh_verified_lidar and not allow_open_coast):
                             depth = None
                         else:
                             if stale_beyond_normal or now - self._depth_ms > registered_age:
-                                depth["depth_stale_lidar_guard"] = True
+                                if fresh_verified_lidar:
+                                    depth["depth_stale_lidar_guard"] = True
+                                else:
+                                    depth["depth_stale_open_coast"] = True
                             depth["frame_id"] = self._depth_frame_id
                             depth["capture_ms"] = self._depth_capture_ms
                             depth["received_ms"] = self._depth_ms
@@ -2289,6 +2305,9 @@ class NaviPlugin:
             )
             if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
                 depth_ms = int(self._lidar_ms)
+            elif depth.get("depth_stale_open_coast"):
+                depth_ms = max(int(depth.get("received_ms", now_ms)),
+                               now_ms - min(480, int(self._config.max_obs_age_ms)))
             else:
                 source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
                 recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))

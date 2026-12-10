@@ -78,11 +78,11 @@ def scan_head(state, cam_yaw, cam_pitch, config, dt: float):
         mode, reason = "scan", "头部优先左右扫视寻找目标"
 
     speed = min(config.head_search_rate, config.head_wz_max)
-    if scan.phase == "center":
+    if scan.phase == "center" and abs(error) <= 0.25:
         rate = _clamp(config.head_k_yaw * error, speed)
     else:
-        # Constant crisp scan speed during sweep legs instead of exponentially
-        # crawling to a halt in the final 30 degrees before turnaround.
+        # Constant crisp speed during sweep legs and far recenter (> 14 deg)
+        # instead of exponentially crawling to a halt before turnaround/zero.
         rate = math.copysign(speed, error) if abs(error) > tolerance else 0.0
     if rate and config.head_floor_wz:
         rate = math.copysign(min(speed, max(abs(rate), config.head_floor_wz)), rate)
@@ -189,6 +189,18 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     elif state.tracker.track is not None:
         # Tracker bearing is right-positive in base_link -> negate for left-positive yaw.
         target_yaw_body = -state.tracker.track.bearing_rad
+    elif (not lidar_covers_front
+          and decision.status == P.AVOIDING
+          and state.reactive.front_blocked
+          and not (decision.values and (abs(decision.values[0]) > 1e-3 or abs(decision.values[5]) > 1e-3))):
+        # No-LiDAR exploratory peek when stalled behind a front obstacle with
+        # no live target: gently glance toward the more open side within the
+        # forward safety envelope to refresh local depth near_points.
+        if abs(state.reactive.last_heading) > 0.05:
+            peek_side = 1.0 if state.reactive.last_heading > 0.0 else -1.0
+        else:
+            peek_side = -state.last_seen_side
+        target_yaw_body = peek_side * min(max_avoid_yaw, 0.38)
 
     desired_yaw = _clamp(target_yaw_body, envelope)
     yaw_err = desired_yaw - cam_yaw
@@ -256,8 +268,13 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     wy = 0.0
     if state.head_obstacle_look and cam_pitch is not None and config.head_wy_max > 0.0:
         pitch_err = config.head_obstacle_pitch_down_rad - cam_pitch
-        if aim_y is not None and aim_y < -0.60 and pitch_err > 0.0:
-            pitch_err = 0.0
+        if aim_y is not None and pitch_err > 0.0:
+            if aim_y <= -0.50:
+                pitch_err = 0.0
+            elif aim_y < -0.20:
+                # Taper downward pitch smoothly so a visible person stays well
+                # inside the upper edge of the frame when operating without LiDAR.
+                pitch_err *= (aim_y + 0.50) / 0.30
         if abs(pitch_err) > config.head_pitch_deadband_rad:
             wy = _clamp(config.head_k_pitch_rad * pitch_err, config.head_wy_max)
             if config.head_floor_wy > 0.0 and 0.0 < abs(wy) < config.head_floor_wy:

@@ -695,4 +695,59 @@ def test_reactive_bypass_hysteresis_and_coordination_phases():
     assert abs(h_bypass.values[5]) < abs(h_app.values[5])
 
 
+def test_no_lidar_adaptive_pitch_exploratory_peek_and_open_coast():
+    """Verify generic no-LiDAR improvements:
+    1) Adaptive obstacle_look pitch tapers down when person approaches top edge.
+    2) Stalled front_blocked without target triggers bounded exploratory peek.
+    3) Open-corridor brief depth jitter stamps fresh obs_ms for smooth coasting.
+    """
+    from plugins.navi.plugin import NaviPlugin
+
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    st = P.State(target="person", mode="navigate")
+    st.last_coverage = 0.90
+    st.last_clearance = 0.80
+    depth = {"body_from_optical": _mount_for(0.0, 0.45)}
+    avoid_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], P.AVOIDING, "detour", distance_m=1.8)
+
+    # 1) Person low in frame -> full pitch-down; person high near top -> tapered/zeroed.
+    det_low = {"objects": [{"name": "person", "bbox_norm": [0.40, 0.40, 0.60, 0.95], "confidence": 0.95}]}
+    det_high = {"objects": [{"name": "person", "bbox_norm": [0.40, 0.05, 0.60, 0.60], "confidence": 0.95}]}
+    h_low = P.head_command(decision=avoid_dec, detections=det_low, depth=depth, config=cfg, state=st, dt=0.1)
+    h_high = P.head_command(decision=avoid_dec, detections=det_high, depth=depth, config=cfg, state=st, dt=0.1)
+    assert h_low.values[4] > h_high.values[4]
+    assert h_high.values[4] == pytest.approx(0.0)
+
+    # 2) Front-blocked stall with no target -> exploratory peek toward open side (+last_heading).
+    st2 = P.State(target="person", mode="navigate")
+    st2.last_coverage = 0.80
+    st2.last_clearance = 0.35
+    st2.reactive.front_blocked = True
+    st2.reactive.last_heading = 0.40
+    stop_dec = P.Decision([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], P.AVOIDING, "前向制动")
+    h_peek = P.head_command(decision=stop_dec, detections={"objects": []}, depth=depth, config=cfg, state=st2, dt=0.1)
+    assert h_peek.desired_yaw_rad > 0.25
+    assert h_peek.values[5] > 0.0
+
+    # 3) Open-corridor brief depth coast keeps obs_stamp_ms within loco_servo 600 ms gate.
+    plugin = NaviPlugin.__new__(NaviPlugin)
+    plugin._config = P.Config()
+    plugin._state = P.State(target="person", mode="navigate")
+    plugin._seq = 0
+    plugin._ttl_ms = 200
+    plugin._cfg = {}
+    plugin._descriptor = {}
+    plugin._depth_header_host_time = False
+    plugin._depth_mount_required = False
+    plugin._lidar_ms = 0
+    now = 2000.0
+    now_ms = int(now * 1000)
+    plugin._objects_ms = now_ms - 100
+    depth_coast = {"depth_stale_open_coast": True, "received_ms": now_ms - 650}
+    dec = P.Decision([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "跟随")
+    msg = plugin._message_for(dec, depth_coast, now)
+    assert now_ms - msg["obs_stamp_ms"] <= 500
+
+
+
 
