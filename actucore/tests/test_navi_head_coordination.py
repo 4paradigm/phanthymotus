@@ -473,3 +473,50 @@ def test_head_leads_base_vor_and_chassis_search_recenter():
     state.last_clearance = 1.25  # > 1.15 -> exits cleanly back to gaze
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "gaze"
+
+
+def test_turn_radius_and_rear_lidar_reverse_escape_helpers():
+    import numpy as np
+    from plugins.navi import lidar as lidar_mod
+    from plugins.navi import reactive
+
+    # 1) turn_radius_m adoption + rounded chassis pivot clearance.
+    cfg = P.Config()
+    desc = {
+        "limits": {"lower": [-0.3, 0, 0, 0, 0, -1.0], "upper": [0.3, 0, 0, 0, 0, 1.0]},
+        "footprint": {"half_width": 0.275, "turn_radius_m": 0.32, "source": "measured"},
+    }
+    P.adopt_limits(cfg, desc)
+    assert cfg.turn_radius_m == pytest.approx(0.32)
+    assert cfg.vx_min == pytest.approx(-0.3)
+
+    # Obstacle at 0.38 m from center: blocked under square circumradius (0.416 m),
+    # allowed under rounded turn_radius=0.32 + padding=0.0275 (0.3475 m).
+    obs_38cm = np.array([[0.38 - 0.275, 0.0]])  # nose frame (rear=0.55 -> centre=0.275)
+    assert reactive.turning_clear(obs_38cm, None, front=0.0, rear=0.55,
+                                  half_width=0.275, padding=0.0275) is False
+    assert reactive.turning_clear(obs_38cm, None, front=0.0, rear=0.55,
+                                  half_width=0.275, padding=0.0275,
+                                  turn_radius=0.32) is True
+    # Obstacle at 0.32 m from center is still blocked even with turn_radius=0.32.
+    obs_32cm = np.array([[0.32 - 0.275, 0.0]])
+    assert reactive.turning_clear(obs_32cm, None, front=0.0, rear=0.55,
+                                  half_width=0.275, padding=0.0275,
+                                  turn_radius=0.32) is False
+
+    # 2) rear_clear_for_reverse requires verified rear coverage AND clear corridor.
+    angles = np.linspace(-math.pi, math.pi, 180, endpoint=False)
+    clear_ring = np.column_stack((2.0 * np.cos(angles), 2.0 * np.sin(angles)))
+    depth_clear = {"lidar_verified_mount": True, "lidar_points": clear_ring}
+    assert lidar_mod.rear_clear_for_reverse(depth_clear, rear=0.55, half_width=0.425) is True
+
+    # Place a rear obstacle 0.45 m behind center -> rear NOT clear.
+    blocked_ring = np.vstack((clear_ring, np.array([[-0.45, 0.0]])))
+    depth_blocked = {"lidar_verified_mount": True, "lidar_points": blocked_ring}
+    assert lidar_mod.rear_clear_for_reverse(depth_blocked, rear=0.55, half_width=0.425) is False
+
+    # Unverified mount -> never allowed to reverse.
+    assert lidar_mod.rear_clear_for_reverse(
+        {"lidar_verified_mount": False, "lidar_points": clear_ring},
+        rear=0.55, half_width=0.425,
+    ) is False

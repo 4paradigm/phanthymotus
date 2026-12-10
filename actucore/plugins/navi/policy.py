@@ -155,9 +155,16 @@ class Config:
     # the component that owns the hardware owns that declaration.
     response_yaw_gain: float | None = None
     vx_max: float = 1.0
+    vx_min: float = 0.0
     vy_max: float = 1.0
     wy_max: float = 0.0
     wz_max: float = 1.5
+    turn_radius_m: float | None = None
+    allow_reverse_escape: bool = True
+    reverse_escape_speed: float = 0.12
+    reverse_escape_max_m: float = 0.25
+    reverse_escape_wait_s: float = 1.5
+    reverse_escape_clear_m: float = 0.55
     rotate_yaw_tol: float = 0.12
     rotate_yaw_release: float = 0.06
     pitch_align_tol: float = 0.12
@@ -165,8 +172,8 @@ class Config:
     rotate_switch_margin_m: float = 0.35
     rotate_switch_hits: int = 3
     rotate_assoc_gate: float = 0.50
-    head_search_sweep_rad: float = 1.4
-    head_search_rate: float = 0.45
+    head_search_sweep_rad: float = 1.25
+    head_search_rate: float = 0.70
     # Optional secondary head actuator (`head_cmd` -> `head_servo`) for
     # coordinated head-base navigation. Disabled (0.0) when unwired.
     head_wy_max: float = 0.0
@@ -471,6 +478,9 @@ class State:
     # Coordinated head-base search state (`head_cmd` secondary output).
     head_search: HeadSearch = field(default_factory=HeadSearch)
     head_obstacle_look: bool = False
+    reverse_stuck_s: float = 0.0
+    reverse_escape_m: float = 0.0
+    reverse_escaping: bool = False
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -607,6 +617,10 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
                     f"±{config.half_width_m:g} m 算，可能比实际车宽保守很多"]
         return []
     config.half_width_m = float(declared)
+    turn_r = footprint.get("turn_radius_m")
+    if (isinstance(turn_r, (int, float)) and not isinstance(turn_r, bool)
+            and math.isfinite(turn_r) and float(turn_r) >= config.half_width_m):
+        config.turn_radius_m = float(turn_r)
     if footprint.get("source") == "estimate":
         return [f"底盘的 footprint 标注为 estimate（±{declared:g} m），"
                 "不是量出来的，避障余量按此理解"]
@@ -712,6 +726,13 @@ def adopt_limits(config: Config, descriptor: dict) -> list[str]:
             return float(row[index])
         except (IndexError, TypeError, ValueError):
             return None
+
+    try:
+        low_vx = float(lower[0])
+        if math.isfinite(low_vx) and low_vx < 0.0:
+            config.vx_min = low_vx
+    except (IndexError, TypeError, ValueError):
+        pass
 
     # The three twist axes this policy drives, by their index in the six-wide
     # vector. vz/wx/wy are not here because nothing here produces them.
@@ -1496,7 +1517,12 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
     # clearance > obstacle_stop_m + 0.55 and coverage >= 0.45.
     enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
     exit_clear_m = config.obstacle_stop_m + 0.55
-    if in_arrival_zone:
+    close_to_visible_target = (
+        live_obj is not None
+        and target_dist is not None
+        and target_dist <= config.arrival_distance_m + 0.35
+    )
+    if in_arrival_zone or close_to_visible_target:
         state.head_obstacle_look = False
     elif state.head_obstacle_look:
         if (decision.status != AVOIDING
@@ -2176,7 +2202,8 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                       if len(avoid.near_points) and len(raw_obstacles)
                       else (avoid.near_points[:, :2] if len(avoid.near_points) else raw_obstacles))
         turn_clear = reactive.turning_clear(search_pts, avoid.near_front, front=0., rear=rear,
-                                            half_width=config.half_width_m, padding=.10 * config.half_width_m)
+                                            half_width=config.half_width_m, padding=.10 * config.half_width_m,
+                                            turn_radius=config.turn_radius_m)
         if initial or turn_clear or any(state.commanded):
             brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
             if brake is not None:
@@ -2327,6 +2354,11 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if live and forward_floor > 0. and room > .10 and 0. < target_speed < forward_floor:
         target_speed = forward_floor
 
+    if depth.get("depth_stale_lidar_guard"):
+        if not lidar_covers_front:
+            return Decision(stop, BLIND, "反应式避障：等待有效深度")
+        target_speed = min(target_speed, 0.15)
+
     if lidar_covers_front:
         cam_yaw_now, _ = _camera_yaw_pitch(depth)
         if cam_yaw_now is not None and abs(cam_yaw_now) > config.head_forward_max_yaw_rad:
@@ -2342,7 +2374,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         forward_stop=forward_stop, target_observed=live,
         front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
         side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),
-        half_fov_rad=config.half_fov_rad,
+        half_fov_rad=config.half_fov_rad, turn_radius=config.turn_radius_m,
     )
     # Outermost hard safety filter:
     # 1. Once stopped, require room beyond the stop line before walking again.
@@ -2358,6 +2390,38 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                    or (state.last_clearance is not None and state.last_clearance < pivot_floor - 1e-4)):
         wz = 0.
     vy = 0.
+    # Scheme B: LiDAR-guarded short slow reverse escape when trapped with both
+    # front_blocked and turn_clear=False, verified rear corridor is open, and
+    # odometry bounds total backup distance to <= reverse_escape_max_m (0.25 m).
+    trapped_for_reverse = (
+        avoid.front_blocked
+        and not avoid.turn_clear
+        and not vx and not wz and not vy
+        and config.allow_reverse_escape
+        and config.vx_min <= -0.05
+        and odom is not None
+        and lidar_mod.rear_clear_for_reverse(
+            depth, rear=rear, half_width=_keepout_m(config),
+            back_stop_m=config.reverse_escape_clear_m,
+        )
+    )
+    if trapped_for_reverse:
+        state.reverse_stuck_s += max(0.0, dt)
+        if ((state.reverse_stuck_s >= config.reverse_escape_wait_s or state.reverse_escaping)
+                and state.reverse_escape_m < config.reverse_escape_max_m):
+            state.reverse_escaping = True
+            rev_vx = max(config.vx_min, -config.reverse_escape_speed)
+            step_m = max(abs(min(0.0, float(ego[0]))), abs(rev_vx) * max(0.0, dt) * 0.5)
+            state.reverse_escape_m += step_m
+            return Decision(_twist(rev_vx, 0.0, 0.0), AVOIDING,
+                            "反应式避障：雷达护航短距后退脱困",
+                            distance_m=distance, bearing=bearing,
+                            k_fwd_effective=gain, k_yaw_effective=yaw_gain)
+    else:
+        if avoid.turn_clear or not avoid.front_blocked or vx > 0.0:
+            state.reverse_stuck_s = 0.0
+            state.reverse_escape_m = 0.0
+            state.reverse_escaping = False
     if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
             and not goal_only_front_block
             and (not live or (distance is not None and distance > config.arrival_distance_m))

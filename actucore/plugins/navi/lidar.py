@@ -197,6 +197,39 @@ def covers_forward(depth: dict | None, *, half_width: float, stop_m: float) -> b
     return bool(counts.all())
 
 
+def rear_clear_for_reverse(depth: dict | None, *, rear: float, half_width: float,
+                           back_stop_m: float = 0.55) -> bool:
+    """Is the rear corridor observed by verified LiDAR AND clear for a short reverse?"""
+    if not depth or not depth.get("lidar_verified_mount"):
+        return False
+    near_pts = depth.get("lidar_points")
+    if near_pts is None:
+        return False
+    far_pts = depth.get("lidar_far_returns")
+    all_pts = (np.vstack((near_pts, far_pts))
+               if (far_pts is not None and len(far_pts)) else near_pts)
+    if len(all_pts) < 6:
+        return False
+    # Check rear-sector return coverage so an occluded rear is never assumed clear.
+    rear_angles = np.arctan2(all_pts[:, 1], -all_pts[:, 0])
+    half_angle = math.atan2(half_width, back_stop_m)
+    counts, _ = np.histogram(rear_angles, bins=4, range=(-half_angle, half_angle))
+    if not bool(counts.all()):
+        return False
+    # Check no near-field obstacle sits in the rear stopping strip.
+    if len(near_pts):
+        f, r = near_pts[:, 0], near_pts[:, 1]
+        rear_bumper = rear / 2.0
+        blocked = (
+            (f <= -0.10)
+            & (f >= -(rear_bumper + back_stop_m))
+            & (np.abs(r) <= half_width)
+        )
+        if blocked.any():
+            return False
+    return True
+
+
 def mask_target_legs(points: np.ndarray, target_forward: float, target_right: float,
                      radius_m: float = 0.40) -> np.ndarray:
     """Drop LiDAR returns belonging to the tracked target's own legs/footprint."""

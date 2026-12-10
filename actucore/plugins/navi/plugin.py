@@ -2026,8 +2026,14 @@ class NaviPlugin:
                 feedback_age = min(feedback_age, self._config.max_feedback_gap_ms)
                 depth_age = self._config.max_depth_age_ms or max_age
                 registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
+                fresh_verified_lidar = (
+                    self._lidar_points is not None
+                    and 0 <= now - self._lidar_ms <= 300
+                    and bool(self._lidar_meta.get("verified_mount"))
+                )
+                bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
                 fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
-                               and now - self._depth_ms <= registered_age)
+                               and now - self._depth_ms <= bridge_age)
                 depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
                          if fresh_depth else None)
                 if depth is not None:
@@ -2043,15 +2049,26 @@ class NaviPlugin:
                         # Uncompensated depth and head-mounted RGB-D (body_mount)
                         # must satisfy total capture-to-now age <= registered_age
                         # so outgoing commands stay below downstream staleness gates.
-                        # Ego-registered LiDAR depth bridges carry 300-1100ms
-                        # projection latency compensated by planar_delta and stay
-                        # bounded by receipt age <= registered_age + transport <= 1200ms.
-                        if ((now - self._depth_ms > depth_age and delta is None)
-                                or (self._depth_header_host_time
-                                    and (delta is None or self._depth_mount_required)
-                                    and now - stamp > registered_age)):
+                        # When fresh verified 360-deg LiDAR is online, bridge brief
+                        # depth drops up to 1000 ms at reduced speed instead of
+                        # triggering an abrupt BLIND brake.
+                        stale_beyond_normal = (
+                            (now - self._depth_ms > depth_age and delta is None)
+                            or (self._depth_header_host_time
+                                and (delta is None or self._depth_mount_required)
+                                and now - stamp > registered_age)
+                        )
+                        stale_beyond_bridge = (
+                            (now - self._depth_ms > bridge_age and delta is None)
+                            or (self._depth_header_host_time
+                                and (delta is None or self._depth_mount_required)
+                                and now - stamp > bridge_age)
+                        )
+                        if stale_beyond_bridge or (stale_beyond_normal and not fresh_verified_lidar):
                             depth = None
                         else:
+                            if stale_beyond_normal or now - self._depth_ms > registered_age:
+                                depth["depth_stale_lidar_guard"] = True
                             depth["frame_id"] = self._depth_frame_id
                             depth["capture_ms"] = self._depth_capture_ms
                             depth["received_ms"] = self._depth_ms
@@ -2255,14 +2272,17 @@ class NaviPlugin:
         if not any(values):
             obs_ms = int(now * 1000)
         elif self._state.mode != "rotate" and depth:
-            source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
-            recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
-            if (self._depth_header_host_time
-                    and isinstance(source_ms, (int, float))
-                    and (depth.get("planar_delta") is None or self._depth_mount_required)):
-                depth_ms = int(source_ms)
+            if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
+                depth_ms = int(self._lidar_ms)
             else:
-                depth_ms = recv_ms
+                source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
+                recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))
+                if (self._depth_header_host_time
+                        and isinstance(source_ms, (int, float))
+                        and (depth.get("planar_delta") is None or self._depth_mount_required)):
+                    depth_ms = int(source_ms)
+                else:
+                    depth_ms = recv_ms
             # Local depth supports the detour or a retained doorway
             # while the original target is temporarily occluded.
             track = self._state.tracker.track

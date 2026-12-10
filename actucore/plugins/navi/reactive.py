@@ -87,10 +87,16 @@ def obstacles_from_bands(bands, half_fov_rad, *, exclude_band=None, target_range
     return np.vstack(chunks) if chunks else np.empty((0, 2), dtype=float)
 
 
-def turning_clear(points, near_front, *, front, rear, half_width, padding):
+def turning_clear(points, near_front, *, front, rear, half_width, padding,
+                  turn_radius=None):
     """Check the static turn circle in the nose reference frame."""
     centre = (rear - front) / 2.
-    radius = math.hypot((front + rear) / 2., half_width) + padding
+    base_radius = (
+        float(turn_radius)
+        if (turn_radius is not None and float(turn_radius) >= half_width)
+        else math.hypot((front + rear) / 2., half_width)
+    )
+    radius = base_radius + padding
     if not len(points):
         return False
     f, r = points.T
@@ -383,7 +389,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
             front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
-            half_fov_rad=None):
+            half_fov_rad=None, turn_radius=None):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -395,7 +401,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     else:
         turn_pts = points
     state.turn_clear = turning_clear(turn_pts, state.near_front, front=front, rear=rear,
-                                     half_width=half_width, padding=margin + cell)
+                                     half_width=half_width, padding=margin + cell,
+                                     turn_radius=turn_radius)
     state.standstill_wz = None
     state.forward_below_floor = False
 
