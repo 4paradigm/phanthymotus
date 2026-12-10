@@ -758,6 +758,16 @@ class ChannelManager:
             if not allowed:
                 return  # 静默丢弃
 
+        # Some adapters defer media downloads until the channel and sender have
+        # passed the same admission checks as the message itself.
+        if msg.prepare_attachments is not None:
+            await msg.prepare_attachments()
+            if not private_chat and not is_bot:
+                user = acl.get_user(msg.platform, msg.user_id)
+                allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role='viewer')
+                if user is None or not allowed:
+                    return
+
         # 4. Store last conversation context for reply routing (persisted)
         self._set_last_context(
             msg.channel_id, msg.chat_id, msg.user_id,

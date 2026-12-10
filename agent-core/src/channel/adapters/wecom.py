@@ -374,24 +374,30 @@ class WecomAdapter(ChannelAdapter):
 
     def _extract_inbound(self, body: dict) -> dict:
         """Normalize the official SDK message payload, without guessed aliases."""
-        sender = body.get('from') or {}
+        sender = body.get('from')
+        sender = sender if isinstance(sender, dict) else {}
         user_id = str(sender.get('userid') or '')
         chat_type = 'group' if body.get('chattype') == 'group' else 'p2p'
         chat_id = str(body.get('chatid') or (user_id if chat_type == 'p2p' else ''))
         msgtype = body.get('msgtype', '')
         text = ''
         images = []
-        if msgtype == 'text':
-            text = str((body.get('text') or {}).get('content') or '')
-        elif msgtype == 'voice':
-            text = str((body.get('voice') or {}).get('content') or '')
+        if msgtype in ('text', 'voice'):
+            content = body.get(msgtype)
+            text = str(content.get('content') or '') if isinstance(content, dict) else ''
         elif msgtype == 'image':
             images.append(body.get('image') or {})
         elif msgtype == 'mixed':
             parts = []
-            for item in (body.get('mixed') or {}).get('msg_item', []):
+            mixed = body.get('mixed')
+            items = mixed.get('msg_item') if isinstance(mixed, dict) else []
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict):
+                    continue
                 if item.get('msgtype') == 'text':
-                    parts.append(str((item.get('text') or {}).get('content') or ''))
+                    part = item.get('text')
+                    if isinstance(part, dict):
+                        parts.append(str(part.get('content') or ''))
                 elif item.get('msgtype') == 'image':
                     images.append(item.get('image') or {})
             text = ''.join(parts)
@@ -519,7 +525,9 @@ class WecomAdapter(ChannelAdapter):
         self._inbound_reply_contexts[msg_id] = context
         try:
             if parsed['images']:
-                await self._prepare_images(msg, parsed['images'])
+                async def prepare_attachments():
+                    await self._prepare_images(msg, parsed['images'])
+                msg.prepare_attachments = prepare_attachments
             if (await self._on_message(msg)) is True:
                 self._msgid_to_req[msg_id] = context
                 while len(self._msgid_to_req) > REQ_ID_MAX:
@@ -647,6 +655,28 @@ class WecomAdapter(ChannelAdapter):
             raise WecomError('WeCom image upload did not return a media ID.')
         return media_id
 
+    async def _close_after_failed_send(self) -> None:
+        """Finish bounded socket cleanup even if the caller is cancelled again."""
+        self._running = False
+        self._authenticated = False
+        closing = asyncio.create_task(self._close_client())
+        cancelled = False
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        try:
+            closing.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            print(f'[wecom] connection cleanup failed: error_type={type(exc).__name__}')
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def _send_request(self, req_id: str, send) -> dict:
         client = self._client
         if self.status() != 'connected':
@@ -663,12 +693,12 @@ class WecomAdapter(ChannelAdapter):
                     ack = await asyncio.wait_for(send(client), timeout=REPLY_ACK_TIMEOUT)
                 except (asyncio.TimeoutError, TimeoutError):
                     self._last_error = 'WeCom reply ACK timed out; delivery is unknown.'
-                    await self._close_client()
+                    await self._close_after_failed_send()
                     raise WecomError(self._last_error + ' Check the chat before retrying.') from None
                 except asyncio.CancelledError:
                     if self._client is client:
                         self._last_error = 'WeCom reply cancelled before its ACK; delivery is unknown.'
-                        await self._close_client()
+                        await self._close_after_failed_send()
                     raise
                 except Exception as e:
                     if self._client is not client or not self._running:

@@ -20,7 +20,15 @@ def _prepare_messages(messages: list[dict]) -> list[dict]:
     pending_images = []
     for message in messages:
         if message.get('role') != 'tool' and pending_images:
-            prepared.append({'role': 'user', 'content': pending_images})
+            content = message.get('content')
+            if message.get('role') == 'user' and (content is None or isinstance(content, (str, list))):
+                if isinstance(content, str):
+                    content = [{'type': 'text', 'text': content}] if content else []
+                else:
+                    content = list(content or [])
+                message = {**message, 'content': pending_images + content}
+            else:
+                prepared.append({'role': 'user', 'content': pending_images})
             pending_images = []
         content = message.get('content')
         if isinstance(content, list):

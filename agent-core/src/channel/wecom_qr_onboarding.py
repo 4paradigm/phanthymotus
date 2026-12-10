@@ -24,9 +24,14 @@ _SESSIONS = {}
 _SETUP_LOCK = asyncio.Lock()
 
 
+class ChannelIdConflict(ValueError):
+    """The requested channel ID was taken while a QR session was running."""
+
+
 @dataclass
 class Session:
     requested_channel_id: str
+    requested_bot_name: str = ''
     id: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     created: float = field(default_factory=time.monotonic)
     state: str = 'starting'
@@ -42,7 +47,8 @@ class Session:
         if self.state in ('starting', 'waiting'):
             self.state = 'cancelled'
             self.qr = ''
-            self.task.cancel()
+            if self.task is not None:
+                self.task.cancel()
 
 
 async def _get_json(client, url, params):
@@ -90,11 +96,22 @@ async def _scan(session):
             await asyncio.sleep(3)
 
 
-def _save(channel_id, bot_id, secret):
-    for channel in _get_channel_configs():
+def _save(channel_id, bot_id, secret, bot_name=''):
+    configs = _get_channel_configs()
+    for channel in configs:
         if channel['platform'] == 'wecom' and channel.get('config', {}).get('bot_id') == bot_id:
             return channel['id'], False
-    add_channel_config(channel_id, 'wecom', {'bot_id': bot_id, 'secret': secret}, enabled=True)
+    if any(channel['id'] == channel_id for channel in configs):
+        raise ChannelIdConflict('Channel ID already exists')
+    cfg = {'bot_id': bot_id, 'secret': secret}
+    if bot_name:
+        cfg['bot_name'] = bot_name
+    try:
+        add_channel_config(channel_id, 'wecom', cfg, enabled=True)
+    except ValueError:
+        if any(channel['id'] == channel_id for channel in _get_channel_configs()):
+            raise ChannelIdConflict('Channel ID already exists') from None
+        raise
     return channel_id, True
 
 
@@ -105,7 +122,7 @@ async def _run(session):
         async with _SETUP_LOCK:
             session.state = 'configuring'
             channel_id, created = await asyncio.to_thread(
-                _save, session.requested_channel_id, bot_id, secret)
+                _save, session.requested_channel_id, bot_id, secret, session.requested_bot_name)
             session.channel_id = channel_id
         del bot_id, secret
         if not created:
@@ -117,6 +134,8 @@ async def _run(session):
         session.state = 'connected' if adapter and adapter.status() == 'connected' else 'saved'
     except asyncio.TimeoutError:
         session.state = 'expired' if not session.channel_id else 'saved'
+    except ChannelIdConflict:
+        session.state = 'id_conflict'
     except Exception as exc:
         print(f'[wecom] QR setup failed: phase={session.state} error_type={type(exc).__name__}')
         session.state = 'failed' if not session.channel_id else 'saved'
@@ -124,8 +143,9 @@ async def _run(session):
         session.qr = ''
 
 
-async def start(channel_id):
+async def start(channel_id, bot_name=''):
     channel_id = channel_id.strip()
+    bot_name = bot_name.strip()
     if not channel_id:
         raise ValueError('请先填写渠道 ID。')
     configs = await asyncio.to_thread(_get_channel_configs)
@@ -133,11 +153,14 @@ async def start(channel_id):
         raise ValueError('该渠道 ID 已存在，请使用其他 ID。')
     now = time.monotonic()
     for key, session in list(_SESSIONS.items()):
-        if session.task.done() and (session.state == 'cancelled' or now - session.created > _TTL * 3):
+        if (session.task is None or session.task.done()) and (session.state == 'cancelled' or now - session.created > _TTL * 3):
             del _SESSIONS[key]
-    if len(_SESSIONS) >= 64 or sum(not s.task.done() for s in _SESSIONS.values()) >= 4:
+    if any(s.requested_channel_id == channel_id and s.state in ('starting', 'waiting', 'configuring', 'connecting')
+           and (s.task is None or not s.task.done()) for s in _SESSIONS.values()):
+        raise ValueError('该渠道 ID 正在扫码授权，请完成或取消后再试。')
+    if len(_SESSIONS) >= 64 or sum(s.task is None or not s.task.done() for s in _SESSIONS.values()) >= 4:
         return None
-    session = Session(requested_channel_id=channel_id)
+    session = Session(requested_channel_id=channel_id, requested_bot_name=bot_name)
     _SESSIONS[session.id] = session
     session.task = asyncio.create_task(_run(session))
     return session.snapshot()

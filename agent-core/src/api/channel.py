@@ -227,6 +227,7 @@ async def qq_qr_session(action: str, req: QQSessionRef, response: fastapi.Respon
 
 class WecomQRStartReq(BaseModel):
     channel_id: str = Field(min_length=1)
+    bot_name: str = ''
 
 
 class WecomSessionRef(BaseModel):
@@ -245,7 +246,7 @@ async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
     setup = _wecom_setup()
     try:
-        session = await setup.start(req.channel_id)
+        session = await setup.start(req.channel_id, req.bot_name)
     except ValueError as exc:
         raise fastapi.HTTPException(400, str(exc)) from exc
     if session is None:

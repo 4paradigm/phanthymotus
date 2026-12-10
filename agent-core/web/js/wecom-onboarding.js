@@ -6,11 +6,12 @@ const statusText = {
   connected: '企业微信已连接。请在 Canvas 配置渠道输入和回复卡片。',
   saved: '渠道已保存，但连接未成功，请在渠道列表检查状态或重试。',
   duplicate: '该机器人已配置，请检查已有企业微信渠道。',
+  id_conflict: '渠道 ID 已被使用，请关闭后使用其他 ID 重新扫码。',
   expired: '二维码已过期，请重新扫码。',
   failed: '无法完成企业微信扫码授权，请查看日志或使用手动配置。',
   cancelled: '已取消扫码。',
 };
-const finalStates = new Set(['connected', 'saved', 'duplicate', 'expired', 'failed', 'cancelled']);
+const finalStates = new Set(['connected', 'saved', 'duplicate', 'id_conflict', 'expired', 'failed', 'cancelled']);
 
 async function request(action, body) {
   const response = await fetch('/api/channel/wecom/qr/' + action, {
@@ -28,7 +29,7 @@ async function request(action, body) {
   return response.json();
 }
 
-export function openWecomOnboarding(container, channelId, onClose) {
+export function openWecomOnboarding(container, channelId, onClose, botName = '') {
   container.innerHTML = `
     <div class="channel-wecom-onboarding">
       <p role="status"></p>
@@ -60,7 +61,7 @@ export function openWecomOnboarding(container, channelId, onClose) {
     retry.hidden = true;
     try {
       const value = await request(action, action === 'start'
-        ? { channel_id: channelId } : { session_id: sessionId });
+        ? { channel_id: channelId, bot_name: botName } : { session_id: sessionId });
       sessionId = value.session_id;
       if (closed) {
         await request('cancel', { session_id: sessionId });
