@@ -165,6 +165,8 @@ class BuildResult:
     # (hit the absolute wall clock). "" for a build that ended on its own,
     # including one that failed to compile — that distinction is the point.
     timeout_kind: str = ""
+    # Set only by the Bot's independent Registry inspection; never log-derived.
+    registry_digest: str = ""
 
     def label(self) -> str:
         return build_label(self.target, self.driver_path, self.variant)
@@ -225,6 +227,8 @@ def build_label(
     """
     name = driver_path or target.value
     if variant:
+        if target == BuildTarget.DRIVER:
+            return f"{name} (linux/{variant})"
         return f"{name} (jetson-jp{variant})"
     return name
 
@@ -261,6 +265,12 @@ class ReviewJob:
     # JetPack versions to build perception for, in the order requested. Empty
     # means the default; two entries mean two images from one job.
     perception_variants: list[str] = field(default_factory=list)
+    cpu_arch: str = "arm64"
+
+    @property
+    def request_key(self) -> str:
+        """Identity of the requested build plan for same-commit deduplication."""
+        return build_request_key(self.cpu_arch, self.force_targets, self.perception_variants, self.skip_build, self.build_only, self.skip_tests)
 
     # Runtime state
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -332,6 +342,15 @@ class ReviewJob:
 
 # ── Command parsing ───────────────────────────────────────────────────────────
 
+def build_request_key(cpu_arch="arm64", force_targets=(), perception_variants=(),
+                      skip_build=False, build_only=False, skip_tests=False) -> str:
+    """Canonical request identity, shared by live and persisted jobs."""
+    import json
+    return json.dumps([cpu_arch, sorted(set(force_targets)), sorted(set(perception_variants)),
+                       bool(skip_build), bool(build_only), bool(skip_tests)],
+                      separators=(",", ":"))
+
+
 TRIGGER = "/request_bot_review"
 
 # A JetPack version token: `jetson-5.11`, `jetson-jp6.1`, `jp5.11`, or the bare
@@ -382,8 +401,13 @@ def parse_trigger_command(comment_body: str) -> dict | None:
             "force": False,
             "force_targets": [],
             "perception_variants": [],
+            "cpu_arch": "arm64",
+            "cpu_arch_explicit": False,
+            "error": "",
             "help": False,
         }
+        arch_tokens = []
+        unknown_tokens = []
         for arg in args:
             token = arg.strip().strip("`,")
             lowered = token.lower()
@@ -398,6 +422,8 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 result["force"] = True
             elif lowered in ("help", "-h", "--help"):
                 result["help"] = True
+            elif lowered in ("amd64", "arm64") or lowered.startswith("arch="):
+                arch_tokens.append(lowered.removeprefix("arch="))
             elif lowered in ("core", "perception", "actucore"):
                 # actucore was accepted by worker._parse_forced_targets but not
                 # here, so `/request_bot_review actucore` parsed to an empty
@@ -408,6 +434,7 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                     JP_TOKEN_PATTERN.match(lowered).group(1)
                 )
                 if version is None:
+                    unknown_tokens.append(token)
                     # Dropped rather than passed through: the build script exits
                     # 1 on an unknown version, which would fail the whole job.
                     # The build-in-progress comment lists what will actually be
@@ -427,6 +454,7 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 # that an unrecognised argument left no trace anywhere: the job
                 # ran, succeeded, and built something the requester did not ask
                 # for.
+                unknown_tokens.append(token)
                 logger.warning(
                     f"Ignoring unrecognised {TRIGGER} argument {token!r}"
                 )
@@ -439,6 +467,18 @@ def parse_trigger_command(comment_body: str) -> dict | None:
             set(result["force_targets"]) & JP_VARIANT_TARGETS
         ):
             result["force_targets"].append("perception")
+        result["cpu_arch_explicit"] = bool(arch_tokens)
+        if unknown_tokens and (arch_tokens or "agilex/piper" in result["force_targets"]):
+            result["error"] = "Unrecognised argument(s): " + ", ".join(unknown_tokens)
+        elif arch_tokens:
+            if len(arch_tokens) != 1 or arch_tokens[0] not in ("amd64", "arm64"):
+                result["error"] = "Choose one supported architecture: arm64 or amd64."
+            elif result["force_targets"] != ["agilex/piper"]:
+                result["error"] = "Specify agilex/piper as the only target when selecting a CPU architecture."
+            elif result["skip_build"]:
+                result["error"] = "An explicit architecture requires a build; remove skip-build."
+            else:
+                result["cpu_arch"] = arch_tokens[0]
         return result
 
     return None

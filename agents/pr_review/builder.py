@@ -8,10 +8,12 @@ needed to diagnose it.
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
 import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -47,7 +49,7 @@ DECLARED_PATTERNS = (
 # how the driver script's output went unnoticed.
 REF_SHAPE_PATTERN = re.compile(
     r"(?<![\w./:-])"
-    r"([\w.\-]+(?::\d+)?(?:/[\w.\-]+)+:release\.\d{6}\.[0-9a-f]{7,40})"
+    r"([\w.\-]+(?::\d+)?(?:/[\w.\-]+)+:release\.\d{6}\.[0-9a-f]{7,40}(?:-amd64|-jetson-jp[0-9.]+)?)(?![\w.-])"
 )
 
 # How much of a failed build's log to carry to the PR comment. Generous on
@@ -82,6 +84,97 @@ def _build_env(config: Config) -> dict[str, str]:
         env["RESOURCE_CENTER_API_KEY"] = config.resource_center_api_key
     return env
 
+
+def _git_short_sha(worktree: Path) -> str:
+    """Return the checked-out worktree SHA used by Driver build.sh for its tag."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(worktree), "rev-parse", "--short=7", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    value = proc.stdout.strip().lower()
+    return value if re.fullmatch(r"[0-9a-f]{7,40}", value) else ""
+
+
+def _valid_amd64_image_ref(image_ref: str, config: Config, commit: str) -> bool:
+    """Require the exact PiPER repository and the checked-out commit's AMD64 tag."""
+    full_ref, tag = split_image_ref(image_ref)
+    repository = full_ref[:-(len(tag) + 1)] if tag else ""
+    expected_repository = (
+        f"{(config.registry or 'local').rstrip('/')}/"
+        f"{config.image_namespace_drivers.strip('/')}/agilex/piper"
+    )
+    return repository == expected_repository and bool(
+        re.fullmatch(rf"release\.\d{{6}}\.{re.escape(commit)}-amd64", tag)
+    )
+
+async def _verify_registry_digest(image_ref: str, config: Config) -> tuple[str, str]:
+    """Resolve this exact Registry tag and independently verify its digest/platform."""
+    async def inspect(template: str, ref: str = image_ref) -> tuple[bytes, str]:
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "buildx", "imagetools", "inspect",
+                "--format", template, ref,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=_build_env(config),
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        except (OSError, asyncio.TimeoutError) as exc:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            return b"", f"Registry inspection failed: {type(exc).__name__}"
+        if proc.returncode != 0:
+            return b"", f"Registry inspection failed (exit {proc.returncode})"
+        return stdout, ""
+
+    raw, error = await inspect("{{json .Manifest}}")
+    if error:
+        return "", error
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "", "Registry inspection returned invalid manifest JSON"
+    digest = manifest.get("digest") if isinstance(manifest, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        return "", "Registry inspection did not return a valid manifest digest"
+    repository = image_ref.split("@", 1)[0] if "@" in image_ref else image_ref.rsplit(":", 1)[0]
+    image_digest = digest
+    descriptors = manifest.get("manifests")
+    if isinstance(descriptors, list):
+        runnable = [
+            item for item in descriptors if isinstance(item, dict)
+            and (item.get("annotations") or {}).get("vnd.docker.reference.type") != "attestation-manifest"
+        ]
+        if len(runnable) != 1:
+            return "", "Registry image must contain only linux/amd64"
+        platform = runnable[0].get("platform") or {}
+        if platform.get("os") != "linux" or platform.get("architecture") != "amd64":
+            return "", "Registry image must contain only linux/amd64"
+        image_digest = runnable[0].get("digest", "")
+        if not isinstance(image_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+            return "", "Registry image manifest has no valid digest"
+    # Inspect the config by immutable digest rather than the mutable tag.
+    raw, error = await inspect("{{json .Image}}", f"{repository}@{image_digest}")
+    if error:
+        return "", error
+    try:
+        image = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "", "Registry inspection returned invalid image-config JSON"
+    if not isinstance(image, dict) or image.get("os") != "linux" or image.get("architecture") != "amd64":
+        return "", "Registry image does not independently report linux/amd64"
+    return digest, ""
 
 # ── Public build entry points ─────────────────────────────────────────────────
 
@@ -154,21 +247,72 @@ async def build_actucore(
 
 
 async def build_driver(
-    worktree: Path, driver_path: str, config: Config, log_path: Path
+    worktree: Path, driver_path: str, config: Config, log_path: Path,
+    cpu_arch: str = "arm64",
 ) -> BuildResult:
-    """Build one driver image via build.sh in CI mode."""
+    """Build one driver image; preserve the legacy ARM64 invocation."""
     env_overrides = {"IMAGE_NAMESPACE": config.image_namespace_drivers}
-    return await _build_with_script(
+    args = ["--mirror", config.mirror]
+    script = worktree / "build.sh"
+    if cpu_arch != "arm64":
+        if cpu_arch != "amd64" or driver_path != "agilex/piper":
+            message = "Unsupported driver/CPU architecture combination"
+            _write_log(log_path, message)
+            return BuildResult(BuildTarget.DRIVER, driver_path, False, "", message,
+                               log_path=str(log_path), variant=cpu_arch)
+        # Older scripts interpret unknown flags as target names.
+        try:
+            supports_arch = "--arch)" in script.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            supports_arch = False
+        if not supports_arch:
+            message = "Driver build.sh lacks --arch support; upgrade the Driver first"
+            _write_log(log_path, message)
+            return BuildResult(BuildTarget.DRIVER, driver_path, False, "", message,
+                               log_path=str(log_path), variant=cpu_arch)
+        args += ["--arch", cpu_arch]
+        env_overrides["PUSH_ENABLED"] = "true" if config.push_enabled else "false"
+    args.append(driver_path)
+    result = await _build_with_script(
         target=BuildTarget.DRIVER,
         driver_path=driver_path,
-        script=worktree / "build.sh",
-        args=["--mirror", config.mirror, driver_path],
+        script=script,
+        args=args,
         cwd=worktree,
         config=config,
         log_path=log_path,
         env_overrides=env_overrides,
+        variant=cpu_arch if cpu_arch != "arm64" else "",
     )
+    if cpu_arch != "amd64" or not result.success:
+        return result
 
+    commit = _git_short_sha(worktree)
+    if not commit or not _valid_amd64_image_ref(result.image_tag, config, commit):
+        result.success = False
+        result.image_tag = ""
+        result.log_tail += "\n[agent] AMD64 build did not complete with the exact expected PiPER image reference."
+        return result
+
+    claimed = re.findall(
+        r"^Verified registry digest: (sha256:[0-9a-f]{64})$", result.log_tail, re.M
+    )
+    if not claimed:
+        if config.push_enabled and config.registry and config.registry_user and config.registry_password:
+            result.success = False
+            result.image_tag = ""
+            result.log_tail += "\n[agent] AMD64 publication was requested but no push digest was returned."
+        return result
+
+    registry_digest, error = await _verify_registry_digest(result.image_tag, config)
+    if error or registry_digest != claimed[-1]:
+        result.success = False
+        result.image_tag = ""
+        reason = error or "Registry digest does not match the Driver's push result"
+        result.log_tail += f"\n[agent] AMD64 Registry verification failed: {reason}"
+        return result
+    result.registry_digest = registry_digest
+    return result
 
 async def _build_with_script(
     target: BuildTarget,
@@ -212,11 +356,20 @@ async def _build_with_script(
     )
     duration = time.monotonic() - started
 
+    image_tag = _extract_image_tag(
+        log_path, completion_only=target == BuildTarget.DRIVER and variant == "amd64"
+    )
+    if target == BuildTarget.DRIVER and variant == "amd64" and success:
+        if not image_tag.endswith("-amd64"):
+            success = False
+            logger.error("AMD64 build returned no AMD64 image reference: %s", image_tag)
+            with log_path.open("ab") as log:
+                log.write(b"\nAMD64 build returned no valid AMD64 image reference.\n")
     return BuildResult(
         target=target,
         driver_path=driver_path,
         success=success,
-        image_tag=_extract_image_tag(log_path),
+        image_tag=image_tag if success or variant != "amd64" else "",
         log_tail=_read_tail(log_path),
         log_path=str(log_path),
         variant=variant,
@@ -454,7 +607,7 @@ def _read_tail(log_path: Path, lines: int = LOG_TAIL_LINES) -> str:
     return "\n".join(parts[-lines:])
 
 
-def _extract_image_tag(log_path: Path) -> str:
+def _extract_image_tag(log_path: Path, *, completion_only: bool = False) -> str:
     """Pull the built image reference out of a build log.
 
     Scans the head and tail rather than the whole file: the ref is printed
@@ -483,6 +636,9 @@ def _extract_image_tag(log_path: Path) -> str:
             m = pattern.search(text)
             if m:
                 return m.group(1)
+
+    if completion_only:
+        return ""
 
     # Then the declared target, printed before the build ran.
     for pattern in DECLARED_PATTERNS:
@@ -587,6 +743,6 @@ def log_filename(
     """
     label = driver_path or target.value
     if variant:
-        label = f"{label}-jetson-jp{variant}"
+        label = f"{label}-{variant}" if target == BuildTarget.DRIVER else f"{label}-jetson-jp{variant}"
     safe = re.sub(r"[^A-Za-z0-9._-]", "-", label)
     return f"{idx}-{safe}.log"

@@ -115,12 +115,14 @@ class JobQueue:
         await self._store.save_job(job)
         await self._queue.put(job)
 
-    def has_pending_job(self, repo: str, pr_number: int, sha: str) -> bool:
+    def has_pending_job(self, repo: str, pr_number: int, sha: str,
+                        request_key: str | None = None) -> bool:
         """True if this exact commit is already queued or running."""
         return any(
             j.repo_full_name == repo
             and j.pr_number == pr_number
             and j.pr_head_sha == sha
+            and (request_key is None or j.request_key == request_key)
             and j.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING)
             for j in self._jobs
         )
@@ -160,6 +162,7 @@ class JobQueue:
                 job.repo_full_name == new_job.repo_full_name
                 and job.pr_number == new_job.pr_number
                 and job.status == JobStatus.QUEUED
+                and job.request_key == new_job.request_key
             ):
                 job.status = JobStatus.CANCELLED
                 job.error = f"Superseded by newer request ({new_job.pr_head_sha[:7]})"

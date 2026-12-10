@@ -4,6 +4,8 @@ Lives in its own module so both `trigger` (acknowledgment) and `worker`
 (progress / results) can format comments without importing each other.
 """
 
+import re
+
 from .builder import split_image_ref
 from .models import BuildResult, BuildTarget, TestResult
 from .reviewer import Finding
@@ -40,6 +42,7 @@ def format_ack(
     build_only: bool,
     source: str,
     skip_tests: bool = False,
+    cpu_arch: str = "arm64",
 ) -> str:
     """Immediate acknowledgment posted when a job is accepted.
 
@@ -63,6 +66,7 @@ Request from @{requester} accepted — starting review.
 |---|---|
 | Commit | `{head_sha[:7]}` |
 | Mode | {mode} |
+| Architecture | `linux/{cpu_arch}` |
 | Triggered via | {source_label} |
 | Status | Queued |
 """
@@ -99,6 +103,7 @@ def format_build_result(
     head_sha: str,
     results: list[BuildResult],
     tests_pending: list[str] | None = None,
+    build_ref_sha: str = "",
 ) -> str:
     """Final build state — success or failure, with logs for failures.
 
@@ -141,7 +146,9 @@ def format_build_result(
     body = f"""{BOT_MARKER}
 ## PR Review Agent — Build Result
 
-Commit: `{head_sha[:7]}`
+PR HEAD: `{head_sha}`
+
+Actual build commit: `{build_ref_sha or "unknown"}`
 
 {headline}
 
@@ -444,7 +451,17 @@ def _deploy_help(built: list[BuildResult]) -> str:
     """
     out = "\n### Try it\n"
 
-    runnable = [r for r in built if r.container_name]
+    runnable = [r for r in built if r.container_name and r.variant != "amd64"]
+    for r in built:
+        if r.target == BuildTarget.DRIVER and r.variant == "amd64":
+            if r.registry_digest and re.fullmatch(r"sha256:[0-9a-f]{64}", r.registry_digest):
+                digest_ref = f"{r.image_tag.rsplit(':', 1)[0]}@{r.registry_digest}"
+                out += (
+                    f"\n**{r.label()}** — independently verified Registry digest `{r.registry_digest}`; pull only until deployment compatibility is verified.\n"
+                    f"\n```bash\ndocker pull {digest_ref}\ndocker image inspect {digest_ref}\n```\n"
+                )
+            else:
+                out += f"\n**{r.label()}** — local build; Registry publication not independently verified.\n\n```bash\ndocker image inspect {r.image_tag}\n```\n"
     for r in runnable:
         name = r.label()
         if r.target == BuildTarget.CORE:
@@ -849,6 +866,13 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review unitree/g1     # Build specific driver
   ```
 
+- **PiPER CPU architecture (Driver repository only)** — defaults to ARM64; request AMD64 explicitly.
+  ```
+  /request_bot_review agilex/piper amd64
+  /request_bot_review agilex/piper arm64
+  /request_bot_review agilex/piper arch=amd64 force build-only
+  ```
+
 - **JetPack Variants** — Build perception or actucore for specific JetPack
   versions. A version on its own means perception; next to `actucore` it
   applies to actucore alone.
@@ -866,7 +890,7 @@ Triggers a full build and review of the current PR head commit.
 ```
 
 ### Notes
-- Only one review runs at a time per commit. Repeat triggers on the same commit are skipped unless `force` is specified.
+- Identical build requests on the same commit are skipped unless `force` is specified. Different CPU architectures are independent.
 - Build artifacts are cached, so `skip-build` works only after a successful build.
 - Reviews typically take 15-25 minutes depending on the PR size and build targets.
 """

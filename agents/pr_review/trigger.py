@@ -32,6 +32,7 @@ from .models import (
     TERMINAL_STATUSES,
     ReviewJob,
     parse_trigger_command,
+    build_request_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,14 @@ async def create_job_from_comment(
         logger.warning(f"Ignoring trigger for unconfigured repo: {repo_full_name}")
         return None
 
+    if trigger.get("error") or (
+        trigger["cpu_arch_explicit"] and not repo_full_name.endswith("/phanthymotus-driver")
+    ):
+        reason = trigger.get("error") or "Explicit CPU architecture is supported only in the Driver repository."
+        await github_client.post_comment(repo_full_name, pr_number,
+                                         f"{comments.BOT_MARKER}\nBuild request rejected: {reason}")
+        return None
+
     try:
         pr_info = await github_client.get_pr(repo_full_name, pr_number)
     except Exception as e:
@@ -89,8 +98,10 @@ async def create_job_from_comment(
     await github_client.add_reaction(repo_full_name, comment_id, "eyes")
 
     if not trigger["force"]:
+        request_key = build_request_key(**{k: trigger[k] for k in (
+            "cpu_arch", "force_targets", "perception_variants", "skip_build", "build_only", "skip_tests")})
         skip = await _should_skip(
-            repo_full_name, pr_number, head_sha, job_queue, store
+            repo_full_name, pr_number, head_sha, job_queue, store, request_key
         )
         if skip is not None:
             logger.info(
@@ -121,6 +132,7 @@ async def create_job_from_comment(
         skip_tests=trigger["skip_tests"],
         force_targets=trigger["force_targets"],
         perception_variants=trigger["perception_variants"],
+        cpu_arch=trigger["cpu_arch"],
     )
 
     # Acknowledge with a comment immediately. With polling this matters — the
@@ -138,6 +150,7 @@ async def create_job_from_comment(
                 build_only=job.build_only,
                 skip_tests=job.skip_tests,
                 source=source,
+                cpu_arch=job.cpu_arch,
             ),
         )
     except Exception as e:
@@ -153,14 +166,15 @@ async def create_job_from_comment(
 
 
 async def _should_skip(
-    repo: str, pr_number: int, head_sha: str, job_queue, store
+    repo: str, pr_number: int, head_sha: str, job_queue, store,
+    request_key: str | None = None,
 ) -> tuple[str, str] | None:
     """Decide whether to skip this trigger. Returns (reason, comment) or None.
 
     Scoped to the exact commit: a different commit is always a new review.
     """
     # In-flight in this process — authoritative and cheapest.
-    if job_queue.has_pending_job(repo, pr_number, head_sha):
+    if job_queue.has_pending_job(repo, pr_number, head_sha, request_key):
         return (
             "already in flight",
             comments.format_skipped_in_flight(head_sha),
@@ -175,6 +189,8 @@ async def _should_skip(
         logger.warning(f"Dedup lookup failed, allowing trigger: {e}")
         return None
 
+    if request_key is not None:
+        prior = [j for j in prior if build_request_key(**j.get("options", {})) == request_key]
     if not prior:
         return None
 
