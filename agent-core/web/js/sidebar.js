@@ -1454,7 +1454,7 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
   return { views: [...views].map(([topic, [id, format]]) => [topic, id, format]), keys: Array.isArray(keys)
       ? [...new Set(keys.filter(k => typeof k === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(k)))] : [],
     formats: vla?.capabilities?.camera_formats, controlHz: vla?.capabilities?.control_hz,
-    probeError: !vla || vla.probe_error || vla.state === 'error' || vla.error,
+    probeError: !vla || Boolean(vla.probe_error) || vla.state === 'error' || (!vla.state && Boolean(vla.error)),
     budget: tapsVerified ? _vlaSyncPreview(servo?.control_interface) : null };
 }
 

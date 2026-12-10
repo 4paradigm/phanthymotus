@@ -15,7 +15,7 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
     'prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden',
     'mixed', 'mixed-dynamic', 'mixed-depth', 'depth-first', 'single', 'manual', 'duplicate',
     'probe', 'probe-clean', 'probe-error', 'late-probe', 'budget-update', 'budget-clamp',
-    'recorder-tap', 'recorder-offline', 'recorder-active',
+    'recorder-tap', 'recorder-offline', 'recorder-active', 'stale-error', 'probe-failed',
 ])
 def test_instance_preview_and_save(scenario):
     result = subprocess.run(
@@ -149,7 +149,10 @@ globalThis.fetch = async (url, opt) => {
     if (!probeScenario) await pending.promise;
     if (scenario === 'unknown') return rpc({code: 200, data: 'unknown'});
     const camera_keys = args.refresh ? ['fresh_rgb'] : keys;
-    return reply({capabilities: {camera_keys, camera_formats: formats, control_hz: args.refresh ? 19 : 14}});
+    const base = {capabilities: {camera_keys, camera_formats: formats, control_hz: args.refresh ? 19 : 14}};
+    if (scenario === 'stale-error') return reply({...base, state: 'idle', error: 'previous start failed'});
+    if (scenario === 'probe-failed') return reply({...base, state: 'idle', probe_error: 'model capability probe failed'});
+    return reply(base);
   }
   await pending.promise;
   if (scenario === 'unknown') return rpc({code: 200, data: 'unknown'});
@@ -258,7 +261,7 @@ else if (probeScenario) {
   if (scenario !== 'unknown') {
     const rgb = selectFor('/actual');
     assert.equal(rows[0].querySelectorAll('button').length, 0);
-    if (scenario === 'manual') {
+    if (scenario === 'manual' || scenario === 'probe-failed') {
       assert.equal(rgb.tag, 'input');
       assert.equal(rgb.placeholder, '输入模型键，如 top_rgb');
     } else {
@@ -268,7 +271,7 @@ else if (probeScenario) {
     }
     assert.equal(rows[0].querySelector('.vla-fmt-pill').dataset.format, 'image/jpeg');
     assert.equal(field('rate_hz').value, '');
-    assert.equal(field('rate_hz').placeholder, '14');
+    assert.equal(field('rate_hz').placeholder, scenario === 'probe-failed' ? '' : '14');
   }
   if (scenario === 'prefill') {
     assert(rows[0].querySelector('.vla-cam-id').textContent.includes('opaque<id>&'));
@@ -352,9 +355,20 @@ else if (probeScenario) {
     assert.equal(selectFor('/actual').value, 'manual_rgb');
     assert(optionValues(selectFor('/actual')).includes('manual_rgb'));
     assert.deepEqual(JSON.parse(map.value), saved.camera_map);
-  } else if (scenario === 'empty' || scenario === 'hidden' || scenario === 'recorder-tap') {
+  } else if (scenario === 'empty' || scenario === 'hidden' || scenario === 'recorder-tap' || scenario === 'stale-error' || scenario === 'probe-failed') {
     assert.equal(JSON.parse(sync.value).exec_steps, 6);
     if (scenario === 'hidden') { mode.value = 'continuous'; await mode.fire('change'); }
+    if (scenario === 'stale-error') {
+      const camPill = map.closest('.vla-config-card').querySelector('.vla-status-pill');
+      assert.equal(camPill.dataset.state, 'ready');
+      assert.equal(camPill.textContent, '已探测 2 路模型键');
+      assert.deepEqual(optionValues(selectFor('/actual')), ['', 'top_rgb', 'wrist_rgb']);
+    }
+    if (scenario === 'probe-failed') {
+      const camPill = map.closest('.vla-config-card').querySelector('.vla-status-pill');
+      assert.equal(camPill.dataset.state, 'error');
+      assert.equal(camPill.textContent, '探测模型失败');
+    }
   } else if (scenario === 'edited') {
     assert.deepEqual(JSON.parse(sync.value), {max_exec_steps: 3, exec_steps: 2});
   } else assert.equal(sync.value, '');
