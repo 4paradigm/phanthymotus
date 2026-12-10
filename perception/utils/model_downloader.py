@@ -374,10 +374,12 @@ def ensure_verified_bundle(
         if fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            if _bundle_matches(model_dir, files):
+            pending = {filename: metadata for filename, metadata in files.items()
+                       if not _file_matches(os.path.join(model_dir, filename), metadata)}
+            if not pending:
                 log.info(f"[model_downloader] {name}: verified by another instance")
                 return paths
-            _download_verified_bundle(name, base_url, model_dir, files,
+            _download_verified_bundle(name, base_url, model_dir, pending,
                                       progress_cb=progress_cb)
         finally:
             if fcntl is not None:
@@ -640,7 +642,7 @@ def _download_verified_bundle(
                     cause = error.__cause__ if error.__cause__ is not None else error
                     log.warning(
                         f"[model_downloader] {name}: {filename} failed from "
-                        f"{source}: {error} ({type(cause).__name__})"
+                        f"{source}: {error} ({type(cause).__name__}): {cause}"
                         + (f"; {remaining} source(s) left" if remaining else "")
                     )
             if last_error is not None:

@@ -606,6 +606,7 @@ print('[build] kokoro-trt frontend ok')"; \
     fi && rm -f /tmp/kokoro-trt-requirements.txt
 
 # ── Application code ───────────────────────────────────────────────
+ENV WHISPER_TURBO_JP_VERSION=${JP_VERSION}
 WORKDIR /work
 COPY perception/main.py    /work/main.py
 COPY perception/plugins/   /work/plugins/

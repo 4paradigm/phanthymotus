@@ -21,7 +21,6 @@ import threading
 import time
 import wave
 from collections import deque
-from abc import ABC, abstractmethod
 from typing import Optional
 
 import rclpy
@@ -30,6 +29,9 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPo
 from std_msgs.msg import String
 
 from plugins.vad_preroll import PcmHistory
+from plugins.asr_base import ASRAdapter
+from plugins.whisper_turbo import LANGUAGE_OPTIONS as WHISPER_LANGUAGE_OPTIONS, WhisperTurboAdapter
+from utils.install_whisper_turbo import MODEL_DIR as WHISPER_TURBO_MODEL_DIR
 
 log = logging.getLogger(__name__)
 
@@ -658,7 +660,14 @@ TOOLS = [
                 # The two paraformers and zipformer-en were dropped for accuracy;
                 # REMOVED_ASR_MODELS maps a card still holding one onto its
                 # replacement rather than letting it fail to resolve.
-                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small"], "description": "ASR model (x-asr-zh-en = bilingual offline transducer with hotwords, parakeet-en = English offline CTC, noise-robust, sensevoice-small = multilingual offline)", "default": "sensevoice-small", "scope": "shared"},
+                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small", "whisper-turbo-q5"], "description": "ASR model. Whisper Turbo Q5 requires GPU, downloads on first start, and has no token timing for precise wake direction", "default": "sensevoice-small", "scope": "shared"},
+                "whisper_language": {
+                    "type": "string", "title": "Whisper 识别语种",
+                    "oneOf": [{"const": value, "title": title}
+                              for value, title in WHISPER_LANGUAGE_OPTIONS.items()],
+                    "default": "auto", "scope": "shared",
+                    "x-show-when": {"asr_model": "whisper-turbo-q5"},
+                },
                 # Which weights each device loads is in ASR_MODELS; only models
                 # with a verified gpu entry list one, so x-show-when hides this
                 # field for the rest rather than offering a choice that would be
@@ -670,12 +679,10 @@ TOOLS = [
                 # degrades a carried-over device to cpu instead of rejecting it,
                 # and only rejects a device the request actually changed.
                 "device":        {"type": "string", "enum": ["cpu", "gpu"],
-                                  "description": "Inference device. gpu loads non-quantised weights "
-                                                 "(~2.5x faster per utterance) but costs ~2 GB RAM "
-                                                 "vs ~0.5 GB on cpu, ~1.4 GB of which a CUDA context "
-                                                 "never gives back — check headroom before enabling",
+                                  "description": "Inference device. Supported precision and memory "
+                                                 "depend on the model; Whisper Turbo Q5 requires GPU",
                                   "default": "cpu", "scope": "shared",
-                                  "x-show-when": {"asr_model": ["parakeet-en", "sensevoice-small"]}},
+                                  "x-show-when": {"asr_model": ["parakeet-en", "sensevoice-small", "whisper-turbo-q5"]}},
                 # `kws` (a second sherpa KeywordSpotter on the raw audio) was
                 # removed; REMOVED_TRIGGER_MODES migrates cards still set to it.
                 "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching)", "default": "asr_kws", "scope": "shared"},
@@ -697,7 +704,7 @@ TOOLS = [
                 # 压掉，所以普通一句话只多出一个 lang 字段。
                 # 只对 sensevoice-small 有意义：别的模型的结果里没有这些字段，
                 # 开着也只是调一个返回空 dict 的默认实现。
-                "emit_audio_tags": {"type": "boolean", "description": "把 SenseVoice 顺带给出的语音情绪（HAPPY/SAD/ANGRY…）、音频事件（Laughter/Cry/Applause/BGM…）和语种一起发到 <topic>/asr。零额外模型、零额外内存：这些字段模型本来就算了，以前被丢掉。平淡的普通话只会多一个 lang 字段", "default": True, "scope": "shared", "x-show-when": {"asr_model": ["sensevoice-small"]}},
+                "emit_audio_tags": {"type": "boolean", "description": "Include detected language in ASR output. SenseVoice also provides audio-event metadata; Whisper Turbo provides language only", "default": True, "scope": "shared", "x-show-when": {"asr_model": ["sensevoice-small", "whisper-turbo-q5"]}},
                 # 默认 **关**，而上面那个默认开。不是保守，是实测：Orin 6 上 351
                 # 段真机语音里 340 段是 NEUTRAL/EMO_UNKNOWN，剩下 11 段基本是错的
                 # （「小范小范，你好呀。」→ SAD，出现三次；「我的断网了？」→ HAPPY）。
@@ -808,32 +815,6 @@ def _audio_tag_fields(lang: str = "", emotion: str = "",
             continue
         fields[key] = value
     return fields
-
-
-class ASRAdapter(ABC):
-    @abstractmethod
-    def transcribe(self, wav_bytes: bytes, language: str) -> str: ...
-
-    def transcribe_aligned(self, wav_bytes: bytes, language: str,
-                           include_emotion: bool = False) -> tuple[str, dict, dict | None]:
-        text, tags = self.transcribe_rich(wav_bytes, language, include_emotion)
-        return text, tags, None
-
-    def transcribe_rich(self, wav_bytes: bytes, language: str,
-                        include_emotion: bool = False) -> tuple[str, dict]:
-        """转写，外加这个模型顺带算出的非文字信息（情绪 / 音频事件 / 语种）。
-
-        返回 `(text, extras)`，`extras` 直接合进发布的 payload。默认是空 dict：
-        只有 SenseVoice 的解码结果带这些字段，别的适配器下这些 key 干脆不出现，
-        而不是出现一个空值让 LLM 以为「这句话判断过、没有情绪」。
-
-        为什么是返回值，而不是适配器上记一个 `self._last_emotion`：
-        `ASRPlugin._adapter` 是 **plugin 级的单个实例**，被所有 _ASRNode 共用
-        （见 `_apply_shared`），而每个 node 有自己的 worker 线程。挂在实例上的
-        状态在两个输入 topic 同时转写时会互相串，而串出来的结果是「情绪对了但
-        配到了另一句话上」—— 不会报错，也不会有任何日志。
-        """
-        return self.transcribe(wav_bytes, language), {}
 
 
 class SherpaOnnxSenseVoiceAdapter(ASRAdapter):
@@ -1009,7 +990,15 @@ class SherpaOnnxXASRAdapter(ASRAdapter):
 # evidence: streaming paraformer fp16 on CUDA was fast, identical across thread
 # counts, and emitted nothing but `</s>`. See utils/onnx_provider.py for the
 # measurements and perception/README.md for the admission checklist.
+WHISPER_MODEL = "whisper-turbo-q5"
+
 ASR_MODELS = {
+    WHISPER_MODEL: {
+        "label": "Whisper Turbo Q5 (multilingual, GPU)",
+        "adapter": WhisperTurboAdapter,
+        "devices": {"gpu": {"dir": WHISPER_TURBO_MODEL_DIR, "dtype": "q5_0",
+                            "runtime": "whisper.cpp"}},
+    },
     "x-asr-zh-en": {
         "label": "X-ASR Bilingual (zh+en, offline transducer)",
         "adapter": SherpaOnnxXASRAdapter,
@@ -1191,6 +1180,15 @@ _REGISTRY_DIRS = {spec["dir"]
                   for spec in info["devices"].values()}
 
 
+def _usable_device(model_name: str, device: str) -> str:
+    """The device `model_name` will really load on: the one asked for if it has
+    weights there, else cpu, else the only device it has (Whisper is gpu-only)."""
+    devices = ASR_MODELS.get(model_name, {}).get("devices", {})
+    if not devices or device in devices:
+        return device
+    return "cpu" if "cpu" in devices else next(iter(devices))
+
+
 def _model_dir_for(cfg: dict, spec: dict) -> str:
     """Honour an explicit `model_dir`, unless it is another entry's default.
 
@@ -1240,38 +1238,40 @@ def _build_asr_adapter(cfg: dict, on_status=None) -> Optional[ASRAdapter]:
         # CPU. The `config` action validates up front and reports the error there,
         # where someone is watching.
         log.warning("[asr] model '%s' has no '%s' weights — it was either measured "
-                    "slower there or never verified. Using cpu. Models with %s "
-                    "support: %s", model_name, device, device,
-                    ", ".join(asr_models_supporting(device)) or "(none)")
-        device = "cpu"
+                    "slower there or never verified. Using %s. Models with %s "
+                    "support: %s", model_name, device, _usable_device(model_name, device),
+                    device, ", ".join(asr_models_supporting(device)) or "(none)")
+        device = _usable_device(model_name, device)
     spec = model_info["devices"][device]
 
     model_dir = _model_dir_for(cfg, spec)
-    _status(f"正在获取模型 '{model_name}' ({device}) …")
-    # Same callback on both paths. The gpu bundles are the largest downloads in
-    # the stack — parakeet's fp32 weights are 437 MB and took 81 s on an Orin —
-    # and until this was threaded through, the gpu branch showed the static
-    # "正在获取模型" line above for that entire time, which an operator reads as
-    # hung. (Note this only fires while bytes are moving: an already-verified
-    # bundle returns in ~2 s and the caller never sees a percentage.)
-    from utils.model_progress import fetch_status
-    _on_progress, _on_stage = fetch_status(
-        None if on_status is None else _status, model_name)
-    if device == "gpu":
-        # Size/SHA256-pinned: these are the largest downloads in the stack.
-        from utils.model_downloader import ensure_gpu_model
-        ensure_gpu_model(spec["download"], model_dir, progress_cb=_on_progress)
-    else:
-        from utils.model_downloader import ensure_model
-        # The cpu weights arrive as an archive, so this path has a second wait
-        # after 100%: stage_cb is what stops the card freezing on the last
-        # percentage while a 229 MB tarball unpacks.
-        ensure_model(spec["download"], model_dir, progress_cb=_on_progress,
-                     stage_cb=_on_stage)
+    if "download" in spec:
+        _status(f"正在获取模型 '{model_name}' ({device}) …")
+        # Same callback on both paths. The gpu bundles are the largest downloads in
+        # the stack — parakeet's fp32 weights are 437 MB and took 81 s on an Orin —
+        # and until this was threaded through, the gpu branch showed the static
+        # "正在获取模型" line above for that entire time, which an operator reads as
+        # hung. (Note this only fires while bytes are moving: an already-verified
+        # bundle returns in ~2 s and the caller never sees a percentage.)
+        from utils.model_progress import fetch_status
+        _on_progress, _on_stage = fetch_status(
+            None if on_status is None else _status, model_name)
+        if device == "gpu":
+            # Size/SHA256-pinned: these are the largest downloads in the stack.
+            from utils.model_downloader import ensure_gpu_model
+            ensure_gpu_model(spec["download"], model_dir, progress_cb=_on_progress)
+        else:
+            from utils.model_downloader import ensure_model
+            # The cpu weights arrive as an archive, so this path has a second wait
+            # after 100%: stage_cb is what stops the card freezing on the last
+            # percentage while a 229 MB tarball unpacks.
+            ensure_model(spec["download"], model_dir, progress_cb=_on_progress,
+                         stage_cb=_on_stage)
 
     num_threads = int(cfg.get('num_threads', 2))
     _status(f"正在加载模型 '{model_name}' 到内存 …")
     adapter = model_info["adapter"](model_dir, device, num_threads)
+    adapter.prepare(_status)
     if cfg.get('warmup', True):
         _status(f"正在预热模型 '{model_name}' …")
         _warmup_adapter(adapter, model_name, device)
@@ -2159,14 +2159,17 @@ class ASRPlugin:
     def __init__(self, plugin_cfg: dict, executor, speaker=None):
         from utils.onnx_provider import normalize_device
         self._language     = plugin_cfg.get('language', 'zh-CN')
+        self._whisper_language = plugin_cfg.get('whisper_language', 'auto')
+        if self._whisper_language not in WHISPER_LANGUAGE_OPTIONS:
+            log.warning("[asr] unknown saved whisper_language %r; using auto", self._whisper_language)
+            self._whisper_language = 'auto'
         self._asr_model    = plugin_cfg.get('asr_model', DEFAULT_ASR_MODEL)
         # Mirrors what _build_asr_adapter resolved, including its fall back to cpu
         # for a model with no weights for the requested device, so `info` and the
         # next `config` comparison report what is actually loaded.
         self._device       = normalize_device(plugin_cfg.get('device'),
                                              plugin_cfg.get('hw_provider'))
-        if self._device not in ASR_MODELS.get(self._asr_model, {}).get("devices", {}):
-            self._device = "cpu"
+        self._device = _usable_device(self._asr_model, self._device)
         self._plugin_cfg   = plugin_cfg
         self._loading      = False
         self._load_error   = None
@@ -2250,10 +2253,13 @@ class ASRPlugin:
             log.warning(f"[asr] failed to destroy ROS node '{key}': {error}")
         return result
 
+    def _recognition_language(self) -> str:
+        return self._whisper_language if self._asr_model == WHISPER_MODEL else self._language
+
     def _sync_cfg(self, node: _ASRNode) -> None:
         """Push current shared plugin config into an existing node."""
         node._adapter = self._adapter
-        node._language = self._language
+        node._language = self._recognition_language()
         node._vad_backend = self._vad_backend
         node._vad_threshold = self._vad_threshold
         node._vad_silence_ms = self._vad_silence_ms
@@ -2299,6 +2305,8 @@ class ASRPlugin:
                         # including its error, and load what was asked for last.
                         log.info("[asr] load of '%s' (%s) superseded by '%s' (%s)",
                                  model, device, *self._load_target)
+                        if adapter is not None:
+                            adapter.release()
                         continue
                     if adapter is not None:
                         self._adapter = adapter
@@ -2457,6 +2465,11 @@ class ASRPlugin:
             input_topic, direction_topic = _resolve_asr_inputs(args)
             if not input_topic:
                 raise ValueError("input_topic is required")
+            try:
+                self._adapter.prepare()
+            except Exception as error:
+                log.error("[asr] %s failed to prepare: %s", self._asr_model, error, exc_info=True)
+                return {"state": "error", "message": f"Model failed to start: {error}"}
             node_key = instance_id or input_topic
             # Atomic get-or-create. Two concurrent starts used to both pass a
             # bare `not in` check and each build an _ASRNode with the same ROS
@@ -2465,7 +2478,7 @@ class ASRPlugin:
             with self._nodes_lock:
                 node = self._nodes.get(node_key)
                 if node is None:
-                    node = _ASRNode(input_topic, self._adapter, self._language,
+                    node = _ASRNode(input_topic, self._adapter, self._recognition_language(),
                                     self._vad_backend, self._vad_threshold, self._vad_silence_ms,
                                     kws_cfg=self._kws_cfg,
                                     node_suffix=node_key.replace('/', '_').replace('-', '_'),
@@ -2519,6 +2532,10 @@ class ASRPlugin:
             result = {"state": "idle"}
             for key, node in nodes:
                 result = self._dispose_node(node, key)
+            with self._nodes_lock:
+                idle = not self._nodes and not self._pending_starts
+            if idle and self._adapter is not None:
+                self._adapter.release()
             if instance_id:
                 return result
             if keys:
@@ -2527,6 +2544,12 @@ class ASRPlugin:
 
         elif action == "config":
             cfg = {k: v for k, v in args.items() if k not in ('action', 'instance_id') and v is not None and v != ''}
+            whisper_language = cfg.get('whisper_language', self._whisper_language)
+            if whisper_language not in WHISPER_LANGUAGE_OPTIONS:
+                return {"status": "error", "asr_model": self._asr_model,
+                        "message": f"Unknown whisper_language {whisper_language!r}; "
+                                   f"available: {', '.join(WHISPER_LANGUAGE_OPTIONS)}"}
+            self._whisper_language = self._plugin_cfg['whisper_language'] = whisper_language
             # Shared config update
             self._language = cfg.get('language', self._language)
             if 'vad_threshold' in cfg:
@@ -2603,8 +2626,9 @@ class ASRPlugin:
                                 f"{', '.join(supported) or '(none)'}")}
                 log.warning("[asr] model '%s' has no '%s' weights and the request did "
                             "not ask to change device — carrying over the previous "
-                            "value would fail, so using cpu.", new_model, new_device)
-                new_device = "cpu"
+                            "value would fail, so using %s.", new_model, new_device,
+                            _usable_device(new_model, new_device))
+                new_device = _usable_device(new_model, new_device)
 
             if (new_model, new_device) != (self._asr_model, self._device):
                 # Stop all running nodes first
@@ -2614,6 +2638,8 @@ class ASRPlugin:
                     node.request_stop()
                 for key, node in nodes:
                     self._dispose_node(node, key)
+                if self._adapter is not None:
+                    self._adapter.release()
                 self._asr_model = new_model
                 self._device = new_device
                 self._plugin_cfg['device'] = new_device
@@ -2640,7 +2666,8 @@ class ASRPlugin:
                         "device": self._device,
                         "message": self._load_status or
                                    f"正在加载模型 '{self._asr_model}' ({self._device})"}
-            return {"status": "configured", "asr_model": self._asr_model}
+            return {"status": "configured", "asr_model": self._asr_model,
+                    "whisper_language": self._whisper_language}
 
         return None
 

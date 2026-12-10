@@ -409,7 +409,10 @@ def test_vad_first_sample_stamps_align_utterance_and_wake_direction(monkeypatch,
 
 
 def test_rewiring_a_running_asr_resubscribes_to_the_new_direction(monkeypatch):
-    monkeypatch.setattr(asr, '_build_asr_adapter', lambda cfg: object())
+    class _Stub(asr.ASRAdapter):
+        def transcribe(self, wav_bytes, language):
+            return ''
+    monkeypatch.setattr(asr, '_build_asr_adapter', lambda cfg: _Stub())
 
     def start_pipeline(node):
         node._sub = node.create_subscription(object, node._input_topic, None, None)

@@ -13,6 +13,19 @@ the local TTS engines run on TensorRT.
 
 The ASR plugin (VAD + speech recognition) has strict requirements on the audio stream it receives. Any mic driver that does not meet these requirements will produce no output.
 
+### Whisper Turbo Q5
+
+`sensevoice-small` remains the default ASR model. Select
+`asr_model: whisper-turbo-q5` with `device: gpu` to use the optional
+multilingual whisper.cpp CUDA backend (8 languages: `zh`, `en`, `ja`, `fr`,
+`de`, `es`, `ru`, `th`, with Japanese, Thai and Russian LoRA adapters). The
+pinned runtime/model bundle downloads on first load and releases its GPU
+worker once the last instance stops. In the ASR configuration, `Whisper 识别语种`
+(`whisper_language`) defaults to automatic detection per speech segment, and
+automatic detection reuses base encoder features for non-LoRA languages to
+avoid redundant encoding. Select a fixed language to decode directly and skip
+language detection.
+
 ### ROS2 Message Type
 
 ```
@@ -95,6 +108,13 @@ token is unavailable. If timing is unavailable, a wake word at the utterance
 start can use the VAD onset; a spoken prefix returns `unknown`. Recognition
 and wake triggering continue normally. Check token timing accuracy on the
 robot; the timestamps do not establish the physical alignment error by themselves.
+
+Whisper Turbo Q5 does not provide word or token timestamps. Text wake-word
+matching still works. Wake direction follows the no-timing rule above: a wake
+word at the utterance start can use the VAD onset, while a spoken prefix before
+the wake word returns `unknown`. Use a timestamp-capable backend when wake
+direction must be matched after other speech.
+
 Direction history keeps up to 60 seconds / 1201 events, covering a 30-second
 VAD segment plus queueing margin at Bumi's maximum 20 Hz publication rate.
 The worker snapshots history before transcription, so later direction events
