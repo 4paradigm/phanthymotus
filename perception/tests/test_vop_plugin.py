@@ -314,6 +314,91 @@ def test_box_whitelist_keeps_id_across_label_changes():
     assert second["track_id"] == first["track_id"]
 
 
+def test_stream_resolution_selection_keeps_default_model(tmp_path, monkeypatch):
+    from plugins import vision_runtime
+
+    default = _FakeModel()
+    alternate = SimpleNamespace(input_size=(960, 960), class_names=lambda: ["box"])
+    engine = tmp_path / "test.engine"
+    engine.touch()
+    monkeypatch.setenv("VOP_ENGINE_960", str(engine))
+    load = []
+    def open_engine(path):
+        load.append(path)
+        return alternate
+    monkeypatch.setattr(vision_runtime, "VisionEngineSession", open_engine)
+    plugin, executor = _plugin(model=default)
+    for instance_id in ("detail", "detail2"):
+        plugin.dispatch("vop", {"action": "config", "instance_id": instance_id,
+                                "stream_input_size": "960"})
+        plugin.dispatch("vop", {"action": "start", "instance_id": instance_id,
+                                "input_topic": f"/cam/{instance_id}"})
+    _node_with(plugin, executor)
+    assert [node._model for node in executor.nodes] == [alternate, alternate, default]
+    assert executor.nodes[0]._vocabulary == ["box"]
+    assert load == [str(engine)]
+
+
+def test_stream_resolution_downloads_verified_jp511_bundle(tmp_path, monkeypatch):
+    from plugins import vision_runtime
+    from utils import model_downloader, tensorrt_runtime
+
+    monkeypatch.delenv("VOP_ENGINE_960", raising=False)
+    monkeypatch.setattr(tensorrt_runtime, "tensorrt_family", lambda: "jp511")
+    monkeypatch.setattr(model_downloader, "require_models_subpath", lambda path: path)
+    files = {"yoloe-26s-seg.engine": str(tmp_path / "engine"),
+             "vocab.json": str(tmp_path / "vocab.json")}
+    downloads = []
+    def download(key, directory, url, manifest, **kwargs):
+        downloads.append((key, directory, url, manifest))
+        return files
+    monkeypatch.setattr(model_downloader, "ensure_verified_bundle", download)
+    model = SimpleNamespace(input_size=(960, 960), class_names=lambda: ["box"])
+    monkeypatch.setattr(vision_runtime, "VisionEngineSession", lambda path: model)
+    plugin, executor = _plugin()
+    downloads.clear()
+    plugin.dispatch("vop", {"action": "config", "instance_id": "detail",
+                            "stream_input_size": "960"})
+    reply = plugin.dispatch("vop", {"action": "start", "instance_id": "detail",
+                                    "input_topic": "/cam/detail"})
+    assert reply["state"] == "running"
+    assert executor.nodes[0]._model is model
+    key, directory, url, manifest = downloads[0]
+    assert key == "vop-960/jp511"
+    assert directory == "/models/vop-960"
+    assert url.endswith("tensorrt-jp511-trt8.5-orin-960")
+    assert manifest["yoloe-26s-seg.engine"]["size"] == 23635797
+    assert all(len(info["sha256"]) == 64 for info in manifest.values())
+
+
+def test_stream_resolution_missing_engine_reports_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOP_ENGINE_960", str(tmp_path / "missing.engine"))
+    plugin, executor = _plugin()
+    plugin.dispatch("vop", {"action": "config", "instance_id": "detail",
+                            "stream_input_size": "960"})
+    reply = plugin.dispatch("vop", {"action": "start", "instance_id": "detail",
+                                    "input_topic": "/cam/detail"})
+    assert reply["state"] == "error"
+    assert "960" in reply["message"]
+    assert not executor.nodes
+
+
+def test_stream_suppresses_nearly_identical_person_boxes():
+    model = _FakeModel(rows=[
+        [10, 10, 60, 80, 0.60, 0],
+        [11, 10, 61, 80, 0.80, 0],
+        [25, 10, 75, 80, 0.75, 0],
+    ])
+    plugin, executor = _plugin(model=model)
+    node = _node_with(plugin, executor)
+    node._image_cb(_FakeCompressedImage(frame_bytes(200, 100)))
+    messages = node.publishers[0].messages
+    assert _wait_until(lambda: bool(messages))
+    objects = json.loads(messages[0])["objects"]
+    assert [obj["confidence"] for obj in objects] == [0.80, 0.75]
+    assert len({obj["track_id"] for obj in objects}) == 2
+
+
 def test_objects_are_published_with_center_relative_coordinates():
     # 200x100 frame, box centered at (150, 25) → x_norm=+0.5, y_norm=-0.5
     plugin, executor = _plugin(model=_FakeModel())
@@ -410,9 +495,13 @@ def test_vop_track_ids_follow_boxes_and_expire_after_missed_detections():
     for now in (0.4, 0.8, 1.2):
         assert update(now, [right, left], [0.9, 0.2], [1, 1]) == {0: 2}
     assert update(1.4, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 1}
-    assert update(2.0, [right], [0.9], [1]) == {0: 2}
-    assert update(2.5, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 3}
-    assert update(2.6, [right], [0.9], [2]) == {0: 4}
+    for frame in range(30):
+        assert update(2.0 + frame / 10, [right], [0.9], [1]) == {0: 2}
+    assert update(5.0, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 1}
+    for frame in range(31):
+        assert update(5.1 + frame / 10, [right], [0.9], [1]) == {0: 2}
+    assert update(8.2, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 3}
+    assert update(8.3, [right], [0.9], [2]) == {0: 4}
 
 
 def test_vop_reacquires_moving_object_at_predicted_position():
@@ -438,7 +527,7 @@ def test_vop_low_confidence_box_cannot_create_or_reactivate_a_track():
     assert tracker.update(box, np.array([0.9]), classes, 0.2, 0.3) == {0: 1}
     assert tracker.update(box[:0], np.array([]), classes[:0], 0.4, 0.3) == {}
     assert tracker.update(box, np.array([0.2]), classes, 1.0, 0.3) == {}
-    assert tracker.update(box, np.array([0.9]), classes, 1.4, 0.3) == {0: 2}
+    assert tracker.update(box, np.array([0.9]), classes, 1.4, 0.3) == {0: 1}
 
 
 def test_low_output_threshold_does_not_create_weak_tracks():
@@ -468,6 +557,181 @@ def test_stream_omits_untracked_boxes_from_json_and_preview(monkeypatch):
     assert boxes == [[70.0, 10.0, 90.0, 30.0]]
     assert json.loads(node.publishers[0].messages[0])["objects"] == objects
     assert [obj["track_id"] for obj in objects] == [1]
+
+
+def test_locked_track_rejects_other_appearance_and_recovers_after_occlusion():
+    tracker = vop_plugin.VOPTracker()
+    target_box = [10, 10, 70, 90]
+    displaced_box = [25, 10, 85, 90]
+    target = np.array([1., 0.])
+    other = np.array([0., 1.])
+
+    def step(now, boxes, features):
+        boxes = np.array(boxes, dtype=float).reshape(-1, 4)
+        by_box = {tuple(box): vector for box, vector in zip(boxes, features)}
+        return tracker.update(boxes, np.full(len(boxes), .9), np.zeros(len(boxes), dtype=int),
+                              now, .3, feature=lambda box: by_box[tuple(box)])
+
+    assert step(0., [target_box], [target]) == {0: 1}
+    tracker.lock(1)
+    assert step(.1, [target_box], [target]) == {0: 1}
+    assert 1 not in step(.2, [target_box, displaced_box], [target, target]).values()
+    for frame in range(3, 23):
+        assert 1 not in step(frame / 10, [target_box], [other]).values()
+    assert 1 not in step(2.3, [target_box, displaced_box], [other, target]).values()
+    recovered = step(2.4, [target_box, displaced_box], [other, target])
+    assert recovered[1] == 1
+    assert recovered[0] != 1
+
+
+def test_switching_lock_preserves_existing_id_while_reference_is_pending():
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[10, 10, 70, 90], [45, 10, 105, 90]])
+    scores = np.array([.9, .9])
+    classes = np.array([0, 0])
+    feature = lambda box: np.array([1., 0.]) if box[0] == 10 else np.array([0., 1.])
+
+    assert tracker.update(boxes, scores, classes, 0., .3) == {0: 1, 1: 2}
+    tracker.lock(1)
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], .1, .3, feature) == {0: 1}
+    assert tracker.lock_state == "locked"
+    first_match = tracker.update(boxes, scores, classes, .2, .3, feature)
+    assert first_match[1] == 2
+    assert 1 not in first_match.values()
+    assert tracker.update(boxes, scores, classes, .3, .3, feature) == {0: 1, 1: 2}
+
+    tracker.lock(2)
+    assert tracker.update(boxes, scores, classes, .4, .3, feature) == {0: 1, 1: 2}
+    assert tracker.lock_state == "pending"
+    assert tracker.update(boxes[1:], scores[1:], classes[1:], .5, .3, feature) == {0: 2}
+    assert tracker.lock_state == "locked"
+
+
+def test_visible_locked_track_keeps_id_with_similar_distant_candidate():
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[10, 10, 70, 90], [80, 10, 140, 90]])
+    scores = np.array([.9, .9])
+    classes = np.array([0, 0])
+    same_appearance = lambda box: np.array([1., 0.])
+    assert tracker.update(boxes, scores, classes, 0., .3) == {0: 1, 1: 2}
+    tracker.lock(1)
+    assert tracker.update(boxes, scores, classes, .1, .3, same_appearance) == {0: 1, 1: 2}
+    assert tracker.lock_state == "locked"
+    for frame in range(2, 7):
+        assert tracker.update(boxes, scores, classes, frame / 10, .3,
+                              same_appearance) == {0: 1, 1: 2}
+    assert tracker.update(boxes[:0], scores[:0], classes[:0], .7, .3) == {}
+    assert 1 not in tracker.update(boxes, scores, classes, .8, .3, same_appearance).values()
+
+
+def test_first_locked_frame_preserves_id_when_the_detection_box_moves():
+    tracker = vop_plugin.VOPTracker()
+    initial_box = np.array([[0, 0, 100, 200]])
+    shifted_box = np.array([[45, 0, 145, 200]])
+    scores = np.array([.91])
+    classes = np.array([0])
+    reference = lambda box: np.array([1., 0.])
+    current = lambda box: np.array([.60, .80])
+
+    assert tracker.update(initial_box, scores, classes, 0., .3) == {0: 1}
+    tracker.lock(1)
+    assert tracker.update(initial_box, scores, classes, .1, .3, reference) == {0: 1}
+    assert tracker.lock_state == "locked"
+    assert tracker.update(shifted_box, scores, classes, .2, .3, current) == {0: 1}
+
+
+@pytest.mark.parametrize("return_time, keeps_id", [(4.0, True), (19.0, True), (21.0, False)])
+def test_lock_memory_outlives_ordinary_track_and_expires(return_time, keeps_id):
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[10, 10, 70, 90], [600, 10, 660, 90], [800, 10, 860, 90]])
+    scores = np.full(3, .9)
+    classes = np.zeros(3, dtype=int)
+
+    def feature(box):
+        return np.array([0., 1.]) if box[0] == 600 else np.array([1., 0.])
+
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], 0., .3, feature) == {0: 1}
+    tracker.lock(1)
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], .1, .3, feature) == {0: 1}
+    for frame in range(2, 35):
+        assert tracker.update(boxes[:0], scores[:0], classes[:0], frame / 10, .3, feature) == {}
+    distractor = tracker.update(boxes[1:2], scores[1:2], classes[1:2], 3.5, .3, feature)
+    assert distractor[0] != 1
+    assert tracker.lock_state == "locked"
+    first = tracker.update(boxes[1:], scores[1:], classes[1:], return_time, .3, feature)
+    assert 1 not in first.values()
+    result = tracker.update(boxes[1:], scores[1:], classes[1:], return_time + .1, .3, feature)
+    assert result[0] != 1
+    assert (result[1] == 1) is keeps_id
+    assert tracker.lock_state == ("locked" if keeps_id else "unlocked")
+
+
+@pytest.mark.parametrize("left, fragment, keeps_id", [(0, True, True), (100, True, False), (0, False, False)])
+def test_edge_lock_keeps_body_id_when_detector_adds_nested_partial_box(left, fragment, keeps_id):
+    tracker = vop_plugin.VOPTracker()
+    initial = np.array([[left, 0, left + 374, 1080]], dtype=float)
+    detections = np.array([[left, 3, left + 356, 1079],
+                           [left, 347, left + (354 if fragment else 450), 1079]], dtype=float)
+    scores = np.array([.67, .48])
+    classes = np.zeros(2, dtype=int)
+    reference = lambda box: np.array([1., 0.])
+    current = lambda box: np.array([.837, np.sqrt(1 - .837 ** 2)])
+
+    assert tracker.update(initial, scores[:1], classes[:1], 0., .3) == {0: 1}
+    tracker.lock(1)
+    assert tracker.update(initial, scores[:1], classes[:1], .1, .3, reference) == {0: 1}
+    result = tracker.update(detections, scores, classes, .2, .3, current, frame_width=1920)
+    assert (result[0] == 1) is keeps_id
+    assert result[1] != 1
+
+
+@pytest.mark.parametrize("count", [6, 10])
+@pytest.mark.parametrize("best, second, recovers", [(.91, .80, True), (.84, .70, False), (.91, .87, False)])
+def test_lock_recovery_scores_all_candidates(count, best, second, recovers):
+    tracker = vop_plugin.VOPTracker(max_lost_frames=1)
+    boxes = np.array([[x, 10, x + 40, 90] for x in range(0, count * 60, 60)], dtype=float)
+    scores = np.full(count, .9)
+    classes = np.zeros(count, dtype=int)
+
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], 0., .3) == {0: 1}
+    tracker.lock(1)
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], .1, .3,
+                          lambda box: np.array([1., 0.])) == {0: 1}
+    for now in (.2, .3):
+        assert tracker.update(boxes[:0], scores[:0], classes[:0], now, .3) == {}
+
+    similarities = [.50] * (count - 2) + [second, best]
+
+    def feature(box):
+        similarity = similarities[int(box[0]) // 60]
+        return np.array([similarity, np.sqrt(1 - similarity ** 2)])
+
+    assert 1 not in tracker.update(boxes, scores, classes, .4, .3, feature).values()
+    result = tracker.update(boxes, scores, classes, .5, .3, feature)
+    assert (result[count - 1] == 1) is recovers
+    assert (1 in result.values()) is recovers
+
+
+def test_lock_recovery_requires_the_same_candidate_on_consecutive_frames():
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[0, 0, 60, 100], [35, 0, 95, 100]])
+    scores = np.array([.9, .9])
+    classes = np.array([0, 0])
+    target, other = np.array([1., 0.]), np.array([0., 1.])
+
+    def step(now, candidates, matching_x):
+        count = len(candidates)
+        return tracker.update(candidates, scores[:count], classes[:count], now, .3,
+                              lambda box: target if box[0] == matching_x else other)
+
+    assert step(0., boxes[:1], 0) == {0: 1}
+    tracker.lock(1)
+    assert step(.1, boxes[:1], 0) == {0: 1}
+    assert 1 not in step(.2, boxes, 35).values()
+    assert 1 not in step(.3, boxes, 0).values()
+    assert step(.4, boxes[:0], 0) == {}
+    assert 1 not in step(.5, boxes, 0).values()
+    assert step(.6, boxes[::-1], 0)[1] == 1
 
 
 def test_low_confidence_detections_are_dropped():
@@ -522,14 +786,17 @@ def test_stream_can_publish_tracking_preview_with_bboxes_disabled(
     )
     node = _node_with(plugin, executor)
     source = _FakeCompressedImage(frame_bytes(width, height))
-    source.header.stamp = 123456
+    source.header.stamp = SimpleNamespace(sec=1_795_749_942, nanosec=123456)
     source.header.frame_id = "camera_rgb_optical_frame"
     node._image_cb(source)
     json_pub, image_pub = node.publishers
     assert _wait_until(lambda: bool(image_pub.raw_messages))
-    assert image_pub.raw_messages[0].header.stamp == 123456
+    assert image_pub.raw_messages[0].header.stamp == source.header.stamp
     assert image_pub.raw_messages[0].header.frame_id == "camera_rgb_optical_frame"
-    detected = json.loads(json_pub.messages[0])["objects"][0]
+    result = json.loads(json_pub.messages[0])
+    assert result["source_stamp_ns"] == "1795749942000123456"
+    assert result["source_frame_id"] == "camera_rgb_optical_frame"
+    detected = result["objects"][0]
     assert detected["track_id"] == 1
     assert "bbox" not in detected
     assert image_pub.topic == json_pub.topic + "/overlay_img"

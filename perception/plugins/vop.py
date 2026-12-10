@@ -317,10 +317,11 @@ TOOLS = [
                     "enum": [
                         "start", "stop", "info", "config",
                         "recognize_by_photo", "recognize_by_url",
-                        "list_recognizable_objects",
+                        "list_recognizable_objects", "lock_track", "unlock_track",
                     ],
                     "description": "Action to perform"
                 },
+                "track_id": {"type": "integer", "minimum": 1, "description": "Active track ID to lock"},
                 "input_topic": {
                     "type": "string",
                     "description": "ROS2 image topic to subscribe (e.g. /hostname/camera/rgb). 可选：不填则卡片以按需模式启动，不订阅摄像头，只服务 recognize_by_photo / recognize_by_url"
@@ -336,6 +337,8 @@ TOOLS = [
             },
             "required": ["action"],
             "x-action-params": {
+                "lock_track": {"params": ["track_id"], "description": "启用指定轨迹的短期外观匹配"},
+                "unlock_track": {"params": [], "description": "关闭短期外观匹配"},
                 "start":  {"params": ["input_topic"], "description": "启动。给 input_topic 则持续检测该摄像头话题；不给则以按需模式启动，只服务单张图片的识别"},
                 "stop":   {"params": [], "description": "Stop detection"},
                 "info":   {"params": ["input_topic"], "description": "Report state, topics and the frozen class list"},
@@ -365,6 +368,7 @@ TOOLS = [
                 # caller who cannot see the frame has no other way to get the
                 # pixel box back.
                 "publish_bbox":  {"type": "boolean", "description": "在流式结果里带上像素框 [x1,y1,x2,y2]。关掉只剩中心点，下游想按目标区域采样另一张对齐的图（如深度图）就只能取一小块", "default": True, "scope": "instance"},
+                "stream_input_size": {"type": "string", "enum": ["640", "960"], "title": "流式推理分辨率", "description": "640 为默认，960 需要为当前 JetPack 安装对应引擎。", "default": "640", "scope": "instance"},
                 "stream_class_filter": {"type": "string", "title": "流式类别过滤", "description": "仅跟踪和输出指定类别，例如 box。留空保留全部类别。", "default": "", "scope": "instance"},
                 "publish_overlay": {"type": "boolean", "title": "跟踪预览", "description": "输出带检测框、类别和跟踪 ID 的视频。每帧额外编码一次 JPEG。", "default": False, "scope": "instance"},
                 "publish_color": {"type": "string", "enum": list(COLOR_LEVELS), "description": "流式结果里的颜色详略：name=三元组+亮度（默认），full=全部 16 个字段，off=不发。每个对象每帧的差别是 27 B 与 239 B", "default": "name", "scope": "instance"},
@@ -428,6 +432,7 @@ class _VOPNode(Node):
         self._next_frame_time: Optional[float] = None
         self._detect_count = 0
         self._tracker = VOPTracker()
+        self._tracking_lock = threading.Lock()
         self._running = False
         # Serializes start/stop on this node. The plugin calls both from HTTP
         # handler threads, and the canvas routinely does config→start→stop→start
@@ -558,16 +563,41 @@ class _VOPNode(Node):
                 boxes, scores, classes = boxes[unique], scores[unique], classes[unique]
                 keep = self._distinct_boxes(boxes, scores, classes)
                 boxes, scores, classes = boxes[keep], scores[keep], classes[keep]
-                tracks = self._tracker.update(boxes, scores, classes, frame_time, confidence)
+                with self._tracking_lock:
+                    feature = (lambda box: self._appearance_descriptor(frame, box)
+                               ) if self._tracker.locked_id is not None else None
+                    tracks = self._tracker.update(
+                        boxes, scores, classes, frame_time, confidence,
+                        feature=feature, frame_width=frame.shape[1])
                 visible = sorted(tracks)
                 objects = self._extract_objects(boxes[visible], scores[visible], classes[visible], frame)
                 for obj, index in zip(objects, visible):
                     obj["track_id"] = tracks[index]
-                self._publish_objects(objects, started)
+                self._publish_objects(objects, started, image_msg.header)
                 if self._pub_overlay is not None:
                     self._publish_overlay_frame(frame, boxes[visible], objects, image_msg.header)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
+
+    @staticmethod
+    def _appearance_descriptor(frame, box):
+        """Small spatial HSV histogram for the opt-in appearance prototype."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = map(int, box)
+        inset = max(0, (x2 - x1) // 8)
+        crop = frame[max(0, y1):min(h, y2), max(0, x1 + inset):min(w, x2 - inset)]
+        if crop.shape[0] < 12 or crop.shape[1] < 8:
+            return None
+        hsv = cv2.cvtColor(cv2.resize(crop, (32, 48)), cv2.COLOR_BGR2HSV)
+        parts = []
+        for part in np.array_split(hsv, 3):
+            hs = cv2.calcHist([part], [0, 1], None, [12, 4], [0, 180, 0, 256]).ravel()
+            value = cv2.calcHist([part], [2], None, [8], [0, 256]).ravel()
+            parts.extend((hs, value))
+        descriptor = np.sqrt(np.concatenate(parts))
+        return descriptor / np.linalg.norm(descriptor)
 
     def _publish_overlay_frame(self, frame, boxes, objects, source_header):
         import cv2
@@ -606,26 +636,29 @@ class _VOPNode(Node):
             self._pub_overlay.publish(message)
 
     def _distinct_boxes(self, boxes, scores, classes):
-        """Suppress nearly identical detections in the canonical box class."""
+        """Suppress high-overlap detections within selected classes."""
         keep = np.ones(len(classes), dtype=bool)
-        if self._box_class_id is None:
-            return keep
-        candidates = np.flatnonzero(classes == self._box_class_id)
-        accepted = []
-        for i in sorted(candidates, key=lambda index: -scores[index]):
-            for j in accepted:
-                intersection_size = np.maximum(
-                    0, np.minimum(boxes[i, 2:], boxes[j, 2:])
-                    - np.maximum(boxes[i, :2], boxes[j, :2]),
-                )
-                intersection = np.prod(intersection_size)
-                union = (np.prod(boxes[i, 2:] - boxes[i, :2])
-                         + np.prod(boxes[j, 2:] - boxes[j, :2]) - intersection)
-                if union > 0 and intersection >= 0.9 * union:
-                    keep[i] = False
-                    break
-            if keep[i]:
-                accepted.append(i)
+        for class_id in np.unique(classes):
+            name = self._class_name(int(class_id)).casefold()
+            threshold = {"box": 0.9, "person": 0.85}.get(name)
+            if threshold is None:
+                continue
+            candidates = np.flatnonzero(classes == class_id)
+            accepted = []
+            for i in sorted(candidates, key=lambda index: -scores[index]):
+                for j in accepted:
+                    intersection_size = np.maximum(
+                        0, np.minimum(boxes[i, 2:], boxes[j, 2:])
+                        - np.maximum(boxes[i, :2], boxes[j, :2]),
+                    )
+                    intersection = np.prod(intersection_size)
+                    union = (np.prod(boxes[i, 2:] - boxes[i, :2])
+                             + np.prod(boxes[j, 2:] - boxes[j, :2]) - intersection)
+                    if union > 0 and intersection >= threshold * union:
+                        keep[i] = False
+                        break
+                if keep[i]:
+                    accepted.append(i)
         return keep
 
     def _class_name(self, cls_id: int) -> str:
@@ -675,7 +708,7 @@ class _VOPNode(Node):
         the one-shot photo actions, so both emit the same thing."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None, source_header=None):
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -687,6 +720,12 @@ class _VOPNode(Node):
             "count": len(objects),
             "objects": objects,
         }
+        if source_header is not None:
+            stamp = source_header.stamp
+            stamp_ns = getattr(stamp, "sec", 0) * 10**9 + getattr(stamp, "nanosec", 0)
+            if stamp_ns > 0:
+                payload["source_stamp_ns"] = str(stamp_ns)
+                payload["source_frame_id"] = getattr(source_header, "frame_id", "")
         if started is not None:
             # Measured from the start of processing this frame, not from its
             # arrival: queue wait is a function of the fps cap, not of how long
@@ -716,6 +755,8 @@ class VideoObjectPerceptionPlugin:
         self._model_name = canonical_model_name(plugin_cfg.get("model", DEFAULT_MODEL))
         self._vocabulary: list[str] = []      # filled from the bundle's vocab.json
         self._model = None  # lazy load
+        self._stream_model_960 = None
+        self._stream_vocab_960 = []
         self._model_loading = False
         self._model_load_error = None
         # The downloader's progress line while the engine bundle is being
@@ -1023,6 +1064,27 @@ class VideoObjectPerceptionPlugin:
             return self._vocabulary[cls_id]
         return str(cls_id)
 
+    def _load_stream_model_960(self):
+        if self._stream_model_960 is None:
+            from plugins.vision_runtime import VisionEngineSession
+
+            path = os.environ.get("VOP_ENGINE_960")
+            if path:
+                if not os.path.isfile(path):
+                    raise ValueError(f"960×960 VOP engine missing: {path}")
+                vocab_path = os.path.join(os.path.dirname(path), "vocab.json")
+            else:
+                from utils.model_downloader import ensure_vop_960_model
+
+                files = ensure_vop_960_model()
+                path, vocab_path = files["yoloe-26s-seg.engine"], files["vocab.json"]
+            model = VisionEngineSession(path)
+            if tuple(model.input_size) != (960, 960):
+                raise ValueError(f"Expected a 960×960 VOP engine at {path}, got {model.input_size}")
+            self._stream_vocab_960 = model.class_names() or self._read_vocab(vocab_path)
+            self._stream_model_960 = model
+        return self._stream_model_960, self._stream_vocab_960
+
     def _start_node(self, node_key: str, input_topic: str):
         """Create and start a VOPNode for the given topic.
 
@@ -1043,8 +1105,11 @@ class VideoObjectPerceptionPlugin:
                              if "publish_color" in icfg else self._publish_color)
             suffix = node_key.replace("/", "_").replace("-", "_").lstrip("_")
             input_for_node = input_topic or None
-            node = _VOPNode(input_for_node, self._model, confidence, fps,
-                            node_suffix=suffix, vocabulary=self._vocabulary,
+            model, vocabulary = self._model, self._vocabulary
+            if input_for_node and icfg.get("stream_input_size") == "960":
+                model, vocabulary = self._load_stream_model_960()
+            node = _VOPNode(input_for_node, model, confidence, fps,
+                            node_suffix=suffix, vocabulary=vocabulary,
                             publish_bbox=publish_bbox, publish_color=publish_color,
                             publish_overlay=publish_overlay,
                             stream_class_filter=icfg.get("stream_class_filter", ""))
@@ -1158,6 +1223,8 @@ class VideoObjectPerceptionPlugin:
                     "confidence": node._confidence,
                     "fps": node._fps,
                     "publish_bbox": node._publish_bbox,
+                    "locked_track_id": node._tracker.locked_id,
+                    "lock_state": node._tracker.lock_state,
                     "publish_overlay": node._pub_overlay is not None,
                     "publish_color": node._publish_color,
                     "detect_count": node._detect_count,
@@ -1264,8 +1331,11 @@ class VideoObjectPerceptionPlugin:
                         args.get("camera_info"), input_topic)
             with self._nodes_lock:
                 running = self._nodes.get(node_key)
+                use_960 = input_topic and self._instance_configs.get(node_key, {}).get(
+                    "stream_input_size"
+                ) == "960"
             if running is None:
-                if self._model is None:
+                if self._model is None and not use_960:
                     if self._model_loading:
                         return {"state": "loading",
                                 "message": (self._model_load_status
@@ -1290,7 +1360,11 @@ class VideoObjectPerceptionPlugin:
                     return {"state": "loading", "input": input_topic or "",
                             "output": output_topic_for(input_topic),
                             "message": "Model loading in background, will start automatically"}
-                self._start_node(node_key, input_topic)
+                try:
+                    self._start_node(node_key, input_topic)
+                except (ValueError, RuntimeError, OSError) as error:
+                    log.error("[vop] failed to start instance %s: %s", node_key, error)
+                    return {"state": "error", "message": str(error)}
                 with self._nodes_lock:
                     running = self._nodes.get(node_key)
                 if running is None:
@@ -1306,6 +1380,24 @@ class VideoObjectPerceptionPlugin:
                 keys = list(self._nodes.keys())
             results = [key for key in keys if self._retire_node(key) is not None]
             return {"state": "idle", "stopped_instances": results} if results else {"state": "idle"}
+
+        elif action in ("lock_track", "unlock_track"):
+            with self._nodes_lock:
+                node = self._nodes.get(instance_id)
+                if node is None and not instance_id and len(self._nodes) == 1:
+                    node = next(iter(self._nodes.values()))
+            if node is None or not node._input_topic:
+                raise ValueError("Select a running VOP stream instance")
+            with node._tracking_lock:
+                if action == "lock_track":
+                    track_id = args.get("track_id")
+                    if type(track_id) is not int or track_id < 1:
+                        raise ValueError("track_id must be a positive integer")
+                    node._tracker.lock(track_id)
+                else:
+                    node._tracker.unlock()
+                return {"locked_track_id": node._tracker.locked_id,
+                        "lock_state": node._tracker.lock_state}
 
         elif action == "recognize_by_photo":
             return self._recognize_image(args, url_action="recognize_by_url")
@@ -1353,6 +1445,11 @@ class VideoObjectPerceptionPlugin:
             if cfg.get("classes"):
                 self._rejected_classes = list(cfg["classes"])
                 raise ValueError(self._frozen_vocab_error(cfg["classes"]))
+            if "stream_input_size" in cfg:
+                if not instance_id:
+                    raise ValueError("stream_input_size requires instance_id")
+                if cfg["stream_input_size"] not in ("640", "960"):
+                    raise ValueError("stream_input_size must be 640 or 960")
             if instance_id:
                 with self._nodes_lock:
                     self._instance_configs[instance_id] = cfg

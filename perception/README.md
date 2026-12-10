@@ -3211,13 +3211,44 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
+**VOP 2D tracking acceptance.** Select a concrete person or object at runtime
+from the full detection stream. Its category need not be known in advance.
+When another target crosses in front and briefly occludes it, check whether
+the original identity returns with the same ID and whether that ID was ever
+assigned to the intervening target. Repeat with two people and two same-class
+objects, without a class filter. Use the overlay for inspection and JSON for
+performance measurements with the overlay disabled.
+
 Camera-stream detections include an integer `track_id`, scoped to the running
 VOP instance. Tracking uses ByteTrack's two-stage association with Kalman
 prediction. Detections below the configured confidence, down to 0.1, can
 maintain an active track internally but are omitted from the output. A strong
-detection can recover a lost track within one second. The JSON stream and
+detection can recover a track after up to 30 missed processing frames. The JSON stream and
 preview publish only observed boxes with an assigned ID that pass the configured
 output confidence. Creating a track requires a score of at least 0.30. One-shot photo and URL results keep their existing fields.
+
+The **流式推理分辨率** instance selector defaults to `640`, which uses the
+standard VOP engine (or the operator's existing global model override).
+On JP5.1.1, selecting `960` downloads and verifies the optional engine and
+its vocabulary in `/models/vop-960/` on first use. Set `VOP_ENGINE_960` to
+use a separately installed engine. Download or load failures are reported at
+startup. One-shot inference still uses the global model.
+
+To publish the optional model, export with
+`tools/export_vision_engines.py --model vop --imgsz 960` in the target
+Perception image, then upload the engine and vocabulary as a separate
+JetPack/TensorRT-specific bundle. Download the published files and verify
+their sizes and SHA256 hashes before distributing them to the optional model
+directory. The default model bundle is independent of this release.
+
+The experimental `lock_track` action takes a visible integer `track_id`
+from the running camera stream. `unlock_track` ends the lock. Select the
+target while it is clearly visible and separated from other candidates so
+the next frame can initialize its appearance reference. The prototype compares
+small spatial color histograms for nearby candidates and avoids assigning the
+locked ID when two candidates score similarly. It expires after the existing
+30-frame lost window. Similar clothing and lighting changes can still make
+appearance comparisons unreliable.
 
 Enable `publish_overlay` on a VOP instance to watch the tracked boxes and
 `class #ID` labels on the same video frame. The second output
