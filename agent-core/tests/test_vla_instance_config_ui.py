@@ -13,7 +13,7 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
 @pytest.mark.skipif(NODE is None, reason='Node is not installed')
 @pytest.mark.parametrize('scenario', [
     'prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden',
-    'mixed', 'mixed-dynamic',
+    'mixed', 'mixed-dynamic', 'mixed-depth',
 ])
 def test_instance_preview_and_save(scenario):
     result = subprocess.run(
@@ -71,10 +71,11 @@ const card = (id, mcpId, toolName) => ({id, mcpId, toolName});
 const edge = (fromCardId, toCardId, fromPortIdx, toPortIdx, format) => (
   {fromCardId, toCardId, fromPortIdx, toPortIdx, format, fromTopic: '/stale'});
 const camera = {topic_out: [{format: 'image/jpeg', topic: '/wrong'}, {format: 'image/jpeg', topic: '/actual'},
-                           {format: 'image/png', topic: '/png'}], camera_info: [
+                           {format: 'image/png', topic: '/png'}, {format: 'image/depth-zlib', topic: '/depth'}], camera_info: [
   {schema: 'motus.camera/1', topic: '/wrong', id: 'wrong'},
-  {schema: 'motus.camera/1', topic: '/actual', id: 'opaque<id>&'},
+  {schema: 'motus.camera/1', topic: '/actual', id: scenario === 'mixed-depth' ? 'rig/rgb' : 'opaque<id>&'},
   {schema: 'motus.camera/1', topic: '/png', id: 'png-camera'},
+  {schema: 'motus.camera/1', topic: '/depth', id: 'rig/depth', format: 'image/depth-zlib'},
 ]};
 const budget = {schema: 'motus.sync_chunk/1', ready_topic: '/servo/ready', receipt_topic: '/servo/terminal',
                 max_infer_wait_ms: 5000, max_state_drift: [.03], max_exec_steps: 6, chunk_deadline_ms: 15000};
@@ -84,8 +85,10 @@ const layout = {cards: [card('v', 'actu', 'vla'), card('c', 'driver', 'camera'),
                 edge('c', 'v', 0, 1, 'image/jpeg'), edge('c', 'v', 2, 0, 'image/jpeg'),
                 edge('v', 's', 0, 0, 'control/joint')]};
 if (scenario === 'ambiguous') layout.connections.push(edge('v', 'missing', 0, 0, 'control/joint'));
-const mixed = scenario === 'mixed' || scenario === 'mixed-dynamic';
-if (mixed) layout.connections.push(edge('c', 'v', 2, 2, 'image/png'));
+const depth = scenario === 'mixed-depth';
+const mixed = scenario === 'mixed' || scenario === 'mixed-dynamic' || depth;
+if (depth) layout.connections.push(edge('c', 'v', 3, 3, 'image/depth-zlib'));
+else if (mixed) layout.connections.push(edge('c', 'v', 2, 2, 'image/png'));
 if (scenario === 'mixed-dynamic') {
   layout.cards[0].topicIn = [
     {format: 'state/joint'}, {format: 'state/joint'}, {format: 'state/joint'},
@@ -155,8 +158,9 @@ else {
     assert.deepEqual(JSON.parse(sync.value), {...limits, exec_steps: 4});
   } else if (mixed) {
     const byTopic = Object.fromEntries(rows.map(row => [row.firstChild.textContent, row]));
-    assert.deepEqual(Object.keys(byTopic).sort(), ['/actual', '/png']);
-    for (const [topic, camKey] of [['/actual', 'top_rgb'], ['/png', 'wrist_rgb']]) {
+    const other = depth ? '/depth' : '/png';
+    assert.deepEqual(Object.keys(byTopic).sort(), ['/actual', other]);
+    for (const [topic, camKey] of [['/actual', 'top_rgb'], [other, depth ? 'top_depth' : 'wrist_rgb']]) {
       const row = byTopic[topic];
       const key = row.all().find(e => e.tag === 'input');
       key.value = camKey;
@@ -164,8 +168,9 @@ else {
       await row.all().find(e => e.tag === 'button').fire('click');
     }
     assert.deepEqual(JSON.parse(map.value), {...saved.camera_map,
-      '/actual': {camera_id: 'opaque<id>&', role: 'top', cam_key: 'top_rgb'},
-      '/png': {camera_id: 'png-camera', role: 'wrist', cam_key: 'wrist_rgb'},
+      '/actual': {camera_id: depth ? 'rig/rgb' : 'opaque<id>&', role: 'top', cam_key: 'top_rgb'},
+      [other]: depth ? {camera_id: 'rig/depth', role: 'top_depth', cam_key: 'top_depth'}
+                     : {camera_id: 'png-camera', role: 'wrist', cam_key: 'wrist_rgb'},
     });
   } else if (scenario === 'saved') {
     assert.deepEqual(JSON.parse(sync.value), saved.sync_chunk);

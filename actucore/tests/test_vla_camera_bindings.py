@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import sys
+import zlib
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -81,6 +82,53 @@ def test_role_pixels_survive_reversed_wires_and_callbacks(n, monkeypatch):
     # A same-size cache with the wrong view is not an observation.
     card._images['unrelated'] = card._images.pop(NAMES[0])
     assert card.observation() is None
+
+
+@pytest.mark.parametrize('provider, formats, depth_dds, error', [
+    ('vla_cloud', {'top': 'image/jpeg', 'left': 'image/depth-zlib'}, 'CompressedImage', None),
+    ('vla_cloud', None, 'CompressedImage', 'camera_formats'),
+    ('vla_cloud', {'top': 'image/depth-zlib', 'left': 'image/jpeg'}, 'CompressedImage', 'camera_formats'),
+    ('vla_cloud', {'top': 'image/jpeg', 'left': 'image/depth-zlib'}, 'Image', 'expected a compressed image'),
+    ('mock', {'top': 'image/jpeg', 'left': 'image/depth-zlib'}, 'CompressedImage', 'requires vla_cloud'),
+])
+def test_cloud_depth_camera_requires_format_opt_in_and_preserves_bytes(provider, formats, depth_dds, error, monkeypatch):
+    _stub_ros_messages()
+    views, mapping = ports(2)
+    views[1]['format'] = 'image/depth-zlib'
+    rgb, depth = [view['topic'] for view in views]
+    card = make_card(provider=provider, camera_map=mapping)
+    declared = [port['format'] for port in card.get_tools()[0]['topic_in']]
+    assert declared == ['image/jpeg', 'state/joint', 'image/png', 'image/depth-zlib']
+    assert [port['format'] for port in make_card().get_tools()[0]['topic_in']] == declared[:2]
+    assert resolve_cameras(views, mapping)['left']['format'] == 'image/depth-zlib'
+    graph = _Graph({rgb: ['sensor_msgs/msg/CompressedImage'], depth: ['sensor_msgs/msg/' + depth_dds]})
+    card._capabilities = _caps(n_cameras=2, camera_keys=NAMES[:2], camera_formats=formats)
+    card._binding, reason = card._bind_inputs(graph, [rgb, depth], card._capabilities, views)
+    if error:
+        assert card._binding is None and error in reason
+        assert not graph.subscribed
+        return
+    assert not reason, reason
+    rgb_bytes = pixels(0, 'JPEG')
+    depth_bytes = zlib.compress(b'\xe8\x03' * (640 * 480))
+    for _, topic, callback, _ in graph.subscribed:
+        assert callback(NS(data={rgb: rgb_bytes, depth: depth_bytes}[topic], header=NS(stamp=NS(sec=2, nanosec=0))))
+    requests = []
+    cloud = VLACloudProvider({}, {'endpoint': 'http://local.invalid'})
+    monkeypatch.setattr(cloud, '_send', lambda req: (
+        dict(card._capabilities, schema='motus.vla/1') if req.selector == '/capabilities'
+        else requests.append(req) or {'actions': [[0.0]]}))
+    assert cloud.capabilities()['camera_formats'] == formats
+    cloud.infer(card.observation())
+    request, = requests
+    assert request.selector == '/infer'
+    images = json.loads(request.data)['images']
+    assert {key: base64.b64decode(data) for key, data in images.items()} == {'top': rgb_bytes, 'left': depth_bytes}
+    for invalid in (rgb_bytes, pixels(0, 'PNG'), depth_bytes[:-1], depth_bytes + b'trailing',
+                    zlib.compress(b'\0' * (640 * 480 * 2 + 1))):
+        with pytest.raises(ValueError, match='complete image/depth-zlib'):
+            cloud.infer(Observation(images={'top': rgb_bytes, 'left': invalid}))
+    assert requests == [request]
 
 
 def test_legacy_single_only_and_stable_declaration_without_a_map():

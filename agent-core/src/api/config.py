@@ -960,7 +960,7 @@ async def _do_start_project_impl():
             if typed:
                 if topic in topics:
                     raise ValueError(f'多条输入连线声明同一 topic {topic}')
-                if live_topic and binding['format'] in ('image/jpeg', 'image/png'):
+                if live_topic and binding['format'] in ('image/jpeg', 'image/png', 'image/depth-zlib'):
                     source = conn.get('fromCardId')
                     for entry in _camera_declarations(source):
                         if entry['topic'] != live_topic:

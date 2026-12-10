@@ -35,11 +35,13 @@ import time
 from urllib.parse import urlsplit
 import urllib.request
 from uuid import uuid4
+import zlib
 
 SCHEMA = "motus.vla/1"
 _PROBE_INTERVAL = 1.0
 _PROBE_TTL = 2.0
 _MAX_REPLY = 1 << 20
+_DEPTH_BYTES = 640 * 480 * 2  # image/depth-zlib: little-endian uint16 millimetres
 # DNS can outlive a stopped card. Keep it bounded across restarts and reserve
 # an independent lane so a stalled inference cannot consume the probe slot.
 _SLOTS = {lane: threading.BoundedSemaphore(8) for lane in ("rpc", "health")}
@@ -175,6 +177,7 @@ class VLACloudProvider:
                 raise _RequestError("vla_cloud provider closed")
             self._seq += 1
             seq = self._seq
+            formats = (self._capabilities or {}).get("camera_formats")
         payload = {
             "schema": SCHEMA,
             "session_id": self._session,
@@ -184,7 +187,9 @@ class VLACloudProvider:
             "t_capture_ms": int(getattr(observation, "t_capture_ms", 0) or 0),
             "prompt": getattr(observation, "prompt", "") or "",
             "images": {
-                name: base64.b64encode(_jpeg(image)).decode()
+                name: base64.b64encode(
+                    _checked_depth(image) if isinstance(formats, dict) and formats.get(name) == "image/depth-zlib"
+                    else _jpeg(image)).decode()
                 for name, image in (getattr(observation, "images", None) or {}).items()
             },
             "inference_delay": int(inference_delay),
@@ -386,12 +391,25 @@ class VLACloudProvider:
             connection.close()
 
 
-def _jpeg(image) -> bytes:
-    """Encode one frame for the wire.
+def _checked_depth(image) -> bytes:
+    if isinstance(image, (bytes, bytearray)):
+        stream = zlib.decompressobj()
+        try:
+            decoded = stream.decompress(image, _DEPTH_BYTES + 1)
+        except zlib.error:
+            pass
+        else:
+            if len(decoded) == _DEPTH_BYTES and stream.eof and not stream.unused_data:
+                return bytes(image)
+    raise ValueError("expected a complete image/depth-zlib frame")
 
-    Already-encoded bytes pass through: the card's input is a `video/mjpeg`
-    topic, so the common case is that the frame arrived compressed and
-    re-encoding it would cost quality and time for nothing.
+
+def _jpeg(image) -> bytes:
+    """Prepare one frame for /infer without re-encoding compressed JPEG.
+
+    PNG and array inputs keep the legacy JPEG conversion. Depth-aware endpoints
+    can opt into unchanged zlib bytes via the camera_formats capability extension
+    (HTTP format by cam_key); the baseline protocol only promises JPEG.
     """
     if isinstance(image, (bytes, bytearray)):
         if image.startswith(b"\x89PNG\r\n\x1a\n"):

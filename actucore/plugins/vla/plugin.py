@@ -457,7 +457,8 @@ class VLAPlugin:
             "topic_in": [
                 {"format": "image/jpeg", "desc": "主视角相机"},
                 {"format": "state/joint", "desc": "本体状态（接驱动命令卡片的状态输出）"},
-                *([{"format": "image/png", "desc": "PNG 相机输入"}] if self._cfg.get('camera_map') else []),
+                *([{"format": "image/png", "desc": "PNG 相机输入"},
+                   {"format": "image/depth-zlib", "desc": "深度相机输入"}] if self._cfg.get('camera_map') else []),
             ],
         }]
 
@@ -914,7 +915,7 @@ class VLAPlugin:
             types = by_type.get(topic) or []
             wire = wires.get(topic)
             if any(name.endswith(('CompressedImage', 'Image')) for name in types):
-                if wire is not None and (wire.get('format') not in ('image/jpeg', 'image/png') or
+                if wire is not None and (wire.get('format') not in ('image/jpeg', 'image/png', 'image/depth-zlib') or
                                          not any(t.endswith('/CompressedImage') for t in types)):
                     return None, f'{topic}: expected a compressed image from the declared port'
                 image_wires.append(wire if wire is not None else {'topic': topic, 'format': 'image/jpeg'})
@@ -936,6 +937,18 @@ class VLAPlugin:
             bound['cameras'] = cameras
             bound['named_cameras'] = any(v['id_source'] != 'legacy_single' for v in cameras.values())
         bound['images'] = {key: view['topic'] for key, view in cameras.items()}
+        depth_format = 'image/depth-zlib'
+        formats = capabilities.get('camera_formats')
+        if (any(view['format'] == depth_format for view in cameras.values()) or
+                isinstance(formats, dict) and depth_format in formats.values()):
+            if self._cfg.get('provider') != 'vla_cloud':
+                return None, 'image/depth-zlib requires vla_cloud'
+            # Compare the encodings sent to /infer, where PNG is still converted to JPEG.
+            wire_formats = {key: depth_format if view['format'] == depth_format else 'image/jpeg'
+                            for key, view in cameras.items()}
+            if formats != wire_formats:
+                return None, 'image/depth-zlib requires matching endpoint camera_formats by cam_key'
+
         expected_keys = capabilities.get('camera_keys')
         if self._cfg.get('execution_mode') == 'sync_chunk' and len(cameras) > 1 and expected_keys is None:
             return None, 'sync_chunk with multiple cameras requires explicit model camera_keys'

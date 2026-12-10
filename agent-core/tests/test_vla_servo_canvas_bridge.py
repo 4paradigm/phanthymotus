@@ -32,6 +32,7 @@ def _mcp_server(actucore):
     (('servo', 'vla'), 'confirmed'),
     (('vla', 'servo'), 'registered-topic'),
     (('vla', 'servo'), 'blank-topic'),
+    (('vla', 'servo'), 'mixed-depth'),
     (('vla', 'servo'), 'no-confirmation'),
     (('vla', 'servo'), 'shared-confirmation'),
     (('vla', 'servo'), 'wrong-live-input'),
@@ -89,7 +90,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 camera_keys=['top_rgb', 'wrist_rgb'])
     budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
                   max_exec_steps=20, chunk_deadline_ms=15000)
-    positive = case in {'confirmed', 'registered-topic', 'blank-topic'}
+    positive = case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth'}
     missing_instance_confirm = case in {'no-confirmation', 'shared-confirmation'}
     initial_topic = '/fixture/registered'
     command = {'registered-topic': initial_topic, 'blank-topic': '/actucore/vla/cmd'}.get(case, '/fixture/command')
@@ -99,6 +100,11 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                       sync_chunk=dict(schema='motus.sync_chunk/1', ready_topic=ready,
                                       receipt_topic=receipt, **budget))
     views = {'top_rgb': '/fixture/top', 'wrist_rgb': '/fixture/wrist'}
+    formats = {key: 'image/jpeg' for key in views}
+    if case == 'mixed-depth':
+        views = {'top_rgb': '/fixture/top', 'top_depth': '/fixture/top_depth'}
+        formats = {'top_rgb': 'image/jpeg', 'top_depth': 'image/depth-zlib'}
+        caps.update(camera_keys=list(views), camera_formats=formats)
     camera_map = {topic: dict(camera_id=f'fixture/{key}', role=key, cam_key=key)
                   for key, topic in views.items()}
     shared = dict(provider='vla_cloud', endpoint='http://inference.invalid', cloud_model_name='eight-axis-fixture',
@@ -180,7 +186,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
         if tool == 'teleop':
             return {'topic_out': [dict(topic=command, format='control/joint')]}
         topic = views[tool]
-        return {'topic_out': [dict(topic=topic, format='image/jpeg')],
+        return {'topic_out': [dict(topic=topic, format=formats[tool])],
                 'camera_info': [dict(schema='motus.camera/1', topic=topic, id=camera_map[topic]['camera_id'])]}
 
     monkeypatch.setattr(bundle, 'dispatch', dispatch)
@@ -196,7 +202,8 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
         return dict(id=f'{src}-{dst}', fromCardId=f'fixture-{src}', toCardId=f'fixture-{dst}',
                     fromPortIdx='0', toPortIdx=idx, format=fmt, fromTopic=topic)
 
-    connections = [wire(key, 'vla', topic, 'image/jpeg') for key, topic in views.items()]
+    connections = [wire(key, 'vla', topic, formats[key], '3' if formats[key] == 'image/depth-zlib' else '0')
+                   for key, topic in views.items()]
     # The invalid-control cases keep resolvable edge snapshots so they cannot
     # pass merely because the legacy cold-start fallback could not find a topic.
     extra_control = case in {'missing-sink', 'second-source'}
@@ -279,8 +286,8 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
         assert start['instance_id'] == 'fixture-vla'
         assert start['input_topics'] == [*views.values(), state]
         assert start['input_bindings'] == [
-            dict(topic=topic, format='image/jpeg', camera_info=start['camera_info'][topic])
-            for topic in views.values()
+            dict(topic=topic, format=formats[key], camera_info=start['camera_info'][topic])
+            for key, topic in views.items()
         ] + [dict(topic=state, format='state/joint')]
         assert {topic: info['id'] for topic, info in start['camera_info'].items()} == {
             topic: item['camera_id'] for topic, item in camera_map.items()}

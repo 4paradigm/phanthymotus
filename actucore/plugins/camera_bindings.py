@@ -23,8 +23,8 @@ def resolve_cameras(image_bindings, camera_map=None, *, legacy_single=False):
     camera_map = camera_map or {}
     cameras, seen_topics, seen_ids, seen_roles = {}, set(), set(), set()
     for wire in image_bindings:
-        if not isinstance(wire, dict) or wire.get('format') not in ('image/jpeg', 'image/png'):
-            raise ValueError('expected a typed JPEG/PNG camera binding')
+        if not isinstance(wire, dict) or wire.get('format') not in ('image/jpeg', 'image/png', 'image/depth-zlib'):
+            raise ValueError('expected a typed JPEG/PNG/depth-zlib camera binding')
         topic = wire.get('topic')
         if not _identity(topic) or not topic.startswith('/') or topic in seen_topics:
             raise ValueError(f'invalid or duplicate camera topic: {topic!r}')

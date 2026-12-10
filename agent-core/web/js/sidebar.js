@@ -1350,7 +1350,7 @@ function _hideDetail() {
  */
 const _vlaBudgetKeys = ['max_infer_wait_ms', 'max_state_drift', 'max_exec_steps', 'chunk_deadline_ms'];
 const _vlaTopic = value => typeof value === 'string' && /^(?:\/[A-Za-z_][A-Za-z_0-9]*)+$/.test(value);
-const _vlaImage = value => value === 'image/jpeg' || value === 'image/png';
+const _vlaImage = value => value === 'image/jpeg' || value === 'image/png' || value === 'image/depth-zlib';
 const _vlaObject = value => value && typeof value === 'object' && !Array.isArray(value);
 const _vlaPositive = value => Number.isSafeInteger(value) && value > 0;
 
@@ -1393,7 +1393,7 @@ async function _vlaInstancePreview(card, signal) {
   if (savedCard?.mcpId !== card.mcpId || savedCard?.toolName !== 'vla') return null;
   const links = connections.filter(e => e && typeof e === 'object');
   const topicIn = Array.isArray(savedCard.topicIn) ? savedCard.topicIn : [
-    { format: 'image/jpeg' }, null, { format: 'image/png' },
+    { format: 'image/jpeg' }, null, { format: 'image/png' }, { format: 'image/depth-zlib' },
   ];
   const imageLinks = links.filter(e => e.toCardId === card.id && _vlaImage(e.format)
     && _vlaPort({ topic_in: topicIn }, e.toPortIdx, 'in')?.format === e.format);
