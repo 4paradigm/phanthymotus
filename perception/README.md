@@ -3,7 +3,8 @@
 Perception plugins running as one MCP HTTP server: speech (`asr`, `tts`,
 `echo_cancellation` echo handling), vision (`vop` object detection, `visual_depth`
 monocular depth, `ocr`, `face_recognition`, `pose` human keypoints + actions,
-`barcode` QR/条码扫码).
+`barcode` QR/条码扫码), and data (`table_db`: a table store skills share —
+spreadsheet import, CRUD and counts on SQLite).
 Connects to Agent Core via MCP tool calls and exchanges
 audio, images and results over ROS2 DDS topics. On Jetson the vision models and
 the local TTS engines run on TensorRT.
@@ -11,6 +12,19 @@ the local TTS engines run on TensorRT.
 ## Audio Requirements for ASR
 
 The ASR plugin (VAD + speech recognition) has strict requirements on the audio stream it receives. Any mic driver that does not meet these requirements will produce no output.
+
+### Whisper Turbo Q5
+
+`sensevoice-small` remains the default ASR model. Select
+`asr_model: whisper-turbo-q5` with `device: gpu` to use the optional
+multilingual whisper.cpp CUDA backend (8 languages: `zh`, `en`, `ja`, `fr`,
+`de`, `es`, `ru`, `th`, with Japanese, Thai and Russian LoRA adapters). The
+pinned runtime/model bundle downloads on first load and releases its GPU
+worker once the last instance stops. In the ASR configuration, `Whisper 识别语种`
+(`whisper_language`) defaults to automatic detection per speech segment, and
+automatic detection reuses base encoder features for non-LoRA languages to
+avoid redundant encoding. Select a fixed language to decode directly and skip
+language detection.
 
 ### ROS2 Message Type
 
@@ -94,6 +108,13 @@ token is unavailable. If timing is unavailable, a wake word at the utterance
 start can use the VAD onset; a spoken prefix returns `unknown`. Recognition
 and wake triggering continue normally. Check token timing accuracy on the
 robot; the timestamps do not establish the physical alignment error by themselves.
+
+Whisper Turbo Q5 does not provide word or token timestamps. Text wake-word
+matching still works. Wake direction follows the no-timing rule above: a wake
+word at the utterance start can use the VAD onset, while a spoken prefix before
+the wake word returns `unknown`. Use a timestamp-capable backend when wake
+direction must be matched after other speech.
+
 Direction history keeps up to 60 seconds / 1201 events, covering a 30-second
 VAD segment plus queueing margin at Bumi's maximum 20 Hz publication rate.
 The worker snapshots history before transcription, so later direction events
@@ -654,6 +675,8 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `matcha-zh-en` | matcha-icefall-zh-en + vocos | 中 / 英 | ONNX Runtime | `/models/sherpa-onnx/tts` |
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
+| `phanthyvoice-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/phanthyvoice-multi/<jp>` |
+| `phanthyvoice-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU | `/models/phanthyvoice-zh-en/<jp>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -721,6 +744,57 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 `一百三十八亿零一十三万八千` — `phone-zh.fst` does not match a bare number, so
 `number-zh.fst` reads it as a quantity. And a bare `2026.` with no `年` reads as
 `二千零二十六`; the year form needs the context character.
+
+### `phanthyvoice-multi` and `phanthyvoice-zh-en`, Kokoro on TensorRT
+
+Two fine-tunes of Kokoro-82M v1.0, both by lanxijiang, served by one runtime and
+one adapter (`plugins/kokoro_trt.py`). Each is three FP32 TensorRT plans — encoder,
+acoustic network, vocoder — plus six voicepacks, which are `[1,256]` style vectors
+on the resident model. Each engine has its own language and voicepack dropdowns,
+listing only what its model has, and changing either reloads nothing. Adding a third fine-tune is a row in
+`KOKORO_TRT_ARCHIVES` (`utils/model_downloader.py`) and one in
+`KOKORO_TRT_ENGINES` (`plugins/tts.py`), not code.
+
+- **Archives.** One per engine per JetPack line, on COS under `kokoro-trt/`, pinned
+  by size and SHA256, picked by the running TensorRT like VITS2's. Each carries
+  `vocab.json`, `manifest.json`, `voices/`, and the frontend's dictionaries and
+  offline data (`frontend_lexicon.json`, `frontend_data/`, spaCy's English model).
+  `phanthyvoice-multi` is the V20 release mirrored unchanged from ModelScope
+  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-zh-en` is exp8k from
+  `lanxijiang/xiaoyou01` (JP6: the 2026-12-08 "unified" plans; JP5: the 2026-12-04
+  v2 plans), repacked with the V20 frontend data and one lexicon: V20's, plus all of
+  the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
+  business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
+  audit-only by its own policy and is left out.
+- **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
+  source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
+  computes them from the acoustic stage's F0. The runtime recognises the variant by
+  the plan's inputs; the JP6 plans have the source inside, like V20's.
+- **Frontend** (`plugins/kokoro_trt_frontend.py`): misaki phonemes for zh/en/ja,
+  espeak rules for ru/de/fr/es, FastThaiG2P for th, VITS2's number rules shared. A
+  model whose vocabulary is Kokoro's original 114 symbols gets the legacy
+  substitutions automatically. Importing `misaki.espeak` repoints phonemizer at the
+  espeak-ng bundled in `espeakng-loader`; the frontend points it straight back at the
+  system library, so `asr_kws` in the same process keeps the espeak its thresholds
+  were tuned on (checked on both Orins: identical phonemes before and after, one
+  libespeak-ng loaded). misaki is installed `--no-deps` for the same reason — it
+  pins `phonemizer-fork`, and the image keeps `phonemizer` 3.4.0.
+
+**Image cost.** The frontend's Python dependencies are one Dockerfile layer
+(`requirements.kokoro-trt.txt`, `ENABLE_KOKORO_TRT=0` to omit it). Measured on
+`release.261209.ed46252`: **362 MB installed / 86 MB compressed on JP6.1, 394 MB /
+101 MB on JP5.11.** 249 MB of it is `unidic-lite`, the Japanese dictionary behind
+misaki's Cutlet, needed only by `phanthyvoice-multi`; spaCy is 27 MB,
+`espeakng-loader` 21 MB, misaki 15 MB. Weights, voicepacks and the lexicon are not
+in the image - they download with the model.
+
+Measured 2026-12-08 in-process, warm, one sentence of 3–6 s audio:
+
+| | first audio | RTF |
+|---|---|---|
+| `phanthyvoice-multi`, Orin 6 (JP6.1) | 0.25–0.42 s | 0.07–0.09 |
+| `phanthyvoice-multi`, Orin 5 (JP5.1.1) | 0.32–0.59 s | 0.11–0.13 |
+| `phanthyvoice-zh-en`, Orin 5 (JP5.1.1) | 0.36–0.60 s | 0.11–0.13 |
 
 ### `kokoro-multi`, the multilingual voice
 
@@ -3211,6 +3285,11 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
+`timestamp` is the publication time. For camera input, `image_stamp` is the
+source `CompressedImage` header stamp in seconds, so a result can be matched to
+its frame; it is absent when the camera leaves the stamp at zero, and for
+one-shot results. `latency_ms` measures the time since processing started.
+
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
 that reply is asked for once and read once, and a caller who cannot see the
@@ -4257,14 +4336,7 @@ That key is what `ZXING_WHEEL_511` names.
 
 ### ArUco / AprilTag are deliberately not here
 
-Their output is a 6-DoF pose, not text, and producing it needs the marker's
-printed size plus camera intrinsics. That is a different card with a different
-config and a different output port; `info` says so in `markers` rather than
-leaving the question open. `cv2.aruco`'s presence in the JetPack base OpenCV is
-also unverified, and the only clean way to add it would be replacing OpenCV —
-`opencv-contrib-python` from pip would shadow the base `cv2` the whole vision
-stack and rapidocr are built against (see the `pip uninstall opencv-python` step
-in `Dockerfile.jetson`).
+ArUco poses are the separate [`aruco` card](#aruco-定位-aruco); this card only decodes text.
 
 ### Verifying
 
@@ -4324,6 +4396,36 @@ at the form rather than the schema (`web/js/sidebar.js`):
 * **The config panel is English.** The LLM-facing `inputSchema` is not bound by
   this — it is read by a model, not shown in the form.
 
+
+## ArUco 定位 (`aruco`)
+
+Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one
+`data/json` message on `<camera>/aruco` listing every marker of the selected dictionary,
+sorted by ID: its `corners_px` and, when intrinsics are known, `translation_m`,
+`rotation_rvec_rad` (marker frame → camera optical frame, +X right, +Y down, +Z forward),
+`distance_m` and `reprojection_px`. `<camera>/aruco/overlay` carries the frame with the
+outlines and axes drawn when **publish_overlay** is on.
+
+Intrinsics come from the camera's `motus.camera/1` declaration, which Core passes on start;
+the message's `intrinsics` field says which was used:
+
+| `intrinsics` | Source |
+| --- | --- |
+| `camera_info` | the declared `K` (rescaled if the JPEG size differs) and plumb_bob / rational_polynomial `D` |
+| `half_fov` | focal lengths from the declared field of view, centred principal point, no distortion |
+| `none` | nothing declared — IDs and corners only, **no pose** |
+
+There is deliberately no assumed field of view: a guessed lens yields metres that look
+right and are not. Fix the camera card's declaration instead.
+
+`marker_size_m` is the outer side of the black square, white margin excluded; a wrong value
+scales the translation. Choose the dictionary the markers were printed from (`DICT_4X4_50`,
+`DICT_5X5_50`, `DICT_6X6_250`, `DICT_7X7_50`); coarser grids survive smaller, farther markers.
+A single planar marker's rotation can flip near a frontal view.
+
+The card uses the image's own OpenCV (`cv2.aruco` is in the base build on both JetPack lines,
+and `Dockerfile.jetson` fails the build if it is not). Never install `opencv-contrib-python`
+on top: it would shadow the `cv2` the other vision processors are built against.
 
 ## Camera Parameters (`camera_info`)
 
@@ -4595,4 +4697,34 @@ autoload on, **176 passed** with it off.
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_measure_*.py -q
+```
+
+## `table_db` 卡片
+
+基于 SQLite 的**数据表存储卡片**（单库多表，表为最大一级）。调用方主要是 LLM，所以动作和参数贴近 SQL 原语：
+
+| action | SQL 对应 | 必填参数 | 可选参数 |
+|---|---|---|---|
+| `list_tables` | `.tables` | — | — |
+| `describe` | `.schema` | `table` | — |
+| `create_table` | `CREATE TABLE` | `table`, `columns` | — |
+| `add_column` | `ALTER TABLE ADD COLUMN` | `table`, `columns` | — |
+| `drop_table` | `DROP TABLE` | `table`, `confirm: true` | — |
+| `insert` | `INSERT INTO` | `table`, `values` | `file` |
+| `select` | `SELECT` | `table` | `fields`, `where`, `group_by`, `order_by`, `limit`, `offset` |
+| `update` | `UPDATE` | `table`, `where` | `set`, `file` |
+| `delete` | `DELETE FROM` | `table`, `where` | — |
+| `import` | `.import` | `table`, `path` | `mode`, `header_row` |
+| `export` | 导出 | `table` | `format`, `fields`, `where`, `order_by` |
+
+- `where` 是条件数组 `[["金额", ">", 100], ["姓名", "like", "%张%"]]`，支持 `= != > >= < <= like / not like / in / not in / between / is null / is not null`。
+- `fields` 支持 `COUNT/SUM/AVG/MIN/MAX`（可加 `DISTINCT`），配合 `group_by` 做分组统计。
+- BLOB 列：文件路径填 `file` 参数（agent-core 会自动传到本卡片），`values`/`set` 里对应列写 `"$file"`；`set` 里写 `null` 即删除文件，`select` 返回下载 `url`。
+- 写操作在 `x-action-params` 里声明 `readOnly: false`，`viewer` 级别的 peer 只能读。
+- 存放位置：`/models/table_db/table_db.db`（宿主挂载目录，重启/升级不丢数据）。各项上限见 `config.yaml` 中 `plugins.table_db`。
+
+完整说明见 [`docs/table-db.md`](docs/table-db.md)。
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_table_db*.py -q
 ```
