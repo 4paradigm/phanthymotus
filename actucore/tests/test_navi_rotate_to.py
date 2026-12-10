@@ -316,3 +316,46 @@ def test_person_aim_point_uses_upper_quarter_of_bbox_while_objects_use_center():
     cx, cy = P._rotate_aim_point(chair)
     assert cx == pytest.approx(0.0)
     assert cy == pytest.approx(0.0)
+
+
+def test_rotate_does_not_snap_to_distant_bystander_on_single_frame_flicker():
+    import numpy as np
+
+    cfg = P.Config(wy_max=0.6, wz_max=1.0, confirm_hits=2, max_coast_s=0.5,
+                   rotate_assoc_gate=0.50)
+    state = P.State(target="person", mode="rotate", rotate_continuous=True, rotate_search=True)
+
+    # Depth map: left half ~3.6 m (bystander), right half ~0.62 m (locked near person).
+    dmap = np.full((60, 80), 3.6, dtype=np.float32)
+    dmap[:, 40:] = 0.62
+    depth = {"map": dmap, "bands": {}}
+
+    # Near person on the right-upper side; bystander far on the left-lower side.
+    near_person = {"name": "person", "bbox_norm": [0.55, 0.10, 0.85, 0.70], "confidence": 0.9}
+    bystander = {"name": "person", "bbox_norm": [0.02, 0.55, 0.22, 0.95], "confidence": 0.9}
+
+    # Lock onto near_person.
+    for _ in range(3):
+        dec = P.step(detections={"objects": [near_person]}, depth=depth, odom=None,
+                     config=cfg, state=state, dt=0.1)
+    assert dec.bearing > 0.2
+    assert dec.distance_m == pytest.approx(0.62, abs=0.05)
+
+    # Near person flickers out for 2 frames while distant bystander remains across the frame.
+    # Policy must coast (zero twist) instead of snapping to the distant bystander.
+    for _ in range(2):
+        dec = P.step(detections={"objects": [bystander]}, depth=depth, odom=None,
+                     config=cfg, state=state, dt=0.1)
+        assert dec.status == P.ALIGNING
+        assert dec.values == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # Near person reappears -> resumes tracking smoothly without ever snapping left.
+    dec = P.step(detections={"objects": [near_person, bystander]}, depth=depth, odom=None,
+                 config=cfg, state=state, dt=0.1)
+    assert dec.bearing > 0.2
+
+    # If near_person stays gone beyond max_coast_s, lock expires and bystander is acquired.
+    for _ in range(7):
+        dec = P.step(detections={"objects": [bystander]}, depth=depth, odom=None,
+                     config=cfg, state=state, dt=0.1)
+    assert dec.bearing is not None and dec.bearing < -0.5

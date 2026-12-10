@@ -164,6 +164,7 @@ class Config:
     pitch_align_release: float = 0.06
     rotate_switch_margin_m: float = 0.35
     rotate_switch_hits: int = 3
+    rotate_assoc_gate: float = 0.50
     head_search_sweep_rad: float = 1.4
     head_search_rate: float = 0.45
     # Optional secondary head actuator (`head_cmd` -> `head_servo`) for
@@ -458,6 +459,7 @@ class State:
     rotate_coast_s: float = 0.0
     rotate_bearing: float | None = None
     rotate_pitch: float | None = None
+    rotate_dist: float | None = None
     rotate_switch_count: int = 0
     rotate_challenger: tuple | None = None
     rotate_frame: dict | None = None
@@ -1031,7 +1033,18 @@ def _select_rotate_target(objects, name: str, depth, config: Config, state: Stat
                    _rotate_aim_point(o)[1] - prev_p),
         -round(float(o.get("confidence") or 0), 2),
     ))
+    cur_jump = math.hypot(_rotate_aim_point(current)[0] - prev_b,
+                          _rotate_aim_point(current)[1] - prev_p)
     cur_dist = dists[id(current)]
+    depth_jump = (
+        cur_dist is not None
+        and state.rotate_dist is not None
+        and abs(cur_dist - state.rotate_dist) > max(0.60, config.rotate_switch_margin_m * 2.0)
+    )
+    if (cur_jump > config.rotate_assoc_gate and depth_jump) or (
+            len(pool) >= 2 and cur_jump > 0.65):
+        state.rotate_switch_count = 0
+        return None, None
 
     if with_dist:
         nearest = min(with_dist, key=lambda o: dists[id(o)])
@@ -1130,6 +1143,7 @@ def _rotate_alignment(detections, depth, odom, config, state, dt, *, head_search
         state.rotate_search_dir = 0.0
         state.rotate_bearing = bearing
         state.rotate_pitch = pitch_err
+        state.rotate_dist = distance
         state.last_seen_side = 1.0 if bearing >= 0.0 else -1.0
 
         if state.rotate_hits < config.confirm_hits:
@@ -1206,6 +1220,7 @@ def _rotate_alignment(detections, depth, odom, config, state, dt, *, head_search
 
     # Lost lock -> active search (ping-pong head scan or 360-deg chassis turn).
     state.rotate_hits = 0
+    state.rotate_dist = None
     state.rotate_switch_count = 0
     state.rotate_best_error = math.inf
     state.rotate_stalled_s = 0.0
