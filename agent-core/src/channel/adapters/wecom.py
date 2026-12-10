@@ -32,6 +32,7 @@ DISCONNECT_TIMEOUT = 6           # SDK 的 WebSocket close_timeout 为 5s
 DEDUP_MAX = 512                  # 去重窗口，照抄 feishu.py
 REQ_ID_MAX = 512                 # msgid → req_id 映射容量
 REPLY_WINDOW = 24 * 60 * 60      # 24 小时回复窗口
+TEXT_MAX_BYTES = 20480           # stream.content 的 UTF-8 字节上限
 IMAGE_MAX_BYTES = 10 * 1024 * 1024
 IMAGE_MAX_ITEMS = 10
 IMAGE_UPLOAD_CHUNK_BYTES = 512 * 1024
@@ -86,6 +87,18 @@ class WecomError(RuntimeError):
 class _ReplyContext:
     req_id: str
     received_at: float
+
+
+def _text_chunks(text: str):
+    """Split at UTF-8 character boundaries without exceeding the wire limit."""
+    encoded = text.encode('utf-8')
+    start = 0
+    while start < len(encoded):
+        end = min(start + TEXT_MAX_BYTES, len(encoded))
+        while end < len(encoded) and encoded[end] & 0xC0 == 0x80:
+            end -= 1
+        yield encoded[start:end].decode('utf-8')
+        start = end
 
 
 def _image_type(data: bytes) -> tuple[str, str]:
@@ -143,6 +156,8 @@ def _decrypt_image(data: bytes, aeskey: str) -> bytes:
 class WecomAdapter(ChannelAdapter):
     """企业微信智能机器人（API 模式 · 长连接）适配器。"""
 
+    # A second connection takes over the first; reuse the manager's startup guard.
+    SINGLE_SESSION = True
     SUPPORTED_FILE_KINDS = (KIND_IMAGE,)
     SUPPORTS_BOT_TO_BOT = False
     USES_TRUSTED_BOTS = False
@@ -589,9 +604,22 @@ class WecomAdapter(ChannelAdapter):
         if msg.image_caption:
             captions.append(msg.image_caption)
         content = '\n'.join(part for part in [msg.text, *captions] if part)
-        if content:
-            await self._send_reply(context, content)
-        sent = ['text'] if content else []
+        text_parts = list(_text_chunks(content))
+        sent = []
+        for index, part in enumerate(text_parts, 1):
+            try:
+                await self._send_reply(context, part)
+            except WecomError as exc:
+                if not sent:
+                    raise
+                failures = [f'text part {index}/{len(text_parts)}: {exc}']
+                failures.extend(f'text part {remaining}/{len(text_parts)}: not sent'
+                                for remaining in range(index + 1, len(text_parts) + 1))
+                failures.extend(f'image {remaining}: not sent'
+                                for remaining in range(1, len(images) + 1))
+                raise PartialSendError(sent, failures) from exc
+            sent.append('text' if len(text_parts) == 1
+                        else f'text part {index}/{len(text_parts)}')
         failures = []
         for index, (data, extension) in enumerate(zip(images, extensions), 1):
             try:
