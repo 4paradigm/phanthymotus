@@ -402,8 +402,10 @@ TOOLS = [
         "configSchema": {
             "type": "object",
             "properties": {
-                # Shared: every instance runs the one loaded engine.
-                "model":      {"type": "string", "enum": list(VOP_MODELS), "description": "检测模型。yoloe-26s-seg：144 类，640，最快（默认）；ovdeim-m-768：220 类，768，更慢，建议置信度 0.45–0.51。切换会停掉正在运行的实例，下次启动时加载新模型", "default": DEFAULT_MODEL, "scope": "shared"},
+                # `tool` scope: set in the sidebar's vop settings only, never on
+                # a card — every instance runs the one loaded engine, so it is
+                # not a per-card choice (agent-core/web/js/config-scope.js).
+                "model":      {"type": "string", "enum": list(VOP_MODELS), "title": "检测模型", "description": "对所有 vop 卡片生效。yoloe-26s-seg：144 类，最快（默认）；ovdeim-m-768：220 类，更慢，置信度建议 0.45–0.51。切换后正在运行的卡片会停下，再启动即用新模型", "default": DEFAULT_MODEL, "scope": "tool"},
                 "confidence": {"type": "number", "description": "Detection confidence threshold (0-1)", "default": 0.3, "scope": "instance"},
                 "fps":        {"type": "integer", "description": "Max inference frames per second", "default": 5, "scope": "instance"},
                 # Both govern the *streamed* payload only. The one-shot photo

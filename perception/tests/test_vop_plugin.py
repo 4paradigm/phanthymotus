@@ -719,7 +719,8 @@ def test_the_card_offers_every_bundled_model_and_nothing_else():
     field = vop_plugin.TOOLS[0]["configSchema"]["properties"]["model"]
     assert field["enum"] == list(VOP_MODEL_BUNDLES)
     assert field["default"] == "yoloe-26s-seg"
-    assert field["scope"] == "shared"
+    # Sidebar-only: every card runs the one engine (config-scope.js).
+    assert field["scope"] == "tool"
     # Every model has an engine for both JetPack lines.
     assert all(set(rows) == {"jp61", "jp511"} for rows in VOP_MODEL_BUNDLES.values())
 

@@ -3212,9 +3212,12 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### Choosing a vop model
 
-The card's `model` (shared across instances) picks one row of
+The `model` setting picks one row of
 `VOP_MODEL_BUNDLES` in `utils/model_downloader.py`; the enum on the card is
-that table's keys, so there is no second list to keep in step.
+that table's keys, so there is no second list to keep in step. It is
+`scope: "tool"`: set in the sidebar's vop settings and never shown on a card,
+because every card runs the one loaded engine
+(`agent-core/web/js/config-scope.js`).
 
 | `model` | Weights | Input | Classes | Notes |
 |---|---|---|---|---|
