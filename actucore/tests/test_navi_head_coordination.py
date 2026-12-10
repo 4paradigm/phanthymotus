@@ -411,3 +411,23 @@ def test_forward_arc_escape_when_rear_obstacle_blocks_pivot_but_front_is_open():
     assert avoid.turn_clear is False
     assert vx >= 0.10  # arcs forward out of rear obstacle instead of deadlocking
     assert wz < 0.0    # turns toward target_yaw while arcing forward
+
+
+def test_rear_lidar_wall_behind_tail_does_not_block_straight_forward_motion():
+    import numpy as np
+    from plugins.navi import reactive
+
+    # Exact Tianyi Slamtec rear LiDAR hit: dist=0.397 m, ang=-163.8 deg
+    # -> base_link (fwd=-0.381, right=+0.111) -> nose frame (f=-0.631, r=+0.111).
+    # Front is completely open and target is straight ahead (target_yaw=-0.04).
+    rear_wall = np.array([[-0.381 - 0.25, 0.111]])
+    avoid = reactive.Avoidance()
+
+    vx, wz = reactive.command(
+        rear_wall, target_yaw=-0.04, target_room=2.0, state=avoid,
+        front=0.0, rear=0.50, half_width=0.275, margin=0.15,
+        speed=0.30, yaw_limit=1.0, braking=0.5, hold=0.2,
+        forward_floor=0.0, yaw_floor=0.0, standstill_floor=0.15,
+        yaw_gain=0.6, measured=(0.0, 0.0, 0.0), forward_stop=0.60,
+    )
+    assert vx >= 0.25  # walks forward cleanly away from rear wall

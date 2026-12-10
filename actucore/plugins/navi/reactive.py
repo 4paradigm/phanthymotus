@@ -309,7 +309,12 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     flank_zone = (along >= -rear - .20) & (along <= .85)
     inner_pad = .14 * np.minimum(1., np.abs(thetas)[:, None] / .30)
     eff_w = np.where(inner_turn & flank_zone, pass_w + inner_pad, pass_w)
-    in_strip = (along >= -rear - .20) & (np.abs(across) < eff_w)
+    # Points strictly behind the rear bumper (along < -rear) cannot block
+    # forward travel; keep the extra rear-flank pad only for inner-side turns.
+    in_strip = (
+        ((along >= -rear) & (np.abs(across) < pass_w))
+        | (inner_turn & flank_zone & (np.abs(across) >= pass_w) & (np.abs(across) < eff_w))
+    )
     masked_along = np.where(in_strip, along, lookahead_max)
     reach = np.min(masked_along, axis=1)
     reach = np.clip(reach, 0., lookahead_max)
