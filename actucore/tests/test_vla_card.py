@@ -315,9 +315,172 @@ def test_info_answers_before_anything_has_started():
     assert "mock" in info["providers_available"]
 
 
+@pytest.mark.parametrize(("timeout", "budget"), [(None, 500), (75, 75), (9000, 1500)])
+def test_capability_probe_uses_saved_endpoint_and_monotonic_cache(monkeypatch, timeout, budget):
+    from plugins.vla.providers import vla_cloud
+
+    calls, closed = [], []
+    mono, wall = 4.0, 1000.0
+    monkeypatch.setattr("plugins.vla.plugin.time", SimpleNamespace(time=lambda: wall, monotonic=lambda: mono))
+
+    class Provider:
+        def __init__(self, descriptor, cfg):
+            assert descriptor == {}
+            calls.append(cfg)
+
+        def capabilities(self):
+            return {"camera_keys": ["top_rgb"], "model": f"model-{len(calls)}"}
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr(vla_cloud, "VLACloudProvider", Provider)
+    saved = dict(provider="vla_cloud", endpoint="http://saved.invalid", api_key="saved-key", cloud_model_name="saved-model")
+    card = make_card(**saved, **({"timeout_ms": timeout} if timeout is not None else {}))
+    info = lambda **args: card.dispatch("vla", {"action": "info", **args})
+    assert info()["capabilities"] == info(refresh=True)["capabilities"] == {}
+    assert not calls
+    first = info(probe=True, endpoint="http://payload.invalid", api_key="payload-key", timeout_ms=1)
+    assert len(calls) == len(closed) == 1
+    assert all(calls[0][k] == v for k, v in saved.items()) and calls[0]["timeout_ms"] == budget
+    assert first["capabilities"] == {"camera_keys": ["top_rgb"], "model": "model-1"}
+    assert card._capabilities == {} and info()["capabilities"] == {}
+    first["capabilities"]["camera_keys"].append("should-not-mutate-cache")
+    wall -= 500  # Wall clock corrections do not change cache lifetime.
+    mono += 29.9
+    assert info(probe=True)["capabilities"] == {"camera_keys": ["top_rgb"], "model": "model-1"}
+    mono = 34.0
+    assert info(probe=True)["capabilities"]["model"] == "model-2"
+    assert info(probe=True, refresh=True)["capabilities"]["model"] == "model-3"
+    card.dispatch("config", {"api_key": "rotated"})
+    assert info(probe=True)["capabilities"]["model"] == "model-4"
+    assert calls[-1]["api_key"] == "rotated" and len(closed) == 4
+    card.dispatch("config", {"provider": "mock"})
+    assert info(probe=True, refresh=True)["capabilities"] == {}
+    card.dispatch("config", {"provider": "vla_cloud", "endpoint": ""})
+    assert info(probe=True, endpoint="http://payload.invalid")["capabilities"] == {}
+    assert len(calls) == 4
+
+
+def test_capability_probe_preserves_live_caps_and_hides_provider_failure(monkeypatch, caplog):
+    from plugins.vla.providers import vla_cloud
+
+    card = make_card(provider="vla_cloud", endpoint="http://private.invalid", api_key="secret-token")
+    live = {"camera_keys": ["old-view"]}
+    card._running, card._capabilities = True, live
+    closed = []
+
+    class Provider:
+        def __init__(self, descriptor, cfg):
+            assert not card._running
+
+        def capabilities(self):
+            raise RuntimeError("http://private.invalid leaked secret-token")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(vla_cloud, "VLACloudProvider", Provider)
+    assert card.dispatch("info", {"probe": True, "refresh": True})["capabilities"] == live
+    assert closed == []
+    card.dispatch("stop", {})
+    assert card.dispatch("info", {})["capabilities"] == live
+    result = card.dispatch("info", {"probe": True})
+    assert result["state"] == "idle" and result["capabilities"] == {} and result["probe_error"]
+    assert result["error"] == "" and closed == [True]
+    for private in ("http://private.invalid", "secret-token", "RuntimeError"):
+        assert private not in json.dumps(result) and private not in caplog.text
+    assert card._capabilities == live
+
+
+def test_inflight_capability_probe_does_not_block_info_or_restore_stale_config(monkeypatch):
+    from plugins.vla.providers import vla_cloud
+
+    entered, release = threading.Event(), threading.Event()
+    card = make_card(provider="vla_cloud", endpoint="http://saved.invalid", cloud_model_name="old")
+    calls, results = [], Queue()
+
+    class Provider:
+        def __init__(self, descriptor, cfg):
+            self.model = cfg["cloud_model_name"]
+            calls.append(self.model)
+
+        def capabilities(self):
+            if self.model == "old":
+                entered.set()
+                assert release.wait(2), "info/config was held behind network I/O"
+            return {"model": self.model}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(vla_cloud, "VLACloudProvider", Provider)
+    thread = threading.Thread(target=lambda: results.put(card.dispatch("info", {"probe": True})), daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert card.dispatch("info", {})["capabilities"] == {}
+        # Reject the in-flight response even after an A→B→A configuration cycle.
+        card.dispatch("config", {"cloud_model_name": "new"})
+        card.dispatch("config", {"cloud_model_name": "old"})
+        assert results.empty(), "a lifecycle call waited for the running probe"
+    finally:
+        release.set()
+        thread.join(2)
+    assert not thread.is_alive()
+    stale = results.get_nowait()
+    assert stale["capabilities"] == {} and stale["probe_error"]
+    card.dispatch("config", {"cloud_model_name": "new"})
+    assert card.dispatch("info", {"probe": True})["capabilities"] == {"model": "new"}
+    assert calls == ["old", "new"]
+
+
 def test_action_enum_contains_info():
     enum = make_card().get_tools()[0]["inputSchema"]["properties"]["action"]["enum"]
     assert "info" in enum
+
+
+@pytest.mark.parametrize(("tool", "action"), [("vla", "config"), ("vla_config", None)])
+def test_vla_config_rpc_does_not_log_credentials(monkeypatch, caplog, tool, action):
+    from io import BytesIO
+    import logging
+    from types import ModuleType
+
+    for name in ("rclpy", "rclpy.executors"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    import main
+
+    caplog.set_level(logging.INFO)
+    cfg = {"api_key": "private-bearer-key", "endpoint": "http://private.invalid"}
+    arguments = {**cfg, **({"action": action} if action else {})}
+    bundle = object.__new__(main.ActuCoreBundle)
+    bundle._plugins = [make_card()]
+    monkeypatch.setattr(main, "_bundle", bundle)
+
+    def call(args=arguments, name=tool):
+        payload = json.dumps({"method": "tools/call", "id": 1,
+                              "params": {"name": name, "arguments": args}}).encode()
+        handler = object.__new__(main.make_handler())
+        handler.headers = {"Content-Length": len(payload)}
+        handler.rfile = BytesIO(payload)
+        responses = []
+        handler._send = lambda status, body: responses.append((status, json.loads(body)))
+        handler.do_POST()
+        (status, response), = responses
+        assert status == 200
+        return response
+
+    result = json.loads(call()["result"]["content"][0]["text"])
+    assert all(result["config"][k] == v for k, v in cfg.items())  # Keep the RPC reply unchanged.
+
+    def fail(*_):
+        raise RuntimeError("could not apply " + cfg["api_key"])
+
+    monkeypatch.setattr(bundle, "dispatch", fail)
+    assert call()["error"]["code"] == -32603
+    assert "VLA config RPC failed" in caplog.text
+    assert not any(value in caplog.text for value in cfg.values())
+    assert not any(record.exc_info for record in caplog.records)
 
 
 def test_prefix_has_no_underscore():

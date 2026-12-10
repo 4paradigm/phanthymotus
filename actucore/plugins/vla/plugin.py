@@ -42,6 +42,9 @@ from .providers import discover
 log = logging.getLogger(__name__)
 
 DEFAULT_TOPIC = "/actucore/vla/cmd"
+_PROBE_CONFIG_KEYS = ("endpoint", "api_key", "cloud_model_name")
+_PROBE_TTL_S = 30
+_PROBE_ERROR = "模型能力探测失败，请检查已保存的云端配置后重试。"
 # Which topic format to publish. Only the ones a driver can consume today; the
 # card refuses anything else rather than publishing into a void.
 # **这些串必须和驱动卡片 `topic_in[].format` 里写的**逐字相同**。** 画布连线按
@@ -180,6 +183,8 @@ class VLAPlugin:
         self._provider = None
         self._descriptor: dict = {}
         self._capabilities: dict = {}
+        self._capability_probe_cache = None
+        self._capability_probe_token = None
         self._node = None
         self._publisher = None
         self._timer = None
@@ -266,6 +271,8 @@ class VLAPlugin:
                                         "description": "仅用于 reset_sync：操作员确认下游设备已停稳且不会继续执行旧块，"
                                                        "须显式传 true。只清本卡租约，不停止设备或自动恢复。"},
                     "task": {"type": "string", "description": "自然语言指令"},
+                    "probe": {"type": "boolean", "description": "info 时探测已保存的云端模型能力"},
+                    "refresh": {"type": "boolean", "description": "与 probe 一起使用，忽略探测缓存"},
                     # Handed over by agent-core from the card wired downstream.
                     # Not operator-editable: it is a reading of the other card,
                     # and a hand-typed copy is a copy that goes stale.
@@ -479,7 +486,7 @@ class VLAPlugin:
         if action == "reset_sync":
             return self._reset_sync(args)
         if action == "info":
-            return self._info()
+            return self._info(probe=bool(args.get("probe")), refresh=bool(args.get("refresh")))
         if action == "config":
             return self._config(args)
         return None
@@ -820,10 +827,11 @@ class VLAPlugin:
         # is what brings it to rest, which is the point of it being there.
         return {"state": "idle"}
 
-    def _info(self):
+    def _info(self, *, probe=False, refresh=False):
         with self._lock:
-            self._sync_expiry(self._wall_ms(), time.monotonic())
-            return {
+            now = time.monotonic()
+            self._sync_expiry(self._wall_ms(), now)
+            result = {
                 "state": self._state(),
                 "topic": self._topic,
                 "format": self._format(),
@@ -854,11 +862,61 @@ class VLAPlugin:
                 # tell "still loading" from "loading, 40% of 906 MB in".
                 **({"message": self._load_status} if self._load_status else {}),
             }
+            if not probe or (self._running and self._capabilities):
+                return result
+            result["capabilities"] = {}  # A stopped provider's last capabilities are not live.
+            if self._cfg.get("provider") != "vla_cloud" or not self._cfg.get("endpoint"):
+                return result
+            key = tuple(self._cfg.get(name) for name in _PROBE_CONFIG_KEYS)
+            cached = self._capability_probe_cache
+            if not refresh and cached is not None and cached[0] == key and now < cached[1]:
+                result["capabilities"] = deepcopy(cached[2])
+                return result
+            cfg = dict(self._cfg)
+            token = self._capability_probe_token = object()
+            generation = self._generation
+
+        try:
+            capabilities = self._probe_cloud_capabilities(cfg)
+        except Exception:  # No provider exception text, URL or credentials belong in the reply or log.
+            capabilities = None
+
+        with self._lock:
+            if self._running and self._capabilities:
+                return self._info()
+            if token is not self._capability_probe_token or self._generation != generation:
+                result = self._info()
+                result["capabilities"] = {}
+                result["probe_error"] = _PROBE_ERROR
+            elif capabilities is None:
+                self._capability_probe_cache = None
+                result["probe_error"] = _PROBE_ERROR
+            else:
+                self._capability_probe_cache = (key, time.monotonic() + _PROBE_TTL_S, capabilities)
+                result["capabilities"] = deepcopy(capabilities)
+            return result
+
+    @staticmethod
+    def _probe_cloud_capabilities(cfg):
+        from .providers.vla_cloud import VLACloudProvider
+
+        timeout_ms = float(cfg.get("timeout_ms", 500))
+        if not math.isfinite(timeout_ms) or timeout_ms <= 0:
+            raise ValueError("invalid probe timeout")
+        provider = VLACloudProvider({}, {**cfg, "timeout_ms": min(timeout_ms, 1500)})
+        try:
+            return deepcopy(provider.capabilities())
+        finally:
+            provider.close()
 
     def _config(self, args: dict):
         with self._lock:
             if (self._running or self._starting) and {"execution_mode", "sync_chunk"} & args.keys():
                 return self._error("stop VLA before changing the negotiated execution mode")
+            if any(name in args and args[name] != self._cfg.get(name)
+                   for name in ("provider", *_PROBE_CONFIG_KEYS)):
+                self._capability_probe_cache = None
+                self._capability_probe_token = None
             for key, value in (args or {}).items():
                 if key not in ("action", "instance_id"):
                     self._cfg[key] = value

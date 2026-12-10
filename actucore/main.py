@@ -268,6 +268,7 @@ def make_handler():
             def err(code, msg):
                 self._send(200, json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}}))
 
+            is_vla_config = False
             try:
                 if method == "initialize":
                     log.debug(f"[mcp] initialize request from client")
@@ -280,13 +281,17 @@ def make_handler():
                     args   = params.get("arguments") or {}
                     # info action is heartbeat probe — log at DEBUG to reduce noise
                     is_info = isinstance(args, dict) and args.get('action') == 'info'
-                    if not is_info:
+                    prefix, sep, suffix = name.partition("_") if isinstance(name, str) else (None, None, None)
+                    is_vla_config = (prefix == "vla" and isinstance(args, dict)
+                                     and (args.get("action") or (suffix if sep else prefix)) == "config")
+                    log_payload = not is_info and not is_vla_config
+                    if log_payload:
                         log.info(f"[mcp] tools/call: {name}({_brief(args)})")
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        if not is_info:
+                        if log_payload:
                             log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})
                 else:
@@ -294,7 +299,10 @@ def make_handler():
             except BrokenPipeError:
                 log.debug(f"Client disconnected before response")
             except Exception as e:
-                log.error(f"RPC error: {e}", exc_info=True)
+                if is_vla_config:
+                    log.error("VLA config RPC failed")
+                else:
+                    log.error(f"RPC error: {e}", exc_info=True)
                 try:
                     err(-32603, str(e))
                 except BrokenPipeError:
