@@ -2001,18 +2001,17 @@ def test_loading_card_becomes_paused_and_needs_explicit_task_control(monkeypatch
         if not default:
             assert card.dispatch("execute", {})["state"] == "error"
             assert card.dispatch("execute", {"task": None})["state"] == "error"
-        if not staged_task:
-            assert card.dispatch("resume", {})["state"] == "error"
+        assert card.dispatch("resume", {}) == {
+            "state": "error", "message": "resume 需要先通过 execute 下达非空 task 指令",
+        }
         card._tick()
         assert card.dispatch("info", {})["state"] == "paused"
         assert provider.inferences.empty() and publisher.messages == []
 
-        if staged_task:
-            assert card.dispatch("resume", {})["state"] == "running"
-            assert card.dispatch("pause", {})["state"] == "paused"
         if default:
             assert card.dispatch("execute", {})["task"] == default.strip()
             assert card.dispatch("pause", {})["state"] == "paused"
+            assert card.dispatch("resume", {})["state"] == "running"
             assert card.dispatch("execute", {"task": None})["task"] == default.strip()
         assert card.dispatch("execute", {"task": "  new task  "})["task"] == "new task"
         # A task change clears the old sync authority sample; feed a fresh sample normally.

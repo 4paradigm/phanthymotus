@@ -1098,7 +1098,7 @@ async def _do_start_project_impl():
 
     def _verify_servo(info, command, feedback):
         topic = command_topics[id(command)]
-        if info.get('state') != 'running' or info.get('input') != topic:
+        if info.get('state') not in ('running', 'ready') or info.get('input') != topic:
             raise ValueError(f'Servo 未运行或未订阅指令 topic {topic}')
         outputs = info.get('topic_out') or []
         idx = _port_index(feedback.get('fromPortIdx', 0), typed=True)

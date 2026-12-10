@@ -38,6 +38,8 @@ def _mcp_server(actucore):
     (('vla', 'servo'), 'no-confirmation'),
     (('vla', 'servo'), 'shared-confirmation'),
     (('vla', 'servo'), 'wrong-live-input'),
+    (('vla', 'servo'), 'servo-ready'),
+    (('vla', 'servo'), 'servo-paused'),
     (('vla', 'servo'), 'missing-sink'),
     (('vla', 'servo'), 'second-source'),
 ])
@@ -92,7 +94,8 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 camera_keys=['top_rgb', 'wrist_rgb'])
     budget = dict(max_infer_wait_ms=5000, max_state_drift=[0.03] * 7 + [0.05],
                   max_exec_steps=20, chunk_deadline_ms=15000)
-    positive = case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth', 'recorder-tap'}
+    positive = case in {'confirmed', 'registered-topic', 'blank-topic', 'mixed-depth', 'recorder-tap', 'servo-ready'}
+    servo_state = {'servo-ready': 'ready', 'servo-paused': 'paused'}.get(case, 'running')
     missing_instance_confirm = case in {'no-confirmation', 'shared-confirmation'}
     initial_topic = '/fixture/registered'
     command = {'registered-topic': initial_topic, 'blank-topic': '/actucore/vla/cmd'}.get(case, '/fixture/command')
@@ -172,7 +175,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 servo_input = args['input_topic']
                 graph.update(feedback)
                 lifecycle.append('servo-live')
-                return {'state': 'running'}
+                return {'state': servo_state}
             if action == 'stop':
                 servo_input = None
                 for topic in feedback:
@@ -181,7 +184,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
             info = {'control_interface': descriptor, 'state': 'idle'}
             if servo_input:
                 live_input = '/fixture/wrong_live_route' if case == 'wrong-live-input' else servo_input
-                info.update(state='running', input=live_input,
+                info.update(state=servo_state, input=live_input,
                             topic_in=[dict(topic=live_input, format='control/joint')],
                             topic_out=[dict(topic=state, format='state/joint')])
             return info
@@ -291,9 +294,11 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
                 assert not starts and not provider_args
                 if case == 'shared-confirmation':
                     assert not servo_configs and not servo_starts
-            elif case == 'wrong-live-input':
+            elif case in {'wrong-live-input', 'servo-paused'}:
                 assert lifecycle == ['servo-start', 'servo-live']
                 assert not starts and not provider_args
+                if case == 'servo-paused':
+                    assert servo_input is None and not graph.keys() & feedback.keys()
             else:
                 invalid_start, = starts
                 assert invalid_start['control_interface'] == {k: v for k, v in descriptor.items() if k != 'sync_chunk'}

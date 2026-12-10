@@ -226,6 +226,7 @@ class VLAPlugin:
         self._stopping = False
         self._load_status = ""
         self._task = ""
+        self._execution_armed = False
         # Paused by `pause` or `interrupt`; both stop emitting, and the chunk
         # state above is what tells them apart. See `_halt`.
         self._paused = False
@@ -653,6 +654,7 @@ class VLAPlugin:
                 self._task = (task.strip() if isinstance(task, str) else
                               default.strip() if isinstance(default, str) else "")
                 self._clear_chunk()
+                self._execution_armed = False
                 self._paused = True
                 self._published = 0
                 self._last_error = ""
@@ -713,6 +715,7 @@ class VLAPlugin:
                                    "or reset_sync(confirm_stopped=true)"}
             self._task = task
             self._invalidate(drop_chunk=True)
+            self._execution_armed = True
             self._paused = False
         escaped = task.encode("unicode_escape").decode("ascii")
         preview = escaped[:200] + ("..." if len(escaped) > 200 else "")
@@ -752,7 +755,7 @@ class VLAPlugin:
             if self._sync is not None and self._sync.blocked:
                 return {"state": "error", "sync_phase": self._sync.phase,
                         "message": "sync_chunk is blocked; require verified terminal and explicit restart"}
-            if not self._task.strip():
+            if not self._execution_armed or not self._task.strip():
                 return self._error("resume 需要先通过 execute 下达非空 task 指令")
             self._paused = False
         return {"state": "running", "topic": self._topic}
@@ -804,6 +807,7 @@ class VLAPlugin:
         with self._lock:
             if self._stopping:
                 return {"state": "idle"}
+            self._execution_armed = False
             self._invalidate(drop_chunk=True)
             self._wire_token = None
             if self._starting and not self._running:
