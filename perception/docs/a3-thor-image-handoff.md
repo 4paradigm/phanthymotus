@@ -27,7 +27,7 @@ CUDA 12.8、TensorRT 10.13 原生共享库和完整 ROS Jazzy 由 ADU 宿主提�
 | 卡片 ID | A3 默认能力与依赖 |
 | --- | --- |
 | `asr` | CPU SenseVoice Small INT8 + Silero VAD，镜像默认用 VAD 触发 |
-| `tts` | Sherpa-ONNX CPU，默认 Matcha 中英合成，可选 MMS 泰语和 Kokoro 多语种，输出 16 kHz PCM |
+| `tts` | 默认 CPU Matcha，也支持 MMS 泰语、Kokoro 多语种和可选的 Thor TensorRT VITS2，输出 16 kHz PCM |
 | `vop` | YOLOE 26s 分割，Thor TensorRT engine 与随附词表，A3 默认 3 FPS |
 | `visual_depth` | YOLO26n 单目深度，Thor TensorRT engine |
 | `pose` | YOLO26s 人体关键点，Thor TensorRT engine，默认用几何规则判断动作 |
@@ -46,6 +46,7 @@ Perception 的 `tts` 是音频合成处理卡。要在 A3 上出声，将其 PCM
 | `matcha-zh-en` | CPU Matcha + Vocos，中英合成，默认项 | `/models/sherpa-onnx/tts` |
 | `mms-th` | CPU MMS Thai，使用与通用版本相同的泰语前端 | `/models/mms-th` |
 | `kokoro-multi` | CPU Kokoro INT8，多语种合成，日语使用 Janome 和 CPU ONNX Runtime worker | `/models/kokoro-multi/cpu` |
+| `vits2-zh-en` | 共用 VITS2 v6 中英模型，使用在 Thor 上编译的 TensorRT encoder、flow 和 decoder。通过 `--vits2-model-dir` 加入镜像 | `/models/vits2` |
 
 三个模型复用通用 Perception 的权重和模型下载逻辑。Matcha 和 Kokoro 的中文数字、日期和单位归一化使用 Kaldifst 与模型包中的规则。画布通过 TTS 卡的 `tts_engine` 选择模型，Kokoro 通过 `tts_language` 选择语言。离线运行需要提前缓存所用模型。人脸、声纹和 YAMNet 也沿用项目原有下载逻辑。
 
@@ -74,12 +75,12 @@ Perception 的 `tts` 是音频合成处理卡。要在 A3 上出声，将其 PCM
 | TensorRT 模型选择 | Jetson 的 VOP、Depth、Pose、OCR 模型包按运行时映射到 JetPack 家族，JP6.1 的参考引擎面向 Orin 与 TRT 10.4 | A3 原生编译并内置引擎。TensorRT 主版本相同仍可能存在 GPU 或次版本兼容差异。`PERCEPTION_TRT_BUNDLE_DIR` 让 Depth、Pose、OCR 直接读取 Thor 包，避免选中 Orin 引擎 |
 | VOP 自定义引擎路径 | 公共逻辑会把模型名规范化。自定义路径如果沿用处理后的模型名，可能丢失文件名或目录 | 保留原始 `.engine` 配置，加载同目录的 `vocab.json`。保证 A3 的类别索引与冻结词表匹配，同时保留常规模型名解析路径 |
 | OCR 引擎编译 | 典型 Jetson OCR 发布包提供已经按对应 Orin 目标编译的三个 engine | Thor 用检测、识别、分类各自的 TensorRT profile。旧 Paddle 分类 ONNX 将不同轴都命名为 `?`，TensorRT 会把这些轴当成相等的维度。`prepare_ocr_classifier.py` 在解析前固定批量 1、三通道、48×192，完成形状推断和 ONNX 校验，分类器随后在 Thor 上编译成功 |
-| 语音推理 | 常规配置默认 TTS 为 TensorRT VITS2，可切换 Matcha、MMS Thai 和 Kokoro。Jetson 还提供匹配各平台的 Sherpa CUDA wheel | A3 使用适配 Python 3.12 ARM64 的 Sherpa CPU 运行时，在 Matcha 基础上增加共享的 MMS Thai 和 Kokoro INT8。泰语和日语前端使用与通用构建一致的版本。VITS2 需要额外的 Thor 原生引擎和前端资源 |
+| 语音推理 | 常规配置默认 TTS 为 TensorRT VITS2，可切换 Matcha、MMS Thai 和 Kokoro。Jetson 还提供匹配各平台的 Sherpa CUDA wheel | A3 使用适配 Python 3.12 ARM64 的 Sherpa CPU 运行时，在 Matcha 基础上增加共享的 MMS Thai 和 Kokoro INT8。可选 VITS2 使用同一模型的 ONNX 和前端资源，构建时校验 Thor 原生引擎后才加入 TTS 选项 |
 | Pose 和声音事件 | 通用 Pose 默认 `hybrid`，Jetson 声音事件使用 `tflite_runtime` | A3 Pose 默认 `rules`，同时让卡片 schema 反映当前默认值。声音事件保留 `tflite_runtime` 优先路径，缺少该包时用适配 Python 3.12 ARM64 的 LiteRT |
 | 卡片覆盖与元数据 | 早期 A3 主要启用 ASR、VOP。通用配置定义完整的 Perception 插件集合 | 镜像构建时合并通用配置与 A3 覆盖，启用 16 张卡片。注册负载记录完整卡片及类型，条码、音乐和声纹登记为执行卡 |
 | DDS 与开机恢复 | 通用服务使用宿主网络、Fast DDS 和 Domain 42 | 在 A3 的 Compose 服务中显式声明 Domain 42 与只读 DDS 配置的环境变量，入口也携带默认值。保留 `restart: always`，让已创建的服务容器随 Docker 开机启动 |
 
-参考构建验证了表中列出的卡片注册和第 7 节所列的模型运行。VITS2 TensorRT、DepthART、学习型姿态动作及额外手部模型仍需要各自的 Thor 引擎或插件和专项验证。
+参考构建验证了表中列出的卡片注册和第 7 节所列的模型运行。DepthART、学习型姿态动作及额外手部模型仍需要各自的 Thor 引擎或插件和专项验证。
 
 ## 4. ADU 基础设施和连接关系
 
@@ -143,6 +144,24 @@ install -D -m 0644 "$inputs/keys.txt" "$models/thor/ocr/keys.txt"
 ```
 
 如果从没有 `.git` 的源码快照构建，设置 `A3_THOR_SOURCE_REVISION` 为该快照对应的完整 Git SHA。需要通过内部 TCR 发版时，使用仓库完整地址作为 `--image`，以具备推送权限的账号添加 `--push`。需要资源中心发现时，在目录支持 `acc_arch=a3-thor` 且提供 `RESOURCE_CENTER_API_KEY` 的环境运行 `--register`。Agent Core 在该平台可配置 `ACC_ARCH=a3-thor`。推送和登记是两个独立环节。
+
+### 5.3 可选构建 VITS2
+
+从共用模型的 `e67fccc9fa0c2bd8848dcf93221e18bb3fa4f205` 版本获取 `lc1_male_v6_frontend_146k_jp6_runtime.tar.gz`，SHA-256 为 `e3a26c913285ba26d30624be50751fa27c8d6ecb8458ac1ad3b0f0d196794b42`。解压其中的 `onnx/` 及 `onnx_manifest.json`，作为编译输入。 [共用 VITS2 v6 模型源](https://www.modelscope.cn/models/lanxijiang/TTSV4_Ch_Eng)
+
+从通用 Perception 的 `vits2-zh-en-male-16k-v6-tensorrt-jp61-trt10.4-orin.tar.gz` 取 `config.json`、`frontend_data/`、`nltk_data/` 和 `tn_cache/`。其已锁定的 URL 和 SHA-256 可在 `VITS2_MODEL_ARCHIVES["jp61"]` 核对。该包里的 Orin plans 供 Jetson 使用。 [模型清单](../utils/model_downloader.py)
+
+在具备 TensorRT 10.13 和宿主 builder resource 的 Thor 环境运行以下命令。`onnx_release` 指向含 `onnx/` 的解压目录，`frontend_release` 指向含 `config.json` 的解压目录。编译器保留共用模型的 text、flow 和 decoder profile，并生成三段 plans、设备能力和 SHA-256 清单。
+
+```bash
+python3 perception/deploy/thor-vop/build_vits2_models.py build \
+  "$onnx_release" "$frontend_release" /agibot/a3-vits2-models
+./deploy/build_perception.sh --target a3-thor \
+  --models-dir /agibot/phanthy-perception/a3-full-card-build/models \
+  --vits2-model-dir /agibot/a3-vits2-models
+```
+
+构建成功后在画布 TTS 卡选择 `vits2-zh-en`，用中文和英文各跑一条播报测试。选用 VITS2 时使用它的 Thor 配置和内置模型。Matcha 继续作为 A3 的默认 TTS。
 
 ## 6. 部署与回退
 

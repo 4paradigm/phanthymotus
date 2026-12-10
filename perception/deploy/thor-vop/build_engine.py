@@ -15,7 +15,8 @@ OCR_PROFILES = {
 }
 
 
-def build_engine(onnx: Path, engine: Path, *, profile=None, metadata=None):
+def build_engine(onnx: Path, engine: Path, *, profile=None, input_profiles=None,
+                 metadata=None):
     library = ctypes.CDLL("libnvinfer.so.10")
     library.getInferLibVersion.restype = ctypes.c_int32
     native_version = library.getInferLibVersion()
@@ -44,11 +45,14 @@ def build_engine(onnx: Path, engine: Path, *, profile=None, metadata=None):
             for bound in profile
         ]
         if any(dim < 0 for dim in tensor.shape):
-            optimization = builder.create_optimization_profile()
-            if optimization.set_shape(tensor.name, *shapes) is False:
-                raise ValueError(f"Invalid profile for {tensor.name}: {shapes}")
-            if config.add_optimization_profile(optimization) < 0:
-                raise ValueError(f"Could not add profile for {tensor.name}: {shapes}")
+            input_profiles = {tensor.name: shapes}
+    if input_profiles:
+        optimization = builder.create_optimization_profile()
+        for name, shapes in input_profiles.items():
+            if optimization.set_shape(name, *shapes) is False:
+                raise ValueError(f"Invalid profile for {name}: {shapes}")
+        if config.add_optimization_profile(optimization) < 0:
+            raise ValueError(f"Could not add TensorRT profiles for {list(input_profiles)}")
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("TensorRT did not generate an engine")
@@ -63,6 +67,7 @@ def build_engine(onnx: Path, engine: Path, *, profile=None, metadata=None):
         stream.write(bytes(plan))
     temporary.replace(engine)
     print(f"Engine written: {engine} ({engine.stat().st_size} bytes)")
+    return native_version
 
 
 def main():

@@ -5,6 +5,7 @@ utils/model_downloader.py — Auto-download sherpa-onnx models from COS if missi
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import tarfile
@@ -1126,6 +1127,14 @@ def ensure_vits2_model(model_dir: str, family: str | None = None,
     hands to TensorRT — the caller never has to work out the family itself.
     """
     model_dir = require_models_subpath(model_dir)
+    if family is None and os.environ.get("PERCEPTION_VITS2_ENGINE_FAMILY") == "a3-thor":
+        engine_dir = Path(model_dir) / "engines" / "a3-thor"
+        manifest = engine_dir / "manifest.json"
+        if not manifest.is_file():
+            raise FileNotFoundError(f"Missing A3 Thor VITS2 model manifest: {manifest}")
+        if json.loads(manifest.read_text()).get("target") != "a3-thor":
+            raise ValueError(f"Expected an A3 Thor VITS2 model manifest: {manifest}")
+        return str(engine_dir)
     key = select_bundle_family(VITS2_MODEL_ARCHIVES, family)
     entry = VITS2_MODEL_ARCHIVES[key]
     log.info(f"[model_downloader] vits2: using {key} archive")

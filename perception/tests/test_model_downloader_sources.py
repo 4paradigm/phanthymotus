@@ -55,6 +55,24 @@ def test_thor_engines_use_only_the_bundled_models(monkeypatch, tmp_path, ensure,
     }
 
 
+def test_thor_vits2_requires_native_manifest_without_jetpack_fallback(monkeypatch, tmp_path):
+    require_models_subpath = md.require_models_subpath
+    monkeypatch.setattr(md, "require_models_subpath",
+                        lambda path: require_models_subpath(path, root=str(tmp_path)))
+    monkeypatch.setenv("PERCEPTION_VITS2_ENGINE_FAMILY", "a3-thor")
+    model_dir = tmp_path / "vits2"
+    engine_dir = model_dir / "engines" / "a3-thor"
+    engine_dir.mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="Missing A3 Thor VITS2"):
+        md.ensure_vits2_model(str(model_dir))
+    manifest = engine_dir / "manifest.json"
+    manifest.write_text('{"target": "jetson"}')
+    with pytest.raises(ValueError, match="Expected an A3 Thor VITS2"):
+        md.ensure_vits2_model(str(model_dir))
+    manifest.write_text('{"target": "a3-thor"}')
+    assert md.ensure_vits2_model(str(model_dir)) == str(engine_dir)
+
+
 # ── building a URL ───────────────────────────────────────────────────────────
 
 def test_a_plain_base_url_is_joined():

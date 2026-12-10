@@ -5,6 +5,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 recipe="$repo_root/perception/deploy/thor-vop"
 models_dir=""
+vits2_model_dir=""
 work_dir=""
 image=""
 push=false
@@ -13,7 +14,7 @@ register=false
 usage() {
     cat <<'USAGE'
 Usage: build_perception.sh --target a3-thor --models-dir PATH [--work-dir PATH]
-                           [--image REF] [--push] [--register]
+                           [--vits2-model-dir PATH] [--image REF] [--push] [--register]
 Run on Linux ARM64 with ROS Jazzy, colcon, Docker and the A3 Thor model bundle.
 --register also needs RESOURCE_CENTER_API_KEY and an A3 Thor architecture in Resource Center.
 USAGE
@@ -21,10 +22,11 @@ USAGE
 
 while (( $# )); do
     case "$1" in
-        --models-dir|--work-dir|--image)
+        --models-dir|--vits2-model-dir|--work-dir|--image)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { usage >&2; exit 2; }
             case "$1" in
                 --models-dir) models_dir="$2" ;;
+                --vits2-model-dir) vits2_model_dir="$2" ;;
                 --work-dir) work_dir="$2" ;;
                 --image) image="$2" ;;
             esac
@@ -119,6 +121,25 @@ awk '
     exit 2
 }
 (cd "$context/models" && sha256sum --strict -c "$thor_manifest")
+
+if [[ -n "$vits2_model_dir" ]]; then
+    mkdir -p "$context/models/vits2"
+    cp -R "$vits2_model_dir/." "$context/models/vits2/"
+    python3 "$recipe/build_vits2_models.py" verify "$context/models/vits2"
+    while read -r sha url; do
+        file="$cache/${url##*/}"
+        fetch "$url" "$sha" "$file"
+        case "${file##*/}" in
+            jieba-*.tar.gz)
+                tar -xzf "$file" -C "$context/runtime-python" --strip-components=1 jieba-0.42.1/jieba
+                tar -xOf "$file" jieba-0.42.1/PKG-INFO > "$context/runtime-python/jieba/PKG-INFO" ;;
+            Distance-*.tar.gz)
+                tar -xzf "$file" -C "$context/runtime-python" --strip-components=1 distance/distance
+                tar -xOf "$file" distance/LICENSE > "$context/runtime-python/distance/LICENSE" ;;
+            *.whl) python3 -m zipfile -e "$file" "$context/runtime-python" ;;
+        esac
+    done < "$recipe/vits2-wheels.lock"
+fi
 
 while read -r sha url; do
     file="$cache/${url##*/}"
