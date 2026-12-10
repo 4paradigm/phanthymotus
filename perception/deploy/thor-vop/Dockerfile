@@ -10,7 +10,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 COPY runtime-python/ /opt/thor/python/
 RUN PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/thor/python python3 -c '\
-import cv2, kaldifst, onnxruntime, pyvips, zxingcpp; \
+import cv2, kaldifst, onnxruntime, pypinyin, pyvips, zxingcpp; \
 from ai_edge_litert.interpreter import Interpreter; \
 from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
 from rapidocr.ch_ppocr_rec.utils import CTCLabelDecode; \
