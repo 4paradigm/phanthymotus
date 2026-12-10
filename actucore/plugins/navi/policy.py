@@ -188,9 +188,9 @@ class Config:
     head_lidar_max_yaw_rad: float = 1.15        # ~66 deg max yaw when fresh 360-deg LiDAR guards chassis
     head_lidar_offaxis_vx_max: float = 0.20     # m/s cap when head is >35 deg off-axis on LiDAR guard
     max_lidar_age_ms: int = 600
-    head_k_yaw: float = 1.2
-    head_k_pitch: float = 0.6
-    head_k_pitch_rad: float = 1.0
+    head_k_yaw: float = 0.85
+    head_k_pitch: float = 0.45
+    head_k_pitch_rad: float = 0.80
     head_yaw_deadband_rad: float = 0.04
     head_pitch_deadband_rad: float = 0.04
     half_vfov_rad: float = 0.666
@@ -1448,10 +1448,14 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
 
     # Outside forward safety envelope or blind: recenter head toward 0 so
     # forward corridor coverage is restored while chassis turns to face target.
+    # Leave a ~8 deg overshoot buffer past max_avoid_yaw so active gaze near
+    # the boundary settles smoothly instead of snapping back to 0 deg.
     pitch_out = (cam_pitch is not None
                  and (cam_pitch > config.head_forward_max_pitch_down_rad - 0.04
                       or cam_pitch < -0.10))
-    if abs(cam_yaw) > max_avoid_yaw + 0.03 or pitch_out or decision.status == BLIND:
+    recenter_yaw_limit = (min(config.head_lidar_max_yaw_rad - 0.05, max_avoid_yaw + 0.14)
+                          if lidar_covers_front else max_avoid_yaw + 0.08)
+    if abs(cam_yaw) > recenter_yaw_limit or pitch_out or decision.status == BLIND:
         wz = 0.0
         if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
@@ -1511,10 +1515,12 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
             if config.head_floor_wz > 0.0 and 0.0 < abs(wz) < config.head_floor_wz:
                 wz = math.copysign(min(config.head_floor_wz, config.head_wz_max), wz)
 
-    # Pitch policy with dual-threshold hysteresis to prevent nodding chatter:
-    # enter obstacle_look on AVOIDING, clearance < obstacle_stop_m + 0.30, or
-    # coverage < 0.35 (outside arrival zone); exit when in arrival zone or when
-    # clearance > obstacle_stop_m + 0.55 and coverage >= 0.45.
+    # Pitch policy with dual-threshold hysteresis:
+    # When fresh 360-deg LiDAR already guards the chassis, Tianyi's default
+    # 29.35 deg camera tilt already sees forward obstacles; avoid forcing a
+    # 43 deg pitch-down on every AVOIDING frame (which pushes standing people
+    # out of the top of the frame and causes rapid nodding). Only pitch down
+    # under LiDAR guard if depth coverage collapses (< 0.25).
     enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
     exit_clear_m = config.obstacle_stop_m + 0.55
     close_to_visible_target = (
@@ -1524,6 +1530,11 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
     )
     if in_arrival_zone or close_to_visible_target:
         state.head_obstacle_look = False
+    elif lidar_covers_front:
+        if state.last_coverage < 0.25:
+            state.head_obstacle_look = True
+        elif state.last_coverage >= 0.40:
+            state.head_obstacle_look = False
     elif state.head_obstacle_look:
         if (decision.status != AVOIDING
                 and (state.last_clearance is None or state.last_clearance > exit_clear_m)
@@ -1963,11 +1974,27 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         scan = state.head_search
         objects = (detections or {}).get("objects")
         if scan.active:
-            if (scan.phase != "center" and (available or objects is None
-                    or select_target(objects, state.target, config) is not None)):
-                scan.phase = "center"
-                scan.elapsed = 0.0
-            return Decision(stop, SEARCHING, "等待头部扫视并回正")
+            spotted = available or (objects is not None and select_target(objects, state.target, config) is not None)
+            if spotted:
+                # Target spotted during head scan: if current camera pose is
+                # already within forward-coverage envelope (e.g. LiDAR guard),
+                # hand off immediately to head-leads-base tracking instead of
+                # turning the head away to 0 deg and losing the person again.
+                lidar_ok = use_body and lidar_mod.covers_forward(
+                    depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
+                if use_body and lidar_ok and _camera_covers_forward(mount, config, lidar_fresh=True):
+                    state.head_search = HeadSearch()
+                elif scan.phase != "center":
+                    scan.phase = "center"
+                    scan.elapsed = 0.0
+                    return Decision(stop, SEARCHING, "等待头部扫视并回正")
+                else:
+                    return Decision(stop, SEARCHING, "等待头部扫视并回正")
+            else:
+                if scan.phase != "center" and objects is None:
+                    scan.phase = "center"
+                    scan.elapsed = 0.0
+                return Decision(stop, SEARCHING, "等待头部扫视并回正")
         if live and scan.phase == "body":
             state.head_search = HeadSearch()
         if scan.phase == "ready" and not available and isinstance(objects, list):
