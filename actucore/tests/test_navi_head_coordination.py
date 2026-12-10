@@ -431,3 +431,45 @@ def test_rear_lidar_wall_behind_tail_does_not_block_straight_forward_motion():
         yaw_gain=0.6, measured=(0.0, 0.0, 0.0), forward_stop=0.60,
     )
     assert vx >= 0.25  # walks forward cleanly away from rear wall
+
+
+def test_head_leads_base_vor_and_chassis_search_recenter():
+    cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, obstacle_stop_m=0.6,
+                   slow_distance_m=1.5)
+    state = P.State(target="person")
+    state.last_coverage = 0.90
+    # 1) Reactive chassis search (head_search.phase == 'ready', NOT 'body') must
+    #    recenter the head instead of counter-rotating against the chassis.
+    depth_left = {"body_from_optical": _mount_for(0.25, 0.50)}
+    search_dec = P.Decision([0, 0, 0, 0, 0, -0.6], P.SEARCHING, "扩大范围旋转寻找目标")
+    h_search = P.head_command(decision=search_dec, detections=None, depth=depth_left,
+                              config=cfg, state=state, dt=0.1)
+    assert h_search.mode == "recenter"
+    assert h_search.desired_yaw_rad == 0.0
+    assert h_search.values[5] < 0.0  # pulls head back toward 0 from +0.25
+
+    # 2) VOR feedforward: head is aimed at target on the right (cam_yaw=-0.20,
+    #    target centered in camera aim_x=0), chassis turns right (base_wz=-0.40)
+    #    to align with the head -> head smoothly counter-rotates (+wz) so world
+    #    gaze stays locked on target while cam_yaw unwinds toward 0.
+    state.last_clearance = 2.0
+    depth_right = {"body_from_optical": _mount_for(-0.20, 0.50)}
+    centered_det = {"objects": [
+        {"name": "person", "bbox_norm": [0.40, 0.20, 0.60, 0.80], "confidence": 0.95},
+    ]}
+    app_dec = P.Decision([0.20, 0, 0, 0, 0, -0.40], P.APPROACHING, "跟随", distance_m=2.0)
+    h_vor = P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
+                           config=cfg, state=state, dt=0.1)
+    assert h_vor.mode == "gaze"
+    assert h_vor.values[5] > 0.20  # counter-rotates against base_wz=-0.40
+
+    # 3) Dual-threshold obstacle_look hysteresis prevents nodding chatter around 1.0 m.
+    state.last_clearance = 0.85  # < 0.90 -> enters obstacle_look
+    assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "obstacle_look"
+    state.last_clearance = 1.00  # between 0.90 and 1.15 -> stays in obstacle_look
+    assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "obstacle_look"
+    state.last_clearance = 1.25  # > 1.15 -> exits cleanly back to gaze
+    assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "gaze"

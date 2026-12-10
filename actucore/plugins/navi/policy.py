@@ -470,6 +470,7 @@ class State:
     rotate_search_dir: float = 0.0
     # Coordinated head-base search state (`head_cmd` secondary output).
     head_search: HeadSearch = field(default_factory=HeadSearch)
+    head_obstacle_look: bool = False
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -1403,7 +1404,11 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
     if state.head_search.active:
         return _scan_head(state, cam_yaw, cam_pitch, config, dt)
 
-    if decision.status == SEARCHING and state.head_search.phase == "body":
+    if decision.status == SEARCHING:
+        # Whenever the chassis is spinning to search (including reactive's
+        # blind-reacquire and expanded search), recenter the head to 0 so it
+        # never counter-rotates against the searching chassis.
+        state.head_obstacle_look = False
         wz = 0.0
         if cam_yaw is not None and abs(cam_yaw) > config.head_yaw_deadband_rad:
             wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
@@ -1444,9 +1449,15 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
         and target_dist is not None
         and target_dist <= config.arrival_distance_m + 0.40
     )
+    # Head-leads-base active gaze within forward-corridor safety envelope:
+    # head locks onto the target first (wider when 360-deg LiDAR guards front),
+    # and VOR feedforward (-0.85 * base_wz) smoothly unwinds cam_yaw -> 0 as
+    # the chassis turns to align with the head.
+    approach_envelope = (min(max_avoid_yaw, 0.55)
+                         if lidar_covers_front else config.head_approach_yaw_rad)
     envelope = (0.0 if in_arrival_zone
                 else max_avoid_yaw if decision.status == AVOIDING
-                else config.head_approach_yaw_rad)
+                else approach_envelope)
     target_yaw_body = 0.0
     aim_y = None
     objects = (detections or {}).get("objects") or []
@@ -1465,26 +1476,39 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
 
     desired_yaw = _clamp(target_yaw_body, envelope)
     yaw_err = desired_yaw - cam_yaw
+    base_wz = float(decision.values[5]) if decision.values else 0.0
     wz = 0.0
-    if config.head_wz_max > 0.0 and abs(yaw_err) > config.head_yaw_deadband_rad:
-        wz = _clamp(config.head_k_yaw * yaw_err, config.head_wz_max)
-        if config.head_floor_wz > 0.0 and 0.0 < abs(wz) < config.head_floor_wz:
-            wz = math.copysign(min(config.head_floor_wz, config.head_wz_max), wz)
+    if config.head_wz_max > 0.0 and (
+            abs(yaw_err) > config.head_yaw_deadband_rad or abs(base_wz) > 0.05):
+        raw_wz = config.head_k_yaw * yaw_err - 0.85 * base_wz
+        # Never let VOR feedforward push the head outside its allowed envelope.
+        if (cam_yaw >= envelope - 0.02 and raw_wz > 0.0) or (
+                cam_yaw <= -envelope + 0.02 and raw_wz < 0.0):
+            raw_wz = config.head_k_yaw * yaw_err
+        if abs(raw_wz) > 0.02:
+            wz = _clamp(raw_wz, config.head_wz_max)
+            if config.head_floor_wz > 0.0 and 0.0 < abs(wz) < config.head_floor_wz:
+                wz = math.copysign(min(config.head_floor_wz, config.head_wz_max), wz)
 
-    # Pitch policy: actively pitch down to inspect near-field floor obstacles
-    # during avoidance, very tight clearance, or sparse depth coverage (outside
-    # the final arrival zone); otherwise track the target vertically so the head
-    # looks up at the person when approaching and arriving.
-    tight_clearance_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
-    need_obstacle_look = (
-        not in_arrival_zone
-        and (
-            decision.status == AVOIDING
-            or (state.last_clearance is not None
-                and state.last_clearance < tight_clearance_m)
-            or state.last_coverage < 0.40
-        )
-    )
+    # Pitch policy with dual-threshold hysteresis to prevent nodding chatter:
+    # enter obstacle_look on AVOIDING, clearance < obstacle_stop_m + 0.30, or
+    # coverage < 0.35 (outside arrival zone); exit when in arrival zone or when
+    # clearance > obstacle_stop_m + 0.55 and coverage >= 0.45.
+    enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
+    exit_clear_m = config.obstacle_stop_m + 0.55
+    if in_arrival_zone:
+        state.head_obstacle_look = False
+    elif state.head_obstacle_look:
+        if (decision.status != AVOIDING
+                and (state.last_clearance is None or state.last_clearance > exit_clear_m)
+                and state.last_coverage >= 0.45):
+            state.head_obstacle_look = False
+    else:
+        if (decision.status == AVOIDING
+                or (state.last_clearance is not None and state.last_clearance < enter_clear_m)
+                or state.last_coverage < 0.35):
+            state.head_obstacle_look = True
+    need_obstacle_look = state.head_obstacle_look
     wy = 0.0
     if need_obstacle_look and cam_pitch is not None and config.head_wy_max > 0.0:
         pitch_err = config.head_obstacle_pitch_down_rad - cam_pitch
