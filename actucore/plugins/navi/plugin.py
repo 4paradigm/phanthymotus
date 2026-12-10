@@ -2277,10 +2277,16 @@ class NaviPlugin:
 
     def _message_for(self, decision, depth, now):
         values = decision.values
-        obs_ms = self._objects_ms or int(now * 1000)
+        now_ms = int(now * 1000)
+        obs_ms = self._objects_ms or now_ms
         if not any(values):
-            obs_ms = int(now * 1000)
+            obs_ms = now_ms
         elif self._state.mode != "rotate" and depth:
+            lidar_fresh = (
+                bool(depth.get("lidar_verified_mount"))
+                and self._lidar_ms > 0
+                and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
+            )
             if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
                 depth_ms = int(self._lidar_ms)
             else:
@@ -2292,17 +2298,23 @@ class NaviPlugin:
                     depth_ms = int(source_ms)
                 else:
                     depth_ms = recv_ms
-            # Local depth supports the detour or a retained doorway
-            # while the original target is temporarily occluded.
+            # Unified multi-sensor freshness contract: when verified 360-deg
+            # LiDAR is actively guarding the chassis, use the freshest
+            # collision-safety timestamp (max of depth and LiDAR) and do not
+            # let a transient 600-900 ms visual/VOP socket-bridge hiccup trip
+            # downstream loco_servo's 600 ms hard-brake watchdog.
+            safety_ms = max(int(depth_ms), int(self._lidar_ms)) if lidar_fresh else int(depth_ms)
             track = self._state.tracker.track
             if (decision.status == policy_mod.SEARCHING
                     or self._state.reactive.target_heading is not None
                     or (self._state.reactive.remaining > 0. and (track is None or not track.observed))):
-                obs_ms = depth_ms
+                obs_ms = safety_ms
+            elif lidar_fresh and (now_ms - int(obs_ms)) <= self._config.max_obs_age_ms + 500:
+                obs_ms = safety_ms
             else:
-                obs_ms = min(obs_ms, depth_ms)
+                obs_ms = min(obs_ms, safety_ms)
         elif self._state.mode != "rotate":
-            obs_ms = int(now * 1000)
+            obs_ms = now_ms
         return self._command_message(values, now, obs_ms)
 
     def _command_message(self, values, now, obs_ms):

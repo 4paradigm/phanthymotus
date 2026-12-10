@@ -342,12 +342,21 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     if cov_right < .85:
         blind_pen += (0.85 - cov_right) * 1.4 * np.maximum(0., -thetas)
 
-    # 4. Target-path blockage check for anti-oscillation side commitment
+    # 4. Target-path blockage check with dual-threshold bypass hysteresis.
+    # Once committed to bypassing on one side (`state.side != 0`), require a
+    # wider, cleaner direct path (25 cm extra reach AND >= 10 cm flank margin)
+    # before releasing side commitment — preventing left/right oscillation back
+    # into the same obstacle after stepping partially past it.
     t_idx = int(np.argmin(np.abs(thetas - target_yaw)))
-    direct_blocked = reach[t_idx] < min(stop_line + .55, target_room + stop_line)
+    enter_block = min(stop_line + .55, target_room + stop_line)
+    exit_clear = min(stop_line + .80, target_room + stop_line + .15)
+    if state.side != 0:
+        direct_blocked = (reach[t_idx] < exit_clear) or (lat_clear[t_idx] < .10)
+    else:
+        direct_blocked = reach[t_idx] < enter_block
     commit_bonus = np.zeros_like(thetas)
     if direct_blocked and state.side != 0:
-        commit_bonus = np.where(thetas * state.side > .05, .28, 0.)
+        commit_bonus = np.where(thetas * state.side > .05, .55, 0.)
 
     # 5. Unified continuous score
     # Cap rewarded reach at what is actually needed to reach the target so
@@ -358,13 +367,14 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
         outside_fov = np.abs(thetas) > half_fov_rad
         score_reach = np.where(outside_fov, np.minimum(score_reach, reach[t_idx]), score_reach)
     drivable = reach >= stop_line + .08
+    continuity_weight = 0.45 if (direct_blocked and state.side != 0) else 0.30
     score = (
         1.85 * score_reach
         + 1.35 * lat_clear
         - close_lat_pen
         - 1.45 * np.abs(thetas - target_yaw)
         - 0.20 * np.abs(thetas)
-        - 0.30 * np.abs(thetas - state.last_heading)
+        - continuity_weight * np.abs(thetas - state.last_heading)
         - blind_pen
         + commit_bonus
         + np.where(drivable, .60, 0.)

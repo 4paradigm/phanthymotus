@@ -623,3 +623,76 @@ def test_tracker_converts_camera_bearing_to_body_frame_when_head_yawed():
     assert track.position[1] > 0.8  # +y is left in base_link (~2.0 * sin(0.5) = 0.96 m)
 
 
+def test_lidar_freshness_contract_prevents_loco_600ms_drop():
+    """Fresh verified 360-deg LiDAR must keep obs_stamp_ms fresh across a
+    transient 700 ms VOP/depth hiccup so loco_servo does not hard-brake."""
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin.__new__(NaviPlugin)
+    plugin._config = P.Config()
+    plugin._state = P.State(target="person", mode="navigate")
+    plugin._seq = 0
+    plugin._ttl_ms = 200
+    plugin._cfg = {}
+    plugin._descriptor = {}
+    plugin._depth_header_host_time = False
+    plugin._depth_mount_required = False
+    now = 1000.0
+    now_ms = int(now * 1000)
+    plugin._objects_ms = now_ms - 700   # transient 700 ms VOP jitter (> 600 ms loco limit)
+    plugin._lidar_ms = now_ms - 100     # fresh 100 ms LiDAR
+
+    depth = {"lidar_verified_mount": True, "received_ms": now_ms - 700}
+    dec = P.Decision([0.25, 0.0, 0.0, 0.0, 0.0, 0.1], P.APPROACHING, "跟随")
+    msg = plugin._message_for(dec, depth, now)
+    assert now_ms - msg["obs_stamp_ms"] <= 150  # uses fresh LiDAR timestamp, not 700 ms stale VOP
+
+
+def test_reactive_bypass_hysteresis_and_coordination_phases():
+    """Bypass hysteresis holds side commitment until flank clears, and
+    coordination.py damps head gaze in BYPASS and unwinds to 0 in ALIGNING."""
+    import numpy as np
+    from plugins.navi import reactive
+
+    # 1) Bypass hysteresis: obstacle at (0.65, 0.0) blocks direct path (enter_block=0.95).
+    state_r = reactive.Avoidance(side=-1, last_heading=-0.5)
+    obs = np.array([[0.65, 0.0], [0.65, -0.15]])
+    h, _, _ = reactive._select_gap_heading(
+        obs, target_yaw=0.0, target_room=2.0, state=state_r,
+        front=0.0, rear=0.55, half_width=0.275, margin=0.03, cell=0.0,
+        stop_line=0.40, side_coverage=(1.0, 1.0),
+    )
+    assert state_r.side == -1  # stays committed to right bypass
+    assert h < 0.0
+
+    # 2) Coordination BYPASS damping & ALIGN_STOP unwind.
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    st = P.State(target="person", mode="navigate")
+    st.last_coverage = 0.90
+    st.last_clearance = 1.5
+    depth_yaw = {"body_from_optical": _mount_for(0.25, 0.50)}
+    det = {"objects": [{"name": "person", "bbox_norm": [0.40, 0.20, 0.60, 0.80], "confidence": 0.95}]}
+
+    # ALIGN_STOP: head unwinds cleanly to 0° and cancels obstacle_look.
+    st.head_obstacle_look = True
+    align_dec = P.Decision([0.0, 0.0, 0.0, 0.0, 0.0, 0.3], P.ALIGNING, "原地转正对准目标", distance_m=0.72)
+    h_align = P.head_command(decision=align_dec, detections=det, depth=depth_yaw,
+                             config=cfg, state=st, dt=0.1, odom={"vx": 0.0, "vy": 0.0, "wz": 0.3})
+    assert h_align.desired_yaw_rad == 0.0
+    assert h_align.values[5] < 0.0
+    assert st.head_obstacle_look is False
+
+    # BYPASS: damped VOR compared to APPROACH (use cam_yaw=0.15 inside both envelopes).
+    depth_mid = {"body_from_optical": _mount_for(0.15, 0.50)}
+    st.reactive.side = -1
+    bypass_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, -0.4], P.AVOIDING, "保持绕行侧", distance_m=2.0)
+    app_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, -0.4], P.APPROACHING, "跟随", distance_m=2.0)
+    h_bypass = P.head_command(decision=bypass_dec, detections=det, depth=depth_mid,
+                              config=cfg, state=st, dt=0.1, odom={"vx": 0.2, "vy": 0.0, "wz": -0.4})
+    st.reactive.side = 0
+    h_app = P.head_command(decision=app_dec, detections=det, depth=depth_mid,
+                           config=cfg, state=st, dt=0.1, odom={"vx": 0.2, "vy": 0.0, "wz": -0.4})
+    assert abs(h_bypass.values[5]) < abs(h_app.values[5])
+
+
+
