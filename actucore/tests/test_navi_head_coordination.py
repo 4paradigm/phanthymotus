@@ -353,3 +353,40 @@ def test_head_exits_obstacle_look_and_faces_target_in_arrival_zone():
     assert head_near.desired_yaw_rad == pytest.approx(0.0)
     assert head_near.values[5] < 0.0  # recenters yaw back to 0 from +0.20
     assert head_near.values[4] < 0.0  # pitches up to look at person
+
+
+def test_standstill_pivot_falls_back_to_desired_yaw_when_turn_circle_clear():
+    import numpy as np
+    from plugins.navi import reactive
+
+    # Wide wall right at stop_line (forward=0.60 m) blocking straight ahead,
+    # while still outside the swept turn circle (radius ~0.62 m -> placed at 0.72 m
+    # with stop_line=0.75 m so forward=0 but turn_clear=True).
+    ys = np.linspace(-1.5, 1.5, 61)
+    wall = np.column_stack((np.full_like(ys, 0.72), ys))
+    avoid = reactive.Avoidance()
+
+    vx, wz = reactive.command(
+        wall, target_yaw=-0.85, target_room=2.0, state=avoid,
+        front=0.0, rear=0.50, half_width=0.275, margin=0.15,
+        speed=0.30, yaw_limit=1.0, braking=0.5, hold=0.2,
+        forward_floor=0.0, yaw_floor=0.0, standstill_floor=0.15,
+        yaw_gain=0.6, measured=(0.0, 0.0, 0.0), forward_stop=0.75,
+    )
+    assert avoid.turn_clear is True
+    assert vx == 0.0
+    # Must pivot toward target_yaw (-0.85) at >= standstill_floor instead of deadlocking.
+    assert wz <= -0.15
+
+    # When an obstacle intrudes into the swept turn circle, turning stays blocked.
+    close_obs = np.array([[0.10, 0.25]])
+    avoid2 = reactive.Avoidance()
+    vx2, wz2 = reactive.command(
+        close_obs, target_yaw=-0.85, target_room=2.0, state=avoid2,
+        front=0.0, rear=0.50, half_width=0.275, margin=0.15,
+        speed=0.30, yaw_limit=1.0, braking=0.5, hold=0.2,
+        forward_floor=0.0, yaw_floor=0.0, standstill_floor=0.15,
+        yaw_gain=0.6, measured=(0.0, 0.0, 0.0), forward_stop=0.75,
+    )
+    assert avoid2.turn_clear is False
+    assert (vx2, wz2) == (0.0, 0.0)

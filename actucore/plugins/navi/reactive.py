@@ -521,6 +521,17 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     elif best_heading:
         state.standstill_wz = yaw_at(static_floor, best_heading) if correction * best_heading > 0. else 0.
 
+    if not forward and state.turn_clear and not state.standstill_wz and desired_yaw:
+        # Gap heading is zero/sub-floor while forward is blocked and the swept
+        # turn circle is clear: pivot toward desired_yaw at the executable
+        # standstill floor instead of deadlocking at (0, 0) until timeout.
+        fallback_wz = yaw_at(static_floor, desired_yaw)
+        if fallback_wz:
+            state.standstill_wz = fallback_wz
+            if front_clearance < pivot_floor - 1e-4:
+                return 0., 0.
+            return 0., fallback_wz
+
     if correction * best_heading <= 0.:
         return forward, 0.
 
