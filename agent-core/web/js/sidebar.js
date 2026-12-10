@@ -1389,9 +1389,14 @@ async function _vlaInstancePreview(card, signal) {
   const { cards, connections } = result?.data || {};
   if (!layout.ok || result?.code !== 200 || !Array.isArray(cards) || !Array.isArray(connections)) return null;
   const byId = new Map(cards.filter(c => c?.id && c.mcpId && c.toolName).map(c => [c.id, c]));
-  if (byId.get(card.id)?.mcpId !== card.mcpId || byId.get(card.id)?.toolName !== 'vla') return null;
+  const savedCard = byId.get(card.id);
+  if (savedCard?.mcpId !== card.mcpId || savedCard?.toolName !== 'vla') return null;
   const links = connections.filter(e => e && typeof e === 'object');
-  const imageLinks = links.filter(e => e.toCardId === card.id && String(e.toPortIdx) === '0' && _vlaImage(e.format));
+  const topicIn = Array.isArray(savedCard.topicIn) ? savedCard.topicIn : [
+    { format: 'image/jpeg' }, null, { format: 'image/png' },
+  ];
+  const imageLinks = links.filter(e => e.toCardId === card.id && _vlaImage(e.format)
+    && _vlaPort({ topic_in: topicIn }, e.toPortIdx, 'in')?.format === e.format);
   // Count all control wires, including those with an invalid target or format.
   const isControl = e => typeof e.format === 'string' && e.format.startsWith('control/');
   const outgoing = links.filter(e => e.fromCardId === card.id && (isControl(e) || String(e.fromPortIdx) === '0'));

@@ -11,7 +11,10 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
 
 
 @pytest.mark.skipif(NODE is None, reason='Node is not installed')
-@pytest.mark.parametrize('scenario', ['prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden'])
+@pytest.mark.parametrize('scenario', [
+    'prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden',
+    'mixed', 'mixed-dynamic',
+])
 def test_instance_preview_and_save(scenario):
     result = subprocess.run(
         [NODE, '--input-type=module', '-', scenario, str(WEB_JS)],
@@ -71,7 +74,7 @@ const camera = {topic_out: [{format: 'image/jpeg', topic: '/wrong'}, {format: 'i
                            {format: 'image/png', topic: '/png'}], camera_info: [
   {schema: 'motus.camera/1', topic: '/wrong', id: 'wrong'},
   {schema: 'motus.camera/1', topic: '/actual', id: 'opaque<id>&'},
-  {schema: 'motus.camera/1', topic: '/png', id: 'also-wrong'},
+  {schema: 'motus.camera/1', topic: '/png', id: 'png-camera'},
 ]};
 const budget = {schema: 'motus.sync_chunk/1', ready_topic: '/servo/ready', receipt_topic: '/servo/terminal',
                 max_infer_wait_ms: 5000, max_state_drift: [.03], max_exec_steps: 6, chunk_deadline_ms: 15000};
@@ -81,6 +84,16 @@ const layout = {cards: [card('v', 'actu', 'vla'), card('c', 'driver', 'camera'),
                 edge('c', 'v', 0, 1, 'image/jpeg'), edge('c', 'v', 2, 0, 'image/jpeg'),
                 edge('v', 's', 0, 0, 'control/joint')]};
 if (scenario === 'ambiguous') layout.connections.push(edge('v', 'missing', 0, 0, 'control/joint'));
+const mixed = scenario === 'mixed' || scenario === 'mixed-dynamic';
+if (mixed) layout.connections.push(edge('c', 'v', 2, 2, 'image/png'));
+if (scenario === 'mixed-dynamic') {
+  layout.cards[0].topicIn = [
+    {format: 'state/joint'}, {format: 'state/joint'}, {format: 'state/joint'},
+    {format: 'image/jpeg'}, {format: 'image/png'},
+  ];
+  layout.connections.push(edge('c', 'v', 1, '3', 'image/jpeg'), edge('c', 'v', 2, '4', 'image/png'),
+                          edge('c', 'v', 0, 0, 'image/jpeg')); // The legacy JPEG slot is no longer a camera input.
+}
 const writes = [], reads = [];
 globalThis.alert = text => { throw new Error(text); };
 globalThis.fetch = async (url, opt) => {
@@ -125,7 +138,7 @@ await new Promise(r => setImmediate(r));
 if (scenario === 'closed') { assert.equal(sync.value, ''); assert.equal(writes.length, 0); }
 else {
   const rows = body.all().filter(e => e.tag === 'fieldset');
-  assert.equal(rows.length, scenario === 'unknown' ? 0 : 1);
+  assert.equal(rows.length, scenario === 'unknown' ? 0 : mixed ? 2 : 1);
   if (scenario === 'prefill') {
     assert(rows[0].all().some(e => e.textContent === '相机 ID：opaque<id>&'));
     const [key, role] = rows[0].all().filter(e => e.tag === 'input');
@@ -140,6 +153,20 @@ else {
     steps.value = '4'; await steps.fire('input');
     const {schema: unused, ready_topic, receipt_topic, ...limits} = budget;
     assert.deepEqual(JSON.parse(sync.value), {...limits, exec_steps: 4});
+  } else if (mixed) {
+    const byTopic = Object.fromEntries(rows.map(row => [row.firstChild.textContent, row]));
+    assert.deepEqual(Object.keys(byTopic).sort(), ['/actual', '/png']);
+    for (const [topic, camKey] of [['/actual', 'top_rgb'], ['/png', 'wrist_rgb']]) {
+      const row = byTopic[topic];
+      const key = row.all().find(e => e.tag === 'input');
+      key.value = camKey;
+      await key.fire('input');
+      await row.all().find(e => e.tag === 'button').fire('click');
+    }
+    assert.deepEqual(JSON.parse(map.value), {...saved.camera_map,
+      '/actual': {camera_id: 'opaque<id>&', role: 'top', cam_key: 'top_rgb'},
+      '/png': {camera_id: 'png-camera', role: 'wrist', cam_key: 'wrist_rgb'},
+    });
   } else if (scenario === 'saved') {
     assert.deepEqual(JSON.parse(sync.value), saved.sync_chunk);
     const [key, role] = rows[0].all().filter(e => e.tag === 'input');
