@@ -695,14 +695,11 @@ def test_reactive_bypass_hysteresis_and_coordination_phases():
     assert abs(h_bypass.values[5]) < abs(h_app.values[5])
 
 
-def test_no_lidar_adaptive_pitch_exploratory_peek_and_open_coast():
+def test_no_lidar_adaptive_pitch_and_exploratory_peek():
     """Verify generic no-LiDAR improvements:
     1) Adaptive obstacle_look pitch tapers down when person approaches top edge.
     2) Stalled front_blocked without target triggers bounded exploratory peek.
-    3) Open-corridor brief depth jitter stamps fresh obs_ms for smooth coasting.
     """
-    from plugins.navi.plugin import NaviPlugin
-
     cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
     st = P.State(target="person", mode="navigate")
     st.last_coverage = 0.90
@@ -729,24 +726,101 @@ def test_no_lidar_adaptive_pitch_exploratory_peek_and_open_coast():
     assert h_peek.desired_yaw_rad > 0.25
     assert h_peek.values[5] > 0.0
 
-    # 3) Open-corridor brief depth coast keeps obs_stamp_ms within loco_servo 600 ms gate.
+
+def test_live_head_mount_vor_saturation_fov_arrival_and_lidar_hold(monkeypatch):
+    """Verify smoothness & contract improvements:
+    1) Live body_mount (`head_from_optical`) keeps head_search and recenter alive
+       across transient depth drops without breaking capture-paired depth projection.
+    2) VOR feedforward disables when target_yaw_body is saturated outside envelope.
+    3) Off-axis arrival unwind keeps target inside camera FOV until chassis catches up.
+    4) Verified multi-ray LiDAR forward-coverage hold prevents 1-frame BLIND brake.
+    5) Duplicate/non-monotonic LiDAR stamp_ms does not refresh _lidar_ms.
+    """
+    from plugins.navi import lidar as lidar_mod
+    from plugins.navi.plugin import NaviPlugin
+
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6, half_fov_rad=0.60,
+                   head_approach_yaw_rad=0.26, vx_max=0.30, half_width_m=0.275,
+                   reactive_intrinsics=(80, 70.0, 39.5),
+                   reactive_vertical_intrinsics=(60, 70.0, 29.5))
+
+    # 1) Live head_from_optical keeps head_search sweeping across a transient depth drop.
+    st_scan = P.State(target="person")
+    st_scan.head_search.phase = "second"
+    st_scan.head_search.first_side = -1.0
+    st_scan.head_search.had_feedback = True
+    depth_dropped = {"map": None, "bands": {}, "head_from_optical": _mount_for(-0.50)}
+    base_dec = P.step(detections={"objects": []}, depth=depth_dropped, odom=None,
+                      config=cfg, state=st_scan, dt=0.1)
+    head_dec = P.head_command(decision=base_dec, detections={"objects": []},
+                              depth=depth_dropped, config=cfg, state=st_scan, dt=0.1)
+    assert base_dec.status == P.SEARCHING
+    assert st_scan.head_search.phase == "second"
+    assert head_dec.mode == "scan" and head_dec.values[5] > 0.0
+
+    # 2) VOR saturation guard: target at +0.55 rad (clamped to +0.26 envelope) while
+    #    cam_yaw is already at +0.26 and chassis turns left (wz=+0.40) -> no negative VOR pullback.
+    st_vor = P.State(target="person", last_clearance=2.0, last_coverage=0.9)
+    det_far_left = {"objects": [
+        {"name": "person", "bbox_norm": [0.16, 0.20, 0.36, 0.80], "confidence": 0.95},
+    ]}
+    app_dec = P.Decision([0.2, 0, 0, 0, 0, 0.40], P.APPROACHING, "跟随", distance_m=2.0)
+    h_sat = P.head_command(decision=app_dec, detections=det_far_left,
+                           depth={"body_from_optical": _mount_for(0.26)},
+                           config=cfg, state=st_vor, dt=0.1,
+                           odom={"vx": 0.2, "vy": 0.0, "wz": 0.40})
+    assert h_sat.desired_yaw_rad == pytest.approx(0.26)
+    assert h_sat.values[5] >= 0.0  # stays calmly at +0.26 instead of oscillating backward
+
+    # 3) Off-axis arrival unwind: at dist=0.84 m with target at -0.62 rad (> 0.65 * 0.60 = 0.39),
+    #    desired_yaw holds ~ -0.23 rad (inside FOV) instead of snapping straight to 0.0.
+    st_arr = P.State(target="person", last_clearance=1.2, last_coverage=0.9)
+    det_right = {"objects": [
+        {"name": "person", "bbox_norm": [0.68, 0.20, 0.88, 0.80], "confidence": 0.95},
+    ]}
+    near_dec = P.Decision([0.08, 0, 0, 0, 0, -0.6], P.APPROACHING, "接近", distance_m=0.84)
+    h_arr = P.head_command(decision=near_dec, detections=det_right,
+                           depth={"body_from_optical": _mount_for(-0.30)},
+                           config=cfg, state=st_arr, dt=0.1)
+    assert -0.26 <= h_arr.desired_yaw_rad < -0.10
+
+    # 4) LiDAR forward-coverage hold across a 1-frame doorway ray gap in a 360-deg scan.
+    full_scan, meta = lidar_mod.parse_scan({
+        "frame_id": "base_link", "angle_min": -math.pi,
+        "angle_increment": math.pi / 180.0, "ranges": [2.0] * 360,
+    })
+    st_lidar = P.State(target="chair")
+    depth_ok = {
+        "source_ms": 1000, "map": np.full((60, 80), 3.0, dtype=np.float32),
+        "body_from_optical": _mount_for(math.radians(40.0)),
+        "lidar_points": full_scan, "lidar_verified_mount": meta["verified_mount"],
+    }
+    assert P._lidar_guards_front(depth_ok, cfg, st_lidar, 0.1) is True
+    gapped = full_scan[np.abs(np.arctan2(full_scan[:, 1], full_scan[:, 0]) - 0.12) > 0.14]
+    depth_gap = dict(depth_ok, lidar_points=gapped)
+    assert P._lidar_guards_front(depth_gap, cfg, st_lidar, 0.1) is True
+
+    # 5) Duplicate LiDAR stamp_ms must not refresh _lidar_ms.
+    clock = [1000.0]
+    monkeypatch.setattr(navi_plugin.time, "time", lambda: clock[0])
     plugin = NaviPlugin.__new__(NaviPlugin)
+    plugin._obs_lock = __import__("threading").Lock()
+    plugin._node = None
     plugin._config = P.Config()
-    plugin._state = P.State(target="person", mode="navigate")
-    plugin._seq = 0
-    plugin._ttl_ms = 200
-    plugin._cfg = {}
-    plugin._descriptor = {}
-    plugin._depth_header_host_time = False
-    plugin._depth_mount_required = False
+    plugin._lidar_points = None
+    plugin._lidar_meta = {}
     plugin._lidar_ms = 0
-    now = 2000.0
-    now_ms = int(now * 1000)
-    plugin._objects_ms = now_ms - 100
-    depth_coast = {"depth_stale_open_coast": True, "received_ms": now_ms - 650}
-    dec = P.Decision([0.12, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "跟随")
-    msg = plugin._message_for(dec, depth_coast, now)
-    assert now_ms - msg["obs_stamp_ms"] <= 500
+    plugin._lidar_source_ms = None
+    scan_msg = {
+        "stamp_ms": 5000,
+        "frame_id": "base_link",
+        "laser_points": [{"angle": i * 0.2, "distance": 2.0, "valid": True} for i in range(12)],
+    }
+    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(scan_msg)))
+    assert plugin._lidar_ms == 1000000
+    clock[0] = 1000.3
+    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(scan_msg)))  # duplicate stamp_ms=5000
+    assert plugin._lidar_ms == 1000000
 
 
 

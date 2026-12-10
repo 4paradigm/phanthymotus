@@ -231,6 +231,9 @@ class NaviPlugin:
         self._depth_frame_id = None
         self._depth_vendor = {}
         self._depth_mounts = {}
+        self._latest_mount = None
+        self._latest_mount_ms = 0
+        self._latest_mount_recv_ms = 0
         self._static_depth_mount = None
         self._depth_mount_validated: bool | None = None
         self._depth_frames = {}
@@ -240,6 +243,7 @@ class NaviPlugin:
         self._odom_ms = 0
         self._lidar_points = None
         self._lidar_ms = 0
+        self._lidar_source_ms = None
         self._lidar_meta = {}
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
@@ -598,7 +602,11 @@ class NaviPlugin:
             self._objects_ms = self._odom_ms = self._depth_ms = 0
             self._lidar_points = None
             self._lidar_ms = 0
+            self._lidar_source_ms = None
             self._lidar_meta = {}
+            self._latest_mount = None
+            self._latest_mount_ms = 0
+            self._latest_mount_recv_ms = 0
             self._depth_bands = {}
             self._recent.clear()
         try:
@@ -766,6 +774,9 @@ class NaviPlugin:
             self._depth_source_ms = self._depth_source_ns = self._depth_capture_ms = None
             self._depth_frame_id = None
             self._depth_mounts.clear()
+            self._latest_mount = None
+            self._latest_mount_ms = 0
+            self._latest_mount_recv_ms = 0
             self._static_depth_mount = None
             self._depth_mount_validated = None
             self._depth_frames.clear()
@@ -1108,6 +1119,7 @@ class NaviPlugin:
             node, self._node = self._node, None
             self._timer = None
             self._publisher = None
+            self._head_publisher = None
             self._view_publisher = None
 
         try:
@@ -1744,9 +1756,18 @@ class NaviPlugin:
                 self._depth_bands = depth_mod.bands_from_summary(payload)
                 self._depth_ms = now
             elif role == "lidar":
+                raw_stamp = payload.get("stamp_ms")
+                source_ms = None
+                if (isinstance(raw_stamp, (int, float))
+                        and not isinstance(raw_stamp, bool)
+                        and math.isfinite(raw_stamp)):
+                    source_ms = int(raw_stamp)
+                    prev_src = getattr(self, "_lidar_source_ms", None)
+                    if prev_src is not None and source_ms <= prev_src:
+                        return
                 pts, meta = lidar_mod.parse_scan(payload)
                 # Ignore single-frame degenerate glitch scans (< 6 total returns,
-                # e.g. occasional 1-point Slamtec hiccup) while a recent valid
+                # e.g. occasional 1-point scanner hiccup) while a recent valid
                 # scan is still fresh, so lidar_covers_front does not flicker.
                 far = meta.get("far_returns")
                 total_pts = len(pts) + (len(far) if far is not None else 0)
@@ -1757,6 +1778,8 @@ class NaviPlugin:
                 self._lidar_points = pts
                 self._lidar_meta = meta
                 self._lidar_ms = now
+                if source_ms is not None:
+                    self._lidar_source_ms = source_ms
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:
@@ -1775,6 +1798,13 @@ class NaviPlugin:
                             return
                         self._depth_mount_validated = validated
                         self._depth_mounts[stamp_ns] = mount
+                        self._latest_mount = mount
+                        self._latest_mount_recv_ms = now
+                        self._latest_mount_ms = (
+                            stamp_ns // 10**6
+                            if (self._depth_header_host_time and type(stamp_ns) is int and 0 < stamp_ns // 10**6 <= now)
+                            else now
+                        )
                         paired_received = self._pair_depth(stamp_ns)
                         if len(self._depth_mounts) > 32:
                             # Retain transforms for the eight buffered depth frames.
@@ -2040,13 +2070,7 @@ class NaviPlugin:
                     and 0 <= now - self._lidar_ms <= 300
                     and bool(self._lidar_meta.get("verified_mount"))
                 )
-                open_corridor = (
-                    self._state.last_clearance is not None
-                    and self._state.last_clearance > 1.4
-                )
-                open_coast_age = min(depth_age + 200, 720) if open_corridor else registered_age
-                bridge_age = (max(registered_age, 1000) if fresh_verified_lidar
-                              else max(registered_age, open_coast_age))
+                bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
                 fresh_depth = (self._depth_ms > 0 and self._depth_raw is None
                                and now - self._depth_ms <= bridge_age)
                 depth = ({"map": self._depth_map, "bands": dict(self._depth_bands)}
@@ -2079,21 +2103,11 @@ class NaviPlugin:
                                 and (delta is None or self._depth_mount_required)
                                 and now - stamp > bridge_age)
                         )
-                        allow_open_coast = (
-                            not fresh_verified_lidar
-                            and open_corridor
-                            and not stale_beyond_bridge
-                            and now - self._depth_ms <= open_coast_age
-                        )
-                        if stale_beyond_bridge or (
-                                stale_beyond_normal and not fresh_verified_lidar and not allow_open_coast):
+                        if stale_beyond_bridge or (stale_beyond_normal and not fresh_verified_lidar):
                             depth = None
                         else:
                             if stale_beyond_normal or now - self._depth_ms > registered_age:
-                                if fresh_verified_lidar:
-                                    depth["depth_stale_lidar_guard"] = True
-                                else:
-                                    depth["depth_stale_open_coast"] = True
+                                depth["depth_stale_lidar_guard"] = True
                             depth["frame_id"] = self._depth_frame_id
                             depth["capture_ms"] = self._depth_capture_ms
                             depth["received_ms"] = self._depth_ms
@@ -2120,6 +2134,12 @@ class NaviPlugin:
                 odom_age = now - self._odom_ms
                 odom = (self._odom
                         if 0 <= odom_age <= feedback_age else None)
+                if (self._latest_mount is not None
+                        and 0 <= now - self._latest_mount_recv_ms <= max_age):
+                    if depth is None:
+                        depth = {"map": None, "bands": {}}
+                    depth["head_from_optical"] = self._latest_mount
+                    depth["head_mount_ms"] = self._latest_mount_ms
                 if (self._lidar_points is not None
                         and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms):
                     lpts = self._lidar_points
@@ -2177,7 +2197,7 @@ class NaviPlugin:
         message = None
         if decision.publishes:
             try:
-                message = self._message_for(decision, depth, now)
+                message = self._message_for(decision, depth, time.time())
                 if publisher is not None:
                     from std_msgs.msg import String
                     payload = String()
@@ -2212,7 +2232,7 @@ class NaviPlugin:
         rotating = self._state.mode == "rotate"
         if rotating:
             head_ok = self._step_head(decision=decision, detections=objects, depth=depth,
-                                      odom=odom, now=now, dt=dt, live=live)
+                                      odom=odom, now=time.time(), dt=dt, live=live)
             if not head_ok:
                 if decision.status in (policy_mod.ARRIVED, policy_mod.FAILED):
                     self._state.pending_stop = decision
@@ -2231,7 +2251,7 @@ class NaviPlugin:
         self._last_decision = decision
         if not rotating:
             self._step_head(decision=decision, detections=objects, depth=depth,
-                            odom=odom, now=now, dt=dt, live=live)
+                            odom=odom, now=time.time(), dt=dt, live=live)
         return message
 
     def _step_head(self, *, decision, detections, depth, now: float, dt: float,
@@ -2252,6 +2272,8 @@ class NaviPlugin:
         obs_ms = self._objects_ms or now_ms
         if not any(head_dec.values):
             obs_ms = now_ms
+        elif head_dec.mode in ("recenter", "scan") and (depth or {}).get("head_mount_ms"):
+            obs_ms = int(depth["head_mount_ms"])
         elif head_dec.mode == "recenter" and (depth or {}).get("body_from_optical") is not None:
             # Recentring uses the camera pose even when VOP has stopped.
             obs_ms = depth.get("paired_received_ms") or depth.get("received_ms") or obs_ms
@@ -2264,7 +2286,7 @@ class NaviPlugin:
             mode=CONTROL_MODE,
             dof=ACTION_DIM,
             source=f"mcp__actucore__{self.PREFIX}_head",
-            stamp_ms=int(now * 1000),
+            stamp_ms=now_ms,
             obs_stamp_ms=obs_ms,
             ttl_ms=self._head_ttl_ms,
             priority=int(self._cfg.get("priority", 50)),
@@ -2305,9 +2327,6 @@ class NaviPlugin:
             )
             if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
                 depth_ms = int(self._lidar_ms)
-            elif depth.get("depth_stale_open_coast"):
-                depth_ms = max(int(depth.get("received_ms", now_ms)),
-                               now_ms - min(480, int(self._config.max_obs_age_ms)))
             else:
                 source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
                 recv_ms = depth.get("paired_received_ms", depth.get("received_ms", obs_ms))

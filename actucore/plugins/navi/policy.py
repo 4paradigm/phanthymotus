@@ -478,6 +478,7 @@ class State:
     # Coordinated head-base search state (`head_cmd` secondary output).
     head_search: HeadSearch = field(default_factory=HeadSearch)
     head_obstacle_look: bool = False
+    lidar_cover_hold_s: float = 0.0
     reverse_stuck_s: float = 0.0
     reverse_escape_m: float = 0.0
     reverse_escaping: bool = False
@@ -583,13 +584,8 @@ def _twist(vx: float, vy: float, wz: float) -> list:
     return [vx, vy, 0.0, 0.0, 0.0, wz]
 
 
-def _rotate_twist(wy: float, wz: float) -> list:
-    """A rotation-only twist in `motus.control/1` order: [0, 0, 0, 0, wy, wz]."""
-    return [0.0, 0.0, 0.0, 0.0, wy, wz]
-
-
-def _clamp(value: float, limit: float) -> float:
-    return max(-limit, min(limit, value))
+_rotate_twist = coordination_mod._rotate_twist
+_clamp = coordination_mod._clamp
 
 
 # Ceilings are raised to this multiple of the floor when they sit below it.
@@ -927,6 +923,22 @@ def adopt_response(config: Config, descriptor: dict) -> list[str]:
             f"settling={settling_s:g}s）"]
 
 
+def _matching_objects(objects, name: str, min_confidence: float) -> list:
+    """Filter `objects` matching `name` (`key`, exact name, or substring) above `min_confidence`."""
+    wanted = (name or "").strip().lower()
+    if not wanted:
+        return []
+    candidates = [o for o in (objects or [])
+                  if float(o.get("confidence") or 0) >= min_confidence]
+    # A key from `list_visible_objects` (`chair#azure`) beats a bare name.
+    keyed = [o for o in candidates if object_key(o).lower() == wanted]
+    if keyed:
+        return keyed
+    exact = [o for o in candidates if str(o.get("name", "")).lower() == wanted]
+    return exact or [o for o in candidates
+                     if wanted in str(o.get("name", "")).lower()]
+
+
 def select_target(objects, name: str, config: Config):
     """The detection to chase, or None.
 
@@ -935,23 +947,7 @@ def select_target(objects, name: str, config: Config):
     the most confident; among equally confident, the most central — which keeps
     the choice stable frame to frame when two of the same thing are in view.
     """
-    wanted = (name or "").strip().lower()
-    if not wanted:
-        return None
-
-    candidates = [o for o in (objects or [])
-                  if float(o.get("confidence") or 0) >= config.min_confidence]
-    # A key from `list_visible_objects` (`chair#azure`) beats a bare name. It is
-    # the only thing in that list that separates two chairs of different
-    # colours, so letting the caller pick one and then matching on the name
-    # alone throws away the distinction that was just made for them.
-    keyed = [o for o in candidates if object_key(o).lower() == wanted]
-    if keyed:
-        pool = keyed
-    else:
-        exact = [o for o in candidates if str(o.get("name", "")).lower() == wanted]
-        pool = exact or [o for o in candidates
-                         if wanted in str(o.get("name", "")).lower()]
+    pool = _matching_objects(objects, name, config.min_confidence)
     if not pool:
         return None
     return max(pool, key=lambda o: (round(float(o.get("confidence") or 0), 2),
@@ -1013,21 +1009,10 @@ def _select_rotate_target(objects, name: str, depth, config: Config, state: Stat
     - Without depth, acquisition falls back to confidence + centrality, and
       locked tracking maintains image-plane continuity.
     """
-    wanted = (name or "").strip().lower()
-    if not wanted:
-        return None, None
     locked = (state.rotate_hits >= config.confirm_hits
               and state.rotate_bearing is not None)
     min_conf = config.sustain_confidence if locked else config.min_confidence
-    candidates = [o for o in (objects or [])
-                  if float(o.get("confidence") or 0) >= min_conf]
-    keyed = [o for o in candidates if object_key(o).lower() == wanted]
-    if keyed:
-        pool = keyed
-    else:
-        exact = [o for o in candidates if str(o.get("name", "")).lower() == wanted]
-        pool = exact or [o for o in candidates
-                         if wanted in str(o.get("name", "")).lower()]
+    pool = _matching_objects(objects, name, min_conf)
     if not pool:
         state.rotate_switch_count = 0
         return None, None
@@ -1312,6 +1297,35 @@ def _camera_yaw_pitch(depth) -> tuple[float | None, float | None]:
     return cam_yaw, cam_pitch_down
 
 
+def _live_camera_yaw_pitch(depth) -> tuple[float | None, float | None]:
+    """Extract freshest head/camera `(yaw_left_rad, pitch_down_rad)` for closed-loop servo control."""
+    if depth and depth.get("head_from_optical") is not None:
+        return _camera_yaw_pitch({"body_from_optical": depth["head_from_optical"]})
+    return _camera_yaw_pitch(depth)
+
+
+def _lidar_guards_front(depth, config: Config, state: State, dt: float = 0.0) -> bool:
+    """Does verified 360-deg LiDAR cover the forward corridor, with brief glitch hold?"""
+    if lidar_mod.covers_forward(
+            depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m):
+        state.lidar_cover_hold_s = 0.45
+        return True
+    if dt > 0.0 and state.lidar_cover_hold_s > 0.0:
+        state.lidar_cover_hold_s = max(0.0, state.lidar_cover_hold_s - dt)
+    if state.lidar_cover_hold_s > 0.0 and lidar_mod.total_verified_returns(depth) >= 24:
+        return True
+    state.lidar_cover_hold_s = 0.0
+    return False
+
+
+def _pivot_floor(config: Config, stop_line: float, *, lidar_front: bool = False) -> float:
+    """Minimum frontal clearance required for safe in-place pivoting."""
+    floor_m = reactive.pivot_safety_floor(stop_line)
+    if lidar_front and config.turn_radius_m is not None:
+        return min(floor_m, 0.12)
+    return floor_m
+
+
 def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) -> bool:
     """Whether the camera still covers the forward obstacle corridor.
 
@@ -1332,10 +1346,6 @@ def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) 
         and abs(cam_yaw) <= max_yaw
         and -0.15 <= cam_pitch <= config.head_forward_max_pitch_down_rad
     )
-
-
-def _scan_head(state, cam_yaw, cam_pitch, config, dt):
-    return coordination_mod.scan_head(state, cam_yaw, cam_pitch, config, dt)
 
 
 def head_command(*, decision: Decision, detections, depth, config: Config,
@@ -1608,10 +1618,14 @@ def _rotate_turn_blocked(depth, config: Config, state: State) -> bool:
         return False
     forward, right = points.T
     in_front = (forward >= 0.) & (np.abs(right) <= _keepout_m(config))
-    return (np.any(forward[in_front] < reactive.pivot_safety_floor(stop_line))
+    lidar_front = lidar_mod.covers_forward(
+        depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
+    floor_m = _pivot_floor(config, stop_line, lidar_front=lidar_front)
+    return (np.any(forward[in_front] < floor_m)
             or not reactive.turning_clear(points, state.reactive.near_front,
                                           front=0., rear=rear, half_width=config.half_width_m,
-                                          padding=.10 * config.half_width_m))
+                                          padding=.10 * config.half_width_m,
+                                          turn_radius=config.turn_radius_m))
 
 
 def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
@@ -1727,6 +1741,9 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     bands = (depth or {}).get("bands") or {}
     has_bands = any(isinstance(v, (int, float)) and math.isfinite(v) and v > 0. for v in bands.values())
     if depth_map is None and not has_bands:
+        if (config.head_wz_max > 0.0 and state.head_search.active
+                and _live_camera_yaw_pitch(depth)[0] is not None):
+            return Decision(stop, SEARCHING, "等待头部扫视并回正")
         # Silence leaves the existing packet's original deadline in place.
         return Decision(None, BLIND, "反应式避障：等待有效深度")
     bands_only = depth_map is None
@@ -1806,8 +1823,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
     if waiting_for_mount:
         return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
-    lidar_covers_front = use_body and lidar_mod.covers_forward(
-        depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
+    lidar_covers_front = use_body and _lidar_guards_front(depth, config, state, dt)
     if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
     if use_body and not state.reactive.body_projection:
@@ -2182,20 +2198,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if not lidar_covers_front:
             return Decision(stop, BLIND, "反应式避障：等待有效深度")
         target_speed = min(target_speed, 0.15)
-    elif depth.get("depth_stale_open_coast"):
-        target_speed = min(target_speed, 0.12)
 
     if lidar_covers_front:
-        cam_yaw_now, _ = _camera_yaw_pitch(depth)
+        cam_yaw_now, _ = _live_camera_yaw_pitch(depth)
         if cam_yaw_now is not None and abs(cam_yaw_now) > config.head_forward_max_yaw_rad:
             target_speed = min(target_speed, config.head_lidar_offaxis_vx_max)
 
-    pivot_floor = reactive.pivot_safety_floor(forward_stop)
-    if lidar_covers_front and config.turn_radius_m is not None:
-        # When 360-deg LiDAR checks the rounded chassis turning circle, keep
-        # only a minimal nose scuff floor (0.12 m) instead of locking out
-        # in-place turns at camera-shifted forward_stop - 0.15.
-        pivot_floor = min(pivot_floor, 0.12)
+    pivot_floor = _pivot_floor(config, forward_stop, lidar_front=lidar_covers_front)
 
     vx, wz = reactive.command(
         obstacles, angle, room, state.reactive, front=0., rear=rear,
@@ -2225,7 +2234,7 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     if not vx and pivot_blocked:
         wz = 0.
     vy = 0.
-    # Scheme B: LiDAR-guarded short slow reverse escape when trapped with both
+    # LiDAR-guarded short slow reverse escape when trapped with both
     # front_blocked and in-place pivoting blocked (turn_clear=False or
     # clearance < pivot_floor), verified rear corridor is open, and odometry
     # bounds total backup distance to <= reverse_escape_max_m (0.25 m).
