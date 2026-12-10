@@ -597,7 +597,18 @@ class ChannelManager:
             await asyncio.sleep(0.5)
 
     async def _start_adapter(self, ch_cfg: dict, retries: int = 3, delay: float = 5.0):
-        """为单个 channel 配置启动 adapter，带重试。"""
+        """Start a channel, serially following config changes during authentication."""
+        channel_id = ch_cfg['id']
+        while True:
+            if not await self._start_adapter_once(ch_cfg, retries=retries, delay=delay):
+                return
+            # Cleanup can await: read again so newer updates, Stop and Delete win.
+            ch_cfg = get_channel_config(channel_id)
+            if not ch_cfg or not ch_cfg.get('enabled'):
+                return
+
+    async def _start_adapter_once(self, ch_cfg: dict, retries: int, delay: float) -> bool | None:
+        """Return True only when a single-session attempt was discarded as stale."""
         channel_id = ch_cfg['id']
         platform = ch_cfg['platform']
 
@@ -623,10 +634,9 @@ class ChannelManager:
                 return
             self._starting.add(channel_id)
             try:
-                await self._start_chat_adapter(adapter, ch_cfg)
+                return await self._start_chat_adapter(adapter, ch_cfg)
             finally:
                 self._starting.discard(channel_id)
-            return
 
         for attempt in range(retries):
             try:
@@ -647,21 +657,28 @@ class ChannelManager:
                     self._health[channel_id] = (False, str(e))
                     _update_status(channel_id, 'error')
 
-    async def _start_chat_adapter(self, adapter, channel):
+    async def _start_chat_adapter(self, adapter, channel) -> bool:
         channel_id = channel['id']
+        startup_error = None
         try:
             await adapter.start()
         except Exception as exc:
-            self._health[channel_id] = (False, str(exc))
-            _update_status(channel_id, 'error')
-            return
+            startup_error = exc
         current = get_channel_config(channel_id)
-        if not current or not current.get('enabled') or current['config'] != channel['config']:
+        if (not current or not current.get('enabled')
+                or current['platform'] != channel['platform']
+                or current['config'] != channel['config']
+                or current.get('bot_to_bot_enabled', False) != channel.get('bot_to_bot_enabled', False)):
             await adapter.stop()
-            return
+            return True
+        if startup_error is not None:
+            self._health[channel_id] = (False, str(startup_error))
+            _update_status(channel_id, 'error')
+            return False
         self._adapters[channel_id] = adapter
         self._health[channel_id] = (True, '')
         _update_status(channel_id, 'connected')
+        return False
 
     async def _push_error(self, message: str):
         """Push error to frontend activity stream."""
