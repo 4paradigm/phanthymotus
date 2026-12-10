@@ -22,23 +22,39 @@ API_URL = ("https://modelscope.cn/api/v1/models/"
            "Flame4pd/asr-whisper-large-v3-turbo-q5-v1/repo?Revision="
            + REVISION + "&FilePath={file}")
 
-# This revision's JetPack 5 libwhisper and worker link against glibc 2.34, and
-# the JP5 image has 2.31: the worker exits before printing anything. These two
-# are the same sources (the release's source/whisper.cpp and
-# source/whisper_turbo_worker.cc, headers from whisper.cpp 2eeeba5) rebuilt in
-# the jp5.11 perception image, with the GGML_USE_CUDA/GGML_USE_CPU that ggml's
-# CMake hands its dependents. They reproduce the previous working JP5 runtime
-# on every clip measured. Drop this once the release ships its own fix.
+# libwhisper and the worker are replaced on both lines, rebuilt from the
+# release's own sources plus tools/whisper_turbo/*.patch by
+# tools/whisper_turbo/build.sh (which reproduces these bytes):
+#
+# - Language stickiness. ja/ru adapters change the encoder, so auto mode used to
+#   encode twice for them: base for LID, then with the adapter. The worker now
+#   encodes with the previous utterance's adapter first and transcribes from
+#   that encoding when LID on it still says the same language (p >= 0.9). Same
+#   transcripts on all 69 clips measured; ja/ru auto 1308 -> 727 ms (Orin 6) and
+#   1802 -> 994 ms (Orin 5) when the language does not change. th is excluded:
+#   its adapter pulls zh/en audio to th.
+# - JetPack 5: the release's jp511 binaries need GLIBC_2.34 and the jp5.11 image
+#   has 2.31, so the worker could not start. These are built inside the image.
+#
+# Drop this once a release ships both.
 OVERRIDES_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
-                 "public/whisper-turbo/de38ee8-jp511-glibc231")
+                 "public/whisper-turbo/de38ee8-sticky-20261210")
 OVERRIDES = {
+    "61": {
+        "jp61/lib/libwhisper.so.1.8.3": {
+            "size": 560264,
+            "sha256": "7aee2c1dec5998c3569cf6a3165868b5f5d21e978eb065eb060f605f5a4227ed"},
+        "jp61/bin/whisper_turbo_worker": {
+            "size": 224912,
+            "sha256": "e066206afe9eab8df0b0978d6a57087ef0f746dea6eb6a12134ce055f78dc504"},
+    },
     "511": {
         "jp511/lib/libwhisper.so.1.8.3": {
-            "size": 555016,
-            "sha256": "48c993a507b1d678814957722fae5130f732c2c92b6d7a3c57a036eeb3da2c21"},
+            "size": 563256,
+            "sha256": "8591cd888b77c7b8a611282144fa464ee18a6a369137eb580f9148903b2ca52e"},
         "jp511/bin/whisper_turbo_worker.native": {
-            "size": 204376,
-            "sha256": "99a8343cd8c763340a112fb807306a64f85d6bcf3dded836604c719d369832df"},
+            "size": 205400,
+            "sha256": "2f9bb7660d3b0f53c065cee18c0c9f05afc94981d0df19e9f0b50a2fb6c6a26c"},
     },
 }
 

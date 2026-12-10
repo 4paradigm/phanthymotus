@@ -1,0 +1,75 @@
+--- a/source/whisper_turbo_worker.cc
++++ b/source/whisper_turbo_worker.cc
+@@ -9,6 +9,7 @@
+ #include <fstream>
+ #include <iostream>
+ #include <map>
++#include <set>
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
+@@ -98,6 +99,14 @@
+         {"sampling", "greedy"}, {"best_of", 1}, {"no_timestamps", false},
+         {"lora_adapters", adapters.size()},
+         {"gpu", true}, {"timeout_s", 120}}).dump() << std::endl;
++    // Adapters whose LID stays calibrated with the adapter active: measured on
++    // 69 clips, ja and ru kept their own audio at p >= 0.99 and never claimed
++    // other audio above 0.22. th's adapter pulls zh/en speech to th at up to
++    // 0.88, so th always starts from base LID.
++    const std::set<std::string> sticky_languages = {"ja", "ru"};
++    const float sticky_min_p = 0.9f;
++    std::string sticky;  // previous automatic decision, when it is sticky-eligible
++    std::vector<float> probs(whisper_lang_max_id() + 1, 0.0f);
+     std::string line;
+     while (std::getline(std::cin, line)) {
+         try {
+@@ -108,13 +117,26 @@
+             const std::string requested_language = q.value("language", std::string("auto"));
+             const bool automatic = requested_language == "auto";
+             std::string language = requested_language;
++            bool kept = false;
+             if (automatic) {
+-                // LID runs the base encoder internally; transcription can use LoRA.
+-                whisper_lora_set(ctx, -1);
+                 if (whisper_pcm_to_mel(ctx, x.data(), static_cast<int>(x.size()), 4) != 0)
+                     throw std::runtime_error("mel_failed");
+-                const int lang_id = whisper_lang_auto_detect(ctx, 0, 0, nullptr);
+-                language = lang_id >= 0 ? whisper_lang_str(lang_id) : "";
++                // Speakers rarely switch language mid-conversation. Encode with
++                // the previous adapter first; if LID on that encoding still
++                // confidently says the same language, transcribe from it.
++                if (!sticky.empty()) {
++                    whisper_lora_set(ctx, adapters.at(sticky));
++                    const int id = whisper_lang_auto_detect(ctx, 0, 0, probs.data());
++                    kept = id >= 0 && sticky == whisper_lang_str(id) && probs[id] >= sticky_min_p;
++                    if (kept) language = sticky;
++                }
++                if (!kept) {
++                    // LID runs the base encoder; transcription can use LoRA.
++                    whisper_lora_set(ctx, -1);
++                    const int lang_id = whisper_lang_auto_detect(ctx, 0, 0, nullptr);
++                    language = lang_id >= 0 ? whisper_lang_str(lang_id) : "";
++                }
++                sticky = sticky_languages.count(language) && adapters.count(language) ? language : "";
+             } else if (whisper_lang_id(language.c_str()) < 0) {
+                 throw std::runtime_error("invalid_language");
+             }
+@@ -131,7 +153,9 @@
+             p.greedy.best_of = 1;
+             Deadline deadline{Clock::now()};
+             p.abort_callback = Abort; p.abort_callback_user_data = &deadline;
+-            const bool reuse_encoder = automatic && adapter < 0 && !language.empty();
++            // The LID encoding is reusable when transcription runs with the
++            // adapter it was made with: none, or the kept sticky adapter.
++            const bool reuse_encoder = automatic && !language.empty() && (adapter < 0 || kept);
+             int code = reuse_encoder
+                 ? whisper_full_reuse_lid_encoder(ctx, p, x.data(), static_cast<int>(x.size()))
+                 : whisper_full(ctx, p, x.data(), static_cast<int>(x.size()));
+@@ -141,6 +165,7 @@
+                 {"hwm_mib", usage.ru_maxrss / 1024.0}, {"input_samples", original_samples},
+                 {"padded_samples", x.size()}, {"tail_samples", 4800}, {"return_code", code},
+                 {"timeout", deadline.expired}, {"lora", adapter >= 0 ? language : ""},
++                {"sticky_kept", kept},
+                 {"lid_s", automatic ? language : ""},
+                 {"language_mode", automatic ? "auto" : "fixed"}};
+             if (code) {
