@@ -144,7 +144,6 @@ class PlaceRoute:
     recovery: str = ""  # reconnect to the route after pose loss, or wait for a replacement plan
     goal_yaw: float | None = None
     align_s: float = 0.
-    close_stalled_s: float = 0.
     turn_sign: int = 0
     replan_failures: int = 0
 
@@ -1367,27 +1366,17 @@ class NaviPlugin:
                             break
                 decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
                                                distance_m=decision.distance_m, bearing=decision.bearing)
-        # Final-step deadband/front-block unsticking when already close (<= 0.45 m) to the goal.
+        # Final-step deadband unsticking when already close (<= 0.45 m) to the goal.
         if on_final_leg and distance <= .45 and not at_goal and decision.status != policy_mod.ARRIVED:
             if not decision.values or not any(decision.values):
-                route.close_stalled_s += dt
                 fvx = self._config.floor_vx
                 if (fvx > 0. and not self._state.reactive.front_blocked
                         and abs(yaw_err) <= math.radians(25)
                         and clear((fvx, 0., 0.), onward)):
                     creep = [0.] * ACTION_DIM
                     creep[0] = fvx
-                    route.close_stalled_s = 0.
                     decision = policy_mod.Decision(creep, policy_mod.APPROACHING, "末段低速逼近目标点",
                                                    distance_m=distance, bearing=decision.bearing)
-                elif route.close_stalled_s >= 1.5:
-                    self._state.arrived = True
-                    return policy_mod.Decision(stop, policy_mod.ARRIVED, "已接近地图标记地点（前方受限停止）",
-                                               distance_m=distance, bearing=decision.bearing)
-            else:
-                route.close_stalled_s = 0.
-        else:
-            route.close_stalled_s = 0.
         return decision
 
     def _cancel_acp(self, reason):

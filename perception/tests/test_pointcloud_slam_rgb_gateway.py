@@ -1391,6 +1391,7 @@ def test_healthy_tracking_skips_scan_motion_and_activates_on_pose_loss_and_pause
     assert submitted == [1_000_000_000, 1_100_000_000]
     n._cloud(cloud(1_200_000_000))
     assert submitted == [1_000_000_000, 1_100_000_000, 1_200_000_000]
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
 
     # External odometry recovery pauses ScanMotion and stops feeding subsequent tracking clouds.
     paused_before = len(paused)
