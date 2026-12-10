@@ -3224,9 +3224,10 @@ that table's keys, so there is no second list to keep in step.
 Every row exports an NMS-free end-to-end head and decodes through the same
 `decode_detections` path without per-frame Python NMS. Each model downloads
 into its own `/models/vop/<model>/` directory so separate `vocab.json` files
-never overwrite each other. Switching `model` via `config` stops running
-instances (they share one engine), drops the old engine, and loads the new one
-on the next `start`.
+never overwrite each other. Switching `model` via `config` retires every
+running instance (they share one engine), drops the old engine, and loads the
+new one on the next `start` — the same thing a config change to one instance
+already does to that instance. A switch is refused while an engine is loading.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
@@ -3253,10 +3254,11 @@ vop:
 | `publish_color: name` | `"color": "dim muted azure", "brightness": 120.9` | 27 |
 | `publish_color: full` | the twelve numbers and four labels of `color_stats` | 239 |
 
-When `publish_overlay: true` (default) on a streaming instance, `vop` also
-publishes annotated BGR detection frames on `{output}/overlay_img`
-(`sensor_msgs/CompressedImage`, JPEG), skipping drawing and JPEG encoding
-whenever there are no subscribers.
+`publish_overlay: true` (off by default, as on pose) makes a streaming
+instance also publish the frame with its boxes, class names and confidences
+drawn on it, on `{output}/overlay_img` (`sensor_msgs/CompressedImage`, JPEG,
+carrying the source frame's header). It costs a draw and a JPEG encode per
+frame.
 
 Defaults give 118 B per object, against 329 B for everything.
 

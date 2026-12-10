@@ -62,7 +62,6 @@ def _plugin(cfg=None, model=None):
     ("yolov8s-world", "yoloe-26s-seg"),
     ("yoloe-26s", "yoloe-26s-seg"),
     ("yoloe-26s-seg", "yoloe-26s-seg"),
-    ("ovdeim-m-768", "ovdeim-m-768"),
     ("", "yoloe-26s-seg"),
 ])
 def test_legacy_model_names_still_resolve(configured, expected):
@@ -70,258 +69,14 @@ def test_legacy_model_names_still_resolve(configured, expected):
     assert vop_plugin.canonical_model_name(configured) == expected
 
 
-def test_explicit_engine_path_keeps_its_suffix():
+def test_an_engine_path_keeps_its_suffix():
     """An explicit engine path is a dev-box escape hatch, not an alias miss.
 
-    `_resolve_engine` only takes the configured-file branch while the name still
-    ends in `.engine`, so stripping the suffix would make every such config
-    quietly miss the local file branch.
+    `_resolve_engine` only loads a configured path that ends in `.engine`, so
+    stripping the suffix here made the escape hatch unreachable.
     """
-    assert vop_plugin.canonical_model_name("/models/custom.engine") == "/models/custom.engine"
-
-
-# ── model registry and switching ─────────────────────────────────────────────
-
-def test_every_bundled_model_is_offered_on_the_card():
-    """The card's choice and the downloader's rows are one list."""
-    from utils.model_downloader import VOP_MODEL_BUNDLES
-
-    schema = vop_plugin.TOOLS[0]["configSchema"]["properties"]["model"]
-    assert schema["enum"] == list(VOP_MODEL_BUNDLES)
-    assert {"yoloe-26s-seg", "ovdeim-m-768"} <= set(schema["enum"])
-    assert schema["default"] == vop_plugin.DEFAULT_MODEL == "yoloe-26s-seg"
-    assert schema["scope"] == "shared"
-
-
-def test_each_model_downloads_into_its_own_directory(monkeypatch):
-    """Every bundle ships a vocab.json; sharing a directory would make two
-    models overwrite each other's on every switch."""
-    import utils.model_downloader as md
-
-    seen = []
-    monkeypatch.setattr(md, "ensure_verified_bundle",
-                        lambda name, model_dir, base_url, files, progress_cb=None:
-                        seen.append((model_dir, base_url, files)) or {})
-    monkeypatch.setattr(md, "require_models_subpath", lambda path: path)
-    for model in md.VOP_MODEL_BUNDLES:
-        for family in ("jp61", "jp511"):
-            md.ensure_vop_model("/models/vop", model=model, family=family)
-    assert len(seen) == 2 * len(md.VOP_MODEL_BUNDLES)
-    for model_dir, base_url, files in seen:
-        model = model_dir.rsplit("/", 1)[1]
-        assert model_dir == f"/models/vop/{model}"
-        assert base_url.startswith("https://")
-        assert "vocab.json" in files
-        assert any(name.endswith(".engine") for name in files)
-        for meta in files.values():
-            assert int(meta["size"]) > 0
-            assert len(meta["sha256"]) == 64
-
-
-def test_an_unknown_model_is_refused_by_the_downloader():
-    import utils.model_downloader as md
-
-    with pytest.raises(ValueError, match="Unknown vop model"):
-        md.ensure_vop_model("/models/vop", model="nonexistent-detector")
-
-
-def test_config_switches_the_model_and_stops_running_instances():
-    plugin, executor = _plugin(model=_FakeModel())
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    assert len(executor.nodes) == 1
-
-    reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-
-    assert reply["status"] == "configured"
-    assert reply["model"] == "ovdeim-m-768"
-    assert reply["stopped_instances"] == ["/cam/rgb"]
-    assert "model" not in reply["config"]
-    assert executor.nodes == [] and plugin._nodes == {}
-    # The old engine is dropped, so the next start loads the new one.
-    assert plugin._model is None
-    assert plugin._model_name == "ovdeim-m-768"
-    assert plugin._vocabulary == []
-
-
-def test_config_with_an_instance_id_still_switches_the_shared_model():
-    plugin, _ = _plugin(model=_FakeModel())
-    reply = plugin.dispatch("vop", {"action": "config", "instance_id": "cam",
-                                    "model": "ovdeim-m-768", "fps": 3})
-    assert plugin._model_name == "ovdeim-m-768"
-    assert plugin._instance_configs["cam"] == {"fps": 3}
-    assert reply["model"] == "ovdeim-m-768"
-
-
-def test_config_to_the_current_model_keeps_the_engine():
-    model = _FakeModel()
-    plugin, executor = _plugin(model=model)
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    plugin.dispatch("vop", {"action": "config", "model": "yoloe-26s-seg"})
-    assert plugin._model is model
-    assert len(executor.nodes) == 1
-    plugin.dispatch("vop", {"action": "stop"})
-
-
-def test_an_unknown_model_in_config_changes_nothing():
-    model = _FakeModel()
-    plugin, _ = _plugin(model=model)
-    reply = plugin.dispatch("vop", {"action": "config", "model": "nonexistent-detector",
-                                    "fps": 2})
-    assert reply["status"] == "error"
-    assert "ovdeim-m-768" in reply["message"]
-    assert plugin._model is model
-    assert plugin._model_name == "yoloe-26s-seg"
-    assert plugin._fps != 2
-
-
-def test_a_switch_during_a_load_is_refused():
-    plugin, _ = _plugin()
-    plugin._model_loading = True
-    reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-    assert reply["status"] == "error"
-    assert plugin._model_name == "yoloe-26s-seg"
-
-
-def test_prefetch_vocabulary_ignores_stale_result_after_model_switch(monkeypatch, tmp_path):
-    """A slow vocab download started for the old model must not overwrite
-    the vocabulary slot after a switch to another model."""
-    import utils.model_downloader as md
-
-    old_vocab = tmp_path / "vocab.json"
-    old_vocab.write_text(json.dumps({"classes": ["old_only"]}), encoding="utf-8")
-
-    plugin, _ = _plugin()
-    plugin._vocabulary = []
-
-    def fake_ensure(name, model_dir, base_url, files, progress_cb=None):
-        # Simulate model switch happening while the download was in flight.
-        plugin._model_name = "ovdeim-m-768"
-        return {"vocab.json": str(old_vocab)}
-
-    monkeypatch.setattr(md, "ensure_verified_bundle", fake_ensure)
-    monkeypatch.setattr(md, "require_models_subpath", lambda path: path)
-    monkeypatch.setattr(md, "select_bundle_family", lambda bundles, family=None: "jp61")
-
-    plugin._prefetch_vocabulary()
-    assert plugin._vocabulary == []
-
-
-def test_info_while_loading_surfaces_download_progress():
-    """Card polling via info() must show live download progress instead of a fixed string."""
-    plugin, _ = _plugin()
-    plugin._model = None
-    plugin._model_name = "ovdeim-m-768"
-    plugin._model_loading = True
-    plugin._model_load_status = "Downloading ovdeim-m-768: 42% (19 / 45 MB)"
-    info = plugin.dispatch("vop", {"action": "info"})
-    assert info["state"] == "loading"
-    assert "42%" in info["desc"]
-    assert "ovdeim-m-768" in info["desc"]
-
-    plugin._model_load_status = None
-    fallback = plugin.dispatch("vop", {"action": "info"})
-    assert fallback["state"] == "loading"
-    assert "ovdeim-m-768" in fallback["desc"]
-
-
-def test_one_shot_cold_load_exposes_download_progress_in_info(monkeypatch, tmp_path):
-    """A cold recognize_by_photo download must report state=loading + live progress in info()."""
-    import plugins.vision_runtime as vr
-
-    img_path = tmp_path / "scene.jpg"
-    img_path.write_bytes(frame_bytes(64, 64))
-
-    plugin, _ = _plugin(cfg={"model": "ovdeim-m-768", "image_roots": [str(tmp_path)]})
-    plugin._model = None
-
-    entered = threading.Event()
-    release = threading.Event()
-
-    def slow_resolve():
-        plugin._model_load_status = "Downloading ovdeim-m-768: 55% (25 / 45 MB)"
-        entered.set()
-        assert release.wait(timeout=5.0)
-        return "/tmp/fake.engine", ["person", "cup"]
-
-    fake_session = _FakeModel(rows=[(10, 10, 40, 40, 0.9, 0)])
-    fake_session.class_names = lambda: ["person", "cup"]
-
-    monkeypatch.setattr(plugin, "_resolve_engine", slow_resolve)
-    monkeypatch.setattr(vr, "VisionEngineSession", lambda path: fake_session)
-
-    box = {}
-
-    def run_photo():
-        box["reply"] = plugin.dispatch("vop", {
-            "action": "recognize_by_photo",
-            "image_path": str(img_path),
-        })
-
-    worker = threading.Thread(target=run_photo, daemon=True)
-    worker.start()
-    try:
-        assert entered.wait(timeout=5.0)
-        info = plugin.dispatch("vop", {"action": "info"})
-        assert info["state"] == "loading"
-        assert "55%" in info["desc"]
-        assert "ovdeim-m-768" in info["desc"]
-
-        # A concurrent model switch during the one-shot load must be refused.
-        refused = plugin.dispatch("vop", {"action": "config", "model": "yoloe-26s-seg"})
-        assert refused["status"] == "error"
-        assert plugin._model_name == "ovdeim-m-768"
-    finally:
-        release.set()
-        worker.join(timeout=5.0)
-
-    assert not worker.is_alive()
-    assert box["reply"]["ok"] is True
-    assert box["reply"]["count"] == 1
-    after = plugin.dispatch("vop", {"action": "info"})
-    assert after["state"] == "idle"
-
-
-def test_switch_does_not_retire_nodes_when_refused_and_blocks_concurrent_load(monkeypatch):
-    """A rejected switch must leave running instances intact, and a switch that
-    claims teardown must not be preempted into a destructive partial failure."""
-    plugin, executor = _plugin(model=_FakeModel())
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    assert len(executor.nodes) == 1
-
-    # Case 1: load already in progress -> refused with zero nodes retired.
-    plugin._model_loading = True
-    refused = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-    assert refused["status"] == "error"
-    assert len(executor.nodes) == 1
-    assert "/cam/rgb" in plugin._nodes
-    plugin._model_loading = False
-
-    # Case 2: a concurrent start/load arrives mid-teardown -> switch still
-    # completes cleanly without returning an error after retiring /cam/rgb.
-    orig_retire = plugin._retire_node
-    concurrent_results = {}
-
-    def retire_with_concurrent_load(key):
-        res = orig_retire(key)
-        concurrent_results["start"] = plugin.dispatch(
-            "vop", {"action": "start", "input_topic": "/cam/other"}
-        )
-        try:
-            plugin._model = None
-            plugin._ensure_model()
-            concurrent_results["ensure"] = "loaded"
-        except RuntimeError as exc:
-            concurrent_results["ensure"] = str(exc)
-        return res
-
-    monkeypatch.setattr(plugin, "_retire_node", retire_with_concurrent_load)
-    reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-    assert reply["status"] == "configured"
-    assert reply["model"] == "ovdeim-m-768"
-    assert reply["stopped_instances"] == ["/cam/rgb"]
-    assert concurrent_results["start"]["state"] == "loading"
-    assert "switch in progress" in concurrent_results["ensure"]
-    assert plugin._nodes == {}
+    assert (vop_plugin.canonical_model_name("/models/custom.engine")
+            == "/models/custom.engine")
 
 
 # ── frozen vocabulary ────────────────────────────────────────────────────────
@@ -866,10 +621,9 @@ def test_retire_leaves_the_executor_before_destroying_anything():
 
 # ── payload fields ───────────────────────────────────────────────────────────
 
-def _stamped(width, sec, nanosec=0, frame_id=""):
+def _stamped(width, sec, nanosec=0):
     msg = _FakeCompressedImage(frame_bytes(width, 100))
     msg.header.stamp.sec, msg.header.stamp.nanosec = sec, nanosec
-    msg.header.frame_id = frame_id
     return msg
 
 
@@ -912,32 +666,17 @@ def test_the_frame_stamp_stays_with_its_frame_when_the_queue_overwrites():
     plugin, executor = _plugin(model=model)
     node = _node_with(plugin, executor)
     node._frame_interval = 0
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-    assert overlay_pub is not None
-    overlay_pub.subscription_count = 1
-
-    node._image_cb(_stamped(100, 1, 100_000_000, "cam_a"))
+    node._image_cb(_stamped(100, 1))
     assert inferring.wait(timeout=2)
-    node._image_cb(_stamped(200, 2, 200_000_000, "cam_b"))
-    node._image_cb(_stamped(400, 3, 300_000_000, "cam_c"))  # Replaces frame B in the one-slot queue.
+    node._image_cb(_stamped(200, 2))
+    node._image_cb(_stamped(400, 3))  # Replaces frame 2 in the one-slot queue.
     release.set()
 
     pub = node.publishers[0]
-    assert _wait_until(lambda: len(pub.messages) >= 2 and len(overlay_pub.raw_messages) >= 2)
-    payloads = [json.loads(m) for m in pub.messages]
-    assert len(payloads) == 2
-    assert all(p["timestamp"] > 1e9 for p in payloads)
-    # Each JSON result carries its own frame's stamp: the 400 px frame is stamped 3.3.
-    assert [(p["image_stamp"], p["objects"][0]["position"][0])
-            for p in payloads] == [(1.1, -0.5), (3.3, -0.875)]
-    # Overlay preview messages also carry A and C's exact headers, never dropped frame B.
-    assert len(overlay_pub.raw_messages) == 2
-    assert all(m.format == "jpeg" and bool(m.data) for m in overlay_pub.raw_messages)
-    assert [(m.header.stamp.sec, m.header.stamp.nanosec, m.header.frame_id)
-            for m in overlay_pub.raw_messages] == [
-        (1, 100_000_000, "cam_a"),
-        (3, 300_000_000, "cam_c"),
-    ]
+    assert _wait_until(lambda: len(pub.messages) >= 2)
+    # Each result carries its own frame's stamp: the 400 px frame is stamped 3.
+    assert [(m["image_stamp"], m["objects"][0]["position"][0])
+            for m in map(json.loads, pub.messages)] == [(1.0, -0.5), (3.0, -0.875)]
     plugin.dispatch("vop", {"action": "stop"})
 
 
@@ -972,521 +711,145 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     assert "latency_ms" in published
 
 
-# ── detection overlay video preview ──────────────────────────────────────────
+# ── choosing a model ─────────────────────────────────────────────────────────
 
-def _publisher(node, topic):
-    for pub in node.publishers:
-        if pub.topic == topic:
-            return pub
-    return None
+def test_the_card_offers_every_bundled_model_and_nothing_else():
+    from utils.model_downloader import VOP_MODEL_BUNDLES
 
-
-@pytest.mark.parametrize("topic,expected", [
-    ("/cam/rgb", "/cam/rgb/objects/overlay_img"),
-    ("", "/perception/vop/overlay_img"),
-    (None, "/perception/vop/overlay_img"),
-])
-def test_overlay_topic_derivation(topic, expected):
-    assert vop_plugin.overlay_topic_for(topic) == expected
+    field = vop_plugin.TOOLS[0]["configSchema"]["properties"]["model"]
+    assert field["enum"] == list(VOP_MODEL_BUNDLES)
+    assert field["default"] == "yoloe-26s-seg"
+    assert field["scope"] == "shared"
+    # Every model has an engine for both JetPack lines.
+    assert all(set(rows) == {"jp61", "jp511"} for rows in VOP_MODEL_BUNDLES.values())
 
 
-def test_tools_schema_exposes_publish_overlay_default_true():
-    schema = vop_plugin.TOOLS[0]["configSchema"]["properties"]["publish_overlay"]
-    assert schema["type"] == "boolean"
-    assert schema["default"] is True
-    assert schema["scope"] == "instance"
-    formats = [t["format"] for t in vop_plugin.TOOLS[0]["topic_out"]]
-    assert formats == ["data/json", "image/jpeg"]
+def test_each_model_downloads_into_its_own_directory(monkeypatch):
+    """Every bundle ships a vocab.json, and the vocabularies differ."""
+    from utils import model_downloader
+
+    seen = []
+    monkeypatch.setattr(model_downloader, "_ensure_vision_bundle",
+                        lambda name, bundles, model_dir, family, progress_cb=None:
+                        seen.append((name, model_dir)) or {})
+    for model in model_downloader.VOP_MODEL_BUNDLES:
+        model_downloader.ensure_vop_model("/models/vop", model=model)
+    assert seen == [(f"vop/{m}", f"/models/vop/{m}")
+                    for m in model_downloader.VOP_MODEL_BUNDLES]
+    with pytest.raises(ValueError, match="Unknown vop model"):
+        model_downloader.ensure_vop_model("/models/vop", model="nope")
 
 
-def test_stream_publishes_overlay_jpeg_with_drawn_boxes_and_preserved_header():
+def test_switching_model_retires_every_instance_and_drops_the_engine(monkeypatch):
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/b"})
+    nodes = list(executor.nodes)
+
+    result = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+
+    assert result["status"] == "configured" and "model" not in result["config"]
+    assert executor.nodes == [] and all(n.destroyed for n in nodes)
+    assert plugin._model is None and plugin._vocabulary == []
+    assert plugin.dispatch("vop", {"action": "info"})["model"] == "ovdeim-m-768"
+
+
+def test_switching_to_the_current_model_changes_nothing():
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    plugin.dispatch("vop", {"action": "config", "model": "yoloe-26s"})  # an alias
+    assert len(executor.nodes) == 1 and plugin._model is not None
+
+
+def test_an_unknown_model_is_refused_and_nothing_is_stopped():
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    result = plugin.dispatch("vop", {"action": "config", "model": "nope",
+                                     "confidence": 0.9})
+    assert result["status"] == "error" and "ovdeim-m-768" in result["message"]
+    assert len(executor.nodes) == 1 and plugin._confidence == 0.3
+
+
+def test_a_switch_is_refused_while_an_engine_is_loading():
+    """The load holds `_model_lock` and is for the old name."""
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    with plugin._model_lock:
+        result = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+    assert result["status"] == "error" and "loading" in result["message"]
+    assert len(executor.nodes) == 1 and plugin._model_name == "yoloe-26s-seg"
+
+
+def test_a_start_that_lost_its_engine_to_a_switch_starts_nothing():
+    """A background start whose load finished just before a switch."""
+    plugin, executor = _plugin()                 # no engine
+    plugin._start_node("/cam/a", "/cam/a")
+    assert executor.nodes == []
+
+
+def test_a_switch_mid_recognition_keeps_the_old_engines_names(tmp_path, monkeypatch):
+    """The ids came from the old engine, so they are named by its vocabulary."""
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    plugin, _ = _photo_plugin(tmp_path, rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
+    infer = plugin._model.infer
+
+    def switch_then_infer(frame):
+        assert plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"}
+                               )["status"] == "configured"
+        plugin._vocabulary = ["cat", "dog"]       # the new model's prefetch
+        return infer(frame)
+
+    plugin._model.infer = switch_then_infer
+    result = plugin.dispatch("vop", {"action": "recognize_by_photo",
+                                     "image_path": _write_frame(tmp_path)})
+    assert result["objects"][0]["name"] == "door"
+
+
+# ── publish_overlay ──────────────────────────────────────────────────────────
+
+def _overlay_node(cfg=None):
+    plugin, executor = _plugin(cfg=cfg, model=_FakeModel(
+        rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]]))
+    return plugin, _node_with(plugin, executor)
+
+
+def test_overlay_is_off_by_default_and_publishes_nothing():
+    plugin, node = _overlay_node()
+    assert node._pub_overlay is None
+    assert [p.topic for p in node.publishers] == ["/cam/rgb/objects"]
+    topics = [t["topic"] for t in plugin.dispatch("vop", {"action": "info"})["topic_out"]]
+    assert topics == ["/cam/rgb/objects"]
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_overlay_draws_the_boxes_on_the_frame_with_its_own_header():
     import cv2
 
-    plugin, executor = _plugin(
-        model=_FakeModel(rows=[[40.0, 30.0, 140.0, 80.0, 0.92, 1]])
-    )
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-
-    json_pub = node.publishers[0]
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-    assert overlay_pub is not None
-    overlay_pub.subscription_count = 1
-
-    blank = np.zeros((100, 200, 3), dtype=np.uint8)
-    ok, raw = cv2.imencode(".jpg", blank)
-    assert ok
-    msg = _FakeCompressedImage(raw.tobytes())
-    msg.header.stamp.sec = 123
-    msg.header.stamp.nanosec = 456_000_000
-    msg.header.frame_id = "head_cam"
+    plugin, node = _overlay_node({"publish_overlay": True})
+    msg = _stamped(200, 7, 5)
+    msg.header.frame_id = "cam_rgb"
     node._image_cb(msg)
 
-    assert _wait_until(lambda: bool(json_pub.messages) and bool(overlay_pub.raw_messages))
-    payload = json.loads(json_pub.messages[0])
-    assert payload["timestamp"] > 1e9
-    assert payload["image_stamp"] == 123.456
-
-    out_msg = overlay_pub.raw_messages[0]
-    assert out_msg.format == "jpeg"
-    assert out_msg.header.stamp.sec == 123
-    assert out_msg.header.stamp.nanosec == 456_000_000
-    assert out_msg.header.frame_id == "head_cam"
-
-    decoded = cv2.imdecode(np.frombuffer(out_msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
-    assert decoded is not None
-    assert decoded.shape == (100, 200, 3)
-    # Drawn border along top/bottom box edge must modify the black frame.
-    assert decoded[30, 90].any()
-    plugin.dispatch("vop", {"action": "stop"})
-
-
-def test_unstamped_frame_omits_image_stamp_and_publishes_overlay_with_frame_id():
-    plugin, executor = _plugin(
-        model=_FakeModel(rows=[[20.0, 20.0, 80.0, 80.0, 0.9, 0]])
-    )
-    node = _node_with(plugin, executor)
-    json_pub = node.publishers[0]
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-    assert overlay_pub is not None
-    overlay_pub.subscription_count = 1
-
-    node._image_cb(_stamped(160, 0, 0, "unstamped_cam"))
-    assert _wait_until(lambda: bool(json_pub.messages) and bool(overlay_pub.raw_messages))
-
-    payload = json.loads(json_pub.messages[0])
-    assert "image_stamp" not in payload
-    assert payload["timestamp"] > 1e9
-
-    out_msg = overlay_pub.raw_messages[0]
-    assert out_msg.format == "jpeg" and bool(out_msg.data)
-    assert out_msg.header.stamp.sec == 0
-    assert out_msg.header.stamp.nanosec == 0
-    assert out_msg.header.frame_id == "unstamped_cam"
-    plugin.dispatch("vop", {"action": "stop"})
-
-
-def test_empty_detections_still_publish_clean_overlay_frame():
-    import cv2
-
-    plugin, executor = _plugin(model=_FakeModel(rows=[]))
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-    assert overlay_pub is not None
-
-    node._image_cb(_FakeCompressedImage(frame_bytes(160, 120)))
-    assert _wait_until(lambda: bool(overlay_pub.messages))
-    decoded = cv2.imdecode(np.frombuffer(overlay_pub.messages[0], dtype=np.uint8), cv2.IMREAD_COLOR)
-    assert decoded is not None
-    assert decoded.shape == (120, 160, 3)
-
-
-def test_overlay_skips_encoding_when_no_subscribers():
-    plugin, executor = _plugin(
-        model=_FakeModel(rows=[[20.0, 20.0, 80.0, 80.0, 0.9, 0]])
-    )
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-    overlay_pub.subscription_count = 0
-
-    node._image_cb(_FakeCompressedImage(frame_bytes(160, 120)))
-    json_pub = node.publishers[0]
-    assert _wait_until(lambda: bool(json_pub.messages))
-    assert overlay_pub.messages == []
-
-
-def test_publish_overlay_false_disables_publisher_and_omits_topic_out():
-    plugin, executor = _plugin(cfg={"publish_overlay": False}, model=_FakeModel())
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    assert node._pub_overlay is None
-    assert _publisher(node, "/cam/rgb/objects/overlay_img") is None
-
-    info = plugin.dispatch("vop", {"action": "info", "input_topic": "/cam/rgb"})
-    assert info["topic_out"] == [{"topic": "/cam/rgb/objects", "format": "data/json"}]
-    inst = info["instances"]["/cam/rgb"]
-    assert inst["publish_overlay"] is False
-    assert inst["overlay_output"] is None
-
-
-def test_config_publish_overlay_global_and_per_instance():
-    plugin, executor = _plugin(model=_FakeModel())
-    plugin.dispatch("vop", {"action": "config", "publish_overlay": False})
-    assert plugin._publish_overlay is False
-    plugin.dispatch("vop", {"action": "config", "instance_id": "cam1", "publish_overlay": True})
-    plugin.dispatch("vop", {"action": "start", "instance_id": "cam1", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    assert node._pub_overlay is not None
-
-    info = plugin.dispatch("vop", {"action": "info", "instance_id": "cam1"})
-    assert info["topic_out"] == [
-        {"topic": "/cam/rgb/objects", "format": "data/json"},
-        {"topic": "/cam/rgb/objects/overlay_img", "format": "image/jpeg"},
-    ]
-    assert info["instances"]["cam1"]["overlay_output"] == "/cam/rgb/objects/overlay_img"
-
-
-def test_publish_bbox_false_with_overlay_true_still_draws_boxes():
-    import cv2
-
-    plugin, executor = _plugin(
-        cfg={"publish_bbox": False, "publish_overlay": True},
-        model=_FakeModel(rows=[[40.0, 30.0, 140.0, 80.0, 0.9, 0]]),
-    )
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-
-    blank = np.zeros((100, 200, 3), dtype=np.uint8)
-    ok, raw = cv2.imencode(".jpg", blank)
-    assert ok
-    node._image_cb(_FakeCompressedImage(raw.tobytes()))
-
-    json_pub = node.publishers[0]
-    assert _wait_until(lambda: bool(json_pub.messages) and bool(overlay_pub.messages))
-    obj = json.loads(json_pub.messages[0])["objects"][0]
-    assert "bbox" not in obj
-
-    decoded = cv2.imdecode(np.frombuffer(overlay_pub.messages[0], dtype=np.uint8), cv2.IMREAD_COLOR)
-    assert decoded[30, 90].any()
-
-
-def test_on_demand_start_has_no_overlay_publisher():
-    plugin, executor = _plugin(model=_FakeModel())
-    result = plugin.dispatch("vop", {"action": "start"})
-    assert result["overlay_output"] is None
-    assert executor.nodes[0]._pub_overlay is None
-
+    overlay = node.publishers[1]
+    assert overlay.topic == "/cam/rgb/objects/overlay_img"
+    assert _wait_until(lambda: bool(overlay.raw_messages))
+    published = overlay.raw_messages[0]
+    assert published.format == "jpeg"
+    assert published.header is msg.header      # stamp and frame_id of that frame
+    frame = cv2.imdecode(np.frombuffer(published.data, np.uint8), cv2.IMREAD_COLOR)
+    assert frame.shape[:2] == (100, 200)
+    if getattr(cv2, "__motus_fake__", False):
+        assert ("door 0.90", (100, 12)) in cv2.__text_calls__
     info = plugin.dispatch("vop", {"action": "info"})
-    assert info["topic_out"] == [{"topic": vop_plugin.DEFAULT_OUTPUT_TOPIC, "format": "data/json"}]
+    assert {"topic": "/cam/rgb/objects/overlay_img", "format": "image/jpeg"} in info["topic_out"]
+    assert info["instances"]["/cam/rgb"]["overlay_output"] == overlay.topic
+    plugin.dispatch("vop", {"action": "stop"})
 
 
-def test_start_reservation_blocks_concurrent_model_switch_until_node_registered(monkeypatch):
-    """A model switch arriving after start() passes the initial check must not
-    snapshot `_nodes` early and leave an old-engine node alive under the new model."""
-    old_model = _FakeModel()
-    plugin, executor = _plugin(model=old_model)
-    entered = threading.Event()
-    release = threading.Event()
-    orig_start_node = plugin._start_node
-
-    def gated_start_node(node_key, input_topic, *args, **kwargs):
-        entered.set()
-        assert release.wait(3.0)
-        return orig_start_node(node_key, input_topic, *args, **kwargs)
-
-    monkeypatch.setattr(plugin, "_start_node", gated_start_node)
-    start_reply = {}
-
-    def run_start():
-        start_reply["result"] = plugin.dispatch(
-            "vop", {"action": "start", "input_topic": "/cam/race"}
-        )
-
-    t = threading.Thread(target=run_start)
-    t.start()
-    try:
-        assert entered.wait(2.0)
-        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-        assert switch_reply["status"] == "error"
-        assert plugin._model_name == "yoloe-26s-seg"
-        assert plugin._model is old_model
-    finally:
-        release.set()
-        t.join(timeout=3.0)
-
-    assert start_reply["result"]["state"] == "running"
-    assert "/cam/race" in plugin._nodes
-    assert plugin._nodes["/cam/race"]._model is old_model
-    assert plugin._pending_starts == 0
-
-
-def test_start_node_aborts_if_model_switching_or_generation_changed():
-    """_start_node() must refuse registration if a switch is in progress or its
-    model generation has already advanced."""
-    plugin, executor = _plugin(model=_FakeModel())
-    old_gen = plugin._model_gen
-
-    # Switching in progress -> registration refused.
-    plugin._model_switching = True
-    assert plugin._start_node("/cam/sw", "/cam/sw", expected_gen=old_gen) is False
-    assert plugin._nodes == {}
-    assert executor.nodes == []
-    plugin._model_switching = False
-
-    # Model switched after start checked -> stale generation refused even if a
-    # new model has already been loaded.
-    plugin._model_gen = old_gen + 1
-    assert plugin._start_node("/cam/stale", "/cam/stale", expected_gen=old_gen) is False
-    assert plugin._nodes == {}
-    assert executor.nodes == []
-
-
-def test_bg_start_keeps_loading_guard_until_node_registered(monkeypatch):
-    """Cold start must keep `_model_loading` set across `_ensure_model` -> `_start_node`
-    so a concurrent model switch cannot drop the engine right before node creation."""
-    from plugins import vision_runtime
-
-    plugin, executor = _plugin(model=None)
-    entered = threading.Event()
-    release = threading.Event()
-    orig_start_node = plugin._start_node
-
-    class _FakeSession(_FakeModel):
-        input_size = 640
-
-        def __init__(self, _path):
-            super().__init__()
-
-        def class_names(self):
-            return ["person"]
-
-    def gated_start_node(node_key, input_topic, *args, **kwargs):
-        entered.set()
-        assert release.wait(3.0)
-        return orig_start_node(node_key, input_topic, *args, **kwargs)
-
-    monkeypatch.setattr(plugin, "_resolve_engine", lambda: ("/fake/model.engine", ["person"]))
-    monkeypatch.setattr(vision_runtime, "VisionEngineSession", _FakeSession)
-    monkeypatch.setattr(plugin, "_start_node", gated_start_node)
-
-    reply = plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/cold"})
-    assert reply["state"] == "loading"
-    try:
-        assert entered.wait(2.0)
-        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-        assert switch_reply["status"] == "error"
-        assert plugin._model_name == "yoloe-26s-seg"
-    finally:
-        release.set()
-
-    assert _wait_until(lambda: not plugin._model_loading and "/cam/cold" in plugin._nodes)
-    assert len(executor.nodes) == 1
-    assert plugin._nodes["/cam/cold"]._model is plugin._model
-
-
-def test_overlay_publish_failure_logs_are_throttled_and_reset_on_recovery(caplog):
-    """Per-frame overlay publish errors log on 1st failure, error change, and every
-    100th failure, then reset cleanly once publishing succeeds again."""
-    plugin, executor = _plugin(
-        model=_FakeModel(rows=[[20.0, 20.0, 80.0, 80.0, 0.9, 0]])
-    )
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    node = executor.nodes[0]
-    overlay_pub = _publisher(node, "/cam/rgb/objects/overlay_img")
-    assert overlay_pub is not None
-
-    frame = np.zeros((120, 160, 3), dtype=np.uint8)
-    boxes = np.array([[20.0, 20.0, 80.0, 80.0]], dtype=np.float32)
-    scores = np.array([0.9], dtype=np.float32)
-    classes = np.array([0], dtype=np.int32)
-
-    orig_publish = overlay_pub.publish
-    failure_msg = ["disk full"]
-
-    def failing_publish(_msg):
-        raise RuntimeError(failure_msg[0])
-
-    overlay_pub.publish = failing_publish
-    with caplog.at_level("INFO", logger=vop_plugin.log.name):
-        caplog.clear()
-        for _ in range(105):
-            node._publish_overlay_frame(frame, boxes, scores, classes)
-        warnings = [
-            r for r in caplog.records
-            if r.levelname == "WARNING" and "overlay publish failed" in r.message
-        ]
-        assert len(warnings) == 2
-        assert "count=1" in warnings[0].message
-        assert "count=100" in warnings[1].message
-
-        # Changing the error message surfaces immediately.
-        failure_msg[0] = "broken pipe"
-        node._publish_overlay_frame(frame, boxes, scores, classes)
-        warnings = [
-            r for r in caplog.records
-            if r.levelname == "WARNING" and "overlay publish failed" in r.message
-        ]
-        assert len(warnings) == 3
-        assert "broken pipe" in warnings[2].message
-
-        # A successful publish resets failure tracking and logs recovery once.
-        overlay_pub.publish = orig_publish
-        node._publish_overlay_frame(frame, boxes, scores, classes)
-        assert node._overlay_fail_count == 0
-        assert len(overlay_pub.messages) == 1
-        infos = [r for r in caplog.records if "overlay publish recovered" in r.message]
-        assert len(infos) == 1
-
-        # Next failure after recovery logs immediately as count=1 again.
-        overlay_pub.publish = failing_publish
-        node._publish_overlay_frame(frame, boxes, scores, classes)
-        warnings = [
-            r for r in caplog.records
-            if r.levelname == "WARNING" and "overlay publish failed" in r.message
-        ]
-        assert len(warnings) == 4
-        assert "count=1" in warnings[3].message
-
-
-def test_warm_one_shot_blocks_concurrent_model_switch_and_preserves_vocabulary(tmp_path):
-    """A concurrent config(model=...) during a warm recognize_by_photo must be
-    refused so old-engine class IDs are never resolved through a cleared or
-    switched vocabulary and active streaming nodes are not retired."""
-    old_model = _FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
-    plugin, executor = _photo_plugin(tmp_path, rows=[])
-    plugin._model = old_model
-    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
-    assert len(executor.nodes) == 1
-
-    entered = threading.Event()
-    release = threading.Event()
-    orig_infer = old_model.infer
-
-    def gated_infer(frame):
-        entered.set()
-        if not release.wait(3.0):
-            raise TimeoutError("timed out waiting to release infer")
-        return orig_infer(frame)
-
-    old_model.infer = gated_infer
-    photo = _write_frame(tmp_path)
-    reply_box = {}
-    err_box = {}
-
-    def run_photo():
-        try:
-            reply_box["result"] = plugin.dispatch(
-                "vop", {"action": "recognize_by_photo", "image_path": photo}
-            )
-        except Exception as exc:  # pragma: no cover - surfaced in main thread
-            err_box["exc"] = exc
-
-    t = threading.Thread(target=run_photo)
-    t.start()
-    try:
-        assert entered.wait(2.0)
-        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-        assert switch_reply["status"] == "error"
-        assert plugin._model_name == "yoloe-26s-seg"
-        assert plugin._model is old_model
-        assert plugin._vocabulary == ["person", "door", "forklift"]
-        assert "/cam/rgb" in plugin._nodes
-        assert len(executor.nodes) == 1
-    finally:
-        release.set()
-        t.join(timeout=3.0)
-
-    assert "exc" not in err_box
-    result = reply_box["result"]
-    assert result["ok"] is True
-    assert result["objects"][0]["name"] == "door"
-    assert plugin._active_one_shots == 0
-
-    # Once the in-flight one-shot finishes, switching models succeeds normally.
-    after = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-    assert after["status"] == "configured"
-    assert after["model"] == "ovdeim-m-768"
-    assert plugin._nodes == {}
-
-
-def test_warm_recognize_by_url_shares_one_shot_switch_guard(tmp_path, monkeypatch):
-    """recognize_by_url uses the same one-shot reservation as recognize_by_photo."""
-    import plugins.image_input as image_input
-
-    monkeypatch.setattr(
-        image_input, "fetch_url", lambda url, max_bytes: frame_bytes(200, 100)
-    )
-    old_model = _FakeModel(rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
-    plugin, _ = _photo_plugin(tmp_path, rows=[])
-    plugin._model = old_model
-
-    entered = threading.Event()
-    release = threading.Event()
-    orig_infer = old_model.infer
-
-    def gated_infer(frame):
-        entered.set()
-        if not release.wait(3.0):
-            raise TimeoutError("timed out waiting to release infer")
-        return orig_infer(frame)
-
-    old_model.infer = gated_infer
-    reply_box = {}
-    err_box = {}
-
-    def run_url():
-        try:
-            reply_box["result"] = plugin.dispatch(
-                "vop", {"action": "recognize_by_url", "url": "https://example.com/a.jpg"}
-            )
-        except Exception as exc:  # pragma: no cover - surfaced in main thread
-            err_box["exc"] = exc
-
-    t = threading.Thread(target=run_url)
-    t.start()
-    try:
-        assert entered.wait(2.0)
-        switch_reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-        assert switch_reply["status"] == "error"
-        assert plugin._model_name == "yoloe-26s-seg"
-    finally:
-        release.set()
-        t.join(timeout=3.0)
-
-    assert "exc" not in err_box
-    assert reply_box["result"]["ok"] is True
-    assert reply_box["result"]["objects"][0]["name"] == "door"
-    assert plugin._active_one_shots == 0
-
-    after = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-    assert after["status"] == "configured"
-    assert after["model"] == "ovdeim-m-768"
-
-
-def test_failed_one_shot_infer_releases_reservation_for_subsequent_switch(tmp_path):
-    """An exception inside model.infer() must release _active_one_shots so
-    subsequent model switches are not permanently blocked."""
-    bad_model = _FakeModel()
-
-    def boom(_frame):
-        raise RuntimeError("trt boom")
-
-    bad_model.infer = boom
-    plugin, _ = _photo_plugin(tmp_path, rows=[])
-    plugin._model = bad_model
-    photo = _write_frame(tmp_path)
-
-    with pytest.raises(RuntimeError, match="trt boom"):
-        plugin.dispatch("vop", {"action": "recognize_by_photo", "image_path": photo})
-
-    assert plugin._active_one_shots == 0
-    reply = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
-    assert reply["status"] == "configured"
-    assert reply["model"] == "ovdeim-m-768"
-
-
-def test_one_shot_refuses_during_switch_and_skips_retired_node_echo(tmp_path):
-    """One-shot requests arriving mid-switch fail cleanly without leaking a
-    reservation, and _publish_one_shot never publishes onto a retired node."""
-    plugin, executor = _photo_plugin(tmp_path, rows=[[10.0, 10.0, 50.0, 50.0, 0.9, 0]])
-    photo = _write_frame(tmp_path)
-
-    plugin._model_switching = True
-    busy = plugin.dispatch("vop", {"action": "recognize_by_photo", "image_path": photo})
-    plugin._model_switching = False
-    assert busy["ok"] is False
-    assert busy["reason"] == "engine_unavailable"
-    assert "switch in progress" in busy["detail"]
-    assert plugin._active_one_shots == 0
-
+def test_a_topic_less_card_never_publishes_an_overlay():
+    plugin, executor = _plugin(cfg={"publish_overlay": True}, model=_FakeModel())
     plugin.dispatch("vop", {"action": "start"})
-    node = executor.nodes[0]
-    pub = node.publishers[0]
-    plugin._retire_node("_default")
-    assert node._retired is True
-    node.publish_objects([{"name": "person", "position": [0.0, 0.0], "confidence": 0.9}])
-    assert pub.messages == []
-    assert plugin._publish_one_shot("_default", [{"name": "person"}]) is None
+    assert executor.nodes[0]._pub_overlay is None
