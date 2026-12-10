@@ -3211,6 +3211,29 @@ resolve — a card saved before the switch must not come back as `state: error`.
 
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
+Camera-stream detections carry a VOP-instance-local integer `track_id`.
+ByteTrack-style association uses Kalman prediction and retains ordinary
+tracks for up to 30 missed processing frames. New tracks require confidence
+of at least 0.30. Weak detections down to 0.10 can maintain active tracks.
+The configured output confidence still controls which assigned detections
+are published. Photo and URL actions keep their original response format.
+
+Connect Pose and VOP to the same RGB stream. Call `lock_from_gesture` with a
+Pose action such as `hand waving`. A different label such as `taking a selfie`
+requires including it in Pose's gesture whitelist. The action returns the
+VOP ID after appearance memory has been initialized. A per-instance
+`gesture_topic` can override the default `<RGB topic>/poses/gesture`.
+After loss, the card can recover that ID for up to 20 seconds from its last
+match. Recovery requires a clear appearance match on two consecutive
+processing frames. Stop the VOP instance to clear its lock.
+
+Enable `publish_overlay` to inspect the tracked boxes and IDs in the optional
+JPEG stream. It is off by default and works independently of `publish_bbox`.
+
+Jetson installs the pinned `lap==0.5.12` binary wheel for the association step.
+The wheel adds about 2.4 MB unpacked. The build leaves JetPack's NumPy pin
+in place and installs no transitive dependencies.
+
 Two knobs govern what one detected object costs on the topic. **They affect the
 stream only** — `recognize` / `recognize_by_url` always answer in full, because
 that reply is asked for once and read once, and a caller who cannot see the

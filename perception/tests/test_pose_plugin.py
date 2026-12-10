@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -556,6 +557,18 @@ def test_a_gesture_transition_reaches_the_gesture_topic():
     assert event["event"] == "gesture_start"
     assert event["gesture"] == "raising hand"
     assert event["track"] == 1
+
+
+def test_waving_event_carries_the_source_frame_and_box():
+    _, node = _started()
+    persons = [_gesture_person(track_id=5, activity="hand waving")]
+    node._publish(persons)
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=500),
+                             frame_id="camera")
+    node._publish(persons, source_header=header)
+    event = json.loads(_publisher(node, "/cam/rgb/poses/gesture").messages[0])
+    assert event["source_stamp_ns"] == "10000000500"
+    assert event["bbox"] == persons[0]["box"]
 
 
 def test_the_gesture_event_carries_a_priority_on_the_wire():

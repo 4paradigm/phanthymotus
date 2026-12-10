@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -318,8 +320,284 @@ def test_the_full_frame_path_publishes_decoded_objects():
     assert payload["objects"] == [
         {"name": "door", "position": [0.5, -0.5], "confidence": 0.9,
          "bbox": [100.0, 0.0, 200.0, 50.0],
-         "color": "black gray neutral", "brightness": 0.0}
+         "color": "black gray neutral", "brightness": 0.0, "track_id": 1}
     ]
+
+
+def test_vop_track_ids_follow_boxes_and_expire_after_missed_detections():
+    tracker = vop_plugin.VOPTracker()
+    left, right = (0, 0, 20, 20), (50, 0, 70, 20)
+
+    def update(now, boxes, scores, classes):
+        return tracker.update(np.array(boxes), np.array(scores), np.array(classes), now, 0.3)
+
+    assert update(0.0, [left, right], [0.9, 0.9], [1, 1]) == {0: 1, 1: 2}
+    assert update(0.2, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 1}
+    for now in (0.4, 0.8, 1.2):
+        assert update(now, [right, left], [0.9, 0.2], [1, 1]) == {0: 2}
+    assert update(1.4, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 1}
+    for frame in range(30):
+        assert update(2.0 + frame / 10, [right], [0.9], [1]) == {0: 2}
+    assert update(5.0, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 1}
+    for frame in range(31):
+        assert update(5.1 + frame / 10, [right], [0.9], [1]) == {0: 2}
+    assert update(8.2, [right, left], [0.9, 0.9], [1, 1]) == {0: 2, 1: 3}
+    assert update(8.3, [right], [0.9], [2]) == {0: 4}
+
+
+def test_vop_reacquires_moving_object_at_predicted_position():
+    tracker = vop_plugin.VOPTracker()
+
+    def update(now, *positions):
+        boxes = np.array([(x, 0, x + 20, 20) for x in positions]).reshape(-1, 4)
+        return tracker.update(boxes, np.full(len(positions), 0.9),
+                              np.ones(len(positions)), now, 0.3)
+
+    for step in range(5):
+        assert update(step / 5, step * 8) == {0: 1}
+    assert update(1.0) == {}
+    assert update(1.2) == {}
+    assert update(1.4, 56) == {0: 1}  # No overlap with the last observed box at x=32.
+
+
+def test_vop_low_confidence_box_cannot_create_or_reactivate_a_track():
+    tracker = vop_plugin.VOPTracker()
+    box = np.array([[0, 0, 20, 20]])
+    classes = np.array([1])
+    assert tracker.update(box, np.array([0.2]), classes, 0.0, 0.3) == {}
+    assert tracker.update(box, np.array([0.9]), classes, 0.2, 0.3) == {0: 1}
+    assert tracker.update(box[:0], np.array([]), classes[:0], 0.4, 0.3) == {}
+    assert tracker.update(box, np.array([0.2]), classes, 1.0, 0.3) == {}
+    assert tracker.update(box, np.array([0.9]), classes, 1.4, 0.3) == {0: 1}
+
+
+def test_locked_track_rejects_other_appearance_and_recovers_after_occlusion():
+    tracker = vop_plugin.VOPTracker()
+    target_box = [10, 10, 70, 90]
+    displaced_box = [25, 10, 85, 90]
+    target = np.array([1., 0.])
+    other = np.array([0., 1.])
+
+    def step(now, boxes, features):
+        boxes = np.array(boxes, dtype=float).reshape(-1, 4)
+        by_box = {tuple(box): vector for box, vector in zip(boxes, features)}
+        return tracker.update(boxes, np.full(len(boxes), .9), np.zeros(len(boxes), dtype=int),
+                              now, .3, feature=lambda box: by_box[tuple(box)])
+
+    assert step(0., [target_box], [target]) == {0: 1}
+    tracker.lock(1)
+    assert step(.1, [target_box], [target]) == {0: 1}
+    assert 1 not in step(.2, [target_box, displaced_box], [target, target]).values()
+    for frame in range(3, 23):
+        assert 1 not in step(frame / 10, [target_box], [other]).values()
+    assert 1 not in step(2.3, [target_box, displaced_box], [other, target]).values()
+    recovered = step(2.4, [target_box, displaced_box], [other, target])
+    assert recovered[1] == 1
+    assert recovered[0] != 1
+
+
+def test_switching_lock_preserves_existing_id_while_reference_is_pending():
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[10, 10, 70, 90], [45, 10, 105, 90]])
+    scores = np.array([.9, .9])
+    classes = np.array([0, 0])
+    feature = lambda box: np.array([1., 0.]) if box[0] == 10 else np.array([0., 1.])
+
+    assert tracker.update(boxes, scores, classes, 0., .3) == {0: 1, 1: 2}
+    tracker.lock(1)
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], .1, .3, feature) == {0: 1}
+    assert tracker.lock_state == "locked"
+    first_match = tracker.update(boxes, scores, classes, .2, .3, feature)
+    assert first_match == {1: 2}
+    assert tracker.update(boxes, scores, classes, .3, .3, feature) == {0: 1, 1: 2}
+
+    tracker.lock(2)
+    assert tracker.update(boxes, scores, classes, .4, .3, feature) == {0: 1, 1: 2}
+    assert tracker.lock_state == "pending"
+    assert tracker.update(boxes[1:], scores[1:], classes[1:], .5, .3, feature) == {0: 2}
+    assert tracker.lock_state == "locked"
+
+
+def test_visible_locked_track_keeps_id_with_similar_distant_candidate():
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[10, 10, 70, 90], [80, 10, 140, 90]])
+    scores = np.array([.9, .9])
+    classes = np.array([0, 0])
+    same_appearance = lambda box: np.array([1., 0.])
+    assert tracker.update(boxes, scores, classes, 0., .3) == {0: 1, 1: 2}
+    tracker.lock(1)
+    assert tracker.update(boxes, scores, classes, .1, .3, same_appearance) == {0: 1, 1: 2}
+    assert tracker.lock_state == "locked"
+    for frame in range(2, 7):
+        assert tracker.update(boxes, scores, classes, frame / 10, .3,
+                              same_appearance) == {0: 1, 1: 2}
+    assert tracker.update(boxes[:0], scores[:0], classes[:0], .7, .3) == {}
+    assert 1 not in tracker.update(boxes, scores, classes, .8, .3, same_appearance).values()
+
+
+@pytest.mark.parametrize("return_time, keeps_id", [(4.0, True), (19.0, True), (21.0, False)])
+def test_lock_memory_outlives_ordinary_track_and_expires(return_time, keeps_id):
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[10, 10, 70, 90], [600, 10, 660, 90], [800, 10, 860, 90]])
+    scores = np.full(3, .9)
+    classes = np.zeros(3, dtype=int)
+
+    def feature(box):
+        return np.array([0., 1.]) if box[0] == 600 else np.array([1., 0.])
+
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], 0., .3, feature) == {0: 1}
+    tracker.lock(1)
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], .1, .3, feature) == {0: 1}
+    for frame in range(2, 35):
+        assert tracker.update(boxes[:0], scores[:0], classes[:0], frame / 10, .3, feature) == {}
+    distractor = tracker.update(boxes[1:2], scores[1:2], classes[1:2], 3.5, .3, feature)
+    assert distractor[0] != 1
+    assert tracker.lock_state == "locked"
+    first = tracker.update(boxes[1:], scores[1:], classes[1:], return_time, .3, feature)
+    assert 1 not in first.values()
+    result = tracker.update(boxes[1:], scores[1:], classes[1:], return_time + .1, .3, feature)
+    assert result[0] != 1
+    assert (result[1] == 1) is keeps_id
+    assert tracker.lock_state == ("locked" if keeps_id else "unlocked")
+
+
+@pytest.mark.parametrize("count", [6, 10])
+@pytest.mark.parametrize("best, second, recovers", [(.91, .80, True), (.84, .70, False), (.91, .87, False)])
+def test_lock_recovery_scores_all_candidates(count, best, second, recovers):
+    tracker = vop_plugin.VOPTracker(max_lost_frames=1)
+    boxes = np.array([[x, 10, x + 40, 90] for x in range(0, count * 60, 60)], dtype=float)
+    scores = np.full(count, .9)
+    classes = np.zeros(count, dtype=int)
+
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], 0., .3) == {0: 1}
+    tracker.lock(1)
+    assert tracker.update(boxes[:1], scores[:1], classes[:1], .1, .3,
+                          lambda box: np.array([1., 0.])) == {0: 1}
+    for now in (.2, .3):
+        assert tracker.update(boxes[:0], scores[:0], classes[:0], now, .3) == {}
+
+    similarities = [.50] * (count - 2) + [second, best]
+
+    def feature(box):
+        similarity = similarities[int(box[0]) // 60]
+        return np.array([similarity, np.sqrt(1 - similarity ** 2)])
+
+    assert 1 not in tracker.update(boxes, scores, classes, .4, .3, feature).values()
+    result = tracker.update(boxes, scores, classes, .5, .3, feature)
+    assert (result[count - 1] == 1) is recovers
+    assert (1 in result.values()) is recovers
+
+
+def test_lock_recovery_requires_the_same_candidate_on_consecutive_frames():
+    tracker = vop_plugin.VOPTracker()
+    boxes = np.array([[0, 0, 60, 100], [35, 0, 95, 100]])
+    scores = np.array([.9, .9])
+    classes = np.array([0, 0])
+    target, other = np.array([1., 0.]), np.array([0., 1.])
+
+    def step(now, candidates, matching_x):
+        count = len(candidates)
+        return tracker.update(candidates, scores[:count], classes[:count], now, .3,
+                              lambda box: target if box[0] == matching_x else other)
+
+    assert step(0., boxes[:1], 0) == {0: 1}
+    tracker.lock(1)
+    assert step(.1, boxes[:1], 0) == {0: 1}
+    assert 1 not in step(.2, boxes, 35).values()
+    assert 1 not in step(.3, boxes, 0).values()
+    assert step(.4, boxes[:0], 0) == {}
+    assert 1 not in step(.5, boxes, 0).values()
+    assert step(.6, boxes[::-1], 0)[1] == 1
+
+
+def test_duplicate_person_boxes_are_removed_without_suppressing_other_targets():
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin._vocabulary = ["person", "bag"]
+    node = _node_with(plugin, executor)
+    boxes = np.array([[1, 0, 61, 100], [0, 0, 60, 100],
+                      [30, 0, 90, 100], [0, 0, 60, 100]])
+    scores = np.array([.8, .9, .9, .9])
+    classes = np.array([0, 0, 0, 1])
+    assert node._distinct_people(boxes, scores, classes).tolist() == [False, True, True, True]
+
+
+def test_stream_uses_weak_boxes_without_publishing_them(monkeypatch):
+    frame_time = 10.0
+    monkeypatch.setattr(
+        vop_plugin, "time", SimpleNamespace(time=time.time, monotonic=lambda: frame_time)
+    )
+    model = _FakeModel(rows=[[0, 0, 20, 20, 0.9, 1]])
+    plugin, executor = _plugin(model=model)
+    node = _node_with(plugin, executor)
+    pub = node.publishers[0]
+    frame = _FakeCompressedImage(frame_bytes(200, 100))
+
+    def publish_frame(x, score):
+        nonlocal frame_time
+        frame_time += 0.25
+        model._output[0, 0] = [x, 0, x + 20, 20, score, 1]
+        expected = len(pub.messages) + 1
+        node._image_cb(frame)
+        assert _wait_until(lambda: len(pub.messages) >= expected)
+        return json.loads(pub.messages[-1])["objects"]
+
+    assert publish_frame(0, 0.9)[0]["track_id"] == 1
+    for x in range(4, 25, 4):
+        assert publish_frame(x, 0.2) == []
+    assert publish_frame(28, 0.9)[0]["track_id"] == 1
+
+
+@pytest.mark.parametrize("gesture", ["taking a selfie", "hand waving"])
+def test_only_an_armed_gesture_locks_the_matching_stream_track(gesture):
+    plugin, executor = _plugin(model=_FakeModel())
+    node = _node_with(plugin, executor)
+    timing = {"source_stamp_ns": "10000000500", "source_frame_id": "camera"}
+    box = [0, 0, 30, 40]
+    ids = node._tracker.update(
+        np.asarray([box, [60, 0, 90, 40]]), np.array([.9, .9]), np.array([1, 1]), 0.0, .3)
+    assert ids == {0: 1, 1: 2}
+    frame = {**timing, "objects": [{"name": "person", "bbox": box, "track_id": 1}]}
+    event = {**timing, "event": "gesture_start", "gesture": gesture, "track": 25, "bbox": box}
+    now = time.monotonic()
+    node._gesture_lock.remember(event, now)
+    assert node._gesture_lock.observe(frame, now + .4, node._tracker.lock) is None
+    replies = []
+    caller = threading.Thread(target=lambda: replies.append(
+        plugin.dispatch("vop", {"action": "lock_from_gesture", "gesture": gesture})))
+    caller.start()
+    assert _wait_until(lambda: node._gesture_lock.result["state"] == "waiting")
+    with node._gesture_changed:
+        result = node._gesture_lock.observe(frame, now + .5, node._tracker.lock)
+        assert (result["pose_id"], result["track_id"], node._tracker.locked_id) == (25, 1, 1)
+        assert node._tracker.lock_state == "pending"
+        node._tracker.update(np.array([box]), np.array([.9]), np.array([1]), .1, .3,
+                             feature=lambda box: np.array([1., 0.]))
+        node._gesture_changed.notify_all()
+    caller.join(timeout=1)
+    assert replies[0]["state"] == "locked"
+    assert replies[0]["message"] == "已捕捉到内容，对vop_id=1进行track"
+    node._gesture_lock.remember({**event, "event": "gesture_end"}, now + .6)
+    assert node._gesture_lock.observe(frame, now + 1, node._tracker.lock) is None
+    assert node._tracker.locked_id == 1
+
+
+def test_optional_preview_preserves_the_frame_stamp_and_tracks_without_json_boxes():
+    plugin, executor = _plugin(
+        {"publish_overlay": True, "publish_bbox": False},
+        model=_FakeModel(rows=[[40, 40, 100, 90, .9, 1]]),
+    )
+    node = _node_with(plugin, executor)
+    frame = _FakeCompressedImage(frame_bytes(200, 100))
+    frame.header.stamp = SimpleNamespace(sec=10, nanosec=500)
+    frame.header.frame_id = "camera"
+    node._image_cb(frame)
+    objects, preview = node.publishers
+    assert _wait_until(lambda: bool(preview.raw_messages))
+    assert preview.raw_messages[0].header.stamp == frame.header.stamp
+    assert preview.raw_messages[0].header.frame_id == "camera"
+    track = json.loads(objects.messages[0])["objects"][0]
+    assert track["track_id"] == 1
+    assert "bbox" not in track
 
 
 def test_low_confidence_detections_are_dropped():
@@ -518,7 +796,18 @@ def test_start_with_a_topic_still_subscribes():
     result = plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/rgb"})
     assert result["mode"] == "stream"
     assert result["output"] == "/cam/rgb/objects"
-    assert len(executor.nodes[0].subscriptions) == 1
+    assert [subscription.topic for subscription in executor.nodes[0].subscriptions] == [
+        "/cam/rgb", "/cam/rgb/poses/gesture"
+    ]
+
+
+def test_new_canvas_instance_inherits_service_gesture_topic():
+    topic = "/cam/rgb/pose_test/poses/gesture"
+    plugin, executor = _plugin({"gesture_topic": topic}, model=_FakeModel())
+    for card_id in ("previous-card", "redrawn-card"):
+        plugin.dispatch("vop", {"action": "start", "instance_id": card_id, "input_topic": "/cam/rgb"})
+        assert executor.nodes[0].subscriptions[1].topic == topic
+        plugin.dispatch("vop", {"action": "stop", "instance_id": card_id})
 
 
 def test_the_topic_less_instance_is_keyed_apart_from_a_stream_one():
