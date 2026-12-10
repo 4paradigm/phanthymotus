@@ -1,6 +1,6 @@
 # 智元 A3 Thor Perception 镜像构建与基础设施说明
 
-面向自行构建 A3 Thor 镜像、审查基础设施和联调卡片的同事。本文以 2026 年 12 月 9 日在 A3 ADU 构建的 16 卡片版本为参考。
+面向自行构建 A3 Thor 镜像、审查基础设施和联调卡片的同事。本文以 2026 年 12 月 9 日的 A3 ADU 16 卡片构建和 12 月 10 日的 VITS2 真机测试为参考。
 
 ## 1. 源码与参考构建
 
@@ -48,7 +48,7 @@ Perception 的 `tts` 是音频合成处理卡。要在 A3 上出声，将其 PCM
 | `kokoro-multi` | CPU Kokoro INT8，多语种合成，日语使用 Janome 和 CPU ONNX Runtime worker | `/models/kokoro-multi/cpu` |
 | `vits2-zh-en` | 共用 VITS2 v6 中英模型，使用在 Thor 上编译的 TensorRT encoder、flow 和 decoder。通过 `--vits2-model-dir` 加入镜像 | `/models/vits2` |
 
-三个模型复用通用 Perception 的权重和模型下载逻辑。Matcha 和 Kokoro 的中文数字、日期和单位归一化使用 Kaldifst 与模型包中的规则。画布通过 TTS 卡的 `tts_engine` 选择模型，Kokoro 通过 `tts_language` 选择语言。离线运行需要提前缓存所用模型。人脸、声纹和 YAMNet 也沿用项目原有下载逻辑。
+四个模型复用通用 Perception 的权重。Matcha、MMS Thai 和 Kokoro 沿用原有下载逻辑，离线运行需提前缓存。VITS2 的 Thor 引擎和前端资源随镜像打包。Matcha 和 Kokoro 的中文数字、日期和单位归一化使用 Kaldifst 与模型包中的规则。画布通过 TTS 卡的 `tts_engine` 选择模型，Kokoro 通过 `tts_language` 选择语言。人脸、声纹和 YAMNet 也沿用项目原有下载逻辑。
 
 ### 2.2 内置模型及来源
 
@@ -147,21 +147,36 @@ install -D -m 0644 "$inputs/keys.txt" "$models/thor/ocr/keys.txt"
 
 ### 5.3 可选构建 VITS2
 
-从共用模型的 `e67fccc9fa0c2bd8848dcf93221e18bb3fa4f205` 版本获取 `lc1_male_v6_frontend_146k_jp6_runtime.tar.gz`，SHA-256 为 `e3a26c913285ba26d30624be50751fa27c8d6ecb8458ac1ad3b0f0d196794b42`。解压其中的 `onnx/` 及 `onnx_manifest.json`，作为编译输入。 [共用 VITS2 v6 模型源](https://www.modelscope.cn/models/lanxijiang/TTSV4_Ch_Eng)
+**准备输入。** 从共用模型的 `e67fccc9fa0c2bd8848dcf93221e18bb3fa4f205` 版本获取 `lc1_male_v6_frontend_146k_jp6_runtime.tar.gz`。包大小为 160,688,390 字节，SHA-256 为 `e3a26c913285ba26d30624be50751fa27c8d6ecb8458ac1ad3b0f0d196794b42`。校验后解压，保留整个 `onnx/`，其中包含三段 FP32 ONNX 和 `onnx_manifest.json`。 [共用 VITS2 v6 模型源](https://www.modelscope.cn/models/lanxijiang/TTSV4_Ch_Eng)
 
-从通用 Perception 的 `vits2-zh-en-male-16k-v6-tensorrt-jp61-trt10.4-orin.tar.gz` 取 `config.json`、`frontend_data/`、`nltk_data/` 和 `tn_cache/`。其已锁定的 URL 和 SHA-256 可在 `VITS2_MODEL_ARCHIVES["jp61"]` 核对。该包里的 Orin plans 供 Jetson 使用。 [模型清单](../utils/model_downloader.py)
+从通用 Perception 的 `vits2-zh-en-male-16k-v6-tensorrt-jp61-trt10.4-orin.tar.gz` 取 `config.json`、`frontend_data/`、`nltk_data/` 和 `tn_cache/`。包大小为 60,568,382 字节，SHA-256 为 `528c31640bd1ff360341559ee550cbd8057cd527b7ba8140a014e9fe20e639ca`。下载地址在 `VITS2_MODEL_ARCHIVES["jp61"]`。该包里的 Orin plans 供 Jetson 使用。 [模型清单](../utils/model_downloader.py)
 
-在具备 TensorRT 10.13 和宿主 builder resource 的 Thor 环境运行以下命令。`onnx_release` 指向含 `onnx/` 的解压目录，`frontend_release` 指向含 `config.json` 的解压目录。编译器保留共用模型的 text、flow 和 decoder profile，并生成三段 plans、设备能力和 SHA-256 清单。
+**在 Thor 上编译。** 使用 CUDA 12.8、TensorRT 10.13 和与宿主版本匹配的 `libnvinfer_builder_resource`。如果在 A3 容器里编译，沿用第 4 节的 GPU 和共享库挂载，并将宿主的 `libnvinfer_builder_resource.so.10.13.1` 只读挂载到 `/opt/thor/lib/` 下。将源码和模型输入挂入容器，输出目录也需在容器内可写。
+
+真机测试在源码临时副本中将 TensorRT `builder_optimization_level` 设为 `0`，三段 FP16 引擎约两分钟编完。下例复用这一参数，源码中的通用编译脚本继续使用级别 `2`。先将 `onnx_release` 和 `frontend_release` 设为含 `onnx/` 和含 `config.json` 的解压目录。
 
 ```bash
-python3 perception/deploy/thor-vop/build_vits2_models.py build \
-  "$onnx_release" "$frontend_release" /agibot/a3-vits2-models
-./deploy/build_perception.sh --target a3-thor \
-  --models-dir /agibot/phanthy-perception/a3-full-card-build/models \
-  --vits2-model-dir /agibot/a3-vits2-models
+vits2_models=/agibot/a3-vits2-models
+compiler_copy="$(mktemp -d)"
+cp -R perception "$compiler_copy/perception"
+recipe="$compiler_copy/perception/deploy/thor-vop"
+sed -i 's/config.builder_optimization_level = 2/config.builder_optimization_level = 0/' \
+  "$recipe/build_engine.py"
+python3 "$recipe/build_vits2_models.py" build \
+  "$onnx_release" "$frontend_release" "$vits2_models"
+python3 "$recipe/build_vits2_models.py" verify "$vits2_models"
 ```
 
-构建成功后在画布 TTS 卡选择 `vits2-zh-en`，用中文和英文各跑一条播报测试。选用 VITS2 时使用它的 Thor 配置和内置模型。Matcha 继续作为 A3 的默认 TTS。
+编译器保留共用模型的 text、flow 和 decoder profile，将三个 plan、设备能力和 TensorRT 版本写入 `engines/a3-thor/`，并生成覆盖整个模型包的 `vits2.sha256`。
+
+**构建镜像。** 回到原始源码目录，把编译输出传给 `--vits2-model-dir`。构建脚本校验模型包、安装锁定的前端依赖，并在画布 TTS 选项中加入 `vits2-zh-en`。Matcha 仍是默认模型。 [VITS2 Python 依赖清单](../deploy/thor-vop/vits2-wheels.lock)
+
+```bash
+./deploy/build_perception.sh --target a3-thor \
+  --models-dir /agibot/phanthy-perception/a3-full-card-build/models \
+  --vits2-model-dir "$vits2_models" \
+  --work-dir /agibot/phanthy-perception/build
+```
 
 ## 6. 部署与回退
 
@@ -186,6 +201,9 @@ docker logs --tail 100 embodied-perception
 | ADU 全量镜像隔离测试 | 初始化 Perception 并枚举到 16 张卡片。Pose 和单目深度实际执行 TensorRT 推理，OCR 读出测试图中的 `123`，Matcha 生成 61,618 字节中文 PCM |
 | 早期 A3 实机链路 | `f0a4433` 曾在 A3 上用 D457 RGB 验证 VOP 输出，并验证麦克风 PCM 输入和 ASR 样本转写 |
 | 7258f03 实车联调 | 仍需在正式画布下逐项验证实体传感器、扬声器、音乐服务及需要业务数据的卡片。隔离测试中的 TTS 使用预下载宿主模型目录 |
+| 90576c7 VITS2 真机测试 | 2026 年 12 月 10 日，A3 ADU 用 TensorRT 10.13.1 构建并加载三个引擎，TTS 卡从 Matcha 切到 `vits2-zh-en` 后生成中文 3.66 秒、英文 3.97 秒、自定义中文 3.28 秒的单声道 16 kHz S16LE WAV |
+
+VITS2 真机测试镜像的 Docker 本地大小为 3,524,209,905 字节，三个 TensorRT plan 共 51,361,436 字节。测试通过独立容器验证了 ADU 端合成，机器人扬声器链路单独验收。
 
 参考 ADU 可运行 `bash /agibot/phanthy-perception/a3-full-card-build/a3-thor-run-smoke.sh` 重跑隔离测试。在其他设备上可按本节的验证项目复查。
 
