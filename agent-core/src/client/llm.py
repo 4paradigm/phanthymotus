@@ -88,20 +88,15 @@ HEARTBEAT_S = _env_float('LLM_HEARTBEAT', 15.0)
 # 只留长度。
 REASONING_KEEP_CHARS = int(_env_float('LLM_REASONING_KEEP_CHARS', 4000))
 
-# 关了思考的请求，思考跑飞时主动掐断。U1 前台 12-10：zhipu/glm-5.3 在最低档
-# 下仍有一轮想了 3.4 万字、50 s，撞上 max_tokens=10240，content 和 tool_calls
-# 全空，整轮什么都没做。正常回复的思考是几百到两千字（约 700 字/秒），所以
-# 8000 字或 15 秒还没出一个正文字、一个工具调用，就不会再有好结果。
-# 只管 think_mode=False（含「关不掉、降到最低档」的 endpoint）；明确开了思考的
-# 配置不掐，只兜「撞上限且空」那一种。设 0 关闭对应的闸。
-RUNAWAY_REASONING_CHARS = int(_env_float('LLM_RUNAWAY_REASONING_CHARS', 8000))
-RUNAWAY_REASONING_S = _env_float('LLM_RUNAWAY_REASONING_S', 15.0)
-
 
 class ThinkingRunaway(Exception):
-    """这次回复只有思考：跑飞被掐断，或撞上输出上限而没有正文和工具调用。
+    """这次回复只有思考：撞上输出上限，而没有正文也没有工具调用。
 
-    不在 `_race` 里重试：同样的上下文再抽一次大概率还是跑飞。调用方（主循环）
+    U1 前台 12-10：zhipu/glm-5.3 在最低档下仍有一轮想了 3.4 万字、50 s，撞上
+    max_tokens=10240，整轮什么都没做。想得久本身不拦（难题就要多想，用户那边有
+    沉默计时触发的进度播报），只拦「想完了却被截断、什么都没给」这一种。
+
+    不在 `_race` 里重试：同样的上下文再抽一次大概率还是想到上限。调用方（主循环）
     带一句「别长考，直接用工具回应」再问一次，见 event/llm.py。
     """
 
@@ -393,28 +388,10 @@ def _timeout(url: str, message: str) -> Exception:
     return httpx.ReadTimeout(message, request=httpx.Request('POST', url))
 
 
-def _runaway_reason(acc: '_StreamAccumulator', thinking_since: float | None,
-                    now: float) -> str | None:
-    """还没出正文/工具调用、思考却已过闸时返回原因，否则 None。"""
-    if acc.content_parts or acc.tool_calls or thinking_since is None:
-        return None
-    chars = sum(len(p) for p in acc.reasoning_parts)
-    if RUNAWAY_REASONING_CHARS > 0 and chars >= RUNAWAY_REASONING_CHARS:
-        return f'{chars} chars of reasoning'
-    if RUNAWAY_REASONING_S > 0 and now - thinking_since >= RUNAWAY_REASONING_S:
-        return f'{now - thinking_since:.1f}s of reasoning ({chars} chars)'
-    return None
-
-
 async def _drain_stream(stream, url: str, model: str, t0: float,
-                        acc: _StreamAccumulator, first_timeout: float,
-                        guard_runaway: bool = False) -> None:
-    """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。
-
-    `guard_runaway` 时再加一道：只在想、迟迟不出正文和工具调用就掐断。
-    """
+                        acc: _StreamAccumulator, first_timeout: float) -> None:
+    """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
     it = stream.__aiter__()
-    thinking_since = None
     while True:
         first = acc.chunks == 0
         elapsed = time.perf_counter() - t0
@@ -438,15 +415,6 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
                     f'stream stalled {CHUNK_TIMEOUT_S:.0f}s after {acc.chunks} chunks')
             raise _timeout(url, f'{model}: {what} (elapsed {waited:.1f}s)') from None
         acc.feed(chunk)
-        if guard_runaway:
-            now = time.perf_counter()
-            if thinking_since is None and acc.reasoning_parts:
-                thinking_since = now
-            reason = _runaway_reason(acc, thinking_since, now)
-            if reason:
-                raise ThinkingRunaway(
-                    f'{model}: thinking ran away — {reason}, no reply yet; cut off',
-                    reasoning_chars=len(acc.reasoning))
 
 
 async def _heartbeat(model: str, url: str, t0: float, acc: _StreamAccumulator) -> None:
@@ -829,11 +797,8 @@ class Client():
                         url, f'{model}: no response headers within '
                              f'{first_timeout:.0f}s') from None
 
-                # 关思考的请求才掐长考。关不掉、已降到最低档的 endpoint 也算关。
-                guard = (not think_mode) or getattr(client, '_thinking_cannot_disable', False)
                 try:
-                    await _drain_stream(stream, url, model, t0, acc, first_timeout,
-                                        guard_runaway=guard)
+                    await _drain_stream(stream, url, model, t0, acc, first_timeout)
                 finally:
                     # 取消/超时时必须显式关流，否则连接一直挂在池里。
                     # shield：cancel_event 抢占时本任务正在被 cancel，裸 await
@@ -868,9 +833,6 @@ class Client():
             except Exception as e:
                 elapsed = time.perf_counter() - t0
                 print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}: {e}')
-                if isinstance(e, ThinkingRunaway):
-                    # 掐断的这次也是「关了却还在想」，照样记一次
-                    _note_ignored_thinking_off(client, model, think_mode, acc.reasoning)
                 raise
             finally:
                 # CancelledError 走不到上面的 except（它是 BaseException），

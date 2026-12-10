@@ -2907,7 +2907,7 @@ class Event:
                 from client.llm import LLMErrorKind, _classify_error
                 kind, _ = _classify_error(e)
                 if kind == LLMErrorKind.THINKING_RUNAWAY and not _runaway_retry_used:
-                    # 只想不答：跑飞被掐断，或撞上输出上限而正文、工具调用全空。
+                    # 只想不答：撞上输出上限，正文、工具调用全空。
                     # 原样结束这一轮，访客那边就是彻底沉默（U1 前台 12-10，两次各
                     # 71 s 无动作）。带一句提示再问一次；再跑飞就按错误结束这一轮。
                     _runaway_retry_used = True
