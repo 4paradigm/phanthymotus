@@ -1045,9 +1045,9 @@ def test_the_observation_carries_the_task_as_the_prompt():
     assert card.observation().prompt == "把杯子递给我"
 
 
-def test_the_card_declares_both_input_ports():
-    ports = make_card().get_tools()[0]["topic_in"]
-    assert [p["format"] for p in ports] == ["image/jpeg", "state/joint"]
+def test_the_card_declares_four_input_ports_with_an_empty_camera_map():
+    ports = make_card(camera_map={}).get_tools()[0]["topic_in"]
+    assert [p["format"] for p in ports] == ["image/jpeg", "state/joint", "image/png", "image/depth-zlib"]
 
 
 # ── execute ──────────────────────────────────────────────────────────────────
@@ -1059,6 +1059,21 @@ def test_execute_is_how_a_model_tells_the_policy_what_to_do():
 
     assert result["task"] == "把杯子递给我"
     assert card.observation().prompt == "把杯子递给我"
+
+
+def test_execute_logs_a_bounded_ascii_preview_without_changing_the_task(caplog):
+    card = _started_card()
+    task = "start\r\n\x1b把" + "x" * 320 + "END"
+
+    with caplog.at_level("INFO", logger="plugins.vla.plugin"):
+        result = card.dispatch("vla", {"action": "execute", "task": task})
+
+    assert result["task"] == card.observation().prompt == task
+    message, = [r.getMessage() for r in caplog.records if r.name == "plugins.vla.plugin"]
+    prefix = r"start\r\n\x1b\u628a"
+    preview = prefix + "x" * (200 - len(prefix)) + "..."
+    assert message == f"vla execute: task_len={len(task)} task={preview}"
+    assert message.isascii() and message.isprintable() and message.splitlines() == [message]
 
 
 def test_changing_the_task_throws_away_the_plan_made_for_the_old_one():

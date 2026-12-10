@@ -99,7 +99,7 @@ def test_cloud_depth_camera_requires_format_opt_in_and_preserves_bytes(provider,
     card = make_card(provider=provider, camera_map=mapping)
     declared = [port['format'] for port in card.get_tools()[0]['topic_in']]
     assert declared == ['image/jpeg', 'state/joint', 'image/png', 'image/depth-zlib']
-    assert [port['format'] for port in make_card().get_tools()[0]['topic_in']] == declared[:2]
+    assert [port['format'] for port in make_card().get_tools()[0]['topic_in']] == declared
     assert resolve_cameras(views, mapping)['left']['format'] == 'image/depth-zlib'
     graph = _Graph({rgb: ['sensor_msgs/msg/CompressedImage'], depth: ['sensor_msgs/msg/' + depth_dds]})
     card._capabilities = _caps(n_cameras=2, camera_keys=NAMES[:2], camera_formats=formats)

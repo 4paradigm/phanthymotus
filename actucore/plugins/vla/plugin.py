@@ -457,8 +457,8 @@ class VLAPlugin:
             "topic_in": [
                 {"format": "image/jpeg", "desc": "主视角相机"},
                 {"format": "state/joint", "desc": "本体状态（接驱动命令卡片的状态输出）"},
-                *([{"format": "image/png", "desc": "PNG 相机输入"},
-                   {"format": "image/depth-zlib", "desc": "深度相机输入"}] if self._cfg.get('camera_map') else []),
+                {"format": "image/png", "desc": "PNG 相机输入"},
+                {"format": "image/depth-zlib", "desc": "深度相机输入"},
             ],
         }]
 
@@ -692,7 +692,9 @@ class VLAPlugin:
             self._task = task
             self._invalidate(drop_chunk=True)
             self._paused = False
-        log.info("vla execute: task=%r", task)
+        escaped = task.encode("unicode_escape").decode("ascii")
+        preview = escaped[:200] + ("..." if len(escaped) > 200 else "")
+        log.info("vla execute: task_len=%d task=%s", len(task), preview)
         return {"state": self._state(), "task": task, "topic": self._topic}
 
     def _halt(self, *, drop_chunk: bool):
