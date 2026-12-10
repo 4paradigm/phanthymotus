@@ -69,9 +69,14 @@ def test_legacy_model_names_still_resolve(configured, expected):
     assert vop_plugin.canonical_model_name(configured) == expected
 
 
-def test_unknown_model_name_is_left_alone():
-    """An explicit engine path is a dev-box escape hatch, not an alias miss."""
-    assert vop_plugin.canonical_model_name("/models/custom.engine") == "/models/custom"
+def test_an_engine_path_keeps_its_suffix():
+    """An explicit engine path is a dev-box escape hatch, not an alias miss.
+
+    `_resolve_engine` only loads a configured path that ends in `.engine`, so
+    stripping the suffix here made the escape hatch unreachable.
+    """
+    assert (vop_plugin.canonical_model_name("/models/custom.engine")
+            == "/models/custom.engine")
 
 
 # ── frozen vocabulary ────────────────────────────────────────────────────────
@@ -704,3 +709,148 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     published = json.loads(node.publishers[0].messages[-1])
     assert published["count"] == result["count"]
     assert "latency_ms" in published
+
+
+# ── choosing a model ─────────────────────────────────────────────────────────
+
+def test_the_card_offers_every_bundled_model_and_nothing_else():
+    from utils.model_downloader import VOP_MODEL_BUNDLES
+
+    field = vop_plugin.TOOLS[0]["configSchema"]["properties"]["model"]
+    assert field["enum"] == list(VOP_MODEL_BUNDLES)
+    assert field["default"] == "yoloe-26s-seg"
+    # Sidebar-only: every card runs the one engine (config-scope.js).
+    assert field["scope"] == "tool"
+    # Every model has an engine for both JetPack lines.
+    assert all(set(rows) == {"jp61", "jp511"} for rows in VOP_MODEL_BUNDLES.values())
+
+
+def test_each_model_downloads_into_its_own_directory(monkeypatch):
+    """Every bundle ships a vocab.json, and the vocabularies differ."""
+    from utils import model_downloader
+
+    seen = []
+    monkeypatch.setattr(model_downloader, "_ensure_vision_bundle",
+                        lambda name, bundles, model_dir, family, progress_cb=None:
+                        seen.append((name, model_dir)) or {})
+    for model in model_downloader.VOP_MODEL_BUNDLES:
+        model_downloader.ensure_vop_model("/models/vop", model=model)
+    assert seen == [(f"vop/{m}", f"/models/vop/{m}")
+                    for m in model_downloader.VOP_MODEL_BUNDLES]
+    with pytest.raises(ValueError, match="Unknown vop model"):
+        model_downloader.ensure_vop_model("/models/vop", model="nope")
+
+
+def test_switching_model_retires_every_instance_and_drops_the_engine(monkeypatch):
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/b"})
+    nodes = list(executor.nodes)
+
+    result = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+
+    assert result["status"] == "configured" and "model" not in result["config"]
+    assert executor.nodes == [] and all(n.destroyed for n in nodes)
+    assert plugin._model is None and plugin._vocabulary == []
+    assert plugin.dispatch("vop", {"action": "info"})["model"] == "ovdeim-m-768"
+
+
+def test_switching_to_the_current_model_changes_nothing():
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    plugin.dispatch("vop", {"action": "config", "model": "yoloe-26s"})  # an alias
+    assert len(executor.nodes) == 1 and plugin._model is not None
+
+
+def test_an_unknown_model_is_refused_and_nothing_is_stopped():
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    result = plugin.dispatch("vop", {"action": "config", "model": "nope",
+                                     "confidence": 0.9})
+    assert result["status"] == "error" and "ovdeim-m-768" in result["message"]
+    assert len(executor.nodes) == 1 and plugin._confidence == 0.3
+
+
+def test_a_switch_is_refused_while_an_engine_is_loading():
+    """The load holds `_model_lock` and is for the old name."""
+    plugin, executor = _plugin(model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start", "input_topic": "/cam/a"})
+    with plugin._model_lock:
+        result = plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"})
+    assert result["status"] == "error" and "loading" in result["message"]
+    assert len(executor.nodes) == 1 and plugin._model_name == "yoloe-26s-seg"
+
+
+def test_a_start_that_lost_its_engine_to_a_switch_starts_nothing():
+    """A background start whose load finished just before a switch."""
+    plugin, executor = _plugin()                 # no engine
+    plugin._start_node("/cam/a", "/cam/a")
+    assert executor.nodes == []
+
+
+def test_a_switch_mid_recognition_keeps_the_old_engines_names(tmp_path, monkeypatch):
+    """The ids came from the old engine, so they are named by its vocabulary."""
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    plugin, _ = _photo_plugin(tmp_path, rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]])
+    infer = plugin._model.infer
+
+    def switch_then_infer(frame):
+        assert plugin.dispatch("vop", {"action": "config", "model": "ovdeim-m-768"}
+                               )["status"] == "configured"
+        plugin._vocabulary = ["cat", "dog"]       # the new model's prefetch
+        return infer(frame)
+
+    plugin._model.infer = switch_then_infer
+    result = plugin.dispatch("vop", {"action": "recognize_by_photo",
+                                     "image_path": _write_frame(tmp_path)})
+    assert result["objects"][0]["name"] == "door"
+
+
+# ── publish_overlay ──────────────────────────────────────────────────────────
+
+def _overlay_node(cfg=None):
+    plugin, executor = _plugin(cfg=cfg, model=_FakeModel(
+        rows=[[100.0, 0.0, 200.0, 50.0, 0.9, 1]]))
+    return plugin, _node_with(plugin, executor)
+
+
+def test_overlay_is_off_by_default_and_publishes_nothing():
+    plugin, node = _overlay_node()
+    assert node._pub_overlay is None
+    assert [p.topic for p in node.publishers] == ["/cam/rgb/objects"]
+    topics = [t["topic"] for t in plugin.dispatch("vop", {"action": "info"})["topic_out"]]
+    assert topics == ["/cam/rgb/objects"]
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_overlay_draws_the_boxes_on_the_frame_with_its_own_header():
+    import cv2
+
+    plugin, node = _overlay_node({"publish_overlay": True})
+    msg = _stamped(200, 7, 5)
+    msg.header.frame_id = "cam_rgb"
+    node._image_cb(msg)
+
+    overlay = node.publishers[1]
+    assert overlay.topic == "/cam/rgb/objects/overlay_img"
+    assert _wait_until(lambda: bool(overlay.raw_messages))
+    published = overlay.raw_messages[0]
+    assert published.format == "jpeg"
+    assert published.header is msg.header      # stamp and frame_id of that frame
+    frame = cv2.imdecode(np.frombuffer(published.data, np.uint8), cv2.IMREAD_COLOR)
+    assert frame.shape[:2] == (100, 200)
+    if getattr(cv2, "__motus_fake__", False):
+        assert ("door 0.90", (100, 12)) in cv2.__text_calls__
+    info = plugin.dispatch("vop", {"action": "info"})
+    assert {"topic": "/cam/rgb/objects/overlay_img", "format": "image/jpeg"} in info["topic_out"]
+    assert info["instances"]["/cam/rgb"]["overlay_output"] == overlay.topic
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_a_topic_less_card_never_publishes_an_overlay():
+    plugin, executor = _plugin(cfg={"publish_overlay": True}, model=_FakeModel())
+    plugin.dispatch("vop", {"action": "start"})
+    assert executor.nodes[0]._pub_overlay is None
