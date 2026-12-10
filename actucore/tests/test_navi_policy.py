@@ -1115,6 +1115,35 @@ def test_the_chassis_declares_its_own_width():
     config = _cfg()
     P.adopt_limits(config, dict(_R1_DESC, footprint=_R1_FOOTPRINT))
     assert config.half_width_m == pytest.approx(0.179)
+    assert config.reactive_rear_m is None
+
+
+def test_adopt_footprint_uses_declared_half_length_for_long_chassis():
+    """Long chassis (e.g. quadrupeds) must not inherit the 2*half_width tail assumption."""
+    config = _cfg()
+    P.adopt_limits(config, dict(
+        _R1_DESC,
+        footprint={"half_width": 0.25, "half_length": 0.31, "source": "estimate"},
+    ))
+    assert config.half_width_m == pytest.approx(0.25)
+    assert config.reactive_rear_m == pytest.approx(0.62)
+
+
+def test_adopt_footprint_never_shrinks_reactive_rear_or_accepts_invalid_half_length():
+    config = _cfg()
+    P.adopt_limits(config, dict(
+        _R1_DESC,
+        footprint={"half_width": 0.30, "half_length": 0.15, "source": "vendor-spec"},
+    ))
+    assert config.reactive_rear_m == pytest.approx(0.60)
+
+    for bad in (0, -0.2, float("nan"), float("inf"), True, "0.31"):
+        cfg = _cfg()
+        P.adopt_limits(cfg, dict(
+            _R1_DESC,
+            footprint={"half_width": 0.25, "half_length": bad, "source": "estimate"},
+        ))
+        assert cfg.reactive_rear_m is None
 
 
 def test_an_undeclared_footprint_stays_wide_and_says_so():

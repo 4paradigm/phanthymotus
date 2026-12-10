@@ -511,6 +511,12 @@ def _adopt_footprint(config: Config, descriptor: dict) -> list[str]:
                     f"±{config.half_width_m:g} m 算，可能比实际车宽保守很多"]
         return []
     config.half_width_m = float(declared)
+    declared_length = footprint.get("half_length")
+    if (isinstance(declared_length, (int, float))
+            and not isinstance(declared_length, bool)
+            and math.isfinite(declared_length)
+            and declared_length > 0):
+        config.reactive_rear_m = max(2.0 * float(declared_length), 2.0 * config.half_width_m)
     if footprint.get("source") == "estimate":
         return [f"底盘的 footprint 标注为 estimate（±{declared:g} m），"
                 "不是量出来的，避障余量按此理解"]
