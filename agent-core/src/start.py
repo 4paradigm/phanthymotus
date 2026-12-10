@@ -315,11 +315,6 @@ def _register_core_mcp(silent=False):
             {
                 'name': 'channel_reply',
                 'type': 'actuator',
-                'display_description': (
-                    'Outbound gateway for messaging channels: sends text or supported files from '
-                    'decision_core to the source conversation or a configured trusted bot. '
-                    'For a reply, use the triggering message_id as source_message_id.'
-                ),
                 'description': (
                     'Send a reply on a messaging platform (Feishu / Telegram / Slack / WeCom). '
                     'This is the ONLY way those users receive anything from you — text left in '

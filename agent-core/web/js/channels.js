@@ -2,7 +2,7 @@
  * channels.js — Channel management panel (Telegram/Slack configuration + user management).
  */
 
-import { openQQOnboarding } from './qq-onboarding.js';
+import { openQQOnboarding } from './qr-onboarding.js';
 import { openWecomOnboarding } from './wecom-onboarding.js';
 
 let _overlay, _channelList, _addBtn;

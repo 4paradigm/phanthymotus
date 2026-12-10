@@ -15,28 +15,9 @@ const statusText = {
 };
 const finalStates = new Set(['connected', 'saved', 'duplicate', 'id_conflict', 'expired', 'failed', 'cancelled']);
 
-async function request(action, body) {
-  const response = await fetch('/api/channel/wecom/qr/' + action, {
-    method: 'POST',
-    cache: 'no-store',
-    keepalive: action === 'cancel',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({}));
-    throw new Error(response.status === 403 ? '请先启用 Dashboard 身份验证。'
-      : typeof error.detail === 'string' ? error.detail : statusText.failed);
-  }
-  return response.json();
-}
-
 export function openWecomOnboarding(container, channelId, onClose) {
   return openQROnboarding(container, {
-    className: 'channel-wecom-onboarding',
-    qrAlt: '企业微信连接二维码',
-    statusText, finalStates,
-    request: (action, sessionId) => request(action, action === 'start'
-      ? { channel_id: channelId } : { session_id: sessionId }),
+    platform: 'wecom', qrAlt: '企业微信连接二维码', statusText, finalStates,
+    startBody: { channel_id: channelId }, showErrorDetail: true,
   }, onClose);
 }

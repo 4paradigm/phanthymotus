@@ -1,7 +1,4 @@
-"""Short-lived WeCom QR authorization sessions for the Dashboard.
-
-Follows the official WeCom CLI's QR flow. Bot credentials stay on the server.
-"""
+"""Dashboard sessions for the official CLI QR flow; credentials stay on the server."""
 
 import asyncio
 import base64
@@ -22,10 +19,6 @@ _SOURCE = 'wecom_cli_external'
 _TTL = 300
 _SESSIONS = {}
 _SETUP_LOCK = asyncio.Lock()
-
-
-class ChannelIdConflict(ValueError):
-    """The requested channel ID was taken while a QR session was running."""
 
 
 @dataclass
@@ -57,9 +50,10 @@ async def _get_json(client, url, params):
             if response.status != 200:
                 raise ValueError('WeCom QR request failed')
             result = await response.json(content_type=None)
-            if not isinstance(result, dict):
+            data = (result.get('data') or {}) if isinstance(result, dict) else None
+            if not isinstance(data, dict):
                 raise ValueError('Invalid WeCom QR response')
-            return result
+            return data
     except asyncio.TimeoutError:
         raise ConnectionError('WeCom QR request timed out') from None
 
@@ -68,10 +62,7 @@ async def _scan(session):
     timeout = aiohttp.ClientTimeout(total=15)
     async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as client:
         plat = {'darwin': 1, 'win32': 2, 'linux': 3}.get(sys.platform, 0)
-        result = await _get_json(client, _GENERATE_URL, {'source': _SOURCE, 'plat': plat})
-        data = result.get('data') or {}
-        if not isinstance(data, dict):
-            raise ValueError('Invalid WeCom QR response')
+        data = await _get_json(client, _GENERATE_URL, {'source': _SOURCE, 'plat': plat})
         scode, url = data.get('scode'), data.get('auth_url')
         if not isinstance(scode, str) or not scode or not isinstance(url, str) or not url:
             raise ValueError('Invalid WeCom QR response')
@@ -80,10 +71,7 @@ async def _scan(session):
         session.state = 'waiting'
 
         while True:
-            result = await _get_json(client, _QUERY_URL, {'scode': scode})
-            data = result.get('data') or {}
-            if not isinstance(data, dict):
-                raise ValueError('Invalid WeCom QR response')
+            data = await _get_json(client, _QUERY_URL, {'scode': scode})
             if data.get('status') == 'success':
                 info = data.get('bot_info') or {}
                 if not isinstance(info, dict):
@@ -101,17 +89,10 @@ def _save(channel_id, bot_id, secret, bot_name=''):
     for channel in configs:
         if channel['platform'] == 'wecom' and channel.get('config', {}).get('bot_id') == bot_id:
             return channel['id'], False
-    if any(channel['id'] == channel_id for channel in configs):
-        raise ChannelIdConflict('Channel ID already exists')
     cfg = {'bot_id': bot_id, 'secret': secret}
     if bot_name:
         cfg['bot_name'] = bot_name
-    try:
-        add_channel_config(channel_id, 'wecom', cfg, enabled=True)
-    except ValueError:
-        if any(channel['id'] == channel_id for channel in _get_channel_configs()):
-            raise ChannelIdConflict('Channel ID already exists') from None
-        raise
+    add_channel_config(channel_id, 'wecom', cfg, enabled=True)
     return channel_id, True
 
 
@@ -132,13 +113,11 @@ async def _run(session):
         await manager.restart_adapter(channel_id, retries=1)
         adapter = manager._adapters.get(channel_id)
         session.state = 'connected' if adapter and adapter.status() == 'connected' else 'saved'
-    except asyncio.TimeoutError:
-        session.state = 'expired' if not session.channel_id else 'saved'
-    except ChannelIdConflict:
-        session.state = 'id_conflict'
     except Exception as exc:
         print(f'[wecom] QR setup failed: phase={session.state} error_type={type(exc).__name__}')
-        session.state = 'failed' if not session.channel_id else 'saved'
+        session.state = ('saved' if session.channel_id else 'expired' if isinstance(exc, TimeoutError)
+                         else 'id_conflict' if session.state == 'configuring' and isinstance(exc, ValueError)
+                         else 'failed')
     finally:
         session.qr = ''
 

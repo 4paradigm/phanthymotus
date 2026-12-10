@@ -1,10 +1,41 @@
+const qqStatusText = {
+  starting: '正在向腾讯 QQ 请求二维码…',
+  waiting: '请使用 QQ 扫码创建并连接 QQ 机器人',
+  configuring: '已授权，正在保存 QQ 渠道…',
+  gateway_pending: '渠道已保存，正在连接 QQ Gateway。',
+  canvas_pending: 'QQ Gateway 已连接。在 Canvas 开启智能控制后，消息才能进入助手。',
+  canvas_setup: '渠道已保存。请在 Canvas 把 QQ 输入和回复卡片连接到同一个 Decision Core。',
+  connected: 'QQ 已连接，Canvas 消息输入已就绪。',
+  expired: '二维码已过期，请重新扫码。',
+  failed: '无法完成 QQ 连接，请检查网络后重试。',
+  cancelled: '已取消扫码。',
+};
+const qqFinalStates = new Set(['connected', 'expired', 'failed', 'cancelled']);
 const qrPrefix = 'data:image/svg+xml;base64,';
 
 export function openQROnboarding(container, {
-  className, qrAlt, statusText, finalStates, request,
+  platform, qrAlt, statusText, finalStates, startBody, showErrorDetail = false,
 }, onClose) {
+  async function request(action, sessionId) {
+    const body = action === 'start' ? startBody : { session_id: sessionId };
+    const response = await fetch(`/api/channel/${platform}/qr/${action}`, {
+      method: 'POST',
+      cache: 'no-store',
+      keepalive: action === 'cancel',
+      ...(body ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      } : {}),
+    });
+    if (!response.ok) {
+      const error = showErrorDetail ? await response.json().catch(() => ({})) : {};
+      throw new Error(response.status === 403 ? '请先启用 Dashboard 身份验证。'
+        : typeof error.detail === 'string' ? error.detail : statusText.failed);
+    }
+    return response.json();
+  }
   container.innerHTML = `
-    <div class="${className}">
+    <div class="channel-qr-onboarding channel-${platform}-onboarding">
       <p role="status"></p>
       <img alt="${qrAlt}" hidden width="196" height="196" />
       <div class="channel-form-actions">
@@ -33,7 +64,7 @@ export function openQROnboarding(container, {
   async function advance(action) {
     retry.hidden = true;
     try {
-      const value = await request(action, action === 'start' ? undefined : sessionId);
+      const value = await request(action, action === 'status' ? sessionId : undefined);
       sessionId = value.session_id;
       if (closed) {
         await request('cancel', sessionId);
@@ -72,4 +103,11 @@ export function openQROnboarding(container, {
   label.textContent = statusText.starting;
   advance('start');
   return cancel;
+}
+
+export function openQQOnboarding(container, onClose) {
+  return openQROnboarding(container, {
+    platform: 'qq', qrAlt: 'QQ 连接二维码',
+    statusText: qqStatusText, finalStates: qqFinalStates,
+  }, onClose);
 }

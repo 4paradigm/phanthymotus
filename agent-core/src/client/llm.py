@@ -22,10 +22,8 @@ def _prepare_messages(messages: list[dict]) -> list[dict]:
         if message.get('role') != 'tool' and pending_images:
             content = message.get('content')
             if message.get('role') == 'user' and (content is None or isinstance(content, (str, list))):
-                if isinstance(content, str):
-                    content = [{'type': 'text', 'text': content}] if content else []
-                else:
-                    content = list(content or [])
+                content = (([{'type': 'text', 'text': content}] if content else [])
+                           if isinstance(content, str) else list(content or []))
                 message = {**message, 'content': pending_images + content}
             else:
                 prepared.append({'role': 'user', 'content': pending_images})
@@ -40,10 +38,8 @@ def _prepare_messages(messages: list[dict]) -> list[dict]:
             ]
             images = [part for part in content if part.get('type') == 'image_url']
             if message.get('role') == 'tool' and images:
-                pending_images.append({
-                    'type': 'text',
-                    'text': f'[Image output from tool call {message.get("tool_call_id", "")}]',
-                })
+                pending_images.append({'type': 'text',
+                    'text': f'[Image output from tool call {message.get("tool_call_id", "")}]'})
                 pending_images.extend(images)
                 content = [part for part in content if part.get('type') != 'image_url']
                 content = content or '[Image output attached below.]'
