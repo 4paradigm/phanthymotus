@@ -372,3 +372,47 @@ def test_publish_failure_logging_is_throttled_and_logs_recovery(monkeypatch, cap
     assert len(warns) == 2  # 1st and 100th failures only
     assert "count=1" in warns[0] and "count=100" in warns[1]
     assert len(infos) == 1 and "105" in infos[0]
+
+
+@pytest.mark.parametrize(
+    ("footprint", "expected_rear"),
+    [
+        ({"half_width": 0.30, "half_length": 0.15, "source": "vendor-spec"}, 0.60),
+        ({"half_width": 0.25, "half_length": 0.31, "source": "estimate"}, 0.62),
+        ({"half_width": 0.25, "source": "estimate"}, None),
+    ],
+)
+def test_plugin_start_preserves_width_floor_when_adopting_half_length(footprint, expected_rear):
+    """NaviPlugin.start() must not overwrite policy's width floor with a shorter 2*half_length."""
+    card = plugin.NaviPlugin({}, executor=None)
+    card._open_publisher = lambda: None
+    card._bind_inputs = lambda *args, **kwargs: (
+        {"objects": "/robot/objects", "depth_map": "/robot/depth", "depth_summary": "",
+         "odom": "", "image": "", "unknown": [], "body_mount": ""},
+        None,
+    )
+    descriptor = {
+        "control_interface": "motus.control/1",
+        "mode": "twist",
+        "dof": 6,
+        "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
+        "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+        "limits": {"lower": [-1.0] * 6, "upper": [1.0] * 6},
+        "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 300},
+        "footprint": footprint,
+        "force_torque": None,
+    }
+    try:
+        res = card.dispatch("navi", {
+            "action": "start",
+            "input_topics": ["/robot/objects", "/robot/depth"],
+            "control_interface": descriptor,
+        })
+        assert res["state"] == "running"
+        assert card._config.half_width_m == pytest.approx(footprint["half_width"])
+        if expected_rear is None:
+            assert card._config.reactive_rear_m is None
+        else:
+            assert card._config.reactive_rear_m == pytest.approx(expected_rear)
+    finally:
+        card.dispatch("navi", {"action": "stop"})

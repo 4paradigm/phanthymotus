@@ -547,9 +547,6 @@ class NaviPlugin:
         watchdog = (descriptor.get("rate") or {}).get("watchdog_ms")
         if type(watchdog) in (int, float) and math.isfinite(watchdog) and watchdog > 0.:
             self._config.reactive_hold_s = (self._ttl_ms + watchdog + 50.) / 1000.
-        length = (descriptor.get("footprint") or {}).get("half_length")
-        if type(length) in (int, float) and math.isfinite(length) and length > 0.:
-            self._config.reactive_rear_m = 2. * length
         camera_problem = self._adopt_camera(args.get("camera_info"), binding)
         if camera_problem:
             self._unwind()
