@@ -99,7 +99,7 @@ def parse_scan(
     myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
     verified_mount = (
         iface.get("schema") == "motus.scan/1"
-        and mount.get("source") in ("measured", "slamtec_chassis", "urdf")
+        and mount.get("source") in ("measured", "slamtec_chassis", "chassis_sdk", "vendor-spec", "urdf")
         and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
                 for k in ("x", "y", "yaw"))
     ) or (not mount and payload.get("frame_id") in ("base_link", "base_footprint"))
@@ -172,6 +172,24 @@ def nose_points(depth: dict | None, rear: float) -> np.ndarray:
     return points - np.array([rear / 2., 0.])
 
 
+def _all_verified_points(depth: dict | None) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Return `(near_points, all_points)` when `depth` carries a verified-mount scan."""
+    if not depth or not depth.get("lidar_verified_mount"):
+        return None, None
+    near_pts = depth.get("lidar_points")
+    if near_pts is None:
+        return None, None
+    far_pts = depth.get("lidar_far_returns")
+    all_pts = (np.vstack((near_pts, far_pts))
+               if (far_pts is not None and len(far_pts)) else near_pts)
+    return near_pts, all_pts
+
+
+def total_verified_returns(depth: dict | None) -> int:
+    _, all_pts = _all_verified_points(depth)
+    return int(len(all_pts)) if all_pts is not None else 0
+
+
 def covers_forward(depth: dict | None, *, half_width: float, stop_m: float) -> bool:
     """Does this body-aligned scan sample across the forward stopping corridor?
 
@@ -179,22 +197,42 @@ def covers_forward(depth: dict | None, *, half_width: float, stop_m: float) -> b
     head gaze needs additional evidence on both sides and through the middle.
     Use the current, motion-compensated points, not the advertised scanner FOV.
     """
-    if not depth or not depth.get("lidar_verified_mount"):
-        return False
-    points = depth.get("lidar_points")
-    if points is None:
-        return False
-    far_returns = depth.get("lidar_far_returns")
-    if far_returns is not None and len(far_returns):
-        points = np.vstack((points, far_returns))
-    if len(points) < 6:
+    _, points = _all_verified_points(depth)
+    if points is None or len(points) < 6:
         return False
     half_angle = math.atan2(half_width, stop_m)
     angles = np.arctan2(points[:, 1], points[:, 0])
-    # Each sixth of the corridor needs a return. A rear/side scan or a gap
-    # around the forward axis must not grant wider camera travel.
-    counts, _ = np.histogram(angles, bins=6, range=(-half_angle, half_angle))
+    # Each quarter of the forward corridor needs a return. Four bins (~13 deg
+    # each) catch rear/side-only scans and central blind spots while tolerating
+    # a narrow open-doorway ray beyond max range.
+    counts, _ = np.histogram(angles, bins=4, range=(-half_angle, half_angle))
     return bool(counts.all())
+
+
+def rear_clear_for_reverse(depth: dict | None, *, rear: float, half_width: float,
+                           back_stop_m: float = 0.55) -> bool:
+    """Is the rear corridor observed by verified LiDAR AND clear for a short reverse?"""
+    near_pts, all_pts = _all_verified_points(depth)
+    if all_pts is None or len(all_pts) < 6:
+        return False
+    # Check rear-sector return coverage so an occluded rear is never assumed clear.
+    rear_angles = np.arctan2(all_pts[:, 1], -all_pts[:, 0])
+    half_angle = math.atan2(half_width, back_stop_m)
+    counts, _ = np.histogram(rear_angles, bins=4, range=(-half_angle, half_angle))
+    if not bool(counts.all()):
+        return False
+    # Check no near-field obstacle sits in the rear stopping strip.
+    if len(near_pts):
+        f, r = near_pts[:, 0], near_pts[:, 1]
+        rear_bumper = rear / 2.0
+        blocked = (
+            (f <= -0.10)
+            & (f >= -(rear_bumper + back_stop_m))
+            & (np.abs(r) <= half_width)
+        )
+        if blocked.any():
+            return False
+    return True
 
 
 def mask_target_legs(points: np.ndarray, target_forward: float, target_right: float,

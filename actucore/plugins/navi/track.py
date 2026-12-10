@@ -678,6 +678,9 @@ class Tracker:
         if not self._width_matches_range(candidate["box_width"], expected, sigma):
             return None
         bearing = policy._bearing(candidate["obj"]) * config.half_fov_rad
+        cam_yaw, _ = policy._camera_yaw_pitch(depth)
+        if cam_yaw is not None:
+            bearing -= cam_yaw
         visual = dict(candidate, point=point_of(expected, bearing), range_m=expected, range_measured=False)
         return visual if self._gate_cost(visual, config) is not None else None
 
@@ -811,6 +814,14 @@ class Tracker:
                 continue
 
             bearing_rad = policy_mod._bearing(obj) * config.half_fov_rad
+            cam_yaw, _ = policy_mod._camera_yaw_pitch(depth)
+            if cam_yaw is not None:
+                # Transform camera-optical bearing (right-positive) into
+                # base_link (cam_yaw is left-positive) so track.position,
+                # chassis steering, LiDAR leg-masking, and arrival alignment
+                # all agree on the target's body-frame bearing when the head
+                # is yawed.
+                bearing_rad -= cam_yaw
             range_m = (policy_mod.person_torso_distance(obj, depth)
                        if name == "person" else None)
             if range_m is None:
