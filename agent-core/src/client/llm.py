@@ -88,6 +88,29 @@ HEARTBEAT_S = _env_float('LLM_HEARTBEAT', 15.0)
 # 只留长度。
 REASONING_KEEP_CHARS = int(_env_float('LLM_REASONING_KEEP_CHARS', 4000))
 
+# 关了思考的请求，思考跑飞时主动掐断。U1 前台 12-10：zhipu/glm-5.3 在最低档
+# 下仍有一轮想了 3.4 万字、50 s，撞上 max_tokens=10240，content 和 tool_calls
+# 全空，整轮什么都没做。正常回复的思考是几百到两千字（约 700 字/秒），所以
+# 8000 字或 15 秒还没出一个正文字、一个工具调用，就不会再有好结果。
+# 只管 think_mode=False（含「关不掉、降到最低档」的 endpoint）；明确开了思考的
+# 配置不掐，只兜「撞上限且空」那一种。设 0 关闭对应的闸。
+RUNAWAY_REASONING_CHARS = int(_env_float('LLM_RUNAWAY_REASONING_CHARS', 8000))
+RUNAWAY_REASONING_S = _env_float('LLM_RUNAWAY_REASONING_S', 15.0)
+
+
+class ThinkingRunaway(Exception):
+    """这次回复只有思考：跑飞被掐断，或撞上输出上限而没有正文和工具调用。
+
+    不在 `_race` 里重试：同样的上下文再抽一次大概率还是跑飞。调用方（主循环）
+    带一句「别长考，直接用工具回应」再问一次，见 event/llm.py。
+    """
+
+    def __init__(self, message: str, *, reasoning_chars: int = 0,
+                 finish_reason: str | None = None):
+        super().__init__(message)
+        self.reasoning_chars = reasoning_chars
+        self.finish_reason = finish_reason
+
 
 async def _log_request(request: httpx.Request):
     """httpx event hook: dump the real HTTP request body to disk for debugging.
@@ -123,6 +146,7 @@ class LocalModelUnavailable(RuntimeError):
 
 
 class LLMErrorKind:
+    THINKING_RUNAWAY = 'thinking_runaway' # 只有思考没有回复，见 ThinkingRunaway
     RATE_LIMIT      = 'rate_limit'       # 429
     BILLING         = 'billing'          # 402
     SERVER_ERROR    = 'server_error'     # 500/502/503/529
@@ -137,6 +161,9 @@ def _classify_error(e: Exception) -> tuple[str, float | None]:
     """分类 LLM 调用错误，返回 (kind, retry_after_seconds | None)。"""
     status = getattr(e, 'status_code', None)
     body_msg = str(e).lower()
+
+    if isinstance(e, ThinkingRunaway):
+        return LLMErrorKind.THINKING_RUNAWAY, None
 
     if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException, openai.APITimeoutError)):
         return LLMErrorKind.TIMEOUT, 5.0
@@ -332,6 +359,18 @@ def _finalize_message(msg: dict) -> dict:
     return msg
 
 
+def _raise_if_truncated_empty(model: str, msg: dict, finish_reason, reasoning_chars: int) -> None:
+    """撞上输出上限、却没有正文也没有工具调用：这不是「想完了没话说」，是被截断。
+
+    原样返回会让主循环把它当成一次正常的空回复，一轮什么都不做就结束。
+    """
+    if finish_reason == 'length' and not msg.get('content') and not msg.get('tool_calls'):
+        raise ThinkingRunaway(
+            f'{model}: hit the output limit after {reasoning_chars} chars of reasoning '
+            f'with no reply and no tool call (finish_reason=length)',
+            reasoning_chars=reasoning_chars, finish_reason=finish_reason)
+
+
 def _usage_dict(usage, elapsed: float) -> dict | None:
     if not usage:
         return None
@@ -354,10 +393,28 @@ def _timeout(url: str, message: str) -> Exception:
     return httpx.ReadTimeout(message, request=httpx.Request('POST', url))
 
 
+def _runaway_reason(acc: '_StreamAccumulator', thinking_since: float | None,
+                    now: float) -> str | None:
+    """还没出正文/工具调用、思考却已过闸时返回原因，否则 None。"""
+    if acc.content_parts or acc.tool_calls or thinking_since is None:
+        return None
+    chars = sum(len(p) for p in acc.reasoning_parts)
+    if RUNAWAY_REASONING_CHARS > 0 and chars >= RUNAWAY_REASONING_CHARS:
+        return f'{chars} chars of reasoning'
+    if RUNAWAY_REASONING_S > 0 and now - thinking_since >= RUNAWAY_REASONING_S:
+        return f'{now - thinking_since:.1f}s of reasoning ({chars} chars)'
+    return None
+
+
 async def _drain_stream(stream, url: str, model: str, t0: float,
-                        acc: _StreamAccumulator, first_timeout: float) -> None:
-    """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
+                        acc: _StreamAccumulator, first_timeout: float,
+                        guard_runaway: bool = False) -> None:
+    """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。
+
+    `guard_runaway` 时再加一道：只在想、迟迟不出正文和工具调用就掐断。
+    """
     it = stream.__aiter__()
+    thinking_since = None
     while True:
         first = acc.chunks == 0
         elapsed = time.perf_counter() - t0
@@ -381,6 +438,15 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
                     f'stream stalled {CHUNK_TIMEOUT_S:.0f}s after {acc.chunks} chunks')
             raise _timeout(url, f'{model}: {what} (elapsed {waited:.1f}s)') from None
         acc.feed(chunk)
+        if guard_runaway:
+            now = time.perf_counter()
+            if thinking_since is None and acc.reasoning_parts:
+                thinking_since = now
+            reason = _runaway_reason(acc, thinking_since, now)
+            if reason:
+                raise ThinkingRunaway(
+                    f'{model}: thinking ran away — {reason}, no reply yet; cut off',
+                    reasoning_chars=len(acc.reasoning))
 
 
 async def _heartbeat(model: str, url: str, t0: float, acc: _StreamAccumulator) -> None:
@@ -763,8 +829,11 @@ class Client():
                         url, f'{model}: no response headers within '
                              f'{first_timeout:.0f}s') from None
 
+                # 关思考的请求才掐长考。关不掉、已降到最低档的 endpoint 也算关。
+                guard = (not think_mode) or getattr(client, '_thinking_cannot_disable', False)
                 try:
-                    await _drain_stream(stream, url, model, t0, acc, first_timeout)
+                    await _drain_stream(stream, url, model, t0, acc, first_timeout,
+                                        guard_runaway=guard)
                 finally:
                     # 取消/超时时必须显式关流，否则连接一直挂在池里。
                     # shield：cancel_event 抢占时本任务正在被 cancel，裸 await
@@ -777,25 +846,31 @@ class Client():
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(acc.usage, elapsed)
                 think = f' | reasoning={len(acc.reasoning)}字' if acc.reasoning else ''
+                finish = f' finish={acc.finish_reason}'
                 if usage:
+                    usage['finish_reason'] = acc.finish_reason
                     print(
                         f'[llm] {model} ok {elapsed:.2f}s | '
                         f'prompt={usage["prompt_tokens"]} completion={usage["completion_tokens"]} '
                         f'total={usage["total_tokens"]} cached={usage["cached_tokens"]} '
-                        f'| stream chunks={acc.chunks}{think}'
+                        f'| stream chunks={acc.chunks}{finish}{think}'
                     )
                 else:
                     print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A '
-                          f'| stream chunks={acc.chunks}{think}')
+                          f'| stream chunks={acc.chunks}{finish}{think}')
 
                 msg = _finalize_message(acc.message())
                 if usage:
                     msg['_usage'] = usage
                 _note_ignored_thinking_off(client, model, think_mode, acc.reasoning)
+                _raise_if_truncated_empty(model, msg, acc.finish_reason, len(acc.reasoning))
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
                 print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}: {e}')
+                if isinstance(e, ThinkingRunaway):
+                    # 掐断的这次也是「关了却还在想」，照样记一次
+                    _note_ignored_thinking_off(client, model, think_mode, acc.reasoning)
                 raise
             finally:
                 # CancelledError 走不到上面的 except（它是 BaseException），
@@ -820,14 +895,17 @@ class Client():
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''
                 think = f' | reasoning={len(_r)}字' if _r else ''
+                _fr = _attr(response.choices[0], 'finish_reason')
                 if usage:
+                    usage['finish_reason'] = _fr
                     print(
                         f'[llm] {model} ok {elapsed:.2f}s | '
                         f'prompt={usage["prompt_tokens"]} completion={usage["completion_tokens"]} '
-                        f'total={usage["total_tokens"]} cached={usage["cached_tokens"]}{think}'
+                        f'total={usage["total_tokens"]} cached={usage["cached_tokens"]} '
+                        f'finish={_fr}{think}'
                     )
                 else:
-                    print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A{think}')
+                    print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A finish={_fr}{think}')
                 try:
                     msg = response.choices[0].message.to_dict()
                 except (KeyError, AttributeError, IndexError) as parse_err:
@@ -847,6 +925,7 @@ class Client():
                 # 附加 token 用量信息（内部字段，下划线前缀）
                 if usage:
                     msg['_usage'] = usage
+                _raise_if_truncated_empty(model, msg, _fr, len(_r))
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
@@ -965,6 +1044,10 @@ class Client():
                         continue
                     else:
                         print(f'[llm] connection failed after {max_retries + 1} attempts — LLM unreachable, check network connectivity')
+
+                if kind == LLMErrorKind.THINKING_RUNAWAY:
+                    # 原样重抽大概率还是跑飞：交给主循环带提示重问
+                    raise error
 
                 if kind == LLMErrorKind.CONTEXT_OVERFLOW:
                     # 上下文溢出：不重试，由调用方处理（需要压缩历史）

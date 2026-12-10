@@ -140,6 +140,15 @@ class TurnCancelled(Exception):
     pass
 
 
+# 思考跑飞后重问时附上的提示。不点名具体工具：这一轮可能是语音、渠道消息或
+# 传感器事件，该用哪个工具回应由模型按原来的规则决定。
+_RUNAWAY_RETRY_HINT = (
+    '[system notification source=agent_core]\n'
+    '上一次推理只在思考、没有给出回复就被截断了。这次不要长时间思考：'
+    '直接用工具做出回应；拿不准就简短回应对方，或请对方再说一遍。'
+)
+
+
 class RoundReconsider(Exception):
     """`reconsider_event` 打断了一次还在飞的 LLM 请求时抛出。
 
@@ -2608,6 +2617,7 @@ class Event:
         # 连续作废重来的次数。见 _MAX_CONSECUTIVE_RECONSIDERS。
         _reconsider_source = reconsider_event
         _reconsider_streak = 0
+        _runaway_retry_used = False
         tool_restricted = chat_only_turn or bot_restricted or viewer_restricted
         bot_reply_source_ids = set(trigger_event.get('_bot_channel_message_ids', []))
         replied_message_ids: set[str] = set()
@@ -2896,6 +2906,19 @@ class Event:
             except Exception as e:
                 from client.llm import LLMErrorKind, _classify_error
                 kind, _ = _classify_error(e)
+                if kind == LLMErrorKind.THINKING_RUNAWAY and not _runaway_retry_used:
+                    # 只想不答：跑飞被掐断，或撞上输出上限而正文、工具调用全空。
+                    # 原样结束这一轮，访客那边就是彻底沉默（U1 前台 12-10，两次各
+                    # 71 s 无动作）。带一句提示再问一次；再跑飞就按错误结束这一轮。
+                    _runaway_retry_used = True
+                    print(f'[decision] {e} — retrying once with a short-answer hint')
+                    turn_messages.append({'role': 'user', 'content': _RUNAWAY_RETRY_HINT})
+                    await push_event({'type': 'llm_retry', 'payload': {
+                        'reason': 'thinking_runaway', 'detail': str(e)[:300],
+                    }})
+                    round_idx += 1
+                    total_rounds += 1
+                    continue
                 if kind == LLMErrorKind.CONTEXT_OVERFLOW and round_idx == 0:
                     # 上下文溢出：强制压缩后重试一次
                     print(f'[decision] context overflow — force compressing history')

@@ -692,3 +692,86 @@ def test_endpoint_without_key_does_not_shift_model_onto_next_client():
     c.client_list = [fake]  # 换成假的，看它实际收到的 model
     asyncio.run(c(message_list=[], tool_list=[]))
     assert fake.kwargs['model'] == 'real-model'
+
+
+# ── 思考跑飞（U1 前台 12-10）────────────────────────────────────────────────
+#
+# zhipu/glm-5.3 在最低档下仍有一轮想了 3.4 万字、50 s，撞上 max_tokens，正文和
+# 工具调用全空，整轮什么都没做。关思考的请求在没出正文前想过 8000 字或 15 秒就
+# 掐断；撞上限且空的回复不再当成正常的空回复返回。
+
+@pytest.fixture
+def _runaway_caps():
+    saved = (llm_mod.RUNAWAY_REASONING_CHARS, llm_mod.RUNAWAY_REASONING_S)
+    llm_mod.RUNAWAY_REASONING_CHARS = 20
+    llm_mod.RUNAWAY_REASONING_S = 10.0
+    yield
+    llm_mod.RUNAWAY_REASONING_CHARS, llm_mod.RUNAWAY_REASONING_S = saved
+
+
+def test_runaway_reasoning_is_cut_off_and_not_retried_in_place(_runaway_caps):
+    fake = _FakeClient([_chunk(reasoning='想' * 15), _chunk(reasoning='想' * 15),
+                        30.0])
+    calls = {'n': 0}
+    orig = fake.chat.completions.create
+
+    async def create(**kwargs):
+        calls['n'] += 1
+        return await orig(**kwargs)
+
+    fake.chat.completions.create = create
+    with pytest.raises(llm_mod.ThinkingRunaway) as info:
+        _call(fake)
+    assert info.value.reasoning_chars == 30
+    assert calls['n'] == 1, '原样重抽大概率还是跑飞，重问交给主循环带提示做'
+    assert fake.stream.closed
+    kind, _ = llm_mod._classify_error(info.value)
+    assert kind == llm_mod.LLMErrorKind.THINKING_RUNAWAY
+
+
+def test_runaway_is_also_cut_by_time(_runaway_caps):
+    llm_mod.RUNAWAY_REASONING_CHARS = 0
+    llm_mod.RUNAWAY_REASONING_S = 0.05
+    fake = _FakeClient([_chunk(reasoning='想'), ('wait', 0.03), _chunk(reasoning='想'),
+                        ('wait', 0.03), _chunk(reasoning='想'), 30.0])
+    with pytest.raises(llm_mod.ThinkingRunaway):
+        _call(fake)
+
+
+def test_reasoning_followed_by_a_reply_is_not_cut(_runaway_caps):
+    """闸只管「还没出正文/工具调用」：出了正文之后再长也放行。"""
+    msg = _call(_FakeClient([_chunk(reasoning='想' * 15), _chunk('好的'),
+                             _chunk(reasoning='想' * 30), _chunk(finish_reason='stop')]))
+    assert msg['content'] == '好的'
+
+
+def test_explicit_think_mode_is_not_cut(_runaway_caps):
+    """明确开了思考的配置就是要它想，不掐。"""
+    msg = _call_with_think_mode(_FakeClient([
+        _chunk(reasoning='想' * 50), _chunk('答'), _chunk(finish_reason='stop')]))
+    assert msg['content'] == '答'
+
+
+def test_truncated_empty_reply_raises_instead_of_returning_silence():
+    """撞上输出上限、没有正文也没有工具调用：被截断，不是「想完了没话说」。"""
+    fake = _FakeClient([_chunk(reasoning='想了很久'), _chunk(finish_reason='length')])
+    with pytest.raises(llm_mod.ThinkingRunaway) as info:
+        _call_with_think_mode(fake)
+    assert info.value.finish_reason == 'length'
+    assert 'finish_reason=length' in str(info.value)
+
+
+def test_truncated_reply_with_a_tool_call_is_kept():
+    msg = _call(_FakeClient([
+        _chunk(tool_calls=[{'index': 0, 'id': 'c1', 'type': 'function',
+                            'function': {'name': 'tts', 'arguments': '{}'}}]),
+        _chunk(finish_reason='length')]))
+    assert msg['tool_calls'][0]['function']['name'] == 'tts'
+
+
+def test_finish_reason_is_logged_and_recorded(capsys):
+    msg = _call(_FakeClient([
+        _chunk('好'), _chunk(finish_reason='stop'),
+        _chunk(usage={'prompt_tokens': 3, 'completion_tokens': 1, 'total_tokens': 4})]))
+    assert msg['_usage']['finish_reason'] == 'stop'
+    assert 'finish=stop' in capsys.readouterr().out
