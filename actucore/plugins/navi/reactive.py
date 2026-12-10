@@ -389,7 +389,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
             front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
-            half_fov_rad=None, turn_radius=None):
+            half_fov_rad=None, turn_radius=None, pivot_floor=None):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -469,7 +469,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         front_clearance = min(front_clearance, state.near_front[0])
 
     # Post-bypass in-place turn-back toward the remembered target direction
-    pivot_floor = pivot_safety_floor(stop_line)
+    pivot_floor = pivot_safety_floor(stop_line) if pivot_floor is None else float(pivot_floor)
     if not target_observed and state.target_heading is not None and state.remaining <= 0.:
         floor = yaw_floor if standstill_floor is None else standstill_floor
         error = state.target_heading

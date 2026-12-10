@@ -1745,6 +1745,15 @@ class NaviPlugin:
                 self._depth_ms = now
             elif role == "lidar":
                 pts, meta = lidar_mod.parse_scan(payload)
+                # Ignore single-frame degenerate glitch scans (< 6 total returns,
+                # e.g. occasional 1-point Slamtec hiccup) while a recent valid
+                # scan is still fresh, so lidar_covers_front does not flicker.
+                far = meta.get("far_returns")
+                total_pts = len(pts) + (len(far) if far is not None else 0)
+                if (total_pts < 6 and self._lidar_points is not None
+                        and self._lidar_ms > 0
+                        and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)):
+                    return
                 self._lidar_points = pts
                 self._lidar_meta = meta
                 self._lidar_ms = now
@@ -2187,7 +2196,7 @@ class NaviPlugin:
         rotating = self._state.mode == "rotate"
         if rotating:
             head_ok = self._step_head(decision=decision, detections=objects, depth=depth,
-                                      now=now, dt=dt, live=live)
+                                      odom=odom, now=now, dt=dt, live=live)
             if not head_ok:
                 if decision.status in (policy_mod.ARRIVED, policy_mod.FAILED):
                     self._state.pending_stop = decision
@@ -2206,18 +2215,18 @@ class NaviPlugin:
         self._last_decision = decision
         if not rotating:
             self._step_head(decision=decision, detections=objects, depth=depth,
-                            now=now, dt=dt, live=live)
+                            odom=odom, now=now, dt=dt, live=live)
         return message
 
     def _step_head(self, *, decision, detections, depth, now: float, dt: float,
-                   live: bool) -> bool:
+                   live: bool, odom=None) -> bool:
         if self._config.head_wz_max <= 0.0 and self._config.head_wy_max <= 0.0:
             self._last_head_decision = None
             self._last_head_message = None
             return True
         head_dec = policy_mod.head_command(
             decision=decision, detections=detections, depth=depth,
-            config=self._config, state=self._state, dt=dt,
+            config=self._config, state=self._state, dt=dt, odom=odom,
         )
         self._last_head_decision = head_dec
         if not head_dec.publishes:

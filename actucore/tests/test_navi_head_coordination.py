@@ -520,3 +520,84 @@ def test_turn_radius_and_rear_lidar_reverse_escape_helpers():
         {"lidar_verified_mount": False, "lidar_points": clear_ring},
         rear=0.55, half_width=0.425,
     ) is False
+
+
+def test_vor_gating_odom_and_blind_no_counter_rotation():
+    """VOR feedforward must stay off when blind/recentering and prefer odom wz."""
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    state = P.State(target="person", mode="navigate")
+    state.last_coverage = 0.90
+    state.last_clearance = 2.0
+
+    # 1) Target lost (live_obj is None) while chassis pivots right (wz=-1.0):
+    #    head at +0.34 rad aiming back to 0 must NOT be pushed left (+wz) by VOR.
+    depth_left = {"body_from_optical": _mount_for(0.34, 0.50)}
+    reacq_dec = P.Decision([0, 0, 0, 0, 0, -1.0], P.AVOIDING, "反应式避障：回正并重捕目标")
+    h_lost = P.head_command(decision=reacq_dec, detections={"objects": []},
+                            depth=depth_left, config=cfg, state=state, dt=0.1,
+                            odom={"vx": 0.0, "vy": 0.0, "wz": -1.0})
+    assert h_lost.values[5] < 0.0  # moves cleanly toward 0, never counter-rotates
+
+    # 2) Live target with large tracking error: VOR must not reverse head away
+    #    from desired_yaw even if base is ramping in the same direction.
+    depth_zero = {"body_from_optical": _mount_for(0.0, 0.50)}
+    left_det = {"objects": [
+        {"name": "person", "bbox_norm": [0.05, 0.20, 0.25, 0.80], "confidence": 0.95},
+    ]}
+    app_dec = P.Decision([0.1, 0, 0, 0, 0, 0.8], P.APPROACHING, "跟随", distance_m=2.0)
+    h_err = P.head_command(decision=app_dec, detections=left_det, depth=depth_zero,
+                           config=cfg, state=state, dt=0.1,
+                           odom={"vx": 0.0, "vy": 0.0, "wz": 0.8})
+    assert h_err.values[5] >= 0.0  # never pushed right when target is far left
+
+    # 3) Live target centered at cam_yaw=-0.20 with measured odom wz=-0.20 vs
+    #    larger commanded wz=-0.80: VOR scales with measured odom wz, not command.
+    depth_right = {"body_from_optical": _mount_for(-0.20, 0.50)}
+    centered_det = {"objects": [
+        {"name": "person", "bbox_norm": [0.40, 0.20, 0.60, 0.80], "confidence": 0.95},
+    ]}
+    h_odom = P.head_command(decision=P.Decision([0.1, 0, 0, 0, 0, -0.80], P.APPROACHING, "跟随", distance_m=2.0),
+                            detections=centered_det, depth=depth_right, config=cfg,
+                            state=state, dt=0.1, odom={"vx": 0.1, "vy": 0.0, "wz": -0.20})
+    assert 0.10 < h_odom.values[5] < 0.25  # ~0.85 * 0.20 = 0.17, not 0.85 * 0.80 = 0.68
+
+
+def test_lidar_glitch_single_point_frame_is_ignored():
+    """A 1-point Slamtec glitch frame must not overwrite a fresh valid LiDAR scan."""
+    import json
+    import time
+    from types import SimpleNamespace
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin.__new__(NaviPlugin)
+    plugin._obs_lock = __import__("threading").Lock()
+    plugin._node = None
+    plugin._config = P.Config()
+    plugin._lidar_points = None
+    plugin._lidar_meta = {}
+    plugin._lidar_ms = 0
+
+    angles = [i * (2 * math.pi / 36) for i in range(36)]
+    scan_if = {
+        "schema": "motus.scan/1",
+        "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis"},
+    }
+    good = {
+        "scan_interface": scan_if,
+        "laser_points": [{"angle": a, "distance": 2.0, "valid": True} for a in angles],
+    }
+    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(good)))
+    assert plugin._lidar_points is not None
+    assert len(plugin._lidar_points) >= 30
+    prev_pts = plugin._lidar_points
+    prev_ms = plugin._lidar_ms
+
+    # Now inject a 1-point glitch scan 50 ms later -> must be ignored.
+    glitch = {
+        "scan_interface": scan_if,
+        "laser_points": [{"angle": 0.0, "distance": 1.5, "valid": True}],
+    }
+    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(glitch)))
+    assert plugin._lidar_points is prev_pts
+    assert plugin._lidar_ms == prev_ms
+
