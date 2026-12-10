@@ -78,7 +78,12 @@ def scan_head(state, cam_yaw, cam_pitch, config, dt: float):
         mode, reason = "scan", "头部优先左右扫视寻找目标"
 
     speed = min(config.head_search_rate, config.head_wz_max)
-    rate = _clamp(config.head_k_yaw * error, speed)
+    if scan.phase == "center":
+        rate = _clamp(config.head_k_yaw * error, speed)
+    else:
+        # Constant crisp scan speed during sweep legs instead of exponentially
+        # crawling to a halt in the final 30 degrees before turnaround.
+        rate = math.copysign(speed, error) if abs(error) > tolerance else 0.0
     if rate and config.head_floor_wz:
         rate = math.copysign(min(speed, max(abs(rate), config.head_floor_wz)), rate)
     # With interrupted FK we cannot tell whether we have crossed neutral.

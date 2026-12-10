@@ -173,7 +173,7 @@ class Config:
     rotate_switch_hits: int = 3
     rotate_assoc_gate: float = 0.50
     head_search_sweep_rad: float = 1.25
-    head_search_rate: float = 0.70
+    head_search_rate: float = 0.90
     # Optional secondary head actuator (`head_cmd` -> `head_servo`) for
     # coordinated head-base navigation. Disabled (0.0) when unwired.
     head_wy_max: float = 0.0
@@ -1748,13 +1748,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         objects = (detections or {}).get("objects")
         if scan.active:
             spotted = available or (objects is not None and select_target(objects, state.target, config) is not None)
+            lidar_ok = use_body and lidar_mod.covers_forward(
+                depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
             if spotted:
                 # Target spotted during head scan: if current camera pose is
                 # already within forward-coverage envelope (e.g. LiDAR guard),
                 # hand off immediately to head-leads-base tracking instead of
                 # turning the head away to 0 deg and losing the person again.
-                lidar_ok = use_body and lidar_mod.covers_forward(
-                    depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
                 if use_body and lidar_ok and _camera_covers_forward(mount, config, lidar_fresh=True):
                     state.head_search = HeadSearch()
                 elif scan.phase != "center":
@@ -1767,7 +1767,13 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
                 if scan.phase != "center" and objects is None:
                     scan.phase = "center"
                     scan.elapsed = 0.0
-                return Decision(stop, SEARCHING, "等待头部扫视并回正")
+                if scan.phase == "center" and lidar_ok and objects is not None:
+                    # 360-deg LiDAR already guards the chassis: hand off
+                    # immediately to chassis search while coordination.py
+                    # recenters the head in parallel (zero dead-wait).
+                    scan.phase = "body"
+                else:
+                    return Decision(stop, SEARCHING, "等待头部扫视并回正")
         if live and scan.phase == "body":
             state.head_search = HeadSearch()
         if scan.phase == "ready" and not available and isinstance(objects, list):
