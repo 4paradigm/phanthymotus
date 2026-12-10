@@ -1416,7 +1416,7 @@ def head_command(*, decision: Decision, detections, depth, config: Config,
     lidar_covers_front = lidar_mod.covers_forward(
         depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m)
     max_avoid_yaw = (
-        min(config.head_lidar_max_yaw_rad - 0.10, 1.05)
+        min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
         if lidar_covers_front else config.head_avoid_yaw_rad
     )
 

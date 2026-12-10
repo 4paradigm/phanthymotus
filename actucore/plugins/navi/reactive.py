@@ -504,6 +504,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     state.forward_below_floor = abs(best_heading) <= 1.05 and 0. < forward < min_forward
     if abs(best_heading) > 1.05 or state.forward_below_floor:
         forward = 0.
+    if (not forward and not state.turn_clear and state.near_front is None
+            and room >= .35 and target_room > .10
+            and (not state.side_limited or side_room >= .02)):
+        # Front corridor is open while a close rear/side obstacle blocks
+        # stationary pivoting: arc forward gently to pull clear of the rear
+        # obstacle instead of deadlocking at (0, 0).
+        arc_speed = min(max(forward_floor, .12), speed, cap)
+        if arc_speed >= min_forward and arc_speed > 0.:
+            forward = arc_speed
+            state.forward_below_floor = False
 
     # Yaw control with damping and motor floor quantization
     correction = best_heading - .33 * measured[2]
