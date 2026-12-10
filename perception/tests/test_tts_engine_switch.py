@@ -283,6 +283,21 @@ def test_shared_config_survives_an_engine_switch(_fake_engines):
     assert _fake_engines["matcha-zh-en"].cfg["speed"] == 0.7
 
 
+def test_available_engines_narrows_the_selector_and_the_switch(_fake_engines):
+    """A platform image lists only the engines it can run (DRIVE OS has no VITS2
+    engine bundle yet): the canvas must not offer the others, and a stored
+    config naming one must be refused rather than half-switched."""
+    plugin = tts.TTSPlugin({"engine": "matcha-zh-en",
+                            "available_engines": ["matcha-zh-en", "mms-th"]}, _FakeExecutor())
+    schema = plugin.get_tools()[0]["configSchema"]["properties"]["tts_engine"]
+    assert schema["enum"] == ["matcha-zh-en", "mms-th"]
+    assert schema["default"] == "matcha-zh-en"
+    with pytest.raises(ValueError):
+        plugin.dispatch("tts", {"action": "config", "tts_engine": "vits2-zh-en"})
+    # the module-level schema the other images use is untouched
+    assert tts.TOOLS[0]["configSchema"]["properties"]["tts_engine"]["enum"] == list(tts.TTS_ENGINES)
+
+
 def test_unknown_engine_is_refused_without_touching_the_live_one(_fake_engines):
     plugin = _plugin()
     with pytest.raises(ValueError):

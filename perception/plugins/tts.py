@@ -2343,6 +2343,7 @@ class TTSPlugin:
         # the same batch, which is exactly what the dashboard does, left the card
         # cancelled even though the engine had loaded fine.
         self._pending_starts: dict[str, dict] = {}
+        self._available_engines = tuple(self._cfg.get("available_engines", TTS_ENGINES))
         engine = self._select_engine(self._cfg.get("engine")
                                      or self._cfg.get("tts_engine"))
         self._engine = engine
@@ -2366,8 +2367,7 @@ class TTSPlugin:
 
     # ── engine plumbing ─────────────────────────────────────────────────
 
-    @staticmethod
-    def _select_engine(value) -> str:
+    def _select_engine(self, value) -> str:
         engine = str(value or DEFAULT_TTS_ENGINE).strip().lower()
         # Underscores fold to hyphens before the alias lookup, so both the stored
         # `vits2_trt` and a hand-typed `vits2_zh_en` land on the same key and the
@@ -2377,7 +2377,7 @@ class TTSPlugin:
         # everything downstream — _build, ENGINE_MODEL_DIRS, the `engine` field in
         # info — sees only the current name.
         engine = ENGINE_ALIASES.get(engine, engine)
-        if engine not in TTS_ENGINES:
+        if engine not in TTS_ENGINES or engine not in self._available_engines:
             raise ValueError(f"Unsupported TTS engine: {engine}")
         return engine
 
@@ -2474,7 +2474,12 @@ class TTSPlugin:
         threading.Thread(target=_run, name=f"tts-engine-{engine}", daemon=True).start()
 
     def get_tools(self) -> list:
-        return TOOLS
+        from copy import deepcopy
+
+        tools = deepcopy(TOOLS)
+        engine_schema = tools[0]["configSchema"]["properties"]["tts_engine"]
+        engine_schema.update(default=self._engine, enum=list(self._available_engines))
+        return tools
 
     # ── dispatch ────────────────────────────────────────────────────────
 
@@ -2575,14 +2580,14 @@ class TTSPlugin:
     def _config(self, name: str, args: dict) -> dict:
         """Apply shared config, switching engines when tts_engine changes."""
         requested = args.get("tts_engine") or args.get("engine")
+        engine = self._select_engine(requested) if requested else None
         forwarded = {k: v for k, v in args.items()
                      if k not in ("tts_engine", "engine")}
         for key in SHARED_CONFIG_KEYS:
             if key in args:
                 self._cfg[key] = args[key]
 
-        if requested:
-            engine = self._select_engine(requested)
+        if engine is not None:
             with self._lock:
                 already_building = self._building == engine
                 switching = not already_building and (

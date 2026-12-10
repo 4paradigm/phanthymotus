@@ -79,6 +79,19 @@ def test_an_engine_path_keeps_its_suffix():
             == "/models/custom.engine")
 
 
+def test_explicit_engine_loads_its_local_vocabulary(tmp_path):
+    engine = tmp_path / "custom.engine"
+    engine.touch()
+    (tmp_path / "vocab.json").write_text(json.dumps({"classes": ["desk", "person"]}))
+
+    plugin, _ = _plugin(cfg={"model": str(engine)})
+    assert plugin._resolve_engine() == (str(engine), ["desk", "person"])
+
+    plugin._vocabulary = []
+    plugin._prefetch_vocabulary()
+    assert plugin._vocabulary == ["desk", "person"]
+
+
 # ── frozen vocabulary ────────────────────────────────────────────────────────
 
 def test_set_classes_is_refused_with_the_vocabulary_named():
