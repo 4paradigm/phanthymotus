@@ -1401,8 +1401,20 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
     && _vlaPort({ topic_in: topicIn }, e.toPortIdx, 'in')?.format === e.format);
   // Count all control wires, including those with an invalid target or format.
   const isControl = e => typeof e.format === 'string' && e.format.startsWith('control/');
+  const isPassiveRecorder = e => {
+    if (!isControl(e) || e.fromCardId !== card.id) return false;
+    const target = byId.get(e.toCardId);
+    if (target?.toolName !== 'recorder') return false;
+    if (Array.isArray(target.topicOut) && target.topicOut.length) return false;
+    if (links.some(other => other.fromCardId === target.id)) return false;
+    const inputs = Array.isArray(target.topicIn) ? target.topicIn : [];
+    return inputs.some(p => p?.format === '*')
+      && !inputs.some(p => typeof p?.format === 'string' && p.format.startsWith('control/'));
+  };
   const outgoing = links.filter(e => e.fromCardId === card.id && (isControl(e) || String(e.fromPortIdx) === '0'));
-  const edge = outgoing.length === 1 && outgoing[0];
+  const passiveTaps = outgoing.filter(isPassiveRecorder);
+  const activeOutgoing = outgoing.filter(e => !isPassiveRecorder(e));
+  const edge = activeOutgoing.length === 1 && activeOutgoing[0];
   const sink = edge && byId.get(edge.toCardId);
   const singleServo = sink?.toolName === 'servo' && edge.format === 'control/joint'
     && String(edge.fromPortIdx) === '0' && String(edge.toPortIdx) === '0'
@@ -1413,10 +1425,17 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
     if (!cached.has(id)) cached.set(id, info(byId.get(id)));
     return cached.get(id);
   };
-  const [vla, servo, ...sources] = await Promise.all([
+  const [vla, servo, ...rest] = await Promise.all([
     info(savedCard, { probe: true, ...(opts.refresh ? { refresh: true } : {}) }),
-    singleServo ? read(sink.id) : null, ...imageLinks.map(e => read(e.fromCardId)),
+    singleServo ? read(sink.id) : null,
+    ...(singleServo ? passiveTaps.map(e => read(e.toCardId)) : []),
+    ...imageLinks.map(e => read(e.fromCardId)),
   ]);
+  const tapCount = singleServo ? passiveTaps.length : 0;
+  const tapInfos = rest.slice(0, tapCount);
+  const sources = rest.slice(tapCount);
+  const tapsVerified = tapInfos.every(t => t && !t.control_interface
+    && !(Array.isArray(t.topic_out) && t.topic_out.length));
   const views = new Map();
   imageLinks.forEach((e, i) => {
     const upstream = sources[i];
@@ -1436,7 +1455,7 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
       ? [...new Set(keys.filter(k => typeof k === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(k)))] : [],
     formats: vla?.capabilities?.camera_formats, controlHz: vla?.capabilities?.control_hz,
     probeError: !vla || vla.probe_error || vla.state === 'error' || vla.error,
-    budget: _vlaSyncPreview(servo?.control_interface) };
+    budget: tapsVerified ? _vlaSyncPreview(servo?.control_interface) : null };
 }
 
 function _vlaPreviewElement(tag, text) {

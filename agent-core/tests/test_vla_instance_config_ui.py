@@ -15,6 +15,7 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
     'prefill', 'edited', 'closed', 'ambiguous', 'saved', 'unknown', 'malformed', 'empty', 'hidden',
     'mixed', 'mixed-dynamic', 'mixed-depth', 'depth-first', 'single', 'manual', 'duplicate',
     'probe', 'probe-clean', 'probe-error', 'late-probe', 'budget-update', 'budget-clamp',
+    'recorder-tap', 'recorder-offline', 'recorder-active',
 ])
 def test_instance_preview_and_save(scenario):
     result = subprocess.run(
@@ -109,6 +110,10 @@ const layout = {cards: [card('v', 'actu', 'vla'), card('c', 'driver', 'camera'),
                 edge('c', 'v', 0, 1, 'image/jpeg'), edge('c', 'v', 2, 0, 'image/jpeg'),
                 edge('v', 's', 0, 0, 'control/joint')]};
 if (scenario === 'ambiguous') layout.connections.push(edge('v', 'missing', 0, 0, 'control/joint'));
+if (['recorder-tap', 'recorder-offline', 'recorder-active'].includes(scenario)) {
+  layout.cards.push({...card('r', 'perc', 'recorder'), topicIn: [{format: '*'}], topicOut: []});
+  layout.connections.push(edge('v', 'r', 0, 0, 'control/joint'));
+}
 const mixed = ['mixed', 'mixed-dynamic', 'duplicate'].includes(scenario) || depth;
 if (depth) layout.connections.push(edge('c', 'v', 3, 3, 'image/depth-zlib'));
 else if (mixed) layout.connections.push(edge('c', 'v', 2, 2, 'image/png'));
@@ -151,6 +156,11 @@ globalThis.fetch = async (url, opt) => {
   if (tool === 'servo') return reply({control_interface: {
     control_interface: 'motus.control/1', mode: 'joint_position', dof: 1, sync_chunk: budget,
   }});
+  if (tool === 'recorder') {
+    if (scenario === 'recorder-offline') return rpc({code: 500, message: 'offline'});
+    if (scenario === 'recorder-active') return reply({state: 'idle', control_interface: {control_interface: 'motus.control/1'}});
+    return reply({state: 'idle', topic_out: []});
+  }
   if (tool === 'camera') return reply(camera);
   assert.fail(tool);
 };
@@ -342,7 +352,7 @@ else if (probeScenario) {
     assert.equal(selectFor('/actual').value, 'manual_rgb');
     assert(optionValues(selectFor('/actual')).includes('manual_rgb'));
     assert.deepEqual(JSON.parse(map.value), saved.camera_map);
-  } else if (scenario === 'empty' || scenario === 'hidden') {
+  } else if (scenario === 'empty' || scenario === 'hidden' || scenario === 'recorder-tap') {
     assert.equal(JSON.parse(sync.value).exec_steps, 6);
     if (scenario === 'hidden') { mode.value = 'continuous'; await mode.fire('change'); }
   } else if (scenario === 'edited') {
