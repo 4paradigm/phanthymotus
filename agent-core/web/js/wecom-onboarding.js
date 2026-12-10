@@ -29,7 +29,7 @@ async function request(action, body) {
   return response.json();
 }
 
-export function openWecomOnboarding(container, channelId, onClose, botName = '') {
+export function openWecomOnboarding(container, channelId, onClose) {
   container.innerHTML = `
     <div class="channel-wecom-onboarding">
       <p role="status"></p>
@@ -61,7 +61,7 @@ export function openWecomOnboarding(container, channelId, onClose, botName = '')
     retry.hidden = true;
     try {
       const value = await request(action, action === 'start'
-        ? { channel_id: channelId, bot_name: botName } : { session_id: sessionId });
+        ? { channel_id: channelId } : { session_id: sessionId });
       sessionId = value.session_id;
       if (closed) {
         await request('cancel', { session_id: sessionId });

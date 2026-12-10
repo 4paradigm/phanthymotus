@@ -132,10 +132,6 @@ function _showAddForm() {
         <label>App Secret</label>
         <input type="password" id="channel-form-app-secret" placeholder="App Secret" />
       </div>
-      <div class="channel-form-row hidden" id="channel-form-wecom-name-row">
-        <label>机器人名称（可选）</label>
-        <input type="text" id="channel-form-wecom-name" placeholder="用于清理群聊中的 @机器人名称" />
-      </div>
       <div class="channel-form-row hidden" id="channel-form-wecom-qr-row">
         <button class="btn-ghost btn-sm" type="button" id="channel-form-wecom-qr">企业微信扫码授权</button>
         <span class="channel-users-hint">先填写渠道 ID，再扫码授权；也可手动填写已有机器人凭据</span>
@@ -188,7 +184,6 @@ function _showAddForm() {
     document.getElementById('channel-form-app-id-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-app-secret-row').classList.toggle('hidden', !isFeishu);
     document.getElementById('channel-form-bot-id-row').classList.toggle('hidden', !isWecom);
-    document.getElementById('channel-form-wecom-name-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-wecom-qr-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-wecom-secret-row').classList.toggle('hidden', !isWecom);
     document.getElementById('channel-form-bot-to-bot-row').classList.toggle('hidden', !isFeishu);
@@ -217,7 +212,6 @@ function _showAddForm() {
     const id = document.getElementById('channel-form-id').value.trim();
     if (!id) { alert('请先填写渠道 ID。'); return; }
     if (_channels.some(ch => ch.id === id)) { alert('该渠道 ID 已存在，请使用其他 ID。'); return; }
-    const botName = document.getElementById('channel-form-wecom-name').value.trim();
     form.replaceChildren();
     _addBtn.disabled = true;
     _closeWecom = openWecomOnboarding(form, id, () => {
@@ -225,7 +219,7 @@ function _showAddForm() {
       _addBtn.disabled = false;
       form.remove();
       _loadChannels();
-    }, botName);
+    });
   });
   document.getElementById('channel-form-submit').addEventListener('click', () => _submitAdd(form));
   document.getElementById('channel-form-cancel').addEventListener('click', () => form.remove());
@@ -243,7 +237,6 @@ async function _submitAdd(formEl) {
   const appSecret = document.getElementById('channel-form-app-secret')?.value.trim() || '';
   const botId = document.getElementById('channel-form-bot-id')?.value.trim() || '';
   const wecomSecret = document.getElementById('channel-form-wecom-secret')?.value.trim() || '';
-  const wecomName = document.getElementById('channel-form-wecom-name')?.value.trim() || '';
   const enabled = document.getElementById('channel-form-enabled').checked;
   const botToBotEnabled = platform === 'feishu'
     && document.getElementById('channel-form-bot-to-bot').checked;
@@ -267,7 +260,6 @@ async function _submitAdd(formEl) {
     if (!botId || !wecomSecret) { alert('Bot ID and Secret are required'); return; }
     config.bot_id = botId;
     config.secret = wecomSecret;
-    if (wecomName) config.bot_name = wecomName;
   }
 
   // 进入 loading 状态

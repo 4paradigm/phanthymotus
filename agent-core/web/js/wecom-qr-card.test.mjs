@@ -13,7 +13,7 @@ function dom() {
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-test('QR forwards the optional bot name and stops polling on ID conflict', async t => {
+test('QR stops polling on ID conflict without requiring a bot name', async t => {
   const panel = dom();
   const requests = [];
   const clock = [];
@@ -26,9 +26,9 @@ test('QR forwards the optional bot name and stops polling on ID conflict', async
   });
 
   let closed = false;
-  const close = openWecomOnboarding(panel, 'wecom', () => { closed = true; }, '小助手');
+  const close = openWecomOnboarding(panel, 'wecom', () => { closed = true; });
   await flush();
-  assert.deepEqual(requests[0].body, { channel_id: 'wecom', bot_name: '小助手' });
+  assert.deepEqual(requests[0].body, { channel_id: 'wecom' });
   assert.match(panel.querySelector('[role=status]').textContent, /渠道 ID 已被使用/);
   assert.equal(panel.querySelector('[data-retry]').hidden, true);
   assert.equal(clock.length, 0);
@@ -58,9 +58,10 @@ test('QR displays waiting and connected states', async t => {
   close();
 });
 
-test('manual WeCom setup submits the optional bot name', async t => {
+test('manual WeCom setup does not require a bot name', async t => {
   const elements = new Map();
   let formCreated = false;
+  let formHtml = '';
   function element(id) {
     if (!elements.has(id)) {
       elements.set(id, {
@@ -68,7 +69,7 @@ test('manual WeCom setup submits the optional bot name', async t => {
         classList: { add() {}, remove() {}, toggle() {} },
         addEventListener(name, callback) { this.handlers[name] = callback; },
         querySelector() { return { textContent: '' }; },
-        insertAdjacentHTML() { formCreated = true; },
+        insertAdjacentHTML(_position, html) { formCreated = true; formHtml = html; },
         remove() {},
       });
     }
@@ -90,13 +91,13 @@ test('manual WeCom setup submits the optional bot name', async t => {
   element('channel-form-id').value = 'wecom';
   element('channel-form-bot-id').value = 'bot-id';
   element('channel-form-wecom-secret').value = 'secret';
-  element('channel-form-wecom-name').value = ' 小助手 ';
   element('channel-form-enabled').checked = true;
   element('channel-add-btn').handlers.click();
+  assert.equal(formHtml.includes('channel-form-wecom-name'), false);
   await element('channel-form-submit').handlers.click();
 
   assert.equal(requests[0].url, '/api/channel/add');
   assert.deepEqual(requests[0].body.config, {
-    bot_id: 'bot-id', secret: 'secret', bot_name: '小助手',
+    bot_id: 'bot-id', secret: 'secret',
   });
 });

@@ -140,6 +140,10 @@ def test_qr_api_requires_auth_and_passes_optional_bot_name(monkeypatch):
         assert response.headers['cache-control'] == 'no-store'
         backend.start.assert_awaited_once_with('wecom', '小助手')
 
+        backend.start.reset_mock()
+        await channel_api.start_wecom_qr(channel_api.WecomQRStartReq(channel_id='wecom'), Response())
+        backend.start.assert_awaited_once_with('wecom', '')
+
     asyncio.run(run())
 
 
