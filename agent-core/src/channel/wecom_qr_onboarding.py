@@ -11,7 +11,7 @@ import aiohttp
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
-from channel.manager import _get_channel_configs, add_channel_config, manager
+from channel.manager import _get_channel_configs, add_channel_config, get_channel_config, manager
 
 _GENERATE_URL = 'https://work.weixin.qq.com/ai/qc/generate'
 _QUERY_URL = 'https://work.weixin.qq.com/ai/qc/query_result'
@@ -127,8 +127,7 @@ async def start(channel_id, bot_name=''):
     bot_name = bot_name.strip()
     if not channel_id:
         raise ValueError('请先填写渠道 ID。')
-    configs = await asyncio.to_thread(_get_channel_configs)
-    if any(channel['id'] == channel_id for channel in configs):
+    if await asyncio.to_thread(get_channel_config, channel_id):
         raise ValueError('该渠道 ID 已存在，请使用其他 ID。')
     now = time.monotonic()
     for key, session in list(_SESSIONS.items()):

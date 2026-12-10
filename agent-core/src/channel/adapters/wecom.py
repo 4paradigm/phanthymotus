@@ -8,6 +8,7 @@ import re
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
+from functools import partial
 from weakref import WeakValueDictionary
 
 import aiohttp
@@ -144,8 +145,8 @@ class WecomAdapter(ChannelAdapter):
                     callback(*args)
             return handle
 
-        for event, callback in [('authenticated', self._on_authenticated),
-                                ('disconnected', self._on_disconnected), ('error', self._on_sdk_error),
+        for event, callback in [('authenticated', self._on_ready),
+                                ('disconnected', self._on_disconnected), ('error', self._on_ready),
                                 ('message', self._handle_message_event), ('event', self._handle_event)]:
             client.on(event, current(callback))
 
@@ -167,14 +168,12 @@ class WecomAdapter(ChannelAdapter):
             raise WecomError(f'WeCom {detail}.') from None
         print(f'[wecom] adapter started: {self.channel_id}')
 
-    def _on_authenticated(self):
+    def _on_ready(self, error=None):
         if not (self._taken_over or (self._ready.is_set() and not self._running)):
-            self._connection_state(True, '')
-
-    def _on_sdk_error(self, error):
-        if not (self._taken_over or (self._ready.is_set() and not self._running)):
-            self._connection_state(False, f'WeCom SDK connection failed ({_sdk_error_detail(error)}).')
-            print(f'[wecom] {self._last_error}')
+            detail = '' if error is None else f'WeCom SDK connection failed ({_sdk_error_detail(error)}).'
+            self._connection_state(error is None, detail)
+            if error is not None:
+                print(f'[wecom] {detail}')
 
     def _on_disconnected(self, reason):
         if not self._taken_over:
@@ -246,10 +245,11 @@ class WecomAdapter(ChannelAdapter):
                 texts.append(str(_object(item.get(item_type)).get('content') or ''))
             elif item_type == 'image':
                 images.append(item.get('image') or {})
-        return dict(message_id=str(body.get('msgid') or ''), user_id=user,
-                    chat_id=str(body.get('chatid') or (user if chat_type == 'p2p' else '')),
-                    chat_type=chat_type, images=images,
-                    text=''.join(texts) or ('[图片]' if images else '[收到不支持的非文本消息]'))
+        msg = InboundMessage(platform=self.platform, channel_id=self.channel_id,
+                             message_id=str(body.get('msgid') or ''), user_id=user, display_name=user,
+                             chat_id=str(body.get('chatid') or (user if chat_type == 'p2p' else '')), chat_type=chat_type,
+                             text=''.join(texts) or ('[图片]' if images else '[收到不支持的非文本消息]'))
+        return msg, images
 
     async def _download_image(self, image):
         from channel import store
@@ -300,32 +300,22 @@ class WecomAdapter(ChannelAdapter):
             msg.text += f' [图片处理失败或超限：{failures} 张]'
 
     async def _process_message(self, frame, body):
-        parsed = self._extract_inbound(body)
-        req_id, msg_id = _frame_req_id(frame), parsed['message_id']
-        if not all((req_id, msg_id, parsed['user_id'], parsed['chat_id'])):
+        msg, images = self._extract_inbound(body)
+        req_id, msg_id = _frame_req_id(frame), msg.message_id
+        if not all((req_id, msg_id, msg.user_id, msg.chat_id)):
             self._sample('invalid message dropped', 'missing message, request, user or chat ID')
             return
         if self._is_duplicate(msg_id):
             return
-        text = parsed['text']
         bot_name = str(self.config.get('bot_name') or '').strip()
-        if parsed['chat_type'] == 'group' and bot_name:
+        if msg.chat_type == 'group' and bot_name:
             # Group callbacks are platform-filtered @bot interactions; only strip a known name.
-            prefix, stripped = '@' + bot_name, text.lstrip()
-            if (stripped.startswith(prefix)
-                    and (len(stripped) == len(prefix) or stripped[len(prefix)].isspace())):
-                text = stripped[len(prefix):].lstrip()
-        msg = InboundMessage(platform=self.platform, channel_id=self.channel_id,
-                             user_id=parsed['user_id'], display_name=parsed['user_id'],
-                             chat_id=parsed['chat_id'], chat_type=parsed['chat_type'],
-                             text=text, message_id=msg_id)
+            msg.text = re.sub(r'^\s*@' + re.escape(bot_name) + r'(?=\s|$)\s*', '', msg.text)
         context = _ReplyContext(req_id, time.time())
         self._inbound_reply_contexts[msg_id] = context
         try:
-            if parsed['images']:
-                async def prepare_attachments():
-                    await self._prepare_images(msg, parsed['images'])
-                msg.prepare_attachments = prepare_attachments
+            if images:
+                msg.prepare_attachments = partial(self._prepare_images, msg, images)
             if (await self._on_message(msg)) is True:
                 self._msgid_to_req[msg_id] = context
                 while len(self._msgid_to_req) > REQ_ID_MAX:
@@ -397,28 +387,25 @@ class WecomAdapter(ChannelAdapter):
     async def _upload_reply_image(self, data, extension):
         from aibot import generate_req_id
 
-        async def command(name, body):
+        async def command(name, body, result_key=None):
             result = await self._send_body(generate_req_id(name), body, cmd=name)
-            return _object(result.get('body'))
+            value = _object(result.get('body')).get(result_key)
+            if result_key and (not isinstance(value, str) or not value):
+                label = 'an upload ID' if result_key == 'upload_id' else 'a media ID'
+                raise WecomError(f'WeCom image upload did not return {label}.')
+            return value
 
         chunks = (len(data) + IMAGE_UPLOAD_CHUNK_BYTES - 1) // IMAGE_UPLOAD_CHUNK_BYTES
-        result = await command('aibot_upload_media_init', {
+        upload_id = await command('aibot_upload_media_init', {
             'type': 'image', 'filename': f'image{extension}', 'total_size': len(data),
             'total_chunks': chunks, 'md5': hashlib.md5(data, usedforsecurity=False).hexdigest(),
-        })
-        upload_id = result.get('upload_id')
-        if not isinstance(upload_id, str) or not upload_id:
-            raise WecomError('WeCom image upload did not return an upload ID.')
+        }, 'upload_id')
         for index in range(chunks):
             chunk = data[index * IMAGE_UPLOAD_CHUNK_BYTES:(index + 1) * IMAGE_UPLOAD_CHUNK_BYTES]
             await command('aibot_upload_media_chunk', {
                 'upload_id': upload_id, 'chunk_index': index, 'base64_data': base64.b64encode(chunk).decode('ascii'),
             })
-        result = await command('aibot_upload_media_finish', {'upload_id': upload_id})
-        media_id = result.get('media_id')
-        if not isinstance(media_id, str) or not media_id:
-            raise WecomError('WeCom image upload did not return a media ID.')
-        return media_id
+        return await command('aibot_upload_media_finish', {'upload_id': upload_id}, 'media_id')
 
     async def _close_after_failed_send(self):
         """Drain bounded cleanup even under repeated caller cancellation."""

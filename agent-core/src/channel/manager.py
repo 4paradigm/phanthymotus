@@ -599,9 +599,7 @@ class ChannelManager:
     async def _start_adapter(self, ch_cfg: dict, retries: int = 3, delay: float = 5.0):
         """Start a channel, serially following config changes during authentication."""
         channel_id = ch_cfg['id']
-        while True:
-            if not await self._start_adapter_once(ch_cfg, retries=retries, delay=delay):
-                return
+        while await self._start_adapter_once(ch_cfg, retries=retries, delay=delay):
             # Cleanup can await: read again so newer updates, Stop and Delete win.
             ch_cfg = get_channel_config(channel_id)
             if not ch_cfg or not ch_cfg.get('enabled'):

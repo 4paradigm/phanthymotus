@@ -15,7 +15,7 @@ import config
 from api import channel as api, inspection, motus_stream
 from channel import acl, wecom_qr_onboarding as qr
 from channel import manager as cm
-from channel.adapter import Attachment, OutboundMessage, PartialSendError
+from channel.adapter import Attachment, InboundMessage, OutboundMessage, PartialSendError
 from channel.adapters import wecom as w
 
 pytestmark = pytest.mark.asyncio
@@ -69,7 +69,7 @@ class TestProtocol:
         {'mixed': {'msg_item': 1}, 'msgtype': 'mixed'},
     ])
     async def test_malformed_payload(self, payload):
-        assert isinstance(adapter()._extract_inbound(body() | payload), dict)
+        assert isinstance(adapter()._extract_inbound(body() | payload)[0], InboundMessage)
 
     async def test_mixed_prefix_and_dedup(self):
         channel = adapter()
@@ -77,8 +77,8 @@ class TestProtocol:
         mixed = body(kind='mixed') | {'mixed': {'msg_item': [None, 'bad',
             {'msgtype': 'text', 'text': {'content': 'hello'}}, {'msgtype': 'text', 'text': 1},
             {'msgtype': 'image', 'image': image}]}}
-        assert channel._extract_inbound(mixed)['text'] == 'hello'
-        assert channel._extract_inbound(mixed)['images'] == [image]
+        message, images = channel._extract_inbound(mixed)
+        assert message.text == 'hello' and images == [image]
         channel.config['bot_name'] = '小助手'
         for index, text in enumerate(['@小助手 你好', '@其他人 你好']):
             payload = body(str(index), text=text, chatid='group') | {'chattype': 'group'}
