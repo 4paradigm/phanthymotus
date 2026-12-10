@@ -894,6 +894,9 @@ html, body {
   background-position: right 10px center;
   background-repeat: no-repeat;
 }
+#tool-config-overlay select.tool-config-input::picker-icon {
+  display: none;
+}
 #tool-config-overlay select.tool-config-input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -908,6 +911,7 @@ html, body {
     padding-right: 12px;
     background-image: none;
   }
+  #tool-config-overlay select.tool-config-input::picker-icon { display: revert; }
   #tool-config-overlay select.tool-config-input:focus-visible { outline: auto; }
 }
 
@@ -970,8 +974,8 @@ html, body {
   border-radius: var(--radius-sm);
   background: var(--bg);
 }
-.vla-cam-row > .tool-config-label { margin: 0; }
-.vla-cam-row .tool-config-input { display: block; margin-top: 4px; }
+.vla-cam-row > .tool-config-label { display: block; margin: 0; }
+.vla-cam-row .tool-config-input { margin-top: 4px; }
 .vla-cam-meta { min-width: 0; }
 .vla-cam-id,
 .vla-cam-topic {
