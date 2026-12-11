@@ -283,7 +283,9 @@ def test_native_overrides_support_gravity_constraints_and_reject_bad_types(tmp_p
     })
     assert params['Optimizer/GravitySigma'] == '0.15'
     assert params['Mem/UseOdomGravity'] == 'true'
+    assert params['Reg/Force3DoF'] == 'true'
     assert mod.native_overrides({'Mem/UseOdomGravity': False}) == {'Mem/UseOdomGravity': 'false'}
+    assert mod.native_overrides({'Reg/Force3DoF': False}) == {'Reg/Force3DoF': 'false'}
     for bad in (
         {'Optimizer/GravitySigma': -0.1},
         {'Optimizer/GravitySigma': True},

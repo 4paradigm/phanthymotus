@@ -58,7 +58,8 @@ def mapping_parameters(database_path, namespace, settings):
         'approx_sync': False, 'topic_queue_size': settings['max_pending'],
         'sync_queue_size': settings['max_pending'], 'qos_odom': 1, 'qos_scan': 1,
         'wait_for_transform': .2, 'latch': True,
-        'Reg/Strategy': '1', 'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
+        'Reg/Strategy': '1', 'Reg/Force3DoF': 'true',
+        'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
         'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
         'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
@@ -107,7 +108,7 @@ def native_overrides(values):
     # default: preserve native defaults and the scan-only/ICP/TORO pipeline.
     if not isinstance(values,dict):raise ValueError('native_parameters must be an object')
     numeric_allowed={'RGBD/LinearUpdate','RGBD/AngularUpdate','Rtabmap/DetectionRate','Optimizer/GravitySigma'}
-    bool_allowed={'Mem/UseOdomGravity'}
+    bool_allowed={'Mem/UseOdomGravity', 'Reg/Force3DoF'}
     result={}
     for key,value in values.items():
         if key in bool_allowed:
