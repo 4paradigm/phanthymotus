@@ -268,6 +268,27 @@ def _import_without_forking():
 _warm_platform_uname()
 
 
+# espeak-ng 1.51 (Ubuntu 24.04, so the DRIVE OS 7 image) reads Han characters
+# with its `cmn` voice as English letter names — 小范小范 comes out as
+# "(en)zaɪ ə ɹə θɹiː fan fɔː…", and so does 小饭小饭 and every other Chinese
+# phrase, which leaves a wake word matching noise. Its `cmn-latn-pinyin` voice
+# reads them correctly (ɕ j ɑu f a n). 1.50, on the Jetson images, has only
+# `cmn`, and that one works. Measured on the A3 ADU and Orin 6, 2026-12-12.
+_CMN_VOICES = ("cmn-latn-pinyin", "cmn")
+
+
+def _espeak_voice(lang, backend_cls):
+    """The espeak voice to build for *lang*: the first Mandarin voice that reads
+    Han characters on this espeak, or *lang* itself."""
+    if lang != "cmn":
+        return lang
+    try:
+        available = backend_cls.supported_languages()
+    except Exception:  # noqa: BLE001 - an older or stubbed phonemizer: keep cmn
+        return lang
+    return next((voice for voice in _CMN_VOICES if voice in available), lang)
+
+
 def _get_espeak_backend(lang):
     global _ESPEAK_SEP
     # The import is what forks, so the guard has to cover it. Everything else in
@@ -279,7 +300,8 @@ def _get_espeak_backend(lang):
             _ESPEAK_SEP = Separator(phone=' ', word='  ', syllable='')
         if lang not in _ESPEAK_BACKENDS:
             from phonemizer.backend import EspeakBackend
-            _ESPEAK_BACKENDS[lang] = EspeakBackend(lang, with_stress=False)
+            _ESPEAK_BACKENDS[lang] = EspeakBackend(_espeak_voice(lang, EspeakBackend),
+                                                   with_stress=False)
         return _ESPEAK_BACKENDS[lang]
 
 
@@ -437,7 +459,7 @@ _SIMILAR_GROUPS = [
     {'l', 'r', 'ɹ'},      # liquids
     {'t', 'tsh'},         # stop ~ affricate
     {'f', 't'},           # common confusion in noisy env
-    {'x', 'h'},           # velar/glottal fricatives
+    {'x', 'h', 'χ'},      # velar/glottal/uvular fricatives (espeak 1.51 writes 好 as χ)
     {'ɑu', 'au', 'ɑo', 'ao'},  # diphthong variants
     {'ou', 'uo'},         # vowel variants
     {'i', 'i.'},          # apical vowel variant

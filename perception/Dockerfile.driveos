@@ -36,6 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-antlr4 python3-cffi python3-coloredlogs python3-colorlog \
         python3-flatbuffers python3-packaging python3-protobuf \
         python3-six python3-sympy python3-tqdm python3-typing-extensions \
+        python3-joblib python3-attr python3-regex python3-babel python3-isodate \
+        python3-rdflib python3-uritemplate python3-dateutil python3-termcolor \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
@@ -55,6 +57,15 @@ from ai_edge_litert.interpreter import Interpreter; \
 from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
 cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \
 print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)'
+
+# asr_kws matches the wake word on phonemes. Without phonemizer it falls back to
+# characters, so 小饭 no longer matches 小范. And espeak-ng 1.51's `cmn` voice
+# cannot read Han characters at all (asr.py `_CMN_VOICES`), so check the voice
+# the card will actually use reads one.
+RUN PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1 python3 -c '\
+from phonemizer.backend import EspeakBackend; \
+ipa = EspeakBackend("cmn-latn-pinyin").phonemize(["小范"], strip=True)[0]; \
+assert "f" in ipa and "(en)" not in ipa, ipa; print("[build] phonemizer cmn:", ipa)'
 
 # ── audio_msgs, built against Jazzy. Same path as the Jetson image (/ros_ws)
 # so anything that sources /ros_ws/install/setup.bash works on both.
