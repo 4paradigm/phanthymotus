@@ -445,14 +445,14 @@ def test_distinct_control_output_ports_pass_control_interfaces_without_conflict(
     driver.topic_outs[navi] = [
         {'topic': base_topic, 'format': 'control/velocity'},
         {'topic': '/actucore/navi/view', 'format': 'image/jpeg'},
-        {'topic': head_topic, 'format': 'control/velocity'},
+        {'topic': head_topic, 'format': 'control/head_velocity'},
     ]
     layout = {
         'cards': [_card(navi, 'navi'), _card(loco, 'loco_servo'), _card(head, 'head_servo')],
         'connections': [
             _conn(navi, loco, fmt='control/velocity', topic=base_topic),
             {'fromCardId': navi, 'toCardId': head, 'toPortIdx': '0',
-             'format': 'control/velocity', 'fromTopic': head_topic, **head_port},
+             'format': 'control/head_velocity', 'fromTopic': head_topic, **head_port},
         ],
     }
 
