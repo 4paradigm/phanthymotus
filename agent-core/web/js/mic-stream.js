@@ -11,6 +11,44 @@
 
 import { deviceConstraint } from './browser-source.js';
 
+const PCM_RATE = 16000;
+const FRAME_SAMPLES = 512; // 32 ms of PCM at 16 kHz.
+const PCM_PROCESSOR = 'motus-pcm-mic';
+
+function pcmFramer(inputRate, send) {
+  let phase = 0;
+  let frame = new DataView(new ArrayBuffer(FRAME_SAMPLES * 2));
+  let used = 0;
+  return (samples) => {
+    const end = samples.length * PCM_RATE;
+    for (; phase < end; phase += inputRate) {
+      const pcm = Math.max(-1, Math.min(1, samples[Math.floor(phase / PCM_RATE)]));
+      frame.setInt16(2 * used++, pcm * (pcm < 0 ? 32768 : 32767), true);
+      if (used === FRAME_SAMPLES) {
+        send(frame.buffer);
+        frame = new DataView(new ArrayBuffer(FRAME_SAMPLES * 2));
+        used = 0;
+      }
+    }
+    phase -= end;
+  };
+}
+
+if (typeof registerProcessor === 'function') {
+  class MicPcmProcessor extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.pushSamples = pcmFramer(sampleRate, (frame) => this.port.postMessage(frame, [frame]));
+    }
+    process(inputs) {
+      const samples = inputs[0]?.[0];
+      if (samples) this.pushSamples(samples);
+      return true;
+    }
+  }
+  registerProcessor(PCM_PROCESSOR, MicPcmProcessor);
+}
+
 let _stream = null;
 let _audioCtx = null;
 let _ws = null;
@@ -24,7 +62,7 @@ let _starting = null;
 /** The `audio` constraint for getUserMedia. Exported for the tests. */
 export function micConstraints(deviceId, rawMic = false) {
   return {
-    channelCount: 1, sampleRate: 16000,
+    channelCount: 1, sampleRate: PCM_RATE,
     echoCancellation: !rawMic,
     noiseSuppression: !rawMic,
     autoGainControl: !rawMic,
@@ -122,21 +160,37 @@ async function _start(gen, wsUrl, onStateChange, getOptions) {
     console.info(`[mic] capturing: ${track ? track.label || '(unlabelled)' : '(no track)'}`
       + (deviceId ? ' (selected device)' : ' (browser default)'));
 
-    // 目标采样率 16kHz
-    const TARGET_RATE = 16000;
-    // 浏览器可能不支持 16kHz AudioContext，用原生采样率 + 重采样
-    audioCtx = new AudioContext({ sampleRate: TARGET_RATE });
-
-    // 如果浏览器忽略 sampleRate hint，需要手动重采样
-    const actualRate = audioCtx.sampleRate;
-    const downsampleRatio = actualRate / TARGET_RATE;
-
+    try {
+      audioCtx = new AudioContext({ sampleRate: PCM_RATE });
+    } catch (err) {
+      if (err.name !== 'NotSupportedError') throw err;
+      audioCtx = new AudioContext();
+    }
     const source = audioCtx.createMediaStreamSource(stream);
+    const sendFrame = (frame) => {
+      if (!cancelled() && _ws?.readyState === WebSocket.OPEN) _ws.send(frame);
+    };
 
-    // 使用 ScriptProcessorNode (广泛兼容)
-    // bufferSize 4096 → ~256ms at 16kHz, 足够低延迟
-    const bufferSize = 4096;
-    const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+    let processor;
+    if (audioCtx.audioWorklet && typeof AudioWorkletNode === 'function') {
+      try {
+        await audioCtx.audioWorklet.addModule(import.meta.url);
+        if (cancelled()) { release(); return false; }
+        processor = new AudioWorkletNode(audioCtx, PCM_PROCESSOR, { channelCount: 1 });
+        processor.port.onmessage = ({ data }) => sendFrame(data);
+      } catch (err) {
+        if (cancelled()) { release(); return false; }
+        console.warn('[mic-stream] AudioWorklet unavailable:', err);
+      }
+    }
+    if (!processor) {
+      // Keep the compatibility callback at or below the PCM frame duration.
+      const samplesPerFrame = FRAME_SAMPLES * audioCtx.sampleRate / PCM_RATE;
+      const bufferSize = Math.max(256, 2 ** Math.floor(Math.log2(samplesPerFrame)));
+      const pushSamples = pcmFramer(audioCtx.sampleRate, sendFrame);
+      processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
+      processor.onaudioprocess = (event) => pushSamples(event.inputBuffer.getChannelData(0));
+    }
 
     // Connect WebSocket
     ws = new WebSocket(wsUrl);
@@ -153,32 +207,6 @@ async function _start(gen, wsUrl, onStateChange, getOptions) {
     // 提交。此后由 _stopMic 负责释放。
     _stream = stream; _audioCtx = audioCtx; _ws = ws;
     stream = audioCtx = ws = null;
-
-    processor.onaudioprocess = (e) => {
-      if (!_ws || _ws.readyState !== WebSocket.OPEN) return;
-      const float32 = e.inputBuffer.getChannelData(0);
-
-      let samples;
-      if (Math.abs(downsampleRatio - 1) < 0.01) {
-        samples = float32;
-      } else {
-        // 简单线性重采样
-        const outLen = Math.floor(float32.length / downsampleRatio);
-        samples = new Float32Array(outLen);
-        for (let i = 0; i < outLen; i++) {
-          samples[i] = float32[Math.floor(i * downsampleRatio)];
-        }
-      }
-
-      // Float32 → Int16 PCM
-      const int16 = new Int16Array(samples.length);
-      for (let i = 0; i < samples.length; i++) {
-        const s = Math.max(-1, Math.min(1, samples[i]));
-        int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-      }
-
-      _ws.send(int16.buffer);
-    };
 
     source.connect(processor);
     // Connect to a silent destination (processor must be connected to stay alive, but we don't want playback)
@@ -210,6 +238,7 @@ function _stopMic() {
     _stream = null;
   }
   if (_workletNode) {
+    _workletNode.port?.close();
     _workletNode.disconnect();
     _workletNode = null;
   }
