@@ -859,6 +859,15 @@ def offered_name(full_name: str, offered: set) -> bool:
     return len(dropped) == 1
 
 
+class ToolCallError(str):
+    """A `str` subclass marking a failed `call_tool` result.
+
+    Preserves full `str` compatibility for all existing callers (LLM tool-role
+    messages, JSON serialization, string comparisons) while letting callers
+    distinguish tool failures structurally without guessing from localized text.
+    """
+
+
 async def call_tool(full_name: str, args: dict) -> str:
     """
     调用 MCP 工具。full_name 格式: 'mcp__<mcp_id>__<tool_name>'
@@ -882,7 +891,7 @@ async def call_tool(full_name: str, args: dict) -> str:
         # 原有逻辑：3-part split
         parts = full_name.split('__', 2)
         if len(parts) != 3:
-            return f'工具名格式错误: {full_name}'
+            return ToolCallError(f'工具名格式错误: {full_name}')
         _, mcp_id, tool_name = parts
 
         # A split tool's real name has four segments
@@ -907,8 +916,9 @@ async def call_tool(full_name: str, args: dict) -> str:
                 args = {**args, 'action': real_action}
             elif matches:
                 opts = ', '.join(sorted(f'mcp__{mcp_id}__{t}__{a}' for t, a in matches))
-                return (f'工具名 {full_name} 不明确：{len(matches)} 个工具都有 '
-                        f'{tool_name} 动作。请使用完整名称之一：{opts}')
+                return ToolCallError(
+                    f'工具名 {full_name} 不明确：{len(matches)} 个工具都有 '
+                    f'{tool_name} 动作。请使用完整名称之一：{opts}')
             elif '__' in tool_name:
                 # The opposite failure: the model kept the tool segment but used
                 # an action the card no longer declares, so `split_map` had no
@@ -938,7 +948,7 @@ async def call_tool(full_name: str, args: dict) -> str:
 
     info = registry.get(mcp_id)
     if not info:
-        return f'MCP {mcp_id} 未注册'
+        return ToolCallError(f'MCP {mcp_id} 未注册')
 
     # Internal tools (agentcore) — dispatch locally
     if info.get('transport') == 'internal':
@@ -983,7 +993,7 @@ async def call_tool(full_name: str, args: dict) -> str:
         args, transfer_error = await _transfer_file_args(
             mcp_id, url, input_schema, args)
         if transfer_error:
-            return transfer_error
+            return ToolCallError(transfer_error)
 
     # ── 参数校验：按工具声明的 inputSchema 验证 LLM 生成的参数 ──────────────
     if input_schema:
@@ -994,7 +1004,7 @@ async def call_tool(full_name: str, args: dict) -> str:
             if ve.schema_path:
                 msg += f' (schema path: {"/".join(str(p) for p in ve.schema_path)})'
             print(f'[mcp] {full_name} validation error: {msg}')
-            return msg
+            return ToolCallError(msg)
 
     # Auto-config: start 前自动 apply 已保存的 config
     action = args.get('action')
@@ -1020,7 +1030,7 @@ async def call_tool(full_name: str, args: dict) -> str:
                     cfg_text = (cfg_result.get('content') or [{}])[0].get('text', '{}')
                     cfg_parsed = json.loads(cfg_text)
                     if not cfg_parsed.get('adapter_ok', True):
-                        return f'[{tool_name}] 配置无效（缺少 url/key），请在设备面板中检查配置后再启动。'
+                        return ToolCallError(f'[{tool_name}] 配置无效（缺少 url/key），请在设备面板中检查配置后再启动。')
                 except (json.JSONDecodeError, IndexError, KeyError):
                     pass
             else:
@@ -1029,8 +1039,9 @@ async def call_tool(full_name: str, args: dict) -> str:
                 # those in on a camera card has been sent to the wrong form.
                 missing = missing_required_config(find_tool(mcp_id, tool_name), {})
                 if missing:
-                    return (f'[{tool_name}] 尚未配置：缺少 {"、".join(missing)}，'
-                            f'请先在设备面板中填写后再启动。')
+                    return ToolCallError(
+                        f'[{tool_name}] 尚未配置：缺少 {"、".join(missing)}，'
+                        f'请先在设备面板中填写后再启动。')
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1041,7 +1052,7 @@ async def call_tool(full_name: str, args: dict) -> str:
     except (asyncio.TimeoutError, aiohttp.ServerTimeoutError):
         msg = f'[{tool_name}] MCP 调用超时（{int(timeout.total)}s），设备可能正在执行耗时操作（如地图上传/定位）。请稍后重试。'
         print(f'[mcp] {full_name} timeout after {timeout.total}s')
-        return msg
+        return ToolCallError(msg)
 
     # The driver answered with a JSON-RPC error. Hand it to the model verbatim —
     # this is the difference between "the model retries correctly" and "the model
@@ -1053,12 +1064,13 @@ async def call_tool(full_name: str, args: dict) -> str:
         print(f'[mcp] {full_name} → error {code}: {emsg}')
         valid = sorted((info.get('split_map') or {}).keys()) or sorted(info.get('tools') or [])
         hint = f' 该设备可用工具：{", ".join(valid)}' if code == -32601 and valid else ''
-        return f'[{tool_name}] 调用失败（{code}）：{emsg}。此次调用未执行任何动作。{hint}'
+        return ToolCallError(f'[{tool_name}] 调用失败（{code}）：{emsg}。此次调用未执行任何动作。{hint}')
 
     # MCP call result: list of content items
     content_items = result.get('content', [])
     if not content_items:
-        return result.get('text', str(result))
+        raw_text = result.get('text', str(result))
+        return ToolCallError(raw_text) if result.get('isError') else raw_text
 
     # 图片 → multimodal list
     images = [c for c in content_items if c.get('type') == 'image']
@@ -1076,7 +1088,7 @@ async def call_tool(full_name: str, args: dict) -> str:
                 lines.append(
                     f'Error: cannot parse image contents — this model does not accept '
                     f'image input. Image: [{mime} | {approx} bytes]')
-            return '\n'.join(lines)
+            return ToolCallError('\n'.join(lines))
         parts_list = []
         for img in images:
             data   = img.get('data', '')
@@ -1124,7 +1136,7 @@ async def call_tool(full_name: str, args: dict) -> str:
         except (json.JSONDecodeError, IndexError):
             pass
 
-    return text_result
+    return ToolCallError(text_result) if result.get('isError') else text_result
 
 
 # ── 便捷查询 ─────────────────────────────────────────────────────────────────────
@@ -1233,7 +1245,7 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
             text = args.get('text', '') or ''
             files = args.get('files', []) or []
             if not text and not files:
-                return 'Error: provide "text" and/or "files".'
+                return ToolCallError('Error: provide "text" and/or "files".')
             from channel.manager import manager as channel_mgr
             # instance_id 由 llm.py 从画布绑定注入（_bound_instance_ids），
             # 用它解析卡片上选的 channel —— 卡片配置必须真正决定回复去向
@@ -1246,7 +1258,7 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
                 expect_reply=args.get('expect_reply', False),
                 trusted_bot_id=args.get('trusted_bot_id', ''),
             )
-        return f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".'
+        return ToolCallError(f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".')
 
     # Default: return info for other internal tools
     return json.dumps({'status': 'ok', 'tool': tool_name})
