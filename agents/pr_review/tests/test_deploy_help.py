@@ -7,7 +7,7 @@ from agents.pr_review.comments import _deploy_help
 from agents.pr_review.models import BuildResult, BuildTarget
 
 REPO = Path(__file__).resolve().parents[3]
-RUN = "curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- "
+RUN = "curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- "
 
 
 def _built(target, driver_path=None):
