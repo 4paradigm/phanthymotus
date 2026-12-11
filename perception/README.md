@@ -72,6 +72,19 @@ checks elapsed device time and measured motion across that transition.
 
 The ASR plugin (VAD + speech recognition) has strict requirements on the audio stream it receives. Any mic driver that does not meet these requirements will produce no output.
 
+### Whisper Turbo Q5
+
+`sensevoice-small` remains the default ASR model. Select
+`asr_model: whisper-turbo-q5` with `device: gpu` to use the optional
+multilingual whisper.cpp CUDA backend (8 languages: `zh`, `en`, `ja`, `fr`,
+`de`, `es`, `ru`, `th`, with Japanese, Thai and Russian LoRA adapters). The
+pinned runtime/model bundle downloads on first load and releases its GPU
+worker once the last instance stops. In the ASR configuration, `Whisper 识别语种`
+(`whisper_language`) defaults to automatic detection per speech segment, and
+automatic detection reuses base encoder features for non-LoRA languages to
+avoid redundant encoding. Select a fixed language to decode directly and skip
+language detection.
+
 ### ROS2 Message Type
 
 ```
@@ -154,6 +167,13 @@ token is unavailable. If timing is unavailable, a wake word at the utterance
 start can use the VAD onset; a spoken prefix returns `unknown`. Recognition
 and wake triggering continue normally. Check token timing accuracy on the
 robot; the timestamps do not establish the physical alignment error by themselves.
+
+Whisper Turbo Q5 does not provide word or token timestamps. Text wake-word
+matching still works. Wake direction follows the no-timing rule above: a wake
+word at the utterance start can use the VAD onset, while a spoken prefix before
+the wake word returns `unknown`. Use a timestamp-capable backend when wake
+direction must be matched after other speech.
+
 Direction history keeps up to 60 seconds / 1201 events, covering a 30-second
 VAD segment plus queueing margin at Bumi's maximum 20 Hz publication rate.
 The worker snapshots history before transcription, so later direction events
@@ -714,6 +734,8 @@ and `mms-th` both run on sherpa-onnx, so `sherpa_onnx` identified neither.
 | `matcha-zh-en` | matcha-icefall-zh-en + vocos | 中 / 英 | ONNX Runtime | `/models/sherpa-onnx/tts` |
 | `mms-th` | MMS-TTS-THAI-MALE-NARRATOR | ไทย only | ONNX Runtime | `/models/mms-th` |
 | `kokoro-multi` | Kokoro-82M v1.0 | 英 / 中 / 日 / 西 / 法 / 意 / 葡 / 印地, code-switching | ONNX Runtime | `/models/kokoro-multi/<device>` |
+| `phanthyvoice-multi` | Kokoro-82M fine-tune, 6 G1 voicepacks | 中 / 英 / 日 / 俄 / 德 / 法 / 西 / 泰, code-switching | TensorRT, GPU | `/models/phanthyvoice-multi/<jp>` |
+| `phanthyvoice-zh-en` | Kokoro-82M fine-tune, 6 female voicepacks | 中 / 英, code-switching | TensorRT, GPU | `/models/phanthyvoice-zh-en/<jp>` |
 
 `vits2_trt` and `sherpa_onnx` still resolve, via `ENGINE_ALIASES` in
 `plugins/tts.py`, and underscores fold to hyphens first so `vits2_zh_en` works too.
@@ -781,6 +803,57 @@ Known limitation, sherpa's FSTs rather than this code: `电话13800138000` becom
 `一百三十八亿零一十三万八千` — `phone-zh.fst` does not match a bare number, so
 `number-zh.fst` reads it as a quantity. And a bare `2026.` with no `年` reads as
 `二千零二十六`; the year form needs the context character.
+
+### `phanthyvoice-multi` and `phanthyvoice-zh-en`, Kokoro on TensorRT
+
+Two fine-tunes of Kokoro-82M v1.0, both by lanxijiang, served by one runtime and
+one adapter (`plugins/kokoro_trt.py`). Each is three FP32 TensorRT plans — encoder,
+acoustic network, vocoder — plus six voicepacks, which are `[1,256]` style vectors
+on the resident model. Each engine has its own language and voicepack dropdowns,
+listing only what its model has, and changing either reloads nothing. Adding a third fine-tune is a row in
+`KOKORO_TRT_ARCHIVES` (`utils/model_downloader.py`) and one in
+`KOKORO_TRT_ENGINES` (`plugins/tts.py`), not code.
+
+- **Archives.** One per engine per JetPack line, on COS under `kokoro-trt/`, pinned
+  by size and SHA256, picked by the running TensorRT like VITS2's. Each carries
+  `vocab.json`, `manifest.json`, `voices/`, and the frontend's dictionaries and
+  offline data (`frontend_lexicon.json`, `frontend_data/`, spaCy's English model).
+  `phanthyvoice-multi` is the V20 release mirrored unchanged from ModelScope
+  `lanxijiang/Kokoro-Multi-TRT-JP61`; `phanthyvoice-zh-en` is exp8k from
+  `lanxijiang/xiaoyou01` (JP6: the 2026-12-08 "unified" plans; JP5: the 2026-12-04
+  v2 plans), repacked with the V20 frontend data and one lexicon: V20's, plus all of
+  the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
+  business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
+  audit-only by its own policy and is left out.
+- **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
+  source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
+  computes them from the acoustic stage's F0. The runtime recognises the variant by
+  the plan's inputs; the JP6 plans have the source inside, like V20's.
+- **Frontend** (`plugins/kokoro_trt_frontend.py`): misaki phonemes for zh/en/ja,
+  espeak rules for ru/de/fr/es, FastThaiG2P for th, VITS2's number rules shared. A
+  model whose vocabulary is Kokoro's original 114 symbols gets the legacy
+  substitutions automatically. Importing `misaki.espeak` repoints phonemizer at the
+  espeak-ng bundled in `espeakng-loader`; the frontend points it straight back at the
+  system library, so `asr_kws` in the same process keeps the espeak its thresholds
+  were tuned on (checked on both Orins: identical phonemes before and after, one
+  libespeak-ng loaded). misaki is installed `--no-deps` for the same reason — it
+  pins `phonemizer-fork`, and the image keeps `phonemizer` 3.4.0.
+
+**Image cost.** The frontend's Python dependencies are one Dockerfile layer
+(`requirements.kokoro-trt.txt`, `ENABLE_KOKORO_TRT=0` to omit it). Measured on
+`release.261209.ed46252`: **362 MB installed / 86 MB compressed on JP6.1, 394 MB /
+101 MB on JP5.11.** 249 MB of it is `unidic-lite`, the Japanese dictionary behind
+misaki's Cutlet, needed only by `phanthyvoice-multi`; spaCy is 27 MB,
+`espeakng-loader` 21 MB, misaki 15 MB. Weights, voicepacks and the lexicon are not
+in the image - they download with the model.
+
+Measured 2026-12-08 in-process, warm, one sentence of 3–6 s audio:
+
+| | first audio | RTF |
+|---|---|---|
+| `phanthyvoice-multi`, Orin 6 (JP6.1) | 0.25–0.42 s | 0.07–0.09 |
+| `phanthyvoice-multi`, Orin 5 (JP5.1.1) | 0.32–0.59 s | 0.11–0.13 |
+| `phanthyvoice-zh-en`, Orin 5 (JP5.1.1) | 0.36–0.60 s | 0.11–0.13 |
 
 ### `kokoro-multi`, the multilingual voice
 
@@ -3269,6 +3342,28 @@ weights, so it cannot drift out of order or out of date — and falls back to th
 Legacy model names (`yolov8s-worldv2`, `yolov8s-world`, `yoloe-26s`) still
 resolve — a card saved before the switch must not come back as `state: error`.
 
+### Choosing a vop model
+
+The `model` setting picks one row of
+`VOP_MODEL_BUNDLES` in `utils/model_downloader.py`; the enum on the card is
+that table's keys, so there is no second list to keep in step. It is
+`scope: "tool"`: set in the sidebar's vop settings and never shown on a card,
+because every card runs the one loaded engine
+(`agent-core/web/js/config-scope.js`).
+
+| `model` | Weights | Input | Classes | Notes |
+|---|---|---|---|---|
+| `yoloe-26s-seg` | ultralytics YOLOE-26 s | 640×640 | 144 | default, fastest (`confidence: 0.3`) |
+| `ovdeim-m-768` | OV-DEIM-M (17.95M exported params) | 768×768 | 220 | opt-in, NMS-free end-to-end `(1, 300, 6)`, JP5.11 & JP6.1 (recommended `confidence: 0.45–0.51`) |
+
+Every row exports an NMS-free end-to-end head and decodes through the same
+`decode_detections` path without per-frame Python NMS. Each model downloads
+into its own `/models/vop/<model>/` directory so separate `vocab.json` files
+never overwrite each other. Switching `model` via `config` retires every
+running instance (they share one engine), drops the old engine, and loads the
+new one on the next `start` — the same thing a config change to one instance
+already does to that instance. A switch is refused while an engine is loading.
+
 ### vop's streamed payload: `publish_bbox` and `publish_color`
 
 `timestamp` is the publication time. For camera input, `image_stamp` is the
@@ -3293,6 +3388,12 @@ vop:
 | `publish_color: off` | — | 0 |
 | `publish_color: name` | `"color": "dim muted azure", "brightness": 120.9` | 27 |
 | `publish_color: full` | the twelve numbers and four labels of `color_stats` | 239 |
+
+`publish_overlay: true` (off by default, as on pose) makes a streaming
+instance also publish the frame with its boxes, class names and confidences
+drawn on it, on `{output}/overlay_img` (`sensor_msgs/CompressedImage`, JPEG,
+carrying the source frame's header). It costs a draw and a JPEG encode per
+frame.
 
 Defaults give 118 B per object, against 329 B for everything.
 
