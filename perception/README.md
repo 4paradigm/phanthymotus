@@ -4425,6 +4425,56 @@ at the form rather than the schema (`web/js/sidebar.js`):
   this — it is read by a model, not shown in the form.
 
 
+## 直播推流 (`stream`)
+
+Wire a camera's `image/jpeg` output and a microphone's `audio/pcm-16k` output into the card.
+`start_stream` encodes both into one stream and pushes it to the URL entered on the card (protocol is inferred from the scheme):
+
+| scheme | outlet |
+| --- | --- |
+| `rtmp://` / `rtmps://` | a live platform (Bilibili, Douyu, Huya, YouTube, Twitch, SRS, etc.); the stream key belongs to the address |
+| `tcp://host:port` | MPEG-TS over TCP: this machine listens and a player opens `tcp://host:port`. RTSP is not offered — the ffmpeg in this image (4.4) has no listen mode in its rtsp *muxer* (`-h muxer=rtsp` lists no `rtsp_flags`), so it cannot serve one; measured on Q5 |
+
+The card has no settings modal (`configSchema` is omitted): `url`, `fps` (default 15), and `bitrate_kbps` (default 2500) are entered directly on the card for `start_stream`, and `stop_stream` stops streaming.
+
+Which input is the picture and which is the sound is decided from the ROS graph **by message
+type**, never by topic name or by wiring order — the canvas does not carry port order through
+to `start`, so any "first one is the camera" rule would be a coin flip.
+
+`info`, `stop_stream`, and error logs replace an RTMP URL's last path segment with `***` (a
+`tcp://host:port` has no key, and its port is what a viewer has to be told, so it is shown as
+entered), and the MCP call log omits this card's arguments entirely so stream keys never land
+on disk. Every action but `info` declares `readOnly: false`: `peer/tools.py` treats the whole
+perception layer as read-only to a `viewer` peer, which is true of ASR/TTS/OCR and false here,
+so without that declaration a viewer peer could start a stream to an address of its own
+choosing with no local LLM and no human in the path.
+
+Both pipes share one clock. Every tick writes the newest frame and exactly that tick's worth of
+PCM — the last frame is repeated when the camera is late, silence is padded when the microphone
+is late — so a clip's frame count matches its duration. Before launching ffmpeg, the card waits for a fresh frame (newer than 3 s); once live, a camera silent for `stall_timeout_s` (default 10 s) ends the stream and reports why.
+
+### 接口：谁进、谁出、什么格式
+
+| 方向 | 谁 | 内容 | 格式 |
+| --- | --- | --- | --- |
+| 入 | Core（画布解析连线后传 `start`） | 话题列表 | `input_topics: ["/cam","/mic"]` |
+| 入 | 相机卡 | 画面 | `image/jpeg`（`sensor_msgs/CompressedImage`） |
+| 入 | 麦克风卡 | 声音 | `audio/pcm-16k`（`audio_msgs/AudioChunk`） |
+| 入 | 人（卡面输入）/ Core | 推流地址、帧率、码率 | `start_stream` 参数：`url` / `fps` / `bitrate_kbps` |
+| 出 | 网络 | 直播流 | RTMP/FLV、MPEG-TS/TCP |
+| 出 | Core | 状态 | MCP JSON：`state`/`duration_s`/`frames`/`video_age_s`/`audio_age_s` |
+
+**没有 `topic_out`，这是有意的。** 它产出的是对外的连接，不是平台内的一条流；给它一个输出话题，
+就等于允许把它再接给别的卡，那是错的。
+
+### Measured
+
+Q5 (Orin NX), 848×480, `/nvidia_desktop/camera/rgb` + `/nvidia_desktop/mic/audio` at 15 fps:
+verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as well as cross-robot auto-discovery on UniXAI Panther. Input ages stayed between 0.01 s and 0.08 s.
+
+`ffmpeg` is already in this image (it is installed for the model decoders), so
+`Dockerfile.jetson` needs no change for this card.
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one
