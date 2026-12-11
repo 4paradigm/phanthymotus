@@ -24,7 +24,11 @@ def test_transform_returns_independent_numeric_matrix_and_rejects_bad_format():
             transforms.rigid(invalid)
 
 
-def test_transform_does_not_certify_physical_rigidity():
+def test_transform_rejects_non_rigid_matrices():
     from plugins.pointcloud_slam_transforms import rigid
-    for matrix in (np.zeros((4,4)), np.diag([-1.,2.,3.,4.])):
-        np.testing.assert_array_equal(rigid(matrix), matrix)
+    bad_bottom = np.eye(4)
+    bad_bottom[3, 0] = 1.
+    for matrix in (np.zeros((4, 4)), np.diag([-1., 2., 3., 4.]),
+                   np.diag([2., 1., 1., 1.]), np.diag([-1., 1., 1., 1.]), bad_bottom):
+        with pytest.raises(ValueError):
+            rigid(matrix)

@@ -165,7 +165,10 @@ def project_depth(points, camera_from_cloud, K, width, height):
 
 
 def camera_transform(value, field='color_from_depth'):
-    matrix = rigid(value)
+    try:
+        matrix = rigid(value)
+    except ValueError as exc:
+        raise ValueError(f'{field} must be a rigid homogeneous transform') from exc
     r = matrix[:3, :3]
     if (not np.allclose(matrix[3], [0., 0., 0., 1.], atol=1e-8, rtol=0.) or
             not np.allclose(r.T @ r, np.eye(3), atol=1e-4, rtol=0.) or np.linalg.det(r) <= 0.):
