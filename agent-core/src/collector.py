@@ -9,7 +9,7 @@ collector.py — 双队列事件收集器。
     - followup: 暂存 _priority_pending，等 turn 结束后 drain
   - P=0 事件（sensor/scheduler 等）→ 独立节奏送 bg subagent，main agent 永远不看到
   - Ring buffer 保留所有事件（供 raw_input_info 按需查询）
-  - 语音 barge-in 检测：ASR 事件 duration_ms < 阈值时视为 backchannel 丢弃
+  - 语音 barge-in 检测：ASR 事件 audio_duration_ms < 阈值时视为 backchannel 丢弃（唤醒词、停止词豁免）
 """
 
 import asyncio
@@ -20,6 +20,7 @@ from collections import deque
 
 import config
 import event_bus
+import steer_judge
 
 
 # ── P>0 管道 ─────────────────────────────────────────────────────────────────
@@ -158,6 +159,80 @@ def _extract_perf_timestamps(ev: dict):
                       'meta': {'text_length': data.get('text_length')}})
     if spans:
         ev['_perf_spans'] = spans
+
+
+def _asr_fields(ev: dict) -> dict:
+    """ASR 事件的 JSON 字段，不管它从哪条路进来。
+
+    DDS 路（topic_subscriber）把整段 JSON 放在 `text` 里、`payload` 是空 dict；MCP
+    SSE 路把它解析好放在 `payload` 里，偶尔还是没解析的 JSON 字符串。只读其中一处
+    的代码会在另一条路上静默失效 —— barge-in 阈值就是这样：它只读 `payload`，而 ASR
+    走的是 DDS，于是这个阈值从来没有生效过。两处都读，`payload` 优先。
+    """
+    data: dict = {}
+    text = ev.get('text', '')
+    if isinstance(text, str) and text.startswith('{'):
+        try:
+            parsed = _json.loads(text)
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except (ValueError, TypeError):
+            pass
+    payload = ev.get('payload')
+    if isinstance(payload, str) and payload.startswith('{'):
+        try:
+            payload = _json.loads(payload)
+        except (ValueError, TypeError):
+            payload = None
+    if isinstance(payload, dict):
+        data.update(payload)
+    return data
+
+
+def _asr_duration_ms(fields: dict) -> float:
+    """语音时长。ASR 发的字段叫 `audio_duration_ms`；`duration_ms` 是这里以前读的
+    名字，留着兼容别的发送方。"""
+    for key in ('audio_duration_ms', 'duration_ms'):
+        value = fields.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return 0.0
+
+
+def _event_facts(ev: dict) -> 'steer_judge.Facts':
+    """把一条事件翻成规则层要的事实（见 steer_judge.Facts）。"""
+    source = ev.get('source', '') or ''
+    fields = _asr_fields(ev)
+    is_asr = 'asr' in source.lower()
+    text = fields.get('text') if isinstance(fields.get('text'), str) else ''
+    if not text and isinstance(ev.get('text'), str) and not ev['text'].startswith('{'):
+        text = ev['text']
+    speaker = ''
+    for key in ('speaker_name', 'speaker_id'):
+        if fields.get(key):
+            speaker = str(fields[key])
+            break
+    duplicate = False
+    if is_asr and text and _pending_has_same_asr_text(text):
+        duplicate = True
+    elif 'scheduler:' in source.lower():
+        duplicate = any(item.get('source', '') == source
+                        for item in list(_steering_queue._queue))
+    return steer_judge.Facts(
+        source=source,
+        text=text,
+        is_asr=is_asr,
+        dialogue=bool(fields.get('dialogue')),
+        kws_triggered=bool(fields.get('kws_triggered')),
+        wake_only=bool(fields.get('wake_only')),
+        robot_speaking=bool(fields.get('robot_speaking')),
+        duration_ms=_asr_duration_ms(fields),
+        session_id=fields.get('session_id') or None,
+        session_opened_by=fields.get('session_opened_by') or None,
+        speaker=speaker,
+        bot_channel=has_bot_channel_event([ev]),
+        duplicate=duplicate,
+    )
 
 
 def _extract_asr_text_field(ev: dict) -> str:
@@ -916,11 +991,10 @@ async def _drain_loop():
             if not _busy:
                 await _emit_batch([ev], urgent=True)
             else:
-                # Barge-in 检测：ASR 事件 duration 不足时视为 backchannel，丢弃
-                if 'asr' in source.lower() and _barge_in_threshold_ms > 0:
-                    duration_ms = ev.get('payload', {}).get('duration_ms', 0)
-                    if 0 < duration_ms < _barge_in_threshold_ms:
-                        continue  # backchannel，不打断
+                # Barge-in 检测：ASR 事件太短时视为 backchannel，丢弃。时长和唤醒标记
+                # 都要从 _asr_fields 读 —— 见那里为什么只读 payload 会静默失效。
+                if steer_judge.is_barge_in_backchannel(_event_facts(ev), _barge_in_threshold_ms):
+                    continue  # backchannel，不打断
 
                 # ASR 去重：busy 时如果相同 text 已在排队中，丢弃重复
                 if 'asr' in source.lower():
