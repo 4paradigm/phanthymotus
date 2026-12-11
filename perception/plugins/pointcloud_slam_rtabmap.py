@@ -62,7 +62,7 @@ def mapping_parameters(database_path, namespace, settings):
         'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
         'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
-        'Grid/RayTracing': 'true',
+        'Grid/RayTracing': 'false',
         'RGBD/ProximityBySpace': 'true', 'RGBD/NeighborLinkRefining': 'true',
         # Scan-only one-to-one registration needs a non-null pose guess.
         'RGBD/ProximityOdomGuess': 'true', 'RGBD/ProximityPathMaxNeighbors': '1',
@@ -78,13 +78,17 @@ def mapping_parameters(database_path, namespace, settings):
     if settings.get('rgb_input') is not None:
         # Follow the default 2 Hz metric cloud stream so that successive
         # observations can preserve geometric overlap through a turn.
-        parameters.update({'Reg/Strategy': '2',
+        # Keep Reg/Strategy=1 (ICP) while RGB BoW proposes global loop closures,
+        # so loop links are not vetoed by strict visual PnP inlier counts or
+        # scan-only nodes; refine neighbor links with ICP to suppress odom jumps.
+        parameters.update({'Reg/Strategy': '1',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
                            'Rtabmap/DetectionRate': '2',
-                           'RGBD/NeighborLinkRefining': 'false',
+                           'RGBD/NeighborLinkRefining': 'true',
                            'RGBD/LoopCovLimited': 'true',
                            'RGBD/OptimizeMaxError': '5.0',
-                           'RGBD/ProximityOdomGuess': 'false',
+                           'RGBD/ProximityOdomGuess': 'true',
+                           'RGBD/LocalRadius': '6.0',
                            'Grid/RangeMax': '0'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',

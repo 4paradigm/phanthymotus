@@ -6,7 +6,7 @@ from .rgbd_imu import ImuAttitude, translation_extrinsics
 
 # Session scheduling budgets; IMU packet admission has no source-health dwell.
 VISUAL_INITIALIZATION_S = 15.
-ASSISTANCE_RETRY_S = 8.
+ASSISTANCE_RETRY_S = 20.
 TRACKING_RESET_S = 5.
 ESKF_WARM_REINIT_COOLDOWN_S = 1.
 
