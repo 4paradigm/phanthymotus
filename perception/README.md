@@ -4328,7 +4328,7 @@ Douyu STT over WebSocket, Huya TARS over WebSocket, plus offline `mock`) and exp
 two ways:
 
 1. **Continuous stream** (`topic_out`): publishes standardized `data/json` events on `/perception/livechat/events`.
-2. **On-demand polling** (`action: "read"`): auto-connects or switches room when needed and returns the latest buffered events (up to 20) plus a per-type `summary` for `agent-core` turns.
+2. **On-demand polling & disconnect** (`action: "read"` / `"disconnect"`): `read` auto-connects or switches room when needed and returns the latest buffered events (up to 20) plus a per-type `summary`; `disconnect` closes the active room stream without tearing down the card.
 
 ### Card parameters (no settings modal / no cookie)
 

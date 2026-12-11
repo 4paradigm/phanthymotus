@@ -96,7 +96,7 @@ def test_tool_schema_matches_simplified_card_contract():
     assert "cookie" not in json.dumps(tool)
 
     actions = props["action"]["enum"]
-    assert actions == ["start", "stop", "read", "info"]
+    assert actions == ["start", "stop", "read", "disconnect", "info"]
     assert props["action"]["default"] == "read"
 
     action_params = tool["inputSchema"]["x-action-params"]
@@ -417,6 +417,13 @@ def test_mock_lifecycle_buffer_resize_and_unknown_action():
     assert plugin.dispatch(CARD, {"action": "config"}) is None
     assert plugin.dispatch(CARD, {"action": "recent"}) is None
 
+    # Card-facing disconnect stops the active room cleanly and allows reconnecting via read
+    disc_res = plugin.dispatch(CARD, {"action": "disconnect"})
+    assert disc_res["state"] == "idle"
+    assert plugin.dispatch(CARD, {"action": "info"})["state"] == "idle"
+    reconn = plugin.dispatch(CARD, {"action": "read", "room": "mock"})
+    assert reconn["state"] in ("connecting", "running") and reconn["room_id"] == "mock"
+
     stop_res = plugin.dispatch(CARD, {"action": "stop"})
     assert stop_res["state"] == "idle"
     plugin.shutdown()
@@ -723,3 +730,51 @@ def test_fetch_douyu_room_meta_resolves_short_vanity_id_and_betard_fallback(monk
     monkeypatch.setattr(lcp.requests, "get", fake_get_betard_fallback)
     fb = lcp.fetch_douyu_room_meta("6925114")
     assert fb == {"real_room_id": "6925114", "title": "兜底房间"}
+
+
+def test_bili_zlib_depth_and_aggregate_budget_bounds(monkeypatch):
+    inner = pack_bili_frame(5, b'{"cmd":"DANMU_MSG","info":[[],"hi",[1,"A"]]}', protover=0)
+    pkt = inner
+    for _ in range(lcp.MAX_BILI_ZLIB_DEPTH):
+        pkt = pack_bili_frame(5, zlib.compress(pkt), protover=2)
+    # Within depth limit succeeds
+    assert len(unpack_bili_frames(pkt)) == 1
+    # One more nested level exceeds MAX_BILI_ZLIB_DEPTH and is dropped safely
+    too_deep = pack_bili_frame(5, zlib.compress(pkt), protover=2)
+    assert unpack_bili_frames(too_deep) == []
+
+    # Aggregate budget stops subsequent stacked compressed frames cleanly
+    monkeypatch.setattr(lcp, "MAX_ZLIB_BYTES", 100)
+    small = pack_bili_frame(5, b"X" * 40, protover=0)  # 56 bytes uncompressed
+    z1 = pack_bili_frame(5, zlib.compress(small), protover=2)
+    z2 = pack_bili_frame(5, zlib.compress(small), protover=2)
+    assert len(unpack_bili_frames(z1 + z2)) == 1
+
+
+def test_uid_and_event_fields_are_bounded_before_retention():
+    executor = _FakeExecutor()
+    plugin = LivechatPlugin({}, executor)
+    plugin.dispatch(CARD, {"action": "start"})
+    plugin._emit_event({
+        "platform": "bilibili",
+        "room_id": "R" * 500,
+        "event": "danmaku",
+        "user": "U" * 500,
+        "uid": "9" * 10000,
+        "content": "C" * 2000,
+        "text": "T" * 2000,
+        "ts": 1.0,
+    })
+    ev = plugin.dispatch(CARD, {"action": "info"})
+    assert ev["buffered_count"] == 1
+    with plugin._lock:
+        stored = dict(plugin._events[-1])
+    assert len(stored["uid"]) <= lcp.MAX_UID_LEN + 1
+    assert len(stored["room_id"]) <= lcp.MAX_UID_LEN + 1
+    assert len(stored["user"]) <= lcp.MAX_USER_LEN + 1
+    assert len(stored["content"]) <= lcp.MAX_CONTENT_LEN + 1
+    assert len(stored["text"]) <= lcp.MAX_TEXT_LEN + 1
+    raw_pub = executor.nodes[0].publishers[0].messages[-1]
+    published = getattr(raw_pub, "data", raw_pub)
+    assert len(published.encode("utf-8")) < 4096
+    plugin.shutdown()

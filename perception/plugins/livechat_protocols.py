@@ -24,6 +24,7 @@ import requests
 log = logging.getLogger(__name__)
 
 MAX_USER_LEN = 64
+MAX_UID_LEN = 64
 MAX_CONTENT_LEN = 500
 MAX_TEXT_LEN = 600
 HTTP_TIMEOUT_S = 8.0
@@ -31,6 +32,7 @@ WS_RECV_TIMEOUT_S = 1.0
 MAX_WS_HANDSHAKE_BYTES = 64 * 1024
 MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
 MAX_ZLIB_BYTES = 16 * 1024 * 1024
+MAX_BILI_ZLIB_DEPTH = 4
 MAX_TARS_DEPTH = 8
 MAX_TARS_ITEMS = 4096
 
@@ -196,6 +198,12 @@ def format_user_tag(user: str, uid: str) -> str:
 def bounded_event(event: dict) -> dict:
     """Cap externally sourced string fields to prevent unbounded memory/MCP payloads."""
     out = dict(event)
+    if "uid" in out:
+        out["uid"] = _clip(out["uid"], MAX_UID_LEN)
+    if "room_id" in out:
+        out["room_id"] = _clip(out["room_id"], MAX_UID_LEN)
+    if "coin_type" in out:
+        out["coin_type"] = _clip(out["coin_type"], MAX_UID_LEN)
     if "user" in out:
         out["user"] = _clip(out["user"], MAX_USER_LEN)
     if "content" in out:
@@ -416,8 +424,16 @@ def pack_bili_auth(room_id: int, token: str = "", uid: int = 0, buvid: str = "")
     return pack_bili_frame(_OP_AUTH, body, protover=1, seq=1)
 
 
-def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
-    """Decode Bilibili live binary packets (handling stacked and zlib-compressed payloads)."""
+def unpack_bili_frames(
+    data: bytes,
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> list[tuple[int, bytes]]:
+    """Decode Bilibili live binary packets (handling stacked and bounded zlib payloads)."""
+    if _depth > MAX_BILI_ZLIB_DEPTH:
+        return []
+    budget = _budget if _budget is not None else [MAX_ZLIB_BYTES]
     out: list[tuple[int, bytes]] = []
     offset = 0
     length = len(data)
@@ -428,14 +444,19 @@ def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
         body = data[offset + header_len : offset + total_len]
         offset += total_len
         if op == _OP_MESSAGE and protover == 2:
+            remaining = budget[0]
+            if remaining <= 0 or _depth >= MAX_BILI_ZLIB_DEPTH:
+                continue
             try:
                 decomp = zlib.decompressobj()
-                decompressed = decomp.decompress(body, MAX_ZLIB_BYTES)
+                decompressed = decomp.decompress(body, remaining)
                 if decomp.unconsumed_tail:
+                    budget[0] = 0
                     continue
             except zlib.error:
                 continue
-            out.extend(unpack_bili_frames(decompressed))
+            budget[0] -= len(decompressed)
+            out.extend(unpack_bili_frames(decompressed, _depth=_depth + 1, _budget=budget))
         else:
             out.append((op, body))
     return out

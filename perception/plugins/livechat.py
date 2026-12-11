@@ -120,11 +120,12 @@ TOOLS = [{
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "read", "info"],
+                "enum": ["start", "stop", "read", "disconnect", "info"],
                 "default": "read",
                 "description": (
                     "start: prepare publisher; "
                     "read: auto-connect or switch room if specified and fetch buffered danmaku/gifts; "
+                    "disconnect: disconnect from the current live room; "
                     "stop: disconnect and stop card; info: inspect status"
                 ),
             },
@@ -166,6 +167,11 @@ TOOLS = [{
                 "params": ["room", "include_enter", "buffer_size"],
                 "readOnly": False,
                 "description": "Connect or switch room if needed and return buffered danmaku/gifts.",
+            },
+            "disconnect": {
+                "params": [],
+                "readOnly": False,
+                "description": "Disconnect from the current live room and stop receiving events.",
             },
             "info": {
                 "params": [],
@@ -763,6 +769,8 @@ class LivechatPlugin:
             return self._stop()
         if action == "read":
             return self._read(args or {})
+        if action == "disconnect":
+            return self._disconnect()
         if action == "info":
             return self._info()
         return None
