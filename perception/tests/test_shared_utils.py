@@ -71,10 +71,25 @@ def test_tensorrt_family_is_quiet_for_a_known_major(version, caplog):
     assert not [r for r in caplog.records if "tensorrt" in r.getMessage().lower()]
 
 
+@pytest.mark.parametrize("kernel, version, family", [
+    # AgiBot A3 ADU: DRIVE OS 7.0.4.0, TensorRT 10.13.1. Same major as JetPack 6,
+    # but Orin plans do not load on Thor — the kernel is what tells them apart.
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "10.13.1", "dos70"),
+    ("Linux version 5.15.148-tegra (buildbrain@mobile-u64-6422)", "10.3.0", "jp61"),
+    ("Linux version 5.10.216-tegra (buildbrain@mobile-u64-6336)", "8.5.2.2", "jp511"),
+    # A TensorRT 8 runtime is never DRIVE OS 7's, whatever the kernel says
+    ("Linux version 6.1.132-rt49-prod-rt-tegra (root@builder)", "8.5.2.2", "jp511"),
+])
+def test_tensorrt_family_tells_driveos_from_jetpack(monkeypatch, kernel, version, family):
+    monkeypatch.setattr(trt_rt, "_kernel_string", lambda: kernel)
+    assert trt_rt.tensorrt_family(version) == family
+
+
 def test_normalize_family_aliases():
     assert trt_rt.normalize_family("61") == "jp61"
     assert trt_rt.normalize_family("JP511") == "jp511"
     assert trt_rt.normalize_family("511") == "jp511"
+    assert trt_rt.normalize_family("driveos-7") == "dos70"
     assert trt_rt.normalize_family("bogus") is None
     assert trt_rt.normalize_family(None) is None
 

@@ -16,7 +16,10 @@ import time
 from pathlib import Path
 
 from .config import Config
-from .models import DEFAULT_JP_VERSION, BuildResult, BuildTarget, build_label
+from .models import (
+    DEFAULT_JP_VERSION, BuildResult, BuildTarget, build_label, variant_script_args,
+    variant_suffix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,18 +110,16 @@ async def build_perception(
 ) -> BuildResult:
     """Build the perception image via deploy/build_perception.sh.
 
-    Jetson-only by construction — perception runs on Jetson hardware, so the
-    script takes no `--variant`. `--jp-version` picks the base image and shows
-    up in the tag as `-jetson-jp<ver>`.
+    GPU-platform only — perception runs on Jetson / DRIVE OS hardware. The
+    variant picks the line: a JetPack version (`--jp-version`, tag
+    `-jetson-jp<ver>`) or `driveos<ver>` (`--driveos-version`, tag
+    `-driveos<ver>`).
     """
     return await _build_with_script(
         target=BuildTarget.PERCEPTION,
         driver_path=None,
         script=worktree / "deploy" / "build_perception.sh",
-        args=[
-            "--mirror", config.mirror,
-            "--jp-version", jp_version,
-        ],
+        args=["--mirror", config.mirror, *variant_script_args(jp_version)],
         cwd=worktree,
         config=config,
         log_path=log_path,
@@ -134,18 +135,14 @@ async def build_actucore(
 ) -> BuildResult:
     """Build the actucore image via deploy/build_actucore.sh.
 
-    Jetson-only by construction — execution models need the GPU, so the script
-    takes no `--variant`. `--jp-version` picks the base image and shows up in
-    the tag as `-jetson-jp<ver>`.
+    GPU-platform only — execution models need the GPU. The variant picks the
+    line exactly as for build_perception.
     """
     return await _build_with_script(
         target=BuildTarget.ACTUCORE,
         driver_path=None,
         script=worktree / "deploy" / "build_actucore.sh",
-        args=[
-            "--mirror", config.mirror,
-            "--jp-version", jp_version,
-        ],
+        args=["--mirror", config.mirror, *variant_script_args(jp_version)],
         cwd=worktree,
         config=config,
         log_path=log_path,
@@ -587,6 +584,6 @@ def log_filename(
     """
     label = driver_path or target.value
     if variant:
-        label = f"{label}-jetson-jp{variant}"
+        label = f"{label}-{variant_suffix(variant)}"
     safe = re.sub(r"[^A-Za-z0-9._-]", "-", label)
     return f"{idx}-{safe}.log"

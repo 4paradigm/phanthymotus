@@ -79,6 +79,19 @@ def test_an_engine_path_keeps_its_suffix():
             == "/models/custom.engine")
 
 
+def test_explicit_engine_loads_its_local_vocabulary(tmp_path):
+    engine = tmp_path / "custom.engine"
+    engine.touch()
+    (tmp_path / "vocab.json").write_text(json.dumps({"classes": ["desk", "person"]}))
+
+    plugin, _ = _plugin(cfg={"model": str(engine)})
+    assert plugin._resolve_engine() == (str(engine), ["desk", "person"])
+
+    plugin._vocabulary = []
+    plugin._prefetch_vocabulary()
+    assert plugin._vocabulary == ["desk", "person"]
+
+
 # ── frozen vocabulary ────────────────────────────────────────────────────────
 
 def test_set_classes_is_refused_with_the_vocabulary_named():
@@ -721,8 +734,12 @@ def test_the_card_offers_every_bundled_model_and_nothing_else():
     assert field["default"] == "yoloe-26s-seg"
     # Sidebar-only: every card runs the one engine (config-scope.js).
     assert field["scope"] == "tool"
-    # Every model has an engine for both JetPack lines.
-    assert all(set(rows) == {"jp61", "jp511"} for rows in VOP_MODEL_BUNDLES.values())
+    # Every model has an engine for both JetPack lines. DRIVE OS (dos70) has
+    # engines for the default model only so far — picking another one there
+    # fails at start with "No model bundle for TensorRT family dos70".
+    assert all({"jp61", "jp511"} <= set(rows) for rows in VOP_MODEL_BUNDLES.values())
+    assert all(set(rows) <= {"jp61", "jp511", "dos70"} for rows in VOP_MODEL_BUNDLES.values())
+    assert "dos70" in VOP_MODEL_BUNDLES["yoloe-26s-seg"]
 
 
 def test_each_model_downloads_into_its_own_directory(monkeypatch):

@@ -38,7 +38,7 @@ from pathlib import Path
 
 from .builder import _read_tail, run_logged
 from .config import Config
-from .models import BuildResult, BuildTarget, TestResult
+from .models import BuildResult, BuildTarget, TestResult, is_driveos_variant
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +165,12 @@ def plan_suites(
             continue
         # First variant wins: a job can build perception for both jp5.11 and
         # jp6.1, and running the same Python tests twice only doubles the bill.
-        by_target.setdefault(result.target, result)
+        # A JetPack image is preferred over a DRIVE OS one whatever the order:
+        # the suites are written against the Jetson images' Python and deps.
+        held = by_target.get(result.target)
+        if held is None or (is_driveos_variant(held.variant)
+                            and not is_driveos_variant(result.variant)):
+            by_target[result.target] = result
 
     plan: list[tuple[str, str, str]] = []
     for component in config.test_components:

@@ -1,0 +1,20 @@
+# Hash-pinned, installed --no-deps (the rest comes from apt; see Dockerfile.driveos).
+# name==version rather than a files.pythonhosted.org URL, so pip goes through
+# the build's PyPI mirror -- the direct host timed out from the A3 ADU. The
+# hashes are what pin the artefact, whichever mirror serves it.
+sherpa-onnx==1.13.6 --hash=sha256:d33b906651760f36f59cd2399ece8cd619be8c41410733253c7b62d242b7df4a
+sherpa-onnx-core==1.13.6 --hash=sha256:e247b203ca64ab7095864d3ef1a21159787e02a985a7df137652604377c7833e
+onnxruntime==1.23.2 --hash=sha256:76ff670550dc23e58ea9bc53b5149b99a44e63b34b524f7b8547469aaa0dcb8c
+zxing-cpp==3.0.0 --hash=sha256:548cc0e767f24193038031c76f60f2de0965ab5b05106dff6095bcae89607748
+ai-edge-litert==2.1.2 --hash=sha256:1b412368980b404aa051d09405abd473d3a15130db030938d26966f1a1e7c413
+rapidocr==3.9.1 --hash=sha256:600885e4e94e0b427abad394fccb0ec1d3c9118a215ca435bf7680aeae0e292b
+pyclipper==1.3.0.post6 --hash=sha256:e3aab10e3c10ed8fa60c608fb87c040089b83325c937f98f06450cf9fcfdaf1d
+shapely==2.1.2 --hash=sha256:0bd308103340030feef6c111d3eb98d50dc13feea33affc8a6f9fa549e9458a3
+omegaconf==2.3.0 --hash=sha256:7b4df175cdb08ba400f45cae3bdcae7ba8365db4d165fc65fd04b050ab63b46b
+pythainlp==5.3.7 --hash=sha256:625b32cd42320dc6e359315108c58eb62480804b16ae843ae3249d925f4f2cf9
+wunsen==0.0.3 --hash=sha256:5312a8b308dbbbae3b1b258d56d7facf78d54f7620e2fd0d29bb0e5fe6e8f68c
+khanaa==0.1.1 --hash=sha256:4890fb7ec68aea46ca2206370105fd07b2647c622fbaee70dc2ebed269626ecb
+janome==0.5.0 --hash=sha256:d098670394a77881ce2f6b7d696c0ea5ff74c0c8cf74a8a882159ec82c0e6dc7
+kaldifst==1.7.8 --hash=sha256:0c0e85b91444b5be60c1ab4594ab7a499bf7fb9f9f13255ae2d7873a9bbbeb53
+pypinyin==0.55.0 --hash=sha256:d53b1e8ad2cdb815fb2cb604ed3123372f5a28c6f447571244aca36fc62a286f
+pyvips==3.1.0 --hash=sha256:f03013391164ba358ca8f61299ce9c4f7d127a8957c31614dbb229ddb3afaebb

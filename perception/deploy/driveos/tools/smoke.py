@@ -1,0 +1,109 @@
+"""In-container smoke test for the DRIVE OS perception image.
+
+Starts the real PerceptionBundle from the image's merged config, checks every
+enabled card registered, then runs one inference through each TensorRT model
+via the same resolution path the cards use: tensorrt_family() must say dos70,
+and each ensure_* must return a verified dos70 bundle. Ends with a CPU TTS
+synthesis. No robot I/O: run it with an unused ROS_DOMAIN_ID and no
+AGENT_CORE_URL that reaches the real agent-core.
+
+    docker run --rm --runtime nvidia --cap-add SYS_NICE --network host \
+      -e ROS_DOMAIN_ID=143 -e AGENT_CORE_URL=https://127.0.0.1:9 \
+      -v <models>:/models -v $PWD/smoke.py:/tmp/smoke.py:ro \
+      <perception-driveos-image> python3 /tmp/smoke.py
+
+Exits non-zero on the first failure.
+"""
+
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+import rclpy
+import yaml
+from rclpy.executors import MultiThreadedExecutor
+
+sys.path.insert(0, "/work")
+from main import PerceptionBundle  # noqa: E402
+from plugins.ocr import _build_ocr_adapter  # noqa: E402
+from plugins.vision_runtime import (  # noqa: E402
+    VisionEngineSession, decode_depth, decode_detections, decode_poses,
+)
+from utils.model_downloader import (  # noqa: E402
+    VOP_MODEL_BUNDLES, ensure_depth_model, ensure_pose_model, ensure_verified_bundle,
+)
+from utils.tensorrt_runtime import tensorrt_family, tensorrt_version  # noqa: E402
+
+
+def step(name):
+    print(f"--- {name}", flush=True)
+
+
+cfg = yaml.safe_load(open(os.environ.get("CONFIG_PATH", "/work/config.yaml")))
+family = tensorrt_family()
+print("TENSORRT", tensorrt_version(), "family", family, flush=True)
+assert family == "dos70", family
+
+rclpy.init()
+executor = MultiThreadedExecutor()
+bundle = PerceptionBundle(cfg, executor)
+try:
+    step("cards")
+    expected = {n for n, v in cfg["plugins"].items() if v.get("enabled", True)}
+    cards = {t["name"] for t in bundle.get_all_tools()}
+    missing = expected - cards
+    print("CARDS", len(cards), sorted(cards), flush=True)
+    assert not missing, f"cards missing: {missing}"
+
+    image = np.full((640, 640, 3), 255, np.uint8)
+    cv2.putText(image, "TEST 123", (50, 290), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 0), 5)
+
+    step("vop")
+    entry = VOP_MODEL_BUNDLES["yoloe-26s-seg"][family]
+    paths = ensure_verified_bundle("vop/yoloe-26s-seg", "/models/vop/yoloe-26s-seg",
+                                   entry["base_url"], entry["files"])
+    session = VisionEngineSession(paths["yoloe-26s-seg.engine"])
+    try:
+        t = time.monotonic()
+        outputs, meta = session.infer(image)
+        boxes, scores, classes = decode_detections(outputs, meta, 0.25)
+        print("VOP", [o.shape for o in outputs], "dets", len(boxes),
+              f"{(time.monotonic() - t) * 1000:.0f}ms", flush=True)
+    finally:
+        session.close()
+
+    for kind, ensure, decode in [("depth", ensure_depth_model, decode_depth),
+                                 ("pose", ensure_pose_model, decode_poses)]:
+        step(kind)
+        engine = next(iter(ensure(f"/models/{kind}").values()))
+        session = VisionEngineSession(engine)
+        try:
+            t = time.monotonic()
+            outputs, meta = session.infer(image)
+            result = decode(outputs, meta) if kind == "depth" else decode(outputs, meta, 0.3)
+            shape = getattr(result, "shape", None) or type(result).__name__
+            print("VISION", kind, [o.shape for o in outputs], shape,
+                  f"{(time.monotonic() - t) * 1000:.0f}ms", flush=True)
+        finally:
+            session.close()
+
+    step("ocr")
+    ocr = _build_ocr_adapter(cfg["plugins"]["ocr"])
+    try:
+        text = str(ocr.recognize(cv2.imencode(".jpg", image)[1].tobytes()))
+        print("OCR", text[:200], flush=True)
+        assert "123" in text, "OCR did not read 123"
+    finally:
+        ocr.close()
+
+    step("tts")
+    pcm = bundle.tts_synthesize_raw("你好，欢迎测试。")
+    print("TTS PCM bytes", len(pcm or b""), flush=True)
+    assert pcm, "TTS produced nothing"
+    print("SMOKE OK", flush=True)
+finally:
+    bundle.shutdown()
+    executor.shutdown()
+    rclpy.shutdown()

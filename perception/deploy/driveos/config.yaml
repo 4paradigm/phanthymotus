@@ -1,0 +1,26 @@
+# DRIVE OS 7 (Thor) overrides, merged onto perception/config.yaml at image build
+# time (merge_config.py). Only what differs from the shared defaults lives here.
+# Engine bundles are not configured here: utils/tensorrt_runtime.py selects the
+# `dos70` family on this platform and utils/model_downloader.py fetches it.
+plugins:
+  tts:
+    # No dos70 VITS2 / Kokoro-TRT engines yet, and no CUDA sherpa for cp312:
+    # the CPU engines only. Matcha is the default, as on #463's verified image.
+    engine: matcha-zh-en
+    available_engines: [matcha-zh-en, mms-th, kokoro-multi]
+    # model_dir follows the *configured* engine (tts.py _model_dir_for); the
+    # shared default points at VITS2's directory, which Matcha must not use.
+    model_dir: /models/sherpa-onnx/tts
+    device: cpu
+    japanese_worker_device: cpu
+  asr:
+    device: cpu
+  face_recognition:
+    device: cpu
+  speaker_recognition:
+    device: cpu
+  pose:
+    # The learned action classifier has no dos70 engine; rules need none.
+    action_backend: rules
+  vop:
+    fps: 3

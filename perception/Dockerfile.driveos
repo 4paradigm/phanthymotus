@@ -1,0 +1,95 @@
+# ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
+# Base: driveos-base:dos70-jazzy (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
+# 12.8 runtime, TensorRT 10.13). See deploy/prepare_driveos_base.sh.
+#
+# A separate file from Dockerfile.jetson, not another JP_VERSION branch in it:
+# that file is Humble, cp38/cp310 and CUDA-torch throughout, and every one of
+# its per-line steps (sherpa GPU wheels, the DLA fallback, the ORT CUDA wheel)
+# is about a JetPack base this line does not have. The *application* layout is
+# the same — /work, /ros_ws, /deploy/service.yml, models fetched at runtime into
+# /models by utils/model_downloader — so a card behaves the same on both.
+#
+# What this line runs, and why (first version, phanthymotus #463's choices):
+#   ASR, TTS, face, speaker  CPU (sherpa-onnx / onnxruntime CPU wheels; there is
+#                            no CUDA sherpa for cp312 on this CUDA)
+#   VOP, depth, pose, OCR    TensorRT, engines from the `dos70` bundle family
+#                            (utils/tensorrt_runtime.py picks it on a DRIVE OS
+#                            kernel; utils/model_downloader.py fetches it)
+#   soundevent               LiteRT (no tflite_runtime wheel for cp312 aarch64)
+#   VITS2                    not offered until a dos70 engine bundle is on COS
+#
+# Build context: repo root.
+#   ./deploy/build_perception.sh --driveos-version 7.0 --mirror tuna
+# ────────────────────────────────────────────────────────────────────────────
+
+ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy
+FROM ${BASE_IMAGE}
+ARG PYPI_MIRROR APT_MIRROR
+
+# ── System packages. OpenCV comes from apt: Ubuntu 24.04's 4.6 has the aruco
+# module the aruco card needs, and it is built against the apt numpy the base
+# already carries — a PyPI opencv would drag in a second numpy.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-opencv python3-requests python3-websockets python3-yaml \
+        python3-pil python3-jsonschema python3-setuptools \
+        ffmpeg libvips42t64 espeak-ng libespeak-ng1 \
+        python3-antlr4 python3-cffi python3-coloredlogs python3-colorlog \
+        python3-flatbuffers python3-packaging python3-protobuf \
+        python3-six python3-sympy python3-tqdm python3-typing-extensions \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
+# what they import comes from apt above. Same set #463 verified on the ADU.
+COPY perception/deploy/driveos/requirements.lock /tmp/requirements.lock
+RUN pip3 install --require-hashes --no-deps --no-build-isolation \
+        -r /tmp/requirements.lock && \
+    rm /tmp/requirements.lock && \
+    # rapidocr ships ONNX models we never load (OCR runs the dos70 TensorRT bundle)
+    find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
+        -name '*.onnx' -delete
+
+# Fail the build, not the card, on a missing native dependency.
+RUN python3 -c '\
+import cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp; \
+from ai_edge_litert.interpreter import Interpreter; \
+from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
+cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \
+print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)'
+
+# ── audio_msgs, built against Jazzy. Same path as the Jetson image (/ros_ws)
+# so anything that sources /ros_ws/install/setup.bash works on both.
+COPY deploy/ros-base/audio_msgs/ /ros_ws/src/audio_msgs/
+RUN cd /ros_ws && . /opt/ros/jazzy/setup.sh && \
+    colcon build --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release && \
+    . /ros_ws/install/setup.sh && \
+    python3 -c 'from audio_msgs.msg import AudioChunk; print("[build] AudioChunk ok")'
+
+# ── Application ────────────────────────────────────────────────────────────
+WORKDIR /work
+COPY perception/main.py     /work/main.py
+COPY perception/plugins/    /work/plugins/
+COPY perception/utils/      /work/utils/
+COPY perception/config.yaml /work/config.base.yaml
+COPY perception/deploy/driveos/config.yaml /tmp/config.driveos.yaml
+COPY perception/deploy/driveos/merge_config.py /tmp/merge_config.py
+RUN python3 /tmp/merge_config.py /work/config.base.yaml /tmp/config.driveos.yaml /work/config.yaml && \
+    rm /tmp/config.driveos.yaml /tmp/merge_config.py
+# Thai frontend self_check(): fails the build if the pinned pythainlp/khanaa/wunsen
+# do not behave as plugins/thai_frontend.py expects (same check as the Jetson lines).
+RUN cd /work && python3 -m plugins.thai_frontend
+# Agent Core reads /deploy/service.yml out of the image to merge the compose
+# fragment.
+COPY perception/deploy/driveos/service.yml /deploy/service.yml
+
+EXPOSE 15720
+EXPOSE 15721
+
+ENV PYTHONUNBUFFERED=1 \
+    RCUTILS_COLORIZED_OUTPUT=0 \
+    ROS_DOMAIN_ID=42 \
+    PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1
+
+CMD ["/bin/bash", "-c", \
+    "source /opt/ros/jazzy/setup.bash && \
+     source /ros_ws/install/setup.bash && \
+     exec python3 /work/main.py"]

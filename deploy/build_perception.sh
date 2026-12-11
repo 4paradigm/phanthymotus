@@ -7,6 +7,7 @@
 # Usage:
 #   ./build_perception.sh                          # JetPack 5.11（默认），交互选源
 #   ./build_perception.sh --jp-version 6.1         # JetPack 6.1
+#   ./build_perception.sh --driveos-version 7.0    # DRIVE OS 7（智元 A3 的 ADU，Thor）
 #   ./build_perception.sh --mirror tuna
 set -euo pipefail
 
@@ -24,9 +25,12 @@ eval "$(parse_mirror_arg "$@")"
 
 # ── 解析参数 ─────────────────────────────────────────────────────────
 JP_VERSION="5.11"
+DRIVEOS_VERSION=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --jp-version) JP_VERSION="$2"; shift 2 ;;
+        # DRIVE OS 线（智元 A3 的 ADU）。和 --jp-version 互斥：给了它就不再是 Jetson 构建
+        --driveos-version) DRIVEOS_VERSION="$2"; shift 2 ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -45,26 +49,37 @@ fi
 DATE="$(date +%y%m%d)"
 COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD)"
 
-# ── Jetson-only：感知栈跑在 Jetson 上，没有 CPU 变体 ──────────────────
-DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
+# ── GPU 平台专用：感知栈跑在 Jetson / DRIVE OS 上，没有 CPU 变体 ──────
 BUILD_CONTEXT="${REPO_ROOT}"
-TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
-
 BUILD_ARGS=""
-# ── 根据 jp_version 选择 base image  ────────────────────────
-# 表在 build_common.sh 的 jetpack_vars 里，build_actucore.sh 共用同一份。
-jetpack_vars "${JP_VERSION}" || exit 1
-BUILD_ARGS="${BUILD_ARGS} JP_VERSION=${JP_ARG}"
+if [ -n "${DRIVEOS_VERSION}" ]; then
+    # DRIVE OS 线：单独的 Dockerfile，FROM driveos-base（deploy/prepare_driveos_base.sh）。
+    # base 和 build_actucore.sh 一样从真实仓库拉，与「推不推」无关 —— TCR 允许匿名拉取。
+    driveos_vars "${DRIVEOS_VERSION}" || exit 1
+    BASE_REGISTRY="${BASE_REGISTRY:-bj-warehouse.tencentcloudcr.com}"
+    BASE_NAMESPACE="${BASE_NAMESPACE:-phanthy-motus}"
+    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.driveos"
+    TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
+    LINE="DRIVE OS ${DRIVEOS_VERSION}"
+    BUILD_ARGS="BASE_IMAGE=${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"
+else
+    DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
+    TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
+    LINE="JetPack ${JP_VERSION}"
+    # ── 根据 jp_version 选择 base image  ────────────────────────
+    # 表在 build_common.sh 的 jetpack_vars 里，build_actucore.sh 共用同一份。
+    jetpack_vars "${JP_VERSION}" || exit 1
+    BUILD_ARGS="${BUILD_ARGS} JP_VERSION=${JP_ARG}"
+fi
 
-# Dockerfile.jetson 基于 L4T base image —— 只有 arm64
+# 两条线的 base 都只有 arm64
 CPU_ARCH="arm64"
 
 FULL_IMAGE="${REGISTRY}/${IMAGE_NAMESPACE}/perception:${TAG}"
 
 echo "============================================"
-echo "Building perception-stack image (Jetson only)"
-echo "Variant: jetson"
-echo "PyTorch for JetPack: JP${JP_VERSION}"
+echo "Building perception-stack image"
+echo "Line   : ${LINE}"
 echo "Image  : ${FULL_IMAGE}"
 echo "Arch   : ${ARCH} (native=${IS_ARM64})"
 echo "Runs on: ${ACC_ARCH} / ${CPU_ARCH}"

@@ -7,6 +7,7 @@
 # Usage:
 #   ./build_actucore.sh                          # JetPack 5.11（默认，与 build_perception.sh 一致）
 #   ./build_actucore.sh --jp-version 6.1         # JetPack 6.1
+#   ./build_actucore.sh --driveos-version 7.0    # DRIVE OS 7（智元 A3 的 ADU）：只有远端 provider
 #   ./build_actucore.sh --mirror tuna
 #
 # 默认值与 build_perception.sh 保持一致（5.11）。两个脚本并排放着，不带参数跑
@@ -37,9 +38,12 @@ eval "$(parse_mirror_arg "$@")"
 
 # ── 解析参数 ─────────────────────────────────────────────────────────
 JP_VERSION="5.11"
+DRIVEOS_VERSION=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --jp-version) JP_VERSION="$2"; shift 2 ;;
+        # DRIVE OS 线（智元 A3 的 ADU）。和 --jp-version 互斥：给了它就不再是 Jetson 构建
+        --driveos-version) DRIVEOS_VERSION="$2"; shift 2 ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -60,10 +64,11 @@ fi
 DATE="$(date +%y%m%d)"
 COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD)"
 
-# ── Jetson-only：执行模型都要 GPU，没有 CPU 变体 ──────────────────────
+# ── GPU 平台专用：执行模型都要 GPU，没有 CPU 变体 ──────────────────────
 DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.jetson"
 BUILD_CONTEXT="${REPO_ROOT}"
 TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
+LINE="JetPack ${JP_VERSION}"
 
 # 数组，不是字符串。do_build 把每个额外参数当一个独立的 --build-arg，所以把
 # 多个 KEY=VALUE 拼进一个字符串传过去会变成一个畸形参数：第二个之后的全部
@@ -71,38 +76,49 @@ TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"
 # 那个写法在它那里一直没露馅 —— 这里传两个，第一次构建 jp5.11 就拿到了
 # jp6.1 的 base（Python 3.10、带 lerobot 的 18.6 GB 镜像），构建本身还成功了。
 BUILD_ARGS=()
-# ── 根据 jp_version 选择 base image  ────────────────────────
-# 表在 build_common.sh 的 jetpack_vars 里，build_perception.sh 共用同一份。
-jetpack_vars "${JP_VERSION}" || exit 1
-BUILD_ARGS+=("JP_VERSION=${JP_ARG}")
-
-# 同一份 Dockerfile，两个 base。只有 6.1 那条线有本地推理所需的 torch/lerobot。
-#
-# base 的来源和推送目标是两件事，不能共用 REGISTRY：上面那段在没配凭据时会把
-# REGISTRY 设成 "local"（表示"只构建不推送"），而 base 无论如何都要从真实仓库
-# 拉 —— TCR 对 phanthy-motus 允许匿名拉取，所以没凭据的机器照样构建得了。
 BASE_REGISTRY="${BASE_REGISTRY:-bj-warehouse.tencentcloudcr.com}"
 BASE_NAMESPACE="${BASE_NAMESPACE:-phanthy-motus}"
-if [ "${JP_VERSION}" = "6.1" ]; then
-    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base-actucore:jp${JP_ARG}-torch"
+if [ -n "${DRIVEOS_VERSION}" ]; then
+    # DRIVE OS 线：只有远端 provider（vla_cloud / mock）的薄镜像，和 jp5.11 同一形态。
+    # 本地推理要 torch + lerobot，而 torch 能不能在 DRIVE OS 的 Thor（CUDA 12.8 / sm_101）
+    # 上跑还没验证过；smolvla 在这条线上启动时会拒绝并说明，不会静默降到 CPU。
+    driveos_vars "${DRIVEOS_VERSION}" || exit 1
+    DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.driveos"
+    TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
+    LINE="DRIVE OS ${DRIVEOS_VERSION}"
+    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"
 else
-    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:jp${JP_ARG}-torch"
-    echo ""
-    echo "[note] JetPack ${JP_VERSION}：只构建远端 provider 可用的薄镜像。"
-    echo "       本机推理（provider: smolvla）在这条线上装不了 —— CUDA 11.4 撑不住"
-    echo "       lerobot 要求的 torch >= 2.2.1。卡片会在启动时说明，不会静默失败。"
-    echo ""
+    # ── 根据 jp_version 选择 base image  ────────────────────────
+    # 表在 build_common.sh 的 jetpack_vars 里，build_perception.sh 共用同一份。
+    jetpack_vars "${JP_VERSION}" || exit 1
+    BUILD_ARGS+=("JP_VERSION=${JP_ARG}")
+
+    # 同一份 Dockerfile，两个 base。只有 6.1 那条线有本地推理所需的 torch/lerobot。
+    #
+    # base 的来源和推送目标是两件事，不能共用 REGISTRY：上面那段在没配凭据时会把
+    # REGISTRY 设成 "local"（表示"只构建不推送"），而 base 无论如何都要从真实仓库
+    # 拉 —— TCR 对 phanthy-motus 允许匿名拉取，所以没凭据的机器照样构建得了。
+    if [ "${JP_VERSION}" = "6.1" ]; then
+        BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base-actucore:jp${JP_ARG}-torch"
+    else
+        BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/jetson-base:jp${JP_ARG}-torch"
+        echo ""
+        echo "[note] JetPack ${JP_VERSION}：只构建远端 provider 可用的薄镜像。"
+        echo "       本机推理（provider: smolvla）在这条线上装不了 —— CUDA 11.4 撑不住"
+        echo "       lerobot 要求的 torch >= 2.2.1。卡片会在启动时说明，不会静默失败。"
+        echo ""
+    fi
 fi
 BUILD_ARGS+=("BASE_IMAGE=${BASE_IMAGE}")
 
-# Dockerfile.jetson 基于 L4T base image —— 只有 arm64
+# 两条线的 base 都只有 arm64
 CPU_ARCH="arm64"
 
 FULL_IMAGE="${REGISTRY}/${IMAGE_NAMESPACE}/actucore:${TAG}"
 
 echo "============================================"
-echo "Building actucore image (Jetson only)"
-echo "PyTorch for JetPack: JP${JP_VERSION}"
+echo "Building actucore image"
+echo "Line   : ${LINE}"
 echo "Image  : ${FULL_IMAGE}"
 echo "Arch   : ${ARCH} (native=${IS_ARM64})"
 echo "Runs on: ${ACC_ARCH} / ${CPU_ARCH}"

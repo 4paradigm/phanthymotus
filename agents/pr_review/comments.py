@@ -849,14 +849,17 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review unitree/g1     # Build specific driver
   ```
 
-- **JetPack Variants** — Build perception or actucore for specific JetPack
-  versions. A version on its own means perception; next to `actucore` it
+- **Platform Variants** — Build perception or actucore for specific JetPack
+  versions or DRIVE OS (`dos7`). A version on its own means perception; next to `actucore` it
   applies to actucore alone.
   ```
   /request_bot_review jp511            # perception, JetPack 5.11
   /request_bot_review jp61             # perception, JetPack 6.1
   /request_bot_review jp511 jp61       # Both versions
   /request_bot_review actucore jp61    # actucore only, JetPack 6.1
+  /request_bot_review dos7             # perception, DRIVE OS 7 (AgiBot A3 ADU)
+  /request_bot_review jp61 dos7        # perception on JetPack 6.1 and DRIVE OS 7
+  /request_bot_review actucore dos7    # actucore only, DRIVE OS 7
   ```
 
 ### Combining Options

@@ -781,7 +781,30 @@ _OCR_KEYS = {
     "size": 74947,
     "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
 }
+# DRIVE OS 7 (Thor, the AgiBot A3's ADU) engines: compiled on the ADU with its
+# native TensorRT 10.13.1 (perception/deploy/driveos/tools, from #463) and kept on
+# COS, not ModelScope, like the vision bundles below.
+# (VISION_MODEL_BASE is defined further down; same value, same override.)
+DOS70_VISION_BASE = os.environ.get("VISION_MODEL_BASE_URL", f"{COS_BASE}/vision")
 OCR_MODEL_BUNDLES = {
+    "dos70": {
+        "base_url": f"{DOS70_VISION_BASE}/ppocrv6-small/tensorrt-dos70-trt10.13-thor-batch8-cls8",
+        "files": {
+            "det.engine": {
+                "size": 10717964,
+                "sha256": "a39c85508f74c960f7a56d2466fa94d9bcf10e0c452f0d20b9e21754a5bf8b8f",
+            },
+            "rec.engine": {
+                "size": 13196524,
+                "sha256": "cc483b827dd3a9de266c42e20646dd15381d8387f5491eec3e7a441dff7607e7",
+            },
+            "cls.engine": {
+                "size": 1479932,
+                "sha256": "427c82ed409176006d393b8f9412843db3de97dd8fdd5d9c299b1392e50e6d76",
+            },
+            "keys.txt": _OCR_KEYS,
+        },
+    },
     "jp61": {
         "base_url": f"{OCR_MODEL_BASE}/tensorrt-jp6-trt10.4-orin-batch8-cls8",
         "files": {
@@ -1355,6 +1378,21 @@ _VOP_OVDEIM_VOCAB = {
 VOP_MODEL_BUNDLES = {
     # 144 classes (COCO-80 + ROBOT_EXTRA), NMS-free end-to-end head. Default.
     "yoloe-26s-seg": {
+        "dos70": {
+            "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-dos70-trt10.13-thor-640",
+            "files": {
+                "yoloe-26s-seg.engine": {
+                    "size": 23432135,
+                    "sha256": "a678eb395f73aea03e55b63edcc0d31b9d34894a3bd9a05d7945ef9c8cdc6afc",
+                },
+                # The same 144 classes in the same order as _VOP_VOCAB; only the
+                # JSON formatting differs, so it is pinned on its own.
+                "vocab.json": {
+                    "size": 2262,
+                    "sha256": "47818587d81fe804bd2cfe0d5b4a164f49f9fcf16fd220243e0b742ddde39168",
+                },
+            },
+        },
         "jp61": {
             "base_url": f"{VISION_MODEL_BASE}/yoloe-26s-seg/tensorrt-jp61-trt10.4-orin-640",
             "files": {
@@ -1403,6 +1441,15 @@ VOP_MODEL_BUNDLES = {
 }
 
 DEPTH_MODEL_BUNDLES = {
+    "dos70": {
+        "base_url": f"{VISION_MODEL_BASE}/yolo26n-depth/tensorrt-dos70-trt10.13-thor-640",
+        "files": {
+            "yolo26n-depth.engine": {
+                "size": 12252476,
+                "sha256": "2f6d12baea28d9470e1725b01774b9683e7946c64903950f9fc64e9096492b0d",
+            },
+        },
+    },
     "jp61": {
         "base_url": f"{VISION_MODEL_BASE}/yolo26n-depth/tensorrt-jp61-trt10.4-orin-640",
         "files": {
@@ -1425,6 +1472,15 @@ DEPTH_MODEL_BUNDLES = {
 
 
 POSE_MODEL_BUNDLES = {
+    "dos70": {
+        "base_url": f"{VISION_MODEL_BASE}/yolo26s-pose/tensorrt-dos70-trt10.13-thor-640",
+        "files": {
+            "yolo26s-pose.engine": {
+                "size": 23481732,
+                "sha256": "e86c79ff034ce0bc55f08d0766a20313419d3ce75e88a3b696095f2460a9091a",
+            },
+        },
+    },
     "jp61": {
         "base_url": f"{VISION_MODEL_BASE}/yolo26s-pose/tensorrt-jp61-trt10.4-orin-640",
         "files": {
