@@ -164,8 +164,9 @@ class Config:
     pitch_align_release: float = 0.06
     rotate_switch_margin_m: float = 0.35
     rotate_switch_hits: int = 3
-    head_search_sweep_rad: float = 1.4
-    head_search_rate: float = 0.45
+    rotate_assoc_gate: float = 0.50
+    head_search_sweep_rad: float = 1.25
+    head_search_rate: float = 0.70
     half_vfov_rad: float = 0.666
     # The one place a normalised bearing becomes an angle.
     #
@@ -423,6 +424,7 @@ class State:
     rotate_coast_s: float = 0.0
     rotate_bearing: float | None = None
     rotate_pitch: float | None = None
+    rotate_dist: float | None = None
     rotate_switch_count: int = 0
     rotate_search_leg_rad: float = 0.0
     rotate_search_dir: float = 0.0
@@ -932,7 +934,18 @@ def _select_rotate_target(objects, name: str, depth, config: Config, state: Stat
                    _rotate_aim_point(o)[1] - prev_p),
         -round(float(o.get("confidence") or 0), 2),
     ))
+    cur_jump = math.hypot(_rotate_aim_point(current)[0] - prev_b,
+                          _rotate_aim_point(current)[1] - prev_p)
     cur_dist = dists[id(current)]
+    depth_jump = (
+        cur_dist is not None
+        and state.rotate_dist is not None
+        and abs(cur_dist - state.rotate_dist) > max(0.60, config.rotate_switch_margin_m * 2.0)
+    )
+    if (cur_jump > config.rotate_assoc_gate and depth_jump) or (
+            len(pool) >= 2 and cur_jump > 0.65):
+        state.rotate_switch_count = 0
+        return None, None
 
     if with_dist:
         nearest = min(with_dist, key=lambda o: dists[id(o)])
@@ -956,6 +969,46 @@ def _hysteresis(error: float, active: bool, engage: float, release: float) -> bo
     if active:
         return mag > release
     return mag > engage
+
+
+def _rotate_turn_blocked(depth, config: Config, state: State) -> bool:
+    """Veto a planar chassis pivot on measured obstacles in its swept footprint."""
+    depth = depth or {}
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    stop_line = config.obstacle_stop_m
+    depth_map = depth.get("paired_map", depth.get("map"))
+    if depth_map is None:
+        points = reactive.obstacles_from_bands(depth.get("bands"), config.half_fov_rad)
+    else:
+        mount = depth.get("body_from_optical")
+        body = None
+        if (mount is not None and config.reactive_intrinsics is not None
+                and config.reactive_vertical_intrinsics is not None):
+            body = (mount, config.reactive_vertical_intrinsics)
+        if body is None and depth.get("body_mount_required"):
+            points = np.empty((0, 2), dtype=float)
+        else:
+            points = depth_mod.obstacle_columns(
+                depth_map, config.half_fov_rad, config.reactive_intrinsics, body=body)
+            delta = depth.get("planar_delta")
+            if delta is not None and any(delta):
+                points = reactive.register_depth(points, delta)
+            if body is not None:
+                points[:, 0] -= rear / 2.
+                stop_line = max(0., stop_line + mount[0, 3] - rear / 2.)
+    near = state.reactive.near_points
+    if len(near):
+        points = np.vstack((points, near[:, :2])) if len(points) else near[:, :2]
+    if not len(points):
+        return False
+    forward, right = points.T
+    in_front = (forward >= 0.) & (np.abs(right) <= _keepout_m(config))
+    return bool(
+        np.any(forward[in_front] < reactive.pivot_safety_floor(stop_line))
+        or not reactive.turning_clear(points, state.reactive.near_front,
+                                      front=0., rear=rear, half_width=config.half_width_m,
+                                      padding=.10 * config.half_width_m)
+    )
 
 
 def _decide_rotate(detections, depth, config: Config, state: State,
@@ -983,6 +1036,7 @@ def _decide_rotate(detections, depth, config: Config, state: State,
         state.rotate_search_dir = 0.0
         state.rotate_bearing = bearing
         state.rotate_pitch = pitch_err
+        state.rotate_dist = distance
         state.last_seen_side = 1.0 if bearing >= 0.0 else -1.0
 
         if state.rotate_hits < config.confirm_hits:
@@ -1030,6 +1084,10 @@ def _decide_rotate(detections, depth, config: Config, state: State,
             return Decision(stop, ALIGNING, "已对准目标，保持跟随",
                             distance_m=distance, bearing=bearing, pitch=pitch_err)
 
+        if wz and config.wy_max <= 0.0 and _rotate_turn_blocked(depth, config, state):
+            return Decision(stop, AVOIDING, "原地转向净空不足，保持停车",
+                            distance_m=distance, bearing=bearing, pitch=pitch_err)
+
         return Decision(
             _rotate_twist(wy, wz), ALIGNING,
             f"旋转跟随目标 (bearing={bearing:+.2f}, pitch={pitch_err:+.2f})",
@@ -1043,6 +1101,7 @@ def _decide_rotate(detections, depth, config: Config, state: State,
 
     # Lost lock -> active search (ping-pong head scan or 360-deg chassis turn).
     state.rotate_hits = 0
+    state.rotate_dist = None
     state.rotate_switch_count = 0
     state.rotate_yaw_active = False
     state.rotate_pitch_active = False
@@ -1070,6 +1129,8 @@ def _decide_rotate(detections, depth, config: Config, state: State,
 
         if config.search_rate > 0.0:
             # Planar chassis (`loco_servo`): continuous 360-degree in-place turn.
+            if _rotate_turn_blocked(depth, config, state):
+                return Decision(stop, AVOIDING, "原地转向净空不足，暂停转身搜索")
             wz = -state.last_seen_side * min(config.search_rate, config.wz_max)
             state.searched_rad += abs(wz) * step_dt
             if not state.rotate_continuous and (
