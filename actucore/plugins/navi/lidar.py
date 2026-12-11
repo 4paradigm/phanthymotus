@@ -139,6 +139,27 @@ def _filter_and_bin(
     }
 
 
+_VERIFIED_MOUNT_SOURCES = ("measured", "slamtec_chassis", "chassis_sdk", "vendor-spec", "urdf")
+
+
+def _parse_scan_interface(iface: dict | None, *, frame_id: str | None = None):
+    """Extract `(mx, my, myaw, verified_mount, frame_id, self_box)` from a `motus.scan/1` dict."""
+    iface = iface if isinstance(iface, dict) else {}
+    eff_frame = iface.get("frame_id") or frame_id or ""
+    mount = iface.get("mount_to_base") if isinstance(iface.get("mount_to_base"), dict) else {}
+    mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
+    my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
+    myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
+    verified_mount = (
+        iface.get("schema") == "motus.scan/1"
+        and mount.get("source") in _VERIFIED_MOUNT_SOURCES
+        and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
+                for k in ("x", "y", "yaw"))
+    ) or (not mount and eff_frame in ("base_link", "base_footprint"))
+    box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else None
+    return mx, my, myaw, verified_mount, eff_frame, box
+
+
 def parse_scan(
     payload: dict,
     *,
@@ -158,19 +179,8 @@ def parse_scan(
         return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
 
     iface = payload.get("scan_interface") if isinstance(payload, dict) else None
-    iface = iface if isinstance(iface, dict) else {}
-    mount = iface.get("mount_to_base") if isinstance(iface.get("mount_to_base"), dict) else {}
-    mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
-    my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
-    myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
-    verified_mount = (
-        iface.get("schema") == "motus.scan/1"
-        and mount.get("source") in ("measured", "slamtec_chassis", "chassis_sdk", "vendor-spec", "urdf")
-        and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
-                for k in ("x", "y", "yaw"))
-    ) or (not mount and payload.get("frame_id") in ("base_link", "base_footprint"))
-
-    box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else default_self_box
+    frame_id = payload.get("frame_id") if isinstance(payload, dict) else None
+    mx, my, myaw, verified_mount, _, box = _parse_scan_interface(iface, frame_id=frame_id)
     ang_base = angles + myaw
     forward = mx + dists * np.cos(ang_base)
     right = -(my + dists * np.sin(ang_base))
@@ -178,26 +188,31 @@ def parse_scan(
         forward, right, dists,
         raw_count=raw_count, verified_mount=verified_mount,
         max_range_m=max_range_m, min_range_m=min_range_m,
-        box=box, bin_deg=bin_deg,
+        box=box if box is not None else default_self_box, bin_deg=bin_deg,
     )
 
 
 def parse_pointcloud(
     raw: bytes | bytearray | memoryview,
     *,
+    scan_interface: dict | None = None,
     max_range_m: float = 6.0,
     min_range_m: float = 0.05,
     default_self_box: dict | None = None,
     bin_deg: float = 2.0,
     z_min_m: float = -0.25,
     z_max_m: float = 1.20,
-    verified_mount: bool = True,
 ) -> tuple[np.ndarray, dict]:
     """Parse Motus `sensor/pointcloud` UInt8MultiArray bytes into `[forward_m, right_m]` points.
 
     Binary layout: `<u32 step><u32 N>` followed by `N` records of `step` bytes
     whose first 3 float32 fields are `(x_forward, y_left, z_up)` in meters
     (e.g. `step=16` `<f32 x, y, z, intensity>` or `step=12` `<f32 x, y, z>`).
+
+    Because the binary payload carries no frame ID or extrinsic mount,
+    `verified_mount` defaults to `False` (fail-closed) unless an explicit
+    producer `scan_interface` declares a verified `motus.scan/1` mount or
+    `frame_id` in `base_link`/`base_footprint`.
     """
     empty = np.empty((0, 2), dtype=np.float64)
     if not raw or len(raw) < 8:
@@ -206,6 +221,8 @@ def parse_pointcloud(
     step, count = struct.unpack_from("<II", buf, 0)
     if step < 12 or step % 4 != 0 or count == 0 or len(buf) < 8 + count * step:
         return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
+
+    mx, my, myaw, verified_mount, frame_id, box = _parse_scan_interface(scan_interface)
 
     cols = step // 4
     arr = np.frombuffer(buf, dtype="<f4", count=count * cols, offset=8).reshape(count, cols)
@@ -220,6 +237,15 @@ def parse_pointcloud(
     if raw_count == 0:
         return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": verified_mount}
 
+    # If the producer declared a sensor-local frame with mount_to_base, transform
+    # into base_link; if frame_id is already base_link/base_footprint, points are
+    # already body-aligned.
+    if frame_id not in ("base_link", "base_footprint") and (mx != 0.0 or my != 0.0 or myaw != 0.0):
+        c, s = math.cos(myaw), math.sin(myaw)
+        bx = mx + c * x - s * y
+        by = my + s * x + c * y
+        x, y = bx, by
+
     forward = x
     right = -y
     dists = np.hypot(forward, right)
@@ -227,7 +253,7 @@ def parse_pointcloud(
         forward, right, dists,
         raw_count=raw_count, verified_mount=verified_mount,
         max_range_m=max_range_m, min_range_m=min_range_m,
-        box=default_self_box, bin_deg=bin_deg,
+        box=box if box is not None else default_self_box, bin_deg=bin_deg,
     )
 
 

@@ -246,6 +246,7 @@ class NaviPlugin:
         self._lidar_ms = 0
         self._lidar_source_ms = None
         self._lidar_meta = {}
+        self._lidar_scan_interface = {}
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
@@ -327,6 +328,7 @@ class NaviPlugin:
                     # and a hand-typed copy is a copy that goes stale.
                     "control_interface": {"type": "object"},
                     "control_interfaces": {"type": "object"},
+                    "scan_info": {"type": "object"},
                 },
                 "required": ["action"],
                 "x-action-params": {
@@ -606,6 +608,7 @@ class NaviPlugin:
             self._lidar_ms = 0
             self._lidar_source_ms = None
             self._lidar_meta = {}
+            self._lidar_scan_interface = {}
             self._latest_mount = None
             self._latest_mount_ms = 0
             self._latest_mount_recv_ms = 0
@@ -615,7 +618,7 @@ class NaviPlugin:
             self._open_publisher()
             binding, problem = self._bind_inputs(
                 self._node, inputs, args.get("camera_info"),
-                args.get("input_bindings"),
+                args.get("input_bindings"), args.get("scan_info"),
             )
         except Exception as error:                            # noqa: BLE001
             self._unwind()
@@ -1470,7 +1473,7 @@ class NaviPlugin:
             except Exception:                                 # noqa: BLE001
                 pass
 
-    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None):
+    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None, scan_info=None):
         """把连上来的话题分派到角色。
 
         **上游此刻有没有在发布，不参与这个判断。** 这一条是真机上换来的：
@@ -1503,7 +1506,10 @@ class NaviPlugin:
                         not fmt and topic + "/objects" in topics):
                     role = "image"
                 elif fmt == "sensor/pointcloud":
-                    role = "lidar"
+                    t_low = topic.lower()
+                    if ((isinstance(scan_info, dict) and topic in scan_info)
+                            or ("camera" not in t_low and any(k in t_low for k in ("laser", "lidar", "scan")))):
+                        role = "lidar"
             if not role:
                 role, hint = self._role_from_graph(node, topic)
                 if not role:
@@ -1661,6 +1667,8 @@ class NaviPlugin:
                 )
         if bound["lidar"]:
             lidar_topic = bound["lidar"]
+            if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):
+                self._lidar_scan_interface = dict(scan_info[lidar_topic])
             lidar_fmt = (self._declared_format(input_bindings, lidar_topic)
                          or self._declared_format(declarations, lidar_topic))
             use_pointcloud = (lidar_fmt == "sensor/pointcloud"
@@ -1794,7 +1802,7 @@ class NaviPlugin:
             raw = bytes(message.data)
         except Exception:                                     # noqa: BLE001
             return
-        pts, meta = lidar_mod.parse_pointcloud(raw)
+        pts, meta = lidar_mod.parse_pointcloud(raw, scan_interface=self._lidar_scan_interface)
         now = int(time.time() * 1000)
         with self._obs_lock:
             if node is not None and node is not self._node:

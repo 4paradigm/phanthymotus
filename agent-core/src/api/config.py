@@ -663,7 +663,8 @@ async def _do_start_project_impl():
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
                                  control_interface: dict = None,
                                  control_interfaces: dict = None,
-                                 camera_info: dict = None):
+                                 camera_info: dict = None,
+                                 scan_info: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -720,6 +721,11 @@ async def _do_start_project_impl():
             # frame, and reports in `info().degraded` what it had to assume when
             # a source declared nothing.
             args['camera_info'] = camera_info
+        if scan_info:
+            # LiDAR frame/mount declarations (`motus.scan/1`) from upstream scan
+            # cards, keyed by topic, so binary `sensor/pointcloud` consumers can
+            # verify and transform points into `base_link`.
+            args['scan_info'] = scan_info
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -973,6 +979,22 @@ async def _do_start_project_impl():
                     out[topic] = entry
         return out
 
+    def _upstream_scan_info(card_id: str) -> dict:
+        """LiDAR frame/mount declarations (`motus.scan/1`) from upstream sources, keyed by topic."""
+        out: dict = {}
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            decl = (resolved_info.get(conn.get('fromCardId')) or {}).get('scan_interface')
+            if not isinstance(decl, dict) or not decl:
+                continue
+            for key in ('points_topic', 'topic'):
+                topic = decl.get(key)
+                if topic and topic not in out:
+                    out[topic] = decl
+            conn_topic = _topic_of_connection(conn)
+            if conn_topic and conn_topic not in out:
+                out[conn_topic] = decl
+        return out
+
     async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
@@ -1112,7 +1134,8 @@ async def _do_start_project_impl():
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
-                                 camera_info=_upstream_camera_info(card.get('id', '')))
+                                 camera_info=_upstream_camera_info(card.get('id', '')),
+                                 scan_info=_upstream_scan_info(card.get('id', '')))
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:
