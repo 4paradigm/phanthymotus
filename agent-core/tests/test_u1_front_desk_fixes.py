@@ -246,8 +246,6 @@ def test_only_addressed_speech_and_messages_void_the_round_in_flight():
     assert collector._worth_reconsidering(_asr(kws_triggered=True))
     assert collector._worth_reconsidering({'source': 'remote_message', 'text': '帮我打印'})
     assert collector._worth_reconsidering({'source': 'channel:feishu', 'text': '在吗'})
-    # 免唤醒追问：只排队
-    assert not collector._worth_reconsidering(_asr(kws_triggered=False, followup=True))
     # 机器的事件：只排队
     assert not collector._worth_reconsidering(_receipt('error'))
     assert not collector._worth_reconsidering({'source': 'scheduler:task-1', 'text': 'check'})

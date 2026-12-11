@@ -114,25 +114,14 @@ def _worth_reconsidering(ev: dict) -> bool:
     """steer 模式下这条新事件值不值得让正在进行的推理作废重来。
 
     作废重来是为「人对机器人说了句新的话」准备的：带着新话重想一遍，比按旧的
-    想法做完再改要好。别的东西不值得这个代价 —— U1 前台 12-09 免唤醒追问把旁边
-    的闲聊每 3–5 s 送进来一条，每条都让当前推理作废，访客等了 63 s。
+    想法做完再改要好。别的东西不值得这个代价 —— U1 前台 12-09 连续进来的事件
+    每 3–5 s 一条，每条都让当前推理作废，访客等了 63 s。
 
-    所以只认：叫了唤醒词的语音、人发来的消息。追问（`followup`）、动作回执、
-    定时检查、子代理汇报一律只排队，在这一轮结束时一起带进去。
+    所以只认：叫了唤醒词的语音、人发来的消息。动作回执、定时检查、子代理汇报
+    一律只排队，在这一轮结束时一起带进去。
     """
     source = (ev.get('source') or '').lower()
-    if any(key in source for key in _QUEUE_ONLY_SOURCES):
-        return False
-    data = ev.get('payload') if isinstance(ev.get('payload'), dict) else None
-    text = ev.get('text', '')
-    if data is None and isinstance(text, str) and text.startswith('{'):
-        try:
-            data = _json.loads(text)
-        except (ValueError, TypeError):
-            data = None
-    if isinstance(data, dict) and data.get('followup'):
-        return False
-    return True
+    return not any(key in source for key in _QUEUE_ONLY_SOURCES)
 
 
 def _is_action_receipt(ev: dict) -> bool:

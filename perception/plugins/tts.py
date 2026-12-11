@@ -27,7 +27,6 @@ from std_msgs.msg import String
 
 from utils.resample import downsample_24k_to_16k
 from plugins.zh_text_norm import ZhTextNormalizer
-from plugins import playback_clock
 
 log = logging.getLogger(__name__)
 
@@ -1602,10 +1601,6 @@ class _TTSNode(Node):
                     # No rebase when behind: publishing immediately is the
                     # catch-up, since the schedule is already ahead of realtime.
                     publish(frame)
-                    # Frame end ≈ when the robot is still audible. A lower bound
-                    # (the speaker lags ~1 s); echo_cancellation gives the exact one.
-                    _now = _time.time()
-                    playback_clock.mark(_now, _now + FRAME_INTERVAL_S)
 
                 def flush_prebuf() -> None:
                     while prebuf:

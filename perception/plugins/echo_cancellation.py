@@ -82,8 +82,6 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 
-from plugins import playback_clock
-
 import numpy as np
 
 from rclpy.node import Node
@@ -1256,9 +1254,6 @@ class _EchoCancellationNode(Node):
             self._ref_seen = True
             if talking:
                 self._last_ref_audio_t = timestamp
-                # The end of this chunk is when the robot was last audible; ASR's
-                # follow-up window counts from it (see plugins/playback_clock.py).
-                playback_clock.mark(timestamp, timestamp + duration)
                 # Extend rather than overwrite: reference chunks arrive in a
                 # burst of five at the start of an utterance (TTS pre-buffer),
                 # so an overwrite would shorten the window the burst just set.
