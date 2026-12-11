@@ -2946,6 +2946,8 @@ html, body {
 .log-type.pair          { background: #CCFBF1; color: #0F766E; }
 /* 旁人说的话 —— 归属 System 绿系但更淡：同一类系统环境信息，地位弱于前台对话。 */
 .log-type.asr_background { background: #E6F7F0; color: #2D7A5E; }
+/* 忙时判定的结论（打断/改道/排队/忽略），归属 System 绿系。 */
+.log-type.steer_judge   { background: #DCFCE7; color: #166534; }
 .log-type.project_stop_begin,
 .log-type.project_stop_item,
 .log-type.project_stop_done { background: var(--emerald-bg); color: #047857; }

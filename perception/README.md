@@ -551,6 +551,24 @@ vs 0.021 ms per chunk, which was the single largest cost in this callback.
 `plugins/tts.py` and every mic driver in `phanthymotus-driver` still write
 `list(...)` and can have the same saving.
 
+### `<output>/robot_voice`: when the robot is audible, for ASR
+
+The card publishes `std_msgs/String` JSON on `<output topic>/robot_voice`, only
+on transitions (and `speech: false` once at start and on stop):
+
+    {"speech": true|false, "t": <mic-clock epoch seconds>}
+
+`t` is in **microphone** clock. Start = the reference chunk's stamp plus the
+measured delay (the bare stamp before one is measured — early, never late);
+end = the mute window's end, reference end + `_tail_s()`, declared once a
+microphone chunk's stamp reaches it. That window is maintained whether or not
+`mute_while_talking` is on — with the mute on it is exactly what is muted.
+RELIABLE QoS: unlike an audio frame, a lost `speech: false` is never made up for.
+ASR's `asr_kws_dialogue` subscribes `<its audio input>/robot_voice` by
+convention (see § asr_kws_dialogue). The reference is still TTS only, so music
+is not robot voice here. `info().diagnostics` reports `robot_voice_speaking`,
+`robot_voice_last` and `robot_voice_transitions`.
+
 ---
 
 ## Model downloads: the two rules
@@ -1982,10 +2000,54 @@ place it is again the *only* remaining cause, and the log line
 
 ---
 
+## asr_kws_dialogue (唤醒后连续对话)
+
+A third `trigger_mode`. Everything `asr_kws` does, plus a **session**: after the
+wake word, or once the robot itself starts speaking, anyone may talk to the
+robot without the wake word until the session lapses. The clock is a pure,
+clock-injected class in `plugins/asr_dialogue.py`
+(`tests/test_asr_dialogue.py`); `plugins/asr.py` only feeds it and publishes.
+
+    deadline = last activity + dialogue_active_s     (default 20, 5–300)
+
+Activities: the wake word; any utterance accepted in the session, at its end
+(no speaker lock); the robot's voice going silent. While `robot_voice` says the
+robot is audible the session cannot expire. An utterance belongs to the session
+when its `audio_start_ts` is at or before the deadline; otherwise the session
+ends (`timeout`) and the utterance goes to `asr_background` exactly as in
+`asr_kws`. A wake word inside a session ends it (`rewake`) and opens a new one.
+
+| Config (shared) | Default | |
+|---|---|---|
+| `dialogue_active_s` | 20 | clamped to 5–300 |
+| `dialogue_open_on_robot_speech` | true | the robot starting to speak opens a session (`opened_by: robot_speech`), so it can be interrupted without the wake word |
+| `dialogue_wake_grace_ms` | 800 | a bare wake word waits this long: speech *starting* (pre-roll stripped) inside it is published as the wake utterance; otherwise `{"text": "【唤醒】", "wake_only": true, "kws_triggered": true}` |
+
+All three apply live. Changing `trigger_mode` or `asr_kws_keyword` (or the
+model) ends the session with reason `config`; stopping the card, `stop`.
+`asr_kws` itself is unchanged — a bare wake word there is still dropped.
+
+Topics, all by naming convention — nothing new to wire on the canvas:
+
+| Topic | Dir | Payload |
+|---|---|---|
+| `<input>/robot_voice` | in | from echo_cancellation, see § Echo Cancellation. Never arriving is fine: the session then runs on utterances alone, and `info().dialogue.robot_voice_note` says so |
+| `<asr>/dialogue_control` | in | `{"op": "end", "session_id"?}` — ends the session (`control`); a `session_id` that is not the current one is ignored. BEST_EFFORT reader |
+| `<asr>/asr_session` | out | `{"event": "start"\|"end", "session_id", "opened_by": "wake"\|"robot_speech", "reason" (end only: timeout\|control\|config\|stop\|rewake), "t"}`. RELIABLE |
+| `<asr>` | out | wake utterances: the usual payload with `kws_triggered: true` plus `session_id`, `session_opened_by`, `robot_speaking`. In-session non-wake: the same plus `dialogue: true`, `kws_triggered: false`, `priority: 1` |
+
+`robot_speaking` is true when the utterance's speech overlaps an interval in
+which `robot_voice` said the robot was audible. Expiry and the end of the grace
+are noticed by the worker's idle tick, with 1 s (grace: 0.3 s) of slack for
+VAD's onset latency; a VAD onset inside the window holds the session until its
+utterance is transcribed (bounded at 15 s), and the tick never runs while
+utterances are still queued — each is judged by its own start time.
+
 ## asr_kws and espeak
 
-`trigger_mode` has two values: `vad` (transcribe and forward everything) and
-`asr_kws` (forward only what follows a wake word). `asr_kws` is the default.
+`trigger_mode` has three values: `vad` (transcribe and forward everything),
+`asr_kws` (forward only what follows a wake word) and `asr_kws_dialogue`
+(`asr_kws` plus a session, see above). `asr_kws` is the default.
 
 There used to be a third, `kws`, which ran a second sherpa `KeywordSpotter` on
 the raw audio with its own zipformer bundle and its own `waiting_wake` state in
@@ -4655,7 +4717,11 @@ Three rules that follow, each with a reason:
 |-----------|--------------|--------|
 | Input (mic) | `/{namespace}/mic/audio` or `/{namespace}/ext_mic/{id}/audio` | `audio/pcm-16k` |
 | Output (ASR result) | `{input_topic}/asr` | `data/json` |
+| Output (ASR overheard) | `{input_topic}/asr_background` | `data/json` |
+| Output (ASR dialogue session) | `{input_topic}/asr/asr_session` | `data/json` |
+| Input (ASR dialogue control) | `{input_topic}/asr/dialogue_control` | `data/json` |
 | Output (echo_cancellation) | `{input_topic}/clean` | `audio/pcm-16k` |
+| Output (robot voice window) | `{input_topic}/clean/robot_voice` | `data/json` |
 | Output (vop) | `{input_topic}/objects` | `data/json` |
 | Output (visual_depth map) | `{input_topic}/visual_depth` | `image/depth-zlib` |
 | Output (visual_depth summary) | `{input_topic}/visual_depth_summary` | `data/json` |

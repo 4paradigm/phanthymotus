@@ -24,7 +24,7 @@ import {
   eventSubtype,
   formatEventDetail,
   isHiddenActivityEvent,
-  isUserFacingCall,
+  isUserFacingReply,
   loadFilterState,
   matchesActivityFilter,
   needsActivityDivider,
@@ -79,45 +79,67 @@ test('截断是从中间切的，两头都留着', () => {
   assert.ok(out.endsWith('x"'), out.slice(-20));
 });
 
+test('忙时判定：结论、判定方、原话、说话人、原因都在一行里', () => {
+  assert.equal(
+    summarizeEvent({ type: 'steer_judge', payload: {
+      verdict: 'ignore', by: 'model', text: '中午吃啥', speaker: 'p-2', reason: '同事闲聊' } }),
+    '⚖ 忽略（模型）"中午吃啥" · p-2 — 同事闲聊');
+});
+
+test('忙时判定：规则层的结论标成规则', () => {
+  assert.equal(
+    summarizeEvent({ type: 'steer_judge', payload: {
+      verdict: 'interrupt', by: 'rule', text: '别说了', reason: '停止词' } }),
+    '⚖ 打断（规则）"别说了" — 停止词');
+});
+
+test('忙时判定：不认识的结论原样显示，不抛', () => {
+  assert.equal(summarizeEvent({ type: 'steer_judge', payload: { verdict: 'new_kind' } }),
+    '⚖ new_kind（规则）""');
+  assert.equal(summarizeEvent({ type: 'steer_judge' }), '⚖ ?（规则）""');
+});
+
 // ── 内部同步信令隐藏 ──────────────────────────────────────────────────────────
 
 test('ping 与纯前端状态同步信令不进活动流', () => {
   for (const type of ['ping', 'canvas_editor', 'canvas_layout', 'tool_config_updated', 'project_state']) {
     assert.equal(isHiddenActivityEvent({ type }), true, `${type} should be hidden`);
   }
-  for (const type of ['trigger', 'mcp_call', 'error', 'llm_request']) {
+  for (const type of ['trigger', 'mcp_call', 'agent_reply', 'error', 'llm_request']) {
     assert.equal(isHiddenActivityEvent({ type }), false, `${type} should be visible`);
   }
 });
 
-// ── 面向用户回复识别与摘要 ────────────────────────────────────────────────────
+// ── 已送达回复（agent_reply）vs 执行前调用尝试（reply_attempt） ────────────────
 
-test('带 user_facing 标记或 channel_reply 的 mcp_call 归类为对话回复并提炼正文', () => {
-  const ttsEv = {
-    type: 'mcp_call',
+test('仅成功派发后的 agent_reply 归类为 Dialog/REPLY，执行前 reply_attempt 留在 Debug', () => {
+  const deliveredReply = {
+    type: 'agent_reply',
     mcp_id: 'tts',
-    payload: { tool: 'mcp__tts__speak', args: { text: '前面有一张桌子' }, user_facing: true },
+    payload: { tool: 'mcp__tts__speak', text: '前面有一张桌子', args: { text: '前面有一张桌子' } },
   };
-  assert.equal(isUserFacingCall(ttsEv), true);
-  assert.equal(classifyEvent(ttsEv), 'dialog');
-  assert.deepEqual(eventBadge(ttsEv), { label: 'REPLY', cls: 'agent_reply' });
-  assert.equal(summarizeEvent(ttsEv), '「前面有一张桌子」');
+  assert.equal(isUserFacingReply(deliveredReply), true);
+  assert.equal(classifyEvent(deliveredReply), 'dialog');
+  assert.equal(eventSubtype(deliveredReply), 'dialog.reply');
+  assert.deepEqual(eventBadge(deliveredReply), { label: 'REPLY', cls: 'agent_reply' });
+  assert.equal(summarizeEvent(deliveredReply), '「前面有一张桌子」');
 
-  const chanEv = {
+  // 执行前尚未确认成功的 reply_attempt 不能被渲染成 REPLY
+  const attemptCall = {
     type: 'mcp_call',
     mcp_id: 'channel',
-    payload: { tool: 'mcp__channel__channel_reply', args: { text: '已发送给你' } },
+    payload: { tool: 'mcp__channel__channel_reply', args: { text: '已发送给你' }, reply_attempt: true },
   };
-  assert.equal(isUserFacingCall(chanEv), true);
-  assert.equal(classifyEvent(chanEv), 'dialog');
-  assert.equal(summarizeEvent(chanEv), '「已发送给你」');
+  assert.equal(isUserFacingReply(attemptCall), false);
+  assert.equal(classifyEvent(attemptCall), 'debug');
+  assert.deepEqual(eventBadge(attemptCall), { label: 'CALL', cls: 'debug' });
 
   const normalTool = {
     type: 'mcp_call',
     mcp_id: 'cam',
     payload: { tool: 'mcp__cam__capture', args: { resolution: '720p' } },
   };
-  assert.equal(isUserFacingCall(normalTool), false);
+  assert.equal(isUserFacingReply(normalTool), false);
   assert.equal(classifyEvent(normalTool), 'action');
   assert.deepEqual(eventBadge(normalTool), { label: 'ACTION', cls: 'mcp_call' });
   assert.equal(summarizeEvent(normalTool), 'capture({"resolution":"720p"})');
@@ -170,10 +192,11 @@ test('常见后端与控制事件都有可读中文摘要', () => {
     '小天 已取消配对 (local)');
 });
 
-// ── 分类规则与默认精简预设 ────────────────────────────────────────────────────
+// ── 分类规则与默认筛选 ────────────────────────────────────────────────────────
 
-test('事件分类覆盖 dialog / action / error / system / debug', () => {
+test('事件分类覆盖 dialog / action / error / system / debug（含 steer_judge 与 JSON 报错结果）', () => {
   assert.equal(classifyEvent({ type: 'trigger', payload: { text: '你好' } }), 'dialog');
+  assert.equal(classifyEvent({ type: 'agent_reply', payload: { text: '你好呀' } }), 'dialog');
   assert.equal(classifyEvent({ type: 'agent_thought', payload: { text: '想一下' } }), 'dialog');
   assert.equal(classifyEvent({ type: 'narration', payload: { text: '正在找' } }), 'dialog');
   assert.equal(classifyEvent({ type: 'subagent_spawn', payload: { id: 's1' } }), 'action');
@@ -183,9 +206,12 @@ test('事件分类覆盖 dialog / action / error / system / debug', () => {
   assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: '{"ok":true}' } }), 'debug');
   assert.equal(classifyEvent({ type: 'mcp_result', payload: { text: 'cam → ok', manual: true } }), 'action');
   assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: 'Error: offline' } }), 'error');
+  assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: '{"ok":false,"error":"speaker offline"}' } }), 'error');
   assert.equal(classifyEvent({ type: 'project_stop_item', payload: { tool: 'tts', status: 'failed' } }), 'error');
   assert.equal(classifyEvent({ type: 'project_stop_item', payload: { tool: 'tts', status: 'stopped' } }), 'system');
   assert.equal(classifyEvent({ type: 'asr_background', payload: { text: '旁边声音' } }), 'system');
+  assert.equal(classifyEvent({ type: 'steer_judge', payload: { verdict: 'ignore' } }), 'system');
+  assert.equal(eventSubtype({ type: 'steer_judge', payload: { verdict: 'ignore' } }), 'system.judge');
   assert.equal(classifyEvent({ type: 'llm_request', payload: { round: 0 } }), 'debug');
   assert.equal(classifyEvent({ type: 'llm_usage', payload: {} }), 'debug');
   assert.equal(classifyEvent({ type: 'turn_end', payload: {} }), 'debug');
@@ -227,9 +253,9 @@ test('子类型筛选可精确过滤同一大类下的细分事件', () => {
   const inputEntry = buildActivityEntry({ type: 'trigger', payload: { text: '你好' } });
   const thoughtEntry = buildActivityEntry({ type: 'agent_thought', payload: { text: '内部思考' } });
   const replyEntry = buildActivityEntry({
-    type: 'mcp_call',
+    type: 'agent_reply',
     mcp_id: 'tts',
-    payload: { tool: 'mcp__tts__speak', args: { text: '你好呀' }, user_facing: true },
+    payload: { tool: 'mcp__tts__speak', text: '你好呀', args: { text: '你好呀' } },
   });
   const subagentEntry = buildActivityEntry({ type: 'subagent_spawn', payload: { id: 'sa-1', goal: '巡检' } });
   const peerEntry = buildActivityEntry({ type: 'peer_tool_call', payload: { peer: '天轶', tool: 'cam' } });
@@ -253,9 +279,14 @@ test('默认筛选过滤掉调试与系统噪音，但保留对话、动作、�
   const concise = loadFilterState(null);
   const triggerEntry = buildActivityEntry({ type: 'trigger', payload: { text: '帮我拍张照' } });
   const replyEntry = buildActivityEntry({
+    type: 'agent_reply',
+    mcp_id: 'tts',
+    payload: { tool: 'mcp__tts__speak', text: '拍好了', args: { text: '拍好了' } },
+  });
+  const replyAttemptEntry = buildActivityEntry({
     type: 'mcp_call',
     mcp_id: 'tts',
-    payload: { tool: 'mcp__tts__speak', args: { text: '拍好了' }, user_facing: true },
+    payload: { tool: 'mcp__tts__speak', args: { text: '拍好了' }, reply_attempt: true },
   });
   const toolEntry = buildActivityEntry({
     type: 'mcp_call',
@@ -277,6 +308,7 @@ test('默认筛选过滤掉调试与系统噪音，但保留对话、动作、�
 
   assert.equal(matchesActivityFilter(triggerEntry, concise), true);
   assert.equal(matchesActivityFilter(replyEntry, concise), true);
+  assert.equal(matchesActivityFilter(replyAttemptEntry, concise), false);
   assert.equal(matchesActivityFilter(toolEntry, concise), true);
   assert.equal(matchesActivityFilter(errResultEntry, concise), true);
   assert.equal(matchesActivityFilter(rawResultEntry, concise), false);
@@ -302,7 +334,7 @@ test('每次新对话/新任务/长间隔前自动分隔，但不误切同一轮
   const trigger1 = buildActivityEntry({ type: 'trigger', ts: t0, payload: { text: '拍张照' } });
   const triggerDup = buildActivityEntry({ type: 'trigger', ts: t0 + 0.5, payload: { text: '拍张照' } });
   const action1 = buildActivityEntry({ type: 'mcp_call', ts: t0 + 2, payload: { tool: 'mcp__cam__capture' } });
-  const reply1 = buildActivityEntry({ type: 'mcp_call', ts: t0 + 5, payload: { tool: 'mcp__tts__speak', args: { text: '好了' }, user_facing: true } });
+  const reply1 = buildActivityEntry({ type: 'agent_reply', ts: t0 + 5, payload: { tool: 'mcp__tts__speak', text: '好了' } });
   const subagent = buildActivityEntry({ type: 'subagent_spawn', ts: t0 + 8, payload: { id: 'sa-1', goal: '巡检' } });
   const trigger2 = buildActivityEntry({ type: 'trigger', ts: t0 + 12, payload: { text: '二楼怎么样' } });
   const laterAction = buildActivityEntry({ type: 'mcp_call', ts: t0 + 50, payload: { tool: 'mcp__cam__capture' } });

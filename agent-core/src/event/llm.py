@@ -292,6 +292,19 @@ def _is_utterance(name: str) -> bool:
     return bool((meta.get('resource') or frozenset()) & _SPEECH_CHANNELS)
 
 
+def _utterance_text(args: dict) -> str:
+    """播报工具参数里要念出来的那段文字。各家参数名不同，先认常见的，再退到最长的字符串。"""
+    if not isinstance(args, dict):
+        return ''
+    for key in ('text', 'content', 'message', 'sentence', 'speech'):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    strings = [v for k, v in args.items()
+               if isinstance(v, str) and not str(k).startswith('_') and k != 'action']
+    return max(strings, key=len) if strings else ''
+
+
 def _elide_call(tc: dict, value_chars: int, max_chars: int) -> dict:
     """压一条 tool_call 的 arguments；原话（见 `_is_utterance`）原样返回。"""
     fn = tc.get('function', {})
@@ -681,9 +694,9 @@ def _is_user_facing_tool_call(name: str, args: dict) -> bool:
     """True if this tool call delivers a reply directly to the user
     (channel_reply or a binding registered under the on_notify hook).
 
-    Used to tag `mcp_call` activity events so the frontend can classify
-    outgoing replies separately from internal sensor/actuator tool calls
-    without guessing from tool names.
+    Used by `_push_tool_call_activity` / `_push_tool_result_activity` so the
+    frontend only renders a confirmed `agent_reply` after dispatch succeeds,
+    rather than guessing from tool names or trusting pre-dispatch attempts.
     """
     if name == 'mcp__channel__channel_reply':
         return True
@@ -693,6 +706,92 @@ def _is_user_facing_tool_call(name: str, args: dict) -> bool:
     mcp_id, tool_name, action = resolved
     import hooks
     return hooks.get_hook_for_binding(mcp_id, tool_name, action) == 'on_notify'
+
+
+_FAILED_DISPATCH_STATUSES = frozenset({
+    'error', 'failed', 'cancelled', 'not_dispatched',
+    'reconsidering', 'skipped', 'rejected',
+})
+
+
+def _extract_reply_text(args: dict) -> str:
+    if not isinstance(args, dict):
+        return ''
+    for key in ('text', 'message', 'content', 'speech'):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ''
+
+
+def _user_facing_dispatch_succeeded(result) -> bool:
+    """True only when a dispatched user-facing tool call actually succeeded.
+
+    Rejects restriction errors, barrier cancellations/not_dispatched payloads,
+    busy skips, and device-level error JSON objects so the Activity stream
+    never claims a reply was delivered when the user received nothing.
+    """
+    if result is None:
+        return False
+    if isinstance(result, str):
+        s = result.strip()
+        if s.startswith(('Error', '错误:', '错误：', '未知工具:', '未知工具：', '[错误]')):
+            return False
+        if s.startswith('{') and s.endswith('}'):
+            try:
+                parsed = json.loads(s)
+            except (json.JSONDecodeError, TypeError):
+                return True
+            if isinstance(parsed, dict):
+                return _user_facing_dispatch_succeeded(parsed)
+        return True
+    if isinstance(result, dict):
+        if result.get('ok') is False:
+            return False
+        if result.get('error') or result.get('skipped'):
+            return False
+        if result.get('status') in _FAILED_DISPATCH_STATUSES:
+            return False
+        return True
+    return True
+
+
+async def _push_tool_call_activity(name: str, args: dict, *, is_user_facing: bool) -> None:
+    """Push the pre-dispatch `mcp_call` activity event.
+
+    User-facing tools are tagged with `reply_attempt: True` (not `user_facing`)
+    so the UI does not falsely show `REPLY` before dispatch succeeds.
+    """
+    public_args = {k: v for k, v in (args or {}).items() if not str(k).startswith('_')}
+    payload = {'tool': name, 'args': public_args}
+    if is_user_facing:
+        payload['reply_attempt'] = True
+    await push_event({
+        'type':    'mcp_call',
+        'mcp_id':  name.split('__')[1] if name.startswith('mcp__') else '',
+        'payload': payload,
+    })
+
+
+async def _push_tool_result_activity(name: str, args: dict, result, *, is_user_facing: bool) -> None:
+    """Push post-dispatch activity events (`agent_reply` on confirmed delivery + `mcp_result`)."""
+    mcp_id = name.split('__')[1] if name.startswith('mcp__') else ''
+    if is_user_facing and _user_facing_dispatch_succeeded(result):
+        public_args = {k: v for k, v in (args or {}).items() if not str(k).startswith('_')}
+        reply_payload = {'tool': name, 'args': public_args}
+        reply_text = _extract_reply_text(public_args)
+        if reply_text:
+            reply_payload['text'] = reply_text
+        await push_event({
+            'type':    'agent_reply',
+            'mcp_id':  mcp_id,
+            'payload': reply_payload,
+        })
+    await push_event({
+        'type':    'mcp_result',
+        'mcp_id':  mcp_id,
+        'payload': {'tool': name, 'result': result if isinstance(result, str) else '[multimodal]'},
+    })
 
 
 def _notify_fire_spoke(results: list | None) -> bool:
@@ -1709,6 +1808,7 @@ class Event:
             ('skill_file', event.skills.skill_file),
             ('set_auto_narration', event.skills.set_auto_narration),
             ('set_progress_report', event.skills.set_progress_report),
+            ('end_dialogue', event.skills.end_dialogue),
             ('task_create', event.task.task_create),
             ('task_update', event.task.task_update),
             ('task_done', event.task.task_done),
@@ -2021,6 +2121,7 @@ class Event:
             collector.set_reconsider_event(reconsider_ev)
             collector.set_turn_priority(1 if ev.get('_urgent') else 0)
             collector.set_busy(True)
+            collector.note_turn_started(ev)   # 忙时判定要知道这一轮在处理什么
             # Publish this turn's cancel signal so tools that block for a long time
             # can honour it. peer_delegate holds an HTTP connection for the remote
             # task's whole duration, and the checks below only run between rounds.
@@ -2542,6 +2643,7 @@ class Event:
             print(f'[decision] narration: all bindings skipped (busy) → "{report}"')
             _restart_countdown()
             return
+        collector.note_robot_speech(report)   # 自动播报也是机器人说的话（回声规则）
 
         global _last_narration_gate
         _last_narration_gate = ''
@@ -2989,15 +3091,11 @@ class Event:
                 # 性能追踪：记录工具时间
                 _t_before = time.time()
                 _tool_names_collected.append(name)
+                collector.note_tool_call(name, args)
 
-                _call_payload = {'tool': name, 'args': args}
-                if _is_user_facing_tool_call(name, args):
-                    _call_payload['user_facing'] = True
-                await push_event({
-                    'type':    'mcp_call',
-                    'mcp_id':  name.split('__')[1] if name.startswith('mcp__') else '',
-                    'payload': _call_payload,
-                })
+                _is_user_facing = _is_user_facing_tool_call(name, args)
+                _public_args = dict(args)
+                await _push_tool_call_activity(name, _public_args, is_user_facing=_is_user_facing)
 
                 if chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
@@ -3072,6 +3170,10 @@ class Event:
                         # Inject instance_id from canvas binding (multiInstance tools need it)
                         if name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
+                        if name != 'mcp__channel__channel_reply' and _is_utterance(name):
+                            # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。
+                            # channel_reply 是发到消息平台的字，不出声，不算。
+                            collector.note_robot_speech(_utterance_text(args))
                         result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
                         if not _bar_needed and mcp_client.get_pending_actions():
@@ -3123,11 +3225,8 @@ class Event:
                 _spans.append({'span': _span_name, 'component': 'core',
                                'start_ts': _t_before, 'end_ts': _t_after})
 
-                await push_event({
-                    'type':    'mcp_result',
-                    'mcp_id':  name.split('__')[1] if name.startswith('mcp__') else '',
-                    'payload': {'tool': name, 'result': result if isinstance(result, str) else '[multimodal]'},
-                })
+                await _push_tool_result_activity(
+                    name, _public_args, result, is_user_facing=_is_user_facing)
 
                 return {'id': call['id'], 'result': result, '_reconsidered': _reconsidered}
 

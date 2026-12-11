@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import array
 import copy
+import json
 import logging
 import math
 import threading
@@ -108,12 +109,49 @@ AUDIO_EOF_MAGIC = b'\x01\x00\xff\xff\x01\x00\xff\xff'
 
 OUTPUT_SUFFIX = "/clean"
 
+# Side topic on this card's output: when the robot's own voice is audible in the
+# microphone, in microphone clock. Downstream (ASR's `asr_kws_dialogue`) finds
+# it by convention — `<the audio topic it subscribes to>/robot_voice` — the same
+# way agent-core finds `<asr>/asr_background`, so no canvas wire is needed and
+# AudioChunk.msg stays untouched (changing it would mean rebuilding every image
+# and a DDS type mismatch between old and new ones).
+ROBOT_VOICE_SUFFIX = "/robot_voice"
+
 _AUDIO_QOS = QoSProfile(
     reliability=ReliabilityPolicy.BEST_EFFORT,
     history=HistoryPolicy.KEEP_LAST,
     depth=50,
     durability=DurabilityPolicy.VOLATILE,
 )
+
+# `robot_voice` carries transitions only, so its QoS is not the audio's. A
+# dropped frame is made up for by the next one; a dropped `speech: false` is
+# not — ASR would go on believing the robot is talking, and a dialogue session
+# cannot expire while it does. RELIABLE costs nothing at a few messages a
+# minute (the gesture-event precedent in plugins/pose.py), and a RELIABLE writer
+# still matches a BEST_EFFORT reader.
+_EVENT_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+    durability=DurabilityPolicy.VOLATILE,
+)
+
+
+def _ec_topics_out(input_topic: str) -> List[Dict[str, str]]:
+    """This card's output ports, built in one place for `topics()` and `info`.
+
+    The cleaned audio stays first: canvas connections address out-ports by
+    index, so a new port is only ever appended.
+    """
+    if not input_topic:
+        return []
+    output = f"{input_topic}{OUTPUT_SUFFIX}"
+    return [{"topic": output, "format": AUDIO_FORMAT,
+             "desc": "microphone, robot's own voice removed"},
+            {"topic": f"{output}{ROBOT_VOICE_SUFFIX}", "format": "data/json",
+             "desc": "机器人自己的声音何时在麦克风里（{speech, t}，麦克风时钟，只在变化时发；"
+                     "ASR 按约定自动订阅，不用连线）"}]
 
 
 # ── config vocabulary ────────────────────────────────────────────────────────
@@ -1056,7 +1094,9 @@ TOOLS = [
         },
         "topic_in": [{"format": AUDIO_FORMAT, "desc": "microphone audio"}],
         "topic_out": [{"format": AUDIO_FORMAT,
-                       "desc": "microphone audio, robot's own voice removed"}],
+                       "desc": "microphone audio, robot's own voice removed"},
+                      {"format": "data/json",
+                       "desc": "机器人自己的声音何时在麦克风里（{speech, t}，只在变化时发）"}],
     }
 ]
 
@@ -1088,6 +1128,8 @@ class _EchoCancellationNode(Node):
                          else "echo_cancellation")
         self._input_topic = input_topic or ''
         self._output_topic = f"{self._input_topic}{OUTPUT_SUFFIX}" if self._input_topic else ''
+        self._voice_topic = (f"{self._output_topic}{ROBOT_VOICE_SUFFIX}"
+                             if self._output_topic else '')
         # A reference topic equal to the microphone topic would make the card
         # correlate the mic against itself and mute permanently at delay 0.
         self._ref_topic = ref_topic if ref_topic and ref_topic != self._input_topic else ''
@@ -1144,6 +1186,16 @@ class _EchoCancellationNode(Node):
         self._sub = None
         self._ref_sub = None
 
+        # `robot_voice`: the audible window, as transitions. Taken *before*
+        # `_gate_lock` wherever both are held (see `_robot_voice_check`), so
+        # the decision and the publish happen in one order across the
+        # reference and microphone threads.
+        self._voice_lock = threading.Lock()
+        self._voice_pub = None
+        self._voice_speaking = False
+        self._voice_last: Optional[Dict[str, Any]] = None
+        self._voice_transitions = 0
+
         log.info("[echo_cancellation] node created: mic=%s -> %s, robot_voice=%s, "
                  "strength=%s, mute_while_talking=%s",
                  self._input_topic or "(none)", self._output_topic or "(none)",
@@ -1177,6 +1229,9 @@ class _EchoCancellationNode(Node):
             from audio_msgs.msg import AudioChunk
             if self._pub is None:
                 self._pub = self.create_publisher(AudioChunk, self._output_topic, _AUDIO_QOS)
+            if self._voice_pub is None:
+                from std_msgs.msg import String
+                self._voice_pub = self.create_publisher(String, self._voice_topic, _EVENT_QOS)
             if self._sub is None:
                 self._sub = self.create_subscription(
                     AudioChunk, self._input_topic, self._mic_cb, _AUDIO_QOS)
@@ -1184,6 +1239,10 @@ class _EchoCancellationNode(Node):
                 self._ref_sub = self.create_subscription(
                     AudioChunk, self._ref_topic, self._ref_cb, _AUDIO_QOS)
             self.state = "running"
+            # Once at start, so a subscriber has a defined state before the
+            # robot first speaks rather than none.
+            with self._voice_lock:
+                self._emit_robot_voice(False, time.time())
             log.info("[echo_cancellation] started: %s -> %s",
                      self._input_topic, self._output_topic)
             return self.status()
@@ -1203,6 +1262,11 @@ class _EchoCancellationNode(Node):
         # (perception/README.md).
         with self._node_lock:
             self.state = "idle"
+        # A subscriber left holding `speech: true` would wait for an end that
+        # this card, now stopped, will never publish.
+        with self._voice_lock:
+            if self._voice_speaking:
+                self._emit_robot_voice(False, time.time())
         with self._gate_lock:
             self._mute_until = 0.0
         log.info("[echo_cancellation] stopped: %s", self._input_topic)
@@ -1311,6 +1375,56 @@ class _EchoCancellationNode(Node):
                 self._mute_until = max(self._mute_until,
                                        timestamp + duration + self._tail_s())
 
+        if talking:
+            # In microphone clock: the reference stamp plus the delay measured
+            # between the two. Before there is a measurement the stamp itself is
+            # the best estimate — early, never late.
+            with self._tracker_lock:
+                measured = self._tracker.measured
+            self._robot_voice_started(timestamp + (measured or 0.0))
+
+    # ── robot_voice ──────────────────────────────────────────────────────
+
+    def _robot_voice_started(self, mic_t: float) -> None:
+        with self._voice_lock:
+            if not self._voice_speaking:
+                self._emit_robot_voice(True, mic_t)
+
+    def _robot_voice_check(self, mic_t: float) -> None:
+        """End the audible window once the microphone has moved past it.
+
+        The window is the one the half-duplex mute uses — reference end plus
+        `_tail_s()` — and it is maintained in `_ref_cb` whether or not
+        `mute_while_talking` is on, so this works with the mute off (the
+        default) and is the very window it mutes when on. Judged against the
+        microphone's own stamps, not the wall clock: the window is in mic clock
+        and a mic running behind real time must not end it early.
+        """
+        with self._voice_lock:
+            if not self._voice_speaking:
+                return
+            with self._gate_lock:
+                until = self._mute_until
+            if mic_t >= until:
+                self._emit_robot_voice(False, until)
+
+    def _emit_robot_voice(self, speech: bool, mic_t: float) -> None:
+        """Record and publish one transition. Caller holds `_voice_lock`. Never raises."""
+        self._voice_speaking = speech
+        self._voice_last = {"speech": speech, "t": round(float(mic_t), 3)}
+        self._voice_transitions += 1
+        publisher = self._voice_pub
+        if publisher is None:
+            return
+        try:
+            from std_msgs.msg import String
+            message = String()
+            message.data = json.dumps(self._voice_last)
+            publisher.publish(message)
+        except Exception as error:  # noqa: BLE001 - a side topic must not kill the callback
+            log.warning("[echo_cancellation] robot_voice publish failed on %s: %s",
+                        self._voice_topic, error)
+
     # ── the audio path ───────────────────────────────────────────────────
 
     def _mic_cb(self, message: Any) -> None:
@@ -1351,6 +1465,8 @@ class _EchoCancellationNode(Node):
             if self._last_mic_t and timestamp - self._last_mic_t > 1.5 * duration:
                 self._stats["mic_gaps"] += 1
             self._last_mic_t = timestamp
+
+        self._robot_voice_check(timestamp)
 
         # Fed from the raw microphone, before anything is subtracted from it or
         # silenced in it.
@@ -1510,8 +1626,7 @@ class _EchoCancellationNode(Node):
             return [], []
         return ([{"topic": self._input_topic, "format": AUDIO_FORMAT,
                   "desc": "microphone"}],
-                [{"topic": self._output_topic, "format": AUDIO_FORMAT,
-                  "desc": "microphone, robot's own voice removed"}])
+                _ec_topics_out(self._input_topic))
 
     def diagnostics(self) -> Dict[str, Any]:
         """The numbers an operator needs to tell "working" from "wired wrong"."""
@@ -1527,6 +1642,11 @@ class _EchoCancellationNode(Node):
             report = self._tracker.report()
             measured = self._tracker.measured
             fresh = self._tracker.fresh()
+
+        with self._voice_lock:
+            voice_speaking = self._voice_speaking
+            voice_last = dict(self._voice_last) if self._voice_last else None
+            voice_transitions = self._voice_transitions
 
         published = stats["published"] or 1
         tail = self._tail_s()
@@ -1568,6 +1688,13 @@ class _EchoCancellationNode(Node):
             "cancel_chunks_without_a_delay": stats["cancel_waiting_for_delay"],
             "cancel_resyncs": stats["cancel_resyncs"],
             "cancel_chunks_after_coupling_lost": stats["cancel_coupling_lost"],
+            # What `<output>/robot_voice` last said. With no reference topic it
+            # stays at the start-up `speech: false` for good — which is the
+            # truth as far as this card can know it.
+            "robot_voice_out_topic": self._voice_topic or None,
+            "robot_voice_speaking": voice_speaking,
+            "robot_voice_last": voice_last,
+            "robot_voice_transitions": voice_transitions,
         }
         # The one comparison nobody can do in their head, spelled out: an
         # explicit tail shorter than the delay the card measured means the end
@@ -1900,9 +2027,7 @@ class EchoCancellationPlugin:
                 return {**base, **node.status(), "desc": self._desc(node, how)}
             topic_in = ([{"topic": input_topic, "format": AUDIO_FORMAT, "desc": ""}]
                         if input_topic else [])
-            topic_out = ([{"topic": f"{input_topic}{OUTPUT_SUFFIX}",
-                           "format": AUDIO_FORMAT, "desc": ""}]
-                         if input_topic else [])
+            topic_out = _ec_topics_out(input_topic)
             return {**base, "state": "idle", "desc": self._DESC,
                     "topic_in": topic_in, "topic_out": topic_out}
 
@@ -1914,8 +2039,7 @@ class EchoCancellationPlugin:
             topics_out.extend(item_out)
         if not nodes and input_topic:
             topics_in = [{"topic": input_topic, "format": AUDIO_FORMAT, "desc": ""}]
-            topics_out = [{"topic": f"{input_topic}{OUTPUT_SUFFIX}",
-                           "format": AUDIO_FORMAT, "desc": ""}]
+            topics_out = _ec_topics_out(input_topic)
 
         state = "running" if any(item.state == "running" for item in nodes) else "idle"
         if any(item.state == "error" for item in nodes):
@@ -1950,4 +2074,5 @@ class EchoCancellationPlugin:
         return result
 
 
-__all__ = ["EchoCancellationPlugin", "TOOLS", "AUDIO_FORMAT", "OUTPUT_SUFFIX"]
+__all__ = ["EchoCancellationPlugin", "TOOLS", "AUDIO_FORMAT", "OUTPUT_SUFFIX",
+           "ROBOT_VOICE_SUFFIX"]

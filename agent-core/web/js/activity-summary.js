@@ -15,7 +15,7 @@ export const ACTIVITY_CATEGORIES = [
     desc: '用户输入、语音识别、思考与机器人回复',
     subtypes: [
       { id: 'input',   label: 'INPUT',   badgeCls: 'trigger',       desc: '用户输入与语音识别触发' },
-      { id: 'reply',   label: 'REPLY',   badgeCls: 'agent_reply',   desc: '机器人对外语音或消息回复' },
+      { id: 'reply',   label: 'REPLY',   badgeCls: 'agent_reply',   desc: '机器人已送达的语音或消息回复' },
       { id: 'narrate', label: 'NARRATE', badgeCls: 'narration',     desc: '长时间沉默时的主动进度播报' },
       { id: 'thought', label: 'THOUGHT', badgeCls: 'agent_thought', desc: '模型内部推理与思考过程' },
     ],
@@ -42,9 +42,10 @@ export const ACTIVITY_CATEGORIES = [
   {
     id: 'system',
     label: 'System',
-    desc: '旁听语音、启停进度、连接与配对',
+    desc: '旁听语音、忙时判定、启停进度、连接与配对',
     subtypes: [
       { id: 'bg_asr',    label: 'BG ASR', badgeCls: 'asr_background', desc: '旁听到的环境背景语音' },
+      { id: 'judge',     label: 'JUDGE',  badgeCls: 'steer_judge',    desc: '忙时打断/改道/排队/忽略判定' },
       { id: 'lifecycle', label: 'SYSTEM', badgeCls: 'status',         desc: '服务启停与项目生命周期' },
       { id: 'status',    label: 'STATUS', badgeCls: 'status',         desc: '连接状态与设备上下线' },
       { id: 'pair',      label: 'PAIR',   badgeCls: 'pair',           desc: '多机配对与解绑事件' },
@@ -57,7 +58,7 @@ export const ACTIVITY_CATEGORIES = [
     subtypes: [
       { id: 'result', label: 'RESULT', badgeCls: 'mcp_result', desc: '工具调用的原始返回载荷' },
       { id: 'llm',    label: 'LLM',    badgeCls: 'debug',      desc: '模型请求、Token 用量、重试与轮次控制' },
-      { id: 'other',  label: 'OTHER',  badgeCls: 'render',     desc: '渲染器与其他内部事件' },
+      { id: 'other',  label: 'OTHER',  badgeCls: 'render',     desc: '渲染器、回复调用尝试及其他内部事件' },
     ],
   },
 ];
@@ -108,17 +109,35 @@ export function isHiddenActivityEvent(event) {
   return !event || _HIDDEN_TYPES.has(event.type);
 }
 
-export function isUserFacingCall(event) {
-  if (!event || event.type !== 'mcp_call') return false;
-  const p = event.payload || {};
-  return p.user_facing === true || p.tool === 'mcp__channel__channel_reply';
+/**
+ * True only for events that represent a reply confirmed delivered to the user
+ * (emitted post-dispatch as `agent_reply` by agent-core). Pre-dispatch
+ * `mcp_call` attempts are intentionally not treated as delivered replies.
+ */
+export function isUserFacingReply(event) {
+  return !!event && event.type === 'agent_reply';
 }
 
 function _isErrorMcpResult(payload) {
   const r = payload?.result;
+  if (r && typeof r === 'object') {
+    if (r.ok === false || r.error) return true;
+    if (r.status === 'error' || r.status === 'failed') return true;
+    return false;
+  }
   if (typeof r !== 'string') return false;
   const trimmed = r.trim();
-  return /^(Error\b|错误[:：]|未知工具[:：]|\[错误\])/.test(trimmed);
+  if (/^(Error\b|错误[:：]|未知工具[:：]|\[错误\])/.test(trimmed)) return true;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === 'object') {
+        if (obj.ok === false || obj.error) return true;
+        if (obj.status === 'error' || obj.status === 'failed') return true;
+      }
+    } catch { /* not JSON */ }
+  }
+  return false;
 }
 
 export function classifyEventDetail(event) {
@@ -135,12 +154,15 @@ export function classifyEventDetail(event) {
   if (type === 'mcp_result' && _isErrorMcpResult(p)) return { category: 'error', subtype: 'error' };
 
   if (type === 'trigger' || type === 'asr_result') return { category: 'dialog', subtype: 'input' };
+  if (type === 'agent_reply') return { category: 'dialog', subtype: 'reply' };
   if (type === 'narration') return { category: 'dialog', subtype: 'narrate' };
   if (type === 'agent_thought') return { category: 'dialog', subtype: 'thought' };
+
   if (type === 'mcp_call') {
-    return isUserFacingCall(event)
-      ? { category: 'dialog', subtype: 'reply' }
-      : { category: 'action', subtype: 'tool' };
+    // Pre-dispatch reply attempts stay under Debug until dispatch confirms
+    // delivery via `agent_reply` (or reports failure via error `mcp_result`).
+    if (p.reply_attempt === true) return { category: 'debug', subtype: 'other' };
+    return { category: 'action', subtype: 'tool' };
   }
   if (type === 'mcp_result') {
     return p.manual
@@ -152,6 +174,7 @@ export function classifyEventDetail(event) {
   if (type === 'peer_tool_call' || type === 'peer_tool_result') return { category: 'action', subtype: 'peer' };
 
   if (type === 'asr_background') return { category: 'system', subtype: 'bg_asr' };
+  if (type === 'steer_judge') return { category: 'system', subtype: 'judge' };
   if (type === 'status') return { category: 'system', subtype: 'status' };
   if (type === 'peer_pair_request' || type === 'peer_unpaired') return { category: 'system', subtype: 'pair' };
   if (type === 'project'
@@ -183,10 +206,12 @@ export function eventBadge(event) {
     case 'trigger':            return { label: 'INPUT', cls: 'trigger' };
     case 'asr_result':         return { label: 'ASR', cls: 'asr_result' };
     case 'asr_background':     return { label: 'BG ASR', cls: 'asr_background' };
+    case 'steer_judge':        return { label: 'JUDGE', cls: 'steer_judge' };
+    case 'agent_reply':        return { label: 'REPLY', cls: 'agent_reply' };
     case 'agent_thought':      return { label: 'THOUGHT', cls: 'agent_thought' };
     case 'narration':          return { label: 'NARRATE', cls: 'narration' };
-    case 'mcp_call':           return isUserFacingCall(event)
-                                 ? { label: 'REPLY', cls: 'agent_reply' }
+    case 'mcp_call':           return p.reply_attempt === true
+                                 ? { label: 'CALL', cls: 'debug' }
                                  : { label: 'ACTION', cls: 'mcp_call' };
     case 'mcp_result':
       if (_isErrorMcpResult(p)) return { label: 'ERROR', cls: 'mcp_error' };
@@ -255,15 +280,28 @@ function _shortToolName(tool, mcpId) {
   return tool;
 }
 
+const _JUDGE_LABELS = {
+  interrupt: '打断',
+  steer: '改道',
+  queue: '排队',
+  ignore: '忽略',
+  drop: '丢弃',
+  idle: '新一轮',
+};
+
 export function summarizeEvent(event) {
   const p = event?.payload || {};
   switch (event?.type) {
+    case 'agent_reply': {
+      const replyText = (typeof p.text === 'string' && p.text.trim())
+        ? p.text.trim()
+        : _extractReplyText(p.args);
+      if (replyText) return `「${_trunc(replyText, 240)}」`;
+      const toolLabel = _shortToolName(p.tool, event.mcp_id);
+      return `${toolLabel || 'reply'}(${_trunc(JSON.stringify(p.args || {}), 200)})`;
+    }
     case 'mcp_call': {
       if (p.text && !p.tool) return p.text;
-      if (isUserFacingCall(event)) {
-        const replyText = _extractReplyText(p.args);
-        if (replyText) return `「${_trunc(replyText, 240)}」`;
-      }
       const toolLabel = _shortToolName(p.tool, event.mcp_id);
       return `${toolLabel}(${_trunc(JSON.stringify(p.args || {}), 200)})`;
     }
@@ -286,6 +324,15 @@ export function summarizeEvent(event) {
         .filter((k) => p[k])
         .map((k) => (k === 'speaker_name' || k === 'speaker_id' ? p[k] : `${p[k]}`));
       return `👂 "${p.text || ''}"${tags.length ? ` · ${tags.join(' · ')}` : ''}`;
+    }
+    // 主 agent 忙时，一条新事件被判成了什么（collector 的忙时判定）。结论放最前面，
+    // 因为这一行要回答的就是「机器人为什么停了 / 为什么没理我」；rule 和 model 分开标，
+    // 规则层的结论不花模型调用，判错了要改的地方也不一样。
+    case 'steer_judge': {
+      const label = _JUDGE_LABELS[p.verdict] || p.verdict || '?';
+      const who = p.speaker ? ` · ${p.speaker}` : '';
+      const by = p.by === 'model' ? '模型' : '规则';
+      return `⚖ ${label}（${by}）"${_trunc(p.text || '', 120)}"${who}${p.reason ? ` — ${p.reason}` : ''}`;
     }
     case 'trigger': {
       if (p.user && p.platform && p.text) return `${p.user} (${p.platform}): ${p.text}`;
