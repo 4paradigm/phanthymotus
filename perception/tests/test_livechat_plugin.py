@@ -1,4 +1,4 @@
-"""Unit tests for LivechatPlugin: room parsing, protocol decoding, schema and lifecycle."""
+"""Unit tests for LivechatPlugin: URL routing, Bilibili/Douyu/Huya/Twitch codecs, schema and lifecycle."""
 
 import base64
 import json
@@ -7,19 +7,32 @@ import zlib
 
 import pytest
 
-from plugins import livechat as lc
+from plugins import livechat_protocols as lcp
 from plugins.livechat import (
     CARD,
     OUTPUT_TOPIC,
     LivechatPlugin,
-    decode_proto_fields,
     fetch_bili_room_meta,
     normalize_buffer_size,
     pack_bili_auth,
     pack_bili_frame,
+    pack_douyu_frame,
+    pack_huya_register,
     parse_bili_command,
+    parse_douyu_message,
+    parse_douyu_stt,
+    parse_huya_push_events,
     parse_live_room,
+    parse_twitch_irc_line,
     unpack_bili_frames,
+    unpack_douyu_frames,
+)
+from plugins.livechat_protocols import (
+    decode_proto_fields,
+    decode_tars,
+    tars_encode_bytes,
+    tars_encode_int,
+    tars_encode_str,
 )
 from vision_stubs import _FakeExecutor, _wait_until
 
@@ -30,10 +43,20 @@ def test_parse_live_room_and_buffer_size():
     assert parse_live_room("0021452505") == ("bilibili", "21452505")
     assert parse_live_room("https://live.bilibili.com/22908869?spm=123") == ("bilibili", "22908869")
     assert parse_live_room("https://live.bilibili.com/h5/22908869?spm_id_from=333") == ("bilibili", "22908869")
-    assert parse_live_room("【主播开播啦】点击链接看直播：https://live.bilibili.com/84074?visit_id=abc！") == (
-        "bilibili",
-        "84074",
-    )
+    assert parse_live_room("【主播开播啦】https://live.bilibili.com/84074?visit_id=abc！") == ("bilibili", "84074")
+
+    # Twitch
+    assert parse_live_room("https://www.twitch.tv/Shroud") == ("twitch", "shroud")
+    assert parse_live_room("https://m.twitch.tv/popout/tarik/chat?no-mobile-redirect=true") == ("twitch", "tarik")
+
+    # Douyu
+    assert parse_live_room("https://www.douyu.com/6925114?dyshid=1") == ("douyu", "6925114")
+    assert parse_live_room("https://www.douyu.com/topic/s14?rid=9999") == ("douyu", "9999")
+    assert parse_live_room("https://m.douyu.com/yjj") == ("douyu", "yjj")
+
+    # Huya
+    assert parse_live_room("https://www.huya.com/485503") == ("huya", "485503")
+    assert parse_live_room("快来看直播 https://m.huya.com/uzi！") == ("huya", "uzi")
 
     for bad_room in (
         "",
@@ -42,6 +65,9 @@ def test_parse_live_room_and_buffer_size():
         "-1",
         "0",
         "https://live.bilibili.com/notanumber",
+        "https://www.twitch.tv/directory/all",
+        "https://www.douyu.com/directory/all",
+        "https://www.huya.com/g/lol",
         "https://live.douyin.com/12345",
         "rtmp://live.bilibili.com/22908869",
     ):
@@ -93,7 +119,6 @@ def test_bili_binary_pack_and_zlib_unpack():
     body = json.loads(auth[16:].decode("utf-8"))
     assert body["roomid"] == 21452505 and body["key"] == "tok_xyz" and body["buvid"] == "b3"
 
-    # Stacked two JSON commands compressed with zlib (protover=2)
     msg1 = json.dumps({"cmd": "DANMU_MSG", "info": [[0, 1, 25, 16777215, 1700000000123], "你好", [101, "Alice"]]}).encode("utf-8")
     msg2 = json.dumps({"cmd": "SEND_GIFT", "data": {"uname": "Bob", "uid": 202, "giftName": "辣条", "num": 3, "coin_type": "silver", "total_coin": 300, "timestamp": 1700000001}}).encode("utf-8")
     stacked = pack_bili_frame(5, msg1, protover=0) + pack_bili_frame(5, msg2, protover=0)
@@ -164,6 +189,200 @@ def test_bili_superchat_guard_and_enter_filtering():
     assert g2["gift_name"] == "人气票" and g2["count"] == 1 and g2["price_rmb"] == 0.1
 
 
+def test_douyu_stt_pack_unpack_and_worker():
+    raw1 = "type@=chatmsg/rid@=6925114/uid@=12/nn@=DyUser/txt@=hello@Sworld@A2/"
+    raw2 = "type@=dgb/rid@=6925114/uid@=34/nn@=Gifter/gfid@=20001/gfcnt@=5/gfsn@=弱鸡/"
+    raw3 = "type@=uenter/rid@=6925114/uid@=56/nn@=Joiner/"
+    stacked = pack_douyu_frame(raw1) + pack_douyu_frame(raw2) + pack_douyu_frame(raw3)
+    unpacked = unpack_douyu_frames(stacked)
+    assert len(unpacked) == 3
+
+    ev1 = parse_douyu_message(parse_douyu_stt(unpacked[0]), room_id="6925114")
+    assert ev1["platform"] == "douyu" and ev1["event"] == "danmaku"
+    assert ev1["user"] == "DyUser" and ev1["content"] == "hello/world@2"
+    ev2 = parse_douyu_message(parse_douyu_stt(unpacked[1]), room_id="6925114")
+    assert ev2["event"] == "gift" and ev2["gift_name"] == "弱鸡" and ev2["count"] == 5
+    assert parse_douyu_message(parse_douyu_stt(unpacked[2]), room_id="6925114", include_enter=False) is None
+    assert parse_douyu_message(parse_douyu_stt(unpacked[2]), room_id="6925114", include_enter=True)["event"] == "enter"
+
+    class FakeDouyuWS:
+        def __init__(self, url, headers):
+            self.sent = []
+            self._queue = [(0x2, stacked)]
+
+        def connect(self):
+            pass
+
+        def send_binary(self, p):
+            self.sent.append(p)
+
+        def recv(self):
+            return self._queue.pop(0) if self._queue else None
+
+        def close(self):
+            pass
+
+    plugin = LivechatPlugin(
+        {},
+        _FakeExecutor(),
+        ws_factory=FakeDouyuWS,
+        douyu_meta_fetcher=lambda _slug: {"real_room_id": "6925114", "title": "斗鱼测试间"},
+    )
+    res = plugin.dispatch(CARD, {"action": "read", "room": "https://www.douyu.com/topic/s14?rid=6925114"})
+    assert res["platform"] == "douyu" and res["room_id"] == "6925114"
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "read"})["count"] >= 2)
+    out = plugin.dispatch(CARD, {"action": "read"})
+    assert out["events"][0]["content"] == "hello/world@2"
+    assert out["events"][1]["gift_name"] == "弱鸡"
+    assert plugin.dispatch(CARD, {"action": "info"})["room_title"] == "斗鱼测试间"
+    plugin.dispatch(CARD, {"action": "stop"})
+
+
+def test_huya_tars_decode_and_worker():
+    # Registration packet decodes cleanly
+    reg_pkt = pack_huya_register("1199668582454")
+    top_reg, _ = decode_tars(reg_pkt)
+    assert top_reg[0] == 16
+
+    # Build a MessageNotice (1400) inside EWSCmdS2C_MsgPushReq (7)
+    def _tars_struct(tag: int, inner: bytes) -> bytes:
+        return bytes([(tag << 4) | 10]) + inner + bytes([11])
+
+    user_info = tars_encode_int(0, 777) + tars_encode_str(2, "虎牙观众")
+    msg_notice = _tars_struct(0, user_info) + tars_encode_str(3, "虎牙弹幕666")
+    push_msg = tars_encode_int(1, 1400) + tars_encode_bytes(2, msg_notice)
+    cmd7 = tars_encode_int(0, 7) + tars_encode_bytes(1, push_msg)
+
+    # Build a SendItemSubBroadcastPacket (6501) inside EWSCmdS2C_MsgPushReq_V2 (22)
+    gift_notice = (
+        tars_encode_int(0, 4)
+        + tars_encode_int(2, 10)
+        + tars_encode_int(4, 888)
+        + tars_encode_str(6, "金主")
+        + tars_encode_str(20, "虎粮")
+    )
+    v2_item = tars_encode_int(0, 6501) + tars_encode_bytes(1, gift_notice)
+    v2_list = bytes([(1 << 4) | 9]) + tars_encode_int(0, 1) + _tars_struct(0, v2_item)
+    cmd22 = tars_encode_int(0, 22) + tars_encode_bytes(1, v2_list)
+
+    ev_danmu = parse_huya_push_events(cmd7, room_id="485503")
+    assert len(ev_danmu) == 1 and ev_danmu[0]["event"] == "danmaku"
+    assert ev_danmu[0]["user"] == "虎牙观众" and ev_danmu[0]["content"] == "虎牙弹幕666"
+
+    ev_gift = parse_huya_push_events(cmd22, room_id="485503")
+    assert len(ev_gift) == 1 and ev_gift[0]["event"] == "gift"
+    assert ev_gift[0]["gift_name"] == "虎粮" and ev_gift[0]["count"] == 10
+
+    # Deeply nested / oversized TARS must be bounded safely
+    deep = bytes([(0 << 4) | 10]) * 12
+    assert parse_huya_push_events(deep, room_id="485503") == []
+
+    class FakeHuyaWS:
+        def __init__(self, url, headers):
+            self._queue = [(0x2, cmd7), (0x2, cmd22)]
+
+        def connect(self):
+            pass
+
+        def send_binary(self, _p):
+            pass
+
+        def send_ping(self, _p=b""):
+            pass
+
+        def recv(self):
+            return self._queue.pop(0) if self._queue else None
+
+        def close(self):
+            pass
+
+    plugin = LivechatPlugin(
+        {},
+        _FakeExecutor(),
+        ws_factory=FakeHuyaWS,
+        huya_meta_fetcher=lambda _slug: {"uid": "1199668582454", "title": "虎牙户外间"},
+    )
+    res = plugin.dispatch(CARD, {"action": "read", "room": "https://www.huya.com/485503"})
+    assert res["platform"] == "huya" and res["room_id"] == "485503"
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "read"})["count"] >= 2)
+    out = plugin.dispatch(CARD, {"action": "read"})
+    assert out["events"][0]["content"] == "虎牙弹幕666"
+    assert out["events"][1]["gift_name"] == "虎粮"
+    plugin.dispatch(CARD, {"action": "stop"})
+
+
+def test_twitch_irc_parsing_and_worker():
+    pong, ev = parse_twitch_irc_line("PING :tmi.twitch.tv", room_id="shroud")
+    assert pong == "PONG :tmi.twitch.tv" and ev is None
+
+    _, dm = parse_twitch_irc_line(
+        "@badge-info=;display-name=Alice\\sW;user-id=9001 :alicew!alicew@alicew.tmi.twitch.tv PRIVMSG #shroud :hello world",
+        room_id="shroud",
+    )
+    assert dm["platform"] == "twitch" and dm["event"] == "danmaku"
+    assert dm["user"] == "Alice W" and dm["content"] == "hello world"
+
+    _, bits = parse_twitch_irc_line(
+        "@bits=500;display-name=CheerUser;user-id=9002 :cheer!c@c.tmi.twitch.tv PRIVMSG #shroud :Cheer500 nice play",
+        room_id="shroud",
+    )
+    assert bits["event"] == "gift" and bits["gift_name"] == "Bits" and bits["count"] == 500
+
+    _, sub = parse_twitch_irc_line(
+        "@display-name=SubUser;msg-id=resub;user-id=9003 :tmi.twitch.tv USERNOTICE #shroud :Thanks for streaming!",
+        room_id="shroud",
+    )
+    assert sub["event"] == "guard" and sub["gift_name"] == "resub"
+
+    assert parse_twitch_irc_line(
+        ":justinfan12345!justinfan12345@justinfan12345.tmi.twitch.tv JOIN #shroud",
+        room_id="shroud",
+        self_nick="justinfan12345",
+        include_enter=True,
+    )[1] is None
+    assert parse_twitch_irc_line(
+        ":viewer99!v@v.tmi.twitch.tv JOIN #shroud",
+        room_id="shroud",
+        self_nick="justinfan12345",
+        include_enter=True,
+    )[1]["event"] == "enter"
+
+    class FakeTwitchWS:
+        def __init__(self, url, headers):
+            self.sent_texts = []
+            self._queue = [
+                (0x1, b"PING :tmi.twitch.tv\r\n@display-name=Bob;user-id=7 :bob!b@b PRIVMSG #shroud :hi robot\r\n"),
+            ]
+
+        def connect(self):
+            pass
+
+        def send_text(self, text):
+            self.sent_texts.append(text)
+
+        def recv(self):
+            return self._queue.pop(0) if self._queue else None
+
+        def close(self):
+            pass
+
+    created = []
+
+    def _ws_fac(url, headers):
+        ws = FakeTwitchWS(url, headers)
+        created.append(ws)
+        return ws
+
+    plugin = LivechatPlugin({}, _FakeExecutor(), ws_factory=_ws_fac)
+    res = plugin.dispatch(CARD, {"action": "read", "room": "https://www.twitch.tv/shroud"})
+    assert res["platform"] == "twitch" and res["room_id"] == "shroud"
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "read"})["count"] >= 1)
+    assert any(s == "PONG :tmi.twitch.tv" for s in created[0].sent_texts)
+    assert any(s == "JOIN #shroud" for s in created[0].sent_texts)
+    assert plugin.dispatch(CARD, {"action": "read"})["events"][0]["content"] == "hi robot"
+    plugin.dispatch(CARD, {"action": "stop"})
+
+
 def test_mock_lifecycle_buffer_resize_and_unknown_action():
     assert LivechatPlugin.PREFIX == CARD
     executor = _FakeExecutor()
@@ -172,7 +391,6 @@ def test_mock_lifecycle_buffer_resize_and_unknown_action():
     info = plugin.dispatch(CARD, {"action": "info"})
     assert info["state"] == "idle" and info["buffer_size"] == 100
 
-    # Preparing without a room succeeds cleanly; blank read returns error
     ready = plugin.dispatch(CARD, {"action": "start", "buffer_size": 25})
     assert ready["state"] == "idle" and ready["buffer_size"] == 25
     assert plugin.dispatch(CARD, {"action": "read"})["state"] == "error"
@@ -193,11 +411,9 @@ def test_mock_lifecycle_buffer_resize_and_unknown_action():
         for msg in pub.messages
     )
 
-    # Reject duplicate start while active
     dup = plugin.dispatch(CARD, {"action": "start", "room": "mock"})
     assert "请先 stop" in dup["message"]
 
-    # Unknown actions (including removed `config` / `recent`) return None per perception contract
     assert plugin.dispatch(CARD, {"action": "config"}) is None
     assert plugin.dispatch(CARD, {"action": "recent"}) is None
 
@@ -218,31 +434,25 @@ def test_bilibili_worker_receives_messages_and_handles_invalid_room():
 
     class FakeWS:
         def __init__(self, url, headers):
-            self.url = url
-            self.headers = headers
-            self.sent = []
             self._queue = [(0x2, hb_reply), (0x2, compressed)]
-            self.closed = False
 
         def connect(self):
             pass
 
-        def send_binary(self, payload):
-            self.sent.append(payload)
+        def send_binary(self, _p):
+            pass
 
         def recv(self):
-            if self._queue:
-                return self._queue.pop(0)
-            return None
+            return self._queue.pop(0) if self._queue else None
 
         def close(self):
-            self.closed = True
+            pass
 
     executor = _FakeExecutor()
     plugin = LivechatPlugin(
         {},
         executor,
-        ws_factory=lambda url, headers: FakeWS(url, headers),
+        ws_factory=FakeWS,
         meta_fetcher=lambda rid: {
             "real_room_id": int(rid),
             "title": "测试直播间",
@@ -265,7 +475,6 @@ def test_bilibili_worker_receives_messages_and_handles_invalid_room():
     assert read_res["events"][1]["user"] == "Frank"
     assert read_res["events"][1]["text"] == "Frank(1): 测试弹幕"
 
-    # Invalid room on read() must return an error without breaking the active room or events
     bad_switch = plugin.dispatch(CARD, {"action": "read", "room": "https://live.douyin.com/999"})
     assert bad_switch["state"] == "error"
     still_up = plugin.dispatch(CARD, {"action": "read"})
@@ -274,14 +483,13 @@ def test_bilibili_worker_receives_messages_and_handles_invalid_room():
     plugin.dispatch(CARD, {"action": "stop"})
     assert plugin.dispatch(CARD, {"action": "info"})["state"] == "idle"
 
-    # Dispatch with omitted action defaults to read() and accepts share text / URL in `room`
     auto_direct = plugin.dispatch(CARD, {"room": "看直播 https://live.bilibili.com/123456?spm=1"})
     assert auto_direct["room_id"] == "123456" and auto_direct["state"] in ("connecting", "running")
     plugin.dispatch(CARD, {"action": "stop"})
 
 
-def test_websocket_fragmented_binary_reassembly():
-    from plugins.livechat import SimpleWebSocket
+def test_websocket_fragmented_binary_and_text_reassembly():
+    from plugins.livechat_protocols import SimpleWebSocket
 
     def _server_frame(fin: bool, opcode: int, payload: bytes) -> bytes:
         b1 = (0x80 if fin else 0x00) | (opcode & 0x0F)
@@ -290,7 +498,7 @@ def test_websocket_fragmented_binary_reassembly():
 
     raw_stream = (
         _server_frame(False, 0x2, b"hello ")
-        + _server_frame(True, 0x9, b"hb")  # interleaved ping mid-fragmentation
+        + _server_frame(True, 0x9, b"hb")
         + _server_frame(True, 0x0, b"world")
     )
     ws = SimpleWebSocket("ws://127.0.0.1:1/sub")
@@ -326,8 +534,8 @@ def test_websocket_handshake_caps_unterminated_headers(monkeypatch):
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(lc.socket, "create_connection", lambda *_a, **_kw: EndlessSock())
-    ws = lc.SimpleWebSocket("ws://127.0.0.1:80/sub")
+    monkeypatch.setattr(lcp.socket, "create_connection", lambda *_a, **_kw: EndlessSock())
+    ws = lcp.SimpleWebSocket("ws://127.0.0.1:80/sub")
     with pytest.raises(ValueError, match="过大"):
         ws.connect()
 
@@ -434,10 +642,7 @@ def test_fetch_bili_room_meta_wbi_signing_and_fallback_ws(monkeypatch):
         def json(self):
             return self._data
 
-    calls = []
-
     def fake_get_ok(url, params=None, headers=None, timeout=None):
-        calls.append((url, params, headers))
         if "get_info" in url:
             return FakeResp({"code": 0, "data": {"room_id": 998877, "title": "测试间", "live_status": 1}})
         if "finger/spi" in url:
@@ -464,7 +669,7 @@ def test_fetch_bili_room_meta_wbi_signing_and_fallback_ws(monkeypatch):
             })
         raise AssertionError(f"Unexpected URL: {url}")
 
-    monkeypatch.setattr(lc.requests, "get", fake_get_ok)
+    monkeypatch.setattr(lcp.requests, "get", fake_get_ok)
     meta = fetch_bili_room_meta("123")
     assert meta["real_room_id"] == 998877
     assert meta["title"] == "测试间"
@@ -482,7 +687,7 @@ def test_fetch_bili_room_meta_wbi_signing_and_fallback_ws(monkeypatch):
             return FakeResp({"data": {"b_3": ""}})
         return FakeResp({})
 
-    monkeypatch.setattr(lc.requests, "get", fake_get_fallback)
+    monkeypatch.setattr(lcp.requests, "get", fake_get_fallback)
     fallback = fetch_bili_room_meta("123")
     assert fallback["real_room_id"] == 123
-    assert fallback["ws_urls"] == [lc._BILI_FALLBACK_WS]
+    assert fallback["ws_urls"] == [lcp._BILI_FALLBACK_WS]

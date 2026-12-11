@@ -5,9 +5,8 @@
 动作卡片响应。
 
 属于感知层（`type: sensor`）通用能力：只依赖网络直播间协议，与机器人本体无关。
-V1 支持 B 站（Bilibili）公开直播间协议（WebSocket + zlib 解包，无需额外第三方
-依赖）与离线 `mock` 源，根据房间链接域名自动识别平台并提取房间号，无需在设置页
-维护预设表或 Cookie。
+支持 B 站（Bilibili）、Twitch、斗鱼（Douyu）、虎牙（Huya）公开弹幕协议及离线
+`mock` 源，根据房间链接域名自动识别平台并提取房间号，无需在设置页维护预设表或 Cookie。
 
 提供两种消费方式：
 1. 持续事件流：`topic_out` 发布标准化 `data/json` 事件（支持进房消息过滤）。
@@ -17,23 +16,45 @@ V1 支持 B 站（Bilibili）公开直播间协议（WebSocket + zlib 解包，�
 
 from __future__ import annotations
 
-import base64
 from collections import deque
 from copy import deepcopy
-import hashlib
 import json
 import logging
 import os
-import re
-import socket
-import ssl
 import struct
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
-import zlib
 
-import requests
+from plugins.livechat_protocols import (
+    SimpleWebSocket,
+    _BILI_HEADERS,
+    _DOUYU_HEADERS,
+    _DOUYU_TLS_CIPHERS,
+    _DOUYU_WS_URLS,
+    _HUYA_WS_HEADERS,
+    _HUYA_WS_URL,
+    _OP_HEARTBEAT,
+    _OP_HEARTBEAT_REPLY,
+    _OP_MESSAGE,
+    _TWITCH_WS_URL,
+    bounded_event,
+    fetch_bili_room_meta,
+    fetch_douyu_room_meta,
+    fetch_huya_room_meta,
+    format_twitch_join_commands,
+    pack_bili_auth,
+    pack_bili_frame,
+    pack_douyu_frame,
+    pack_huya_register,
+    parse_bili_command,
+    parse_douyu_message,
+    parse_douyu_stt,
+    parse_huya_push_events,
+    parse_live_room,
+    parse_twitch_irc_line,
+    unpack_bili_frames,
+    unpack_douyu_frames,
+)
 
 log = logging.getLogger(__name__)
 
@@ -45,67 +66,10 @@ OUTPUT_TOPIC = "/perception/livechat/events"
 EVENT_TYPES = ("danmaku", "gift", "superchat", "guard", "enter")
 DEFAULT_BUFFER_SIZE = 100
 DEFAULT_READ_LIMIT = 20
-MAX_USER_LEN = 64
-MAX_CONTENT_LEN = 500
-MAX_TEXT_LEN = 600
 HEARTBEAT_INTERVAL_S = 30.0
+DOUYU_HEARTBEAT_INTERVAL_S = 45.0
+TWITCH_HEARTBEAT_INTERVAL_S = 60.0
 RECONNECT_BACKOFF_S = (1.0, 2.0, 5.0, 10.0)
-HTTP_TIMEOUT_S = 8.0
-WS_RECV_TIMEOUT_S = 1.0
-MAX_WS_HANDSHAKE_BYTES = 64 * 1024
-MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
-MAX_ZLIB_BYTES = 16 * 1024 * 1024
-
-_BILI_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://live.bilibili.com/",
-}
-_BILI_FALLBACK_WS = "wss://broadcastlv.chat.bilibili.com:443/sub"
-_OP_HEARTBEAT = 2
-_OP_HEARTBEAT_REPLY = 3
-_OP_MESSAGE = 5
-_OP_AUTH = 7
-_OP_AUTH_REPLY = 8
-
-_URL_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+")
-_TRAILING_URL_PUNCT = ".,!?:;'\"）】》。，！？；："
-
-
-# ── 纯逻辑与协议编解码（无 ROS 也可独立测试） ───────────────────────────────
-
-def parse_live_room(value) -> tuple[str, str]:
-    """Parse a live room URL, share text, numeric room ID, or 'mock' into (platform, room_id)."""
-    text = str(value or "").strip()
-    if not text:
-        raise ValueError("请填写直播间链接、房间号或 mock")
-    if text.lower() == "mock":
-        return "mock", "mock"
-
-    url_match = _URL_RE.search(text)
-    if url_match:
-        raw_url = url_match.group(0).rstrip(_TRAILING_URL_PUNCT)
-        parsed = urlsplit(raw_url)
-        host = (parsed.hostname or "").lower()
-        if host == "live.bilibili.com":
-            path = parsed.path.strip("/")
-            seg = path.rsplit("/", 1)[-1] if path else ""
-            if seg.isdigit() and int(seg) > 0:
-                return "bilibili", str(int(seg))
-            raise ValueError(f"B 站直播间链接缺少有效房间号: {raw_url}")
-        raise ValueError(f"暂不支持的直播平台域名 {host or raw_url!r}；目前支持 B 站链接（live.bilibili.com）或 mock")
-
-    if "://" in text:
-        raise ValueError(f"不支持的直播间地址格式: {value!r}")
-
-    if text.isdigit() and int(text) > 0:
-        return "bilibili", str(int(text))
-
-    raise ValueError(
-        f"无法识别直播间 {value!r}：请填写直播间链接（如 https://live.bilibili.com/22908869）、房间号或 mock"
-    )
 
 
 def normalize_buffer_size(value, default: int = DEFAULT_BUFFER_SIZE) -> int:
@@ -131,359 +95,6 @@ def normalize_bool(value, default: bool = False) -> bool:
     return bool(value)
 
 
-def pack_bili_frame(op: int, body: bytes, protover: int = 1, seq: int = 1) -> bytes:
-    """Pack a single Bilibili live WebSocket binary packet."""
-    header = struct.pack(">IHHII", 16 + len(body), 16, protover, op, seq)
-    return header + body
-
-
-def pack_bili_auth(room_id: int, token: str = "", uid: int = 0, buvid: str = "") -> bytes:
-    """Build the Bilibili room authentication packet (op=7)."""
-    payload = {
-        "uid": int(uid),
-        "roomid": int(room_id),
-        "protover": 2,
-        "platform": "web",
-        "type": 2,
-        "key": str(token or ""),
-    }
-    if buvid:
-        payload["buvid"] = buvid
-    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return pack_bili_frame(_OP_AUTH, body, protover=1, seq=1)
-
-
-def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
-    """Decode Bilibili live binary packets (handling stacked and zlib-compressed payloads)."""
-    out: list[tuple[int, bytes]] = []
-    offset = 0
-    length = len(data)
-    while offset + 16 <= length:
-        total_len, header_len, protover, op, _seq = struct.unpack_from(">IHHII", data, offset)
-        if total_len < header_len or header_len < 16 or offset + total_len > length:
-            break
-        body = data[offset + header_len : offset + total_len]
-        offset += total_len
-        if op == _OP_MESSAGE:
-            if protover == 2:
-                try:
-                    decomp = zlib.decompressobj()
-                    decompressed = decomp.decompress(body, MAX_ZLIB_BYTES)
-                    if decomp.unconsumed_tail:
-                        continue
-                except zlib.error:
-                    continue
-                out.extend(unpack_bili_frames(decompressed))
-            elif protover == 3:
-                try:
-                    import brotli  # optional runtime dependency
-                    dec = brotli.Decompressor()
-                    parts = []
-                    total_out = 0
-                    for i in range(0, len(body), 65536):
-                        chunk = dec.process(body[i : i + 65536], MAX_ZLIB_BYTES - total_out)
-                        total_out += len(chunk)
-                        if total_out > MAX_ZLIB_BYTES or (not dec.is_finished() and total_out >= MAX_ZLIB_BYTES):
-                            raise ValueError("brotli payload exceeds limit")
-                        parts.append(chunk)
-                    if not dec.is_finished():
-                        continue
-                    decompressed = b"".join(parts)
-                except Exception:
-                    continue
-                out.extend(unpack_bili_frames(decompressed))
-            else:
-                out.append((op, body))
-        else:
-            out.append((op, body))
-    return out
-
-
-def _read_varint(buf: bytes, idx: int) -> tuple[int, int]:
-    val = 0
-    shift = 0
-    while idx < len(buf):
-        b = buf[idx]
-        idx += 1
-        val |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return val, idx
-        shift += 7
-        if shift >= 70:
-            raise ValueError("overlong varint")
-    raise ValueError("truncated varint")
-
-
-def decode_proto_fields(data: bytes) -> dict[int, list]:
-    """Minimal zero-dependency protobuf wire decoder for Bilibili *_V2 payloads."""
-    fields: dict[int, list] = {}
-    idx = 0
-    length = len(data)
-    while idx < length:
-        try:
-            key, idx = _read_varint(data, idx)
-        except ValueError:
-            break
-        fn = key >> 3
-        wt = key & 0x07
-        if wt == 0:
-            try:
-                val, idx = _read_varint(data, idx)
-            except ValueError:
-                break
-            fields.setdefault(fn, []).append(val)
-        elif wt == 1:
-            if idx + 8 > length:
-                break
-            fields.setdefault(fn, []).append(data[idx : idx + 8])
-            idx += 8
-        elif wt == 2:
-            try:
-                size, idx = _read_varint(data, idx)
-            except ValueError:
-                break
-            if idx + size > length:
-                break
-            fields.setdefault(fn, []).append(data[idx : idx + size])
-            idx += size
-        elif wt == 5:
-            if idx + 4 > length:
-                break
-            fields.setdefault(fn, []).append(data[idx : idx + 4])
-            idx += 4
-        else:
-            break
-    return fields
-
-
-def _pb_str(fields: dict[int, list], fn: int, default: str = "") -> str:
-    vals = fields.get(fn)
-    if not vals:
-        return default
-    raw = vals[0]
-    return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-
-
-def _pb_int(fields: dict[int, list], fn: int, default: int = 0) -> int:
-    vals = fields.get(fn)
-    if not vals:
-        return default
-    raw = vals[0]
-    return int(raw) if isinstance(raw, int) else default
-
-
-def _safe_int(value, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _safe_float(value, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _clip(text: str, limit: int) -> str:
-    s = str(text or "")
-    return s if len(s) <= limit else s[:limit] + "…"
-
-
-def _format_user_tag(user: str, uid: str) -> str:
-    return f"{user}({uid})" if uid and uid != "0" else user
-
-
-def _bounded_event(event: dict) -> dict:
-    """Cap externally sourced string fields to prevent unbounded memory/MCP payloads."""
-    out = dict(event)
-    if "user" in out:
-        out["user"] = _clip(out["user"], MAX_USER_LEN)
-    if "content" in out:
-        out["content"] = _clip(out["content"], MAX_CONTENT_LEN)
-    if "gift_name" in out:
-        out["gift_name"] = _clip(out["gift_name"], MAX_USER_LEN)
-    if "text" in out:
-        out["text"] = _clip(out["text"], MAX_TEXT_LEN)
-    return out
-
-
-def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = False) -> dict | None:
-    """Normalize a Bilibili live JSON command into a unified livechat event dict."""
-    if not isinstance(payload, dict):
-        return None
-    cmd = str(payload.get("cmd") or "")
-    base_cmd = cmd.split(":", 1)[0]
-    now = time.time()
-
-    if base_cmd == "DANMU_MSG":
-        info = payload.get("info")
-        if not isinstance(info, list) or len(info) < 3:
-            return None
-        content = str(info[1] or "").strip()
-        if not content:
-            return None
-        user_info = info[2] if isinstance(info[2], list) else []
-        user = str(user_info[1] if len(user_info) > 1 else "未知用户")
-        uid = str(user_info[0] if len(user_info) > 0 else "")
-        meta = info[0] if isinstance(info[0], list) else []
-        ts_ms = _safe_float(meta[4], now * 1000.0) if len(meta) > 4 else now * 1000.0
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "danmaku",
-            "user": user,
-            "uid": uid,
-            "content": content,
-            "text": f"{_format_user_tag(user, uid)}: {content}",
-            "ts": round(ts_ms / 1000.0, 3),
-        }
-
-    if base_cmd == "SEND_GIFT":
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            return None
-        user = str(data.get("uname") or "未知用户")
-        uid = str(data.get("uid") or "")
-        gift_name = str(data.get("giftName") or "礼物")
-        count = _safe_int(data.get("num"), 1) or 1
-        coin_type = str(data.get("coin_type") or "")
-        total_coin = _safe_float(data.get("total_coin"), 0.0)
-        price_rmb = round(total_coin / 1000.0, 2) if coin_type == "gold" else 0.0
-        price_str = f" (¥{price_rmb})" if price_rmb > 0 else ""
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "gift",
-            "user": user,
-            "uid": uid,
-            "gift_name": gift_name,
-            "count": count,
-            "coin_type": coin_type,
-            "price_rmb": price_rmb,
-            "text": f"[礼物] {_format_user_tag(user, uid)} 送出 {gift_name}×{count}{price_str}",
-            "ts": round(_safe_float(data.get("timestamp"), now), 3),
-        }
-
-    if base_cmd == "SEND_GIFT_V2":
-        data = payload.get("data")
-        if not isinstance(data, dict) or not data.get("pb"):
-            return None
-        try:
-            top = decode_proto_fields(base64.b64decode(data["pb"]))
-        except Exception:
-            return None
-        detail_raw = (top.get(10) or [b""])[0]
-        detail = decode_proto_fields(detail_raw) if isinstance(detail_raw, (bytes, bytearray)) else {}
-        user = _pb_str(top, 2, "未知用户")
-        uid = str(_pb_int(top, 1, 0) or "")
-        gift_name = _pb_str(detail, 2, "礼物")
-        count = _pb_int(detail, 3, 1) or 1
-        coin_type = _pb_str(detail, 8, "")
-        total_coin = float(_pb_int(detail, 7, 0) or _pb_int(detail, 6, 0))
-        price_rmb = round(total_coin / 1000.0, 2) if coin_type == "gold" else 0.0
-        price_str = f" (¥{price_rmb})" if price_rmb > 0 else ""
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "gift",
-            "user": user,
-            "uid": uid,
-            "gift_name": gift_name,
-            "count": count,
-            "coin_type": coin_type,
-            "price_rmb": price_rmb,
-            "text": f"[礼物] {_format_user_tag(user, uid)} 送出 {gift_name}×{count}{price_str}",
-            "ts": round(float(_pb_int(detail, 10, 0) or now), 3),
-        }
-
-    if base_cmd == "SUPER_CHAT_MESSAGE":
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            return None
-        uinfo = data.get("user_info") if isinstance(data.get("user_info"), dict) else {}
-        user = str(uinfo.get("uname") or "未知用户")
-        uid = str(data.get("uid") or "")
-        content = str(data.get("message") or "").strip()
-        price_rmb = _safe_float(data.get("price"), 0.0)
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "superchat",
-            "user": user,
-            "uid": uid,
-            "content": content,
-            "text": f"[SC ¥{price_rmb}] {_format_user_tag(user, uid)}: {content}",
-            "price_rmb": price_rmb,
-            "ts": round(_safe_float(data.get("ts"), now), 3),
-        }
-
-    if base_cmd == "GUARD_BUY":
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            return None
-        user = str(data.get("username") or "未知用户")
-        uid = str(data.get("uid") or "")
-        gift_name = str(data.get("gift_name") or "大航海")
-        count = _safe_int(data.get("num"), 1) or 1
-        price_rmb = round(_safe_float(data.get("price"), 0.0) / 1000.0, 2)
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "guard",
-            "user": user,
-            "uid": uid,
-            "gift_name": gift_name,
-            "count": count,
-            "price_rmb": price_rmb,
-            "text": f"[大航海] {_format_user_tag(user, uid)} 开通 {gift_name}×{count} (¥{price_rmb})",
-            "ts": round(_safe_float(data.get("start_time"), now), 3),
-        }
-
-    if base_cmd == "INTERACT_WORD" and include_enter:
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            return None
-        if _safe_int(data.get("msg_type"), 1) != 1:
-            return None
-        user = str(data.get("uname") or "未知用户")
-        uid = str(data.get("uid") or "")
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "enter",
-            "user": user,
-            "uid": uid,
-            "text": f"[进房] {_format_user_tag(user, uid)} 进入直播间",
-            "ts": round(_safe_float(data.get("timestamp"), now), 3),
-        }
-
-    if base_cmd == "INTERACT_WORD_V2" and include_enter:
-        data = payload.get("data")
-        if not isinstance(data, dict) or not data.get("pb"):
-            return None
-        try:
-            top = decode_proto_fields(base64.b64decode(data["pb"]))
-        except Exception:
-            return None
-        if _pb_int(top, 5, 1) != 1:
-            return None
-        user = _pb_str(top, 2, "未知用户")
-        uid = str(_pb_int(top, 1, 0) or "")
-        return {
-            "platform": "bilibili",
-            "room_id": str(room_id),
-            "event": "enter",
-            "user": user,
-            "uid": uid,
-            "text": f"[进房] {_format_user_tag(user, uid)} 进入直播间",
-            "ts": round(float(_pb_int(top, 7, 0) or now), 3),
-        }
-
-    return None
-
-
 def summarize_events(events: list[dict]) -> dict:
     """Count events by type for agent-core read summary."""
     counts = {kind: 0 for kind in EVENT_TYPES}
@@ -494,292 +105,6 @@ def summarize_events(events: list[dict]) -> dict:
     return counts
 
 
-# ── 轻量 RFC6455 客户端（纯标准库，无额外容器依赖） ───────────────────────────
-
-class SimpleWebSocket:
-    """Minimal RFC6455 client over socket/ssl for binary/text frames."""
-
-    def __init__(self, url: str, headers: dict[str, str] | None = None,
-                 timeout: float = HTTP_TIMEOUT_S):
-        self.url = url
-        self.headers = dict(headers or {})
-        self.timeout = timeout
-        self._sock: socket.socket | None = None
-        self._rx = bytearray()
-
-    def connect(self):
-        parsed = urlsplit(self.url)
-        scheme = parsed.scheme.lower()
-        host = parsed.hostname
-        if not host:
-            raise ValueError(f"无效 WebSocket 地址: {self.url}")
-        port = parsed.port or (443 if scheme == "wss" else 80)
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-
-        raw = socket.create_connection((host, port), timeout=self.timeout)
-        if scheme == "wss":
-            ctx = ssl.create_default_context()
-            sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
-        else:
-            sock = raw
-        sock.settimeout(self.timeout)
-        self._sock = sock
-
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req_headers = {
-            "Host": f"{host}:{port}" if parsed.port else host,
-            "Upgrade": "websocket",
-            "Connection": "Upgrade",
-            "Sec-WebSocket-Key": key,
-            "Sec-WebSocket-Version": "13",
-            **self.headers,
-        }
-        lines = [f"GET {path} HTTP/1.1"]
-        for k, v in req_headers.items():
-            ks, vs = str(k), str(v)
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ks + vs):
-                raise ValueError("WebSocket 请求头包含非法控制字符")
-            lines.append(f"{ks}: {vs}")
-        lines.append("\r\n")
-        sock.sendall("\r\n".join(lines).encode("utf-8"))
-
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("WebSocket 握手连接意外关闭")
-            buf.extend(chunk)
-            if len(buf) > MAX_WS_HANDSHAKE_BYTES:
-                raise ValueError("WebSocket 握手响应头过大")
-        head, rest = buf.split(b"\r\n\r\n", 1)
-        self._rx.extend(rest)
-        status_line = head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        if " 101 " not in status_line:
-            raise ConnectionError(f"WebSocket 握手失败: {status_line}")
-
-        expected_accept = base64.b64encode(
-            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
-        ).decode("ascii")
-        if expected_accept.encode("ascii") not in head:
-            raise ConnectionError("WebSocket Sec-WebSocket-Accept 校验失败")
-        sock.settimeout(WS_RECV_TIMEOUT_S)
-
-    def _read_exact(self, n: int) -> bytes:
-        assert self._sock is not None
-        while len(self._rx) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._rx)))
-            if not chunk:
-                raise EOFError("WebSocket 连接已断开")
-            self._rx.extend(chunk)
-        data = bytes(self._rx[:n])
-        del self._rx[:n]
-        return data
-
-    def send_frame(self, opcode: int, payload: bytes):
-        if self._sock is None:
-            raise ConnectionError("WebSocket 未连接")
-        mask = os.urandom(4)
-        length = len(payload)
-        header = bytearray([0x80 | (opcode & 0x0F)])
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack(">H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack(">Q", length))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
-
-    def send_binary(self, payload: bytes):
-        self.send_frame(0x2, payload)
-
-    def _read_one_frame(self) -> tuple[bool, int, bytes] | None:
-        try:
-            b1, b2 = self._read_exact(2)
-        except socket.timeout:
-            return None
-        fin = bool(b1 & 0x80)
-        opcode = b1 & 0x0F
-        masked = bool(b2 & 0x80)
-        length = b2 & 0x7F
-        if length == 126:
-            length = struct.unpack(">H", self._read_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack(">Q", self._read_exact(8))[0]
-        if length > MAX_WS_FRAME_BYTES:
-            raise ValueError(f"WebSocket 帧过大: {length} bytes")
-        mask = self._read_exact(4) if masked else b""
-        payload = self._read_exact(length)
-        if masked:
-            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        return fin, opcode, payload
-
-    def recv(self) -> tuple[int, bytes] | None:
-        """Read one WebSocket message (reassembling fragmented frames), or None on timeout."""
-        msg_opcode = None
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            frame = self._read_one_frame()
-            if frame is None:
-                if msg_opcode is None:
-                    return None
-                continue
-            fin, opcode, payload = frame
-            if opcode == 0x9:  # ping -> pong (may arrive mid-fragmentation)
-                self.send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:  # pong
-                continue
-            if opcode == 0x8:  # close
-                raise EOFError("服务器关闭 WebSocket 连接")
-            if opcode == 0x0:
-                if msg_opcode is None:
-                    raise ValueError("收到未预期的 WebSocket continuation 帧")
-            else:
-                if msg_opcode is not None:
-                    raise ValueError("收到未完成分片前的新 WebSocket 数据帧")
-                msg_opcode = opcode
-            total += len(payload)
-            if total > MAX_WS_FRAME_BYTES:
-                raise ValueError(f"WebSocket 分片消息过大: {total} bytes")
-            chunks.append(payload)
-            if fin:
-                return msg_opcode, b"".join(chunks)
-
-    def close(self):
-        sock = self._sock
-        self._sock = None
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-
-_WBI_MIXIN_TAB = (
-    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
-    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
-    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-)
-
-
-def sign_bili_wbi_params(params: dict, img_key: str, sub_key: str, *, wts: int | None = None) -> dict:
-    """Sign query parameters using Bilibili's WBI algorithm."""
-    raw = img_key + sub_key
-    mixin_key = "".join(raw[i] for i in _WBI_MIXIN_TAB if i < len(raw))[:32]
-    signed = {
-        k: "".join(ch for ch in str(v) if ch not in "!'()*")
-        for k, v in params.items()
-    }
-    signed["wts"] = int(wts if wts is not None else time.time())
-    ordered = dict(sorted(signed.items()))
-    query = urlencode(ordered)
-    ordered["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
-    return ordered
-
-
-def _fetch_bili_wbi_keys(headers: dict) -> tuple[str, str]:
-    resp = requests.get(
-        "https://api.bilibili.com/x/web-interface/nav",
-        headers=headers,
-        timeout=HTTP_TIMEOUT_S,
-    ).json()
-    wbi = ((resp.get("data") or {}).get("wbi_img")) or {}
-    img_url = str(wbi.get("img_url") or "")
-    sub_url = str(wbi.get("sub_url") or "")
-    img_key = img_url.rsplit("/", 1)[-1].split(".", 1)[0]
-    sub_key = sub_url.rsplit("/", 1)[-1].split(".", 1)[0]
-    return img_key, sub_key
-
-
-def fetch_bili_room_meta(room_id: str) -> dict:
-    """Fetch real room_id, room title, danmaku token and ws host list."""
-    headers = dict(_BILI_HEADERS)
-
-    real_room_id = int(room_id)
-    title = ""
-    live_status = None
-    try:
-        resp = requests.get(
-            "https://api.live.bilibili.com/room/v1/Room/get_info",
-            params={"room_id": room_id},
-            headers=headers,
-            timeout=HTTP_TIMEOUT_S,
-        )
-        data = resp.json()
-        if data.get("code") == 0 and isinstance(data.get("data"), dict):
-            info = data["data"]
-            real_room_id = int(info.get("room_id") or real_room_id)
-            title = str(info.get("title") or "")
-            live_status = info.get("live_status")
-    except Exception as exc:
-        log.debug("get_info failed for room %s: %s", room_id, type(exc).__name__)
-
-    buvid3 = ""
-    try:
-        spi = requests.get(
-            "https://api.bilibili.com/x/frontend/finger/spi",
-            headers=headers,
-            timeout=HTTP_TIMEOUT_S,
-        ).json()
-        buvid3 = str((spi.get("data") or {}).get("b_3") or "")
-    except Exception:
-        pass
-
-    token = ""
-    ws_urls: list[str] = []
-    try:
-        req_headers = dict(headers)
-        if buvid3:
-            req_headers["Cookie"] = f"buvid3={buvid3}"
-        danmu_params: dict = {"id": real_room_id, "type": 0}
-        try:
-            img_key, sub_key = _fetch_bili_wbi_keys(req_headers)
-            if img_key and sub_key:
-                danmu_params = sign_bili_wbi_params(danmu_params, img_key, sub_key)
-        except Exception as exc:
-            log.debug("fetch wbi keys failed: %s", type(exc).__name__)
-        resp = requests.get(
-            "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo",
-            params=danmu_params,
-            headers=req_headers,
-            timeout=HTTP_TIMEOUT_S,
-        )
-        data = resp.json()
-        if data.get("code") == 0 and isinstance(data.get("data"), dict):
-            d = data["data"]
-            token = str(d.get("token") or "")
-            for host_info in d.get("host_list") or []:
-                host = host_info.get("host")
-                wss_port = host_info.get("wss_port") or 443
-                if host:
-                    ws_urls.append(f"wss://{host}:{wss_port}/sub")
-    except Exception as exc:
-        log.debug("getDanmuInfo failed for room %s: %s", real_room_id, type(exc).__name__)
-
-    if not ws_urls:
-        ws_urls = [_BILI_FALLBACK_WS]
-
-    return {
-        "real_room_id": real_room_id,
-        "title": title,
-        "live_status": live_status,
-        "uid": 0,
-        "buvid3": buvid3,
-        "token": token,
-        "ws_urls": ws_urls,
-    }
-
-
-# ── 插件主体 ────────────────────────────────────────────────────────────────
-
 TOOLS = [{
     "name": CARD,
     "type": "sensor",
@@ -787,7 +112,8 @@ TOOLS = [{
     "annotations": {"readOnlyHint": False},
     "description": (
         "Read real-time danmaku, gifts, superchats and guard events from a live stream room "
-        "(V1: Bilibili) as a ROS topic stream and via on-demand `read` polling."
+        "(Bilibili, Twitch, Douyu, Huya, or mock — auto-detected from URL) "
+        "as a ROS topic stream and via on-demand `read` polling."
     ),
     "inputSchema": {
         "type": "object",
@@ -804,7 +130,7 @@ TOOLS = [{
             },
             "room": {
                 "type": "string",
-                "description": "直播间链接（如 https://live.bilibili.com/22908869）、房间号或 mock",
+                "description": "直播间链接（B站/Twitch/斗鱼/虎牙）、B站房间号或 mock",
             },
             "include_enter": {
                 "type": "boolean",
@@ -859,12 +185,21 @@ class LivechatPlugin:
 
     PREFIX = PREFIX
 
-    def __init__(self, config: dict, executor, *, ws_factory=None, meta_fetcher=None):
+    def __init__(
+        self,
+        config: dict,
+        executor,
+        *,
+        ws_factory=None,
+        meta_fetcher=None,
+        douyu_meta_fetcher=None,
+        huya_meta_fetcher=None,
+    ):
         self.executor = executor
-        self._ws_factory = ws_factory or (
-            lambda url, headers: SimpleWebSocket(url, headers=headers)
-        )
+        self._ws_factory = ws_factory
         self._meta_fetcher = meta_fetcher or fetch_bili_room_meta
+        self._douyu_meta_fetcher = douyu_meta_fetcher or fetch_douyu_room_meta
+        self._huya_meta_fetcher = huya_meta_fetcher or fetch_huya_room_meta
         self._lock = threading.RLock()
         self._buffer_size = normalize_buffer_size((config or {}).get("buffer_size"), DEFAULT_BUFFER_SIZE)
 
@@ -884,6 +219,11 @@ class LivechatPlugin:
 
         self._seq = 0
         self._events: deque[dict] = deque(maxlen=self._buffer_size)
+
+    def _open_ws(self, url: str, headers: dict[str, str], *, tls_ciphers: str | None = None):
+        if self._ws_factory is not None:
+            return self._ws_factory(url, headers)
+        return SimpleWebSocket(url, headers=headers, tls_ciphers=tls_ciphers)
 
     def get_tools(self) -> list[dict]:
         return deepcopy(TOOLS)
@@ -935,7 +275,7 @@ class LivechatPlugin:
                 pass
 
     def _emit_event(self, event: dict, *, session: threading.Event | None = None):
-        bounded = _bounded_event(event)
+        bounded = bounded_event(event)
         with self._lock:
             if session is not None and self._stop_event is not session:
                 return
@@ -955,6 +295,17 @@ class LivechatPlugin:
     def _connect_resolved(
         self, platform: str, room_id: str, include_enter: bool, buffer_size: int
     ) -> dict:
+        workers = {
+            "mock": self._run_mock,
+            "bilibili": self._run_bilibili,
+            "douyu": self._run_douyu,
+            "huya": self._run_huya,
+            "twitch": self._run_twitch,
+        }
+        target = workers.get(platform)
+        if target is None:
+            return {"state": "error", "message": f"不支持的平台: {platform}"}
+
         with self._lock:
             if self._state in ("connecting", "running"):
                 return {
@@ -984,7 +335,6 @@ class LivechatPlugin:
             self._events = deque(maxlen=buffer_size)
             self._state = "connecting"
 
-            target = self._run_mock if platform == "mock" else self._run_bilibili
             thread = threading.Thread(
                 target=target,
                 args=(self._active_room_id, stop_event),
@@ -1038,7 +388,7 @@ class LivechatPlugin:
                 return {
                     "state": self._state,
                     "buffer_size": self._buffer_size,
-                    "message": "已就绪，请填写直播间链接或房间号后执行 read",
+                    "message": "已就绪，请填写直播间链接（B站/Twitch/斗鱼/虎牙）或房间号后执行 read",
                     "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}],
                 }
 
@@ -1100,7 +450,7 @@ class LivechatPlugin:
                     or self._active_room_id != room_id
                 )
             elif idle:
-                return {"state": "error", "message": "请填写直播间链接、房间号或 mock"}
+                return {"state": "error", "message": "请填写直播间链接（B站/Twitch/斗鱼/虎牙）、房间号或 mock"}
             else:
                 need_switch = False
 
@@ -1111,7 +461,6 @@ class LivechatPlugin:
             conn_res = self._connect_resolved(platform, room_id, include_enter, buf_size)
             if conn_res.get("state") == "error":
                 return conn_res
-            # Brief settle window so first-time callers often get initial frames immediately
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
                 with self._lock:
@@ -1141,6 +490,39 @@ class LivechatPlugin:
                 "last_seq": self._seq,
                 "summary": summarize_events(selected),
             }
+
+    def _attach_ws(self, ws, stop_event: threading.Event) -> bool:
+        with self._lock:
+            if self._stop_event is not stop_event:
+                ws.close()
+                return False
+            self._ws = ws
+        return True
+
+    def _mark_running(self, stop_event: threading.Event):
+        with self._lock:
+            if self._stop_event is stop_event:
+                self._state = "running"
+                self._error = None
+
+    def _record_error_and_wait(self, exc: Exception, attempt: int, stop_event: threading.Event) -> bool:
+        if stop_event.is_set():
+            return False
+        with self._lock:
+            if self._stop_event is not stop_event:
+                return False
+            self._state = "error"
+            self._error = f"连接异常: {exc}"
+        delay = RECONNECT_BACKOFF_S[min(attempt, len(RECONNECT_BACKOFF_S) - 1)]
+        stop_event.wait(delay)
+        return not stop_event.is_set()
+
+    def _detach_ws(self, ws):
+        with self._lock:
+            if self._ws is ws:
+                self._ws = None
+        if ws is not None:
+            ws.close()
 
     def _run_mock(self, room_id: str, stop_event: threading.Event):
         with self._lock:
@@ -1175,13 +557,9 @@ class LivechatPlugin:
                     if meta.get("title"):
                         self._room_title = meta["title"]
 
-                headers = dict(_BILI_HEADERS)
-                ws = self._ws_factory(ws_url, headers)
-                with self._lock:
-                    if self._stop_event is not stop_event:
-                        ws.close()
-                        return
-                    self._ws = ws
+                ws = self._open_ws(ws_url, dict(_BILI_HEADERS))
+                if not self._attach_ws(ws, stop_event):
+                    return
                 ws.connect()
                 ws.send_binary(pack_bili_auth(
                     real_room_id,
@@ -1191,10 +569,7 @@ class LivechatPlugin:
                 ))
 
                 last_hb = time.monotonic()
-                with self._lock:
-                    if self._stop_event is stop_event:
-                        self._state = "running"
-                        self._error = None
+                self._mark_running(stop_event)
                 attempt = 0
 
                 while not stop_event.is_set():
@@ -1227,22 +602,156 @@ class LivechatPlugin:
                             if ev is not None:
                                 self._emit_event(ev, session=stop_event)
             except Exception as exc:
-                if stop_event.is_set():
+                if not self._record_error_and_wait(exc, attempt, stop_event):
                     break
+                attempt += 1
+            finally:
+                self._detach_ws(ws)
+
+    def _run_douyu(self, room_id: str, stop_event: threading.Event):
+        attempt = 0
+        while not stop_event.is_set():
+            ws = None
+            try:
+                meta = self._douyu_meta_fetcher(room_id)
+                real_rid = str(meta["real_room_id"])
                 with self._lock:
                     if self._stop_event is not stop_event:
-                        break
-                    self._state = "error"
-                    self._error = f"连接异常: {exc}"
-                delay = RECONNECT_BACKOFF_S[min(attempt, len(RECONNECT_BACKOFF_S) - 1)]
+                        return
+                    if meta.get("title"):
+                        self._room_title = meta["title"]
+
+                ws_url = _DOUYU_WS_URLS[attempt % len(_DOUYU_WS_URLS)]
+                ws = self._open_ws(ws_url, dict(_DOUYU_HEADERS), tls_ciphers=_DOUYU_TLS_CIPHERS)
+                if not self._attach_ws(ws, stop_event):
+                    return
+                ws.connect()
+                ws.send_binary(pack_douyu_frame(f"type@=loginreq/roomid@={real_rid}/"))
+                ws.send_binary(pack_douyu_frame(f"type@=joingroup/rid@={real_rid}/gid@=-9999/"))
+
+                last_hb = time.monotonic()
+                self._mark_running(stop_event)
+                attempt = 0
+
+                while not stop_event.is_set():
+                    now = time.monotonic()
+                    if now - last_hb >= DOUYU_HEARTBEAT_INTERVAL_S:
+                        ws.send_binary(pack_douyu_frame("type@=mrkl/"))
+                        last_hb = now
+
+                    frame = ws.recv()
+                    if frame is None:
+                        continue
+                    _opcode, raw_payload = frame
+                    with self._lock:
+                        inc_enter = self._active_include_enter
+                    for stt_raw in unpack_douyu_frames(raw_payload):
+                        ev = parse_douyu_message(
+                            parse_douyu_stt(stt_raw),
+                            room_id=real_rid,
+                            include_enter=inc_enter,
+                        )
+                        if ev is not None:
+                            self._emit_event(ev, session=stop_event)
+            except Exception as exc:
+                if not self._record_error_and_wait(exc, attempt, stop_event):
+                    break
                 attempt += 1
-                stop_event.wait(delay)
             finally:
+                self._detach_ws(ws)
+
+    def _run_huya(self, room_id: str, stop_event: threading.Event):
+        attempt = 0
+        while not stop_event.is_set():
+            ws = None
+            try:
+                meta = self._huya_meta_fetcher(room_id)
+                uid = str(meta["uid"])
                 with self._lock:
-                    if self._ws is ws:
-                        self._ws = None
-                if ws is not None:
-                    ws.close()
+                    if self._stop_event is not stop_event:
+                        return
+                    if meta.get("title"):
+                        self._room_title = meta["title"]
+
+                ws = self._open_ws(_HUYA_WS_URL, dict(_HUYA_WS_HEADERS))
+                if not self._attach_ws(ws, stop_event):
+                    return
+                ws.connect()
+                ws.send_binary(pack_huya_register(uid))
+
+                last_hb = time.monotonic()
+                self._mark_running(stop_event)
+                attempt = 0
+
+                while not stop_event.is_set():
+                    now = time.monotonic()
+                    if now - last_hb >= HEARTBEAT_INTERVAL_S:
+                        ws.send_ping(b"hb")
+                        last_hb = now
+
+                    frame = ws.recv()
+                    if frame is None:
+                        continue
+                    _opcode, raw_payload = frame
+                    for ev in parse_huya_push_events(raw_payload, room_id=str(room_id)):
+                        self._emit_event(ev, session=stop_event)
+            except Exception as exc:
+                if not self._record_error_and_wait(exc, attempt, stop_event):
+                    break
+                attempt += 1
+            finally:
+                self._detach_ws(ws)
+
+    def _run_twitch(self, channel: str, stop_event: threading.Event):
+        attempt = 0
+        while not stop_event.is_set():
+            ws = None
+            try:
+                nick = f"justinfan{10000 + (int.from_bytes(os.urandom(2), 'big') % 89999)}"
+                ws = self._open_ws(_TWITCH_WS_URL, {})
+                if not self._attach_ws(ws, stop_event):
+                    return
+                ws.connect()
+                for line in format_twitch_join_commands(channel, nick):
+                    ws.send_text(line)
+
+                with self._lock:
+                    if self._stop_event is stop_event:
+                        self._room_title = f"twitch.tv/{channel}"
+                last_hb = time.monotonic()
+                self._mark_running(stop_event)
+                attempt = 0
+
+                while not stop_event.is_set():
+                    now = time.monotonic()
+                    if now - last_hb >= TWITCH_HEARTBEAT_INTERVAL_S:
+                        ws.send_text("PING :tmi.twitch.tv")
+                        last_hb = now
+
+                    frame = ws.recv()
+                    if frame is None:
+                        continue
+                    _opcode, raw_payload = frame
+                    text = raw_payload.decode("utf-8", errors="replace") if isinstance(raw_payload, (bytes, bytearray)) else str(raw_payload)
+                    with self._lock:
+                        inc_enter = self._active_include_enter
+                    for irc_line in text.splitlines():
+                        pong, ev = parse_twitch_irc_line(
+                            irc_line,
+                            room_id=channel,
+                            self_nick=nick,
+                            include_enter=inc_enter,
+                        )
+                        if pong:
+                            ws.send_text(pong)
+                        if ev is not None:
+                            self._emit_event(ev, session=stop_event)
+            except Exception as exc:
+                if not self._record_error_and_wait(exc, attempt, stop_event):
+                    break
+                attempt += 1
+            finally:
+                self._detach_ws(ws)
 
     def dispatch(self, name: str, args: dict):
         if name != CARD:

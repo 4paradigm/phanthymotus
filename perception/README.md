@@ -4322,16 +4322,17 @@ at the form rather than the schema (`web/js/sidebar.js`):
 ## 直播间弹幕与礼物 (`livechat`)
 
 Sensor card (`type: sensor`, `multiInstance: False`, no `topic_in`, no `configSchema`) that reads
-real-time danmaku, gifts, superchats and guard events from a live stream room (V1: Bilibili
-WebSocket protocol with built-in WBI signing, `zlib` decompression, and zero-dependency `*_V2`
-protobuf decoding, plus offline `mock`) and exposes them in two ways:
+real-time danmaku, gifts, superchats and guard events from live stream rooms with zero extra
+dependencies (Bilibili WebSocket + WBI/zlib/protobuf, Twitch anonymous IRCv3 over WebSocket,
+Douyu STT over WebSocket, Huya TARS over WebSocket, plus offline `mock`) and exposes them in
+two ways:
 
 1. **Continuous stream** (`topic_out`): publishes standardized `data/json` events on `/perception/livechat/events`.
 2. **On-demand polling** (`action: "read"`): auto-connects or switches room when needed and returns the latest buffered events (up to 20) plus a per-type `summary` for `agent-core` turns.
 
 ### Card parameters (no settings modal / no cookie)
 
-* `room` — live room URL (platform resolved automatically by hostname, e.g. `https://live.bilibili.com/22908869`, including pasted share text), numeric Bilibili room ID, or `"mock"`.
+* `room` — live room URL (platform resolved automatically by hostname: `live.bilibili.com`, `twitch.tv`, `douyu.com`, `huya.com`, including pasted share text), numeric Bilibili room ID, or `"mock"`. Note: `twitch.tv` requires outbound connectivity to `irc-ws.chat.twitch.tv:443`.
 * `include_enter` — `false` (`"Chat & gifts only"`, default) or `true` (`"Include join notices"`).
 * `buffer_size` — in-memory ring buffer size on the card (`10–1000`, default `100`).
 
