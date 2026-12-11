@@ -372,7 +372,10 @@ RUN mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig && \
     mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig && \
     { ldconfig || echo '[build] ldconfig skipped — emulated build, using default search path'; } && \
     rm -rf /var/lib/apt/lists/*
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} phonemizer
+# Pin to 3.4.0 so cache misses above do not pull 3.6+ and break the
+# kokoro-trt frontend check (phonemizer.__version__.startswith("3.4"))
+# or drift from the version asr_kws was tuned on.
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} phonemizer==3.4.0
 # phonemizer finds libespeak-ng with ctypes.util.find_library, which shells out to
 # `ldconfig -p` — and the ldconfig shimming above means libespeak-ng never makes it
 # into the cache, so find_library returns None and EspeakBackend raises "espeak not
