@@ -98,7 +98,8 @@ def mapping_parameters(database_path, namespace, settings):
             # can distort them or create a false proximity loop.
             parameters.update({'RGBD/NeighborLinkRefining': 'false',
                                'RGBD/ProximityBySpace': 'false'})
-    if settings.get('force_3dof'):
+    child_frame = str(settings.get('child_frame') or '').lower()
+    if settings.get('force_3dof') and 'optical' not in child_frame:
         parameters['Reg/Force3DoF'] = 'true'
     parameters.update(native_overrides(settings.get('native_parameters', {})))
     return parameters

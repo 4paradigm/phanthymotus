@@ -612,8 +612,6 @@ class SavedMapNavigation:
         if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
             return None, 0., 0., 1., 0
         vis_matches = self._visual_scores(rgb_image) if has_visual_query else []
-        if not moved_parallax and max((c for c, _ in vis_matches), default=0) < 18:
-            return None, 0., 0., 1., 0
         scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
         if len(scans) == 1:
             sampled = _voxel(scans[0], .17)
@@ -686,9 +684,15 @@ class SavedMapNavigation:
              or abs(math.remainder(_yaw(p) - _yaw(best), 2 * math.pi)) >= math.radians(50)),
             default=0,
         )
-        visual_confirmed = has_visual_query and best_vm >= 18 and best_vm >= int(rival_vm * 1.5)
+        visual_confirmed = has_visual_query and best_vm >= 12 and best_vm >= int(rival_vm * 1.4)
         if visual_confirmed:
             accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
+        elif has_visual_query:
+            # Visual-aided RGB-D map with live RGB: allow stationary geometric lock when
+            # 3D geometry is clearly unique or high-confidence, without waiting for 18+ ORB hits.
+            strong_geom = score >= .88 and med_err <= .07
+            ambiguous_cold = (not strong_geom and len(self._window) < 4 and (score - rival) < .06)
+            accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN and not ambiguous_cold
         else:
             accepted = (moved_parallax and score >= .78 and (score - rival) >= .12
                         and med_err <= _GLOBAL_ACCEPT_MEDIAN)
