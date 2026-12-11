@@ -1295,6 +1295,12 @@ async def _drain_loop():
         if priority > 0:
             # ── P>0: 送 main agent ──
             if not _busy:
+                # 空闲时不判定（设计稿 §5），唯独回声要先挡：见 is_dialogue_echo。
+                if facts is not None and steer_judge.is_dialogue_echo(facts, _recent_robot_speech()):
+                    print(f'[collector] idle echo dropped: {(facts.text or "")[:30]!r}')
+                    await _push_judge_activity(facts, steer_judge.DROP,
+                                               '回声：空闲时转写到机器人自己刚说的话', 'rule')
+                    continue
                 await _emit_batch([ev], urgent=True)
             else:
                 # 忙时判定。连续对话里的语音（dialogue: true）在**任何**模式下都走

@@ -100,12 +100,69 @@ def is_stop_utterance(text: str) -> bool:
 
 
 def is_backchannel(text: str) -> bool:
+    """附和：词表里的整句、≤2 个语气字，或只有一个字。
+
+    「只有一个字」是 Orin6 12-12 实测加的：sensevoice 把一声「嗯」写成「う。」或
+    「呢？」，词表永远对不上，每一声都白跑一次模型判定（~1 s）。一个字的话在主
+    agent 忙的时候不足以改变它在做的事；停止词（「停」）和唤醒词在这条规则之前
+    判，不受影响；主 agent 空闲时不过规则层，一个字的回答（「要」）照常开一轮。
+    """
     n = normalize(text)
     if not n:
         return False
-    if n in BACKCHANNEL:
+    if n in BACKCHANNEL or len(n) == 1:
         return True
     return len(n) <= 2 and all(c in _BACKCHANNEL_CHARS for c in n)
+
+
+# ── 中文数字 → 阿拉伯数字（只给回声比对用）─────────────────────────────────
+# ASR 把数字写成「16400」，播报原文是「一万六千四百」—— 字面上一个字都对不上，
+# 回声规则因此漏过（Orin6 12-12：「全市面积约16400」被当成新问题开了一轮）。
+# 两边都换成阿拉伯数字再比。「一下」「一句」里的「一」两边同样会变成 1，不影响比对。
+_CN_DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+              '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+_CN_UNITS = {'十': 10, '百': 100, '千': 1000}
+_CN_BIG = {'万': 10_000, '亿': 100_000_000}
+_CN_NUM_RE = re.compile('[零〇一二两三四五六七八九十百千万亿点]+')
+
+
+def _cn_int(run: str) -> str:
+    if not any(c in _CN_UNITS or c in _CN_BIG for c in run):
+        return ''.join(str(_CN_DIGITS[c]) for c in run if c in _CN_DIGITS)  # 逐位读：一六四
+    total = section = number = 0
+    for c in run:
+        if c in _CN_DIGITS:
+            number = _CN_DIGITS[c]
+        elif c in _CN_UNITS:
+            section += (number or (1 if c == '十' else 0)) * _CN_UNITS[c]
+            number = 0
+        elif c == '万':
+            total += (section + number) * 10_000   # 两亿三千万：万只乘它前面这一节
+            section = number = 0
+        elif c == '亿':
+            total = (total + section + number) * 100_000_000
+            section = number = 0
+    return str(total + section + number)
+
+
+def _cn_numerals_to_digits(text: str) -> str:
+    def convert(m: 're.Match') -> str:
+        run = m.group(0)
+        lead = len(run) - len(run.lstrip('点'))
+        run = run.strip('点')            # 「有点」「一点」里落单的「点」不是小数点
+        if not any(c in _CN_DIGITS or c in _CN_UNITS for c in run):
+            return m.group(0)
+        whole, _, frac = run.partition('点')
+        out = _cn_int(whole) if whole else '0'
+        if frac:
+            out += '.' + ''.join(str(_CN_DIGITS[c]) for c in frac if c in _CN_DIGITS)
+        tail = len(m.group(0)) - lead - len(run)
+        return '点' * lead + out + '点' * tail
+    return _CN_NUM_RE.sub(convert, text or '')
+
+
+def _echo_form(text: str) -> str:
+    return normalize(_cn_numerals_to_digits(text))
 
 
 def echo_score(heard: str, spoken: str) -> float:
@@ -115,7 +172,7 @@ def echo_score(heard: str, spoken: str) -> float:
     （设计稿 §8 里的「贵姓」），拿它和整句比整体相似度会很低，但它的每个字都在
     那句话里。
     """
-    h, s = normalize(heard), normalize(spoken)
+    h, s = _echo_form(heard), _echo_form(spoken)
     if not h or not s:
         return 0.0
     if h in s:
@@ -128,6 +185,17 @@ def echo_score(heard: str, spoken: str) -> float:
 def is_echo(heard: str, recent_speech: list[str],
             threshold: float = ECHO_SIMILARITY) -> bool:
     return any(echo_score(heard, spoken) >= threshold for spoken in recent_speech)
+
+
+def is_dialogue_echo(facts: 'Facts', recent_speech: list[str]) -> bool:
+    """会话中的语音、说的时候机器人在出声、内容像它刚说的话 —— 机器人自己的回声。
+
+    规则层在主 agent 忙时用它；collector 在主 agent **空闲**时也要先用它挡一下：
+    机器人一说完这一轮就结束了，而它最后几个字的回声恰好在这时转写出来，以前直接
+    开新一轮，机器人去回答自己说过的话，回答的回声又开下一轮（Orin6 12-12 实测）。
+    """
+    return bool(facts.dialogue and facts.robot_speaking and facts.text
+                and is_echo(facts.text, recent_speech))
 
 
 @dataclass
@@ -188,7 +256,7 @@ def rule_verdict(facts: Facts, *, barge_in_threshold_ms: int,
     if facts.is_asr and facts.kws_triggered:
         return 'steer', '叫了唤醒词'
     if facts.dialogue:
-        if facts.robot_speaking and is_echo(facts.text, recent_robot_speech):
+        if is_dialogue_echo(facts, recent_robot_speech):
             return DROP, '回声：和机器人正在说的话高度相似'
         if is_backchannel(facts.text):
             return 'ignore', '附和'

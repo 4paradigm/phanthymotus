@@ -95,6 +95,15 @@ class RuleTableTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(rules(self.dlg(text, duration_ms=900)))
 
+    def test_one_character_dialogue_speech_is_backchannel(self):
+        """sensevoice 把「嗯」写成「う。」「呢？」（Orin6 12-12），词表永远对不上。"""
+        for text in ('う。', '呢？', '嘿', '要'):
+            with self.subTest(text=text):
+                self.assertEqual(rules(self.dlg(text, duration_ms=900))[0], 'ignore')
+
+    def test_one_character_stop_word_still_interrupts(self):
+        self.assertEqual(rules(self.dlg('停', duration_ms=900))[0], 'interrupt')
+
     def test_short_dialogue_speech_is_ignored(self):
         self.assertEqual(rules(self.dlg('那个什么', duration_ms=300))[0], 'ignore')
 
@@ -117,6 +126,14 @@ class RuleTableTest(unittest.TestCase):
     def test_echo_needs_robot_speaking(self):
         speech = ['好的，请问您贵姓？']
         self.assertIsNone(rules(self.dlg('贵姓', duration_ms=900), speech))
+
+    def test_echo_matches_across_number_spellings(self):
+        """ASR 写 16400，播报原文是「一万六千四百」（Orin6 12-12 漏过的那句）。"""
+        speech = ['北京市全市面积约一万六千四百平方公里。']
+        for heard in ('全市面积约16400', '好的，全市面积约16400。', '对，16400。'):
+            with self.subTest(heard=heard):
+                self.assertEqual(rules(self.dlg(heard, robot_speaking=True, duration_ms=1500),
+                                       speech)[0], steer_judge.DROP)
 
     def test_overlapping_but_different_speech_is_not_echo(self):
         speech = ['好的，请问您贵姓？']
@@ -235,6 +252,40 @@ class CollectorHarness(unittest.IsolatedAsyncioTestCase):
 
     def steered(self):
         return [collector._extract_asr_text_field(e) for e in collector._steering_queue._queue]
+
+
+class NumeralFoldingTest(unittest.TestCase):
+    def test_conversions(self):
+        f = steer_judge._cn_numerals_to_digits
+        cases = {'一万六千四百': '16400', '三千': '3000', '十五': '15', '一百零五': '105',
+                 '两亿三千万': '230000000', '一六四': '164', '三点五': '3.5',
+                 '有点累': '有点累', '等一下': '等1下', '第十二层': '第12层'}
+        for cn, want in cases.items():
+            with self.subTest(cn=cn):
+                self.assertEqual(f(cn), want)
+
+
+class IdleEchoTest(CollectorHarness):
+    """空闲时不判定，但回声要先挡掉：机器人一说完这一轮就结束，最后几个字的回声
+    恰好这时转写出来，以前直接开新一轮去回答自己（Orin6 12-12）。"""
+    mode = 'steer'
+
+    async def test_echo_is_dropped_while_idle(self):
+        collector.note_robot_speech('北京市全市面积约一万六千四百平方公里。')
+        await self.feed(asr_event('对，16400。', dialogue=True, robot_speaking=True,
+                                  audio_duration_ms=1200))
+        self.assertTrue(collector._output.empty())
+
+    async def test_non_echo_still_starts_a_turn_while_idle(self):
+        collector.note_robot_speech('北京市全市面积约一万六千四百平方公里。')
+        await self.feed(asr_event('那上海呢？', dialogue=True, robot_speaking=True,
+                                  audio_duration_ms=1200))
+        self.assertFalse(collector._output.empty())
+
+    async def test_similar_text_without_robot_speaking_starts_a_turn(self):
+        collector.note_robot_speech('北京市全市面积约一万六千四百平方公里。')
+        await self.feed(asr_event('全市面积约16400', dialogue=True, audio_duration_ms=1200))
+        self.assertFalse(collector._output.empty())
 
 
 class BargeInRegressionTest(CollectorHarness):
