@@ -1,7 +1,7 @@
 /** `scope: "tool"` — a setting the sidebar owns alone (config-scope.js). */
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow } from './config-scope.js';
+import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow, settingsMovedToCard } from './config-scope.js';
 
 const VOP = {
   model: { scope: 'tool', default: 'yoloe-26s-seg' },
@@ -47,4 +47,13 @@ test('only an explicit "tool" counts', () => {
   assert.strictEqual(isToolScope({ scope: 'shared' }), false);
   assert.strictEqual(isToolScope({}), false);
   assert.strictEqual(isToolScope(undefined), false);
+});
+
+test('an all-shared tool with a card says its settings moved, not a blank dialog', () => {
+  const ASR = { asr_model: { scope: 'shared' }, vad_threshold: { scope: 'shared' } };
+  assert.strictEqual(settingsMovedToCard(ASR, true), true);
+  assert.strictEqual(settingsMovedToCard(ASR, false), false);
+  assert.strictEqual(settingsMovedToCard(VOP, true), false);      // keeps `model`
+  assert.strictEqual(settingsMovedToCard({ fps: { scope: 'instance' } }, true), false);
+  assert.strictEqual(settingsMovedToCard({}, true), false);
 });

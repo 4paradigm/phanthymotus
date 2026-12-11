@@ -5,7 +5,7 @@
  */
 
 import { isProjectRunning, addCardFromSidebar, ensureEdit, cardsForTool } from './canvas.js';
-import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow } from './config-scope.js';
+import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow, settingsMovedToCard } from './config-scope.js';
 import { isMobile, closeSidebarMobile } from './mobile.js';
 import { makeQrField, isDisplayOnly } from './qr-field.js';
 import { openDeployPanel } from './deploy-panel.js';
@@ -1044,7 +1044,17 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
 
   // Which keys this dialog owns (config-scope.js): every tool-level key while
   // the tool has no card, only the `scope: "tool"` ones once it has.
-  const shownKeys = sidebarKeys(props, cardsForTool(mcpId, toolName).length > 0);
+  const hasCards = cardsForTool(mcpId, toolName).length > 0;
+  const shownKeys = sidebarKeys(props, hasCards);
+  // Every setting of this tool belongs to its card now (e.g. asr): say where
+  // they are rather than open a blank dialog with a Save that saves nothing.
+  const movedToCard = settingsMovedToCard(props, hasCards);
+  if (movedToCard) {
+    const hint = document.createElement('p');
+    hint.className = 'tool-config-help';
+    hint.textContent = `${toolName} 的设置在画布上的卡片里：点卡片右上角的齿轮（实例配置）修改。`;
+    bodyEl.appendChild(hint);
+  }
 
   for (const [key, def] of Object.entries(props)) {
     if (!shownKeys.includes(key)) continue;
@@ -1289,6 +1299,7 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
   const newSaveBtn = saveBtn.cloneNode(true);
   saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
   newSaveBtn.addEventListener('click', save);
+  newSaveBtn.hidden = movedToCard;
 
   // Close / cancel buttons
   const closeBtn = document.getElementById('tool-config-close');
@@ -1627,6 +1638,7 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   const newSaveBtn = saveBtn.cloneNode(true);
   saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
   newSaveBtn.addEventListener('click', save);
+  newSaveBtn.hidden = false;   // the tool dialog may have hidden it
 
   const closeBtn = document.getElementById('tool-config-close');
   if (closeBtn) {

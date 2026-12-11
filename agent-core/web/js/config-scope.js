@@ -35,6 +35,16 @@ export function sidebarKeys(props, hasCards) {
 }
 
 /**
+ * True when the sidebar dialog would be empty only because the tool's settings
+ * now live on its card: there are tool-level keys, but none is "tool" scope and
+ * a card exists. The dialog then says where they went instead of opening blank.
+ */
+export function settingsMovedToCard(props, hasCards) {
+  const keys = Object.keys(props || {});
+  return hasCards && keys.length > 0 && sidebarKeys(props, true).length === 0;
+}
+
+/**
  * The tool-level row after a dialog that showed only `shown` of its keys
  * saved `written`. The save is a whole-row PUT, so the keys the dialog did not
  * show have to be carried over, or saving a card would erase the sidebar's
