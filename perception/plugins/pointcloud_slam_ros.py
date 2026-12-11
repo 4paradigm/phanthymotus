@@ -491,8 +491,18 @@ class RtabmapNode(Node):
             reason='numeric cloud and pose' if pose is not None else 'external pose absent; native registration required')
         if predicted:
             self._map_decision = dict(action='register', reason='inertial guess requires native scan registration')
-        normalized = normalize_cloud(cloud, observation, None,
-                                     max_points=self.stream.max_cloud_points)
+        max_range = self._settings.get('max_mapping_range_m')
+        range_kw = {}
+        if not isinstance(max_range, bool) and isinstance(max_range, (int, float)) and max_range > 0:
+            range_kw = dict(max_range_m=float(max_range),
+                            far_outlier_range_m=min(3.0, float(max_range) * .75))
+        try:
+            normalized = normalize_cloud(cloud, observation, None,
+                                         max_points=self.stream.max_cloud_points, **range_kw)
+        except ValueError:
+            self._rgb_reservations.pop(stamp, None)
+            self._dropped += 1
+            return
         cloud = normalized.message
         measured_frame = pose is not None and not predicted
         if len(self._queue) >= self.stream.max_pending:
