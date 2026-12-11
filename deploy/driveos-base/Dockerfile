@@ -81,9 +81,10 @@ RUN set -e; cd /tmp/driveos-runtime && sha256sum --strict -c SHA256SUMS && \
 # the shim makes `import tensorrt` work as it does on the JetPack lines.
 # 10.13.0.35 bindings drive the DRIVE OS 10.13.1 runtime — verified on the A3
 # ADU by #463 (VOP, depth, pose, OCR and VITS2 all ran through it).
-RUN pip3 install --require-hashes --no-deps \
-        "tensorrt_cu12_bindings==10.13.0.35" \
-        --hash=sha256:99fdcbb5729c60d9fe70ab4f27eda1d289fda4d3f14aac9be86d848645ed06e6 && \
+# (--hash is only accepted inside a requirements file, hence the printf.)
+RUN printf '%s\n' 'tensorrt_cu12_bindings==10.13.0.35 --hash=sha256:99fdcbb5729c60d9fe70ab4f27eda1d289fda4d3f14aac9be86d848645ed06e6' \
+        > /tmp/trt.txt && \
+    pip3 install --require-hashes --no-deps -r /tmp/trt.txt && rm /tmp/trt.txt && \
     PYSITE="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
     printf '%s\n' \
         '"""Expose the bindings-only TensorRT wheel as `tensorrt` (see driveos-base)."""' \

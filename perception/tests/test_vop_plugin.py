@@ -734,8 +734,12 @@ def test_the_card_offers_every_bundled_model_and_nothing_else():
     assert field["default"] == "yoloe-26s-seg"
     # Sidebar-only: every card runs the one engine (config-scope.js).
     assert field["scope"] == "tool"
-    # Every model has an engine for both JetPack lines.
-    assert all(set(rows) == {"jp61", "jp511"} for rows in VOP_MODEL_BUNDLES.values())
+    # Every model has an engine for both JetPack lines. DRIVE OS (dos70) has
+    # engines for the default model only so far — picking another one there
+    # fails at start with "No model bundle for TensorRT family dos70".
+    assert all({"jp61", "jp511"} <= set(rows) for rows in VOP_MODEL_BUNDLES.values())
+    assert all(set(rows) <= {"jp61", "jp511", "dos70"} for rows in VOP_MODEL_BUNDLES.values())
+    assert "dos70" in VOP_MODEL_BUNDLES["yoloe-26s-seg"]
 
 
 def test_each_model_downloads_into_its_own_directory(monkeypatch):
