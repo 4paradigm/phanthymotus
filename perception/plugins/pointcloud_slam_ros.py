@@ -436,8 +436,7 @@ class RtabmapNode(Node):
             stamp, frame, _ = decode_cloud(msg, max_points=self.stream.max_cloud_points)
             received = (context.ingress_monotonic_ns/1e9 if context is not None and
                         context.ingress_clock_id == self.stream.ingress_clock_id else self._receipt_clock())
-            payload_digest = (getattr(context, 'payload_sha256', None)
-                              or hashlib.sha256(msg.data).hexdigest())
+            payload_digest = hashlib.sha256(msg.data).hexdigest()
             digest = payload_digest if self.stream.input_contract else None
             with self._lock:
                 if not self._stopped():
