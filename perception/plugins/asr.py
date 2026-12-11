@@ -1819,8 +1819,11 @@ class _ASRNode(Node):
         # Signal first chunk arrival to unblock start()
         if not self._first_chunk_event.is_set():
             self._first_chunk_event.set()
-        # Detect dead VAD subprocess to avoid BrokenPipeError in queue feeder
-        if self._vad_proc and not self._vad_proc.is_alive():
+        # Detect dead VAD subprocess to avoid BrokenPipeError in queue feeder.
+        # `exitcode`, not `not is_alive()`: the subscription exists before the
+        # worker is started, and a chunk arriving in that window must not read
+        # a not-yet-started process as a dead one.
+        if self._vad_proc is not None and self._vad_proc.exitcode is not None:
             log.warning(f"[asr] VAD worker died (exitcode={self._vad_proc.exitcode}), stopping ASR")
             self._stop_event.set()
             # Clean up queues to suppress feeder thread errors
