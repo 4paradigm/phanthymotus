@@ -878,9 +878,11 @@ class VideoObjectPerceptionPlugin:
         from utils.model_progress import fetch_status
 
         model_dir = os.environ.get("VOP_MODEL_DIR", "/models/vop")
+        # `configured` is None on this path (no engine file was named), so the
+        # bundle is looked up by the canonical model name.
         progress_cb, _ = fetch_status(
-            lambda text: setattr(self, "_model_load_status", text), configured)
-        paths = ensure_vop_model(model_dir, model=configured, progress_cb=progress_cb)
+            lambda text: setattr(self, "_model_load_status", text), self._model_name)
+        paths = ensure_vop_model(model_dir, model=self._model_name, progress_cb=progress_cb)
         engine = next(p for name, p in paths.items() if name.endswith(".engine"))
         return engine, self._read_vocab(paths.get("vocab.json"))
 
