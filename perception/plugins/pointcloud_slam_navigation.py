@@ -53,6 +53,24 @@ def _scan(points):
 
 
 def _grid(database, *, stop_event=None, timeout_s=30.):
+    import os
+    cache_path = database.with_suffix('.grid.npz')
+    db_stat = None
+    try:
+        st = database.stat()
+        db_stat = (int(st.st_mtime_ns), int(st.st_size))
+        if cache_path.is_file():
+            with np.load(cache_path, allow_pickle=False) as cached:
+                if (int(cached['db_mtime_ns']) == db_stat[0]
+                        and int(cached['db_size']) == db_stat[1]):
+                    data = np.asarray(cached['data'], dtype=np.int8)
+                    return dict(
+                        width=int(cached['width']), height=int(cached['height']),
+                        origin_x=float(cached['origin_x']), origin_y=float(cached['origin_y']),
+                        resolution=float(cached['resolution']), data=data,
+                    )
+    except Exception:
+        pass
     uri = database.as_uri() + '?mode=ro&immutable=1'
     process = subprocess.Popen(['motus-saved-grid', uri], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.monotonic() + timeout_s
@@ -132,7 +150,22 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
     except sqlite3.Error:
         pass
     _fill_unknown_speckles(data)
-    return dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
+    result = dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
+    if db_stat is not None:
+        tmp_path = database.with_name(f'.{database.stem}.{os.getpid()}.grid.tmp.npz')
+        try:
+            np.savez_compressed(
+                tmp_path, db_mtime_ns=db_stat[0], db_size=db_stat[1],
+                width=width, height=height, origin_x=x, origin_y=y,
+                resolution=size, data=data,
+            )
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return result
 
 
 def _fill_unknown_speckles(data, *, max_area=25):
@@ -298,7 +331,7 @@ def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
     return des if des is not None and len(des) >= 8 else None
 
 
-def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=60):
+def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
     if (orb is None and orb_gpu is None) or not hasattr(cv2, 'imdecode'):
         return []
     keyframes = []
@@ -792,13 +825,25 @@ class SavedMapNavigation:
         checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         score, med_err, _, best_vm, best = checks[0]
         rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
-        rival_vm = max(
+        best_latest = best @ relative[-1]
+        rival_vm_checks = max(
             (vm for _, _, _, vm, p in checks[1:]
              if np.linalg.norm(p[:2, 3] - best[:2, 3]) >= 2.5
              or abs(math.remainder(_yaw(p) - _yaw(best), 2 * math.pi)) >= math.radians(50)),
             default=0,
         )
-        visual_confirmed = has_visual_query and best_vm >= 12 and best_vm >= int(rival_vm * 1.4)
+        rival_vm_global = max(
+            (count for count, kf_pose in vis_matches
+             if np.linalg.norm(kf_pose[:2, 3] - best_latest[:2, 3]) >= 2.5
+             or abs(math.remainder(_yaw(kf_pose) - _yaw(best_latest), 2 * math.pi)) >= math.radians(50)),
+            default=0,
+        )
+        rival_vm = max(rival_vm_checks, rival_vm_global)
+        visual_confirmed = (
+            has_visual_query
+            and best_vm >= 20
+            and best_vm >= max(int(rival_vm * 1.5), rival_vm + 8)
+        )
         if visual_confirmed:
             accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
         elif has_visual_query:

@@ -31,6 +31,52 @@ def _name(value):
     return value
 
 
+def _edt_1d(f):
+    """Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher)."""
+    n = len(f)
+    v = [0] * n
+    z = [0.] * (n + 1)
+    k = 0
+    z[0] = -math.inf
+    z[1] = math.inf
+    for q in range(1, n):
+        fq = float(f[q])
+        r = v[k]
+        s = ((fq + q * q) - (float(f[r]) + r * r)) / (2. * (q - r))
+        while s <= z[k]:
+            k -= 1
+            r = v[k]
+            s = ((fq + q * q) - (float(f[r]) + r * r)) / (2. * (q - r))
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = math.inf
+    out = np.empty(n, dtype=np.float32)
+    k = 0
+    for q in range(n):
+        while z[k + 1] < q:
+            k += 1
+        d = q - v[k]
+        out[q] = d * d + float(f[v[k]])
+    return out
+
+
+def _edt_sq(blocked):
+    """Exact 2D squared Euclidean distance (in cells^2) to the nearest blocked cell center."""
+    h, w = blocked.shape
+    if not blocked.any():
+        return np.full((h, w), np.inf, dtype=np.float32)
+    inf = np.float32(1e9)
+    tmp = np.where(blocked, np.float32(0.), inf)
+    for x in range(w):
+        if blocked[:, x].any():
+            tmp[:, x] = _edt_1d(tmp[:, x])
+    out = np.empty((h, w), dtype=np.float32)
+    for y in range(h):
+        out[y, :] = _edt_1d(tmp[y, :])
+    return out
+
+
 class NavigationMap:
     def __init__(self, payload, radius_m, tracking_margin_m=0., *, half_length_m=None, half_width_m=None):
         if not isinstance(payload, dict) or payload.get("schema") != "motus.navigation_map/1":
@@ -79,6 +125,7 @@ class NavigationMap:
         if not ((cells == -1) | (cells == 0) | (cells == 100)).all():
             raise ValueError("invalid occupancy value")
         self._blocked = cells != 0
+        self._edt_sq = _edt_sq(self._blocked)
         places = payload.get("places")
         if not isinstance(places, list):
             raise ValueError("invalid navigation map places")
@@ -424,10 +471,24 @@ class NavigationMap:
         if not self._clear(a, center(source), radius) or not self._clear(center(target), b, radius):
             raise ValueError("endpoint has no safe connection to its grid cell")
 
+        hi_sq = (radius + .71) ** 2
+        lo_sq = max(0., radius - .01) ** 2
+        w_lim, h_lim = self.width - radius, self.height - radius
+        edt = self._edt_sq
+
         @lru_cache(maxsize=None)
         def walkable(x, y):
-            point = (x + .5, y + .5)
-            return self._clear(point, point, radius)
+            if not (0 <= x < self.width and 0 <= y < self.height):
+                return False
+            px, py = x + .5, y + .5
+            if px <= radius or py <= radius or px >= w_lim or py >= h_lim:
+                return False
+            d2 = float(edt[y, x])
+            if d2 > hi_sq:
+                return True
+            if d2 < lo_sq:
+                return False
+            return self._clear((px, py), (px, py), radius)
 
         costs, parents = {source: 0.}, {}
         queue = [(0., 0., source)]

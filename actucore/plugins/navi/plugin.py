@@ -1049,8 +1049,21 @@ class NaviPlugin:
         # current action's command/stop timer remain responsive during A*.
         escape_target = None
         try:
-            grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
-                                 half_length_m=half_length, half_width_m=half_width)
+            origin_d = snapshot.get("origin") if isinstance(snapshot.get("origin"), dict) else {}
+            cache_key = (
+                snapshot.get("map_id"), snapshot.get("revision"), snapshot.get("segment_id"),
+                snapshot.get("frame_id"), snapshot.get("width"), snapshot.get("height"),
+                snapshot.get("resolution_m"), origin_d.get("x"), origin_d.get("y"), origin_d.get("yaw"),
+                snapshot.get("cells"), radius, tracking_margin, half_length, half_width,
+                json.dumps(snapshot.get("places"), sort_keys=True, ensure_ascii=False),
+            )
+            cached = getattr(self, "_cached_nav_map", None)
+            if cached is not None and cached[0] == cache_key:
+                grid = cached[1]
+            else:
+                grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
+                                     half_length_m=half_length, half_width_m=half_width)
+                self._cached_nav_map = (cache_key, grid)
             if name not in grid.places:
                 raise ValueError(f"当前地图没有地点标记 {name!r}")
             goal = grid.places[name]
