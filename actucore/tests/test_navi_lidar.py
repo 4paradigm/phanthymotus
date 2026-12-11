@@ -263,3 +263,51 @@ def test_head_servo_scan_independent_of_chassis_pivot_clearance():
     decision = P.step(detections={"objects": []}, depth=depth, odom=None,
                       config=cfg, state=state, dt=.1)
     assert abs(decision.values[5]) > 0.
+
+
+def test_parse_pointcloud_motus_layout_filters_self_and_z():
+    import struct
+
+    # Motus sensor/pointcloud layout: <u32 step=16><u32 N><f32 x,y,z,intensity × N>
+    raw_pts = [
+        (0.10, 0.05, 0.0, 0.0),    # inside self-filter box -> dropped
+        (2.00, 0.50, 0.0, 0.0),    # 2m forward, 0.5m left -> (2.0, -0.5)
+        (1.50, -0.40, 0.0, 0.0),   # 1.5m forward, 0.4m right -> (1.5, +0.4)
+        (2.50, 0.00, 2.0, 0.0),    # ceiling z=2.0m > z_max -> dropped
+        (8.00, 0.00, 0.0, 0.0),    # distant return > 6m -> goes to far_returns
+    ]
+    buf = struct.pack("<II", 16, len(raw_pts)) + b"".join(struct.pack("<ffff", *p) for p in raw_pts)
+    pts, meta = lidar_mod.parse_pointcloud(buf, bin_deg=0.0)
+    assert meta["verified_mount"] is True
+    assert len(pts) == 2
+    assert len(meta["far_returns"]) == 1
+    assert any(math.isclose(f, 2.0, abs_tol=1e-4) and math.isclose(r, -0.5, abs_tol=1e-4) for f, r in pts)
+    assert any(math.isclose(f, 1.5, abs_tol=1e-4) and math.isclose(r, 0.4, abs_tol=1e-4) for f, r in pts)
+
+    # Also accepts 12-byte XYZ layout and rejects truncated/malformed buffers safely.
+    buf12 = struct.pack("<II", 12, 1) + struct.pack("<fff", 1.8, -0.3, 0.0)
+    pts12, meta12 = lidar_mod.parse_pointcloud(buf12, bin_deg=0.0)
+    assert len(pts12) == 1 and meta12["verified_mount"] is True
+    empty, empty_meta = lidar_mod.parse_pointcloud(b"\x10\x00\x00\x00\x05\x00\x00\x00")
+    assert len(empty) == 0 and empty_meta["verified_mount"] is False
+
+
+def test_navi_plugin_binds_and_receives_sensor_pointcloud_lidar():
+    import struct
+    from types import SimpleNamespace
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin({}, None)
+    tool = plugin.get_tools()[0]
+    assert tool["topic_in"][4]["format"] == "sensor/pointcloud"
+    assert plugin._role_of("/nvidia_desktop/state/laser_scan/points") == "lidar"
+    assert plugin._role_of("/kuavo/state/laser_scan/points") == "lidar"
+
+    # Simulate receiving a UInt8MultiArray message via _on_lidar_pointcloud.
+    ring = [(2.0 * math.cos(a), 2.0 * math.sin(a), 0.0, 0.0)
+            for a in np.linspace(-math.pi, math.pi, 36, endpoint=False)]
+    buf = struct.pack("<II", 16, len(ring)) + b"".join(struct.pack("<ffff", *p) for p in ring)
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf))
+    assert plugin._lidar_points is not None and len(plugin._lidar_points) >= 30
+    assert plugin._lidar_meta["verified_mount"] is True
+    assert plugin._lidar_ms > 0

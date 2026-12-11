@@ -433,8 +433,8 @@ class NaviPlugin:
                  "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
-                {"format": "data/json",
-                 "desc": "2D 激光雷达扫描（可选，接 laser_scan；提供水平 360° 避障并解锁大角度转头盯目标）"},
+                {"format": "sensor/pointcloud",
+                 "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
             ],
         }]
 
@@ -1429,6 +1429,8 @@ class NaviPlugin:
 
         ("/objects", "objects"),
         ("/state/odom", "odom"),
+        ("/state/laser_scan/points", "lidar"),
+        ("/laser_scan/points", "lidar"),
         ("/state/laser_scan", "lidar"),
     )
 
@@ -1498,6 +1500,8 @@ class NaviPlugin:
                 if fmt == "image/jpeg" or (
                         not fmt and topic + "/objects" in topics):
                     role = "image"
+                elif fmt == "sensor/pointcloud":
+                    role = "lidar"
             if not role:
                 role, hint = self._role_from_graph(node, topic)
                 if not role:
@@ -1643,7 +1647,7 @@ class NaviPlugin:
                 **_cb_kwargs(_new_callback_group(node)),
             )
         obs_group = _new_callback_group(node)
-        for role in ("objects", "depth_summary", "odom", "lidar"):
+        for role in ("objects", "depth_summary", "odom"):
             # A summary has its own receipt time and cannot refresh a wired depth map.
             if role == "depth_summary" and bound["depth_map"]:
                 continue
@@ -1651,6 +1655,25 @@ class NaviPlugin:
                 node.create_subscription(
                     String, bound[role],
                     lambda message, r=role: self._on_string(r, message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
+        if bound["lidar"]:
+            lidar_topic = bound["lidar"]
+            lidar_fmt = (self._declared_format(input_bindings, lidar_topic)
+                         or self._declared_format(declarations, lidar_topic))
+            use_pointcloud = (lidar_fmt == "sensor/pointcloud"
+                              or lidar_topic.endswith("/points"))
+            if use_pointcloud:
+                from std_msgs.msg import UInt8MultiArray
+                node.create_subscription(
+                    UInt8MultiArray, lidar_topic,
+                    lambda message: self._on_lidar_pointcloud(message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
+            else:
+                node.create_subscription(
+                    String, lidar_topic,
+                    lambda message: self._on_string("lidar", message, node=node), qos,
                     **_cb_kwargs(obs_group),
                 )
         return bound, ""
@@ -1691,6 +1714,9 @@ class NaviPlugin:
             # produce distances from JPEG bytes; guessing wrong this way costs
             # only the loud "depth is not connected" refusal at start.
             return "image", ""
+        if any(n.endswith("UInt8MultiArray") for n in types):
+            if any(k in topic_lower for k in ("laser", "lidar", "scan")):
+                return "lidar", ""
         if any(n.endswith("String") for n in types):
             # Three different payloads ride on String and the name says
             # nothing, so a wrong guess means reading a depth summary as
@@ -1734,6 +1760,33 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
+    def _store_lidar_scan(self, pts, meta, now: int, source_ms=None):
+        """Store parsed LiDAR obstacles under `self._obs_lock`, filtering 1-pt glitches."""
+        far = meta.get("far_returns")
+        total_pts = len(pts) + (len(far) if far is not None else 0)
+        if (total_pts < 6 and self._lidar_points is not None
+                and self._lidar_ms > 0
+                and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)):
+            return
+        self._lidar_points = pts
+        self._lidar_meta = meta
+        self._lidar_ms = now
+        if source_ms is not None:
+            self._lidar_source_ms = source_ms
+
+    def _on_lidar_pointcloud(self, message, *, node=None):
+        """Receive Motus `sensor/pointcloud` UInt8MultiArray bytes from a LiDAR card."""
+        try:
+            raw = bytes(message.data)
+        except Exception:                                     # noqa: BLE001
+            return
+        pts, meta = lidar_mod.parse_pointcloud(raw)
+        now = int(time.time() * 1000)
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            self._store_lidar_scan(pts, meta, now)
+
     def _on_string(self, role, message, *, node=None):
         if role == "body_mount" and self._static_depth_mount is not None:
             return
@@ -1766,20 +1819,7 @@ class NaviPlugin:
                     if prev_src is not None and source_ms <= prev_src:
                         return
                 pts, meta = lidar_mod.parse_scan(payload)
-                # Ignore single-frame degenerate glitch scans (< 6 total returns,
-                # e.g. occasional 1-point scanner hiccup) while a recent valid
-                # scan is still fresh, so lidar_covers_front does not flicker.
-                far = meta.get("far_returns")
-                total_pts = len(pts) + (len(far) if far is not None else 0)
-                if (total_pts < 6 and self._lidar_points is not None
-                        and self._lidar_ms > 0
-                        and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)):
-                    return
-                self._lidar_points = pts
-                self._lidar_meta = meta
-                self._lidar_ms = now
-                if source_ms is not None:
-                    self._lidar_source_ms = source_ms
+                self._store_lidar_scan(pts, meta, now, source_ms=source_ms)
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:

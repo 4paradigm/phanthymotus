@@ -150,6 +150,7 @@ def test_it_declares_every_input_format_it_accepts():
     formats = {entry["format"] for entry in _tool()["topic_in"]}
     assert formats == {"data/json", "image/depth-zlib",
                        "state/odom",
+                       "sensor/pointcloud",
                        # The raw camera, optional and only for the overlay.
                        "image/jpeg"}
 
