@@ -86,6 +86,50 @@ class BuildTarget(str, Enum):
 SUPPORTED_JP_VERSIONS = ("5.11", "6.1")
 DEFAULT_JP_VERSION = "5.11"
 
+# NVIDIA DRIVE OS lines (Thor on DRIVE OS 7 — the AgiBot A3's ADU). Not a JetPack
+# version: the scripts take `--driveos-version` instead and tag
+# `-driveos<ver>`. It rides in the same variant slot as a JetPack version, as
+# the string `driveos<ver>`, so one job can build e.g. jp6.1 and DRIVE OS 7.0
+# side by side. Requested as `dos7` (the jp511-style short form).
+SUPPORTED_DRIVEOS_VERSIONS = ("7.0",)
+DRIVEOS_VARIANT_PREFIX = "driveos"
+DRIVEOS_TOKEN_PATTERN = re.compile(r"^(?:driveos|dos)-?(\d+(?:\.\d+)?)?$", re.IGNORECASE)
+
+
+def is_driveos_variant(variant: str) -> bool:
+    return (variant or "").startswith(DRIVEOS_VARIANT_PREFIX)
+
+
+def variant_suffix(variant: str) -> str:
+    """The tag suffix a variant builds: `jetson-jp6.1` or `driveos7.0`."""
+    return variant if is_driveos_variant(variant) else f"jetson-jp{variant}"
+
+
+def variant_script_args(variant: str) -> list[str]:
+    """The build_perception.sh / build_actucore.sh flag that selects it."""
+    if is_driveos_variant(variant):
+        return ["--driveos-version", variant[len(DRIVEOS_VARIANT_PREFIX):]]
+    return ["--jp-version", variant]
+
+
+def normalize_driveos_version(raw: str | None) -> str | None:
+    """`dos7` / `dos70` / `driveos7.0` / bare `dos` → `driveos7.0`; None if unknown.
+
+    A bare `dos` (or a major alone) takes the newest supported release of that
+    major — there is one today, so no guess is involved.
+    """
+    if not raw:
+        version = SUPPORTED_DRIVEOS_VERSIONS[-1]
+    elif raw in SUPPORTED_DRIVEOS_VERSIONS:
+        version = raw
+    else:
+        by_digits = {v.replace(".", ""): v for v in SUPPORTED_DRIVEOS_VERSIONS}
+        version = by_digits.get(raw.replace(".", ""))
+        if version is None:
+            majors = [v for v in SUPPORTED_DRIVEOS_VERSIONS if v.split(".")[0] == raw]
+            version = majors[-1] if majors else None
+    return f"{DRIVEOS_VARIANT_PREFIX}{version}" if version else None
+
 # The targets a JetPack version means something for — `worker._build_plan`
 # expands exactly these over the requested versions. Core and drivers have no
 # variant, so a version token next to them is noise.
@@ -225,7 +269,7 @@ def build_label(
     """
     name = driver_path or target.value
     if variant:
-        return f"{name} (jetson-jp{variant})"
+        return f"{name} ({variant_suffix(variant)})"
     return name
 
 
@@ -403,6 +447,18 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 # here, so `/request_bot_review actucore` parsed to an empty
                 # force list and silently did nothing.
                 result["force_targets"].append(lowered)
+            elif DRIVEOS_TOKEN_PATTERN.match(lowered):
+                variant = normalize_driveos_version(
+                    DRIVEOS_TOKEN_PATTERN.match(lowered).group(1)
+                )
+                if variant is None:
+                    logger.warning(
+                        f"Ignoring unsupported DRIVE OS version {token!r} "
+                        f"(supported: {', '.join(SUPPORTED_DRIVEOS_VERSIONS)})"
+                    )
+                    continue
+                if variant not in result["perception_variants"]:
+                    result["perception_variants"].append(variant)
             elif JP_TOKEN_PATTERN.match(lowered):
                 version = normalize_jp_version(
                     JP_TOKEN_PATTERN.match(lowered).group(1)
