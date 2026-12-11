@@ -1406,9 +1406,10 @@ class NaviPlugin:
             elif goal_dist > near_goal_zone_m + .50:
                 route.near_goal_best_m = None
                 route.near_goal_stall_s = 0.
+        align_timeout_s = 12.0
         need_goal_align = False
         yaw_diff = 0.
-        if at_goal and route.goal_yaw is not None and route.align_s < 4.0:
+        if at_goal and route.goal_yaw is not None and route.align_s < align_timeout_s:
             yaw_diff = math.atan2(math.sin(route.goal_yaw - yaw), math.cos(route.goal_yaw - yaw))
             need_goal_align = abs(yaw_diff) > math.radians(15)
         # Always run decide_command first so live depth/mount pairing, BLIND veto
@@ -1438,16 +1439,26 @@ class NaviPlugin:
             if decision.status == policy_mod.BLIND:
                 decision.values = stop
                 return decision
+            if abs(self._published_twist[0]) > .05 or abs(self._published_twist[1]) > .05:
+                return policy_mod.Decision(stop, policy_mod.ALIGNING, "到达目标点，正在减速准备对齐朝向",
+                                           distance_m=distance, bearing=0.)
             rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
             pivot_wz = math.copysign(rate, yaw_diff)
-            if clear((0., 0., pivot_wz)):
+            pivot_ok = route.grid.motion_clear(pose, (0., 0., pivot_wz), hold,
+                                               body_points=decision.place_body_points)
+            if not pivot_ok and route.grid._rect is None:
+                pts = decision.place_body_points
+                rad_m = route.grid._radius * route.grid.resolution
+                pivot_ok = (pts is None or not len(pts)
+                            or float(np.min(np.hypot(pts[:, 0], pts[:, 1]))) > rad_m)
+            if pivot_ok:
                 route.align_s += dt
                 align_twist = [0.] * ACTION_DIM
                 align_twist[5] = pivot_wz
                 return policy_mod.Decision(align_twist, policy_mod.ALIGNING, "到达目标点，正在对齐标点朝向",
                                            distance_m=distance, bearing=0.)
             route.align_s += dt
-            if route.align_s >= 4.0:
+            if route.align_s >= align_timeout_s:
                 self._state.arrived = True
                 return policy_mod.Decision(stop, policy_mod.ARRIVED, "已到达地图标记地点",
                                            distance_m=distance, bearing=0.)

@@ -343,8 +343,9 @@ class SavedNavigationNode(Node):
         age_scan = now - scan_received
         dist = float(np.linalg.norm(delta[:2, 3]))
         dyaw = abs(math.atan2(delta[1, 0], delta[0, 0]))
-        if (stamp < matched or stamp - matched > max(self._stream.max_age_s, 4.0) * 1e9
-                or age_odom > self._stream.max_age_s or age_scan > self._stream.max_age_s
+        max_match_age_s = max(self._stream.max_age_s, 4.0)
+        if (stamp < matched or stamp - matched > max_match_age_s * 1e9
+                or age_odom > self._stream.max_age_s or age_scan > max_match_age_s
                 or dist > 1.0 or dyaw > math.radians(95)):
             log.info('[saved_nav] _publish_current expired -> lost: dt_ms=%.0f age_odom=%.2fs age_scan=%.2fs dist=%.2fm dyaw=%.1fdeg',
                      (stamp - matched) / 1e6, age_odom, age_scan, dist, math.degrees(dyaw))

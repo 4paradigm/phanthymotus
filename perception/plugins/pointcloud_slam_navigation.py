@@ -52,6 +52,9 @@ def _scan(points):
     return _voxel(points[keep], .11)
 
 
+_GRID_CACHE_VERSION = 2
+
+
 def _grid(database, *, stop_event=None, timeout_s=30.):
     import os
     cache_path = database.with_suffix('.grid.npz')
@@ -61,7 +64,8 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
         db_stat = (int(st.st_mtime_ns), int(st.st_size))
         if cache_path.is_file():
             with np.load(cache_path, allow_pickle=False) as cached:
-                if (int(cached['db_mtime_ns']) == db_stat[0]
+                if (int(cached.get('cache_ver', 0)) == _GRID_CACHE_VERSION
+                        and int(cached['db_mtime_ns']) == db_stat[0]
                         and int(cached['db_size']) == db_stat[1]):
                     data = np.asarray(cached['data'], dtype=np.int8)
                     return dict(
@@ -110,20 +114,27 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
             or not np.isfinite([x, y, size]).all()):
         raise ValueError('invalid saved occupancy grid')
     data = np.frombuffer(raw, dtype=np.int8).reshape(height, width).copy()
-    # Mark unknown (-1) blind-spot cells directly under the robot's traversed mapping
-    # trajectory as free (0), without ever overwriting detected obstacles (100).
+    # Clear blind-spot unknown (-1) cells along the traversed mapping trajectory,
+    # and carve out phantom occupied (100) cells directly on consecutive traversed
+    # odometry edges (transient pedestrians, pitch-tilted floor noise, or slight
+    # loop overlap). Real-time depth avoidance still guards every physical obstacle.
     try:
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             poses = _optimized_poses(conn)
             edges = []
+            odom_edges = []
             try:
                 has_link = any(r[0] == 'Link' for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='Link'"))
                 if has_link:
-                    for fid, tid in conn.execute('SELECT from_id, to_id FROM Link WHERE type IN (0, 1)'):
+                    for fid, tid, ltype in conn.execute('SELECT from_id, to_id, type FROM Link WHERE type IN (0, 1)'):
                         if fid in poses and tid in poses and fid > 0 and tid > 0:
-                            edges.append((poses[fid][:2, 3], poses[tid][:2, 3]))
+                            pair = (poses[fid][:2, 3], poses[tid][:2, 3])
+                            edges.append(pair)
+                            if ltype == 0:
+                                odom_edges.append(pair)
             except sqlite3.Error:
                 edges = []
+                odom_edges = []
         ordered = [poses[k][:2, 3] for k in sorted(poses) if k > 0]
         if ordered:
             clear_r = .35
@@ -147,15 +158,35 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
                 sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
                 patch = data[y0:y1, x0:x1]
                 patch[sub & (patch == -1)] = 0
+            # Carve occupied cells along the robot's own consecutive traversed path.
+            occ_pts = list(ordered)
+            occ_pairs = odom_edges if odom_edges else list(zip(ordered, ordered[1:]))
+            for pt, nxt in occ_pairs:
+                d = float(np.linalg.norm(nxt - pt))
+                if 0. < d < 1.5:
+                    steps = max(1, int(math.ceil(d / (size * .5))))
+                    for s in range(1, steps):
+                        occ_pts.append(pt + (nxt - pt) * (s / steps))
+            for px, py in occ_pts:
+                gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
+                y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
+                x0, x1 = max(0, gx - rad), min(width, gx + rad + 1)
+                if y0 >= y1 or x0 >= x1:
+                    continue
+                sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
+                patch = data[y0:y1, x0:x1]
+                patch[sub & (patch == 100)] = 0
     except sqlite3.Error:
         pass
     _fill_unknown_speckles(data)
+    _clear_isolated_occupied_speckles(data)
     result = dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
     if db_stat is not None:
         tmp_path = database.with_name(f'.{database.stem}.{os.getpid()}.grid.tmp.npz')
         try:
             np.savez_compressed(
-                tmp_path, db_mtime_ns=db_stat[0], db_size=db_stat[1],
+                tmp_path, cache_ver=_GRID_CACHE_VERSION,
+                db_mtime_ns=db_stat[0], db_size=db_stat[1],
                 width=width, height=height, origin_x=x, origin_y=y,
                 resolution=size, data=data,
             )
@@ -166,6 +197,52 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
             except Exception:
                 pass
     return result
+
+
+def _clear_isolated_occupied_speckles(data, *, max_area=2):
+    """Clear tiny isolated occupied (100) speckles completely surrounded by free (0) cells."""
+    height, width = data.shape
+    if height < 3 or width < 3:
+        return
+    occ = data == 100
+    if not np.any(occ[1:-1, 1:-1]):
+        return
+    visited = np.zeros((height, width), dtype=np.bool_)
+    ys, xs = np.nonzero(occ[1:-1, 1:-1])
+    for sy, sx in zip(ys + 1, xs + 1):
+        sy, sx = int(sy), int(sx)
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        queue = deque([(sy, sx)])
+        component = [(sy, sx)]
+        valid = True
+        while queue:
+            cy, cx = queue.popleft()
+            if cy == 0 or cy == height - 1 or cx == 0 or cx == width - 1:
+                valid = False
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    ny, nx = cy + dy, cx + dx
+                    if not (0 <= ny < height and 0 <= nx < width):
+                        valid = False
+                        continue
+                    val = int(data[ny, nx])
+                    if val == 100:
+                        if not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            if len(component) < max_area:
+                                component.append((ny, nx))
+                                queue.append((ny, nx))
+                            else:
+                                valid = False
+                    elif val != 0:
+                        valid = False
+        if valid and len(component) <= max_area:
+            for cy, cx in component:
+                data[cy, cx] = 0
 
 
 def _fill_unknown_speckles(data, *, max_area=25):
