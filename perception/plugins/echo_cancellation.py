@@ -1414,6 +1414,13 @@ class _EchoCancellationNode(Node):
                 if resynced and self._pending:
                     with self._stats_lock:
                         self._stats["cancel_resyncs"] += 1
+                if resynced:
+                    # The produced remainder belongs to the old timeline too.
+                    # Kept, it would be stamped back from the new `_out_end_t`
+                    # as if contiguous with what follows — dated inside the gap.
+                    # Dropped like `_pending`: under one chunk, and the gap has
+                    # already cost more.
+                    self._out = b''
                 self._pending = pcm
                 self._pending_t = start_t
             else:

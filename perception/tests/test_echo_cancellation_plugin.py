@@ -1260,3 +1260,31 @@ def test_published_stamps_follow_the_microphone_through_gaps():
     last_out = last.sec + last.nanosec * 1e-9
     assert abs(last_in - last_out) < 0.2, f"stamps drifted by {last_in - last_out:.2f} s"
     node.retire()
+
+
+def test_audio_from_before_a_gap_is_not_stamped_after_it():
+    """A resync drops the unprocessed `_pending`, but used to keep the produced,
+    not-yet-published remainder in `_out`. The next stamp is derived from the end
+    of the *new* timeline, so that pre-gap remainder was dated as if it were
+    contiguous with the post-gap audio — landing inside the gap. With chunks that
+    are not a multiple of AEC_BLOCK there is such a remainder on every gap."""
+    node = _cancelling_node()
+    rng = np.random.default_rng(11)
+    size = 682                                   # not a multiple of AEC_BLOCK bytes
+    chunk_s = size / (ec.SAMPLE_RATE * ec.BYTES_PER_SAMPLE)
+    t = BASE_T
+    for _ in range(10):
+        node._mic_cb(_chunk(rng.normal(0, 300, size // 2).astype('<i2').tobytes(), t))
+        t += chunk_s
+    gap_start = t
+    assert node._out, "the scenario needs a produced remainder pending at the gap"
+    t += 5.0
+    gap_end = t
+    for _ in range(10):
+        node._mic_cb(_chunk(rng.normal(0, 300, size // 2).astype('<i2').tobytes(), t))
+        t += chunk_s
+    stamps = [m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+              for m in node._pub.raw_messages]
+    inside = [s for s in stamps if gap_start + 1e-3 < s < gap_end - 1e-3]
+    assert not inside, f"pre-gap audio stamped inside the gap: {inside}"
+    node.retire()
