@@ -340,3 +340,22 @@ set -- slam
     pid = int((tmp_path / 'heartbeat-pid').read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_rtabmap_runtime_overlay_strips_dev_artifacts_before_copy():
+    recipe = DOCKERFILE.read_text().replace(chr(92) + chr(10), ' ')
+    instructions = re.findall(r'^(FROM|RUN|COPY) (.*)$', recipe, re.M)
+    copy_idx = next(
+        i for i, (op, val) in enumerate(instructions)
+        if op == 'COPY' and '--from=rtabmap-builder /opt/rtabmap_ros/' in val
+    )
+    strip_idx = next(
+        i for i, (op, val) in enumerate(instructions)
+        if op == 'RUN' and 'rm -rf /opt/rtabmap_ros/include' in val
+    )
+    strip_cmd = instructions[strip_idx][1]
+    assert strip_idx < copy_idx
+    assert '/opt/rtabmap_ros/lib/pkgconfig' in strip_cmd
+    assert '-name cmake -exec rm -rf {} +' in strip_cmd
+    assert "-name '*.a' -delete" in strip_cmd
+    assert 'rm -rf /tmp/rtabmap-ws /tmp/build_rtabmap_ros_group.sh' in strip_cmd

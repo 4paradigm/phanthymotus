@@ -816,6 +816,9 @@ RUN set -e; \
     printf '%s\n' 'motus_scan_origin_recovery/1' > /opt/rtabmap_ros/share/rtabmap_slam/motus_scan_origin_recovery_v1; \
     printf '%s\n' 'motus_chassis_origin_recovery/1' > /opt/rtabmap_ros/share/rtabmap_slam/motus_chassis_origin_recovery_v1; \
     printf '%s\n' 'motus_temporal_ground_height/1' > /opt/rtabmap_ros/share/rtabmap_slam/motus_temporal_ground_height_v1; \
+    rm -rf /opt/rtabmap_ros/include /opt/rtabmap_ros/lib/pkgconfig; \
+    find /opt/rtabmap_ros/share -type d -name cmake -exec rm -rf {} +; \
+    find /opt/rtabmap_ros/lib -type f -name '*.a' -delete; \
     mkdir -p /opt/rtabmap_stage/lib /opt/rtabmap_stage/bin; \
     cp -a /usr/local/lib/librtabmap*.so* /opt/rtabmap_stage/lib/; \
     cp -a /usr/local/bin/motus-saved-grid /opt/rtabmap_stage/bin/; \

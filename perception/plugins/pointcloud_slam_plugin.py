@@ -66,11 +66,13 @@ def _complete_acp_action(action_id: str, status: str, result: dict) -> None:
             from urllib.parse import urlparse
 
             agent_core_url = os.getenv('AGENT_CORE_URL', 'https://localhost:15678')
-            if urlparse(agent_core_url).scheme != 'https':
+            parsed = urlparse(agent_core_url)
+            if parsed.scheme != 'https':
                 raise ValueError('AGENT_CORE_URL must use HTTPS')
             ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+            if parsed.hostname in ('localhost', '127.0.0.1', '::1'):
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
             payload = json.dumps({'action_id': action_id, 'status': status, 'result': result}).encode()
             request = urllib.request.Request(
                 f'{agent_core_url}/api/acp/complete',

@@ -2023,3 +2023,37 @@ def test_visual_orb_reranking_disambiguates_geometrically_identical_rooms(tmp_pa
     res = engine.observe(1_000_000_000, body, np.eye(4), rgb_image=np.full((8, 8), 2, dtype=np.uint8))
     assert res['status'] == 'localized'
     np.testing.assert_allclose(res['pose'][:2, 3], second[:2, 3], atol=.05)
+
+
+@pytest.mark.parametrize('url,expect_verify', [
+    ('https://localhost:15678', False),
+    ('https://127.0.0.1:15678', False),
+    ('https://[::1]:15678', False),
+    ('https://agent-core.example.com:15678', True),
+])
+def test_complete_acp_action_only_skips_tls_verify_for_loopback(monkeypatch, url, expect_verify):
+    import ssl
+    import urllib.request
+    from plugins import pointcloud_slam_plugin as plugin_mod
+
+    captured = {}
+    done = threading.Event()
+
+    def _fake_urlopen(request, timeout=None, context=None):
+        captured['url'] = request.full_url
+        captured['check_hostname'] = context.check_hostname
+        captured['verify_mode'] = context.verify_mode
+        done.set()
+
+    monkeypatch.setenv('AGENT_CORE_URL', url)
+    monkeypatch.setattr(urllib.request, 'urlopen', _fake_urlopen)
+
+    plugin_mod._complete_acp_action('act-tls', 'completed', {'ok': True})
+    assert done.wait(timeout=1.0)
+    assert captured['url'] == f'{url}/api/acp/complete'
+    if expect_verify:
+        assert captured['check_hostname'] is True
+        assert captured['verify_mode'] == ssl.CERT_REQUIRED
+    else:
+        assert captured['check_hostname'] is False
+        assert captured['verify_mode'] == ssl.CERT_NONE
