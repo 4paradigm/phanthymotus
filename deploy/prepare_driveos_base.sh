@@ -32,6 +32,12 @@ DOS_ARG=70
 CUDA_DIR="${CUDA_DIR:-/usr/local/cuda-12.8}"
 TRT_LIB_DIR="${TRT_LIB_DIR:-/usr/lib/aarch64-linux-gnu}"
 
+# CUDA on DRIVE OS splits its libraries by SoC: the common runtime is under
+# targets/ (what lib64 points at), the SoC-tuned math libraries under
+# thor/targets/ (and orin/targets/ for Orin). The host's ld.so.conf lists all
+# three; for a Thor image we take targets/ and thor/.
+CUDA_LIB_DIRS=("${CUDA_DIR}/targets/aarch64-linux/lib" "${CUDA_DIR}/thor/targets/aarch64-linux/lib")
+
 # Runtime libraries only — no headers, static libs, nvcc or the TensorRT
 # builder resource (~GBs; engines are compiled ahead of time, see
 # perception/deploy/driveos/README.md, and only deserialized on the robot).
@@ -69,21 +75,23 @@ capture() {
 
     # Each soname plus whatever it points at, as links and files — `cp -a` of the
     # glob keeps the symlink chain the dynamic linker expects.
+    # First directory that has it wins.
     copy_family() {
-        local src_dir="$1" dst="$2" name="$3" found=0 f
-        for f in "${src_dir}/${name}"*; do
-            [ -e "${f}" ] || continue
-            cp -a "${f}" "${dst}/"; found=1
+        local dst="$1" name="$2" dir f; shift 2
+        for dir in "$@"; do
+            compgen -G "${dir}/${name}*" >/dev/null || continue
+            for f in "${dir}/${name}"*; do cp -a "${f}" "${dst}/"; done
+            return 0
         done
-        [ "${found}" = 1 ] || { echo "[error] ${src_dir}/${name}* not found" >&2; exit 1; }
+        echo "[error] ${name}* not found in: $*" >&2; exit 1
     }
     local lib
-    for lib in "${CUDA_LIBS[@]}"; do copy_family "${CUDA_DIR}/lib64" "${stage}/cuda/lib" "${lib}"; done
-    for lib in "${TRT_LIBS[@]}"; do copy_family "${TRT_LIB_DIR}" "${stage}/trt/lib" "${lib}"; done
+    for lib in "${CUDA_LIBS[@]}"; do copy_family "${stage}/cuda/lib" "${lib}" "${CUDA_LIB_DIRS[@]}"; done
+    for lib in "${TRT_LIBS[@]}"; do copy_family "${stage}/trt/lib" "${lib}" "${TRT_LIB_DIR}"; done
 
     local trt_version cuda_version
     trt_version="$(basename "$(readlink -f "${TRT_LIB_DIR}/libnvinfer.so.10")" | sed 's/^libnvinfer\.so\.//')"
-    cuda_version="$(basename "$(readlink -f "${CUDA_DIR}/lib64/libcudart.so.12")" | sed 's/^libcudart\.so\.//')"
+    cuda_version="$(basename "$(readlink -f "${CUDA_LIB_DIRS[0]}/libcudart.so.12")" | sed 's/^libcudart\.so\.//')"
     {
         echo "DRIVEOS_VERSION=$(head -1 /etc/nv_version | tr -d '[:space:]')"
         echo "CUDA_RUNTIME_VERSION=${cuda_version}"
