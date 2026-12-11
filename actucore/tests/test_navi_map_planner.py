@@ -248,3 +248,20 @@ def test_bounded_start_and_goal_snapping_handles_wall_jitter_safely():
         grid.plan((.95, 1.0), (2.2, 1.0))
     with pytest.raises(ValueError):
         grid.plan((1.15, 1.0), (2.2, 1.0))
+
+
+def test_find_escape_entry_recovers_near_boundary_start_without_weakening_goal():
+    # 0.05 m grid with a wall along x < 1.0 m (cols 0..19).
+    rows = ["#" * 20 + "." * 40 for _ in range(40)]
+    grid = NavigationMap(snapshot(rows, resolution_m=.05), .45)
+    # Start is inside an occupied edge cell at x=0.95 (0.525 m from nearest clear cell at x=1.475).
+    escaped = grid.find_escape_entry((.95, 1.0), (2.2, 1.0))
+    assert escaped is not None
+    entry, path = escaped
+    assert math.dist(entry, (.95, 1.0)) <= .85
+    assert path[0] == entry and path[-1] == (2.2, 1.0)
+    assert grid.segment_clear(path[0], path[-1])
+    # Start deep inside wall (> 0.85 m from clear space) must still be refused.
+    assert grid.find_escape_entry((.20, 1.0), (2.2, 1.0)) is None
+    # Invalid goal inside wall must still be refused.
+    assert grid.find_escape_entry((.95, 1.0), (.50, 1.0)) is None

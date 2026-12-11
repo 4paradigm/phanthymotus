@@ -295,3 +295,15 @@ def test_each_odom_gap_excludes_pre_gap_views_from_global_search(similar_locatio
     # location are visible. The 21 old views cannot supply its missing evidence.
     stamp += 12_000_000_000
     assert engine.observe(stamp, second[:570], np.eye(4), odom_gap_stamp_ns=stamp)['pose'] is None
+
+
+def test_global_relocalization_rejects_occupied_and_unknown_cells():
+    engine = object.__new__(navigation.SavedMapNavigation)
+    data = np.full((20, 20), -1, dtype=np.int8)
+    data[5:15, 5:15] = 0
+    data[10, 10] = 100
+    engine.grid = dict(width=20, height=20, origin_x=0., origin_y=0., resolution=.1, data=data)
+    assert engine._in_free_space(navigation._planar(.75, .75, 0.)) is True
+    assert engine._in_free_space(navigation._planar(1.05, 1.05, 0.)) is False  # occupied cell (10, 10)
+    assert engine._in_free_space(navigation._planar(.15, .15, 0.)) is False    # unknown cell (1, 1)
+    assert engine._in_free_space(navigation._planar(-1.0, .75, 0.)) is False   # out of bounds

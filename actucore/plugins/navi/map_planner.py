@@ -290,6 +290,49 @@ class NavigationMap:
                 return self._world(cand)
         return None
 
+    def find_escape_entry(self, start, goal, *, max_escape_m=.85, heading=None):
+        """Find the nearest footprint-clear entry cell with a valid path to goal.
+
+        Used only when the robot's current pose grazes or lies inside a stale
+        static-map obstacle cell, so the live reactive controller can safely
+        turn and walk out into known free space under real-time depth sensing.
+        Never bypasses goal validation.
+        """
+        b = self._grid(goal)
+        effective_goal = (goal if self._clear(b, b, self._radius)
+                          else self._nearest_clear_goal(goal, self._radius))
+        if effective_goal is None:
+            return None
+        a = self._grid(start)
+        sx, sy = math.floor(a[0]), math.floor(a[1])
+        max_cells = int(math.ceil(max_escape_m / self.resolution))
+        candidates = []
+        for dy in range(-max_cells, max_cells + 1):
+            ny = sy + dy
+            if not (0 <= ny < self.height):
+                continue
+            for dx in range(-max_cells, max_cells + 1):
+                nx = sx + dx
+                if not (0 <= nx < self.width) or self._blocked[ny, nx]:
+                    continue
+                cand = (nx + .5, ny + .5)
+                dist_m = math.hypot(cand[0] - a[0], cand[1] - a[1]) * self.resolution
+                if dist_m <= max_escape_m:
+                    candidates.append((dist_m, cand))
+        tried = 0
+        for _, cand in sorted(candidates, key=lambda item: item[0]):
+            if not self._clear(cand, cand, self._radius):
+                continue
+            entry = self._world(cand)
+            tried += 1
+            try:
+                path = self._plan(entry, effective_goal, self._radius)
+                return entry, path
+            except ValueError:
+                if tried >= 16:
+                    break
+        return None
+
     def plan(self, start, goal, start_yaw=None):
         """Return a line-of-sight-checked polyline with the exact endpoints."""
         heading = None if start_yaw is None else _number(start_yaw) - self._yaw

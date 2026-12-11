@@ -146,6 +146,8 @@ class PlaceRoute:
     align_s: float = 0.
     turn_sign: int = 0
     replan_failures: int = 0
+    escape_target: tuple[float, float] | None = None
+    escape_s: float = 0.
 
 
 class NaviPlugin:
@@ -1036,13 +1038,24 @@ class NaviPlugin:
             tracking_margin = self._config.clearance_margin_m
         # Inflate and search outside the control lock. Cancellation and the
         # current action's command/stop timer remain responsive during A*.
+        escape_target = None
         try:
             grid = NavigationMap(snapshot, radius, tracking_margin_m=tracking_margin,
                                  half_length_m=half_length, half_width_m=half_width)
             if name not in grid.places:
                 raise ValueError(f"当前地图没有地点标记 {name!r}")
             goal = grid.places[name]
-            path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
+            try:
+                path = grid.plan((x, y), (goal["x"], goal["y"]), start_yaw=yaw)
+            except ValueError as err:
+                escaped = grid.find_escape_entry((x, y), (goal["x"], goal["y"]), heading=yaw)
+                if escaped is None:
+                    raise err
+                escape_target, path = escaped
+                log.info("navi: start (%.2f, %.2f) outside static free space; "
+                         "escaping %.2f m to clear entry (%.2f, %.2f) under live depth guard",
+                         x, y, math.hypot(escape_target[0] - x, escape_target[1] - y),
+                         escape_target[0], escape_target[1])
         except ValueError as error:
             return self._error(str(error))
         with self._lock:
@@ -1061,7 +1074,8 @@ class NaviPlugin:
             raw_yaw = goal.get("yaw")
             goal_yaw = float(raw_yaw) if type(raw_yaw) in (int, float) and math.isfinite(raw_yaw) else None
             self._place_route = PlaceRoute(
-                grid, path, recovery="reconnect" if current != (x, y, yaw) else "", goal_yaw=goal_yaw,
+                grid, path, recovery="reconnect" if current != (x, y, yaw) else "",
+                goal_yaw=goal_yaw, escape_target=escape_target,
             )
             self._last_decision = None
             self._last_tick = time.time()
@@ -1171,13 +1185,18 @@ class NaviPlugin:
             route.recovery = "reconnect"
 
     def _replan_place(self, route, pose):
+        escape_target = None
         try:
             path = route.grid.plan(pose[:2], route.path[-1], start_yaw=pose[2])
         except ValueError as error:
             try:
                 path = route.grid.plan(pose[:2], route.path[-1], start_yaw=None)
             except ValueError:
-                path, reason = None, str(error)
+                escaped = route.grid.find_escape_entry(pose[:2], route.path[-1], heading=pose[2])
+                if escaped is not None:
+                    escape_target, path = escaped
+                else:
+                    path, reason = None, str(error)
         with self._lock:
             if self._place_route is not route or self._state.failed_reason:
                 return
@@ -1191,6 +1210,9 @@ class NaviPlugin:
             route.recovery = "reconnect" if not same_spot else ""
             if path is not None:
                 route.path, route.index, route.replan_failures = path, 1, 0
+                route.escape_target = escape_target
+                if escape_target is None:
+                    route.escape_s = 0.
             else:
                 route.replan_failures += 1
                 if same_spot or route.replan_failures >= 3:
@@ -1269,18 +1291,61 @@ class NaviPlugin:
             return wait_for_route("正在从恢复的定位重新规划路径")
         lookahead_m = max(self._config.obstacle_stop_m, self._config.vx_max * self._config.reactive_hold_s,
                           2. * self._config.half_width_m)
-        try:
-            target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
-        except ValueError:
+        if route.escape_target is not None:
+            # Check if the robot has reached clear free space and can hand over
+            # to normal static-map-guided tracking.
+            handed_over = False
+            for try_yaw in (yaw, None):
+                try:
+                    target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=try_yaw)
+                    route.escape_target = None
+                    route.escape_s = 0.
+                    handed_over = True
+                    break
+                except ValueError:
+                    pass
+            if not handed_over:
+                route.escape_s += dt
+                if route.escape_s > 15.0:
+                    self._state.failed_reason = "未能从障碍边缘脱困至自由空间"
+                    return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason)
+                ex, ey = route.escape_target
+                dx, dy = ex - x, ey - y
+                distance = math.hypot(dx, dy)
+                error = math.atan2(dy, dx) - yaw
+                yaw_err = math.atan2(math.sin(error), math.cos(error))
+                waypoint = policy_mod.MapWaypoint(distance, yaw_err, False)
+                decision = policy_mod.decide_command(
+                    detections=None, depth=depth, odom=odom, config=self._config,
+                    state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
+                    waypoint=waypoint,
+                )
+                if not decision.publishes:
+                    decision.values = stop
+                elif not any(decision.values) and abs(yaw_err) > math.radians(20) and decision.checked_pivot_wz:
+                    # When facing a near obstacle while free space is to the side
+                    # or behind, allow live-depth-checked in-place rotation toward
+                    # the clear entry without static-map veto on the stale start cell.
+                    turn = [0.] * ACTION_DIM
+                    turn[5] = decision.checked_pivot_wz
+                    decision = policy_mod.Decision(
+                        turn, policy_mod.ALIGNING, "起步脱困：原地转向自由空间",
+                        distance_m=distance, bearing=decision.bearing,
+                    )
+                return decision
+        else:
             try:
-                target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=None)
+                target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=yaw)
             except ValueError:
-                # Local depth avoidance or a recovered pose can place the base
-                # around a corner from the current leg; replan before failing.
-                route.recovery = "planning"
-                threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
-                                 daemon=True, name="navi_place_replan").start()
-                return wait_for_route("正在重新规划路径")
+                try:
+                    target, route.index = route.grid.lookahead((x, y), route.path, route.index, lookahead_m, yaw=None)
+                except ValueError:
+                    # Local depth avoidance or a recovered pose can place the base
+                    # around a corner from the current leg; replan before failing.
+                    route.recovery = "planning"
+                    threading.Thread(target=self._replan_place, args=(route, (x, y, yaw)),
+                                     daemon=True, name="navi_place_replan").start()
+                    return wait_for_route("正在重新规划路径")
         route.recovery = ""
         dx, dy = target[0] - x, target[1] - y
         distance = math.hypot(dx, dy)

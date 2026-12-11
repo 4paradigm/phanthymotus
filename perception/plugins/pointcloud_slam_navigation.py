@@ -595,6 +595,19 @@ class SavedMapNavigation:
         return [(_orb_match_count(des_q, des_kf, self._bf), kf_pose)
                 for kf_pose, des_kf in self._visual_keyframes]
 
+    def _in_free_space(self, pose):
+        """Return True when pose (x, y) lies inside a known free cell (0) of the saved grid."""
+        grid = getattr(self, 'grid', None)
+        if not isinstance(grid, dict) or 'data' not in grid:
+            return True
+        data = grid['data']
+        res = grid['resolution']
+        gx = int(math.floor((float(pose[0, 3]) - grid['origin_x']) / res))
+        gy = int(math.floor((float(pose[1, 3]) - grid['origin_y']) / res))
+        if not (0 <= gx < grid['width'] and 0 <= gy < grid['height']):
+            return False
+        return int(data[gy, gx]) == 0
+
     def _global(self, *, rgb_image=None):
         anchor = self._window[0][2]
         inv = np.linalg.inv(anchor)
@@ -658,23 +671,33 @@ class SavedMapNavigation:
             return min(1., best_m / 30.), best_m
 
         # Refine all distinct candidates in 3D before picking the best.
+        # Reject physically impossible candidates whose latest pose lands inside
+        # an occupied or unknown cell of the saved occupancy grid.
         stage1 = []
         for candidate in candidates:
             pose = self._refine(fit, candidate, steps=6, checks=8)
+            if not self._in_free_space(pose @ relative[-1]):
+                continue
             score, med_err = self._validation(hold, pose)
             vscore, vm = _vis_support(pose)
             stage1.append((score, med_err, vscore, vm, pose))
+        if not stage1:
+            return None, 0., 0., 1., 0
         stage1.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         # Polish top 3 candidates with full-accuracy FLANN checks and rank by geometry + visual support.
         checks = []
         for idx, (s1, e1, v1, vm1, pose) in enumerate(stage1):
             if idx < 3:
                 pose = self._refine(fit, pose, steps=8, checks=16)
+                if not self._in_free_space(pose @ relative[-1]):
+                    continue
                 s2, e2 = self._validation(hold, pose)
                 v2, vm2 = _vis_support(pose)
                 checks.append((s2, e2, v2, vm2, pose))
             else:
                 checks.append((s1, e1, v1, vm1, pose))
+        if not checks:
+            return None, 0., 0., 1., 0
         checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
         score, med_err, _, best_vm, best = checks[0]
         rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
@@ -688,11 +711,11 @@ class SavedMapNavigation:
         if visual_confirmed:
             accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
         elif has_visual_query:
-            # Visual-aided RGB-D map with live RGB: allow stationary geometric lock when
-            # 3D geometry is clearly unique or high-confidence, without waiting for 18+ ORB hits.
-            strong_geom = score >= .88 and med_err <= .07
-            ambiguous_cold = (not strong_geom and len(self._window) < 4 and (score - rival) < .06)
-            accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN and not ambiguous_cold
+            # Without visual confirmation, require clear geometric uniqueness over the
+            # best distinct rival so symmetric walls in a room never alias.
+            margin = .08 if moved_parallax else .12
+            accepted = (score >= .78 and (score - rival) >= margin
+                        and med_err <= _GLOBAL_ACCEPT_MEDIAN)
         else:
             accepted = (moved_parallax and score >= .78 and (score - rival) >= .12
                         and med_err <= _GLOBAL_ACCEPT_MEDIAN)

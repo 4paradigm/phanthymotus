@@ -1144,3 +1144,34 @@ def test_place_derives_navigation_map_from_single_map_pose_wire(place_card):
     assert err == ""
     assert bound["map_pose"] == "/pointcloud_slam/map_pose"
     assert bound["navigation_map"] == "/pointcloud_slam/navigation_map"
+
+
+def test_place_escapes_occupied_start_cell_under_live_depth_then_hands_over(place_card):
+    import base64, math, zlib
+    s = place_card
+    # Wall at x < 0.0 (cols 0..19 on an 80x40 0.10 m grid), free space x >= 0.0.
+    grid_bytes = bytearray()
+    for _ in range(40):
+        grid_bytes.extend([100] * 20 + [0] * 60)
+    s.grid(width=80, height=40, resolution_m=.10, origin={"x": -2.0, "y": -2.0, "yaw": 0.},
+           cells=base64.b64encode(zlib.compress(bytes(grid_bytes))).decode(),
+           places=[{"name": "前台", "x": 2.5, "y": 0.}])
+    # Robot starts at x=-0.05 (inside static occupied edge cell), facing AWAY from free space (yaw=pi).
+    s.depth(distance=2.0)
+    s.pose(x=-.05, y=0., yaw=math.pi)
+    res = s.start()
+    assert res["state"] == "running"
+    assert s.card._place_route.escape_target is not None
+    # First tick: robot turns in place toward free space (+x) instead of failing or freezing.
+    s.now[0] += .1
+    s.depth(distance=2.0)
+    s.pose(x=-.05, y=0., yaw=math.pi)
+    s.card._tick()
+    assert abs(s.packets[-1]["values"][5]) > 0.
+    # Once robot moves into clear free space (x=0.65, yaw=0), escape hands over to normal map tracking.
+    s.now[0] += .1
+    s.depth(distance=2.0)
+    s.pose(x=.65, y=0., yaw=0.)
+    s.card._tick()
+    assert s.card._place_route.escape_target is None
+    assert s.packets[-1]["values"][0] > 0.
