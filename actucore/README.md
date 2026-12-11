@@ -117,12 +117,12 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 | 上游输出 | 下游输入（从 0 开始） |
 |---|---|
 | 底盘或融合里程计 `state/odom`、米制点云 `sensor/pointcloud2` | `pointcloud_slam` 的 0、1 |
-| `pointcloud_slam` 输出 2，`/pointcloud_slam/map_pose`（自动关联同前缀 `/pointcloud_slam/navigation_map`） | `navi` 输入 4，`state/map-pose` |
+| `pointcloud_slam` 输出 3，`/pointcloud_slam/map_pose`（自动关联同前缀 `/pointcloud_slam/navigation_map`） | `navi` 输入 5，`state/map-pose`（输入 4 为 2D LiDAR `data/json`） |
 | 实时相机深度 `image/depth-zlib` | `navi` 输入 2 |
 | 实测底盘里程计 `state/odom` | `navi` 输入 3，可选 |
 | `navi` 输出 0，`control/velocity` | 驱动的底盘命令卡片 |
 
-启动项目并执行 `pointcloud_slam.select_map(map_name="2F")`。卡片读取所选版本和分段的原生二维占据栅格及标点，使用实时点云、传感器外参和底盘参考里程计在旧图中搜索。相似走廊可能需要多帧、不同视角才能确定位置。选图后的定位不会写入该地图。
+启动项目并执行 `pointcloud_slam.load_map(map_name="2F")`（`select_map` 仅用于预览并退出定位；不需要定位时可用 `unload_map`）。卡片读取所选版本和分段的原生二维占据栅格及标点，使用实时点云、可选 RGB 视觉关键帧、传感器外参和底盘参考里程计在旧图中搜索。相似走廊可能需要多帧、不同视角才能确定位置。加载定位不会写入该地图。
 
 等 `map_pose.status` 为 `localized` 后执行 `navi.navigate_to_place(tag_name="1")`。全局路径只穿过底盘轮廓可通过的已知空闲区，已有局部避障控制器用实时深度跟踪前方路径点。目标为标点的平面位置，到达容差为 0.20 米。
 

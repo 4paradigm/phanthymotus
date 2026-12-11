@@ -1194,3 +1194,24 @@ def test_place_fails_cleanly_when_goal_occupied_without_progress(place_card):
     assert "目标点附近被障碍物占据" in s.card._state.failed_reason
     assert s.card._last_decision.status == "failed"
     assert not any(s.packets[-1]["values"])
+
+
+def test_place_monotonic_age_accepts_clock_skew_and_head_ignores_place_tag_vop(place_card):
+    s = place_card
+    s.grid(places=[{"name": "chair", "x": 3., "y": 0.}])
+    s.depth(distance=2.5)
+    # Sensor stamp lags wall clock by 3.5 s, but monotonic pose_age_ms/match_age_ms are fresh (50 ms).
+    skewed_ms = int(s.now[0] * 1000) - 3500
+    s.pose(x=0., y=0., yaw=0., stamp_ms=skewed_ms, last_match_stamp_ms=skewed_ms,
+           pose_age_ms=50, match_age_ms=50)
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "chair"})["state"] == "running"
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0., stamp_ms=skewed_ms + 100, last_match_stamp_ms=skewed_ms + 100,
+           pose_age_ms=50, match_age_ms=50)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0.
+    # _box_stats must not match roadside VOP 'chair' detections during place navigation.
+    s.card._objects = {"objects": [{"name": "chair", "bbox_norm": [0.1, 0.1, 0.3, 0.3]}]}
+    stats = s.card._box_stats()
+    assert stats["matching_target"] == 0

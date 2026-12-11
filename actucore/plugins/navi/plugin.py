@@ -150,6 +150,8 @@ class PlaceRoute:
     escape_s: float = 0.
     near_goal_best_m: float | None = None
     near_goal_stall_s: float = 0.
+    last_goal_dist_m: float | None = None
+    last_yaw_err_rad: float | None = None
 
 
 class NaviPlugin:
@@ -466,10 +468,10 @@ class NaviPlugin:
                  "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
-                {"format": "state/map-pose",
-                 "desc": "地点导航所用的当前地图定位（自动关联同前缀 navigation_map）"},
                 {"format": "data/json",
                  "desc": "2D 激光雷达扫描（可选，接 laser_scan；提供水平 360° 避障并解锁大角度转头盯目标）"},
+                {"format": "state/map-pose",
+                 "desc": "地点导航所用的当前地图定位（自动关联同前缀 navigation_map）"},
             ],
         }]
 
@@ -1086,8 +1088,10 @@ class NaviPlugin:
             return {"state": "running", "action_id": self._acp_action_id,
                     "tag_name": name, "map_id": grid.map_id, "revision": grid.revision}
 
-    def _map_pose_age_limits(self):
+    def _map_pose_age_limits(self, *, monotonic_ages: bool = False):
         obs_ms = int(self._config.max_obs_age_ms)
+        if monotonic_ages:
+            return max(1500, obs_ms), max(4000, obs_ms)
         return max(5000, obs_ms), max(8000, obs_ms)
 
     def _localized_xyyaw(self, snapshot, now_ms):
@@ -1100,14 +1104,25 @@ class NaviPlugin:
             raise ValueError("定位与当前地图版本或坐标系不一致")
         stamp = pose.get("stamp_ms")
         match = pose.get("last_match_stamp_ms")
-        pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits()
         if (type(stamp) is not int or type(match) is not int or not 0 < match <= stamp
-                or not self._map_pose_received_ms <= now_ms
-                or stamp > self._map_pose_received_ms + 100
-                or now_ms - self._map_pose_received_ms > self._config.max_obs_age_ms
-                or now_ms - stamp > pose_max_age_ms
-                or now_ms - match > match_max_age_ms):
+                or not self._map_pose_received_ms <= now_ms):
             raise ValueError("地图定位时间无效或已过期")
+        recv_elapsed = now_ms - self._map_pose_received_ms
+        if recv_elapsed > self._config.max_obs_age_ms:
+            raise ValueError("地图定位时间无效或已过期")
+        pose_age = pose.get("pose_age_ms")
+        match_age = pose.get("match_age_ms")
+        if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
+            if (pose_age + recv_elapsed > pose_max_age_ms
+                    or match_age + recv_elapsed > match_max_age_ms):
+                raise ValueError("地图定位时间无效或已过期")
+        else:
+            pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
+            if (stamp > self._map_pose_received_ms + 100
+                    or now_ms - stamp > pose_max_age_ms
+                    or now_ms - match > match_max_age_ms):
+                raise ValueError("地图定位时间无效或已过期")
         xyz = tuple(pose.get(k) for k in ("x", "y", "yaw"))
         if any(type(v) not in (int, float) or not math.isfinite(v) for v in xyz):
             raise ValueError("地图定位坐标无效")
@@ -1356,6 +1371,8 @@ class NaviPlugin:
         on_final_leg = target == route.path[-1]
         at_goal = on_final_leg and distance <= .20
         goal_dist = math.hypot(route.path[-1][0] - x, route.path[-1][1] - y)
+        route.last_goal_dist_m = goal_dist
+        route.last_yaw_err_rad = yaw_err
         near_goal_zone_m = max(1.0, self._config.obstacle_stop_m + .45)
         if not at_goal:
             if goal_dist <= near_goal_zone_m:
@@ -1371,18 +1388,15 @@ class NaviPlugin:
             elif goal_dist > near_goal_zone_m + .50:
                 route.near_goal_best_m = None
                 route.near_goal_stall_s = 0.
+        need_goal_align = False
+        yaw_diff = 0.
         if at_goal and route.goal_yaw is not None and route.align_s < 4.0:
             yaw_diff = math.atan2(math.sin(route.goal_yaw - yaw), math.cos(route.goal_yaw - yaw))
-            if abs(yaw_diff) > math.radians(15):
-                rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
-                pivot_wz = math.copysign(rate, yaw_diff)
-                if route.grid.motion_clear((x, y, yaw), (0., 0., pivot_wz), self._config.reactive_hold_s):
-                    route.align_s += dt
-                    align_twist = [0.] * ACTION_DIM
-                    align_twist[5] = pivot_wz
-                    return policy_mod.Decision(align_twist, policy_mod.ALIGNING, "到达目标点，正在对齐标点朝向",
-                                               distance_m=distance, bearing=0.)
-        waypoint = policy_mod.MapWaypoint(distance, yaw_err, at_goal)
+            need_goal_align = abs(yaw_diff) > math.radians(15)
+        # Always run decide_command first so live depth/mount pairing, BLIND veto
+        # and live obstacle points (`place_body_points`) govern every branch,
+        # including goal_yaw alignment and final-step creep.
+        waypoint = policy_mod.MapWaypoint(distance, yaw_err, at_goal and not need_goal_align)
         decision = policy_mod.decide_command(detections=None, depth=depth, odom=odom, config=self._config,
                                              state=self._state, dt=dt, control_limits=self._descriptor.get("limits"),
                                              waypoint=waypoint)
@@ -1401,6 +1415,26 @@ class NaviPlugin:
             return all(route.grid.motion_clear(pose, candidate, hold, waypoint=onward,
                                                body_points=decision.place_body_points)
                        for candidate in candidates)
+
+        if need_goal_align:
+            if decision.status == policy_mod.BLIND:
+                decision.values = stop
+                return decision
+            rate = min(self._config.wz_max, max(self._config.floor_wz, abs(yaw_diff)))
+            pivot_wz = math.copysign(rate, yaw_diff)
+            if clear((0., 0., pivot_wz)):
+                route.align_s += dt
+                align_twist = [0.] * ACTION_DIM
+                align_twist[5] = pivot_wz
+                return policy_mod.Decision(align_twist, policy_mod.ALIGNING, "到达目标点，正在对齐标点朝向",
+                                           distance_m=distance, bearing=0.)
+            route.align_s += dt
+            if route.align_s >= 4.0:
+                self._state.arrived = True
+                return policy_mod.Decision(stop, policy_mod.ARRIVED, "已到达地图标记地点",
+                                           distance_m=distance, bearing=0.)
+            return policy_mod.Decision(stop, policy_mod.AVOIDING, "终点朝向对齐受实时障碍限制，等待净空",
+                                       distance_m=distance, bearing=0.)
 
         onward = route.path[route.index]
         if not decision.publishes:
@@ -1461,7 +1495,9 @@ class NaviPlugin:
                 decision = policy_mod.Decision(stop, policy_mod.AVOIDING, "地图或近场障碍限制车身扫掠",
                                                distance_m=decision.distance_m, bearing=decision.bearing)
         # Final-step deadband unsticking when already close (<= 0.45 m) to the goal.
-        if on_final_leg and distance <= .45 and not at_goal and decision.status != policy_mod.ARRIVED:
+        if (on_final_leg and distance <= .45 and not at_goal
+                and decision.status not in (policy_mod.ARRIVED, policy_mod.BLIND, policy_mod.FAILED)
+                and (not self._depth_mount_required or decision.place_body_points is not None)):
             if not decision.values or not any(decision.values):
                 fvx = self._config.floor_vx
                 if (fvx > 0. and not self._state.reactive.front_blocked
@@ -2867,9 +2903,13 @@ class NaviPlugin:
             self._last_head_decision = None
             self._last_head_message = None
             return True
+        place_route = getattr(self, "_place_route", None)
         head_dec = policy_mod.head_command(
             decision=decision, detections=detections, depth=depth,
             config=self._config, state=self._state, dt=dt, odom=odom,
+            place_mode=place_route is not None,
+            goal_distance_m=place_route.last_goal_dist_m if place_route is not None else None,
+            route_yaw_error_rad=place_route.last_yaw_err_rad if place_route is not None else None,
         )
         self._last_head_decision = head_dec
         if not head_dec.publishes:
@@ -2935,7 +2975,7 @@ class NaviPlugin:
                 and self._lidar_ms > 0
                 and 0 <= now_ms - int(self._lidar_ms) <= self._config.max_lidar_age_ms
             )
-            if depth.get("depth_stale_lidar_guard") and self._lidar_ms:
+            if not place_route and depth.get("depth_stale_lidar_guard") and self._lidar_ms:
                 depth_ms = int(self._lidar_ms)
             else:
                 source_ms = depth.get("paired_source_ms") or depth.get("source_ms")
@@ -2957,10 +2997,20 @@ class NaviPlugin:
                 match_ms = self._map_pose["last_match_stamp_ms"]
                 pose_ms = self._map_pose.get("stamp_ms") or match_ms
                 obs_ms = min(self._map_pose_received_ms, depth_ms)
-                pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits()
-                match_deadline = min(match_ms + match_max_age_ms,
-                                     pose_ms + pose_max_age_ms,
-                                     self._map_pose_received_ms + int(self._config.max_obs_age_ms))
+                pose_age = self._map_pose.get("pose_age_ms")
+                match_age = self._map_pose.get("match_age_ms")
+                if type(pose_age) is int and type(match_age) is int and pose_age >= 0 and match_age >= 0:
+                    pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=True)
+                    match_deadline = min(
+                        self._map_pose_received_ms + (match_max_age_ms - match_age),
+                        self._map_pose_received_ms + (pose_max_age_ms - pose_age),
+                        self._map_pose_received_ms + int(self._config.max_obs_age_ms),
+                    )
+                else:
+                    pose_max_age_ms, match_max_age_ms = self._map_pose_age_limits(monotonic_ages=False)
+                    match_deadline = min(match_ms + match_max_age_ms,
+                                         pose_ms + pose_max_age_ms,
+                                         self._map_pose_received_ms + int(self._config.max_obs_age_ms))
                 depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
                 # Expensive sweep checks must not extend the original command lease
                 # or authorize a turn from a limiter baseline the watchdog has reset.
@@ -3167,6 +3217,7 @@ class NaviPlugin:
         payload = self._objects or {}
         objects = payload.get("objects") or []
         target = (self._state.target or "").strip().lower()
+        target = "" if getattr(self, "_place_route", None) is not None else (self._state.target or "").lower()
         named = [o for o in objects
                  if target and (target in str(o.get("name") or "").lower()
                                 or str(o.get("name") or "").lower() in target)]
@@ -3201,6 +3252,8 @@ class NaviPlugin:
         is itself the thing worth showing.
         """
         payload = snapshot["objects"] or {}
+        if getattr(self, "_place_route", None) is not None:
+            return None, None
         target = snapshot["target"]
         bearing = snapshot["bearing"]
         if not target or bearing is None:

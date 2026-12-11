@@ -89,8 +89,10 @@ class NormalizedCloud:
 
 def normalize_cloud(message, source_context, validated_source_digest, *, max_points=1_000_000,
                     max_range_m=None, far_outlier_range_m=None,
-                    far_outlier_voxel_m=0.25, far_outlier_min_neighbors=3):
-    digest = hashlib.sha256(message.data).hexdigest()
+                    far_outlier_voxel_m=0.25, far_outlier_min_neighbors=3,
+                    source_digest=None):
+    from array import array
+    digest = source_digest or hashlib.sha256(message.data).hexdigest()
     _, _, points = decode_cloud(message, max_points=max_points)
     range_filtered = False
     if max_range_m is not None or far_outlier_range_m is not None:
@@ -105,17 +107,26 @@ def normalize_cloud(message, source_context, validated_source_digest, *, max_poi
         if not len(points):
             raise ValueError('cloud has no finite points after range filtering')
         range_filtered = len(points) != before
-    out = deepcopy(message)
     xyz = {f.name:f.offset for f in message.fields if f.name in ('x', 'y', 'z')}
     changed = (message.is_bigendian or message.row_step != message.width*message.point_step or
                xyz != dict(x=0,y=4,z=8) or len(points) != message.width*message.height)
     if changed:
+        raw_bytes = np.ascontiguousarray(points, dtype='<f4').tobytes()
+        try:
+            out = type(message)()
+            out.header = deepcopy(message.header)
+        except Exception:
+            out = deepcopy(message)
         out.fields = [deepcopy(next(f for f in message.fields if f.name == name)) for name in ('x','y','z')]
         for index, field in enumerate(out.fields):field.offset = index*4
         out.width, out.height = len(points), 1
         out.point_step, out.row_step = 12, len(points)*12
         out.is_bigendian, out.is_dense = False, True
-        out.data = np.ascontiguousarray(points,dtype='<f4').tobytes()
+        out.data = array('B', raw_bytes)
+        out_digest = hashlib.sha256(raw_bytes).hexdigest()
+    else:
+        out = deepcopy(message)
+        out_digest = digest
     context = source_context
     if context is not None and changed:
         transforms = context.transformations + ('normalize_xyz',)
@@ -124,5 +135,5 @@ def normalize_cloud(message, source_context, validated_source_digest, *, max_poi
         context = replace(context, observation_id=uuid.uuid4().hex,
                           parent_observation_ids=(context.observation_id,),
                           transformations=transforms)
-    return NormalizedCloud(out, digest, hashlib.sha256(out.data).hexdigest(),
+    return NormalizedCloud(out, digest, out_digest,
                            validated_source_digest == digest, context)

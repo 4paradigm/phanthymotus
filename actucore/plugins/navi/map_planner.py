@@ -290,13 +290,42 @@ class NavigationMap:
                 return self._world(cand)
         return None
 
+    def _escape_ray_ok(self, start_grid, cand_grid):
+        """Ensure start -> cand does not cross through a wall into another room.
+
+        Allows leaving an initial occupied edge cell within max(0.15 m, 2 cells)
+        of start, but once free space is entered no blocked cell may be crossed.
+        """
+        ax, ay = start_grid
+        bx, by = cand_grid
+        dist_cells = math.hypot(bx - ax, by - ay)
+        steps = max(2, int(math.ceil(dist_cells * 4.)))
+        max_edge_m = max(.15, 2. * self.resolution)
+        entered_free = False
+        for i in range(1, steps + 1):
+            t = i / steps
+            px = ax + (bx - ax) * t
+            py = ay + (by - ay) * t
+            ix, iy = math.floor(px), math.floor(py)
+            if not (0 <= ix < self.width and 0 <= iy < self.height):
+                return False
+            blocked = bool(self._blocked[iy, ix])
+            if blocked:
+                if entered_free:
+                    return False
+                if math.hypot(px - ax, py - ay) * self.resolution > max_edge_m:
+                    return False
+            else:
+                entered_free = True
+        return entered_free
+
     def find_escape_entry(self, start, goal, *, max_escape_m=.85, heading=None):
         """Find the nearest footprint-clear entry cell with a valid path to goal.
 
         Used only when the robot's current pose grazes or lies inside a stale
         static-map obstacle cell, so the live reactive controller can safely
         turn and walk out into known free space under real-time depth sensing.
-        Never bypasses goal validation.
+        Never bypasses goal validation and never crosses a wall into another room.
         """
         b = self._grid(goal)
         effective_goal = (goal if self._clear(b, b, self._radius)
@@ -323,13 +352,15 @@ class NavigationMap:
         for _, cand in sorted(candidates, key=lambda item: item[0]):
             if not self._clear(cand, cand, self._radius):
                 continue
+            if not self._escape_ray_ok(a, cand):
+                continue
             entry = self._world(cand)
             tried += 1
             try:
                 path = self._plan(entry, effective_goal, self._radius)
                 return entry, path
             except ValueError:
-                if tried >= 16:
+                if tried >= 32:
                     break
         return None
 

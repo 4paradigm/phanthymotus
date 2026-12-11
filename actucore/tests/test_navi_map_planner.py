@@ -265,3 +265,9 @@ def test_find_escape_entry_recovers_near_boundary_start_without_weakening_goal()
     assert grid.find_escape_entry((.20, 1.0), (2.2, 1.0)) is None
     # Invalid goal inside wall must still be refused.
     assert grid.find_escape_entry((.95, 1.0), (.50, 1.0)) is None
+
+    # Thin wall separating two rooms: robot on left side must NOT escape through wall to right room.
+    split_rows = ["." * 20 + "##" + "." * 20 for _ in range(40)]
+    split_grid = NavigationMap(snapshot(split_rows, resolution_m=.05), .30)
+    # Start at x=0.90 (free cell just left of wall at cols 20..21 = x 1.00..1.10), goal on right at x=1.60.
+    assert split_grid.find_escape_entry((.90, 1.0), (1.60, 1.0)) is None

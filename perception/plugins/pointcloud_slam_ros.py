@@ -436,10 +436,12 @@ class RtabmapNode(Node):
             stamp, frame, _ = decode_cloud(msg, max_points=self.stream.max_cloud_points)
             received = (context.ingress_monotonic_ns/1e9 if context is not None and
                         context.ingress_clock_id == self.stream.ingress_clock_id else self._receipt_clock())
-            digest = hashlib.sha256(bytes(msg.data)).hexdigest() if self.stream.input_contract else None
+            payload_digest = (getattr(context, 'payload_sha256', None)
+                              or hashlib.sha256(msg.data).hexdigest())
+            digest = payload_digest if self.stream.input_contract else None
             with self._lock:
                 if not self._stopped():
-                    key = (stamp,frame,hashlib.sha256(msg.data).hexdigest())
+                    key = (stamp, frame, payload_digest)
                     # Keep measured depth with its cloud across the bounded pose wait.
                     depth = (self._input_registry.derived_depth(context)
                              if self._rgb is not None and context is not None and self._input_registry is not None
@@ -1025,7 +1027,7 @@ class RtabmapNode(Node):
         # Express the camera at its real capture time relative to the scan's
         # reference pose. Neither source header is retimed to manufacture sync.
         if pose is None:
-            if rgb_stamp != stamp:
+            if abs(rgb_stamp - stamp) >= 1_000_000:
                 try:
                     if self._motion is None:
                         raise MotionPending('measured motion unavailable without external poses')
@@ -1319,13 +1321,20 @@ class RtabmapNode(Node):
                     place['node_offset'] = relative[:3, 3].tolist()
                     if forward is not None:
                         forward = relative[:3, :3] @ forward
+                    anchor_received = getattr(self.stream, '_pose_anchor_received', None)
+                    if anchor_received is not None:
+                        receipt_age = self._receipt_clock() - anchor_received
+                        if not 0. <= receipt_age <= self.stream.max_age_s:
+                            raise ValueError('current mapped pose unavailable: position is stale')
+                    elif not -self._settings['max_future_skew_ms'] * 1e6 <= now - stamp <= self.stream.max_age_s * 1e9:
+                        raise ValueError('current mapped pose unavailable: position is stale')
                 else:
                     stamp, _, map_pose = graph
                     node_id = segment['graph_node']
                     if segment.get('current_ref') != (node_id, stamp):
                         raise ValueError('current mapped pose unavailable: awaiting native map reference')
-                if not -self._settings['max_future_skew_ms'] * 1e6 <= now - stamp <= self.stream.max_age_s * 1e9:
-                    raise ValueError('current mapped pose unavailable: position is stale')
+                    if not -self._settings['max_future_skew_ms'] * 1e6 <= now - stamp <= self.stream.max_age_s * 1e9:
+                        raise ValueError('current mapped pose unavailable: position is stale')
                 if forward is not None:
                     place['node_forward'] = forward.tolist()
                 place['node_id'] = node_id

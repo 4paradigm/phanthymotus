@@ -28,7 +28,9 @@ _GLOBAL_ACCEPT_MEDIAN = .10
 _WINDOW = 22
 _MIN_POINTS = 60
 _MAX_MATCH_GAP_NS = 15_000_000_000
-_GPU_CONV_MIN_AREA = 25_000
+_GPU_CONV_MIN_AREA = 1_200
+_COARSE_PAD = int(math.ceil(_SCAN_RANGE / _COARSE_RESOLUTION)) + 1
+_MAX_IPC_FRAME_BYTES = 64 * 1024 * 1024
 _GPU_CROSS_KF_MAX_DIST = 38.
 
 
@@ -95,22 +97,29 @@ def _grid(database, *, stop_event=None, timeout_s=30.):
     try:
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             poses = _optimized_poses(conn)
+            edges = []
+            try:
+                has_link = any(r[0] == 'Link' for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='Link'"))
+                if has_link:
+                    for fid, tid in conn.execute('SELECT from_id, to_id FROM Link WHERE type IN (0, 1)'):
+                        if fid in poses and tid in poses and fid > 0 and tid > 0:
+                            edges.append((poses[fid][:2, 3], poses[tid][:2, 3]))
+            except sqlite3.Error:
+                edges = []
         ordered = [poses[k][:2, 3] for k in sorted(poses) if k > 0]
         if ordered:
             clear_r = .35
             rad = int(math.ceil(clear_r / size))
             yy, xx = np.ogrid[-rad:rad + 1, -rad:rad + 1]
             disk = (xx * xx + yy * yy) * (size * size) <= clear_r * clear_r
-            pts = []
-            for i, pt in enumerate(ordered):
-                pts.append(pt)
-                if i + 1 < len(ordered):
-                    nxt = ordered[i + 1]
-                    d = float(np.linalg.norm(nxt - pt))
-                    if 0. < d < 2.0:
-                        steps = max(1, int(math.ceil(d / (size * .5))))
-                        for s in range(1, steps):
-                            pts.append(pt + (nxt - pt) * (s / steps))
+            pts = list(ordered)
+            seg_pairs = edges if edges else list(zip(ordered, ordered[1:]))
+            for pt, nxt in seg_pairs:
+                d = float(np.linalg.norm(nxt - pt))
+                if 0. < d < 2.0:
+                    steps = max(1, int(math.ceil(d / (size * .5))))
+                    for s in range(1, steps):
+                        pts.append(pt + (nxt - pt) * (s / steps))
             for px, py in pts:
                 gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
                 y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
@@ -301,21 +310,38 @@ def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=60):
             poses = _optimized_poses(conn)
             if not poses:
                 return []
-            for node_id, blob in conn.execute('SELECT id, image FROM Data WHERE image IS NOT NULL ORDER BY id'):
-                if node_id <= 0 or node_id not in poses or not blob:
-                    continue
-                pose = poses[node_id]
+            avail_ids = [
+                row[0] for row in conn.execute('SELECT id FROM Data WHERE image IS NOT NULL ORDER BY id')
+                if row[0] > 0 and row[0] in poses
+            ]
+            # Select spatially/angularly distinct poses across the whole trajectory first,
+            # then uniformly subsample to <= max_keyframes so late-map rooms stay covered.
+            distinct = []
+            for nid in avail_ids:
+                pose = poses[nid]
                 planar = _planar(float(pose[0, 3]), float(pose[1, 3]), _yaw(pose))
                 if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .75
                        and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(22)
-                       for prev, _ in keyframes):
+                       for _, prev in distinct):
+                    continue
+                distinct.append((nid, planar))
+            if len(distinct) > max_keyframes:
+                pick = np.linspace(0, len(distinct) - 1, max_keyframes, dtype=int)
+                distinct = [distinct[int(i)] for i in pick]
+            if not distinct:
+                return []
+            planar_by_id = {nid: planar for nid, planar in distinct}
+            placeholders = ','.join('?' for _ in distinct)
+            for node_id, blob in conn.execute(
+                f'SELECT id, image FROM Data WHERE id IN ({placeholders}) ORDER BY id',
+                [nid for nid, _ in distinct],
+            ):
+                if not blob:
                     continue
                 des = _orb_descriptors(blob, cv2, orb, orb_gpu=orb_gpu)
                 time.sleep(0)
                 if des is not None:
-                    keyframes.append((planar, des))
-                    if len(keyframes) >= max_keyframes:
-                        break
+                    keyframes.append((planar_by_id[node_id], des))
     except sqlite3.Error:
         return []
     return keyframes
@@ -353,6 +379,11 @@ class SavedMapNavigation:
             use_cuda = cuda_available() and hasattr(cv2, 'cuda')
             self._conv_gpu = None
             self._coarse_layers_gpu = None
+            self._padded_coarse_layers_gpu = None
+            self._padded_coarse_layers_cpu = [
+                np.pad(layer, ((_COARSE_PAD, _COARSE_PAD), (_COARSE_PAD, _COARSE_PAD)), mode='constant')
+                for layer in self._coarse_layers
+            ]
             if (use_cuda and self._coarse_layers
                     and self._coarse_layers[0].size >= _GPU_CONV_MIN_AREA
                     and hasattr(cv2.cuda, 'createConvolution')
@@ -360,14 +391,23 @@ class SavedMapNavigation:
                 try:
                     self._conv_gpu = cv2.cuda.createConvolution()
                     layers_gpu = []
+                    padded_gpu = []
                     for layer in self._coarse_layers:
                         gm = cv2.cuda_GpuMat()
                         gm.upload(np.ascontiguousarray(layer, dtype=np.float32))
                         layers_gpu.append(gm)
+                        padded_gpu.append(
+                            cv2.cuda.copyMakeBorder(
+                                gm, _COARSE_PAD, _COARSE_PAD, _COARSE_PAD, _COARSE_PAD,
+                                cv2.BORDER_CONSTANT, 0.,
+                            )
+                        )
                     self._coarse_layers_gpu = layers_gpu
+                    self._padded_coarse_layers_gpu = padded_gpu
                 except Exception:
                     self._conv_gpu = None
                     self._coarse_layers_gpu = None
+                    self._padded_coarse_layers_gpu = None
             self._orb_gpu = self._bf_gpu = None
             self._visual_all_des_gpu = None
             self._visual_kf_idx = None
@@ -493,35 +533,87 @@ class SavedMapNavigation:
         max_r = float(np.max(np.linalg.norm(fit[:, :2], axis=1)))
         coarse_radius = int(np.ceil(max_r / _COARSE_RESOLUTION)) + 1
         coarse_shape = self._coarse_layers[0].shape
+        h_c, w_c = coarse_shape
         padded_gpu = None
-        if self._conv_gpu is not None and self._coarse_layers_gpu is not None:
+        use_prepad_gpu = (
+            self._conv_gpu is not None
+            and getattr(self, '_padded_coarse_layers_gpu', None) is not None
+            and coarse_radius <= _COARSE_PAD
+        )
+        if use_prepad_gpu:
+            padded_gpu = self._padded_coarse_layers_gpu
+            pad_r = _COARSE_PAD
+        elif self._conv_gpu is not None and self._coarse_layers_gpu is not None:
             try:
-                r = coarse_radius
+                pad_r = coarse_radius
                 padded_gpu = [
-                    cv2.cuda.copyMakeBorder(lg, r, r, r, r, cv2.BORDER_CONSTANT, 0.)
+                    cv2.cuda.copyMakeBorder(lg, pad_r, pad_r, pad_r, pad_r, cv2.BORDER_CONSTANT, 0.)
                     for lg in self._coarse_layers_gpu
                 ]
             except Exception:
                 padded_gpu = None
+                pad_r = coarse_radius
+        else:
+            pad_r = _COARSE_PAD if coarse_radius <= _COARSE_PAD else coarse_radius
+        padded_cpu = (
+            getattr(self, '_padded_coarse_layers_cpu', None)
+            if pad_r == _COARSE_PAD else None
+        )
+        if padded_cpu is None and padded_gpu is None:
+            padded_cpu = [
+                np.pad(layer, ((pad_r, pad_r), (pad_r, pad_r)), mode='constant')
+                for layer in self._coarse_layers
+            ]
+        has_gpu_add = hasattr(cv2, 'cuda') and hasattr(cv2.cuda, 'add')
         coarse_candidates = []
         for angle in range(-180, 180, _COARSE_ANGLE_STEP):
             yaw = math.radians(angle)
             rot_t = _rotation(yaw).T
-            score = np.zeros(coarse_shape, dtype=np.float32)
+            score = None
+            score_gpu = None
             for idx, (layer, pts) in enumerate(zip(self._coarse_layers, band_points)):
-                if len(pts):
-                    xy = np.rint((pts @ rot_t) / _COARSE_RESOLUTION).astype(int) + coarse_radius
-                    kernel = np.zeros((coarse_radius * 2 + 1, coarse_radius * 2 + 1), np.float32)
-                    np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1.)
-                    if padded_gpu is not None:
-                        try:
-                            k_gpu = cv2.cuda_GpuMat()
-                            k_gpu.upload(kernel)
-                            score += self._conv_gpu.convolve(padded_gpu[idx], k_gpu, ccorr=True).download()
-                            continue
-                        except Exception:
-                            padded_gpu = None
-                    score += cv2.filter2D(layer, -1, kernel, borderType=cv2.BORDER_CONSTANT)
+                if not len(pts):
+                    continue
+                oxy = np.rint((pts @ rot_t) / _COARSE_RESOLUTION).astype(int)
+                if padded_gpu is not None:
+                    try:
+                        xy = oxy + pad_r
+                        kernel = np.zeros((pad_r * 2 + 1, pad_r * 2 + 1), np.float32)
+                        np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1.)
+                        k_gpu = cv2.cuda_GpuMat()
+                        k_gpu.upload(kernel)
+                        conv_out = self._conv_gpu.convolve(padded_gpu[idx], k_gpu, ccorr=True)
+                        if has_gpu_add:
+                            score_gpu = conv_out if score_gpu is None else cv2.cuda.add(score_gpu, conv_out)
+                        else:
+                            part = conv_out.download()
+                            score = part if score is None else (score + part)
+                        continue
+                    except Exception:
+                        padded_gpu = None
+                        if padded_cpu is None:
+                            padded_cpu = [
+                                np.pad(ly, ((pad_r, pad_r), (pad_r, pad_r)), mode='constant')
+                                for ly in self._coarse_layers
+                            ]
+                # Sparse CPU fallback: accumulate only occupied kernel offsets instead of dense filter2D.
+                if score is None:
+                    score = np.zeros(coarse_shape, dtype=np.float32)
+                uniq, counts = np.unique(oxy, axis=0, return_counts=True)
+                pad_layer = padded_cpu[idx]
+                for (dx, dy), cnt in zip(uniq.tolist(), counts.tolist()):
+                    y0 = pad_r + dy
+                    x0 = pad_r + dx
+                    if 0 <= y0 and y0 + h_c <= pad_layer.shape[0] and 0 <= x0 and x0 + w_c <= pad_layer.shape[1]:
+                        if cnt == 1:
+                            score += pad_layer[y0:y0 + h_c, x0:x0 + w_c]
+                        else:
+                            score += float(cnt) * pad_layer[y0:y0 + h_c, x0:x0 + w_c]
+            if score_gpu is not None:
+                gpu_part = score_gpu.download()
+                score = gpu_part if score is None else (score + gpu_part)
+            if score is None:
+                score = np.zeros(coarse_shape, dtype=np.float32)
             for _ in range(4):
                 y, x = np.unravel_index(np.argmax(score), score.shape)
                 val = float(score[y, x])
@@ -569,23 +661,21 @@ class SavedMapNavigation:
                     _, gpu_des = self._orb_gpu.detectAndComputeAsync(gpu_gray, None)
                     if gpu_des is None or gpu_des.empty() or gpu_des.size()[1] < 8:
                         return []
-                    pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 2)
+                    pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 4)
                     counts = np.zeros(len(self._visual_keyframes), dtype=np.int32)
                     kf_idx = self._visual_kf_idx
                     for pair in pairs:
                         if len(pair) < 2:
                             continue
-                        m0, m1 = pair[0], pair[1]
+                        m0 = pair[0]
+                        if m0.distance > _GPU_CROSS_KF_MAX_DIST:
+                            continue
                         k0 = int(kf_idx[m0.trainIdx])
-                        k1 = int(kf_idx[m1.trainIdx])
-                        if k0 == k1:
-                            if m0.distance < .75 * m1.distance:
-                                counts[k0] += 1
-                        else:
-                            if m0.distance <= _GPU_CROSS_KF_MAX_DIST:
-                                counts[k0] += 1
-                            if m1.distance <= _GPU_CROSS_KF_MAX_DIST:
-                                counts[k1] += 1
+                        # Find the best second-nearest match for Lowe ratio check
+                        # (prefer same-keyframe runner-up if present, otherwise next best).
+                        second = next((m for m in pair[1:] if int(kf_idx[m.trainIdx]) == k0), pair[1])
+                        if m0.distance < .75 * second.distance:
+                            counts[k0] += 1
                     return [(int(counts[i]), self._visual_keyframes[i][0])
                             for i in range(len(self._visual_keyframes))]
                 except Exception:
@@ -879,13 +969,43 @@ def _write_frame(stream, obj):
     stream.flush()
 
 
-def _read_frame(stream):
+def _read_exact_fd(fd, size, *, stop_event=None, proc=None):
+    import os
+    import select
+    buf = bytearray()
+    while len(buf) < size:
+        if stop_event is not None and stop_event.is_set():
+            raise ValueError('saved map navigation cancelled')
+        if stop_event is not None or proc is not None:
+            ready, _, _ = select.select([fd], [], [], .05)
+            if not ready:
+                if proc is not None and proc.poll() is not None:
+                    raise ValueError('saved map navigation worker exited unexpectedly')
+                continue
+        chunk = os.read(fd, size - len(buf))
+        if not chunk:
+            raise EOFError('saved map navigation worker closed')
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_frame(stream, *, stop_event=None, proc=None):
     import pickle
     import struct
+    if stop_event is not None or proc is not None:
+        fd = stream.fileno()
+        header = _read_exact_fd(fd, 4, stop_event=stop_event, proc=proc)
+        (size,) = struct.unpack('<I', header)
+        if size > _MAX_IPC_FRAME_BYTES:
+            raise ValueError(f'IPC frame too large: {size}')
+        data = _read_exact_fd(fd, size, stop_event=stop_event, proc=proc)
+        return pickle.loads(data)
     header = stream.read(4)
     if len(header) < 4:
         raise EOFError('saved map navigation worker closed')
     (size,) = struct.unpack('<I', header)
+    if size > _MAX_IPC_FRAME_BYTES:
+        raise ValueError(f'IPC frame too large: {size}')
     data = stream.read(size)
     if len(data) < size:
         raise EOFError('truncated frame from saved map navigation worker')
@@ -894,11 +1014,15 @@ def _read_frame(stream):
 
 def _saved_nav_worker_stdio(database_path):
     """Run SavedMapNavigation in its own process via stdin/stdout so its GIL/CPU/CUDA work never starves rgbd_odometry."""
+    import os
     import sys
-    stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
-    # Redirect stray print() to stderr so stdout stays a clean binary channel.
+    # Duplicate OS fd 1 for clean binary IPC, then redirect fd 1 -> fd 2 so any
+    # C/C++ stdout log (OpenCV/CUDA/SQLite) can never corrupt the binary stream.
+    ipc_fd = os.dup(1)
+    os.dup2(2, 1)
     sys.stdout = sys.stderr
+    stdin = sys.stdin.buffer
+    stdout = os.fdopen(ipc_fd, 'wb', buffering=0)
     try:
         matcher = SavedMapNavigation(database_path)
         _write_frame(stdout, ('ready', matcher.grid, len(getattr(matcher, '_visual_keyframes', ()))))
@@ -935,6 +1059,8 @@ class SubprocessSavedMapNavigation:
     def __init__(self, database_path, *, stop_event=None):
         import os
         import sys
+        import threading
+        self._lock = threading.Lock()
         self._stop_event = stop_event
         perception_root = str(Path(__file__).resolve().parents[1])
         env = os.environ.copy()
@@ -959,33 +1085,29 @@ class SubprocessSavedMapNavigation:
         self._visual_keyframes = [None] * int(reply[2])
 
     def _recv(self):
-        import select
-        fd = self._proc.stdout.fileno()
-        while True:
-            if self._stop_event is not None and self._stop_event.is_set():
-                raise ValueError('saved map navigation cancelled')
-            ready, _, _ = select.select([fd], [], [], .05)
-            if ready:
-                return _read_frame(self._proc.stdout)
-            if self._proc.poll() is not None:
-                raise ValueError('saved map navigation worker exited unexpectedly')
+        return _read_frame(self._proc.stdout, stop_event=self._stop_event, proc=self._proc)
 
     def reset(self):
-        if self._proc is not None and self._proc.poll() is None:
-            _write_frame(self._proc.stdin, ('reset',))
-            self._recv()
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                _write_frame(self._proc.stdin, ('reset',))
+                self._recv()
 
     def observe(self, stamp_ns, points, odom, **kwargs):
-        pts = np.ascontiguousarray(points, dtype=np.float32)
-        pose = np.ascontiguousarray(odom, dtype=np.float64)
-        _write_frame(self._proc.stdin, ('observe', stamp_ns, pts, pose, kwargs))
-        kind, payload = self._recv()
-        if kind != 'ok':
-            raise ValueError(payload)
-        return payload
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                raise ValueError('saved map navigation worker is closed')
+            pts = np.ascontiguousarray(_scan(points), dtype=np.float32)
+            pose = np.ascontiguousarray(odom, dtype=np.float64)
+            _write_frame(self._proc.stdin, ('observe', stamp_ns, pts, pose, kwargs))
+            kind, payload = self._recv()
+            if kind != 'ok':
+                raise ValueError(payload)
+            return payload
 
     def close(self):
-        proc, self._proc = self._proc, None
+        with self._lock:
+            proc, self._proc = self._proc, None
         if proc is None:
             return
         try:

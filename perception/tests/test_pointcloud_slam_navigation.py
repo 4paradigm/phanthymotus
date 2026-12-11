@@ -307,3 +307,16 @@ def test_global_relocalization_rejects_occupied_and_unknown_cells():
     assert engine._in_free_space(navigation._planar(1.05, 1.05, 0.)) is False  # occupied cell (10, 10)
     assert engine._in_free_space(navigation._planar(.15, .15, 0.)) is False    # unknown cell (1, 1)
     assert engine._in_free_space(navigation._planar(-1.0, .75, 0.)) is False   # out of bounds
+
+
+def test_rigid_rejects_non_orthogonal_or_reflection_matrices():
+    from plugins.pointcloud_slam_transforms import rigid
+    assert rigid(np.eye(4)).shape == (4, 4)
+    with pytest.raises(ValueError):
+        rigid(np.diag([2., 1., 1., 1.]))   # non-orthogonal scale
+    with pytest.raises(ValueError):
+        rigid(np.diag([-1., 1., 1., 1.]))  # reflection (det = -1)
+    bad_bottom = np.eye(4)
+    bad_bottom[3, 0] = 1.
+    with pytest.raises(ValueError):
+        rigid(bad_bottom)

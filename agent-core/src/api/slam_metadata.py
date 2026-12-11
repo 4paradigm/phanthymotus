@@ -44,10 +44,17 @@ def _declaration(info, topic):
     return None
 
 
+def _port_index(connection, primary, fallback):
+    raw = connection.get(primary)
+    if raw is None:
+        raw = connection.get(fallback, 0)
+    return int(raw or 0)
+
+
 def is_optional_rgb_connection(connection, input_ports):
     """Only the consumer's declared optional slot can relax RGB routing."""
     try:
-        index = int(connection.get('toPortIdx', 0) or 0)
+        index = _port_index(connection, 'toPortIdx', 'toPortIndex')
     except (TypeError, ValueError):
         return False
     port = _port({'topic_out': input_ports}, index) if index >= 0 else {}
@@ -67,7 +74,7 @@ def collect_slam_inputs(connections, resolved_info, topic_of_connection, *, inpu
     for conn in connections:
         src_id = conn.get('fromCardId')
         try:
-            index = int(conn.get('fromPortIdx', 0) or 0)
+            index = _port_index(conn, 'fromPortIdx', 'fromPortIndex')
         except (TypeError, ValueError) as error:
             raise SlamRoutingError(f'{src_id}: invalid fromPortIdx') from error
         if index < 0:

@@ -106,7 +106,17 @@ def mapping_parameters(database_path, namespace, settings):
             parameters.update({'RGBD/NeighborLinkRefining': 'false',
                                'RGBD/ProximityBySpace': 'false'})
     child_frame = str(settings.get('child_frame') or '').lower()
-    if settings.get('force_3dof') and 'optical' not in child_frame:
+    pose_ref = str(settings.get('pose_reference') or '').lower()
+    is_optical = (
+        pose_ref == 'camera_optical'
+        or 'optical' in child_frame
+        or (pose_ref != 'body' and any(tok in child_frame for tok in ('camera', 'depth', 'color', 'rgb', 'cam')))
+    )
+    if not is_optical:
+        max_obs_h = settings.get('max_obstacle_height_m', 2.0)
+        if not isinstance(max_obs_h, bool) and isinstance(max_obs_h, (int, float)) and max_obs_h > 0:
+            parameters['Grid/MaxObstacleHeight'] = str(float(max_obs_h))
+    if settings.get('force_3dof') and not is_optical:
         parameters['Reg/Force3DoF'] = 'true'
     parameters.update(native_overrides(settings.get('native_parameters', {})))
     return parameters

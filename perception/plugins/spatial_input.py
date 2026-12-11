@@ -56,7 +56,7 @@ class SubscriptionLease:
         self._worker = threading.Thread(target=self._run, name='spatial-input-consumer', daemon=True)
         self._worker.start()
 
-    def _offer(self, message, context):
+    def _offer(self, message, context, *, shared=True):
         size = len(_payload(message))
         with self._condition:
             if self._closed:
@@ -68,7 +68,7 @@ class SubscriptionLease:
                                      self._bytes + size > self.registry.max_bytes):
                 self._bytes -= self._pending.popleft()[2]
                 self._dropped += 1
-            self._pending.append((message, context, size, time.monotonic_ns()))
+            self._pending.append((message, context, size, time.monotonic_ns(), bool(shared)))
             self._bytes += size
             self._condition.notify()
 
@@ -78,14 +78,14 @@ class SubscriptionLease:
                 self._condition.wait_for(lambda: self._closed or self._pending)
                 if self._closed:
                     return
-                message, context, size, offered = self._pending.popleft()
+                message, context, size, offered, shared = self._pending.popleft()
                 self._bytes -= size
             began=time.monotonic_ns()
             with self._condition:self._queue_times.append(max(0,began-offered))
             try:
-                # Only copy when multiple consumers share the same stream; a single
-                # consumer already owns this message exclusively.
-                delivered = deepcopy(message) if len(self.stream['leases']) > 1 else message
+                # Copy when multiple consumers shared the stream at enqueue time;
+                # a single consumer owns this message exclusively.
+                delivered = deepcopy(message) if shared else message
                 self.consumer(delivered, context)
             except Exception as error:
                 with self._condition:
@@ -233,8 +233,9 @@ class InputAdapterRegistry:
                 stream['last_error'] = str(error)[:300]
                 return
             leases = tuple(stream['leases'])
+        shared = len(leases) > 1
         for lease in leases:
-            lease._offer(message, context)
+            lease._offer(message, context, shared=shared)
 
     def register_derived(self, topic, message, parent, stage, *, depth=None):
         context = replace(parent, observation_id=uuid.uuid4().hex,

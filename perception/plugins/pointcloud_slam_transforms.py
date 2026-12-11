@@ -14,8 +14,11 @@ def rigid(value):
     if not np.issubdtype(raw.dtype, np.number) or np.issubdtype(raw.dtype, np.complexfloating):
         raise ValueError('extrinsic must be a finite numeric 4x4 transform')
     matrix = np.asarray(value, dtype=float)
-    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
-        raise ValueError('extrinsic must be a finite numeric 4x4 transform')
+    if (matrix.shape != (4, 4) or not np.isfinite(matrix).all()
+            or not np.allclose(matrix[3], (0., 0., 0., 1.), atol=1e-5)
+            or not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-3)
+            or not math.isclose(float(np.linalg.det(matrix[:3, :3])), 1., abs_tol=1e-3)):
+        raise ValueError('extrinsic must be a finite rigid 4x4 SE(3) transform')
     return matrix.copy()
 
 

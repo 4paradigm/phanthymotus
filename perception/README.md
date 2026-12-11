@@ -11,12 +11,12 @@ the local TTS engines run on TensorRT.
 
 ## Saved-map navigation outputs
 
-Select a saved map by name with `pointcloud_slam.select_map`. The two navigation outputs refer to the same `map_id`, integer `revision`, `segment_id` and `frame_id`. The first two output ports continue to provide the 3-D preview and SLAM diagnostics.
+Load a saved map for localization and navigation with `pointcloud_slam.load_map` (`select_map` previews the map without active navigation; `unload_map` stops localization). The two navigation outputs refer to the same `map_id`, integer `revision`, `segment_id` and `frame_id`. The first two output ports continue to provide the 3-D preview and SLAM diagnostics.
 
 | Port | Topic and format | Payload |
 |---|---|---|
 | 2 | `/pointcloud_slam/navigation_map`, `data/navigation-map` | `motus.navigation_map/1` with width, height, resolution in meters, origin (x, y, yaw), places and cells. Cells are signed bytes in row-major order (-1 unknown, 0 free, 100 occupied), zlib-compressed and Base64-encoded. The ROS String publisher retains the last map with reliable, transient-local QoS. |
-| 3 | `/pointcloud_slam/map_pose`, `state/map-pose` | `motus.map_pose/1` with localization status. A localized sample includes base x/y in meters, ROS yaw in radians, `child_frame_id`, `stamp_ms` and `last_match_stamp_ms`. The latter identifies the last geometrically verified scan. A searching or lost sample has no coordinates. A positive loss stamp identifies the failed scan or the last verified scan whose projection expired. Zero indicates a reset or unavailable map. |
+| 3 | `/pointcloud_slam/map_pose`, `state/map-pose` | `motus.map_pose/1` with localization status. A localized sample includes base x/y in meters, ROS yaw in radians, `child_frame_id`, `stamp_ms`, `last_match_stamp_ms`, plus same-process monotonic `pose_age_ms` and `match_age_ms` for cross-clock-domain freshness checks. A searching or lost sample has no coordinates. A positive loss stamp identifies the failed scan or the last verified scan whose projection expired. Zero indicates a reset or unavailable map. |
 
 The selected native map segment must contain optimized poses, 3-D scans and local occupancy cells. Live odometry must describe the base center with x forward. Use measurement timestamps mapped to Unix epoch milliseconds on the same time base as ActuCore. Map selection is read-only.
 

@@ -431,19 +431,23 @@ class _PointCloudNode(Node):
             return
         h, w = depth_m.shape[:2]
         fx, fy, cx, cy = self._pinhole_for(w, h)
-        if getattr(self, "_far_outlier_filter", False):
-            depth_m = filter_far_depth_outliers(
-                depth_m, fx=fx, fy=fy, far_range_m=getattr(self, "_far_range_m", 4.5))
+        far_filter = bool(getattr(self, "_far_outlier_filter", False))
+        far_range_m = float(getattr(self, "_far_range_m", 4.5))
         stride = decimation_stride(w, h, self._max_points)
         geometry = self._camera_model
         if geometry is not None and (geometry.distorted or geometry.K[0, 1] != 0.):
+            if far_filter:
+                depth_m = filter_far_depth_outliers(depth_m, fx=fx, fy=fy, far_range_m=far_range_m)
             if self._scaled_camera is None or (self._scaled_camera.width, self._scaled_camera.height) != (w, h):
                 self._scaled_camera = geometry.resized(w, h)
             geometry = self._scaled_camera
             xyz = geometry.backproject(depth_m, stride, self._min_depth_m, self._max_depth_m)
         else:
             geometry = None
-            xyz = backproject_depth(depth_m, fx, fy, cx, cy, stride, self._min_depth_m, self._max_depth_m)
+            xyz = backproject_depth(
+                depth_m, fx, fy, cx, cy, stride, self._min_depth_m, self._max_depth_m,
+                filter_far_outliers=far_filter, far_range_m=far_range_m,
+            )
         self._publish(xyz)
         if self._camera_geometry_error:
             self._metric_skip('invalid_camera_geometry')

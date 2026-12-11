@@ -98,7 +98,9 @@ def scan_head(state, cam_yaw, cam_pitch, config, dt: float):
     return P.HeadDecision(_rotate_twist(0.0, scan.last_rate), mode, reason, cam_yaw, cam_pitch)
 
 
-def step_head(*, decision, detections, depth, config, state, dt: float, odom=None):
+def step_head(*, decision, detections, depth, config, state, dt: float, odom=None,
+              place_mode: bool = False, goal_distance_m: float | None = None,
+              route_yaw_error_rad: float | None = None):
     """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]`."""
     from . import policy as P
 
@@ -189,48 +191,64 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     # off-axis target inside the camera FOV until the chassis catches up.
     target_yaw_body = 0.0
     aim_y = None
-    objects = (detections or {}).get("objects") or []
-    if state.tracker.track is None:
-        live_obj = P.select_target(objects, state.target, config)
+    live_obj = None
+    if place_mode:
+        # In saved-map place navigation, never match a place tag name against VOP
+        # detections (which would chase a roadside object sharing the place name).
+        # Instead, look into the upcoming turn along the planned route.
+        if route_yaw_error_rad is not None and math.isfinite(route_yaw_error_rad):
+            target_yaw_body = route_yaw_error_rad
     else:
-        matched = state.tracker.matched_object
-        live_obj = matched if any(o is matched for o in objects) else None
-    if live_obj is not None:
-        aim_x, aim_y = P._rotate_aim_point(live_obj)
-        # aim_x > 0 is right of image center; cam_yaw > 0 is left in base_link.
-        target_yaw_body = cam_yaw - aim_x * config.half_fov_rad
-    elif state.tracker.track is not None:
-        # Tracker bearing is right-positive in base_link -> negate for left-positive yaw.
-        target_yaw_body = -state.tracker.track.bearing_rad
-    elif (decision.status == P.AVOIDING
-          and state.reactive.remaining > 0.0
-          and state.reactive.target_heading is not None):
-        # Active flank bypass after coast expiry: glance toward the remembered
-        # target direction so the camera spots the target around the obstacle
-        # corner early, then unwinds to 0 once remaining reaches 0.
-        target_yaw_body = _clamp(state.reactive.target_heading, min(max_avoid_yaw, 0.38))
-    elif (not lidar_covers_front
-          and decision.status == P.AVOIDING
-          and state.reactive.front_blocked
-          and not (decision.values and (abs(decision.values[0]) > 1e-3 or abs(decision.values[5]) > 1e-3))):
-        # No-LiDAR exploratory peek when stalled behind a front obstacle with
-        # no live target: gently glance toward the more open side within the
-        # forward safety envelope to refresh local depth near_points.
-        peek_side = ((1.0 if state.reactive.last_heading > 0.0 else -1.0)
-                     if abs(state.reactive.last_heading) > 0.05
-                     else -state.last_seen_side)
-        target_yaw_body = peek_side * min(max_avoid_yaw, 0.38)
+        objects = (detections or {}).get("objects") or []
+        if state.tracker.track is None:
+            live_obj = P.select_target(objects, state.target, config)
+        else:
+            matched = state.tracker.matched_object
+            live_obj = matched if any(o is matched for o in objects) else None
+        if live_obj is not None:
+            aim_x, aim_y = P._rotate_aim_point(live_obj)
+            # aim_x > 0 is right of image center; cam_yaw > 0 is left in base_link.
+            target_yaw_body = cam_yaw - aim_x * config.half_fov_rad
+        elif state.tracker.track is not None:
+            # Tracker bearing is right-positive in base_link -> negate for left-positive yaw.
+            target_yaw_body = -state.tracker.track.bearing_rad
+        elif (decision.status == P.AVOIDING
+              and state.reactive.remaining > 0.0
+              and state.reactive.target_heading is not None):
+            # Active flank bypass after coast expiry: glance toward the remembered
+            # target direction so the camera spots the target around the obstacle
+            # corner early, then unwinds to 0 once remaining reaches 0.
+            target_yaw_body = _clamp(state.reactive.target_heading, min(max_avoid_yaw, 0.38))
+        elif (not lidar_covers_front
+              and decision.status == P.AVOIDING
+              and state.reactive.front_blocked
+              and not (decision.values and (abs(decision.values[0]) > 1e-3 or abs(decision.values[5]) > 1e-3))):
+            # No-LiDAR exploratory peek when stalled behind a front obstacle with
+            # no live target: gently glance toward the more open side within the
+            # forward safety envelope to refresh local depth near_points.
+            peek_side = ((1.0 if state.reactive.last_heading > 0.0 else -1.0)
+                         if abs(state.reactive.last_heading) > 0.05
+                         else -state.last_seen_side)
+            target_yaw_body = peek_side * min(max_avoid_yaw, 0.38)
 
     # Determine active phase: ALIGN_STOP vs BYPASS vs APPROACH
-    target_dist = decision.distance_m
-    if target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
+    target_dist = goal_distance_m if place_mode else decision.distance_m
+    if not place_mode and target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
         target_dist = state.tracker.track.range_m
-    in_arrival_zone = (
-        decision.status == P.ALIGNING
-        or (decision.status != P.AVOIDING
-            and target_dist is not None
-            and target_dist <= config.arrival_distance_m + 0.40)
-    )
+    if place_mode:
+        in_arrival_zone = (
+            decision.status == P.ALIGNING
+            or (decision.status != P.AVOIDING
+                and target_dist is not None
+                and target_dist <= 0.45)
+        )
+    else:
+        in_arrival_zone = (
+            decision.status == P.ALIGNING
+            or (decision.status != P.AVOIDING
+                and target_dist is not None
+                and target_dist <= config.arrival_distance_m + 0.40)
+        )
     bypassing = (decision.status == P.AVOIDING and state.reactive.side != 0)
 
     approach_envelope = (min(max_avoid_yaw, 0.55)

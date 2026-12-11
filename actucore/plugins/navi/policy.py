@@ -1365,11 +1365,14 @@ def _camera_covers_forward(mount, config: Config, *, lidar_fresh: bool = False) 
 
 
 def head_command(*, decision: Decision, detections, depth, config: Config,
-                 state: State, dt: float, odom=None) -> HeadDecision:
+                 state: State, dt: float, odom=None, place_mode: bool = False,
+                 goal_distance_m: float | None = None,
+                 route_yaw_error_rad: float | None = None) -> HeadDecision:
     """Delegate head-base coordination to the unified state machine in `coordination.py`."""
     return coordination_mod.step_head(
         decision=decision, detections=detections, depth=depth,
-        config=config, state=state, dt=dt, odom=odom,
+        config=config, state=state, dt=dt, odom=odom, place_mode=place_mode,
+        goal_distance_m=goal_distance_m, route_yaw_error_rad=route_yaw_error_rad,
     )
 
 

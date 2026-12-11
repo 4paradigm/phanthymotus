@@ -255,10 +255,13 @@ export const MappingRenderer = {
     const camera = (flags & 8) !== 0, body = (flags & 16) !== 0;
     const unavailable = (flags & 32) !== 0 || (camera && body);
     if (this._robotMesh) {
-      this._robotMesh.visible = !unavailable && [robotX, robotY, robotYaw].every(Number.isFinite);
-      this._robotMesh.position.set(robotX, 0.2, -robotY);
-      this._robotMesh.rotation.set(0, -robotYaw, 0);
-      this._robotPos.set(robotX, 0.2, -robotY);
+      const validPose = !unavailable && [robotX, robotY, robotYaw].every(Number.isFinite);
+      this._robotMesh.visible = validPose;
+      if (validPose) {
+        this._robotMesh.position.set(robotX, 0.2, -robotY);
+        this._robotMesh.rotation.set(0, -robotYaw, 0);
+        this._robotPos.set(robotX, 0.2, -robotY);
+      }
     }
   },
 

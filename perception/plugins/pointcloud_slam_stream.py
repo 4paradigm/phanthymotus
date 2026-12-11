@@ -44,6 +44,7 @@ class SlamStream:
         self._admitted = 0
         self._poses = deque(maxlen=512)
         self._pose_anchor = None
+        self._pose_anchor_received = None
         self._measured_run = None
         self._suspended_run = None
         self._last_admitted_run = None
@@ -91,6 +92,7 @@ class SlamStream:
         latest = max(self._pending, key=lambda item: item[0], default=None)
         self._poses.clear()
         self._pose_anchor = None
+        self._pose_anchor_received = None
         if self._measured_run is not None:
             # The run may resume only through the visual runtime's measured
             # relocalization against this exact last admitted pose.
@@ -166,6 +168,7 @@ class SlamStream:
                 pose = replace(pose, visual_origin=(pose.segment_id, pose.frame_id))
             if self._pose_anchor is None or pose.stamp_ns >= self._pose_anchor.stamp_ns:
                 self._pose_anchor = pose
+                self._pose_anchor_received = now
                 self._external_body_frame = pose.child_frame_id if pose.external_origin is not None else None
         if (pose.prediction_anchor_ns is None and self._poses
                 and self._poses[-1].prediction_anchor_ns is None
@@ -316,6 +319,7 @@ class SlamStream:
     def _clear_time_brackets(self):
         self._poses.clear()
         self._pose_anchor = None
+        self._pose_anchor_received = None
         self._dropped_pending += len(self._pending) + len(self._unmatched_clouds)
         self._pending.clear()
         self._unmatched_clouds.clear()
