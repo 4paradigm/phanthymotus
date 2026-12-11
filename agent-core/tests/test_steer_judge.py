@@ -198,6 +198,11 @@ class CollectorHarness(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(collector, '_busy', False),
             mock.patch.object(collector, '_interrupt_mode', self.mode),
             mock.patch.object(collector, '_barge_in_threshold_ms', 500),
+            mock.patch.object(collector, '_robot_speech', deque(maxlen=3)),
+            mock.patch.object(collector, '_dialogue_log', deque(maxlen=40)),
+            mock.patch.object(collector, '_recent_tool_calls', deque(maxlen=5)),
+            mock.patch.object(collector, '_last_dialogue', None),
+            mock.patch.object(collector, '_turn_steers', 0),
             mock.patch('api.motus_stream.push_event', mock.AsyncMock()),
         ]
         for p in self._patches:
@@ -260,6 +265,366 @@ class BargeInRegressionTest(CollectorHarness):
     async def test_short_speech_while_idle_still_starts_a_turn(self):
         await self.feed(asr_event('嗯', audio_duration_ms=200))
         self.assertEqual(collector._output.qsize(), 1)
+
+
+
+# ── 模型判定器（独立于 collector）─────────────────────────────────────────────
+
+class FakeLLM:
+    """按事件文本查表回结论；可以卡住（gate）、超时、抛错、胡说。"""
+
+    def __init__(self, table=None, *, raw=None, error=None, delay=0.0):
+        self.table = table or {}
+        self.raw = raw
+        self.error = error
+        self.delay = delay
+        self.gate: asyncio.Event | None = None
+        self.calls: list[list[dict]] = []
+        self.models: list = []
+
+    async def __call__(self, messages, model):
+        self.calls.append(messages)
+        self.models.append(model)
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error:
+            raise self.error
+        if self.raw is not None:
+            return self.raw
+        events = [json.loads(line) for line in messages[-1]['content'].split('## 待判定的事件\n')[1].splitlines()]
+        return json.dumps({'verdicts': [
+            {'id': e['id'], 'verdict': self.table.get(e['text'], 'queue'), 'reason': 'r'}
+            for e in events]}, ensure_ascii=False)
+
+
+class JudgeTest(unittest.IsolatedAsyncioTestCase):
+
+    def make(self, llm, *, timeout=1.0, rate=30, clock=None):
+        self.applied = []
+
+        async def apply(ev, facts, verdict, reason, by, seq):
+            self.applied.append((facts.text, verdict, reason, by))
+
+        kwargs = {'clock': clock} if clock else {}
+        return steer_judge.Judge(call=llm, apply=apply, context=lambda fl: {'trigger': 't'},
+                                 settings=lambda: ('small-model', timeout),
+                                 rate_per_min=rate, **kwargs)
+
+    def submit(self, judge, text, **kw):
+        facts = Facts(source=ASR_SOURCE, text=text, is_asr=True, **kw)
+        judge.submit({'text': text}, facts, 1)
+
+    async def settle(self, judge):
+        for _ in range(50):
+            await asyncio.sleep(0)
+        await judge.idle()
+
+    async def test_verdicts_are_applied_and_model_is_passed(self):
+        llm = FakeLLM({'中午吃啥': 'ignore', '王芳帮我们两个都打': 'steer'})
+        judge = self.make(llm)
+        self.submit(judge, '中午吃啥', dialogue=True)
+        await self.settle(judge)
+        self.submit(judge, '王芳帮我们两个都打', dialogue=True)
+        await self.settle(judge)
+        self.assertEqual([(a[0], a[1], a[3]) for a in self.applied],
+                         [('中午吃啥', 'ignore', 'model'), ('王芳帮我们两个都打', 'steer', 'model')])
+        self.assertEqual(llm.models, ['small-model', 'small-model'])
+        judge.stop()
+
+    async def test_one_request_in_flight_and_arrivals_are_batched(self):
+        llm = FakeLLM({'a': 'queue', 'b': 'steer', 'c': 'ignore'})
+        llm.gate = asyncio.Event()
+        judge = self.make(llm)
+        self.submit(judge, 'a', dialogue=True)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(len(llm.calls), 1)          # a 在飞
+        self.submit(judge, 'b', dialogue=True)
+        self.submit(judge, 'c', dialogue=True)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(len(llm.calls), 1)          # b、c 攒着，不另发请求
+        llm.gate.set()
+        await self.settle(judge)
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(judge.batches, [1, 2])      # 第二次一起判
+        self.assertEqual(judge.max_in_flight, 1)
+        self.assertEqual([a[:2] for a in self.applied],
+                         [('a', 'queue'), ('b', 'steer'), ('c', 'ignore')])
+        judge.stop()
+
+    async def test_timeout_means_queue(self):
+        llm = FakeLLM({'x': 'interrupt'}, delay=0.5)
+        judge = self.make(llm, timeout=0.05)
+        self.submit(judge, 'x', dialogue=True)
+        await asyncio.sleep(0.15)
+        await self.settle(judge)
+        self.assertEqual(self.applied[0][1], 'queue')
+        self.assertIn('超时', self.applied[0][2])
+        judge.stop()
+
+    async def test_error_means_queue(self):
+        judge = self.make(FakeLLM(error=RuntimeError('502')))
+        self.submit(judge, 'x', dialogue=True)
+        await self.settle(judge)
+        self.assertEqual(self.applied[0][1], 'queue')
+        judge.stop()
+
+    async def test_unparseable_output_means_queue(self):
+        judge = self.make(FakeLLM(raw='我觉得应该打断'))
+        self.submit(judge, 'x', dialogue=True)
+        await self.settle(judge)
+        self.assertEqual(self.applied[0][1], 'queue')
+        judge.stop()
+
+    async def test_missing_or_invalid_verdict_means_queue(self):
+        raw = json.dumps({'verdicts': [{'id': 1, 'verdict': 'explode'}]})
+        judge = self.make(FakeLLM(raw=raw))
+        self.submit(judge, 'x', dialogue=True)
+        self.submit(judge, 'y', dialogue=True)
+        await self.settle(judge)
+        self.assertEqual([a[1] for a in self.applied], ['queue', 'queue'])
+        judge.stop()
+
+    async def test_only_dialogue_speech_may_be_ignored(self):
+        judge = self.make(FakeLLM({'去会议室': 'ignore', '中午吃啥': 'ignore'}))
+        judge.submit({}, Facts(source='dds:/remote_control/message', text='去会议室'), 1)
+        self.submit(judge, '中午吃啥', dialogue=True)
+        await self.settle(judge)
+        self.assertEqual([a[:2] for a in self.applied],
+                         [('去会议室', 'queue'), ('中午吃啥', 'ignore')])
+        judge.stop()
+
+    async def test_fenced_json_is_parsed(self):
+        raw = '```json\n{"verdicts":[{"id":1,"verdict":"steer","reason":"在问机器人"}]}\n```'
+        judge = self.make(FakeLLM(raw=raw))
+        self.submit(judge, 'x', dialogue=True)
+        await self.settle(judge)
+        self.assertEqual(self.applied[0][1:3], ('steer', '在问机器人'))
+        judge.stop()
+
+    async def test_rate_cap_falls_back_to_queue_without_calling(self):
+        now = [100.0]
+        llm = FakeLLM({'x': 'steer'})
+        judge = self.make(llm, rate=2, clock=lambda: now[0])
+        for text in ('x', 'x', 'x'):
+            self.submit(judge, text, dialogue=True)
+            await self.settle(judge)
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual([a[1] for a in self.applied], ['steer', 'steer', 'queue'])
+        self.assertFalse(judge.rate_ok())
+        now[0] += 61
+        self.assertTrue(judge.rate_ok())
+        judge.stop()
+
+    def test_prompt_carries_the_context(self):
+        messages = steer_judge.build_messages(
+            {'trigger': '打访客证', 'goals': ['打两张访客证'], 'tool_calls': ['speak({})'],
+             'robot_speech': '请问您贵姓', 'dialogue': ['p-1：打一张访客证', '机器人：请问您贵姓']},
+            [{'id': 1, 'text': '中午吃啥', 'speaker': 'p-2'}])
+        user = messages[-1]['content']
+        for needle in ('打访客证', '打两张访客证', 'speak({})', '请问您贵姓', 'p-1：打一张访客证',
+                       '中午吃啥', 'p-2'):
+            self.assertIn(needle, user)
+
+
+# ── collector：结论落到哪条路 ────────────────────────────────────────────────
+
+class JudgeModeTest(CollectorHarness):
+    mode = 'judge'
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.llm = FakeLLM({'中午吃啥': 'ignore', '王芳帮我们两个都打': 'steer',
+                            '快过来有人摔倒了': 'interrupt', '洗手间在哪': 'queue'})
+        self._judge_patch = mock.patch.object(collector, '_judge', steer_judge.Judge(
+            call=self.llm, apply=collector._apply_verdict, context=collector._judge_context,
+            settings=lambda: (None, 1.0)))
+        self._judge_patch.start()
+        collector.set_busy(True)
+
+    async def asyncTearDown(self):
+        collector._judge.stop()
+        self._judge_patch.stop()
+        collector._busy = False
+        await super().asyncTearDown()
+
+    async def judged(self, *events):
+        await self.feed(*events)
+        for _ in range(30):
+            await asyncio.sleep(0)
+        await collector._judge.idle()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    def activity(self):
+        return [c.args[0]['payload'] for c in self.pushed.await_args_list
+                if c.args[0]['type'] == 'steer_judge']
+
+    async def test_steer_goes_to_steering_queue_and_reconsiders(self):
+        await self.judged(asr_event('王芳帮我们两个都打', dialogue=True, audio_duration_ms=1500))
+        self.assertEqual(self.steered(), ['王芳帮我们两个都打'])
+        self.assertTrue(self.reconsider.is_set())
+        self.assertFalse(self.cancel.is_set())
+
+    async def test_queue_goes_to_steering_queue_without_reconsider(self):
+        await self.judged(asr_event('洗手间在哪', dialogue=True, audio_duration_ms=1500))
+        self.assertEqual(self.steered(), ['洗手间在哪'])
+        self.assertFalse(self.reconsider.is_set())
+
+    async def test_interrupt_cancels_the_turn(self):
+        await self.judged(asr_event('快过来有人摔倒了', dialogue=True, audio_duration_ms=1500))
+        self.assertTrue(self.cancel.is_set())
+        self.assertEqual(len(collector._priority_pending), 1)
+
+    async def test_ignore_goes_to_background_and_activity_stream(self):
+        await self.judged(asr_event('中午吃啥', dialogue=True, audio_duration_ms=1500,
+                                    speaker_id='p-2'))
+        self.assertEqual(self.steered(), [])
+        self.assertFalse(self.reconsider.is_set())
+        self.assertEqual(len(collector._bg_buffer), 1)
+        bg = collector._bg_buffer[0]
+        self.assertTrue(collector._is_log_type(bg))
+        types = [c.args[0]['type'] for c in self.pushed.await_args_list]
+        self.assertIn('asr_background', types)
+        self.assertEqual(self.activity()[-1]['verdict'], 'ignore')
+        self.assertEqual(self.activity()[-1]['speaker'], 'p-2')
+
+    async def test_stop_word_interrupts_without_calling_the_model(self):
+        await self.judged(asr_event('别说了', dialogue=True, audio_duration_ms=300))
+        self.assertTrue(self.cancel.is_set())
+        self.assertEqual(self.llm.calls, [])
+        self.assertEqual(self.activity()[-1]['by'], 'rule')
+
+    async def test_wake_word_steers_without_calling_the_model(self):
+        await self.judged(asr_event('帮我查一下天气', kws_triggered=True))
+        self.assertEqual(self.steered(), ['帮我查一下天气'])
+        self.assertEqual(self.llm.calls, [])
+
+    async def test_echo_is_dropped_without_calling_the_model(self):
+        collector.note_robot_speech('好的，请问您贵姓？')
+        await self.judged(asr_event('贵姓', dialogue=True, robot_speaking=True,
+                                    audio_duration_ms=900))
+        self.assertEqual(self.steered(), [])
+        self.assertEqual(len(collector._bg_buffer), 0)
+        self.assertEqual(self.llm.calls, [])
+
+    async def test_acp_receipt_queues_quietly(self):
+        ev = {'source': 'acp:navi-1', 'payload': {'type': 'action_complete', 'status': 'completed'},
+              'text': json.dumps({'type': 'action_complete', 'status': 'completed'}), 'ts': 1.0}
+        await self.judged(ev)
+        self.assertEqual(collector._steering_queue.qsize(), 1)
+        self.assertFalse(self.reconsider.is_set())
+        self.assertEqual(self.activity(), [])
+
+    async def test_third_steer_in_a_turn_becomes_queue(self):
+        for i in range(3):
+            await self.judged(asr_event(f'改主意了{i}', kws_triggered=True))
+        self.assertEqual(collector._steering_queue.qsize(), 3)
+        verdicts = [a['verdict'] for a in self.activity()]
+        self.assertEqual(verdicts, ['steer', 'steer', 'queue'])
+
+    async def test_steer_cap_resets_on_a_new_turn(self):
+        for i in range(2):
+            await self.judged(asr_event(f'改主意了{i}', kws_triggered=True))
+        collector.set_busy(False)
+        collector.set_busy(True)
+        await self.judged(asr_event('再改一次', kws_triggered=True))
+        self.assertEqual(self.activity()[-1]['verdict'], 'steer')
+
+    async def test_turn_ending_during_judging_starts_a_turn_directly(self):
+        self.llm.gate = asyncio.Event()
+        await self.feed(asr_event('中午吃啥', dialogue=True, audio_duration_ms=1500))
+        collector._busy = False          # 这一轮在判定期间结束
+        self.llm.gate.set()
+        await collector._judge.idle()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertEqual(collector._output.qsize(), 1)
+        self.assertEqual(len(collector._bg_buffer), 0)
+
+    async def test_verdict_for_a_previous_turn_does_not_steer_the_new_one(self):
+        self.llm.gate = asyncio.Event()
+        await self.feed(asr_event('王芳帮我们两个都打', dialogue=True, audio_duration_ms=1500))
+        collector.set_busy(False)
+        collector.set_busy(True)         # 新的一轮
+        self.llm.gate.set()
+        await collector._judge.idle()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertFalse(self.reconsider.is_set())
+        self.assertEqual(self.activity()[-1]['verdict'], 'queue')
+
+    async def test_judge_sees_the_session_dialogue(self):
+        collector._dialogue_log.clear()
+        collector.note_turn_started({'text': '<event>打一张访客证</event>'})
+        await self.judged(asr_event('打一张访客证', dialogue=True, session_id='s9',
+                                    speaker_id='p-1', kws_triggered=True))
+        collector.note_robot_speech('好的，请问您贵姓？')
+        await self.judged(asr_event('王芳帮我们两个都打', dialogue=True, session_id='s9',
+                                    speaker_id='p-1', audio_duration_ms=1500))
+        user = self.llm.calls[-1][-1]['content']
+        self.assertIn('p-1：打一张访客证', user)
+        self.assertIn('机器人：好的，请问您贵姓？', user)
+        self.assertIn('打一张访客证</event>', user)
+
+    async def test_idle_dialogue_starts_a_turn_without_judging(self):
+        collector.set_busy(False)
+        await self.feed(asr_event('中午吃啥', dialogue=True, audio_duration_ms=1500))
+        self.assertEqual(collector._output.qsize(), 1)
+        self.assertEqual(self.llm.calls, [])
+
+
+class DialogueUnderSteerModeTest(JudgeModeTest.__mro__[1]):
+    """默认的 steer 模式下，连续对话的语音也要走判定 —— 否则每句话都作废一次推理。"""
+    mode = 'steer'
+
+    async def test_dialogue_speech_is_judged_under_steer(self):
+        llm = FakeLLM({'中午吃啥': 'ignore'})
+        with mock.patch.object(collector, '_judge', steer_judge.Judge(
+                call=llm, apply=collector._apply_verdict, context=collector._judge_context,
+                settings=lambda: (None, 1.0))):
+            collector.set_busy(True)
+            await self.feed(asr_event('中午吃啥', dialogue=True, audio_duration_ms=1500))
+            for _ in range(30):
+                await asyncio.sleep(0)
+            await collector._judge.idle()
+            self.assertEqual(len(llm.calls), 1)
+            self.assertFalse(self.reconsider.is_set())
+            self.assertEqual(self.steered(), [])
+            collector._judge.stop()
+            collector._busy = False
+
+    async def test_non_dialogue_speech_keeps_plain_steer(self):
+        collector.set_busy(True)
+        await self.feed(asr_event('洗手间在哪', audio_duration_ms=1500))
+        self.assertEqual(self.steered(), ['洗手间在哪'])
+        self.assertTrue(self.reconsider.is_set())
+        collector._busy = False
+
+
+class ModeConfigTest(unittest.TestCase):
+
+    def test_judge_is_an_accepted_mode(self):
+        before = collector.get_interrupt_mode()
+        try:
+            collector.set_interrupt_mode('judge')
+            self.assertEqual(collector.get_interrupt_mode(), 'judge')
+            collector.set_interrupt_mode('bogus')
+            self.assertEqual(collector.get_interrupt_mode(), 'judge')
+        finally:
+            collector.set_interrupt_mode(before)
+
+    def test_judge_model_defaults_to_bg_model(self):
+        cfg = {'event': {'llm': {}}, 'subagent': {'bg_model': 'qwen-turbo'}}
+        with mock.patch.object(config, 'main', cfg):
+            self.assertEqual(collector._judge_settings(), ('qwen-turbo', 0.8))
+        cfg = {'event': {'llm': {'steer_judge_model': 'tiny', 'steer_judge_timeout_ms': 1200}},
+               'subagent': {'bg_model': 'qwen-turbo'}}
+        with mock.patch.object(config, 'main', cfg):
+            self.assertEqual(collector._judge_settings(), ('tiny', 1.2))
 
 
 if __name__ == '__main__':

@@ -7,6 +7,9 @@ collector.py — 双队列事件收集器。
       reconsider_event，叫醒可能正卡住的 LLM 请求/barrier 等待（不结束 turn）
     - interrupt: 触发 cancel_event，中止当前 turn
     - followup: 暂存 _priority_pending，等 turn 结束后 drain
+    - judge: 先过规则层，规则定不了的交给小模型四选一（interrupt/steer/queue/ignore），
+      再按结论走上面已有的路（见 steer_judge.py 和下面「忙时判定」一节）
+    - 带 `dialogue: true` 的语音（ASR 唤醒后连续对话）**在任何模式下**都走 judge
   - P=0 事件（sensor/scheduler 等）→ 独立节奏送 bg subagent，main agent 永远不看到
   - Ring buffer 保留所有事件（供 raw_input_info 按需查询）
   - 语音 barge-in 检测：ASR 事件 audio_duration_ms < 阈值时视为 backchannel 丢弃（唤醒词、停止词豁免）
@@ -79,7 +82,8 @@ _source_ring: dict[str, deque] = {}  # per-source ring buffer（所有事件）
 # 优先级判定规则
 _PRIORITY_SOURCES = {'asr', 'message', 'channel', 'subagent', 'acp', 'scheduler'}
 
-# 打断模式：steer(默认) | interrupt | followup
+# 打断模式：steer(默认) | interrupt | followup | judge
+_INTERRUPT_MODES = ('steer', 'interrupt', 'followup', 'judge')
 _interrupt_mode: str = "steer"
 # barge-in 阈值（ms），ASR 事件 duration_ms 低于此值时视为 backchannel 丢弃
 _barge_in_threshold_ms: int = 500
@@ -324,8 +328,12 @@ def _pending_has_same_asr_text(asr_text: str) -> bool:
 
 def set_busy(busy: bool):
     """由 agent loop 调用：标记当前是否正在执行 turn。"""
-    global _busy
+    global _busy, _turn_seq, _turn_steers
     _busy = busy
+    if busy:
+        # 新的一轮：改道计数清零；判定期间换了轮的结论靠 _turn_seq 认出来。
+        _turn_seq += 1
+        _turn_steers = 0
     if not busy:
         # turn 结束时立即排空所有 pending 队列，避免消息跨 turn 滞留
         _flush_all_pending()
@@ -350,9 +358,9 @@ def set_turn_priority(priority: int):
 
 
 def set_interrupt_mode(mode: str):
-    """设置打断模式：steer | interrupt | followup。"""
+    """设置打断模式：steer | interrupt | followup | judge。"""
     global _interrupt_mode
-    if mode in ('steer', 'interrupt', 'followup'):
+    if mode in _INTERRUPT_MODES:
         _interrupt_mode = mode
 
 
@@ -887,6 +895,269 @@ def _infer_channel(ev: dict) -> str:
     return 'sensor'
 
 
+# ── 忙时判定（interrupt_mode: judge）────────────────────────────────────────
+#
+# 规则和模型都在 steer_judge.py；这里只有两件事：给判定器备上下文，以及把结论落到
+# 已有的四条路上。没有新的执行路径 —— interrupt 就是 interrupt 模式现在做的事，
+# steer 就是 steer 模式现在做的事。
+
+_turn_seq: int = 0            # 每开一轮 +1；判定结论回来时据此认出「已经换轮了」
+_turn_steers: int = 0         # 这一轮已经改道几次（steer_judge.STEER_CAP_PER_TURN）
+_turn_trigger_text: str = ''  # 这一轮的触发事件（给判定器看）
+_recent_tool_calls: deque = deque(maxlen=5)
+# 机器人最近说出口的话：(ts, text)。回声规则和判定器都要用。来源是主 agent 派发的
+# 播报工具（按 x-resource: mouth 认）和系统自动播报 —— 见 note_robot_speech。
+_robot_speech: deque = deque(maxlen=3)
+_ROBOT_SPEECH_TTL_S = 120.0
+# 连续对话的流水：{ts, session_id, who, text}。判定器按 session_id 取最近 6 句。
+_dialogue_log: deque = deque(maxlen=40)
+_DIALOGUE_CONTEXT_LINES = 6
+# 最近一次见到的会话：end_dialogue 往它的 ASR topic 发结束指令。
+_last_dialogue: dict | None = None
+_judge: 'steer_judge.Judge | None' = None
+_JUDGE_TIMEOUT_MS_DEFAULT = 800
+
+
+def note_turn_started(trigger: dict) -> None:
+    """由 agent loop 在每轮开始时调用：记下这一轮在处理什么。"""
+    global _turn_trigger_text
+    text = trigger.get('text', '') if isinstance(trigger, dict) else ''
+    _turn_trigger_text = str(text or '')[-800:]
+    _recent_tool_calls.clear()
+
+
+def note_tool_call(name: str, args) -> None:
+    """由 agent loop 在派发每个工具时调用。只留短摘要 —— 判定器要的是「在干什么」。"""
+    short = name.split('__')[-1] if name.startswith('mcp__') else name
+    try:
+        shown = _json.dumps({k: v for k, v in (args or {}).items()
+                             if not str(k).startswith('_')}, ensure_ascii=False)
+    except (TypeError, ValueError):
+        shown = ''
+    if len(shown) > 160:
+        shown = shown[:160] + '…'
+    _recent_tool_calls.append(f'{short}({shown})')
+
+
+def note_robot_speech(text: str) -> None:
+    """机器人要说出口的一句话。回声规则拿它和带 robot_speaking 的转写比对。
+
+    记的是**派发时**的文本，不是「正在播的那一段」：agent-core 不知道 TTS 播到了
+    第几个字，也不知道一句何时真正播完（ACP 回执是「发布完」不是「播完」）。所以
+    比对用最近几句、有效期 _ROBOT_SPEECH_TTL_S —— 是否真的重叠由 ASR 的
+    robot_speaking 来说，这里只回答「像不像机器人自己的话」。
+    """
+    text = (text or '').strip()
+    if not text:
+        return
+    _robot_speech.append((time.time(), text))
+    if _last_dialogue and not _last_dialogue.get('ended'):
+        _dialogue_log.append({'ts': time.time(), 'session_id': _last_dialogue['session_id'],
+                              'who': '机器人', 'text': text[:200]})
+
+
+def _recent_robot_speech() -> list[str]:
+    horizon = time.time() - _ROBOT_SPEECH_TTL_S
+    return [text for ts, text in _robot_speech if ts >= horizon]
+
+
+def asr_topic_of(source: str) -> str | None:
+    """事件 source 对应的 ASR 输出 topic。只有 DDS 来的才知道（`dds:<topic>`）。"""
+    if isinstance(source, str) and source.startswith('dds:/'):
+        return source[4:]
+    return None
+
+
+def _note_dialogue(ev: dict, facts: 'steer_judge.Facts') -> None:
+    global _last_dialogue
+    previous = _last_dialogue or {}
+    same = previous.get('session_id') == facts.session_id
+    _last_dialogue = {
+        'session_id': facts.session_id,
+        'topic': asr_topic_of(facts.source) or (previous.get('topic') if same else None),
+        'opened_by': facts.session_opened_by or (previous.get('opened_by') if same else None),
+        'ts': time.time(),
+        # end_dialogue 之后 ASR 还可能补发这个会话里最后几句；那不代表会话又开了。
+        'ended': bool(same and previous.get('ended')),
+    }
+    if facts.text and not facts.wake_only:
+        _dialogue_log.append({'ts': time.time(), 'session_id': facts.session_id,
+                              'who': facts.speaker or '未识别的人', 'text': facts.text[:200]})
+
+
+def last_dialogue() -> dict | None:
+    return dict(_last_dialogue) if _last_dialogue else None
+
+
+def mark_dialogue_ended(session_id: str) -> None:
+    if _last_dialogue and _last_dialogue.get('session_id') == session_id:
+        _last_dialogue['ended'] = True
+
+
+def _judge_context(facts_list: list) -> dict:
+    goals = []
+    try:
+        import task_store
+        goals = [t.goal for t in task_store.active_tasks()][:3]
+    except Exception:  # noqa: BLE001 - 少了任务目标照样能判
+        pass
+    speech = ''
+    recent = [(ts, text) for ts, text in _robot_speech
+              if ts >= time.time() - _ROBOT_SPEECH_TTL_S]
+    if recent:
+        ts, text = recent[-1]
+        speech = f'{text[:300]}（{int(time.time() - ts)} 秒前开始说）'
+    session_ids = [f.session_id for f in facts_list if f.session_id]
+    dialogue = []
+    if session_ids:
+        sid = session_ids[-1]
+        lines = [e for e in _dialogue_log if e['session_id'] == sid]
+        # 待判定的那几句也在流水里了，别让它们在「最近说过的话」里再出现一遍
+        pending = {f.text for f in facts_list}
+        lines = [e for e in lines if not (e['who'] != '机器人' and e['text'] in pending)]
+        dialogue = [f'{e["who"]}：{e["text"]}' for e in lines[-_DIALOGUE_CONTEXT_LINES:]]
+    return {
+        'trigger': _turn_trigger_text,
+        'goals': goals,
+        'tool_calls': list(_recent_tool_calls),
+        'robot_speech': speech,
+        'dialogue': dialogue,
+    }
+
+
+def _judge_settings() -> tuple[str | None, float]:
+    """判定用的模型和超时。每次调用前现读，改配置不用重启。
+
+    模型默认跟后台旁听的 bg_model 一样（它也是 None = 主模型）：判定只是四选一，
+    用不上主模型。
+    """
+    llm_cfg = config.main.get('event', {}).get('llm', {}) or {}
+    model = llm_cfg.get('steer_judge_model') or (config.main.get('subagent') or {}).get('bg_model')
+    try:
+        timeout_ms = float(llm_cfg.get('steer_judge_timeout_ms', _JUDGE_TIMEOUT_MS_DEFAULT))
+    except (TypeError, ValueError):
+        timeout_ms = _JUDGE_TIMEOUT_MS_DEFAULT
+    return (model or None), max(0.05, timeout_ms / 1000.0)
+
+
+async def _judge_llm(messages: list[dict], model: str | None) -> str:
+    import client
+    response = await client.call(message_list=messages, tool_list=[],
+                                 model_override=model,
+                                 caller_info={'agent_type': 'steer_judge'})
+    return (response or {}).get('content') or ''
+
+
+def _get_judge() -> 'steer_judge.Judge':
+    global _judge
+    if _judge is None:
+        _judge = steer_judge.Judge(call=_judge_llm, apply=_apply_verdict,
+                                   context=_judge_context, settings=_judge_settings)
+    return _judge
+
+
+async def _judge_route(ev: dict, facts: 'steer_judge.Facts') -> None:
+    """忙时的一条事件：规则层定得了就直接落，定不了交给模型。"""
+    rule = steer_judge.rule_verdict(facts, barge_in_threshold_ms=_barge_in_threshold_ms,
+                                    recent_robot_speech=_recent_robot_speech())
+    if rule is not None:
+        verdict, reason = rule
+        await _apply_verdict(ev, facts, verdict, reason, 'rule', _turn_seq)
+        return
+    judge = _get_judge()
+    if not judge.rate_ok():
+        await _apply_verdict(ev, facts, 'queue',
+                             f'判定超过每分钟 {steer_judge.RATE_CAP_PER_MIN} 次，只走规则',
+                             'rule', _turn_seq)
+        return
+    judge.submit(ev, facts, _turn_seq)
+
+
+def _put_steering(ev: dict) -> None:
+    try:
+        _steering_queue.put_nowait(ev)
+    except asyncio.QueueFull:
+        _priority_pending.append(ev)   # 满了退化为 followup，和 steer 模式一致
+
+
+def _as_overheard(ev: dict) -> dict:
+    """把一句判为 ignore 的会话语音改写成「旁边听到的话」，交给 P=0 那条路。
+
+    标上 `background` 和 `log_type`：前者让它进活动流（_asr_background_entry），
+    后者让 bg buffer 把它当日志逐条保留，而不是当读数只留最新一条。
+    """
+    fields = _asr_fields(ev)
+    fields.update({'background': True, 'log_type': True, 'priority': 0})
+    out = dict(ev)
+    out['text'] = _json.dumps(fields, ensure_ascii=False)
+    out['payload'] = {}
+    return out
+
+
+async def _apply_verdict(ev: dict, facts: 'steer_judge.Facts', verdict: str, reason: str,
+                         by: str, turn_seq: int) -> None:
+    """把一个结论落到已有的处理路径上。规则层和模型判定共用。"""
+    global _turn_steers
+    if verdict == steer_judge.DEFER:
+        _priority_pending.append(ev)
+        return
+
+    if not _busy and verdict != steer_judge.DROP:
+        # 判定期间这一轮结束了。空闲时不判定（设计稿 §5）：直接开一轮，由主 agent
+        # 自己决定回不回应 —— 包括原本会判成 ignore 的那句。
+        await _emit_batch([ev], urgent=True)
+        await _push_judge_activity(facts, 'idle', '判定期间这一轮已结束，直接开新一轮', by)
+        return
+    if turn_seq != _turn_seq and verdict in ('interrupt', 'steer'):
+        # 结论是对着上一轮判的；对新这一轮不一定成立。宁可晚一点，也不乱打断。
+        verdict, reason = 'queue', f'{reason}（判定期间换了一轮，改为 queue）'
+    if verdict == 'ignore' and not facts.dialogue:
+        verdict, reason = 'queue', f'{reason}（非会话语音不能忽略）'
+    if verdict == 'steer' and _turn_steers >= steer_judge.STEER_CAP_PER_TURN:
+        verdict, reason = 'queue', (f'{reason}（本轮已改道 {_turn_steers} 次，'
+                                    f'第 {_turn_steers + 1} 次起改为 queue）')
+
+    if verdict == 'interrupt':
+        _priority_pending.append(ev)
+        # 和 interrupt 模式同一条路：turn 抛 TurnCancelled，run_forever 接住后调
+        # _interrupt_active_outputs —— TTS、动作、ACP pending 都在那里停。
+        if _cancel_event:
+            _cancel_event.set()
+    elif verdict == 'steer':
+        _turn_steers += 1
+        _put_steering(ev)
+        if _reconsider_event:
+            _reconsider_event.set()
+    elif verdict == 'queue':
+        _put_steering(ev)
+    elif verdict == 'ignore':
+        overheard = _as_overheard(ev)
+        _bg_buffer_add(overheard)
+        await _push_asr_background(overheard)
+    # DROP：什么都不做（回声、重复）
+
+    print(f'[collector] judge[{by}] {verdict}: "{facts.text[:30]}" — {reason}')
+    if not (by == 'rule' and facts.queue_only_source):
+        # 回执/定时检查每轮好几条，规则早就定死了，进活动流只会冲掉有用的行。
+        await _push_judge_activity(facts, verdict, reason, by)
+
+
+async def _push_judge_activity(facts: 'steer_judge.Facts', verdict: str, reason: str,
+                               by: str) -> None:
+    """每条忙时判定的事件在活动流里一行。永不抛：显示不能影响分流。"""
+    payload = {'verdict': verdict, 'reason': reason, 'by': by,
+               'text': facts.text, 'source': facts.source}
+    if facts.speaker:
+        payload['speaker'] = facts.speaker
+    if facts.dialogue:
+        payload['dialogue'] = True
+    try:
+        from api.motus_stream import push_event
+        await push_event({'type': 'steer_judge', 'payload': payload})
+    except Exception as error:  # noqa: BLE001
+        print(f'[collector] push steer_judge failed: {error}')
+
+
 # ── 主循环 ────────────────────────────────────────────────────────────────────
 
 _gated_since: float | None = None
@@ -986,14 +1257,25 @@ async def _drain_loop():
             _source_ring[source] = deque(maxlen=ring_size)
         _source_ring[source].append(ev)
 
+        facts = _event_facts(ev)
+        if facts.is_asr and facts.session_id:
+            _note_dialogue(ev, facts)
+
         if priority > 0:
             # ── P>0: 送 main agent ──
             if not _busy:
                 await _emit_batch([ev], urgent=True)
             else:
+                # 忙时判定。连续对话里的语音（dialogue: true）在**任何**模式下都走
+                # 这条路：会话窗口里每一句话都是 P=1，在默认的 steer 模式下每句都会
+                # 作废一次在飞的推理 —— 一屋子人聊天，主 agent 就一轮也做不完。
+                if _interrupt_mode == 'judge' or facts.dialogue:
+                    await _judge_route(ev, facts)
+                    continue
+
                 # Barge-in 检测：ASR 事件太短时视为 backchannel，丢弃。时长和唤醒标记
                 # 都要从 _asr_fields 读 —— 见那里为什么只读 payload 会静默失效。
-                if steer_judge.is_barge_in_backchannel(_event_facts(ev), _barge_in_threshold_ms):
+                if steer_judge.is_barge_in_backchannel(facts, _barge_in_threshold_ms):
                     continue  # backchannel，不打断
 
                 # ASR 去重：busy 时如果相同 text 已在排队中，丢弃重复
@@ -1119,3 +1401,6 @@ def start():
     asyncio.ensure_future(_bg_trigger_loop())
     interval = event_cfg.get('trigger_interval_ms', 1000)
     print(f'[collector] started: dual-queue mode, bg_interval={interval}ms, interrupt_mode={_interrupt_mode}, barge_in={_barge_in_threshold_ms}ms')
+    _model, _timeout = _judge_settings()
+    print(f'[collector] steer judge: model={_model or "(main)"}, timeout={int(_timeout * 1000)}ms, '
+          f'used for {"all busy events" if _interrupt_mode == "judge" else "dialogue speech only"}')

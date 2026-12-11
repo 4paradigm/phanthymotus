@@ -66,7 +66,11 @@ _DB_DEFAULTS = {
             'turn_compact_keep_recent': 12,     # turn 内 compaction 保留最近 N 条完整
             'save_compact_chars': 500,          # turn 保存时 tool result 截断到此长度
             'source_ring_size': 50,             # per-source ring buffer 大小（供 raw_input_info 查询）
-            'interrupt_mode': 'steer',          # 打断模式: steer | interrupt | followup
+            'interrupt_mode': 'steer',          # 打断模式: steer | interrupt | followup | judge
+            # 忙时判定（interrupt_mode=judge，以及任何模式下带 dialogue 的语音）用的小模型。
+            # 空 = 跟 subagent.bg_model 一样（它也空就是主模型）。
+            'steer_judge_model': None,
+            'steer_judge_timeout_ms': 800,      # 判定超时，超时按 queue 处理
             'barge_in_threshold_ms': 500,       # 语音 barge-in 阈值（ms），低于此值视为 backchannel
             # 主动播报：距上次面向用户的输出多久没动静就自动生成并播报一句进展汇报。
             # 0 = 关闭。播放期间不计时（正在说话时根本没有计时器）。
