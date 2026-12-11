@@ -167,6 +167,9 @@ build() {
         docker run --privileged --rm "${BINFMT_IMAGE}" --install arm64
         platform_args=(--platform linux/arm64)
     }
+    # BUILD_NETWORK=host on the ADU, whose dockerd runs with "bridge": "none"
+    # (see build_common.sh do_build).
+    [ -n "${BUILD_NETWORK:-}" ] && platform_args+=(--network "${BUILD_NETWORK}")
     docker build "${platform_args[@]+"${platform_args[@]}"}" \
         --build-arg "UBUNTU_IMAGE=${ubuntu_image}" \
         --build-arg "APT_MIRROR=${APT_MIRROR:-}" \

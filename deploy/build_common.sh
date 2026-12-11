@@ -82,6 +82,9 @@ do_build() {
     done
     # set -u 下空数组展开会报 unbound，用 ${a[@]+...} 兜住
     build_args+=(${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"})
+    # BUILD_NETWORK=host：构建容器用宿主网络。智元 A3 的 ADU（DRIVE OS）的 dockerd 配了
+    # "bridge": "none"，默认网络下 RUN apt-get / pip 一个包都取不到。其他机器不用设。
+    [ -n "${BUILD_NETWORK:-}" ] && build_args+=(--network "${BUILD_NETWORK}")
 
     if ${IS_ARM64}; then
         echo "[native ARM64] docker build"
