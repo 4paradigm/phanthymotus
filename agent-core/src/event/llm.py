@@ -283,6 +283,7 @@ def _is_utterance(name: str) -> bool:
     没申报 `x-resource` 的播报工具认不出来，照旧被压 —— 和 barrier/on_notify 一样
     只认申报，不猜。
     """
+    name = mcp_client.canonical_tool_name(name)
     if name == 'mcp__channel__channel_reply':
         return True
     if not name.startswith('mcp__'):
@@ -807,6 +808,7 @@ def _needs_barrier(name: str, call_args: dict = None) -> tuple[bool, frozenset |
     模块级函数，因为主循环和 subagent 都要用同一套判定 —— 它原来是 `_dispatch` 里的
     嵌套函数，subagent 那条路（subagent/agent.py 的 MCP 分支）因此完全没有 barrier。
     """
+    name = mcp_client.canonical_tool_name(name)
     if not name.startswith('mcp__'):
         return False, None
     parts = name.split('__')
@@ -2934,7 +2936,11 @@ class Event:
 
             async def _dispatch(call: dict) -> dict:
                 nonlocal _finish_deferred, _channel_replied
-                name   = call['function']['name']
+                raw_name = call['function']['name']
+                name = mcp_client.canonical_tool_name(raw_name)
+                if name != raw_name:
+                    print(f'[mcp] {raw_name} is not a tool name — resolved to '
+                          f'{name.split("__", 2)[2]}; the model repeated the MCP id')
                 # 模型写歪 arguments（被 max_tokens 截断、或者干脆不是 JSON）是随机
                 # 发生的。这里以前不设防，一次 JSONDecodeError 直接冒到 run_forever
                 # 的兜底 except，整个 turn 连同已经做完的活一起丢掉，日志里只留一行
@@ -3100,6 +3106,7 @@ class Event:
 
             # 顺序执行工具调用（尊重 LLM 输出顺序），连续 sensor 工具批量并行
             def _is_sensor(name: str) -> bool:
+                name = mcp_client.canonical_tool_name(name)
                 if not name.startswith('mcp__'):
                     return False
                 mcp_id = name.split('__')[1]

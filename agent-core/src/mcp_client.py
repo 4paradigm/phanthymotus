@@ -722,12 +722,15 @@ def _register_internal_mcps():
         if not mcp_id or mcp_id in registry:
             continue
         tools = m.get('tools', [])
+        tool_names = []
         schemas = {}
         input_schemas = {}
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
             tool_name = tool.get('name', '')
+            if tool_name:
+                tool_names.append(tool_name)
             full_name = f'mcp__{mcp_id}__{tool_name}'
             # Build schema in the format LLM expects
             schema = {
@@ -740,6 +743,7 @@ def _register_internal_mcps():
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
+            'tools': tool_names,
             'schemas': schemas,
             'input_schemas': input_schemas,
             'tool_groups': {},
@@ -832,6 +836,33 @@ async def _push_file(mcp_id: str, url: str, local_path: str) -> str:
     return payload['path']
 
 
+def canonical_tool_name(full_name: str) -> str:
+    """Normalize a doubled MCP-id tool name back to its canonical form.
+
+    Observed on U1: the model called `mcp__channel__channel__channel_reply`
+    instead of `mcp__channel__channel_reply`. Keep this conservative — only
+    strip the repeated `<mcp_id>__` prefix when `full_name` is not already in
+    `split_map` or declared as a bare tool, and the remainder after the last
+    `__` is a declared tool of `mcp_id`.
+    """
+    if not isinstance(full_name, str) or not full_name.startswith('mcp__'):
+        return full_name
+    parts = full_name.split('__', 2)
+    if len(parts) != 3:
+        return full_name
+    _, mcp_id, tool_name = parts
+    info = registry.get(mcp_id) or {}
+    if full_name in (info.get('split_map') or {}):
+        return full_name
+    declared_tools = info.get('tools') or []
+    if tool_name in declared_tools or '__' not in tool_name:
+        return full_name
+    candidate_tool, _, candidate_action = tool_name.rpartition('__')
+    if candidate_tool == mcp_id and candidate_action in declared_tools:
+        return f'mcp__{mcp_id}__{candidate_action}'
+    return full_name
+
+
 async def call_tool(full_name: str, args: dict) -> str:
     """
     调用 MCP 工具。full_name 格式: 'mcp__<mcp_id>__<tool_name>'
@@ -840,6 +871,12 @@ async def call_tool(full_name: str, args: dict) -> str:
     返回工具结果的文本表示（用于填入 tool role 消息）。
     图片内容返回 OpenAI multi-modal list。
     """
+    canonical = canonical_tool_name(full_name)
+    if canonical != full_name:
+        print(f'[mcp] {full_name} is not a tool name — resolved to '
+              f'{canonical.split("__", 2)[2]}; the model repeated the MCP id')
+        full_name = canonical
+
     # 优先查找 split_map（拆分工具的反向解析）
     mcp_id = None
     tool_name = None
@@ -1221,8 +1258,11 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
             )
         return f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".'
 
-    # Default: return info for other internal tools
-    return json.dumps({'status': 'ok', 'tool': tool_name})
+    available = (registry.get(mcp_id) or {}).get('tools') or []
+    if available:
+        return (f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}". '
+                f'Available: {", ".join(available)}')
+    return f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}".'
 
 
 # ── ACP: 异步动作完成协议 ─────────────────────────────────────────────────────
@@ -1665,6 +1705,7 @@ def resolve_tool_binding(name: str, args: dict) -> tuple[str, str, str | None] |
     silently stop matching for whichever convention they didn't hardcode.
     Returns None if `name` isn't a currently-registered tool of any device.
     """
+    name = canonical_tool_name(name)
     for mcp_id, info in registry.items():
         split = info.get('split_map', {}).get(name)
         if split:
