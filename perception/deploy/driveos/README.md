@@ -7,7 +7,7 @@ or engines run on the other. It is its own platform line end to end:
 
 | | JetPack lines | DRIVE OS line |
 |---|---|---|
-| base image | `jetson-base:jp*-torch` | `driveos-base:dos70-jazzy` (`deploy/prepare_driveos_base.sh`) |
+| base image | `jetson-base:jp*-torch` | `driveos-base:dos70-jazzy-r2` (`deploy/prepare_driveos_base.sh`; r2 adds cuDNN/cuFFT/cuRAND) |
 | Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.driveos` |
 | build | `build_perception.sh --jp-version 6.1` | `build_perception.sh --driveos-version 7.0` |
 | image tag | `release.<date>.<sha>-jetson-jp6.1` | `release.<date>.<sha>-driveos7.0` |

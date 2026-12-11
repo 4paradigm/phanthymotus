@@ -1,5 +1,5 @@
 # ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
-# Base: driveos-base:dos70-jazzy (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
+# Base: driveos-base:dos70-jazzy-r2 (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
 # 12.8 runtime, TensorRT 10.13). See deploy/prepare_driveos_base.sh.
 #
 # A separate file from Dockerfile.jetson, not another JP_VERSION branch in it:
@@ -22,7 +22,7 @@
 #   ./deploy/build_perception.sh --driveos-version 7.0 --mirror tuna
 # ────────────────────────────────────────────────────────────────────────────
 
-ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy
+ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy-r2
 FROM ${BASE_IMAGE}
 ARG PYPI_MIRROR APT_MIRROR
 
