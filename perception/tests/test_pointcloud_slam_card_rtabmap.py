@@ -159,7 +159,7 @@ def test_budget_defaults_are_generic_and_not_robot_preset_values(tmp_path):
         assert plugin._settings()['max_working_nodes'] == 3000
         assert plugin._settings()['max_update_ms'] == 3000
         assert 'cloud_frame' not in plugin._settings()
-        assert list(plugin.get_tools()[0]['configSchema']['properties']) == ['child_from_cloud']
+        assert list(plugin.get_tools()[0]['configSchema']['properties']) == ['child_from_cloud', 'force_3dof']
     finally:
         plugin.shutdown()
     tuned = module.PointCloudSlamPlugin(
@@ -184,7 +184,7 @@ def test_native_database_save_is_idempotent_and_old_geometry_config_is_not_expos
     assert len(maps) == 1 and maps[0]['name'] == 'Hall'
     assert list(Path(module._ARCHIVE_DIR).glob('maps/*/revisions/*/*.db'))
     props = card.get_tools()[0]['configSchema']['properties']
-    assert set(props) == {'child_from_cloud'}
+    assert set(props) == {'child_from_cloud', 'force_3dof'}
 
 
 def test_places_use_current_session_and_persist_in_selected_map(card):
@@ -438,7 +438,7 @@ def test_saving_displayed_defaults_preserves_loaded_resource_budgets():
                                           'preview_interval_s': 2}, _FakeExecutor())
     try:
         props = plugin.get_tools()[0]['configSchema']['properties']
-        assert set(props) == {'child_from_cloud'}
+        assert set(props) == {'child_from_cloud', 'force_3dof'}
         displayed = {key: value['default'] for key, value in props.items() if 'default' in value}
         result = call(plugin, 'config', **displayed)
         assert result['state'] == 'configured'
@@ -731,9 +731,12 @@ def test_stop_waits_for_view_already_admitted_before_selection_lock(card, monkey
 
 def test_canvas_config_surface_is_child_from_cloud_only(card):
     props = card.get_tools()[0]['configSchema']['properties']
-    assert list(props) == ['child_from_cloud']
+    assert list(props) == ['child_from_cloud', 'force_3dof']
     assert props['child_from_cloud']['scope'] == 'instance'
     assert props['child_from_cloud']['title'] and props['child_from_cloud']['description']
+    assert props['force_3dof']['type'] == 'boolean' and props['force_3dof']['default'] is False
+    assert call(card, 'config', force_3dof=True)['config']['force_3dof'] is True
+    assert call(card, 'config', force_3dof='yes')['state'] == 'error'
     assert 'advanced' not in props['child_from_cloud']
     for removed in ('robot', 'cloud_frame', 'child_frame', 'clock_id', 'voxel_size_m',
                     'max_working_nodes', 'max_update_ms', 'preview_interval_s',
@@ -759,7 +762,7 @@ def test_deployment_resource_overrides_survive_stale_canvas_robot(card):
                                           'voxel_size_m': .05,
                                           'preview_max_points': 20000}, _FakeExecutor())
     props = plugin.get_tools()[0]['configSchema']['properties']
-    assert set(props) == {'child_from_cloud'}
+    assert set(props) == {'child_from_cloud', 'force_3dof'}
     displayed = {key: value['default'] for key, value in props.items() if 'default' in value}
     try:
         assert plugin._settings()['max_gap_ms'] == 123
@@ -889,7 +892,7 @@ def test_retired_robot_selector_is_ignored_on_replay(card):
     plugin = module.PointCloudSlamPlugin({'robot': 'Bumi'}, _FakeExecutor())
     try:
         props = plugin.get_tools()[0]['configSchema']['properties']
-        assert set(props) == {'child_from_cloud'}
+        assert set(props) == {'child_from_cloud', 'force_3dof'}
         assert 'default' not in props['child_from_cloud']
         result = call(plugin, 'config', robot='G1', input_policy='experimental',
                       max_frames=5, clock_relation_verified=False)

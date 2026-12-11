@@ -30,7 +30,7 @@ _DEFAULTS = {'max_gap_ms': 200, 'max_age_s': 2,
              'voxel_size_m': .08, 'max_working_nodes': 3000, 'max_update_ms': 3000,
              'max_disk_bytes': 2147483648, 'reserve_bytes': 1073741824,
              'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS,
-             'max_dynamic_mount_skew_ms': None, 'native_parameters': {}}
+             'max_dynamic_mount_skew_ms': None, 'force_3dof': False, 'native_parameters': {}}
 _RETIRED = {'robot', 'input_policy', 'clock_relation_verified', 'extrinsic_calibrated',
             'preview_enabled', 'preview_backend', 'preview_geometry', 'preview_relocalization',
             'preview_odom_sigmas', 'archive_name', 'restore_archive',
@@ -93,6 +93,9 @@ def _config_properties():
         'child_from_cloud': {'type': 'string', 'scope': 'instance',
                              'title': 'Cloud to odometry reference transform',
                              'description': 'Rigid 4x4 transform, meters (JSON)'},
+        'force_3dof': {'type': 'boolean', 'default': False, 'scope': 'instance',
+                       'title': 'Planar 3-DoF constraint (Reg/Force3DoF)',
+                       'description': '开启平面约束（仅优化 x/y/yaw，抑制室内平地建图 Z 轴分层；斜坡/上下楼场景请关闭）'},
     }
 
 
@@ -393,6 +396,8 @@ class PointCloudSlamPlugin:
         absence is reported when mapping starts instead of while saving config.
         """
         from .pointcloud_slam_rtabmap import native_overrides
+        if not isinstance(cfg.get('force_3dof', False), bool):
+            raise ValueError('force_3dof must be a boolean')
         native_overrides(cfg.get('native_parameters', {}))
         if cfg.get('extrinsic_mode', 'static') not in ('static', 'dynamic'):
             raise ValueError('extrinsic_mode must be static or dynamic')

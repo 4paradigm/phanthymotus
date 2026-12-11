@@ -283,7 +283,12 @@ def test_native_overrides_support_gravity_constraints_and_reject_bad_types(tmp_p
     })
     assert params['Optimizer/GravitySigma'] == '0.15'
     assert params['Mem/UseOdomGravity'] == 'true'
-    assert params['Reg/Force3DoF'] == 'true'
+    assert 'Reg/Force3DoF' not in params
+    planar = mod.mapping_parameters(tmp_path / 'grav.db', '/private/grav', {
+        'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300,
+        'max_update_ms': 100, 'force_3dof': True,
+    })
+    assert planar['Reg/Force3DoF'] == 'true'
     assert mod.native_overrides({'Mem/UseOdomGravity': False}) == {'Mem/UseOdomGravity': 'false'}
     assert mod.native_overrides({'Reg/Force3DoF': False}) == {'Reg/Force3DoF': 'false'}
     for bad in (

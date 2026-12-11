@@ -58,8 +58,7 @@ def mapping_parameters(database_path, namespace, settings):
         'approx_sync': False, 'topic_queue_size': settings['max_pending'],
         'sync_queue_size': settings['max_pending'], 'qos_odom': 1, 'qos_scan': 1,
         'wait_for_transform': .2, 'latch': True,
-        'Reg/Strategy': '1', 'Reg/Force3DoF': 'true',
-        'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
+        'Reg/Strategy': '1', 'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
         'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
         'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
@@ -99,6 +98,8 @@ def mapping_parameters(database_path, namespace, settings):
             # can distort them or create a false proximity loop.
             parameters.update({'RGBD/NeighborLinkRefining': 'false',
                                'RGBD/ProximityBySpace': 'false'})
+    if settings.get('force_3dof'):
+        parameters['Reg/Force3DoF'] = 'true'
     parameters.update(native_overrides(settings.get('native_parameters', {})))
     return parameters
 
