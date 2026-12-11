@@ -200,6 +200,13 @@ DELAY_STALE_AFTER_FAR_ACTIVE_S = 15.0
 SILENCE_RMS = 60.0
 
 
+def _as_bool(value: Any) -> bool:
+    """A config flag as the canvas or config.yaml may send it: bool, 0/1 or text."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
 def _chunk_timestamp(message: Any) -> float:
     """Publisher's stamp, falling back to now.
 
@@ -1033,6 +1040,18 @@ TOOLS = [
                         "which case this card cannot tell when it is talking."
                     ),
                 },
+                "mute_while_talking": {
+                    "type": "boolean",
+                    "title": "机器人说话时静音麦克风（半双工）",
+                    "default": False,
+                    "scope": "instance",
+                    "description": (
+                        "开启后，机器人说话期间到它的声音传进麦克风为止（测得的回声延迟加 0.2 s）"
+                        "麦克风只输出静音：机器人自己的话一个字都进不了 ASR，代价是它说话时"
+                        "不能被打断（唤醒词也不行）。只给回声消除做不干净的机器人开——例如麦克风"
+                        "和音箱不在同一台设备上（U1 前台用浏览器远程麦）。默认关。"
+                    ),
+                },
             },
         },
         "topic_in": [{"format": AUDIO_FORMAT, "desc": "microphone audio"}],
@@ -1063,7 +1082,8 @@ class _EchoCancellationNode(Node):
 
     def __init__(self, input_topic: str, ref_topic: str = '', *,
                  node_suffix: str = '', mute_tail: str = DEFAULT_MUTE_TAIL,
-                 removal_strength: str = DEFAULT_REMOVAL_STRENGTH) -> None:
+                 removal_strength: str = DEFAULT_REMOVAL_STRENGTH,
+                 mute_while_talking: bool = False) -> None:
         super().__init__(f"echo_cancellation_{node_suffix}" if node_suffix
                          else "echo_cancellation")
         self._input_topic = input_topic or ''
@@ -1078,6 +1098,8 @@ class _EchoCancellationNode(Node):
         self._mute_tail = mute_tail if mute_tail in MUTE_TAIL_CHOICES else DEFAULT_MUTE_TAIL
         self._removal_strength = (removal_strength if removal_strength in SUPPRESSION_STRENGTHS
                                   else DEFAULT_REMOVAL_STRENGTH)
+        # Opt-in half-duplex. See `_muted_by_choice`.
+        self._mute_while_talking = _as_bool(mute_while_talking)
 
         self._node_lock = threading.RLock()
         self._retired = False
@@ -1101,7 +1123,10 @@ class _EchoCancellationNode(Node):
         self._pending = b''        # mic samples not yet a whole block
         self._pending_t = 0.0      # time of the first pending sample
         self._out = b''            # cancelled samples not yet published
-        self._out_t = 0.0
+        # Mic-timeline time just past the last sample in `_out`. Every published
+        # stamp is derived from it (see `_cancel`), so a resync of the timeline
+        # reaches the output at once instead of never.
+        self._out_end_t = 0.0
 
         self._stats_lock = threading.Lock()
         self._stats: Dict[str, int] = {
@@ -1120,9 +1145,10 @@ class _EchoCancellationNode(Node):
         self._ref_sub = None
 
         log.info("[echo_cancellation] node created: mic=%s -> %s, robot_voice=%s, "
-                 "strength=%s",
+                 "strength=%s, mute_while_talking=%s",
                  self._input_topic or "(none)", self._output_topic or "(none)",
-                 self._ref_topic or "(none)", self._removal_strength)
+                 self._ref_topic or "(none)", self._removal_strength,
+                 self._mute_while_talking)
 
     # ── lifecycle ────────────────────────────────────────────────────────
 
@@ -1183,7 +1209,8 @@ class _EchoCancellationNode(Node):
         return {"state": "idle"}
 
     def apply_config(self, mute_tail: Optional[str] = None,
-                     removal_strength: Optional[str] = None) -> None:
+                     removal_strength: Optional[str] = None,
+                     mute_while_talking: Optional[Any] = None) -> None:
         """Change the live knobs. Neither needs the node rebuilt.
 
         `robot_voice_topic` is not here on purpose — a subscription cannot be
@@ -1200,6 +1227,30 @@ class _EchoCancellationNode(Node):
                     # Live, without discarding the converged filter: the
                     # suppressor sits after it and shares no state with it.
                     self._aec.set_strength(removal_strength)
+            if mute_while_talking is not None:
+                self._mute_while_talking = _as_bool(mute_while_talking)
+
+    def _muted_by_choice(self, stamp: float) -> bool:
+        """Half-duplex, when the operator asked for it: silence while the robot is audible.
+
+        The card's own position is that a permanently half-duplex microphone is
+        the one thing it must not be, and by default it is not. But cancellation
+        needs the speaker and the microphone on one clock, and some robots do
+        not have that: U1 at the front desk (12-10) hears through a browser on
+        the reception PC, 990 ms behind the reference and with 12% of its chunks
+        arriving late, and the filter there buys 0 dB. Its own sentences reached
+        ASR whole; and because a visitor answers within a breath of the robot's
+        question, VAD joined "robot's question + visitor's answer" into one
+        utterance, which ASR then discarded as echo — the answer with it.
+
+        The window is the gate the warmup already uses: from the reference
+        chunk's stamp to its end plus `_tail_s()` (the measured delay + 0.2 s),
+        so it ends when the robot's last word has actually left the room.
+        """
+        if not self._mute_while_talking:
+            return False
+        with self._gate_lock:
+            return stamp < self._mute_until
 
     # ── the gate ─────────────────────────────────────────────────────────
 
@@ -1345,10 +1396,10 @@ class _EchoCancellationNode(Node):
             # nothing to remove, so the audio passes through. Muting here would
             # be a permanent half-duplex microphone, which is the one behaviour
             # this card must not have.
-            muted = False
+            muted = self._muted_by_choice(timestamp)
             if measured is None:
                 with self._gate_lock:
-                    muted = timestamp < self._mute_until
+                    muted = muted or timestamp < self._mute_until
             with self._stats_lock:
                 self._stats["cancel_waiting_for_delay"] += 1
                 if measured is not None:
@@ -1363,6 +1414,13 @@ class _EchoCancellationNode(Node):
                 if resynced and self._pending:
                     with self._stats_lock:
                         self._stats["cancel_resyncs"] += 1
+                if resynced:
+                    # The produced remainder belongs to the old timeline too.
+                    # Kept, it would be stamped back from the new `_out_end_t`
+                    # as if contiguous with what follows — dated inside the gap.
+                    # Dropped like `_pending`: under one chunk, and the gap has
+                    # already cost more.
+                    self._out = b''
                 self._pending = pcm
                 self._pending_t = start_t
             else:
@@ -1372,7 +1430,6 @@ class _EchoCancellationNode(Node):
 
             block_bytes = AEC_BLOCK * BYTES_PER_SAMPLE
             produced = bytearray()
-            produced_t = self._pending_t
             while len(self._pending) >= block_bytes:
                 block = np.frombuffer(self._pending[:block_bytes],
                                       dtype='<i2').astype(np.float32)
@@ -1383,16 +1440,27 @@ class _EchoCancellationNode(Node):
                 self._pending_t += AEC_BLOCK / SAMPLE_RATE
 
             if produced:
-                if not self._out:
-                    self._out_t = produced_t
                 self._out += bytes(produced)
+                # `_pending_t` now sits just past the last produced sample.
+                self._out_end_t = self._pending_t
 
             if len(self._out) < len(pcm):
                 return                      # not a whole chunk's worth yet
+            # Stamp by distance from the end of what has been produced, never by
+            # adding up what has been published. The running sum was re-anchored
+            # only when `_out` happened to be empty, and with chunks that are not
+            # a multiple of AEC_BLOCK it never is: from then on every gap in the
+            # microphone stream (12-10 U1, browser mic: 8% of chunks) was lost
+            # from the sum, and after half an hour the stamps ran tens of seconds
+            # behind the audio. ASR dates utterances from these stamps, so the
+            # robot's own sentences no longer overlapped its playback and a
+            # visitor's reply landed inside an old playback window.
+            stamp = self._out_end_t - len(self._out) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
             chunk, self._out = self._out[:len(pcm)], self._out[len(pcm):]
-            stamp = self._out_t
-            self._out_t += len(chunk) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
 
+        if self._muted_by_choice(stamp):
+            self._publish(b'\x00' * len(chunk), source, True, stamp=stamp)
+            return
         self._publish(chunk, source, False, stamp=stamp)
 
     def _publish(self, pcm: bytes, source: Any, muted: bool,
@@ -1494,6 +1562,7 @@ class _EchoCancellationNode(Node):
             **report,
             **aec_report,
             "removal_strength": self._removal_strength,
+            "mute_while_talking": self._mute_while_talking,
             "waiting_for_delay": (measured is None),
             "coupling_lost": (measured is not None) and not fresh,
             "cancel_chunks_without_a_delay": stats["cancel_waiting_for_delay"],
@@ -1667,7 +1736,8 @@ class EchoCancellationPlugin:
                 continue
             merged = self._merged_cfg(key)
             node.apply_config(mute_tail=merged.get("mute_tail"),
-                              removal_strength=merged.get("removal_strength"))
+                              removal_strength=merged.get("removal_strength"),
+                              mute_while_talking=merged.get("mute_while_talking"))
             wanted, _ = self._resolve_ref(merged)
             if wanted != node._ref_topic:
                 # A subscription cannot be recreated on a spinning node — it
@@ -1697,6 +1767,7 @@ class EchoCancellationPlugin:
             mute_tail=str(cfg.get("mute_tail") or DEFAULT_MUTE_TAIL),
             removal_strength=str(cfg.get("removal_strength")
                                  or DEFAULT_REMOVAL_STRENGTH),
+            mute_while_talking=_as_bool(cfg.get("mute_while_talking")),
         )
 
     def _dispose(self, node_key: str, node: _EchoCancellationNode) -> None:
