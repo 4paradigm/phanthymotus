@@ -30,6 +30,7 @@ from std_msgs.msg import String
 
 from plugins.vad_preroll import PcmHistory
 from plugins.asr_base import ASRAdapter
+from plugins import asr_dialogue as dialogue
 from plugins.whisper_turbo import LANGUAGE_OPTIONS as WHISPER_LANGUAGE_OPTIONS, WhisperTurboAdapter
 from utils.install_whisper_turbo import MODEL_DIR as WHISPER_TURBO_MODEL_DIR
 
@@ -633,6 +634,34 @@ _ASR_PUB_QOS = QoSProfile(
     durability=DurabilityPolicy.VOLATILE,
 )
 
+# `asr_session` and `robot_voice` carry transitions, not a stream: a lost
+# `end` or `speech: false` is never made up for by the next message. RELIABLE
+# both ways — a RELIABLE writer still matches a BEST_EFFORT reader, and our
+# RELIABLE reader matches echo_cancellation's RELIABLE writer.
+_ASR_EVENT_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+    durability=DurabilityPolicy.VOLATILE,
+)
+# `dialogue_control` is written by agent-core, whose QoS this side does not
+# own. A BEST_EFFORT reader matches either kind of writer; a RELIABLE one would
+# silently never match a BEST_EFFORT writer.
+_ASR_CONTROL_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+    durability=DurabilityPolicy.VOLATILE,
+)
+
+# Suffixes of the dialogue side topics. Found by convention, like
+# asr_background: `<audio input>/robot_voice` is what echo_cancellation
+# publishes beside its cleaned output; the other two hang off this card's own
+# output topic.
+ROBOT_VOICE_SUFFIX = "/robot_voice"
+SESSION_SUFFIX = "/asr_session"
+DIALOGUE_CONTROL_SUFFIX = "/dialogue_control"
+
 TOOLS = [
     {
         "name": "asr",
@@ -685,9 +714,15 @@ TOOLS = [
                                   "x-show-when": {"asr_model": ["parakeet-en", "sensevoice-small", "whisper-turbo-q5"]}},
                 # `kws` (a second sherpa KeywordSpotter on the raw audio) was
                 # removed; REMOVED_TRIGGER_MODES migrates cards still set to it.
-                "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching)", "default": "asr_kws", "scope": "shared"},
-                "asr_kws_keyword": {"type": "string", "description": "唤醒词文本（如'小范小范'、'little fancy'）", "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
-                "asr_kws_threshold": {"type": "number", "description": "音素匹配阈值（0-1，越小越严格，推荐0.3）", "default": 0.3, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws"}},
+                "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws", "asr_kws_dialogue"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching, asr_kws_dialogue = 唤醒后连续对话：唤醒或机器人说完话后一段时间内不用再叫唤醒词)", "default": "asr_kws", "scope": "shared"},
+                "asr_kws_keyword": {"type": "string", "description": "唤醒词文本（如'小范小范'、'little fancy'）", "scope": "shared", "x-show-when": {"trigger_mode": ["asr_kws", "asr_kws_dialogue"]}},
+                "asr_kws_threshold": {"type": "number", "description": "音素匹配阈值（0-1，越小越严格，推荐0.3）", "default": 0.3, "scope": "shared", "x-show-when": {"trigger_mode": ["asr_kws", "asr_kws_dialogue"]}},
+                # 连续对话（design v3 §3）。会话截止 = 最后一次活动 + dialogue_active_s；
+                # 活动 = 唤醒词、会话里任何人说的话、机器人说完话。机器人出声期间不会过期。
+                # 时钟逻辑在 plugins/asr_dialogue.py，纯函数、单测覆盖。
+                "dialogue_active_s": {"type": "integer", "title": "连续对话时长（秒）", "description": "从最后一次活动（唤醒、有人说话、机器人说完话）算起，多少秒内不用再叫唤醒词。5–300", "default": dialogue.DEFAULT_ACTIVE_S, "minimum": dialogue.ACTIVE_S_MIN, "maximum": dialogue.ACTIVE_S_MAX, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws_dialogue"}},
+                "dialogue_open_on_robot_speech": {"type": "boolean", "title": "机器人开口也打开会话", "description": "没有会话时，机器人开始说话（包括主动开口）也打开一个，这样可以直接打断它、接它的话。需要回声消除卡在 ASR 上游（它发布 <topic>/robot_voice）", "default": dialogue.DEFAULT_OPEN_ON_ROBOT_SPEECH, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws_dialogue"}},
+                "dialogue_wake_grace_ms": {"type": "integer", "title": "只叫唤醒词时等后半句（毫秒）", "description": "只说了唤醒词时，等这么久看后半句来不来；来了就把后半句当作唤醒的那句发，没来就发【唤醒】", "default": dialogue.DEFAULT_WAKE_GRACE_MS, "scope": "shared", "x-show-when": {"trigger_mode": "asr_kws_dialogue"}},
                 "vad_threshold": {"type": "number", "description": "VAD speech threshold (0-1, higher = stricter)", "default": 0.5, "scope": "shared"},
                 "vad_silence_ms":{"type": "integer", "description": "Silence duration (ms) before sentence end", "default": 400, "scope": "shared"},
                 "vad_pre_roll_ms":{"type": "integer", "description": "Audio retained before detected speech (ms)", "default": 500, "scope": "shared"},
@@ -728,6 +763,9 @@ TOOLS = [
         "topic_out": [
             {"format": "data/json", "desc": "识别结果（被唤醒词触发的话）"},
             {"format": "data/json", "desc": "未触发唤醒词的话语（priority 0，走后台 subagent）"},
+            # 第三条只在 asr_kws_dialogue 模式发；agent-core 按「<asr>/asr_session」
+            # 约定订阅，不靠画布连线。声明出来是为了在画布上看得到、解析得出。
+            {"format": "data/json", "desc": "连续对话会话的开/关（asr_kws_dialogue 模式）"},
         ],
     }
 ]
@@ -752,6 +790,10 @@ def _asr_topics_out(input_topic: str, publish_background: bool = True) -> list[d
     note = "" if publish_background else "（publish_background 已关，当前不发）"
     out.append({"topic": f"{input_topic}/asr_background", "format": "data/json",
                 "desc": f"未触发唤醒词的话语，priority 0，走后台 subagent{note}"})
+    # Appended, never inserted: canvas connections address out-ports by index.
+    out.append({"topic": f"{input_topic}/asr{SESSION_SUFFIX}", "format": "data/json",
+                "desc": "连续对话会话的开/关（只在 asr_kws_dialogue 模式发；"
+                        "agent-core 按约定订阅，不用连线）"})
     return out
 
 
@@ -1104,8 +1146,13 @@ def resolve_asr_model(name: str) -> str:
 
 # Trigger modes. `vad` = transcribe everything; `asr_kws` = transcribe
 # everything and gate on the *transcript* matching a wake word phonetically.
-TRIGGER_MODES = ("vad", "asr_kws")
+TRIGGER_MODES = ("vad", "asr_kws", "asr_kws_dialogue")
 DEFAULT_TRIGGER_MODE = "asr_kws"
+# The modes that match a wake word. `asr_kws_dialogue` is `asr_kws` plus a
+# session after the wake word (or after the robot speaks) in which no wake word
+# is needed — see plugins/asr_dialogue.py.
+KWS_TRIGGER_MODES = ("asr_kws", "asr_kws_dialogue")
+DIALOGUE_TRIGGER_MODE = "asr_kws_dialogue"
 
 # `kws` ran a second sherpa KeywordSpotter on the raw audio, with its own
 # zipformer bundle and its own `waiting_wake` state in the VAD worker. Removed:
@@ -1137,6 +1184,14 @@ def _wake_word_from_kws_keywords(kws_cfg: dict) -> str:
         if sep and display.strip():
             return display.strip().replace('_', ' ')
     return ''
+
+
+def _as_bool(value) -> bool:
+    """Config booleans arrive as JSON bools from the dashboard, as strings from
+    hand-written calls. `bool("false")` is True, hence this."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
 
 
 def resolve_trigger_mode(mode: str, kws_cfg: dict = None) -> str:
@@ -1605,6 +1660,30 @@ class _ASRNode(Node):
         self._pub      = self.create_publisher(String, self._output_topic, _ASR_PUB_QOS)
         self._background_pub = self.create_publisher(
             String, self._background_topic, _ASR_PUB_QOS)
+        # asr_kws_dialogue. The session lives on the node, not the worker, so a
+        # config hot-reload (stop → sync → start) keeps an open session; what
+        # closes it is spelled out in ASRPlugin (keyword / mode change, stop).
+        # Publisher always created, like asr_background's: a mode flip must not
+        # need a node rebuild, and an idle publisher costs nothing.
+        self._session_topic = f"{self._output_topic}{SESSION_SUFFIX}"
+        self._control_topic = f"{self._output_topic}{DIALOGUE_CONTROL_SUFFIX}"
+        self._robot_voice_topic = f"{input_topic}{ROBOT_VOICE_SUFFIX}"
+        self._session_pub = self.create_publisher(
+            String, self._session_topic, _ASR_EVENT_QOS)
+        self._robot_voice_sub = None
+        self._control_sub = None
+        # Guards the session, the robot-voice history and the counters below.
+        # Taken by the worker thread and by the executor threads running the
+        # robot_voice / dialogue_control callbacks; held across the publish of
+        # whatever the session decided, so session events and utterances leave
+        # in the order they were decided in.
+        self._dialogue_lock = threading.Lock()
+        self._dialogue = dialogue.DialogueSession()
+        self._robot_voice = dialogue.RobotVoiceHistory()
+        self._dialogue_mode = False
+        self._robot_voice_msgs = 0
+        self._robot_voice_last: Optional[dict] = None
+        self._control_msgs = 0
         # VAD runs in a separate process to avoid GIL contention
         self._vad_backend = vad_backend
         self._vad_threshold = vad_threshold
@@ -1678,6 +1757,19 @@ class _ASRNode(Node):
         if self._direction_topic:
             self._direction_sub = self.create_subscription(
                 String, self._direction_topic, self._direction_cb, _LOW_LAT_QOS)
+        # Created once and left for destroy_node(), unlike the two above:
+        # recreating a subscription on a node the executor is spinning can wedge
+        # it (the callback never fires again while everything looks healthy),
+        # and a config hot-reload does exactly stop → start. Only once the card
+        # is first started in asr_kws_dialogue, so the other modes subscribe to
+        # exactly what they did before.
+        if (self._robot_voice_sub is None
+                and self._kws_cfg.get('trigger_mode') == DIALOGUE_TRIGGER_MODE):
+            self._robot_voice_sub = self.create_subscription(
+                String, self._robot_voice_topic, self._robot_voice_cb, _ASR_EVENT_QOS)
+        if self._control_sub is None and self._robot_voice_sub is not None:
+            self._control_sub = self.create_subscription(
+                String, self._control_topic, self._dialogue_control_cb, _ASR_CONTROL_QOS)
         # A fresh event, not .clear(): the previous worker thread and _audio_cb
         # closures still hold a reference to the old one.
         self._stop_event = threading.Event()
@@ -1978,6 +2070,193 @@ class _ASRNode(Node):
         except Exception as error:  # noqa: BLE001
             log.debug(f"[asr] publish background failed: {error}")
 
+    # ── asr_kws_dialogue ─────────────────────────────────────────────────
+
+    def _utterance_payload(self, text: str, start_ts, end_ts, utterance: bytes,
+                           kws_triggered: bool, spans: list, direction_fields: dict,
+                           speaker_fields: dict, audio_tags: dict) -> dict:
+        """The `<asr>` payload every mode publishes. One construction, so the
+        dialogue fields are *added to* it and never a second copy of it."""
+        return {"text": text, "audio_start_ts": start_ts,
+                "audio_end_ts": end_ts, "asr_complete_ts": time.time(),
+                "audio_duration_ms": int(len(utterance) / 32),
+                "text_length": len(text),
+                "priority": 1,
+                "kws_triggered": kws_triggered,
+                "spans": spans,
+                **direction_fields,
+                # 空值不进来：plugins/speaker.py 只返回带信息的 key，
+                # 所以这里直接合并。`"speaker_profile": {}` 这种东西
+                # LLM 要为它付 token 而拿不到信息，还会让它以为「这个
+                # 人有 profile，只是空的」。
+                **speaker_fields,
+                # 同一条规则：SenseVoice 判断不出情绪时这里什么都不加，
+                # 而不是加一个 NEUTRAL —— 见 _UNINFORMATIVE_AUDIO_TAGS。
+                **audio_tags}
+
+    def _publish_json(self, publisher, payload: dict, what: str) -> None:
+        try:
+            message = String()
+            message.data = json.dumps(payload, ensure_ascii=False)
+            publisher.publish(message)
+        except Exception as error:  # noqa: BLE001 - never take the worker down
+            log.warning(f"[asr] publish {what} failed: {error}")
+
+    def _dialogue_apply(self, actions: list) -> None:
+        """Publish what the session decided. Caller holds `_dialogue_lock`."""
+        for kind, item in actions:
+            if kind == dialogue.ACTION_SESSION:
+                self._publish_json(self._session_pub, item, "asr_session")
+                log.info(f"[asr] dialogue session {item['event']}: {item}")
+            elif kind == dialogue.ACTION_WAKE_ONLY:
+                payload = dict(item.get("payload") or {
+                    "text": dialogue.WAKE_ONLY_TEXT, "priority": 1,
+                    "kws_triggered": True, "wake_only": True})
+                payload["session_id"] = item.get("session_id")
+                payload["session_opened_by"] = item.get("opened_by")
+                self._publish_json(self._pub, payload, "wake-only")
+                log.info(f"[asr] wake word alone → {dialogue.WAKE_ONLY_TEXT}")
+
+    def _dialogue_publish(self, text: str, wake: bool, start_ts, end_ts,
+                          utterance: bytes, pre_roll_bytes: int, spans: list,
+                          direction_fields: dict, speaker_fields: dict,
+                          audio_tags: dict) -> bool:
+        """Route one transcribed utterance through the session.
+
+        `text` is what follows the wake word when `wake`, else the whole
+        transcript. Returns False when the utterance is outside any session —
+        the caller then sends it to asr_background exactly as asr_kws does.
+        """
+        # Pre-roll stripped: "did the person start talking within the grace"
+        # is about the speech, not the 500 ms of room tone VAD prepends.
+        speech_start = start_ts + pre_roll_bytes / 2 / SAMPLE_RATE
+        wake_only = wake and not text.strip()
+        with self._dialogue_lock:
+            robot_speaking = self._robot_voice.overlaps(speech_start, end_ts)
+            payload = self._utterance_payload(
+                dialogue.WAKE_ONLY_TEXT if wake_only else text, start_ts, end_ts,
+                utterance, wake, spans, direction_fields, speaker_fields, audio_tags)
+            if wake_only:
+                payload["wake_only"] = True
+                payload["robot_speaking"] = robot_speaking
+            outcome = self._dialogue.on_utterance(
+                start_ts, end_ts, wake=wake, wake_only=wake_only,
+                speech_start=speech_start, payload=payload if wake_only else None)
+            self._dialogue_apply(outcome.actions)
+            if outcome.route == dialogue.ROUTE_BACKGROUND:
+                return False
+            if outcome.route == dialogue.ROUTE_HOLD:
+                log.info(f"[asr] wake word alone, waiting "
+                         f"{int(self._dialogue.wake_grace_s * 1000)} ms for the rest")
+                return True
+            if outcome.route == dialogue.ROUTE_WAKE:
+                payload["kws_triggered"] = True
+                merged = (outcome.merged or {}).get("payload") or {}
+                # Followed a bare wake word: the wake's own direction is the
+                # one that says where the person is.
+                for key, value in merged.items():
+                    if key.startswith("speaker_direction") and key not in payload:
+                        payload[key] = value
+            payload["session_id"] = outcome.session_id
+            payload["session_opened_by"] = outcome.opened_by
+            payload["robot_speaking"] = robot_speaking
+            if outcome.route == dialogue.ROUTE_DIALOGUE:
+                payload["dialogue"] = True
+                payload["kws_triggered"] = False
+                payload["priority"] = 1
+            self._publish_json(self._pub, payload, "dialogue utterance")
+        log.info(f"[asr] {outcome.route} [{outcome.session_id}] {payload['text']!r}")
+        return True
+
+    def _utterance_queue_drained(self) -> bool:
+        try:
+            return self._utterance_queue.empty()
+        except Exception:  # noqa: BLE001 - a closed queue: nothing is waiting
+            return True
+
+    def _dialogue_tick(self) -> None:
+        with self._dialogue_lock:
+            self._dialogue_apply(self._dialogue.tick(time.time()))
+
+    def _dialogue_wait_s(self) -> float:
+        """How long the worker may block on its queue before the next tick is due."""
+        with self._dialogue_lock:
+            due = self._dialogue.next_due()
+        if due is None:
+            return 1.0
+        return max(0.05, min(1.0, due - time.time()))
+
+    def _robot_voice_cb(self, msg) -> None:
+        try:
+            data = json.loads(msg.data)
+            speech = data["speech"]
+            t = float(data["t"])
+        except (ValueError, TypeError, KeyError):
+            return
+        if not isinstance(speech, bool) or not math.isfinite(t):
+            return
+        with self._dialogue_lock:
+            self._robot_voice_msgs += 1
+            self._robot_voice_last = {"speech": speech, "t": t}
+            self._robot_voice.add(speech, t)
+            if self._dialogue_mode:
+                self._dialogue_apply(
+                    self._dialogue.on_robot_voice(speech, t, time.time()))
+
+    def _dialogue_control_cb(self, msg) -> None:
+        try:
+            data = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict) or data.get("op") != "end":
+            return
+        session_id = data.get("session_id") or None
+        with self._dialogue_lock:
+            self._control_msgs += 1
+            if self._dialogue_mode:
+                self._dialogue_apply(self._dialogue.end(
+                    "control", time.time(), session_id=session_id))
+
+    def dialogue_end(self, reason: str) -> None:
+        """Close an open session (config / stop). Safe from any thread; never raises.
+
+        Also stops feeding the session until a worker starts again in this
+        mode: otherwise a robot_voice callback landing between this close and
+        the restart that applies the new config would open a session under
+        the old one, which nothing would ever tick or close.
+        """
+        try:
+            with self._dialogue_lock:
+                self._dialogue_mode = False
+                self._dialogue_apply(self._dialogue.end(reason, time.time()))
+        except Exception as error:  # noqa: BLE001
+            log.warning(f"[asr] closing the dialogue session failed: {error}")
+
+    def dialogue_configure(self, kws_cfg: dict) -> None:
+        with self._dialogue_lock:
+            self._dialogue.configure(
+                kws_cfg.get('dialogue_active_s'),
+                kws_cfg.get('dialogue_open_on_robot_speech'),
+                kws_cfg.get('dialogue_wake_grace_ms'))
+
+    def dialogue_info(self) -> dict:
+        with self._dialogue_lock:
+            info = {"mode_active": self._dialogue_mode,
+                    "robot_voice_topic": self._robot_voice_topic,
+                    "robot_voice_messages": self._robot_voice_msgs,
+                    "robot_voice_last": (dict(self._robot_voice_last)
+                                         if self._robot_voice_last else None),
+                    "session_topic": self._session_topic,
+                    "control_topic": self._control_topic,
+                    "control_messages": self._control_msgs,
+                    **self._dialogue.snapshot()}
+        if not info["robot_voice_messages"]:
+            info["robot_voice_note"] = (
+                f"还没收到 {self._robot_voice_topic} 的消息：会话只按人声和唤醒词计时，"
+                f"机器人说话既不会打开会话、也不会让会话保持。要它生效，把回声消除卡"
+                f"接在 ASR 上游（麦克风 → 回声消除 → ASR）")
+        return info
+
     def _worker(self):
         try:
             self._worker_inner()
@@ -1993,23 +2272,54 @@ class _ASRNode(Node):
             self._kws_cfg.get('trigger_mode', DEFAULT_TRIGGER_MODE), self._kws_cfg)
         keyword_ipa = None
         asr_kws_threshold = float(self._kws_cfg.get('asr_kws_threshold', 0.3))
-        if trigger_mode == 'asr_kws':
+        if trigger_mode in KWS_TRIGGER_MODES:
             kw_text = self._kws_cfg.get('asr_kws_keyword', '')
             if kw_text:
                 keyword_ipa = _text_to_ipa(kw_text)
-                log.info(f"[asr] asr_kws mode: keyword='{kw_text}' ipa={keyword_ipa} threshold={asr_kws_threshold}")
+                log.info(f"[asr] {trigger_mode} mode: keyword='{kw_text}' ipa={keyword_ipa} threshold={asr_kws_threshold}")
             else:
-                log.warning("[asr] asr_kws mode but no keyword configured, falling back to vad mode")
+                log.warning(f"[asr] {trigger_mode} mode but no keyword configured, falling back to vad mode")
                 trigger_mode = 'vad'
+        # asr_kws_dialogue: asr_kws plus a session in which no wake word is
+        # needed. Without a keyword it degrades to vad like asr_kws, and so
+        # stops being a dialogue mode too.
+        in_dialogue = trigger_mode == DIALOGUE_TRIGGER_MODE
+        with self._dialogue_lock:
+            self._dialogue.configure(
+                self._kws_cfg.get('dialogue_active_s'),
+                self._kws_cfg.get('dialogue_open_on_robot_speech'),
+                self._kws_cfg.get('dialogue_wake_grace_ms'))
+            if in_dialogue and not self._dialogue_mode:
+                # robot_voice kept arriving while the session was not fed.
+                self._dialogue.sync_robot_voice(self._robot_voice.speaking, time.time())
+            if not in_dialogue:
+                # Nothing would tick a session left open in another mode.
+                self._dialogue_apply(self._dialogue.end("config", time.time()))
+            self._dialogue_mode = in_dialogue
 
         # Signal that worker init is complete
         self._worker_ready.set()
 
         while not self._stop_event.is_set():
+            if in_dialogue and self._utterance_queue_drained():
+                # Expiry and the wake-only grace must be noticed with nothing
+                # said, so they are checked on every idle pass, and the queue
+                # wait below is cut short when one falls due sooner than 1 s.
+                # Only when idle: an utterance still queued behind a slow
+                # transcription is judged by its own start time when it comes
+                # out, and a tick run first would close the session it belongs
+                # to (or flush the wake word it follows) on the wall clock.
+                self._dialogue_tick()
             try:
-                item = self._utterance_queue.get(timeout=1)
+                item = self._utterance_queue.get(
+                    timeout=self._dialogue_wait_s() if in_dialogue else 1)
                 # Handle speech onset signal from VAD worker
                 if len(item) >= 2 and item[0] == "speech_start":
+                    if in_dialogue:
+                        # Holds the session until this speech's utterance is
+                        # transcribed and judged by its own start time.
+                        with self._dialogue_lock:
+                            self._dialogue.on_speech_start(float(item[1]))
                     try:
                         import urllib.request as _urllib_req
                         import json as _json_hook
@@ -2079,11 +2389,15 @@ class _ASRNode(Node):
                 # 就只有说过唤醒词的人，而「谁在房间里待过」这个能力基本是空的。
                 # 额外成本为零：transcribe 本来也在门前对每段都跑。
                 _speaker_fields = self._collect_identity(_identity)
-                if not text.strip(): continue
+                if not text.strip():
+                    if in_dialogue:
+                        with self._dialogue_lock:
+                            self._dialogue.on_empty_utterance()
+                    continue
 
                 direction_fields = {}
                 # ASR-based keyword spotting
-                if trigger_mode == 'asr_kws' and keyword_ipa:
+                if trigger_mode in KWS_TRIGGER_MODES and keyword_ipa:
                     _t1 = time.time()
                     text_ipa, text_char_ends = _text_to_ipa(
                         text, with_positions=True)
@@ -2104,9 +2418,15 @@ class _ASRNode(Node):
                         # 信息、值得记住的事实。发到独立 topic 上、标 priority 0，
                         # agent-core 的 collector 据此送后台 subagent（priority
                         # 字段优先于 source 匹配，见 collector._extract_priority）。
-                        self._publish_background(text, start_ts, end_ts,
-                                                utterance, _speaker_fields,
-                                                _audio_tags)
+                        # asr_kws_dialogue: inside a session it is published
+                        # to the main topic instead (dialogue: true).
+                        if not (in_dialogue and self._dialogue_publish(
+                                text, False, start_ts, end_ts, utterance,
+                                pre_roll_bytes, _spans, {}, _speaker_fields,
+                                _audio_tags)):
+                            self._publish_background(text, start_ts, end_ts,
+                                                    utterance, _speaker_fields,
+                                                    _audio_tags)
                         continue
                     direction_fields = _wake_direction_fields(
                         text, text_char_ends, end_pos, len(keyword_ipa),
@@ -2115,6 +2435,15 @@ class _ASRNode(Node):
                     # Extract text after keyword
                     remaining = _text_after_phoneme(text, text_char_ends, end_pos)
                     log.info(f"[asr] asr_kws TRIGGERED: '{text}' → '{remaining}'")
+                    if in_dialogue:
+                        # Unlike asr_kws, a bare wake word is not dropped: it
+                        # opens a session and, if nothing follows within the
+                        # grace, is published as 【唤醒】.
+                        self._dialogue_publish(
+                            remaining, True, start_ts, end_ts, utterance,
+                            pre_roll_bytes, _spans, direction_fields,
+                            _speaker_fields, _audio_tags)
+                        continue
                     _kws_triggered = True
                     if not remaining.strip():
                         continue
@@ -2123,22 +2452,9 @@ class _ASRNode(Node):
                 _kws_was_triggered = _kws_triggered
                 _kws_triggered = False
                 self._kws_triggered = False
-                result = {"text": text, "audio_start_ts": start_ts,
-                          "audio_end_ts": end_ts, "asr_complete_ts": time.time(),
-                          "audio_duration_ms": int(len(utterance) / 32),
-                          "text_length": len(text),
-                          "priority": 1,
-                          "kws_triggered": _kws_was_triggered,
-                          "spans": _spans,
-                          **direction_fields,
-                          # 空值不进来：plugins/speaker.py 只返回带信息的 key，
-                          # 所以这里直接合并。`"speaker_profile": {}` 这种东西
-                          # LLM 要为它付 token 而拿不到信息，还会让它以为「这个
-                          # 人有 profile，只是空的」。
-                          **_speaker_fields,
-                          # 同一条规则：SenseVoice 判断不出情绪时这里什么都不加，
-                          # 而不是加一个 NEUTRAL —— 见 _UNINFORMATIVE_AUDIO_TAGS。
-                          **_audio_tags}
+                result = self._utterance_payload(
+                    text, start_ts, end_ts, utterance, _kws_was_triggered,
+                    _spans, direction_fields, _speaker_fields, _audio_tags)
                 msg = String(); msg.data = json.dumps(result, ensure_ascii=False)
                 self._pub.publish(msg)
                 log.info(f"[asr] {text!r}")
@@ -2232,8 +2548,13 @@ class ASRPlugin:
     def get_tools(self) -> list:
         return TOOLS
 
-    def _dispose_node(self, node: _ASRNode, key: str = "") -> dict:
+    def _dispose_node(self, node: _ASRNode, key: str = "",
+                      reason: str = "stop") -> dict:
         """Stop a node and release its ROS endpoints.
+
+        An open dialogue session is closed first, while the publisher still
+        exists, so agent-core is told why the session ended rather than left
+        waiting for an end that never comes.
 
         Takes the node itself rather than a key: the caller unlinks it from
         _nodes first, and an already-orphaned node is by definition not in there.
@@ -2242,6 +2563,7 @@ class ASRPlugin:
         a still-registered ghost.
         """
         result = {"state": "idle"}
+        node.dialogue_end(reason)
         try:
             result = node.stop()
         except Exception:
@@ -2255,6 +2577,28 @@ class ASRPlugin:
         except Exception as error:
             log.warning(f"[asr] failed to destroy ROS node '{key}': {error}")
         return result
+
+    def _dialogue_mode_configured(self) -> bool:
+        return self._kws_cfg.get('trigger_mode') == DIALOGUE_TRIGGER_MODE
+
+    def _dialogue_fields(self, node: _ASRNode) -> dict:
+        """`dialogue` block for info — only in asr_kws_dialogue, so other modes'
+        info is what it was."""
+        if not self._dialogue_mode_configured():
+            return {}
+        return {"dialogue": node.dialogue_info()}
+
+    def _node_desc(self, node: _ASRNode) -> str:
+        desc = "ASR service — converts audio/pcm-16k to text"
+        if not self._dialogue_mode_configured():
+            return desc
+        info = node.dialogue_info()
+        if not info.get("robot_voice_messages"):
+            return (desc + "；唤醒后连续对话：没收到 robot_voice，只按人声计时"
+                           "（回声消除卡要接在 ASR 上游）")
+        if info.get("session_id"):
+            return desc + f"；连续对话进行中（{info.get('opened_by')}）"
+        return desc + "；唤醒后连续对话"
 
     def _recognition_language(self) -> str:
         return self._whisper_language if self._asr_model == WHISPER_MODEL else self._language
@@ -2402,7 +2746,8 @@ class ASRPlugin:
                     "topic_in": _asr_topics_in(node._input_topic, node._direction_topic),
                     "topic_out": _asr_topics_out(
                         node._input_topic, node._publish_background_enabled),
-                    "desc": "ASR service — converts audio/pcm-16k to text",
+                    "desc": self._node_desc(node),
+                    **self._dialogue_fields(node),
                 }
             if instance_id:
                 # Instance requested but not running — return inferred topics for this instance only.
@@ -2429,12 +2774,16 @@ class ASRPlugin:
                 topics_out = _asr_topics_out(
                     input_topic, self._publish_background_enabled)
                 state = "idle"
+            chosen = next((n for n in nodes_snapshot if n.state == "running"),
+                          nodes_snapshot[0] if nodes_snapshot else None)
             return {
                 "name": "ASR", "manufacture": "Embodied", "model": "asr",
                 "state": state,
                 "topic_in": topics_in,
                 "topic_out": topics_out,
-                "desc": "ASR service — converts audio/pcm-16k to text",
+                "desc": (self._node_desc(chosen) if chosen is not None
+                         else "ASR service — converts audio/pcm-16k to text"),
+                **(self._dialogue_fields(chosen) if chosen is not None else {}),
             }
 
         elif action == "start":
@@ -2562,6 +2911,11 @@ class ASRPlugin:
             # kws_keywords is still read — not to run a KeywordSpotter, but so a
             # card submitting the old pair (trigger_mode: kws + kws_keywords)
             # has its wake word available for resolve_trigger_mode to carry over.
+            # A session is opened by *this* wake word in *this* mode; change
+            # either and it ends (reason "config"). Anything else in the form —
+            # including the dialogue knobs — keeps it, applied live.
+            dialogue_identity = (self._kws_cfg.get('trigger_mode'),
+                                 self._kws_cfg.get('asr_kws_keyword'))
             if 'kws_keywords' in cfg:
                 self._kws_cfg['keywords'] = [cfg['kws_keywords']]
             if 'trigger_mode' in cfg:
@@ -2571,6 +2925,24 @@ class ASRPlugin:
                 self._kws_cfg['asr_kws_keyword'] = cfg['asr_kws_keyword']
             if 'asr_kws_threshold' in cfg:
                 self._kws_cfg['asr_kws_threshold'] = float(cfg['asr_kws_threshold'])
+            if 'dialogue_active_s' in cfg:
+                self._kws_cfg['dialogue_active_s'] = dialogue.clamp_active_s(
+                    cfg['dialogue_active_s'])
+            if 'dialogue_open_on_robot_speech' in cfg:
+                self._kws_cfg['dialogue_open_on_robot_speech'] = _as_bool(
+                    cfg['dialogue_open_on_robot_speech'])
+            if 'dialogue_wake_grace_ms' in cfg:
+                self._kws_cfg['dialogue_wake_grace_ms'] = dialogue.clamp_grace_ms(
+                    cfg['dialogue_wake_grace_ms'])
+            with self._nodes_lock:
+                all_nodes = list(self._nodes.values())
+            for node in all_nodes:
+                # Live on every node, running or not; the hot-reload below
+                # re-reads them as well.
+                node.dialogue_configure(self._kws_cfg)
+                if dialogue_identity != (self._kws_cfg.get('trigger_mode'),
+                                         self._kws_cfg.get('asr_kws_keyword')):
+                    node.dialogue_end("config")
             if 'publish_background' in cfg:
                 self._publish_background_enabled = bool(cfg['publish_background'])
             if 'emit_audio_tags' in cfg:
@@ -2640,7 +3012,7 @@ class ASRPlugin:
                 for _, node in nodes:
                     node.request_stop()
                 for key, node in nodes:
-                    self._dispose_node(node, key)
+                    self._dispose_node(node, key, reason="config")
                 if self._adapter is not None:
                     self._adapter.release()
                 self._asr_model = new_model

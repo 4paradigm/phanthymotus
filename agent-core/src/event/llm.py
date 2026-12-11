@@ -292,6 +292,19 @@ def _is_utterance(name: str) -> bool:
     return bool((meta.get('resource') or frozenset()) & _SPEECH_CHANNELS)
 
 
+def _utterance_text(args: dict) -> str:
+    """播报工具参数里要念出来的那段文字。各家参数名不同，先认常见的，再退到最长的字符串。"""
+    if not isinstance(args, dict):
+        return ''
+    for key in ('text', 'content', 'message', 'sentence', 'speech'):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    strings = [v for k, v in args.items()
+               if isinstance(v, str) and not str(k).startswith('_') and k != 'action']
+    return max(strings, key=len) if strings else ''
+
+
 def _elide_call(tc: dict, value_chars: int, max_chars: int) -> dict:
     """压一条 tool_call 的 arguments；原话（见 `_is_utterance`）原样返回。"""
     fn = tc.get('function', {})
@@ -1691,6 +1704,7 @@ class Event:
             ('skill_file', event.skills.skill_file),
             ('set_auto_narration', event.skills.set_auto_narration),
             ('set_progress_report', event.skills.set_progress_report),
+            ('end_dialogue', event.skills.end_dialogue),
             ('task_create', event.task.task_create),
             ('task_update', event.task.task_update),
             ('task_done', event.task.task_done),
@@ -2003,6 +2017,7 @@ class Event:
             collector.set_reconsider_event(reconsider_ev)
             collector.set_turn_priority(1 if ev.get('_urgent') else 0)
             collector.set_busy(True)
+            collector.note_turn_started(ev)   # 忙时判定要知道这一轮在处理什么
             # Publish this turn's cancel signal so tools that block for a long time
             # can honour it. peer_delegate holds an HTTP connection for the remote
             # task's whole duration, and the checks below only run between rounds.
@@ -2524,6 +2539,7 @@ class Event:
             print(f'[decision] narration: all bindings skipped (busy) → "{report}"')
             _restart_countdown()
             return
+        collector.note_robot_speech(report)   # 自动播报也是机器人说的话（回声规则）
 
         global _last_narration_gate
         _last_narration_gate = ''
@@ -2971,6 +2987,7 @@ class Event:
                 # 性能追踪：记录工具时间
                 _t_before = time.time()
                 _tool_names_collected.append(name)
+                collector.note_tool_call(name, args)
 
                 await push_event({
                     'type':    'mcp_call',
@@ -3051,6 +3068,10 @@ class Event:
                         # Inject instance_id from canvas binding (multiInstance tools need it)
                         if name in self._bound_instance_ids and 'instance_id' not in args:
                             args['instance_id'] = self._bound_instance_ids[name]
+                        if name != 'mcp__channel__channel_reply' and _is_utterance(name):
+                            # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。
+                            # channel_reply 是发到消息平台的字，不出声，不算。
+                            collector.note_robot_speech(_utterance_text(args))
                         result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
                         if not _bar_needed and mcp_client.get_pending_actions():

@@ -150,6 +150,15 @@ class Tools:
         _notify_override = bool(enabled)
         return f'自动播报已{"开启" if enabled else "关闭"}。'
 
+    async def end_dialogue(self):
+        """结束当前的「唤醒后连续对话」会话，之后对方要先叫唤醒词才会被当成在跟你说话。
+
+        什么时候调用：对方明确表示这段对话结束了 ——「没事了」「再见」「谢谢，不用了」。
+        先正常回应（比如说一句「不客气」），再调用它。只是没人说话时不用调，会话会自己超时。
+        没有进行中的会话时调用也无害，会返回说明。"""
+        import collector
+        return collector.request_end_dialogue()
+
     async def set_progress_report(self,
         seconds: typing.Annotated[int, '距上次说话多少秒就自动汇报一次进展。0 = 关闭自动汇报，-1 = 保持不变'] = -1,
         restore_default: typing.Annotated[bool, '恢复默认节奏，忽略上面的参数'] = False,
