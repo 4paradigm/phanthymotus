@@ -722,12 +722,15 @@ def _register_internal_mcps():
         if not mcp_id or mcp_id in registry:
             continue
         tools = m.get('tools', [])
+        tool_names = []
         schemas = {}
         input_schemas = {}
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
             tool_name = tool.get('name', '')
+            if tool_name:
+                tool_names.append(tool_name)
             full_name = f'mcp__{mcp_id}__{tool_name}'
             # Build schema in the format LLM expects
             schema = {
@@ -740,6 +743,7 @@ def _register_internal_mcps():
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
+            'tools': tool_names,
             'schemas': schemas,
             'input_schemas': input_schemas,
             'tool_groups': {},
@@ -901,8 +905,18 @@ async def call_tool(full_name: str, args: dict) -> str:
                 # party that knows its own aliases (`ALIAS_ACTIONS`). A card
                 # with no alias for it still declines — the same outcome as
                 # today, minus the misleading `action None`.
+                # Also recover a doubled MCP id prefix: observed on U1 as
+                # `mcp__channel__channel__channel_reply` instead of
+                # `mcp__channel__channel_reply`. Keep this conservative —
+                # only strip the extra prefix when the suffix is a declared
+                # tool of this MCP, without injecting `action`.
+                declared_tools = info_probe.get('tools') or []
                 candidate_tool, _, candidate_action = tool_name.rpartition('__')
-                if candidate_tool in (info_probe.get('tools') or []):
+                if candidate_tool == mcp_id and candidate_action in declared_tools:
+                    print(f'[mcp] {full_name} is not a tool name — resolved to '
+                          f'{candidate_action}; the model repeated the MCP id')
+                    tool_name = candidate_action
+                elif candidate_tool in declared_tools:
                     print(f'[mcp] {full_name} names no declared action — passing '
                           f'{candidate_tool}(action={candidate_action}) for the card '
                           f'to resolve; its declaration has probably been renamed')
@@ -1221,8 +1235,11 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
             )
         return f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".'
 
-    # Default: return info for other internal tools
-    return json.dumps({'status': 'ok', 'tool': tool_name})
+    available = (registry.get(mcp_id) or {}).get('tools') or []
+    if available:
+        return (f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}". '
+                f'Available: {", ".join(available)}')
+    return f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}".'
 
 
 # ── ACP: 异步动作完成协议 ─────────────────────────────────────────────────────
