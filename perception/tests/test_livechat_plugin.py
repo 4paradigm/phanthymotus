@@ -691,3 +691,35 @@ def test_fetch_bili_room_meta_wbi_signing_and_fallback_ws(monkeypatch):
     fallback = fetch_bili_room_meta("123")
     assert fallback["real_room_id"] == 123
     assert fallback["ws_urls"] == [lcp._BILI_FALLBACK_WS]
+
+
+def test_fetch_douyu_room_meta_resolves_short_vanity_id_and_betard_fallback(monkeypatch):
+    class FakeResp:
+        def __init__(self, *, text="", data=None):
+            self.text = text
+            self._data = data
+
+        def json(self):
+            if self._data is None:
+                raise ValueError("not json")
+            return self._data
+
+    def fake_get_short(url, headers=None, timeout=None):
+        if "m.douyu.com/171717" in url:
+            return FakeResp(text='<script>window.$DATA={"rid":9263298,"roomName":"和平集市\\u70ed卖"};</script>')
+        raise AssertionError(f"betard should not be needed when m.douyu.com succeeds: {url}")
+
+    monkeypatch.setattr(lcp.requests, "get", fake_get_short)
+    meta = lcp.fetch_douyu_room_meta("171717")
+    assert meta == {"real_room_id": "9263298", "title": "和平集市热卖"}
+
+    def fake_get_betard_fallback(url, headers=None, timeout=None):
+        if "m.douyu.com" in url:
+            raise RuntimeError("mobile page blocked")
+        if "betard/6925114" in url:
+            return FakeResp(data={"room": {"room_id": 6925114, "room_name": "兜底房间"}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(lcp.requests, "get", fake_get_betard_fallback)
+    fb = lcp.fetch_douyu_room_meta("6925114")
+    assert fb == {"real_room_id": "6925114", "title": "兜底房间"}

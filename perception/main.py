@@ -7,6 +7,7 @@ perception/main.py — Perception Stack bundle 统一入口。
   asr              语音识别（VAD + 唤醒词 + 多后端 ASR）
   tts              语音合成（VITS2 / Matcha / Kokoro，本地 TensorRT 或 ONNX）
   phanthy_music    曲库检索与 HTTPS 播放（歌曲 + ASMR 助眠音频）
+  livechat         直播间实时弹幕与礼物读取（B站 / Twitch / 斗鱼 / 虎牙）
   vop              物体检测（YOLOE-26 + TensorRT）
   visual_depth     单目深度（YOLO26-depth + TensorRT）
   measure          物体可见宽高测量（VOP + 深度 + camera_info）

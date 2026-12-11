@@ -52,6 +52,13 @@ _DOUYU_HEADERS = {
     "User-Agent": _BILI_HEADERS["User-Agent"],
     "Referer": "https://www.douyu.com/",
 }
+_DOUYU_MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+    ),
+    "Referer": "https://m.douyu.com/",
+}
 _DOUYU_WS_URLS = (
     "wss://danmuproxy.douyu.com:8506/",
     "wss://danmuproxy.douyu.com:8505/",
@@ -410,7 +417,7 @@ def pack_bili_auth(room_id: int, token: str = "", uid: int = 0, buvid: str = "")
 
 
 def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
-    """Decode Bilibili live binary packets (handling stacked and zlib/brotli payloads)."""
+    """Decode Bilibili live binary packets (handling stacked and zlib-compressed payloads)."""
     out: list[tuple[int, bytes]] = []
     offset = 0
     length = len(data)
@@ -420,36 +427,15 @@ def unpack_bili_frames(data: bytes) -> list[tuple[int, bytes]]:
             break
         body = data[offset + header_len : offset + total_len]
         offset += total_len
-        if op == _OP_MESSAGE:
-            if protover == 2:
-                try:
-                    decomp = zlib.decompressobj()
-                    decompressed = decomp.decompress(body, MAX_ZLIB_BYTES)
-                    if decomp.unconsumed_tail:
-                        continue
-                except zlib.error:
+        if op == _OP_MESSAGE and protover == 2:
+            try:
+                decomp = zlib.decompressobj()
+                decompressed = decomp.decompress(body, MAX_ZLIB_BYTES)
+                if decomp.unconsumed_tail:
                     continue
-                out.extend(unpack_bili_frames(decompressed))
-            elif protover == 3:
-                try:
-                    import brotli
-                    dec = brotli.Decompressor()
-                    parts = []
-                    total_out = 0
-                    for i in range(0, len(body), 65536):
-                        chunk = dec.process(body[i : i + 65536], MAX_ZLIB_BYTES - total_out)
-                        total_out += len(chunk)
-                        if total_out > MAX_ZLIB_BYTES or (not dec.is_finished() and total_out >= MAX_ZLIB_BYTES):
-                            raise ValueError("brotli payload exceeds limit")
-                        parts.append(chunk)
-                    if not dec.is_finished():
-                        continue
-                    decompressed = b"".join(parts)
-                except Exception:
-                    continue
-                out.extend(unpack_bili_frames(decompressed))
-            else:
-                out.append((op, body))
+            except zlib.error:
+                continue
+            out.extend(unpack_bili_frames(decompressed))
         else:
             out.append((op, body))
     return out
@@ -916,24 +902,51 @@ def parse_douyu_message(fields: dict[str, str], *, room_id: str, include_enter: 
 
 
 def fetch_douyu_room_meta(room_id: str) -> dict:
-    """Resolve Douyu vanity slug or numeric room_id into real_room_id and title."""
-    real_room_id = str(room_id)
+    """Resolve Douyu short/vanity ID or numeric room_id into real_room_id and title.
+
+    `www.douyu.com/betard/<id>` returns an HTML error page for Douyu short vanity IDs
+    (e.g. `171717` -> `9263298`), so we query `m.douyu.com/<id>` first and fall back
+    to `betard` when needed.
+    """
+    resolved_rid = ""
     title = ""
     try:
         resp = requests.get(
-            f"https://www.douyu.com/betard/{room_id}",
-            headers=_DOUYU_HEADERS,
+            f"https://m.douyu.com/{room_id}",
+            headers=_DOUYU_MOBILE_HEADERS,
             timeout=HTTP_TIMEOUT_S,
         )
-        data = resp.json()
-        room = data.get("room") if isinstance(data.get("room"), dict) else {}
-        if room.get("room_id"):
-            real_room_id = str(int(room["room_id"]))
-        if room.get("room_name"):
-            title = str(room["room_name"])
+        html = resp.text
+        m_rid = re.search(r'"rid"\s*:\s*(\d+)', html) or re.search(r'"room_id"\s*:\s*(\d+)', html)
+        if m_rid and int(m_rid.group(1)) > 0:
+            resolved_rid = str(int(m_rid.group(1)))
+        m_title = re.search(r'"roomName"\s*:\s*("(?:\\.|[^"\\])*")', html)
+        if m_title:
+            try:
+                title = str(json.loads(m_title.group(1)))
+            except Exception:
+                pass
     except Exception as exc:
-        log.debug("douyu betard failed for %s: %s", room_id, type(exc).__name__)
-    if not real_room_id.isdigit():
+        log.debug("douyu mobile lookup failed for %s: %s", room_id, type(exc).__name__)
+
+    if not resolved_rid or not title:
+        try:
+            resp = requests.get(
+                f"https://www.douyu.com/betard/{room_id}",
+                headers=_DOUYU_HEADERS,
+                timeout=HTTP_TIMEOUT_S,
+            )
+            data = resp.json()
+            room = data.get("room") if isinstance(data.get("room"), dict) else {}
+            if not resolved_rid and room.get("room_id"):
+                resolved_rid = str(int(room["room_id"]))
+            if not title and room.get("room_name"):
+                title = str(room["room_name"])
+        except Exception as exc:
+            log.debug("douyu betard failed for %s: %s", room_id, type(exc).__name__)
+
+    real_room_id = resolved_rid or str(room_id)
+    if not real_room_id.isdigit() or int(real_room_id) <= 0:
         raise RuntimeError(f"无法解析斗鱼房间号: {room_id}")
     return {"real_room_id": real_room_id, "title": title}
 

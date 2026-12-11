@@ -179,3 +179,22 @@ def test_get_all_tools_prefixes_sub_tools_only(bundle_cls):
     assert names == {"face_recognition", "asr", "asr_start"}
     for name in names:
         assert bundle.owns(name), name
+
+
+def test_livechat_plugin_registers_and_dispatches_via_bundle(bundle_cls):
+    """Enabling `livechat` in config registers the `livechat` card and routes MCP calls to it."""
+    from vision_stubs import _FakeExecutor
+
+    bundle = bundle_cls({"plugins": {"livechat": {"enabled": True}}}, _FakeExecutor())
+    try:
+        tool_names = {tool["name"] for tool in bundle.get_all_tools()}
+        assert "livechat" in tool_names
+        assert bundle.owns("livechat") is True
+        res = bundle.dispatch("livechat", {"action": "info"})
+        assert res["state"] == "idle"
+        assert res["buffer_size"] == 100
+    finally:
+        for plugin in bundle._plugins:
+            shutdown = getattr(plugin, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
