@@ -98,110 +98,39 @@ def scan_head(state, cam_yaw, cam_pitch, config, dt: float):
     return P.HeadDecision(_rotate_twist(0.0, scan.last_rate), mode, reason, cam_yaw, cam_pitch)
 
 
-def step_head(*, decision, detections, depth, config, state, dt: float, odom=None):
-    """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]`."""
+def _search_head_decision(decision, detections, depth, config, state, cam_yaw, cam_pitch):
+    """Handle head gaze/recenter while the chassis is in `SEARCHING`."""
     from . import policy as P
 
-    if config.head_wz_max <= 0.0 and config.head_wy_max <= 0.0:
-        return P.HeadDecision(None, "idle", "未连接头部协调执行器")
+    state.head_obstacle_look = False
+    objects = (detections or {}).get("objects") or []
+    cand = P.select_target(objects, state.target, config)
+    base_paused = not (decision.values and abs(decision.values[5]) > 1e-3)
+    if cand is not None and base_paused and cam_yaw is not None:
+        aim_x, aim_y = P._rotate_aim_point(cand)
+        lidar_ok = P.lidar_mod.covers_forward(
+            depth, half_width=P._keepout_m(config), stop_m=config.obstacle_stop_m)
+        cand_env = (min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
+                    if lidar_ok else config.head_avoid_yaw_rad)
+        desired_yaw = _clamp(cam_yaw - aim_x * config.half_fov_rad, cand_env)
+        yaw_err = desired_yaw - cam_yaw
+        wz = (_clamp(config.head_k_yaw * yaw_err, config.head_wz_max)
+              if config.head_wz_max > 0.0 and abs(yaw_err) > config.head_yaw_deadband_rad else 0.0)
+        wy = (_clamp(config.head_k_pitch * aim_y, config.head_wy_max)
+              if aim_y is not None and config.head_wy_max > 0.0 and abs(aim_y) > config.pitch_align_tol else 0.0)
+        return P.HeadDecision(_rotate_twist(wy, wz), "gaze",
+                              "搜索发现候选目标，头部对准辅助确认",
+                              cam_yaw, cam_pitch, desired_yaw)
+    wz = (_clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
+          if cam_yaw is not None and abs(cam_yaw) > config.head_yaw_deadband_rad else 0.0)
+    return P.HeadDecision(_rotate_twist(0.0, wz), "recenter", "底盘搜索时头部保持正前",
+                          cam_yaw, cam_pitch, 0.0)
 
-    stop = _rotate_twist(0.0, 0.0)
-    cam_yaw, cam_pitch = P._live_camera_yaw_pitch(depth)
 
-    if decision.status in (P.IDLE, P.ARRIVED, P.FAILED) or not state.target:
-        return P.HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)
+def _resolve_target_yaw(decision, detections, config, state, cam_yaw, max_avoid_yaw, lidar_covers_front):
+    """Return `(target_yaw_body, aim_y, live_obj)` for active tracking/avoiding."""
+    from . import policy as P
 
-    # Explicit `rotate_to` while both base and head_servo are wired.
-    if state.mode == "rotate":
-        if state.rotate_actuator == "head":
-            return P.HeadDecision(decision.head_values, decision.status, decision.reason,
-                                  cam_yaw, cam_pitch)
-        wz = 0.0
-        if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
-            wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
-        wy = decision.head_values[4] if decision.head_values is not None else 0.0
-        reason = ("底盘旋转时头部保持正前" if state.rotate_actuator == "base"
-                  else "底盘旋转时头部保持正前并微调俯仰")
-        mode = "recenter" if wz and not wy else "gaze"
-        return P.HeadDecision(_rotate_twist(wy, wz), mode, reason, cam_yaw, cam_pitch, 0.0)
-
-    # Phase 1: SEARCH
-    if state.head_search.active:
-        return scan_head(state, cam_yaw, cam_pitch, config, dt)
-
-    if decision.status == P.SEARCHING:
-        state.head_obstacle_look = False
-        objects = (detections or {}).get("objects") or []
-        cand = P.select_target(objects, state.target, config)
-        base_paused = not (decision.values and abs(decision.values[5]) > 1e-3)
-        if cand is not None and base_paused and cam_yaw is not None:
-            # Candidate spotted while chassis paused to confirm: center the
-            # candidate in the camera instead of pulling away to 0 deg so VOP
-            # and depth confirm them immediately.
-            aim_x, aim_y = P._rotate_aim_point(cand)
-            lidar_ok = P.lidar_mod.covers_forward(
-                depth, half_width=P._keepout_m(config), stop_m=config.obstacle_stop_m)
-            cand_env = (min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
-                        if lidar_ok else config.head_avoid_yaw_rad)
-            desired_yaw = _clamp(cam_yaw - aim_x * config.half_fov_rad, cand_env)
-            yaw_err = desired_yaw - cam_yaw
-            wz = 0.0
-            if config.head_wz_max > 0.0 and abs(yaw_err) > config.head_yaw_deadband_rad:
-                wz = _clamp(config.head_k_yaw * yaw_err, config.head_wz_max)
-            wy = 0.0
-            if aim_y is not None and config.head_wy_max > 0.0 and abs(aim_y) > config.pitch_align_tol:
-                wy = _clamp(config.head_k_pitch * aim_y, config.head_wy_max)
-            return P.HeadDecision(_rotate_twist(wy, wz), "gaze",
-                                  "搜索发现候选目标，头部对准辅助确认",
-                                  cam_yaw, cam_pitch, desired_yaw)
-        wz = 0.0
-        if cam_yaw is not None and abs(cam_yaw) > config.head_yaw_deadband_rad:
-            wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
-        return P.HeadDecision(_rotate_twist(0.0, wz), "recenter", "底盘搜索时头部保持正前",
-                              cam_yaw, cam_pitch, 0.0)
-
-    if cam_yaw is None:
-        return P.HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
-
-    lidar_covers_front = P._lidar_guards_front(depth, config, state)
-    if (not state.startup_ground_checked
-            and not lidar_covers_front
-            and config.head_wy_max > 0.0
-            and cam_pitch is not None
-            and cam_pitch < 0.42):
-        pitch_err = 0.55 - cam_pitch
-        wy = _bounded_rate(config.head_k_pitch_rad * pitch_err,
-                           config.head_wy_max, config.head_floor_wy)
-        return P.HeadDecision(
-            _rotate_twist(wy, 0.0), "obstacle_look",
-            f"无雷达起步低头检查前方地面障碍 (pitch={cam_pitch:+.2f}->+0.55)",
-            cam_yaw, cam_pitch, cam_yaw,
-        )
-    max_avoid_yaw = (
-        min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
-        if lidar_covers_front else config.head_avoid_yaw_rad
-    )
-
-    # Hard safety override: off-envelope or BLIND -> recenter to restore forward coverage.
-    pitch_out = (cam_pitch is not None
-                 and (cam_pitch > config.head_forward_max_pitch_down_rad - 0.04
-                      or cam_pitch < -0.10))
-    recenter_yaw_limit = (min(config.head_lidar_max_yaw_rad - 0.05, max_avoid_yaw + 0.14)
-                          if lidar_covers_front else max_avoid_yaw + 0.08)
-    if abs(cam_yaw) > recenter_yaw_limit or pitch_out or decision.status == P.BLIND:
-        wz = 0.0
-        if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad:
-            wz = _clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
-        wy = 0.0
-        if pitch_out and config.head_wy_max > 0.0 and cam_pitch is not None:
-            wy = _clamp(config.head_k_pitch_rad * (0.52 - cam_pitch), config.head_wy_max)
-        return P.HeadDecision(_rotate_twist(wy, wz), "recenter",
-                              "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
-
-    # Determine target body bearing first so arrival unwinding can keep an
-    # off-axis target inside the camera FOV until the chassis catches up.
-    target_yaw_body = 0.0
-    aim_y = None
     objects = (detections or {}).get("objects") or []
     if state.tracker.track is None:
         live_obj = P.select_target(objects, state.target, config)
@@ -211,64 +140,30 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
     if live_obj is not None:
         aim_x, aim_y = P._rotate_aim_point(live_obj)
         # aim_x > 0 is right of image center; cam_yaw > 0 is left in base_link.
-        target_yaw_body = cam_yaw - aim_x * config.half_fov_rad
-    elif state.tracker.track is not None:
+        return cam_yaw - aim_x * config.half_fov_rad, aim_y, live_obj
+    if state.tracker.track is not None:
         # Tracker bearing is right-positive in base_link -> negate for left-positive yaw.
-        target_yaw_body = -state.tracker.track.bearing_rad
-    elif (decision.status == P.AVOIDING
-          and state.reactive.remaining > 0.0
-          and state.reactive.target_heading is not None):
-        # Active flank bypass after coast expiry: glance toward the remembered
-        # target direction so the camera spots the target around the obstacle
-        # corner early, then unwinds to 0 once remaining reaches 0.
-        target_yaw_body = _clamp(state.reactive.target_heading, min(max_avoid_yaw, 0.38))
-    elif (not lidar_covers_front
-          and decision.status == P.AVOIDING
-          and state.reactive.front_blocked
-          and not (decision.values and (abs(decision.values[0]) > 1e-3 or abs(decision.values[5]) > 1e-3))):
-        # No-LiDAR exploratory peek when stalled behind a front obstacle with
-        # no live target: gently glance toward the more open side within the
-        # forward safety envelope to refresh local depth near_points.
+        return -state.tracker.track.bearing_rad, None, None
+    if (decision.status == P.AVOIDING
+            and state.reactive.remaining > 0.0
+            and state.reactive.target_heading is not None):
+        return _clamp(state.reactive.target_heading, min(max_avoid_yaw, 0.38)), None, None
+    if (not lidar_covers_front
+            and decision.status == P.AVOIDING
+            and state.reactive.front_blocked
+            and not (decision.values and (abs(decision.values[0]) > 1e-3 or abs(decision.values[5]) > 1e-3))):
         peek_side = ((1.0 if state.reactive.last_heading > 0.0 else -1.0)
                      if abs(state.reactive.last_heading) > 0.05
                      else -state.last_seen_side)
-        target_yaw_body = peek_side * min(max_avoid_yaw, 0.38)
+        return peek_side * min(max_avoid_yaw, 0.38), None, None
+    return 0.0, None, None
 
-    # Determine active phase: ALIGN_STOP vs BYPASS vs APPROACH
-    target_dist = decision.distance_m
-    if target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
-        target_dist = state.tracker.track.range_m
-    in_arrival_zone = (
-        decision.status == P.ALIGNING
-        or (decision.status != P.AVOIDING
-            and target_dist is not None
-            and target_dist <= config.arrival_distance_m + 0.40)
-    )
-    bypassing = (decision.status == P.AVOIDING and state.reactive.side != 0)
 
-    approach_envelope = (min(max_avoid_yaw, 0.55)
-                         if lidar_covers_front else config.head_approach_yaw_rad)
-    if in_arrival_zone:
-        if live_obj is not None or state.tracker.track is not None:
-            keep_in_fov = max(0.0, abs(target_yaw_body) - 0.65 * config.half_fov_rad)
-            envelope = min(approach_envelope, keep_in_fov)
-        else:
-            envelope = 0.0
-    elif decision.status == P.AVOIDING:
-        envelope = max_avoid_yaw
-    else:
-        envelope = approach_envelope
+def _compute_yaw_rate(decision, config, odom, cam_yaw, target_yaw_body,
+                      desired_yaw, envelope, live_obj, in_arrival_zone, bypassing) -> float:
+    """Compute phase-tuned head yaw rate with measured-odom VOR feedforward."""
+    from . import policy as P
 
-    desired_yaw = _clamp(target_yaw_body, envelope)
-    yaw_err = desired_yaw - cam_yaw
-
-    # Phase-tuned yaw & VOR control:
-    # - ALIGN_STOP: unwind smoothly to 0° without VOR pushback.
-    # - BYPASS: wider deadband + softer gain + damped VOR so head glides smoothly
-    #   to keep target in view without fighting chassis bypass adjustments.
-    # - APPROACH: responsive gaze with measured-odom VOR feedforward when
-    #   unclamped (`d(desired_yaw)/dt == -wz_body`); zero VOR when saturated at
-    #   `±envelope` (`d(desired_yaw)/dt == 0`) to prevent boundary oscillation.
     measured_wz = P._measured_yaw_rate(odom)
     cmd_wz = float(decision.values[5]) if decision.values else 0.0
     saturated = (abs(target_yaw_body) > envelope + 0.02
@@ -280,25 +175,28 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
                   if measured_wz is not None
                   else (0.50 if bypassing else 0.65) * cmd_wz)
 
+    yaw_err = desired_yaw - cam_yaw
     yaw_deadband = (max(config.head_yaw_deadband_rad, 0.08)
                     if bypassing else config.head_yaw_deadband_rad)
     k_yaw = (0.65 * config.head_k_yaw) if bypassing else config.head_k_yaw
+    if config.head_wz_max <= 0.0 or (abs(yaw_err) <= yaw_deadband and abs(vor_wz) <= 0.05):
+        return 0.0
+    p_wz = k_yaw * yaw_err
+    raw_wz = p_wz - vor_wz
+    if abs(yaw_err) > 0.15 and raw_wz * yaw_err < 0.0:
+        raw_wz = 0.0
+    # Never let VOR feedforward push the head outside its allowed envelope.
+    if (cam_yaw >= envelope - 0.02 and raw_wz > 0.0) or (
+            cam_yaw <= -envelope + 0.02 and raw_wz < 0.0):
+        raw_wz = p_wz
+    return _bounded_rate(raw_wz, config.head_wz_max, config.head_floor_wz) if abs(raw_wz) > 0.02 else 0.0
 
-    wz = 0.0
-    if config.head_wz_max > 0.0 and (
-            abs(yaw_err) > yaw_deadband or abs(vor_wz) > 0.05):
-        p_wz = k_yaw * yaw_err
-        raw_wz = p_wz - vor_wz
-        if abs(yaw_err) > 0.15 and raw_wz * yaw_err < 0.0:
-            raw_wz = 0.0
-        # Never let VOR feedforward push the head outside its allowed envelope.
-        if (cam_yaw >= envelope - 0.02 and raw_wz > 0.0) or (
-                cam_yaw <= -envelope + 0.02 and raw_wz < 0.0):
-            raw_wz = p_wz
-        if abs(raw_wz) > 0.02:
-            wz = _bounded_rate(raw_wz, config.head_wz_max, config.head_floor_wz)
 
-    # Pitch policy with dual-threshold hysteresis:
+def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired_yaw,
+                            wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front):
+    """Apply dual-threshold obstacle-look pitch hysteresis or normal gaze pitch."""
+    from . import policy as P
+
     enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
     exit_clear_m = config.obstacle_stop_m + 0.55
     close_to_visible_target = (
@@ -318,11 +216,10 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
                 and (state.last_clearance is None or state.last_clearance > exit_clear_m)
                 and state.last_coverage >= 0.45):
             state.head_obstacle_look = False
-    else:
-        if (decision.status == P.AVOIDING
-                or (state.last_clearance is not None and state.last_clearance < enter_clear_m)
-                or state.last_coverage < 0.35):
-            state.head_obstacle_look = True
+    elif (decision.status == P.AVOIDING
+          or (state.last_clearance is not None and state.last_clearance < enter_clear_m)
+          or state.last_coverage < 0.35):
+        state.head_obstacle_look = True
 
     wy = 0.0
     if state.head_obstacle_look and cam_pitch is not None and config.head_wy_max > 0.0:
@@ -331,8 +228,6 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
             if aim_y <= -0.50:
                 pitch_err = 0.0
             elif aim_y < -0.20:
-                # Taper downward pitch smoothly so a visible person stays well
-                # inside the upper edge of the frame when operating without LiDAR.
                 pitch_err *= (aim_y + 0.50) / 0.30
         if abs(pitch_err) > config.head_pitch_deadband_rad:
             wy = _bounded_rate(config.head_k_pitch_rad * pitch_err,
@@ -355,3 +250,98 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         f"安全角内注视目标 (cam_yaw={cam_yaw:+.2f}->{desired_yaw:+.2f})",
         cam_yaw, cam_pitch, desired_yaw,
     )
+
+
+def step_head(*, decision, detections, depth, config, state, dt: float, odom=None):
+    """Compute coordinated head angular velocity `[0, 0, 0, 0, wy, wz]`."""
+    from . import policy as P
+
+    if config.head_wz_max <= 0.0 and config.head_wy_max <= 0.0:
+        return P.HeadDecision(None, "idle", "未连接头部协调执行器")
+
+    stop = _rotate_twist(0.0, 0.0)
+    cam_yaw, cam_pitch = P._live_camera_yaw_pitch(depth)
+
+    if decision.status in (P.IDLE, P.ARRIVED, P.FAILED) or not state.target:
+        return P.HeadDecision(stop, "idle", "无活动导航任务", cam_yaw, cam_pitch)
+
+    # Explicit `rotate_to` while both base and head_servo are wired.
+    if state.mode == "rotate":
+        if state.rotate_actuator == "head":
+            return P.HeadDecision(decision.head_values, decision.status, decision.reason,
+                                  cam_yaw, cam_pitch)
+        wz = (_clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
+              if cam_yaw is not None and config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad else 0.0)
+        wy = decision.head_values[4] if decision.head_values is not None else 0.0
+        reason = ("底盘旋转时头部保持正前" if state.rotate_actuator == "base"
+                  else "底盘旋转时头部保持正前并微调俯仰")
+        return P.HeadDecision(_rotate_twist(wy, wz), "recenter" if wz and not wy else "gaze",
+                              reason, cam_yaw, cam_pitch, 0.0)
+
+    # Phase 1: SEARCH
+    if state.head_search.active:
+        return scan_head(state, cam_yaw, cam_pitch, config, dt)
+    if decision.status == P.SEARCHING:
+        return _search_head_decision(decision, detections, depth, config, state, cam_yaw, cam_pitch)
+    if cam_yaw is None:
+        return P.HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
+
+    lidar_covers_front = P._lidar_guards_front(depth, config, state)
+    if (not state.startup_ground_checked
+            and not lidar_covers_front
+            and config.head_wy_max > 0.0
+            and cam_pitch is not None
+            and cam_pitch < 0.42):
+        wy = _bounded_rate(config.head_k_pitch_rad * (0.55 - cam_pitch),
+                           config.head_wy_max, config.head_floor_wy)
+        return P.HeadDecision(
+            _rotate_twist(wy, 0.0), "obstacle_look",
+            f"无雷达起步低头检查前方地面障碍 (pitch={cam_pitch:+.2f}->+0.55)",
+            cam_yaw, cam_pitch, cam_yaw,
+        )
+
+    max_avoid_yaw = (min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
+                     if lidar_covers_front else config.head_avoid_yaw_rad)
+
+    # Hard safety override: off-envelope or BLIND -> recenter to restore forward coverage.
+    pitch_out = (cam_pitch is not None
+                 and (cam_pitch > config.head_forward_max_pitch_down_rad - 0.04
+                      or cam_pitch < -0.10))
+    recenter_yaw_limit = (min(config.head_lidar_max_yaw_rad - 0.05, max_avoid_yaw + 0.14)
+                          if lidar_covers_front else max_avoid_yaw + 0.08)
+    if abs(cam_yaw) > recenter_yaw_limit or pitch_out or decision.status == P.BLIND:
+        wz = (_clamp(-config.head_k_yaw * cam_yaw, config.head_wz_max)
+              if config.head_wz_max > 0.0 and abs(cam_yaw) > config.head_yaw_deadband_rad else 0.0)
+        wy = (_clamp(config.head_k_pitch_rad * (0.52 - cam_pitch), config.head_wy_max)
+              if pitch_out and config.head_wy_max > 0.0 and cam_pitch is not None else 0.0)
+        return P.HeadDecision(_rotate_twist(wy, wz), "recenter",
+                              "头部回正以恢复车身前方视野", cam_yaw, cam_pitch, 0.0)
+
+    target_yaw_body, aim_y, live_obj = _resolve_target_yaw(
+        decision, detections, config, state, cam_yaw, max_avoid_yaw, lidar_covers_front)
+
+    target_dist = decision.distance_m
+    if target_dist is None and state.tracker.track is not None and state.tracker.track.range_known:
+        target_dist = state.tracker.track.range_m
+    in_arrival_zone = (
+        decision.status == P.ALIGNING
+        or (decision.status != P.AVOIDING
+            and target_dist is not None
+            and target_dist <= config.arrival_distance_m + 0.40)
+    )
+    bypassing = (decision.status == P.AVOIDING and state.reactive.side != 0)
+    approach_envelope = (min(max_avoid_yaw, 0.55)
+                         if lidar_covers_front else config.head_approach_yaw_rad)
+    if in_arrival_zone:
+        envelope = (min(approach_envelope, max(0.0, abs(target_yaw_body) - 0.65 * config.half_fov_rad))
+                    if (live_obj is not None or state.tracker.track is not None) else 0.0)
+    elif decision.status == P.AVOIDING:
+        envelope = max_avoid_yaw
+    else:
+        envelope = approach_envelope
+
+    desired_yaw = _clamp(target_yaw_body, envelope)
+    wz = _compute_yaw_rate(decision, config, odom, cam_yaw, target_yaw_body,
+                           desired_yaw, envelope, live_obj, in_arrival_zone, bypassing)
+    return _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired_yaw,
+                                   wz, aim_y, live_obj, target_dist, in_arrival_zone, lidar_covers_front)

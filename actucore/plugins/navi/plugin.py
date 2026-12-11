@@ -2067,7 +2067,7 @@ class NaviPlugin:
                 registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
                 fresh_verified_lidar = (
                     self._lidar_points is not None
-                    and 0 <= now - self._lidar_ms <= 300
+                    and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms
                     and bool(self._lidar_meta.get("verified_mount"))
                 )
                 bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
@@ -2091,18 +2091,11 @@ class NaviPlugin:
                         # When fresh verified 360-deg LiDAR is online, bridge brief
                         # depth drops up to 1000 ms at reduced speed instead of
                         # triggering an abrupt BLIND brake.
-                        stale_beyond_normal = (
-                            (now - self._depth_ms > depth_age and delta is None)
-                            or (self._depth_header_host_time
-                                and (delta is None or self._depth_mount_required)
-                                and now - stamp > registered_age)
-                        )
-                        stale_beyond_bridge = (
-                            (now - self._depth_ms > bridge_age and delta is None)
-                            or (self._depth_header_host_time
-                                and (delta is None or self._depth_mount_required)
-                                and now - stamp > bridge_age)
-                        )
+                        host_aged = self._depth_header_host_time and (delta is None or self._depth_mount_required)
+                        stale_beyond_normal = ((now - self._depth_ms > depth_age and delta is None)
+                                               or (host_aged and now - stamp > registered_age))
+                        stale_beyond_bridge = ((now - self._depth_ms > bridge_age and delta is None)
+                                               or (host_aged and now - stamp > bridge_age))
                         if stale_beyond_bridge or (stale_beyond_normal and not fresh_verified_lidar):
                             depth = None
                         else:
