@@ -1,0 +1,17 @@
+# Frontend of the Kokoro TensorRT engines (plugins/kokoro_trt_frontend.py), cp38 and cp310.
+# misaki itself is installed with --no-deps by the Dockerfile: it pins phonemizer-fork,
+# and the image keeps the phonemizer that asr_kws was tuned on.
+addict==2.4.0
+spacy==3.7.5
+thinc==8.2.4; python_version < "3.9"
+blis==0.7.11; python_version < "3.9"
+espeakng-loader==0.2.4
+num2words==0.5.14
+cn2an==0.5.24
+ordered-set==4.1.0
+langid==1.1.6
+unidic-lite==1.0.8
+jaconv==0.5.0
+mojimoji==0.0.13
+fugashi==1.4.0; python_version < "3.9"
+fugashi==1.5.2; python_version >= "3.9"

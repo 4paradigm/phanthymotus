@@ -356,6 +356,16 @@ def _install_fake_cv2():
             return _bgr2hsv(src)
         raise NotImplementedError(f"fake cv2: cvtColor code {code}")
 
+    def meanStdDev(src):
+        # Same shapes as OpenCV: two (channels, 1) float64 columns.
+        pixels = _np.asarray(src, dtype=_np.float64).reshape(-1, src.shape[2] if src.ndim == 3 else 1)
+        return pixels.mean(axis=0)[:, None], pixels.std(axis=0)[:, None]
+
+    def mean(src):
+        # OpenCV pads to a 4-tuple.
+        values = _np.asarray(src, dtype=_np.float64).reshape(-1, src.shape[2] if src.ndim == 3 else 1).mean(axis=0)
+        return tuple(values) + (0.0,) * (4 - len(values))
+
     def connectedComponents(image, connectivity=8):
         """Two-pass labelling with union-find. 4-connectivity only.
 
@@ -479,6 +489,8 @@ def _install_fake_cv2():
     cv2.copyMakeBorder = copyMakeBorder
     cv2.cvtColor = cvtColor
     cv2.connectedComponents = connectedComponents
+    cv2.meanStdDev = meanStdDev
+    cv2.mean = mean
     cv2.__motus_fake__ = True
     sys.modules["cv2"] = cv2
 

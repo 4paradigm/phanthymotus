@@ -5946,6 +5946,18 @@ html, body {
   color: var(--text-dim);
   font-family: 'JetBrains Mono', monospace;
 }
+.history-rolling-summary {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 0.8rem;
+  color: var(--text-dim);
+}
+.history-rolling-summary > summary { cursor: pointer; }
+.history-rolling-summary > div { margin-top: 6px; white-space: pre-wrap; }
+
 .history-usage-summary {
   background: var(--bg-input);
   border: 1px solid var(--border);

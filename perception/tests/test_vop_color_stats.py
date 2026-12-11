@@ -10,7 +10,7 @@ cv2 = pytest.importorskip("cv2")
 
 from plugins.vop import (_BRIGHTNESS_NAMES, _HUE_NAMES,  # noqa: E402
                          _SATURATION_NAMES, color_name, color_stats,
-                         color_triple, dominant_brightness, dominant_hue,
+                         color_block, color_triple, dominant_brightness, dominant_hue,
                          dominant_saturation)
 
 
@@ -175,3 +175,26 @@ def test_neutral_and_gray_always_come_together():
     for h, s, v in _all_triples():
         _brightness, saturation, hue = color_triple(h, s, v).split(" ")
         assert (hue == "neutral") == (saturation == "gray")
+
+
+def test_stats_match_an_exact_float64_reference():
+    """`cv2.meanStdDev` is a speed change, not a numbers change.
+
+    Checked against float64 numpy on a noisy frame and a box in it; in the
+    image this runs against the real OpenCV. The old float32 path drifted by
+    several units of variance on a whole frame, which this would also catch.
+    """
+    import cv2
+
+    rng = np.random.default_rng(7)
+    frame = rng.integers(0, 256, size=(120, 160, 3), dtype=np.uint8)
+    for bbox in (None, (10, 20, 90, 100)):
+        region = frame if bbox is None else frame[20:100, 10:90]
+        rgb = region[:, :, ::-1].reshape(-1, 3).astype(np.float64)
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(np.float64)
+        stats = color_stats(frame, bbox)
+        for key, ref in (("rgb_mean", rgb.mean(0)), ("rgb_var", rgb.var(0)),
+                         ("hsv_mean", hsv.mean(0)), ("hsv_var", hsv.var(0))):
+            assert stats[key] == [round(float(v), 1) for v in ref], key
+        block = color_block(frame, bbox, "name")
+        assert block["brightness"] == round(float(hsv.mean(0)[2]), 1)
