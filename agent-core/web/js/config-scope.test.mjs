@@ -48,3 +48,10 @@ test('only an explicit "tool" counts', () => {
   assert.strictEqual(isToolScope({}), false);
   assert.strictEqual(isToolScope(undefined), false);
 });
+
+test('a card with no dialog of its own leaves the settings in the sidebar', () => {
+  // asr: every key shared, none instance, so its card has no gear.
+  const ASR = { asr_model: { scope: 'shared' }, vad_threshold: { scope: 'shared' } };
+  assert.deepStrictEqual(sidebarKeys(ASR, true), ['asr_model', 'vad_threshold']);
+  assert.deepStrictEqual(sidebarKeys(ASR, false), ['asr_model', 'vad_threshold']);
+});
