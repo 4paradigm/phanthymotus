@@ -4425,6 +4425,29 @@ at the form rather than the schema (`web/js/sidebar.js`):
   this — it is read by a model, not shown in the form.
 
 
+## 直播间弹幕与礼物 (`livechat`)
+
+Sensor card (`type: sensor`, `multiInstance: False`, no `topic_in`, no `configSchema`) that reads
+real-time danmaku, gifts, superchats and guard events from live stream rooms with zero extra
+dependencies (Bilibili WebSocket + WBI/zlib/protobuf, Twitch anonymous IRCv3 over WebSocket,
+Douyu STT over WebSocket, Huya TARS over WebSocket, plus offline `mock`) and exposes them in
+two ways:
+
+1. **Continuous stream** (`topic_out`): publishes standardized `data/json` events on `/perception/livechat/events`.
+2. **On-demand polling & disconnect** (`action: "read"` / `"disconnect"`): `read` auto-connects or switches room when needed and returns the latest buffered events (up to 20) plus a per-type `summary`; `disconnect` closes the active room stream without tearing down the card.
+
+### Card parameters (no settings modal / no cookie)
+
+* `room` — live room URL (platform resolved automatically by hostname: `live.bilibili.com`, `twitch.tv`, `douyu.com`, `huya.com`, including pasted share text), numeric Bilibili room ID, or `"mock"`. Note: `twitch.tv` requires outbound connectivity to `irc-ws.chat.twitch.tv:443`.
+* `include_enter` — `false` (`"Chat & gifts only"`, default) or `true` (`"Include join notices"`).
+* `buffer_size` — in-memory ring buffer size on the card (`10–1000`, default `100`).
+
+### Output notes
+
+* `price_rmb`: Bilibili gold gifts/SC/guards populate CNY values; Douyu, Huya, and Twitch `Bits` currently emit `price_rmb: 0.0` (meaning non-CNY/unpriced platform gift — use `gift_name` and `count`).
+* Short vanity IDs: `info` echoes the entered `room_id` (so polling `read` on the same URL does not reconnect), while emitted events carry the platform-resolved `real_room_id`.
+
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one

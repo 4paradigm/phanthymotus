@@ -29,6 +29,10 @@ plugins:
     duck_hold_ms: 300
     background_gain: 100
 
+  # 读取直播间弹幕/礼物/醒目留言；在卡面填写直播间链接（或房间号 / mock）即可连接与拉取。
+  livechat:
+    enabled: true
+
   asr:
     enabled: true
     # Matches the configSchema default. SenseVoice on CPU is also the faster of
