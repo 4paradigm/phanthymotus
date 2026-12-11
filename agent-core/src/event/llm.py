@@ -2950,6 +2950,18 @@ class Event:
                     return {'id': call['id'], 'result':
                             f'Error: arguments for {name} were not valid JSON ({_ae}). '
                             f'Call the tool again with a well-formed JSON object.'}
+                # 只执行这一轮真的给了模型的工具。模型会照着会话历史里的旧调用写出
+                # 一个离线设备、或画布上没接到决策核心的工具名；以前照样发出去 ——
+                # 离线的报连接错误（Orin6 12-12：模拟器容器已删，模型仍在调它的
+                # tts__speak），没接的则绕过了画布这道闸，执行器也一样。
+                if name.startswith('mcp__') and not mcp_client.offered_name(name, bound_tool_names):
+                    print(f'[decision] refused {name}: not offered this turn '
+                          f'(device offline or not wired to decision_core)')
+                    await push_event({'type': 'error', 'payload': {
+                        'message': f'refused {name}: not offered this turn'}})
+                    return {'id': call['id'], 'result':
+                            f'Error: {name} 本轮不可用 —— 它所在的设备离线，或没有接到决策核心。'
+                            f'没有执行。请只使用本轮工具列表里的工具。'}
                 # Set by either barrier branch below, when a barrier wait was cut short
                 # by reconsider_event rather than genuinely completing. Lets the caller
                 # tell "interrupted before it ever reached the device, still had made
