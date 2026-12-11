@@ -148,6 +148,8 @@ class PlaceRoute:
     replan_failures: int = 0
     escape_target: tuple[float, float] | None = None
     escape_s: float = 0.
+    near_goal_best_m: float | None = None
+    near_goal_stall_s: float = 0.
 
 
 class NaviPlugin:
@@ -1353,6 +1355,22 @@ class NaviPlugin:
         yaw_err = math.atan2(math.sin(error), math.cos(error))
         on_final_leg = target == route.path[-1]
         at_goal = on_final_leg and distance <= .20
+        goal_dist = math.hypot(route.path[-1][0] - x, route.path[-1][1] - y)
+        near_goal_zone_m = max(1.0, self._config.obstacle_stop_m + .45)
+        if not at_goal:
+            if goal_dist <= near_goal_zone_m:
+                if route.near_goal_best_m is None or goal_dist < route.near_goal_best_m - .08:
+                    route.near_goal_best_m = goal_dist
+                    route.near_goal_stall_s = 0.
+                else:
+                    route.near_goal_stall_s += dt
+                    if route.near_goal_stall_s >= 10.0:
+                        self._state.failed_reason = "目标点附近被障碍物占据，无法继续接近"
+                        return policy_mod.Decision(stop, policy_mod.FAILED, self._state.failed_reason,
+                                                   distance_m=goal_dist, bearing=0.)
+            elif goal_dist > near_goal_zone_m + .50:
+                route.near_goal_best_m = None
+                route.near_goal_stall_s = 0.
         if at_goal and route.goal_yaw is not None and route.align_s < 4.0:
             yaw_diff = math.atan2(math.sin(route.goal_yaw - yaw), math.cos(route.goal_yaw - yaw))
             if abs(yaw_diff) > math.radians(15):

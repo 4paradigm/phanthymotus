@@ -1175,3 +1175,22 @@ def test_place_escapes_occupied_start_cell_under_live_depth_then_hands_over(plac
     s.card._tick()
     assert s.card._place_route.escape_target is None
     assert s.packets[-1]["values"][0] > 0.
+
+
+def test_place_fails_cleanly_when_goal_occupied_without_progress(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
+    s.depth(distance=.50)
+    s.pose(x=2.2, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    # Simulate circling / stalling around an occupied goal at ~0.8 m for > 10 s.
+    for i in range(105):
+        s.now[0] += .1
+        s.depth(distance=.50)
+        s.pose(x=2.2, y=.15 if (i % 2) else -.15, yaw=0.)
+        s.card._tick()
+        if s.card._state.failed_reason:
+            break
+    assert "目标点附近被障碍物占据" in s.card._state.failed_reason
+    assert s.card._last_decision.status == "failed"
+    assert not any(s.packets[-1]["values"])
