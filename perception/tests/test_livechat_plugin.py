@@ -377,10 +377,18 @@ def test_twitch_irc_parsing_and_worker():
     res = plugin.dispatch(CARD, {"action": "read", "room": "https://www.twitch.tv/shroud"})
     assert res["platform"] == "twitch" and res["room_id"] == "shroud"
     assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "read"})["count"] >= 1)
+    assert any(s == "CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership" for s in created[0].sent_texts)
     assert any(s == "PONG :tmi.twitch.tv" for s in created[0].sent_texts)
     assert any(s == "JOIN #shroud" for s in created[0].sent_texts)
     assert plugin.dispatch(CARD, {"action": "read"})["events"][0]["content"] == "hi robot"
     plugin.dispatch(CARD, {"action": "stop"})
+
+    # IRCv3 tag unescaping must run in a single pass (e.g. escaped backslash before ':' or 'n')
+    _, escaped_dm = parse_twitch_irc_line(
+        r"@display-name=A\:B\\:\sC\\nD :a!a@a PRIVMSG #shroud :hi",
+        room_id="shroud",
+    )
+    assert escaped_dm["user"] == "A;B\\: C\\nD"
 
 
 def test_mock_lifecycle_buffer_resize_and_unknown_action():
@@ -778,3 +786,196 @@ def test_uid_and_event_fields_are_bounded_before_retention():
     published = getattr(raw_pub, "data", raw_pub)
     assert len(published.encode("utf-8")) < 4096
     plugin.shutdown()
+
+
+def test_tars_nested_list_and_unhashable_map_bounds():
+    # Deeply nested list (typ=9) exceeding MAX_TARS_DEPTH must return [] safely
+    nested_list = b""
+    for _ in range(lcp.MAX_TARS_DEPTH + 3):
+        nested_list = bytes([9]) + tars_encode_int(0, 1) + nested_list
+    assert parse_huya_push_events(tars_encode_int(0, 7) + tars_encode_bytes(1, nested_list), room_id="485503") == []
+
+    # Map (typ=8) with an unhashable struct key (typ=10) raises ValueError in decode_tars
+    unhashable_map = bytes([8]) + tars_encode_int(0, 1) + bytes([10, 11]) + tars_encode_int(0, 1)
+    with pytest.raises(ValueError):
+        decode_tars(unhashable_map)
+
+
+def test_simple_websocket_tls_cleanup_close_before_connect_and_frag_timeout(monkeypatch):
+    # 1. wrap_socket failure closes raw socket instead of leaking it
+    closed_flags = []
+
+    class FakeRawSock:
+        def settimeout(self, _t):
+            pass
+
+        def close(self):
+            closed_flags.append(True)
+
+    class FakeCtx:
+        def set_ciphers(self, _c):
+            pass
+
+        def wrap_socket(self, _raw, server_hostname=None):
+            raise OSError("tls handshake failed")
+
+    monkeypatch.setattr(lcp.socket, "create_connection", lambda *_a, **_kw: FakeRawSock())
+    monkeypatch.setattr(lcp.ssl, "create_default_context", lambda: FakeCtx())
+    ws_tls = lcp.SimpleWebSocket("wss://example.invalid:8506/")
+    with pytest.raises(OSError, match="tls handshake failed"):
+        ws_tls.connect()
+    assert closed_flags == [True]
+
+    # 2. close() before connect() prevents opening a socket
+    ws_closed = lcp.SimpleWebSocket("ws://127.0.0.1:80/sub")
+    ws_closed.close()
+    with pytest.raises(ConnectionError):
+        ws_closed.connect()
+
+    # 3. Incomplete fragmented frame raises TimeoutError after MAX_FRAG_TIMEOUTS
+    import socket as _sock
+    frag_head = bytes([0x02, 2]) + b"hi"  # fin=False, opcode=2, len=2
+
+    class FragTimeoutSock:
+        def recv(self, _n):
+            raise _sock.timeout()
+
+        def shutdown(self, _how):
+            pass
+
+        def close(self):
+            pass
+
+    ws_frag = lcp.SimpleWebSocket("ws://127.0.0.1:80/sub")
+    ws_frag._rx = bytearray(frag_head)
+    ws_frag._sock = FragTimeoutSock()
+    monkeypatch.setattr(lcp, "MAX_FRAG_TIMEOUTS", 2)
+    with pytest.raises(TimeoutError):
+        ws_frag.recv()
+
+
+def test_read_preserves_room_on_transient_error_exits_fast_and_keeps_enter(monkeypatch):
+    import time as _time
+
+    def failing_meta(rid):
+        if rid == "999":
+            raise RuntimeError("boom")
+        return {
+            "real_room_id": int(rid),
+            "title": f"Room {rid}",
+            "uid": 0,
+            "buvid3": "b3",
+            "token": "tk",
+            "ws_urls": ["wss://example.invalid/sub"],
+        }
+
+    class SlowFailWS:
+        def __init__(self, *_a):
+            pass
+
+        def connect(self):
+            pass
+
+        def send_binary(self, _p):
+            pass
+
+        def recv(self):
+            return None
+
+        def close(self):
+            pass
+
+    plugin = LivechatPlugin({}, _FakeExecutor(), ws_factory=SlowFailWS, meta_fetcher=failing_meta)
+    plugin.dispatch(CARD, {"action": "start", "room": "111", "include_enter": True})
+    assert _wait_until(lambda: plugin.dispatch(CARD, {"action": "info"})["state"] == "running")
+
+    # Switching room without explicitly passing include_enter must preserve prior True
+    sw = plugin.dispatch(CARD, {"action": "read", "room": "222"})
+    assert sw["room_id"] == "222"
+    assert plugin.dispatch(CARD, {"action": "info"})["include_enter"] is True
+
+    # Emit one event, then simulate worker entering transient `error` state
+    plugin._emit_event({
+        "platform": "bilibili",
+        "room_id": "222",
+        "event": "danmaku",
+        "user": "G",
+        "uid": "7",
+        "content": "cached",
+        "text": "G(7): cached",
+        "ts": 1.0,
+    })
+    with plugin._lock:
+        plugin._state = "error"
+        plugin._error = "连接异常: transient drop"
+
+    r_err = plugin.dispatch(CARD, {"action": "read"})
+    assert r_err["state"] == "error"
+    assert r_err["room_id"] == "222"
+    assert r_err["count"] == 1
+    assert "transient drop" in r_err["error"]
+
+    # Switching to immediately failing room breaks settle loop well under 1.0s and surfaces error
+    t0 = _time.monotonic()
+    r_fail = plugin.dispatch(CARD, {"action": "read", "room": "999"})
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 0.6
+    assert r_fail["state"] == "error"
+    assert "boom" in r_fail.get("error", "")
+    plugin.shutdown()
+
+
+def test_bili_auth_reply_nonzero_and_huya_meta_json_title(monkeypatch):
+    # Bilibili _OP_AUTH_REPLY with code != 0 marks session error
+    bad_auth = pack_bili_frame(8, b'{"code":-400}', protover=1)
+
+    class AuthRejectWS:
+        def __init__(self, *_a):
+            self._queue = [(0x2, bad_auth)]
+
+        def connect(self):
+            pass
+
+        def send_binary(self, _p):
+            pass
+
+        def recv(self):
+            return self._queue.pop(0) if self._queue else None
+
+        def close(self):
+            pass
+
+    plugin = LivechatPlugin(
+        {},
+        _FakeExecutor(),
+        ws_factory=AuthRejectWS,
+        meta_fetcher=lambda rid: {
+            "real_room_id": int(rid),
+            "title": "AuthTest",
+            "uid": 0,
+            "buvid3": "b3",
+            "token": "tk",
+            "ws_urls": ["wss://example.invalid/sub"],
+        },
+    )
+    res = plugin.dispatch(CARD, {"action": "read", "room": "123"})
+    assert res["state"] == "error" and "code=-400" in res.get("error", "")
+    plugin.shutdown()
+
+    # Huya meta unescapes JSON title and raises on HTTP errors
+    class FakeHuyaResp:
+        def __init__(self, text, status=200):
+            self.text = text
+            self.status_code = status
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    monkeypatch.setattr(
+        lcp.requests,
+        "get",
+        lambda *_a, **_kw: FakeHuyaResp('<script>{"lPresenterUid":555,"sIntroduction":"测试\\"标题\\"\\u0021"}</script>'),
+    )
+    hmeta = lcp.fetch_huya_room_meta("555")
+    assert hmeta == {"uid": "555", "title": '测试"标题"!'}

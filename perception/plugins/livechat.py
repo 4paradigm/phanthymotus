@@ -33,6 +33,7 @@ from plugins.livechat_protocols import (
     _DOUYU_WS_URLS,
     _HUYA_WS_HEADERS,
     _HUYA_WS_URL,
+    _OP_AUTH_REPLY,
     _OP_HEARTBEAT,
     _OP_HEARTBEAT_REPLY,
     _OP_MESSAGE,
@@ -45,6 +46,7 @@ from plugins.livechat_protocols import (
     pack_bili_auth,
     pack_bili_frame,
     pack_douyu_frame,
+    pack_huya_heartbeat,
     pack_huya_register,
     parse_bili_command,
     parse_douyu_message,
@@ -206,6 +208,7 @@ class LivechatPlugin:
         self._meta_fetcher = meta_fetcher or fetch_bili_room_meta
         self._douyu_meta_fetcher = douyu_meta_fetcher or fetch_douyu_room_meta
         self._huya_meta_fetcher = huya_meta_fetcher or fetch_huya_room_meta
+        self._lifecycle_lock = threading.Lock()
         self._lock = threading.RLock()
         self._buffer_size = normalize_buffer_size((config or {}).get("buffer_size"), DEFAULT_BUFFER_SIZE)
 
@@ -267,9 +270,10 @@ class LivechatPlugin:
         self._pub = pub
 
     def _dispose_publisher(self):
-        node = self._node
-        self._node = None
-        self._pub = None
+        with self._lock:
+            node = self._node
+            self._node = None
+            self._pub = None
         if node is not None:
             try:
                 self.executor.remove_node(node)
@@ -370,42 +374,43 @@ class LivechatPlugin:
             }
 
     def _start(self, args: dict) -> dict:
-        try:
-            buf_size = normalize_buffer_size(args.get("buffer_size"), default=self._buffer_size)
-        except ValueError as exc:
-            return {"state": "error", "message": str(exc)}
+        with self._lifecycle_lock:
+            try:
+                buf_size = normalize_buffer_size(args.get("buffer_size"), default=self._buffer_size)
+            except ValueError as exc:
+                return {"state": "error", "message": str(exc)}
 
-        want_room = str(args.get("room") or "").strip()
-        if not want_room:
-            with self._lock:
-                if buf_size != self._buffer_size:
-                    self._buffer_size = buf_size
-                    self._events = deque(self._events, maxlen=buf_size)
-                if self._state in ("connecting", "running"):
+            want_room = str(args.get("room") or "").strip()
+            if not want_room:
+                with self._lock:
+                    if buf_size != self._buffer_size:
+                        self._buffer_size = buf_size
+                        self._events = deque(self._events, maxlen=buf_size)
+                    if self._state in ("connecting", "running"):
+                        return {
+                            "state": self._state,
+                            "message": f"livechat 已在监听房间 {self._active_room_id}，请先 stop",
+                            **self._info(),
+                        }
+                    try:
+                        self._ensure_publisher()
+                    except Exception as exc:
+                        return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
                     return {
                         "state": self._state,
-                        "message": f"livechat 已在监听房间 {self._active_room_id}，请先 stop",
-                        **self._info(),
+                        "buffer_size": self._buffer_size,
+                        "message": "已就绪，请填写直播间链接（B站/Twitch/斗鱼/虎牙）或房间号后执行 read",
+                        "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}],
                     }
-                try:
-                    self._ensure_publisher()
-                except Exception as exc:
-                    return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
-                return {
-                    "state": self._state,
-                    "buffer_size": self._buffer_size,
-                    "message": "已就绪，请填写直播间链接（B站/Twitch/斗鱼/虎牙）或房间号后执行 read",
-                    "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}],
-                }
 
-        try:
-            platform, room_id = parse_live_room(want_room)
-        except ValueError as exc:
-            return {"state": "error", "message": str(exc)}
-        include_enter = normalize_bool(args.get("include_enter"), default=False)
-        return self._connect_resolved(platform, room_id, include_enter, buf_size)
+            try:
+                platform, room_id = parse_live_room(want_room)
+            except ValueError as exc:
+                return {"state": "error", "message": str(exc)}
+            include_enter = normalize_bool(args.get("include_enter"), default=False)
+            return self._connect_resolved(platform, room_id, include_enter, buf_size)
 
-    def _disconnect(self) -> dict:
+    def _disconnect_locked(self) -> dict:
         with self._lock:
             stop_event = self._stop_event
             ws = self._ws
@@ -427,75 +432,90 @@ class LivechatPlugin:
             thread.join(timeout=2.0)
         return {"state": "idle"}
 
+    def _disconnect(self) -> dict:
+        with self._lifecycle_lock:
+            return self._disconnect_locked()
+
     def _stop(self) -> dict:
-        self._disconnect()
-        self._dispose_publisher()
-        return {"state": "idle"}
+        with self._lifecycle_lock:
+            self._disconnect_locked()
+            self._dispose_publisher()
+            return {"state": "idle"}
 
     def _read(self, args: dict) -> dict:
-        try:
-            buf_size = normalize_buffer_size(args.get("buffer_size"), default=self._buffer_size)
-        except ValueError as exc:
-            return {"state": "error", "message": str(exc)}
-
-        want_room = str(args.get("room") or "").strip()
-        platform: str | None = None
-        room_id: str | None = None
-        if want_room:
+        with self._lifecycle_lock:
             try:
-                platform, room_id = parse_live_room(want_room)
+                buf_size = normalize_buffer_size(args.get("buffer_size"), default=self._buffer_size)
             except ValueError as exc:
                 return {"state": "error", "message": str(exc)}
 
-        with self._lock:
-            idle = self._state in ("idle", "error")
+            want_room = str(args.get("room") or "").strip()
+            platform: str | None = None
+            room_id: str | None = None
             if want_room:
-                need_switch = (
-                    idle
-                    or self._active_platform != platform
-                    or self._active_room_id != room_id
-                )
-            elif idle:
-                return {"state": "error", "message": "请填写直播间链接（B站/Twitch/斗鱼/虎牙）、房间号或 mock"}
-            else:
-                need_switch = False
+                try:
+                    platform, room_id = parse_live_room(want_room)
+                except ValueError as exc:
+                    return {"state": "error", "message": str(exc)}
 
-        if need_switch:
-            assert platform is not None and room_id is not None
-            include_enter = normalize_bool(args.get("include_enter"), default=False)
-            self._disconnect()
-            conn_res = self._connect_resolved(platform, room_id, include_enter, buf_size)
-            if conn_res.get("state") == "error":
-                return conn_res
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                with self._lock:
-                    if self._state == "running" and self._events:
-                        break
-                time.sleep(0.05)
-        else:
+            has_explicit_enter = ("include_enter" in args and args["include_enter"] is not None)
             with self._lock:
-                if "include_enter" in args and args["include_enter"] is not None:
-                    self._active_include_enter = normalize_bool(
-                        args["include_enter"], default=self._active_include_enter
+                has_active_room = self._active_room_id is not None
+                if want_room:
+                    need_switch = (
+                        not has_active_room
+                        or self._active_platform != platform
+                        or self._active_room_id != room_id
                     )
-                if buf_size != self._buffer_size:
-                    self._buffer_size = buf_size
-                    self._events = deque(self._events, maxlen=buf_size)
+                elif not has_active_room:
+                    return {"state": "error", "message": "请填写直播间链接（B站/Twitch/斗鱼/虎牙）、房间号或 mock"}
+                else:
+                    need_switch = False
+                default_enter = self._active_include_enter if has_active_room else False
 
-        with self._lock:
-            selected = list(self._events)[-DEFAULT_READ_LIMIT:]
-            return {
-                "state": self._state,
-                "platform": self._active_platform,
-                "room_id": self._active_room_id,
-                "events": selected,
-                "count": len(selected),
-                "total_matched": len(self._events),
-                "buffer_size": self._buffer_size,
-                "last_seq": self._seq,
-                "summary": summarize_events(selected),
-            }
+            if need_switch:
+                assert platform is not None and room_id is not None
+                include_enter = (
+                    normalize_bool(args["include_enter"], default=default_enter)
+                    if has_explicit_enter
+                    else default_enter
+                )
+                self._disconnect_locked()
+                conn_res = self._connect_resolved(platform, room_id, include_enter, buf_size)
+                if conn_res.get("state") == "error":
+                    return conn_res
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    with self._lock:
+                        if self._state == "error" or (self._state == "running" and self._events):
+                            break
+                    time.sleep(0.05)
+            else:
+                with self._lock:
+                    if has_explicit_enter:
+                        self._active_include_enter = normalize_bool(
+                            args["include_enter"], default=self._active_include_enter
+                        )
+                    if buf_size != self._buffer_size:
+                        self._buffer_size = buf_size
+                        self._events = deque(self._events, maxlen=buf_size)
+
+            with self._lock:
+                selected = list(self._events)[-DEFAULT_READ_LIMIT:]
+                out = {
+                    "state": self._state,
+                    "platform": self._active_platform,
+                    "room_id": self._active_room_id,
+                    "events": selected,
+                    "count": len(selected),
+                    "total_matched": len(self._events),
+                    "buffer_size": self._buffer_size,
+                    "last_seq": self._seq,
+                    "summary": summarize_events(selected),
+                }
+                if self._error:
+                    out["error"] = self._error
+                return out
 
     def _attach_ws(self, ws, stop_event: threading.Event) -> bool:
         with self._lock:
@@ -589,10 +609,19 @@ class LivechatPlugin:
                         continue
                     _opcode, raw_payload = frame
                     for op, body in unpack_bili_frames(raw_payload):
-                        if op == _OP_HEARTBEAT_REPLY and len(body) >= 4:
+                        if op == _OP_AUTH_REPLY:
+                            try:
+                                auth_resp = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+                            except Exception:
+                                auth_resp = {}
+                            code = auth_resp.get("code", 0) if isinstance(auth_resp, dict) else 0
+                            if code != 0:
+                                raise ConnectionError(f"B 站认证失败: code={code}")
+                        elif op == _OP_HEARTBEAT_REPLY and len(body) >= 4:
                             pop = struct.unpack_from(">I", body, 0)[0]
                             with self._lock:
-                                self._popularity = pop
+                                if self._stop_event is stop_event:
+                                    self._popularity = pop
                         elif op == _OP_MESSAGE:
                             try:
                                 msg_json = json.loads(body.decode("utf-8", errors="replace"))
@@ -692,6 +721,7 @@ class LivechatPlugin:
                 while not stop_event.is_set():
                     now = time.monotonic()
                     if now - last_hb >= HEARTBEAT_INTERVAL_S:
+                        ws.send_binary(pack_huya_heartbeat())
                         ws.send_ping(b"hb")
                         last_hb = now
 

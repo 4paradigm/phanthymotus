@@ -15,6 +15,7 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 import zlib
@@ -31,6 +32,7 @@ HTTP_TIMEOUT_S = 8.0
 WS_RECV_TIMEOUT_S = 1.0
 MAX_WS_HANDSHAKE_BYTES = 64 * 1024
 MAX_WS_FRAME_BYTES = 8 * 1024 * 1024
+MAX_FRAG_TIMEOUTS = 5
 MAX_ZLIB_BYTES = 16 * 1024 * 1024
 MAX_BILI_ZLIB_DEPTH = 4
 MAX_TARS_DEPTH = 8
@@ -86,6 +88,8 @@ _TWITCH_WS_URL = "wss://irc-ws.chat.twitch.tv:443"
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+")
 _TRAILING_URL_PUNCT = ".,!?:;'\"）】》。，！？；："
 _STT_UNESCAPE_RE = re.compile(r"@([AsS])")
+_IRC_TAG_UNESCAPE_MAP = {":": ";", "s": " ", "r": "\r", "n": "\n", "\\": "\\"}
+_IRC_TAG_UNESCAPE_RE = re.compile(r"\\([:srn\\])")
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _TWITCH_CHAN_RE = re.compile(r"^[a-zA-Z0-9_]{1,32}$")
 
@@ -231,10 +235,16 @@ class SimpleWebSocket:
         self.headers = dict(headers or {})
         self.timeout = timeout
         self.tls_ciphers = tls_ciphers
+        self._sock_lock = threading.Lock()
         self._sock: socket.socket | None = None
+        self._closed = False
         self._rx = bytearray()
 
     def connect(self):
+        with self._sock_lock:
+            if self._closed:
+                raise ConnectionError("WebSocket 已关闭")
+
         parsed = urlsplit(self.url)
         scheme = parsed.scheme.lower()
         host = parsed.hostname
@@ -246,62 +256,97 @@ class SimpleWebSocket:
             path = f"{path}?{parsed.query}"
 
         raw = socket.create_connection((host, port), timeout=self.timeout)
-        if scheme == "wss":
-            ctx = ssl.create_default_context()
-            if self.tls_ciphers:
+        try:
+            if scheme == "wss":
+                ctx = ssl.create_default_context()
+                if self.tls_ciphers:
+                    try:
+                        ctx.set_ciphers(self.tls_ciphers)
+                    except ssl.SSLError:
+                        pass
+                sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
+            else:
+                sock = raw
+            sock.settimeout(self.timeout)
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+
+        with self._sock_lock:
+            if self._closed:
                 try:
-                    ctx.set_ciphers(self.tls_ciphers)
-                except ssl.SSLError:
+                    sock.close()
+                except OSError:
                     pass
-            sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
-        else:
-            sock = raw
-        sock.settimeout(self.timeout)
-        self._sock = sock
+                raise ConnectionError("WebSocket 已关闭")
+            self._sock = sock
 
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req_headers = {
-            "Host": f"{host}:{port}" if parsed.port else host,
-            "Upgrade": "websocket",
-            "Connection": "Upgrade",
-            "Sec-WebSocket-Key": key,
-            "Sec-WebSocket-Version": "13",
-            **self.headers,
-        }
-        lines = [f"GET {path} HTTP/1.1"]
-        for k, v in req_headers.items():
-            ks, vs = str(k), str(v)
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ks + vs):
-                raise ValueError("WebSocket 请求头包含非法控制字符")
-            lines.append(f"{ks}: {vs}")
-        lines.append("\r\n")
-        sock.sendall("\r\n".join(lines).encode("utf-8"))
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req_headers = {
+                "Host": f"{host}:{port}" if parsed.port else host,
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": key,
+                "Sec-WebSocket-Version": "13",
+                **self.headers,
+            }
+            lines = [f"GET {path} HTTP/1.1"]
+            for k, v in req_headers.items():
+                ks, vs = str(k), str(v)
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ks + vs):
+                    raise ValueError("WebSocket 请求头包含非法控制字符")
+                lines.append(f"{ks}: {vs}")
+            lines.append("\r\n")
+            sock.sendall("\r\n".join(lines).encode("utf-8"))
 
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("WebSocket 握手连接意外关闭")
-            buf.extend(chunk)
-            if len(buf) > MAX_WS_HANDSHAKE_BYTES:
-                raise ValueError("WebSocket 握手响应头过大")
-        head, rest = buf.split(b"\r\n\r\n", 1)
-        self._rx.extend(rest)
-        status_line = head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
-        if " 101 " not in status_line:
-            raise ConnectionError(f"WebSocket 握手失败: {status_line}")
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket 握手连接意外关闭")
+                buf.extend(chunk)
+                if len(buf) > MAX_WS_HANDSHAKE_BYTES:
+                    raise ValueError("WebSocket 握手响应头过大")
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            self._rx.extend(rest)
+            status_line = head.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+            if " 101 " not in status_line:
+                raise ConnectionError(f"WebSocket 握手失败: {status_line}")
 
-        expected_accept = base64.b64encode(
-            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
-        ).decode("ascii")
-        if expected_accept.encode("ascii") not in head:
-            raise ConnectionError("WebSocket Sec-WebSocket-Accept 校验失败")
-        sock.settimeout(WS_RECV_TIMEOUT_S)
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            ).decode("ascii")
+            if expected_accept.encode("ascii") not in head:
+                raise ConnectionError("WebSocket Sec-WebSocket-Accept 校验失败")
+            sock.settimeout(WS_RECV_TIMEOUT_S)
+        except Exception:
+            self.close()
+            raise
 
-    def _read_exact(self, n: int) -> bytes:
-        assert self._sock is not None
+    def _current_sock(self) -> socket.socket:
+        with self._sock_lock:
+            sock = self._sock
+        if sock is None:
+            raise ConnectionError("WebSocket 未连接")
+        return sock
+
+    def _read_exact(self, n: int, *, allow_wait: bool = False) -> bytes:
+        timeouts = 0
         while len(self._rx) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._rx)))
+            sock = self._current_sock()
+            try:
+                chunk = sock.recv(max(4096, n - len(self._rx)))
+            except socket.timeout:
+                if not allow_wait:
+                    raise
+                timeouts += 1
+                if self._closed or timeouts >= MAX_FRAG_TIMEOUTS:
+                    raise TimeoutError("WebSocket 帧读取超时")
+                continue
             if not chunk:
                 raise EOFError("WebSocket 连接已断开")
             self._rx.extend(chunk)
@@ -310,8 +355,7 @@ class SimpleWebSocket:
         return data
 
     def send_frame(self, opcode: int, payload: bytes):
-        if self._sock is None:
-            raise ConnectionError("WebSocket 未连接")
+        sock = self._current_sock()
         mask = os.urandom(4)
         length = len(payload)
         header = bytearray([0x80 | (opcode & 0x0F)])
@@ -325,7 +369,7 @@ class SimpleWebSocket:
             header.extend(struct.pack(">Q", length))
         header.extend(mask)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
+        sock.sendall(bytes(header) + masked)
 
     def send_binary(self, payload: bytes):
         self.send_frame(0x2, payload)
@@ -346,13 +390,13 @@ class SimpleWebSocket:
         masked = bool(b2 & 0x80)
         length = b2 & 0x7F
         if length == 126:
-            length = struct.unpack(">H", self._read_exact(2))[0]
+            length = struct.unpack(">H", self._read_exact(2, allow_wait=True))[0]
         elif length == 127:
-            length = struct.unpack(">Q", self._read_exact(8))[0]
+            length = struct.unpack(">Q", self._read_exact(8, allow_wait=True))[0]
         if length > MAX_WS_FRAME_BYTES:
             raise ValueError(f"WebSocket 帧过大: {length} bytes")
-        mask = self._read_exact(4) if masked else b""
-        payload = self._read_exact(length)
+        mask = self._read_exact(4, allow_wait=True) if masked else b""
+        payload = self._read_exact(length, allow_wait=True)
         if masked:
             payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         return fin, opcode, payload
@@ -362,12 +406,17 @@ class SimpleWebSocket:
         msg_opcode = None
         chunks: list[bytes] = []
         total = 0
+        frag_timeouts = 0
         while True:
             frame = self._read_one_frame()
             if frame is None:
                 if msg_opcode is None:
                     return None
+                frag_timeouts += 1
+                if frag_timeouts >= MAX_FRAG_TIMEOUTS:
+                    raise TimeoutError("WebSocket 分片消息超时")
                 continue
+            frag_timeouts = 0
             fin, opcode, payload = frame
             if opcode == 0x9:  # ping -> pong (may arrive mid-fragmentation)
                 self.send_frame(0xA, payload)
@@ -391,9 +440,17 @@ class SimpleWebSocket:
                 return msg_opcode, b"".join(chunks)
 
     def close(self):
-        sock = self._sock
-        self._sock = None
+        with self._sock_lock:
+            self._closed = True
+            sock = self._sock
+            self._sock = None
         if sock is not None:
+            shutdown = getattr(sock, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
             try:
                 sock.close()
             except OSError:
@@ -805,9 +862,11 @@ def fetch_bili_room_meta(room_id: str) -> dict:
             d = data["data"]
             token = str(d.get("token") or "")
             for host_info in d.get("host_list") or []:
-                host = host_info.get("host")
-                wss_port = host_info.get("wss_port") or 443
-                if host:
+                if not isinstance(host_info, dict):
+                    continue
+                host = str(host_info.get("host") or "").strip()
+                wss_port = safe_int(host_info.get("wss_port") or 443, 443)
+                if host and not any(ch.isspace() or ch in "/:@" for ch in host) and 1 <= wss_port <= 65535:
                     ws_urls.append(f"wss://{host}:{wss_port}/sub")
     except Exception as exc:
         log.debug("getDanmuInfo failed for room %s: %s", real_room_id, type(exc).__name__)
@@ -1011,6 +1070,8 @@ def tars_encode_list_str(tag: int, items: list[str]) -> bytes:
 def _decode_tars_value(
     data: bytes, pos: int, end: int, typ: int, depth: int
 ) -> tuple[object, int]:
+    if depth > MAX_TARS_DEPTH:
+        raise ValueError("TARS struct nesting exceeds limit")
     if typ == 12:
         return 0, pos
     if typ == 0:
@@ -1054,22 +1115,25 @@ def _decode_tars_value(
             raise ValueError("truncated tars string4")
         return data[pos : pos + ln].decode("utf-8", errors="replace"), pos + ln
     if typ == 8:
-        cnt, pos = _decode_tars_single(data, pos, end, depth)
+        cnt, pos = _decode_tars_single(data, pos, end, depth + 1)
         if not isinstance(cnt, int) or not 0 <= cnt <= MAX_TARS_ITEMS:
             raise ValueError("invalid tars map size")
         mp: dict = {}
         for _ in range(cnt):
-            k, pos = _decode_tars_single(data, pos, end, depth)
-            v, pos = _decode_tars_single(data, pos, end, depth)
-            mp[k] = v
+            k, pos = _decode_tars_single(data, pos, end, depth + 1)
+            v, pos = _decode_tars_single(data, pos, end, depth + 1)
+            try:
+                mp[k] = v
+            except TypeError:
+                raise ValueError("unhashable tars map key") from None
         return mp, pos
     if typ == 9:
-        cnt, pos = _decode_tars_single(data, pos, end, depth)
+        cnt, pos = _decode_tars_single(data, pos, end, depth + 1)
         if not isinstance(cnt, int) or not 0 <= cnt <= MAX_TARS_ITEMS:
             raise ValueError("invalid tars list size")
         lst: list = []
         for _ in range(cnt):
-            item, pos = _decode_tars_single(data, pos, end, depth)
+            item, pos = _decode_tars_single(data, pos, end, depth + 1)
             lst.append(item)
         return lst, pos
     if typ == 10:
@@ -1129,6 +1193,11 @@ def pack_huya_register(uid: str | int) -> bytes:
     """Build WebSocketCommand(EWSCmdC2S_RegisterGroupReq=16) for Huya live/chat groups."""
     reg_req = tars_encode_list_str(0, [f"live:{uid}", f"chat:{uid}"]) + tars_encode_str(1, "")
     return tars_encode_int(0, 16) + tars_encode_bytes(1, reg_req)
+
+
+def pack_huya_heartbeat() -> bytes:
+    """Build WebSocketCommand(EWSCmdC2S_HeartBeatReq=18) for Huya long-lived WS keepalive."""
+    return tars_encode_int(0, 18)
 
 
 def parse_huya_push_events(payload: bytes, *, room_id: str) -> list[dict]:
@@ -1216,6 +1285,7 @@ def fetch_huya_room_meta(room_id: str) -> dict:
         headers=_HUYA_MOBILE_HEADERS,
         timeout=HTTP_TIMEOUT_S,
     )
+    resp.raise_for_status()
     html = resp.text
     uid = ""
     for pattern in (
@@ -1231,11 +1301,19 @@ def fetch_huya_room_meta(room_id: str) -> dict:
         raise RuntimeError(f"未找到虎牙直播间 {room_id} 的主播 UID")
 
     title = ""
-    for pattern in (r'"sIntroduction":"([^"]*)"', r'"sRoomName":"([^"]*)"'):
+    for pattern in (
+        r'"sIntroduction"\s*:\s*("(?:\\.|[^"\\])*")',
+        r'"sRoomName"\s*:\s*("(?:\\.|[^"\\])*")',
+    ):
         m = re.search(pattern, html)
-        if m and m.group(1):
-            title = m.group(1)
-            break
+        if m:
+            try:
+                decoded = str(json.loads(m.group(1))).strip()
+            except Exception:
+                decoded = ""
+            if decoded:
+                title = decoded
+                break
     return {"uid": uid, "title": title}
 
 
@@ -1245,7 +1323,7 @@ def format_twitch_join_commands(channel: str, nick: str) -> list[str]:
     """Return IRCv3 login/join commands for anonymous Twitch chat reading."""
     chan = str(channel).lower().lstrip("#")
     return [
-        "CAP REQ :twitch.tv/tags twitch.tv/commands",
+        "CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership",
         "PASS SCHMOOPIIE",
         f"NICK {nick}",
         f"JOIN #{chan}",
@@ -1253,13 +1331,7 @@ def format_twitch_join_commands(channel: str, nick: str) -> list[str]:
 
 
 def _unescape_irc_tag(val: str) -> str:
-    return (
-        val.replace(r"\:", ";")
-        .replace(r"\s", " ")
-        .replace(r"\\", "\\")
-        .replace(r"\r", "\r")
-        .replace(r"\n", "\n")
-    )
+    return _IRC_TAG_UNESCAPE_RE.sub(lambda m: _IRC_TAG_UNESCAPE_MAP[m.group(1)], str(val))
 
 
 def parse_twitch_irc_line(

@@ -4336,6 +4336,11 @@ two ways:
 * `include_enter` — `false` (`"Chat & gifts only"`, default) or `true` (`"Include join notices"`).
 * `buffer_size` — in-memory ring buffer size on the card (`10–1000`, default `100`).
 
+### Output notes
+
+* `price_rmb`: Bilibili gold gifts/SC/guards populate CNY values; Douyu, Huya, and Twitch `Bits` currently emit `price_rmb: 0.0` (meaning non-CNY/unpriced platform gift — use `gift_name` and `count`).
+* Short vanity IDs: `info` echoes the entered `room_id` (so polling `read` on the same URL does not reconnect), while emitted events carry the platform-resolved `real_room_id`.
+
 
 ## ArUco 定位 (`aruco`)
 
