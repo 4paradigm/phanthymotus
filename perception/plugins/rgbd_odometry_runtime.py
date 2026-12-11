@@ -1,7 +1,7 @@
 """One supervised RTAB-Map estimator per calibrated RGB-D card instance."""
 from collections import Counter, OrderedDict, deque
 from array import array
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 import json
 import logging
@@ -1277,25 +1277,14 @@ class RgbdSession:
         with self.lock:
             mode = self._mode_info()
             source = getattr(self, 'restart_calibration', self.calibration)
-            health = self._auxiliary_info(now_ns, now_s)
             if (mode['degraded'] and self.gate.state == 'lost' and
                     self.gate.loss_kind in ('visual', 'relocalization')):
-                # If this segment started degraded without IMU/ESKF and the auxiliary
-                # source has since stabilized, promote back to requested assistance on restart.
-                if (self.fusion is None and self.imu is None and health.get('status') == 'ready' and
-                        now_s - self.mode_changed_at >= ASSISTANCE_RETRY_S):
-                    calibration = dict(source)
-                    for key in ('imu_topic', 'imu_assisted', 'short_term_compensation',
-                                'depth_geometry', 'inertial_association'):
-                        if key in self.requested_calibration:
-                            calibration[key] = self.requested_calibration[key]
-                    return dict(action='restore_assistance', calibration=calibration,
-                                reason='auxiliary source ready on visual segment restart')
                 # Healthy IMU packets cannot fix a failed visual frontend or map rejoin.
                 calibration = dict(source) if self.rotation_hints.enabled else visual_calibration(source)
                 if self.rotation_hints.enabled and calibration.get('short_term_compensation'):
                     calibration['_start_with_rotation_only'] = True
                 return dict(action='restart', calibration=calibration, reason=self.gate.reason)
+            health = self._auxiliary_info(now_ns, now_s)
             if (mode['degraded'] and health.get('status') == 'ready' and
                     now_s-self.mode_changed_at >= ASSISTANCE_RETRY_S):
                 calibration = dict(source)
@@ -1488,14 +1477,10 @@ class RgbdSession:
                 # Native names identify the configured numeric optical frame.
                 # Producer labels remain on the originals retained by the pair.
                 # Avoid deep-copying compressed byte payloads twice per frame.
-                color = CompressedImage()
+                color = copy(src_color)
                 color.header = deepcopy(src_color.header)
-                color.format = src_color.format
-                color.data = src_color.data
-                depth = CompressedImage()
+                depth = copy(src_depth)
                 depth.header = deepcopy(src_depth.header)
-                depth.format = src_depth.format
-                depth.data = src_depth.data
                 color.header.frame_id = depth.header.frame_id = self.calibration['frame_id']
                 if isinstance(pair, RgbdPair):
                     # Only native transport copies gain observation stamps. Source
