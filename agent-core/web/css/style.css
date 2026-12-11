@@ -2350,7 +2350,7 @@ html, body {
 .activity-strip {
   position: relative;
   height: var(--activity-h);
-  min-height: 80px;
+  min-height: 110px;
   max-height: 60vh;
   max-height: 60dvh;
   flex-shrink: 0;
@@ -2409,6 +2409,17 @@ html, body {
   flex: 1;
   min-width: 0;
 }
+.activity-header-err {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--red-bg);
+  color: var(--red);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.activity-header-err:hover { filter: brightness(0.96); }
 /* Only stands in for the title once there is a line to show; before the first
    event the label is still the most useful thing in the row. */
 .activity-latest { display: none; }
@@ -2467,7 +2478,351 @@ html, body {
 .activity-strip.resizing .activity-resize-handle::after { background: var(--text-dim); }
 .activity-strip.collapsed .activity-resize-handle { display: none; }
 
+.activity-strip.collapsed .activity-toolbar,
 .activity-strip.collapsed .activity-log { display: none; }
+
+/* ── Activity Filter Toolbar ──────────────────────────────────────────────── */
+.activity-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+  flex-shrink: 0;
+  font-family: var(--font-ui);
+}
+
+.activity-cat-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.activity-cat-group {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  border-radius: 999px;
+  overflow: hidden;
+  transition: background .12s, border-color .12s;
+}
+.activity-cat-group:hover { border-color: var(--border-med); }
+
+/* ── Category color families (shared by chip, dot, dropdown, and row badges) ── */
+.activity-cat-group.cat-dialog.active {
+  background: rgba(196, 103, 58, 0.12);
+  border-color: rgba(196, 103, 58, 0.40);
+}
+.activity-cat-group.cat-dialog.partial {
+  background: rgba(196, 103, 58, 0.06);
+  border-color: rgba(196, 103, 58, 0.42);
+  border-style: dashed;
+}
+.activity-cat-group.cat-action.active {
+  background: var(--blue-bg);
+  border-color: rgba(29, 95, 166, 0.38);
+}
+.activity-cat-group.cat-action.partial {
+  background: rgba(29, 95, 166, 0.07);
+  border-color: rgba(29, 95, 166, 0.42);
+  border-style: dashed;
+}
+.activity-cat-group.cat-error.has-items {
+  border-color: rgba(192, 57, 43, 0.36);
+}
+.activity-cat-group.cat-error.active {
+  background: var(--red-bg);
+  border-color: rgba(192, 57, 43, 0.42);
+}
+.activity-cat-group.cat-error.partial {
+  background: rgba(192, 57, 43, 0.06);
+  border-color: rgba(192, 57, 43, 0.42);
+  border-style: dashed;
+}
+.activity-cat-group.cat-system.active {
+  background: var(--emerald-bg);
+  border-color: rgba(5, 150, 105, 0.38);
+}
+.activity-cat-group.cat-system.partial {
+  background: rgba(5, 150, 105, 0.07);
+  border-color: rgba(5, 150, 105, 0.42);
+  border-style: dashed;
+}
+.activity-cat-group.cat-debug.active {
+  background: var(--bg-hover);
+  border-color: var(--border-med);
+}
+.activity-cat-group.cat-debug.partial {
+  background: rgba(120, 113, 108, 0.07);
+  border-color: var(--border-med);
+  border-style: dashed;
+}
+
+.activity-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 5px 2px 8px;
+  cursor: pointer;
+  line-height: 1.4;
+  transition: color .12s;
+}
+.activity-cat-chip:hover { color: var(--text); }
+.activity-cat-group.active .activity-cat-chip,
+.activity-cat-group.partial .activity-cat-chip {
+  color: var(--text);
+  font-weight: 600;
+}
+.activity-cat-group.cat-error.has-items .activity-cat-chip { color: var(--red); }
+
+.activity-cat-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-left: 1px solid rgba(0, 0, 0, 0.07);
+  background: transparent;
+  color: var(--text-dim);
+  padding: 0 6px 0 4px;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.activity-cat-caret svg {
+  width: 10px;
+  height: 10px;
+  transition: transform .15s ease;
+}
+.activity-cat-caret:hover,
+.activity-cat-caret.open {
+  background: rgba(0, 0, 0, 0.05);
+  color: var(--text);
+}
+.activity-cat-caret.open svg { transform: rotate(180deg); }
+
+.activity-cat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+.activity-cat-group.active .activity-cat-dot,
+.activity-cat-group.partial .activity-cat-dot,
+.activity-cat-group.cat-error.has-items .activity-cat-dot { opacity: 1; }
+.activity-cat-dot.cat-dialog { background: var(--accent); }
+.activity-cat-dot.cat-action { background: var(--blue); }
+.activity-cat-dot.cat-error  { background: var(--red); }
+.activity-cat-dot.cat-system { background: var(--emerald); }
+.activity-cat-dot.cat-debug  { background: var(--text-muted); }
+
+.activity-cat-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  min-width: 1ch;
+}
+.activity-cat-group.active .activity-cat-count,
+.activity-cat-group.partial .activity-cat-count { color: var(--text-muted); }
+.activity-cat-group.cat-error.has-items .activity-cat-count {
+  color: var(--red);
+  font-weight: 700;
+}
+
+/* ── Sub-type filter popover ──────────────────────────────────────────────── */
+.activity-sub-popover {
+  position: fixed;
+  z-index: 320;
+  min-width: 236px;
+  max-width: 290px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-med);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  padding: 6px;
+  font-family: var(--font-ui);
+}
+.activity-sub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.activity-sub-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text);
+}
+.activity-sub-title .activity-cat-dot { opacity: 1; }
+.activity-sub-bulk {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.activity-sub-bulk:hover { background: var(--accent-dim); }
+.activity-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.activity-sub-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 5px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background .1s;
+}
+.activity-sub-item:hover { background: var(--bg-hover); }
+.activity-sub-check {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-med);
+  background: var(--bg-card);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.activity-sub-item.checked .activity-sub-check {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.activity-sub-popover[data-cat="action"] .activity-sub-item.checked .activity-sub-check {
+  background: var(--blue);
+  border-color: var(--blue);
+}
+.activity-sub-popover[data-cat="error"] .activity-sub-item.checked .activity-sub-check {
+  background: var(--red);
+  border-color: var(--red);
+}
+.activity-sub-popover[data-cat="system"] .activity-sub-item.checked .activity-sub-check {
+  background: var(--emerald);
+  border-color: var(--emerald);
+}
+.activity-sub-popover[data-cat="debug"] .activity-sub-item.checked .activity-sub-check {
+  background: var(--text-muted);
+  border-color: var(--text-muted);
+}
+.activity-sub-item .log-type { margin-top: 0; }
+.activity-sub-desc {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.activity-sub-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.activity-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+.activity-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.activity-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.activity-search {
+  width: 150px;
+  height: 24px;
+  padding: 0 22px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  outline: none;
+  transition: border-color .15s, width .15s;
+}
+.activity-search::placeholder { color: var(--text-dim); }
+.activity-search:focus {
+  border-color: var(--accent);
+  width: 185px;
+}
+.activity-search::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.activity-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 16px;
+  height: 16px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+}
+.activity-search-clear:hover { color: var(--text); background: var(--bg-hover); }
+
+.activity-clear-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.activity-clear-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--border-med);
+}
 
 /* 几何与交互见 .ledge-icon-btn —— 两个面板的收起键共用一套。 */
 /* Points where the bar will go: down to shut it, up to bring it back. It used
@@ -2478,10 +2833,34 @@ html, body {
 .activity-log {
   flex: 1;
   overflow-y: auto;
-  padding: 6px 14px;
+  padding: 6px 10px 10px;
   font-family: var(--font-mono);
   font-size: 11.5px;
 }
+
+.activity-empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.activity-empty-reset {
+  border: 1px solid var(--border-med);
+  background: var(--bg-card);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.activity-empty-reset:hover { background: var(--accent-dim); }
 
 .log-entry {
   display: flex;
@@ -2490,33 +2869,90 @@ html, body {
   line-height: 1.5;
   align-items: flex-start;
 }
+.activity-log .log-entry {
+  display: block;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border-left: 2px solid transparent;
+}
+.activity-log .log-divider {
+  height: 0;
+  margin: 7px 6px 6px;
+  border-top: 1px dashed rgba(0, 0, 0, 0.11);
+}
+.activity-log .log-entry.has-detail { cursor: pointer; }
+.activity-log .log-entry.has-detail:hover { background: var(--bg-hover); }
+.activity-log .log-entry.cat-error {
+  border-left-color: var(--red);
+  background: rgba(192, 57, 43, 0.04);
+}
+.activity-log .log-entry.cat-error:hover { background: rgba(192, 57, 43, 0.09); }
+.activity-log .log-entry.cat-dialog .log-msg { color: var(--text); }
+.log-row-main {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.log-mcp {
+  color: var(--accent);
+  margin-right: 4px;
+  font-weight: 500;
+}
+.log-detail {
+  display: none;
+  margin: 4px 0 2px 66px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 220px;
+  overflow: auto;
+  cursor: text;
+}
+.activity-log .log-entry.expanded .log-detail { display: block; }
 .log-time  { color: var(--text-dim); flex-shrink: 0; }
 .log-type  {
-  font-size: 9.5px;
+  font-size: 10px;
   padding: 1px 6px;
   border-radius: 3px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: .3px;
+  letter-spacing: .2px;
   flex-shrink: 0;
   align-self: flex-start;
   margin-top: 2px;
 }
-.log-type.mcp_call      { background: var(--blue-bg);   color: var(--blue); }
-.log-type.mcp_result    { background: var(--green-bg);  color: var(--green); }
-.log-type.mcp_error     { background: #FFE4E4;          color: var(--red); }
-.log-type.agent_thought { background: var(--purple-dim); color: var(--purple); }
-.log-type.render        { background: var(--yellow-bg); color: var(--yellow); }
-.log-type.status        { background: var(--bg-hover);  color: var(--text-muted); }
-.log-type.trigger       { background: var(--green-bg);  color: var(--green); }
-.log-type.executor      { background: var(--emerald-bg); color: var(--emerald); }
-.log-type.asr_result    { background: #D1FAF0; color: #0D6B55; }
-/* 旁人说的话 —— 和 asr_result 同色系但更淡：同一类信息（听到的话），不同的
-   地位（没在跟机器人说）。 */
-.log-type.asr_background { background: #E8F7F3; color: #3F8C79; }
+/* Dialog family (terracotta / warm amber) */
+.log-type.agent_reply   { background: rgba(196, 103, 58, 0.16); color: #A64D24; }
+.log-type.trigger       { background: #F6E6D4; color: #9A4A1F; }
+.log-type.asr_result    { background: #F7E8D8; color: #9E5224; }
+.log-type.narration     { background: #FCEAD2; color: #B45309; }
+.log-type.agent_thought { background: #F4EAE2; color: #8A5A44; }
+/* Action family (blue) */
+.log-type.mcp_call      { background: var(--blue-bg); color: var(--blue); }
+.log-type.subagent      { background: #E0E7FF; color: #3730A3; }
+.log-type.peer          { background: #E0F2FE; color: #0369A1; }
+.log-type.executor      { background: #DBEAFE; color: #1E40AF; }
+/* Alert family (red) */
+.log-type.mcp_error     { background: var(--red-bg); color: var(--red); }
+.log-type.warn          { background: #FDE8E2; color: #B83B1D; }
+/* System family (emerald / teal) */
+.log-type.status        { background: var(--emerald-bg); color: #047857; }
+.log-type.pair          { background: #CCFBF1; color: #0F766E; }
+/* 旁人说的话 —— 归属 System 绿系但更淡：同一类系统环境信息，地位弱于前台对话。 */
+.log-type.asr_background { background: #E6F7F0; color: #2D7A5E; }
 .log-type.project_stop_begin,
 .log-type.project_stop_item,
-.log-type.project_stop_done { background: var(--bg-hover); color: var(--text-muted); }
+.log-type.project_stop_done { background: var(--emerald-bg); color: #047857; }
+/* Debug family (neutral warm gray) */
+.log-type.mcp_result    { background: #EDE8DF; color: #57534E; }
+.log-type.debug         { background: #EFECE6; color: #78716C; }
+.log-type.render        { background: #EAE5DC; color: #6B6560; }
 .log-type.ping          { color: var(--text-dim); background: transparent; }
 .log-msg   { color: var(--text-muted); word-break: break-all; flex: 1; white-space: pre-wrap; }
 
@@ -6976,7 +7412,20 @@ html, body {
   /* Full-height drawer — there is no height to drag. */
   .activity-resize-handle { display: none; }
   .activity-strip.collapsed { height: auto !important; min-height: 0; }
+  .activity-strip.collapsed .activity-toolbar { display: flex; }
   .activity-strip.collapsed .activity-log { display: block; }
+  .activity-strip .activity-toolbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+  .activity-strip .activity-toolbar-right {
+    width: 100%;
+    margin-left: 0;
+  }
+  .activity-strip .activity-search-wrap { flex: 1; }
+  .activity-strip .activity-search,
+  .activity-strip .activity-search:focus { width: 100%; }
+  .activity-strip .log-detail { margin-left: 0; }
   .activity-strip.collapsed .activity-collapse-btn svg { transform: none; }
   .activity-strip.mobile-log-open {
     transform: translateX(0);

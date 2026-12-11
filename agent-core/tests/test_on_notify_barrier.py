@@ -390,5 +390,34 @@ class TestNoOutputGuard(_RegistryFixture):
         self.assertIn('_no_output_retried = True', guard)
 
 
+class TestUserFacingToolCall(_RegistryFixture):
+    """mcp_call 附带 user_facing 标记：前端 Activity 才能准确区分"机器人回复"和"内部工具"。"""
+
+    def test_channel_reply_and_on_notify_are_user_facing(self):
+        from event.llm import _is_user_facing_tool_call
+        self.assertTrue(_is_user_facing_tool_call(
+            'mcp__channel__channel_reply', {'text': '收到'}))
+
+        mcp_client.registry.update(_split_tts_registry())
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+        self.assertTrue(_is_user_facing_tool_call(
+            'mcp__dev1__tts__speak', {'text': '前面有一张桌子'}))
+        self.assertFalse(_is_user_facing_tool_call(
+            'mcp__dev1__tts__interrupt', {}))
+
+        mcp_client.registry.update(_unsplit_tts_registry())
+        hooks.register('dev2', 'tts', {'on_notify': {'action': 'speak'}})
+        self.assertTrue(_is_user_facing_tool_call(
+            'mcp__dev2__tts', {'action': 'speak', 'text': '你好'}))
+        self.assertFalse(_is_user_facing_tool_call(
+            'mcp__dev2__tts', {'action': 'status'}))
+
+    def test_mcp_call_push_event_attaches_user_facing(self):
+        src = (pathlib.Path(__file__).resolve().parents[1]
+               / 'src' / 'event' / 'llm.py').read_text(encoding='utf-8')
+        self.assertIn("if _is_user_facing_tool_call(name, args):", src)
+        self.assertIn("_call_payload['user_facing'] = True", src)
+
+
 if __name__ == '__main__':
     unittest.main()

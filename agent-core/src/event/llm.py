@@ -677,6 +677,24 @@ def _round_already_notified(tool_calls: list) -> bool:
     return False
 
 
+def _is_user_facing_tool_call(name: str, args: dict) -> bool:
+    """True if this tool call delivers a reply directly to the user
+    (channel_reply or a binding registered under the on_notify hook).
+
+    Used to tag `mcp_call` activity events so the frontend can classify
+    outgoing replies separately from internal sensor/actuator tool calls
+    without guessing from tool names.
+    """
+    if name == 'mcp__channel__channel_reply':
+        return True
+    resolved = mcp_client.resolve_tool_binding(name, args)
+    if not resolved:
+        return False
+    mcp_id, tool_name, action = resolved
+    import hooks
+    return hooks.get_hook_for_binding(mcp_id, tool_name, action) == 'on_notify'
+
+
 def _notify_fire_spoke(results: list | None) -> bool:
     """True if at least one on_notify binding actually reached a device.
 
@@ -2972,10 +2990,13 @@ class Event:
                 _t_before = time.time()
                 _tool_names_collected.append(name)
 
+                _call_payload = {'tool': name, 'args': args}
+                if _is_user_facing_tool_call(name, args):
+                    _call_payload['user_facing'] = True
                 await push_event({
                     'type':    'mcp_call',
                     'mcp_id':  name.split('__')[1] if name.startswith('mcp__') else '',
-                    'payload': {'tool': name, 'args': args},
+                    'payload': _call_payload,
                 })
 
                 if chat_only_turn:

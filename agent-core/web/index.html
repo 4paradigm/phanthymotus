@@ -277,9 +277,21 @@
     <div class="activity-strip-header" id="activity-toggle">
       <span class="activity-title">ACTIVITY</span>
       <span class="activity-latest" id="activity-latest"></span>
+      <span class="activity-header-err hidden" id="activity-header-err" title="当前存在告警/错误日志"></span>
       <span class="activity-resize-handle" id="activity-resize-handle"
             title="拖动调整高度" aria-hidden="true"></span>
       <button class="activity-collapse-btn ledge-icon-btn" id="activity-collapse-btn" aria-label="收起活动栏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button>
+    </div>
+    <div class="activity-toolbar" id="activity-toolbar" role="toolbar" aria-label="活动筛选">
+      <div class="activity-cat-chips" id="activity-cat-chips" role="group" aria-label="分类筛选"></div>
+      <div class="activity-toolbar-right">
+        <span class="activity-count" id="activity-count"></span>
+        <div class="activity-search-wrap">
+          <input type="search" class="activity-search" id="activity-search" placeholder="筛选关键词…" aria-label="筛选活动日志" autocomplete="off">
+          <button type="button" class="activity-search-clear hidden" id="activity-search-clear" title="清除搜索" aria-label="清除搜索">×</button>
+        </div>
+        <button type="button" class="activity-clear-btn" id="activity-clear-btn" title="清空当前列表">清空</button>
+      </div>
     </div>
     <div class="activity-log" id="activity-log"></div>
   </div>
