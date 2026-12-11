@@ -494,9 +494,12 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             return 0., 0.
         return 0., state.standstill_wz if state.turn_clear else 0.
 
-    # Straight strip room (for braking) and lateral shoulder speed scaling
+    # Straight strip room (for braking) and lateral shoulder speed scaling.
+    # Only consider obstacles from the chassis centre forward (-rear/2) so
+    # 360-deg LiDAR points already passed behind the centre do not keep
+    # throttling forward speed after clearing an obstacle.
     lateral = np.abs(r_all) - width
-    close_side = ((f_all >= -rear)
+    close_side = ((f_all >= -rear / 2.)
                   & (f_all <= stop_line + max(speed, measured[0]) * hold)
                   & (lateral >= 0.))
     side_room = float(np.min((lateral + .15 * np.maximum(f_all - stop_line, 0.))[close_side], initial=math.inf))

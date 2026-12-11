@@ -11,6 +11,7 @@ an `(N, 2)` float64 array of `[forward_m, right_m]` obstacle points in
 from __future__ import annotations
 
 import math
+import struct
 
 import numpy as np
 
@@ -73,40 +74,21 @@ def _extract_polar(payload: dict) -> tuple[np.ndarray, np.ndarray]:
     return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 
 
-def parse_scan(
-    payload: dict,
+def _filter_and_bin(
+    forward: np.ndarray,
+    right: np.ndarray,
+    dists: np.ndarray,
     *,
-    max_range_m: float = 6.0,
-    min_range_m: float = 0.05,
-    default_self_box: dict | None = None,
-    bin_deg: float = 2.0,
+    raw_count: int,
+    verified_mount: bool,
+    max_range_m: float,
+    min_range_m: float,
+    box: dict | None,
+    bin_deg: float,
 ) -> tuple[np.ndarray, dict]:
-    """Parse a 2D scan payload into `base_link` `[forward_m, right_m]` points.
-
-    Returns `(points_Nx2, meta)`.
-    """
+    """Apply range filtering, chassis self-filtering, and angular binning."""
     empty = np.empty((0, 2), dtype=np.float64)
-    angles, dists = _extract_polar(payload)
-    raw_count = int(dists.size)
-    if raw_count == 0:
-        return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
-
-    iface = payload.get("scan_interface") if isinstance(payload, dict) else None
-    iface = iface if isinstance(iface, dict) else {}
-    mount = iface.get("mount_to_base") if isinstance(iface.get("mount_to_base"), dict) else {}
-    mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
-    my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
-    myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
-    verified_mount = (
-        iface.get("schema") == "motus.scan/1"
-        and mount.get("source") in ("measured", "slamtec_chassis", "chassis_sdk", "vendor-spec", "urdf")
-        and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
-                for k in ("x", "y", "yaw"))
-    ) or (not mount and payload.get("frame_id") in ("base_link", "base_footprint"))
-
-    box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else None
-    if box is None:
-        box = default_self_box if isinstance(default_self_box, dict) else DEFAULT_SELF_FILTER_BOX
+    box = box if isinstance(box, dict) else DEFAULT_SELF_FILTER_BOX
     front_self = max(0.0, float(box.get("front", DEFAULT_SELF_FILTER_BOX["front"])))
     rear_self = max(0.0, float(box.get("rear", DEFAULT_SELF_FILTER_BOX["rear"])))
     half_w_self = max(0.0, float(box.get("half_width", DEFAULT_SELF_FILTER_BOX["half_width"])))
@@ -114,17 +96,11 @@ def parse_scan(
     # A valid distant return also observes the near corridor along that ray,
     # although it must not be inserted as a near-field obstacle.
     usable = dists >= min_range_m
-    angles = angles[usable]
-    dists = dists[usable]
-    near = dists <= max_range_m
-    if dists.size == 0:
+    forward = forward[usable]
+    right = right[usable]
+    near = dists[usable] <= max_range_m
+    if forward.size == 0:
         return empty, {"raw_count": raw_count, "kept_count": 0, "verified_mount": verified_mount}
-
-    # Transform to base_link (x forward, y left) -> reactive [forward, right].
-    ang_base = angles + myaw
-    forward = mx + dists * np.cos(ang_base)
-    left = my + dists * np.sin(ang_base)
-    right = -left
 
     # Remove self-hits inside the robot footprint box.
     inside_self = (
@@ -145,7 +121,6 @@ def parse_scan(
         bearings = np.arctan2(right, forward)
         bins = np.floor((bearings + math.pi) / bin_rad).astype(np.int32)
         radii = np.hypot(forward, right)
-        # Sort by (bin, radius) and keep the closest point in each bin.
         order = np.lexsort((radii, bins))
         bins_s = bins[order]
         first = np.empty(bins_s.size, dtype=bool)
@@ -162,6 +137,124 @@ def parse_scan(
         "raw_count": raw_count, "kept_count": len(obstacles),
         "verified_mount": verified_mount, "far_returns": points[~near],
     }
+
+
+_VERIFIED_MOUNT_SOURCES = ("measured", "slamtec_chassis", "chassis_sdk", "vendor-spec", "urdf")
+
+
+def _parse_scan_interface(iface: dict | None, *, frame_id: str | None = None):
+    """Extract `(mx, my, myaw, verified_mount, frame_id, self_box)` from a `motus.scan/1` dict."""
+    iface = iface if isinstance(iface, dict) else {}
+    eff_frame = iface.get("frame_id") or frame_id or ""
+    mount = iface.get("mount_to_base") if isinstance(iface.get("mount_to_base"), dict) else {}
+    mx = float(mount.get("x", 0.0)) if isinstance(mount.get("x"), (int, float)) else 0.0
+    my = float(mount.get("y", 0.0)) if isinstance(mount.get("y"), (int, float)) else 0.0
+    myaw = float(mount.get("yaw", 0.0)) if isinstance(mount.get("yaw"), (int, float)) else 0.0
+    verified_mount = (
+        iface.get("schema") == "motus.scan/1"
+        and mount.get("source") in _VERIFIED_MOUNT_SOURCES
+        and all(type(mount.get(k)) in (float, int) and math.isfinite(mount[k])
+                for k in ("x", "y", "yaw"))
+    ) or (not mount and eff_frame in ("base_link", "base_footprint"))
+    box = iface.get("self_filter_box") if isinstance(iface.get("self_filter_box"), dict) else None
+    return mx, my, myaw, verified_mount, eff_frame, box
+
+
+def parse_scan(
+    payload: dict,
+    *,
+    max_range_m: float = 6.0,
+    min_range_m: float = 0.05,
+    default_self_box: dict | None = None,
+    bin_deg: float = 2.0,
+) -> tuple[np.ndarray, dict]:
+    """Parse a 2D scan JSON payload into `base_link` `[forward_m, right_m]` points.
+
+    Returns `(points_Nx2, meta)`.
+    """
+    empty = np.empty((0, 2), dtype=np.float64)
+    angles, dists = _extract_polar(payload)
+    raw_count = int(dists.size)
+    if raw_count == 0:
+        return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
+
+    iface = payload.get("scan_interface") if isinstance(payload, dict) else None
+    frame_id = payload.get("frame_id") if isinstance(payload, dict) else None
+    mx, my, myaw, verified_mount, _, box = _parse_scan_interface(iface, frame_id=frame_id)
+    ang_base = angles + myaw
+    forward = mx + dists * np.cos(ang_base)
+    right = -(my + dists * np.sin(ang_base))
+    return _filter_and_bin(
+        forward, right, dists,
+        raw_count=raw_count, verified_mount=verified_mount,
+        max_range_m=max_range_m, min_range_m=min_range_m,
+        box=box if box is not None else default_self_box, bin_deg=bin_deg,
+    )
+
+
+def parse_pointcloud(
+    raw: bytes | bytearray | memoryview,
+    *,
+    scan_interface: dict | None = None,
+    max_range_m: float = 6.0,
+    min_range_m: float = 0.05,
+    default_self_box: dict | None = None,
+    bin_deg: float = 2.0,
+    z_min_m: float = -0.25,
+    z_max_m: float = 1.20,
+) -> tuple[np.ndarray, dict]:
+    """Parse Motus `sensor/pointcloud` UInt8MultiArray bytes into `[forward_m, right_m]` points.
+
+    Binary layout: `<u32 step><u32 N>` followed by `N` records of `step` bytes
+    whose first 3 float32 fields are `(x_forward, y_left, z_up)` in meters
+    (e.g. `step=16` `<f32 x, y, z, intensity>` or `step=12` `<f32 x, y, z>`).
+
+    Because the binary payload carries no frame ID or extrinsic mount,
+    `verified_mount` defaults to `False` (fail-closed) unless an explicit
+    producer `scan_interface` declares a verified `motus.scan/1` mount or
+    `frame_id` in `base_link`/`base_footprint`.
+    """
+    empty = np.empty((0, 2), dtype=np.float64)
+    if not raw or len(raw) < 8:
+        return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
+    buf = memoryview(raw)
+    step, count = struct.unpack_from("<II", buf, 0)
+    if step < 12 or step % 4 != 0 or count == 0 or len(buf) < 8 + count * step:
+        return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": False}
+
+    mx, my, myaw, verified_mount, frame_id, box = _parse_scan_interface(scan_interface)
+
+    cols = step // 4
+    arr = np.frombuffer(buf, dtype="<f4", count=count * cols, offset=8).reshape(count, cols)
+    x = arr[:, 0].astype(np.float64)
+    y = arr[:, 1].astype(np.float64)
+    z = arr[:, 2].astype(np.float64)
+    valid = (np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
+             & (z >= z_min_m) & (z <= z_max_m))
+    x = x[valid]
+    y = y[valid]
+    raw_count = int(x.size)
+    if raw_count == 0:
+        return empty, {"raw_count": 0, "kept_count": 0, "verified_mount": verified_mount}
+
+    # If the producer declared a sensor-local frame with mount_to_base, transform
+    # into base_link; if frame_id is already base_link/base_footprint, points are
+    # already body-aligned.
+    if frame_id not in ("base_link", "base_footprint") and (mx != 0.0 or my != 0.0 or myaw != 0.0):
+        c, s = math.cos(myaw), math.sin(myaw)
+        bx = mx + c * x - s * y
+        by = my + s * x + c * y
+        x, y = bx, by
+
+    forward = x
+    right = -y
+    dists = np.hypot(forward, right)
+    return _filter_and_bin(
+        forward, right, dists,
+        raw_count=raw_count, verified_mount=verified_mount,
+        max_range_m=max_range_m, min_range_m=min_range_m,
+        box=box if box is not None else default_self_box, bin_deg=bin_deg,
+    )
 
 
 def nose_points(depth: dict | None, rear: float) -> np.ndarray:
@@ -236,7 +329,7 @@ def rear_clear_for_reverse(depth: dict | None, *, rear: float, half_width: float
 
 
 def mask_target_legs(points: np.ndarray, target_forward: float, target_right: float,
-                     radius_m: float = 0.40) -> np.ndarray:
+                     radius_m: float = 0.55) -> np.ndarray:
     """Drop LiDAR returns belonging to the tracked target's own legs/footprint."""
     if points is None or len(points) == 0:
         return points

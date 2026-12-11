@@ -263,3 +263,125 @@ def test_head_servo_scan_independent_of_chassis_pivot_clearance():
     decision = P.step(detections={"objects": []}, depth=depth, odom=None,
                       config=cfg, state=state, dt=.1)
     assert abs(decision.values[5]) > 0.
+
+
+def test_parse_pointcloud_motus_layout_filters_self_and_z():
+    import struct
+
+    # Motus sensor/pointcloud layout: <u32 step=16><u32 N><f32 x,y,z,intensity × N>
+    raw_pts = [
+        (0.10, 0.05, 0.0, 0.0),    # inside self-filter box -> dropped
+        (2.00, 0.50, 0.0, 0.0),    # 2m forward, 0.5m left -> (2.0, -0.5)
+        (1.50, -0.40, 0.0, 0.0),   # 1.5m forward, 0.4m right -> (1.5, +0.4)
+        (2.50, 0.00, 2.0, 0.0),    # ceiling z=2.0m > z_max -> dropped
+        (8.00, 0.00, 0.0, 0.0),    # distant return > 6m -> goes to far_returns
+    ]
+    buf = struct.pack("<II", 16, len(raw_pts)) + b"".join(struct.pack("<ffff", *p) for p in raw_pts)
+
+    # Without an explicit producer scan_interface, verified_mount MUST fail closed (False).
+    unverified_pts, unverified_meta = lidar_mod.parse_pointcloud(buf, bin_deg=0.0)
+    assert unverified_meta["verified_mount"] is False
+    assert len(unverified_pts) == 2
+
+    # With an explicit verified motus.scan/1 declaration, verified_mount becomes True.
+    verified_iface = {
+        "schema": "motus.scan/1",
+        "frame_id": "base_link",
+        "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "measured"},
+    }
+    pts, meta = lidar_mod.parse_pointcloud(buf, scan_interface=verified_iface, bin_deg=0.0)
+    assert meta["verified_mount"] is True
+    assert len(pts) == 2
+    assert len(meta["far_returns"]) == 1
+    assert any(math.isclose(f, 2.0, abs_tol=1e-4) and math.isclose(r, -0.5, abs_tol=1e-4) for f, r in pts)
+    assert any(math.isclose(f, 1.5, abs_tol=1e-4) and math.isclose(r, 0.4, abs_tol=1e-4) for f, r in pts)
+
+    # Sensor-local frame_id ("laser") with mount_to_base transforms points into base_link.
+    rotated_iface = {
+        "schema": "motus.scan/1",
+        "frame_id": "laser",
+        "mount_to_base": {"x": 0.2, "y": 0.0, "yaw": math.pi, "source": "measured"},
+    }
+    buf_local = struct.pack("<II", 16, 1) + struct.pack("<ffff", -2.0, 0.0, 0.0, 0.0)
+    pts_rot, meta_rot = lidar_mod.parse_pointcloud(buf_local, scan_interface=rotated_iface, bin_deg=0.0)
+    assert meta_rot["verified_mount"] is True
+    assert len(pts_rot) == 1
+    assert math.isclose(pts_rot[0, 0], 2.2, abs_tol=1e-4)
+    assert math.isclose(pts_rot[0, 1], 0.0, abs_tol=1e-4)
+
+    # Also accepts 12-byte XYZ layout and rejects truncated/malformed buffers safely.
+    buf12 = struct.pack("<II", 12, 1) + struct.pack("<fff", 1.8, -0.3, 0.0)
+    pts12, meta12 = lidar_mod.parse_pointcloud(buf12, scan_interface=verified_iface, bin_deg=0.0)
+    assert len(pts12) == 1 and meta12["verified_mount"] is True
+    empty, empty_meta = lidar_mod.parse_pointcloud(b"\x10\x00\x00\x00\x05\x00\x00\x00")
+    assert len(empty) == 0 and empty_meta["verified_mount"] is False
+
+
+def test_unverified_pointcloud_does_not_relax_camera_forward_coverage():
+    import struct
+
+    ring = [(2.0 * math.cos(a), 2.0 * math.sin(a), 0.0, 0.0)
+            for a in np.linspace(-math.pi, math.pi, 72, endpoint=False)]
+    buf = struct.pack("<II", 16, len(ring)) + b"".join(struct.pack("<ffff", *p) for p in ring)
+    pts, meta = lidar_mod.parse_pointcloud(buf)
+    assert meta["verified_mount"] is False
+
+    # Off-axis head (55 deg) must remain BLIND with an unverified pointcloud.
+    yaw = math.radians(55.)
+    _, decision = _approach(_body_depth(pts, yaw=yaw, verified=meta["verified_mount"]), head=True)
+    assert decision.status == P.BLIND
+    assert not any(decision.values)
+
+
+def test_navi_plugin_binds_and_receives_sensor_pointcloud_lidar():
+    import struct
+    from types import SimpleNamespace
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin({}, None)
+    tool = plugin.get_tools()[0]
+    assert tool["topic_in"][4]["format"] == "sensor/pointcloud"
+    assert plugin._role_of("/nvidia_desktop/state/laser_scan/points") == "lidar"
+    assert plugin._role_of("/kuavo/state/laser_scan/points") == "lidar"
+
+    ring = [(2.0 * math.cos(a), 2.0 * math.sin(a), 0.0, 0.0)
+            for a in np.linspace(-math.pi, math.pi, 36, endpoint=False)]
+    buf = struct.pack("<II", 16, len(ring)) + b"".join(struct.pack("<ffff", *p) for p in ring)
+
+    # Without scan_interface declaration -> stays unverified.
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf))
+    assert plugin._lidar_points is not None and len(plugin._lidar_points) >= 30
+    assert plugin._lidar_meta["verified_mount"] is False
+
+    # With verified scan_interface -> becomes verified.
+    plugin._lidar_scan_interface = {
+        "schema": "motus.scan/1",
+        "frame_id": "base_link",
+        "mount_to_base": {"x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis"},
+    }
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf))
+    assert plugin._lidar_meta["verified_mount"] is True
+    assert plugin._lidar_ms > 0
+
+
+def test_sparse_close_lidar_return_is_never_suppressed_after_clear_scan():
+    import struct
+    from types import SimpleNamespace
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin({}, None)
+    # 1) Clear full 360-deg scan (all returns at 8m -> 0 near obstacles, 36 far returns).
+    clear_ring = [(8.0 * math.cos(a), 8.0 * math.sin(a), 0.0, 0.0)
+                  for a in np.linspace(-math.pi, math.pi, 36, endpoint=False)]
+    buf_clear = (struct.pack("<II", 16, len(clear_ring))
+                 + b"".join(struct.pack("<ffff", *p) for p in clear_ring))
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf_clear))
+    assert len(plugin._lidar_points) == 0
+    assert len(plugin._lidar_meta["far_returns"]) >= 30
+
+    # 2) Immediately followed by a sparse scan with a single close obstacle at 0.45 m ahead.
+    buf_close = struct.pack("<II", 16, 1) + struct.pack("<ffff", 0.45, 0.0, 0.0, 0.0)
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf_close))
+    assert len(plugin._lidar_points) == 1
+    assert math.isclose(plugin._lidar_points[0, 0], 0.45, abs_tol=1e-4)
+    assert math.isclose(plugin._lidar_points[0, 1], 0.0, abs_tol=1e-4)

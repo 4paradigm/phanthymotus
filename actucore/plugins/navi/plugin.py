@@ -196,6 +196,7 @@ class NaviPlugin:
         self._published = 0
         self._head_published = 0
         self._publish_failures = 0
+        self._head_publish_failures = 0
         self._published_twist = (0., 0., 0.)
         self._limited_twists = ()
         self._uncertain_step = False
@@ -267,6 +268,7 @@ class NaviPlugin:
         self._lidar_ms = 0
         self._lidar_source_ms = None
         self._lidar_meta = {}
+        self._lidar_scan_interface = {}
         self._odom_interface = {}
         self._odom_max_age_ms = int(self._config.max_obs_age_ms)
         self._binding = {}
@@ -356,6 +358,7 @@ class NaviPlugin:
                     # and a hand-typed copy is a copy that goes stale.
                     "control_interface": {"type": "object"},
                     "control_interfaces": {"type": "object"},
+                    "scan_info": {"type": "object"},
                 },
                 "required": ["action"],
                 "x-action-params": {
@@ -468,8 +471,8 @@ class NaviPlugin:
                  "desc": "zlib 压缩深度图 640x480 uint16 mm（与深度摘要二选一，两路都接时优先深度图）"},
                 {"format": "state/odom",
                  "desc": "motus.odom/1（可选，接上才有卡死检测）"},
-                {"format": "data/json",
-                 "desc": "2D 激光雷达扫描（可选，接 laser_scan；提供水平 360° 避障并解锁大角度转头盯目标）"},
+                {"format": "sensor/pointcloud",
+                 "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
                 {"format": "state/map-pose",
                  "desc": "地点导航所用的当前地图定位（自动关联同前缀 navigation_map）"},
             ],
@@ -624,6 +627,7 @@ class NaviPlugin:
             self._published = 0
             self._head_published = 0
             self._publish_failures = 0
+            self._head_publish_failures = 0
             self._last_decision = None
             self._last_head_decision = None
             self._last_head_message = None
@@ -648,6 +652,7 @@ class NaviPlugin:
             self._lidar_ms = 0
             self._lidar_source_ms = None
             self._lidar_meta = {}
+            self._lidar_scan_interface = {}
             self._latest_mount = None
             self._latest_mount_ms = 0
             self._latest_mount_recv_ms = 0
@@ -657,7 +662,7 @@ class NaviPlugin:
             self._open_publisher()
             binding, problem = self._bind_inputs(
                 self._node, inputs, args.get("camera_info"),
-                args.get("input_bindings"),
+                args.get("input_bindings"), args.get("scan_info"),
             )
         except Exception as error:                            # noqa: BLE001
             self._unwind()
@@ -2016,6 +2021,8 @@ class NaviPlugin:
         ("/pointcloud_slam/map_pose", "map_pose"),
         ("/objects", "objects"),
         ("/state/odom", "odom"),
+        ("/state/laser_scan/points", "lidar"),
+        ("/laser_scan/points", "lidar"),
         ("/state/laser_scan", "lidar"),
     )
 
@@ -2053,7 +2060,7 @@ class NaviPlugin:
             except Exception:                                 # noqa: BLE001
                 pass
 
-    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None):
+    def _bind_inputs(self, node, topics, declarations=None, input_bindings=None, scan_info=None):
         """把连上来的话题分派到角色。
 
         **上游此刻有没有在发布，不参与这个判断。** 这一条是真机上换来的：
@@ -2086,6 +2093,11 @@ class NaviPlugin:
                 if fmt == "image/jpeg" or (
                         not fmt and topic + "/objects" in topics):
                     role = "image"
+                elif fmt == "sensor/pointcloud":
+                    t_low = topic.lower()
+                    if ((isinstance(scan_info, dict) and topic in scan_info)
+                            or ("camera" not in t_low and any(k in t_low for k in ("laser", "lidar", "scan")))):
+                        role = "lidar"
             if not role:
                 role, hint = self._role_from_graph(node, topic)
                 if not role:
@@ -2237,7 +2249,7 @@ class NaviPlugin:
                 **_cb_kwargs(_new_callback_group(node)),
             )
         obs_group = _new_callback_group(node)
-        for role in ("objects", "depth_summary", "odom", "lidar"):
+        for role in ("objects", "depth_summary", "odom"):
             # A summary has its own receipt time and cannot refresh a wired depth map.
             if role == "depth_summary" and bound["depth_map"]:
                 continue
@@ -2258,6 +2270,27 @@ class NaviPlugin:
                 node.create_subscription(String, bound[role],
                                          lambda msg, r=role: self._on_map_input(r, msg, node), profile,
                                          **_cb_kwargs(obs_group))
+        if bound["lidar"]:
+            lidar_topic = bound["lidar"]
+            if isinstance(scan_info, dict) and isinstance(scan_info.get(lidar_topic), dict):
+                self._lidar_scan_interface = dict(scan_info[lidar_topic])
+            lidar_fmt = (self._declared_format(input_bindings, lidar_topic)
+                         or self._declared_format(declarations, lidar_topic))
+            use_pointcloud = (lidar_fmt == "sensor/pointcloud"
+                              or lidar_topic.endswith("/points"))
+            if use_pointcloud:
+                from std_msgs.msg import UInt8MultiArray
+                node.create_subscription(
+                    UInt8MultiArray, lidar_topic,
+                    lambda message: self._on_lidar_pointcloud(message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
+            else:
+                node.create_subscription(
+                    String, lidar_topic,
+                    lambda message: self._on_string("lidar", message, node=node), qos,
+                    **_cb_kwargs(obs_group),
+                )
         return bound, ""
 
     def _role_of(self, topic: str) -> str:
@@ -2296,6 +2329,9 @@ class NaviPlugin:
             # produce distances from JPEG bytes; guessing wrong this way costs
             # only the loud "depth is not connected" refusal at start.
             return "image", ""
+        if any(n.endswith("UInt8MultiArray") for n in types):
+            if any(k in topic_lower for k in ("laser", "lidar", "scan")):
+                return "lidar", ""
         if any(n.endswith("String") for n in types):
             # Three different payloads ride on String and the name says
             # nothing, so a wrong guess means reading a depth summary as
@@ -2339,6 +2375,45 @@ class NaviPlugin:
             obj["bbox_norm"] = [x1 / width, y1 / height, x2 / width, y2 / height]
         return payload
 
+    def _store_lidar_scan(self, pts, meta, now: int, source_ms=None):
+        """Store parsed LiDAR obstacles under `self._obs_lock`, without hiding close sparse returns."""
+        far = meta.get("far_returns")
+        total_pts = len(pts) + (len(far) if far is not None else 0)
+        recent_prev = (
+            self._lidar_points is not None
+            and self._lidar_ms > 0
+            and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)
+        )
+        if total_pts < 6 and recent_prev:
+            # Never suppress newly observed near-field obstacles on a sparse scan:
+            # merge them conservatively with the retained scan while keeping the
+            # previous scan's timestamp so a dead scanner still expires naturally.
+            if len(pts):
+                import numpy as np
+                self._lidar_points = (
+                    np.vstack((self._lidar_points, pts))
+                    if len(self._lidar_points) else pts
+                )
+            return
+        self._lidar_points = pts
+        self._lidar_meta = meta
+        self._lidar_ms = now
+        if source_ms is not None:
+            self._lidar_source_ms = source_ms
+
+    def _on_lidar_pointcloud(self, message, *, node=None):
+        """Receive Motus `sensor/pointcloud` UInt8MultiArray bytes from a LiDAR card."""
+        try:
+            raw = bytes(message.data)
+        except Exception:                                     # noqa: BLE001
+            return
+        pts, meta = lidar_mod.parse_pointcloud(raw, scan_interface=self._lidar_scan_interface)
+        now = int(time.time() * 1000)
+        with self._obs_lock:
+            if node is not None and node is not self._node:
+                return
+            self._store_lidar_scan(pts, meta, now)
+
     def _on_string(self, role, message, *, node=None):
         if role == "body_mount" and self._static_depth_mount is not None:
             return
@@ -2371,20 +2446,7 @@ class NaviPlugin:
                     if prev_src is not None and source_ms <= prev_src:
                         return
                 pts, meta = lidar_mod.parse_scan(payload)
-                # Ignore single-frame degenerate glitch scans (< 6 total returns,
-                # e.g. occasional 1-point scanner hiccup) while a recent valid
-                # scan is still fresh, so lidar_covers_front does not flicker.
-                far = meta.get("far_returns")
-                total_pts = len(pts) + (len(far) if far is not None else 0)
-                if (total_pts < 6 and self._lidar_points is not None
-                        and self._lidar_ms > 0
-                        and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)):
-                    return
-                self._lidar_points = pts
-                self._lidar_meta = meta
-                self._lidar_ms = now
-                if source_ms is not None:
-                    self._lidar_source_ms = source_ms
+                self._store_lidar_scan(pts, meta, now, source_ms=source_ms)
             elif role == "body_mount":
                 measurement = camera_mod.capture_mount(self._depth_vendor, payload)
                 if measurement is not None:
@@ -2677,7 +2739,7 @@ class NaviPlugin:
                 registered_age = max(depth_age, 750) if self._config.max_depth_age_ms is None else depth_age
                 fresh_verified_lidar = (
                     self._lidar_points is not None
-                    and 0 <= now - self._lidar_ms <= 300
+                    and 0 <= now - self._lidar_ms <= self._config.max_lidar_age_ms
                     and bool(self._lidar_meta.get("verified_mount"))
                 )
                 bridge_age = max(registered_age, 1000) if fresh_verified_lidar else registered_age
@@ -2701,18 +2763,11 @@ class NaviPlugin:
                         # When fresh verified 360-deg LiDAR is online, bridge brief
                         # depth drops up to 1000 ms at reduced speed instead of
                         # triggering an abrupt BLIND brake.
-                        stale_beyond_normal = (
-                            (now - self._depth_ms > depth_age and delta is None)
-                            or (self._depth_header_host_time
-                                and (delta is None or self._depth_mount_required)
-                                and now - stamp > registered_age)
-                        )
-                        stale_beyond_bridge = (
-                            (now - self._depth_ms > bridge_age and delta is None)
-                            or (self._depth_header_host_time
-                                and (delta is None or self._depth_mount_required)
-                                and now - stamp > bridge_age)
-                        )
+                        host_aged = self._depth_header_host_time and (delta is None or self._depth_mount_required)
+                        stale_beyond_normal = ((now - self._depth_ms > depth_age and delta is None)
+                                               or (host_aged and now - stamp > registered_age))
+                        stale_beyond_bridge = ((now - self._depth_ms > bridge_age and delta is None)
+                                               or (host_aged and now - stamp > bridge_age))
                         if stale_beyond_bridge or (stale_beyond_normal and not fresh_verified_lidar):
                             depth = None
                         else:
@@ -2955,8 +3010,15 @@ class NaviPlugin:
                 payload.data = json.dumps(head_msg, ensure_ascii=False)
                 self._head_publisher.publish(payload)
                 self._head_published += 1
+                if self._head_publish_failures:
+                    log.info("navi head_cmd publish recovered after %d consecutive failures",
+                             self._head_publish_failures)
+                    self._head_publish_failures = 0
             except Exception as error:                        # noqa: BLE001
-                log.warning("navi head_cmd publish failed: %s", error)
+                self._head_publish_failures += 1
+                if self._head_publish_failures == 1 or self._head_publish_failures % 100 == 0:
+                    log.warning("navi head_cmd publish failed (%d consecutive): %s",
+                                self._head_publish_failures, error)
                 return False
         return True
 

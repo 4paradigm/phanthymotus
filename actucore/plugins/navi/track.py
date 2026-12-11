@@ -888,8 +888,11 @@ class Tracker:
                 fov = max(1e-3, config.half_fov_rad)
                 return max(
                     confident,
-                    key=lambda c: c["confidence"] - 0.55 * abs(
-                        math.atan2(float(c["point"][1]), float(c["point"][0]))) / fov,
+                    key=lambda c: (
+                        c["confidence"]
+                        - 0.55 * abs(math.atan2(float(c["point"][1]), float(c["point"][0]))) / fov
+                        + (0.45 / max(0.8, float(c["range_m"])) if c.get("range_measured") else 0.0)
+                    ),
                 )
             return max(confident, key=lambda c: c["confidence"])
 
@@ -940,17 +943,26 @@ class Tracker:
         # already in the prediction, so this residual is the target's own travel.
         reach = (config.max_target_speed * max(track.since_obs_s, 1e-3)
                  + 3.0 * std)
-        if float(np.hypot(*residual)) > reach:
+        dist_err = float(np.hypot(*residual))
+        if dist_err > reach:
             return None
+        if (track.state == CONFIRMED and track.range_known and candidate.get("range_measured")):
+            max_range_jump = (max(1.1, 0.35 * track.range_m)
+                              + config.max_target_speed * max(track.since_obs_s, 0.1))
+            if abs(float(candidate["range_m"]) - track.range_m) > max_range_jump:
+                return None
         if (track.hue not in ("", "neutral")
                 and candidate["hue"] in ("", "neutral")
                 and not self._neutral_width_compatible(candidate)):
             return None
-        # Colour is a tie-break, never a gate. `object_key` already excludes
-        # brightness because it swings with the lighting; hue is steadier but
-        # still flickers, and rejecting on it would drop a track for a cloud
-        # passing the window.
+        # Colour is a tie-break for lighting flickers at the same spot, but an
+        # explicit opposite hue displaced > 0.45 m during brief occlusion is
+        # almost certainly a crossing bystander and must not hijack the track.
         if track.hue and candidate["hue"] and candidate["hue"] != track.hue:
+            if (track.state == CONFIRMED
+                    and track.hue != "neutral" and candidate["hue"] != "neutral"
+                    and track.since_obs_s <= 1.0 and dist_err > 0.45):
+                return None
             cost += config.hue_mismatch_cost
         return cost
 

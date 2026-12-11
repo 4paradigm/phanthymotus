@@ -106,8 +106,9 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
     det = {"objects": [{"name": "person", "position": [0.8, -0.4],
                         "bbox_norm": [0.75, 0.1, 0.95, 0.9], "confidence": 0.95}]}
 
-    # During AVOIDING: desired yaw clamps to -0.42 rad (~-24 deg), head turns right (wz < 0),
+    # During front-blocked AVOIDING: desired yaw clamps to -0.42 rad (~-24 deg), head turns right (wz < 0),
     # and actively pitches down (wy > 0) toward ~43 deg to inspect near-field obstacles.
+    state.reactive.front_blocked = True
     avoid_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.3], P.AVOIDING, "detour")
     head_dec = P.head_command(decision=avoid_dec, detections=det, depth=depth,
                               config=cfg, state=state, dt=0.1)
@@ -118,6 +119,7 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
 
     # During open APPROACHING: desired yaw clamps tighter to -0.26 rad (~-15 deg)
     # and pitches toward the person's upper-25% aim point (wy < 0).
+    state.reactive.front_blocked = False
     state.last_clearance = 3.0
     state.last_coverage = 0.9
     app_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "go")
@@ -138,6 +140,7 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
 def test_avoiding_gazes_toward_tracked_body_bearing_during_brief_occlusion():
     cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, head_avoid_yaw_rad=0.42)
     state = P.State(target="person")
+    state.reactive.front_blocked = True
     # Tracked person sits at x=2.0m forward, y=+0.8m left in base_link (bearing_rad < 0).
     state.tracker.track = Track(mean=np.array([2.0, 0.8, 0.0, 0.0]), cov=np.eye(4) * 0.05)
     depth = {"body_from_optical": _mount_for(yaw_left_rad=0.0)}
@@ -189,7 +192,7 @@ def test_forward_coverage_allows_obstacle_pitch_down_with_yaw_and_rejects_extrem
 
 def test_obstacle_look_triggers_on_tight_clearance_and_guards_top_edge():
     cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, slow_distance_m=1.2)
-    state = P.State(target="person", last_clearance=0.9, last_coverage=0.8)
+    state = P.State(target="person", last_clearance=0.78, last_coverage=0.8)
     depth = {"body_from_optical": _mount_for(yaw_left_rad=0.0, pitch_down_rad=math.radians(29.35))}
     app_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "slow")
 
@@ -337,8 +340,8 @@ def test_head_exits_obstacle_look_and_faces_target_in_arrival_zone():
     assert head_far.mode == "gaze"
     assert head_far.values[4] < 0.0  # looks up toward person instead of pitching down
 
-    # 2) Tight clearance (0.85 m < 0.95 m) outside arrival zone -> enters obstacle_look.
-    state.last_clearance = 0.85
+    # 2) Tight clearance (0.78 m < obstacle_stop_m + 0.25) outside arrival zone -> enters obstacle_look.
+    state.last_clearance = 0.78
     head_tight = P.head_command(decision=dec_far, detections=detections, depth=depth,
                                 config=cfg, state=state, dt=0.1)
     assert head_tight.mode == "obstacle_look"
@@ -463,16 +466,35 @@ def test_head_leads_base_vor_and_chassis_search_recenter():
     assert h_vor.mode == "gaze"
     assert h_vor.values[5] > 0.20  # counter-rotates against base_wz=-0.40
 
-    # 3) Dual-threshold obstacle_look hysteresis prevents nodding chatter around 1.0 m.
-    state.last_clearance = 0.85  # < 0.90 -> enters obstacle_look
+    # 3) Dual-threshold obstacle_look hysteresis prevents nodding chatter around 0.9 m.
+    state.last_clearance = 0.78  # < stop_m + 0.25 -> enters obstacle_look
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "obstacle_look"
-    state.last_clearance = 1.00  # between 0.90 and 1.15 -> stays in obstacle_look
+    state.last_clearance = 0.92  # between 0.85 and 1.00 -> stays in obstacle_look
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "obstacle_look"
-    state.last_clearance = 1.25  # > 1.15 -> exits cleanly back to gaze
+    state.last_clearance = 1.10  # > 1.00 -> exits cleanly back to gaze
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "gaze"
+
+    # 4) Smooth no-LiDAR bypass with open front clearance and post-bypass turn-back
+    #    must stay in gaze (no unnecessary floor pitch-down).
+    state.last_clearance = 1.40
+    state.last_coverage = 0.65
+    state.reactive.side = 1
+    state.reactive.remaining = 0.50
+    state.reactive.front_blocked = False
+    bypass_dec = P.Decision([0.22, 0.0, 0.0, 0.0, 0.0, 0.2], P.AVOIDING, "保持绕行侧", distance_m=2.0)
+    assert P.head_command(decision=bypass_dec, detections=centered_det, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "gaze"
+    # Even if obstacle_look was active, post-bypass turn-back looks up to re-acquire target.
+    state.head_obstacle_look = True
+    state.reactive.remaining = 0.0
+    state.reactive.target_heading = -0.5
+    reacq_dec = P.Decision([0.0, 0.0, 0.0, 0.0, 0.0, -0.3], P.AVOIDING, "回正并重捕目标", distance_m=2.0)
+    assert P.head_command(decision=reacq_dec, detections={"objects": []}, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "gaze"
+    assert state.head_obstacle_look is False
 
 
 def test_turn_radius_and_rear_lidar_reverse_escape_helpers():
@@ -592,13 +614,24 @@ def test_lidar_glitch_single_point_frame_is_ignored():
     prev_pts = plugin._lidar_points
     prev_ms = plugin._lidar_ms
 
-    # Now inject a 1-point glitch scan 50 ms later -> must be ignored.
+    # Now inject a 1-point sparse scan 50 ms later -> must preserve the full
+    # previous ring AND conservatively merge the newly closer 1.5 m return
+    # without refreshing _lidar_ms.
     glitch = {
         "scan_interface": scan_if,
         "laser_points": [{"angle": 0.0, "distance": 1.5, "valid": True}],
     }
     plugin._on_string("lidar", SimpleNamespace(data=json.dumps(glitch)))
-    assert plugin._lidar_points is prev_pts
+    assert len(plugin._lidar_points) == len(prev_pts) + 1
+    assert any(math.isclose(f, 1.5, abs_tol=1e-4) and math.isclose(r, 0.0, abs_tol=1e-4)
+               for f, r in plugin._lidar_points)
+    assert plugin._lidar_ms == prev_ms
+
+    # An empty 0-point glitch frame keeps the retained scan untouched.
+    empty_glitch = {"scan_interface": scan_if, "laser_points": []}
+    before_empty = plugin._lidar_points
+    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(empty_glitch)))
+    assert plugin._lidar_points is before_empty
     assert plugin._lidar_ms == prev_ms
 
 
@@ -841,3 +874,52 @@ def test_searching_candidate_locks_head_gaze_instead_of_recentering():
                        config=cfg, state=st, dt=0.1)
     assert h.mode == "gaze"
     assert h.values[5] > 0.0  # turns left to center the candidate, not recenter right to 0
+
+
+def test_no_lidar_startup_ground_check_and_bystander_anti_interference():
+    """Verify:
+    1) Without LiDAR, horizontal startup pitch triggers brief downward ground check.
+    2) Target tracker prefers closer centered person on initial lock and rejects
+       crossing opposite-hue / large-depth-jump bystanders.
+    3) LiDAR leg masking defaults to 0.55 m radius to absorb walking stride.
+    """
+    import numpy as np
+    from plugins.navi import lidar as lidar_mod
+    from plugins.navi.track import Tracker
+
+    # 1) No-LiDAR startup ground check when cam_pitch=0.10 rad (< 0.42).
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    st = P.State(target="person", mode="navigate")
+    depth_flat = {"body_from_optical": _mount_for(0.0, 0.10)}
+    h_start = P.head_command(
+        decision=P.Decision([0.0] * 6, P.ALIGNING, "无雷达起步"),
+        detections={"objects": []}, depth=depth_flat, config=cfg, state=st, dt=0.1,
+    )
+    assert h_start.mode == "obstacle_look"
+    assert h_start.values[4] > 0.0  # pitches down to inspect floor ahead
+
+    # 2) Initial lock prefers nearby centered person over slightly higher-conf 10 m bystander.
+    tracker = Tracker()
+    dmap = np.full((60, 80), 10.0, dtype=np.float32)
+    dmap[:, 40:] = 2.0
+    depth = {"map": dmap, "bands": {}}
+    far_bystander = {"name": "person", "bbox_norm": [0.10, 0.20, 0.25, 0.70],
+                     "confidence": 0.94, "color": "vivid red"}
+    near_person = {"name": "person", "bbox_norm": [0.55, 0.20, 0.75, 0.85],
+                   "confidence": 0.88, "color": "dim muted azure"}
+    for _ in range(3):
+        tr = tracker.step(detections={"objects": [far_bystander, near_person]},
+                          depth=depth, target="person", config=cfg, ego=(0., 0., 0.), dt=0.1)
+    assert tr is not None
+    assert tr.range_m < 3.0  # locked onto near person, not 10 m bystander
+
+    # Crossing opposite-hue bystander 0.7 m away during brief occlusion must be rejected.
+    tr_cross = tracker.step(detections={"objects": [far_bystander]},
+                            depth=depth, target="person", config=cfg, ego=(0., 0., 0.), dt=0.1)
+    assert tr_cross is not None
+    assert tr_cross.observed is False  # coasted instead of snapping to far red bystander
+
+    # 3) LiDAR leg masking absorbs walking stride up to 0.55 m.
+    pts = np.array([[1.48, 0.0], [2.60, 0.0]])  # 0.48 m masked, 0.64 m kept
+    masked = lidar_mod.mask_target_legs(pts, 1.96, 0.0)
+    assert len(masked) == 1 and masked[0, 0] == pytest.approx(2.60)
