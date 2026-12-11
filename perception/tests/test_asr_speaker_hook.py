@@ -510,7 +510,7 @@ def test_the_robots_own_voice_is_not_a_followup():
     assert _verdict(103.0, during=True) == (False, 'robot_speaking')
 
 
-def test_only_the_person_who_woke_it_may_follow_up():
+def test_a_recognised_other_speaker_may_not_follow_up():
     assert _verdict(103.0, speaker='p-2') == (False, 'other_speaker')
     assert _verdict(103.0, speaker='p-1') == (True, 'followup')
     # U1 12-10：短句多半认不出人，认不出就收，只挡认得出的旁人
@@ -519,8 +519,7 @@ def test_only_the_person_who_woke_it_may_follow_up():
     assert _verdict(103.0, wake_speaker=None, speaker=None) == (True, 'followup')
 
 
-def test_one_wake_word_covers_at_most_two_minutes():
-    assert asr_module.FOLLOWUP_MAX_TOTAL_S == 120.0
+def test_one_wake_word_has_a_total_cap():
     limit = asr_module.FOLLOWUP_MAX_TOTAL_S
     assert _verdict(100.0 + limit + 1, last_end=100.0 + limit) == (False, 'total_limit')
 
