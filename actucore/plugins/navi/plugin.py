@@ -177,6 +177,7 @@ class NaviPlugin:
         self._published = 0
         self._head_published = 0
         self._publish_failures = 0
+        self._head_publish_failures = 0
         self._published_twist = (0., 0., 0.)
         self._published_until_s = 0.
         self._last_error = ""
@@ -585,6 +586,7 @@ class NaviPlugin:
             self._published = 0
             self._head_published = 0
             self._publish_failures = 0
+            self._head_publish_failures = 0
             self._last_decision = None
             self._last_head_decision = None
             self._last_head_message = None
@@ -1761,12 +1763,24 @@ class NaviPlugin:
         return payload
 
     def _store_lidar_scan(self, pts, meta, now: int, source_ms=None):
-        """Store parsed LiDAR obstacles under `self._obs_lock`, filtering 1-pt glitches."""
+        """Store parsed LiDAR obstacles under `self._obs_lock`, without hiding close sparse returns."""
         far = meta.get("far_returns")
         total_pts = len(pts) + (len(far) if far is not None else 0)
-        if (total_pts < 6 and self._lidar_points is not None
-                and self._lidar_ms > 0
-                and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)):
+        recent_prev = (
+            self._lidar_points is not None
+            and self._lidar_ms > 0
+            and (now - self._lidar_ms) < min(self._config.max_lidar_age_ms, 500)
+        )
+        if total_pts < 6 and recent_prev:
+            # Never suppress newly observed near-field obstacles on a sparse scan:
+            # merge them conservatively with the retained scan while keeping the
+            # previous scan's timestamp so a dead scanner still expires naturally.
+            if len(pts):
+                import numpy as np
+                self._lidar_points = (
+                    np.vstack((self._lidar_points, pts))
+                    if len(self._lidar_points) else pts
+                )
             return
         self._lidar_points = pts
         self._lidar_meta = meta
@@ -2341,8 +2355,15 @@ class NaviPlugin:
                 payload.data = json.dumps(head_msg, ensure_ascii=False)
                 self._head_publisher.publish(payload)
                 self._head_published += 1
+                if self._head_publish_failures:
+                    log.info("navi head_cmd publish recovered after %d consecutive failures",
+                             self._head_publish_failures)
+                    self._head_publish_failures = 0
             except Exception as error:                        # noqa: BLE001
-                log.warning("navi head_cmd publish failed: %s", error)
+                self._head_publish_failures += 1
+                if self._head_publish_failures == 1 or self._head_publish_failures % 100 == 0:
+                    log.warning("navi head_cmd publish failed (%d consecutive): %s",
+                                self._head_publish_failures, error)
                 return False
         return True
 

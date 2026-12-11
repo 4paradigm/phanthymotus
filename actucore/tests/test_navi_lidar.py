@@ -311,3 +311,26 @@ def test_navi_plugin_binds_and_receives_sensor_pointcloud_lidar():
     assert plugin._lidar_points is not None and len(plugin._lidar_points) >= 30
     assert plugin._lidar_meta["verified_mount"] is True
     assert plugin._lidar_ms > 0
+
+
+def test_sparse_close_lidar_return_is_never_suppressed_after_clear_scan():
+    import struct
+    from types import SimpleNamespace
+    from plugins.navi.plugin import NaviPlugin
+
+    plugin = NaviPlugin({}, None)
+    # 1) Clear full 360-deg scan (all returns at 8m -> 0 near obstacles, 36 far returns).
+    clear_ring = [(8.0 * math.cos(a), 8.0 * math.sin(a), 0.0, 0.0)
+                  for a in np.linspace(-math.pi, math.pi, 36, endpoint=False)]
+    buf_clear = (struct.pack("<II", 16, len(clear_ring))
+                 + b"".join(struct.pack("<ffff", *p) for p in clear_ring))
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf_clear))
+    assert len(plugin._lidar_points) == 0
+    assert len(plugin._lidar_meta["far_returns"]) >= 30
+
+    # 2) Immediately followed by a sparse scan with a single close obstacle at 0.45 m ahead.
+    buf_close = struct.pack("<II", 16, 1) + struct.pack("<ffff", 0.45, 0.0, 0.0, 0.0)
+    plugin._on_lidar_pointcloud(SimpleNamespace(data=buf_close))
+    assert len(plugin._lidar_points) == 1
+    assert math.isclose(plugin._lidar_points[0, 0], 0.45, abs_tol=1e-4)
+    assert math.isclose(plugin._lidar_points[0, 1], 0.0, abs_tol=1e-4)

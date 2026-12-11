@@ -614,13 +614,24 @@ def test_lidar_glitch_single_point_frame_is_ignored():
     prev_pts = plugin._lidar_points
     prev_ms = plugin._lidar_ms
 
-    # Now inject a 1-point glitch scan 50 ms later -> must be ignored.
+    # Now inject a 1-point sparse scan 50 ms later -> must preserve the full
+    # previous ring AND conservatively merge the newly closer 1.5 m return
+    # without refreshing _lidar_ms.
     glitch = {
         "scan_interface": scan_if,
         "laser_points": [{"angle": 0.0, "distance": 1.5, "valid": True}],
     }
     plugin._on_string("lidar", SimpleNamespace(data=json.dumps(glitch)))
-    assert plugin._lidar_points is prev_pts
+    assert len(plugin._lidar_points) == len(prev_pts) + 1
+    assert any(math.isclose(f, 1.5, abs_tol=1e-4) and math.isclose(r, 0.0, abs_tol=1e-4)
+               for f, r in plugin._lidar_points)
+    assert plugin._lidar_ms == prev_ms
+
+    # An empty 0-point glitch frame keeps the retained scan untouched.
+    empty_glitch = {"scan_interface": scan_if, "laser_points": []}
+    before_empty = plugin._lidar_points
+    plugin._on_string("lidar", SimpleNamespace(data=json.dumps(empty_glitch)))
+    assert plugin._lidar_points is before_empty
     assert plugin._lidar_ms == prev_ms
 
 
