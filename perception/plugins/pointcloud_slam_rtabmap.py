@@ -59,12 +59,9 @@ def mapping_parameters(database_path, namespace, settings):
         'sync_queue_size': settings['max_pending'], 'qos_odom': 1, 'qos_scan': 1,
         'wait_for_transform': .2, 'latch': True,
         'Reg/Strategy': '1', 'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
-        'Icp/VoxelSize': str(settings['voxel_size_m']),
-        'Icp/PointToPlane': 'true', 'Icp/PointToPlaneK': '10',
-        'Icp/MaxCorrespondenceDistance': '0.15', 'Mem/LaserScanNormalK': '10',
-        'Grid/Sensor': '0',
+        'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
-        'Grid/NoiseFilteringRadius': '0.16', 'Grid/NoiseFilteringMinNeighbors': '8',
+        'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
         'Grid/RayTracing': 'true',
         'RGBD/ProximityBySpace': 'true', 'RGBD/NeighborLinkRefining': 'true',
         # Scan-only one-to-one registration needs a non-null pose guess.
@@ -81,15 +78,11 @@ def mapping_parameters(database_path, namespace, settings):
     if settings.get('rgb_input') is not None:
         # Follow the default 2 Hz metric cloud stream so that successive
         # observations can preserve geometric overlap through a turn.
-        max_range = settings.get('max_mapping_range_m', 4.0)
-        icp_range_max = str(float(max_range)) if (not isinstance(max_range, bool) and isinstance(max_range, (int, float)) and max_range > 0) else '0'
         parameters.update({'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
                            'Rtabmap/DetectionRate': '2',
                            'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
                            'RGBD/ProximityOdomGuess': 'false',
-                           'RGBD/ProximityPathFilteringRadius': '0.5',
-                           'Icp/RangeMax': icp_range_max,
                            'Grid/RangeMax': '0'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',

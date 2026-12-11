@@ -31,7 +31,7 @@ _DEFAULTS = {'max_gap_ms': 200, 'max_age_s': 2,
              'max_disk_bytes': 2147483648, 'reserve_bytes': 1073741824,
              'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS,
              'max_dynamic_mount_skew_ms': None, 'force_3dof': False,
-             'max_mapping_range_m': 4.0, 'native_parameters': {}}
+             'max_mapping_range_m': 5.5, 'native_parameters': {}}
 _RETIRED = {'robot', 'input_policy', 'clock_relation_verified', 'extrinsic_calibrated',
             'preview_enabled', 'preview_backend', 'preview_geometry', 'preview_relocalization',
             'preview_odom_sigmas', 'archive_name', 'restore_archive',
