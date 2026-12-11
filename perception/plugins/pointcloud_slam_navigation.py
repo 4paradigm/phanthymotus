@@ -417,6 +417,7 @@ class SavedMapNavigation:
         self._last_search_frames = 0
         self._frames_seen = 0
         self._correction = None
+        self._last_mapped = None
         self._stamp = 0
         self._match_stamp = 0
         self._match_odom = None
@@ -820,16 +821,29 @@ class SavedMapNavigation:
                           global_median_error=med_err, visual_matches=vis_matches)
             if correction is None:
                 return result
-        predicted = correction @ pose
+        # When the robot is verified stationary since the last match, anchor the
+        # prediction to the last verified map pose rather than propagating slow
+        # odometry/IMU drift into map_pose.
+        if (stayed_still and not odom_gap and self._last_mapped is not None
+                and self._correction is not None):
+            predicted = self._last_mapped.copy()
+        else:
+            predicted = correction @ pose
         # Disjoint voxels from the current frame fit and independently check the update.
         sampled = _voxel(scan, .17)
         predicted_fraction, predicted_error = self._validation(sampled[1::2], predicted)
         refined = self._refine(sampled[::2], predicted, steps=5)
         fraction, error = self._validation(sampled[1::2], refined)
-        # Avoid ratcheting along a repeated wall on stationary scans.
+        # Avoid ratcheting along a repeated wall on stationary scans, while still
+        # allowing ICP to pull back small odometry drift (>= 4 mm error reduction).
         reacquire_min = _GLOBAL_ACCEPT_INLIER if has_visual_query else .78
         track_min = .55 if has_visual_query else .64
-        if predicted_fraction >= reacquire_min and fraction < predicted_fraction + .04 and predicted_error - error < .012:
+        if (stayed_still and not odom_gap and self._last_mapped is not None
+                and predicted_fraction >= track_min and predicted_error <= .18):
+            refined, fraction, error = predicted, predicted_fraction, predicted_error
+        elif (predicted_fraction >= reacquire_min
+                and fraction < predicted_fraction + .015
+                and predicted_error - error < .004):
             refined, fraction, error = predicted, predicted_fraction, predicted_error
         result['inlier_fraction'] = fraction
         result['median_error'] = error
@@ -850,6 +864,7 @@ class SavedMapNavigation:
         self._match_odom = pose.copy()
         self._match_stamp = stamp_ns
         self._correction = refined @ np.linalg.inv(pose)
+        self._last_mapped = refined.copy()
         mapped = refined.copy()
         mapped[2, 3] += self._height
         result.update(status='localized', pose=mapped, last_match_stamp_ns=stamp_ns)
