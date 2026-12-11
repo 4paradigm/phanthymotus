@@ -452,7 +452,7 @@ def _deploy_help(built: list[BuildResult]) -> str:
 **{name}**
 
 ```bash
-curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- {r.image_tag}
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- {r.image_tag}
 ```
 
 Agent Core cannot run beside the one already on the machine, so this replaces
@@ -467,7 +467,7 @@ the swap.
 **{name}**
 
 ```bash
-curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- {r.image_tag}
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- {r.image_tag}
 ```
 
 Then `--logs {r.container_name}`, `--status`, `--down`, after the `--` the same
