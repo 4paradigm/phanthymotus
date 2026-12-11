@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 import collector  # noqa: E402
 import config  # noqa: E402
 import event_bus  # noqa: E402
+import event.skills as skills_tools  # noqa: E402  (先于 config 被打补丁导入：它会牵进 client)
 import steer_judge  # noqa: E402
 from steer_judge import Facts, rule_verdict  # noqa: E402
 
@@ -625,6 +626,73 @@ class ModeConfigTest(unittest.TestCase):
                'subagent': {'bg_model': 'qwen-turbo'}}
         with mock.patch.object(config, 'main', cfg):
             self.assertEqual(collector._judge_settings(), ('tiny', 1.2))
+
+
+
+# ── end_dialogue ─────────────────────────────────────────────────────────────
+
+class EndDialogueTest(CollectorHarness):
+    mode = 'steer'
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        import ros2_bridge
+        self.published = []
+        self._pub = mock.patch.object(
+            ros2_bridge, 'publish',
+            lambda topic, data: self.published.append((topic, json.loads(data))) or True)
+        self._pub.start()
+
+    async def asyncTearDown(self):
+        self._pub.stop()
+        await super().asyncTearDown()
+
+    async def call_tool(self):
+        return await skills_tools.end_dialogue()  # event.skills 被 event/__init__ 换成了 Tools() 实例
+
+    async def test_no_session_known(self):
+        out = await self.call_tool()
+        self.assertIn('没有连续对话会话', out)
+        self.assertEqual(self.published, [])
+
+    async def test_publishes_on_the_asr_topic_of_the_latest_session(self):
+        await self.feed(asr_event('打一张访客证', dialogue=True, session_id='s1',
+                                  session_opened_by='wake'))
+        await self.feed({**asr_event('洗手间在哪', dialogue=True, session_id='s2'),
+                         'source': 'dds:/front/mic/asr'})
+        out = await self.call_tool()
+        self.assertEqual(self.published,
+                         [('/front/mic/asr/dialogue_control', {'op': 'end', 'session_id': 's2'})])
+        self.assertIn('s2', out)
+
+    async def test_second_call_does_not_republish(self):
+        await self.feed(asr_event('好了谢谢没事了', dialogue=True, session_id='s1'))
+        await self.call_tool()
+        out = await self.call_tool()
+        self.assertEqual(len(self.published), 1)
+        self.assertIn('已经结束', out)
+
+    async def test_late_utterance_of_the_ended_session_does_not_reopen_it(self):
+        await self.feed(asr_event('再见', dialogue=True, session_id='s1'))
+        await self.call_tool()
+        await self.feed(asr_event('拜拜', dialogue=True, session_id='s1'))
+        self.assertTrue(collector.last_dialogue()['ended'])
+        await self.feed(asr_event('你好', kws_triggered=True, session_id='s3'))
+        self.assertFalse(collector.last_dialogue()['ended'])
+
+    async def test_bridge_down_is_reported(self):
+        import ros2_bridge
+        await self.feed(asr_event('再见', dialogue=True, session_id='s1'))
+        with mock.patch.object(ros2_bridge, 'publish', lambda t, d: False):
+            out = await self.call_tool()
+        self.assertIn('失败', out)
+        self.assertFalse(collector.last_dialogue()['ended'])
+
+    def test_end_dialogue_is_a_registered_system_tool(self):
+        path = os.path.join(os.path.dirname(__file__), '..', 'src', 'event', 'llm.py')
+        with open(path, encoding='utf-8') as fh:
+            src = fh.read()
+        self.assertIn("('end_dialogue', event.skills.end_dialogue)", src)
 
 
 if __name__ == '__main__':

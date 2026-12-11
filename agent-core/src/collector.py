@@ -989,9 +989,37 @@ def last_dialogue() -> dict | None:
     return dict(_last_dialogue) if _last_dialogue else None
 
 
-def mark_dialogue_ended(session_id: str) -> None:
-    if _last_dialogue and _last_dialogue.get('session_id') == session_id:
-        _last_dialogue['ended'] = True
+DIALOGUE_CONTROL_SUFFIX = '/dialogue_control'
+
+
+def request_end_dialogue() -> str:
+    """结束最近一次见到的连续对话会话：往它的 `<ASR 输出 topic>/dialogue_control` 发
+    `{"op": "end", "session_id": ...}`。ASR 订阅这个附属 topic 自己关会话 —— 两边只
+    通过 DDS topic 说话，agent-core 不调用 ASR（设计稿 §2）。
+
+    发布走 ros2_bridge 已有的那个节点，不另起 ROS 节点。返回给模型看的一句话。
+    """
+    d = _last_dialogue
+    if not d or not d.get('session_id'):
+        return '当前没有连续对话会话（还没收到过带 session_id 的语音），不需要结束。'
+    sid = d['session_id']
+    if d.get('ended'):
+        return f'连续对话会话 {sid} 已经结束过了。'
+    if not d.get('topic'):
+        return (f'连续对话会话 {sid} 的语音不是从 DDS topic 来的，不知道该往哪里发结束指令；'
+                '会话会在超时后自己结束。')
+    topic = d['topic'] + DIALOGUE_CONTROL_SUFFIX
+    body = _json.dumps({'op': 'end', 'session_id': sid}, ensure_ascii=False)
+    try:
+        import ros2_bridge
+        sent = ros2_bridge.publish(topic, body)
+    except Exception as error:  # noqa: BLE001 - 报给模型，不抛
+        return f'结束会话失败：{type(error).__name__}: {error}。会话会在超时后自己结束。'
+    if sent is False:
+        return '结束会话失败：ROS2 bridge 没有运行，指令发不出去。会话会在超时后自己结束。'
+    d['ended'] = True
+    print(f'[collector] end_dialogue: session {sid} → {topic}')
+    return f'已结束连续对话会话 {sid}。之后对方再说话需要先叫唤醒词。'
 
 
 def _judge_context(facts_list: list) -> dict:

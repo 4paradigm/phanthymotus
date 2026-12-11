@@ -1704,6 +1704,7 @@ class Event:
             ('skill_file', event.skills.skill_file),
             ('set_auto_narration', event.skills.set_auto_narration),
             ('set_progress_report', event.skills.set_progress_report),
+            ('end_dialogue', event.skills.end_dialogue),
             ('task_create', event.task.task_create),
             ('task_update', event.task.task_update),
             ('task_done', event.task.task_done),
