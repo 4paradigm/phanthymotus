@@ -521,6 +521,8 @@ class PointCloudSlamPlugin:
                         'input_provenance': deepcopy(self._runtime_provenance),
                         'topic_in': self._inputs(),
                         'rgb_input_status': self._rgb_input_status,
+                        'warnings': (['未连接 RGB 相机输入（rgb_input=disconnected），当前处于无视觉闭环建图模式，长距离建图易出现漂移错位且保存后的地图将缺少视觉重定位关键帧；建议将 camera (image/jpeg) 连接到 pointcloud_slam']
+                                     if self._node is not None and self._rgb_input is None else []),
                         'topic_out': self._outputs(),
                         'input_status': self._node.status() if self._node else {'odometry': 'waiting'}}
         with self._lock:
@@ -782,7 +784,12 @@ class PointCloudSlamPlugin:
         if self._capture_stop.is_set():
             node.freeze_capture()
             return {'state': 'idle', 'capture_stopped': True}
-        return {'state': 'running', 'map_name': name, 'backend': 'rtabmap', 'topic_out': self._outputs()}
+        reply = {'state': 'running', 'map_name': name, 'backend': 'rtabmap', 'topic_out': self._outputs()}
+        if self._rgb_input is None:
+            reply['warnings'] = [
+                '未连接 RGB 相机输入（rgb_input=disconnected），当前处于无视觉闭环建图模式，长距离建图易出现漂移错位且保存后的地图将缺少视觉重定位关键帧；建议将 camera (image/jpeg) 连接到 pointcloud_slam'
+            ]
+        return reply
 
     @staticmethod
     def _saved_result(entry, saved):
