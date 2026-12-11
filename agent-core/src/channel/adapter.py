@@ -63,6 +63,9 @@ class InboundMessage:
     chat_type: str = ''        # p2p | group
     mentions: list[dict] = field(default_factory=list)
     expect_reply: bool | None = None  # 机器人协作消息是否明确要求继续 @
+    lan_message_id: str = ''  # Wire ID; message_id is namespaced by authenticated peer
+    lan_reply_channel_id: str = ''
+    in_reply_to: str = ''
 
 
 @dataclass
@@ -77,10 +80,13 @@ class OutboundMessage:
     image_bytes: bytes | None = None
     image_caption: str = ''
     reply_to_message_id: str = ''
+    message_id: str = ''
+    target_channel_id: str = ''  # LAN destination; distinct from the local card's channel
+    cancel_event: object | None = None  # Optional local cancellation for long LAN exchanges
 
 
 # 收到消息时的回调签名
-OnMessageCallback = Callable[[InboundMessage], Awaitable[None]]
+OnMessageCallback = Callable[[InboundMessage], Awaitable[bool | None]]
 
 
 class PartialSendError(RuntimeError):

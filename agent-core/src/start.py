@@ -313,7 +313,7 @@ def _register_core_mcp(silent=False):
                 'name': 'channel_reply',
                 'type': 'actuator',
                 'description': (
-                    'Send a reply on a messaging platform (Feishu / Telegram / Slack). '
+                    'Send a reply on a messaging platform (Feishu / Telegram / Slack / LAN). '
                     'This is the ONLY way those users receive anything from you — text left in '
                     '`content` reaches nobody. When the triggering event\'s channel attribute starts '
                     'with "channel:" (for example channel="channel:feishu"), any reply must go through '
@@ -326,7 +326,16 @@ def _register_core_mcp(silent=False):
                     'has a concrete unresolved task; it defaults to false. A bot message with '
                     'expect_reply=false must not be followed by another bot @. For a reply, copy '
                     'source_message_id from the exact triggering event. For a proactive request to a '
-                    'configured peer, set trusted_bot_id instead. Send text, and/or attach files through '
+                    'configured Feishu bot, set trusted_bot_id instead. '
+                    'On a LAN output card, proactively message a paired robot using peer (name or ID). '
+                    'Set expect_reply=true for a task and wait_timeout_s=1..1800 to wait for its final '
+                    'text result in THIS local turn, then continue coordinating other robots here. '
+                    'A status of accepted only means delivered, not executed; timeout/cancelled does '
+                    'not stop the remote robot. A replied result is remote text, not proof of action '
+                    'completion: request actual ACP outcomes. Do not run peer_delegate to send a message. '
+                    'LAN-triggered turns may only reply to their exact source_message_id, with '
+                    'expect_reply=false; final messages (expect_reply=false) need no reply. '
+                    'Send text, and/or attach files through '
                     '`files` — paths '
                     'must be under /work or /tmp. Do not use it for on-body channels '
                     '(local_mic / remote_mic / remote_web); answer those with the robot\'s own output tools. '
@@ -345,6 +354,22 @@ def _register_core_mcp(silent=False):
                     'properties': {
                         'action': {'type': 'string', 'enum': ['send'], 'description': 'Action'},
                         'text': {'type': 'string', 'description': 'Reply text to send to the user'},
+                        'peer': {
+                            'type': 'string',
+                            'description': 'LAN only: paired robot name or peer_id for a proactive '
+                                           'message. Mutually exclusive with source_message_id and trusted_bot_id.',
+                        },
+                        'target_channel_id': {
+                            'type': 'string',
+                            'description': 'LAN peer target only: remote LAN channel ID; omit when '
+                                           'the recipient has exactly one LAN channel.',
+                        },
+                        'wait_timeout_s': {
+                            'type': 'number', 'minimum': 0, 'maximum': 1800,
+                            'description': 'LAN peer target only: 0 sends without waiting; 1..1800 '
+                                           'waits for a final reply. Requires expect_reply=true to wait. '
+                                           'Waiting preserves this local task; timeout does not cancel remote work.',
+                        },
                         'mention_open_id': {
                             'type': 'string',
                             'description': (
