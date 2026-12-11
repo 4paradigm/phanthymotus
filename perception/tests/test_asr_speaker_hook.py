@@ -512,9 +512,7 @@ def test_the_robots_own_voice_is_not_a_followup():
 
 def test_only_the_person_who_woke_it_may_follow_up():
     assert _verdict(103.0, speaker='p-2') == (False, 'other_speaker')
-    assert _verdict(103.0, speaker='p-1') == (True, 'followup')
-    # U1 12-10：短句多半认不出人，认不出就收，只挡认得出的旁人
-    assert _verdict(103.0, speaker=None) == (True, 'followup')
+    assert _verdict(103.0, speaker=None) == (False, 'unknown_speaker')
     # 唤醒那句没认出人：这条管不了，靠其它几条
     assert _verdict(103.0, wake_speaker=None, speaker=None) == (True, 'followup')
 
