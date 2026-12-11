@@ -230,6 +230,16 @@ class DialogueSession:
 
     # ── inputs ───────────────────────────────────────────────────────────
 
+    def sync_robot_voice(self, speaking: bool, now: float) -> None:
+        """Adopt the robot-voice state seen while this session was not being fed.
+
+        Silent on purpose — no session is opened or extended. Used when the
+        mode is (re)entered, so a `speech: true` that arrived in another mode,
+        or a `false` that did, cannot leave the flag stuck.
+        """
+        self.robot_speaking = bool(speaking)
+        self._robot_speaking_wall = float(now) if speaking else None
+
     def on_speech_start(self, t: float) -> None:
         """VAD saw speech begin. Holds the session/grace until the utterance arrives."""
         if self._hold_onset is None:

@@ -333,3 +333,11 @@ def test_history_forgets_old_intervals():
     h.add(False, T + 1)
     h.add(True, T + 30)
     assert not h.overlaps(T, T + 1)
+
+
+def test_sync_robot_voice_adopts_the_state_silently():
+    s = session()
+    s.sync_robot_voice(True, now=T)
+    assert s.robot_speaking and not s.is_open, "no session is opened by a sync"
+    s.sync_robot_voice(False, now=T + 1)
+    assert not s.robot_speaking
