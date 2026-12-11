@@ -621,7 +621,7 @@ class ModeConfigTest(unittest.TestCase):
     def test_judge_model_defaults_to_bg_model(self):
         cfg = {'event': {'llm': {}}, 'subagent': {'bg_model': 'qwen-turbo'}}
         with mock.patch.object(config, 'main', cfg):
-            self.assertEqual(collector._judge_settings(), ('qwen-turbo', 0.8))
+            self.assertEqual(collector._judge_settings(), ('qwen-turbo', 2.5))
         cfg = {'event': {'llm': {'steer_judge_model': 'tiny', 'steer_judge_timeout_ms': 1200}},
                'subagent': {'bg_model': 'qwen-turbo'}}
         with mock.patch.object(config, 'main', cfg):

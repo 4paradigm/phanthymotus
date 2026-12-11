@@ -915,7 +915,7 @@ _DIALOGUE_CONTEXT_LINES = 6
 # 最近一次见到的会话：end_dialogue 往它的 ASR topic 发结束指令。
 _last_dialogue: dict | None = None
 _judge: 'steer_judge.Judge | None' = None
-_JUDGE_TIMEOUT_MS_DEFAULT = 800
+_JUDGE_TIMEOUT_MS_DEFAULT = 2500
 
 
 def note_turn_started(trigger: dict) -> None:
