@@ -1164,7 +1164,9 @@ async def _apply_verdict(ev: dict, facts: 'steer_judge.Facts', verdict: str, rea
         await _push_asr_background(overheard)
     # DROP：什么都不做（回声、重复）
 
-    print(f'[collector] judge[{by}] {verdict}: "{facts.text[:30]}" — {reason}')
+    # repr：话和理由来自 DDS 上的语音和模型输出，可能带换行/控制字符，原样打进
+    # docker logs 会伪造或打断日志行。repr 只转义不可打印字符，中文照常显示。
+    print(f'[collector] judge[{by}] {verdict}: {(facts.text or "")[:30]!r} — {str(reason)[:120]!r}')
     if not (by == 'rule' and facts.queue_only_source):
         # 回执/定时检查每轮好几条，规则早就定死了，进活动流只会冲掉有用的行。
         await _push_judge_activity(facts, verdict, reason, by)
