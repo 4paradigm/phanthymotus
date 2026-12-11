@@ -78,10 +78,12 @@ def mapping_parameters(database_path, namespace, settings):
     if settings.get('rgb_input') is not None:
         # Follow the default 2 Hz metric cloud stream so that successive
         # observations can preserve geometric overlap through a turn.
-        parameters.update({'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
+        parameters.update({'Reg/Strategy': '2',
+                           'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
                            'Rtabmap/DetectionRate': '2',
                            'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
+                           'RGBD/OptimizeMaxError': '5.0',
                            'RGBD/ProximityOdomGuess': 'false',
                            'Grid/RangeMax': '0'})
         if cuda_available():
