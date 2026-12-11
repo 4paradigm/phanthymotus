@@ -584,11 +584,9 @@ def make_handler():
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
                   or name == 'audio_mixer' or name.startswith('audio_mixer_'))
-                    omit_call = music_call or name == 'livechat' or name.startswith('livechat_')
-                    omit_label = 'livechat' if (name == 'livechat' or name.startswith('livechat_')) else 'phanthy_music'
                     if not is_info:
-                        if omit_call:
-                            log.info(f"[mcp] tools/call: {omit_label} (payload omitted)")
+                        if music_call:
+                            log.info("[mcp] tools/call: phanthy_music (payload omitted)")
                         else:
                             log.info(f"[mcp] tools/call: {name}({_brief(args)})")
                     result = _bundle.dispatch(name, args)
@@ -609,8 +607,8 @@ def make_handler():
                             err(-32601, f"Unknown tool: {name}")
                     else:
                         if not is_info:
-                            if omit_call:
-                                log.info(f"[mcp] {omit_label} result received (payload omitted)")
+                            if music_call:
+                                log.info("[mcp] phanthy_music result received (payload omitted)")
                             else:
                                 log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")
                         ok({"content": [{"type": "text", "text": json.dumps(result)}]})

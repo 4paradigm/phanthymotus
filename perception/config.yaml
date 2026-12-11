@@ -29,12 +29,9 @@ plugins:
     duck_hold_ms: 300
     background_gain: 100
 
-  # 读取直播间弹幕/礼物/醒目留言；支持在 rooms 预设命名房间（如 company_bilibili），也支持 start 时直接传 room_id。
+  # 读取直播间弹幕/礼物/醒目留言；在卡面填写直播间链接（或房间号 / mock）即可连接与拉取。
   livechat:
     enabled: true
-    rooms: {}
-    cookie: ""
-    buffer_size: 100
 
   asr:
     enabled: true

@@ -5,12 +5,13 @@
 动作卡片响应。
 
 属于感知层（`type: sensor`）通用能力：只依赖网络直播间协议，与机器人本体无关。
-V1 优先支持 B 站（Bilibili）公开直播间协议（WebSocket + zlib 解包，无需额外第三方
-依赖），并预留 `platform` 适配器扩展点与离线 `mock` 源。
+V1 支持 B 站（Bilibili）公开直播间协议（WebSocket + zlib 解包，无需额外第三方
+依赖）与离线 `mock` 源，根据房间链接域名自动识别平台并提取房间号，无需在设置页
+维护预设表或 Cookie。
 
 提供两种消费方式：
 1. 持续事件流：`topic_out` 发布标准化 `data/json` 事件（支持进房消息过滤）。
-2. 主动拉取：`action: "recent"` 返回缓冲区内的最新弹幕/礼物与计数摘要，方便
+2. 主动拉取：`action: "read"` 返回缓冲区内的最新弹幕/礼物与计数摘要，方便
    `agent-core` 在说话间隙统一阅读并回复，避免刷屏打断对话。
 """
 
@@ -18,10 +19,12 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from copy import deepcopy
 import hashlib
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import struct
@@ -39,10 +42,9 @@ PREFIX = "livechat"
 TOPIC_FORMAT = "data/json"
 OUTPUT_TOPIC = "/perception/livechat/events"
 
-PLATFORMS = ("bilibili", "mock")
 EVENT_TYPES = ("danmaku", "gift", "superchat", "guard", "enter")
 DEFAULT_BUFFER_SIZE = 100
-DEFAULT_RECENT_LIMIT = 20
+DEFAULT_READ_LIMIT = 20
 MAX_USER_LEN = 64
 MAX_CONTENT_LEN = 500
 MAX_TEXT_LEN = 600
@@ -68,24 +70,57 @@ _OP_MESSAGE = 5
 _OP_AUTH = 7
 _OP_AUTH_REPLY = 8
 
-CONFIG_PARAMS = ("rooms", "cookie", "buffer_size")
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+")
+_TRAILING_URL_PUNCT = ".,!?:;'\"）】》。，！？；："
 
 
 # ── 纯逻辑与协议编解码（无 ROS 也可独立测试） ───────────────────────────────
 
-def normalize_room_id(value) -> str:
-    """Validate and normalize a live room identifier (accepts digits or live URL)."""
+def parse_live_room(value) -> tuple[str, str]:
+    """Parse a live room URL, share text, numeric room ID, or 'mock' into (platform, room_id)."""
     text = str(value or "").strip()
     if not text:
-        return ""
+        raise ValueError("请填写直播间链接、房间号或 mock")
+    if text.lower() == "mock":
+        return "mock", "mock"
+
+    url_match = _URL_RE.search(text)
+    if url_match:
+        raw_url = url_match.group(0).rstrip(_TRAILING_URL_PUNCT)
+        parsed = urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        if host == "live.bilibili.com":
+            path = parsed.path.strip("/")
+            seg = path.rsplit("/", 1)[-1] if path else ""
+            if seg.isdigit() and int(seg) > 0:
+                return "bilibili", str(int(seg))
+            raise ValueError(f"B 站直播间链接缺少有效房间号: {raw_url}")
+        raise ValueError(f"暂不支持的直播平台域名 {host or raw_url!r}；目前支持 B 站链接（live.bilibili.com）或 mock")
+
     if "://" in text:
-        path = urlsplit(text).path.strip("/")
-        seg = path.split("/")[-1] if path else ""
-        if seg.isdigit() and int(seg) > 0:
-            return str(int(seg))
-    if not text.isdigit() or int(text) <= 0:
-        raise ValueError(f"room_id 必须是正整数房间号或直播间链接，收到: {value!r}")
-    return str(int(text))
+        raise ValueError(f"不支持的直播间地址格式: {value!r}")
+
+    if text.isdigit() and int(text) > 0:
+        return "bilibili", str(int(text))
+
+    raise ValueError(
+        f"无法识别直播间 {value!r}：请填写直播间链接（如 https://live.bilibili.com/22908869）、房间号或 mock"
+    )
+
+
+def normalize_buffer_size(value, default: int = DEFAULT_BUFFER_SIZE) -> int:
+    """Validate and coerce card-level buffer_size (10..1000)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    if isinstance(value, (bool, float)):
+        raise ValueError("buffer_size 必须是 10 到 1000 之间的整数")
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("buffer_size 必须是 10 到 1000 之间的整数") from None
+    if not 10 <= size <= 1000:
+        raise ValueError("buffer_size 必须在 10 到 1000 之间")
+    return size
 
 
 def normalize_bool(value, default: bool = False) -> bool:
@@ -94,66 +129,6 @@ def normalize_bool(value, default: bool = False) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes")
     return bool(value)
-
-
-def validate_rooms(table) -> dict[str, dict[str, str]]:
-    """Validate named room presets: name -> {platform, room_id}."""
-    if table is None:
-        return {}
-    if not isinstance(table, dict):
-        raise ValueError("rooms 必须是 {名字: {platform, room_id}} 映射表")
-    out: dict[str, dict[str, str]] = {}
-    for raw_name, entry in table.items():
-        name = str(raw_name or "").strip()
-        if not name:
-            raise ValueError("rooms 中存在空房间名")
-        if not isinstance(entry, dict):
-            raise ValueError(f"rooms[{name!r}] 必须是包含 platform 和 room_id 的对象")
-        platform = str(entry.get("platform", "bilibili")).strip().lower()
-        if platform not in PLATFORMS:
-            raise ValueError(f"rooms[{name!r}].platform 必须是 {', '.join(PLATFORMS)} 之一")
-        room_id = normalize_room_id(entry.get("room_id", ""))
-        if platform == "bilibili" and not room_id:
-            raise ValueError(f"rooms[{name!r}].room_id 不能为空")
-        out[name] = {"platform": platform, "room_id": room_id or "mock"}
-    return out
-
-
-def normalize_options(raw: dict) -> dict:
-    """Validate and coerce livechat static config options."""
-    opts = dict(raw or {})
-    rooms = validate_rooms(opts.get("rooms"))
-    cookie = str(opts.get("cookie") or "").strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cookie):
-        raise ValueError("cookie 不能包含换行或控制字符")
-    try:
-        buffer_size = int(opts.get("buffer_size", DEFAULT_BUFFER_SIZE))
-    except (TypeError, ValueError):
-        raise ValueError("buffer_size 必须是整数") from None
-    if not 10 <= buffer_size <= 1000:
-        raise ValueError("buffer_size 必须在 10 到 1000 之间")
-    return {
-        "rooms": rooms,
-        "cookie": cookie,
-        "buffer_size": buffer_size,
-    }
-
-
-def parse_cookie_fields(cookie: str) -> tuple[int, str]:
-    """Extract (uid, buvid3) from a raw Cookie header string."""
-    uid = 0
-    buvid3 = ""
-    for part in str(cookie or "").split(";"):
-        if "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        key = k.strip()
-        val = v.strip()
-        if key == "DedeUserID" and val.isdigit():
-            uid = int(val)
-        elif key == "buvid3" and val:
-            buvid3 = val
-    return uid, buvid3
 
 
 def pack_bili_frame(op: int, body: bytes, protover: int = 1, seq: int = 1) -> bytes:
@@ -510,7 +485,7 @@ def parse_bili_command(payload: dict, *, room_id: str, include_enter: bool = Fal
 
 
 def summarize_events(events: list[dict]) -> dict:
-    """Count events by type for agent-core recent summary."""
+    """Count events by type for agent-core read summary."""
     counts = {kind: 0 for kind in EVENT_TYPES}
     for ev in events:
         kind = ev.get("event")
@@ -724,11 +699,9 @@ def _fetch_bili_wbi_keys(headers: dict) -> tuple[str, str]:
     return img_key, sub_key
 
 
-def fetch_bili_room_meta(room_id: str, cookie: str = "") -> dict:
+def fetch_bili_room_meta(room_id: str) -> dict:
     """Fetch real room_id, room title, danmaku token and ws host list."""
     headers = dict(_BILI_HEADERS)
-    if cookie:
-        headers["Cookie"] = cookie
 
     real_room_id = int(room_id)
     title = ""
@@ -749,25 +722,23 @@ def fetch_bili_room_meta(room_id: str, cookie: str = "") -> dict:
     except Exception as exc:
         log.debug("get_info failed for room %s: %s", room_id, type(exc).__name__)
 
-    uid, buvid3 = parse_cookie_fields(cookie)
-    if not buvid3:
-        try:
-            spi = requests.get(
-                "https://api.bilibili.com/x/frontend/finger/spi",
-                headers=headers,
-                timeout=HTTP_TIMEOUT_S,
-            ).json()
-            buvid3 = str((spi.get("data") or {}).get("b_3") or "")
-        except Exception:
-            pass
+    buvid3 = ""
+    try:
+        spi = requests.get(
+            "https://api.bilibili.com/x/frontend/finger/spi",
+            headers=headers,
+            timeout=HTTP_TIMEOUT_S,
+        ).json()
+        buvid3 = str((spi.get("data") or {}).get("b_3") or "")
+    except Exception:
+        pass
 
     token = ""
     ws_urls: list[str] = []
     try:
         req_headers = dict(headers)
-        if buvid3 and "buvid3=" not in req_headers.get("Cookie", ""):
-            existing = req_headers.get("Cookie", "")
-            req_headers["Cookie"] = f"{existing}; buvid3={buvid3}".lstrip("; ")
+        if buvid3:
+            req_headers["Cookie"] = f"buvid3={buvid3}"
         danmu_params: dict = {"id": real_room_id, "type": 0}
         try:
             img_key, sub_key = _fetch_bili_wbi_keys(req_headers)
@@ -800,7 +771,7 @@ def fetch_bili_room_meta(room_id: str, cookie: str = "") -> dict:
         "real_room_id": real_room_id,
         "title": title,
         "live_status": live_status,
-        "uid": uid,
+        "uid": 0,
         "buvid3": buvid3,
         "token": token,
         "ws_urls": ws_urls,
@@ -813,88 +784,67 @@ TOOLS = [{
     "name": CARD,
     "type": "sensor",
     "multiInstance": False,
+    "annotations": {"readOnlyHint": False},
     "description": (
         "Read real-time danmaku, gifts, superchats and guard events from a live stream room "
-        "(currently Bilibili) as a ROS topic stream and via on-demand `recent` polling."
+        "(V1: Bilibili) as a ROS topic stream and via on-demand `read` polling."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["start", "stop", "recent", "info", "config"],
-                "default": "recent",
+                "enum": ["start", "stop", "read", "info"],
+                "default": "read",
                 "description": (
                     "start: prepare publisher; "
-                    "recent: auto-connect if needed and fetch buffered danmaku/gifts; "
-                    "stop: disconnect and stop card; info: inspect status; config: update settings"
+                    "read: auto-connect or switch room if specified and fetch buffered danmaku/gifts; "
+                    "stop: disconnect and stop card; info: inspect status"
                 ),
             },
             "room": {
                 "type": "string",
-                "description": "预设名（配置保存并刷新后变为下拉选项）、房间号、直播间链接或 mock；留空自动选唯一预设",
+                "description": "直播间链接（如 https://live.bilibili.com/22908869）、房间号或 mock",
             },
             "include_enter": {
                 "type": "boolean",
                 "enum": [False, True],
                 "oneOf": [
-                    {"const": False, "title": "仅弹幕与礼物（推荐）"},
-                    {"const": True, "title": "包含进房通知"},
+                    {"const": False, "title": "Chat & gifts only"},
+                    {"const": True, "title": "Include join notices"},
                 ],
                 "default": False,
-                "description": "是否推送观众进房通知",
-            },
-        },
-        "required": ["action"],
-        "x-action-params": {
-            "start": {"params": ["room", "include_enter"]},
-            "stop": {"params": []},
-            "recent": {"params": ["room", "include_enter"]},
-            "info": {"params": []},
-            "config": {"params": []},
-        },
-    },
-    "configSchema": {
-        "type": "object",
-        "properties": {
-            "rooms": {
-                "type": "object",
-                "default": {},
-                "title": "预设直播间",
-                "description": (
-                    "填写 JSON 对象，格式为 {\"预设名称\": {\"platform\": \"bilibili\", \"room_id\": \"房间号或链接\"}}。\n"
-                    "示例：\n"
-                    "{\n"
-                    "  \"company_bilibili\": {\"platform\": \"bilibili\", \"room_id\": \"22908869\"},\n"
-                    "  \"test_room\": {\"platform\": \"bilibili\", \"room_id\": \"https://live.bilibili.com/84074\"}\n"
-                    "}\n"
-                    "保存后重连/刷新页面可在 room 栏直接下拉选择预设名称。"
-                ),
-                "additionalProperties": {
-                    "type": "object",
-                    "properties": {
-                        "platform": {"type": "string", "enum": list(PLATFORMS), "default": "bilibili"},
-                        "room_id": {"type": "string"},
-                    },
-                    "required": ["room_id"],
-                },
-            },
-            "cookie": {
-                "type": "string",
-                "format": "password",
-                "x-sensitive": True,
-                "default": "",
-                "title": "Cookie（可选）",
-                "description": "Optional platform cookie (e.g. SESSDATA/buvid3) to unlock full usernames",
+                "description": "Whether to include viewer join notices",
             },
             "buffer_size": {
                 "type": "integer",
                 "minimum": 10,
                 "maximum": 1000,
                 "default": DEFAULT_BUFFER_SIZE,
-                "advanced": True,
-                "title": "缓存条数",
-                "description": "Maximum number of recent events kept in memory for recent()",
+                "description": "缓存条数（10-1000，留空默认 100）",
+            },
+        },
+        "required": ["action"],
+        "x-action-params": {
+            "start": {
+                "params": ["room", "include_enter", "buffer_size"],
+                "readOnly": False,
+                "description": "Prepare publisher and connect when room is provided.",
+            },
+            "stop": {
+                "params": [],
+                "readOnly": False,
+                "description": "Disconnect and stop the card.",
+            },
+            "read": {
+                "params": ["room", "include_enter", "buffer_size"],
+                "readOnly": False,
+                "description": "Connect or switch room if needed and return buffered danmaku/gifts.",
+            },
+            "info": {
+                "params": [],
+                "readOnly": True,
+                "description": "Inspect livechat status and buffer counters.",
             },
         },
     },
@@ -916,7 +866,7 @@ class LivechatPlugin:
         )
         self._meta_fetcher = meta_fetcher or fetch_bili_room_meta
         self._lock = threading.RLock()
-        self._config = normalize_options(config or {})
+        self._buffer_size = normalize_buffer_size((config or {}).get("buffer_size"), DEFAULT_BUFFER_SIZE)
 
         self._state = "idle"  # idle | connecting | running | error
         self._error: str | None = None
@@ -933,31 +883,17 @@ class LivechatPlugin:
         self._pub = None
 
         self._seq = 0
-        self._events: deque[dict] = deque(maxlen=self._config["buffer_size"])
+        self._events: deque[dict] = deque(maxlen=self._buffer_size)
 
     def get_tools(self) -> list[dict]:
-        from copy import deepcopy
-        tool = deepcopy(TOOLS[0])
-        with self._lock:
-            names = sorted(self._config["rooms"].keys())
-        if names:
-            tool["inputSchema"]["properties"]["room"]["enum"] = names
-        return [tool]
-
-    def _public_config(self) -> dict:
-        return {
-            "rooms": dict(self._config["rooms"]),
-            "has_cookie": bool(self._config["cookie"]),
-            "buffer_size": self._config["buffer_size"],
-        }
+        return deepcopy(TOOLS)
 
     def _info(self) -> dict:
         with self._lock:
             out = {
                 "state": self._state,
                 "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}],
-                "rooms": list(self._config["rooms"].keys()),
-                "config": self._public_config(),
+                "buffer_size": self._buffer_size,
                 "buffered_count": len(self._events),
                 "last_seq": self._seq,
             }
@@ -1016,7 +952,9 @@ class LivechatPlugin:
             except Exception:
                 log.debug("Failed to publish livechat event", exc_info=True)
 
-    def _connect(self, args: dict) -> dict:
+    def _connect_resolved(
+        self, platform: str, room_id: str, include_enter: bool, buffer_size: int
+    ) -> dict:
         with self._lock:
             if self._state in ("connecting", "running"):
                 return {
@@ -1024,38 +962,6 @@ class LivechatPlugin:
                     "message": f"livechat 已在监听房间 {self._active_room_id}，请先 stop",
                     **self._info(),
                 }
-            room_name = str(args.get("room") or "").strip()
-            rooms = self._config["rooms"]
-            if room_name and room_name in rooms:
-                platform = rooms[room_name]["platform"]
-                room_id = rooms[room_name]["room_id"]
-            elif room_name.lower() == "mock":
-                platform = "mock"
-                room_id = "mock"
-            elif room_name:
-                # Allow `room` to carry a direct room ID or live URL as well
-                try:
-                    room_id = normalize_room_id(room_name)
-                    platform = "bilibili"
-                except ValueError:
-                    avail = ", ".join(rooms.keys()) if rooms else "（暂无预设）"
-                    return {"state": "error",
-                            "message": f"未知预设房间 {room_name!r}，可用预设: {avail}"}
-            else:
-                if len(rooms) == 1:
-                    only_name, only_entry = next(iter(rooms.items()))
-                    room_name = only_name
-                    platform = only_entry["platform"]
-                    room_id = only_entry["room_id"]
-                elif rooms:
-                    avail = ", ".join(rooms.keys())
-                    return {"state": "error",
-                            "message": f"请指定 room（可用预设: {avail}）或直接填写房间号"}
-                else:
-                    return {"state": "error",
-                            "message": "请填写 room（预设名、房间号或链接）或先在设置中配置 rooms"}
-            include_enter = normalize_bool(args.get("include_enter"), default=False)
-
             try:
                 self._ensure_publisher()
             except Exception as exc:
@@ -1071,16 +977,17 @@ class LivechatPlugin:
             self._active_platform = platform
             self._active_room_id = room_id or "mock"
             self._active_include_enter = include_enter
+            self._buffer_size = buffer_size
             self._room_title = ""
             self._popularity = None
             self._error = None
-            self._events.clear()
+            self._events = deque(maxlen=buffer_size)
             self._state = "connecting"
 
             target = self._run_mock if platform == "mock" else self._run_bilibili
             thread = threading.Thread(
                 target=target,
-                args=(self._active_room_id, self._config["cookie"], stop_event),
+                args=(self._active_room_id, stop_event),
                 daemon=True,
                 name=f"livechat-{platform}",
             )
@@ -1097,26 +1004,50 @@ class LivechatPlugin:
         with self._lock:
             if self._stop_event is stop_event and not stop_event.is_set():
                 thread.start()
-            return {"state": self._state, "platform": platform,
-                    "room_id": self._active_room_id,
-                    "include_enter": self._active_include_enter,
-                    "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
+            return {
+                "state": self._state,
+                "platform": platform,
+                "room_id": self._active_room_id,
+                "include_enter": self._active_include_enter,
+                "buffer_size": self._buffer_size,
+                "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}],
+            }
 
     def _start(self, args: dict) -> dict:
-        with self._lock:
-            has_target = bool(
-                str(args.get("room") or "").strip()
-                or len(self._config["rooms"]) == 1
-            )
-            if not has_target:
+        try:
+            buf_size = normalize_buffer_size(args.get("buffer_size"), default=self._buffer_size)
+        except ValueError as exc:
+            return {"state": "error", "message": str(exc)}
+
+        want_room = str(args.get("room") or "").strip()
+        if not want_room:
+            with self._lock:
+                if buf_size != self._buffer_size:
+                    self._buffer_size = buf_size
+                    self._events = deque(self._events, maxlen=buf_size)
+                if self._state in ("connecting", "running"):
+                    return {
+                        "state": self._state,
+                        "message": f"livechat 已在监听房间 {self._active_room_id}，请先 stop",
+                        **self._info(),
+                    }
                 try:
                     self._ensure_publisher()
                 except Exception as exc:
                     return {"state": "error", "message": f"ROS 发布器初始化失败: {exc}"}
-                return {"state": self._state, "rooms": list(self._config["rooms"].keys()),
-                        "message": "已就绪，请调用 recent 或 start 并指定 room",
-                        "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}]}
-        return self._connect(args)
+                return {
+                    "state": self._state,
+                    "buffer_size": self._buffer_size,
+                    "message": "已就绪，请填写直播间链接或房间号后执行 read",
+                    "topic_out": [{"topic": OUTPUT_TOPIC, "format": TOPIC_FORMAT}],
+                }
+
+        try:
+            platform, room_id = parse_live_room(want_room)
+        except ValueError as exc:
+            return {"state": "error", "message": str(exc)}
+        include_enter = normalize_bool(args.get("include_enter"), default=False)
+        return self._connect_resolved(platform, room_id, include_enter, buf_size)
 
     def _disconnect(self) -> dict:
         with self._lock:
@@ -1145,32 +1076,39 @@ class LivechatPlugin:
         self._dispose_publisher()
         return {"state": "idle"}
 
-    def _recent(self, args: dict) -> dict:
-        # Auto-connect when caller invokes recent() before connecting or switches room
+    def _read(self, args: dict) -> dict:
+        try:
+            buf_size = normalize_buffer_size(args.get("buffer_size"), default=self._buffer_size)
+        except ValueError as exc:
+            return {"state": "error", "message": str(exc)}
+
         want_room = str(args.get("room") or "").strip()
-        need_switch = False
+        platform: str | None = None
+        room_id: str | None = None
+        if want_room:
+            try:
+                platform, room_id = parse_live_room(want_room)
+            except ValueError as exc:
+                return {"state": "error", "message": str(exc)}
+
         with self._lock:
             idle = self._state in ("idle", "error")
-            if want_room and want_room in self._config["rooms"]:
-                target = self._config["rooms"][want_room]
-                if self._active_platform != target["platform"] or self._active_room_id != target["room_id"]:
-                    need_switch = True
-            elif want_room.lower() == "mock":
-                if self._active_platform != "mock":
-                    need_switch = True
-            elif want_room:
-                try:
-                    norm = normalize_room_id(want_room)
-                except ValueError:
-                    norm = ""
-                if not norm or self._active_room_id != norm or self._active_platform != "bilibili":
-                    need_switch = True
+            if want_room:
+                need_switch = (
+                    idle
+                    or self._active_platform != platform
+                    or self._active_room_id != room_id
+                )
             elif idle:
-                need_switch = True
+                return {"state": "error", "message": "请填写直播间链接、房间号或 mock"}
+            else:
+                need_switch = False
 
         if need_switch:
+            assert platform is not None and room_id is not None
+            include_enter = normalize_bool(args.get("include_enter"), default=False)
             self._disconnect()
-            conn_res = self._connect(args)
+            conn_res = self._connect_resolved(platform, room_id, include_enter, buf_size)
             if conn_res.get("state") == "error":
                 return conn_res
             # Brief settle window so first-time callers often get initial frames immediately
@@ -1180,40 +1118,31 @@ class LivechatPlugin:
                     if self._state == "running" and self._events:
                         break
                 time.sleep(0.05)
-        elif "include_enter" in args and args["include_enter"] is not None:
+        else:
             with self._lock:
-                self._active_include_enter = normalize_bool(args["include_enter"], default=self._active_include_enter)
+                if "include_enter" in args and args["include_enter"] is not None:
+                    self._active_include_enter = normalize_bool(
+                        args["include_enter"], default=self._active_include_enter
+                    )
+                if buf_size != self._buffer_size:
+                    self._buffer_size = buf_size
+                    self._events = deque(self._events, maxlen=buf_size)
 
         with self._lock:
-            selected = list(self._events)[-DEFAULT_RECENT_LIMIT:]
+            selected = list(self._events)[-DEFAULT_READ_LIMIT:]
             return {
                 "state": self._state,
+                "platform": self._active_platform,
                 "room_id": self._active_room_id,
                 "events": selected,
                 "count": len(selected),
                 "total_matched": len(self._events),
+                "buffer_size": self._buffer_size,
                 "last_seq": self._seq,
                 "summary": summarize_events(selected),
             }
 
-    def _configure(self, args: dict) -> dict:
-        merged = {**self._config}
-        for key in CONFIG_PARAMS:
-            if key in args:
-                merged[key] = args[key]
-        try:
-            validated = normalize_options(merged)
-        except ValueError as exc:
-            return {"state": "error", "message": str(exc)}
-
-        with self._lock:
-            old_buf = self._config["buffer_size"]
-            self._config = validated
-            if validated["buffer_size"] != old_buf:
-                self._events = deque(self._events, maxlen=validated["buffer_size"])
-            return {"state": self._state, "config": self._public_config()}
-
-    def _run_mock(self, room_id: str, _cookie: str, stop_event: threading.Event):
+    def _run_mock(self, room_id: str, stop_event: threading.Event):
         with self._lock:
             if self._stop_event is not stop_event:
                 return
@@ -1232,12 +1161,12 @@ class LivechatPlugin:
         while not stop_event.wait(0.5):
             pass
 
-    def _run_bilibili(self, room_id: str, cookie: str, stop_event: threading.Event):
+    def _run_bilibili(self, room_id: str, stop_event: threading.Event):
         attempt = 0
         while not stop_event.is_set():
             ws = None
             try:
-                meta = self._meta_fetcher(room_id, cookie)
+                meta = self._meta_fetcher(room_id)
                 real_room_id = int(meta["real_room_id"])
                 ws_url = meta["ws_urls"][attempt % len(meta["ws_urls"])]
                 with self._lock:
@@ -1247,8 +1176,6 @@ class LivechatPlugin:
                         self._room_title = meta["title"]
 
                 headers = dict(_BILI_HEADERS)
-                if cookie:
-                    headers["Cookie"] = cookie
                 ws = self._ws_factory(ws_url, headers)
                 with self._lock:
                     if self._stop_event is not stop_event:
@@ -1320,17 +1247,15 @@ class LivechatPlugin:
     def dispatch(self, name: str, args: dict):
         if name != CARD:
             return None
-        action = (args or {}).get("action") or "recent"
+        action = (args or {}).get("action") or "read"
         if action == "start":
             return self._start(args or {})
         if action == "stop":
             return self._stop()
-        if action == "recent":
-            return self._recent(args or {})
+        if action == "read":
+            return self._read(args or {})
         if action == "info":
             return self._info()
-        if action == "config":
-            return self._configure(args or {})
         return None
 
     def shutdown(self):

@@ -4321,27 +4321,19 @@ at the form rather than the schema (`web/js/sidebar.js`):
 
 ## 直播间弹幕与礼物 (`livechat`)
 
-Sensor card (`type: sensor`, `multiInstance: False`, no `topic_in`) that reads real-time danmaku,
-gifts, superchats and guard events from a live stream room (V1: Bilibili WebSocket protocol with
-built-in WBI signing, `zlib` decompression, and zero-dependency `*_V2` protobuf decoding) and
-exposes them in two ways:
+Sensor card (`type: sensor`, `multiInstance: False`, no `topic_in`, no `configSchema`) that reads
+real-time danmaku, gifts, superchats and guard events from a live stream room (V1: Bilibili
+WebSocket protocol with built-in WBI signing, `zlib` decompression, and zero-dependency `*_V2`
+protobuf decoding, plus offline `mock`) and exposes them in two ways:
 
 1. **Continuous stream** (`topic_out`): publishes standardized `data/json` events on `/perception/livechat/events`.
-2. **On-demand polling** (`action: "recent"`): auto-connects if needed and returns the latest buffered events (up to 20) plus a per-type `summary` for `agent-core` turns.
+2. **On-demand polling** (`action: "read"`): auto-connects or switches room when needed and returns the latest buffered events (up to 20) plus a per-type `summary` for `agent-core` turns.
 
-### Rooms preset & runtime arguments
+### Card parameters (no settings modal / no cookie)
 
-Save named rooms in `rooms` (`configSchema`) so `agent-core` can query by name without memorizing numeric IDs:
-
-```yaml
-livechat:
-  rooms:
-    company_bilibili: {platform: bilibili, room_id: "22908869"}
-```
-
-* `{"action": "recent", "room": "company_bilibili"}` — resolves the preset name (or auto-selects when `rooms` has a single entry).
-* `{"action": "recent", "room": "https://live.bilibili.com/84074", "include_enter": false}` — direct room ID, live URL, or `"mock"` for offline testing.
-* `cookie` (`x-sensitive: true`, `format: "password"`) is optional; without it Bilibili masks some usernames. It is never echoed in `info`, `tools/list`, or MCP logs.
+* `room` — live room URL (platform resolved automatically by hostname, e.g. `https://live.bilibili.com/22908869`, including pasted share text), numeric Bilibili room ID, or `"mock"`.
+* `include_enter` — `false` (`"Chat & gifts only"`, default) or `true` (`"Include join notices"`).
+* `buffer_size` — in-memory ring buffer size on the card (`10–1000`, default `100`).
 
 
 ## ArUco 定位 (`aruco`)
