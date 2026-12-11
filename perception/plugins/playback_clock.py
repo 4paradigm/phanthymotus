@@ -21,6 +21,8 @@ Two writers, both best-effort:
 Times are wall-clock seconds (`time.time()`), the clock ASR stamps utterances with.
 """
 
+from __future__ import annotations
+
 import threading
 import time
 
