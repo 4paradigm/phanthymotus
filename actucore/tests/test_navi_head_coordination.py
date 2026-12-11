@@ -106,8 +106,9 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
     det = {"objects": [{"name": "person", "position": [0.8, -0.4],
                         "bbox_norm": [0.75, 0.1, 0.95, 0.9], "confidence": 0.95}]}
 
-    # During AVOIDING: desired yaw clamps to -0.42 rad (~-24 deg), head turns right (wz < 0),
+    # During front-blocked AVOIDING: desired yaw clamps to -0.42 rad (~-24 deg), head turns right (wz < 0),
     # and actively pitches down (wy > 0) toward ~43 deg to inspect near-field obstacles.
+    state.reactive.front_blocked = True
     avoid_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.3], P.AVOIDING, "detour")
     head_dec = P.head_command(decision=avoid_dec, detections=det, depth=depth,
                               config=cfg, state=state, dt=0.1)
@@ -118,6 +119,7 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
 
     # During open APPROACHING: desired yaw clamps tighter to -0.26 rad (~-15 deg)
     # and pitches toward the person's upper-25% aim point (wy < 0).
+    state.reactive.front_blocked = False
     state.last_clearance = 3.0
     state.last_coverage = 0.9
     app_dec = P.Decision([0.2, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "go")
@@ -138,6 +140,7 @@ def test_avoiding_constrained_active_gaze_stays_inside_safety_envelope():
 def test_avoiding_gazes_toward_tracked_body_bearing_during_brief_occlusion():
     cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, head_avoid_yaw_rad=0.42)
     state = P.State(target="person")
+    state.reactive.front_blocked = True
     # Tracked person sits at x=2.0m forward, y=+0.8m left in base_link (bearing_rad < 0).
     state.tracker.track = Track(mean=np.array([2.0, 0.8, 0.0, 0.0]), cov=np.eye(4) * 0.05)
     depth = {"body_from_optical": _mount_for(yaw_left_rad=0.0)}
@@ -189,7 +192,7 @@ def test_forward_coverage_allows_obstacle_pitch_down_with_yaw_and_rejects_extrem
 
 def test_obstacle_look_triggers_on_tight_clearance_and_guards_top_edge():
     cfg = P.Config(head_wy_max=0.6, head_wz_max=1.0, slow_distance_m=1.2)
-    state = P.State(target="person", last_clearance=0.9, last_coverage=0.8)
+    state = P.State(target="person", last_clearance=0.78, last_coverage=0.8)
     depth = {"body_from_optical": _mount_for(yaw_left_rad=0.0, pitch_down_rad=math.radians(29.35))}
     app_dec = P.Decision([0.1, 0.0, 0.0, 0.0, 0.0, 0.0], P.APPROACHING, "slow")
 
@@ -337,8 +340,8 @@ def test_head_exits_obstacle_look_and_faces_target_in_arrival_zone():
     assert head_far.mode == "gaze"
     assert head_far.values[4] < 0.0  # looks up toward person instead of pitching down
 
-    # 2) Tight clearance (0.85 m < 0.95 m) outside arrival zone -> enters obstacle_look.
-    state.last_clearance = 0.85
+    # 2) Tight clearance (0.78 m < obstacle_stop_m + 0.25) outside arrival zone -> enters obstacle_look.
+    state.last_clearance = 0.78
     head_tight = P.head_command(decision=dec_far, detections=detections, depth=depth,
                                 config=cfg, state=state, dt=0.1)
     assert head_tight.mode == "obstacle_look"
@@ -463,16 +466,35 @@ def test_head_leads_base_vor_and_chassis_search_recenter():
     assert h_vor.mode == "gaze"
     assert h_vor.values[5] > 0.20  # counter-rotates against base_wz=-0.40
 
-    # 3) Dual-threshold obstacle_look hysteresis prevents nodding chatter around 1.0 m.
-    state.last_clearance = 0.85  # < 0.90 -> enters obstacle_look
+    # 3) Dual-threshold obstacle_look hysteresis prevents nodding chatter around 0.9 m.
+    state.last_clearance = 0.78  # < stop_m + 0.25 -> enters obstacle_look
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "obstacle_look"
-    state.last_clearance = 1.00  # between 0.90 and 1.15 -> stays in obstacle_look
+    state.last_clearance = 0.92  # between 0.85 and 1.00 -> stays in obstacle_look
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "obstacle_look"
-    state.last_clearance = 1.25  # > 1.15 -> exits cleanly back to gaze
+    state.last_clearance = 1.10  # > 1.00 -> exits cleanly back to gaze
     assert P.head_command(decision=app_dec, detections=centered_det, depth=depth_right,
                           config=cfg, state=state, dt=0.1).mode == "gaze"
+
+    # 4) Smooth no-LiDAR bypass with open front clearance and post-bypass turn-back
+    #    must stay in gaze (no unnecessary floor pitch-down).
+    state.last_clearance = 1.40
+    state.last_coverage = 0.65
+    state.reactive.side = 1
+    state.reactive.remaining = 0.50
+    state.reactive.front_blocked = False
+    bypass_dec = P.Decision([0.22, 0.0, 0.0, 0.0, 0.0, 0.2], P.AVOIDING, "保持绕行侧", distance_m=2.0)
+    assert P.head_command(decision=bypass_dec, detections=centered_det, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "gaze"
+    # Even if obstacle_look was active, post-bypass turn-back looks up to re-acquire target.
+    state.head_obstacle_look = True
+    state.reactive.remaining = 0.0
+    state.reactive.target_heading = -0.5
+    reacq_dec = P.Decision([0.0, 0.0, 0.0, 0.0, 0.0, -0.3], P.AVOIDING, "回正并重捕目标", distance_m=2.0)
+    assert P.head_command(decision=reacq_dec, detections={"objects": []}, depth=depth_right,
+                          config=cfg, state=state, dt=0.1).mode == "gaze"
+    assert state.head_obstacle_look is False
 
 
 def test_turn_radius_and_rear_lidar_reverse_escape_helpers():

@@ -197,14 +197,18 @@ def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired
     """Apply dual-threshold obstacle-look pitch hysteresis or normal gaze pitch."""
     from . import policy as P
 
-    enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.35)
-    exit_clear_m = config.obstacle_stop_m + 0.55
+    enter_clear_m = min(config.slow_distance_m, config.obstacle_stop_m + 0.25)
+    exit_clear_m = config.obstacle_stop_m + 0.40
     close_to_visible_target = (
         live_obj is not None
         and target_dist is not None
         and target_dist <= config.arrival_distance_m + 0.35
     )
-    if in_arrival_zone or close_to_visible_target:
+    reacquiring_after_bypass = (
+        state.reactive.target_heading is not None
+        and state.reactive.remaining <= 0.0
+    )
+    if in_arrival_zone or close_to_visible_target or reacquiring_after_bypass:
         state.head_obstacle_look = False
     elif lidar_covers_front:
         if state.last_coverage < 0.25:
@@ -212,13 +216,13 @@ def _compute_pitch_decision(decision, config, state, cam_yaw, cam_pitch, desired
         elif state.last_coverage >= 0.40:
             state.head_obstacle_look = False
     elif state.head_obstacle_look:
-        if (decision.status != P.AVOIDING
+        if (not state.reactive.front_blocked
                 and (state.last_clearance is None or state.last_clearance > exit_clear_m)
-                and state.last_coverage >= 0.45):
+                and state.last_coverage >= 0.35):
             state.head_obstacle_look = False
-    elif (decision.status == P.AVOIDING
+    elif (state.reactive.front_blocked
           or (state.last_clearance is not None and state.last_clearance < enter_clear_m)
-          or state.last_coverage < 0.35):
+          or state.last_coverage < 0.25):
         state.head_obstacle_look = True
 
     wy = 0.0
