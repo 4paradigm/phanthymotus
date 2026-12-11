@@ -236,7 +236,7 @@ def rear_clear_for_reverse(depth: dict | None, *, rear: float, half_width: float
 
 
 def mask_target_legs(points: np.ndarray, target_forward: float, target_right: float,
-                     radius_m: float = 0.40) -> np.ndarray:
+                     radius_m: float = 0.55) -> np.ndarray:
     """Drop LiDAR returns belonging to the tracked target's own legs/footprint."""
     if points is None or len(points) == 0:
         return points

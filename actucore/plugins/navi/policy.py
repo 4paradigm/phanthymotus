@@ -478,6 +478,8 @@ class State:
     # Coordinated head-base search state (`head_cmd` secondary output).
     head_search: HeadSearch = field(default_factory=HeadSearch)
     head_obstacle_look: bool = False
+    startup_ground_checked: bool = False
+    startup_ground_s: float = 0.0
     lidar_cover_hold_s: float = 0.0
     reverse_stuck_s: float = 0.0
     reverse_escape_m: float = 0.0
@@ -1836,6 +1838,17 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
     lidar_covers_front = use_body and _lidar_guards_front(depth, config, state, dt)
     if use_body and not _camera_covers_forward(mount, config, lidar_fresh=lidar_covers_front):
         return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
+    if not state.startup_ground_checked:
+        if lidar_covers_front or config.head_wy_max <= 0.0 or not use_body:
+            state.startup_ground_checked = True
+        else:
+            _, cam_pitch_now = _camera_yaw_pitch(depth)
+            if cam_pitch_now is None or cam_pitch_now >= 0.42 or state.startup_ground_s >= 1.2:
+                state.startup_ground_checked = True
+            else:
+                state.startup_ground_s += max(0.0, dt)
+                state.head_obstacle_look = True
+                return Decision(stop, ALIGNING, "无雷达起步：先低头确认前方地面净空")
     if use_body and not state.reactive.body_projection:
         avoid = state.reactive = reactive.Avoidance(body_projection=True,
                                                     front_blocked=avoid.front_blocked,
@@ -1943,6 +1956,10 @@ def _reactive_decision(detections, depth, config, state, track, ego, dt, forward
         if available and track.name.lower() == "person":
             steering_scan = lidar_mod.mask_target_legs(
                 scan, float(track.position[0]) - rear / 2., -float(track.position[1]))
+            measured_pt = state.tracker.last_measured_point
+            if measured_pt is not None and len(steering_scan):
+                steering_scan = lidar_mod.mask_target_legs(
+                    steering_scan, float(measured_pt[0]) - rear / 2., -float(measured_pt[1]))
         forward, right = steering_scan.T
         ahead = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
         if ahead.size:

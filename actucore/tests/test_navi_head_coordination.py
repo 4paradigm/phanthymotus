@@ -841,3 +841,52 @@ def test_searching_candidate_locks_head_gaze_instead_of_recentering():
                        config=cfg, state=st, dt=0.1)
     assert h.mode == "gaze"
     assert h.values[5] > 0.0  # turns left to center the candidate, not recenter right to 0
+
+
+def test_no_lidar_startup_ground_check_and_bystander_anti_interference():
+    """Verify:
+    1) Without LiDAR, horizontal startup pitch triggers brief downward ground check.
+    2) Target tracker prefers closer centered person on initial lock and rejects
+       crossing opposite-hue / large-depth-jump bystanders.
+    3) LiDAR leg masking defaults to 0.55 m radius to absorb walking stride.
+    """
+    import numpy as np
+    from plugins.navi import lidar as lidar_mod
+    from plugins.navi.track import Tracker
+
+    # 1) No-LiDAR startup ground check when cam_pitch=0.10 rad (< 0.42).
+    cfg = P.Config(head_wz_max=1.0, head_wy_max=0.6)
+    st = P.State(target="person", mode="navigate")
+    depth_flat = {"body_from_optical": _mount_for(0.0, 0.10)}
+    h_start = P.head_command(
+        decision=P.Decision([0.0] * 6, P.ALIGNING, "无雷达起步"),
+        detections={"objects": []}, depth=depth_flat, config=cfg, state=st, dt=0.1,
+    )
+    assert h_start.mode == "obstacle_look"
+    assert h_start.values[4] > 0.0  # pitches down to inspect floor ahead
+
+    # 2) Initial lock prefers nearby centered person over slightly higher-conf 10 m bystander.
+    tracker = Tracker()
+    dmap = np.full((60, 80), 10.0, dtype=np.float32)
+    dmap[:, 40:] = 2.0
+    depth = {"map": dmap, "bands": {}}
+    far_bystander = {"name": "person", "bbox_norm": [0.10, 0.20, 0.25, 0.70],
+                     "confidence": 0.94, "color": "vivid red"}
+    near_person = {"name": "person", "bbox_norm": [0.55, 0.20, 0.75, 0.85],
+                   "confidence": 0.88, "color": "dim muted azure"}
+    for _ in range(3):
+        tr = tracker.step(detections={"objects": [far_bystander, near_person]},
+                          depth=depth, target="person", config=cfg, ego=(0., 0., 0.), dt=0.1)
+    assert tr is not None
+    assert tr.range_m < 3.0  # locked onto near person, not 10 m bystander
+
+    # Crossing opposite-hue bystander 0.7 m away during brief occlusion must be rejected.
+    tr_cross = tracker.step(detections={"objects": [far_bystander]},
+                            depth=depth, target="person", config=cfg, ego=(0., 0., 0.), dt=0.1)
+    assert tr_cross is not None
+    assert tr_cross.observed is False  # coasted instead of snapping to far red bystander
+
+    # 3) LiDAR leg masking absorbs walking stride up to 0.55 m.
+    pts = np.array([[1.48, 0.0], [2.60, 0.0]])  # 0.48 m masked, 0.64 m kept
+    masked = lidar_mod.mask_target_legs(pts, 1.96, 0.0)
+    assert len(masked) == 1 and masked[0, 0] == pytest.approx(2.60)

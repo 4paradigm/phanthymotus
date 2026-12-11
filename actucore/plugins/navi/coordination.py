@@ -164,6 +164,19 @@ def step_head(*, decision, detections, depth, config, state, dt: float, odom=Non
         return P.HeadDecision(stop, "hold", "缺少 body_mount 外参，保持头部不动")
 
     lidar_covers_front = P._lidar_guards_front(depth, config, state)
+    if (not state.startup_ground_checked
+            and not lidar_covers_front
+            and config.head_wy_max > 0.0
+            and cam_pitch is not None
+            and cam_pitch < 0.42):
+        pitch_err = 0.55 - cam_pitch
+        wy = _bounded_rate(config.head_k_pitch_rad * pitch_err,
+                           config.head_wy_max, config.head_floor_wy)
+        return P.HeadDecision(
+            _rotate_twist(wy, 0.0), "obstacle_look",
+            f"无雷达起步低头检查前方地面障碍 (pitch={cam_pitch:+.2f}->+0.55)",
+            cam_yaw, cam_pitch, cam_yaw,
+        )
     max_avoid_yaw = (
         min(config.head_lidar_max_yaw_rad - 0.10, 0.78)
         if lidar_covers_front else config.head_avoid_yaw_rad
