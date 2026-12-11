@@ -1285,8 +1285,9 @@ async def _drain_loop():
             _source_ring[source] = deque(maxlen=ring_size)
         _source_ring[source].append(ev)
 
-        facts = _event_facts(ev)
-        if facts.is_asr and facts.session_id:
+        # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
+        facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
+        if facts is not None and facts.is_asr and facts.session_id:
             _note_dialogue(ev, facts)
 
         if priority > 0:
