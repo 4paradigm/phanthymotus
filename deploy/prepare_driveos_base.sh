@@ -70,7 +70,7 @@ capture() {
 
     local stage
     stage="$(mktemp -d)"
-    trap 'rm -rf -- "${stage}"' RETURN
+    trap 'rm -rf -- "${stage}"' EXIT  # EXIT, not RETURN: set -e exits without running RETURN traps
     mkdir -p "${stage}/cuda/lib" "${stage}/trt/lib"
 
     # Each soname plus whatever it points at, as links and files — `cp -a` of the
@@ -136,7 +136,7 @@ build() {
 
     local context
     context="$(mktemp -d)"
-    trap 'rm -rf -- "${context}"' RETURN
+    trap 'rm -rf -- "${context}"' EXIT  # EXIT, not RETURN: set -e exits without running RETURN traps
     mkdir -p "${context}/runtime"
     tar -C "${context}/runtime" -xzf "${runtime}"
     (cd "${context}/runtime" && sha256sum --strict -c SHA256SUMS >/dev/null)
