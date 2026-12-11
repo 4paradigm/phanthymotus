@@ -467,6 +467,15 @@ class TestUserFacingToolCall(_RegistryFixture):
             # Resource busy skip
             ('mcp__dev1__tts__speak', {'text': '忙跳过'},
              '{"skipped": "resource busy"}'),
+            # Plain-string regressions for ordinary mcp_client failure strings
+            ('mcp__dev1__tts__speak', {'text': '参数错'},
+             "参数校验失败: 'text' is a required property"),
+            ('mcp__dev1__tts__speak', {'text': '未配置'},
+             '[tts] 尚未配置：缺少 api_key，请先在设备面板中填写后再启动。'),
+            ('mcp__dev1__tts__speak', {'text': '超时'},
+             '[tts] MCP 调用超时（30s），设备可能正在执行耗时操作。请稍后重试。'),
+            ('mcp__dev1__tts__speak', {'text': '调用失败'},
+             '[tts] 调用失败（-32000）：device busy。此次调用未执行任何动作。'),
             # None result
             ('mcp__dev1__tts__speak', {'text': '空返回'}, None),
         ]
@@ -488,6 +497,107 @@ class TestUserFacingToolCall(_RegistryFixture):
                 self.assertEqual(
                     types, ['mcp_call', 'mcp_result'],
                     f'failed/rejected call {tool_name} with result={result!r} must not emit agent_reply')
+                self.assertTrue(
+                    emitted[1]['payload'].get('is_error'),
+                    f'failed call {tool_name} should mark mcp_result.is_error=True')
+
+        asyncio.run(_scenario())
+
+    def test_real_mcp_client_call_tool_failures_suppress_agent_reply(self):
+        """Exercise real `mcp_client.call_tool()` failure branches (schema
+        validation, missing config, timeout, JSON-RPC error, MCP isError) and
+        verify each returns `ToolCallError`, suppresses `agent_reply`, and marks
+        `mcp_result` as `is_error=True`."""
+        llm_mod = sys.modules['event.llm']
+        entry = _split_tts_registry()['dev1']
+        entry['input_schemas'] = {
+            'mcp__dev1__tts__speak': {
+                'type': 'object',
+                'properties': {
+                    'action': {'type': 'string'},
+                    'text': {'type': 'string'},
+                },
+                'required': ['text'],
+            },
+        }
+        entry['tool_meta']['mcp__dev1__tts__speak']['has_config_schema'] = True
+        mcp_client.registry['dev1'] = entry
+        hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+        async def _run_and_collect(full_name, args):
+            emitted = []
+
+            async def _capture(ev):
+                emitted.append(ev)
+
+            is_uf = llm_mod._is_user_facing_tool_call(full_name, args)
+            with mock.patch.object(llm_mod, 'push_event', side_effect=_capture):
+                await llm_mod._push_tool_call_activity(full_name, args, is_user_facing=is_uf)
+                result = await mcp_client.call_tool(full_name, dict(args))
+                await llm_mod._push_tool_result_activity(full_name, args, result, is_user_facing=is_uf)
+            return result, emitted
+
+        async def _scenario():
+            # 1) Schema validation failure (`参数校验失败: ...`)
+            res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('参数校验失败', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 2) Unconfigured start failure (`[tts] 尚未配置...`)
+            mcp_client.registry['dev1']['split_map']['mcp__dev1__tts__start'] = {
+                'tool': 'tts', 'action': 'start',
+            }
+            mcp_client.registry['dev1']['tool_meta']['mcp__dev1__tts__start'] = {
+                'has_config_schema': True,
+            }
+            hooks.register('dev1', 'tts', {'on_notify': {'action': 'start'}})
+            with mock.patch.object(mcp_client, '_get_tool_config', return_value=None), \
+                 mock.patch('tool_config.find_tool', return_value={}), \
+                 mock.patch('tool_config.missing_required_config', return_value=['api_key']):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__start', {'text': 'hi'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('尚未配置', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # Restore on_notify -> speak for runtime transport tests
+            hooks.register('dev1', 'tts', {'on_notify': {'action': 'speak'}})
+
+            # 3) Timeout (`[tts] MCP 调用超时...`)
+            with mock.patch.object(mcp_client, '_jrpc', side_effect=asyncio.TimeoutError()):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('MCP 调用超时', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 4) JSON-RPC error (`[tts] 调用失败...`)
+            jrpc_err = {mcp_client.JRPC_ERROR_KEY: {'code': -32000, 'message': 'speaker busy'}}
+            with mock.patch.object(mcp_client, '_jrpc', new=mock.AsyncMock(return_value=jrpc_err)):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertIn('调用失败', res)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 5) MCP tools/call result with isError=True
+            is_err = {'content': [{'type': 'text', 'text': 'audio device disconnected'}], 'isError': True}
+            with mock.patch.object(mcp_client, '_jrpc', new=mock.AsyncMock(return_value=is_err)):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertIsInstance(res, mcp_client.ToolCallError)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'mcp_result'])
+            self.assertTrue(emitted[-1]['payload'].get('is_error'))
+
+            # 6) Successful call emits agent_reply and keeps mcp_result non-error
+            ok_resp = {'content': [{'type': 'text', 'text': '{"ok": true}'}]}
+            with mock.patch.object(mcp_client, '_jrpc', new=mock.AsyncMock(return_value=ok_resp)):
+                res, emitted = await _run_and_collect('mcp__dev1__tts__speak', {'text': '你好'})
+            self.assertNotIsInstance(res, mcp_client.ToolCallError)
+            self.assertEqual([e['type'] for e in emitted], ['mcp_call', 'agent_reply', 'mcp_result'])
+            self.assertEqual(emitted[1]['payload']['text'], '你好')
+            self.assertNotIn('is_error', emitted[2]['payload'])
 
         asyncio.run(_scenario())
 

@@ -119,20 +119,23 @@ export function isUserFacingReply(event) {
 }
 
 function _isErrorMcpResult(payload) {
+  if (payload?.is_error === true) return true;
   const r = payload?.result;
   if (r && typeof r === 'object') {
-    if (r.ok === false || r.error) return true;
+    if (r.ok === false || r.error || r.isError === true) return true;
     if (r.status === 'error' || r.status === 'failed') return true;
     return false;
   }
   if (typeof r !== 'string') return false;
   const trimmed = r.trim();
-  if (/^(Error\b|错误[:：]|未知工具[:：]|\[错误\])/.test(trimmed)) return true;
+  if (/^(Error\b|错误[:：]|未知工具[:：]|\[错误\]|参数校验失败[:：]|工具名格式错误[:：]|\[[^\]]+\]\s*(?:尚未配置|配置无效|MCP\s*调用超时|调用失败))/.test(trimmed)) {
+    return true;
+  }
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const obj = JSON.parse(trimmed);
       if (obj && typeof obj === 'object') {
-        if (obj.ok === false || obj.error) return true;
+        if (obj.ok === false || obj.error || obj.isError === true) return true;
         if (obj.status === 'error' || obj.status === 'failed') return true;
       }
     } catch { /* not JSON */ }

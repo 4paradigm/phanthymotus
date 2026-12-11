@@ -16,6 +16,7 @@ event/llm.py — 事件驱动的 Agent Loop。
 import asyncio
 import json
 import pathlib
+import re
 import time
 import typing
 
@@ -724,18 +725,30 @@ def _extract_reply_text(args: dict) -> str:
     return ''
 
 
+_MCP_CLIENT_ERROR_RE = re.compile(
+    r'^(?:'
+    r'Error\b|错误[:：]|未知工具[:：]|\[错误\]|'
+    r'参数校验失败[:：]|工具名格式错误[:：]|'
+    r'工具名\s+\S+\s+不明确[:：]|MCP\s+\S+\s+未注册\b|'
+    r'\[[^\]]+\]\s*(?:尚未配置|配置无效|MCP\s*调用超时|调用失败)'
+    r')'
+)
+
+
 def _user_facing_dispatch_succeeded(result) -> bool:
     """True only when a dispatched user-facing tool call actually succeeded.
 
-    Rejects restriction errors, barrier cancellations/not_dispatched payloads,
-    busy skips, and device-level error JSON objects so the Activity stream
-    never claims a reply was delivered when the user received nothing.
+    Checks `mcp_client.ToolCallError` structurally first, then rejects
+    restriction errors, barrier cancellations/not_dispatched payloads,
+    busy skips, localized `mcp_client` failure strings, and device-level
+    error JSON objects so the Activity stream never claims a reply was
+    delivered when the user received nothing.
     """
-    if result is None:
+    if result is None or isinstance(result, mcp_client.ToolCallError):
         return False
     if isinstance(result, str):
         s = result.strip()
-        if s.startswith(('Error', '错误:', '错误：', '未知工具:', '未知工具：', '[错误]')):
+        if _MCP_CLIENT_ERROR_RE.match(s):
             return False
         if s.startswith('{') and s.endswith('}'):
             try:
@@ -746,7 +759,7 @@ def _user_facing_dispatch_succeeded(result) -> bool:
                 return _user_facing_dispatch_succeeded(parsed)
         return True
     if isinstance(result, dict):
-        if result.get('ok') is False:
+        if result.get('ok') is False or result.get('isError') is True:
             return False
         if result.get('error') or result.get('skipped'):
             return False
@@ -773,10 +786,18 @@ async def _push_tool_call_activity(name: str, args: dict, *, is_user_facing: boo
     })
 
 
-async def _push_tool_result_activity(name: str, args: dict, result, *, is_user_facing: bool) -> None:
+async def _push_tool_result_activity(
+    name: str,
+    args: dict,
+    result,
+    *,
+    is_user_facing: bool,
+    dispatch_ok: bool = True,
+) -> None:
     """Push post-dispatch activity events (`agent_reply` on confirmed delivery + `mcp_result`)."""
     mcp_id = name.split('__')[1] if name.startswith('mcp__') else ''
-    if is_user_facing and _user_facing_dispatch_succeeded(result):
+    succeeded = dispatch_ok and _user_facing_dispatch_succeeded(result)
+    if is_user_facing and succeeded:
         public_args = {k: v for k, v in (args or {}).items() if not str(k).startswith('_')}
         reply_payload = {'tool': name, 'args': public_args}
         reply_text = _extract_reply_text(public_args)
@@ -787,10 +808,16 @@ async def _push_tool_result_activity(name: str, args: dict, result, *, is_user_f
             'mcp_id':  mcp_id,
             'payload': reply_payload,
         })
+    result_payload = {
+        'tool': name,
+        'result': result if isinstance(result, str) else '[multimodal]',
+    }
+    if not succeeded:
+        result_payload['is_error'] = True
     await push_event({
         'type':    'mcp_result',
         'mcp_id':  mcp_id,
-        'payload': {'tool': name, 'result': result if isinstance(result, str) else '[multimodal]'},
+        'payload': result_payload,
     })
 
 
@@ -3095,11 +3122,13 @@ class Event:
 
                 _is_user_facing = _is_user_facing_tool_call(name, args)
                 _public_args = dict(args)
+                _dispatch_ok = True
                 await _push_tool_call_activity(name, _public_args, is_user_facing=_is_user_facing)
 
                 if chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
+                    _dispatch_ok = False
                     reason = 'an untrusted bot source' if bot_restricted else 'a viewer-role source'
                     result = (
                         f'Error: this turn is tool-restricted ({reason}) and cannot call '
@@ -3107,6 +3136,7 @@ class Event:
                     )
                 elif (bot_restricted and name == 'mcp__channel__channel_reply'
                       and not _bot_channel_reply_allowed(args, bot_reply_source_ids)):
+                    _dispatch_ok = False
                     result = (
                         'Error: bot-triggered replies must use the current source_message_id '
                         'and cannot send files.'
@@ -3126,6 +3156,7 @@ class Event:
                             name, cancel_event, reconsider_event=reconsider_event)
                     if (_barrier_result is not None
                             and _barrier_result.get('status') not in ('completed', 'no_pending')):
+                        _dispatch_ok = False
                         _reconsidered = (_barrier_result.get('status') == 'reconsidering')
                         if name == finish_tool and _reconsidered:
                             # 关键：barrier 没放行不代表 turn 该结束。把这次 finish 作废，
@@ -3162,6 +3193,7 @@ class Event:
                         # still legitimately in flight; the caller decides whether to
                         # void this whole round (reconsidering, nothing dispatched
                         # yet) or just record it as not-dispatched.
+                        _dispatch_ok = False
                         result = _not_dispatched(name, _barrier_result)
                         _reconsidered = (_barrier_result.get('status') == 'reconsidering')
                     else:
@@ -3206,6 +3238,7 @@ class Event:
                                       f'(source: {_tool}.{_act}, scope='
                                       f'{",".join(sorted(_scope)) if _scope else "all"})')
                 else:
+                    _dispatch_ok = False
                     result = f'未知工具: {name}'
 
                 if (name == 'mcp__channel__channel_reply'
@@ -3226,7 +3259,9 @@ class Event:
                                'start_ts': _t_before, 'end_ts': _t_after})
 
                 await _push_tool_result_activity(
-                    name, _public_args, result, is_user_facing=_is_user_facing)
+                    name, _public_args, result,
+                    is_user_facing=_is_user_facing,
+                    dispatch_ok=_dispatch_ok)
 
                 return {'id': call['id'], 'result': result, '_reconsidered': _reconsidered}
 

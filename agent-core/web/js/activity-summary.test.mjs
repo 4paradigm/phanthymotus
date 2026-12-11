@@ -207,6 +207,8 @@ test('事件分类覆盖 dialog / action / error / system / debug（含 steer_ju
   assert.equal(classifyEvent({ type: 'mcp_result', payload: { text: 'cam → ok', manual: true } }), 'action');
   assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: 'Error: offline' } }), 'error');
   assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: '{"ok":false,"error":"speaker offline"}' } }), 'error');
+  assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: 'anything', is_error: true } }), 'error');
+  assert.equal(classifyEvent({ type: 'mcp_result', payload: { result: '[tts] 调用失败（-32000）：device busy' } }), 'error');
   assert.equal(classifyEvent({ type: 'project_stop_item', payload: { tool: 'tts', status: 'failed' } }), 'error');
   assert.equal(classifyEvent({ type: 'project_stop_item', payload: { tool: 'tts', status: 'stopped' } }), 'system');
   assert.equal(classifyEvent({ type: 'asr_background', payload: { text: '旁边声音' } }), 'system');
