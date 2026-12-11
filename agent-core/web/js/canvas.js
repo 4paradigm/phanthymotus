@@ -1108,6 +1108,39 @@ async function _clearCanvas() {
 
 // ── Card rendering ────────────────────────────────────────────────────────────
 
+function _bindActionParams(el, schema) {
+  // x-action-params: 根据选中的 action 动态显隐参数字段
+  const actionParams = schema?.['x-action-params'];
+  if (!actionParams) return;
+  const actionSelect = el.querySelector('.canvas-field-input[data-key="action"]');
+  if (!actionSelect) return;
+  let lastAction = actionSelect.value;
+  const _applyActionParams = () => {
+    const selected = actionSelect.value;
+    const paramKeys = actionParams[selected]?.params || [];
+    el.querySelectorAll('.canvas-field').forEach(field => {
+      const key = field.querySelector('.canvas-field-input')?.dataset?.key;
+      if (!key || key === 'action') return;
+      field.style.display = paramKeys.includes(key) ? '' : 'none';
+    });
+    // Showing/hiding fields changes the card's height, which moves every
+    // port on it. The card ResizeObserver (_syncGeometryObservers) now
+    // covers this, but ask explicitly too so the behaviour does not
+    // depend on ResizeObserver being available.
+    _scheduleRedraw();
+  };
+  actionSelect.addEventListener('change', async () => {
+    if (!(await _ensureEdit())) {
+      actionSelect.value = lastAction;
+      _applyActionParams();  // revert visual to match current state
+      return;
+    }
+    lastAction = actionSelect.value;
+    _applyActionParams();
+  });
+  _applyActionParams();  // 初始应用
+}
+
 function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTopicIn, topicOut: savedTopicOut, topicOutFrom }) {
   const el = document.createElement('div');
   el.dataset.cardId = id;
@@ -1267,6 +1300,8 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       e.stopPropagation();
       _removeCard(id);
     });
+
+    if (hasSensorActions) _bindActionParams(el, schema);
 
     el.querySelector('.canvas-card-info-btn').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1467,35 +1502,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       _removeCard(id);
     });
 
-    // x-action-params: 根据选中的 action 动态显隐参数字段
-    const actionParams = schema?.['x-action-params'];
-    if (actionParams) {
-      const actionSelect = el.querySelector('.canvas-field-input[data-key="action"]');
-      if (actionSelect) {
-        const _applyActionParams = () => {
-          const selected = actionSelect.value;
-          const paramKeys = actionParams[selected]?.params || [];
-          el.querySelectorAll('.canvas-field').forEach(field => {
-            const key = field.querySelector('.canvas-field-input')?.dataset?.key;
-            if (!key || key === 'action') return;
-            field.style.display = paramKeys.includes(key) ? '' : 'none';
-          });
-          // Showing/hiding fields changes the card's height, which moves every
-          // port on it. The card ResizeObserver (_syncGeometryObservers) now
-          // covers this, but ask explicitly too so the behaviour does not
-          // depend on ResizeObserver being available.
-          _scheduleRedraw();
-        };
-        actionSelect.addEventListener('change', async () => {
-          if (!(await _ensureEdit())) {
-            _applyActionParams();  // revert visual to match current state
-            return;
-          }
-          _applyActionParams();
-        });
-        _applyActionParams();  // 初始应用
-      }
-    }
+    _bindActionParams(el, schema);
 
     el.querySelector('.canvas-card-info-btn').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2942,6 +2949,8 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
 
   const args = {};
   el.querySelectorAll('.canvas-field-input').forEach(input => {
+    const field = input.closest?.('.canvas-field');
+    if (field && field.style.display === 'none') return;
     const key = input.dataset.key;
     const val = input.value.trim();
     if (val !== '') {
