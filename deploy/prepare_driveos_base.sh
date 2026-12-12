@@ -45,12 +45,13 @@ CUDA_LIB_DIRS=("${CUDA_DIR}/targets/aarch64-linux/lib" "${CUDA_DIR}/thor/targets
 # import; libcublas/Lt and nvrtc are optional TensorRT tactic and plugin sources.
 CUDA_LIBS=(libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libnvrtc.so.12
            libnvrtc-builtins.so.12.8 libnvJitLink.so.12
-           libcufft.so.11 libcurand.so.10)
+           libcufft.so.11)
 # cuDNN 9, every sub-library: libcudnn.so.9 dlopens the rest by name at first use,
 # so a missing one surfaces as a failed CUDA session, not at import. Needed by
 # onnxruntime's CUDA provider (sherpa-onnx ASR/TTS/speaker, face recognition),
-# as are cuFFT and cuRAND above. Most of the r2 growth (~1.3 GB) is
-# libcudnn_engines_precompiled.
+# as is cuFFT above — `ldd libonnxruntime_providers_cuda.so` (1.23.2) lists
+# cudart, cuBLAS/Lt, cuDNN and cuFFT, nothing else. Most of the r2 growth
+# (~1.3 GB) is libcudnn_engines_precompiled.
 CUDNN_LIBS=(libcudnn.so.9 libcudnn_adv.so.9 libcudnn_cnn.so.9 libcudnn_engines_precompiled.so.9
             libcudnn_engines_runtime_compiled.so.9 libcudnn_graph.so.9
             libcudnn_heuristic.so.9 libcudnn_ops.so.9)

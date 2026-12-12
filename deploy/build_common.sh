@@ -180,7 +180,7 @@ jetpack_vars() {
 # （JetPack 线的 Dockerfile.jetson 到处写着 Humble 和 cp38/cp310，硬塞进去只会让两边都难读）。
 # 设置：
 #   DOS_ARG     DRIVE OS 版本号去掉点（70）
-#   DOS_BASE_TAG  driveos-base 的 tag。r2 起带 cuDNN/cuFFT/cuRAND，sherpa 和人脸的
+#   DOS_BASE_TAG  driveos-base 的 tag。r2 起带 cuDNN/cuFFT，sherpa 和人脸的
 #               onnxruntime 才能走 CUDA（deploy/prepare_driveos_base.sh）；r1 就是
 #               dos70-jazzy，旧镜像照旧能复现
 #   ACC_ARCH    resource-center 的过滤依据，driveos-7（见 resource-center/lib/arch.ts，
