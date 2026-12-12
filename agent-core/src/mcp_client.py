@@ -322,6 +322,19 @@ def pendings_to_wait_for(want: frozenset | None, *, owner: str,
     return out
 
 
+# 这些 MCP 的调用不按「自己写出的先后」排队，只受资源冲突约束。渠道回复是发给
+# 聊天软件那头的人，对方看不到机器人，「先说完再回消息」的顺序对他没有意义，
+# 而排队的代价是实打实的：U1 前台一条飞书回复要等前一句播报念完（约 3.9 s，
+# 飞书接口本身只要 0.3–0.8 s）。
+_UNORDERED_MCPS = frozenset({'channel'})
+
+
+def is_unordered(name: str) -> bool:
+    """这个工具调用是否跳过「自己的顺序」那条等待（资源冲突照样等）。"""
+    parts = name.split('__')
+    return len(parts) > 2 and parts[0] == 'mcp' and parts[1] in _UNORDERED_MCPS
+
+
 def take_parallel_flag(args: dict) -> bool:
     """Pop `concurrent` out of a call's arguments and return it.
 
@@ -724,6 +737,7 @@ def _register_internal_mcps():
         tools = m.get('tools', [])
         schemas = {}
         input_schemas = {}
+        tool_meta = {}
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
@@ -736,12 +750,26 @@ def _register_internal_mcps():
                 'parameters': tool.get('inputSchema', {'type': 'object', 'properties': {}}),
             }
             schemas[full_name] = schema
-            input_schemas[full_name] = tool.get('inputSchema', {})
+            raw_input_schema = tool.get('inputSchema') or {}
+            input_schemas[full_name] = raw_input_schema
+            # 和 _connect_one 同一份元信息。原先内部 MCP 一项都没有，于是
+            # _needs_barrier 把它们全当成「无 meta → 与一切互斥」：channel_reply
+            # 发一条飞书消息要先等机器人把话说完（U1 前台实测多等 3.9 s），连
+            # 它的 concurrent 参数也救不了，因为资源冲突先判。
+            tool_meta[full_name] = {
+                'type': tool.get('type'),
+                'action_enum': raw_input_schema.get('properties', {}).get('action', {}).get('enum'),
+                'has_config_schema': bool(tool.get('configSchema')),
+                'completion': raw_input_schema.get('x-completion'),
+                'resource': parse_resources(raw_input_schema.get('x-resource')),
+                'read_only': declared_read_only(tool),
+            }
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
             'schemas': schemas,
             'input_schemas': input_schemas,
+            'tool_meta': tool_meta,
             'tool_groups': {},
             'split_map': {},
         }

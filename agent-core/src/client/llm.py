@@ -89,6 +89,24 @@ HEARTBEAT_S = _env_float('LLM_HEARTBEAT', 15.0)
 REASONING_KEEP_CHARS = int(_env_float('LLM_REASONING_KEEP_CHARS', 4000))
 
 
+class ThinkingRunaway(Exception):
+    """这次回复只有思考：撞上输出上限，而没有正文也没有工具调用。
+
+    U1 前台 12-10：zhipu/glm-5.3 在最低档下仍有一轮想了 3.4 万字、50 s，撞上
+    max_tokens=10240，整轮什么都没做。想得久本身不拦（难题就要多想，用户那边有
+    沉默计时触发的进度播报），只拦「想完了却被截断、什么都没给」这一种。
+
+    不在 `_race` 里重试：同样的上下文再抽一次大概率还是想到上限。调用方（主循环）
+    带一句「别长考，直接用工具回应」再问一次，见 event/llm.py。
+    """
+
+    def __init__(self, message: str, *, reasoning_chars: int = 0,
+                 finish_reason: str | None = None):
+        super().__init__(message)
+        self.reasoning_chars = reasoning_chars
+        self.finish_reason = finish_reason
+
+
 async def _log_request(request: httpx.Request):
     """httpx event hook: dump the real HTTP request body to disk for debugging.
 
@@ -123,6 +141,7 @@ class LocalModelUnavailable(RuntimeError):
 
 
 class LLMErrorKind:
+    THINKING_RUNAWAY = 'thinking_runaway' # 只有思考没有回复，见 ThinkingRunaway
     RATE_LIMIT      = 'rate_limit'       # 429
     BILLING         = 'billing'          # 402
     SERVER_ERROR    = 'server_error'     # 500/502/503/529
@@ -137,6 +156,9 @@ def _classify_error(e: Exception) -> tuple[str, float | None]:
     """分类 LLM 调用错误，返回 (kind, retry_after_seconds | None)。"""
     status = getattr(e, 'status_code', None)
     body_msg = str(e).lower()
+
+    if isinstance(e, ThinkingRunaway):
+        return LLMErrorKind.THINKING_RUNAWAY, None
 
     if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException, openai.APITimeoutError)):
         return LLMErrorKind.TIMEOUT, 5.0
@@ -330,6 +352,18 @@ def _finalize_message(msg: dict) -> dict:
     if msg.get('content'):
         msg['content'] = re.sub(r'</?think>', '', msg['content']).strip()
     return msg
+
+
+def _raise_if_truncated_empty(model: str, msg: dict, finish_reason, reasoning_chars: int) -> None:
+    """撞上输出上限、却没有正文也没有工具调用：这不是「想完了没话说」，是被截断。
+
+    原样返回会让主循环把它当成一次正常的空回复，一轮什么都不做就结束。
+    """
+    if finish_reason == 'length' and not msg.get('content') and not msg.get('tool_calls'):
+        raise ThinkingRunaway(
+            f'{model}: hit the output limit after {reasoning_chars} chars of reasoning '
+            f'with no reply and no tool call (finish_reason=length)',
+            reasoning_chars=reasoning_chars, finish_reason=finish_reason)
 
 
 def _usage_dict(usage, elapsed: float) -> dict | None:
@@ -545,6 +579,34 @@ THINKING_MIN_EXTRA = {
 }
 
 
+# 关了思考却仍然想了这么多字，算一次「关闭被无视」；攒够次数就认定这个 endpoint
+# 关不掉。阈值取在两档之间：2026-11-04 用天轶真实 payload 实测 zhipu/glm-5.3，
+# 关闭档平均想 824 字，最低档 143 字；U1 前台 12-09 关闭档单次最多想了 3.5 万字。
+IGNORED_OFF_REASONING_CHARS = 400
+IGNORED_OFF_STRIKES = 3
+
+
+def _note_ignored_thinking_off(client, model: str, think_mode: bool, reasoning: str) -> None:
+    """think_mode 关着，模型却照样长篇思考：改发最低档。
+
+    有的线路（router 上的 zhipu/glm-5.3）收下了全部关闭参数、不报 400，然后照想不误，
+    而且比最低档想得**更多** —— 「关」在这条线上是最慢的一档，`_refuses_to_disable_thinking`
+    那条靠报错文案识别的路完全碰不到它。思考内容本来就记在 `_reasoning` 里，这里只是
+    据此换档：记在 client 上，和报错识别出来的「关不掉」走同一个开关。
+    """
+    if think_mode or not reasoning or getattr(client, '_thinking_cannot_disable', False):
+        return
+    if len(reasoning) < IGNORED_OFF_REASONING_CHARS:
+        return
+    strikes = getattr(client, '_thinking_off_ignored', 0) + 1
+    client._thinking_off_ignored = strikes
+    if strikes >= IGNORED_OFF_STRIKES:
+        client._thinking_cannot_disable = True
+        print(f'[llm] {model} @ {client.base_url} ignores thinking-off '
+              f'({strikes} replies with >= {IGNORED_OFF_REASONING_CHARS} chars of reasoning) — '
+              f'sending the lowest reasoning setting from now on', flush=True)
+
+
 def _refuses_to_disable_thinking(err: str) -> bool:
     """400 的文案像不像「这个模型关不掉思考」。
 
@@ -749,20 +811,24 @@ class Client():
                 elapsed = time.perf_counter() - t0
                 usage = _usage_dict(acc.usage, elapsed)
                 think = f' | reasoning={len(acc.reasoning)}字' if acc.reasoning else ''
+                finish = f' finish={acc.finish_reason}'
                 if usage:
+                    usage['finish_reason'] = acc.finish_reason
                     print(
                         f'[llm] {model} ok {elapsed:.2f}s | '
                         f'prompt={usage["prompt_tokens"]} completion={usage["completion_tokens"]} '
                         f'total={usage["total_tokens"]} cached={usage["cached_tokens"]} '
-                        f'| stream chunks={acc.chunks}{think}'
+                        f'| stream chunks={acc.chunks}{finish}{think}'
                     )
                 else:
                     print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A '
-                          f'| stream chunks={acc.chunks}{think}')
+                          f'| stream chunks={acc.chunks}{finish}{think}')
 
                 msg = _finalize_message(acc.message())
                 if usage:
                     msg['_usage'] = usage
+                _note_ignored_thinking_off(client, model, think_mode, acc.reasoning)
+                _raise_if_truncated_empty(model, msg, acc.finish_reason, len(acc.reasoning))
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
@@ -791,14 +857,17 @@ class Client():
                 usage = _usage_dict(response.usage, elapsed)
                 _r = _attr(response.choices[0].message, 'reasoning_content', '') or ''
                 think = f' | reasoning={len(_r)}字' if _r else ''
+                _fr = _attr(response.choices[0], 'finish_reason')
                 if usage:
+                    usage['finish_reason'] = _fr
                     print(
                         f'[llm] {model} ok {elapsed:.2f}s | '
                         f'prompt={usage["prompt_tokens"]} completion={usage["completion_tokens"]} '
-                        f'total={usage["total_tokens"]} cached={usage["cached_tokens"]}{think}'
+                        f'total={usage["total_tokens"]} cached={usage["cached_tokens"]} '
+                        f'finish={_fr}{think}'
                     )
                 else:
-                    print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A{think}')
+                    print(f'[llm] {model} ok {elapsed:.2f}s | usage=N/A finish={_fr}{think}')
                 try:
                     msg = response.choices[0].message.to_dict()
                 except (KeyError, AttributeError, IndexError) as parse_err:
@@ -813,11 +882,12 @@ class Client():
                             pass
                     print(f'[llm] WARNING: message.to_dict() failed ({parse_err}), using fallback parse')
                 msg = _finalize_message(msg)
-                _attach_reasoning(msg, _attr(response.choices[0].message,
-                                             'reasoning_content', '') or '')
+                _attach_reasoning(msg, _r)
+                _note_ignored_thinking_off(client, model, think_mode, _r)
                 # 附加 token 用量信息（内部字段，下划线前缀）
                 if usage:
                     msg['_usage'] = usage
+                _raise_if_truncated_empty(model, msg, _fr, len(_r))
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
@@ -936,6 +1006,10 @@ class Client():
                         continue
                     else:
                         print(f'[llm] connection failed after {max_retries + 1} attempts — LLM unreachable, check network connectivity')
+
+                if kind == LLMErrorKind.THINKING_RUNAWAY:
+                    # 原样重抽大概率还是跑飞：交给主循环带提示重问
+                    raise error
 
                 if kind == LLMErrorKind.CONTEXT_OVERFLOW:
                     # 上下文溢出：不重试，由调用方处理（需要压缩历史）

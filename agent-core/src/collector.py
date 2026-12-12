@@ -99,10 +99,48 @@ def _completion_is_silent(data: dict) -> bool:
     全靠 action_id 拼写成什么样，一个把 id 叫 `music-…` 的播放卡于是每放完一首歌就
     唤醒一个 turn。申报比拼写可靠，但删掉前缀会让没升级的驱动突然开始刷 turn。
     """
+    # 静默只管「顺利结束」：播报失败、超时是主 agent 该知道的事。原先失败的回执
+    # 也按 P=0 进后台批，现在回执不再进后台（见 `_is_action_receipt`），不在这里
+    # 放行就会被悄悄丢掉。
+    if data.get('status') not in (None, 'completed', 'cancelled'):
+        return False
     if data.get('silent'):
         return True
     aid = data.get('action_id', '') or ''
     return aid.startswith('speak-') or aid.startswith('tts-')
+
+
+# 这些来源的事件在 steer 模式下只排队、不作废在飞的推理：它们不是有人在跟机器人
+# 说话，晚一轮看到没有损失。
+_QUEUE_ONLY_SOURCES = ('acp', 'scheduler', 'subagent')
+
+
+def _worth_reconsidering(ev: dict) -> bool:
+    """steer 模式下这条新事件值不值得让正在进行的推理作废重来。
+
+    作废重来是为「人对机器人说了句新的话」准备的：带着新话重想一遍，比按旧的
+    想法做完再改要好。别的东西不值得这个代价 —— U1 前台 12-09 连续进来的事件
+    每 3–5 s 一条，每条都让当前推理作废，访客等了 63 s。
+
+    所以只认：叫了唤醒词的语音、人发来的消息。动作回执、定时检查、子代理汇报
+    一律只排队，在这一轮结束时一起带进去。
+    """
+    source = (ev.get('source') or '').lower()
+    return not any(key in source for key in _QUEUE_ONLY_SOURCES)
+
+
+def _is_action_receipt(ev: dict) -> bool:
+    """这条事件是不是 ACP 的 action_complete 回执（不论走 text 还是 payload）。"""
+    payload = ev.get('payload')
+    if isinstance(payload, dict) and payload.get('type') == 'action_complete':
+        return True
+    text = ev.get('text', '')
+    if isinstance(text, str) and text.startswith('{') and '"action_complete"' in text:
+        try:
+            return _json.loads(text).get('type') == 'action_complete'
+        except (ValueError, TypeError, AttributeError):
+            return False
+    return False
 
 
 def _extract_priority(ev: dict) -> int:
@@ -1346,7 +1384,7 @@ async def _drain_loop():
                     # turn（那是 _cancel_event 的事），只是让主循环别等到自然结束才
                     # 看到这条消息。消息内容本身已经在 steering_queue 里了，这里只
                     # 是个"该回头看看了"的信号。
-                    if _reconsider_event:
+                    if _reconsider_event and _worth_reconsidering(ev):
                         _reconsider_event.set()
                 elif _interrupt_mode == 'interrupt':
                     # Interrupt: 缓存事件并触发 cancel
@@ -1361,6 +1399,12 @@ async def _drain_loop():
                         _cancel_event.set()
         else:
             # ── P=0: 送 bg buffer ──
+            # 自己动作的静默回执（播报念完了）不交给后台：它不是外界的新信息，
+            # barrier 已经消费过它。交过去不但每句话白起一个 subagent，后者还会
+            # 把 `silent:true` 读成「没出声」，上报「音箱可能坏了」—— U1 前台
+            # 12-09 一次打印流程起了 5 次，其中一次让主 agent 想了 54 秒。
+            if _is_action_receipt(ev):
+                continue
             _bg_buffer_add(ev)
             # 旁人说的话还要进活动流 —— 见 _push_asr_background 里为什么只有它进。
             await _push_asr_background(ev)

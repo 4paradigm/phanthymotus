@@ -692,3 +692,53 @@ def test_endpoint_without_key_does_not_shift_model_onto_next_client():
     c.client_list = [fake]  # 换成假的，看它实际收到的 model
     asyncio.run(c(message_list=[], tool_list=[]))
     assert fake.kwargs['model'] == 'real-model'
+
+
+# ── 撞上输出上限而只有思考（U1 前台 12-10）──────────────────────────────────
+#
+# zhipu/glm-5.3 在最低档下仍有一轮想了 3.4 万字、50 s，撞上 max_tokens，正文和
+# 工具调用全空，整轮什么都没做。想得久不拦；被截断且什么都没给，不再当成正常的
+# 空回复返回。
+
+def test_long_reasoning_without_truncation_is_not_cut():
+    """难题本来就要多想：只要最后给出了回复，想多长都放行。"""
+    msg = _call(_FakeClient([_chunk(reasoning='想' * 20000), _chunk('好的'),
+                             _chunk(finish_reason='stop')]))
+    assert msg['content'] == '好的'
+
+
+def test_truncated_empty_reply_raises_instead_of_returning_silence():
+    """撞上输出上限、没有正文也没有工具调用：被截断，不是「想完了没话说」。"""
+    fake = _FakeClient([_chunk(reasoning='想了很久'), _chunk(finish_reason='length')])
+    calls = {'n': 0}
+    orig = fake.chat.completions.create
+
+    async def create(**kwargs):
+        calls['n'] += 1
+        fake.script = [_chunk(reasoning='想了很久'), _chunk(finish_reason='length')]
+        return await orig(**kwargs)
+
+    fake.chat.completions.create = create
+    with pytest.raises(llm_mod.ThinkingRunaway) as info:
+        _call(fake)
+    assert info.value.finish_reason == 'length'
+    assert 'finish_reason=length' in str(info.value)
+    assert calls['n'] == 1, '原样重抽大概率还是想到上限，重问交给主循环带提示做'
+    kind, _ = llm_mod._classify_error(info.value)
+    assert kind == llm_mod.LLMErrorKind.THINKING_RUNAWAY
+
+
+def test_truncated_reply_with_a_tool_call_is_kept():
+    msg = _call(_FakeClient([
+        _chunk(tool_calls=[{'index': 0, 'id': 'c1', 'type': 'function',
+                            'function': {'name': 'tts', 'arguments': '{}'}}]),
+        _chunk(finish_reason='length')]))
+    assert msg['tool_calls'][0]['function']['name'] == 'tts'
+
+
+def test_finish_reason_is_logged_and_recorded(capsys):
+    msg = _call(_FakeClient([
+        _chunk('好'), _chunk(finish_reason='stop'),
+        _chunk(usage={'prompt_tokens': 3, 'completion_tokens': 1, 'total_tokens': 4})]))
+    assert msg['_usage']['finish_reason'] == 'stop'
+    assert 'finish=stop' in capsys.readouterr().out
