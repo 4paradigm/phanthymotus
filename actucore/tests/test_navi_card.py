@@ -129,7 +129,7 @@ def test_navigate_to_declares_completion():
     """Unlike the vla card. A policy runs until stopped; arriving somewhere is
     a finite action with an answer."""
     completion = _tool()["inputSchema"]["x-completion"]
-    assert completion["actions"] == ["navigate_to"]
+    assert completion["actions"] == ["navigate_to", "navigate_to_place", "rotate_to"]
 
 
 def test_the_interrupt_hooks_stop_navigation():
@@ -149,7 +149,8 @@ def test_the_prefix_has_no_underscore():
 def test_it_declares_every_input_format_it_accepts():
     formats = {entry["format"] for entry in _tool()["topic_in"]}
     assert formats == {"data/json", "image/depth-zlib",
-                       "state/odom",
+                       "state/odom", "state/map-pose",
+                       "sensor/pointcloud",
                        # The raw camera, optional and only for the overlay.
                        "image/jpeg"}
 
@@ -620,7 +621,9 @@ def test_info_returns_topic_out_so_the_dashboard_can_subscribe():
                    # The human-only overlay is a port like any other: a card
                    # that publishes it without declaring it is invisible in the
                    # panel while being perfectly healthy everywhere else.
-                   {"topic": "/actucore/navi/view", "format": "image/jpeg"}]
+                   {"topic": "/actucore/navi/view", "format": "image/jpeg"},
+                   {"topic": "/actucore/navi/head_cmd",
+                    "format": "control/velocity"}]
 
 
 def test_info_and_the_schema_agree_about_the_output_topic():

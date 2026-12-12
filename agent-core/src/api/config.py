@@ -662,7 +662,11 @@ async def _do_start_project_impl():
 
     async def _start_and_resolve(card, input_topic: str = '', input_topics: list = None,
                                  control_interface: dict = None,
-                                 camera_info: dict = None):
+                                 control_interfaces: dict = None,
+                                 camera_info: dict = None,
+                                 slam_inputs: dict = None,
+                                 source_metadata: dict = None,
+                                 scan_info: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
         tool_name = card.get('toolName', '')
@@ -707,6 +711,11 @@ async def _do_start_project_impl():
             # producer can reconcile against it and refuse — not on `info`,
             # which must stay answerable by a card that has not been given one.
             args['control_interface'] = control_interface
+        if control_interfaces:
+            # Per-output-port descriptors (keyed by stringified fromPortIndex)
+            # when a card drives multiple distinct control outputs (e.g. navi
+            # port 0 -> loco_servo and port 2 -> head_servo).
+            args['control_interfaces'] = control_interfaces
 
         if camera_info:
             # The optics behind each input, keyed by topic. Sent on `start` for
@@ -714,6 +723,21 @@ async def _do_start_project_impl():
             # frame, and reports in `info().degraded` what it had to assume when
             # a source declared nothing.
             args['camera_info'] = camera_info
+        if scan_info:
+            # LiDAR frame/mount declarations (`motus.scan/1`) from upstream scan
+            # cards, keyed by topic, so binary `sensor/pointcloud` consumers can
+            # verify and transform points into `base_link`.
+            args['scan_info'] = scan_info
+
+        if slam_inputs is not None:
+            # Strict consumers get exactly the metadata for their connected
+            # ports. An empty input_metadata is still meaningful: it disables
+            # Perception's legacy ROS inference instead of inventing evidence.
+            args.update(slam_inputs)
+        elif source_metadata:
+            # Depth -> pointcloud can propagate provenance without changing
+            # the contract for ordinary older or display-only cards.
+            args['input_metadata'] = source_metadata
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -833,6 +857,15 @@ async def _do_start_project_impl():
             return out_list[port_idx].get('topic') or ''
         return (out_list[0].get('topic') or '') if len(out_list) == 1 else ''
 
+    def _source_port_index(conn: dict) -> int:
+        raw = conn.get('fromPortIdx')
+        if raw is None:
+            raw = conn.get('fromPortIndex')
+        try:
+            return int(raw or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def _topic_of_connection(conn: dict) -> str:
         """The topic carried by one connection, best answer first.
 
@@ -843,10 +876,7 @@ async def _do_start_project_impl():
         and blocked both fallbacks.
         """
         from_card_id = conn.get('fromCardId', '')
-        try:
-            port_idx = int(conn.get('fromPortIdx', 0) or 0)
-        except (TypeError, ValueError):
-            port_idx = 0
+        port_idx = _source_port_index(conn)
         # Live info() answer from the source, which the start order guarantees
         # has already run.
         topic = _port_topic(resolved_topics.get(from_card_id) or [], port_idx)
@@ -961,10 +991,71 @@ async def _do_start_project_impl():
                     out[topic] = entry
         return out
 
-    async def _downstream_descriptor(card_id: str) -> tuple[dict, str]:
+    def _requires_slam_metadata(card: dict) -> bool:
+        """Opt-in from the consumer schema; retain support for older SLAM tools."""
+        mcp_id, tool_name = card.get('mcpId'), card.get('toolName')
+        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+            if mcp.get('id') != mcp_id:
+                continue
+            for tool in mcp.get('tools') or []:
+                if (isinstance(tool, dict) and tool.get('name') == tool_name
+                        and (tool.get('inputSchema') or {}).get('x-slam-input-contract')
+                        == 'motus.slam_input/1'):
+                    return True
+        # A saved canvas can outlive its cached tool schema. This name is the
+        # generic consumer, not a robot preset, and must never silently fall
+        # back to unaudited runtime guesses.
+        return tool_name == 'pointcloud_slam'
+
+    def _consumer_input_ports(card: dict) -> list:
+        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+            if mcp.get('id') != card.get('mcpId'):
+                continue
+            for tool in mcp.get('tools') or []:
+                if isinstance(tool, dict) and tool.get('name') == card.get('toolName'):
+                    return tool.get('topic_in') or []
+        return []
+
+    def _upstream_slam_inputs(card_id: str, input_ports: list) -> dict:
+        from api.slam_metadata import collect_slam_inputs
+        inbound = [c for c in connections if c.get('toCardId') == card_id]
+        return collect_slam_inputs(inbound, resolved_info, _topic_of_connection, input_ports=input_ports)
+
+    def _requires_source_metadata(card: dict) -> bool:
+        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+            if mcp.get('id') != card.get('mcpId'):
+                continue
+            for tool in mcp.get('tools') or []:
+                if (isinstance(tool, dict) and tool.get('name') == card.get('toolName')
+                        and (tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True):
+                    return True
+        return card.get('toolName') == 'pointcloud'
+
+    def _upstream_source_metadata(card_id: str) -> dict:
+        from api.slam_metadata import collect_connected_metadata
+        inbound = [c for c in connections if c.get('toCardId') == card_id]
+        return collect_connected_metadata(inbound, resolved_info, _topic_of_connection)
+
+    def _upstream_scan_info(card_id: str) -> dict:
+        """LiDAR frame/mount declarations (`motus.scan/1`) from upstream sources, keyed by topic."""
+        out: dict = {}
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            decl = (resolved_info.get(conn.get('fromCardId')) or {}).get('scan_interface')
+            if not isinstance(decl, dict) or not decl:
+                continue
+            for key in ('points_topic', 'topic'):
+                topic = decl.get(key)
+                if topic and topic not in out:
+                    out[topic] = decl
+            conn_topic = _topic_of_connection(conn)
+            if conn_topic and conn_topic not in out:
+                out[conn_topic] = decl
+        return out
+
+    async def _downstream_descriptor(card_id: str) -> tuple[dict, dict, str]:
         """The action space of whatever this card's `control/*` output feeds.
 
-        Returns `(descriptor, error)`; both empty when the card drives nothing.
+        Returns `(primary, per_port, error)`; all empty when the card drives nothing.
 
         This runs *against* the start order on purpose. Everywhere else in this
         function a card learns from its sources, which dependency order has
@@ -983,7 +1074,8 @@ async def _do_start_project_impl():
         costs one extra `info()` per command link and nothing at all on a canvas
         without one.
         """
-        descriptors, sources, unreachable = [], [], []
+        by_port: dict[int, tuple[list, list]] = {}
+        unreachable = []
         for conn in connections:
             if conn.get('fromCardId') != card_id:
                 continue
@@ -995,6 +1087,7 @@ async def _do_start_project_impl():
             mcp_id, tool_name = target.get('mcpId', ''), target.get('toolName', '')
             if not mcp_id or not tool_name:
                 continue
+            port_idx = _source_port_index(conn)
             try:
                 info = await mcp_call_tool(mcp_id, MCPCallRequest(
                     tool=tool_name,
@@ -1010,12 +1103,13 @@ async def _do_start_project_impl():
                 print(f'[start-project] {tool_name} descriptor info() failed: {error}')
                 reachable, descriptor = False, None
             if isinstance(descriptor, dict) and descriptor:
-                descriptors.append(descriptor)
-                sources.append(tool_name)
+                descs, srcs = by_port.setdefault(port_idx, ([], []))
+                descs.append(descriptor)
+                srcs.append(tool_name)
             elif not reachable:
                 unreachable.append(tool_name)
 
-        if not descriptors:
+        if not by_port:
             # A consumer that cannot be reached and a consumer that simply
             # has no action space used to produce the same (empty) error, which
             # the producer card then reported as "nothing is connected" —
@@ -1023,15 +1117,23 @@ async def _do_start_project_impl():
             # Tianyi: the downstream driver's container happened to be
             # restarting, info() threw, and the canvas blamed the canvas.
             if unreachable:
-                return {}, (f'下游卡片 {", ".join(unreachable)} 没有应答，拿不到'
-                            f'动作空间。连线是对的 —— 请检查该卡片所在的设备是否'
-                            f'在线、是否刚重启。')
-            return {}, ''
-        if _descriptor_conflict(descriptors):
-            return {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
-                        f'{", ".join(sources)}。一路指令流无法同时满足两种动作空间，'
-                        f'请分开连线')
-        return descriptors[0], ''
+                return {}, {}, (f'下游卡片 {", ".join(unreachable)} 没有应答，拿不到'
+                                f'动作空间。连线是对的 —— 请检查该卡片所在的设备是否'
+                                f'在线、是否刚重启。')
+            return {}, {}, ''
+
+        per_port: dict[str, dict] = {}
+        for port_idx in sorted(by_port):
+            descs, srcs = by_port[port_idx]
+            if _descriptor_conflict(descs):
+                return {}, {}, (f'{card_id} 的控制输出接到了动作空间不一致的卡片：'
+                                f'{", ".join(srcs)}。一路指令流无法同时满足两种动作空间，'
+                                f'请分开连线')
+            per_port[str(port_idx)] = descs[0]
+
+        primary = per_port.get('0') or next(iter(per_port.values()))
+        multi = per_port if (len(per_port) > 1 or '0' not in per_port) else {}
+        return primary, multi, ''
 
     def _unresolved_message(card: dict, unresolved: list) -> str:
         """Name the upstream cards whose topic could not be found."""
@@ -1060,6 +1162,12 @@ async def _do_start_project_impl():
     # input_topic exactly as the old "sources first" phase gave it.
     for card in all_ordered:
         input_topic, input_topics, unresolved = _resolve_input_topics(card.get('id', ''))
+        slam_consumer = _requires_slam_metadata(card)
+        input_ports = _consumer_input_ports(card) if slam_consumer else []
+        if slam_consumer:
+            from api.slam_metadata import is_optional_rgb_connection
+            unresolved = [conn for conn in unresolved
+                          if not is_optional_rgb_connection(conn, input_ports)]
         if unresolved:
             # Starting it anyway is what made this class of bug invisible: the
             # card comes up subscribed to nothing and reports 已就绪. Fail it
@@ -1075,7 +1183,7 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
-        descriptor, descriptor_error = await _downstream_descriptor(card.get('id', ''))
+        descriptor, descriptors_by_port, descriptor_error = await _downstream_descriptor(card.get('id', ''))
         if descriptor_error:
             tool_name = card.get('toolName', '')
             print(f'[start-project] {tool_name}: {descriptor_error}')
@@ -1086,9 +1194,49 @@ async def _do_start_project_impl():
             errors.append(f'{tool_name} ({card.get("id", "")})')
             continue
 
+        slam_inputs = None
+        if slam_consumer:
+            try:
+                slam_inputs = _upstream_slam_inputs(card.get('id', ''), input_ports)
+                # Unavailable optional RGB wires are diagnosed but not passed as
+                # subscriptions. Required inputs retain their strict routing.
+                topics = list(slam_inputs['input_bindings'])
+                input_topic = topics[0] if len(topics) == 1 else ''
+                input_topics = topics if len(topics) > 1 else []
+            except ValueError as error:
+                tool_name = card.get('toolName', '')
+                message = f'SLAM 输入路由失败: {error}'
+                # Keep producer/canvas-controlled text on one bounded log line.
+                # The event below retains the full diagnostic for the UI.
+                log_detail = repr(f'{tool_name}: {message}'[:1024])
+                print(f'[start-project] {log_detail[:1024]}')
+                await push_event({'type': 'project_start_item', 'payload': {
+                    'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
+                    'status': 'error', 'message': message,
+                }})
+                errors.append(f'{tool_name} ({card.get("id", "")})')
+                continue
+
+        source_metadata = None
+        if slam_inputs is None and _requires_source_metadata(card):
+            try:
+                source_metadata = _upstream_source_metadata(card.get('id', ''))
+            except ValueError as error:
+                tool_name = card.get('toolName', '')
+                message = f'上游采集元数据冲突: {error}'
+                await push_event({'type': 'project_start_item', 'payload': {
+                    'tool': tool_name, 'mcp_id': card.get('mcpId', ''), 'card_id': card.get('id', ''),
+                    'status': 'error', 'message': message,
+                }})
+                errors.append(f'{tool_name} ({card.get("id", "")})')
+                continue
+
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
-                                 camera_info=_upstream_camera_info(card.get('id', '')))
+                                 control_interfaces=descriptors_by_port,
+                                 camera_info=_upstream_camera_info(card.get('id', '')),
+                                 slam_inputs=slam_inputs, source_metadata=source_metadata,
+                                 scan_info=_upstream_scan_info(card.get('id', '')))
 
     # 有 card 失败 → 全部回滚，不标记 running
     if errors:

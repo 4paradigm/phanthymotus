@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(motus_saved_grid LANGUAGES C CXX)
+find_package(RTABMap REQUIRED COMPONENTS core)
+find_package(SQLite3 REQUIRED)
+add_executable(motus-saved-grid main.cpp)
+target_compile_features(motus-saved-grid PRIVATE cxx_std_17)
+target_link_libraries(motus-saved-grid PRIVATE rtabmap::core SQLite::SQLite3)
+install(TARGETS motus-saved-grid RUNTIME DESTINATION bin)

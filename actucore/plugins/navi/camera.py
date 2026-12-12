@@ -131,6 +131,48 @@ def half_fov(declaration: dict) -> tuple:
     return angle, str(source)
 
 
+def half_vfov(declaration: dict) -> tuple:
+    """`(half_vfov_rad, source)` for the vertical axis, or `(None, reason)`."""
+    if not isinstance(declaration, dict) or not declaration:
+        return None, "没有声明"
+
+    schema = declaration.get("schema")
+    if schema != SCHEMA:
+        return None, f"schema 是 {schema!r}，不是 {SCHEMA!r}"
+
+    K = declaration.get("K")
+    height = declaration.get("height")
+    if isinstance(K, (list, tuple)) and len(K) == 9 and height:
+        try:
+            fy, h = float(K[4]), float(height)
+        except (TypeError, ValueError):
+            fy, h = 0.0, 0.0
+        if fy > 0 and h > 0:
+            return math.atan((h / 2.0) / fy), "derived-from-K"
+
+    angle = declaration.get("half_vfov_rad")
+    if angle is not None:
+        if isinstance(angle, bool) or not isinstance(angle, (int, float)):
+            return None, f"half_vfov_rad 不是数字：{angle!r}"
+        angle = float(angle)
+        if not 0.0 < angle < math.pi / 2:
+            return None, f"half_vfov_rad={angle:.3f} 不在 (0, π/2) 内"
+        source = declaration.get("source") or "unspecified"
+        return angle, str(source)
+
+    hfov, _ = half_fov(declaration)
+    width = declaration.get("width")
+    if hfov is not None and width and height:
+        try:
+            w, h = float(width), float(height)
+        except (TypeError, ValueError):
+            w, h = 0.0, 0.0
+        if w > 0 and h > 0:
+            return math.atan(math.tan(hfov) * (h / w)), "derived-from-aspect"
+
+    return None, "声明里没有垂直视场角"
+
+
 def camera_id(declaration: dict) -> str:
     """The camera identity, which survives every stage of the chain.
 

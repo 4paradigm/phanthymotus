@@ -9,6 +9,65 @@ Connects to Agent Core via MCP tool calls and exchanges
 audio, images and results over ROS2 DDS topics. On Jetson the vision models and
 the local TTS engines run on TensorRT.
 
+## Saved-map navigation outputs
+
+Load a saved map for localization and navigation with `pointcloud_slam.load_map` (`select_map` previews the map without active navigation; `unload_map` stops localization). The two navigation outputs refer to the same `map_id`, integer `revision`, `segment_id` and `frame_id`. The first two output ports continue to provide the 3-D preview and SLAM diagnostics.
+
+| Port | Topic and format | Payload |
+|---|---|---|
+| 2 | `/pointcloud_slam/navigation_map`, `data/navigation-map` | `motus.navigation_map/1` with width, height, resolution in meters, origin (x, y, yaw), places and cells. Cells are signed bytes in row-major order (-1 unknown, 0 free, 100 occupied), zlib-compressed and Base64-encoded. The ROS String publisher retains the last map with reliable, transient-local QoS. |
+| 3 | `/pointcloud_slam/map_pose`, `state/map-pose` | `motus.map_pose/1` with localization status. A localized sample includes base x/y in meters, ROS yaw in radians, `child_frame_id`, `stamp_ms`, `last_match_stamp_ms`, plus same-process monotonic `pose_age_ms` and `match_age_ms` for cross-clock-domain freshness checks. A searching or lost sample has no coordinates. A positive loss stamp identifies the failed scan or the last verified scan whose projection expired. Zero indicates a reset or unavailable map. |
+
+The selected native map segment must contain optimized poses, 3-D scans and local occupancy cells. Live odometry must describe the base center with x forward. Use measurement timestamps mapped to Unix epoch milliseconds on the same time base as ActuCore. Map selection is read-only.
+
+Cold localization checks a window of 22 scans against the saved segment. It requires views separated by at least 0.40 m or 15° and compares distinct location hypotheses. The card stays in `searching` when the views are too similar. A first fix or a new global fix after loss also requires at least 78% of the held-out points from the current scan to match the map. After acquiring a location it checks each new scan against the map and uses measured odometry between checks. The pose expires when either the scan or the measured odometry is stale. If measured odometry expires, the next scan must distinguish the prior location from competing places across the map. Ambiguous or inconsistent geometry starts a new multi-view search. At every odometry gap, both initial and subsequent searches discard views from before that gap. After a scan outage longer than 15 s, the card can verify the previous location against new geometry if continuous measured body odometry witnessed the robot staying in place. Other long outages require new viewpoints for global localization. See the [ActuCore wiring and actions](../actucore/README.md#导航到已保存的标点).
+
+The Tianyi 2F recording regression uses the original revision-1 map and a separate native query database. Its 263 saved nodes include intermediate scans. All 23 scan gaps over two seconds end at a node with a timestamp-matched native external-motion continuity statistic. The recorded gateway used body-frame external fusion. This evidence lets the offline matcher retain measured viewpoints across those gaps. Each reported pose still requires a scan at its own timestamp. The query contains the poses paired by the original mapping gateway. The high-rate odometry packets and their receive times are unavailable for these intervals.
+
+The opt-in tests run in the Perception and ActuCore test environments, respectively. The Perception test uses the existing `motus-saved-grid` executable and exports the saved grid, places and one matcher result per recorded scan. The ActuCore test reads the original `info.json` and `live.json` beside the query DB and the 87 archived depth images with their individual camera transforms. It dispatches each saved place through Navi and checks the speed commands across expired observations and recovery.
+
+```sh
+export TIANYI_2F_MAP_DB=/path/to/2F/revisions/1/0.db
+export TIANYI_2F_QUERY_DB=/path/to/session.db
+export TIANYI_2F_MATCHES="$(mktemp -d)/matches.jsonl"
+export TIANYI_2F_CONTROL_DESCRIPTOR=/path/to/recorded-control-interface.json
+python3 -m pytest -q perception/tests/test_saved_navigation_tianyi_recording.py
+python3 -m pytest -q actucore/tests/test_navi_tianyi_place_recording.py
+```
+
+For the two November 23 field cases, set `TIANYI_2F_ARRIVAL_DB` to the 17:52 session (`ea61b5b4…/revisions/1/0.db`) and `TIANYI_2F_GLASS_DOOR_DB` to the 17:56 session (`42c9bbff…/revisions/1/0.db`) before running the Perception test. The first checks that the matcher acquires a pose on approach and reports a distance within 0.20 m of place 1 at two frames with archived depth. The second checks that the ambiguous scans on both sides of the glass threshold produce no pose. A separate cold-start test uses only the return scans from node 100 onward as its reference and rejects the similar corridor seen on approach.
+
+### Tianyi 2F glass-door map extension
+
+For the offline candidate built from the original map and the 17:56 recording, extract the map bundle and run the same recording tests with the two session databases above. ActuCore's planner regression includes the exported navigation grid and runs without the native databases.
+
+```sh
+export TIANYI_2F_EXTENDED_MAP_DB=/path/to/maps/a2f744fa29054445ad7c55071f35dcb4/revisions/2/0.db
+python3 -m pytest -q perception/tests/test_saved_navigation_tianyi_recording.py -k sparse_approach
+python3 -m pytest -q actucore/tests/test_navi_map_planner.py -k tianyi_extended_map
+```
+
+The candidate preserves both saved places and all 350 original optimized poses. Adding 95 optimized nodes required a scan-verified cross-session constraint. Independent fits to two passes of the original map place the same sill 0.37 m apart. On the mapping recording, the matcher localized 124 of 145 scans, including every scan from 64 to 76. On the independent 17:52 approach, Navi reported arrival at place 1 at 0.167 m. That recording stayed on the exhibition side of the door.
+
+The default grid blocks the recorded crossing. Of 82 cells in the sill region, 64 are free, 11 occupied and 7 unknown. Node 65 has ten unknown cells inside the footprint. At node 70, all 85 obstacle returns in the 39 occupied footprint cells are 2.80–2.98 m high. The 04:44 independent recording turned back at least 2.78 m before the sill. At node 67, assuming a 0.30 m rear overhang, the left and right rear corners are 0.399–0.406 m and 0.353–0.355 m from the projected door hardware. The crossing has a 3.004 s observation gap and no measured rear overhang. An independent crossing to a saved place and minimum physical rear-corner clearance remain unverified.
+
+## Measured body odometry for fusion and SLAM
+
+A driver publishing `motus.odom/1` can declare a measured body pose in
+`vendor.motus_slam` with `pose_reference="body"`, `pose_kind="measured"`
+and a boolean `planar`. Use `true` for x, y and yaw or `false` for a full
+spatial pose. Report the tracking status, spatial `segment_id`, measurement
+`stamp_ns` and `stamp_source="measurement"` alongside the pose frame IDs.
+Direct SLAM continuity also uses the source topic and clock ID.
+The legacy chassis declaration remains supported. Kinematic estimates can
+continue through the ordinary fusion path with visual correction.
+
+When changing a clock mapping while retaining a spatial origin, report the new
+`measurement.clock_epoch`, keep `source_generation` equal to that origin's
+`segment_id`, and supply a stable `source_clock`, integer `source_stamp`,
+`source_unit` (s, ms, us or ns), and a named, verified mapping. The gateway
+checks elapsed device time and measured motion across that transition.
+
 ## Audio Requirements for ASR
 
 The ASR plugin (VAD + speech recognition) has strict requirements on the audio stream it receives. Any mic driver that does not meet these requirements will produce no output.

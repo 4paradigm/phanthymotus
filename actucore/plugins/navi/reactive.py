@@ -87,10 +87,16 @@ def obstacles_from_bands(bands, half_fov_rad, *, exclude_band=None, target_range
     return np.vstack(chunks) if chunks else np.empty((0, 2), dtype=float)
 
 
-def turning_clear(points, near_front, *, front, rear, half_width, padding):
+def turning_clear(points, near_front, *, front, rear, half_width, padding,
+                  turn_radius=None):
     """Check the static turn circle in the nose reference frame."""
     centre = (rear - front) / 2.
-    radius = math.hypot((front + rear) / 2., half_width) + padding
+    base_radius = (
+        float(turn_radius)
+        if (turn_radius is not None and float(turn_radius) >= half_width)
+        else math.hypot((front + rear) / 2., half_width)
+    )
+    radius = base_radius + padding
     if not len(points):
         return False
     f, r = points.T
@@ -99,21 +105,24 @@ def turning_clear(points, near_front, *, front, rear, half_width, padding):
     return near_front is None or math.hypot(near_front[0] + centre, near_front[1]) > radius
 
 
-def advance_detour(state, measured, dt, rear):
+def advance_detour(state, measured, dt, rear, *, preserve_still=False):
     """Propagate short-lived blind-zone points and target heading by ego motion."""
     vx, vy, wz = measured
     turn = wz * dt
     c, s = math.cos(turn), math.sin(turn)
+    moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
+    # While measured nearly stationary at a place, an unseen jamb remains
+    # beside the base. Apply the full measured twist, including slow creep.
+    age = 0. if preserve_still and not moving else max(0., dt)
     if len(state.near_points):
         pts = state.near_points
         f = pts[:, 0] + rear / 2. - vx * dt
         left = -pts[:, 1] - vy * dt
         nf = c * f + s * left - rear / 2.
         nl = c * left - s * f
-        pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + max(0., dt)))
+        pts = np.column_stack((nf, -nl, pts[:, 2], pts[:, 3] + age))
         state.near_points = pts
-    moving = math.hypot(vx, vy) >= .04 or abs(wz) >= .05
-    state.near_still_s = 0. if moving else state.near_still_s + max(0., dt)
+    state.near_still_s = 0. if moving else state.near_still_s + age
     if state.target_heading is not None:
         state.target_heading = math.remainder(state.target_heading - turn, math.tau)
 
@@ -309,7 +318,12 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     flank_zone = (along >= -rear - .20) & (along <= .85)
     inner_pad = .14 * np.minimum(1., np.abs(thetas)[:, None] / .30)
     eff_w = np.where(inner_turn & flank_zone, pass_w + inner_pad, pass_w)
-    in_strip = (along >= -rear - .20) & (np.abs(across) < eff_w)
+    # Points strictly behind the rear bumper (along < -rear) cannot block
+    # forward travel; keep the extra rear-flank pad only for inner-side turns.
+    in_strip = (
+        ((along >= -rear) & (np.abs(across) < pass_w))
+        | (inner_turn & flank_zone & (np.abs(across) >= pass_w) & (np.abs(across) < eff_w))
+    )
     masked_along = np.where(in_strip, along, lookahead_max)
     reach = np.min(masked_along, axis=1)
     reach = np.clip(reach, 0., lookahead_max)
@@ -331,12 +345,21 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
     if cov_right < .85:
         blind_pen += (0.85 - cov_right) * 1.4 * np.maximum(0., -thetas)
 
-    # 4. Target-path blockage check for anti-oscillation side commitment
+    # 4. Target-path blockage check with dual-threshold bypass hysteresis.
+    # Once committed to bypassing on one side (`state.side != 0`), require a
+    # wider, cleaner direct path (25 cm extra reach AND >= 10 cm flank margin)
+    # before releasing side commitment — preventing left/right oscillation back
+    # into the same obstacle after stepping partially past it.
     t_idx = int(np.argmin(np.abs(thetas - target_yaw)))
-    direct_blocked = reach[t_idx] < min(stop_line + .55, target_room + stop_line)
+    enter_block = min(stop_line + .55, target_room + stop_line)
+    exit_clear = min(stop_line + .80, target_room + stop_line + .15)
+    if state.side != 0:
+        direct_blocked = (reach[t_idx] < exit_clear) or (lat_clear[t_idx] < .10)
+    else:
+        direct_blocked = reach[t_idx] < enter_block
     commit_bonus = np.zeros_like(thetas)
     if direct_blocked and state.side != 0:
-        commit_bonus = np.where(thetas * state.side > .05, .28, 0.)
+        commit_bonus = np.where(thetas * state.side > .05, .55, 0.)
 
     # 5. Unified continuous score
     # Cap rewarded reach at what is actually needed to reach the target so
@@ -347,13 +370,14 @@ def _select_gap_heading(points, target_yaw, target_room, state, *,
         outside_fov = np.abs(thetas) > half_fov_rad
         score_reach = np.where(outside_fov, np.minimum(score_reach, reach[t_idx]), score_reach)
     drivable = reach >= stop_line + .08
+    continuity_weight = 0.45 if (direct_blocked and state.side != 0) else 0.30
     score = (
         1.85 * score_reach
         + 1.35 * lat_clear
         - close_lat_pen
         - 1.45 * np.abs(thetas - target_yaw)
         - 0.20 * np.abs(thetas)
-        - 0.30 * np.abs(thetas - state.last_heading)
+        - continuity_weight * np.abs(thetas - state.last_heading)
         - blind_pen
         + commit_bonus
         + np.where(drivable, .60, 0.)
@@ -378,7 +402,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             speed, yaw_limit, braking, hold, forward_floor, yaw_floor, yaw_gain, measured,
             dt=.1, cell=0., standstill_floor=None, forward_stop=0., target_observed=True,
             front_clearance=None, turn_obstacles=None, side_coverage=(1., 1.),
-            half_fov_rad=None):
+            half_fov_rad=None, turn_radius=None, pivot_floor=None):
     """Compute safe (vx, wz) via unified swept-footprint gap scoring."""
     nose = front + margin + cell
     stop_line = max(nose, forward_stop)
@@ -390,7 +414,8 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     else:
         turn_pts = points
     state.turn_clear = turning_clear(turn_pts, state.near_front, front=front, rear=rear,
-                                     half_width=half_width, padding=margin + cell)
+                                     half_width=half_width, padding=margin + cell,
+                                     turn_radius=turn_radius)
     state.standstill_wz = None
     state.forward_below_floor = False
 
@@ -457,7 +482,7 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         front_clearance = min(front_clearance, state.near_front[0])
 
     # Post-bypass in-place turn-back toward the remembered target direction
-    pivot_floor = pivot_safety_floor(stop_line)
+    pivot_floor = pivot_safety_floor(stop_line) if pivot_floor is None else float(pivot_floor)
     if not target_observed and state.target_heading is not None and state.remaining <= 0.:
         floor = yaw_floor if standstill_floor is None else standstill_floor
         error = state.target_heading
@@ -469,9 +494,12 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             return 0., 0.
         return 0., state.standstill_wz if state.turn_clear else 0.
 
-    # Straight strip room (for braking) and lateral shoulder speed scaling
+    # Straight strip room (for braking) and lateral shoulder speed scaling.
+    # Only consider obstacles from the chassis centre forward (-rear/2) so
+    # 360-deg LiDAR points already passed behind the centre do not keep
+    # throttling forward speed after clearing an obstacle.
     lateral = np.abs(r_all) - width
-    close_side = ((f_all >= -rear)
+    close_side = ((f_all >= -rear / 2.)
                   & (f_all <= stop_line + max(speed, measured[0]) * hold)
                   & (lateral >= 0.))
     side_room = float(np.min((lateral + .15 * np.maximum(f_all - stop_line, 0.))[close_side], initial=math.inf))
@@ -504,6 +532,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     state.forward_below_floor = abs(best_heading) <= 1.05 and 0. < forward < min_forward
     if abs(best_heading) > 1.05 or state.forward_below_floor:
         forward = 0.
+    if (not forward and not state.turn_clear and state.near_front is None
+            and room >= .35 and target_room > .10
+            and (not state.side_limited or side_room >= .02)):
+        # Front corridor is open while a close rear/side obstacle blocks
+        # stationary pivoting: arc forward gently to pull clear of the rear
+        # obstacle instead of deadlocking at (0, 0).
+        arc_speed = min(max(forward_floor, .12), speed, cap)
+        if arc_speed >= min_forward and arc_speed > 0.:
+            forward = arc_speed
+            state.forward_below_floor = False
 
     # Yaw control with damping and motor floor quantization
     correction = best_heading - .33 * measured[2]
@@ -520,6 +558,17 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
         state.standstill_wz = yaw_at(static_floor, desired_yaw)
     elif best_heading:
         state.standstill_wz = yaw_at(static_floor, best_heading) if correction * best_heading > 0. else 0.
+
+    if not forward and state.turn_clear and not state.standstill_wz and desired_yaw:
+        # Gap heading is zero/sub-floor while forward is blocked and the swept
+        # turn circle is clear: pivot toward desired_yaw at the executable
+        # standstill floor instead of deadlocking at (0, 0) until timeout.
+        fallback_wz = yaw_at(static_floor, desired_yaw)
+        if fallback_wz:
+            state.standstill_wz = fallback_wz
+            if front_clearance < pivot_floor - 1e-4:
+                return 0., 0.
+            return 0., fallback_wz
 
     if correction * best_heading <= 0.:
         return forward, 0.

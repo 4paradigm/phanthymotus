@@ -96,8 +96,7 @@ cd actucore && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests -q
 
 ## `navi` 卡片
 
-看到目标就朝它走过去。接 `vop` 的检测结果和一路深度图，输出 `motus.control/1`
-的 **twist**（底盘速度）到一张驱动的底盘命令卡片。
+视觉目标模式接 `vop` 的检测结果和一路深度图，输出 `motus.control/1` 的 **twist**（底盘速度）到驱动的底盘命令卡片。
 
 ```
 camera ─┬─→ vop ────────────(data/json 检测+bbox)──→┐
@@ -110,8 +109,26 @@ camera ─┬─→ vop ────────────(data/json 检测+bb
 `navigate_to(target="椅子")` 之后：朝目标走 + 同时转向对正 → 按深度三段减速、
 必要时侧向让开 → 到 `stop_distance_m` 停下并推 ACP 完成事件。
 
-**这是反应式视觉伺服，不是导航栈。** 没有地图、没有全局路径、绕不过 U 形障碍，
-也不会后退（深度图对身后一无所知）。要建图规划是另一条路线。
+### 导航到已保存的标点
+
+先在 `pointcloud_slam` 上执行 `start_mapping(map_name)`，到需要记录的位置执行
+`tag_place(tag_name)`，最后 `stop_mapping` 保存地图。已有地图可直接从选图开始。
+
+| 上游输出 | 下游输入（从 0 开始） |
+|---|---|
+| 底盘或融合里程计 `state/odom`、米制点云 `sensor/pointcloud2` | `pointcloud_slam` 的 0、1 |
+| `pointcloud_slam` 输出 3，`/pointcloud_slam/map_pose`（自动关联同前缀 `/pointcloud_slam/navigation_map`） | `navi` 输入 5，`state/map-pose`（输入 4 为 2D LiDAR `data/json`） |
+| 实时相机深度 `image/depth-zlib` | `navi` 输入 2 |
+| 实测底盘里程计 `state/odom` | `navi` 输入 3，可选 |
+| `navi` 输出 0，`control/velocity` | 驱动的底盘命令卡片 |
+
+启动项目并执行 `pointcloud_slam.load_map(map_name="2F")`（`select_map` 仅用于预览并退出定位；不需要定位时可用 `unload_map`）。卡片读取所选版本和分段的原生二维占据栅格及标点，使用实时点云、可选 RGB 视觉关键帧、传感器外参和底盘参考里程计在旧图中搜索。相似走廊可能需要多帧、不同视角才能确定位置。加载定位不会写入该地图。
+
+等 `map_pose.status` 为 `localized` 后执行 `navi.navigate_to_place(tag_name="1")`。全局路径只穿过底盘轮廓可通过的已知空闲区，已有局部避障控制器用实时深度跟踪前方路径点。目标为标点的平面位置，到达容差为 0.20 米。
+
+定位丢失、最近一次点云匹配过期或深度过期时，Navi 发出零速。非零速度包的有效期同时受最近一次几何匹配、实际使用的深度和底盘命令有效期限制。包在传输途中超过期限，驱动会丢弃它。零速包使用正常命令有效期。在等待重定位期间，当前标点任务保持有效。新点云确认定位且深度有效后，从当前位置接回原路径。如果无法安全接回，则停车重新规划。换图、切换版本或移除目标时原任务结束。动作支持 `pause`、`resume`、`stop_navigation`。
+
+过门时的车身包络取自底盘声明的 `footprint.half_width` 和 `half_length`。发包前会用地图墙体、当前深度和已观测的近场障碍，检查整个车身在请求速度及驱动逐轴限幅后可能扫过的区域。等待重定位时仍根据有效深度和底盘运动更新门框的位置。缺失半长时按半宽估算，长底盘需要声明实际半长，才能按实际后角检查净空。
 
 ### 卡片参数与 Driver 能力
 
@@ -428,7 +445,7 @@ r1_sz 上一条追人的轨迹就这样被重捕到一个灭火器/路锥上（v
 
 1. 输出必须连到一张驱动的底盘命令卡片（`control/velocity` 端口），否则拿不到
    下游 descriptor，直接拒绝启动；
-2. 启动需要 VOP 检测结果，以及深度图或深度摘要中的至少一路。统一使用反应式避障控制器（接完整深度图 `image/depth-zlib` 时启用完整空间绕障与盲区记忆，仅接深度摘要时自动退化为三分区避障）；两路都接时以深度图为准，深度图过期后等待新帧。可从 `info().controller` 查看当前模式；
+2. 启动输入按模式区分：**视觉目标导航**需要 VOP 检测结果（`detection/objects`）以及深度图或深度摘要中的至少一路；**已保存地图标点导航**不需要 VOP，仅需 `data/navigation-map`、`state/map-pose` 与完整深度图 `image/depth-zlib`（`state/odom` 可选）。统一使用反应式避障控制器（接完整深度图时启用完整空间绕障与盲区记忆，仅接深度摘要时自动退化为三分区避障）；两路深度都接时以深度图为准，深度图过期后等待新帧。可从 `info().controller` 查看当前模式；
 3. 协商不过就拒绝 —— 这张卡片只产生 `twist`，接到关节卡片上维度可能恰好也对，
    靠 `mode` 拦下来；
 4. 每条指令还要过驱动侧 `ControlSink` 的检查链。

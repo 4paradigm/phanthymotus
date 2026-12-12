@@ -1,0 +1,1217 @@
+"""Saved-place actions through the card's ROS bindings, ACP and command publisher."""
+
+import base64
+import json
+import time
+import zlib
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from test_navi_card import _FakeNode, _card, _descriptor
+from plugins.navi import plugin
+
+
+@pytest.fixture
+def place_card(monkeypatch, request):
+    now = [1000.]
+    monkeypatch.setattr(plugin.time, "time", lambda: now[0])
+    card = _card(view_hz=0)
+    node = _FakeNode()
+    packets, completions = [], []
+
+    class Publisher:
+        fail = False
+
+        def publish(self, msg):
+            if self.fail:
+                raise RuntimeError("send failure")
+            packets.append(json.loads(msg.data))
+
+    publisher = Publisher()
+
+    def open_publisher():
+        card._node = node
+        card._publisher = publisher
+
+    monkeypatch.setattr(card, "_open_publisher", open_publisher)
+    monkeypatch.setattr(card, "_post_acp", lambda *args: completions.append(args))
+    topics = ["/cam/visual_depth", "/slam/scene", "/slam/localization"]
+    profile = getattr(request, "param", None)
+    if profile == "vop":
+        topics.append("/cam/objects")
+    if profile in ("door", "door_gait"):
+        topics.append("/base/state/odom")
+    descriptor = _descriptor()
+    if profile in ("door", "door_gait", "slow"):
+        descriptor["footprint"] = {"half_length": .45, "half_width": .30}
+    if profile == "door_gait":
+        descriptor["limits"]["min_magnitude"] = [0.] * 6
+        descriptor["limits"]["min_magnitude_moving"] = [0.] * 5 + [.7]
+    if profile == "slow":
+        descriptor["rate"] = {"expected_hz": 1}
+    if profile == "step_limits":
+        descriptor["footprint"] = {"half_width": .30, "source": "estimate"}
+        descriptor["rate"]["watchdog_ms"] = 500
+        descriptor["limits"].update(lower=[-.5, 0., 0., 0., 0., -1.],
+                                    upper=[.5, 0., 0., 0., 0., 1.],
+                                    max_delta_per_step=[.03, 1e-6, 1e-6, 1e-6, 1e-6, .1],
+                                    zero_immediate=True)
+    reply = card.dispatch("navi", {"action": "start", "input_topics": topics,
+                                  "input_bindings": {topics[1]: "data/navigation-map",
+                                                     topics[2]: "state/map-pose"},
+                                  "control_interface": descriptor})
+    assert reply["state"] == "running", reply
+    subs = {t: (cb, qos) for _, t, cb, qos in node.subscription_details}
+    assert subs[topics[1]][1].reliability == "reliable"
+    assert subs[topics[1]][1].durability == "transient_local"
+    assert subs[topics[1]][1].depth == 1
+    assert subs[topics[2]][1].reliability == "reliable"
+    assert subs[topics[2]][1].durability == "volatile"
+    assert subs[topics[0]][1].reliability == "best_effort"
+
+    def send(which, payload):
+        subs[topics[which]][0](SimpleNamespace(data=json.dumps(payload)))
+
+    def grid(**updates):
+        send(1, dict({"schema": "motus.navigation_map/1", "map_id": "office",
+                      "revision": 1, "segment_id": "floor", "frame_id": "map", "width": 80, "height": 60,
+                      "resolution_m": .1, "origin": {"x": -2., "y": -3., "yaw": 0.},
+                      "cells": base64.b64encode(zlib.compress(bytes(4800))).decode(),
+                      "places": [{"name": "前台", "x": 3., "y": 0.}]}, **updates))
+
+    def pose(**updates):
+        stamp = int(now[0] * 1000)
+        send(2, dict({"schema": "motus.map_pose/1", "map_id": "office", "revision": 1,
+                      "segment_id": "floor", "frame_id": "map", "stamp_ms": stamp, "last_match_stamp_ms": stamp,
+                      "x": 0., "y": 0., "yaw": 0., "status": "localized"}, **updates))
+
+    def depth(distance=4.):
+        stamp = int(now[0] * 1000)
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=stamp // 1000, nanosec=stamp % 1000 * 10**6))
+        row_mm = np.rint(np.broadcast_to(distance, (80,)) * 1000).astype("<u2")
+        raw = np.repeat(row_mm, 8).tobytes() * 480
+        subs[topics[0]][0](SimpleNamespace(header=header, data=zlib.compress(raw)))
+
+    def odom(vx):
+        send(topics.index("/base/state/odom"), {"schema": "motus.odom/1", "frame": "body",
+                                               "twist": [vx, 0., 0., 0., 0., 0.]})
+
+    def start():
+        return card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "前台"})
+
+    return SimpleNamespace(card=card, now=now, grid=grid, pose=pose, depth=depth,
+                           packets=packets, completions=completions, start=start, odom=odom,
+                           publisher=publisher)
+
+
+def test_place_requires_map_pose_full_depth_and_exact_tag(place_card):
+    s = place_card
+    assert s.start()["state"] == "error"
+    s.grid()
+    assert s.start()["state"] == "error"
+    s.pose()
+    assert s.start()["state"] == "error"
+    s.depth()
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "前"})["state"] == "error"
+    assert s.start()["action_id"]
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.packets[-1]["obs_stamp_ms"] == 1000000
+    assert s.card.dispatch("navi", {"action": "navigate_to", "target": "person"})["state"] == "error"
+
+
+@pytest.mark.parametrize("change", ["stale_pose", "lost", "revision", "stale_depth", "blocked"])
+def test_place_brakes_through_sender_on_loss_or_obstruction(place_card, change):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start()["action_id"]
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    s.now[0] += .9
+    if change != "stale_pose":
+        s.pose(status="lost" if change == "lost" else "localized")
+    if change == "revision":
+        s.grid(revision=2)
+    if change != "stale_depth":
+        s.depth(.12 if change == "blocked" else 4.)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._last_decision.status != "arrived"
+    if change == "revision":
+        assert s.card._last_decision.status == "failed"
+
+
+def test_place_cancel_pause_and_arrival_confirm_zero_on_wire(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    first = s.start()["action_id"]
+    s.card._tick()
+    s.card.dispatch("navi", {"action": "pause"})
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.card.dispatch("navi", {"action": "resume"})
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    s.card.dispatch("navi", {"action": "stop_navigation"})
+    assert s.packets[-1]["values"] == [0.] * 6
+    second = s.start()["action_id"]
+    s.now[0] += .1
+    s.pose(x=3.)
+    s.depth()
+    s.publisher.fail = True
+    s.card._tick()
+    assert s.card._last_decision.status != "arrived"
+    s.publisher.fail = False
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._last_decision.status == "arrived"
+    for _ in range(50):
+        if len(s.completions) == 2:
+            break
+        time.sleep(.001)
+    assert [(i, status) for i, status, _ in s.completions] == [(first, "failed"), (second, "completed")]
+
+
+def test_follows_saved_route_around_wall_with_only_depth_and_pose(place_card):
+    import math
+
+    s = place_card
+    # Wall between the base (0, 0) and the marker (3, 0). Travel round its top.
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[:38, 34:37] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode())
+    x, y, yaw = 0., 0., 0.
+    s.pose()
+    s.depth()
+    assert s.start()["action_id"]
+    positions = []
+    for _ in range(1000):
+        s.card._tick()
+        if s.card._last_decision.status == "arrived":
+            break
+        vx, vy, *_, wz = s.packets[-1]["values"]
+        x += .1 * (vx * math.cos(yaw) - vy * math.sin(yaw))
+        y += .1 * (vx * math.sin(yaw) + vy * math.cos(yaw))
+        yaw += .1 * wz
+        positions.append((x, y))
+        s.now[0] += .1
+        s.pose(x=x, y=y, yaw=yaw)
+        s.depth()
+    assert s.card._last_decision.status == "arrived", (x, y, yaw, s.card._last_decision)
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert math.hypot(x - 3., y) <= .20
+    assert max(y for x, y in positions) > .8
+
+
+@pytest.mark.parametrize("updates", [
+    {"map_id": "other"}, {"frame_id": "odom"}, {"revision": True}, {"segment_id": "other"},
+    {"x": float("nan")}, {"yaw": True}, {"stamp_ms": 1001000}, {"last_match_stamp_ms": 1001000},
+])
+def test_invalid_pose_vetoes_motion(place_card, updates):
+    s = place_card
+    s.grid()
+    s.depth()
+    s.pose()
+    assert s.start()["action_id"]
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    s.now[0] += .05
+    s.pose(**updates)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._last_decision.status == "blind"
+
+
+def test_loss_brakes_and_old_pose_cannot_clear_it(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost", stamp_ms=0)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.pose(stamp_ms=1000000, last_match_stamp_ms=1000000)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+@pytest.mark.parametrize("loss_stamp", [0, 1000050])
+def test_loss_requires_new_geometric_match_even_with_fresh_odom(place_card, loss_stamp):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost", stamp_ms=loss_stamp)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.now[0] += .05
+    # Delayed odometry extrapolated from a scan before the loss.
+    s.pose(x=3., last_match_stamp_ms=1000020)
+    s.card._tick()
+    assert s.card._last_decision.status == "blind"
+    assert not s.completions
+    s.now[0] += .02
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.card._acp_action_id == action
+
+
+def test_duplicate_pose_after_unstamped_reset_cannot_clear_brake(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    s.pose(status="lost", stamp_ms=0)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.now[0] += .01
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+def test_failed_loss_brake_sent_before_reacquired_motion(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.publisher.fail = True
+    s.now[0] += .05
+    s.pose(status="lost")
+    assert len(s.packets) == 1 and s.packets[-1]["values"][0] > 0
+    s.publisher.fail = False
+    s.now[0] += .05
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.card._acp_action_id == action
+
+
+def test_reordered_loss_and_same_odom_stamp_after_new_match(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    s.now[0] += .20
+    # The odometry is newer than the most recently matched scan.
+    s.pose(last_match_stamp_ms=1000100)
+    s.pose(status="lost", stamp_ms=1000120)
+    assert s.packets[-1]["values"] == [0.] * 6
+    s.pose(last_match_stamp_ms=1000150)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    count = len(s.packets)
+    s.pose(status="lost", stamp_ms=1000120)
+    assert len(s.packets) == count
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+def test_expired_geometry_cannot_complete_action_at_goal(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += (max(8000, s.card._config.max_obs_age_ms) + 10) / 1000.
+    s.depth()
+    s.pose(x=3., last_match_stamp_ms=1000000)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._last_decision.status == "blind"
+    assert s.card._acp_action_id == action
+
+
+def test_long_loss_keeps_action_pending(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.pose(status="lost")
+    s.now[0] += s.card._config.idle_timeout_s + 1.
+    s.depth()
+    s.card._tick()
+    assert s.card._last_decision.status == "blind"
+    assert not s.completions
+    s.pose()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    assert s.card._acp_action_id == action
+
+
+def test_reacquired_pose_off_route_can_reach_same_goal(place_card):
+    import math
+
+    s = place_card
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[37:39, 10:42] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode())
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost")
+    assert s.packets[-1]["values"] == [0.] * 6
+    x, y, yaw = 0., 1.8, 0.
+    for _ in range(350):
+        s.now[0] += .1
+        s.pose(x=x, y=y, yaw=yaw)
+        s.depth()
+        s.card._tick()
+        if s.card._last_decision.status == "arrived":
+            break
+        assert s.card._last_decision.status != "failed", s.card._last_decision
+        vx, vy, *_, wz = s.packets[-1]["values"]
+        x += .1 * (vx * math.cos(yaw) - vy * math.sin(yaw))
+        y += .1 * (vx * math.sin(yaw) + vy * math.cos(yaw))
+        yaw += .1 * wz
+        if any((vx, vy, wz)):
+            assert s.card._acp_action_id == action
+        else:
+            time.sleep(.001)  # Let the replacement route search run.
+    assert s.card._last_decision.status == "arrived", (x, y, s.card._last_decision)
+    assert math.hypot(3. - x, y) <= .20
+
+
+def test_stop_navigation_during_recovery_search_retires_route(place_card, monkeypatch):
+    import threading
+
+    s = place_card
+    cells = np.zeros((60, 80), dtype=np.int8)
+    cells[37:39, 10:42] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode())
+    s.pose()
+    s.depth()
+    action = s.start()["action_id"]
+    s.card._tick()
+    s.now[0] += .05
+    s.pose(status="lost")
+    s.now[0] += .1
+    s.pose(y=1.8)
+
+    entered, release = threading.Event(), threading.Event()
+    workers = []
+    plan = plugin.NavigationMap.plan
+
+    def wait_to_plan(grid, *args, **kwargs):
+        workers.append(threading.current_thread())
+        entered.set()
+        assert release.wait(2)
+        return plan(grid, *args, **kwargs)
+
+    monkeypatch.setattr(plugin.NavigationMap, "plan", wait_to_plan)
+    s.card._tick()
+    try:
+        assert entered.wait(1)
+        assert s.packets[-1]["values"] == [0.] * 6
+        s.card.dispatch("navi", {"action": "stop_navigation"})
+    finally:
+        release.set()
+        if workers:
+            workers[0].join(2)
+    count = len(s.packets)
+    s.card._tick()
+    assert len(s.packets) == count
+    assert s.card.dispatch("navi", {"action": "info"})["place_route"] is None
+    for _ in range(50):
+        if s.completions:
+            break
+        time.sleep(.001)
+    assert [(i, status) for i, status, _ in s.completions] == [(action, "failed")]
+
+
+def test_failed_pause_brake_retries_before_resumed_navigation(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    s.publisher.fail = True
+    s.card.dispatch("navi", {"action": "pause"})
+    assert s.card._state.pending_stop is not None
+    s.publisher.fail = False
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    count = len(s.packets)
+    s.card._tick()
+    assert len(s.packets) == count
+    s.card.dispatch("navi", {"action": "resume"})
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+def test_map_deselection_and_tag_removal_are_terminal(place_card):
+    s = place_card
+    for removed in ({"available": False}, {"places": []}):
+        s.grid()
+        s.now[0] += .1
+        s.pose()
+        s.depth()
+        assert s.start()["action_id"]
+        s.card._tick()
+        s.grid(**removed)
+        assert s.packets[-1]["values"] == [0.] * 6
+        s.grid()
+        s.card._tick()
+        assert s.card._last_decision.status == "failed"
+        assert s.packets[-1]["values"] == [0.] * 6
+
+
+@pytest.mark.parametrize("place_card", ["vop"], indirect=True)
+def test_visual_and_place_actions_share_base_and_complete_old_action(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    visual = s.card.dispatch("navi", {"action": "navigate_to", "target": "person"})["action_id"]
+    first_place = s.start()["action_id"]
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    s.card.dispatch("navi", {"action": "navigate_to", "target": "chair"})
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._info()["place_route"] is None
+    assert s.card._info()["target"] == "chair"
+    for _ in range(50):
+        if len(s.completions) == 2:
+            break
+        time.sleep(.001)
+    assert {(i, outcome) for i, outcome, _ in s.completions} == {(visual, "failed"), (first_place, "failed")}
+
+
+def test_future_pose_never_becomes_fresh_without_a_new_sample(place_card):
+    s = place_card
+    s.grid()
+    s.pose(stamp_ms=1000200, last_match_stamp_ms=1000200)
+    s.now[0] += .25
+    s.depth()
+    assert s.start()["state"] == "error"
+
+
+def test_failed_arrival_brake_never_confirms_after_pose_loss(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    s.now[0] += .1
+    s.pose(x=3.)
+    s.publisher.fail = True
+    s.card._tick()
+    s.pose(status="lost", stamp_ms=0)
+    s.publisher.fail = False
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.card._last_decision.status == "blind"
+    assert not s.completions
+
+
+@pytest.mark.parametrize("cancel_first, recover", [(False, True), (True, False)])
+def test_whole_card_stop_drains_zero_or_original_deadline(place_card, monkeypatch, cancel_first, recover):
+    import threading
+
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    motion = s.packets[-1]
+    assert motion["values"][0] > 0
+    deadline = (motion["stamp_ms"] + motion["ttl_ms"]) / 1000.
+    s.now[0] += .02
+    node = s.card._node
+    s.publisher.fail = True
+    if cancel_first:
+        s.card.dispatch("navi", {"action": "stop_navigation"})
+    entered, release = threading.Event(), threading.Event()
+
+    def wait_for_retry(dt):
+        entered.set()
+        assert release.wait(2)
+        s.now[0] += dt
+
+    monkeypatch.setattr(plugin.time, "sleep", wait_for_retry)
+    monkeypatch.setattr(plugin.time, "monotonic", lambda: s.now[0] - 950.)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(s.card.dispatch("navi", {"action": "stop"})))
+    thread.start()
+    try:
+        assert entered.wait(1), "destroyed the publisher immediately after the failed brake"
+        assert s.card._node is node and not node.destroyed
+        assert s.card._publisher is s.publisher
+        assert s.card._published_until_s == deadline
+        assert s.card.dispatch("navi", {"action": "info"})["state"] == "stopping"
+        assert s.card.dispatch("navi", {"action": "start"})["state"] == "error"
+        assert s.card.dispatch("navi", {"action": "stop"})["state"] == "stopping"
+        assert s.start()["state"] == "error"
+        s.card._tick()
+        assert s.packets == [motion]
+        s.publisher.fail = not recover
+    finally:
+        release.set()
+        thread.join(2)
+    assert result == [{"state": "stopped"}]
+    assert node.destroyed and s.card._publisher is None
+    if recover:
+        assert s.now[0] < deadline
+        assert [m["values"] for m in s.packets] == [motion["values"], [0.] * 6]
+    else:
+        assert s.now[0] == pytest.approx(deadline)
+        assert s.packets == [motion]
+
+
+@pytest.mark.parametrize("place_card", ["door"], indirect=True)
+def test_place_passes_straight_door_with_declared_rectangular_chassis(place_card):
+    import math
+
+    s = place_card
+    resolution = .05
+    origin_x, origin_y = -2., -2.
+    cells = np.zeros((80, 140), dtype=np.int8)
+    # A 0.9-m gap in a wall spans y=[-.45,.45]. A forward-facing 0.9 x 0.6-m
+    # chassis fits, but cannot rotate freely between these door jambs.
+    cells[:31, 68:74] = cells[49:, 68:74] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           width=140, height=80, resolution_m=resolution, origin={"x": origin_x, "y": origin_y, "yaw": 0.})
+    x = y = yaw = 0.
+    forward = np.arange(.05, 4.01, .025)[:, None]
+    right = forward * np.linspace(-math.tan(s.card._config.half_fov_rad),
+                                   math.tan(s.card._config.half_fov_rad), 80)
+    for tick in range(300):
+        s.pose(x=x, y=y, yaw=yaw)
+        px = x + forward * math.cos(yaw) + right * math.sin(yaw)
+        py = y + forward * math.sin(yaw) - right * math.cos(yaw)
+        # Project the wall and its reveal into a synthetic forward metric depth image.
+        hits = (px >= 1.4) & (px < 1.7) & (np.abs(py) >= .45)
+        scan = np.min(np.where(hits, forward, 4.), axis=0)
+        s.card._set_depth_map(np.broadcast_to(scan, (60, 80)), source_ms=int(s.now[0] * 1000))
+        if tick == 0:
+            reply = s.start()
+            assert reply.get("action_id"), reply
+        s.card._tick()
+        if s.card._last_decision.status == "arrived":
+            break
+        vx, vy, *_, wz = s.packets[-1]["values"]
+        x += .1 * (vx * math.cos(yaw) - vy * math.sin(yaw))
+        y += .1 * (vx * math.sin(yaw) + vy * math.cos(yaw))
+        yaw += .1 * wz
+        if 1.4 <= x <= 1.7:
+            assert abs(y) + .45 * abs(math.sin(yaw)) + .30 * abs(math.cos(yaw)) < .45
+        s.now[0] += .1
+    assert s.card._last_decision.status == "arrived", (x, y, s.card._last_decision)
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert math.hypot(3. - x, y) <= .20
+
+
+def test_whole_card_stop_publishes_even_when_observation_pipeline_fails(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    s.start()
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+    def broken_observation():
+        raise RuntimeError("sensor unavailable")
+
+    monkeypatch.setattr(s.card, "observation", broken_observation)
+    assert s.card.dispatch("navi", {"action": "stop"}) == {"state": "stopped"}
+    assert s.packets[-1]["values"] == [0.] * 6
+
+
+@pytest.mark.parametrize("place_card,y", [("door", .10), ("slow", 0.)], indirect=["place_card"])
+def test_real_depth_pivot_vetoed_with_rear_corner_inside_doorway(place_card, monkeypatch, y):
+    s = place_card
+    cells = np.zeros((80, 140), dtype=np.int8)
+    cells[:31, 56:84] = cells[49:, 56:84] = 100
+    s.grid(cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           width=140, height=80, resolution_m=.05, origin={"x": -2., "y": -2., "yaw": 0.},
+           places=[{"name": "前台", "x": 3., "y": y}])
+    s.pose(x=1.55, y=y)
+    depth = np.full((60, 80), 4.)
+    depth[:, :36] = .48  # New obstruction on the left, steering requests a right pivot.
+    s.card._set_depth_map(depth, source_ms=int(s.now[0] * 1000))
+    reply = s.start()
+    assert reply.get("action_id"), reply
+    local = []
+    decide = plugin.policy_mod.decide_command
+
+    def record(**kwargs):
+        result = decide(**kwargs)
+        local.append((result.values[5], result.checked_pivot_wz))
+        return result
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", record)
+    s.card._tick()
+    assert local[0][0] < 0. and local[0][1] < 0.
+    assert s.packets[-1]["values"] == [0.] * 6
+    if y == 0.:
+        # The centred chassis clears the first 0.8 s of this pivot. At the
+        # packet's actual 1 Hz lease the rear corner crosses the jamb.
+        assert s.packets[-1]["ttl_ms"] == 2000
+
+
+def _drive_to_unmapped_jamb(s, post_right, goal_y, last_tick, loss_tick=None, first_visible=0):
+    s.grid(places=[{"name": "前台", "x": 3.5, "y": goal_y}])
+    tangent = np.linspace(-1., 1., 80) * np.tan(s.card._config.half_fov_rad)
+    # Supply straight odometry independently of commands. The front camera
+    # first sees a right jamb 65 cm ahead of the nose, then loses it beside the base.
+    for tick in range(last_tick + 1):
+        x = .05 * tick
+        forward = .65 - x
+        scan = np.full(80, 4.)
+        if tick >= first_visible and forward >= .17 and post_right / forward <= tangent[-1]:
+            col = np.argmin(abs(tangent - post_right / forward))
+            scan[max(0, col-1):col+2] = forward
+        if tick == 29:
+            scan[:25] = .51  # A new left obstacle would induce a right sidestep.
+        s.depth(scan)
+        s.odom(.5)
+        if tick == loss_tick:
+            s.pose(status="lost")
+        elif loss_tick is None or tick < loss_tick or tick == last_tick:
+            s.pose(x=x)
+        if tick == 0:
+            assert s.start().get("action_id")
+        s.card._tick()
+        if loss_tick is not None and loss_tick <= tick < last_tick:
+            assert s.packets[-1]["values"] == [0.] * 6
+        s.now[0] += .1
+
+
+@pytest.mark.parametrize("place_card,post_right,goal_y,last_tick,loss_tick,first_visible", [
+    ("door", .45, .5, 29, None, 0), ("door_gait", .38, 1.5, 24, None, 0),
+    ("door", .45, .5, 29, 9, 0), ("door_gait", .38, 1.5, 24, 19, 0),
+    ("door_gait", .38, 1.5, 24, 1, 1),
+], indirect=["place_card"])
+def test_unmapped_jamb_still_protects_rear_when_out_of_view(
+        place_card, post_right, goal_y, last_tick, loss_tick, first_visible):
+    s = place_card
+    _drive_to_unmapped_jamb(s, post_right, goal_y, last_tick, loss_tick, first_visible)
+    vx, vy, *_, wz = s.packets[-1]["values"]
+    if last_tick == 29:
+        assert (vx, vy, wz) == (0., 0., 0.)
+    else:
+        assert vx > 0 and (vy, wz) == (0., 0.)  # Continue straight until the rear clears.
+
+
+@pytest.mark.parametrize("place_card,creep", [("door_gait", 0.), ("door_gait", .005)], indirect=["place_card"])
+def test_measured_near_stationary_place_preserves_unseen_jamb_during_long_loss(place_card, creep):
+    s = place_card
+    _drive_to_unmapped_jamb(s, .38, 1.5, 24)
+    assert s.packets[-1]["values"][5] == 0.
+    s.odom(creep)
+    s.pose(status="lost")
+    for _ in range(70):
+        s.depth()
+        s.odom(creep)
+        s.card._tick()
+        assert s.packets[-1]["values"] == [0.] * 6
+        s.now[0] += .1
+    s.pose(x=1.2 + 7.1 * creep)
+    s.depth()
+    s.odom(creep)
+    s.card._tick()
+    vx, vy, *_, wz = s.packets[-1]["values"]
+    assert vx > 0. and (vy, wz) == (0., 0.)
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_place_checks_driver_limited_reversal_after_pose_correction(place_card):
+    s = place_card
+    cells = np.zeros((200, 300), dtype=np.int8)
+    cells[118, 168] = 100  # Left jamb at x=.36, y=.36.
+    s.grid(width=300, height=200, resolution_m=.02, origin=dict(x=-3., y=-2., yaw=0.),
+           cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "前台", "x": 2., "y": -.5}])
+    s.pose(x=-.7, yaw=-.9)
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._tick()
+    assert s.packets[-1]["values"][5] > .4
+
+    s.now[0] += .1
+    s.pose(x=0., yaw=.1)
+    s.depth()
+    s.card._tick()
+    # A right arc clears the jamb, but the sink still applies a left turn
+    # (+.34 rad/s). The checked pivot releases forward speed immediately.
+    assert s.packets[-1]["values"][0] == 0. and s.packets[-1]["values"][5] < 0.
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+@pytest.mark.parametrize("warmup", [False, True])
+def test_place_checks_limiter_from_rest_on_start_and_watchdog(place_card, monkeypatch, warmup):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    points = np.empty((0, 2))
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.35, 0., 0., 0., 0., .13], "approaching",
+                                          place_body_points=points)
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    if warmup:
+        for _ in range(12):
+            s.pose()
+            s.depth()
+            s.card._tick()
+            s.now[0] += .1
+        assert s.packets[-1]["values"][5] == .13
+        s.now[0] += .5  # The receive watchdog can have reset the driver to zero.
+    points = np.array([[-.255, -.35]])
+    s.pose()
+    s.depth()
+    s.card._tick()
+    # (.35,.13) clears the jamb, but (.03,.10) consumes the 3 cm margin.
+    assert s.packets[-1]["values"] == [.35, 0., 0., 0., 0., 0.]
+
+
+@pytest.mark.parametrize("older", ["geometry", "depth"])
+def test_delayed_place_packet_expires_with_its_oldest_observation(place_card, older):
+    s = place_card
+    s.grid()
+    s.depth()
+    s.pose()
+    assert s.start()["action_id"]
+    if older == "geometry":
+        # The propagated body pose is current, its last scan approaches the 8000 ms match budget.
+        s.now[0] += 7.95
+        s.pose(last_match_stamp_ms=1_000_000)
+        s.depth()
+    else:
+        s.now[0] += .45
+        s.pose()
+        s.card._config.max_depth_age_ms = 475
+    s.card._tick()
+    motion = s.packets[-1]
+    assert any(motion["values"])
+    if older == "geometry":
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 8000
+    else:
+        assert motion["obs_stamp_ms"] == 1_000_000
+        assert motion["stamp_ms"] + motion["ttl_ms"] == 1_000_000 + 475
+    assert s.card._published_until_s == pytest.approx((motion["stamp_ms"] + s.card._ttl_ms) / 1000.)
+
+
+@pytest.mark.parametrize("elapsed", [.500, .501, -.01])
+def test_place_brakes_if_deadline_or_clock_changes_while_planning(place_card, monkeypatch, elapsed):
+    s = place_card
+    s.grid()
+    s.depth()
+    s.pose()
+    assert s.start()["action_id"]
+    decide = s.card._place_decision
+
+    def slow_decision(*args):
+        result = decide(*args)
+        assert any(result.values)
+        s.now[0] += elapsed
+        return result
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_decision)
+    s.card._tick()
+    brake = s.packets[-1]
+    assert brake["values"] == [0.] * 6 and brake["ttl_ms"] == s.card._ttl_ms
+    assert brake["stamp_ms"] == brake["obs_stamp_ms"] == int(s.now[0] * 1000)
+    assert s.card._place_route.recovery and not s.card._state.arrived
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_rear_sweep_includes_a_short_turn_packet_dropped_at_the_driver(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    point = np.empty((0, 2))
+    yaw_rate = .6
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.30, 0., 0., 0., 0., yaw_rate], "approaching",
+                                          place_body_points=point)
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    for _ in range(12):
+        s.pose()
+        s.depth()
+        s.card._tick()
+        s.now[0] += .1
+    assert s.card._limited_twists == ((.30, 0., .6),)
+    yaw_rate = -.6
+    s.now[0] = (s.card._map_pose["last_match_stamp_ms"] + 499) / 1000.
+    s.depth()
+    s.card._tick()
+    assert s.packets[-1]["ttl_ms"] == 1 and s.packets[-1]["values"][5] == -.6
+    s.now[0] += .1
+    s.pose()
+    s.depth()
+    point = np.array([[-.230, -.358]])
+    grid = s.card._place_route.grid
+    for wz, clears in [(.4, True), (.5, False)]:
+        assert grid.motion_clear((0., 0., 0.), (.30, 0., wz), s.card._config.reactive_hold_s,
+                                 waypoint=(3., 0.), body_points=point) == clears
+    s.card._tick()
+    # Dropping the one-millisecond packet leaves the next turn at +.5 instead of
+    # +.4. The former fails the conservative rear clearance check.
+    assert s.packets[-1]["values"] == [.30, 0., 0., 0., 0., 0.]
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_short_packets_keep_all_limiter_states_or_brake_and_resume(place_card):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._config.max_obs_age_ms = 100
+    for _ in range(18):
+        s.pose()
+        s.depth()
+        s.card._tick()
+        assert len(s.card._limited_twists) <= plugin._MAX_LIMITER_STATES
+        s.now[0] += .05
+    assert all(p["values"][0] > 0 and p["ttl_ms"] == 100 for p in s.packets[:2])
+    stop = next(i for i, p in enumerate(s.packets) if not any(p["values"]))
+    assert s.packets[stop]["ttl_ms"] == s.card._ttl_ms
+    assert s.packets[stop + 1]["values"][0] > 0
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_sweep_checked_before_watchdog_cannot_drive_after_baseline_changes(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+    s.now[0] += .49
+    s.pose()
+    s.depth()
+    decide = s.card._place_decision
+
+    def slow_sweep(*args):
+        decision = decide(*args)
+        assert any(decision.values)
+        s.now[0] += .03
+        return decision
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_sweep)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert s.packets[-1]["ttl_ms"] == s.card._ttl_ms
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_short_delivery_from_slow_sweep_preserves_prior_limiter_state(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._tick()
+    prior = s.card._limited_twists[0]
+    s.now[0] += .1
+    s.pose()
+    s.depth()
+    decide = s.card._place_decision
+
+    def slow_decision(*args):
+        decision = decide(*args)
+        assert any(decision.values)
+        s.now[0] += .05  # Observations stay fresh, but delivery TTL shrinks below _ttl_ms.
+        return decision
+
+    monkeypatch.setattr(s.card, "_place_decision", slow_decision)
+    s.card._tick()
+    motion = s.packets[-1]
+    assert any(motion["values"]) and motion["ttl_ms"] == s.card._ttl_ms - 50
+    assert prior in s.card._limited_twists and s.card._uncertain_step
+
+
+@pytest.mark.parametrize("place_card", ["step_limits"], indirect=True)
+def test_watchdog_crossing_brake_updates_limiter_from_send_time(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._descriptor["limits"]["zero_immediate"] = False
+    for _ in range(5):
+        s.pose()
+        s.depth()
+        s.card._tick()
+        s.now[0] += .1
+    assert s.card._limited_twists[0][0] > .1
+    s.now[0] += .39  # 490 ms since last send (< 500 ms watchdog) at tick start.
+    s.pose()
+    s.depth()
+    decide = s.card._place_decision
+
+    def cross_watchdog(*args):
+        decision = decide(*args)
+        assert any(decision.values)
+        s.now[0] += .03  # 520 ms at send time (> 500 ms watchdog).
+        return decision
+
+    monkeypatch.setattr(s.card, "_place_decision", cross_watchdog)
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert (0., 0., 0.) in s.card._limited_twists
+
+
+def test_localized_off_route_detour_replans_instead_of_failing(place_card):
+    s = place_card
+    cells = np.zeros((100, 100), dtype=np.int8)
+    cells[45:55, 25:75] = 100  # Horizontal wall dividing y < 0 and y > 0.
+    s.grid(width=100, height=100, resolution_m=.1, origin=dict(x=-5., y=-5., yaw=0.),
+           cells=base64.b64encode(zlib.compress(cells.tobytes())).decode(),
+           places=[{"name": "前台", "x": 3.5, "y": 2.0}])
+    s.pose(x=-3.5, y=2.0, yaw=0.)
+    s.depth()
+    assert s.start().get("action_id")
+    assert not s.card._place_route.recovery
+    # Local avoidance pushed the robot to the other side of the wall while still localized.
+    s.now[0] += .1
+    s.pose(x=0., y=-2.0, yaw=0.)
+    s.depth()
+    s.card._tick()
+    assert s.packets[-1]["values"] == [0.] * 6
+    assert not s.card._state.failed_reason
+    deadline = time.monotonic() + 2.
+    while s.card._place_route.recovery == "planning" and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert s.card._place_route.recovery != "planning"
+    s.now[0] += .1
+    s.pose(x=0., y=-2.0, yaw=0.)
+    s.depth()
+    s.card._tick()
+    assert not s.card._state.failed_reason
+    assert any(s.packets[-1]["values"])
+
+
+def test_sweep_rejection_scales_down_speed_before_full_brake(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._config.floor_vx = .05
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.40, 0., 0., 0., 0., .30], "approaching",
+                                          checked_pivot_wz=0., place_body_points=np.empty((0, 2)))
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    # Full speed and pure straight fail, but 0.6x scaled arc clears.
+    monkeypatch.setattr(s.card._place_route.grid, "motion_clear",
+                        lambda pose, twist, hold, **kw: abs(twist[0]) <= .25 and abs(twist[2]) > 0.)
+    s.card._tick()
+    values = s.packets[-1]["values"]
+    assert values[0] == pytest.approx(.24) and values[5] == pytest.approx(.18)
+
+
+def test_sweep_rejection_tries_reduced_wz_and_floor_vx_fallbacks(place_card, monkeypatch):
+    s = place_card
+    s.grid()
+    s.pose()
+    s.depth()
+    assert s.start().get("action_id")
+    s.card._config.floor_vx = .25
+
+    def propose(**kwargs):
+        return plugin.policy_mod.Decision([.35, 0., 0., 0., 0., .60], "approaching",
+                                          checked_pivot_wz=0., place_body_points=np.empty((0, 2)))
+
+    monkeypatch.setattr(plugin.policy_mod, "decide_command", propose)
+    # 0.6x and 0.35x vx fall below floor_vx (0.25), pure straight fails,
+    # but reduced wz (<= 0.35) at full vx clears.
+    monkeypatch.setattr(s.card._place_route.grid, "motion_clear",
+                        lambda pose, twist, hold, **kw: twist[0] > 0. and 0. < abs(twist[2]) <= .35)
+    s.card._tick()
+    values = s.packets[-1]["values"]
+    assert values[0] == pytest.approx(.35) and values[5] == pytest.approx(.30)
+
+    # Now require floor_vx straight creep (all turning and faster vx fail).
+    s.now[0] += .1
+    s.pose()
+    s.depth()
+    monkeypatch.setattr(s.card._place_route.grid, "motion_clear",
+                        lambda pose, twist, hold, **kw: twist[0] <= .26 and twist[2] == 0.)
+    s.card._tick()
+    values = s.packets[-1]["values"]
+    assert values[0] == pytest.approx(.25) and values[5] == 0.
+
+
+def test_fresh_map_pose_tolerates_pipeline_latency_and_minor_clock_skew(place_card):
+    s = place_card
+    s.grid()
+    s.depth()
+    now_ms = int(s.now[0] * 1000)
+    # 900 ms pipeline capture-to-publish latency + 2.5 s match age: still fresh on receipt.
+    s.pose(stamp_ms=now_ms - 900, last_match_stamp_ms=now_ms - 2500)
+    assert s.start()["state"] == "running"
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+    # Minor +30 ms hardware-clock forward skew is tolerated.
+    s.now[0] += .1
+    now_ms = int(s.now[0] * 1000)
+    s.depth()
+    s.pose(stamp_ms=now_ms + 30, last_match_stamp_ms=now_ms - 100)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0
+
+
+def test_place_aligns_goal_yaw_and_unsticks_final_step(place_card):
+    import math
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0., "yaw": math.pi / 2}])
+    s.depth()
+    s.pose(x=2.95, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    # At goal (0.05m <= 0.20m) with yaw=0 vs goal_yaw=pi/2 -> pivots to align before ARRIVED.
+    s.card._tick()
+    assert s.card._last_decision.status == "aligning"
+    assert s.packets[-1]["values"][5] > 0 and s.packets[-1]["values"][0] == 0.
+    # Once aligned within 15 deg -> ARRIVED.
+    s.now[0] += .1
+    s.depth()
+    s.pose(x=2.95, y=0., yaw=math.pi / 2 - math.radians(8))
+    s.card._tick()
+    assert s.card._last_decision.status == "arrived"
+
+
+def test_place_does_not_complete_when_blocked_outside_arrival_radius(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
+    s.depth(distance=.35)  # Close obstacle blocks forward motion at 0.35 m (> 0.20 m at_goal).
+    s.pose(x=2.65, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    for _ in range(20):
+        s.now[0] += .1
+        s.depth(distance=.35)
+        s.pose(x=2.65, y=0., yaw=0.)
+        s.card._tick()
+    assert s.card._last_decision.status != "arrived"
+    assert not s.card._state.arrived
+    assert not any(s.packets[-1]["values"])
+
+
+def test_place_derives_navigation_map_from_single_map_pose_wire(place_card):
+    s = place_card
+    node = s.card._node
+    bound, err = s.card._bind_inputs(
+        node,
+        ["/cam/depth", "/pointcloud_slam/map_pose"],
+        input_bindings={"/cam/depth": "image/depth-zlib",
+                        "/pointcloud_slam/map_pose": "state/map-pose"},
+    )
+    assert err == ""
+    assert bound["map_pose"] == "/pointcloud_slam/map_pose"
+    assert bound["navigation_map"] == "/pointcloud_slam/navigation_map"
+
+
+def test_place_escapes_occupied_start_cell_under_live_depth_then_hands_over(place_card):
+    import base64, math, zlib
+    s = place_card
+    # Wall at x < 0.0 (cols 0..19 on an 80x40 0.10 m grid), free space x >= 0.0.
+    grid_bytes = bytearray()
+    for _ in range(40):
+        grid_bytes.extend([100] * 20 + [0] * 60)
+    s.grid(width=80, height=40, resolution_m=.10, origin={"x": -2.0, "y": -2.0, "yaw": 0.},
+           cells=base64.b64encode(zlib.compress(bytes(grid_bytes))).decode(),
+           places=[{"name": "前台", "x": 2.5, "y": 0.}])
+    # Robot starts at x=-0.05 (inside static occupied edge cell), facing AWAY from free space (yaw=pi).
+    s.depth(distance=2.0)
+    s.pose(x=-.05, y=0., yaw=math.pi)
+    res = s.start()
+    assert res["state"] == "running"
+    assert s.card._place_route.escape_target is not None
+    # First tick: robot turns in place toward free space (+x) instead of failing or freezing.
+    s.now[0] += .1
+    s.depth(distance=2.0)
+    s.pose(x=-.05, y=0., yaw=math.pi)
+    s.card._tick()
+    assert abs(s.packets[-1]["values"][5]) > 0.
+    # Once robot moves into clear free space (x=0.65, yaw=0), escape hands over to normal map tracking.
+    s.now[0] += .1
+    s.depth(distance=2.0)
+    s.pose(x=.65, y=0., yaw=0.)
+    s.card._tick()
+    assert s.card._place_route.escape_target is None
+    assert s.packets[-1]["values"][0] > 0.
+
+
+def test_place_fails_cleanly_when_goal_occupied_without_progress(place_card):
+    s = place_card
+    s.grid(places=[{"name": "前台", "x": 3., "y": 0.}])
+    s.depth(distance=.50)
+    s.pose(x=2.2, y=0., yaw=0.)
+    assert s.start()["state"] == "running"
+    # Simulate circling / stalling around an occupied goal at ~0.8 m for > 10 s.
+    for i in range(105):
+        s.now[0] += .1
+        s.depth(distance=.50)
+        s.pose(x=2.2, y=.15 if (i % 2) else -.15, yaw=0.)
+        s.card._tick()
+        if s.card._state.failed_reason:
+            break
+    assert "目标点附近被障碍物占据" in s.card._state.failed_reason
+    assert s.card._last_decision.status == "failed"
+    assert not any(s.packets[-1]["values"])
+
+
+def test_place_monotonic_age_accepts_clock_skew_and_head_ignores_place_tag_vop(place_card):
+    s = place_card
+    s.grid(places=[{"name": "chair", "x": 3., "y": 0.}])
+    s.depth(distance=2.5)
+    # Sensor stamp lags wall clock by 3.5 s, but monotonic pose_age_ms/match_age_ms are fresh (50 ms).
+    skewed_ms = int(s.now[0] * 1000) - 3500
+    s.pose(x=0., y=0., yaw=0., stamp_ms=skewed_ms, last_match_stamp_ms=skewed_ms,
+           pose_age_ms=50, match_age_ms=50)
+    assert s.card.dispatch("navi", {"action": "navigate_to_place", "tag_name": "chair"})["state"] == "running"
+    s.now[0] += .1
+    s.depth(distance=2.5)
+    s.pose(x=0., y=0., yaw=0., stamp_ms=skewed_ms + 100, last_match_stamp_ms=skewed_ms + 100,
+           pose_age_ms=50, match_age_ms=50)
+    s.card._tick()
+    assert s.packets[-1]["values"][0] > 0.
+    # _box_stats must not match roadside VOP 'chair' detections during place navigation.
+    s.card._objects = {"objects": [{"name": "chair", "bbox_norm": [0.1, 0.1, 0.3, 0.3]}]}
+    stats = s.card._box_stats()
+    assert stats["matching_target"] == 0

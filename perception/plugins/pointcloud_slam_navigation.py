@@ -1,0 +1,1263 @@
+"""Planar global scan localization in one immutable, body-referenced RTAB-Map segment."""
+import math
+import sqlite3
+import subprocess
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+
+from utils.cv2_compat import cuda_available
+from .pointcloud_slam_snapshot import _matrix, _optimized_poses, _transform, _unpack
+
+
+# Fit in five height bands so a floor or a common wall alone cannot dominate XY correlation.
+_HEIGHTS = np.array([.18, .60, 1.15, 1.70, 2.25, 3.06])
+_RESOLUTION = .20  # Fine planar search. ICP and verification use the 3-D reference.
+_COARSE_RESOLUTION = .40  # 2x pyramid level for fast 360-deg coarse search.
+_COARSE_ANGLE_STEP = 10
+_FINE_ANGLE_OFFSETS = (-4., 0., 4.)
+_MAX_GLOBAL_FIT_POINTS = 220
+_SCAN_RANGE = 6.
+_INLIER_DIST = .18
+_GLOBAL_ACCEPT_INLIER = .72
+_GLOBAL_ACCEPT_MEDIAN = .10
+_WINDOW = 22
+_MIN_POINTS = 60
+_MAX_MATCH_GAP_NS = 15_000_000_000
+_GPU_CONV_MIN_AREA = 1_200
+_COARSE_PAD = int(math.ceil(_SCAN_RANGE / _COARSE_RESOLUTION)) + 1
+_MAX_IPC_FRAME_BYTES = 64 * 1024 * 1024
+_GPU_CROSS_KF_MAX_DIST = 38.
+
+
+def _voxel(points, size):
+    if not len(points):
+        return points
+    cells = np.floor(points / size).astype(np.int32)
+    keys = cells.view(np.dtype((np.void, cells.dtype.itemsize * 3))).ravel()
+    _, indices = np.unique(keys, return_index=True)
+    return np.ascontiguousarray(points[indices], dtype=np.float32)
+
+
+def _scan(points):
+    points = np.asarray(points)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError('body scan must contain XYZ points')
+    keep = (np.isfinite(points).all(axis=1) & (points[:, 2] >= _HEIGHTS[0])
+            & (points[:, 2] < _HEIGHTS[-1]) & (np.hypot(points[:, 0], points[:, 1]) < _SCAN_RANGE))
+    return _voxel(points[keep], .11)
+
+
+_GRID_CACHE_VERSION = 2
+
+
+def _grid(database, *, stop_event=None, timeout_s=30.):
+    import os
+    cache_path = database.with_suffix('.grid.npz')
+    db_stat = None
+    try:
+        st = database.stat()
+        db_stat = (int(st.st_mtime_ns), int(st.st_size))
+        if cache_path.is_file():
+            with np.load(cache_path, allow_pickle=False) as cached:
+                if (int(cached.get('cache_ver', 0)) == _GRID_CACHE_VERSION
+                        and int(cached['db_mtime_ns']) == db_stat[0]
+                        and int(cached['db_size']) == db_stat[1]):
+                    data = np.asarray(cached['data'], dtype=np.int8)
+                    return dict(
+                        width=int(cached['width']), height=int(cached['height']),
+                        origin_x=float(cached['origin_x']), origin_y=float(cached['origin_y']),
+                        resolution=float(cached['resolution']), data=data,
+                    )
+    except Exception:
+        pass
+    uri = database.as_uri() + '?mode=ro&immutable=1'
+    process = subprocess.Popen(['motus-saved-grid', uri], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                process.terminate()
+                try:
+                    process.wait(timeout=1.)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                raise ValueError('saved occupancy grid export cancelled')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.:
+                process.kill()
+                process.wait()
+                raise ValueError('saved occupancy grid export timed out')
+            try:
+                stdout, stderr = process.communicate(timeout=min(.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    if process.returncode:
+        raise ValueError('saved occupancy grid unavailable: ' +
+                         stderr[-500:].decode(errors='replace'))
+    header, raw = stdout.split(b'\n', 1)
+    width, height, x, y, size = header.split()
+    width, height = int(width), int(height)
+    x, y, size = float(x), float(y), float(size)
+    if (width <= 0 or height <= 0 or width * height != len(raw) or size <= 0
+            or not np.isfinite([x, y, size]).all()):
+        raise ValueError('invalid saved occupancy grid')
+    data = np.frombuffer(raw, dtype=np.int8).reshape(height, width).copy()
+    # Clear blind-spot unknown (-1) cells along the traversed mapping trajectory,
+    # and carve out phantom occupied (100) cells directly on consecutive traversed
+    # odometry edges (transient pedestrians, pitch-tilted floor noise, or slight
+    # loop overlap). Real-time depth avoidance still guards every physical obstacle.
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            poses = _optimized_poses(conn)
+            edges = []
+            odom_edges = []
+            try:
+                has_link = any(r[0] == 'Link' for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='Link'"))
+                if has_link:
+                    for fid, tid, ltype in conn.execute('SELECT from_id, to_id, type FROM Link WHERE type IN (0, 1)'):
+                        if fid in poses and tid in poses and fid > 0 and tid > 0:
+                            pair = (poses[fid][:2, 3], poses[tid][:2, 3])
+                            edges.append(pair)
+                            if ltype == 0:
+                                odom_edges.append(pair)
+            except sqlite3.Error:
+                edges = []
+                odom_edges = []
+        ordered = [poses[k][:2, 3] for k in sorted(poses) if k > 0]
+        if ordered:
+            clear_r = .35
+            rad = int(math.ceil(clear_r / size))
+            yy, xx = np.ogrid[-rad:rad + 1, -rad:rad + 1]
+            disk = (xx * xx + yy * yy) * (size * size) <= clear_r * clear_r
+            pts = list(ordered)
+            seg_pairs = edges if edges else list(zip(ordered, ordered[1:]))
+            for pt, nxt in seg_pairs:
+                d = float(np.linalg.norm(nxt - pt))
+                if 0. < d < 2.0:
+                    steps = max(1, int(math.ceil(d / (size * .5))))
+                    for s in range(1, steps):
+                        pts.append(pt + (nxt - pt) * (s / steps))
+            for px, py in pts:
+                gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
+                y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
+                x0, x1 = max(0, gx - rad), min(width, gx + rad + 1)
+                if y0 >= y1 or x0 >= x1:
+                    continue
+                sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
+                patch = data[y0:y1, x0:x1]
+                patch[sub & (patch == -1)] = 0
+            # Carve occupied cells along the robot's own consecutive traversed path.
+            occ_pts = list(ordered)
+            occ_pairs = odom_edges if odom_edges else list(zip(ordered, ordered[1:]))
+            for pt, nxt in occ_pairs:
+                d = float(np.linalg.norm(nxt - pt))
+                if 0. < d < 1.5:
+                    steps = max(1, int(math.ceil(d / (size * .5))))
+                    for s in range(1, steps):
+                        occ_pts.append(pt + (nxt - pt) * (s / steps))
+            for px, py in occ_pts:
+                gx, gy = int(math.floor((px - x) / size)), int(math.floor((py - y) / size))
+                y0, y1 = max(0, gy - rad), min(height, gy + rad + 1)
+                x0, x1 = max(0, gx - rad), min(width, gx + rad + 1)
+                if y0 >= y1 or x0 >= x1:
+                    continue
+                sub = disk[y0 - (gy - rad):y1 - (gy - rad), x0 - (gx - rad):x1 - (gx - rad)]
+                patch = data[y0:y1, x0:x1]
+                patch[sub & (patch == 100)] = 0
+    except sqlite3.Error:
+        pass
+    _fill_unknown_speckles(data)
+    _clear_isolated_occupied_speckles(data)
+    result = dict(width=width, height=height, origin_x=x, origin_y=y, resolution=size, data=data)
+    if db_stat is not None:
+        tmp_path = database.with_name(f'.{database.stem}.{os.getpid()}.grid.tmp.npz')
+        try:
+            np.savez_compressed(
+                tmp_path, cache_ver=_GRID_CACHE_VERSION,
+                db_mtime_ns=db_stat[0], db_size=db_stat[1],
+                width=width, height=height, origin_x=x, origin_y=y,
+                resolution=size, data=data,
+            )
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return result
+
+
+def _clear_isolated_occupied_speckles(data, *, max_area=2):
+    """Clear tiny isolated occupied (100) speckles completely surrounded by free (0) cells."""
+    height, width = data.shape
+    if height < 3 or width < 3:
+        return
+    occ = data == 100
+    if not np.any(occ[1:-1, 1:-1]):
+        return
+    visited = np.zeros((height, width), dtype=np.bool_)
+    ys, xs = np.nonzero(occ[1:-1, 1:-1])
+    for sy, sx in zip(ys + 1, xs + 1):
+        sy, sx = int(sy), int(sx)
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        queue = deque([(sy, sx)])
+        component = [(sy, sx)]
+        valid = True
+        while queue:
+            cy, cx = queue.popleft()
+            if cy == 0 or cy == height - 1 or cx == 0 or cx == width - 1:
+                valid = False
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    ny, nx = cy + dy, cx + dx
+                    if not (0 <= ny < height and 0 <= nx < width):
+                        valid = False
+                        continue
+                    val = int(data[ny, nx])
+                    if val == 100:
+                        if not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            if len(component) < max_area:
+                                component.append((ny, nx))
+                                queue.append((ny, nx))
+                            else:
+                                valid = False
+                    elif val != 0:
+                        valid = False
+        if valid and len(component) <= max_area:
+            for cy, cx in component:
+                data[cy, cx] = 0
+
+
+def _fill_unknown_speckles(data, *, max_area=25):
+    """Fill small isolated unknown (-1) speckles enclosed purely by free (0) cells."""
+    height, width = data.shape
+    if height < 3 or width < 3:
+        return
+    unknown = data == -1
+    if not np.any(unknown[1:-1, 1:-1]):
+        return
+    free = data == 0
+    adj_free = np.zeros_like(unknown)
+    adj_free[1:-1, 1:-1] = (
+        unknown[1:-1, 1:-1]
+        & (free[:-2, 1:-1] | free[2:, 1:-1] | free[1:-1, :-2] | free[1:-1, 2:])
+    )
+    seeds = np.argwhere(adj_free)
+    if not len(seeds):
+        return
+    visited = np.zeros((height, width), dtype=np.bool_)
+    for sy, sx in seeds:
+        sy, sx = int(sy), int(sx)
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = True
+        queue = deque([(sy, sx)])
+        component = [(sy, sx)]
+        component_set = {(sy, sx)}
+        valid = True
+        while queue:
+            cy, cx = queue.popleft()
+            if cy == 0 or cy == height - 1 or cx == 0 or cx == width - 1:
+                valid = False
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if not (0 <= ny < height and 0 <= nx < width):
+                    valid = False
+                    continue
+                val = int(data[ny, nx])
+                if val == -1:
+                    if visited[ny, nx]:
+                        if (ny, nx) not in component_set:
+                            valid = False
+                    else:
+                        visited[ny, nx] = True
+                        if len(component) < max_area:
+                            component.append((ny, nx))
+                            component_set.add((ny, nx))
+                            queue.append((ny, nx))
+                        else:
+                            valid = False
+                elif val != 0:
+                    valid = False
+        if valid:
+            for cy, cx in component:
+                data[cy, cx] = 0
+
+
+def _reference(database):
+    points = []
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+        poses = _optimized_poses(conn)
+        if not poses:
+            raise ValueError('saved optimized graph required for navigation')
+        for node_id, scan, info in conn.execute('SELECT id,scan,scan_info FROM Data WHERE scan IS NOT NULL'):
+            if node_id <= 0 or node_id not in poses or not info:
+                continue
+            mount, sensor = _matrix(info[28:]), _unpack(scan)
+            if mount is not None and sensor is not None:
+                body = _scan(_transform(sensor, mount))
+                if len(body):
+                    points.append(_transform(body, poses[node_id]))
+    if not points:
+        raise ValueError('saved optimized graph has no XYZ scans')
+    height = float(np.median([p[2, 3] for i, p in poses.items() if i > 0]))
+    reference = _voxel(np.concatenate(points), .09)
+    reference[:, 2] -= height  # Search relative to the body height of this floor.
+    return reference, height
+
+
+def _rotation(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s], [s, c]])
+
+
+def _planar(x, y, yaw):
+    pose = np.eye(4)
+    pose[:2, :2] = _rotation(yaw)
+    pose[:2, 3] = x, y
+    return pose
+
+
+def _yaw(pose):
+    return math.atan2(pose[1, 0], pose[0, 0])
+
+
+def _near(a, b):
+    return (np.linalg.norm(a[:2, 3] - b[:2, 3]) < .8 and
+            abs(math.remainder(_yaw(a) - _yaw(b), 2 * math.pi)) < math.radians(18))
+
+
+def _build_layers(reference, origin, resolution, sigma, cv2):
+    shape = np.ceil((reference[:, :2].max(axis=0) + 1 - origin) / resolution)
+    if shape.prod() > 2_000_000:
+        raise ValueError('saved map exceeds planar search capacity')
+    grid_shape = shape[::-1].astype(int)
+    layers = []
+    for lo, hi in zip(_HEIGHTS, _HEIGHTS[1:]):
+        band = reference[(reference[:, 2] >= lo) & (reference[:, 2] < hi), :2]
+        x, y = np.rint((band - origin) / resolution).astype(int).T
+        raster = np.ones(grid_shape, dtype=np.uint8)
+        raster[y, x] = 0
+        if len(band):
+            distance = cv2.distanceTransform(raster, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            raster = np.exp(-.5 * (distance * resolution / sigma) ** 2).astype(np.float32, copy=False)
+        else:
+            raster = np.zeros(grid_shape, dtype=np.float32)
+        layers.append(raster)
+        time.sleep(0)
+    return layers
+
+
+def _decode_gray(image_or_bytes, cv2):
+    if image_or_bytes is None:
+        return None
+    if isinstance(image_or_bytes, (bytes, bytearray, memoryview)):
+        arr = np.frombuffer(image_or_bytes, dtype=np.uint8)
+        if not arr.size:
+            return None
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+    else:
+        img = np.asarray(image_or_bytes)
+        if img.ndim == 3:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        elif img.ndim == 2:
+            gray = img
+        else:
+            return None
+    if gray is None or gray.size == 0:
+        return None
+    return gray
+
+
+def _orb_descriptors(image_or_bytes, cv2, orb, *, orb_gpu=None):
+    if image_or_bytes is None or (orb is None and orb_gpu is None):
+        return None
+    gray = _decode_gray(image_or_bytes, cv2)
+    if gray is None:
+        return None
+    if orb_gpu is not None and gray.shape[0] >= 64 and gray.shape[1] >= 64:
+        try:
+            gpu_gray = cv2.cuda_GpuMat()
+            gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
+            _, gpu_des = orb_gpu.detectAndComputeAsync(gpu_gray, None)
+            if gpu_des is None or gpu_des.empty():
+                return None
+            des = gpu_des.download()
+            return des if des is not None and len(des) >= 8 else None
+        except Exception:
+            pass
+    if orb is None:
+        return None
+    _, des = orb.detectAndCompute(gray, None)
+    return des if des is not None and len(des) >= 8 else None
+
+
+def _visual_keyframes(database, cv2, orb, *, orb_gpu=None, max_keyframes=120):
+    if (orb is None and orb_gpu is None) or not hasattr(cv2, 'imdecode'):
+        return []
+    keyframes = []
+    try:
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+            cols = {row[1] for row in conn.execute('PRAGMA table_info(Data)')}
+            if 'image' not in cols:
+                return []
+            poses = _optimized_poses(conn)
+            if not poses:
+                return []
+            avail_ids = [
+                row[0] for row in conn.execute('SELECT id FROM Data WHERE image IS NOT NULL ORDER BY id')
+                if row[0] > 0 and row[0] in poses
+            ]
+            # Select spatially/angularly distinct poses across the whole trajectory first,
+            # then uniformly subsample to <= max_keyframes so late-map rooms stay covered.
+            distinct = []
+            for nid in avail_ids:
+                pose = poses[nid]
+                planar = _planar(float(pose[0, 3]), float(pose[1, 3]), _yaw(pose))
+                if any(np.linalg.norm(planar[:2, 3] - prev[:2, 3]) < .75
+                       and abs(math.remainder(_yaw(planar) - _yaw(prev), 2 * math.pi)) < math.radians(22)
+                       for _, prev in distinct):
+                    continue
+                distinct.append((nid, planar))
+            if len(distinct) > max_keyframes:
+                pick = np.linspace(0, len(distinct) - 1, max_keyframes, dtype=int)
+                distinct = [distinct[int(i)] for i in pick]
+            if not distinct:
+                return []
+            planar_by_id = {nid: planar for nid, planar in distinct}
+            placeholders = ','.join('?' for _ in distinct)
+            for node_id, blob in conn.execute(
+                f'SELECT id, image FROM Data WHERE id IN ({placeholders}) ORDER BY id',
+                [nid for nid, _ in distinct],
+            ):
+                if not blob:
+                    continue
+                des = _orb_descriptors(blob, cv2, orb, orb_gpu=orb_gpu)
+                time.sleep(0)
+                if des is not None:
+                    keyframes.append((planar_by_id[node_id], des))
+    except sqlite3.Error:
+        return []
+    return keyframes
+
+
+def _orb_match_count(des_q, des_kf, bf):
+    if des_q is None or des_kf is None or len(des_q) < 2 or len(des_kf) < 2:
+        return 0
+    pairs = bf.knnMatch(des_q, des_kf, k=2)
+    return sum(1 for pair in pairs if len(pair) == 2 and pair[0].distance < .75 * pair[1].distance)
+
+
+class SavedMapNavigation:
+    """Own one serial worker per selected segment. No methods perform ROS I/O."""
+    _accepts_stop_event = True
+    _supports_subprocess = True
+
+    def __init__(self, database_path, *, stop_event=None):
+        import cv2
+
+        database = Path(database_path).resolve(strict=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if stop_event is not None:
+                grid_future = pool.submit(_grid, database, stop_event=stop_event)
+            else:
+                grid_future = pool.submit(_grid, database)
+            self._reference, self._height = _reference(database)
+            if stop_event is not None and stop_event.is_set():
+                grid_future.result()
+                raise ValueError('saved occupancy grid export cancelled')
+            self._tree = cv2.flann_Index(self._reference, dict(algorithm=1, trees=4))
+            self._origin = np.floor(self._reference[:, :2].min(axis=0) / _RESOLUTION) * _RESOLUTION - 1
+            self._layers = _build_layers(self._reference, self._origin, _RESOLUTION, .14, cv2)
+            self._coarse_layers = _build_layers(self._reference, self._origin, _COARSE_RESOLUTION, .32, cv2)
+            use_cuda = cuda_available() and hasattr(cv2, 'cuda')
+            self._conv_gpu = None
+            self._coarse_layers_gpu = None
+            self._padded_coarse_layers_gpu = None
+            self._padded_coarse_layers_cpu = [
+                np.pad(layer, ((_COARSE_PAD, _COARSE_PAD), (_COARSE_PAD, _COARSE_PAD)), mode='constant')
+                for layer in self._coarse_layers
+            ]
+            if (use_cuda and self._coarse_layers
+                    and self._coarse_layers[0].size >= _GPU_CONV_MIN_AREA
+                    and hasattr(cv2.cuda, 'createConvolution')
+                    and hasattr(cv2.cuda, 'copyMakeBorder')):
+                try:
+                    self._conv_gpu = cv2.cuda.createConvolution()
+                    layers_gpu = []
+                    padded_gpu = []
+                    for layer in self._coarse_layers:
+                        gm = cv2.cuda_GpuMat()
+                        gm.upload(np.ascontiguousarray(layer, dtype=np.float32))
+                        layers_gpu.append(gm)
+                        padded_gpu.append(
+                            cv2.cuda.copyMakeBorder(
+                                gm, _COARSE_PAD, _COARSE_PAD, _COARSE_PAD, _COARSE_PAD,
+                                cv2.BORDER_CONSTANT, 0.,
+                            )
+                        )
+                    self._coarse_layers_gpu = layers_gpu
+                    self._padded_coarse_layers_gpu = padded_gpu
+                except Exception:
+                    self._conv_gpu = None
+                    self._coarse_layers_gpu = None
+                    self._padded_coarse_layers_gpu = None
+            self._orb_gpu = self._bf_gpu = None
+            self._visual_all_des_gpu = None
+            self._visual_kf_idx = None
+            if hasattr(cv2, 'ORB_create') and hasattr(cv2, 'BFMatcher'):
+                self._orb = cv2.ORB_create(400)
+                self._bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+                if (use_cuda and hasattr(cv2.cuda, 'ORB_create')
+                        and hasattr(cv2.cuda, 'DescriptorMatcher_createBFMatcher')):
+                    try:
+                        self._orb_gpu = cv2.cuda.ORB_create(400)
+                        self._bf_gpu = cv2.cuda.DescriptorMatcher_createBFMatcher(cv2.NORM_HAMMING)
+                        # Warm up CUDA ORB context during parallel load so the first global search is fast.
+                        _warm = cv2.cuda_GpuMat()
+                        _warm.upload(np.zeros((64, 64), dtype=np.uint8))
+                        self._orb_gpu.detectAndComputeAsync(_warm, None)
+                    except Exception:
+                        self._orb_gpu = self._bf_gpu = None
+                self._visual_keyframes = _visual_keyframes(
+                    database, cv2, self._orb, orb_gpu=self._orb_gpu)
+                if self._bf_gpu is not None and self._visual_keyframes:
+                    try:
+                        all_des = np.ascontiguousarray(
+                            np.vstack([des for _, des in self._visual_keyframes]),
+                            dtype=np.uint8,
+                        )
+                        kf_idx = np.concatenate([
+                            np.full(len(des), i, dtype=np.int32)
+                            for i, (_, des) in enumerate(self._visual_keyframes)
+                        ])
+                        all_gpu = cv2.cuda_GpuMat()
+                        all_gpu.upload(all_des)
+                        self._visual_all_des_gpu = all_gpu
+                        self._visual_kf_idx = kf_idx
+                    except Exception:
+                        self._visual_all_des_gpu = None
+                        self._visual_kf_idx = None
+            else:
+                self._orb = self._bf = None
+                self._visual_keyframes = []
+            self.grid = grid_future.result()
+        self.reset()
+
+    def reset(self):
+        self._window = deque(maxlen=_WINDOW)
+        self._regular_search_stamp = 0
+        self._last_search = None
+        self._last_search_frames = 0
+        self._frames_seen = 0
+        self._correction = None
+        self._last_mapped = None
+        self._stamp = 0
+        self._match_stamp = 0
+        self._match_odom = None
+
+    def _nearest(self, points, *, checks=16):
+        indices, squared = self._tree.knnSearch(np.ascontiguousarray(points, dtype=np.float32),
+                                                1, params=dict(checks=checks))
+        return indices.ravel(), np.sqrt(squared.ravel())
+
+    def _refine(self, fit, pose, steps=16, *, checks=16):
+        # Fit XY/yaw around the predicted base centre. Preserve roll, pitch and height.
+        pose = pose.copy()
+        for _ in range(steps):
+            moved = _transform(fit, pose)
+            ids, distances = self._nearest(moved, checks=checks)
+            take = distances < .40
+            if np.count_nonzero(take) < 15:
+                break
+            arm = moved[take, :2] - pose[:2, 3]
+            diff = self._reference[ids[take], :2] - moved[take, :2]
+            w = np.minimum(1., .12 / np.maximum(distances[take], 1e-7))
+            ax, ay = arm[:, 0], arm[:, 1]
+            dx, dy = diff[:, 0], diff[:, 1]
+            sw = float(np.sum(w))
+            wax = float(np.dot(w, ax))
+            way = float(np.dot(w, ay))
+            H = np.array([[sw, 0., -way],
+                          [0., sw, wax],
+                          [-way, wax, float(np.dot(w, ax * ax + ay * ay)) + 1e-9]])
+            b = np.array([float(np.dot(w, dx)),
+                          float(np.dot(w, dy)),
+                          float(np.dot(w, ax * dy - ay * dx))])
+            try:
+                delta = np.linalg.solve(H, b)
+            except np.linalg.LinAlgError:
+                break
+            pose[:2, 3] += delta[:2]
+            pose[:2, :3] = _rotation(delta[2]) @ pose[:2, :3]
+            if np.linalg.norm(delta) < .0004:
+                break
+        return pose
+
+    def _validation(self, points, pose):
+        distances = self._nearest(_transform(points, pose))[1]
+        return float(np.mean(distances < _INLIER_DIST)), float(np.median(distances))
+
+    def _sparse_score_patch(self, band_points, yaw, cx, cy, half=2):
+        rot_t = _rotation(yaw).T
+        offsets_1d = np.arange(-half, half + 1, dtype=int)
+        gy, gx = np.meshgrid(cy + offsets_1d, cx + offsets_1d, indexing='ij')
+        gx_flat = gx.ravel()[:, None]
+        gy_flat = gy.ravel()[:, None]
+        scores = np.zeros(gx_flat.shape[0], dtype=np.float32)
+        for layer, pts in zip(self._layers, band_points):
+            if not len(pts):
+                continue
+            h, w = layer.shape
+            oxy = np.rint((pts @ rot_t) / _RESOLUTION).astype(int)
+            xs = gx_flat + oxy[:, 0][None, :]
+            ys = gy_flat + oxy[:, 1][None, :]
+            valid = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            scores += np.where(valid, layer[np.clip(ys, 0, h - 1), np.clip(xs, 0, w - 1)], 0.).sum(axis=1)
+        best_idx = int(np.argmax(scores))
+        return float(scores[best_idx]), int(gx_flat[best_idx, 0]), int(gy_flat[best_idx, 0])
+
+    def _candidates(self, fit):
+        import cv2
+
+        if not len(fit):
+            return []
+        bands = np.searchsorted(_HEIGHTS, fit[:, 2], side='right') - 1
+        band_points = [fit[bands == i, :2] for i in range(len(self._layers))]
+        max_r = float(np.max(np.linalg.norm(fit[:, :2], axis=1)))
+        coarse_radius = int(np.ceil(max_r / _COARSE_RESOLUTION)) + 1
+        coarse_shape = self._coarse_layers[0].shape
+        h_c, w_c = coarse_shape
+        padded_gpu = None
+        use_prepad_gpu = (
+            self._conv_gpu is not None
+            and getattr(self, '_padded_coarse_layers_gpu', None) is not None
+            and coarse_radius <= _COARSE_PAD
+        )
+        if use_prepad_gpu:
+            padded_gpu = self._padded_coarse_layers_gpu
+            pad_r = _COARSE_PAD
+        elif self._conv_gpu is not None and self._coarse_layers_gpu is not None:
+            try:
+                pad_r = coarse_radius
+                padded_gpu = [
+                    cv2.cuda.copyMakeBorder(lg, pad_r, pad_r, pad_r, pad_r, cv2.BORDER_CONSTANT, 0.)
+                    for lg in self._coarse_layers_gpu
+                ]
+            except Exception:
+                padded_gpu = None
+                pad_r = coarse_radius
+        else:
+            pad_r = _COARSE_PAD if coarse_radius <= _COARSE_PAD else coarse_radius
+        padded_cpu = (
+            getattr(self, '_padded_coarse_layers_cpu', None)
+            if pad_r == _COARSE_PAD else None
+        )
+        if padded_cpu is None and padded_gpu is None:
+            padded_cpu = [
+                np.pad(layer, ((pad_r, pad_r), (pad_r, pad_r)), mode='constant')
+                for layer in self._coarse_layers
+            ]
+        has_gpu_add = hasattr(cv2, 'cuda') and hasattr(cv2.cuda, 'add')
+        coarse_candidates = []
+        for angle in range(-180, 180, _COARSE_ANGLE_STEP):
+            yaw = math.radians(angle)
+            rot_t = _rotation(yaw).T
+            score = None
+            score_gpu = None
+            for idx, (layer, pts) in enumerate(zip(self._coarse_layers, band_points)):
+                if not len(pts):
+                    continue
+                oxy = np.rint((pts @ rot_t) / _COARSE_RESOLUTION).astype(int)
+                if padded_gpu is not None:
+                    try:
+                        xy = oxy + pad_r
+                        kernel = np.zeros((pad_r * 2 + 1, pad_r * 2 + 1), np.float32)
+                        np.add.at(kernel, (xy[:, 1], xy[:, 0]), 1.)
+                        k_gpu = cv2.cuda_GpuMat()
+                        k_gpu.upload(kernel)
+                        conv_out = self._conv_gpu.convolve(padded_gpu[idx], k_gpu, ccorr=True)
+                        if has_gpu_add:
+                            score_gpu = conv_out if score_gpu is None else cv2.cuda.add(score_gpu, conv_out)
+                        else:
+                            part = conv_out.download()
+                            score = part if score is None else (score + part)
+                        continue
+                    except Exception:
+                        padded_gpu = None
+                        if padded_cpu is None:
+                            padded_cpu = [
+                                np.pad(ly, ((pad_r, pad_r), (pad_r, pad_r)), mode='constant')
+                                for ly in self._coarse_layers
+                            ]
+                # Sparse CPU fallback: accumulate only occupied kernel offsets instead of dense filter2D.
+                if score is None:
+                    score = np.zeros(coarse_shape, dtype=np.float32)
+                uniq, counts = np.unique(oxy, axis=0, return_counts=True)
+                pad_layer = padded_cpu[idx]
+                for (dx, dy), cnt in zip(uniq.tolist(), counts.tolist()):
+                    y0 = pad_r + dy
+                    x0 = pad_r + dx
+                    if 0 <= y0 and y0 + h_c <= pad_layer.shape[0] and 0 <= x0 and x0 + w_c <= pad_layer.shape[1]:
+                        if cnt == 1:
+                            score += pad_layer[y0:y0 + h_c, x0:x0 + w_c]
+                        else:
+                            score += float(cnt) * pad_layer[y0:y0 + h_c, x0:x0 + w_c]
+            if score_gpu is not None:
+                gpu_part = score_gpu.download()
+                score = gpu_part if score is None else (score + gpu_part)
+            if score is None:
+                score = np.zeros(coarse_shape, dtype=np.float32)
+            for _ in range(4):
+                y, x = np.unravel_index(np.argmax(score), score.shape)
+                val = float(score[y, x])
+                if not np.isfinite(val):
+                    break
+                tx, ty = self._origin + np.array([x, y]) * _COARSE_RESOLUTION
+                coarse_candidates.append((val, tx, ty, yaw))
+                score[max(0, y - 3):y + 4, max(0, x - 3):x + 4] = -np.inf
+        seeds = []
+        for val, tx, ty, yaw in sorted(coarse_candidates, reverse=True, key=lambda c: c[0]):
+            if not any(math.hypot(tx - sx, ty - sy) < .6
+                       and abs(math.remainder(yaw - syaw, 2 * math.pi)) < math.radians(15)
+                       for sx, sy, syaw in seeds):
+                seeds.append((tx, ty, yaw))
+                if len(seeds) == 20:
+                    break
+        fine_candidates = []
+        for tx, ty, base_yaw in seeds:
+            cx = int(round((tx - self._origin[0]) / _RESOLUTION))
+            cy = int(round((ty - self._origin[1]) / _RESOLUTION))
+            for d_deg in _FINE_ANGLE_OFFSETS:
+                yaw = math.remainder(base_yaw + math.radians(d_deg), 2 * math.pi)
+                fscore, fx_i, fy_i = self._sparse_score_patch(band_points, yaw, cx, cy, half=2)
+                fx, fy = self._origin + np.array([fx_i, fy_i]) * _RESOLUTION
+                fine_candidates.append((fscore, _planar(fx, fy, yaw)))
+        distinct = []
+        for _, candidate in sorted(fine_candidates, reverse=True, key=lambda c: c[0]):
+            if not any(_near(candidate, other) for other in distinct):
+                distinct.append(candidate)
+                if len(distinct) == 8:
+                    break
+        return distinct
+
+    def _visual_scores(self, rgb_image):
+        if rgb_image is None or not self._visual_keyframes or self._orb is None or self._bf is None:
+            return []
+        import cv2
+        if (self._orb_gpu is not None and self._bf_gpu is not None
+                and self._visual_all_des_gpu is not None and self._visual_kf_idx is not None):
+            gray = _decode_gray(rgb_image, cv2)
+            if gray is not None and gray.shape[0] >= 64 and gray.shape[1] >= 64:
+                try:
+                    gpu_gray = cv2.cuda_GpuMat()
+                    gpu_gray.upload(np.ascontiguousarray(gray, dtype=np.uint8))
+                    _, gpu_des = self._orb_gpu.detectAndComputeAsync(gpu_gray, None)
+                    if gpu_des is None or gpu_des.empty() or gpu_des.size()[1] < 8:
+                        return []
+                    pairs = self._bf_gpu.knnMatch(gpu_des, self._visual_all_des_gpu, 4)
+                    counts = np.zeros(len(self._visual_keyframes), dtype=np.int32)
+                    kf_idx = self._visual_kf_idx
+                    for pair in pairs:
+                        if len(pair) < 2:
+                            continue
+                        m0 = pair[0]
+                        if m0.distance > _GPU_CROSS_KF_MAX_DIST:
+                            continue
+                        k0 = int(kf_idx[m0.trainIdx])
+                        # Find the best second-nearest match for Lowe ratio check
+                        # (prefer same-keyframe runner-up if present, otherwise next best).
+                        second = next((m for m in pair[1:] if int(kf_idx[m.trainIdx]) == k0), pair[1])
+                        if m0.distance < .75 * second.distance:
+                            counts[k0] += 1
+                    return [(int(counts[i]), self._visual_keyframes[i][0])
+                            for i in range(len(self._visual_keyframes))]
+                except Exception:
+                    pass
+        des_q = _orb_descriptors(rgb_image, cv2, self._orb)
+        if des_q is None:
+            return []
+        return [(_orb_match_count(des_q, des_kf, self._bf), kf_pose)
+                for kf_pose, des_kf in self._visual_keyframes]
+
+    def _in_free_space(self, pose):
+        """Return True when pose (x, y) lies inside a known free cell (0) of the saved grid."""
+        grid = getattr(self, 'grid', None)
+        if not isinstance(grid, dict) or 'data' not in grid:
+            return True
+        data = grid['data']
+        res = grid['resolution']
+        gx = int(math.floor((float(pose[0, 3]) - grid['origin_x']) / res))
+        gy = int(math.floor((float(pose[1, 3]) - grid['origin_y']) / res))
+        if not (0 <= gx < grid['width'] and 0 <= gy < grid['height']):
+            return False
+        return int(data[gy, gx]) == 0
+
+    def _global(self, *, rgb_image=None):
+        anchor = self._window[0][2]
+        inv = np.linalg.inv(anchor)
+        relative = [inv @ pose for _, _, pose in self._window]
+        has_visual_query = bool(self._visual_keyframes) and rgb_image is not None
+        moved_parallax = any(
+            np.linalg.norm(p[:2, 3]) >= 2 * _RESOLUTION or abs(_yaw(p)) >= math.radians(15)
+            for p in relative
+        )
+        # Near-identical stationary scans repeat the same features in both the
+        # fit and validation sets, producing confident aliases in long corridors.
+        # Only bypass the parallax requirement when live RGB matches saved visual keyframes.
+        if not moved_parallax and not has_visual_query:
+            return None, 0., 0., 1., 0
+        if any(np.linalg.norm(p[:3, 3]) > 2 * _SCAN_RANGE for p in relative):
+            return None, 0., 0., 1., 0
+        vis_matches = self._visual_scores(rgb_image) if has_visual_query else []
+        scans = [_transform(scan, p) for (_, scan, _), p in zip(self._window, relative)]
+        if len(scans) == 1:
+            sampled = _voxel(scans[0], .17)
+            fit, hold = sampled[::2], sampled[1::2]
+            if len(fit) < 15 or len(hold) < 15:
+                return None, 0., 0., 1., 0
+        else:
+            fit = _voxel(np.concatenate(scans[::3]), .19)
+            hold = _voxel(np.concatenate([s for n, s in enumerate(scans) if n % 3]), .17)
+        if len(fit) > _MAX_GLOBAL_FIT_POINTS:
+            fit = fit[::max(1, len(fit) // _MAX_GLOBAL_FIT_POINTS)]
+        if len(hold) > _MAX_GLOBAL_FIT_POINTS:
+            hold = hold[::max(1, len(hold) // _MAX_GLOBAL_FIT_POINTS)]
+        candidates = self._candidates(fit)
+        # Visual retrieval: inject top strong ORB keyframes as extra candidates so
+        # narrow-FOV cameras can disambiguate geometrically identical walls.
+        if vis_matches:
+            # Map each visual keyframe (captured at the latest window pose) back to window[0].
+            rel_last = relative[-1]
+            rel_last_inv = np.linalg.inv(rel_last)
+            added = 0
+            for count, kf_pose in sorted(vis_matches, key=lambda c: c[0], reverse=True):
+                if count < 18:
+                    break
+                anchor_guess = kf_pose @ rel_last_inv
+                if not any(_near(anchor_guess, other) for other in candidates):
+                    candidates.append(anchor_guess)
+                    added += 1
+                    if added == 2:
+                        break
+        if not candidates:
+            return None, 0., 0., 1., 0
+
+        def _vis_support(anchor_pose):
+            if not vis_matches:
+                return 0., 0
+            latest_pose = anchor_pose @ relative[-1]
+            best_m = max(
+                (count for count, kf_pose in vis_matches
+                 if np.linalg.norm(latest_pose[:2, 3] - kf_pose[:2, 3]) < 2.5
+                 and abs(math.remainder(_yaw(latest_pose) - _yaw(kf_pose), 2 * math.pi)) < math.radians(50)),
+                default=0,
+            )
+            return min(1., best_m / 30.), best_m
+
+        # Refine all distinct candidates in 3D before picking the best.
+        # Reject physically impossible candidates whose latest pose lands inside
+        # an occupied or unknown cell of the saved occupancy grid.
+        stage1 = []
+        for candidate in candidates:
+            pose = self._refine(fit, candidate, steps=6, checks=8)
+            if not self._in_free_space(pose @ relative[-1]):
+                continue
+            score, med_err = self._validation(hold, pose)
+            vscore, vm = _vis_support(pose)
+            stage1.append((score, med_err, vscore, vm, pose))
+        if not stage1:
+            return None, 0., 0., 1., 0
+        stage1.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
+        # Polish top 3 candidates with full-accuracy FLANN checks and rank by geometry + visual support.
+        checks = []
+        for idx, (s1, e1, v1, vm1, pose) in enumerate(stage1):
+            if idx < 3:
+                pose = self._refine(fit, pose, steps=8, checks=16)
+                if not self._in_free_space(pose @ relative[-1]):
+                    continue
+                s2, e2 = self._validation(hold, pose)
+                v2, vm2 = _vis_support(pose)
+                checks.append((s2, e2, v2, vm2, pose))
+            else:
+                checks.append((s1, e1, v1, vm1, pose))
+        if not checks:
+            return None, 0., 0., 1., 0
+        checks.sort(key=lambda c: (c[0] - .5 * c[1] + .35 * c[2], c[0]), reverse=True)
+        score, med_err, _, best_vm, best = checks[0]
+        rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
+        best_latest = best @ relative[-1]
+        rival_vm_checks = max(
+            (vm for _, _, _, vm, p in checks[1:]
+             if np.linalg.norm(p[:2, 3] - best[:2, 3]) >= 2.5
+             or abs(math.remainder(_yaw(p) - _yaw(best), 2 * math.pi)) >= math.radians(50)),
+            default=0,
+        )
+        rival_vm_global = max(
+            (count for count, kf_pose in vis_matches
+             if np.linalg.norm(kf_pose[:2, 3] - best_latest[:2, 3]) >= 2.5
+             or abs(math.remainder(_yaw(kf_pose) - _yaw(best_latest), 2 * math.pi)) >= math.radians(50)),
+            default=0,
+        )
+        rival_vm = max(rival_vm_checks, rival_vm_global)
+        visual_confirmed = (
+            has_visual_query
+            and best_vm >= 20
+            and best_vm >= max(int(rival_vm * 1.5), rival_vm + 8)
+        )
+        if visual_confirmed:
+            accepted = score >= _GLOBAL_ACCEPT_INLIER and med_err <= _GLOBAL_ACCEPT_MEDIAN
+        elif has_visual_query:
+            # Without visual confirmation, require clear geometric uniqueness over the
+            # best distinct rival so symmetric walls in a room never alias.
+            margin = .08 if moved_parallax else .12
+            accepted = (score >= .78 and (score - rival) >= margin
+                        and med_err <= _GLOBAL_ACCEPT_MEDIAN)
+        else:
+            accepted = (moved_parallax and score >= .78 and (score - rival) >= .12
+                        and med_err <= _GLOBAL_ACCEPT_MEDIAN)
+        correction = best @ inv if accepted else None
+        return correction, score, rival, med_err, best_vm
+
+    def _verify_after_odom_gap(self, fit, hold, mapped, score):
+        # Only the current scan can distinguish the predicted location from
+        # an identical corridor after an unobserved change in odometry.
+        for candidate in self._candidates(fit):
+            rival = self._refine(fit, candidate, steps=8, checks=16)
+            if not _near(rival, mapped) and score - self._validation(hold, rival)[0] < .12:
+                return False
+        return True
+
+    def observe(self, stamp_ns, body_points, odom_from_body, *, stationary_since_ns=None,
+                reacquiring=False, odom_gap_stamp_ns=None, rgb_image=None, prior_map_pose=None):
+        """Accept matched capture-time inputs. Every emitted pose verifies the current scan."""
+        result = dict(status='searching', pose=None, stamp_ns=stamp_ns, last_match_stamp_ns=None,
+                      inlier_fraction=0., median_error=None, scan_points=0)
+        if stamp_ns <= self._stamp or (odom_gap_stamp_ns is not None and stamp_ns < odom_gap_stamp_ns):
+            return result
+        previous_stamp, self._stamp = self._stamp, stamp_ns
+        pose = np.asarray(odom_from_body, dtype=float)
+        scan = _scan(body_points)
+        result['scan_points'] = len(scan)
+        if pose.shape != (4, 4) or not np.isfinite(pose).all():
+            self.reset()
+            return result
+        if len(scan) < _MIN_POINTS:
+            return result
+        if self._window and stamp_ns - self._window[-1][0] > _MAX_MATCH_GAP_NS:
+            self._window.clear()
+        # Every global fit and its held-out views must belong to the current
+        # odometry run, including during initial acquisition or another search.
+        while self._window and odom_gap_stamp_ns is not None and self._window[0][0] < odom_gap_stamp_ns:
+            self._window.popleft()
+        # A jump must not become a displacement-sized correlation kernel.
+        while self._window and np.linalg.norm(self._window[0][2][:3, 3] - pose[:3, 3]) > 2 * _SCAN_RANGE:
+            self._window.popleft()
+        self._window.append((stamp_ns, scan, pose.copy()))
+        self._frames_seen += 1
+        correction = self._correction
+        odom_gap = (correction is not None and odom_gap_stamp_ns is not None
+                    and self._match_stamp < odom_gap_stamp_ns)
+        if odom_gap:
+            # Try the old transform once as a hypothesis. If the new scan
+            # cannot distinguish it globally, collect a fresh cold-start window.
+            self._correction = None
+        # A poor frame emits no pose. Its next neighbour may still verify the last
+        # map/odom transform. Beyond a short odometry baseline require global evidence.
+        long_gap = stamp_ns - self._match_stamp > _MAX_MATCH_GAP_NS
+        stayed_still = stationary_since_ns is not None and stationary_since_ns <= self._match_stamp
+        if correction is not None and ((long_gap and not stayed_still) or
+                np.linalg.norm(pose[:3, 3] - self._match_odom[:3, 3]) > _SCAN_RANGE):
+            self._correction = correction = None
+            # A cold reacquisition needs new viewpoints. Pre-loss scans can
+            # otherwise decide which identical corridor the robot now occupies.
+            while self._window and self._window[0][0] <= self._match_stamp:
+                self._window.popleft()
+        # Fast local-prior re-lock across short odometry segment resets (e.g. ESKF warm re-lock).
+        if correction is None and prior_map_pose is not None:
+            prior = np.asarray(prior_map_pose, dtype=float).copy()
+            if prior.shape == (4, 4) and np.isfinite(prior).all():
+                prior[2, 3] -= self._height
+                sampled_p = _voxel(scan, .17)
+                if len(sampled_p) >= 30:
+                    refined_p = self._refine(sampled_p[::2], prior, steps=10, checks=16)
+                    p_frac, p_err = self._validation(sampled_p[1::2], refined_p)
+                    if p_frac >= .70 and p_err <= .11 and _near(refined_p, prior):
+                        correction = refined_p @ np.linalg.inv(pose)
+        has_visual_query = bool(self._visual_keyframes) and rgb_image is not None
+        if correction is None:
+            if len(self._window) < _WINDOW:
+                if not has_visual_query:
+                    return result
+                if self._last_search is not None:
+                    last_stamp, last_pose = self._last_search
+                    dt = stamp_ns - last_stamp
+                    moved_far = not _near(pose, last_pose)
+                    if not ((moved_far and dt >= 1_000_000_000)
+                            or (dt >= 2_000_000_000 and self._frames_seen - self._last_search_frames >= 3)):
+                        return result
+            # The middle timestamp advances past the regular search after
+            # half a window of new scans. Extra attempts must not postpone it.
+            elif self._window[_WINDOW // 2 - 1][0] >= self._regular_search_stamp:
+                self._regular_search_stamp = stamp_ns
+            else:
+                last_stamp, last_pose = self._last_search
+                dt = stamp_ns - last_stamp
+                moved_far = not _near(pose, last_pose)
+                if has_visual_query:
+                    if not ((moved_far and dt >= 1_000_000_000)
+                            or (dt >= 2_000_000_000 and self._frames_seen - self._last_search_frames >= 3)):
+                        return result
+                elif dt < 2_000_000_000 or not moved_far:
+                    return result
+            self._last_search = stamp_ns, pose.copy()
+            self._last_search_frames = self._frames_seen
+            correction, score, rival, med_err, vis_matches = self._global(rgb_image=rgb_image)
+            result.update(global_inlier_fraction=score, alternative_fraction=rival,
+                          global_median_error=med_err, visual_matches=vis_matches)
+            if correction is None:
+                return result
+        # When the robot is verified stationary since the last match, anchor the
+        # prediction to the last verified map pose rather than propagating slow
+        # odometry/IMU drift into map_pose.
+        if (stayed_still and not odom_gap and self._last_mapped is not None
+                and self._correction is not None):
+            predicted = self._last_mapped.copy()
+        else:
+            predicted = correction @ pose
+        # Disjoint voxels from the current frame fit and independently check the update.
+        sampled = _voxel(scan, .17)
+        predicted_fraction, predicted_error = self._validation(sampled[1::2], predicted)
+        refined = self._refine(sampled[::2], predicted, steps=5)
+        fraction, error = self._validation(sampled[1::2], refined)
+        # Avoid ratcheting along a repeated wall on stationary scans, while still
+        # allowing ICP to pull back small odometry drift (>= 4 mm error reduction).
+        reacquire_min = _GLOBAL_ACCEPT_INLIER if has_visual_query else .78
+        track_min = .55 if has_visual_query else .64
+        if (stayed_still and not odom_gap and self._last_mapped is not None
+                and predicted_fraction >= track_min and predicted_error <= .18):
+            refined, fraction, error = predicted, predicted_fraction, predicted_error
+        elif (predicted_fraction >= reacquire_min
+                and fraction < predicted_fraction + .015
+                and predicted_error - error < .004):
+            refined, fraction, error = predicted, predicted_fraction, predicted_error
+        result['inlier_fraction'] = fraction
+        result['median_error'] = error
+        # A global window can match earlier views even when the current scan has left the map.
+        reacquiring = (self._correction is None or reacquiring or long_gap
+                       or previous_stamp != self._match_stamp)
+        min_inlier = reacquire_min if reacquiring else track_min
+        if reacquiring and fraction < min_inlier:
+            refined = self._refine(sampled[::2], predicted)
+            fraction, error = self._validation(sampled[1::2], refined)
+            result['inlier_fraction'] = fraction
+            result['median_error'] = error
+        max_med = .14 if reacquiring else .18
+        if fraction < min_inlier or error > max_med or not _near(refined, predicted):
+            return result
+        if odom_gap and not self._verify_after_odom_gap(sampled[::2], sampled[1::2], refined, fraction):
+            return result
+        self._match_odom = pose.copy()
+        self._match_stamp = stamp_ns
+        self._correction = refined @ np.linalg.inv(pose)
+        self._last_mapped = refined.copy()
+        mapped = refined.copy()
+        mapped[2, 3] += self._height
+        result.update(status='localized', pose=mapped, last_match_stamp_ns=stamp_ns)
+        return result
+
+
+def _write_frame(stream, obj):
+    import pickle
+    import struct
+    payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    stream.write(struct.pack('<I', len(payload)) + payload)
+    stream.flush()
+
+
+def _read_exact_fd(fd, size, *, stop_event=None, proc=None):
+    import os
+    import select
+    buf = bytearray()
+    while len(buf) < size:
+        if stop_event is not None and stop_event.is_set():
+            raise ValueError('saved map navigation cancelled')
+        if stop_event is not None or proc is not None:
+            ready, _, _ = select.select([fd], [], [], .05)
+            if not ready:
+                if proc is not None and proc.poll() is not None:
+                    raise ValueError('saved map navigation worker exited unexpectedly')
+                continue
+        chunk = os.read(fd, size - len(buf))
+        if not chunk:
+            raise EOFError('saved map navigation worker closed')
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_frame(stream, *, stop_event=None, proc=None):
+    import pickle
+    import struct
+    if stop_event is not None or proc is not None:
+        fd = stream.fileno()
+        header = _read_exact_fd(fd, 4, stop_event=stop_event, proc=proc)
+        (size,) = struct.unpack('<I', header)
+        if size > _MAX_IPC_FRAME_BYTES:
+            raise ValueError(f'IPC frame too large: {size}')
+        data = _read_exact_fd(fd, size, stop_event=stop_event, proc=proc)
+        return pickle.loads(data)
+    header = stream.read(4)
+    if len(header) < 4:
+        raise EOFError('saved map navigation worker closed')
+    (size,) = struct.unpack('<I', header)
+    if size > _MAX_IPC_FRAME_BYTES:
+        raise ValueError(f'IPC frame too large: {size}')
+    data = stream.read(size)
+    if len(data) < size:
+        raise EOFError('truncated frame from saved map navigation worker')
+    return pickle.loads(data)
+
+
+def _saved_nav_worker_stdio(database_path):
+    """Run SavedMapNavigation in its own process via stdin/stdout so its GIL/CPU/CUDA work never starves rgbd_odometry."""
+    import os
+    import sys
+    # Duplicate OS fd 1 for clean binary IPC, then redirect fd 1 -> fd 2 so any
+    # C/C++ stdout log (OpenCV/CUDA/SQLite) can never corrupt the binary stream.
+    ipc_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    stdin = sys.stdin.buffer
+    stdout = os.fdopen(ipc_fd, 'wb', buffering=0)
+    try:
+        matcher = SavedMapNavigation(database_path)
+        _write_frame(stdout, ('ready', matcher.grid, len(getattr(matcher, '_visual_keyframes', ()))))
+    except Exception as error:
+        try:
+            _write_frame(stdout, ('error', str(error)))
+        except Exception:
+            pass
+        return
+    while True:
+        try:
+            cmd = _read_frame(stdin)
+        except (EOFError, OSError):
+            break
+        op = cmd[0]
+        if op == 'close':
+            break
+        elif op == 'reset':
+            matcher.reset()
+            _write_frame(stdout, ('ok', None))
+        elif op == 'observe':
+            _, stamp_ns, points, odom, kwargs = cmd
+            try:
+                res = matcher.observe(stamp_ns, points, odom, **kwargs)
+                _write_frame(stdout, ('ok', res))
+            except Exception as error:
+                _write_frame(stdout, ('error', str(error)))
+
+
+class SubprocessSavedMapNavigation:
+    """Proxy running SavedMapNavigation in a dedicated child process (own GIL & CPU core)."""
+    _accepts_stop_event = True
+
+    def __init__(self, database_path, *, stop_event=None):
+        import os
+        import sys
+        import threading
+        self._lock = threading.Lock()
+        self._stop_event = stop_event
+        perception_root = str(Path(__file__).resolve().parents[1])
+        env = os.environ.copy()
+        prev = env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = perception_root + (os.pathsep + prev if prev else '')
+        self._proc = subprocess.Popen(
+            [sys.executable, '-m', 'plugins.pointcloud_slam_navigation', str(database_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            env=env,
+        )
+        try:
+            reply = self._recv()
+        except Exception:
+            self.close()
+            raise
+        if reply[0] != 'ready':
+            self.close()
+            raise ValueError(reply[1])
+        self.grid = reply[1]
+        self._visual_keyframes = [None] * int(reply[2])
+
+    def _recv(self):
+        return _read_frame(self._proc.stdout, stop_event=self._stop_event, proc=self._proc)
+
+    def reset(self):
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                _write_frame(self._proc.stdin, ('reset',))
+                self._recv()
+
+    def observe(self, stamp_ns, points, odom, **kwargs):
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                raise ValueError('saved map navigation worker is closed')
+            pts = np.ascontiguousarray(_scan(points), dtype=np.float32)
+            pose = np.ascontiguousarray(odom, dtype=np.float64)
+            _write_frame(self._proc.stdin, ('observe', stamp_ns, pts, pose, kwargs))
+            kind, payload = self._recv()
+            if kind != 'ok':
+                raise ValueError(payload)
+            return payload
+
+    def close(self):
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                try:
+                    _write_frame(proc.stdin, ('close',))
+                except Exception:
+                    pass
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+if __name__ == '__main__':
+    import sys as _sys
+    if len(_sys.argv) >= 2:
+        _saved_nav_worker_stdio(_sys.argv[1])
