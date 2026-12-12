@@ -294,6 +294,13 @@ class PerceptionBundle:
             self._plugins.append(TableDbPlugin(plugins_cfg.get("table_db", {}), executor))
             log.info("TableDbPlugin loaded")
 
+        if plugins_cfg.get("rag_knowledge", {}).get("enabled", False):
+            from plugins.rag_knowledge import RagKnowledgePlugin
+            intake_cfg = cfg.get("file_intake") or {}
+            self._plugins.append(RagKnowledgePlugin(
+                plugins_cfg["rag_knowledge"], str(intake_cfg.get("dir", "/models/uploads"))))
+            log.info("RagKnowledgePlugin loaded")
+
         if plugins_cfg.get("soundevent", {}).get("enabled", False):
             from plugins.soundevent import SoundEventPlugin
             self._plugins.append(SoundEventPlugin(plugins_cfg["soundevent"], executor))
@@ -352,6 +359,10 @@ class PerceptionBundle:
         if plugin is None:
             return None
         return plugin.dispatch(name, args)
+
+    def omits_payload_logs(self, full_name: str) -> bool:
+        plugin, _ = self._plugin_for(full_name)
+        return getattr(plugin, "OMIT_PAYLOAD_LOGS", False)
 
     def owns(self, full_name: str) -> bool:
         """True when some loaded plugin claims this tool name.
@@ -590,8 +601,11 @@ def make_handler():
                     # stream carries a stream key in `url`. Omit its arguments
                     # from the MCP log so the key never lands in plain text on disk.
                     stream_call = (name == 'stream' or name.startswith('stream_'))
+                    omit_payload = _bundle.omits_payload_logs(name)
                     if not is_info:
-                        if music_call:
+                        if omit_payload:
+                            log.info("[mcp] tools/call: %s (payload omitted)", name)
+                        elif music_call:
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")
                         elif stream_call:
                             log.info("[mcp] tools/call: stream (payload omitted)")
@@ -615,7 +629,9 @@ def make_handler():
                             err(-32601, f"Unknown tool: {name}")
                     else:
                         if not is_info:
-                            if music_call:
+                            if omit_payload:
+                                log.info("[mcp] %s result received (payload omitted)", name)
+                            elif music_call:
                                 log.info("[mcp] phanthy_music result received (payload omitted)")
                             else:
                                 log.info(f"[mcp] tools/call result: {json.dumps(result)[:200]}")

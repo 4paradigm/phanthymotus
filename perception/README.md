@@ -4843,6 +4843,16 @@ autoload on, **176 passed** with it off.
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_measure_*.py -q
 ```
 
+## RAG 知识库（`rag_knowledge`）
+
+在画布添加卡片，并从决策节点添加执行绑定，让 Agent 可以查询资料。
+
+1. 在卡片选择 `import_document`，上传 UTF-8 的 `.txt` 或 `.md`，单文件上限 256 KiB。同名上传会更新该文档。
+2. 调用 `search`，用手册中的设备名或关键词检索。返回原文、文件名和从 1 开始的行号。无匹配时返回 `found: false`。
+3. 用 `list_documents` 查看资料编号。要移除资料时，调用 `remove_document` 并填写文档编号和 `confirm=true`。
+
+首版采用 SQLite FTS5 关键词检索，支持中文与英文，由 Agent 基于返回的原文作答。索引存于 `/models/rag_knowledge`，服务重启和临时上传文件过期后仍可查询已导入的资料。
+
 ## `table_db` 卡片
 
 基于 SQLite 的**数据表存储卡片**（单库多表，表为最大一级）。调用方主要是 LLM，所以动作和参数贴近 SQL 原语：
