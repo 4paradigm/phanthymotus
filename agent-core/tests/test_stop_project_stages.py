@@ -26,11 +26,14 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections import deque
+from unittest.mock import Mock
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
+import collector  # noqa: E402
 import config as config_mod  # noqa: E402
 from api import config as api_config  # noqa: E402
 
@@ -78,6 +81,7 @@ class Recorder:
 @pytest.fixture
 def rig(monkeypatch):
     rec = Recorder()
+    monkeypatch.setattr(config_mod, 'main', {})
     config_mod.main['canvas_layout'] = {'cards': list(CARDS)}
     config_mod.main['core'] = {'project_running': True}
 
@@ -110,6 +114,62 @@ def test_agent_loop_stops_before_any_mcp_call(rig):
     # 第一条 MCP 调用必须发生在那条广播之后
     assert rig.types().index('project_state') < rig.types().index('project_stop_begin')
     assert config_mod.main['core']['project_running'] is False
+
+
+@pytest.mark.parametrize('active', [True, False], ids=['active-turn', 'queued-only'])
+def test_stop_discards_queued_work_before_reporting_stopped(rig, monkeypatch, capsys, active):
+    stale = {'source': 'test', 'text': 'queued before stop'}
+    for name in ('_priority_pending', '_bg_buffer'):
+        monkeypatch.setattr(collector, name, deque([stale, stale]))
+    for name in ('_steering_queue', '_output'):
+        queue = asyncio.Queue()
+        queue.put_nowait(stale)
+        queue.put_nowait(stale)
+        monkeypatch.setattr(collector, name, queue)
+
+    monkeypatch.setattr(collector, '_busy', active)
+    monkeypatch.setattr(collector, '_cancel_event', None)
+    signal = asyncio.Event() if active else None
+    collector.set_cancel_event(signal)
+    cancel = collector.cancel_active_turn
+    observed = []
+
+    def observe_cancel():
+        result = cancel()
+        observed.append((config_mod.main['core']['project_running'], rig.types(), result))
+        return result
+
+    monkeypatch.setattr(collector, 'cancel_active_turn', observe_cancel)
+
+    async def scenario():
+        assert (await api_config.api_stop_project())['ok'] is True
+        assert observed == [(False, [], active)]
+        assert signal is None or signal.is_set()
+        assert not collector._priority_pending and not collector._bg_buffer
+        assert collector._steering_queue.empty() and collector._output.empty()
+        collector.set_busy(False)  # run_forever's finally must not resurrect stale work
+        assert collector._output.empty()
+        assert rig.events[0] == {'type': 'project_state', 'payload': {'running': False}}
+        await api_config._stop_teardown_task
+
+    asyncio.run(scenario())
+    lines = capsys.readouterr().out.splitlines()
+    assert ('[stop-project] agent loop stopped (cancelled active turn)' in lines) is active
+
+
+def test_cancel_helper_error_does_not_block_first_stage_or_teardown(rig, monkeypatch):
+    cancel = Mock(side_effect=RuntimeError('test cancellation failure'))
+    monkeypatch.setattr(collector, 'cancel_active_turn', cancel)
+
+    async def scenario():
+        assert (await api_config.api_stop_project())['ok'] is True
+        cancel.assert_called_once_with()
+        assert config_mod.main['core']['project_running'] is False
+        assert rig.events[0] == {'type': 'project_state', 'payload': {'running': False}}
+        await api_config._stop_teardown_task
+        assert rig.types()[-1] == 'project_stop_done'
+
+    asyncio.run(scenario())
 
 
 def test_a_hanging_device_does_not_delay_the_agent_stop(rig):
