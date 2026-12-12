@@ -63,8 +63,11 @@ RUN curl -fsSL https://mirrors.tuna.tsinghua.edu.cn/rosdistro/ros.key \
 #   cuda/lib/   → /usr/local/cuda/lib64     (libcudart, libcublas*, libnvrtc*, …)
 #   trt/lib/    → /usr/lib/aarch64-linux-gnu (libnvinfer*, libnvonnxparser*)
 #   MANIFEST    versions, recorded as /etc/driveos.env
-COPY runtime/ /tmp/driveos-runtime/
-RUN set -e; cd /tmp/driveos-runtime && sha256sum --strict -c SHA256SUMS && \
+# Bind-mounted, not COPY'd: a COPY is a layer of its own, so the capture was
+# stored twice — once as copied in and once where `cp` put it (2.37 GB each
+# with r2's cuDNN). The mount leaves only the installed copy.
+RUN --mount=type=bind,source=runtime,target=/tmp/driveos-runtime \
+    set -e; cd /tmp/driveos-runtime && sha256sum --strict -c SHA256SUMS && \
     mkdir -p /usr/local/cuda/lib64 && \
     cp -a cuda/lib/. /usr/local/cuda/lib64/ && \
     cp -a trt/lib/. /usr/lib/aarch64-linux-gnu/ && \
@@ -72,8 +75,7 @@ RUN set -e; cd /tmp/driveos-runtime && sha256sum --strict -c SHA256SUMS && \
     # VITS2 runner — only finds an unversioned name in the ldconfig cache.
     ln -sf libcudart.so.12 /usr/local/cuda/lib64/libcudart.so && \
     echo /usr/local/cuda/lib64 > /etc/ld.so.conf.d/cuda.conf && ldconfig && \
-    cp MANIFEST /etc/driveos.env && \
-    rm -rf /tmp/driveos-runtime
+    cp MANIFEST /etc/driveos.env
 
 # ── TensorRT Python bindings ───────────────────────────────────────────────
 # The bindings-only wheel: it links against the system libnvinfer above rather
