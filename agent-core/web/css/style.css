@@ -7561,7 +7561,7 @@ html, body {
   gap: 8px;
   margin-top: 12px;
 }
-.channel-qq-onboarding {
+.channel-qr-onboarding {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   justify-items: center;
@@ -7569,13 +7569,13 @@ html, body {
   padding: 8px 0;
   text-align: center;
 }
-.channel-qq-onboarding [role="status"] {
+.channel-qr-onboarding [role="status"] {
   max-width: 32ch;
   font-size: 0.95rem;
   font-weight: 600;
   line-height: 1.6;
 }
-.channel-qq-onboarding img:not([hidden]) {
+.channel-qr-onboarding img:not([hidden]) {
   display: block;
   width: min(204px, 100%);
   height: auto;
@@ -7585,7 +7585,7 @@ html, body {
   border-radius: 12px;
   box-shadow: var(--shadow-sm);
 }
-.channel-qq-onboarding .channel-form-actions {
+.channel-qr-onboarding .channel-form-actions {
   justify-content: center;
   flex-wrap: wrap;
   margin-top: 0;

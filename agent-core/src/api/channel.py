@@ -194,7 +194,7 @@ async def qq_group(channel_id: str, req: QQGroupSetting):
     return {'group_enabled': req.group_enabled}
 
 
-class QQSessionRef(BaseModel):
+class QRSessionRef(BaseModel):
     session_id: str = Field(min_length=43, max_length=43)
 
 
@@ -215,7 +215,7 @@ async def start_qq_qr(response: fastapi.Response):
 
 
 @router.post('/qq/qr/{action}')
-async def qq_qr_session(action: str, req: QQSessionRef, response: fastapi.Response):
+async def qq_qr_session(action: str, req: QRSessionRef, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
     session = _qq_setup().get(req.session_id)
     if session is None or action not in ('status', 'cancel'):
@@ -223,6 +223,41 @@ async def qq_qr_session(action: str, req: QQSessionRef, response: fastapi.Respon
     if action == 'cancel':
         session.cancel()
     return await asyncio.to_thread(session.snapshot)
+
+
+class WecomQRStartReq(BaseModel):
+    channel_id: str = Field(min_length=1)
+    bot_name: str = ''
+
+
+def _wecom_setup():
+    if not auth.is_enabled():
+        raise fastapi.HTTPException(403, 'Enable Dashboard authentication before connecting WeCom')
+    from channel import wecom_qr_onboarding
+    return wecom_qr_onboarding
+
+
+@router.post('/wecom/qr/start')
+async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
+    response.headers['Cache-Control'] = 'no-store'
+    try:
+        session = await _wecom_setup().start(req.channel_id, req.bot_name)
+    except ValueError as exc:
+        raise fastapi.HTTPException(400, str(exc)) from exc
+    if session is None:
+        raise fastapi.HTTPException(429, 'Too many QR sessions')
+    return session
+
+
+@router.post('/wecom/qr/{action}')
+async def wecom_qr_session(action: str, req: QRSessionRef, response: fastapi.Response):
+    response.headers['Cache-Control'] = 'no-store'
+    session = _wecom_setup().get(req.session_id)
+    if session is None or action not in ('status', 'cancel'):
+        raise fastapi.HTTPException(404, 'WeCom QR session not found')
+    if action == 'cancel':
+        session.cancel()
+    return session.snapshot()
 
 
 # ── User Management ──────────────────────────────────────────────────────────
