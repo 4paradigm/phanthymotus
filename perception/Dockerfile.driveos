@@ -42,6 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-six python3-sympy python3-tqdm python3-typing-extensions \
         python3-joblib python3-attr python3-regex python3-babel python3-isodate \
         python3-rdflib python3-uritemplate python3-dateutil python3-termcolor \
+        python3-typeguard python3-click python3-jieba \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
@@ -60,6 +61,7 @@ RUN pip3 install --require-hashes --no-deps --no-build-isolation \
 # Fail the build, not the card, on a missing native dependency.
 RUN python3 -c '\
 import cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp; \
+import wetext, jieba, g2p_en, inflect, nltk; \
 from ai_edge_litert.interpreter import Interpreter; \
 from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
 cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \

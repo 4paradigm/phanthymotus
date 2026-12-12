@@ -1120,6 +1120,15 @@ VITS2_MODEL_ARCHIVES = {
         "size": 62549149,
         "sha256": "317c108357788e7e9d2c227348a72268866d169d25c9c9ee49eedc47d69ed191",
     },
+    # DRIVE OS 7 (A3 ADU): the v6 fp32 ONNX + the jp61 release's frontend,
+    # compiled on the ADU with deploy/driveos/tools/build_vits2_models.py at
+    # builder level 3 (verify passed). On the A3: 4.0 s of speech in 91 ms,
+    # SenseVoice reads both test sentences back verbatim.
+    "dos70": {
+        "archive": "vits2-zh-en-male-16k-v6-tensorrt-dos70-trt10.13-thor.tar.gz",
+        "size": 60001794,
+        "sha256": "a7e8fc4fa0695a61b3b3142be447d8815e41b8e9a5cf099c0104aaabcd9b25df",
+    },
 }
 
 

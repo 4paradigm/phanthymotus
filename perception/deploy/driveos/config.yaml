@@ -4,12 +4,14 @@
 # `dos70` family on this platform and utils/model_downloader.py fetches it.
 plugins:
   tts:
-    # No dos70 VITS2 / Kokoro-TRT engines yet: the sherpa engines only, on the
-    # GPU. First audio on the A3 (2026-12-12), gpu vs cpu: mms-th 334 vs 1760 ms,
+    # VITS2 has a dos70 TensorRT release (RTF 0.02 on the A3); the Kokoro-TRT
+    # voices (phanthyvoice-*) do not yet. The sherpa engines run on the GPU —
+    # first audio on the A3 (2026-12-12), gpu vs cpu: mms-th 334 vs 1760 ms,
     # kokoro-multi 871 vs 5611 ms (gpu fetches the fp32 archive), matcha 370 vs
-    # 298 ms. One device key covers every engine, so gpu.
+    # 298 ms. One device key covers every engine, so gpu. Matcha stays the
+    # default until VITS2 has been heard on the A3's speaker.
     engine: matcha-zh-en
-    available_engines: [matcha-zh-en, mms-th, kokoro-multi]
+    available_engines: [matcha-zh-en, vits2-zh-en, mms-th, kokoro-multi]
     # model_dir follows the *configured* engine (tts.py _model_dir_for); the
     # shared default points at VITS2's directory, which Matcha must not use.
     model_dir: /models/sherpa-onnx/tts
