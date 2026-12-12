@@ -292,6 +292,8 @@ def _guess_data_type(tools: list, resources: list, name: str) -> str:
         ('control/eef',      ('eef', 'end_effector_pose', 'servo_eef', 'cartesian')),
         ('control/attitude', ('attitude', 'roll', 'pitch', 'yaw', 'setpoint')),
         ('control/waypoint', ('waypoint', 'navigate_to', 'goto')),
+        ('control/head_velocity', ('head_velocity', 'head_cmd', 'head_servo')),
+        ('control/waist_velocity', ('waist_velocity', 'waist_cmd', 'waist_servo')),
         ('control/velocity', ('velocity', 'cmd_vel', 'wheel', 'drive', 'locomotion', 'motion', 'motor')),
         # ── state ─────────────────────────────────────────────────────────────
         ('state/joint',      ('joint_state', 'joint_status')),
