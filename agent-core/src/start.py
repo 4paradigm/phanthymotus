@@ -1,6 +1,7 @@
 import logsafe
 logsafe.install()
 
+import collections
 import contextlib
 import asyncio
 import json
@@ -998,7 +999,7 @@ _camera_ws_connected = False
 # counter alone, and the difference decides whether anything temporal can work
 # at all: at 1 fps a track expires between frames and the action model never
 # accumulates the seconds of history it needs.
-_camera_recent: "collections.deque" = __import__("collections").deque(maxlen=30)
+_camera_recent: "collections.deque" = collections.deque(maxlen=30)
 # The frame shape the browser actually settled on lives in remote_camera,
 # with the code that reads and uses it.
 import remote_camera
@@ -1044,6 +1045,10 @@ async def _ws_camera(ws: fastapi.WebSocket):
             from sensor_msgs.msg import CompressedImage
             msg = CompressedImage()
             try:
+                # Imported here like the other handlers do. It used to be
+                # referenced without an import, so the NameError was swallowed
+                # below and every browser-camera frame went out stamped 0.
+                import ros2_bridge
                 msg.header.stamp = ros2_bridge._node_main.get_clock().now().to_msg()
             except Exception:
                 pass

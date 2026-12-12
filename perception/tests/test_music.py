@@ -181,7 +181,10 @@ class SessionTests(unittest.TestCase):
 class PluginTests(unittest.TestCase):
     def setUp(self):
         self.executor = _FakeExecutor()
-        self.plugin = PhanthyMusicPlugin({}, self.executor)
+        # The mock catalogue, as test_phanthy_music.py uses: the default is the
+        # live one, which made these tests depend on reaching it (`not_found`
+        # with network, `unavailable` without).
+        self.plugin = PhanthyMusicPlugin({'catalogue_type': 'mock'}, self.executor)
 
     def tearDown(self):
         self.plugin.stop()
