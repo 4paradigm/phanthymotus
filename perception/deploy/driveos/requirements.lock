@@ -2,9 +2,15 @@
 # name==version rather than a files.pythonhosted.org URL, so pip goes through
 # the build's PyPI mirror -- the direct host timed out from the A3 ADU. The
 # hashes are what pin the artefact, whichever mirror serves it.
-sherpa-onnx==1.13.6 --hash=sha256:d33b906651760f36f59cd2399ece8cd619be8c41410733253c7b62d242b7df4a
-sherpa-onnx-core==1.13.6 --hash=sha256:e247b203ca64ab7095864d3ef1a21159787e02a985a7df137652604377c7833e
-onnxruntime==1.23.2 --hash=sha256:76ff670550dc23e58ea9bc53b5149b99a44e63b34b524f7b8547469aaa0dcb8c
+# onnxruntime 1.23.2 and sherpa-onnx 1.13.6 built from source for this line:
+# CUDA 12.8, cuDNN 9.7.1, sm_101 (DRIVE OS Thor), cp312 — PyPI has neither for
+# it. sherpa-onnx is built against *this* onnxruntime, so the process carries one
+# onnxruntime, not two (two in one process share a CUDA provider by soname; see
+# Dockerfile.jetson). Built on Thor in a container FROM driveos-base with NVIDIA's
+# SBSA nvcc/cuDNN headers (runtime libraries come from the base, i.e. the ADU);
+# the wheels are on COS, the URL pins the file and the hash pins the bytes.
+onnxruntime-gpu @ https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/onnxruntime/dos70/onnxruntime_gpu-1.23.2-cp312-cp312-linux_aarch64.whl --hash=sha256:f2017722355c16dc9258b34e4fe5985f6302bed720125c914a4273453e6f344a
+sherpa-onnx @ https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/sherpa-onnx/dos70/sherpa_onnx-1.13.6%2Bcuda-cp312-cp312-linux_aarch64.whl --hash=sha256:0d46c1396c7dbe5c846e9cb9394c18801baa5cbe6491030e461e37484c4b1e40
 zxing-cpp==3.0.0 --hash=sha256:548cc0e767f24193038031c76f60f2de0965ab5b05106dff6095bcae89607748
 ai-edge-litert==2.1.2 --hash=sha256:1b412368980b404aa051d09405abd473d3a15130db030938d26966f1a1e7c413
 rapidocr==3.9.1 --hash=sha256:600885e4e94e0b427abad394fccb0ec1d3c9118a215ca435bf7680aeae0e292b

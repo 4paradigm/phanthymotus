@@ -4,8 +4,9 @@
 # `dos70` family on this platform and utils/model_downloader.py fetches it.
 plugins:
   tts:
-    # No dos70 VITS2 / Kokoro-TRT engines yet, and no CUDA sherpa for cp312:
-    # the CPU engines only. Matcha is the default, as on #463's verified image.
+    # No dos70 VITS2 / Kokoro-TRT engines yet: the sherpa engines only. sherpa
+    # has CUDA here, but matcha gains nothing from it on the A3 (RTF 0.14 on
+    # either), so cpu keeps the GPU for the TensorRT cards.
     engine: matcha-zh-en
     available_engines: [matcha-zh-en, mms-th, kokoro-multi]
     # model_dir follows the *configured* engine (tts.py _model_dir_for); the
@@ -14,9 +15,12 @@ plugins:
     device: cpu
     japanese_worker_device: cpu
   asr:
+    # SenseVoice int8: 212 ms on cpu, 441 ms on the GPU (quantised ops fall back
+    # per node). Measured on the A3, 2026-12-12.
     device: cpu
   face_recognition:
-    device: cpu
+    # scrfd 316 → 17 ms, edgeface 58 → 9 ms on the A3's GPU.
+    device: auto
   speaker_recognition:
     device: cpu
   pose:

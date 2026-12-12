@@ -9,9 +9,13 @@
 # the same — /work, /ros_ws, /deploy/service.yml, models fetched at runtime into
 # /models by utils/model_downloader — so a card behaves the same on both.
 #
-# What this line runs, and why (first version, phanthymotus #463's choices):
-#   ASR, TTS, face, speaker  CPU (sherpa-onnx / onnxruntime CPU wheels; there is
-#                            no CUDA sherpa for cp312 on this CUDA)
+# What this line runs, and why:
+#   face                     CUDA (onnxruntime-gpu built for sm_101; on the A3:
+#                            scrfd 316 → 17 ms, edgeface 58 → 9 ms)
+#   ASR, TTS, speaker        sherpa-onnx with CUDA available, but the cards stay
+#                            on cpu by default: SenseVoice int8 is 2x *slower* on
+#                            the GPU (212 vs 441 ms) and matcha gains nothing
+#                            (RTF 0.14 either way). Measured on the A3, 2026-12-12.
 #   VOP, depth, pose, OCR    TensorRT, engines from the `dos70` bundle family
 #                            (utils/tensorrt_runtime.py picks it on a DRIVE OS
 #                            kernel; utils/model_downloader.py fetches it)
@@ -54,7 +58,11 @@ import cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxin
 from ai_edge_litert.interpreter import Interpreter; \
 from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
 cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \
-print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)'
+print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__); \
+import pathlib; \
+assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers(); \
+assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"; \
+print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")'
 
 # ── audio_msgs, built against Jazzy. Same path as the Jetson image (/ros_ws)
 # so anything that sources /ros_ws/install/setup.bash works on both.
