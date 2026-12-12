@@ -1,5 +1,5 @@
 # ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
-# Base: driveos-base:dos70-jazzy-r2 (see deploy/prepare_driveos_base.sh).
+# Base: driveos-base:dos70-jazzy (r1, not r2: no onnxruntime CUDA here, so no cuDNN; see deploy/prepare_driveos_base.sh).
 #
 # Remote providers only (vla_cloud, mock) — the same shape as the JetPack 5.11
 # image. Local inference (smolvla) needs CUDA torch + lerobot, and a torch for
@@ -14,7 +14,7 @@
 #   ./deploy/build_actucore.sh --driveos-version 7.0 --mirror tuna
 # ────────────────────────────────────────────────────────────────────────────
 
-ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy-r2
+ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy
 FROM ${BASE_IMAGE}
 ARG PYPI_MIRROR APT_MIRROR
 
