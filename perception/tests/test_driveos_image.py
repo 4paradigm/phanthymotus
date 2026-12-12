@@ -70,3 +70,12 @@ def test_tts_offers_only_engines_that_run_on_this_line(config):
 def test_every_card_of_the_shared_config_is_still_there(config):
     shared = yaml.safe_load((PERCEPTION / "config.yaml").read_text())["plugins"]
     assert set(config["plugins"]) == set(shared)
+
+
+def test_device_defaults_follow_the_a3_measurements(config):
+    """GPU where it measured faster on the A3, cpu where the int8 models are slower."""
+    plugins = config["plugins"]
+    assert plugins["tts"]["device"] == "gpu"
+    assert plugins["face_recognition"]["device"] == "auto"
+    assert plugins["asr"]["device"] == "cpu"
+    assert plugins["speaker_recognition"]["device"] == "cpu"

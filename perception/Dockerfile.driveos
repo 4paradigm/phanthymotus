@@ -12,10 +12,10 @@
 # What this line runs, and why:
 #   face                     CUDA (onnxruntime-gpu built for sm_101; on the A3:
 #                            scrfd 316 → 17 ms, edgeface 58 → 9 ms)
-#   ASR, TTS, speaker        sherpa-onnx with CUDA available, but the cards stay
-#                            on cpu by default: SenseVoice int8 is 2x *slower* on
-#                            the GPU (212 vs 441 ms) and matcha gains nothing
-#                            (RTF 0.14 either way). Measured on the A3, 2026-12-12.
+#   TTS                      CUDA (sherpa-onnx): first audio mms-th 1760 → 334 ms,
+#                            kokoro 5611 → 871 ms (fp32), matcha ~same
+#   ASR, speaker             cpu: SenseVoice int8 is 2x *slower* on the GPU
+#                            (212 vs 441 ms). Measured on the A3, 2026-12-12.
 #   VOP, depth, pose, OCR    TensorRT, engines from the `dos70` bundle family
 #                            (utils/tensorrt_runtime.py picks it on a DRIVE OS
 #                            kernel; utils/model_downloader.py fetches it)
@@ -46,10 +46,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
 # what they import comes from apt above. Same set #463 verified on the ADU.
-COPY perception/deploy/driveos/requirements.lock /tmp/requirements.lock
+COPY perception/deploy/driveos/requirements.lock perception/deploy/driveos/share_onnxruntime.py /tmp/
 RUN pip3 install --require-hashes --no-deps --no-build-isolation \
         -r /tmp/requirements.lock && \
-    rm /tmp/requirements.lock && \
+    # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
+    # onnxruntime-gpu's files. In this RUN, or the copies stay in the layer.
+    python3 /tmp/share_onnxruntime.py && \
+    rm /tmp/requirements.lock /tmp/share_onnxruntime.py && \
     # rapidocr ships ONNX models we never load (OCR runs the dos70 TensorRT bundle)
     find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
         -name '*.onnx' -delete
