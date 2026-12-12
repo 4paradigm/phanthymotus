@@ -7,7 +7,7 @@ or engines run on the other. It is its own platform line end to end:
 
 | | JetPack lines | DRIVE OS line |
 |---|---|---|
-| base image | `jetson-base:jp*-torch` | `driveos-base:dos70-jazzy` (`deploy/prepare_driveos_base.sh`) |
+| base image | `jetson-base:jp*-torch` | `driveos-base:dos70-jazzy-r2` (`deploy/prepare_driveos_base.sh`; r2 adds cuDNN/cuFFT) |
 | Dockerfile | `perception/Dockerfile.jetson` | `perception/Dockerfile.driveos` |
 | build | `build_perception.sh --jp-version 6.1` | `build_perception.sh --driveos-version 7.0` |
 | image tag | `release.<date>.<sha>-jetson-jp6.1` | `release.<date>.<sha>-driveos7.0` |
@@ -22,8 +22,9 @@ TensorRT's major (10) alone would hand it Orin plans.
 
 | Card | DRIVE OS 7 |
 |---|---|
-| asr, face_recognition, speaker_recognition | CPU (no CUDA sherpa-onnx for cp312 on CUDA 12.8) |
-| tts | CPU Matcha (default), MMS Thai, Kokoro INT8. VITS2 and the Kokoro TensorRT voices once a `dos70` bundle exists |
+| face_recognition | GPU (`auto`): onnxruntime-gpu built for sm_101 — scrfd 316 → 17 ms, edgeface 58 → 9 ms |
+| tts | GPU (`gpu`): Matcha (default), MMS Thai, Kokoro (fp32 on GPU). First audio mms-th 1760 → 334 ms, kokoro 5611 → 871 ms, matcha ~300 ms either way. VITS2 and the Kokoro TensorRT voices once a `dos70` bundle exists |
+| asr, speaker_recognition | CPU: the int8 models are slower on the GPU (SenseVoice 212 vs 441 ms) |
 | vop, visual_depth, pose, ocr | TensorRT, `dos70` engine bundles fetched from COS at runtime |
 | soundevent | LiteRT (no `tflite_runtime` wheel for cp312 aarch64) |
 | everything else | same as the JetPack lines |
