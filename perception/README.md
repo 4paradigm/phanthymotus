@@ -4711,6 +4711,16 @@ Three rules that follow, each with a reason:
   `model-default`. A card whose depth is 2.65x out and one whose depth is right
   look identical from outside; this field is what separates them.
 
+## 通用时间引擎（`time_engine`）
+
+在画布添加卡片。从决策节点添加执行绑定可创建和管理计时器。将 JSON 输出连接到决策节点的数据输入可消费到期事件。
+
+1. 启动卡片。用 `now` 查询时间，默认时区是 `Asia/Shanghai`，可传入其他 IANA 时区。
+2. 用 `schedule_once` 提交带时区偏移的未来时间，用 `schedule_interval` 提交秒数，用 `schedule_daily` 提交当地 `HH:MM` 和可选时区。可用 `label` 标识事件用途。
+3. 用 `list_timers` 核对下一次预计触发时间，到点在 `/perception/time_engine/events` 查看 `timer_due` 和对应编号。用 `cancel_timer` 按编号取消。
+
+固定间隔用单调时钟计算。每日定时跳过夏令时切换时不存在的本地时刻，重复时刻选择第一次。延迟后最多补发一次。计时器在卡片停止或服务重启时清空。
+
 ## Topic Naming
 
 | Direction | Topic pattern | Format |
