@@ -1,5 +1,5 @@
 # ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
-# Base: driveos-base:dos70-jazzy (see deploy/prepare_driveos_base.sh).
+# Base: driveos-base:dos70-jazzy (r1, not r2: no onnxruntime CUDA here, so no cuDNN; see deploy/prepare_driveos_base.sh).
 #
 # Remote providers only (vla_cloud, mock) — the same shape as the JetPack 5.11
 # image. Local inference (smolvla) needs CUDA torch + lerobot, and a torch for

@@ -1120,6 +1120,15 @@ VITS2_MODEL_ARCHIVES = {
         "size": 62549149,
         "sha256": "317c108357788e7e9d2c227348a72268866d169d25c9c9ee49eedc47d69ed191",
     },
+    # DRIVE OS 7 (A3 ADU): the v6 fp32 ONNX + the jp61 release's frontend,
+    # compiled on the ADU with deploy/driveos/tools/build_vits2_models.py at
+    # builder level 3 (verify passed). On the A3: 4.0 s of speech in 91 ms,
+    # SenseVoice reads both test sentences back verbatim.
+    "dos70": {
+        "archive": "vits2-zh-en-male-16k-v6-tensorrt-dos70-trt10.13-thor.tar.gz",
+        "size": 60001794,
+        "sha256": "a7e8fc4fa0695a61b3b3142be447d8815e41b8e9a5cf099c0104aaabcd9b25df",
+    },
 }
 
 
@@ -1437,6 +1446,20 @@ VOP_MODEL_BUNDLES = {
                 "vocab.json": _VOP_OVDEIM_VOCAB,
             },
         },
+        # DRIVE OS 7 (A3 ADU): onnx/ovdeim-m-768-vop220-fp16safe-opset16.onnx from
+        # the ModelScope repo above (master; sha256 13e294b9…), built on the ADU
+        # with TensorRT 10.13 (deploy/driveos/tools/build_engine.py, no metadata
+        # header — the jp61 plan has none either). On COS, not ModelScope.
+        "dos70": {
+            "base_url": f"{VISION_MODEL_BASE}/ovdeim-m-768/tensorrt-dos70-trt10.13-thor-768",
+            "files": {
+                "ovdeim-m-768-vop220.engine": {
+                    "size": 43067060,
+                    "sha256": "0724d979a2006a6e8f55f0ff819cb93731f1235527f6adb3f6d23141988526cd",
+                },
+                "vocab.json": _VOP_OVDEIM_VOCAB,
+            },
+        },
     },
 }
 
@@ -1561,6 +1584,19 @@ HAND_MODEL_BUNDLES = {
             },
         },
     },
+    # DRIVE OS 7 (A3 ADU): the same HAND_ONNX, built on the ADU with its native
+    # TensorRT 10.13 (deploy/driveos/tools/build_engine.py). The ONNX has a
+    # dynamic batch; the profile is fixed at 1 because HandChannel infers one
+    # crop at a time.
+    "dos70": {
+        "base_url": f"{VISION_MODEL_BASE}/rtmpose-m-hand5/tensorrt-dos70-trt10.13-thor-256",
+        "files": {
+            "rtmpose-m-hand5.engine": {
+                "size": 29355364,
+                "sha256": "564b09b6bfffda41ffa6023efb5c3213f3e1cac3fb985cd3cc0be073ff189cc3",
+            },
+        },
+    },
 }
 
 
@@ -1643,6 +1679,22 @@ ACTION_MODEL_BUNDLES = {
             "stgcnpp-ntu60-2d.engine": {
                 "size": 3842709,
                 "sha256": "8a627bf92d372ba87eaf81062051ff1da7e2e759543161eb8a5d66c84a871268",
+            },
+        },
+    },
+    # DRIVE OS 7 (A3 ADU): ONNX re-exported with tools/stgcn_export.py from the
+    # pinned ACTION_CHECKPOINT (strict load; onnx vs torch max delta 1.7e-6;
+    # sha256 810d373c…), built on the ADU with TensorRT 10.13, FP16,
+    # builder_optimization_level 3. 3.99 ms per (1, 2, 100, 17, 3) input; against
+    # onnxruntime fp32 on 30 synthetic skeleton clips: top-1 30/30, max softmax
+    # delta 0.0039. (At the default level 2 the build had not finished after
+    # two hours on the loaded ADU; level 3 took 160 s.)
+    "dos70": {
+        "base_url": f"{VISION_MODEL_BASE}/stgcnpp-ntu60-2d/tensorrt-dos70-trt10.13-thor-t100",
+        "files": {
+            "stgcnpp-ntu60-2d.engine": {
+                "size": 5416844,
+                "sha256": "7627b0a60fc6cde40a39787cb195262f435ecaa2ce556be709af01708e2b6e7b",
             },
         },
     },

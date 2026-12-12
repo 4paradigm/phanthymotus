@@ -2,9 +2,15 @@
 # name==version rather than a files.pythonhosted.org URL, so pip goes through
 # the build's PyPI mirror -- the direct host timed out from the A3 ADU. The
 # hashes are what pin the artefact, whichever mirror serves it.
-sherpa-onnx==1.13.6 --hash=sha256:d33b906651760f36f59cd2399ece8cd619be8c41410733253c7b62d242b7df4a
-sherpa-onnx-core==1.13.6 --hash=sha256:e247b203ca64ab7095864d3ef1a21159787e02a985a7df137652604377c7833e
-onnxruntime==1.23.2 --hash=sha256:76ff670550dc23e58ea9bc53b5149b99a44e63b34b524f7b8547469aaa0dcb8c
+# onnxruntime 1.23.2 and sherpa-onnx 1.13.6 built from source for this line:
+# CUDA 12.8, cuDNN 9.7.1, sm_101 (DRIVE OS Thor), cp312 — PyPI has neither for
+# it. sherpa-onnx is built against *this* onnxruntime, so the process carries one
+# onnxruntime, not two (two in one process share a CUDA provider by soname; see
+# Dockerfile.jetson). Built on Thor in a container FROM driveos-base with NVIDIA's
+# SBSA nvcc/cuDNN headers (runtime libraries come from the base, i.e. the ADU);
+# the wheels are on COS, the URL pins the file and the hash pins the bytes.
+onnxruntime-gpu @ https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/onnxruntime/dos70/onnxruntime_gpu-1.23.2-cp312-cp312-linux_aarch64.whl --hash=sha256:f2017722355c16dc9258b34e4fe5985f6302bed720125c914a4273453e6f344a
+sherpa-onnx @ https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/sherpa-onnx/dos70/sherpa_onnx-1.13.6%2Bcuda-cp312-cp312-linux_aarch64.whl --hash=sha256:0d46c1396c7dbe5c846e9cb9394c18801baa5cbe6491030e461e37484c4b1e40
 zxing-cpp==3.0.0 --hash=sha256:548cc0e767f24193038031c76f60f2de0965ab5b05106dff6095bcae89607748
 ai-edge-litert==2.1.2 --hash=sha256:1b412368980b404aa051d09405abd473d3a15130db030938d26966f1a1e7c413
 rapidocr==3.9.1 --hash=sha256:600885e4e94e0b427abad394fccb0ec1d3c9118a215ca435bf7680aeae0e292b
@@ -27,3 +33,15 @@ csvw==4.2.0 --hash=sha256:23197270be72dd2cec99a7adb90f8da76d9e56f1c7f68a436f381f
 dlinfo==2.0.0 --hash=sha256:b32cc18e3ea67c0ca9ca409e5b41eed863bd1363dbc9dd3de90fedf11b61e7bc
 language-tags==1.3.2 --hash=sha256:f4feb5034ae57205b80e6dbfbe5efebe03e5f07278579bf9510a05968a377453
 rfc3986==1.5.0 --hash=sha256:a86d6e1f5b1dc238b218b012df0aa79409667bb209e58da56d0b94704e712a97
+# VITS2 text frontend (plugins/vits2_tts_trt; the Jetson list is
+# requirements.jetson.txt). jieba, typeguard, click, tqdm, joblib and regex come
+# from apt; kaldifst and pypinyin are above. Distance is an sdist (pure Python).
+wetext==0.1.6 --hash=sha256:84b864ab98fae52b5dec52cc16242e4ed0fc6162e25ce95ee0d242a2daf0b845
+g2p-en==2.1.0 --hash=sha256:2a7aabf1fc7f270fcc3349881407988c9245173c2413debbe5432f4a4f31319f
+inflect==7.4.0 --hash=sha256:85af0997ee2bda942b1c1eed8c8a827abda91aa3e22d1efaa0eea817f9350ce7
+nltk==3.9.1 --hash=sha256:4fa26829c5b00715afe3061398a8989dc643b92ce7dd93fb4585a70930d168a1
+Distance==0.1.3 --hash=sha256:60807584f5b6003f5c521aa73f39f51f631de3be5cccc5a1d67166fcbf0d4551
+contractions==0.1.73 --hash=sha256:398cee3b69c37307a50dce4930d961a0f42b48fdae9562df73bed5683008d3bc
+textsearch==0.0.24 --hash=sha256:1bbc4cc36300fbf0bbaa865500f84e907c85f6a48faf37da6e098407b405ed09
+anyascii==0.3.3 --hash=sha256:f5ab5e53c8781a36b5a40e1296a0eeda2f48c649ef10c3921c1381b1d00dee7a
+pyahocorasick==2.3.1 --hash=sha256:9a4d4f5b05ce9d8af82c40ed39cd6892613e9e8bf1b5e6ea79009c566430adb1

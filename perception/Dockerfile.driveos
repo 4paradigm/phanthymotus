@@ -1,5 +1,5 @@
 # ── NVIDIA DRIVE OS variant (Thor on DRIVE OS 7 — the AgiBot A3's ADU) ──────
-# Base: driveos-base:dos70-jazzy (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
+# Base: driveos-base:dos70-jazzy-r2 (Ubuntu 24.04, Python 3.12, ROS 2 Jazzy, CUDA
 # 12.8 runtime, TensorRT 10.13). See deploy/prepare_driveos_base.sh.
 #
 # A separate file from Dockerfile.jetson, not another JP_VERSION branch in it:
@@ -9,9 +9,13 @@
 # the same — /work, /ros_ws, /deploy/service.yml, models fetched at runtime into
 # /models by utils/model_downloader — so a card behaves the same on both.
 #
-# What this line runs, and why (first version, phanthymotus #463's choices):
-#   ASR, TTS, face, speaker  CPU (sherpa-onnx / onnxruntime CPU wheels; there is
-#                            no CUDA sherpa for cp312 on this CUDA)
+# What this line runs, and why:
+#   face                     CUDA (onnxruntime-gpu built for sm_101; on the A3:
+#                            scrfd 316 → 17 ms, edgeface 58 → 9 ms)
+#   TTS                      CUDA (sherpa-onnx): first audio mms-th 1760 → 334 ms,
+#                            kokoro 5611 → 871 ms (fp32), matcha ~same
+#   ASR, speaker             cpu: SenseVoice int8 is 2x *slower* on the GPU
+#                            (212 vs 441 ms). Measured on the A3, 2026-12-12.
 #   VOP, depth, pose, OCR    TensorRT, engines from the `dos70` bundle family
 #                            (utils/tensorrt_runtime.py picks it on a DRIVE OS
 #                            kernel; utils/model_downloader.py fetches it)
@@ -22,7 +26,7 @@
 #   ./deploy/build_perception.sh --driveos-version 7.0 --mirror tuna
 # ────────────────────────────────────────────────────────────────────────────
 
-ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy
+ARG BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/driveos-base:dos70-jazzy-r2
 FROM ${BASE_IMAGE}
 ARG PYPI_MIRROR APT_MIRROR
 
@@ -38,14 +42,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-six python3-sympy python3-tqdm python3-typing-extensions \
         python3-joblib python3-attr python3-regex python3-babel python3-isodate \
         python3-rdflib python3-uritemplate python3-dateutil python3-termcolor \
+        python3-typeguard python3-click python3-jieba \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
 # what they import comes from apt above. Same set #463 verified on the ADU.
-COPY perception/deploy/driveos/requirements.lock /tmp/requirements.lock
+COPY perception/deploy/driveos/requirements.lock perception/deploy/driveos/share_onnxruntime.py /tmp/
 RUN pip3 install --require-hashes --no-deps --no-build-isolation \
         -r /tmp/requirements.lock && \
-    rm /tmp/requirements.lock && \
+    # sherpa-onnx's wheel bundles the same onnxruntime again: link it to
+    # onnxruntime-gpu's files. In this RUN, or the copies stay in the layer.
+    python3 /tmp/share_onnxruntime.py && \
+    rm /tmp/requirements.lock /tmp/share_onnxruntime.py && \
     # rapidocr ships ONNX models we never load (OCR runs the dos70 TensorRT bundle)
     find "$(python3 -c 'import rapidocr, os; print(os.path.dirname(rapidocr.__file__))')/models" \
         -name '*.onnx' -delete
@@ -53,10 +61,15 @@ RUN pip3 install --require-hashes --no-deps --no-build-isolation \
 # Fail the build, not the card, on a missing native dependency.
 RUN python3 -c '\
 import cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp; \
+import wetext, jieba, g2p_en, inflect, nltk; \
 from ai_edge_litert.interpreter import Interpreter; \
 from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
 cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \
-print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__)'
+print("[build] cv2", cv2.__version__, "| tensorrt", tensorrt.__version__, "| ort", onnxruntime.__version__); \
+import pathlib; \
+assert "CUDAExecutionProvider" in onnxruntime.get_available_providers(), onnxruntime.get_available_providers(); \
+assert (pathlib.Path(sherpa_onnx.__file__).parent / "lib" / "libonnxruntime_providers_cuda.so").is_file(), "sherpa-onnx without CUDA"; \
+print("[build] onnxruntime and sherpa-onnx carry the CUDA provider")'
 
 # asr_kws matches the wake word on phonemes. Without phonemizer it falls back to
 # characters, so 小饭 no longer matches 小范. And espeak-ng 1.51's `cmn` voice
@@ -98,7 +111,8 @@ EXPOSE 15721
 ENV PYTHONUNBUFFERED=1 \
     RCUTILS_COLORIZED_OUTPUT=0 \
     ROS_DOMAIN_ID=42 \
-    PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1
+    PHONEMIZER_ESPEAK_LIBRARY=/usr/lib/aarch64-linux-gnu/libespeak-ng.so.1 \
+    WHISPER_TURBO_JP_VERSION=dos70
 
 CMD ["/bin/bash", "-c", \
     "source /opt/ros/jazzy/setup.bash && \

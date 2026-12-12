@@ -61,7 +61,7 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.driveos"
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
-    BUILD_ARGS="BASE_IMAGE=${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"
+    BUILD_ARGS="BASE_IMAGE=${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:${DOS_BASE_TAG}"
 else
     DOCKERFILE="${REPO_ROOT}/perception/Dockerfile.jetson"
     TAG="release.${DATE}.${COMMIT}-jetson-jp${JP_VERSION}"

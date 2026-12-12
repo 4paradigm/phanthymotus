@@ -61,8 +61,11 @@ def test_tts_offers_only_engines_that_run_on_this_line(config):
     tts = config["plugins"]["tts"]
     assert tts["engine"] in tts["available_engines"]
     assert set(tts["available_engines"]) <= set(TTS_ENGINES)
-    # TensorRT TTS engines need a dos70 bundle that does not exist yet
-    assert "vits2-zh-en" not in tts["available_engines"]
+    # VITS2 has a dos70 release; the Kokoro-TRT voices do not yet
+    from utils.model_downloader import KOKORO_TRT_ARCHIVES, VITS2_MODEL_ARCHIVES
+    assert "dos70" in VITS2_MODEL_ARCHIVES and "vits2-zh-en" in tts["available_engines"]
+    for engine, archives in KOKORO_TRT_ARCHIVES.items():
+        assert (engine in tts["available_engines"]) == ("dos70" in archives), engine
     # model_dir follows the configured engine; the shared default is VITS2's
     assert tts["model_dir"] == ENGINE_MODEL_DIRS[tts["engine"]]
 
@@ -70,3 +73,12 @@ def test_tts_offers_only_engines_that_run_on_this_line(config):
 def test_every_card_of_the_shared_config_is_still_there(config):
     shared = yaml.safe_load((PERCEPTION / "config.yaml").read_text())["plugins"]
     assert set(config["plugins"]) == set(shared)
+
+
+def test_device_defaults_follow_the_a3_measurements(config):
+    """GPU where it measured faster on the A3, cpu where the int8 models are slower."""
+    plugins = config["plugins"]
+    assert plugins["tts"]["device"] == "gpu"
+    assert plugins["face_recognition"]["device"] == "auto"
+    assert plugins["asr"]["device"] == "cpu"
+    assert plugins["speaker_recognition"]["device"] == "cpu"
