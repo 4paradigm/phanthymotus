@@ -1437,6 +1437,20 @@ VOP_MODEL_BUNDLES = {
                 "vocab.json": _VOP_OVDEIM_VOCAB,
             },
         },
+        # DRIVE OS 7 (A3 ADU): onnx/ovdeim-m-768-vop220-fp16safe-opset16.onnx from
+        # the ModelScope repo above (master; sha256 13e294b9…), built on the ADU
+        # with TensorRT 10.13 (deploy/driveos/tools/build_engine.py, no metadata
+        # header — the jp61 plan has none either). On COS, not ModelScope.
+        "dos70": {
+            "base_url": f"{VISION_MODEL_BASE}/ovdeim-m-768/tensorrt-dos70-trt10.13-thor-768",
+            "files": {
+                "ovdeim-m-768-vop220.engine": {
+                    "size": 43067060,
+                    "sha256": "0724d979a2006a6e8f55f0ff819cb93731f1235527f6adb3f6d23141988526cd",
+                },
+                "vocab.json": _VOP_OVDEIM_VOCAB,
+            },
+        },
     },
 }
 
@@ -1558,6 +1572,19 @@ HAND_MODEL_BUNDLES = {
             "rtmpose-m-hand5.engine": {
                 "size": 30313545,
                 "sha256": "c162de4333771769b50309db16b651f3ce40f627b3719dc3fbb75ef305a5b212",
+            },
+        },
+    },
+    # DRIVE OS 7 (A3 ADU): the same HAND_ONNX, built on the ADU with its native
+    # TensorRT 10.13 (deploy/driveos/tools/build_engine.py). The ONNX has a
+    # dynamic batch; the profile is fixed at 1 because HandChannel infers one
+    # crop at a time.
+    "dos70": {
+        "base_url": f"{VISION_MODEL_BASE}/rtmpose-m-hand5/tensorrt-dos70-trt10.13-thor-256",
+        "files": {
+            "rtmpose-m-hand5.engine": {
+                "size": 29355364,
+                "sha256": "564b09b6bfffda41ffa6023efb5c3213f3e1cac3fb985cd3cc0be073ff189cc3",
             },
         },
     },
