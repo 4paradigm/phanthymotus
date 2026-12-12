@@ -12,23 +12,34 @@
 #      12.8 runtime and TensorRT 10.13 libraries into a tarball with a sha256
 #      manifest. These are DRIVE OS (Tegra) builds; the SBSA ones on PyPI and
 #      NVIDIA's apt repo are not what the reference engines were verified on.
+#      Only needed for a new DRIVE OS release: the capture the current base was
+#      built from is on COS (RUNTIME_URL below), so `build` fetches it itself.
 #
 #        ./prepare_driveos_base.sh capture --out /tmp/driveos70-runtime.tar.gz
 #
 #   2. build — on a build host with registry credentials (deploy/.env), e.g.
 #      the VPC host (cross-builds arm64 through qemu) or any arm64 machine.
+#      Without --runtime it downloads RUNTIME_URL and checks RUNTIME_SHA256, the
+#      way model_downloader pins engines; the ADU need not be reachable.
 #
-#        ./prepare_driveos_base.sh build --runtime /tmp/driveos70-runtime.tar.gz \
+#        ./prepare_driveos_base.sh build [--runtime <capture.tar.gz>] \
 #            [--no-push] [--mirror tuna|tencent|none]
 #
-# The capture tarball is the base's only input that is not on the internet, so
-# keep a copy next to the image (COS) — rebuilding the base must not require the
-# ADU to be reachable.
+# After a new capture: upload it next to the current one on COS and update the
+# two pins below in the same commit that rebuilds the base, so the image on TCR
+# and the input this file names stay the same thing.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DOS_ARG=70
+
+# The capture driveos-base:dos70-jazzy was built from (2026-12-11, A3 ADU,
+# DRIVE OS 7.0.4.0: CUDA 12.8.90, TensorRT 10.13.1). Public, like the dos70
+# engines: the base image on TCR is itself anonymously pullable and carries the
+# same libraries, so a private copy of the input would protect nothing.
+RUNTIME_URL="https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/driveos/driveos70-runtime-cuda12.8.90-trt10.13.1.tar.gz"
+RUNTIME_SHA256="a2eea9cd86e6274005f596f3b4c565cdec9abe47640b765adf5237730e12b1ff"
 CUDA_DIR="${CUDA_DIR:-/usr/local/cuda-12.8}"
 TRT_LIB_DIR="${TRT_LIB_DIR:-/usr/lib/aarch64-linux-gnu}"
 
@@ -119,7 +130,9 @@ build() {
             *) echo "[error] unknown argument: $1" >&2; exit 2 ;;
         esac
     done
-    [ -f "${runtime}" ] || { usage >&2; exit 2; }
+    if [ -n "${runtime}" ] && [ ! -f "${runtime}" ]; then
+        echo "[error] --runtime ${runtime}: no such file" >&2; exit 2
+    fi
 
     source "${SCRIPT_DIR}/build_common.sh"
     [ -f "${SCRIPT_DIR}/.env" ] && source "${SCRIPT_DIR}/.env"
@@ -138,6 +151,13 @@ build() {
     context="$(mktemp -d)"
     trap 'rm -rf -- "${context}"' EXIT  # EXIT, not RETURN: set -e exits without running RETURN traps
     mkdir -p "${context}/runtime"
+    if [ -z "${runtime}" ]; then
+        runtime="${context}/runtime.tar.gz"
+        echo "Fetching the pinned runtime capture: ${RUNTIME_URL}"
+        curl -fL --retry 3 -o "${runtime}" "${RUNTIME_URL}"
+        echo "${RUNTIME_SHA256}  ${runtime}" | sha256sum -c - >/dev/null \
+            || { echo "[error] runtime capture does not match RUNTIME_SHA256" >&2; exit 1; }
+    fi
     tar -C "${context}/runtime" -xzf "${runtime}"
     (cd "${context}/runtime" && sha256sum --strict -c SHA256SUMS >/dev/null)
     cp "${SCRIPT_DIR}/driveos-base/Dockerfile" "${context}/Dockerfile"

@@ -31,18 +31,25 @@ TensorRT's major (10) alone would hand it Orin plans.
 
 ## Building the base image
 
-Once per DRIVE OS release. CUDA and TensorRT come from a DRIVE OS host, because
-the PyPI and NVIDIA apt builds are SBSA, not the Tegra builds DRIVE OS ships:
+CUDA and TensorRT come from a DRIVE OS host, because the PyPI and NVIDIA apt
+builds are SBSA, not the Tegra builds DRIVE OS ships. The capture the current
+base was built from is pinned in `prepare_driveos_base.sh` (`RUNTIME_URL` +
+`RUNTIME_SHA256`, on COS like the engines), so rebuilding needs no ADU:
+
+```bash
+# on a build host with deploy/.env
+./deploy/prepare_driveos_base.sh build --mirror tencent
+```
+
+For a new DRIVE OS release, capture on the ADU first, upload the tarball next
+to the current one under `public/driveos/`, and update both pins in the commit
+that rebuilds the base:
 
 ```bash
 # on the ADU (read-only)
 ./deploy/prepare_driveos_base.sh capture --out /tmp/driveos70-runtime.tar.gz
-# on a build host with deploy/.env
-./deploy/prepare_driveos_base.sh build --runtime driveos70-runtime.tar.gz --mirror tencent
+./deploy/prepare_driveos_base.sh build --runtime /tmp/driveos70-runtime.tar.gz
 ```
-
-Keep the capture tarball on COS beside the image: it is the base's only input
-that is not on the internet.
 
 ## Compiling engines — the `dos70` bundles
 
