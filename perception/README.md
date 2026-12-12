@@ -4759,6 +4759,14 @@ ASR result JSON:
 }
 ```
 
+## IoT 物联网接入（`iot_mqtt`）
+
+在画布添加卡片。将 JSON 输出连接到决策节点的数据输入可消费遥测事件。从决策节点添加执行绑定后，Agent 可以查询订阅状态和最近观测。
+
+1. 配置 Broker 主机、端口和精确 MQTT 主题。多个主题用逗号分隔。默认启用 TLS，使用系统信任的证书，并可填写用户名和密码。
+2. 启动卡片后，在 Broker 向已配置的主题发布 JSON 对象，例如 `{"temperature_c":25}`。在 `/perception/iot_mqtt/telemetry` 查看主题、接收时间、保留消息标志和 `data`。
+3. 用 `list_topics` 查看订阅状态，用 `get_latest` 按主题查询。有效期从本机接收时刻算起，默认 60 秒。保留消息、断线、无数据和过期有各自的状态。重连后卡片自动重订阅并等待新一轮数据。
+
 ## Sensitive Config Fields
 
 Perception plugins hold real credentials (ASR/TTS API keys). Canvas configuration
