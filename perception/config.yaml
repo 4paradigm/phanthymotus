@@ -472,6 +472,10 @@ plugins:
     max_tables: 50                  # 表数量上限
     max_cell_chars: 2000            # 单格 TEXT 上限
 
+  rag_knowledge:
+    enabled: true
+    data_dir: /models/rag_knowledge
+
   soundevent:
     enabled: true
   # 把机器人自己的 TTS 从麦克风里拿掉。接在麦克风卡和 ASR 卡之间，不是 ASR 的
