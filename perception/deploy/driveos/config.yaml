@@ -19,8 +19,5 @@ plugins:
     device: cpu
   speaker_recognition:
     device: cpu
-  pose:
-    # The learned action classifier has no dos70 engine; rules need none.
-    action_backend: rules
   vop:
     fps: 3

@@ -1673,6 +1673,22 @@ ACTION_MODEL_BUNDLES = {
             },
         },
     },
+    # DRIVE OS 7 (A3 ADU): ONNX re-exported with tools/stgcn_export.py from the
+    # pinned ACTION_CHECKPOINT (strict load; onnx vs torch max delta 1.7e-6;
+    # sha256 810d373c…), built on the ADU with TensorRT 10.13, FP16,
+    # builder_optimization_level 3. 3.99 ms per (1, 2, 100, 17, 3) input; against
+    # onnxruntime fp32 on 30 synthetic skeleton clips: top-1 30/30, max softmax
+    # delta 0.0039. (At the default level 2 the build had not finished after
+    # two hours on the loaded ADU; level 3 took 160 s.)
+    "dos70": {
+        "base_url": f"{VISION_MODEL_BASE}/stgcnpp-ntu60-2d/tensorrt-dos70-trt10.13-thor-t100",
+        "files": {
+            "stgcnpp-ntu60-2d.engine": {
+                "size": 5416844,
+                "sha256": "7627b0a60fc6cde40a39787cb195262f435ecaa2ce556be709af01708e2b6e7b",
+            },
+        },
+    },
 }
 
 

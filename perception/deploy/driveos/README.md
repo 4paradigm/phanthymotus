@@ -25,7 +25,6 @@ TensorRT's major (10) alone would hand it Orin plans.
 | asr, face_recognition, speaker_recognition | CPU (no CUDA sherpa-onnx for cp312 on CUDA 12.8) |
 | tts | CPU Matcha (default), MMS Thai, Kokoro INT8. VITS2 and the Kokoro TensorRT voices once a `dos70` bundle exists |
 | vop, visual_depth, pose, ocr | TensorRT, `dos70` engine bundles fetched from COS at runtime |
-| pose actions | `rules` (the learned classifier has no `dos70` engine) |
 | soundevent | LiteRT (no `tflite_runtime` wheel for cp312 aarch64) |
 | everything else | same as the JetPack lines |
 
