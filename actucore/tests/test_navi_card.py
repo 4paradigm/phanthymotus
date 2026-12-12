@@ -129,7 +129,7 @@ def test_navigate_to_declares_completion():
     """Unlike the vla card. A policy runs until stopped; arriving somewhere is
     a finite action with an answer."""
     completion = _tool()["inputSchema"]["x-completion"]
-    assert completion["actions"] == ["navigate_to"]
+    assert completion["actions"] == ["navigate_to", "rotate_to"]
 
 
 def test_the_interrupt_hooks_stop_navigation():
