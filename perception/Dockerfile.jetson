@@ -605,6 +605,9 @@ import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spac
 print('[build] kokoro-trt frontend ok')"; \
     fi && rm -f /tmp/kokoro-trt-requirements.txt
 
+# MQTT telemetry card (JetPack 5 and 6).
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} paho-mqtt==2.1.0
+
 # ── Application code ───────────────────────────────────────────────
 ENV WHISPER_TURBO_JP_VERSION=${JP_VERSION}
 WORKDIR /work
