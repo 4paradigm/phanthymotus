@@ -4567,6 +4567,27 @@ The card uses the image's own OpenCV (`cv2.aruco` is in the base build on both J
 and `Dockerfile.jetson` fails the build if it is not). Never install `opencv-contrib-python`
 on top: it would shadow the `cv2` the other vision processors are built against.
 
+## 工位格位检查（`tray_check`）
+
+适用于固定相机、规则矩形料盘和同一种可见零件的上料与装盘检查。使用 PiPER 等
+相机的 `image/jpeg` 输出，卡片提供 `data/json` 格位结果和带编号的 `image/jpeg`
+标注图。可通过执行绑定让 Agent Core 调用「检查一次」。
+
+1. 将四个 `DICT_4X4_50` 标记固定在料盘的四个角，标记中心对齐待检查区域的四角。
+   默认 ID 按左上、右上、右下、左下排列为 `0,1,2,3`，可在卡片设置中修改。
+2. 配置行列数，默认两行三列。编号从左上角开始，先从左往右，再从上往下。
+3. 连接相机并启动卡片，放上空盘，在卡片选「记录空料盘」并执行一次。
+   参考图存于 `/models/tray_check`，由卡片实例、输入话题和料盘布局确定。
+   更换料盘、相机或照明条件后，重新记录空盘。
+4. 放入零件，选择「检查一次」。绿色是有料，红色是空位，黄色是无法判断。
+   结果中的 `empty_slots` 和 `unknown_slots` 都是格位编号。确认有空位时整盘
+   报 `fail`，全部有料时报 `pass`，只有无法判定的格位时报 `unknown`。
+
+检查依据是校正后图像和空盘的差异。请使用稳定照明，让零件清晰可见且留在格内，
+同时保持格间隔条露出。遮挡跨过格间隔条时，受影响的格会标为「无法判断」。
+过大的边界变化、标记缺失、格位太小及过期画面会清空本次结果。有新画面时结果
+保留为一次带时间戳的检查记录。相机停帧后，卡片会更新结果和标注图。建议首轮验收覆盖满盘、随机缺件、轻移料盘、遮住标记及相机断流。
+
 ## Camera Parameters (`camera_info`)
 
 `vop` and `visual_depth` both sit in the middle of a chain that starts at a camera
