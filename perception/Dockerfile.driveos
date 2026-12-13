@@ -62,7 +62,7 @@ RUN pip3 install --require-hashes --no-deps --no-build-isolation \
 RUN python3 -c '\
 import cv2, kaldifst, onnxruntime, pypinyin, pyvips, sherpa_onnx, tensorrt, zxingcpp; \
 import wetext, jieba, g2p_en, inflect, nltk; \
-import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy, fugashi; \
+import misaki.en, misaki.espeak, misaki.cutlet, misaki.tone_sandhi, langid, spacy, fugashi, webrtcvad; \
 from ai_edge_litert.interpreter import Interpreter; \
 from rapidocr.ch_ppocr_det.utils import DBPostProcess; \
 cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); \
