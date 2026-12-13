@@ -1124,10 +1124,14 @@ VITS2_MODEL_ARCHIVES = {
     # compiled on the ADU with deploy/driveos/tools/build_vits2_models.py at
     # builder level 3 (verify passed). On the A3: 4.0 s of speech in 91 ms,
     # SenseVoice reads both test sentences back verbatim.
+    # r2: the same files, repacked with top-level names like the jp61 archive. The
+    # first upload was made with `tar -C dir .`, and its "./" root member is
+    # refused by _check_bundle_relpath, so a robot could never unpack it (found by
+    # the first card test of the DRIVE OS image on the A3).
     "dos70": {
-        "archive": "vits2-zh-en-male-16k-v6-tensorrt-dos70-trt10.13-thor.tar.gz",
-        "size": 60001794,
-        "sha256": "a7e8fc4fa0695a61b3b3142be447d8815e41b8e9a5cf099c0104aaabcd9b25df",
+        "archive": "vits2-zh-en-male-16k-v6-tensorrt-dos70-trt10.13-thor-r2.tar.gz",
+        "size": 60004103,
+        "sha256": "12c25cfe64d9b2cf8d7e8732cecaec4bde213cb4ba57b6996e9b65c8c937d5ef",
     },
 }
 
