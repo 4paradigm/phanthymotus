@@ -131,6 +131,49 @@ def test_installer_layout_and_warm_cache(tmp_path, monkeypatch, jp):
     assert calls == []
 
 
+def test_drive_os_runtime_comes_from_cos_and_model_from_the_release(tmp_path, monkeypatch):
+    """dos70 has no runtime in the release: worker and libs are ours, the model is theirs."""
+    blobs = {name: b"data" for name in [
+        "jp61/bin/whisper_turbo_worker", "jp61/lib/libwhisper.so.1.8.3",
+        install.MODEL_FILE, "lora/ja.wslr",
+        "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]}
+    manifest = {"files": [{"path": name, **metadata(data)} for name, data in blobs.items()]}
+    raw = json.dumps(manifest).encode()
+    blobs["release.json"] = raw
+    monkeypatch.setattr(install, "MANIFEST_SIZE", len(raw))
+    monkeypatch.setattr(install, "MANIFEST_SHA256", hashlib.sha256(raw).hexdigest())
+    monkeypatch.setattr(install, "_sources", lambda: ["https://release.test"])
+    ours = {"dos70/bin/whisper_turbo_worker": b"worker for sm_101",
+            "dos70/lib/libwhisper.so.1.8.3": b"libwhisper",
+            "dos70/lib/libggml-cuda.so.0.9.5": b"ggml-cuda"}
+    monkeypatch.setattr(install, "DOS70_URL", "https://dos70.test")
+    monkeypatch.setattr(install, "DOS70_RUNTIME", {n: metadata(b) for n, b in ours.items()})
+    calls = []
+    def open_url(url, **kwargs):
+        calls.append(url)
+        parts = urlsplit(url)
+        path = parts.path.lstrip("/")
+        return io.BytesIO(ours[path] if parts.hostname == "dos70.test" else blobs[path])
+    monkeypatch.setattr(downloads, "urlopen", open_url)
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: pytest.fail("no CUDA debs on dos70"))
+    worker = install.ensure_release(tmp_path, "dos70")
+    assert worker == tmp_path / "dos70/bin/whisper_turbo_worker"
+    assert worker.read_bytes() == b"worker for sm_101" and worker.stat().st_mode & 0o111
+    assert (tmp_path / install.MODEL_FILE).read_bytes() == b"data"
+    assert (worker.parent.parent / "lib/libggml-cuda.so").resolve().name == "libggml-cuda.so.0.9.5"
+    assert not (tmp_path / "jp61").exists()
+    assert not any("jp61" in url for url in calls)
+
+
+def test_drive_os_runtime_pins_are_complete():
+    names = set(install.DOS70_RUNTIME)
+    assert "dos70/bin/whisper_turbo_worker" in names
+    assert {"libggml.so", "libggml-base.so", "libggml-cpu.so", "libggml-cuda.so", "libwhisper.so"} == {
+        n.rsplit("/", 1)[1].split(".so.")[0] + ".so" for n in names if "/lib/" in n}
+    for pin in install.DOS70_RUNTIME.values():
+        assert pin["size"] > 0 and len(pin["sha256"]) == 64
+
+
 def test_binary_overrides_only_replace_files_of_their_own_jetpack():
     for jetpack, files in install.OVERRIDES.items():
         for name, pin in files.items():
