@@ -61,7 +61,7 @@ def test_tts_offers_only_engines_that_run_on_this_line(config):
     tts = config["plugins"]["tts"]
     assert tts["engine"] in tts["available_engines"]
     assert set(tts["available_engines"]) <= set(TTS_ENGINES)
-    # VITS2 has a dos70 release; the Kokoro-TRT voices do not yet
+    # VITS2 and the phanthyvoice voices (ONNX release, KokoroORT) have dos70 releases
     from utils.model_downloader import KOKORO_TRT_ARCHIVES, VITS2_MODEL_ARCHIVES
     assert "dos70" in VITS2_MODEL_ARCHIVES and "vits2-zh-en" in tts["available_engines"]
     for engine, archives in KOKORO_TRT_ARCHIVES.items():

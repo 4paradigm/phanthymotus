@@ -146,6 +146,9 @@ class _Session:
     def get_inputs(self):
         return self._inputs
 
+    def get_providers(self):
+        return self.providers
+
     def get_outputs(self):
         return [_Arg(name) for name in self._outputs]
 
@@ -161,15 +164,27 @@ class _Session:
         return [np.zeros(feed["f0"].shape[1] * kokoro_trt.HOP, np.float32)]
 
 
-def _fake_ort(monkeypatch, providers=("CUDAExecutionProvider", "CPUExecutionProvider")):
-    import sys
-    import types
+class _Worker:
+    """plugins.ort_worker's worker: sessions by key, as KokoroORT loads them."""
 
-    ort = types.SimpleNamespace(
-        get_available_providers=lambda: list(providers),
-        SessionOptions=lambda: types.SimpleNamespace(),
-        InferenceSession=_Session)
-    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    def __init__(self, providers):
+        self.providers, self.loaded, self.unloaded = providers, {}, []
+
+    def load(self, key, path, providers, options):
+        session = _Session(path, options, list(self.providers))
+        self.loaded[key] = session
+        return session
+
+    def unload(self, key):
+        self.unloaded.append(key)
+
+
+def _fake_ort(monkeypatch, providers=("CUDAExecutionProvider", "CPUExecutionProvider")):
+    from plugins import ort_worker
+
+    worker = _Worker(providers)
+    monkeypatch.setattr(ort_worker, "get_worker", lambda: worker)
+    return worker
 
 
 def _ort_runtime(tmp_path, max_duration=512):
@@ -186,7 +201,7 @@ def test_onnx_runtime_backend_keeps_the_plans_contract(monkeypatch, tmp_path):
     # what the adapter checks after every chunk: 2 x HOP samples per duration frame
     assert audio.size == 2 * kokoro_trt.HOP * int(duration.sum())
     encoder, acoustic, _ = runtime._sessions
-    assert encoder.providers[0][0] == "CUDAExecutionProvider"
+    assert encoder.providers[0] == "CUDAExecutionProvider"
     fed = acoustic.feeds[0]["indices"]
     assert fed.dtype == np.int32 and fed.tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
     assert encoder.feeds[0]["speed"].shape == (1,)
@@ -201,9 +216,17 @@ def test_onnx_runtime_backend_reports_too_long_before_the_acoustic_stage(monkeyp
 
 
 def test_onnx_runtime_backend_refuses_to_run_without_cuda(monkeypatch, tmp_path):
-    _fake_ort(monkeypatch, providers=("CPUExecutionProvider",))
+    worker = _fake_ort(monkeypatch, providers=("CPUExecutionProvider",))
     with pytest.raises(RuntimeError, match="CUDA"):
         _ort_runtime(tmp_path)
+    # nothing is left resident in the worker's child
+    assert sorted(worker.unloaded) == sorted(worker.loaded)
+
+
+def test_closing_the_onnx_backend_unloads_its_sessions_from_the_worker(monkeypatch, tmp_path):
+    worker = _fake_ort(monkeypatch)
+    _ort_runtime(tmp_path).close()
+    assert len(worker.loaded) == 3 and sorted(worker.unloaded) == sorted(worker.loaded)
 
 
 def test_a_release_without_plans_loads_its_onnx_stages(monkeypatch, tmp_path):

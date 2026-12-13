@@ -363,22 +363,37 @@ class KokoroORT:
     vocoder builds. Same contract as KokoroTRT.infer, so the adapter does not care
     which one it holds. Measured on the ADU: 200 tokens (9.9 s of audio) in 469 ms.
 
-    GPU only, like the plans: CUDAExecutionProvider must be present, otherwise
+    GPU only, like the plans: if the encoder does not land on CUDAExecutionProvider
     this raises rather than run 82M parameters on the CPU at several times the
     audio's duration.
+
+    The sessions live in plugins/ort_worker.py's child, like every standalone-ORT
+    session in perception (see that module for the collision with sherpa-onnx), so
+    each stage's tensors cross a process boundary: a few MB per utterance.
     """
 
     def __init__(self, encoder, acoustic, *, vocoder, max_duration, device_id=0):
-        import onnxruntime as ort
+        from plugins import ort_worker
 
-        if "CUDAExecutionProvider" not in ort.get_available_providers():
-            raise RuntimeError("Kokoro ONNX release needs ONNX Runtime's CUDA provider")
-        options = ort.SessionOptions()
-        options.log_severity_level = 3
-        providers = [("CUDAExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"]
         self._lock = threading.RLock()
-        self._sessions = [ort.InferenceSession(str(path), options, providers=providers)
-                          for path in (encoder, acoustic, vocoder)]
+        self._keys, self._sessions = [], []
+        worker = ort_worker.get_worker()
+        try:
+            for stage, path in zip(("encoder", "acoustic", "vocoder"), (encoder, acoustic, vocoder)):
+                key = f"kokoro-ort-{stage}-{id(self):x}"
+                self._sessions.append(worker.load(
+                    key, str(path), ["CUDAExecutionProvider", "CPUExecutionProvider"],
+                    {"log_severity_level": 3, "provider_options": [{"device_id": device_id}, {}]}))
+                self._keys.append(key)
+            if self._sessions[0].get_providers()[0] != "CUDAExecutionProvider":
+                raise RuntimeError("Kokoro ONNX release needs ONNX Runtime's CUDA provider, got "
+                                   f"{self._sessions[0].get_providers()}")
+            self._check_contract(max_duration)
+        except BaseException:
+            self.close()
+            raise
+
+    def _check_contract(self, max_duration):
         vocoder_inputs = {'features', 'f0', 'style'}
         contracts = [({'tokens', 'style', 'speed'}, {'d', 't_en', 'duration'}),
                      ({'d', 't_en', 'indices', 'style'}, {'features', 'f0'}),
@@ -427,8 +442,14 @@ class KokoroORT:
             return audio, duration
 
     def close(self):
+        # Unload explicitly: the worker's child does not notice this process's
+        # garbage collector, and would keep ~330 MB of weights resident.
         with self._lock:
-            self._sessions = []
+            keys, self._keys, self._sessions = self._keys, [], []
+        if keys:
+            from plugins import ort_worker
+            for key in keys:
+                ort_worker.get_worker().unload(key)
 
 
 
