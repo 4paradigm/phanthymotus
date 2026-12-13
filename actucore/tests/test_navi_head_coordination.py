@@ -56,7 +56,7 @@ def test_dual_port_start_adopts_both_loco_and_head_descriptors(monkeypatch):
     assert info["topic_out"][0]["topic"] == "/actucore/navi/cmd"
     assert info["topic_out"][1]["format"] == "image/jpeg"
     assert info["topic_out"][2]["topic"] == "/actucore/navi/head_cmd"
-    assert info["topic_out"][2]["format"] == "control/velocity"
+    assert info["topic_out"][2]["format"] == "control/head_velocity"
     assert card._config.vx_max == pytest.approx(0.3)
     assert card._config.head_wy_max == pytest.approx(0.6)
     assert card._config.head_wz_max == pytest.approx(1.0)
