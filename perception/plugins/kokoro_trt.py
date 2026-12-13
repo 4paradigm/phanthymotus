@@ -11,7 +11,10 @@ as two extra inputs; `harmonic_excitation` computes them on the host from the
 acoustic stage's F0. The runtime recognises that from the plan's input names.
 
 The plans run on the GPU only — there is no CPU fallback — and each JetPack line
-has its own archive, because a plan is built for one TensorRT version.
+has its own archive, because a plan is built for one TensorRT version. DRIVE OS 7
+is the exception: its TensorRT cannot build the plans, so its archive is the ONNX
+source release and KokoroORT runs the same three stages on ONNX Runtime's CUDA
+provider. The adapter picks whichever the release holds.
 """
 
 import html
@@ -350,6 +353,84 @@ class KokoroTRT:
             self._cuda = None
 
 
+class KokoroORT:
+    """The same three stages as KokoroTRT, from the release's ONNX, on ONNX Runtime CUDA.
+
+    For a platform whose TensorRT cannot build the plans. TensorRT 10.13.1 on
+    DRIVE OS 7 (A3 ADU) fails two of the three with internal Myelin errors — the
+    encoder on a bidirectional LSTM over a dynamic length (`CHECK(is_const())`;
+    builds at a fixed length), the acoustic stage in `resize_lowering` — while the
+    vocoder builds. Same contract as KokoroTRT.infer, so the adapter does not care
+    which one it holds. Measured on the ADU: 200 tokens (9.9 s of audio) in 469 ms.
+
+    GPU only, like the plans: CUDAExecutionProvider must be present, otherwise
+    this raises rather than run 82M parameters on the CPU at several times the
+    audio's duration.
+    """
+
+    def __init__(self, encoder, acoustic, *, vocoder, max_duration, device_id=0):
+        import onnxruntime as ort
+
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("Kokoro ONNX release needs ONNX Runtime's CUDA provider")
+        options = ort.SessionOptions()
+        options.log_severity_level = 3
+        providers = [("CUDAExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"]
+        self._lock = threading.RLock()
+        self._sessions = [ort.InferenceSession(str(path), options, providers=providers)
+                          for path in (encoder, acoustic, vocoder)]
+        vocoder_inputs = {'features', 'f0', 'style'}
+        contracts = [({'tokens', 'style', 'speed'}, {'d', 't_en', 'duration'}),
+                     ({'d', 't_en', 'indices', 'style'}, {'features', 'f0'}),
+                     (vocoder_inputs, {'audio'})]
+        for stage, (session, (inputs, outputs)) in enumerate(zip(self._sessions, contracts)):
+            actual = {i.name for i in session.get_inputs()}
+            if stage == 2 and actual == vocoder_inputs | set(EXCITATION_INPUTS):
+                inputs = actual
+            if actual != inputs or {o.name for o in session.get_outputs()} != outputs:
+                raise ValueError(f"Unexpected ONNX I/O for stage {stage}: {actual}")
+        self.host_excitation = EXCITATION_INPUTS[0] in actual   # `actual` is the vocoder's
+        self._indices_dtype = (np.int32 if self._input_type(1, 'indices') == 'tensor(int32)'
+                               else np.int64)
+        self.max_duration = int(max_duration)
+
+    def _input_type(self, stage, name):
+        return next(i.type for i in self._sessions[stage].get_inputs() if i.name == name)
+
+    def infer(self, tokens, style, speed):
+        """Return (audio, duration), as KokoroTRT.infer."""
+        with self._lock:
+            if not self._sessions:
+                raise RuntimeError("Kokoro ONNX runtime is closed")
+            tokens = np.ascontiguousarray(tokens, dtype=np.int64)
+            if tokens.ndim != 2 or tokens.shape[0] != 1:
+                raise ValueError("tokens must have shape [1,N]")
+            n = tokens.shape[1]
+            style = np.ascontiguousarray(style, dtype=np.float32)
+            speed = np.ascontiguousarray(speed, dtype=np.float32).reshape(1)
+            d, t_en, duration = self._sessions[0].run(
+                None, {'tokens': tokens, 'style': style, 'speed': speed})
+            if duration.shape != (n,) or duration.dtype.kind not in 'iu' or np.any(duration < 1):
+                raise ValueError(f"Invalid predicted duration: {duration.shape}, {duration.dtype}")
+            if int(duration.sum()) > self.max_duration:
+                raise SequenceTooLong(f"Predicted duration {duration.sum()} exceeds {self.max_duration}")
+            indices = np.repeat(np.arange(n, dtype=self._indices_dtype), duration)
+            features, f0 = self._sessions[1].run(
+                None, {'d': d, 't_en': t_en, 'indices': indices, 'style': style})
+            feed = {'features': features, 'f0': f0, 'style': style}
+            if self.host_excitation:
+                feed.update(zip(EXCITATION_INPUTS,
+                                (np.ascontiguousarray(v, dtype=np.float32) for v in harmonic_excitation(f0))))
+            audio = self._sessions[2].run(None, feed)[0]
+            if not np.isfinite(audio).all():
+                raise ValueError("Kokoro audio contains non-finite values")
+            return audio, duration
+
+    def close(self):
+        with self._lock:
+            self._sessions = []
+
+
 
 class KokoroTRTAdapter(TTSAdapter):
     """One Kokoro TensorRT release: its plans, voicepacks and frontend data."""
@@ -382,10 +463,20 @@ class KokoroTRTAdapter(TTSAdapter):
         if on_status:
             on_status("Loading the text frontend")
         self._frontend = Frontend(root, languages=self.LANGUAGES)
-        if on_status:
-            on_status("Loading the TensorRT plans")
-        self._runtime = KokoroTRT(root / "encoder.plan", root / "acoustic.plan",
-                                  vocoder_plan=root / "vocoder.plan")
+        # A release ships TensorRT plans, or (DRIVE OS 7, whose TensorRT cannot
+        # build them — see KokoroORT) the ONNX source the plans are built from.
+        if (root / "encoder.plan").is_file():
+            if on_status:
+                on_status("Loading the TensorRT plans")
+            self._runtime = KokoroTRT(root / "encoder.plan", root / "acoustic.plan",
+                                      vocoder_plan=root / "vocoder.plan")
+        else:
+            if on_status:
+                on_status("Loading the ONNX stages")
+            onnx = manifest["onnx_files"]
+            self._runtime = KokoroORT(root / onnx["encoder"], root / onnx["acoustic"],
+                                      vocoder=root / onnx["vocoder"],
+                                      max_duration=manifest["max_duration_frames"])
 
     def set_speed(self, speed):
         speed = float(speed)

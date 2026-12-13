@@ -114,14 +114,116 @@ def test_a_voicepack_chosen_earlier_survives_a_rebuild(_female):
     assert holder["adapter"].cfg["phanthyvoice_voicepack"] == "温暖柔和-女声"
 
 
-def test_every_engine_has_a_pinned_archive_per_supported_jetpack_line():
+def test_every_engine_has_a_pinned_archive_per_supported_platform_line():
     archives = model_downloader.KOKORO_TRT_ARCHIVES
     assert set(archives) == set(TRT_ENGINES)
-    assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511"}
-    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511"}
+    assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511", "dos70"}
+    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511", "dos70"}
     for family in archives.values():
         for entry in family.values():
             assert entry["size"] > 0 and len(entry["sha256"]) == 64
+
+
+# ── ONNX Runtime backend (DRIVE OS 7) ─────────────────────────────────────────
+
+class _Arg:
+    def __init__(self, name, type="tensor(float)"):
+        self.name, self.type = name, type
+
+
+class _Session:
+    """One stage of the ONNX release, recording what it was fed."""
+
+    IO = {"encoder": ([_Arg("tokens", "tensor(int64)"), _Arg("style"), _Arg("speed")], ["d", "t_en", "duration"]),
+          "acoustic": ([_Arg("d"), _Arg("t_en"), _Arg("indices", "tensor(int32)"), _Arg("style")], ["features", "f0"]),
+          "vocoder": ([_Arg("features"), _Arg("f0"), _Arg("style")], ["audio"])}
+
+    def __init__(self, path, options, providers):
+        self.stage = __import__("os").path.basename(path).split(".")[0].split("-")[0]
+        self.providers, self.feeds = providers, []
+        self._inputs, self._outputs = self.IO[self.stage]
+
+    def get_inputs(self):
+        return self._inputs
+
+    def get_outputs(self):
+        return [_Arg(name) for name in self._outputs]
+
+    def run(self, _, feed):
+        self.feeds.append(feed)
+        if self.stage == "encoder":
+            n = feed["tokens"].shape[1]
+            return [np.zeros((1, 640, n), np.float32), np.zeros((1, 512, n), np.float32),
+                    np.full(n, 2, np.int64)]
+        if self.stage == "acoustic":
+            f = 2 * feed["indices"].shape[0]
+            return [np.zeros((1, 512, f), np.float32), np.zeros((1, f), np.float32)]
+        return [np.zeros(feed["f0"].shape[1] * kokoro_trt.HOP, np.float32)]
+
+
+def _fake_ort(monkeypatch, providers=("CUDAExecutionProvider", "CPUExecutionProvider")):
+    import sys
+    import types
+
+    ort = types.SimpleNamespace(
+        get_available_providers=lambda: list(providers),
+        SessionOptions=lambda: types.SimpleNamespace(),
+        InferenceSession=_Session)
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+
+
+def _ort_runtime(tmp_path, max_duration=512):
+    return kokoro_trt.KokoroORT(tmp_path / "encoder.onnx", tmp_path / "acoustic.onnx",
+                                vocoder=tmp_path / "vocoder-polyphase.onnx", max_duration=max_duration)
+
+
+def test_onnx_runtime_backend_keeps_the_plans_contract(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch)
+    runtime = _ort_runtime(tmp_path)
+    tokens = np.array([[0, 5, 6, 0]], dtype=np.int64)
+    audio, duration = runtime.infer(tokens, np.zeros((1, 256), np.float32), 1.0)
+    assert duration.tolist() == [2, 2, 2, 2] and not runtime.host_excitation
+    # what the adapter checks after every chunk: 2 x HOP samples per duration frame
+    assert audio.size == 2 * kokoro_trt.HOP * int(duration.sum())
+    encoder, acoustic, _ = runtime._sessions
+    assert encoder.providers[0][0] == "CUDAExecutionProvider"
+    fed = acoustic.feeds[0]["indices"]
+    assert fed.dtype == np.int32 and fed.tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
+    assert encoder.feeds[0]["speed"].shape == (1,)
+
+
+def test_onnx_runtime_backend_reports_too_long_before_the_acoustic_stage(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch)
+    runtime = _ort_runtime(tmp_path, max_duration=7)
+    with pytest.raises(kokoro_trt.SequenceTooLong):
+        runtime.infer(np.zeros((1, 4), np.int64), np.zeros((1, 256), np.float32), 1.0)
+    assert runtime._sessions[1].feeds == []
+
+
+def test_onnx_runtime_backend_refuses_to_run_without_cuda(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch, providers=("CPUExecutionProvider",))
+    with pytest.raises(RuntimeError, match="CUDA"):
+        _ort_runtime(tmp_path)
+
+
+def test_a_release_without_plans_loads_its_onnx_stages(monkeypatch, tmp_path):
+    import json
+    import sys
+    import types
+
+    _fake_ort(monkeypatch)
+    monkeypatch.setitem(sys.modules, "plugins.kokoro_trt_frontend",
+                        types.SimpleNamespace(LANGUAGES=("zh", "en"), Frontend=lambda root, languages: _Frontend()))
+    np.save(tmp_path / "v.npy", np.zeros((1, 256), np.float32))
+    (tmp_path / "vocab.json").write_text(json.dumps({"a": 1}))
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "sample_rate": 24000, "precision": "float32", "languages": ["zh", "en"],
+        "voicepacks": {"v": "v.npy"}, "default_voicepack": "v", "max_duration_frames": 512,
+        "onnx_files": {"encoder": "onnx/encoder.onnx", "acoustic": "onnx/acoustic.onnx",
+                       "vocoder": "onnx/vocoder-polyphase.onnx"}}))
+    adapter = kokoro_trt.KokoroTRTAdapter(tmp_path)
+    assert isinstance(adapter._runtime, kokoro_trt.KokoroORT)
+    assert adapter._runtime.max_duration == 512
 
 
 # ── host-side harmonic source ─────────────────────────────────────────────────

@@ -1177,6 +1177,15 @@ KOKORO_TRT_ARCHIVES = {
             "size": 330056471,
             "sha256": "eabd58809929d9bc39d9370cc537f0051f77368064658ccb1b876135cd3d76f5",
         },
+        # DRIVE OS 7: the ONNX source release, no plans — TensorRT 10.13.1 cannot
+        # build two of the three stages, so KokoroORT runs it (plugins/kokoro_trt.py).
+        # The release as published (lanxijiang/Kokoro-Multi-TRT-JP61 @14f00d4,
+        # kokoro-multi-v20-g1-6voice-onnx-lexicon-v17-20261212.tar.gz), re-hosted.
+        "dos70": {
+            "archive": "phanthyvoice-multi-v20-onnx-v17-20261212.tar.gz",
+            "size": 322731489,
+            "sha256": "02c9939e2e167dc3ca88b3fbf2851b30a71c82522fa4635fa311071aa2d7fb47",
+        },
     },
     "phanthyvoice-zh-en": {
         "jp61": {
@@ -1188,6 +1197,13 @@ KOKORO_TRT_ARCHIVES = {
             "archive": "phanthyvoice-zh-en-exp8k-jp511-fp32-20261209b.tar.gz",
             "size": 328839039,
             "sha256": "0761d21f6cf49f485be81b5152394edf45ba3a055a586c65c379a34f46685a7c",
+        },
+        # As phanthyvoice-multi's dos70 row: lanxijiang/xiaoyou01 @53bea6f,
+        # xiaoyou-exp8k-6voice-onnx-lexicon-v17-20261212.tar.gz, re-hosted.
+        "dos70": {
+            "archive": "phanthyvoice-zh-en-exp8k-onnx-v17-20261212.tar.gz",
+            "size": 315577811,
+            "sha256": "fb745e031df36fd266b4963c87928d38ba7301bb725dc68be36ee0deb53590df",
         },
     },
 }
