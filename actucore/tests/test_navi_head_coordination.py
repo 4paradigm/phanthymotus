@@ -56,7 +56,7 @@ def test_dual_port_start_adopts_both_loco_and_head_descriptors(monkeypatch):
     assert info["topic_out"][0]["topic"] == "/actucore/navi/cmd"
     assert info["topic_out"][1]["format"] == "image/jpeg"
     assert info["topic_out"][2]["topic"] == "/actucore/navi/head_cmd"
-    assert info["topic_out"][2]["format"] == "control/head_velocity"
+    assert info["topic_out"][2]["format"] == "control/velocity"
     assert card._config.vx_max == pytest.approx(0.3)
     assert card._config.head_wy_max == pytest.approx(0.6)
     assert card._config.head_wz_max == pytest.approx(1.0)
@@ -73,6 +73,18 @@ def test_dual_port_start_adopts_both_loco_and_head_descriptors(monkeypatch):
     })
     assert bad["state"] == "error"
     assert "head_cmd" in bad["message"]
+
+    # Swapped ports (port 0 pure-rotation head, port 2 head) must also be refused.
+    swapped = card.dispatch("navi", {
+        "action": "start",
+        "input_topics": ["/cam/objects", "/cam/visual_depth_summary"],
+        "control_interfaces": {
+            "0": _head_servo_descriptor(max_wy=0.6, max_wz=1.0),
+            "2": _head_servo_descriptor(max_wy=0.6, max_wz=1.0),
+        },
+    })
+    assert swapped["state"] == "error"
+    assert "cmd" in swapped["message"]
 
 
 def test_head_scans_first_then_hands_off_to_chassis_spin():

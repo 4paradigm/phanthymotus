@@ -63,7 +63,6 @@ _ACP_CALLBACK_TIMEOUT_S = 10
 # The format the downstream port must speak. Only one, unlike the vla card:
 # a body twist is the only thing this card knows how to produce.
 TOPIC_FORMAT = "control/velocity"
-HEAD_TOPIC_FORMAT = "control/head_velocity"
 
 # How often the descriptor is echoed back into the stream. See next_command.
 _DESCRIPTOR_EVERY = 50
@@ -420,12 +419,12 @@ class NaviPlugin:
             # the moment this one fails to start, which reads like a wiring
             # problem on a canvas that is wired correctly.
             "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT,
-                           "desc": "motus.control/1 twist 底盘主控速度流（接 loco_servo）"},
+                           "desc": "motus.control/1 twist 底盘主控速度流（接 loco_servo，或单独接 head_servo 做纯转头 rotate_to）"},
                           {"topic": self._view_topic, "format": "image/jpeg",
                            "desc": "这张卡片看到的与决定的：深度图、走廊、目标框与"
                                    "距离、三个轴的指令。只给人看"},
-                          {"topic": self._head_topic, "format": HEAD_TOPIC_FORMAT,
-                           "desc": "头部协调角速度流（可选，接 head_servo，与 loco_servo 联动实现先转头找目标及避障中安全盯目标；也可单独接线做纯转头 rotate_to）"}],
+                          {"topic": self._head_topic, "format": TOPIC_FORMAT,
+                           "desc": "头部协调角速度流（可选，仅接 head_servo 等纯旋转执行器，与 loco_servo 联动实现先转头找目标及避障中安全盯目标）"}],
             "topic_in": [
                 {"format": "data/json",
                  "desc": "VOP 检测结果（必需），可同时接入 visual_depth 的深度摘要"},
@@ -555,8 +554,21 @@ class NaviPlugin:
             )
             if has_linear:
                 return self._error(
-                    "head_cmd（control/head_velocity）只能接头部/云台旋转执行器，"
+                    "head_cmd（port 2）只能接头部/云台旋转执行器，"
                     "检测到下游含底盘平动自由度（vx/vy），请改接到 cmd（port 0）")
+            if descriptor:
+                base_limits = descriptor.get("limits") or {}
+                b_up = base_limits.get("upper") or []
+                b_lo = base_limits.get("lower") or []
+                base_has_linear = any(
+                    (i < len(b_up) and abs(float(b_up[i] or 0.0)) > 1e-6)
+                    or (i < len(b_lo) and abs(float(b_lo[i] or 0.0)) > 1e-6)
+                    for i in (0, 1)
+                )
+                if not base_has_linear:
+                    return self._error(
+                        "同时连接 cmd（port 0）与 head_cmd（port 2）时，"
+                        "cmd 必须接底盘执行器（含 vx/vy 平动自由度），请检查是否接反")
 
         # Fit the policy's ceilings to the robot before the first tick.
         #
@@ -1260,7 +1272,7 @@ class NaviPlugin:
                 "topic_out": [{"topic": self._topic, "format": TOPIC_FORMAT},
                               {"topic": self._view_topic,
                                "format": "image/jpeg"},
-                              {"topic": self._head_topic, "format": HEAD_TOPIC_FORMAT}],
+                              {"topic": self._head_topic, "format": TOPIC_FORMAT}],
                 "head_topic": self._head_topic,
                 "head_active": bool(self._config.head_wz_max > 0 or self._config.head_wy_max > 0),
                 "head_published": self._head_published,
