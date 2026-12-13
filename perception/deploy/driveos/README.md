@@ -23,7 +23,7 @@ TensorRT's major (10) alone would hand it Orin plans.
 | Card | DRIVE OS 7 |
 |---|---|
 | face_recognition | GPU (`auto`): onnxruntime-gpu built for sm_101 — scrfd 316 → 17 ms, edgeface 58 → 9 ms |
-| tts | GPU (`gpu`): Matcha (default), VITS2 (TensorRT `dos70` release, RTF 0.02), MMS Thai, Kokoro (fp32 on GPU). First audio mms-th 1760 → 334 ms, kokoro 5611 → 871 ms, matcha ~300 ms either way. phanthyvoice-multi / phanthyvoice-zh-en on ONNX Runtime CUDA, not TensorRT (`dos70` archive = the ONNX release; TRT 10.13.1 cannot build two of its three stages), RTF ~0.2 with the frontend, ASR reads zh/en/ja back verbatim |
+| tts | GPU (`gpu`): phanthyvoice-multi (default), Matcha, VITS2 (TensorRT `dos70` release, RTF 0.02), MMS Thai, Kokoro (fp32 on GPU). First audio mms-th 1760 → 334 ms, kokoro 5611 → 871 ms, matcha ~300 ms either way. phanthyvoice-multi / phanthyvoice-zh-en on ONNX Runtime CUDA, not TensorRT (`dos70` archive = the ONNX release; TRT 10.13.1 cannot build two of its three stages), RTF ~0.2 with the frontend, ASR reads zh/en/ja back verbatim |
 | asr, speaker_recognition | CPU: the int8 models are slower on the GPU (SenseVoice 212 vs 441 ms) |
 | vop, visual_depth, pose, ocr | TensorRT, `dos70` engine bundles fetched from COS at runtime |
 | soundevent | LiteRT (no `tflite_runtime` wheel for cp312 aarch64) |

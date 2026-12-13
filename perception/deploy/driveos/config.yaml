@@ -4,18 +4,18 @@
 # `dos70` family on this platform and utils/model_downloader.py fetches it.
 plugins:
   tts:
-    # VITS2 has a dos70 TensorRT release (RTF 0.02 on the A3); the Kokoro-TRT
-    # voices (phanthyvoice-*) do not yet. The sherpa engines run on the GPU —
-    # first audio on the A3 (2026-12-12), gpu vs cpu: mms-th 334 vs 1760 ms,
-    # kokoro-multi 871 vs 5611 ms (gpu fetches the fp32 archive), matcha 370 vs
-    # 298 ms. One device key covers every engine, so gpu. Matcha stays the
-    # default until VITS2 has been heard on the A3's speaker.
-    engine: matcha-zh-en
-    available_engines: [matcha-zh-en, vits2-zh-en, mms-th, kokoro-multi,
-                        phanthyvoice-multi, phanthyvoice-zh-en]
-    # model_dir follows the *configured* engine (tts.py _model_dir_for); the
-    # shared default points at VITS2's directory, which Matcha must not use.
-    model_dir: /models/sherpa-onnx/tts
+    # phanthyvoice-multi is the default: 8 languages, ONNX Runtime CUDA on this
+    # line (TensorRT 10.13.1 cannot build two of its stages), read back verbatim
+    # by ASR in zh/en/ja on the A3 (2026-12-13), RTF ~0.2 with the frontend.
+    # VITS2 has a dos70 TensorRT release (RTF 0.02). The sherpa engines run on
+    # the GPU — first audio on the A3 (2026-12-12), gpu vs cpu: mms-th 334 vs
+    # 1760 ms, kokoro-multi 871 vs 5611 ms, matcha 370 vs 298 ms. One device key
+    # covers every engine, so gpu.
+    engine: phanthyvoice-multi
+    available_engines: [phanthyvoice-multi, phanthyvoice-zh-en, matcha-zh-en,
+                        vits2-zh-en, mms-th, kokoro-multi]
+    # model_dir follows the *configured* engine (tts.py _model_dir_for).
+    model_dir: /models/phanthyvoice-multi
     device: gpu
     japanese_worker_device: cpu
   asr:
