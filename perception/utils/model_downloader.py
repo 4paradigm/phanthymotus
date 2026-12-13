@@ -1778,13 +1778,27 @@ DEPTHART_MODEL_BUNDLES = {
                 "sha256": "6d76307585ffe615db8e620f1826550f086197e9e834236e03565043eb413c35"
             }
         }
+    },
+    # DRIVE OS 7: the ONNX, run on ONNX Runtime CUDA (DepthARTOnnxSession), not an
+    # engine. TensorRT 10.13.1 there segfaults inside libnvinfer building the plugin
+    # graph. Exported from the official DepthART repo (metric-S, dynamic K,
+    # 480x864) with the SelectiveScan op expanded to plain ONNX; FP32.
+    "dos70": {
+        "base_url": f"{COS_BASE}/vision/depthart-metric-s/onnx-fp32-480x864-v1",
+        "files": {
+            "depthart.onnx": {
+                "size": 32772178,
+                "sha256": "c05f9f93061afa1aacd7a62ef196c637b3645cc67f7847446d83998837e69c32"
+            }
+        }
     }
 }
 
 
 def ensure_depthart_model(model_dir: str = "/models/depthart", family: str | None = None,
                           progress_cb=None) -> dict[str, str]:
-    """Download the dynamic-K engine and paired plugin for the runtime TensorRT."""
+    """Download the dynamic-K engine and paired plugin for the runtime TensorRT
+    (the JetPack lines), or the ONNX (dos70) — see DEPTHART_MODEL_BUNDLES."""
     key = select_bundle_family(DEPTHART_MODEL_BUNDLES, family)
     return _ensure_vision_bundle("depthart", DEPTHART_MODEL_BUNDLES,
                                  os.path.join(model_dir, key), key, progress_cb)
