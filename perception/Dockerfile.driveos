@@ -43,6 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-joblib python3-attr python3-regex python3-babel python3-isodate \
         python3-rdflib python3-uritemplate python3-dateutil python3-termcolor \
         python3-typeguard python3-click python3-jieba \
+        cython3 \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python wheels, hash-pinned. Exhaustive (installed --no-deps): the rest of
