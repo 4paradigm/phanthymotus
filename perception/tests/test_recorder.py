@@ -7,7 +7,9 @@ To also run the real ROS 2 rosbag2 (sqlite3) round-trip test on a ROS host:
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -198,7 +200,7 @@ def test_same_second_episodes_get_distinct_zip_names(fake_bag, tmp_path, monkeyp
     assert p1.exists() and p2.exists()
 
 
-def test_cleanup_orphans_removes_staging_and_tmp_preserves_completed_zips(tmp_path):
+def test_cleanup_orphans_removes_staging_and_tmp_preserves_completed_zips(fake_bag, tmp_path):
     orphan_staging = tmp_path / ".staging-20260101T000000Z"
     (orphan_staging / "bag").mkdir(parents=True)
     (orphan_staging / "bag" / "bag_0.db3").write_bytes(b"partial-db")
@@ -208,30 +210,114 @@ def test_cleanup_orphans_removes_staging_and_tmp_preserves_completed_zips(tmp_pa
     non_plugin_staging.mkdir()
     recovery_dir = tmp_path / "unsaved-20260101T000001Z"
     recovery_dir.mkdir()
-    active_staging = tmp_path / ".staging-20260101T000002Z"
-    active_staging.mkdir()
     completed_zip = tmp_path / "record-20260101T000000Z.zip"
     completed_zip.write_bytes(b"completed-zip")
     unrelated = tmp_path / "notes.txt"
     unrelated.write_text("keep me", encoding="utf-8")
 
-    # Excluded active staging dir is untouched by direct cleanup_orphans().
-    removed = storage.cleanup_orphans(tmp_path, exclude={active_staging})
-    assert removed == {"staging_dirs": 1, "tmp_zips": 1}
+    # Active episode holds an exclusive flock on its staging dir (.lock).
+    active_ep = storage.Episode(tmp_path, "active recording", ["/cam"])
+    active_ep.bind_topic("/cam", "std_msgs/msg/String")
+    assert active_ep.write("/cam", b"live-frame", 1000)
+
+    # Another RecorderPlugin startup sharing the same data_dir must clean unlocked
+    # stale staging/tmp entries while leaving the active locked staging dir intact.
+    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+
     assert not orphan_staging.exists()
     assert not orphan_tmp.exists()
-    assert active_staging.is_dir()
+    assert active_ep._staging.is_dir()
     assert non_plugin_staging.is_dir()
     assert recovery_dir.is_dir()
     assert completed_zip.exists() and completed_zip.read_bytes() == b"completed-zip"
     assert unrelated.exists() and unrelated.read_text(encoding="utf-8") == "keep me"
 
-    # Constructing RecorderPlugin triggers startup orphan cleanup automatically.
-    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
-    assert not active_staging.exists()
-    assert non_plugin_staging.is_dir()
+    # Active episode can still save cleanly afterwards.
+    saved = Path(active_ep.save())
+    assert saved.exists()
+
+
+@pytest.mark.parametrize("fail_point", ["manifest", "mkstemp"])
+def test_episode_save_enospc_during_manifest_or_mkstemp_preserves_across_restart(
+    fake_bag, tmp_path, monkeypatch, fail_point
+):
+    ep = storage.Episode(tmp_path, f"enospc-{fail_point}", ["/cam"])
+    ep.bind_topic("/cam", "std_msgs/msg/String")
+    assert ep.write("/cam", b"payload-bytes", 1000)
+
+    if fail_point == "manifest":
+        orig_write_bytes = Path.write_bytes
+
+        def _enospc_manifest(self, data):
+            if self.name == "manifest.json":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_write_bytes(self, data)
+
+        monkeypatch.setattr(Path, "write_bytes", _enospc_manifest)
+    else:
+        def _enospc_mkstemp(*_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(storage.tempfile, "mkstemp", _enospc_mkstemp)
+
+    with pytest.raises(OSError) as exc_info:
+        ep.save()
+    assert exc_info.value.errno == errno.ENOSPC
+
+    recovery_dir = tmp_path / f"unsaved-{ep.episode_id}"
+    assert ep.stats()["state"] == "error"
+    assert ep._staging == recovery_dir
     assert recovery_dir.is_dir()
-    assert completed_zip.exists()
+    assert (recovery_dir / "bag" / "bag_0.db3").is_file()
+    assert list(tmp_path.glob(".staging-*")) == []
+    assert list(tmp_path.glob("record-*.zip")) == []
+    assert list(tmp_path.glob(".record-*.zip.tmp")) == []
+
+    # Cross-restart survival: startup cleanup must NOT remove recovery dir.
+    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+    assert recovery_dir.is_dir()
+    assert (recovery_dir / "bag" / "bag_0.db3").is_file()
+
+
+def test_cancel_during_blocked_fsync_aborts_before_replace(fake_bag, tmp_path, monkeypatch):
+    ep = storage.Episode(tmp_path, "cancel in fsync", ["/cam"])
+    ep.bind_topic("/cam", "std_msgs/msg/String")
+    assert ep.write("/cam", b"payload-bytes", 1000)
+
+    entered_fsync = threading.Event()
+    allow_fsync_return = threading.Event()
+    orig_fsync = os.fsync
+
+    def _blocking_fsync(fd):
+        entered_fsync.set()
+        assert allow_fsync_return.wait(timeout=5)
+        return orig_fsync(fd)
+
+    monkeypatch.setattr(storage.os, "fsync", _blocking_fsync)
+
+    outcome = {}
+
+    def _run_save():
+        try:
+            outcome["path"] = ep.save()
+        except Exception as exc:
+            outcome["error"] = exc
+
+    t = threading.Thread(target=_run_save)
+    t.start()
+    assert entered_fsync.wait(timeout=5)
+
+    # Cancel arrives while fsync() is blocked; publish must abort before os.replace().
+    ep.cancel()
+    allow_fsync_return.set()
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert isinstance(outcome.get("error"), RuntimeError)
+    assert "取消" in str(outcome["error"])
+    assert ep.stats()["state"] == "cancelled"
+    assert list(tmp_path.glob("record-*.zip")) == []
+    assert list(tmp_path.glob(".record-*.zip.tmp")) == []
+    assert list(tmp_path.glob(".staging-*")) == []
 
 
 def test_episode_save_insufficient_disk_space_preserves_staging_across_restart(
