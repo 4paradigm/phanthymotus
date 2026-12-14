@@ -274,3 +274,43 @@ def test_the_offset_corridor_is_the_space_a_sidestep_moves_into():
     assert _corridor(depth_map, lateral_offset_m=-0.33)[0] == pytest.approx(5.0)
 
 
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_partial_obstacle_columns_keep_numpy_percentiles_and_optical_rows(dtype):
+    counts = [1, 2, 10, 11, 20, 21, 40, 41, 110, 151, 210, 240]
+    depth = np.full((480, len(counts)), np.nan, dtype=dtype)
+    top, bottom = (int(depth.shape[0] * part) for part in D.OBSTACLE_ROW_SPAN)
+    strip = depth[top:bottom]
+    rng = np.random.default_rng(41)
+    for col, count in enumerate(counts):
+        rows = rng.choice(len(strip), size=count, replace=False)
+        strip[rows, col] = rng.integers(300, 4000, size=count) / 1000
+
+    expected = np.nanpercentile(strip, D.OBSTACLE_PERCENTILE, axis=0)
+    row = top + np.nanargmin(abs(strip - expected), axis=0)
+    # Body x exposes optical depth and body y exposes which row was selected.
+    mount = np.eye(4)
+    mount[:3, :3] = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
+    mount[2, 3] = 10.
+    actual = D.obstacle_columns(depth, .55, body=(mount, (480, 500., 240.)))
+    np.testing.assert_array_equal(actual[:, 0], expected)
+    np.testing.assert_array_equal(actual[:, 1], -expected * ((row - 240.) / 500.))
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_overhanging_surface_needs_contact_with_the_person_at_its_own_depth(connected):
+    image = np.full((200, 80), 4.)
+    image[:, 14:36] = 1.56
+    image[:, 36:54] = 1.44  # Only 7 of its 18 columns overlap the box.
+    if connected:
+        # Both foreground faces meet at the same range in two neighboring
+        # rows, even though their individual 5th percentiles differ by 12 cm.
+        image[100:102, 35:37] = 1.50
+    else:
+        # The same depths project onto the seam, at disjoint elevations.
+        image[100:102, 35:37] = [1.50, 4.]
+        image[105:107, 35:37] = [4., 1.50]
+    _, mask = D.obstacle_samples(image, .6, goal_surface=((15 / 80, .1, 42 / 80, .9), 1.10, 1.8))
+    assert mask[14:36].all()
+    assert np.all(mask[36:54] == connected)

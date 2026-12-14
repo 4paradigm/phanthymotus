@@ -44,11 +44,11 @@ except ImportError:
     print('[ros2_bridge] rclpy not available — bus streaming disabled', file=sys.stderr)
 
 
-def _low_lat_qos():
+def _low_lat_qos(depth=20):
     return QoSProfile(
         reliability=ReliabilityPolicy.BEST_EFFORT,
         history=HistoryPolicy.KEEP_LAST,
-        depth=20,
+        depth=depth,
         durability=DurabilityPolicy.VOLATILE,
     )
 
@@ -151,7 +151,8 @@ def subscribe(mcp_id: str, topic: str, fmt: str, loop: asyncio.AbstractEventLoop
         _last_seen[topic] = _time.time()
         asyncio.run_coroutine_threadsafe(cb(data, msg_fmt), _cb_loop)
 
-    sub = _node_main.create_subscription(msg_type, topic, _on_msg, _low_lat_qos())
+    qos = _low_lat_qos(depth=1) if fmt == 'sensor/skeleton' else _low_lat_qos()
+    sub = _node_main.create_subscription(msg_type, topic, _on_msg, qos)
     with _lock:
         _subs[mcp_id] = {'sub': sub, 'topic': topic, 'fmt': fmt}
     if _executor:
@@ -192,11 +193,11 @@ def get_dds_topics() -> set:
 _publishers: dict = {}  # topic → Publisher
 
 
-def publish(topic: str, data: str) -> None:
-    """发布 String 消息到指定 DDS topic。"""
+def publish(topic: str, data: str) -> bool:
+    """发布 String 消息到指定 DDS topic。返回是否真的发出去了（bridge 没起来时为 False）。"""
     if not _HAS_RCLPY or not _running or not _node_main:
         print(f'[ros2_bridge] publish skipped: rclpy={_HAS_RCLPY} running={_running} node={_node_main is not None}')
-        return
+        return False
     if topic not in _publishers:
         from std_msgs.msg import String
         _publishers[topic] = _node_main.create_publisher(String, topic, 10)
@@ -204,6 +205,7 @@ def publish(topic: str, data: str) -> None:
     msg = String()
     msg.data = data
     _publishers[topic].publish(msg)
+    return True
 
 
 def _resolve_msg_type(fmt: str):
