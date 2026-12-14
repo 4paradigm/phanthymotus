@@ -43,6 +43,7 @@ async def call(
     model_override: str | None = None,
     trace_id: str = '',
     caller_info: dict | None = None,
+    parallel_tool_calls: bool | None = None,
 ) -> dict:
     """Unified LLM call with automatic usage recording.
 
@@ -79,13 +80,16 @@ async def call(
                                message_list, tool_list, model_name),
             'log_request')
 
-    response = await llm(
+    call_kwargs = dict(
         message_list=message_list,
         tool_list=tool_list,
         cancel_event=cancel_event,
         reconsider_event=reconsider_event,
         model_override=model_override,
     )
+    if parallel_tool_calls is not None:
+        call_kwargs['parallel_tool_calls'] = parallel_tool_calls
+    response = await llm(**call_kwargs)
 
     # Log response
     if logger is not None:

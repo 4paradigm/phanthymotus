@@ -48,6 +48,8 @@ class LLMLogger:
         self._resp_file: pathlib.Path | None = None
         self._req_count = 0
         self._resp_count = 0
+        # 按 request_id 关联请求与响应，避免主代理/子代理/播报并发调用时互相覆盖
+        self._pending_requests: dict[str, dict] = {}
         self._resume_current_files()
 
     def _ensure_dirs(self):
@@ -159,8 +161,11 @@ class LLMLogger:
         line = json.dumps(record, ensure_ascii=False, separators=(',', ':'))
         self._append_request(line)
 
-        # 暂存到实例，供 log_response 写 recent 文件
-        self._last_request = record
+        # 按 request_id 暂存，供 log_response 写 recent 文件（设上限防失败请求长期滞留）
+        with self._lock:
+            self._pending_requests[request_id] = record
+            if len(self._pending_requests) > 64:
+                self._pending_requests.pop(next(iter(self._pending_requests)), None)
 
     async def log_response(self, request_id: str, trace_id: str,
                            caller_info: dict | None, response: dict):
@@ -250,7 +255,8 @@ class LLMLogger:
         filepath = recent_dir / filename
 
         # Build file content: request + separator + response
-        req_data = getattr(self, '_last_request', None)
+        with self._lock:
+            req_data = self._pending_requests.pop(request_id, None)
         req_json = json.dumps(req_data, ensure_ascii=False, indent=2) if req_data else '{}'
         resp_json = json.dumps(response, ensure_ascii=False, indent=2, default=str)
 

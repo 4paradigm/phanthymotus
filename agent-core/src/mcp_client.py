@@ -832,13 +832,8 @@ async def _push_file(mcp_id: str, url: str, local_path: str) -> str:
     return payload['path']
 
 
-def offered_name(full_name: str, offered: set) -> bool:
-    """模型写出的工具名，是不是这一轮真的给了它的某个工具。
-
-    给模型的工具表只含「接到决策核心、且设备在线」的工具（event/llm.py
-    `_get_bound_tool_schemas`），但执行时以前不核对：模型照着历史里的旧调用写出
-    一个离线设备、或画布上根本没接的工具名，call_tool 照样发出去。离线的结果是一个
-    连接错误；没接的结果是画布这道闸被绕过 —— 包括没接到决策核心的执行器。
+def resolve_offered_name(full_name: str, offered: set) -> str | None:
+    """把模型写出的工具名解析成 `offered` 中的唯一规范名；无法解析或有歧义则返回 None。
 
     认的写法和 call_tool 的纠错一致，但只在 `offered` 里找：
       - 原样就在表里；
@@ -846,17 +841,31 @@ def offered_name(full_name: str, offered: set) -> bool:
       - `mcp__<id>__<action>`（模型漏了工具那一段），表里恰好只有一个以它结尾的拆分名。
     """
     if full_name in offered:
-        return True
+        return full_name
     parts = full_name.split('__', 2)
     if len(parts) != 3 or parts[0] != 'mcp':
-        return False
+        return None
     _, mcp_id, rest = parts
     prefix = f'mcp__{mcp_id}__'
-    if '__' in rest and prefix + rest.split('__', 1)[0] in offered:
-        return True
+    if '__' in rest:
+        tool_seg, action_seg = rest.split('__', 1)
+        base = prefix + tool_seg
+        if action_seg and base in offered:
+            return base
     dropped = [n for n in offered if n.startswith(prefix) and n.endswith(f'__{rest}')
                and n.count('__') == 3]
-    return len(dropped) == 1
+    return dropped[0] if len(dropped) == 1 else None
+
+
+def offered_name(full_name: str, offered: set) -> bool:
+    """模型写出的工具名，是不是这一轮真的给了它的某个工具。
+
+    给模型的工具表只含「接到决策核心、且设备在线」的工具（event/llm.py
+    `_get_bound_tool_schemas`），但执行时以前不核对：模型照着历史里的旧调用写出
+    一个离线设备、或画布上根本没接的工具名，call_tool 照样发出去。离线的结果是一个
+    连接错误；没接的结果是画布这道闸被绕过 —— 包括没接到决策核心的执行器。
+    """
+    return resolve_offered_name(full_name, offered) is not None
 
 
 async def call_tool(full_name: str, args: dict) -> str:
@@ -986,9 +995,17 @@ async def call_tool(full_name: str, args: dict) -> str:
             return transfer_error
 
     # ── 参数校验：按工具声明的 inputSchema 验证 LLM 生成的参数 ──────────────
+    # `_trace_id` 与 `instance_id` 由 Core 框架在调用前自动注入，不应触发工具的
+    # `additionalProperties: false` 校验失败（除非 schema 本身显式声明了它们）。
     if input_schema:
         try:
-            jsonschema.validate(instance=args, schema=input_schema)
+            schema_props = input_schema.get('properties') if isinstance(input_schema, dict) else None
+            declared = schema_props if isinstance(schema_props, dict) else {}
+            validate_args = {
+                k: v for k, v in args.items()
+                if k not in ('_trace_id', 'instance_id') or k in declared
+            }
+            jsonschema.validate(instance=validate_args, schema=input_schema)
         except jsonschema.ValidationError as ve:
             msg = f'参数校验失败: {ve.message}'
             if ve.schema_path:
@@ -1077,11 +1094,42 @@ async def call_tool(full_name: str, args: dict) -> str:
                     f'Error: cannot parse image contents — this model does not accept '
                     f'image input. Image: [{mime} | {approx} bytes]')
             return '\n'.join(lines)
+        # 若伴随文本是含 images 元数据（如 vision_capture / eef.capture_cameras）的 JSON，
+        # 为每张图挂上内部 `_label`（发往 LLM 前由 client/llm.py 转成紧邻该图的视角标签），
+        # 避免多视角图片提升后失去相机名/裁剪区对应关系。
+        img_labels: list[str | None] = [None] * len(images)
+        if texts:
+            try:
+                parsed_meta = json.loads(texts[0])
+                if isinstance(parsed_meta, dict):
+                    meta_images = parsed_meta.get('images')
+                    if isinstance(meta_images, list) and len(meta_images) == len(images):
+                        for idx, item in enumerate(meta_images):
+                            if not isinstance(item, dict):
+                                continue
+                            cam = item.get('camera') or item.get('label')
+                            if cam:
+                                bbox = item.get('bbox')
+                                crop = f' crop={bbox}' if bbox else ''
+                                img_labels[idx] = f'{cam} RGB{crop}'
+                    elif len(images) == 1 and isinstance(parsed_meta.get('camera'), str):
+                        bbox = parsed_meta.get('bbox')
+                        crop = f' crop={bbox}' if bbox else ''
+                        img_labels[0] = f'{parsed_meta["camera"]} RGB{crop}'
+            except Exception:
+                pass
+
         parts_list = []
-        for img in images:
+        for idx, img in enumerate(images):
             data   = img.get('data', '')
             mime   = img.get('mimeType', 'image/jpeg')
-            parts_list.append({'type': 'image_url', 'image_url': f'data:{mime};base64,{data}'})
+            part: dict = {
+                'type': 'image_url',
+                'image_url': {'url': f'data:{mime};base64,{data}', 'detail': 'high'},
+            }
+            if img_labels[idx]:
+                part['_label'] = img_labels[idx]
+            parts_list.append(part)
         if texts:
             parts_list.insert(0, {'type': 'text', 'text': '\n'.join(texts)})
         return parts_list   # type: ignore[return-value]  — LLM client accepts list too

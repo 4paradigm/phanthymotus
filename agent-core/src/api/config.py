@@ -1231,13 +1231,17 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
     return count
 
 
-# 正在进行中的设备收尾。再点一次停止不会并发出第二轮 —— 停止是幂等的，但两轮
-# 并行会让界面上的逐项进度互相覆盖。
+# 正在进行中的停止流程：第 1 段（agent 停机与子代理丢弃）期间由 `_stop_in_progress` 占位，
+# 第 2 段（设备收尾）期间由 `_stop_teardown_task` 接棒。再点一次停止不会并发出第二轮 ——
+# 停止是幂等的，但两轮并行会重复清理子代理并让界面上的逐项进度互相覆盖。
 _stop_teardown_task = None
+_stop_in_progress = False
 
 
 def teardown_running() -> bool:
-    """设备收尾还在跑吗（给 `/stop-project` 和测试用）。"""
+    """停止流程（第 1 段清理或第 2 段设备收尾）还在跑吗（给 `/stop-project` 和测试用）。"""
+    if _stop_in_progress:
+        return True
     task = _stop_teardown_task
     return task is not None and not task.done()
 
@@ -1263,13 +1267,57 @@ async def _do_stop_project():
 
 
 async def _do_stop_project_agent() -> None:
-    """第 1 段：关掉 agent loop。一个本地赋值加一次广播,不可能失败。"""
+    """第 1 段：关掉 agent loop，同时中止在飞 turn、丢弃活跃子代理、关闭非定时活跃任务。"""
+    import sys as _sys
     from api.motus_stream import push_event
 
     core = config.main.get('core', {})
     core['project_running'] = False
     config.main['core'] = core
     await push_event({'type': 'project_state', 'payload': {'running': False}})
+
+    # 中止主代理在飞 turn 并丢弃所有活跃/排队子代理，防止子代理在停止后继续下发硬件指令
+    try:
+        ev_pkg = _sys.modules.get('event')
+        llm_inst = getattr(ev_pkg, 'llm', None) if ev_pkg is not None else None
+        if llm_inst is None:
+            ev_llm_mod = _sys.modules.get('event.llm')
+            llm_inst = getattr(ev_llm_mod, '_event_instance', None) if ev_llm_mod is not None else None
+        if llm_inst is not None:
+            cancel_ev = getattr(llm_inst, '_turn_cancel', None)
+            if cancel_ev is not None:
+                cancel_ev.set()
+            mgr = getattr(llm_inst, '_subagent_mgr', None)
+        else:
+            sub_pkg = _sys.modules.get('subagent')
+            mgr = getattr(sub_pkg, '_manager_instance', None) if sub_pkg is not None else None
+        if mgr is not None:
+            # 传 wait_timeout=1.0 让 discard_all 自身有界等待并照常完成 DB 清理，
+            # 避免外部 wait_for 取消 discard_all 导致持久化记录残留。
+            try:
+                await mgr.discard_all('project stopped', wait_timeout=1.0)
+            except TypeError:
+                await mgr.discard_all('project stopped')
+    except Exception as exc:
+        print(f'[stop-project] stop subagents warning: {exc}')
+
+    # 关闭非周期定时类的活跃任务，避免后续手动操作触发 ACP 回调时自动续跑已中止的旧任务
+    try:
+        import schedules as _schedules
+        import scheduler as _scheduler
+        import task_store as _task_store
+        closed = 0
+        for task in list(_task_store.active_tasks()):
+            if _schedules.is_schedule(task):
+                continue
+            _scheduler.remove_job(f'task:{task.id}')
+            _task_store.fail(task.id, reason='智能控制已停止')
+            closed += 1
+        if closed:
+            print(f'[stop-project] closed {closed} active non-schedule task(s)')
+    except Exception as exc:
+        print(f'[stop-project] close active tasks warning: {exc}')
+
     print('[stop-project] agent loop stopped')
 
 
@@ -1326,27 +1374,34 @@ async def api_stop_project():
     """
     import asyncio as _aio
 
-    global _stop_teardown_task
+    global _stop_teardown_task, _stop_in_progress
 
     # **先取消在飞的那次启动，再停卡片。** 顺序是有意的：反过来的话被停掉的卡片
     # 会被那次仍在继续的启动重新拉起来，而操作者看到的是"停了又自己起来了"。
     cancelled = _cancel_start_project()
 
     if teardown_running():
-        # 已经在收尾了。不开第二轮：停止本身是幂等的,但两轮并行会让界面上的逐项
-        # 进度互相覆盖。agent loop 此时已经是停的,所以照常回 ok。
+        # 已经在停（含第 1 段清理与第 2 段设备收尾）了。不开第二轮：停止本身是幂等的,
+        # 但两轮并行会重复清理子代理并让界面上的逐项进度互相覆盖。agent loop 此时正在停
+        # 或已是停的,所以照常回 ok。
         return {'ok': True, 'cancelled_start': cancelled,
                 'teardown_running': True}
 
-    await _do_stop_project_agent()
+    # 在第一个 await 前立刻占位，覆盖第 1 段（含 discard_all）到第 2 段任务注册的整个窗口，
+    # 避免并发 /stop-project 在 await 间隙穿透守卫。
+    _stop_in_progress = True
+    try:
+        await _do_stop_project_agent()
 
-    async def _teardown():
-        try:
-            await _do_stop_project_teardown()
-        except Exception as error:  # noqa: BLE001
-            print(f'[stop-project] teardown failed: {error}')
+        async def _teardown():
+            try:
+                await _do_stop_project_teardown()
+            except Exception as error:  # noqa: BLE001
+                print(f'[stop-project] teardown failed: {error}')
 
-    _stop_teardown_task = _aio.ensure_future(_teardown())
+        _stop_teardown_task = _aio.ensure_future(_teardown())
+    finally:
+        _stop_in_progress = False
     return {'ok': True, 'cancelled_start': cancelled, 'teardown_running': True}
 
 

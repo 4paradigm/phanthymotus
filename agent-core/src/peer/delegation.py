@@ -292,15 +292,27 @@ def prepare_delegated_spec(peer_id: str, spec: SubagentSpec) -> SubagentSpec:
         # restrictions are not bypassed
         delegated_filter = [p.strip() for p in peer_filter.split(',') if p.strip()]
 
+    peer_role = peer.get('role', 'viewer') if peer else 'viewer'
+    # Only operator/owner peers may authorize local MCP actuation; enforce at
+    # tool_deny level as well so viewer peers cannot reach canvas actuators.
+    allow_mcp = bool(spec.allow_mcp) and peer_role in ('operator', 'owner')
+    tool_deny = list(spec.tool_deny) if spec.tool_deny else []
+    if peer_role not in ('operator', 'owner') and 'mcp__*' not in tool_deny:
+        tool_deny.append('mcp__*')
+
     return SubagentSpec(
         goal=spec.goal,
         priority=spec.priority,
         model=spec.model,
         tool_filter=delegated_filter if delegated_filter else None,
-        tool_deny=spec.tool_deny,
+        tool_deny=tool_deny or None,
         max_rounds=spec.max_rounds,
         timeout_s=spec.timeout_s,
         hop_count=hop_count,
+        system_prompt_extra=spec.system_prompt_extra,
+        context_seed=spec.context_seed,
+        allow_mcp=allow_mcp,
+        max_images=spec.max_images,
     )
 
 

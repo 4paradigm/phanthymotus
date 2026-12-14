@@ -1119,6 +1119,10 @@ class DelegateReq(BaseModel):
     # How many peers this task has already been handed through. The receiver
     # increments it and refuses past delegation.MAX_HOP_COUNT.
     hop_count: int = 0
+    allow_mcp: bool = False
+    max_images: int = 8
+    system_prompt_extra: str = ''
+    context_seed: str = ''
 
 
 @router.post('/delegate')
@@ -1153,6 +1157,32 @@ async def delegate_task(req: Request):
     if hop_count < 0:
         raise fastapi.HTTPException(400, 'hop_count must not be negative')
 
+    raw_allow_mcp = payload.get('allow_mcp', False)
+    if raw_allow_mcp is None:
+        raw_allow_mcp = False
+    if not isinstance(raw_allow_mcp, bool):
+        raise fastapi.HTTPException(400, 'allow_mcp must be a boolean')
+
+    raw_max_images = payload.get('max_images', 8)
+    if raw_max_images is None:
+        raw_max_images = 8
+    if isinstance(raw_max_images, bool) or not isinstance(raw_max_images, int):
+        raise fastapi.HTTPException(400, 'max_images must be an integer')
+    if raw_max_images < 0:
+        raise fastapi.HTTPException(400, 'max_images must not be negative')
+
+    system_prompt_extra = payload.get('system_prompt_extra', '')
+    if system_prompt_extra is None:
+        system_prompt_extra = ''
+    if not isinstance(system_prompt_extra, str):
+        raise fastapi.HTTPException(400, 'system_prompt_extra must be a string')
+
+    context_seed = payload.get('context_seed', '')
+    if context_seed is None:
+        context_seed = ''
+    if not isinstance(context_seed, str):
+        raise fastapi.HTTPException(400, 'context_seed must be a string')
+
     spec = SubagentSpec(
         goal=payload.get('goal', ''),
         priority=payload.get('priority', 2),
@@ -1162,6 +1192,10 @@ async def delegate_task(req: Request):
         max_rounds=payload.get('max_rounds', 20),
         timeout_s=payload.get('timeout_s', 300.0),
         hop_count=hop_count,
+        system_prompt_extra=system_prompt_extra,
+        context_seed=context_seed,
+        allow_mcp=raw_allow_mcp,
+        max_images=raw_max_images,
     )
     if not spec.goal:
         raise fastapi.HTTPException(400, 'goal required')

@@ -174,10 +174,10 @@ class SubagentManager:
         self._queue._notify.set()
         return agent.id
 
-    async def discard_all(self, reason: str = '') -> int:
+    async def discard_all(self, reason: str = '', *, wait_timeout: float = 5.0) -> int:
         """丢掉所有非终态子代理 —— 排队的、在跑的、挂起的，不留痕迹。
 
-        给「清空历史对话」用。`cancel()` 做不到：它让在跑的 agent 走正常收尾，收尾
+        给「清空历史对话」和「停止智能控制」用。`cancel()` 做不到：它让在跑的 agent 走正常收尾，收尾
         会把结论写进 `subagent_conclusions`、把对话写回 chat_history，再用
         `subagent:<id>` 事件唤醒主代理 —— 等于把刚清掉的旧任务原样送回来。而挂起的
         agent 留在 `subagents` 表里，下次启动 `_restore()` 会把它重新排队、接着做原来
@@ -206,7 +206,7 @@ class SubagentManager:
             if watchdog:
                 watchdog.cancel()
         if tasks:
-            await asyncio.wait(tasks, timeout=5.0)
+            await asyncio.wait(tasks, timeout=max(0.1, float(wait_timeout)))
 
         for aid in ids:
             self._agents.pop(aid, None)

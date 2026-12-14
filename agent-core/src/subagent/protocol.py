@@ -65,6 +65,11 @@ class SubagentSpec:
     system_prompt_extra: str = ''
     context_seed: str = ''
     checkpoint_interval: int = 5
+    # 是否显式允许调用画布已绑定的 MCP 工具（默认 False，保护常规调研子代理不误触硬件）。
+    # 当 tool_filter 显式包含 mcp 模式时也会在 tools.py 侧置为 True。
+    allow_mcp: bool = False
+    # 构建 LLM 请求时最多保留的图片数量（保留首图 + 最近图，折叠中间旧图但保留文字回执；0 = 不限）。
+    max_images: int = 8
     # What finishing this run is supposed to *produce*. Two kinds exist and the
     # difference is not cosmetic:
     #
@@ -91,9 +96,12 @@ class SubagentSpec:
             'tool_deny': self.tool_deny,
             'max_rounds': self.max_rounds,
             'timeout_s': self.timeout_s,
+            'hop_count': self.hop_count,
             'system_prompt_extra': self.system_prompt_extra,
             'context_seed': self.context_seed,
             'checkpoint_interval': self.checkpoint_interval,
+            'allow_mcp': self.allow_mcp,
+            'max_images': self.max_images,
             # Listed explicitly: this dict enumerates fields rather than walking
             # the dataclass, so a new field is silently dropped across a
             # checkpoint or a peer delegation unless it is added here too.
