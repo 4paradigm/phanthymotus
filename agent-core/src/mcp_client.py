@@ -848,8 +848,9 @@ def resolve_offered_name(full_name: str, offered: set) -> str | None:
     _, mcp_id, rest = parts
     prefix = f'mcp__{mcp_id}__'
     if '__' in rest:
-        base = prefix + rest.split('__', 1)[0]
-        if base in offered:
+        tool_seg, action_seg = rest.split('__', 1)
+        base = prefix + tool_seg
+        if action_seg and base in offered:
             return base
     dropped = [n for n in offered if n.startswith(prefix) and n.endswith(f'__{rest}')
                and n.count('__') == 3]

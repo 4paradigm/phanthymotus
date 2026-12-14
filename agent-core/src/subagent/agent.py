@@ -212,6 +212,23 @@ class Subagent:
 
         return name if self._passes_spec_filters(name) else None
 
+    def _resolve_authorized_mcp_call(self, name: str) -> tuple[str | None, str | None]:
+        """解析模型写出的 MCP 工具名为 `(canonical_name, inferred_action)`。
+
+        - 若未授权、被 deny 或存在歧义，返回 `(None, None)`；
+        - 若模型对未拆分工具附带了 `__<action>` 后缀（`mcp__id__tool__action`），
+          返回 `(canonical_name, action)`，由调用方在 barrier 前统一注入 `args['action']`。
+        """
+        canonical = self._resolve_authorized_mcp_name(name)
+        if canonical is None:
+            return None, None
+        if canonical != name and name.startswith(canonical + '__'):
+            inferred_action = name[len(canonical) + 2:]
+            if not inferred_action:
+                return None, None
+            return canonical, inferred_action
+        return canonical, None
+
     def _is_tool_permitted(self, name: str) -> bool:
         """执行期工具权限闸门：与 `_get_allowed_tools()` 保持一致，防止模型幻觉调用未授权工具。"""
         if name in ('subagent_finish', 'subagent_fail', 'subagent_report'):
@@ -866,17 +883,19 @@ class Subagent:
 
         # Execution-time authorization check (guards against unadvertised tool calls)
         if name.startswith('mcp__'):
-            canonical_name = self._resolve_authorized_mcp_name(name)
+            canonical_name, inferred_action = self._resolve_authorized_mcp_call(name)
             if canonical_name is None:
                 return f'[tool denied] 当前子代理无权调用工具 {name}'
             try:
                 from event.llm import _acp_barrier, _needs_barrier, _not_dispatched
-                # 若模型写的是未拆分工具加动作后缀（mcp__id__tool__action），保留后缀供 call_tool 注入 action；
-                # 其余（含短写 mcp__id__action 解析为拆分规范名 mcp__id__tool__action）统一用规范名派发。
-                dispatch_name = (
-                    name if (canonical_name != name and name.startswith(canonical_name + '__'))
-                    else canonical_name
-                )
+                if inferred_action is not None:
+                    existing_action = args.get('action')
+                    if existing_action is not None and existing_action != inferred_action:
+                        return (
+                            f'[tool denied] 工具名 {name} 中的动作 {inferred_action!r} '
+                            f'与参数 action={existing_action!r} 冲突'
+                        )
+                    args['action'] = inferred_action
                 _parallel = mcp_client.take_parallel_flag(args)
                 _bar_needed, _bar_want = _needs_barrier(canonical_name, args)
                 _barrier_result = None
@@ -891,9 +910,10 @@ class Subagent:
                     return json.dumps(_not_dispatched(canonical_name, _barrier_result), ensure_ascii=False)
                 args['_trace_id'] = f'subagent:{self.id}'
                 args['_cancel_event'] = self._cancel_event
-                if canonical_name in self._bound_instance_ids and 'instance_id' not in args:
+                # 画布绑定 instance_id 无条件生效，不允许模型传入的 instance_id 越权覆盖
+                if canonical_name in self._bound_instance_ids:
                     args['instance_id'] = self._bound_instance_ids[canonical_name]
-                result = await mcp_client.call_tool(dispatch_name, args)
+                result = await mcp_client.call_tool(canonical_name, args)
                 self._note_action_id(result)
                 if isinstance(result, list):
                     return result

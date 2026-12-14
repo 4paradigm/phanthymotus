@@ -1410,6 +1410,91 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             f'reconsider 后第 3 次请求应包含被 drain 的 steering 消息: {calls[2]}',
         )
 
+    def test_unsplit_mcp_action_suffix_unifies_canonical_name_action_and_enforces_instance_id(self):
+        """回归 B2 补充：未拆分工具带 __<action> 后缀时，应在 barrier 前统一提取 action 并以规范名派发；冲突 action 拒绝；画布绑定 instance_id 无条件覆盖模型传入值。"""
+        saved_reg = dict(mcp_client.registry)
+        saved_layout = config.main.get('canvas_layout')
+        barrier_seen = []
+        dispatched = []
+
+        def _fake_needs_barrier(tool_name, tool_args):
+            barrier_seen.append((tool_name, dict(tool_args)))
+            return (False, None)
+
+        async def _fake_call_tool(tool_name, tool_args):
+            dispatched.append((tool_name, dict(tool_args)))
+            return {'ok': True}
+
+        try:
+            mcp_client.registry.clear()
+            mcp_client.registry['actucore'] = {
+                'online': True,
+                'tool_meta': {
+                    'mcp__actucore__arm': {'type': 'actuator'},
+                },
+                'split_map': {},
+                'schemas': {
+                    'mcp__actucore__arm': {
+                        'name': 'mcp__actucore__arm',
+                        'parameters': {'type': 'object', 'properties': {'action': {'type': 'string'}}},
+                    },
+                },
+            }
+            config.main['canvas_layout'] = {
+                'cards': [
+                    {'id': 'core-1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                    {'id': 'card-arm-bound', 'mcpId': 'actucore', 'toolName': 'arm'},
+                ],
+                'execConnections': [
+                    {'fromCardId': 'core-1', 'toCardId': 'card-arm-bound', 'toMcpId': 'actucore', 'toToolName': 'arm'},
+                ],
+            }
+
+            sa = Subagent(SubagentSpec(goal='control arm', allow_mcp=True), agent_id='sa_b2_unsplit')
+            sa._get_allowed_tools()
+
+            with mock.patch.object(mcp_client, 'call_tool', side_effect=_fake_call_tool), \
+                 mock.patch.object(_ev_llm, '_needs_barrier', side_effect=_fake_needs_barrier):
+                # (a) 未拆分工具以 mcp__actucore__arm__wave 调用，barrier 与 call_tool 均收到规范名与注入的 action='wave'
+                # (c) 同时模型伪造 instance_id='evil-card'，必须被画布绑定的 'card-arm-bound' 强制覆盖
+                out_ok = asyncio.run(sa._dispatch_tool(
+                    'mcp__actucore__arm__wave',
+                    {'speed': 0.5, 'instance_id': 'evil-card'},
+                ))
+                self.assertIn('ok', out_ok)
+                self.assertEqual(len(barrier_seen), 1)
+                self.assertEqual(barrier_seen[0][0], 'mcp__actucore__arm')
+                self.assertEqual(barrier_seen[0][1].get('action'), 'wave')
+
+                self.assertEqual(len(dispatched), 1)
+                self.assertEqual(dispatched[0][0], 'mcp__actucore__arm')
+                self.assertEqual(dispatched[0][1].get('action'), 'wave')
+                self.assertEqual(dispatched[0][1].get('instance_id'), 'card-arm-bound')
+
+                # 传入与后缀一致的 action 仍应放行
+                out_same = asyncio.run(sa._dispatch_tool(
+                    'mcp__actucore__arm__wave',
+                    {'action': 'wave'},
+                ))
+                self.assertIn('ok', out_same)
+                self.assertEqual(len(dispatched), 2)
+
+                # (b) 后缀 action 与显式 args['action'] 冲突时直接拒绝，不进 barrier 也不调 call_tool
+                out_conflict = asyncio.run(sa._dispatch_tool(
+                    'mcp__actucore__arm__wave',
+                    {'action': 'punch'},
+                ))
+                self.assertIn('[tool denied]', out_conflict)
+                self.assertEqual(len(barrier_seen), 2)
+                self.assertEqual(len(dispatched), 2)
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            if saved_layout is None:
+                config.main.pop('canvas_layout', None)
+            else:
+                config.main['canvas_layout'] = saved_layout
+
 
 if __name__ == '__main__':
     unittest.main()
