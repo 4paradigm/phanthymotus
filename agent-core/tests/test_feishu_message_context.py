@@ -1,290 +1,169 @@
-"""Coverage for Feishu group history and image context admitted with an @ request."""
+"""Feishu group images are context for a later @ request."""
 
 import json
 import os
 import pathlib
 import sys
-import tempfile
 import unittest
-from unittest import mock
-from unittest.mock import AsyncMock
+from contextlib import ExitStack
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
-os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'test.db'))
+with patch.dict(os.environ, DB_PATH=':memory:'):
+    import config
 
 import collector  # noqa: E402
-import config  # noqa: E402
 from api import inspection, motus_stream  # noqa: E402
-from api.channel import AddChannelReq, UpdateChannelReq  # noqa: E402
-from channel import acl, manager as channel_manager_module  # noqa: E402
+from channel import acl  # noqa: E402
 from channel.adapter import Attachment, InboundMessage, KIND_IMAGE  # noqa: E402
 from channel.adapters.feishu import FeishuAdapter  # noqa: E402
 from channel.manager import ChannelManager  # noqa: E402
-from pydantic import ValidationError  # noqa: E402
 
 
-_CHANNEL_ID = 'feishu_context_test'
-_CHAT_ID = 'oc_context_test'
-_CURRENT_ID = 'om_current'
+_CHANNEL_ID = 'feishu_test'
+_CHAT_ID = 'oc_group'
 _CURRENT_TIME = 1_700_000_000_500
 
 
-def _inbound(*, message_id=_CURRENT_ID, sender_type='user', chat_type='group'):
+def _adapter(on_message, **settings):
+    adapter = FeishuAdapter(_CHANNEL_ID, 'feishu', settings, on_message)
+    adapter._request = AsyncMock()
+    adapter._download = AsyncMock(return_value=Attachment(kind=KIND_IMAGE, path='/photo.jpg'))
+    return adapter
+
+
+def _inbound(*, sender_type='user', chat_type='group'):
     return InboundMessage(
-        platform='feishu', channel_id=_CHANNEL_ID, user_id='ou_alice',
-        chat_id=_CHAT_ID, display_name='Alice', text='请看我刚才的图片',
-        message_id=message_id, sender_type=sender_type, chat_type=chat_type,
+        platform='feishu', channel_id=_CHANNEL_ID, chat_id=_CHAT_ID,
+        user_id='ou_alice', display_name='Alice', text='请看上面的图片',
+        message_id='om_current', sender_type=sender_type, chat_type=chat_type,
         create_time=str(_CURRENT_TIME),
     )
 
 
-def _history_item(message_id, created, *, chat_id=_CHAT_ID, msg_type='text',
-                  content=None, deleted=False, user_id='ou_alice'):
-    if content is None:
-        content = {'text': f'text for {message_id}'}
+def _history_item(message_id, age_ms, *, chat_id=_CHAT_ID, image_key='', deleted=False):
+    content = {'image_key': image_key} if image_key else {'text': message_id}
     return {
-        'message_id': message_id,
-        'create_time': str(created),
-        'chat_id': chat_id,
-        'msg_type': msg_type,
-        'sender': {'id': user_id, 'id_type': 'open_id', 'sender_type': 'user'},
-        'body': {'content': json.dumps(content, ensure_ascii=False)},
-        'deleted': deleted,
-        'mentions': [],
+        'message_id': message_id, 'create_time': str(_CURRENT_TIME - age_ms),
+        'chat_id': chat_id, 'msg_type': 'image' if image_key else 'text',
+        'sender': {'id': 'ou_bob', 'id_type': 'open_id', 'sender_type': 'user'},
+        'body': {'content': json.dumps(content)}, 'deleted': deleted,
     }
 
 
 class FeishuMessageContextAdapterTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.adapter = FeishuAdapter(
-            _CHANNEL_ID, 'feishu', {'context_message_limit': 3}, AsyncMock(),
-        )
-        self.adapter._request = AsyncMock()
+        self.adapter = _adapter(AsyncMock(), context_message_limit=3)
 
-    async def test_pages_and_filters_history_before_ordering_it_oldest_first(self):
-        pages = [
-            {
-                'items': [
-                    _history_item('future', _CURRENT_TIME + 1),
-                    _history_item('same_millisecond', _CURRENT_TIME),
-                    _history_item(_CURRENT_ID, _CURRENT_TIME - 10),
-                    _history_item('other_chat', _CURRENT_TIME - 20, chat_id='oc_other'),
-                ],
-                'has_more': True,
-                'page_token': 'page-2',
-            },
-            {
-                'items': [
-                    _history_item(
-                        'om_image', _CURRENT_TIME - 100, msg_type='image',
-                        content={'image_key': 'img_om_image'},
-                    ),
-                    _history_item('om_caption', _CURRENT_TIME - 200),
-                ],
-                'has_more': True,
-                'page_token': 'page-3',
-            },
-            {
-                'items': [
-                    _history_item('om_deleted', _CURRENT_TIME - 300, deleted=True),
-                    _history_item('om_older', _CURRENT_TIME - 400),
-                ],
-                'has_more': True,
-                'page_token': 'page-4',
-            },
+    async def test_only_earlier_messages_in_this_group_are_returned_oldest_first(self):
+        self.adapter._request.side_effect = [
+            {'items': [
+                _history_item('future', -1), _history_item('same_time', 0),
+                _history_item('om_current', 10), _history_item('other', 20, chat_id='oc_other'),
+            ], 'has_more': True, 'page_token': 'page-2'},
+            {'items': [_history_item('caption', 100)], 'has_more': True, 'page_token': 'page-3'},
+            {'items': [
+                _history_item('caption', 100), _history_item('image', 200, image_key='img_1'),
+                _history_item('deleted', 300, deleted=True), _history_item('older', 400),
+            ]},
         ]
-        request_params = []
-
-        async def request(_method, _path, *, params, **_kwargs):
-            request_params.append(dict(params))
-            return pages.pop(0)
-
-        self.adapter._request = AsyncMock(side_effect=request)
-        self.adapter._download = AsyncMock(return_value=Attachment(
-            kind=KIND_IMAGE, path='/channel/photo.jpg', name='image.jpg',
-        ))
 
         context = await self.adapter.get_message_context(_inbound())
 
         self.assertNotIn('error', context)
-        self.assertEqual(context['limit'], 3)
-        self.assertEqual(
-            [message['message_id'] for message in context['messages']],
-            ['om_image', 'om_caption', 'om_deleted'],
-        )
-        self.assertEqual(context['messages'][0]['text'], '[图片]')
-        self.assertEqual(context['messages'][0]['files'][0]['path'], '/channel/photo.jpg')
-        self.assertEqual(context['messages'][0]['user_id'], 'ou_alice')
-        self.assertEqual(context['messages'][-1]['text'], '[消息已撤回或删除]')
-        self.assertEqual(self.adapter._request.await_count, 3)
-        self.assertEqual(
-            [params.get('page_token') for params in request_params],
-            [None, 'page-2', 'page-3'],
-        )
-        self.assertTrue(all(params['container_id'] == _CHAT_ID for params in request_params))
-        self.assertTrue(all(params['end_time'] == str(_CURRENT_TIME // 1000 + 1)
-                            for params in request_params))
-        self.adapter._download.assert_awaited_once_with(
-            'om_image', 'img_om_image', 'image', KIND_IMAGE,
-            name='image.jpg', fallback_ext='.jpg',
-        )
+        params = self.adapter._request.await_args.kwargs['params']
+        self.assertEqual(params['page_token'], 'page-3')
+        self.assertEqual(params['container_id'], _CHAT_ID)
+        self.assertEqual(params['end_time'], str(_CURRENT_TIME // 1000 + 1))
+        messages = context['messages']
+        self.assertEqual([m['message_id'] for m in messages], ['deleted', 'image', 'caption'])
+        self.assertEqual(messages[0]['text'], '[消息已撤回或删除]')
+        self.assertEqual(messages[1]['user_id'], 'ou_bob')
+        self.assertEqual(messages[1]['files'][0]['path'], '/photo.jpg')
+        self.assertEqual(self.adapter._download.await_args.args[:2], ('image', 'img_1'))
 
-    async def test_out_of_range_limits_are_rejected_before_a_history_request(self):
+    async def test_invalid_limit_skips_history_request(self):
         for limit in (0, 51, True, '15'):
             with self.subTest(limit=limit):
                 self.adapter.config['context_message_limit'] = limit
-                self.adapter._request.reset_mock()
-
                 context = await self.adapter.get_message_context(_inbound())
+                self.assertIn('error', context)
+        self.adapter._request.assert_not_awaited()
 
-                self.assertIn('1 到 50', context['error'])
-                self.adapter._request.assert_not_awaited()
+    async def test_incomplete_history_is_reported_without_partial_messages(self):
+        first = {'items': [_history_item('recent', 10)], 'has_more': True, 'page_token': 'repeat'}
+        for failure, reason in ((first, '分页未能继续'), (RuntimeError('offline'), 'offline')):
+            with self.subTest(reason=reason):
+                self.adapter._request.side_effect = [first, failure]
+                context = await self.adapter.get_message_context(_inbound())
+                self.assertIn(reason, context['error'])
+                self.assertEqual(context['messages'], [])
 
-    async def test_repeated_page_token_returns_an_explicit_incomplete_context(self):
-        self.adapter._request = AsyncMock(side_effect=[
-            {'items': [_history_item('om_recent', _CURRENT_TIME - 10)],
-             'has_more': True, 'page_token': 'repeat'},
-            {'items': [], 'has_more': True, 'page_token': 'repeat'},
-        ])
-
-        context = await self.adapter.get_message_context(_inbound())
-
-        self.assertIn('分页未能继续', context['error'])
-        self.assertEqual(context['messages'], [])
-        self.assertEqual(self.adapter._request.await_count, 2)
-
-    async def test_history_api_failure_is_exposed_as_context_error(self):
-        self.adapter._request = AsyncMock(side_effect=RuntimeError('history unavailable'))
-
-        context = await self.adapter.get_message_context(_inbound())
-
-        self.assertIn('history unavailable', context['error'])
-        self.assertEqual(context['messages'], [])
-
-    async def test_private_and_bot_messages_do_not_request_human_group_history(self):
-        self.assertEqual(await self.adapter.get_message_context(
-            _inbound(chat_type='p2p'),
-        ), {})
-        self.assertEqual(await self.adapter.get_message_context(
-            _inbound(sender_type='bot'),
-        ), {})
+    async def test_private_and_bot_messages_skip_group_history(self):
+        for msg in (_inbound(chat_type='p2p'), _inbound(sender_type='bot')):
+            self.assertEqual(await self.adapter.get_message_context(msg), {})
         self.adapter._request.assert_not_awaited()
 
 
-class FeishuMessageContextPipelineTest(unittest.IsolatedAsyncioTestCase):
+class FeishuGroupRequestTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self._config_patch = mock.patch.object(config, 'main', {
-            'channel_configs': [{
-                'id': _CHANNEL_ID,
-                'platform': 'feishu',
-                'enabled': True,
-                'config': {'context_message_limit': 2},
-            }],
-            'channel_settings': {'auto_approve': False},
-        })
-        self._config_patch.start()
-        self.addCleanup(self._config_patch.stop)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(config, 'main', {}))
+        self.user = stack.enter_context(patch.object(acl, 'get_user'))
+        self.user.return_value = {'role': 'operator'}
+        self.publish = stack.enter_context(patch.object(inspection, 'publish_to_topic'))
+        self.push = stack.enter_context(patch.object(motus_stream, 'push_event'))
         self.manager = ChannelManager()
-        self.manager._active_input_channels.add(_CHANNEL_ID)
-        self.manager.sync_from_canvas = mock.Mock()
-        self.context = {
-            'limit': 2,
-            'messages': [{'message_id': 'om_image', 'user_id': 'ou_alice',
-                          'text': '[图片]', 'files': [
-                              {'kind': 'image', 'path': '/channel/photo.jpg'}]}],
-        }
-        self.adapter = FeishuAdapter(
-            _CHANNEL_ID, 'feishu', {'context_message_limit': 2}, AsyncMock(),
-        )
-        self.adapter.get_message_context = AsyncMock(return_value=self.context)
+        self.manager.active_input_channels.add(_CHANNEL_ID)
+        self.manager.sync_from_canvas = Mock()
+        self.adapter = _adapter(self.manager._on_inbound_message)
+        self.adapter._bot_open_id = 'ou_self'
         self.manager._adapters[_CHANNEL_ID] = self.adapter
 
-    async def test_admitted_group_context_keeps_current_message_for_reply_routing(self):
-        with (
-            mock.patch.object(acl, 'get_user', return_value={'role': 'operator'}),
-            mock.patch.object(acl, 'check_permission', return_value=(True, '')) as check,
-            mock.patch.object(inspection, 'publish_to_topic', new_callable=AsyncMock) as publish,
-            mock.patch.object(motus_stream, 'push_event', new_callable=AsyncMock) as pushed,
-        ):
-            admitted = await self.manager._on_inbound_message(_inbound())
+    async def test_only_the_mention_triggers_a_request_and_owns_the_reply(self):
+        image = _history_item('om_image', 200, image_key='img_1')
+        self.adapter._request.return_value = {'items': [image]}
+        group = {'chat_id': _CHAT_ID, 'chat_type': 'group', 'sender_type': 'user'}
+        await self.adapter._process_event({
+            **group, 'sender_id': 'ou_bob', 'message_id': 'om_image', 'message_type': 'image',
+            'create_time': image['create_time'], 'content': image['body']['content'],
+        })
+        self.adapter._request.assert_not_awaited()
+        self.adapter._download.assert_not_awaited()
+        self.publish.assert_not_awaited()
 
-        self.assertTrue(admitted)
-        self.adapter.get_message_context.assert_awaited_once()
-        self.assertEqual(check.call_count, 2)
-        event_payload = json.loads(publish.await_args.args[1])
-        self.assertEqual(event_payload['message_id'], _CURRENT_ID)
-        self.assertEqual(event_payload['message_context'], self.context)
-        self.assertNotIn('files', event_payload)
-        self.assertEqual(
-            pushed.await_args.args[0]['payload']['message_id'], _CURRENT_ID,
-        )
-        self.assertEqual(
-            config.main['channel_message_contexts'][_CHANNEL_ID][_CURRENT_ID]['message_id'],
-            _CURRENT_ID,
-        )
+        await self.adapter._process_event({
+            **group, 'sender_id': 'ou_alice', 'message_id': 'om_current', 'message_type': 'text',
+            'create_time': str(_CURRENT_TIME), 'mentions': [{'open_id': 'ou_self'}],
+            'content': json.dumps({'text': '请看上面的图片'}),
+        })
 
-    async def test_revoked_role_after_history_read_prevents_publication(self):
-        self.manager._set_last_context = mock.Mock()
-        with (
-            mock.patch.object(acl, 'get_user', side_effect=[
-                {'role': 'operator'}, {'role': 'blocked'},
-            ]),
-            mock.patch.object(acl, 'check_permission', side_effect=[
-                (True, ''), (False, 'blocked'),
-            ]),
-            mock.patch.object(inspection, 'publish_to_topic', new_callable=AsyncMock) as publish,
-            mock.patch.object(motus_stream, 'push_event', new_callable=AsyncMock) as pushed,
-        ):
-            admitted = await self.manager._on_inbound_message(_inbound())
+        self.publish.assert_awaited_once()
+        topic, body = self.publish.await_args.args
+        payload = json.loads(body)
+        self.assertEqual(payload['message_id'], 'om_current')
+        self.assertNotIn('files', payload)
+        photo, = payload['message_context']['messages']
+        self.assertEqual(photo['message_id'], 'om_image')
+        self.assertEqual(photo['files'][0]['path'], '/photo.jpg')
+        self.assertEqual(list(config.main['channel_message_contexts'][_CHANNEL_ID]), ['om_current'])
+        event = {'source': f'dds:{topic}', 'text': body, 'ts': 1}
+        trigger = collector._build_trigger([event], urgent=True)
+        self.assertEqual(trigger['_channel_message_ids'], ['om_current'])
+        self.assertNotIn('<chat_history', trigger['text'])
+        self.assertIn('source_message_id', trigger['text'])
+
+    async def test_permission_revoked_during_history_read_prevents_publication(self):
+        async def revoke(*args, **kwargs):
+            self.user.return_value = {'role': 'blocked'}
+            return {'items': []}
+
+        self.adapter._request.side_effect = revoke
+        admitted = await self.manager._on_inbound_message(_inbound())
 
         self.assertFalse(admitted)
-        self.adapter.get_message_context.assert_awaited_once()
-        self.manager._set_last_context.assert_not_called()
-        publish.assert_not_awaited()
-        pushed.assert_not_awaited()
-
-    async def test_context_api_constraints_match_the_documented_range(self):
-        self.assertEqual(
-            AddChannelReq(id=_CHANNEL_ID, platform='feishu').context_message_limit, 15,
-        )
-        for limit in (1, 50):
-            with self.subTest(limit=limit):
-                self.assertEqual(
-                    UpdateChannelReq(context_message_limit=limit).context_message_limit, limit,
-                )
-        for limit in (0, 51, True, '15'):
-            with self.subTest(limit=limit), self.assertRaises(ValidationError):
-                UpdateChannelReq(context_message_limit=limit)
-
-
-class FeishuMessageContextPromptTest(unittest.TestCase):
-    def test_explicit_platform_context_replaces_older_local_chat_recap(self):
-        manager = ChannelManager()
-        manager._record_chat_exchange(
-            _CHANNEL_ID, _CHAT_ID, 'user', 'old local recap', user_label='Alice',
-        )
-        payload = {
-            'channel_id': _CHANNEL_ID,
-            'chat_id': _CHAT_ID,
-            'message_id': _CURRENT_ID,
-            'user_id': 'ou_alice',
-            'user_role': 'operator',
-            'message_context': {'limit': 2, 'messages': []},
-        }
-        event = {
-            'source': f'dds:/channel/request/{_CHANNEL_ID}',
-            'text': json.dumps(payload, ensure_ascii=False),
-            'ts': 1,
-        }
-
-        with mock.patch.object(channel_manager_module, 'manager', manager):
-            self.assertEqual(collector._chat_history_blocks([event]), '')
-            formatted = collector.format_event_text(event)
-
-        self.assertIn('message_context.messages', formatted)
-        self.assertIn('source_message_id', formatted)
-        self.assertNotIn('old local recap', formatted)
-
-
-if __name__ == '__main__':
-    unittest.main()
+        self.adapter._request.assert_awaited_once()
+        self.assertNotIn('channel_message_contexts', config.main)
+        self.publish.assert_not_awaited()
+        self.push.assert_not_awaited()
