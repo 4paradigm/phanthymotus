@@ -651,6 +651,145 @@ class ChannelManagerBotReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload['trusted_bot_id'], 'peer')
         self.assertTrue(self.manager.is_trusted_bot_message(payload))
 
+    async def test_auto_mentions_trusted_bot_reply_when_mention_omitted(self):
+        configs = config.main['channel_configs']
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_peer',
+            message_id='om_request', sender_type='bot', chat_type='group',
+            expect_reply=True,
+        )
+
+        result = await self.manager.send_to_channel(
+            'feishu_test', text='任务完成', source_message_id='om_request',
+        )
+
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, 'ou_peer')
+        self.assertFalse(self.adapter.sent[0].expect_reply)
+        self.assertIn('auto bot mention', result)
+
+    async def test_untrusted_bot_reply_does_not_auto_mention(self):
+        configs = config.main['channel_configs']
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_stranger',
+            message_id='om_request', sender_type='bot', chat_type='group',
+            expect_reply=True,
+        )
+
+        result = await self.manager.send_to_channel(
+            'feishu_test', text='收到', source_message_id='om_request',
+        )
+
+        self.assertIn('Reply sent', result)
+        self.assertNotIn('bot mention', result)
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, '')
+
+    async def test_trusted_bot_final_message_does_not_auto_mention(self):
+        configs = config.main['channel_configs']
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_peer',
+            message_id='om_final', sender_type='bot', chat_type='group',
+            expect_reply=False,
+        )
+
+        result = await self.manager.send_to_channel(
+            'feishu_test', text='已知悉', source_message_id='om_final',
+        )
+
+        self.assertIn('Reply sent', result)
+        self.assertNotIn('bot mention', result)
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, '')
+
+    async def test_trusted_bot_reply_does_not_auto_mention_when_disabled(self):
+        configs = config.main['channel_configs']
+        configs[0]['bot_to_bot_enabled'] = False
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_peer',
+            message_id='om_request', sender_type='bot', chat_type='group',
+            expect_reply=True,
+        )
+
+        result = await self.manager.send_to_channel(
+            'feishu_test', text='任务完成', source_message_id='om_request',
+        )
+
+        self.assertIn('Reply sent', result)
+        self.assertNotIn('Error', result)
+        self.assertNotIn('bot mention', result)
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, '')
+
+    async def test_trusted_bot_attachment_only_reply_does_not_auto_mention(self):
+        configs = config.main['channel_configs']
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_peer',
+            message_id='om_request', sender_type='bot', chat_type='group',
+            expect_reply=True,
+        )
+        attachments = [Attachment(KIND_IMAGE, '/tmp/a.jpg', 'a.jpg')]
+
+        with mock.patch('channel.media.resolve_outbound', return_value=(attachments, [])):
+            result = await self.manager.send_to_channel(
+                'feishu_test', text='', files=['/tmp/a.jpg'],
+                source_message_id='om_request',
+            )
+
+        self.assertIn('Reply sent', result)
+        self.assertNotIn('Error', result)
+        self.assertNotIn('bot mention', result)
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, '')
+        self.assertEqual(self.adapter.sent[0].files, attachments)
+
+    async def test_human_group_reply_does_not_auto_mention(self):
+        configs = config.main['channel_configs']
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_human',
+            message_id='om_human', sender_type='user', chat_type='group',
+            expect_reply=True,
+        )
+
+        result = await self.manager.send_to_channel(
+            'feishu_test', text='好的', source_message_id='om_human',
+        )
+
+        self.assertIn('Reply sent', result)
+        self.assertNotIn('bot mention', result)
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, '')
+
 
 if __name__ == '__main__':
     unittest.main()

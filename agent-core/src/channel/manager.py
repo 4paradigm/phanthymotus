@@ -901,6 +901,21 @@ class ChannelManager:
                 f'Solution: Go to Settings → Channels and click Restart for this channel.'
             )
 
+        auto_mention = False
+        if (not mention_open_id and source_message_id and text.strip()
+                and adapter.platform == 'feishu'
+                and ctx.get('chat_type') == 'group'
+                and ctx.get('sender_type') in ('bot', 'app')
+                and ctx.get('expect_reply') is True):
+            ch_cfg = get_channel_config(channel_id) or {}
+            sender_open_id = ctx.get('user_id', '')
+            if (ch_cfg.get('bot_to_bot_enabled', False) and sender_open_id
+                    and any(bot.get('open_id') == sender_open_id
+                            for bot in ch_cfg.get('trusted_bots', []))):
+                # 回复可信机器人的请求时自动 @ 它：飞书里不 @ 对方就收不到，LLM 常漏填 mention_open_id。
+                mention_open_id = sender_open_id
+                auto_mention = True
+
         if mention_open_id:
             ch_cfg = get_channel_config(channel_id) or {}
             if adapter.platform != 'feishu':
@@ -956,7 +971,8 @@ class ChannelManager:
                 parts.append(f'{len(attachments)} file(s): ' +
                              ', '.join(a.name for a in attachments))
             if mention_open_id:
-                parts.append('bot mention; ' + ('reply expected' if expect_reply else 'final answer'))
+                mention_label = 'auto bot mention; ' if auto_mention else 'bot mention; '
+                parts.append(mention_label + ('reply expected' if expect_reply else 'final answer'))
             result = f'Reply sent to {channel_id} ({"; ".join(parts) or "empty"})'
             if file_errors:
                 result += '\nSome files were NOT sent:\n' + '\n'.join(file_errors)
