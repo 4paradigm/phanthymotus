@@ -79,7 +79,7 @@ def discover_input_bindings(input_topics):
         node.destroy_node()
 
 
-from .pointcloud_normalization import decode_cloud, normalize_cloud
+from .pointcloud_normalization import DynamicPointFilter, decode_cloud, normalize_cloud, repack_xyz_cloud
 
 
 _MAP_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
@@ -193,6 +193,7 @@ class RtabmapNode(Node):
         self._project_stop = capture_stop if capture_stop is not None else threading.Event()
         self._worker_stop, self._status_stop, self._wake = threading.Event(), threading.Event(), threading.Event()
         self._queue = deque()
+        self._dynamic_filter = DynamicPointFilter()
         self._motion_waiting = deque()
         self._motion_mounts = OrderedDict()
         self._motion_generation = 0
@@ -506,6 +507,14 @@ class RtabmapNode(Node):
             return
         cloud = normalized.message
         measured_frame = pose is not None and not predicted
+        if (measured_frame and self._settings.get('filter_dynamic_objects', True)
+                and normalized.points is not None and matrix is not None):
+            filtered_pts = self._dynamic_filter.filter_points(
+                normalized.points, pose_matrix(pose) @ matrix, stamp,
+                origin_key=getattr(pose, 'external_origin', None),
+            )
+            if len(filtered_pts) != len(normalized.points):
+                cloud, _ = repack_xyz_cloud(cloud, filtered_pts)
         if len(self._queue) >= self.stream.max_pending:
             evict_index = next(
                 (i for i, queued in enumerate(self._queue)

@@ -31,6 +31,7 @@ _DEFAULTS = {'max_gap_ms': 200, 'max_age_s': 2,
              'max_disk_bytes': 2147483648, 'reserve_bytes': 1073741824,
              'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS,
              'max_dynamic_mount_skew_ms': None, 'force_3dof': False,
+             'filter_dynamic_objects': True,
              'max_mapping_range_m': 5.5, 'native_parameters': {}}
 _RETIRED = {'robot', 'input_policy', 'clock_relation_verified', 'extrinsic_calibrated',
             'preview_enabled', 'preview_backend', 'preview_geometry', 'preview_relocalization',
@@ -99,6 +100,9 @@ def _config_properties():
         'force_3dof': {'type': 'boolean', 'default': False, 'scope': 'instance',
                        'title': 'Planar 3-DoF constraint (Reg/Force3DoF)',
                        'description': '开启平面约束（仅优化 x/y/yaw，抑制室内平地建图 Z 轴分层；斜坡/上下楼场景请关闭）'},
+        'filter_dynamic_objects': {'type': 'boolean', 'default': True, 'scope': 'instance',
+                                   'title': 'Dynamic object filter',
+                                   'description': '开启建图动态物体过滤（多帧时空一致性剔除近场移动行人/物体，默认开启，抗腿式机器人行走晃动）'},
     }
 
 
@@ -401,6 +405,8 @@ class PointCloudSlamPlugin:
         from .pointcloud_slam_rtabmap import native_overrides
         if not isinstance(cfg.get('force_3dof', False), bool):
             raise ValueError('force_3dof must be a boolean')
+        if not isinstance(cfg.get('filter_dynamic_objects', True), bool):
+            raise ValueError('filter_dynamic_objects must be a boolean')
         max_range = cfg.get('max_mapping_range_m', 4.0)
         if isinstance(max_range, bool) or not isinstance(max_range, (int, float)) or not math.isfinite(max_range) or max_range < 0:
             raise ValueError('max_mapping_range_m must be a nonnegative number')

@@ -159,7 +159,7 @@ def test_budget_defaults_are_generic_and_not_robot_preset_values(tmp_path):
         assert plugin._settings()['max_working_nodes'] == 3000
         assert plugin._settings()['max_update_ms'] == 3000
         assert 'cloud_frame' not in plugin._settings()
-        assert list(plugin.get_tools()[0]['configSchema']['properties']) == ['child_from_cloud', 'force_3dof']
+        assert list(plugin.get_tools()[0]['configSchema']['properties']) == ['child_from_cloud', 'force_3dof', 'filter_dynamic_objects']
     finally:
         plugin.shutdown()
     tuned = module.PointCloudSlamPlugin(
@@ -184,7 +184,7 @@ def test_native_database_save_is_idempotent_and_old_geometry_config_is_not_expos
     assert len(maps) == 1 and maps[0]['name'] == 'Hall'
     assert list(Path(module._ARCHIVE_DIR).glob('maps/*/revisions/*/*.db'))
     props = card.get_tools()[0]['configSchema']['properties']
-    assert set(props) == {'child_from_cloud', 'force_3dof'}
+    assert set(props) == {'child_from_cloud', 'force_3dof', 'filter_dynamic_objects'}
 
 
 def test_places_use_current_session_and_persist_in_selected_map(card):
@@ -438,7 +438,7 @@ def test_saving_displayed_defaults_preserves_loaded_resource_budgets():
                                           'preview_interval_s': 2}, _FakeExecutor())
     try:
         props = plugin.get_tools()[0]['configSchema']['properties']
-        assert set(props) == {'child_from_cloud', 'force_3dof'}
+        assert set(props) == {'child_from_cloud', 'force_3dof', 'filter_dynamic_objects'}
         displayed = {key: value['default'] for key, value in props.items() if 'default' in value}
         result = call(plugin, 'config', **displayed)
         assert result['state'] == 'configured'
@@ -731,7 +731,7 @@ def test_stop_waits_for_view_already_admitted_before_selection_lock(card, monkey
 
 def test_canvas_config_surface_is_child_from_cloud_only(card):
     props = card.get_tools()[0]['configSchema']['properties']
-    assert list(props) == ['child_from_cloud', 'force_3dof']
+    assert list(props) == ['child_from_cloud', 'force_3dof', 'filter_dynamic_objects']
     assert props['child_from_cloud']['scope'] == 'instance'
     assert props['child_from_cloud']['title'] and props['child_from_cloud']['description']
     assert props['force_3dof']['type'] == 'boolean' and props['force_3dof']['default'] is False
@@ -762,7 +762,7 @@ def test_deployment_resource_overrides_survive_stale_canvas_robot(card):
                                           'voxel_size_m': .05,
                                           'preview_max_points': 20000}, _FakeExecutor())
     props = plugin.get_tools()[0]['configSchema']['properties']
-    assert set(props) == {'child_from_cloud', 'force_3dof'}
+    assert set(props) == {'child_from_cloud', 'force_3dof', 'filter_dynamic_objects'}
     displayed = {key: value['default'] for key, value in props.items() if 'default' in value}
     try:
         assert plugin._settings()['max_gap_ms'] == 123
@@ -892,7 +892,7 @@ def test_retired_robot_selector_is_ignored_on_replay(card):
     plugin = module.PointCloudSlamPlugin({'robot': 'Bumi'}, _FakeExecutor())
     try:
         props = plugin.get_tools()[0]['configSchema']['properties']
-        assert set(props) == {'child_from_cloud', 'force_3dof'}
+        assert set(props) == {'child_from_cloud', 'force_3dof', 'filter_dynamic_objects'}
         assert 'default' not in props['child_from_cloud']
         result = call(plugin, 'config', robot='G1', input_policy='experimental',
                       max_frames=5, clock_relation_verified=False)
@@ -2057,3 +2057,59 @@ def test_complete_acp_action_only_skips_tls_verify_for_loopback(monkeypatch, url
     else:
         assert captured['check_hostname'] is False
         assert captured['verify_mode'] == ssl.CERT_NONE
+
+
+def test_dynamic_point_filter_strips_walking_person_while_tolerating_legged_sway():
+    import numpy as np
+    from plugins.pointcloud_normalization import DynamicPointFilter
+    from plugins import pointcloud_slam_plugin as plugin_mod
+
+    # Default config enables dynamic object filtering.
+    assert plugin_mod._DEFAULTS['filter_dynamic_objects'] is True
+    assert plugin_mod._config_properties()['filter_dynamic_objects']['default'] is True
+
+    flt = DynamicPointFilter()
+    rng = np.random.default_rng(7)
+    # 200 static wall points at x=2.0m (near field <= 3.5m) + 60 far wall points at x=4.5m (> 3.5m).
+    static_near = np.column_stack([
+        np.full(200, 2.0),
+        np.linspace(-1.5, 1.5, 200),
+        rng.uniform(0.2, 1.6, 200),
+    ]).astype(np.float32)
+    static_far = np.column_stack([
+        np.full(60, 4.5),
+        np.linspace(-1.5, 1.5, 60),
+        rng.uniform(0.2, 1.6, 60),
+    ]).astype(np.float32)
+
+    def person_at(y_center):
+        return np.column_stack([
+            np.full(50, 1.5),
+            rng.uniform(y_center - 0.12, y_center + 0.12, 50),
+            rng.uniform(0.2, 1.6, 50),
+        ]).astype(np.float32)
+
+    # Frame 1 (warmup): passes all points through and seeds history.
+    f1 = np.vstack([static_near, static_far, person_at(-1.0)])
+    out1 = flt.filter_points(f1, np.eye(4), 1_000_000_000, origin_key='seg1')
+    assert len(out1) == len(f1)
+
+    # Frame 2 (0.5 s later): Bumi-like sway (+/-0.06 m XY, +/-0.09 m Z) on static near wall,
+    # larger sway on far wall (> 3.5 m), and person walked +0.6 m laterally to y=-0.4.
+    swayed_near = static_near + np.array([0.05, -0.05, 0.08], dtype=np.float32)
+    swayed_far = static_far + np.array([0.25, -0.25, 0.20], dtype=np.float32)
+    f2 = np.vstack([swayed_near, swayed_far, person_at(-0.4)])
+    out2 = flt.filter_points(f2, np.eye(4), 1_500_000_000, origin_key='seg1')
+    # All static near & far points survive; moving person (x=1.5) is stripped.
+    assert np.count_nonzero(np.abs(out2[:, 0] - 1.5) < 0.05) == 0
+    assert np.count_nonzero(np.abs(out2[:, 0] - 2.05) < 0.05) >= int(len(static_near) * 0.95)
+    assert np.count_nonzero(np.abs(out2[:, 0] - 4.75) < 0.05) == len(static_far)
+
+    # Frame 3: sudden large turn / unseen scene (< 30% overlap) -> safety bypass keeps all points.
+    unseen = np.column_stack([
+        np.full(200, -2.5),
+        np.linspace(-1.5, 1.5, 200),
+        rng.uniform(0.2, 1.6, 200),
+    ]).astype(np.float32)
+    out3 = flt.filter_points(unseen, np.eye(4), 2_000_000_000, origin_key='seg1')
+    assert len(out3) == len(unseen)
