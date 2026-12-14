@@ -752,9 +752,11 @@ def test_the_suppressor_ramps_instead_of_stepping():
 
 # ── cancellation through the node ────────────────────────────────────────────
 
-def _cancelling_node(delay=0.45, strength="gentle", measured=True):
+def _cancelling_node(delay=0.45, strength="gentle", measured=True,
+                     mute_while_talking=False):
     node = ec._EchoCancellationNode('/mic/audio', '/tts/audio', node_suffix='aec',
-                                    removal_strength=strength)
+                                    removal_strength=strength,
+                                    mute_while_talking=mute_while_talking)
     node.start()
     if measured:
         # The tracker needs seconds of audio to measure; the cancellation path
@@ -858,8 +860,9 @@ def test_a_lost_coupling_passes_audio_through_rather_than_muting_forever():
     """No measurable echo means there is nothing to remove.
 
     Muting here would be a permanently half-duplex microphone, which is the one
-    behaviour this card must not have — it is why muting is not offered as a
-    mode at all. The warmup mute is bounded and ends; this would not.
+    behaviour this card must not have — it is why muting is never the default
+    (`mute_while_talking` is an explicit opt-in). The warmup mute is bounded and
+    ends; this would not.
 
     It is also where the no-coupling protection lives: with the reference
     playing and no echo in the mic the tracker accepts nothing, so the filter is
@@ -880,6 +883,89 @@ def test_a_lost_coupling_passes_audio_through_rather_than_muting_forever():
     assert diagnostics["waiting_for_delay"] is False
     assert diagnostics["cancel_chunks_after_coupling_lost"] == 1
     node.retire()
+
+
+def _voice(seconds: float, seed: int) -> np.ndarray:
+    """A person talking without pauses, so an all-zero chunk can only mean muted."""
+    rng = np.random.default_rng(seed)
+    return rng.normal(0, 3000, int(seconds * ec.SAMPLE_RATE)).astype(np.int16)
+
+
+def _stamps_and_silence(node):
+    return [(message.header.stamp.sec + message.header.stamp.nanosec * 1e-9,
+             _silent(bytes(bytearray(message.data))))
+            for message in node._pub.raw_messages]
+
+
+def test_by_default_a_measured_delay_lets_the_microphone_stay_open():
+    """Cancellation, not muting, once the delay is known — unchanged default."""
+    node = _cancelling_node()
+    speech = _voice(0.032 * 20, seed=60)
+    _say(node, 1.0, BASE_T)
+    for index in range(20):
+        part = speech[index * MIC_CHUNK_SAMPLES:(index + 1) * MIC_CHUNK_SAMPLES]
+        _hear(node, part.tobytes(), BASE_T + 0.2 + index * 0.032)
+    assert not any(silent for _, silent in _stamps_and_silence(node))
+    assert node.diagnostics()["mute_while_talking"] is False
+    node.retire()
+
+
+def test_mute_while_talking_silences_until_the_echo_has_left_the_room():
+    """Half-duplex on request: U1 front desk, 12-10.
+
+    The robot's question and the visitor's immediate answer were reaching VAD
+    as one utterance, which ASR then dropped as echo. Muting from the robot's
+    first frame until its last frame + the measured delay + 0.2 s gives VAD the
+    silence it needs to cut the answer off on its own.
+    """
+    delay = 0.45
+    node = _cancelling_node(delay=delay, mute_while_talking=True)
+    _say(node, 1.0, BASE_T)                     # reference ends at BASE_T + 1.0
+    reopen = BASE_T + 1.0 + delay + ec.AUTO_TAIL_MARGIN_S
+    speech = _voice(2.5, seed=61)
+    count = int(2.5 / 0.032)
+    for index in range(count):
+        part = speech[index * MIC_CHUNK_SAMPLES:(index + 1) * MIC_CHUNK_SAMPLES]
+        _hear(node, part.tobytes(), BASE_T + 0.1 + index * 0.032)
+
+    published = _stamps_and_silence(node)
+    inside = [silent for stamp, silent in published if stamp < reopen - 0.05]
+    after = [silent for stamp, silent in published if stamp > reopen + 0.05]
+    assert inside and all(inside), "nothing of the robot's turn reaches ASR"
+    assert after and not any(after), "the visitor's answer after it does"
+    diagnostics = node.diagnostics()
+    assert diagnostics["mute_while_talking"] is True
+    assert diagnostics["muted_fraction"] > 0
+    node.retire()
+
+
+def test_mute_while_talking_also_covers_a_lost_coupling():
+    """No measurable echo is exactly the robot it is meant for; still muted."""
+    node = _cancelling_node(mute_while_talking=True)
+    with node._tracker_lock:
+        node._tracker.note_far_active(ec.DELAY_STALE_AFTER_FAR_ACTIVE_S + 1.0)
+    speech = _bursts(0.032, seed=62).tobytes()
+    _say(node, 1.0, BASE_T)
+    _hear(node, speech, BASE_T + 0.5)
+    assert _silent(_published(node)[0])
+    node.retire()
+
+
+def test_mute_while_talking_is_a_card_setting_and_switches_live(plugin):
+    prop = ec.TOOLS[0]["configSchema"]["properties"]["mute_while_talking"]
+    assert prop["type"] == "boolean" and prop["default"] is False
+
+    plugin.dispatch("echo_cancellation", {"action": "start", "instance_id": "c1",
+                                       "input_topic": "/mic/audio"})
+    node = plugin._nodes["c1"]
+    assert node._mute_while_talking is False
+    plugin.dispatch("echo_cancellation", {"action": "config", "instance_id": "c1",
+                                       "mute_while_talking": "true"})
+    assert plugin._nodes["c1"] is node, "a flag, not a rebuild"
+    assert node._mute_while_talking is True
+    plugin.dispatch("echo_cancellation", {"action": "config", "instance_id": "c1",
+                                       "mute_while_talking": False})
+    assert node._mute_while_talking is False
 
 
 def test_changing_the_strength_keeps_the_converged_filter():
@@ -1148,3 +1234,160 @@ def test_the_callback_cost_is_reported(plugin):
     cost = node.diagnostics()["callback_wall_ms_per_audio_s"]
     assert cost is not None and cost >= 0.0
     assert "cpu_ms_per_audio_s" not in node.diagnostics()
+
+
+def test_published_stamps_follow_the_microphone_through_gaps():
+    """12-10 U1: the browser mic arrives in pieces that are not a multiple of the
+    16 ms block, and 8% of them never arrive. The published stamps used to be a
+    running sum re-anchored only when the output buffer happened to be empty —
+    which with those sizes it never was — so every gap was lost from the sum and
+    the stamps fell tens of seconds behind. ASR dates utterances from them."""
+    node = _cancelling_node()
+    rng = np.random.default_rng(7)
+    pieces = (1024, 1024, 682)          # one browser message, as agent-core splits it
+    wall = BASE_T
+    last_in = None
+    for _ in range(1200):               # ~90 s of audio
+        message_s = sum(pieces) / (ec.SAMPLE_RATE * ec.BYTES_PER_SAMPLE)
+        wall += message_s
+        if rng.random() < 0.08:
+            continue                    # lost on the way
+        for size in pieces:
+            pcm = (rng.normal(0, 300, size // 2)).astype('<i2').tobytes()
+            node._mic_cb(_chunk(pcm, wall))
+            last_in = wall
+    last = node._pub.raw_messages[-1].header.stamp
+    last_out = last.sec + last.nanosec * 1e-9
+    assert abs(last_in - last_out) < 0.2, f"stamps drifted by {last_in - last_out:.2f} s"
+    node.retire()
+
+
+def test_audio_from_before_a_gap_is_not_stamped_after_it():
+    """A resync drops the unprocessed `_pending`, but used to keep the produced,
+    not-yet-published remainder in `_out`. The next stamp is derived from the end
+    of the *new* timeline, so that pre-gap remainder was dated as if it were
+    contiguous with the post-gap audio — landing inside the gap. With chunks that
+    are not a multiple of AEC_BLOCK there is such a remainder on every gap."""
+    node = _cancelling_node()
+    rng = np.random.default_rng(11)
+    size = 682                                   # not a multiple of AEC_BLOCK bytes
+    chunk_s = size / (ec.SAMPLE_RATE * ec.BYTES_PER_SAMPLE)
+    t = BASE_T
+    for _ in range(10):
+        node._mic_cb(_chunk(rng.normal(0, 300, size // 2).astype('<i2').tobytes(), t))
+        t += chunk_s
+    gap_start = t
+    assert node._out, "the scenario needs a produced remainder pending at the gap"
+    t += 5.0
+    gap_end = t
+    for _ in range(10):
+        node._mic_cb(_chunk(rng.normal(0, 300, size // 2).astype('<i2').tobytes(), t))
+        t += chunk_s
+    stamps = [m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
+              for m in node._pub.raw_messages]
+    inside = [s for s in stamps if gap_start + 1e-3 < s < gap_end - 1e-3]
+    assert not inside, f"pre-gap audio stamped inside the gap: {inside}"
+    node.retire()
+
+
+# ── <output>/robot_voice ─────────────────────────────────────────────────────
+#
+# When the robot's own voice is audible in the microphone, as transitions in
+# mic clock. ASR's `asr_kws_dialogue` reads it to keep a session open while the
+# robot talks and to open one when it starts. The window is the mute's window —
+# reference end + `_tail_s()` — and has to exist with the mute off too.
+
+import json as _json
+
+
+def _voice_events(node):
+    return [_json.loads(data) for data in node._voice_pub.messages]
+
+
+def test_robot_voice_topic_hangs_off_the_output_topic(node):
+    assert node._voice_pub.topic == '/mic/audio' + ec.OUTPUT_SUFFIX + ec.ROBOT_VOICE_SUFFIX
+    _, topic_out = node.topics()
+    assert [entry["topic"] for entry in topic_out] == [
+        '/mic/audio/clean', '/mic/audio/clean/robot_voice']
+    assert topic_out[0]["format"] == ec.AUDIO_FORMAT, "the audio port stays first"
+    assert len(ec.TOOLS[0]["topic_out"]) == 2
+
+
+def test_robot_voice_is_reliable_because_it_only_carries_transitions(node):
+    assert node._voice_pub is not None
+    assert ec._EVENT_QOS.reliability == "reliable"
+
+
+def test_robot_voice_says_false_once_at_start(node):
+    events = _voice_events(node)
+    assert len(events) == 1
+    assert events[0]["speech"] is False
+    assert isinstance(events[0]["t"], float)
+
+
+@pytest.mark.parametrize("mute_while_talking", [False, True])
+def test_robot_voice_follows_the_audible_window(mute_while_talking):
+    """On when the robot starts, off once the mic has passed ref end + tail —
+    with the mute on or off: the window is maintained either way."""
+    delay = 0.45
+    node = _cancelling_node(delay=delay, mute_while_talking=mute_while_talking)
+    _say(node, 1.0, BASE_T)                       # reference ends at BASE_T + 1.0
+    until = BASE_T + 1.0 + delay + ec.AUTO_TAIL_MARGIN_S
+    speech = _voice(0.032, seed=70).tobytes()
+    for index in range(int(2.5 / 0.032)):
+        _hear(node, speech, BASE_T + 0.1 + index * 0.032)
+
+    events = _voice_events(node)
+    assert [event["speech"] for event in events] == [False, True, False], \
+        "transitions only — not one message per chunk"
+    assert events[1]["t"] == pytest.approx(BASE_T + delay, abs=1e-3), \
+        "start is in mic clock: the reference stamp plus the measured delay"
+    assert events[2]["t"] == pytest.approx(until, abs=1e-3), \
+        "end is the window the mute uses"
+    diagnostics = node.diagnostics()
+    assert diagnostics["robot_voice_speaking"] is False
+    assert diagnostics["robot_voice_transitions"] == 3
+    assert diagnostics["robot_voice_out_topic"].endswith("/clean/robot_voice")
+    node.retire()
+
+
+def test_robot_voice_holds_across_a_short_pause_between_sentences():
+    """Two sentences closer than the tail are one audible stretch."""
+    node = _cancelling_node(delay=0.3)
+    speech = _voice(0.032, seed=71).tobytes()
+    _say(node, 0.5, BASE_T)
+    _say(node, 0.5, BASE_T + 0.7)                 # gap 0.2 s < 0.3 + 0.2 tail
+    for index in range(int(2.0 / 0.032)):
+        _hear(node, speech, BASE_T + index * 0.032)
+    assert [event["speech"] for event in _voice_events(node)] == [False, True, False]
+    node.retire()
+
+
+def test_robot_voice_reopens_for_a_later_sentence():
+    node = _cancelling_node(delay=0.3)
+    speech = _voice(0.032, seed=72).tobytes()
+    _say(node, 0.5, BASE_T)
+    for index in range(int(1.5 / 0.032)):
+        _hear(node, speech, BASE_T + index * 0.032)
+    _say(node, 0.5, BASE_T + 3.0)
+    for index in range(int(1.5 / 0.032)):
+        _hear(node, speech, BASE_T + 3.0 + index * 0.032)
+    assert [event["speech"] for event in _voice_events(node)] == [
+        False, True, False, True, False]
+    node.retire()
+
+
+def test_a_silent_reference_is_not_robot_voice(node):
+    silence = np.zeros(REF_CHUNK_SAMPLES, dtype=np.int16).tobytes()
+    node._ref_cb(_chunk(silence, BASE_T))
+    assert [event["speech"] for event in _voice_events(node)] == [False]
+
+
+def test_stopping_mid_sentence_ends_robot_voice():
+    """A subscriber must not be left holding `speech: true` from a stopped card."""
+    node = _cancelling_node()
+    _say(node, 1.0, BASE_T)
+    assert _voice_events(node)[-1]["speech"] is True
+    node.stop()
+    assert _voice_events(node)[-1]["speech"] is False
+    node.retire()

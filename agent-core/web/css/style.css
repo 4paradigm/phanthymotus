@@ -2514,6 +2514,8 @@ html, body {
 /* 旁人说的话 —— 和 asr_result 同色系但更淡：同一类信息（听到的话），不同的
    地位（没在跟机器人说）。 */
 .log-type.asr_background { background: #E8F7F3; color: #3F8C79; }
+/* 忙时判定的结论（打断/改道/排队/忽略）。 */
+.log-type.steer_judge   { background: var(--yellow-bg); color: var(--yellow); }
 .log-type.project_stop_begin,
 .log-type.project_stop_item,
 .log-type.project_stop_done { background: var(--bg-hover); color: var(--text-muted); }

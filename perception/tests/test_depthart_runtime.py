@@ -774,3 +774,81 @@ def test_a_row_without_a_backend_field_counts_as_yolo():
     row = dict(vd.CALIBRATION_PRESETS['Unitree R1'])
     row.pop('backend', None)
     assert row.get('backend', 'yolo') == 'yolo'
+
+
+# ── DRIVE OS 7: the ONNX on ONNX Runtime CUDA ─────────────────────────────────
+
+def test_depthart_has_a_dos70_bundle_and_it_is_the_onnx():
+    from utils.model_downloader import DEPTHART_MODEL_BUNDLES
+    assert set(DEPTHART_MODEL_BUNDLES) == {'jp511', 'jp61', 'dos70'}
+    files = DEPTHART_MODEL_BUNDLES['dos70']['files']
+    assert set(files) == {'depthart.onnx'}
+    assert files['depthart.onnx']['size'] > 0 and len(files['depthart.onnx']['sha256']) == 64
+
+
+def test_an_onnx_bundle_loads_the_onnx_runtime_session(monkeypatch):
+    from utils import model_downloader
+    from plugins import depthart_runtime
+    p = make_plugin()
+    monkeypatch.setattr(model_downloader, 'ensure_depthart_model',
+                        lambda model_dir, progress_cb=None: {'depthart.onnx': '/models/depthart/dos70/depthart.onnx'})
+    monkeypatch.setattr(depthart_runtime, 'DepthARTSession', lambda *a: pytest.fail('loaded the engine path'))
+    loaded = []
+    monkeypatch.setattr(depthart_runtime, 'DepthARTOnnxSession', lambda path: loaded.append(path) or object())
+    p._ensure_model()
+    assert loaded == ['/models/depthart/dos70/depthart.onnx']
+    assert p._model_load_status == 'Loading DepthART Metric-S (ONNX Runtime)'
+
+
+class _OnnxSession:
+    def __init__(self, providers):
+        self.providers, self.feeds = providers, []
+
+    def get_providers(self):
+        return self.providers
+
+    def get_inputs(self):
+        return [types.SimpleNamespace(name='image', shape=[1, 3, 480, 864]),
+                types.SimpleNamespace(name='camera_K', shape=[1, 3, 3])]
+
+    def get_outputs(self):
+        return [types.SimpleNamespace(name='depth', shape=[1, 1, 480, 864])]
+
+    def run(self, names, feeds):
+        self.feeds.append(feeds)
+        return [np.full((1, 1, 480, 864), 2.0, np.float32)]
+
+
+def _fake_worker(monkeypatch, providers=('CUDAExecutionProvider', 'CPUExecutionProvider')):
+    from plugins import ort_worker
+    worker = types.SimpleNamespace(sessions={}, unloaded=[])
+    def load(key, path, providers_, options):
+        worker.sessions[key] = _OnnxSession(list(providers))
+        return worker.sessions[key]
+    worker.load, worker.unload = load, worker.unloaded.append
+    monkeypatch.setattr(ort_worker, 'get_worker', lambda: worker)
+    return worker
+
+
+def test_onnx_session_keeps_the_engine_contract(monkeypatch, tmp_path):
+    from plugins import depthart_runtime
+    model = tmp_path / 'depthart.onnx'; model.write_bytes(b'x')
+    worker = _fake_worker(monkeypatch)
+    s = depthart_runtime.DepthARTOnnxSession(model)
+    assert s.input_size == (864, 480)
+    outputs, meta = s.for_camera(camera()).infer(np.zeros((480, 864, 3), np.uint8))
+    assert meta is None and outputs[0].shape == (1, 1, 480, 864)
+    feeds = next(iter(worker.sessions.values())).feeds[0]
+    assert feeds['image'].shape == (1, 3, 480, 864) and feeds['image'].dtype == np.float32
+    assert feeds['camera_K'].shape == (1, 3, 3) and feeds['camera_K'].dtype == np.float32
+    s.close()
+    assert worker.unloaded == list(worker.sessions)
+
+
+def test_onnx_session_refuses_the_cpu_and_leaves_nothing_loaded(monkeypatch, tmp_path):
+    from plugins import depthart_runtime
+    model = tmp_path / 'depthart.onnx'; model.write_bytes(b'x')
+    worker = _fake_worker(monkeypatch, providers=('CPUExecutionProvider',))
+    with pytest.raises(RuntimeError, match='CUDA'):
+        depthart_runtime.DepthARTOnnxSession(model)
+    assert worker.unloaded == list(worker.sessions)

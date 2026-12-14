@@ -5,6 +5,7 @@
  */
 
 import { isProjectRunning, addCardFromSidebar, ensureEdit, cardsForTool } from './canvas.js';
+import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow } from './config-scope.js';
 import { isMobile, closeSidebarMobile } from './mobile.js';
 import { makeQrField, isDisplayOnly } from './qr-field.js';
 import { openDeployPanel } from './deploy-panel.js';
@@ -351,6 +352,8 @@ function sidebarOwnsConfig(mcpId, tool) {
   if (!schema) return false;
   const props = Object.values(schema.properties || {});
   if (!props.some(def => def.scope !== 'instance')) return false;   // nothing to set here
+  // A `scope: "tool"` field is set here and nowhere else (config-scope.js).
+  if (props.some(isToolScope)) return true;
 
   // **Only step aside if the card can actually take over.** A card's dialog
   // exists only when the tool has instance-scope fields (`canvas.js`, the
@@ -1039,12 +1042,12 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
   const configKey = `${mcpId}:${toolName}`;
   const savedValues = _toolConfigs[configKey] || {};
 
-  // If all fields are instance-scope, show them here too (as shared defaults)
-  const hasSharedFields = Object.values(props).some(d => d.scope !== 'instance');
+  // Which keys this dialog owns (config-scope.js): every tool-level key while
+  // the tool has no card, only the `scope: "tool"` ones once it has.
+  const shownKeys = sidebarKeys(props, cardsForTool(mcpId, toolName).length > 0);
 
   for (const [key, def] of Object.entries(props)) {
-    // Skip instance-scope fields only if there are also shared fields
-    if (hasSharedFields && def.scope === 'instance') continue;
+    if (!shownKeys.includes(key)) continue;
     const fieldWrapper = document.createElement('div');
     fieldWrapper.className = 'tool-config-field';
     if (def['x-show-when']) fieldWrapper.dataset.showWhen = JSON.stringify(def['x-show-when']);
@@ -1236,12 +1239,13 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
       }
     }
 
-    // Save to per-tool API
+    // Save to per-tool API — the whole row, keeping the keys not shown here.
+    const row = mergeSharedRow(_toolConfigs[configKey], values, shownKeys);
     try {
       const resp = await fetch(`/api/canvas/tool-config/${encodeURIComponent(mcpId)}/${encodeURIComponent(toolName)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(values),
+        body: JSON.stringify(row),
       });
       if (!resp.ok) {
         alert(`配置保存失败 (HTTP ${resp.status})`);
@@ -1254,8 +1258,8 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
     }
 
     // Update local cache
-    _toolConfigs[configKey] = values;
-    return values;
+    _toolConfigs[configKey] = row;
+    return row;
   };
 
   for (const [key, def] of Object.entries(props)) {
@@ -1396,7 +1400,8 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   // shared, so changing it here changes it for every other card on the same
   // tool. The sidebar keeps its own copy of these fields, which is still the
   // only way to configure a tool that has no card on the canvas yet.
-  const sharedKeys = Object.keys(props).filter(k => props[k].scope !== 'instance');
+  // `scope: "tool"` keys are not here: the sidebar alone sets them.
+  const sharedKeys = cardSharedKeys(props);
   let sharedHost = null;
   if (sharedKeys.length) {
     const box = document.createElement('div');
@@ -1432,7 +1437,7 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
   let hasFields = false;
   for (const [key, def] of Object.entries(props)) {
     const isShared = def.scope !== 'instance';
-    if (isShared && !sharedHost) continue;
+    if (isShared && (!sharedHost || isToolScope(def))) continue;
     // Shared keys live in the tool-level row, not this instance's.
     const vals = isShared ? sharedSaved : savedValues;
     hasFields = true;
@@ -1593,7 +1598,10 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
     const writes = [[`${base}/${encodeURIComponent(instanceId)}`, instanceValues, configKey]];
     // Only when the dialog actually offered shared fields, so a tool without
     // them cannot have its tool-level row overwritten with {} from here.
-    if (sharedKeys.length) writes.push([base, sharedValues, `${mcpId}:${toolName}`]);
+    if (sharedKeys.length) {
+      writes.push([base, mergeSharedRow(_toolConfigs[`${mcpId}:${toolName}`], sharedValues, sharedKeys),
+                   `${mcpId}:${toolName}`]);
+    }
 
     for (const [url, body, cacheKey] of writes) {
       try {
