@@ -178,7 +178,7 @@ class Subagent:
             ):
                 return False
             enforced = getattr(self, '_enforced_mcp_names', None)
-            if enforced is not None and name not in enforced:
+            if enforced is not None and not mcp_client.offered_name(name, enforced):
                 return False
         return True
 

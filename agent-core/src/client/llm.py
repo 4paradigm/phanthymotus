@@ -57,7 +57,11 @@ STREAM_ENABLED = os.environ.get('LLM_STREAM', '1').strip().lower() not in ('0', 
 # 真正的风险在反方向：Hermes Agent #7069 是首字超时在 prefill 期间打断请求、立刻
 # 重试同一个重请求、再次打断的永久死锁。阶梯用经验替代对 prefill 成本的建模——
 # 第一次 10s 快速探活（卡死时实测 7 秒就能恢复），真慢的话第二、三次自然放过去。
-FIRST_TOKEN_TIMEOUTS_S = _env_floats('LLM_FIRST_TOKEN_TIMEOUT', [20.0, 40.0, 90.0])
+FIRST_TOKEN_TIMEOUTS_S = _env_floats('LLM_FIRST_TOKEN_TIMEOUT', [10.0, 20.0, 60.0])
+# 多模态（含 image_url）请求的放宽首 token 阶梯与 chunk 间隔：视觉编码与高分辨率
+# 多图 prefill 耗时明显高于纯文本轮次，仅在消息含图片时启用，不影响纯文本快速探活。
+MULTIMODAL_FIRST_TOKEN_TIMEOUTS_S = _env_floats(
+    'LLM_MULTIMODAL_FIRST_TOKEN_TIMEOUT', [20.0, 40.0, 90.0])
 
 
 def _first_token_timeout(attempt: int, ladder: list | None = None) -> float:
@@ -77,7 +81,8 @@ LOCAL_MAX_RETRIES = 1
 # 1 秒，所以 10 秒的静默只可能是断流。注意这一闸管的是「两帧之间」，不是总时长，
 # 长回答不受影响；唯一的误伤场景是服务端在推理阶段一帧都不发（think_mode=True
 # 且不吐 reasoning 增量），那种 endpoint 用 LLM_CHUNK_TIMEOUT 调大即可。
-CHUNK_TIMEOUT_S = _env_float('LLM_CHUNK_TIMEOUT', 20.0)
+CHUNK_TIMEOUT_S = _env_float('LLM_CHUNK_TIMEOUT', 10.0)
+MULTIMODAL_CHUNK_TIMEOUT_S = _env_float('LLM_MULTIMODAL_CHUNK_TIMEOUT', 20.0)
 # 总时长上限（放宽，只兜底）
 TOTAL_TIMEOUT_S = _env_float('LLM_TOTAL_TIMEOUT', 600.0)
 # 在飞请求的心跳日志间隔；0 关闭。事中可见，不必等失败后才蹦一行
@@ -387,6 +392,24 @@ def _build_hoisted_image_parts(
     return parts
 
 
+_FOLDED_IMAGE_RE = re.compile(r'历史图片[，,]?已折叠')
+
+
+def _is_folded_image_tool_text(text: str) -> bool:
+    """匹配主循环与子代理各类历史图片折叠占位符（无论是否带逗号）。"""
+    return bool(text) and bool(_FOLDED_IMAGE_RE.search(text))
+
+
+def _has_image_parts(messages: list[dict]) -> bool:
+    """消息列表里是否包含任意 image_url 内容块。"""
+    for msg in messages:
+        content = msg.get('content')
+        if isinstance(content, list):
+            if any(isinstance(p, dict) and p.get('type') == 'image_url' for p in content):
+                return True
+    return False
+
+
 def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
     """把待发往 Chat Completions API 的消息整理成严格兼容的形态（不原地修改入参）。
 
@@ -445,11 +468,11 @@ def _normalize_messages_for_chat(message_list: list[dict]) -> list[dict]:
                     out.append({**msg, 'content': tool_text})
                 else:
                     joined = '\n'.join(texts)
-                    if '张历史图片，已折叠' in joined:
+                    if _is_folded_image_tool_text(joined):
                         obs_counter += 1
                     out.append({**msg, 'content': joined})
             else:
-                if isinstance(content, str) and '张历史图片，已折叠' in content:
+                if isinstance(content, str) and _is_folded_image_tool_text(content):
                     obs_counter += 1
                 out.append(msg)
             continue
@@ -512,15 +535,17 @@ def _timeout(url: str, message: str) -> Exception:
 
 
 async def _drain_stream(stream, url: str, model: str, t0: float,
-                        acc: _StreamAccumulator, first_timeout: float) -> None:
+                        acc: _StreamAccumulator, first_timeout: float,
+                        chunk_timeout: float | None = None) -> None:
     """按「首 token 期限 / chunk 间隔期限 / 总时长」三道闸消费流。"""
+    effective_chunk_timeout = CHUNK_TIMEOUT_S if chunk_timeout is None else chunk_timeout
     it = stream.__aiter__()
     while True:
         first = not acc.has_payload
         elapsed = time.perf_counter() - t0
         # 首 token 的期限从请求发出算起（建连、响应头和空 role 头帧都花在这段里），
         # 直到收到首个实质输出（正文/思考/工具调用/结束标记）后才按 chunk 间隔算。
-        limit = (first_timeout - elapsed) if first else CHUNK_TIMEOUT_S
+        limit = (first_timeout - elapsed) if first else effective_chunk_timeout
         remaining = TOTAL_TIMEOUT_S - elapsed
         if remaining <= 0:
             raise _timeout(url, f'{model}: stream exceeded total budget {TOTAL_TIMEOUT_S:.0f}s')
@@ -535,7 +560,7 @@ async def _drain_stream(stream, url: str, model: str, t0: float,
             waited = time.perf_counter() - t0
             what = (f'no first token within {first_timeout:.0f}s'
                     if first else
-                    f'stream stalled {CHUNK_TIMEOUT_S:.0f}s after {acc.chunks} chunks')
+                    f'stream stalled {effective_chunk_timeout:.0f}s after {acc.chunks} chunks')
             raise _timeout(url, f'{model}: {what} (elapsed {waited:.1f}s)') from None
         acc.feed(chunk)
 
@@ -783,6 +808,9 @@ class Client():
         parallel_tool_calls: 'bool | None' = None,
     ) -> dict:
         wire_messages = _normalize_messages_for_chat(message_list)
+        is_multimodal = _has_image_parts(wire_messages)
+        default_ladder = MULTIMODAL_FIRST_TOKEN_TIMEOUTS_S if is_multimodal else None
+        effective_chunk_timeout = MULTIMODAL_CHUNK_TIMEOUT_S if is_multimodal else None
 
         def _extra(client, think_mode: bool) -> dict:
             # think_mode 只决定发哪一组：关掉，还是开着但压到最低档。两组共用
@@ -866,7 +894,8 @@ class Client():
                     continue
 
         async def _go_stream(client, model, think_mode: bool, attempt: int,
-                             ladder: list | None = None) -> dict:
+                             ladder: list | None = None,
+                             chunk_timeout: float | None = None) -> dict:
             url = str(client.base_url)
             t0 = time.perf_counter()
             acc = _StreamAccumulator()
@@ -904,7 +933,8 @@ class Client():
                              f'{first_timeout:.0f}s') from None
 
                 try:
-                    await _drain_stream(stream, url, model, t0, acc, first_timeout)
+                    await _drain_stream(stream, url, model, t0, acc, first_timeout,
+                                        chunk_timeout=chunk_timeout)
                 finally:
                     # 取消/超时时必须显式关流，否则连接一直挂在池里。
                     # shield：cancel_event 抢占时本任务正在被 cancel，裸 await
@@ -997,13 +1027,16 @@ class Client():
                 raise
 
         async def _go(client, model, think_mode: bool, attempt: int = 0,
-                      ladder: list | None = None) -> dict:
+                      ladder: list | None = None,
+                      chunk_timeout: float | None = None) -> dict:
             if STREAM_ENABLED:
-                return await _go_stream(client, model, think_mode, attempt, ladder)
+                return await _go_stream(client, model, think_mode, attempt, ladder,
+                                        chunk_timeout=chunk_timeout)
             return await _go_blocking(client, model, think_mode, attempt)
 
         async def _race(configs, client_list, endpoint_dead, max_retries: int,
-                        ladder: list | None = None, _override_model: str | None = None) -> dict:
+                        ladder: list | None = None, _override_model: str | None = None,
+                        chunk_timeout: float | None = None) -> dict:
             """在一组 endpoint 上竞速 + 按错误类型重试。endpoint_dead 原地改写。"""
             last_error = None
             for attempt in range(max_retries + 1):
@@ -1021,7 +1054,8 @@ class Client():
                 # 竞速调用所有存活 endpoint
                 task_list = [
                     asyncio.create_task(_go(c, _override_model or cfg['model'],
-                                            cfg.get('think_mode', False), attempt, ladder))
+                                            cfg.get('think_mode', False), attempt, ladder,
+                                            chunk_timeout=chunk_timeout))
                     for _, c, cfg in alive
                 ]
 
@@ -1126,7 +1160,8 @@ class Client():
         if getattr(self, 'local_cfg', None):
             lclient, lcfg, target = await self._local_endpoint()
             msg = await _race([lcfg], [lclient], [False], LOCAL_MAX_RETRIES,
-                              LOCAL_FIRST_TOKEN_TIMEOUTS_S)
+                              LOCAL_FIRST_TOKEN_TIMEOUTS_S,
+                              chunk_timeout=effective_chunk_timeout)
             if isinstance(msg.get('_usage'), dict):
                 # 给主循环按本机的上下文容量提前压缩历史用，见 event/llm.py
                 msg['_usage']['served_by'] = 'modelhub'
@@ -1153,7 +1188,8 @@ class Client():
             client_list = self.client_list
             endpoint_dead = self._endpoint_dead
 
-        return await _race(configs, client_list, endpoint_dead, 2, None, _override_model)
+        return await _race(configs, client_list, endpoint_dead, 2, default_ladder,
+                           _override_model, chunk_timeout=effective_chunk_timeout)
 
     async def _local_endpoint(self):
         """(client, cfg, target)。本机用不了就抛 LocalModelUnavailable，说清楚为什么。

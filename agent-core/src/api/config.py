@@ -1264,7 +1264,6 @@ async def _do_stop_project():
 
 async def _do_stop_project_agent() -> None:
     """第 1 段：关掉 agent loop，同时中止在飞 turn、丢弃活跃子代理、关闭非定时活跃任务。"""
-    import asyncio as _aio
     import sys as _sys
     from api.motus_stream import push_event
 

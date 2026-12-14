@@ -1037,6 +1037,74 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             else:
                 config.main['skills'] = saved_skills
 
+    def test_folded_image_markers_both_increment_obs_counter(self):
+        """回归：event/llm.py `_compact_multimodal_tool_content`（无逗号）与
+        subagent/context.py（带逗号）折叠的历史图片占位符，都必须让 obs_counter 递增。"""
+        compacted_no_comma = _ev_llm._compact_multimodal_tool_content(
+            [{'type': 'text', 'text': '{"step": 1}'}, _img_part('OLD1')],
+            text_limit=500,
+        )
+        self.assertIn('1 张历史图片已折叠', compacted_no_comma)
+
+        msgs = [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'user', 'content': 'go'},
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'cam', 'arguments': '{}'}}],
+            },
+            # 第 1 轮：来自主循环 _compact_multimodal_tool_content（无逗号）
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': compacted_no_comma},
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'c2', 'type': 'function', 'function': {'name': 'cam', 'arguments': '{}'}}],
+            },
+            # 第 2 轮：来自 subagent/context.py（带逗号）
+            {
+                'role': 'tool',
+                'tool_call_id': 'c2',
+                'content': '{"step": 2}\n（此处原含 2 张历史图片，已折叠以节省上下文）',
+            },
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'c3', 'type': 'function', 'function': {'name': 'cam', 'arguments': '{}'}}],
+            },
+            # 第 3 轮：当前保留图像，序号应为 observation 3
+            {
+                'role': 'tool',
+                'tool_call_id': 'c3',
+                'content': [
+                    {'type': 'text', 'text': '{"step": 3}'},
+                    {**_img_part('CUR3'), '_label': 'head RGB'},
+                ],
+            },
+        ]
+        wire = _normalize_messages_for_chat(msgs)
+        self.assertIn('observation 3', wire[-2]['content'])
+        hoisted_texts = [p['text'] for p in wire[-1]['content'] if p.get('type') == 'text']
+        self.assertTrue(any('CURRENT observation 3: head RGB' in t for t in hoisted_texts), hoisted_texts)
+
+    def test_subagent_is_tool_permitted_uses_offered_name_for_split_and_short_mcp(self):
+        """回归：_is_tool_permitted 使用 mcp_client.offered_name，兼容拆分/短写名且不绕过画布绑定。"""
+        spec = SubagentSpec(goal='grasp', allow_mcp=True)
+        sa = Subagent(spec, agent_id='sa_offered')
+        sa._enforced_mcp_names = {
+            'mcp__tron2__eef__move',
+            'mcp__tron2__vision_capture',
+        }
+        # 精确匹配
+        self.assertTrue(sa._is_tool_permitted('mcp__tron2__eef__move'))
+        # 漏写工具段但唯一匹配 offered 里的拆分名
+        self.assertTrue(sa._is_tool_permitted('mcp__tron2__move'))
+        # 未拆分工具带动作后缀
+        self.assertTrue(sa._is_tool_permitted('mcp__tron2__vision_capture__snap'))
+        # 未绑定工具仍被拒绝
+        self.assertFalse(sa._is_tool_permitted('mcp__tron2__eef__grasp'))
+        self.assertFalse(sa._is_tool_permitted('mcp__other__eef__move'))
+
 
 if __name__ == '__main__':
     unittest.main()

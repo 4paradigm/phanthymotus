@@ -700,3 +700,36 @@ def test_endpoint_without_key_does_not_shift_model_onto_next_client():
     c.client_list = [fake]  # 换成假的，看它实际收到的 model
     asyncio.run(c(message_list=[], tool_list=[]))
     assert fake.kwargs['model'] == 'real-model'
+
+
+def test_multimodal_timeouts_scoped_to_image_turns(monkeypatch):
+    """纯文本请求维持默认 (10, 20, 60) / 10s；仅含 image_url 时切到多模态放宽超时。"""
+    # 验证模块默认值未被误放宽
+    monkeypatch.delenv('LLM_FIRST_TOKEN_TIMEOUT', raising=False)
+    monkeypatch.delenv('LLM_CHUNK_TIMEOUT', raising=False)
+    assert llm_mod._env_floats('LLM_FIRST_TOKEN_TIMEOUT', [10.0, 20.0, 60.0]) == [10.0, 20.0, 60.0]
+    assert llm_mod._env_float('LLM_CHUNK_TIMEOUT', 10.0) == 10.0
+
+    # 运行时验证：纯文本用 FIRST_TOKEN_TIMEOUTS_S / CHUNK_TIMEOUT_S，含图用 MULTIMODAL_*
+    monkeypatch.setattr(llm_mod, 'FIRST_TOKEN_TIMEOUTS_S', [0.05, 0.05, 0.05])
+    monkeypatch.setattr(llm_mod, 'CHUNK_TIMEOUT_S', 0.05)
+    monkeypatch.setattr(llm_mod, 'MULTIMODAL_FIRST_TOKEN_TIMEOUTS_S', [0.5, 0.5, 0.5])
+    monkeypatch.setattr(llm_mod, 'MULTIMODAL_CHUNK_TIMEOUT_S', 0.5)
+
+    text_msgs = [{'role': 'user', 'content': 'hello'}]
+    img_msgs = [{
+        'role': 'user',
+        'content': [
+            {'type': 'text', 'text': 'look'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,AAAA'}},
+        ],
+    }]
+
+    # 0.15s 后吐首字：纯文本（0.05s）必超时，多模态（0.5s）成功
+    with pytest.raises(httpx.ReadTimeout):
+        asyncio.run(_client(_FakeClient([('wait', 0.15), _chunk('ok'), _chunk(finish_reason='stop')]))(
+            message_list=text_msgs, tool_list=[]))
+
+    msg = asyncio.run(_client(_FakeClient([('wait', 0.15), _chunk('ok'), _chunk(finish_reason='stop')]))(
+        message_list=img_msgs, tool_list=[]))
+    assert msg['content'] == 'ok'
