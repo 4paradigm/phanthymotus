@@ -621,7 +621,10 @@ RUN set -e; . /etc/jetpack.env; \
     apt-get update; apt-get install -y --no-install-recommends --no-upgrade \
       curl ca-certificates git cmake ccache build-essential python3-dev libpcl-dev \
       libeigen3-dev libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-python-dev \
-      libsqlite3-dev zlib1g-dev libssl-dev; \
+      libsqlite3-dev zlib1g-dev libssl-dev libsuitesparse-dev; \
+    apt-get install -y --no-install-recommends --no-upgrade ros-humble-libg2o || \
+      apt-get install -y --no-install-recommends --no-upgrade libg2o-dev || \
+      echo '[rtabmap-build] g2o package unavailable; falling back to TORO'; \
     mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig; \
     ldconfig || echo '[build] ldconfig skipped under emulation'; \
     . /opt/ros/humble/install/setup.bash; \
@@ -692,14 +695,14 @@ RUN --mount=type=cache,id=perception-rtabmap-ccache-jp${JP_VERSION},target=/var/
     cmake -S /tmp/rtabmap-ws/src/rtabmap -B /tmp/rtabmap-core-build \
       -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DCMAKE_INSTALL_PREFIX=/usr/local \
-      -DBUILD_APP=OFF -DBUILD_TOOLS=OFF -DBUILD_EXAMPLES=OFF -DWITH_QT=OFF \
-      -DWITH_GTSAM=OFF -DWITH_OPEN3D=OFF -DWITH_G2O=OFF -DWITH_TORO=ON \
+      -DBUILD_APP=OFF -DBUILD_TOOLS=ON -DBUILD_EXAMPLES=OFF -DWITH_QT=OFF \
+      -DWITH_GTSAM=OFF -DWITH_OPEN3D=OFF -DWITH_G2O=ON -DWITH_TORO=ON \
       -DWITH_CERES=OFF -DWITH_PYTHON=OFF -DWITH_TORCH=OFF -DWITH_POINTMATCHER=OFF \
       -DWITH_PDAL=OFF -DWITH_OCTOMAP=OFF -DWITH_OPENNI=OFF -DWITH_OPENNI2=OFF \
       -DWITH_FREENECT=OFF -DWITH_FREENECT2=OFF -DWITH_K4A=OFF \
       -DWITH_REALSENSE=OFF -DWITH_REALSENSE2=OFF -DWITH_ZED=OFF -DWITH_ZEDOC=OFF \
       -DWITH_FLYCAPTURE2=OFF -DWITH_DC1394=OFF -DWITH_MYNTEYE=OFF \
-      -DWITH_OPENGV=OFF -DWITH_MRPT=OFF -DWITH_VERTIGO=OFF -DWITH_FASTCV=OFF; \
+      -DWITH_OPENGV=OFF -DWITH_MRPT=OFF -DWITH_VERTIGO=ON -DWITH_FASTCV=OFF; \
     cmake --build /tmp/rtabmap-core-build --target install --parallel 2; \
     rm -rf /tmp/rtabmap-ws /tmp/rtabmap-core-build
 
@@ -821,7 +824,11 @@ RUN set -e; \
     if [ -d /opt/rtabmap_ros/lib ]; then find /opt/rtabmap_ros/lib -type f -name '*.a' -delete; fi; \
     mkdir -p /opt/rtabmap_stage/lib /opt/rtabmap_stage/bin; \
     cp -a /usr/local/lib/librtabmap*.so* /opt/rtabmap_stage/lib/; \
+    for d in /usr/lib /usr/lib/aarch64-linux-gnu /opt/ros/humble/lib; do \
+      [ -d "$d" ] && find "$d" -maxdepth 1 -name 'libg2o*.so*' -exec cp -a {} /opt/rtabmap_stage/lib/ \; || true; \
+    done; \
     cp -a /usr/local/bin/motus-saved-grid /opt/rtabmap_stage/bin/; \
+    [ -x /usr/local/bin/rtabmap-reprocess ] && cp -a /usr/local/bin/rtabmap-reprocess /opt/rtabmap_stage/bin/ || true; \
     cd /work; rm -rf /tmp/rtabmap-ws /tmp/build_rtabmap_ros_group.sh
 
 # ── Final runtime stage ────────────────────────────────────────────
@@ -849,6 +856,7 @@ RUN set -e; \
       libpcl-registration* libpcl-sample-consensus* libpcl-search* libpcl-segmentation* \
       libpcl-surface* libpcl-features* \
       libsqlite3-0 zlib1g libssl1.1; \
+    apt-get install -y --no-install-recommends --no-upgrade libcholmod3 libcxsparse3 || true; \
     mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig; \
     ldconfig || echo '[build] ldconfig skipped under emulation'; \
     apt-get clean; \

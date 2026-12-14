@@ -841,6 +841,12 @@ class PointCloudSlamPlugin:
                 pending.close()
                 artifacts = pending.artifacts()
                 if artifacts['segments']:
+                    if self._session_settings.get('reprocess_on_save', True):
+                        from .pointcloud_slam_rtabmap import reprocess_database
+                        for seg in artifacts['segments']:
+                            db_path = seg.get('database')
+                            if db_path:
+                                reprocess_database(db_path)
                     map_id, revision, _ = save_rtabmap_revision(_ARCHIVE_DIR, artifacts,
                         self._session_settings, self._map_name, self._bound_map_id, save_request,
                         append_to_bound=self._bound_map_id is not None)

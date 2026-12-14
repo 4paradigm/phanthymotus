@@ -83,9 +83,15 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['RGBD/OptimizeMaxError'] == '5.0'
     assert params['RGBD/ProximityOdomGuess'] == 'true'
     assert params['RGBD/ProximityBySpace'] == 'true'
-    assert params['RGBD/ProximityPathMaxNeighbors'] == '1'
+    assert params['RGBD/ProximityMaxGraphDepth'] == '0'
+    assert params['RGBD/ProximityPathMaxNeighbors'] == '10'
     assert params['RGBD/NeighborLinkRefining'] == 'true'
     assert params['RGBD/LocalRadius'] == '6.0'
+    assert params['RGBD/LinearUpdate'] == '0.15'
+    assert params['RGBD/AngularUpdate'] == '0.15'
+    assert params['Mem/STMSize'] == '20'
+    assert params['Icp/MaxCorrespondenceDistance'] == '0.25'
+    assert params['Icp/CorrespondenceRatio'] == '0.2'
     assert params['RGBD/LoopCovLimited'] == 'true'
     assert params['Grid/RangeMax'] == '0'
     assert params['Mem/BadSignaturesIgnored'] == 'false'
@@ -302,3 +308,46 @@ def test_native_overrides_support_gravity_constraints_and_reject_bad_types(tmp_p
     ):
         with pytest.raises(ValueError, match='unsupported native parameter/value'):
             mod.native_overrides(bad)
+
+
+def test_g2o_runtime_detection_enables_robust_optimizer(tmp_path, monkeypatch):
+    mod = backend()
+    cfg = {'max_pending': 10, 'voxel_size_m': .08, 'max_working_nodes': 300, 'max_update_ms': 100}
+    monkeypatch.setattr(mod, '_g2o_available', lambda: True)
+    params = mod.mapping_parameters(tmp_path / 'g2o.db', '/private/g2o', cfg)
+    assert params['Optimizer/Strategy'] == '1'
+    assert params['Optimizer/Robust'] == 'true'
+    monkeypatch.setattr(mod, '_g2o_available', lambda: False)
+    toro = mod.mapping_parameters(tmp_path / 'toro.db', '/private/toro', cfg)
+    assert toro['Optimizer/Strategy'] == '0'
+    assert 'Optimizer/Robust' not in toro
+
+
+def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_success(tmp_path, monkeypatch):
+    from pathlib import Path
+    import sqlite3
+    import subprocess
+    mod = backend()
+    db = tmp_path / 'seg.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+        conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,)])
+
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: None)
+    assert mod.reprocess_database(db) is False
+
+    seen_cmd = []
+    def _fake_run(cmd, **kw):
+        seen_cmd.extend(cmd)
+        out_path = Path(cmd[-1])
+        with sqlite3.connect(out_path) as conn:
+            conn.execute('CREATE TABLE Node(id INTEGER PRIMARY KEY)')
+            conn.executemany('INSERT INTO Node(id) VALUES (?)', [(1,), (2,), (3,), (4,)])
+        return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+    monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
+    monkeypatch.setattr(mod.subprocess, 'run', _fake_run)
+    assert mod.reprocess_database(db, use_g2o=True) is True
+    assert '--Optimizer/Robust' in seen_cmd
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0] == 4

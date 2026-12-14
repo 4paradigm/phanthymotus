@@ -1,8 +1,11 @@
 """Supervise the pinned headless RTAB-Map ROS node and its native SQLite DB."""
+from functools import lru_cache
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -10,6 +13,79 @@ import subprocess
 from utils.cv2_compat import cuda_available
 from utils.dds_transport import receive_environment
 from .pointcloud_slam_preview import DEFAULT_PREVIEW_POINTS
+
+log = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _g2o_available():
+    """Return True iff the linked RTAB-Map core library has g2o compiled in."""
+    try:
+        lib = Path('/usr/local/lib/librtabmap_core.so')
+        if not lib.exists():
+            matches = sorted(Path('/usr/local/lib').glob('librtabmap_core.so*'))
+            lib = matches[0] if matches else None
+        if lib is None:
+            return False
+        out = subprocess.check_output(['ldd', str(lib)], stderr=subprocess.DEVNULL, timeout=3.)
+        return b'libg2o_core' in out
+    except Exception:
+        return False
+
+
+def reprocess_database(database_path, *, timeout_s=45., use_g2o=None):
+    """Run an offline global proximity loop-closure & graph optimization pass before saving.
+
+    Skips cleanly if `rtabmap-reprocess` is unavailable, times out, or fails verification,
+    leaving the original database untouched.
+    """
+    exe = shutil.which('rtabmap-reprocess')
+    db = Path(database_path)
+    if not exe or not db.is_file():
+        return False
+    g2o = _g2o_available() if use_g2o is None else bool(use_g2o)
+    tmp_db = db.with_name(f'.{db.stem}.{os.getpid()}.reprocess.db')
+    cmd = [
+        exe,
+        '--Reg/Strategy', '1',
+        '--RGBD/ProximityBySpace', 'true',
+        '--RGBD/ProximityMaxGraphDepth', '0',
+        '--RGBD/ProximityPathMaxNeighbors', '10',
+        '--RGBD/LocalRadius', '6.0',
+        '--RGBD/OptimizeMaxError', '5.0',
+        '--Icp/MaxCorrespondenceDistance', '0.25',
+        '--Icp/CorrespondenceRatio', '0.2',
+        '--Optimizer/Strategy', '1' if g2o else '0',
+    ]
+    if g2o:
+        cmd.extend(['--Optimizer/Robust', 'true'])
+    cmd.extend([str(db), str(tmp_db)])
+    try:
+        orig_nodes = 0
+        with sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
+            orig_nodes = int(conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0])
+        if orig_nodes < 2:
+            return False
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=float(timeout_s))
+        if proc.returncode != 0 or not tmp_db.is_file() or tmp_db.stat().st_size == 0:
+            return False
+        with sqlite3.connect(f'{tmp_db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
+            if conn.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                return False
+            new_nodes = int(conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0])
+        if new_nodes < orig_nodes:
+            return False
+        os.replace(tmp_db, db)
+        log.info('[rtabmap] offline reprocess succeeded (%d nodes, g2o=%s)', new_nodes, g2o)
+        return True
+    except Exception as exc:
+        log.warning('[rtabmap] offline reprocess skipped: %s', exc)
+        return False
+    finally:
+        try:
+            tmp_db.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def resolve_executable():
@@ -58,7 +134,8 @@ def mapping_parameters(database_path, namespace, settings):
         'approx_sync': False, 'topic_queue_size': settings['max_pending'],
         'sync_queue_size': settings['max_pending'], 'qos_odom': 1, 'qos_scan': 1,
         'wait_for_transform': .2, 'latch': True,
-        'Reg/Strategy': '1', 'Icp/Strategy': '0', 'Optimizer/Strategy': '0',
+        'Reg/Strategy': '1', 'Icp/Strategy': '0',
+        'Optimizer/Strategy': '1' if _g2o_available() else '0',
         'Icp/VoxelSize': str(settings['voxel_size_m']), 'Grid/Sensor': '0',
         'Grid/CellSize': str(settings['voxel_size_m']), 'Grid/3D': 'true',
         'Grid/NoiseFilteringRadius': '0.10', 'Grid/NoiseFilteringMinNeighbors': '5',
@@ -69,6 +146,8 @@ def mapping_parameters(database_path, namespace, settings):
         'Rtabmap/MemoryThr': str(settings['max_working_nodes']),
         'Rtabmap/TimeThr': str(settings['max_update_ms']),
         'DbSqlite3/JournalMode': '0', 'DbSqlite3/Synchronous': '1'}
+    if _g2o_available():
+        parameters['Optimizer/Robust'] = 'true'
     if settings.get('rgb_input') is not None or settings.get('scan_origin_recovery'):
         # A native envelope always contains the scan, with optional images.
         parameters.update(subscribe_sensor_data=True, subscribe_scan_cloud=False,
@@ -79,16 +158,23 @@ def mapping_parameters(database_path, namespace, settings):
         # Follow the default 2 Hz metric cloud stream so that successive
         # observations can preserve geometric overlap through a turn.
         # Keep Reg/Strategy=1 (ICP) while RGB BoW proposes global loop closures,
-        # so loop links are not vetoed by strict visual PnP inlier counts or
-        # scan-only nodes; refine neighbor links with ICP to suppress odom jumps.
+        # assemble multi-frame local submaps for proximity ICP, remove graph-depth
+        # cap on large loops, and filter stationary bloat to keep latency low.
         parameters.update({'Reg/Strategy': '1',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
+                           'Mem/STMSize': '20',
                            'Rtabmap/DetectionRate': '2',
+                           'RGBD/LinearUpdate': '0.15',
+                           'RGBD/AngularUpdate': '0.15',
                            'RGBD/NeighborLinkRefining': 'true',
                            'RGBD/LoopCovLimited': 'true',
                            'RGBD/OptimizeMaxError': '5.0',
                            'RGBD/ProximityOdomGuess': 'true',
+                           'RGBD/ProximityMaxGraphDepth': '0',
+                           'RGBD/ProximityPathMaxNeighbors': '10',
                            'RGBD/LocalRadius': '6.0',
+                           'Icp/MaxCorrespondenceDistance': '0.25',
+                           'Icp/CorrespondenceRatio': '0.2',
                            'Grid/RangeMax': '0'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
