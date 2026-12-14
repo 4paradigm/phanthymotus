@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import asyncio
 import logging
 from pathlib import Path
 import threading
@@ -11,7 +12,7 @@ from plugins.camera_info import SCHEMA as CAMERA_SCHEMA, for_topic as camera_for
 from utils.ros_lifecycle import dispose_node
 
 from .ros_sub import open_recorder_node
-from .storage import Episode
+from .storage import Episode, cleanup_orphans
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +114,11 @@ class RecorderPlugin:
         self._saving_episode: Episode | None = None
         self._opening = False
         self._last_episode: dict | None = None
+
+        try:
+            cleanup_orphans(self._cfg.get("data_dir", DEFAULT_DATA_DIR))
+        except OSError as exc:
+            log.warning("[recorder] startup orphan cleanup skipped: %s", exc)
 
     def get_tools(self) -> list[dict]:
         return [TOOL]
@@ -342,6 +348,10 @@ class RecorderPlugin:
         with self._lock:
             self._last_episode = dict(result)
         return result
+
+    async def save_async(self) -> dict:
+        """Async-safe save entrypoint that offloads ZIP packaging off the event loop."""
+        return await asyncio.to_thread(self._save)
 
     def _discard(self) -> dict:
         with self._lock:

@@ -6,8 +6,10 @@ To also run the real ROS 2 rosbag2 (sqlite3) round-trip test on a ROS host:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import threading
@@ -194,6 +196,94 @@ def test_same_second_episodes_get_distinct_zip_names(fake_bag, tmp_path, monkeyp
     p2 = Path(ep2.save())
     assert p1 != p2
     assert p1.exists() and p2.exists()
+
+
+def test_cleanup_orphans_removes_staging_and_tmp_preserves_completed_zips(tmp_path):
+    orphan_staging = tmp_path / ".staging-20260101T000000Z"
+    (orphan_staging / "bag").mkdir(parents=True)
+    (orphan_staging / "bag" / "bag_0.db3").write_bytes(b"partial-db")
+    orphan_tmp = tmp_path / ".record-20260101T000000Z.zip.tmp"
+    orphan_tmp.write_bytes(b"partial-zip")
+    completed_zip = tmp_path / "record-20260101T000000Z.zip"
+    completed_zip.write_bytes(b"completed-zip")
+    unrelated = tmp_path / "notes.txt"
+    unrelated.write_text("keep me", encoding="utf-8")
+
+    # Constructing RecorderPlugin triggers startup orphan cleanup automatically.
+    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+
+    assert not orphan_staging.exists()
+    assert not orphan_tmp.exists()
+    assert completed_zip.exists() and completed_zip.read_bytes() == b"completed-zip"
+    assert unrelated.exists() and unrelated.read_text(encoding="utf-8") == "keep me"
+
+
+def test_episode_save_insufficient_disk_space_preserves_staging(fake_bag, tmp_path, monkeypatch):
+    ep = storage.Episode(tmp_path, "low disk check", ["/cam"])
+    ep.bind_topic("/cam", "std_msgs/msg/String")
+    assert ep.write("/cam", b"payload-bytes", 1000)
+
+    # Free space smaller than 64 MiB safety margin must abort before zipping.
+    low_free = storage._DISK_SAFETY_MARGIN_BYTES - 1024
+    monkeypatch.setattr(
+        storage.shutil,
+        "disk_usage",
+        lambda _path: shutil._ntuple_diskusage(1024**3, 1024**3 - low_free, low_free),
+    )
+
+    with pytest.raises(RuntimeError, match="磁盘剩余空间不足"):
+        ep.save()
+
+    assert ep.stats()["state"] == "error"
+    assert ep._staging.is_dir()
+    assert (ep._bag_dir / "bag_0.db3").is_file()
+    assert list(tmp_path.glob("record-*.zip")) == []
+    assert list(tmp_path.glob(".record-*.zip.tmp")) == []
+
+
+def test_save_async_does_not_block_event_loop(fake_bag, tmp_path, monkeypatch):
+    nodes = []
+    entered_zip = threading.Event()
+    allow_zip_continue = threading.Event()
+
+    def _open_node(topics, on_msg, on_st):
+        initial = {"/cam": {"subscription_status": "subscribed", "ros_type": "std_msgs/msg/String"}}
+        node = _FakeRecorderNode(topics, on_msg, on_st, initial=initial)
+        nodes.append(node)
+        return node
+
+    orig_write_zip = storage._write_zip_cancellable
+
+    def _slow_zip(zf, src, arcname, cancelled):
+        entered_zip.set()
+        assert allow_zip_continue.wait(timeout=5)
+        return orig_write_zip(zf, src, arcname, cancelled)
+
+    monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
+    monkeypatch.setattr(storage, "_write_zip_cancellable", _slow_zip)
+
+    plugin = RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+    plugin.dispatch("recorder", {"action": "start", "input_topic": "/cam"})
+    plugin.dispatch("recorder", {"action": "record", "task": "async save"})
+    nodes[-1].emit_message("/cam", b"frame-1", 1000)
+
+    async def _run():
+        save_task = asyncio.create_task(plugin.save_async())
+        ticks = 0
+        while not entered_zip.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+        # Event loop remains responsive while ZIP packaging is blocked in worker thread.
+        await asyncio.sleep(0.01)
+        ticks += 1
+        allow_zip_continue.set()
+        res = await save_task
+        return res, ticks
+
+    result, ticks = asyncio.run(_run())
+    assert ticks >= 1
+    assert result["state"] == "saved"
+    assert Path(result["path"]).exists()
 
 
 # ── ROS discovery tests ───────────────────────────────────────────────────────

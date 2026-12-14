@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import asyncio
+import errno
 import json
 import logging
 import os
@@ -19,6 +21,41 @@ _STOP = object()
 _DEFAULT_QUEUE_SIZE = 512
 _DEFAULT_QUEUE_BYTES = 128 * 1024 * 1024
 _ZIP_CHUNK_BYTES = 1024 * 1024
+_DISK_SAFETY_MARGIN_BYTES = 64 * 1024 * 1024
+
+
+def cleanup_orphans(data_dir: str | Path) -> dict[str, int]:
+    """Remove leftover staging dirs and tmp ZIPs from previous crashes.
+
+    Never touches completed ``record-*.zip`` archives or unrelated entries.
+    """
+    removed = {"staging_dirs": 0, "tmp_zips": 0}
+    root = Path(data_dir).expanduser()
+    if not root.is_dir():
+        return removed
+
+    for entry in root.iterdir():
+        if entry.is_symlink():
+            continue
+        name = entry.name
+        try:
+            if name.startswith(".staging-") and entry.is_dir():
+                shutil.rmtree(entry)
+                removed["staging_dirs"] += 1
+            elif name.startswith(".record-") and name.endswith(".zip.tmp") and entry.is_file():
+                entry.unlink(missing_ok=True)
+                removed["tmp_zips"] += 1
+        except OSError as exc:
+            log.warning("[recorder] failed to clean orphan %s: %s", entry, exc)
+
+    if removed["staging_dirs"] or removed["tmp_zips"]:
+        log.info(
+            "[recorder] cleaned startup orphans in %s: %d staging dir(s), %d tmp zip(s)",
+            root,
+            removed["staging_dirs"],
+            removed["tmp_zips"],
+        )
+    return removed
 
 
 class _SaveCancelled(Exception):
@@ -308,11 +345,29 @@ class Episode:
             raise RuntimeError(self._error)
 
         manifest = self._build_manifest(statuses)
-        manifest_path = self._staging / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+        bag_bytes = (
+            sum(p.stat().st_size for p in self._bag_dir.iterdir() if p.is_file())
+            if self._bag_dir.is_dir()
+            else 0
         )
+        required_bytes = bag_bytes + len(manifest_bytes) + _DISK_SAFETY_MARGIN_BYTES
+        free_bytes = shutil.disk_usage(self._dir).free
+        if free_bytes < required_bytes:
+            err_msg = (
+                f"磁盘剩余空间不足，无法打包录制归档："
+                f"可用 {free_bytes / (1024 * 1024):.1f} MiB，"
+                f"至少需要 {required_bytes / (1024 * 1024):.1f} MiB（含 64 MiB 安全余量）；"
+                f"原始录制数据已保留在 {self._staging}"
+            )
+            with self._lock:
+                self._state = "error"
+                self._error = err_msg
+            raise RuntimeError(err_msg)
+
+        manifest_path = self._staging / "manifest.json"
+        manifest_path.write_bytes(manifest_bytes)
 
         tmp_zip = self._dir / f".record-{self.episode_id}.zip.tmp"
         try:
@@ -332,6 +387,12 @@ class Episode:
             self._state = "cancelled"
             shutil.rmtree(self._staging, ignore_errors=True)
             raise RuntimeError("录制保存已被停止操作取消") from None
+        except OSError as exc:
+            tmp_zip.unlink(missing_ok=True)
+            self._state = "error"
+            if exc.errno != errno.ENOSPC:
+                shutil.rmtree(self._staging, ignore_errors=True)
+            raise
         except BaseException:
             tmp_zip.unlink(missing_ok=True)
             self._state = "error"
@@ -341,6 +402,10 @@ class Episode:
         self._state = "saved"
         shutil.rmtree(self._staging, ignore_errors=True)
         return str(self._final)
+
+    async def save_async(self, statuses: dict[str, dict] | None = None) -> str:
+        """Offload blocking ZIP packaging to a worker thread when called from asyncio."""
+        return await asyncio.to_thread(self.save, statuses)
 
     def discard(self) -> None:
         """Stop recording and remove all uncommitted staging files."""
