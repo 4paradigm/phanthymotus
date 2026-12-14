@@ -202,23 +202,41 @@ def test_cleanup_orphans_removes_staging_and_tmp_preserves_completed_zips(tmp_pa
     orphan_staging = tmp_path / ".staging-20260101T000000Z"
     (orphan_staging / "bag").mkdir(parents=True)
     (orphan_staging / "bag" / "bag_0.db3").write_bytes(b"partial-db")
-    orphan_tmp = tmp_path / ".record-20260101T000000Z.zip.tmp"
+    orphan_tmp = tmp_path / ".record-20260101T000000Z-abc123.zip.tmp"
     orphan_tmp.write_bytes(b"partial-zip")
+    non_plugin_staging = tmp_path / ".staging-custom-user-dir"
+    non_plugin_staging.mkdir()
+    recovery_dir = tmp_path / "unsaved-20260101T000001Z"
+    recovery_dir.mkdir()
+    active_staging = tmp_path / ".staging-20260101T000002Z"
+    active_staging.mkdir()
     completed_zip = tmp_path / "record-20260101T000000Z.zip"
     completed_zip.write_bytes(b"completed-zip")
     unrelated = tmp_path / "notes.txt"
     unrelated.write_text("keep me", encoding="utf-8")
 
-    # Constructing RecorderPlugin triggers startup orphan cleanup automatically.
-    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
-
+    # Excluded active staging dir is untouched by direct cleanup_orphans().
+    removed = storage.cleanup_orphans(tmp_path, exclude={active_staging})
+    assert removed == {"staging_dirs": 1, "tmp_zips": 1}
     assert not orphan_staging.exists()
     assert not orphan_tmp.exists()
+    assert active_staging.is_dir()
+    assert non_plugin_staging.is_dir()
+    assert recovery_dir.is_dir()
     assert completed_zip.exists() and completed_zip.read_bytes() == b"completed-zip"
     assert unrelated.exists() and unrelated.read_text(encoding="utf-8") == "keep me"
 
+    # Constructing RecorderPlugin triggers startup orphan cleanup automatically.
+    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+    assert not active_staging.exists()
+    assert non_plugin_staging.is_dir()
+    assert recovery_dir.is_dir()
+    assert completed_zip.exists()
 
-def test_episode_save_insufficient_disk_space_preserves_staging(fake_bag, tmp_path, monkeypatch):
+
+def test_episode_save_insufficient_disk_space_preserves_staging_across_restart(
+    fake_bag, tmp_path, monkeypatch
+):
     ep = storage.Episode(tmp_path, "low disk check", ["/cam"])
     ep.bind_topic("/cam", "std_msgs/msg/String")
     assert ep.write("/cam", b"payload-bytes", 1000)
@@ -235,10 +253,67 @@ def test_episode_save_insufficient_disk_space_preserves_staging(fake_bag, tmp_pa
         ep.save()
 
     assert ep.stats()["state"] == "error"
-    assert ep._staging.is_dir()
-    assert (ep._bag_dir / "bag_0.db3").is_file()
+    recovery_dir = tmp_path / f"unsaved-{ep.episode_id}"
+    assert ep._staging == recovery_dir
+    assert recovery_dir.is_dir()
+    assert (recovery_dir / "bag" / "bag_0.db3").is_file()
+    assert list(tmp_path.glob(".staging-*")) == []
     assert list(tmp_path.glob("record-*.zip")) == []
     assert list(tmp_path.glob(".record-*.zip.tmp")) == []
+
+    # Cross-restart safety: a fresh RecorderPlugin startup must NOT delete recovery data.
+    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+    assert recovery_dir.is_dir()
+    assert (recovery_dir / "bag" / "bag_0.db3").is_file()
+
+
+def test_record_waits_for_concurrent_start_rebind_and_uses_new_topology(
+    fake_bag, tmp_path, monkeypatch
+):
+    rebind_entered = threading.Event()
+    allow_rebind_finish = threading.Event()
+    nodes = []
+
+    def _open_node(topics, on_msg, on_st):
+        if topics == ["/new"]:
+            rebind_entered.set()
+            assert allow_rebind_finish.wait(timeout=5)
+        initial = {t: {"subscription_status": "subscribed", "ros_type": "std_msgs/msg/String"} for t in topics}
+        node = _FakeRecorderNode(topics, on_msg, on_st, initial=initial)
+        nodes.append(node)
+        return node
+
+    monkeypatch.setattr("plugins.recorder.plugin.open_recorder_node", _open_node)
+    plugin = RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+    plugin.dispatch("recorder", {"action": "start", "input_topic": "/old"})
+
+    rebind_res = {}
+    record_res = {}
+
+    def _run_rebind():
+        rebind_res["info"] = plugin.dispatch("recorder", {"action": "start", "input_topic": "/new"})
+
+    def _run_record():
+        record_res["rec"] = plugin.dispatch("recorder", {"action": "record", "task": "after rebind"})
+
+    t_rebind = threading.Thread(target=_run_rebind)
+    t_rebind.start()
+    assert rebind_entered.wait(timeout=5)
+
+    t_record = threading.Thread(target=_run_record)
+    t_record.start()
+    # Give _record a moment to block on _node_lock before releasing _start.
+    threading.Event().wait(0.05)
+    assert t_record.is_alive()
+
+    allow_rebind_finish.set()
+    t_rebind.join(timeout=5)
+    t_record.join(timeout=5)
+    assert not t_rebind.is_alive() and not t_record.is_alive()
+    assert [row["topic"] for row in rebind_res["info"]["topic_in"]] == ["/new"]
+    assert record_res["rec"]["state"] == "recording"
+    assert record_res["rec"]["topics"] == ["/new"]
+    plugin.dispatch("recorder", {"action": "discard"})
 
 
 def test_save_async_does_not_block_event_loop(fake_bag, tmp_path, monkeypatch):

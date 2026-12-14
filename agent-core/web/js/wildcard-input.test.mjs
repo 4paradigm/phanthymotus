@@ -220,4 +220,3 @@ test('wildcard card heals stale runtime topicIn back to "*" on poll and build', 
   assert.equal(card.topicIn[0].format, '*');
   assert.equal(card.el.inPorts[0].dataset.format, '*');
 });
-

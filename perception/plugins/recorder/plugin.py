@@ -253,17 +253,18 @@ class RecorderPlugin:
         return self._info()
 
     def _record(self, task: str) -> dict:
-        with self._lock:
-            if self._node is None:
-                raise ValueError("请先启动项目与 recorder 卡片")
-            if self._episode is not None or self._opening:
-                raise ValueError("已有进行中的录制，请先 save 或 discard")
-            if self._saving_episode is not None:
-                raise ValueError("上一段录制正在保存，请稍候")
-            self._opening = True
-            gen = self._gen
-            topics = list(self._topics)
-            camera_info = deepcopy(self._camera_info)
+        with self._node_lock:
+            with self._lock:
+                if self._node is None:
+                    raise ValueError("请先启动项目与 recorder 卡片")
+                if self._episode is not None or self._opening:
+                    raise ValueError("已有进行中的录制，请先 save 或 discard")
+                if self._saving_episode is not None:
+                    raise ValueError("上一段录制正在保存，请稍候")
+                self._opening = True
+                gen = self._gen
+                topics = list(self._topics)
+                camera_info = deepcopy(self._camera_info)
 
         data_dir = self._cfg.get("data_dir", DEFAULT_DATA_DIR)
         try:
