@@ -26,8 +26,10 @@ import ros2_bridge  # noqa: E402
 
 
 @pytest.mark.parametrize("fmt", [
-    "control/velocity",     # motus.control/1 twist — navi → loco_servo
-    "control/joint",        # motus.control/1 joint modes — vla → servo
+    "control/velocity",         # motus.control/1 twist — navi → loco_servo
+    "control/head_velocity",    # motus.control/1 head twist — navi → head_servo
+    "control/waist_velocity",   # motus.control/1 waist twist — waist_servo
+    "control/joint",            # motus.control/1 joint modes — vla → servo
     "state/odom",           # motus.odom/1
     "state/joint",
 ])
