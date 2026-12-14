@@ -832,13 +832,8 @@ async def _push_file(mcp_id: str, url: str, local_path: str) -> str:
     return payload['path']
 
 
-def offered_name(full_name: str, offered: set) -> bool:
-    """模型写出的工具名，是不是这一轮真的给了它的某个工具。
-
-    给模型的工具表只含「接到决策核心、且设备在线」的工具（event/llm.py
-    `_get_bound_tool_schemas`），但执行时以前不核对：模型照着历史里的旧调用写出
-    一个离线设备、或画布上根本没接的工具名，call_tool 照样发出去。离线的结果是一个
-    连接错误；没接的结果是画布这道闸被绕过 —— 包括没接到决策核心的执行器。
+def resolve_offered_name(full_name: str, offered: set) -> str | None:
+    """把模型写出的工具名解析成 `offered` 中的唯一规范名；无法解析或有歧义则返回 None。
 
     认的写法和 call_tool 的纠错一致，但只在 `offered` 里找：
       - 原样就在表里；
@@ -846,17 +841,30 @@ def offered_name(full_name: str, offered: set) -> bool:
       - `mcp__<id>__<action>`（模型漏了工具那一段），表里恰好只有一个以它结尾的拆分名。
     """
     if full_name in offered:
-        return True
+        return full_name
     parts = full_name.split('__', 2)
     if len(parts) != 3 or parts[0] != 'mcp':
-        return False
+        return None
     _, mcp_id, rest = parts
     prefix = f'mcp__{mcp_id}__'
-    if '__' in rest and prefix + rest.split('__', 1)[0] in offered:
-        return True
+    if '__' in rest:
+        base = prefix + rest.split('__', 1)[0]
+        if base in offered:
+            return base
     dropped = [n for n in offered if n.startswith(prefix) and n.endswith(f'__{rest}')
                and n.count('__') == 3]
-    return len(dropped) == 1
+    return dropped[0] if len(dropped) == 1 else None
+
+
+def offered_name(full_name: str, offered: set) -> bool:
+    """模型写出的工具名，是不是这一轮真的给了它的某个工具。
+
+    给模型的工具表只含「接到决策核心、且设备在线」的工具（event/llm.py
+    `_get_bound_tool_schemas`），但执行时以前不核对：模型照着历史里的旧调用写出
+    一个离线设备、或画布上根本没接的工具名，call_tool 照样发出去。离线的结果是一个
+    连接错误；没接的结果是画布这道闸被绕过 —— 包括没接到决策核心的执行器。
+    """
+    return resolve_offered_name(full_name, offered) is not None
 
 
 async def call_tool(full_name: str, args: dict) -> str:

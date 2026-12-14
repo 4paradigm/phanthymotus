@@ -160,10 +160,22 @@ class Subagent:
 
     # ── Tool Filtering ─────────────────────────────────────────────────────────
 
-    def _is_tool_permitted(self, name: str) -> bool:
-        """执行期工具权限闸门：与 `_get_allowed_tools()` 保持一致，防止模型幻觉调用未授权工具。"""
-        if name in ('subagent_finish', 'subagent_fail', 'subagent_report'):
-            return True
+    def _compute_allowed_desktop_names(self) -> set[str]:
+        """计算当前子代理允许使用的桌面/系统工具集合（单一真源，供暴露与执行期共同校验）。"""
+        _DESKTOP_TOOLS = {'Bash', 'PythonExec', 'Read', 'Write', 'Edit', 'Glob', 'Grep',
+                          'WebFetch', 'WebSearch', 'memory_recall',
+                          'peer_list', 'peer_state', 'peer_tools', 'peer_call',
+                          'peer_delegate'}
+        allowed = set(_DESKTOP_TOOLS) - _DENIED_TOOLS
+        if getattr(self.spec, 'hop_count', 0) > 0:
+            allowed.discard('peer_call')
+        from event.desktop import search_configured
+        if not search_configured():
+            allowed.discard('WebSearch')     # 没配搜索引擎就别给，免得一调就报「未配置」
+        return allowed
+
+    def _passes_spec_filters(self, name: str) -> bool:
+        """检查规范工具名是否满足 spec 的 tool_filter / tool_deny / allow_mcp 策略。"""
         if name in _DENIED_TOOLS:
             return False
         if self.spec.tool_filter is not None:
@@ -177,37 +189,58 @@ class Subagent:
                 self.spec.tool_filter and any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_filter)
             ):
                 return False
-            enforced = getattr(self, '_enforced_mcp_names', None)
-            if enforced is not None and not mcp_client.offered_name(name, enforced):
-                return False
         return True
+
+    def _resolve_authorized_mcp_name(self, name: str) -> str | None:
+        """把模型写出的 MCP 工具名解析为已授权集合内的唯一规范名；未授权或有歧义返回 None。"""
+        if not name.startswith('mcp__') or name in _DENIED_TOOLS:
+            return None
+        # 原始名命中显式 deny 时直接拒掉，防止别称绕过 deny
+        if self.spec.tool_deny and any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_deny):
+            return None
+
+        authorized = getattr(self, '_authorized_mcp_names', None)
+        if authorized is not None:
+            return mcp_client.resolve_offered_name(name, authorized)
+
+        enforced = getattr(self, '_enforced_mcp_names', None)
+        if enforced is not None:
+            canonical = mcp_client.resolve_offered_name(name, enforced)
+            if canonical is None:
+                return None
+            return canonical if self._passes_spec_filters(canonical) else None
+
+        return name if self._passes_spec_filters(name) else None
+
+    def _is_tool_permitted(self, name: str) -> bool:
+        """执行期工具权限闸门：与 `_get_allowed_tools()` 保持一致，防止模型幻觉调用未授权工具。"""
+        if name in ('subagent_finish', 'subagent_fail', 'subagent_report'):
+            return True
+        if name in _DENIED_TOOLS:
+            return False
+        if name.startswith('mcp__'):
+            return self._resolve_authorized_mcp_name(name) is not None
+        if not self._passes_spec_filters(name):
+            return False
+        authorized_desktop = getattr(self, '_authorized_desktop_names', None)
+        if authorized_desktop is not None:
+            return name in authorized_desktop
+        return name in self._compute_allowed_desktop_names()
 
     def _get_allowed_tools(self) -> list[dict]:
         """Build tool list for this subagent based on spec filters."""
         # Get all bound tools from canvas (same as main agent sees)
-        all_schemas = self._get_all_mcp_schemas()
-
+        mcp_schemas = self._get_all_mcp_schemas()
         # Also include desktop tools (system tools available to subagents)
-        all_schemas.extend(self._get_desktop_tool_schemas())
+        desktop_schemas = self._get_desktop_tool_schemas()
 
-        # Apply whitelist filter
-        if self.spec.tool_filter is not None:
-            filtered = []
-            for schema in all_schemas:
-                name = schema.get('name', '')
-                if any(fnmatch.fnmatch(name, pat) for pat in self.spec.tool_filter):
-                    filtered.append(schema)
-            all_schemas = filtered
-
-        # Apply blacklist deny
-        if self.spec.tool_deny:
-            all_schemas = [
-                s for s in all_schemas
-                if not any(fnmatch.fnmatch(s.get('name', ''), pat) for pat in self.spec.tool_deny)
-            ]
-
-        # Remove absolutely denied tools
-        all_schemas = [s for s in all_schemas if s.get('name', '') not in _DENIED_TOOLS]
+        # Apply unified spec filters (allow_mcp, tool_filter, tool_deny, _DENIED_TOOLS)
+        # and record final authorized canonical sets for execution-time enforcement.
+        filtered_mcp = [s for s in mcp_schemas if self._passes_spec_filters(s.get('name', ''))]
+        filtered_desktop = [s for s in desktop_schemas if self._passes_spec_filters(s.get('name', ''))]
+        self._authorized_mcp_names = {s['name'] for s in filtered_mcp if s.get('name')}
+        self._authorized_desktop_names = {s['name'] for s in filtered_desktop if s.get('name')}
+        all_schemas = filtered_mcp + filtered_desktop
 
         # Add subagent-specific system tools
         sys_tools = self._build_subagent_sys_tools()
@@ -286,34 +319,9 @@ class Subagent:
         from event.llm import _event_instance
         if not _event_instance:
             return []
-        # peer_delegate is inherited deliberately: a chained delegation is
-        # precisely "B was asked to do something and hands part of it to C",
-        # and B's work happens inside a subagent. Without it here the hop
-        # counter that run() publishes would have no caller able to read it,
-        # and chains could only ever be one hop long.
-        _DESKTOP_TOOLS = {'Bash', 'PythonExec', 'Read', 'Write', 'Edit', 'Glob', 'Grep',
-                          'WebFetch', 'WebSearch', 'memory_recall',
-                          'peer_list', 'peer_state', 'peer_tools', 'peer_call',
-                          'peer_delegate'}
-        # `peer_call` is withheld from a delegated subagent, for the same reason the
-        # peer's MCP tools are (see _get_all_mcp_schemas): it drives another robot's
-        # hardware directly. Removing only the MCP route left this one open, and the
-        # model walked straight through it — asked to be the straight man, Orin6's
-        # delegated subagent called `peer_call(peer="Orin5", tool="tts", ...)` and
-        # then alternated that with its own tts, appointing itself director of both
-        # mouths while Orin5 was still mid-line.
-        #
-        # `peer_delegate` stays: a chained delegation is precisely "B was asked to do
-        # something and hands part of it to C", B's work happens inside a subagent,
-        # and it goes through C's own agent with the hop counter and role re-clipping
-        # intact. Without it here the hop counter run() publishes would have no
-        # caller able to read it and chains could only ever be one hop long.
-        allowed = set(_DESKTOP_TOOLS)
-        if getattr(self.spec, 'hop_count', 0) > 0:
-            allowed.discard('peer_call')
-        from event.desktop import search_configured
-        if not search_configured():
-            allowed.discard('WebSearch')     # 没配搜索引擎就别给，免得一调就报「未配置」
+        # `peer_call` is withheld from a delegated subagent (`hop_count > 0`) in
+        # `_compute_allowed_desktop_names()`, while `peer_delegate` stays for chained delegation.
+        allowed = self._compute_allowed_desktop_names()
         return [
             info['schema']
             for name, info in _event_instance._sys_tools.items()
@@ -857,30 +865,35 @@ class Subagent:
             return 'ok'
 
         # Execution-time authorization check (guards against unadvertised tool calls)
-        if not self._is_tool_permitted(name):
-            return f'[tool denied] 当前子代理无权调用工具 {name}'
-
-        # MCP tool call
         if name.startswith('mcp__'):
+            canonical_name = self._resolve_authorized_mcp_name(name)
+            if canonical_name is None:
+                return f'[tool denied] 当前子代理无权调用工具 {name}'
             try:
                 from event.llm import _acp_barrier, _needs_barrier, _not_dispatched
+                # 若模型写的是未拆分工具加动作后缀（mcp__id__tool__action），保留后缀供 call_tool 注入 action；
+                # 其余（含短写 mcp__id__action 解析为拆分规范名 mcp__id__tool__action）统一用规范名派发。
+                dispatch_name = (
+                    name if (canonical_name != name and name.startswith(canonical_name + '__'))
+                    else canonical_name
+                )
                 _parallel = mcp_client.take_parallel_flag(args)
-                _bar_needed, _bar_want = _needs_barrier(name, args)
+                _bar_needed, _bar_want = _needs_barrier(canonical_name, args)
                 _barrier_result = None
                 if _bar_needed:
                     _barrier_result = await _acp_barrier(
-                        f'subagent:{self.id}/{name}',
+                        f'subagent:{self.id}/{canonical_name}',
                         self._cancel_event,
                         want=_bar_want, scoped=True,
                         concurrent=_parallel)
                 if (_barrier_result is not None
                         and _barrier_result.get('status') not in ('completed', 'no_pending')):
-                    return json.dumps(_not_dispatched(name, _barrier_result), ensure_ascii=False)
+                    return json.dumps(_not_dispatched(canonical_name, _barrier_result), ensure_ascii=False)
                 args['_trace_id'] = f'subagent:{self.id}'
                 args['_cancel_event'] = self._cancel_event
-                if name in self._bound_instance_ids and 'instance_id' not in args:
-                    args['instance_id'] = self._bound_instance_ids[name]
-                result = await mcp_client.call_tool(name, args)
+                if canonical_name in self._bound_instance_ids and 'instance_id' not in args:
+                    args['instance_id'] = self._bound_instance_ids[canonical_name]
+                result = await mcp_client.call_tool(dispatch_name, args)
                 self._note_action_id(result)
                 if isinstance(result, list):
                     return result
@@ -889,6 +902,9 @@ class Subagent:
                 return str(result)
             except Exception as e:
                 return f'[tool error] {type(e).__name__}: {e}'
+
+        if not self._is_tool_permitted(name):
+            return f'[tool denied] 当前子代理无权调用工具 {name}'
 
         # Desktop tool call (system tools from main agent)
         from event.llm import _event_instance

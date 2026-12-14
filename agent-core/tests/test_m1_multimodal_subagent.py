@@ -1105,6 +1105,311 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
         self.assertFalse(sa._is_tool_permitted('mcp__tron2__eef__grasp'))
         self.assertFalse(sa._is_tool_permitted('mcp__other__eef__move'))
 
+    def test_subagent_mcp_canonical_resolution_binding_and_denied_alias(self):
+        """回归 B2：短写 MCP 工具名必须解析为最终已授权规范名，命中 instance_id 绑定，并拒绝被 deny 或歧义的别称。"""
+        saved_reg = dict(mcp_client.registry)
+        saved_layout = config.main.get('canvas_layout')
+        dispatched = []
+
+        async def _fake_call_tool(name, args):
+            dispatched.append((name, dict(args)))
+            return {'ok': True}
+
+        try:
+            mcp_client.registry.clear()
+            mcp_client.registry['actucore'] = {
+                'online': True,
+                'tool_meta': {
+                    'mcp__actucore__eef__move': {'type': 'processor'},
+                    'mcp__actucore__eef__grasp': {'type': 'processor'},
+                    'mcp__actucore__left__wave': {'type': 'processor'},
+                    'mcp__actucore__right__wave': {'type': 'processor'},
+                },
+                'split_map': {
+                    'mcp__actucore__eef__move': {'tool': 'eef', 'action': 'move'},
+                    'mcp__actucore__eef__grasp': {'tool': 'eef', 'action': 'grasp'},
+                    'mcp__actucore__left__wave': {'tool': 'left', 'action': 'wave'},
+                    'mcp__actucore__right__wave': {'tool': 'right', 'action': 'wave'},
+                },
+                'schemas': {
+                    'mcp__actucore__eef__move': {
+                        'name': 'mcp__actucore__eef__move',
+                        'parameters': {'type': 'object', 'properties': {'dx': {'type': 'number'}}},
+                    },
+                    'mcp__actucore__eef__grasp': {
+                        'name': 'mcp__actucore__eef__grasp',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                    'mcp__actucore__left__wave': {
+                        'name': 'mcp__actucore__left__wave',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                    'mcp__actucore__right__wave': {
+                        'name': 'mcp__actucore__right__wave',
+                        'parameters': {'type': 'object', 'properties': {}},
+                    },
+                },
+            }
+            config.main['canvas_layout'] = {
+                'cards': [
+                    {'id': 'core-1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                    {'id': 'card-eef-1', 'mcpId': 'actucore', 'toolName': 'eef'},
+                    {'id': 'card-left-1', 'mcpId': 'actucore', 'toolName': 'left'},
+                    {'id': 'card-right-1', 'mcpId': 'actucore', 'toolName': 'right'},
+                ],
+                'execConnections': [
+                    {'fromCardId': 'core-1', 'toCardId': 'card-eef-1', 'toMcpId': 'actucore', 'toToolName': 'eef'},
+                    {'fromCardId': 'core-1', 'toCardId': 'card-left-1', 'toMcpId': 'actucore', 'toToolName': 'left'},
+                    {'fromCardId': 'core-1', 'toCardId': 'card-right-1', 'toMcpId': 'actucore', 'toToolName': 'right'},
+                ],
+            }
+
+            spec = SubagentSpec(
+                goal='move only',
+                allow_mcp=True,
+                tool_deny=['mcp__actucore__eef__grasp'],
+            )
+            sa = Subagent(spec, agent_id='sa_b2')
+            sa._get_allowed_tools()
+
+            with mock.patch.object(mcp_client, 'call_tool', side_effect=_fake_call_tool), \
+                 mock.patch.object(_ev_llm, '_needs_barrier', return_value=(False, None)):
+                # 1) 短写 mcp__actucore__move 解析为规范名 mcp__actucore__eef__move，且注入 instance_id
+                out_ok = asyncio.run(sa._dispatch_tool('mcp__actucore__move', {'dx': 0.05}))
+                self.assertIn('ok', out_ok)
+                self.assertEqual(len(dispatched), 1)
+                call_name, call_args = dispatched[0]
+                self.assertEqual(call_name, 'mcp__actucore__eef__move')
+                self.assertEqual(call_args.get('instance_id'), 'card-eef-1')
+
+                # 2) 被 tool_deny 禁用的工具，即使改用短写别称也必须拒绝
+                out_denied = asyncio.run(sa._dispatch_tool('mcp__actucore__grasp', {}))
+                self.assertIn('[tool denied]', out_denied)
+                self.assertEqual(len(dispatched), 1)
+
+                # 3) 歧义短写 mcp__actucore__wave（同时匹配 left__wave 和 right__wave）必须拒绝
+                out_ambig = asyncio.run(sa._dispatch_tool('mcp__actucore__wave', {}))
+                self.assertIn('[tool denied]', out_ambig)
+                self.assertEqual(len(dispatched), 1)
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            if saved_layout is None:
+                config.main.pop('canvas_layout', None)
+            else:
+                config.main['canvas_layout'] = saved_layout
+
+    def test_delegated_subagent_cannot_execute_hallucinated_peer_call(self):
+        """回归 B3：委派子代理（hop_count > 0）即使幻觉调用 peer_call，执行期也必须拒绝。"""
+        import types
+
+        called = []
+
+        async def _peer_call_handler(**args):
+            called.append(('peer_call', args))
+            return 'SHOULD_NOT_RUN'
+
+        async def _peer_list_handler(**args):
+            called.append(('peer_list', args))
+            return '["Orin5"]'
+
+        fake_ev = types.SimpleNamespace(
+            _sys_tools={
+                'peer_call': {
+                    'schema': {'name': 'peer_call', 'parameters': {'type': 'object', 'properties': {}}},
+                    'object': _peer_call_handler,
+                },
+                'peer_list': {
+                    'schema': {'name': 'peer_list', 'parameters': {'type': 'object', 'properties': {}}},
+                    'object': _peer_list_handler,
+                },
+            },
+        )
+        saved_ev = _ev_llm._event_instance
+        _ev_llm._event_instance = fake_ev
+        try:
+            sa = Subagent(SubagentSpec(goal='delegated task', hop_count=1), agent_id='sa_b3')
+            # 未调用 _get_allowed_tools() 时的兜底路径也必须拒绝 peer_call
+            denied_early = asyncio.run(sa._dispatch_tool('peer_call', {'peer': 'Orin5', 'tool': 'tts'}))
+            self.assertIn('[tool denied]', denied_early)
+            self.assertEqual(called, [])
+
+            # 调用 _get_allowed_tools() 后，暴露表不含 peer_call 且执行期依然拒绝
+            tools = sa._get_allowed_tools()
+            names = {t['function']['name'] for t in tools}
+            self.assertNotIn('peer_call', names)
+            self.assertIn('peer_list', names)
+
+            denied_after = asyncio.run(sa._dispatch_tool('peer_call', {'peer': 'Orin5', 'tool': 'tts'}))
+            self.assertIn('[tool denied]', denied_after)
+            self.assertEqual(called, [])
+
+            # 暴露表内的 peer_list 可正常执行
+            ok_list = asyncio.run(sa._dispatch_tool('peer_list', {}))
+            self.assertEqual(ok_list, '["Orin5"]')
+            self.assertEqual(len(called), 1)
+            self.assertEqual(called[0][0], 'peer_list')
+        finally:
+            _ev_llm._event_instance = saved_ev
+
+    def test_repeated_compaction_preserves_folded_image_marker_and_obs_counter(self):
+        """回归 I3：长多模态遥测结果经两次压缩（list→str 320字，再 str→150字）后，折叠图片标记不得被截断，obs_counter 保持准确。"""
+        long_telemetry = '{"tcp": [0.412, -0.103, 0.255], "detail": "' + ('X' * 500) + '"}'
+        turn_msgs = [
+            {'role': 'user', 'content': 'start'},
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'eef', 'arguments': '{}'}}],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'c1',
+                'content': [
+                    {'type': 'text', 'text': long_telemetry},
+                    _img_part('OLD_FRAME_1'),
+                ],
+            },
+        ]
+        # 第一次压缩：list -> 320 字符文本 + 折叠标记
+        _ev_llm._compact_turn_messages(turn_msgs, keep_recent=0)
+        first_str = turn_msgs[2]['content']
+        self.assertIsInstance(first_str, str)
+        self.assertIn('（1 张历史图片已折叠）', first_str)
+        self.assertGreater(len(first_str), 150)
+
+        # 第二次压缩：str (>150) -> 截断正文但完整保留折叠标记
+        _ev_llm._compact_turn_messages(turn_msgs, keep_recent=0)
+        second_str = turn_msgs[2]['content']
+        self.assertIn('（1 张历史图片已折叠）', second_str)
+        self.assertIn('...(compacted)', second_str)
+
+        # 第三次经 _degrade_turn (80字上限) 仍保留折叠标记
+        degraded = _ev_llm._degrade_turn(turn_msgs)
+        self.assertIn('（1 张历史图片已折叠）', degraded[2]['content'])
+
+        # 送入 _normalize_messages_for_chat 验证 obs_counter 未漂移（下一张实时图应为 observation 2）
+        wire = _normalize_messages_for_chat([
+            {'role': 'system', 'content': 'sys'},
+            *turn_msgs,
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{'id': 'c2', 'type': 'function', 'function': {'name': 'eef', 'arguments': '{}'}}],
+            },
+            {
+                'role': 'tool',
+                'tool_call_id': 'c2',
+                'content': [
+                    {'type': 'text', 'text': '{"step": 2}'},
+                    {**_img_part('CUR_FRAME_2'), '_label': 'wrist RGB'},
+                ],
+            },
+        ])
+        self.assertIn('observation 2', wire[-2]['content'])
+        hoisted_texts = [p['text'] for p in wire[-1]['content'] if p.get('type') == 'text']
+        self.assertTrue(any('CURRENT observation 2: wrist RGB' in t for t in hoisted_texts), hoisted_texts)
+
+    def test_context_overflow_retry_handles_round_reconsider(self):
+        """回归 I4：上下文溢出恢复后的重试 client.call() 若抛出 RoundReconsider，必须进入同一层 reconsider 处理而不是令整轮失败。"""
+        import types
+
+        ev = _ev_llm.Event.__new__(_ev_llm.Event)
+        ev._turns = [
+            [{'role': 'user', 'content': 't0'}],
+            [{'role': 'user', 'content': 't1'}],
+            [{'role': 'user', 'content': 't2'}],
+        ]
+        ev._current_turn = []
+        ev._history_gen = 1
+        ev._subagent_mgr = None
+        ev._desktop_tools = types.SimpleNamespace(reset_python_namespace=lambda: None)
+        async def _finish_ok(**args):
+            return 'ok'
+
+        ev._sys_tools = {
+            'finish': {
+                'schema': {'name': 'finish', 'parameters': {'type': 'object', 'properties': {}}},
+                'object': _finish_ok,
+            },
+        }
+        ev._get_bound_tool_schemas = lambda: []
+        ev._build_history = lambda: []
+        ev._flush_current_turn = lambda *a, **k: None
+        ev._cancel_compression = lambda: None
+        ev._save_turn = lambda *a, **k: None
+
+        async def _fake_compress(*a, **k):
+            return True
+
+        async def _fake_interrupt(*a, **k):
+            return None
+
+        ev._compress_old_turns = _fake_compress
+        ev._interrupt_active_outputs = _fake_interrupt
+
+        calls = []
+
+        async def _fake_call(message_list, tool_list, **kwargs):
+            calls.append(list(message_list))
+            n = len(calls)
+            if n == 1:
+                raise RuntimeError('maximum context length exceeded')
+            if n == 2:
+                # 溢出重试时被高优先级 steering 中断
+                raise _ev_llm.RoundReconsider()
+            return {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{
+                    'id': 'tc_fin',
+                    'type': 'function',
+                    'function': {'name': 'finish', 'arguments': '{}'},
+                }],
+            }
+
+        drained_once = False
+
+        async def _fake_drain_steering():
+            nonlocal drained_once
+            if len(calls) == 2 and not drained_once:
+                drained_once = True
+                return [{'source': 'user', 'text': '改为抓蓝色方块'}]
+            return []
+
+        async def _noop_async(*a, **k):
+            return None
+
+        reconsider_ev = asyncio.Event()
+        reconsider_ev.set()  # 将在 RoundReconsider 处理中被 clear
+
+        # 只在第二次调用之后由 RoundReconsider 清理，第一次前保持未触发状态
+        reconsider_ev.clear()
+
+        fake_client = types.SimpleNamespace(call=_fake_call)
+        fake_collector = types.SimpleNamespace(
+            drain_steering=_fake_drain_steering,
+            note_tool_call=lambda *a, **k: None,
+        )
+
+        with mock.patch.object(_ev_llm, 'client', fake_client), \
+             mock.patch.object(_ev_llm, 'collector', fake_collector), \
+             mock.patch.object(_ev_llm, 'push_event', side_effect=_noop_async), \
+             mock.patch.object(_ev_llm.prompt_mod, 'build_system', return_value={'role': 'system', 'content': 'sys'}), \
+             mock.patch.object(_ev_llm.prompt_mod, 'build_continuation', side_effect=lambda system_msg, message_list: [system_msg, *message_list]), \
+             mock.patch('hooks.fire', side_effect=_noop_async):
+            asyncio.run(ev._one_turn(
+                {'source': 'user', 'text': '抓桌面物体', 'ts': 1700000000.0},
+                cancel_event=asyncio.Event(),
+                reconsider_event=reconsider_ev,
+            ))
+
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(
+            any('改为抓蓝色方块' in str(m.get('content', '')) for m in calls[2]),
+            f'reconsider 后第 3 次请求应包含被 drain 的 steering 消息: {calls[2]}',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

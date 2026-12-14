@@ -16,6 +16,7 @@ event/llm.py — 事件驱动的 Agent Loop。
 import asyncio
 import json
 import pathlib
+import re
 import time
 import typing
 
@@ -214,6 +215,23 @@ def _compact_multimodal_tool_content(content: list, text_limit: int) -> str:
     return f'{body}\n{note}' if body else note
 
 
+_FOLDED_MARKER_RE = re.compile(r'（[^（）]*历史图片[，,]?已折叠[^（）]*）')
+
+
+def _truncate_preserving_folded_marker(text: str, limit: int, suffix: str) -> str:
+    """截断 tool 结果字符串时保留末尾的历史图片折叠标记，防止二次压缩截断标记导致 obs_counter 漂移。"""
+    if len(text) <= limit:
+        return text
+    markers = _FOLDED_MARKER_RE.findall(text)
+    if not markers:
+        return text[:limit] + suffix
+    marker_tail = '\n'.join(markers)
+    body = _FOLDED_MARKER_RE.sub('', text).strip()
+    if len(body) > limit:
+        body = body[:limit] + suffix
+    return f'{body}\n{marker_tail}' if body else marker_tail
+
+
 def _compact_turn(turn: list[dict]) -> list[dict]:
     """返回一份截断了大 tool result 的副本，用于存历史（内存 + SQLite）。
 
@@ -227,7 +245,7 @@ def _compact_turn(turn: list[dict]) -> list[dict]:
         if msg.get('role') == 'tool':
             content = msg.get('content', '')
             if isinstance(content, str) and len(content) > limit:
-                out.append({**msg, 'content': content[:limit] + '...(trimmed)'})
+                out.append({**msg, 'content': _truncate_preserving_folded_marker(content, limit, '...(trimmed)')})
                 continue
             if isinstance(content, list):
                 out.append({**msg, 'content': _compact_multimodal_tool_content(content, limit)})
@@ -1437,7 +1455,7 @@ def _degrade_turn(turn: list[dict]) -> list[dict]:
         if msg.get('role') == 'tool':
             content = msg.get('content', '')
             if isinstance(content, str) and len(content) > 80:
-                msg = {**msg, 'content': content[:80] + '...'}
+                msg = {**msg, 'content': _truncate_preserving_folded_marker(content, 80, '...')}
             elif isinstance(content, list):
                 msg = {**msg, 'content': _compact_multimodal_tool_content(content, 120)}
         elif msg.get('role') == 'assistant' and msg.get('tool_calls'):
@@ -1465,7 +1483,10 @@ def _compact_turn_messages(turn_messages: list[dict], keep_recent: int = 12) -> 
         if msg.get('role') == 'tool':
             content = msg.get('content', '')
             if isinstance(content, str) and len(content) > 150:
-                turn_messages[i] = {**msg, 'content': content[:150] + '...(compacted)'}
+                turn_messages[i] = {
+                    **msg,
+                    'content': _truncate_preserving_folded_marker(content, 150, '...(compacted)'),
+                }
             elif isinstance(content, list):
                 turn_messages[i] = {**msg, 'content': _compact_multimodal_tool_content(content, 320)}
         elif msg.get('role') == 'assistant' and msg.get('tool_calls'):
@@ -2949,14 +2970,47 @@ class Event:
             _round_t0 = _time.perf_counter()
             _round_start_ts = time.time()
             try:
-                response = await client.call(
-                    message_list = messages,
-                    tool_list    = all_tool_list,
-                    cancel_event = cancel_event,
-                    reconsider_event = reconsider_event,
-                    trace_id     = _trace_id,
-                    caller_info  = {'agent_type': 'main_agent'},
-                )
+                while True:
+                    try:
+                        response = await client.call(
+                            message_list     = messages,
+                            tool_list        = all_tool_list,
+                            cancel_event     = cancel_event,
+                            reconsider_event = reconsider_event,
+                            trace_id         = _trace_id,
+                            caller_info      = {'agent_type': 'main_agent'},
+                        )
+                        break
+                    except (TurnCancelled, RoundReconsider):
+                        raise
+                    except Exception as e:
+                        from client.llm import LLMErrorKind, _classify_error
+                        kind, _ = _classify_error(e)
+                        if kind == LLMErrorKind.CONTEXT_OVERFLOW and _overflow_retried_round != total_rounds:
+                            # 上下文溢出（首轮与中轮均支持）：优先压缩旧历史和折叠本轮旧图/大结果后重试一次
+                            _overflow_retried_round = total_rounds
+                            print(f'[decision] context overflow at round={round_idx} — force compressing')
+                            reduced = False
+                            if len(self._turns) > 2 and not bot_restricted:
+                                # 这里要把除最近两轮外的全部压掉，在跑的后台压缩覆盖的是其中一段，
+                                # 让它停下，免得它晚些回来把同一段再并进摘要一次
+                                self._cancel_compression()
+                                if await self._compress_old_turns(
+                                    self._turns[:-2], self._history_gen, pressured=True
+                                ):
+                                    reduced = True
+                            if _shrink_turn_for_overflow(turn_messages, keep_recent=6, keep_images=2):
+                                reduced = True
+                            if reduced:
+                                # 重建 history 并重试（turn_messages[0] 已含 trigger_user_msg，走 build_continuation 不重复拼接）
+                                history = [] if bot_restricted else self._build_history()
+                                current_history = history + _sanitize(_scrub(turn_messages))
+                                messages = prompt_mod.build_continuation(
+                                    system_msg   = frozen_system,
+                                    message_list = current_history,
+                                )
+                                continue
+                        raise
             except TurnCancelled:
                 raise
             except RoundReconsider:
@@ -2974,44 +3028,6 @@ class Event:
                 round_idx += 1
                 total_rounds += 1
                 continue
-            except Exception as e:
-                from client.llm import LLMErrorKind, _classify_error
-                kind, _ = _classify_error(e)
-                if kind == LLMErrorKind.CONTEXT_OVERFLOW and _overflow_retried_round != total_rounds:
-                    # 上下文溢出（首轮与中轮均支持）：优先压缩旧历史和折叠本轮旧图/大结果后重试一次
-                    _overflow_retried_round = total_rounds
-                    print(f'[decision] context overflow at round={round_idx} — force compressing')
-                    reduced = False
-                    if len(self._turns) > 2 and not bot_restricted:
-                        # 这里要把除最近两轮外的全部压掉，在跑的后台压缩覆盖的是其中一段，
-                        # 让它停下，免得它晚些回来把同一段再并进摘要一次
-                        self._cancel_compression()
-                        if await self._compress_old_turns(
-                            self._turns[:-2], self._history_gen, pressured=True
-                        ):
-                            reduced = True
-                    if _shrink_turn_for_overflow(turn_messages, keep_recent=6, keep_images=2):
-                        reduced = True
-                    if reduced:
-                        # 重建 history 并重试（turn_messages[0] 已含 trigger_user_msg，走 build_continuation 不重复拼接）
-                        history = [] if bot_restricted else self._build_history()
-                        current_history = history + _sanitize(_scrub(turn_messages))
-                        messages = prompt_mod.build_continuation(
-                            system_msg   = frozen_system,
-                            message_list = current_history,
-                        )
-                        response = await client.call(
-                            message_list     = messages,
-                            tool_list        = all_tool_list,
-                            cancel_event     = cancel_event,
-                            reconsider_event = reconsider_event,
-                            trace_id         = _trace_id,
-                            caller_info      = {'agent_type': 'main_agent'},
-                        )
-                    else:
-                        raise
-                else:
-                    raise
             turn_messages.append(response)
             self._flush_current_turn(trigger_event)
             _flush_spans()

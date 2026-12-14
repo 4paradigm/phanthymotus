@@ -1231,13 +1231,17 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
     return count
 
 
-# 正在进行中的设备收尾。再点一次停止不会并发出第二轮 —— 停止是幂等的，但两轮
-# 并行会让界面上的逐项进度互相覆盖。
+# 正在进行中的停止流程：第 1 段（agent 停机与子代理丢弃）期间由 `_stop_in_progress` 占位，
+# 第 2 段（设备收尾）期间由 `_stop_teardown_task` 接棒。再点一次停止不会并发出第二轮 ——
+# 停止是幂等的，但两轮并行会重复清理子代理并让界面上的逐项进度互相覆盖。
 _stop_teardown_task = None
+_stop_in_progress = False
 
 
 def teardown_running() -> bool:
-    """设备收尾还在跑吗（给 `/stop-project` 和测试用）。"""
+    """停止流程（第 1 段清理或第 2 段设备收尾）还在跑吗（给 `/stop-project` 和测试用）。"""
+    if _stop_in_progress:
+        return True
     task = _stop_teardown_task
     return task is not None and not task.done()
 
@@ -1370,27 +1374,34 @@ async def api_stop_project():
     """
     import asyncio as _aio
 
-    global _stop_teardown_task
+    global _stop_teardown_task, _stop_in_progress
 
     # **先取消在飞的那次启动，再停卡片。** 顺序是有意的：反过来的话被停掉的卡片
     # 会被那次仍在继续的启动重新拉起来，而操作者看到的是"停了又自己起来了"。
     cancelled = _cancel_start_project()
 
     if teardown_running():
-        # 已经在收尾了。不开第二轮：停止本身是幂等的,但两轮并行会让界面上的逐项
-        # 进度互相覆盖。agent loop 此时已经是停的,所以照常回 ok。
+        # 已经在停（含第 1 段清理与第 2 段设备收尾）了。不开第二轮：停止本身是幂等的,
+        # 但两轮并行会重复清理子代理并让界面上的逐项进度互相覆盖。agent loop 此时正在停
+        # 或已是停的,所以照常回 ok。
         return {'ok': True, 'cancelled_start': cancelled,
                 'teardown_running': True}
 
-    await _do_stop_project_agent()
+    # 在第一个 await 前立刻占位，覆盖第 1 段（含 discard_all）到第 2 段任务注册的整个窗口，
+    # 避免并发 /stop-project 在 await 间隙穿透守卫。
+    _stop_in_progress = True
+    try:
+        await _do_stop_project_agent()
 
-    async def _teardown():
-        try:
-            await _do_stop_project_teardown()
-        except Exception as error:  # noqa: BLE001
-            print(f'[stop-project] teardown failed: {error}')
+        async def _teardown():
+            try:
+                await _do_stop_project_teardown()
+            except Exception as error:  # noqa: BLE001
+                print(f'[stop-project] teardown failed: {error}')
 
-    _stop_teardown_task = _aio.ensure_future(_teardown())
+        _stop_teardown_task = _aio.ensure_future(_teardown())
+    finally:
+        _stop_in_progress = False
     return {'ok': True, 'cancelled_start': cancelled, 'teardown_running': True}
 
 

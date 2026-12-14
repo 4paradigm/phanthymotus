@@ -92,6 +92,7 @@ def rig(monkeypatch):
     rec.install = _install
     monkeypatch.setattr(api_config, 'STOP_CARD_TIMEOUT_S', 0.2)
     monkeypatch.setattr(api_config, '_stop_teardown_task', None, raising=False)
+    monkeypatch.setattr(api_config, '_stop_in_progress', False, raising=False)
     yield rec
     config_mod.main['canvas_layout'] = {}
 
@@ -398,3 +399,50 @@ def test_stop_project_agent_discards_subagents_and_closes_non_schedule_tasks(rig
     finally:
         task_store.clear_all()
         task_store._tasks.update(saved_tasks)
+
+
+def test_concurrent_stop_during_discard_all_does_not_duplicate_cleanup_or_teardown(rig, monkeypatch):
+    """并发 /stop-project 在 discard_all await 窗口到达时，守卫必须已生效，不重复清理也不重复 teardown。"""
+    import types
+
+    discard_entered = asyncio.Event()
+    allow_discard_finish = asyncio.Event()
+    discard_calls = []
+
+    class _SlowMgr:
+        async def discard_all(self, reason='', wait_timeout=1.0):
+            discard_calls.append(reason)
+            discard_entered.set()
+            await allow_discard_finish.wait()
+            return 1
+
+    fake_llm = types.SimpleNamespace(_turn_cancel=asyncio.Event(), _subagent_mgr=_SlowMgr())
+    fake_ev_pkg = types.ModuleType('event')
+    fake_ev_pkg.llm = fake_llm
+    monkeypatch.setitem(sys.modules, 'event', fake_ev_pkg)
+
+    async def scenario():
+        rec = rig.install(Recorder())
+        t1 = asyncio.create_task(api_config.api_stop_project())
+        await asyncio.wait_for(discard_entered.wait(), timeout=1.0)
+
+        # 第 1 个请求正停在 discard_all 的 await 窗口，此时守卫必须已占位
+        assert api_config.teardown_running() is True
+        second = await api_config.api_stop_project()
+        assert second['ok'] is True
+        assert second['teardown_running'] is True
+
+        # 放行第 1 个请求，等其第 1 段与第 2 段全部结束
+        allow_discard_finish.set()
+        first = await asyncio.wait_for(t1, timeout=1.0)
+        assert first['ok'] is True
+        task = api_config._stop_teardown_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=2.0)
+
+        assert api_config.teardown_running() is False
+        assert len(discard_calls) == 1, f'discard_all 被重复调用: {discard_calls}'
+        assert [e['type'] for e in rec.events].count('project_stop_begin') == 1
+        assert [e['type'] for e in rec.events].count('project_stop_done') == 1
+
+    run(scenario())
