@@ -256,6 +256,14 @@ class Subagent:
         filtered_mcp = [s for s in mcp_schemas if self._passes_spec_filters(s.get('name', ''))]
         filtered_desktop = [s for s in desktop_schemas if self._passes_spec_filters(s.get('name', ''))]
         self._authorized_mcp_names = {s['name'] for s in filtered_mcp if s.get('name')}
+        self._authorized_mcp_actions = {}
+        for s in filtered_mcp:
+            sname = s.get('name')
+            if not sname:
+                continue
+            action_prop = (s.get('parameters') or {}).get('properties', {}).get('action')
+            if isinstance(action_prop, dict) and isinstance(action_prop.get('enum'), list):
+                self._authorized_mcp_actions[sname] = set(action_prop['enum'])
         self._authorized_desktop_names = {s['name'] for s in filtered_desktop if s.get('name')}
         all_schemas = filtered_mcp + filtered_desktop
 
@@ -896,6 +904,14 @@ class Subagent:
                             f'与参数 action={existing_action!r} 冲突'
                         )
                     args['action'] = inferred_action
+                allowed_actions = getattr(self, '_authorized_mcp_actions', {}).get(canonical_name)
+                if allowed_actions is not None:
+                    resolved_action = args.get('action')
+                    if resolved_action not in allowed_actions:
+                        return (
+                            f'[tool denied] 当前子代理无权对工具 {canonical_name} '
+                            f'执行动作 {resolved_action!r}'
+                        )
                 _parallel = mcp_client.take_parallel_flag(args)
                 _bar_needed, _bar_want = _needs_barrier(canonical_name, args)
                 _barrier_result = None

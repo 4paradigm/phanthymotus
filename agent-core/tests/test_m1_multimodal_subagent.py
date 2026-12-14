@@ -1495,6 +1495,93 @@ class TestPeerDelegationHarnessFields(unittest.TestCase):
             else:
                 config.main['canvas_layout'] = saved_layout
 
+    def test_unsplit_processor_hidden_system_actions_denied_by_arg_and_suffix(self):
+        """回归 B2 补充：present_to_llm 滤掉的 processor 系统动作（stop/config 等）在执行期无论经 args['action'] 还是 __<action> 后缀均须拒绝。"""
+        saved_reg = dict(mcp_client.registry)
+        saved_layout = config.main.get('canvas_layout')
+        barrier_seen = []
+        dispatched = []
+
+        def _fake_needs_barrier(tool_name, tool_args):
+            barrier_seen.append((tool_name, dict(tool_args)))
+            return (False, None)
+
+        async def _fake_call_tool(tool_name, tool_args):
+            dispatched.append((tool_name, dict(tool_args)))
+            return {'ok': True}
+
+        try:
+            mcp_client.registry.clear()
+            mcp_client.registry['actucore'] = {
+                'online': True,
+                'tool_meta': {
+                    'mcp__actucore__arm': {
+                        'type': 'processor',
+                        'action_enum': ['start', 'stop', 'config', 'info', 'wave'],
+                    },
+                },
+                'split_map': {},
+                'schemas': {
+                    'mcp__actucore__arm': {
+                        'name': 'mcp__actucore__arm',
+                        'parameters': {
+                            'type': 'object',
+                            'properties': {
+                                'action': {
+                                    'type': 'string',
+                                    'enum': ['start', 'stop', 'config', 'info', 'wave'],
+                                },
+                            },
+                        },
+                    },
+                },
+            }
+            config.main['canvas_layout'] = {
+                'cards': [
+                    {'id': 'core-1', 'mcpId': 'agentcore', 'toolName': 'decision_core'},
+                    {'id': 'card-arm-1', 'mcpId': 'actucore', 'toolName': 'arm'},
+                ],
+                'execConnections': [
+                    {'fromCardId': 'core-1', 'toCardId': 'card-arm-1', 'toMcpId': 'actucore', 'toToolName': 'arm'},
+                ],
+            }
+
+            sa = Subagent(SubagentSpec(goal='wave arm', allow_mcp=True), agent_id='sa_b2_enum')
+            sa._get_allowed_tools()
+            self.assertEqual(sa._authorized_mcp_actions.get('mcp__actucore__arm'), {'wave'})
+
+            with mock.patch.object(mcp_client, 'call_tool', side_effect=_fake_call_tool), \
+                 mock.patch.object(_ev_llm, '_needs_barrier', side_effect=_fake_needs_barrier):
+                # 1) 被 present_to_llm 隐藏的系统动作经 args['action'] 调用 → 拒绝，不进 barrier 也不调 call_tool
+                out_arg_stop = asyncio.run(sa._dispatch_tool('mcp__actucore__arm', {'action': 'stop'}))
+                self.assertIn('[tool denied]', out_arg_stop)
+                out_arg_cfg = asyncio.run(sa._dispatch_tool('mcp__actucore__arm', {'action': 'config'}))
+                self.assertIn('[tool denied]', out_arg_cfg)
+
+                # 2) 被隐藏的系统动作经后缀 mcp__actucore__arm__stop / __config 调用 → 拒绝
+                out_suf_stop = asyncio.run(sa._dispatch_tool('mcp__actucore__arm__stop', {}))
+                self.assertIn('[tool denied]', out_suf_stop)
+                out_suf_cfg = asyncio.run(sa._dispatch_tool('mcp__actucore__arm__config', {}))
+                self.assertIn('[tool denied]', out_suf_cfg)
+                self.assertEqual(barrier_seen, [])
+                self.assertEqual(dispatched, [])
+
+                # 3) 允许的用户动作 wave（无论经 args 还是后缀）均放行
+                out_ok_arg = asyncio.run(sa._dispatch_tool('mcp__actucore__arm', {'action': 'wave'}))
+                out_ok_suf = asyncio.run(sa._dispatch_tool('mcp__actucore__arm__wave', {}))
+                self.assertIn('ok', out_ok_arg)
+                self.assertIn('ok', out_ok_suf)
+                self.assertEqual(len(dispatched), 2)
+                self.assertEqual(dispatched[0][0], 'mcp__actucore__arm')
+                self.assertEqual(dispatched[1][0], 'mcp__actucore__arm')
+        finally:
+            mcp_client.registry.clear()
+            mcp_client.registry.update(saved_reg)
+            if saved_layout is None:
+                config.main.pop('canvas_layout', None)
+            else:
+                config.main['canvas_layout'] = saved_layout
+
 
 if __name__ == '__main__':
     unittest.main()
