@@ -308,10 +308,6 @@ class WecomAdapter(ChannelAdapter):
             return
         if self._is_duplicate(msg_id):
             return
-        bot_name = str(self.config.get('bot_name') or '').strip()
-        if msg.chat_type == 'group' and bot_name:
-            # Group callbacks are platform-filtered @bot interactions; only strip a known name.
-            msg.text = re.sub(r'^\s*@' + re.escape(bot_name) + r'(?=\s|$)\s*', '', msg.text)
         context = _ReplyContext(req_id, time.time())
         self._inbound_reply_contexts[msg_id] = context
         try:

@@ -79,8 +79,7 @@ class TestProtocol:
             {'msgtype': 'image', 'image': image}]}}
         message, images = channel._extract_inbound(mixed)
         assert message.text == 'hello' and images == [image]
-        channel.config['bot_name'] = '小助手'
-        for index, text in enumerate(['@小助手 你好', '@其他人 你好']):
+        for index, text in enumerate(['你好', '@其他人 你好']):
             payload = body(str(index), text=text, chatid='group') | {'chattype': 'group'}
             await channel._process_message({'headers': {'req_id': str(index)}}, payload)
             await channel._process_message({'headers': {'req_id': str(index)}}, payload)
@@ -233,7 +232,7 @@ class TestProtocol:
         with pytest.raises(w.WecomError, match='subscription timed out'):
             await channel.start()
         monkeypatch.setattr(qr, '_scan', AsyncMock(side_effect=LegacyTimeoutError()))
-        session = qr.Session('timeout')
+        session = qr.WecomSession(requested_channel_id='timeout')
         await qr._run(session)
         assert session.state == 'expired'
 
@@ -330,7 +329,7 @@ class TestQR:
         assert replacement['session_id'] != first['session_id']
         qr.get(replacement['session_id']).cancel()
         await asyncio.gather(*(s.task for s in qr._SESSIONS.values()), return_exceptions=True)
-        session = qr.Session('test')
+        session = qr.WecomSession(requested_channel_id='test')
         session.cancel()
         assert session.state == 'cancelled' and not session.qr
 
@@ -343,29 +342,34 @@ class TestQR:
         runtime = SimpleNamespace(_adapters={}, restart_adapter=AsyncMock())
         monkeypatch.setattr(qr, 'manager', runtime)
         monkeypatch.setattr(qr, '_SETUP_LOCK', asyncio.Lock())
-        session = qr.Session('test', '小助手')
+        session = qr.WecomSession(requested_channel_id='test')
         await qr._run(session)
         assert session.state == status and not session.qr and 'secret' not in str(session.snapshot())
         assert runtime.restart_adapter.await_count == int(existing is None)
         if not existing:
-            assert entries[0]['config'] == {'bot_id': 'bot', 'secret': 'secret', 'bot_name': '小助手'}
+            assert entries[0]['config'] == {'bot_id': 'bot', 'secret': 'secret'}
 
     async def test_qr_api_and_invalid_credentials(self, monkeypatch):
         monkeypatch.setattr(api.auth, 'is_enabled', lambda: False)
         with pytest.raises(HTTPException) as denied:
             api._wecom_setup()
         assert denied.value.status_code == 403
-        setup = SimpleNamespace(start=AsyncMock(return_value={'session_id': 'session'}))
+        setup = SimpleNamespace(start=AsyncMock(return_value={'session_id': 'session'}),
+                                get=lambda _id: None)
         monkeypatch.setattr(api, '_wecom_setup', lambda: setup)
-        for name in ('', '小助手'):
-            response = Response()
-            await api.start_wecom_qr(api.WecomQRStartReq(channel_id='test', bot_name=name), response)
-            setup.start.assert_awaited_with('test', name)
-            assert response.headers['cache-control'] == 'no-store'
+        response = Response()
+        await api.start_wecom_qr(api.WecomQRStartReq(channel_id='test'), response)
+        setup.start.assert_awaited_with('test')
+        assert response.headers['cache-control'] == 'no-store'
+        # The status/cancel route is shared with QQ; an unknown platform or session is a 404.
+        for platform in ('wecom', 'nope'):
+            with pytest.raises(HTTPException) as missing:
+                await api.qr_session(platform, 'status', api.QRSessionRef(session_id='s' * 43), Response())
+            assert missing.value.status_code == 404
         monkeypatch.setattr(qr.aiohttp, 'ClientSession', lambda **kw: nullcontext())
         monkeypatch.setattr(qr, '_get_json', AsyncMock(side_effect=[
             {'scode': 'code', 'auth_url': 'https://example.test'},
             {'status': 'success', 'bot_info': {'botid': 'bot', 'secret': ''}},
         ]))
         with pytest.raises(ValueError, match='credentials'):
-            await qr._scan(qr.Session('test'))
+            await qr._scan(qr.WecomSession(requested_channel_id='test'))

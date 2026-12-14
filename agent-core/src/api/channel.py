@@ -214,20 +214,8 @@ async def start_qq_qr(response: fastapi.Response):
     return session
 
 
-@router.post('/qq/qr/{action}')
-async def qq_qr_session(action: str, req: QRSessionRef, response: fastapi.Response):
-    response.headers['Cache-Control'] = 'no-store'
-    session = _qq_setup().get(req.session_id)
-    if session is None or action not in ('status', 'cancel'):
-        raise fastapi.HTTPException(404, 'QQ QR session not found')
-    if action == 'cancel':
-        session.cancel()
-    return await asyncio.to_thread(session.snapshot)
-
-
 class WecomQRStartReq(BaseModel):
     channel_id: str = Field(min_length=1)
-    bot_name: str = ''
 
 
 def _wecom_setup():
@@ -241,7 +229,7 @@ def _wecom_setup():
 async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
     try:
-        session = await _wecom_setup().start(req.channel_id, req.bot_name)
+        session = await _wecom_setup().start(req.channel_id)
     except ValueError as exc:
         raise fastapi.HTTPException(400, str(exc)) from exc
     if session is None:
@@ -249,15 +237,21 @@ async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
     return session
 
 
-@router.post('/wecom/qr/{action}')
-async def wecom_qr_session(action: str, req: QRSessionRef, response: fastapi.Response):
+# One route for both platforms: status/cancel only ever reads the session record,
+# which channel/qr_session.py defines once.
+@router.post('/{platform}/qr/{action}')
+async def qr_session(platform: str, action: str, req: QRSessionRef, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
-    session = _wecom_setup().get(req.session_id)
+    setup = {'qq': _qq_setup, 'wecom': _wecom_setup}.get(platform)
+    if setup is None:
+        raise fastapi.HTTPException(404, 'Unknown QR platform')
+    session = setup().get(req.session_id)
     if session is None or action not in ('status', 'cancel'):
-        raise fastapi.HTTPException(404, 'WeCom QR session not found')
+        raise fastapi.HTTPException(404, f'{platform} QR session not found')
     if action == 'cancel':
         session.cancel()
-    return session.snapshot()
+    # QQ's snapshot reads the adapter and the Canvas wiring, so keep it off the loop.
+    return await asyncio.to_thread(session.snapshot)
 
 
 # ── User Management ──────────────────────────────────────────────────────────
