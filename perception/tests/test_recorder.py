@@ -320,6 +320,54 @@ def test_cancel_during_blocked_fsync_aborts_before_replace(fake_bag, tmp_path, m
     assert list(tmp_path.glob(".staging-*")) == []
 
 
+def test_second_plugin_startup_during_blocked_fsync_does_not_break_save(
+    fake_bag, tmp_path, monkeypatch
+):
+    ep = storage.Episode(tmp_path, "concurrent startup during fsync", ["/cam"])
+    ep.bind_topic("/cam", "std_msgs/msg/String")
+    assert ep.write("/cam", b"payload-bytes", 1000)
+
+    entered_fsync = threading.Event()
+    allow_fsync_return = threading.Event()
+    orig_fsync = os.fsync
+
+    def _blocking_fsync(fd):
+        entered_fsync.set()
+        assert allow_fsync_return.wait(timeout=5)
+        return orig_fsync(fd)
+
+    monkeypatch.setattr(storage.os, "fsync", _blocking_fsync)
+
+    outcome = {}
+
+    def _run_save():
+        try:
+            outcome["path"] = ep.save()
+        except Exception as exc:
+            outcome["error"] = exc
+
+    t = threading.Thread(target=_run_save)
+    t.start()
+    assert entered_fsync.wait(timeout=5)
+
+    # Temp ZIP lives inside the locked staging dir, NOT top-level output_dir.
+    assert list(tmp_path.glob(".record-*.zip.tmp")) == []
+    assert len(list(ep._staging.glob(".record-*.zip.tmp"))) == 1
+
+    # Starting a second RecorderPlugin sharing tmp_path must NOT delete the temp ZIP or staging dir.
+    RecorderPlugin({"data_dir": str(tmp_path)}, _FakeExecutor())
+    assert len(list(ep._staging.glob(".record-*.zip.tmp"))) == 1
+
+    allow_fsync_return.set()
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert "error" not in outcome
+    saved = Path(outcome["path"])
+    assert saved.exists()
+    with zipfile.ZipFile(saved) as zf:
+        assert set(zf.namelist()) == {"manifest.json", "metadata.yaml", "bag_0.db3"}
+
+
 def test_episode_save_insufficient_disk_space_preserves_staging_across_restart(
     fake_bag, tmp_path, monkeypatch
 ):

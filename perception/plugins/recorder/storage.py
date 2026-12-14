@@ -418,96 +418,99 @@ class Episode:
     def save(self, statuses: dict[str, dict] | None = None) -> str:
         """Finalize the rosbag2 sqlite3 store and publish a flat ZIP archive."""
         self._close_writer()
-        if self._cancelled.is_set():
-            self._state = "cancelled"
-            self._release_staging_lock()
-            shutil.rmtree(self._staging, ignore_errors=True)
-            raise RuntimeError("录制保存已被停止操作取消")
-        if self._error:
-            self._state = "error"
-            self._release_staging_lock()
-            shutil.rmtree(self._staging, ignore_errors=True)
-            raise RuntimeError(self._error)
-
-        manifest = self._build_manifest(statuses)
-        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
-        bag_bytes = (
-            sum(p.stat().st_size for p in self._bag_dir.iterdir() if p.is_file())
-            if self._bag_dir.is_dir()
-            else 0
-        )
-        required_bytes = bag_bytes + len(manifest_bytes) + _DISK_SAFETY_MARGIN_BYTES
-        free_bytes = shutil.disk_usage(self._dir).free
-        if free_bytes < required_bytes:
-            preserved = self._preserve_staging_for_recovery()
-            err_msg = (
-                f"磁盘剩余空间不足，无法打包录制归档："
-                f"可用 {free_bytes / (1024 * 1024):.1f} MiB，"
-                f"至少需要 {required_bytes / (1024 * 1024):.1f} MiB（含 64 MiB 安全余量）；"
-                f"原始录制数据已保留在 {preserved}"
-            )
-            with self._lock:
-                self._state = "error"
-                self._error = err_msg
-            raise RuntimeError(err_msg)
-
-        tmp_zip: Path | None = None
         try:
-            manifest_path = self._staging / "manifest.json"
-            manifest_path.write_bytes(manifest_bytes)
-
-            fd, tmp_name = tempfile.mkstemp(
-                dir=self._dir,
-                prefix=f".record-{self.episode_id}-",
-                suffix=".zip.tmp",
-            )
-            tmp_zip = Path(tmp_name)
-            with os.fdopen(fd, "wb") as tmp_fp:
-                with zipfile.ZipFile(
-                    tmp_fp, "w", compression=zipfile.ZIP_STORED, allowZip64=True
-                ) as zf:
-                    _write_zip_cancellable(zf, manifest_path, "manifest.json", self._cancelled)
-                    if self._bag_dir.is_dir():
-                        for path in sorted(self._bag_dir.iterdir()):
-                            if path.is_file():
-                                _write_zip_cancellable(zf, path, path.name, self._cancelled)
-                if self._cancelled.is_set():
-                    raise _SaveCancelled()
-                tmp_fp.flush()
-                os.fsync(tmp_fp.fileno())
             if self._cancelled.is_set():
-                raise _SaveCancelled()
-            os.replace(tmp_zip, self._final)
-        except _SaveCancelled:
-            if tmp_zip is not None:
-                tmp_zip.unlink(missing_ok=True)
-            self._state = "cancelled"
-            self._release_staging_lock()
-            shutil.rmtree(self._staging, ignore_errors=True)
-            raise RuntimeError("录制保存已被停止操作取消") from None
-        except OSError as exc:
-            if tmp_zip is not None:
-                tmp_zip.unlink(missing_ok=True)
-            self._state = "error"
-            if exc.errno == errno.ENOSPC:
-                self._preserve_staging_for_recovery()
-            else:
+                self._state = "cancelled"
                 self._release_staging_lock()
                 shutil.rmtree(self._staging, ignore_errors=True)
-            raise
-        except BaseException:
-            if tmp_zip is not None:
-                tmp_zip.unlink(missing_ok=True)
-            self._state = "error"
+                raise RuntimeError("录制保存已被停止操作取消")
+            if self._error:
+                self._state = "error"
+                self._release_staging_lock()
+                shutil.rmtree(self._staging, ignore_errors=True)
+                raise RuntimeError(self._error)
+
+            manifest = self._build_manifest(statuses)
+            manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+            bag_bytes = (
+                sum(p.stat().st_size for p in self._bag_dir.iterdir() if p.is_file())
+                if self._bag_dir.is_dir()
+                else 0
+            )
+            required_bytes = bag_bytes + len(manifest_bytes) + _DISK_SAFETY_MARGIN_BYTES
+            free_bytes = shutil.disk_usage(self._dir).free
+            if free_bytes < required_bytes:
+                preserved = self._preserve_staging_for_recovery()
+                err_msg = (
+                    f"磁盘剩余空间不足，无法打包录制归档："
+                    f"可用 {free_bytes / (1024 * 1024):.1f} MiB，"
+                    f"至少需要 {required_bytes / (1024 * 1024):.1f} MiB（含 64 MiB 安全余量）；"
+                    f"原始录制数据已保留在 {preserved}"
+                )
+                with self._lock:
+                    self._state = "error"
+                    self._error = err_msg
+                raise RuntimeError(err_msg)
+
+            tmp_zip: Path | None = None
+            try:
+                manifest_path = self._staging / "manifest.json"
+                manifest_path.write_bytes(manifest_bytes)
+
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=self._staging,
+                    prefix=f".record-{self.episode_id}-",
+                    suffix=".zip.tmp",
+                )
+                tmp_zip = Path(tmp_name)
+                with os.fdopen(fd, "wb") as tmp_fp:
+                    with zipfile.ZipFile(
+                        tmp_fp, "w", compression=zipfile.ZIP_STORED, allowZip64=True
+                    ) as zf:
+                        _write_zip_cancellable(zf, manifest_path, "manifest.json", self._cancelled)
+                        if self._bag_dir.is_dir():
+                            for path in sorted(self._bag_dir.iterdir()):
+                                if path.is_file():
+                                    _write_zip_cancellable(zf, path, path.name, self._cancelled)
+                    if self._cancelled.is_set():
+                        raise _SaveCancelled()
+                    tmp_fp.flush()
+                    os.fsync(tmp_fp.fileno())
+                if self._cancelled.is_set():
+                    raise _SaveCancelled()
+                os.replace(tmp_zip, self._final)
+            except _SaveCancelled:
+                if tmp_zip is not None:
+                    tmp_zip.unlink(missing_ok=True)
+                self._state = "cancelled"
+                self._release_staging_lock()
+                shutil.rmtree(self._staging, ignore_errors=True)
+                raise RuntimeError("录制保存已被停止操作取消") from None
+            except OSError as exc:
+                if tmp_zip is not None:
+                    tmp_zip.unlink(missing_ok=True)
+                self._state = "error"
+                if exc.errno == errno.ENOSPC:
+                    self._preserve_staging_for_recovery()
+                else:
+                    self._release_staging_lock()
+                    shutil.rmtree(self._staging, ignore_errors=True)
+                raise
+            except BaseException:
+                if tmp_zip is not None:
+                    tmp_zip.unlink(missing_ok=True)
+                self._state = "error"
+                self._release_staging_lock()
+                shutil.rmtree(self._staging, ignore_errors=True)
+                raise
+
+            self._state = "saved"
             self._release_staging_lock()
             shutil.rmtree(self._staging, ignore_errors=True)
-            raise
-
-        self._state = "saved"
-        self._release_staging_lock()
-        shutil.rmtree(self._staging, ignore_errors=True)
-        return str(self._final)
+            return str(self._final)
+        finally:
+            self._release_staging_lock()
 
     async def save_async(self, statuses: dict[str, dict] | None = None) -> str:
         """Offload blocking ZIP packaging to a worker thread when called from asyncio."""
