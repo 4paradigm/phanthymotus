@@ -30,6 +30,15 @@ export function summarizeEvent(event) {
         .map((k) => (k === 'speaker_name' || k === 'speaker_id' ? p[k] : `${p[k]}`));
       return `👂 "${p.text || ''}"${tags.length ? ` · ${tags.join(' · ')}` : ''}`;
     }
+    // 主 agent 忙时，一条新事件被判成了什么（collector 的忙时判定）。结论放最前面，
+    // 因为这一行要回答的就是「机器人为什么停了 / 为什么没理我」；rule 和 model 分开标，
+    // 规则层的结论不花模型调用，判错了要改的地方也不一样。
+    case 'steer_judge': {
+      const label = _JUDGE_LABELS[p.verdict] || p.verdict || '?';
+      const who = p.speaker ? ` · ${p.speaker}` : '';
+      const by = p.by === 'model' ? '模型' : '规则';
+      return `⚖ ${label}（${by}）"${_trunc(p.text || '', 120)}"${who}${p.reason ? ` — ${p.reason}` : ''}`;
+    }
     case 'trigger':        return p.text || _trunc(JSON.stringify(p), 400);
     // 停止的第 2 段。逐项和汇总都进活动流,因为工具条上那个芯片会被收起、页面会被
     // 刷新,而「有一台设备没停下来」之后排查时只剩这里能找到。
@@ -63,6 +72,15 @@ export function summarizeEvent(event) {
     default:               return _trunc(JSON.stringify(p), 300);
   }
 }
+
+const _JUDGE_LABELS = {
+  interrupt: '打断',
+  steer: '改道',
+  queue: '排队',
+  ignore: '忽略',
+  drop: '丢弃',
+  idle: '新一轮',
+};
 
 // **Cuts out of the middle, not off the end.**
 //

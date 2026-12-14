@@ -5,7 +5,7 @@ Lives in its own module so both `trigger` (acknowledgment) and `worker`
 """
 
 from .builder import split_image_ref
-from .models import BuildResult, TestResult
+from .models import BuildResult, BuildTarget, TestResult
 from .reviewer import Finding
 
 # Marker prefixed to every bot comment, so bot comments are identifiable.
@@ -436,17 +436,38 @@ def _deploy_help(built: list[BuildResult]) -> str:
     behaviour of whichever one happened to be fixed. There is now one copy, at
     motus.phanthy.com, and install.sh also drops it at
     /opt/phanthy-motus/run-pr-image.sh.
+
+    Core gets the same command. It cannot run beside the agent already on the
+    machine, so the script swaps the image into the running agent-core
+    container instead, and `--down` restores the host's image. Its block says
+    so, because "replaces what is running" is not what the others do.
     """
     out = "\n### Try it\n"
 
     runnable = [r for r in built if r.container_name]
     for r in runnable:
         name = r.label()
+        if r.target == BuildTarget.CORE:
+            out += f"""
+**{name}**
+
+```bash
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- {r.image_tag}
+```
+
+Agent Core cannot run beside the one already on the machine, so this replaces
+the running `{r.container_name}` with this image in place — drivers and
+perception keep running. It stays until `--down agent-core`, which puts the
+host's own image back; `--logs agent-core` and `--status` work as for the
+others. Files hot-copied into the old container (`docker cp`) do not survive
+the swap.
+"""
+            continue
         out += f"""
 **{name}**
 
 ```bash
-curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- {r.image_tag}
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- {r.image_tag}
 ```
 
 Then `--logs {r.container_name}`, `--status`, `--down`, after the `--` the same
@@ -462,15 +483,14 @@ occupies. Use the copy `install.sh` leaves on the machine — `sudo bash
 `docker exec -it {r.container_name} bash`.
 """
 
-    # Targets with no service fragment — in practice just core, which is the
-    # agent itself and updates in place rather than running as a second copy.
-    web_only = [r for r in built if not r.container_name]
-    if web_only:
-        names = ", ".join(r.label() for r in web_only)
+    # A build whose checkout declared no container — not expected for any
+    # target, but the image is still installable from the console.
+    undeclared = [r for r in built if not r.container_name]
+    if undeclared:
+        names = ", ".join(r.label() for r in undeclared)
         out += f"""
-**{names}** — deployed by updating through the web console, not by running a
-container: Agent Core pulls the image and hands over to a restart helper. Open
-the dashboard's deploy panel and upgrade to this version.
+**{names}** — no compose service declared in the checkout, so there is no
+command for it here. Deploy it from the web console's deploy panel.
 """
 
     if runnable:
@@ -829,14 +849,17 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review unitree/g1     # Build specific driver
   ```
 
-- **JetPack Variants** — Build perception or actucore for specific JetPack
-  versions. A version on its own means perception; next to `actucore` it
+- **Platform Variants** — Build perception or actucore for specific JetPack
+  versions or DRIVE OS (`dos7`). A version on its own means perception; next to `actucore` it
   applies to actucore alone.
   ```
   /request_bot_review jp511            # perception, JetPack 5.11
   /request_bot_review jp61             # perception, JetPack 6.1
   /request_bot_review jp511 jp61       # Both versions
   /request_bot_review actucore jp61    # actucore only, JetPack 6.1
+  /request_bot_review dos7             # perception, DRIVE OS 7 (AgiBot A3 ADU)
+  /request_bot_review jp61 dos7        # perception on JetPack 6.1 and DRIVE OS 7
+  /request_bot_review actucore dos7    # actucore only, DRIVE OS 7
   ```
 
 ### Combining Options

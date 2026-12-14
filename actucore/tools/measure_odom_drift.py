@@ -546,8 +546,7 @@ def run_landmark(args) -> None:
     print(f"  不补偿         {naive:.3f} rad")
     print(f"  反符号补偿     {flipped:.3f} rad")
     print(f"  里程计说转了   {turned:.3f} rad")
-    print(f"  align_tol      {config.align_tol}（归一化），"
-          f"arrive_align_tol {config.arrive_align_tol}")
+    print(f"  arrive_align_tol {config.arrive_align_tol}（归一化）")
     print()
 
     gain = naive / max(1e-4, compensated)
@@ -570,14 +569,14 @@ def run_landmark(args) -> None:
         print("      那么里程计在这个时间尺度上已经不比「假设世界没动」更准，")
         print("      自运动补偿在这台机器人上是白做的，局部记忆栅格也不用考虑。")
         print("      先跑 static 模式看有没有偏置。")
-    elif normalised > config.align_tol:
+    elif normalised > config.arrive_align_tol:
         print(f"结论：补偿有效（比不补偿好 {min(gain, 999):.0f} 倍），")
-        print(f"      但滑行到 {config.max_coast_s}s 时误差已经超过 align_tol，")
-        print(f"      也就是说滑行结束时机器人会朝着一个足以触发转向的错误方位。")
-        print(f"      建议把 max_coast_s 调小到误差还在 align_tol 以内的那个档。")
+        print(f"      但滑行到 {config.max_coast_s}s 时误差已经超过 arrive_align_tol，")
+        print(f"      也就是说滑行结束时机器人会朝着一个连「到达」都判不了的错误方位。")
+        print(f"      建议把 max_coast_s 调小到误差还在 arrive_align_tol 以内的那个档。")
     else:
         print(f"结论：补偿有效（比不补偿好 {min(gain, 999):.0f} 倍），")
-        print(f"      且 {config.max_coast_s}s 的滑行误差仍在 align_tol 以内。")
+        print(f"      且 {config.max_coast_s}s 的滑行误差仍在 arrive_align_tol 以内。")
         five = results.get(5.0, {}).get("compensated")
         if five:
             error_5s = statistics.median(abs(v) for v in five)

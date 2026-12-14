@@ -16,7 +16,10 @@ import time
 from pathlib import Path
 
 from .config import Config
-from .models import DEFAULT_JP_VERSION, BuildResult, BuildTarget, build_label
+from .models import (
+    DEFAULT_JP_VERSION, BuildResult, BuildTarget, build_label, variant_script_args,
+    variant_suffix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,18 +110,16 @@ async def build_perception(
 ) -> BuildResult:
     """Build the perception image via deploy/build_perception.sh.
 
-    Jetson-only by construction — perception runs on Jetson hardware, so the
-    script takes no `--variant`. `--jp-version` picks the base image and shows
-    up in the tag as `-jetson-jp<ver>`.
+    GPU-platform only — perception runs on Jetson / DRIVE OS hardware. The
+    variant picks the line: a JetPack version (`--jp-version`, tag
+    `-jetson-jp<ver>`) or `driveos<ver>` (`--driveos-version`, tag
+    `-driveos<ver>`).
     """
     return await _build_with_script(
         target=BuildTarget.PERCEPTION,
         driver_path=None,
         script=worktree / "deploy" / "build_perception.sh",
-        args=[
-            "--mirror", config.mirror,
-            "--jp-version", jp_version,
-        ],
+        args=["--mirror", config.mirror, *variant_script_args(jp_version)],
         cwd=worktree,
         config=config,
         log_path=log_path,
@@ -134,18 +135,14 @@ async def build_actucore(
 ) -> BuildResult:
     """Build the actucore image via deploy/build_actucore.sh.
 
-    Jetson-only by construction — execution models need the GPU, so the script
-    takes no `--variant`. `--jp-version` picks the base image and shows up in
-    the tag as `-jetson-jp<ver>`.
+    GPU-platform only — execution models need the GPU. The variant picks the
+    line exactly as for build_perception.
     """
     return await _build_with_script(
         target=BuildTarget.ACTUCORE,
         driver_path=None,
         script=worktree / "deploy" / "build_actucore.sh",
-        args=[
-            "--mirror", config.mirror,
-            "--jp-version", jp_version,
-        ],
+        args=["--mirror", config.mirror, *variant_script_args(jp_version)],
         cwd=worktree,
         config=config,
         log_path=log_path,
@@ -525,6 +522,9 @@ def container_name_from_service_yaml(yaml_text: str) -> str:
     same fragment out of the image, so translating the whole fragment into
     `docker run` here would duplicate what compose already does.
     The name is used to tell the reviewer which container to expect.
+
+    Also accepts a whole compose file (`services: {name: {...}}`), which is
+    what agent-core ships instead of a fragment.
     """
     try:
         import yaml
@@ -535,6 +535,8 @@ def container_name_from_service_yaml(yaml_text: str) -> str:
 
     if not isinstance(doc, dict) or not doc:
         return ""
+    if isinstance(doc.get("services"), dict) and doc["services"]:
+        doc = doc["services"]
     key = next(iter(doc))
     svc = doc[key]
     if not isinstance(svc, dict):
@@ -543,15 +545,15 @@ def container_name_from_service_yaml(yaml_text: str) -> str:
 
 
 def service_yaml_path(target: BuildTarget, driver_path: str | None) -> str | None:
-    """Where a target's `deploy/service.yml` lives in the checkout, if it has one.
+    """Where the compose service a target runs as is declared in the checkout.
 
-    Drivers, perception and actucore all ship one and are deployed the same way
-    (Agent Core extracts it from the image and merges it into the host compose
-    file).
+    Drivers, perception and actucore ship a `deploy/service.yml` fragment and
+    are deployed the same way (Agent Core extracts it from the image and merges
+    it into the host compose file).
 
-    Core has none: it is the agent itself, updated in place through the web
-    console via `POST /api/system/update`, which pulls the image and hands over
-    to a restart-helper container. A `docker run` for core would be wrong.
+    Core ships no fragment — it is the agent itself — but its compose template
+    names the container, and run-pr-image.sh swaps a core image into that
+    container in place, so the comment can offer the same command for it.
     """
     if target == BuildTarget.DRIVER and driver_path:
         return f"{driver_path}/deploy/service.yml"
@@ -559,6 +561,8 @@ def service_yaml_path(target: BuildTarget, driver_path: str | None) -> str | Non
         return "perception/deploy/service.yml"
     if target == BuildTarget.ACTUCORE:
         return "actucore/deploy/service.yml"
+    if target == BuildTarget.CORE:
+        return "agent-core/deploy/docker-compose.yml"
     return None
 
 
@@ -580,6 +584,6 @@ def log_filename(
     """
     label = driver_path or target.value
     if variant:
-        label = f"{label}-jetson-jp{variant}"
+        label = f"{label}-{variant_suffix(variant)}"
     safe = re.sub(r"[^A-Za-z0-9._-]", "-", label)
     return f"{idx}-{safe}.log"

@@ -779,6 +779,34 @@ html, body {
 .tool-config-desc + .tool-config-label {
   margin-top: 14px;
 }
+/* x-options-action: the field and the button that fetches its choices. */
+.tool-config-options-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.tool-config-options-row > .tool-config-input {
+  flex: 1;
+  min-width: 0;
+}
+.tool-config-options-btn {
+  flex: none;
+  padding: 0 14px;
+  border: 1px solid var(--border-med);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.tool-config-options-btn:hover:not(:disabled) {
+  background: var(--accent-dim);
+}
+.tool-config-options-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
 /* Per-field help. Sits under its input, quieter than the label, so the label
    can stay a short name and the explanation still has somewhere to live. */
 .tool-config-help {
@@ -1438,6 +1466,43 @@ html, body {
   margin: 0 4px;
 }
 
+.canvas-clear-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+/* Hover-capable pointers only: a tap leaves an emulated :hover behind on touch
+   screens, so the button stayed red after 取消 as if the clear were still armed. */
+@media (hover: hover) {
+  .canvas-clear-btn:hover:not(:disabled) {
+    background: var(--red-bg);
+    color: var(--red);
+  }
+}
+.canvas-clear-btn:disabled {
+  opacity: .45;
+  cursor: default;
+}
+@media (pointer: coarse) {
+  .canvas-clear-btn { min-height: 44px; }
+}
+/* Tablets: the clear button sits inline in the zoom bar, so its 44px would
+   stretch the bar around 24px zoom buttons. Give those the same floor. Phones
+   are excluded — there the clear button floats above the bar, and the zoom
+   buttons keep their own 32px from the max-width: 768px block. */
+@media (pointer: coarse) and (min-width: 769px) {
+  .canvas-ctrl-btn { width: 44px; height: 44px; }
+}
+
 /* ── Canvas Top Control (智能控制 button) ─────────────────────────────── */
 .canvas-top-control {
   position: absolute;
@@ -2090,6 +2155,16 @@ html, body {
 .canvas-field-input:focus {
   border-color: var(--accent);
 }
+.canvas-field-help {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 
 .canvas-card-footer {
   padding: 0 10px 10px;
@@ -2439,6 +2514,8 @@ html, body {
 /* 旁人说的话 —— 和 asr_result 同色系但更淡：同一类信息（听到的话），不同的
    地位（没在跟机器人说）。 */
 .log-type.asr_background { background: #E8F7F3; color: #3F8C79; }
+/* 忙时判定的结论（打断/改道/排队/忽略）。 */
+.log-type.steer_judge   { background: var(--yellow-bg); color: var(--yellow); }
 .log-type.project_stop_begin,
 .log-type.project_stop_item,
 .log-type.project_stop_done { background: var(--bg-hover); color: var(--text-muted); }
@@ -5639,6 +5716,12 @@ html, body {
 .task-actions button.danger { color: var(--red); }
 .task-actions button.danger:hover { border-color: var(--red); }
 
+.task-section-title {
+  font-size: 0.8rem; font-weight: 600; margin: 18px 0 8px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.task-section-title small { font-weight: 400; font-size: 0.72rem; color: var(--text-dim); }
+
 /* Task edit form */
 .task-edit-form label {
   display: block; font-size: 0.72rem; color: var(--text-dim);
@@ -5865,6 +5948,18 @@ html, body {
   color: var(--text-dim);
   font-family: 'JetBrains Mono', monospace;
 }
+.history-rolling-summary {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 0.8rem;
+  color: var(--text-dim);
+}
+.history-rolling-summary > summary { cursor: pointer; }
+.history-rolling-summary > div { margin-top: 6px; white-space: pre-wrap; }
+
 .history-usage-summary {
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -6824,6 +6919,18 @@ html, body {
     right: 12px;
     z-index: 50;
   }
+  /* Keep the clear action above the zoom controls, away from the editor bar. */
+  .canvas-clear-sep { display: none; }
+  .canvas-clear-btn {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 8px);
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    box-shadow: var(--shadow-sm);
+  }
 
   /* Bottom-left, opposite the zoom controls — not top-left, which is the
      sidebar fab's slot. Pinned to exactly 12,12 with `z-index: 100`, it covered
@@ -7454,7 +7561,7 @@ html, body {
   gap: 8px;
   margin-top: 12px;
 }
-.channel-qq-onboarding {
+.channel-qr-onboarding {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   justify-items: center;
@@ -7462,13 +7569,13 @@ html, body {
   padding: 8px 0;
   text-align: center;
 }
-.channel-qq-onboarding [role="status"] {
+.channel-qr-onboarding [role="status"] {
   max-width: 32ch;
   font-size: 0.95rem;
   font-weight: 600;
   line-height: 1.6;
 }
-.channel-qq-onboarding img:not([hidden]) {
+.channel-qr-onboarding img:not([hidden]) {
   display: block;
   width: min(204px, 100%);
   height: auto;
@@ -7478,7 +7585,7 @@ html, body {
   border-radius: 12px;
   box-shadow: var(--shadow-sm);
 }
-.channel-qq-onboarding .channel-form-actions {
+.channel-qr-onboarding .channel-form-actions {
   justify-content: center;
   flex-wrap: wrap;
   margin-top: 0;

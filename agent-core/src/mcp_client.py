@@ -462,6 +462,25 @@ def _to_openai_schema(mcp_id: str, tool: dict) -> list[dict]:
     return schemas
 
 
+def declared_read_only(tool: dict, action: str | None = None) -> bool | None:
+    """Whether a tool (or one of its split actions) declares that it only reads.
+
+    `True`/`False` when declared, `None` when not — the caller then falls back on
+    its own rule. An action's `readOnly` in `x-action-params` wins over the
+    tool-wide MCP annotation `annotations.readOnlyHint`.
+
+    The layer rule in `peer/tools.py` takes the whole perception layer as
+    read-only, which stopped being true once a perception card could also delete
+    data: `table_db`'s `drop_table` and `delete` sit beside `select` on one card.
+    """
+    if action is not None:
+        action_def = ((tool.get('inputSchema') or {}).get('x-action-params') or {}).get(action) or {}
+        if isinstance(action_def.get('readOnly'), bool):
+            return action_def['readOnly']
+    hint = (tool.get('annotations') or {}).get('readOnlyHint')
+    return hint if isinstance(hint, bool) else None
+
+
 # ── 连接单个 MCP ───────────────────────────────────────────────────────────────
 
 async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> None:
@@ -501,6 +520,7 @@ async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> No
                         'has_config_schema': bool(tool.get('configSchema')),
                         'completion': raw_input_schema.get('x-completion'),
                         'resource': parse_resources(raw_input_schema.get('x-resource')),
+                        'read_only': declared_read_only(tool),
                     }
                 else:
                     # 拆分：多个 sub-schemas
@@ -519,6 +539,7 @@ async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> No
                         }
                         # 解析 action name（最后一段 __）
                         action_name = schema['name'].split('__')[-1]
+                        tool_meta[schema['name']]['read_only'] = declared_read_only(tool, action_name)
                         split_map[schema['name']] = {
                             'tool': tool['name'],
                             'action': action_name,
@@ -811,6 +832,33 @@ async def _push_file(mcp_id: str, url: str, local_path: str) -> str:
     return payload['path']
 
 
+def offered_name(full_name: str, offered: set) -> bool:
+    """模型写出的工具名，是不是这一轮真的给了它的某个工具。
+
+    给模型的工具表只含「接到决策核心、且设备在线」的工具（event/llm.py
+    `_get_bound_tool_schemas`），但执行时以前不核对：模型照着历史里的旧调用写出
+    一个离线设备、或画布上根本没接的工具名，call_tool 照样发出去。离线的结果是一个
+    连接错误；没接的结果是画布这道闸被绕过 —— 包括没接到决策核心的执行器。
+
+    认的写法和 call_tool 的纠错一致，但只在 `offered` 里找：
+      - 原样就在表里；
+      - `mcp__<id>__<tool>__<action>`，而表里给的是没拆的 `mcp__<id>__<tool>`；
+      - `mcp__<id>__<action>`（模型漏了工具那一段），表里恰好只有一个以它结尾的拆分名。
+    """
+    if full_name in offered:
+        return True
+    parts = full_name.split('__', 2)
+    if len(parts) != 3 or parts[0] != 'mcp':
+        return False
+    _, mcp_id, rest = parts
+    prefix = f'mcp__{mcp_id}__'
+    if '__' in rest and prefix + rest.split('__', 1)[0] in offered:
+        return True
+    dropped = [n for n in offered if n.startswith(prefix) and n.endswith(f'__{rest}')
+               and n.count('__') == 3]
+    return len(dropped) == 1
+
+
 async def call_tool(full_name: str, args: dict) -> str:
     """
     调用 MCP 工具。full_name 格式: 'mcp__<mcp_id>__<tool_name>'
@@ -1033,10 +1081,7 @@ async def call_tool(full_name: str, args: dict) -> str:
         for img in images:
             data   = img.get('data', '')
             mime   = img.get('mimeType', 'image/jpeg')
-            parts_list.append({
-                'type': 'image_url',
-                'image_url': {'url': f'data:{mime};base64,{data}'},
-            })
+            parts_list.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}})
         if texts:
             parts_list.insert(0, {'type': 'text', 'text': '\n'.join(texts)})
         return parts_list   # type: ignore[return-value]  — LLM client accepts list too

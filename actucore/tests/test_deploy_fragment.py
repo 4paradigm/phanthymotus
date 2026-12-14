@@ -16,12 +16,15 @@ import pytest
 
 yaml = pytest.importorskip("yaml")
 
-FRAGMENT = Path(__file__).resolve().parents[1] / "deploy" / "service.yml"
+DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
+# One fragment per platform line: the JetPack images ship deploy/service.yml,
+# the DRIVE OS image deploy/driveos/service.yml. Every rule here holds for both.
+FRAGMENTS = [DEPLOY / "service.yml", DEPLOY / "driveos" / "service.yml"]
 
 
-@pytest.fixture(scope="module")
-def service():
-    return yaml.safe_load(FRAGMENT.read_text())["actucore"]
+@pytest.fixture(scope="module", params=FRAGMENTS, ids=["jetson", "driveos"])
+def service(request):
+    return yaml.safe_load(request.param.read_text())["actucore"]
 
 
 def test_the_container_asks_for_the_nvidia_runtime(service):
