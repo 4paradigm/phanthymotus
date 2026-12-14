@@ -56,6 +56,34 @@ class SaveTurnUpsertTest(unittest.TestCase):
                          [[{'role': 'user', 'content': 'hi'}]])
 
 
+class SummaryOnlySessionTest(unittest.TestCase):
+    """每轮 save_turn 都失败、只有摘要落进库的会话：摘要是这段对话唯一的记录，
+    历史页面要能找到它、看到摘要。"""
+
+    def setUp(self):
+        chat_history.clear_all()
+
+    def test_summary_only_session_is_listed_and_its_summary_is_exposed(self):
+        empty = chat_history.create_session()
+        sid = chat_history.create_session()
+        chat_history.save_rolling_summary(sid, '[历史摘要] 访客张三来面试', 5)
+
+        sessions, total = chat_history.list_sessions()
+        self.assertEqual([s['id'] for s in sessions], [sid], '只有摘要的会话要列出来，空会话不列')
+        self.assertEqual(total, 1)
+        self.assertEqual(sessions[0]['turn_count'], 0)
+        self.assertEqual(chat_history.get_rolling_summary(sid), '[历史摘要] 访客张三来面试')
+        self.assertIsNone(chat_history.get_rolling_summary(empty))
+
+    def test_session_detail_api_returns_the_summary(self):
+        from api import history as history_api
+        sid = chat_history.create_session()
+        chat_history.save_rolling_summary(sid, '[历史摘要] 访客张三来面试', 5)
+        detail = history_api.get_session(sid)
+        self.assertEqual(detail['rolling_summary'], '[历史摘要] 访客张三来面试')
+        self.assertEqual(detail['messages'], [])
+
+
 class SessionOrderingTest(unittest.TestCase):
     def setUp(self):
         chat_history.clear_all()

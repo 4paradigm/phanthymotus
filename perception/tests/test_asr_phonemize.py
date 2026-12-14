@@ -314,3 +314,44 @@ def test_a_cut_at_the_very_end_of_the_text_stays_empty():
 
     # Advancing must stop at len(text) rather than run off the end.
     assert asr._text_after_phoneme(text, char_ends, 9) == ""
+
+
+# ── espeak 1.51's cmn voice cannot read Han characters ───────────────────────
+
+def _stub_phonemizer(monkeypatch, languages):
+    builds = []
+
+    class _Backend:
+        def __init__(self, lang, with_stress=False):
+            builds.append(lang)
+
+        @staticmethod
+        def supported_languages():
+            return {name: name for name in languages}
+
+        def phonemize(self, texts, separator=None, strip=False):
+            return ["ɕ j ɑu f a n"]
+
+    backend_mod = types.ModuleType("phonemizer.backend")
+    backend_mod.EspeakBackend = _Backend
+    sep_mod = types.ModuleType("phonemizer.separator")
+    sep_mod.Separator = lambda **kw: object()
+    monkeypatch.setitem(sys.modules, "phonemizer", types.ModuleType("phonemizer"))
+    monkeypatch.setitem(sys.modules, "phonemizer.backend", backend_mod)
+    monkeypatch.setitem(sys.modules, "phonemizer.separator", sep_mod)
+    return builds
+
+
+def test_mandarin_uses_the_pinyin_voice_where_espeak_has_one(monkeypatch):
+    """espeak-ng 1.51 (DRIVE OS 7 image) spells Han characters with `cmn` as
+    English letter names; `cmn-latn-pinyin` reads them."""
+    builds = _stub_phonemizer(monkeypatch, ["cmn", "cmn-latn-pinyin", "en-us"])
+    asr._text_to_ipa("小范小范，jump")
+    assert sorted(builds) == ["cmn-latn-pinyin", "en-us"]
+
+
+def test_mandarin_keeps_cmn_where_that_is_the_only_voice(monkeypatch):
+    """espeak-ng 1.50 (Jetson images) has no pinyin voice, and its cmn works."""
+    builds = _stub_phonemizer(monkeypatch, ["cmn", "en-us"])
+    asr._text_to_ipa("小范小范")
+    assert builds == ["cmn"]

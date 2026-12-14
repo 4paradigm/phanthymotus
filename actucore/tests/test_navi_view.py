@@ -213,7 +213,9 @@ def test_a_blocked_corridor_is_drawn_in_the_warning_colour():
 
 
 @needs_cv2
-def test_no_corridor_reading_draws_no_corridor():
+def test_no_corridor_reading_draws_no_corridor(monkeypatch):
+    # HUD lettering can also be pure white, depending on the OpenCV rasterizer.
+    monkeypatch.setattr(V, "_CORRIDOR", (17, 163, 93))
     frame = _render(clearance=None)
     assert not (frame == np.array(V._CORRIDOR)).all(axis=2).any()
 
