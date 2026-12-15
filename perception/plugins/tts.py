@@ -1623,13 +1623,16 @@ class _TTSNode(Node):
 
     def _text_cb(self, msg: String):
         if self.state != "running": return
+        error = False
         try:
-            text = json.loads(msg.data).get("text","")
+            payload = json.loads(msg.data)
+            text = payload.get("text", "")
+            error = payload.get("error") is True   # 同 speak 的 error：这句话在报告失败
         except Exception:
             text = msg.data.strip()
         if text:
             log.info(f"[tts] received text from topic: {text[:50]}...")
-            self._text_queue.put((text, '', '', self._current_gen()))
+            self._text_queue.put((text, '', '', self._current_gen(), error))
 
     def _worker(self):
         from audio_msgs.msg import AudioChunk

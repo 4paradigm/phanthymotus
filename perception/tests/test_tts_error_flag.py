@@ -81,3 +81,22 @@ def test_speak_rejects_a_non_boolean_error(bad):
     with pytest.raises(ValueError):
         plugin.dispatch("tts", {"action": "speak", "text": "x", "error": bad})
     assert node.queued == []
+
+
+# ── vits2-zh-en（默认引擎）走的是另一份实现，钩子和 error 都要补上 ──────────────
+
+from plugins.vits2_tts_trt import plugin as vits2  # noqa: E402
+
+
+def test_vits2_queue_items_carry_the_error_flag():
+    assert vits2._utterance_error(("x", "speak-1", 0, None, True)) is True
+    assert vits2._utterance_error(("x", "speak-1", 0, None, "true")) is False
+    assert vits2._utterance_error(("x", "speak-1", 0, None)) is False
+    # 老形状照样能拆，error 不影响前四个字段
+    assert vits2._unpack_utterance(("x", "speak-1", 3, "en", True)) == ("x", "speak-1", 3, "en")
+
+
+def test_vits2_speak_rejects_a_non_boolean_error():
+    plugin = vits2.TTSPlugin.__new__(vits2.TTSPlugin)   # 参数校验在碰任何状态之前
+    with pytest.raises(ValueError):
+        plugin._speak({"text": "x", "error": "yes"}, "")

@@ -680,7 +680,7 @@ def test_each_card_action_shows_only_its_own_fields():
     assert schema["properties"]["action"]["enum"] == [
         "start", "stop", "speak", "info", "config", "interrupt", "support_language"]
     params = {action: spec["params"] for action, spec in schema["x-action-params"].items()}
-    assert params == {"speak": ["text", "reading_language"],
+    assert params == {"speak": ["text", "reading_language", "error"],
                       "interrupt": [], "support_language": []}
     assert schema["x-action-params"]["speak"]["required"] == ["text"]
     for name in ("instance_id", "turn_id"):

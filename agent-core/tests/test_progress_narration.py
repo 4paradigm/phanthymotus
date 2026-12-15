@@ -826,6 +826,20 @@ class TestReportProgress(_Fixture):
         self._run()
         self.assertEqual(len(self.fired), 2)
 
+    def test_failure_report_carries_the_error_flag(self):
+        """播报在说「做不成了」时带 error，绑定的播报卡（perception tts）再随
+        on_speaking 交给表情 / 灯光卡；标记本身不能念出来。"""
+        self._stub('[ERROR] 导航到前台失败了，路被挡住，换条路线再试')
+        self._run()
+        self.assertEqual(self.fired[0][1], {'text': '导航到前台失败了，路被挡住，换条路线再试',
+                                            'error': True})
+        self.assertEqual(ell._last_report_text_global, '导航到前台失败了，路被挡住，换条路线再试')
+
+    def test_split_narration_error(self):
+        self.assertEqual(ell._split_narration_error('[error]查不到'), ('查不到', True))
+        self.assertEqual(ell._split_narration_error('客厅找完了'), ('客厅找完了', False))
+        self.assertEqual(ell._split_narration_error(' [ERROR] SKIP'), ('SKIP', True))
+
     def test_overlong_report_is_truncated(self):
         self._stub('啊' * 500)
         self._run()
