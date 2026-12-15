@@ -46,7 +46,7 @@ class Config:
     # LLM Review (OpenAI-compatible)
     llm_base_url: str = ""
     llm_api_key: str = ""
-    llm_model: str = "claude-sonnet-4-20250514"
+    llm_model: str = "claude-opus-5-5"
     max_diff_lines: int = 3000
     llm_max_tokens: int = 4000
     llm_timeout_seconds: int = 180
@@ -219,7 +219,7 @@ def load_config() -> Config:
         push_enabled=_env_bool("PUSH_ENABLED", True),
         llm_base_url=os.environ.get("LLM_BASE_URL", ""),
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
-        llm_model=os.environ.get("LLM_MODEL", "claude-sonnet-4-20250514"),
+        llm_model=os.environ.get("LLM_MODEL", "claude-opus-5-5"),
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
         llm_max_tokens=_env_int("LLM_MAX_TOKENS", 4000),
         llm_timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 180),
