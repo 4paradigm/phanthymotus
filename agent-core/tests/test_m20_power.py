@@ -431,7 +431,8 @@ def test_activation_is_nonblocking_and_rechecked_before_speech(monkeypatch, tmp_
     asyncio.run(exercise())
 
 
-def test_monitor_startup_opt_in_invalid_config_and_shutdown(monkeypatch, tmp_path, caplog):
+def test_monitor_startup_opt_in_invalid_config_and_shutdown(monkeypatch, tmp_path):
+    from unittest.mock import patch
     from m20_power import watch
     monkeypatch.setenv("DB_PATH", str(tmp_path / "config.db"))
     async def exercise():
@@ -446,9 +447,14 @@ def test_monitor_startup_opt_in_invalid_config_and_shutdown(monkeypatch, tmp_pat
         bad = tmp_path / "invalid.json"
         bad.write_text("{}", encoding="utf-8")
         monkeypatch.setenv("M20_POWER_CONFIG", str(bad))
-        watch.start_if_configured(tasks)
-        await asyncio.wait_for(tasks.pop(), 2)
-        assert not ticks.is_set() and "invalid configuration" in caplog.text
+        # The deployed logging config may route this record straight to stderr
+        # without propagating to pytest's root handler. Keep the real log call.
+        with patch.object(watch.LOG, "error", wraps=watch.LOG.error) as error:
+            watch.start_if_configured(tasks)
+            await asyncio.wait_for(tasks.pop(), 2)
+        assert not ticks.is_set()
+        error.assert_called_once()
+        assert "invalid configuration" in error.call_args.args[0]
         monkeypatch.setenv("M20_POWER_CONFIG", str(EXAMPLE))
         watch.start_if_configured(tasks)
         assert len(tasks) == 1 and tasks[0].get_name() == "m20-power"
