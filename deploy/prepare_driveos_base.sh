@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prepare_driveos_base.sh — build driveos-base:dos70-jazzy and push it to TCR
+# prepare_driveos_base.sh — build driveos-base:dos70-jazzy-r2 and push it to TCR
 #
 # The base image for the NVIDIA DRIVE OS line (Thor on DRIVE OS 7 — the AgiBot
 # A3's ADU). What jetson-base:jp*-torch is to the JetPack lines: perception and
@@ -44,7 +44,17 @@ CUDA_LIB_DIRS=("${CUDA_DIR}/targets/aarch64-linux/lib" "${CUDA_DIR}/thor/targets
 # libnvinfer_plugin and libnvonnxparser are loaded by the Python bindings at
 # import; libcublas/Lt and nvrtc are optional TensorRT tactic and plugin sources.
 CUDA_LIBS=(libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libnvrtc.so.12
-           libnvrtc-builtins.so.12.8 libnvJitLink.so.12)
+           libnvrtc-builtins.so.12.8 libnvJitLink.so.12
+           libcufft.so.11)
+# cuDNN 9, every sub-library: libcudnn.so.9 dlopens the rest by name at first use,
+# so a missing one surfaces as a failed CUDA session, not at import. Needed by
+# onnxruntime's CUDA provider (sherpa-onnx ASR/TTS/speaker, face recognition),
+# as is cuFFT above — `ldd libonnxruntime_providers_cuda.so` (1.23.2) lists
+# cudart, cuBLAS/Lt, cuDNN and cuFFT, nothing else. Most of the r2 growth
+# (~1.3 GB) is libcudnn_engines_precompiled.
+CUDNN_LIBS=(libcudnn.so.9 libcudnn_adv.so.9 libcudnn_cnn.so.9 libcudnn_engines_precompiled.so.9
+            libcudnn_engines_runtime_compiled.so.9 libcudnn_graph.so.9
+            libcudnn_heuristic.so.9 libcudnn_ops.so.9)
 TRT_LIBS=(libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10)
 
 usage() { sed -n '2,25p' "$0"; }
@@ -70,7 +80,9 @@ capture() {
 
     local stage
     stage="$(mktemp -d)"
-    trap 'rm -rf -- "${stage}"' EXIT  # EXIT, not RETURN: set -e exits without running RETURN traps
+    # EXIT, not RETURN: set -e exits without running RETURN traps. Expanded now,
+    # not at exit: by then `stage` is out of scope and `set -u` aborts the cleanup.
+    trap "rm -rf -- '${stage}'" EXIT
     mkdir -p "${stage}/cuda/lib" "${stage}/trt/lib"
 
     # Each soname plus whatever it points at, as links and files — `cp -a` of the
@@ -88,6 +100,7 @@ capture() {
     local lib
     for lib in "${CUDA_LIBS[@]}"; do copy_family "${stage}/cuda/lib" "${lib}" "${CUDA_LIB_DIRS[@]}"; done
     for lib in "${TRT_LIBS[@]}"; do copy_family "${stage}/trt/lib" "${lib}" "${TRT_LIB_DIR}"; done
+    for lib in "${CUDNN_LIBS[@]}"; do copy_family "${stage}/cuda/lib" "${lib}" "${TRT_LIB_DIR}"; done
 
     local trt_version cuda_version
     trt_version="$(basename "$(readlink -f "${TRT_LIB_DIR}/libnvinfer.so.10")" | sed 's/^libnvinfer\.so\.//')"
@@ -96,6 +109,7 @@ capture() {
         echo "DRIVEOS_VERSION=$(head -1 /etc/nv_version | tr -d '[:space:]')"
         echo "CUDA_RUNTIME_VERSION=${cuda_version}"
         echo "TENSORRT_VERSION=${trt_version}"
+        echo "CUDNN_VERSION=$(basename "$(readlink -f "${TRT_LIB_DIR}/libcudnn.so.9")" | sed 's/^libcudnn\.so\.//')"
         echo "CAPTURED_FROM=$(hostname)"
         echo "CAPTURED_KERNEL=$(uname -r)"
         echo "CAPTURED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -131,12 +145,12 @@ build() {
     fi
     REGISTRY="${REGISTRY:-local}"
     IMAGE_NAMESPACE="${IMAGE_NAMESPACE:-phanthy-motus}"
-    local target="${REGISTRY}/${IMAGE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"
+    local target="${REGISTRY}/${IMAGE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy-r2"
     select_mirror
 
     local context
     context="$(mktemp -d)"
-    trap 'rm -rf -- "${context}"' EXIT  # EXIT, not RETURN: set -e exits without running RETURN traps
+    trap "rm -rf -- '${context}'" EXIT  # expanded now, see capture()
     mkdir -p "${context}/runtime"
     tar -C "${context}/runtime" -xzf "${runtime}"
     (cd "${context}/runtime" && sha256sum --strict -c SHA256SUMS >/dev/null)

@@ -529,6 +529,9 @@ class ChannelManager:
             await self._push_error(msg)
         _update_status(channel_id, 'error')
 
+        if adapter is not None and not getattr(adapter, 'should_auto_reconnect', lambda: True)():
+            return
+
         if channel_id in self._starting or (adapter and getattr(adapter, 'reconnecting', False)):
             return
         # Keep retrying after a long outage. The delay is capped, not the number
@@ -594,13 +597,23 @@ class ChannelManager:
             await asyncio.sleep(0.5)
 
     async def _start_adapter(self, ch_cfg: dict, retries: int = 3, delay: float = 5.0):
-        """为单个 channel 配置启动 adapter，带重试。"""
+        """Start a channel, serially following config changes during authentication."""
+        channel_id = ch_cfg['id']
+        while await self._start_adapter_once(ch_cfg, retries=retries, delay=delay):
+            # Cleanup can await: read again so newer updates, Stop and Delete win.
+            ch_cfg = get_channel_config(channel_id)
+            if not ch_cfg or not ch_cfg.get('enabled'):
+                return
+
+    async def _start_adapter_once(self, ch_cfg: dict, retries: int, delay: float) -> bool | None:
+        """Return True only when a single-session attempt was discarded as stale."""
         channel_id = ch_cfg['id']
         platform = ch_cfg['platform']
 
         cls = _ADAPTER_CLASSES.get(platform)
         if cls is None:
-            msg = f'[channel] No adapter for platform: {platform}. Supported: telegram, slack, feishu'
+            msg = (f'[channel] No adapter for platform: {platform}. '
+                   f'Supported: {", ".join(sorted(_ADAPTER_CLASSES)) or "none"}')
             print(msg)
             await self._push_error(msg)
             return
@@ -619,10 +632,9 @@ class ChannelManager:
                 return
             self._starting.add(channel_id)
             try:
-                await self._start_chat_adapter(adapter, ch_cfg)
+                return await self._start_chat_adapter(adapter, ch_cfg)
             finally:
                 self._starting.discard(channel_id)
-            return
 
         for attempt in range(retries):
             try:
@@ -643,21 +655,28 @@ class ChannelManager:
                     self._health[channel_id] = (False, str(e))
                     _update_status(channel_id, 'error')
 
-    async def _start_chat_adapter(self, adapter, channel):
+    async def _start_chat_adapter(self, adapter, channel) -> bool:
         channel_id = channel['id']
+        startup_error = None
         try:
             await adapter.start()
         except Exception as exc:
-            self._health[channel_id] = (False, str(exc))
-            _update_status(channel_id, 'error')
-            return
+            startup_error = exc
         current = get_channel_config(channel_id)
-        if not current or not current.get('enabled') or current['config'] != channel['config']:
+        if (not current or not current.get('enabled')
+                or current['platform'] != channel['platform']
+                or current['config'] != channel['config']
+                or current.get('bot_to_bot_enabled', False) != channel.get('bot_to_bot_enabled', False)):
             await adapter.stop()
-            return
+            return True
+        if startup_error is not None:
+            self._health[channel_id] = (False, str(startup_error))
+            _update_status(channel_id, 'error')
+            return False
         self._adapters[channel_id] = adapter
         self._health[channel_id] = (True, '')
         _update_status(channel_id, 'connected')
+        return False
 
     async def _push_error(self, message: str):
         """Push error to frontend activity stream."""
@@ -697,8 +716,8 @@ class ChannelManager:
 
     # ── Inbound ──────────────────────────────────────────────────────────────
 
-    async def _on_inbound_message(self, msg: InboundMessage):
-        """Handle incoming platform message."""
+    async def _on_inbound_message(self, msg: InboundMessage) -> bool | None:
+        """Return True after admitting and publishing a platform message."""
         # Sync active channels from canvas
         self.sync_from_canvas()
 
@@ -743,7 +762,8 @@ class ChannelManager:
                     if adapter:
                         await adapter.send_message(OutboundMessage(
                             chat_id=msg.chat_id,
-                            text='Pending approval. An admin has been notified.'
+                            text='Pending approval. An admin has been notified.',
+                            reply_to_message_id=msg.message_id,
                         ))
                     return
 
@@ -752,6 +772,16 @@ class ChannelManager:
             allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role='viewer')
             if not allowed:
                 return  # 静默丢弃
+
+        # Some adapters defer media downloads until the channel and sender have
+        # passed the same admission checks as the message itself.
+        if msg.prepare_attachments is not None:
+            await msg.prepare_attachments()
+            if not private_chat and not is_bot:
+                user = acl.get_user(msg.platform, msg.user_id)
+                allowed, _reason = acl.check_permission(msg.platform, msg.user_id, required_role='viewer')
+                if user is None or not allowed:
+                    return
 
         # 4. Store last conversation context for reply routing (persisted)
         self._set_last_context(
@@ -816,6 +846,7 @@ class ChannelManager:
                 'files': files,
             }
         })
+        return True
 
     # ── Outbound (Reply Routing) ─────────────────────────────────────────────
 

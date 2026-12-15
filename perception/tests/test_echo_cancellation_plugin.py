@@ -1288,3 +1288,106 @@ def test_audio_from_before_a_gap_is_not_stamped_after_it():
     inside = [s for s in stamps if gap_start + 1e-3 < s < gap_end - 1e-3]
     assert not inside, f"pre-gap audio stamped inside the gap: {inside}"
     node.retire()
+
+
+# ── <output>/robot_voice ─────────────────────────────────────────────────────
+#
+# When the robot's own voice is audible in the microphone, as transitions in
+# mic clock. ASR's `asr_kws_dialogue` reads it to keep a session open while the
+# robot talks and to open one when it starts. The window is the mute's window —
+# reference end + `_tail_s()` — and has to exist with the mute off too.
+
+import json as _json
+
+
+def _voice_events(node):
+    return [_json.loads(data) for data in node._voice_pub.messages]
+
+
+def test_robot_voice_topic_hangs_off_the_output_topic(node):
+    assert node._voice_pub.topic == '/mic/audio' + ec.OUTPUT_SUFFIX + ec.ROBOT_VOICE_SUFFIX
+    _, topic_out = node.topics()
+    assert [entry["topic"] for entry in topic_out] == [
+        '/mic/audio/clean', '/mic/audio/clean/robot_voice']
+    assert topic_out[0]["format"] == ec.AUDIO_FORMAT, "the audio port stays first"
+    assert len(ec.TOOLS[0]["topic_out"]) == 2
+
+
+def test_robot_voice_is_reliable_because_it_only_carries_transitions(node):
+    assert node._voice_pub is not None
+    assert ec._EVENT_QOS.reliability == "reliable"
+
+
+def test_robot_voice_says_false_once_at_start(node):
+    events = _voice_events(node)
+    assert len(events) == 1
+    assert events[0]["speech"] is False
+    assert isinstance(events[0]["t"], float)
+
+
+@pytest.mark.parametrize("mute_while_talking", [False, True])
+def test_robot_voice_follows_the_audible_window(mute_while_talking):
+    """On when the robot starts, off once the mic has passed ref end + tail —
+    with the mute on or off: the window is maintained either way."""
+    delay = 0.45
+    node = _cancelling_node(delay=delay, mute_while_talking=mute_while_talking)
+    _say(node, 1.0, BASE_T)                       # reference ends at BASE_T + 1.0
+    until = BASE_T + 1.0 + delay + ec.AUTO_TAIL_MARGIN_S
+    speech = _voice(0.032, seed=70).tobytes()
+    for index in range(int(2.5 / 0.032)):
+        _hear(node, speech, BASE_T + 0.1 + index * 0.032)
+
+    events = _voice_events(node)
+    assert [event["speech"] for event in events] == [False, True, False], \
+        "transitions only — not one message per chunk"
+    assert events[1]["t"] == pytest.approx(BASE_T + delay, abs=1e-3), \
+        "start is in mic clock: the reference stamp plus the measured delay"
+    assert events[2]["t"] == pytest.approx(until, abs=1e-3), \
+        "end is the window the mute uses"
+    diagnostics = node.diagnostics()
+    assert diagnostics["robot_voice_speaking"] is False
+    assert diagnostics["robot_voice_transitions"] == 3
+    assert diagnostics["robot_voice_out_topic"].endswith("/clean/robot_voice")
+    node.retire()
+
+
+def test_robot_voice_holds_across_a_short_pause_between_sentences():
+    """Two sentences closer than the tail are one audible stretch."""
+    node = _cancelling_node(delay=0.3)
+    speech = _voice(0.032, seed=71).tobytes()
+    _say(node, 0.5, BASE_T)
+    _say(node, 0.5, BASE_T + 0.7)                 # gap 0.2 s < 0.3 + 0.2 tail
+    for index in range(int(2.0 / 0.032)):
+        _hear(node, speech, BASE_T + index * 0.032)
+    assert [event["speech"] for event in _voice_events(node)] == [False, True, False]
+    node.retire()
+
+
+def test_robot_voice_reopens_for_a_later_sentence():
+    node = _cancelling_node(delay=0.3)
+    speech = _voice(0.032, seed=72).tobytes()
+    _say(node, 0.5, BASE_T)
+    for index in range(int(1.5 / 0.032)):
+        _hear(node, speech, BASE_T + index * 0.032)
+    _say(node, 0.5, BASE_T + 3.0)
+    for index in range(int(1.5 / 0.032)):
+        _hear(node, speech, BASE_T + 3.0 + index * 0.032)
+    assert [event["speech"] for event in _voice_events(node)] == [
+        False, True, False, True, False]
+    node.retire()
+
+
+def test_a_silent_reference_is_not_robot_voice(node):
+    silence = np.zeros(REF_CHUNK_SAMPLES, dtype=np.int16).tobytes()
+    node._ref_cb(_chunk(silence, BASE_T))
+    assert [event["speech"] for event in _voice_events(node)] == [False]
+
+
+def test_stopping_mid_sentence_ends_robot_voice():
+    """A subscriber must not be left holding `speech: true` from a stopped card."""
+    node = _cancelling_node()
+    _say(node, 1.0, BASE_T)
+    assert _voice_events(node)[-1]["speech"] is True
+    node.stop()
+    assert _voice_events(node)[-1]["speech"] is False
+    node.retire()

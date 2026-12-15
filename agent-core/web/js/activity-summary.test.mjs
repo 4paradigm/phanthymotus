@@ -58,3 +58,23 @@ test('截断是从中间切的，两头都留着', () => {
   assert.ok(out.includes('…（省略'));
   assert.ok(out.endsWith('x"'), out.slice(-20));
 });
+
+test('忙时判定：结论、判定方、原话、说话人、原因都在一行里', () => {
+  assert.equal(
+    summarizeEvent({ type: 'steer_judge', payload: {
+      verdict: 'ignore', by: 'model', text: '中午吃啥', speaker: 'p-2', reason: '同事闲聊' } }),
+    '⚖ 忽略（模型）"中午吃啥" · p-2 — 同事闲聊');
+});
+
+test('忙时判定：规则层的结论标成规则', () => {
+  assert.equal(
+    summarizeEvent({ type: 'steer_judge', payload: {
+      verdict: 'interrupt', by: 'rule', text: '别说了', reason: '停止词' } }),
+    '⚖ 打断（规则）"别说了" — 停止词');
+});
+
+test('忙时判定：不认识的结论原样显示，不抛', () => {
+  assert.equal(summarizeEvent({ type: 'steer_judge', payload: { verdict: 'new_kind' } }),
+    '⚖ new_kind（规则）""');
+  assert.equal(summarizeEvent({ type: 'steer_judge' }), '⚖ ?（规则）""');
+});

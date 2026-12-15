@@ -92,6 +92,25 @@ def test_explicit_engine_loads_its_local_vocabulary(tmp_path):
     assert plugin._vocabulary == ["desk", "person"]
 
 
+def test_bundled_model_is_fetched_by_its_canonical_name(monkeypatch):
+    """With no engine path configured, the bundle is looked up by model name.
+
+    A regression passed `None` here, so every card failed with
+    "Unknown vop model None" on every platform.
+    """
+    from utils import model_downloader
+    asked = []
+
+    def fake_ensure(model_dir, model, progress_cb=None):
+        asked.append(model)
+        return {"m.engine": "/models/vop/m.engine", "vocab.json": None}
+
+    monkeypatch.setattr(model_downloader, "ensure_vop_model", fake_ensure)
+    plugin, _ = _plugin(cfg={"model": "yolov8s-worldv2"})
+    engine, _vocab = plugin._resolve_engine()
+    assert asked == ["yoloe-26s-seg"] and engine == "/models/vop/m.engine"
+
+
 # ── frozen vocabulary ────────────────────────────────────────────────────────
 
 def test_set_classes_is_refused_with_the_vocabulary_named():

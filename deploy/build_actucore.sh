@@ -86,7 +86,7 @@ if [ -n "${DRIVEOS_VERSION}" ]; then
     DOCKERFILE="${REPO_ROOT}/actucore/Dockerfile.driveos"
     TAG="release.${DATE}.${COMMIT}-${TAG_SUFFIX}"
     LINE="DRIVE OS ${DRIVEOS_VERSION}"
-    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"
+    BASE_IMAGE="${BASE_REGISTRY}/${BASE_NAMESPACE}/driveos-base:dos${DOS_ARG}-jazzy"  # r1: remote providers only, no cuDNN needed
 else
     # ── 根据 jp_version 选择 base image  ────────────────────────
     # 表在 build_common.sh 的 jetpack_vars 里，build_perception.sh 共用同一份。

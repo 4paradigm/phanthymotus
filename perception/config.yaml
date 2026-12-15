@@ -85,6 +85,9 @@ plugins:
       # vad = transcribe and forward everything (always listening)
       # asr_kws = forward only utterances whose transcript starts with the wake
       #           word, phonetically matched; the command is what follows it
+      # asr_kws_dialogue = asr_kws, plus 唤醒后连续对话: after the wake word or
+      #           the robot speaking, no wake word is needed until the session
+      #           lapses (README § asr_kws_dialogue; the dialogue_* keys below)
       #
       # A card still set to `kws` is migrated to `asr_kws` at load, carrying its
       # wake word over from `keywords` — see REMOVED_TRIGGER_MODES in
@@ -96,6 +99,13 @@ plugins:
       # 10-phoneme wake word, 0.3 permits at most 3 full-cost edits, which in
       # practice means the ASR has to render the wake word almost exactly.
       asr_kws_threshold: 0.3
+      # asr_kws_dialogue only. Session deadline = last activity + this (5-300 s).
+      dialogue_active_s: 20
+      # The robot starting to speak opens a session (needs echo_cancellation
+      # upstream of ASR — it publishes <topic>/robot_voice).
+      dialogue_open_on_robot_speech: true
+      # A bare wake word waits this long for the rest before 【唤醒】 is sent.
+      dialogue_wake_grace_ms: 800
 
   tts:
     enabled: true
