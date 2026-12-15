@@ -126,13 +126,14 @@ class Watch:
 
     def _report(self, report, reading, code, check):
         report.update(min_soc_pct=reading.soc, charge=code)
-        if check and self.active(RETURN):
+        if check:
             report["return_check"] = (preflight(self.cfg.dock, reading.soc, code)
                                       if self.cfg.dock else "no_dock_config")
 
     async def _cycle(self, report):
         cfg, clock = self.cfg, self.clock
-        voice, check = self.active(VOICE), self.active(RETURN)
+        enabled = await self.active()
+        voice, check = VOICE in enabled, RETURN in enabled
         if not voice:
             self._clear()
             report["voice"] = "disabled"
@@ -169,7 +170,7 @@ class Watch:
         now = clock.monotonic()
         reading.validate_age(now - start, clock.time(), cfg.max_age_s)
         self._report(report, reading, code, check)
-        if not voice or not self.active(VOICE):
+        if not voice:
             self._clear()
             report["voice"] = "disabled"
             return
@@ -211,17 +212,24 @@ class Watch:
         if current.source is not None:
             self.last_source = current.source
         code = charge_code(await self._read(cfg.driver, "native_basic_status"))
+        await asyncio.wait_for(self._dispatch(report, current, code, check, start), timeout=2.0)
+
+    async def _dispatch(self, report, current, code, check, start):
+        # Do not carry the cycle's permission across the preflight awaits.
+        # Recheck inside the dispatch task, then include DB latency in sample age.
+        cfg, clock = self.cfg, self.clock
+        enabled = await self.active()
         now = clock.monotonic()
         current.validate_age(now - start, clock.time(), cfg.max_age_s)
-        self._report(report, current, code, check)
-        if code != 0 or not self.active(VOICE) or current.soc > cfg.threshold_pct:
+        self._report(report, current, code, check and RETURN in enabled)
+        if code != 0 or VOICE not in enabled or current.soc > cfg.threshold_pct:
             self._clear()
             report["voice"] = "suppressed"
             return
         text = cfg.message.replace("{soc}", percent_text(current.soc))
         # Reserve before dispatch. A timed-out request may still have been heard.
         self.next_attempt = now + cfg.repeat_s
-        result = await self._read(cfg.perception, "tts", action="speak", text=text)
+        result = obj(await self.call(cfg.perception, "tts", {"action":"speak", "text":text}))
         if self.settle and isinstance(result.get("action_id"), str) and result["action_id"].strip():
             self.pending = result["action_id"], now
         if result.get("skipped") == "resource busy":
@@ -248,7 +256,6 @@ async def core_call(mid, tool, args):
         spec = meta.get(key + "__speak", meta.get(key, {}))
         require("mouth" in (spec.get("resource") or ()) and
                 "speak" in (spec.get("completion") or {}).get("actions", ()), "missing_mouth_acp")
-        require(active(VOICE), "disabled_before_dispatch")
         # Independent narration must not join the main agent's ordered actions.
         # Keep the resource barrier so both still share the same mouth.
         token = mcp_client.current_agent_context.set("m20-power")
@@ -259,16 +266,25 @@ async def core_call(mid, tool, args):
     return await mcp_client.call_tool_hook(mid, tool, args, barrier_aware=False)
 
 
-def active(slug):
+def _activity_snapshot():
+    # ConfigDB uses thread-local SQLite connections. Keep both reads on one
+    # worker and return only plain data, never a connection or live mapping.
     import config
-    return ((config.main.get("core") or {}).get("project_running") is True and
-            any(s.get("slug") == slug and s.get("active") is True
-                for s in (config.main.get("skills") or {}).get("installed", [])))
+    db = config.main
+    if (db.get("core") or {}).get("project_running") is not True:
+        return frozenset()
+    installed = (db.get("skills") or {}).get("installed", [])
+    return frozenset(s["slug"] for s in installed
+                     if s.get("active") is True and s.get("slug") in (VOICE, RETURN))
+
+
+async def active():
+    return await asyncio.to_thread(_activity_snapshot)
 
 
 async def run(path):
     try:
-        cfg = Settings.load(path)
+        cfg = await asyncio.to_thread(Settings.load, path)
     except (OSError, TypeError, ValueError, OverflowError) as exc:
         LOG.error("M20 monitor disabled: invalid configuration (%s)", type(exc).__name__)
         return

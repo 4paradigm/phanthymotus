@@ -38,7 +38,9 @@ class Rig:
         self.active = {VOICE, RETURN}
         self.reply = {"action_id": "a1", "status": "queued"}
         self.hook = lambda name: None
-        self.watch = Watch(replace(Settings.load(EXAMPLE), **cfg), self.active.__contains__, self.call, self)
+        async def active():
+            return frozenset(self.active)
+        self.watch = Watch(replace(Settings.load(EXAMPLE), **cfg), active, self.call, self)
 
     def time(self):
         return self.now
@@ -359,7 +361,6 @@ def test_watcher_uses_separate_ordering_but_shares_the_mouth(monkeypatch, tmp_pa
     meta = {"resource":frozenset({"mouth"}), "completion":{"actions":["speak"], "timeout":60}}
     monkeypatch.setitem(mcp.registry, "power_test", {
         "online":True, "tools":["tts"], "tool_meta":{"mcp__power_test__tts__speak":meta}})
-    monkeypatch.setattr(watch, "active", lambda slug: slug == VOICE)
     aid = "test-m20-voice"
     async def dispatch(*args):
         return {"status":"queued", "action_id":aid}
@@ -387,4 +388,74 @@ def test_watcher_uses_separate_ordering_but_shares_the_mouth(monkeypatch, tmp_pa
         finally:
             mcp.mark_action_complete(aid, {"status":"cancelled"})
             await mcp.sync([aid], timeout=0.1)
+    asyncio.run(exercise())
+
+
+def test_activation_is_nonblocking_and_rechecked_before_speech(monkeypatch, tmp_path):
+    import threading
+    from m20_power import watch
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "config.db"))
+    import config
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        reads = []
+        class SlowConfig:
+            def get(self, key):
+                reads.append((key, threading.get_ident()))
+                if len(reads) == 1:
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(2), "configuration lookup blocked the event loop"
+                if key == "core":
+                    return {"project_running": True}
+                assert key == "skills"
+                return {"installed":[{"slug": VOICE, "active":len(reads) < 6}]}
+        monkeypatch.setattr(config, "main", SlowConfig())
+        rig = Rig()
+        rig.watch.active = watch.active
+        rig.data = snapshot(rig.now, 19)
+        task = asyncio.create_task(rig.watch.tick())
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert not task.done()
+        finally:
+            release.set()
+        assert (await task)["voice"] == "confirming"
+        rig.now += 1
+        rig.data = snapshot(rig.now, 18)
+        assert (await rig.watch.tick())["voice"] == "suppressed"
+        assert not rig.spoken
+        assert [key for key, _ in reads] == ["core", "skills"] * 3
+        assert all(tid != threading.get_ident() for _, tid in reads)
+    asyncio.run(exercise())
+
+
+def test_monitor_startup_opt_in_invalid_config_and_shutdown(monkeypatch, tmp_path, caplog):
+    from m20_power import watch
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "config.db"))
+    async def exercise():
+        tasks, ticks = [], asyncio.Event()
+        async def tick(self):
+            ticks.set()
+            return {"voice":"disabled"}
+        monkeypatch.setattr(watch.Watch, "tick", tick)
+        monkeypatch.delenv("M20_POWER_CONFIG", raising=False)
+        watch.start_if_configured(tasks)
+        assert not tasks
+        bad = tmp_path / "invalid.json"
+        bad.write_text("{}", encoding="utf-8")
+        monkeypatch.setenv("M20_POWER_CONFIG", str(bad))
+        watch.start_if_configured(tasks)
+        await asyncio.wait_for(tasks.pop(), 2)
+        assert not ticks.is_set() and "invalid configuration" in caplog.text
+        monkeypatch.setenv("M20_POWER_CONFIG", str(EXAMPLE))
+        watch.start_if_configured(tasks)
+        assert len(tasks) == 1 and tasks[0].get_name() == "m20-power"
+        try:
+            await asyncio.wait_for(ticks.wait(), 2)
+        finally:
+            tasks[0].cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert tasks[0].cancelled()
     asyncio.run(exercise())
