@@ -1,10 +1,19 @@
-"""Isolated Monitor fixture. Run with --serve for http://127.0.0.1:15681.
-Uses real WebSocket binary JPEG messages, no robot or Agent Core backend.
+r"""Manual end-to-end Monitor browser reproduction, outside the pytest suite.
+
+Requires Pillow, Playwright and a local browser. Set MOTUS_TEST_BROWSER to
+override the default C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe.
+Run from the repository root in two terminals, keeping the first open:
+
+    python validation/pr392/monitor_stale_browser.py --serve
+    python validation/pr392/monitor_stale_browser.py --test
+
+The fixture at http://127.0.0.1:15681 sends real WebSocket JPEG messages
+without a robot or Agent Core backend.
 """
 import base64, hashlib, io, json, socket, struct, sys, threading, time
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-WEB = Path(__file__).resolve().parents[1] / 'web'
+WEB = Path(__file__).resolve().parents[2] / 'agent-core' / 'web'
 state = {'a': True, 'b': True}
 FRAME = None
 
