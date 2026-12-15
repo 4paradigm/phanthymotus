@@ -1,50 +1,65 @@
-# 山猫 M20 Pro 低电量提醒与回充预检
+# 山猫 M20 Pro 低电量语音提醒与回充预检
 
-配套 [团队第 05 期任务](https://github.com/wuyang156/wy_phanthy_team/blob/6ebdaea5bf993ac97de8fb082c6f1753f573bde6/tasks/05.md)。两份 Skill 可独立启停，共享一次电池查询。当前版本用于本地联调和现场验收准备。语音链路支持自动触发。回充在运行中的 Core 只做只读预检，授权、导航、识桩和对接仅在隔离模拟程序中演练。两项真机自测均未完成。
+[团队第 05 期任务](https://github.com/wuyang156/wy_phanthy_team/blob/6ebdaea5bf993ac97de8fb082c6f1753f573bde6/tasks/05.md)包含两项功能。可以只启用其中一项，也可以同时启用，共用一次电池查询。**语音提醒由后台自动触发。回充预检只报告电量和充电状态，不会让机器人移动。** 两项都还需要真机验收。
 
-## 先选择要用的功能
-
-| 用途 | 平台导入文件 | 预期结果 |
+| 要做什么 | 平台导入文件 | 启用后看什么 |
 | --- | --- | --- |
-| 低电量语音提醒 | [voice/platform-skill.json](voice/platform-skill.json) | 持续低电时，听到较低一块电池还剩多少电 |
-| 自主回充预检 | [return/platform-skill.json](return/platform-skill.json) | Core 日志给出返程预算和设备充电状态。不会下发移动、进桩或退桩动作 |
+| 电量低时听到提醒 | [低电量语音提醒](voice/platform-skill.json) | 例如两块电池分别剩 18% 和 32%，连续两次符合条件后，播报“较低的一块还剩百分之十八” |
+| 判断电量是否足够返桩 | [自主回充预检](return/platform-skill.json) | 在核心服务日志中查看较低的电量、当前充电状态和预检结果 |
 
-[语音操作说明](voice/SKILL.md) 和 [回充操作说明](return/SKILL.md) 供 Codex 使用。平台只导入对应 JSON。Core 的 Skill 导入只保存定义和指令，定时查询由同一版本的 `agent-core/src/m20_power` 和 `start.py` 入口执行。缺少这两个改动的原版 Core 无法自行监测。
+配套的[语音操作说明](voice/SKILL.md)和[回充操作说明](return/SKILL.md)供助手查阅。平台只导入表中的技能文件。导入会保存使用说明，定时检查由本版核心服务中的监测程序执行。
 
-## 核对版本与接线
+## 第一步　核对卡片并接线
 
-1. 先核对驱动版本和实际工具列表。[驱动主线 5317599a](https://github.com/4paradigm/phanthymotus-driver/tree/5317599ac03974d6612164b80f148c10641adaf1/deep_robotics/lynx_m20) 含 [#847](https://github.com/4paradigm/phanthymotus-driver/pull/847) 双槽电池。本地语音联调再合入 [#754 的 3e7d4877](https://github.com/4paradigm/phanthymotus-driver/pull/754)。这份组合未发布镜像。不要套用 [#729](https://github.com/4paradigm/phanthymotus-driver/pull/729) 的字段。Agent Core 基于 [9283f518](https://github.com/4paradigm/phanthymotus/tree/9283f518af30554e842f2b70674f4b9837e0211a/agent-core)。
-2. 在实际获准的驱动配置中核对 `model_variant: pro`、`battery.enabled`、`basic_server.enabled` 和 `battery.stale_after_s`。语音另需已核准的音频后端、`speaker.enabled` 和可用音频硬件。配置在相应服务重启后生效。麦克风无需启用。先核对 M20 驱动 MCP ID 下的 `battery`、`native_basic_status` 和语音所需的 `speaker`，再核对 Perception 的 `tts`。只读预检无需声卡。
-3. 在画布把单个运行中的 **tts → speaker** 接为 `audio/pcm-16k`。两端的 `info` 都要为 `running`，唯一的 `tts.topic_out[0].topic` 要等于 `speaker.input_topic`，例如 `/perception/tts`。不要添加第二个 TTS 实例。确认 `mouth` 资源与 `speak` 完成回执已注册。`battery` 可接 Monitor 看 `bat1_*`、`bat2_*`，不要把电池 JSON 当作朗读文本。监测器直接查 MCP，不需要把电池接到决策卡。回充预检无需给 Agent 连运动执行器。
-4. 复制 [config.example.json](config.example.json) 到 Core 可读的本地路径，按实际注册 ID 填 `driver` 和 `perception`，不要填写网络地址或口令。配置 `M20_POWER_CONFIG` 为 **Core 进程内** 的该文件绝对路径。每个实例只运行一个负责监测的 Core 进程。未设置变量时无监测任务。修改配置要重启 Core，无效配置在日志报错并保持关闭。
-5. 在本地 Core 的技能管理页导入所选定义，或使用现有已认证的 `POST /api/skills/import` 提交对应 JSON 对象。同定义重复导入可安全重试，改过内容的同名定义会冲突。首次导入即为可见，建议先保持项目停止。确认配置、设备权限和音路后再运行。仪表盘停用对应技能、卸载或停止项目将阻止新增提醒。对话中的 `deactivate_skill` 只移除提示词。停用不撤回已经送给 TTS 的句子，不打断其他语音。
+先停止项目，再核对实际运行版本。核心服务需要包含本次的[监测程序](../../agent-core/src/m20_power)和[启动入口](../../agent-core/src/start.py)。驱动需支持[双电池查询 #847](https://github.com/4paradigm/phanthymotus-driver/pull/847)，不要套用[早期版本 #729](https://github.com/4paradigm/phanthymotus-driver/pull/729)的字段。
 
-## 设置和观测
+1. **两项都要用电池和原厂状态。** 在驱动配置里核对专业版型号（`model_variant: pro`）、电池开关（`battery.enabled`）、基础服务开关（`basic_server.enabled`）和电池数据过期时间（`battery.stale_after_s`）。重启相应服务后，确认驱动提供电池查询（`battery`）和原厂基础状态查询（`native_basic_status`）。
+2. **只做预检时无需音频和运动接线。** 监测程序直接查询电量。可把电池卡片接到监视器，查看两块电池的数据（`bat1_*`、`bat2_*`）。不要把电池数据接到语音合成的文字输入。
+3. **需要语音时，画布上只接一路语音合成 → 扬声器。** 在感知服务中确认语音合成卡片（`tts`）可用，在驱动中确认扬声器（`speaker`）已开启（`speaker.enabled`），并核对音频后端和硬件。无需开启麦克风。离线联调用了[扬声器 #754](https://github.com/4paradigm/phanthymotus-driver/pull/754)。[消息转发修复 #896](https://github.com/4paradigm/phanthymotus-driver/pull/896)未包含扬声器实现，请另行确认驱动提供可用的扬声器卡片。
+4. **检查音频是否接通。** 两端查询结果（`info`）均应为运行中（`running`），音频格式均为 `audio/pcm-16k`。语音合成只能有一个输出，其话题（`tts.topic_out[0].topic`）须与扬声器输入（`speaker.input_topic`）相同，例如 `/perception/tts`。还要确认发声资源（`mouth`）和播报完成回执（`speak`）已注册。
 
-| 参数 | 示例值 | 含义 |
+## 第二步　填写配置并启用
+
+1. 将[配置示例](config.example.json)复制到核心服务能读取的位置。把 `driver` 和 `perception` 改为驱动、感知服务的实际注册标识，两者必须不同。即使只做预检也要填写这两个字段。不要填网址或口令。
+2. 在核心服务进程的环境变量 `M20_POWER_CONFIG` 中填入该文件的绝对路径。使用容器时填写容器内路径。每个实例只运行一个监测进程。修改配置后重启核心服务。未设置路径时不会启动监测，配置无效时会记录错误并保持关闭。
+3. 保持项目停止。通过已登录的本机技能导入接口（`POST /api/skills/import`）提交表中所选文件的完整内容。首次导入后默认激活。重复导入相同内容会保留原开关。同一标识的内容不同时，接口返回 409，请先核对已安装版本和自定义内容，避免覆盖。
+4. 打开仪表盘的“技能广场 → 已安装”，核对所需技能显示“激活”，然后运行项目。要停止新增提醒，点击对应状态标签切换为“未激活”，或停止项目。仅在对话中移除技能说明不会关闭监测。已发出的语音可能继续播放。
+
+## 第三步　核对提醒条件
+
+| 设置 | 示例值 | 预期结果 |
 | --- | --- | --- |
-| `threshold_pct` / `recovery_pct` | 20 / 25 | 两个在位槽中较低的值连续两次 ≤20% 才进入提醒。21–24% 不播，达到 25% 解除。真实 0% 保留 |
-| `repeat_s` | 300 秒 | 两次发送尝试至少间隔此时长，允许 10–86400 秒。超时也保留间隔，短时充电或切开关不能消除冷却。Core 进程重启后重新计时 |
-| `poll_s` / `max_age_s` | 1 / 3 秒 | 每轮处理结束后的等待间隔，以及同时检查驱动年龄、接收时间与请求耗时的上限。两台主机需对时 |
-| `message` | 见样例 | 可用一次 `{soc}` 插入中文数字，如“百分之二十”。也可以用固定文案。读数不代表整机综合 SOC |
-| `dock` | 30、12、3、5 | 四个数依次表示触发电量、返程消耗、对接消耗、保留余量，单位为百分点。删去整个 dock 时预检显示 no_dock_config |
-| `map_id` / `x_m` / `y_m` / `yaw_rad` | 0 / 1.2 / −0.4 / 0 | 仅为模拟地图中的桩前点，位置单位为米，朝向单位为弧度。现场必须换成实测坐标和经过验证的消耗上界 |
+| 提醒线与恢复线（`threshold_pct`、`recovery_pct`） | 20%、25% | 两块电池都在位，连续两次独立读数中较低值均不高于 20% 才尝试播报。21% 至 24% 不播，达到 25% 解除提醒。有效的 0% 也会保留 |
+| 重复间隔（`repeat_s`） | 300 秒 | 可设 10 至 86400 秒。发送超时也保留间隔，短暂充电或切换开关不会清除间隔。核心服务重启后重新计时。发声资源被占用时没有入队，最早 5 秒后再试 |
+| 轮询间隔与有效期（`poll_s`、`max_age_s`） | 1 秒、3 秒 | 每轮结束后等待 1 秒。检查数据存留时间、接收时间和请求耗时，驱动与核心服务所在主机须对时 |
+| 播报内容（`message`） | 见配置示例 | 可写固定文案，也可在“百分之”后使用一次 `{soc}`，它会替换成“十八”等中文数字。该数值仅指电量较低的一块电池 |
 
-搜索 Core 日志中的 `M20 power`。先看 `min_soc_pct` 与 `charge`，再看 `voice`、`return_check` 或 `blocked`。每次取 `battery(action=query)` 的嵌套快照。槽位、质量、SOC、基础测量和摘要必须一致。接收时间不变的缓存不计入两次确认。原本有源时间戳后突然缺失、倒退或重复将暂停判断。源时钟重置时检查驱动再重启监测。无源时间戳的设备只能验证驱动接收时间及读数年龄。
+在核心服务日志中搜索 `M20 power`。结果变化时才会写入新记录，请按以下顺序看。
 
-低电时查 `native_basic_status({})` 的 1002/6 应答。参照 [#739](https://github.com/4paradigm/phanthymotus-driver/pull/739) 的原厂状态，0 为空闲，1 为前往，2 为设备报告充电，3 为退出，4 为故障，5 为在桩未充。只有 0 可播。其他状态或异常回执禁止播报，电流符号不作为判断依据。现场须核实固件映射。不能把 ROS `charge_status` 原始数值套用该枚举。
+1. **看电量。** 先查较低电量（`min_soc_pct`）。程序读取电池查询（`battery(action=query)`）的两槽数据，校验槽位、测量值和汇总是否一致。重复的接收时间不会算作第二次确认。原有的源时间戳丢失、倒退或重复时会暂停判断。源时钟重置后，先排查驱动再重启监测。设备没有源时间戳时，只能核对驱动接收时间和数据有效期。
+2. **看充电状态。** 低电或启用预检时，查询原厂基础状态（1002/6）的充电字段（`charge`）。按[原厂状态说明 #739](https://github.com/4paradigm/phanthymotus-driver/pull/739)，0 为空闲，1 为前往充电桩，2 为设备报告充电，3 为退出，4 为故障，5 为在桩未充。仅空闲时允许播报。现场仍须核对固件对应关系，不能用电流正负或其他接口（`charge_status`）的原始数值替代。
+3. **看提醒进度。** 在 `voice` 中，等待第二次确认（`confirming`）后才检查间隔和音频。间隔未到（`cooldown`）或发声资源被占用（`mouth_busy`）时先等待，不手动释放其他任务的资源。发声前再次复核电量、充电状态、项目和技能开关。若有阻止原因（`blocked`），先排查对应数据或连接。
+4. **看播报回执。** 已排队（`queued`）只表示请求已被接收，此时才登记回声过滤。后台提醒不阻塞主助手的其他动作，与其他语音共用发声资源。查看本次回执（`acp`），完成（`completed`）要求动作匹配且音频帧数大于零。取消（`cancelled`）、失败（`failed` 或 `error`）、零帧（`no_frames`）或未获完整确认（`completion_unconfirmed`）均不能算成功。
+5. **听声音。** 查看扬声器状态（`speaker.info`）中的写入帧数、丢帧和最后错误，再由现场人员确认实际听到的内容。
 
-看到 `confirming` 后，下一份独立低值才检查音路。播报前再查两卡和启用状态。`queued` 仅代表受理，`cooldown` 表示处于间隔内，`mouth_busy` 表示已有语音占用。不要手工清空共享资源。查 `speaker.info` 的写入帧、丢帧和最后错误，再由现场人员确认实际发声。
+## 第四步　读懂回充预检
 
-后台提醒只与占用同一语音资源的操作互斥，独立于主 Agent 的动作顺序。仅在 TTS 确认入队后把文案交给 Core 的回声过滤。日志中的 `acp` 表示此条播报的回执。收到匹配动作的完成报告且帧数为正时记为 `completed`，不代表硬件已发声。取消、失败和零帧分别记为 `cancelled`、`failed` 或 `error`、`no_frames`。回执长期未到、已被回收或内容不完整时显示 `completion_unconfirmed`。
+在配置文件的回充部分（`dock`）填写触发电量（`threshold_pct`）、返程消耗（`travel_pct`）、对接消耗（`dock_pct`）和保留余量（`reserve_pct`）。示例分别为 30、12、3、5 个百分点。触发值必须大于后三项之和。仅支持地图 0（`map_id`），示例桩前位置（`x_m`、`y_m`）为 1.2 米、−0.4 米，朝向（`yaw_rad`）为 0 弧度。坐标和最大耗电量都需要现场测定。
 
-## 回充的执行界限
+以原厂状态为空闲、两块电池数据有效为例，在日志中查找预检结果（`return_check`）。
 
-示例中 30% 进入预检窗口，20% 刚好满足 12 + 3 + 5 的预算，19% 显示 `insufficient_budget`。满足条件仅显示 `low_battery_read_only`。真实电量消耗待现场测定。程序没有向底盘下发指令的通道。
+| 较低电量 | 中文解释 | 日志原值 |
+| --- | --- | --- |
+| 31% | 高于 30% 的触发线 | `above_threshold` |
+| 20% | 刚好满足返程、对接和保留余量之和（12 + 3 + 5），仅报告结果 | `low_battery_read_only` |
+| 19% | 剩余电量不足 | `insufficient_budget` |
+| 未配置回充部分 | 无法计算，先补齐配置 | `no_dock_config` |
 
-[导航 #752](https://github.com/4paradigm/phanthymotus-driver/pull/752) 仍缺经核实的目标关联与到达反馈。[充电控制 #749](https://github.com/4paradigm/phanthymotus-driver/pull/749) 的原厂对接和共享互锁尚未完成真机验证。主线 `charging.info` 返回 ready 不能证明有互锁，`stop_charging` 会退桩，不能用于取消。停用预检无法代替现场急停。
+**本版不发送底盘指令。** [导航 #752](https://github.com/4paradigm/phanthymotus-driver/pull/752)的目标与到达反馈、[充电控制 #749](https://github.com/4paradigm/phanthymotus-driver/pull/749)的原厂对接及底盘互锁都还需真机核实。充电卡片显示就绪（`charging.info` 返回 `ready`）不能证明已互锁。停止充电（`stop_charging`）会退桩，不能用于取消。停用预检也不能代替现场急停。
 
-在 Core 仓库根目录运行以下离线检查。模拟程序不连接 MCP、ROS 或电机。它演练一次性授权、虚拟底盘独占、桩前目标关联、识桩、进桩与连续两次原厂充电报告加独立模拟入流。过期、失联、急停或取消会锁定模拟任务，`sim_stop_unconfirmed` 表示仍需核对停稳。无自动重试、出桩或恢复原任务。
+## 离线复测和现场验收
+
+在仓库根目录运行以下命令。模拟程序不连接机器人，硬件调用次数应为零。
 
 ```sh
 python -m pytest -q agent-core/tests/test_m20_power.py agent-core/tests/test_m20_return.py
@@ -52,7 +67,6 @@ cd agent-core/src
 python -m m20_power.return_plan
 ```
 
-## 真机验收仍缺的证据
-
-- 语音先核对实际运行的 Core、驱动和 Perception 镜像、接线与双槽读数。经许可在静止工况下，以真实电池触发两次，并用时间戳证明间隔。录像记录听到的文案、充电解除和停用，另核对恢复和断流。
-- 回充先分别验收导航、识桩、跨任务底盘互锁、进桩、独立充电反馈、取消、急停与失联处置。保留真实结果后再开发动作接入。经独立操作授权后，才可在已知地图现场验证低电触发到自主返程、进桩、稳定充电的全过程。导航到达、控制回执和模拟结果均不能替代这一项。
+- **离线演练。** 核对单次授权、模拟底盘独占、到达指定目标、识别同一充电桩和模拟对接。连续两次收到充电报告且均有独立的电能流入证据，才记为模拟充电成功。另一个用例会在到桩未充时锁定。过期、失联、急停或取消也会锁定，`sim_stop_unconfirmed` 表示停稳仍待确认。不会自动重试、退桩或恢复原任务。
+- **语音现场验收。** 核对核心服务、驱动和感知服务的实际镜像、接线与双电池读数。经许可在静止状态下，用真实电量触发两次提醒，记录时间戳和现场声音。再验证充电、恢复电量、断流和停用后的表现。
+- **回充现场验收。** 先分别验证导航、识桩、底盘互锁、进桩、独立充电反馈、取消、急停和失联处置，再开发动作接入。取得单独授权后，在已知地图验证从低电触发到自主返程、进桩和稳定充电的全过程。导航到达、控制回执和模拟结果都不能替代真机验收。
