@@ -287,6 +287,14 @@ def _is_utterance(name: str) -> bool:
     return bool((meta.get('resource') or frozenset()) & _SPEECH_CHANNELS)
 
 
+def _name_of_call(tool_calls: list, call_id) -> str:
+    """The (already normalized) name of one tool_call in this round."""
+    for c in tool_calls or []:
+        if c.get('id') == call_id:
+            return (c.get('function') or {}).get('name', '')
+    return ''
+
+
 def _utterance_text(args: dict) -> str:
     """播报工具参数里要念出来的那段文字。各家参数名不同，先认常见的，再退到最长的字符串。"""
     if not isinstance(args, dict):
@@ -2934,6 +2942,13 @@ class Event:
                         raise
                 else:
                     raise
+            # 模型写歪的工具名在这里、且只在这里修一次 —— 改的是 response 自己的
+            # tool_calls，所以下游（_is_sensor / _dispatch / offered_name / barrier /
+            # 活动流）和下一轮读回去的 assistant 消息拿到的都已经是规范名。
+            _renamed = mcp_client.normalize_tool_call_names(response.get('tool_calls') or [])
+            for _bad in _renamed.values():
+                print(f'[decision] {_bad} is not a tool name — the model repeated the '
+                      f'MCP id; corrected before dispatch')
             if web:
                 if cancel_event and cancel_event.is_set():
                     raise TurnCancelled("Interrupted during web question")
@@ -2995,7 +3010,7 @@ class Event:
 
             async def _dispatch(call: dict) -> dict:
                 nonlocal _finish_deferred, _channel_replied
-                name   = call['function']['name']
+                name = call['function']['name']
                 # 模型写歪 arguments（被 max_tokens 截断、或者干脆不是 JSON）是随机
                 # 发生的。这里以前不设防，一次 JSONDecodeError 直接冒到 run_forever
                 # 的兜底 except，整个 turn 连同已经做完的活一起丢掉，日志里只留一行
@@ -3242,6 +3257,15 @@ class Event:
                 round_idx += 1
                 total_rounds += 1
                 continue
+
+            # 名字修好了，但模型还不知道自己写错过 —— 不说它下一轮会照抄同一个错名，
+            # 而这次调用是成功的，成功本身就是在教它那个名字可用。U1 上的原始现象里，
+            # 它就是把那个名字复读了一整段会话。
+            for r in results:
+                _bad = _renamed.get(r.get('id'))
+                if _bad and isinstance(r.get('result'), str):
+                    r['result'] += '\n\n' + mcp_client.renamed_note(
+                        _bad, _name_of_call(tool_calls, r.get('id')))
 
             # ── 把工具结果加入本轮消息 ────────────────────────────────────
             if results:
