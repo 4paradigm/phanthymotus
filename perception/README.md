@@ -4873,31 +4873,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_measure_
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_table_db*.py -q
 ```
 
-## Garment review cards (optional, disabled by default)
+## Garment detection (optional, off by default)
 
-`garment_detection` and `garment_folding` are opt-in, review-only cards for a
-fixed overhead camera over a flat shirt. Neither issues robot commands.
-Enable `plugins.garment.enabled`. Detection uses the shared isolated ORT worker
-and the pinned `/models/garment/garment.onnx` bundle. `info` reports loading
-or model errors. `garment_detection` consumes a JPEG topic and publishes
-`garment/1` JSON on `<topic>/garment`; `garment_folding` reads that JSON for a
-manual silhouette/fold preview. `garment_detection` accepts an optional
-`image/depth-zlib` input for optical millimetres.
-
-Optional depth is bound only when the RGB and depth ports name the same
-camera. The depth port must carry `camera_info.vendor.realsense_rgbd` with
-`color` (factory color intrinsics at the RGB frame size) and `depth_to_color`
-(`rotation` column-major, `translation` in metres; `rotation_order` and
-`translation_unit` pin the layout). Both ports must carry the same nonempty
-`camera_info.vendor.serial` — the USB descriptor serial. The depth port's
-`vendor.sdk_serial` is the RealSense SDK serial and is never compared with
-`vendor.serial`. Drivers produce these fields, for example
-`phanthymotus-driver/agilex/piper/README.md` §"Camera identity and calibration".
-Without identity or factory calibration the depth input is rejected with a
-clear error and the card stays usable on JPEG alone.
-
-Tooling moved out of `plugins/` so the cards only load what they execute:
-`tools/garment_chessboard.py`, `tools/garment_camera_calibration.py` and
-`tools/garment_frame.py`. See [`docs/garment.md`](docs/garment.md) for the
-card workflow, model requirements and depth limits. The `garment/1` payload
-and depth decoding bound compressed depth and decompressed size.
+Enable `plugins.garment.enabled` for one visual processor, `garment_detection`.
+Connect one `image/jpeg` camera. The card publishes `garment/1` JSON on
+`<input_topic>/garment` with categories, confidences, pixel boxes and optional
+shirt outlines and landmarks. See [model setup and output fields](docs/garment.md).

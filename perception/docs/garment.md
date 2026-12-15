@@ -1,11 +1,25 @@
-# Manual garment review
+# Garment detection
 
-Enable `plugins.garment.enabled` in the Jetson Perception configuration. Both cards are off by default. The deployment operator stages `garment.onnx` under the existing `/models/garment/` volume or sets `GARMENT_MODEL_BASE_URL` to an approved COS directory containing that file. No public object is assumed. `utils/model_downloader.py` pins the file size and SHA-256. Detection `info` reports progress or errors; manual preview needs no model.
+Set `plugins.garment.enabled: true` and restart Perception. Stage the pinned
+`garment.onnx` in `/models/garment/` or set `GARMENT_MODEL_BASE_URL` to an
+approved published directory. The downloader verifies size and SHA-256.
+The isolated ORT worker runs the fixed DeepFashion2 YOLOv8s-seg export on CPU
+with two threads (640×640 RGB letterbox, opset 12, no embedded NMS).
 
-The shipped isolated ONNX Runtime worker runs CPU inference with two threads. No runtime torch or ultralytics installation is needed. The fixed DeepFashion2 YOLOv8s-seg export uses opset 12, float32 RGB input `images` at 1×3×640×640, no embedded NMS, outputs 1×49×8400 and 1×32×160×160. Input images are letterboxed, not stretched. Do not substitute a `.pt` checkpoint. Deployment and throughput must be verified on the target Jetson.
+Connect one JPEG camera to `garment_detection`. Use `info` to inspect the
+inferred topics before `start`, loading progress, errors and the latest result
+(only when its source timestamp is at most three seconds old). `stop` releases
+the subscription and model. Pending frames are overwritten rather than queued.
 
-Connect a fixed overhead JPEG to `garment_detection`. Optional depth requires `image/depth-zlib`, factory calibration in the depth port's `camera_info.vendor.realsense_rgbd` (`color` plus `depth_to_color`, rotation column-major and translation in metres), and the same nonempty USB descriptor serial in `camera_info.vendor.serial` on both the RGB and depth ports. Never compare against the depth port's `vendor.sdk_serial`. Start the sensors first. If identity or calibration is missing, connect JPEG alone. Depth is paired within 250 ms. Inspect `depth_status` for availability.
+* `<input>/garment` — `data/json`, schema `garment/1`, source topic, `stamp_ns`,
+  `image_size` [width,height] and `objects` (category, confidence, bbox_xyxy).
+  Coordinates are original image pixels, origin top left, x right, y down.
+* `<input>/garment/overlay_img` — JPEG with boxes for scores ≥0.6, green outline,
+  orange sleeve and hem points, cyan references and optional magenta collar.
 
-Route `<JPEG topic>/garment` (`std_msgs/String`, `data/json`) to `garment_folding`. The `garment/1` payload includes source topic, capture `stamp_ns` (Unix time), image size, objects, status, outline and landmark pixels when available, and optional camera-space millimetres. Clocks must be synchronized. Only frames up to three seconds old qualify for preview.
-
-Place one shirt collar-up. `preview_right` inspects without advancing. `preview` starts a sequence; after each manual fold, use `check_next` on a newer frame. `info` reports progress and `reset` clears it. Outputs are for visual review only. Optional `plugins.garment.tables` maps each result topic to `path` and `frame` for table-plane projections. Use a calibration made for the same camera, resolution and pose. No motion or actuation is provided.
+Use a fixed overhead camera with a single flat short-sleeved shirt, collar up,
+and visible margins. Only one confident short-sleeved shirt qualifies for
+`outline_px`. Only `status: review_candidates` supplies `candidates_px` and
+`references_px`; `collar_px` can be null. Empty, ambiguous, cropped, multi-item
+and other-class scenes still return detection status. No depth or arm driver
+is required. These are visual measurements, not robot poses.
