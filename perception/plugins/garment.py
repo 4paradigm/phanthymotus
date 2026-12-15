@@ -48,11 +48,18 @@ def bind(args):
         raise ValueError('Expected one JPEG and at most one calibrated depth input')
     depth = depth[0]
     rgb = next(t for t in inputs if t != depth)
-    cal = for_topic(declarations, depth).get('vendor', {}).get('realsense_rgbd')
+    rgb_port = for_topic(declarations, rgb)
+    depth_port = for_topic(declarations, depth)
+    cal = depth_port.get('vendor', {}).get('realsense_rgbd')
+    if (not isinstance(cal, dict) or not cal.get('color') or not cal.get('depth_to_color')):
+        raise ValueError('Depth port has no factory RGB-D calibration; use JPEG alone')
+    # Both driver ports publish the USB descriptor serial as vendor.serial;
+    # vendor.sdk_serial is a different identifier and is never compared with it.
     # V4L2 and SDK devices can be different even under the same namespace.
-    serial = for_topic(declarations, rgb).get('vendor', {}).get('serial')
-    if not cal or not serial or serial != cal.get('serial'):
-        raise ValueError('Cannot verify matching RGB/depth serial and factory calibration; use JPEG alone')
+    rgb_serial = rgb_port.get('vendor', {}).get('serial')
+    depth_serial = depth_port.get('vendor', {}).get('serial')
+    if not rgb_serial or rgb_serial != depth_serial:
+        raise ValueError('Cannot verify matching RGB/depth USB serial; use JPEG alone')
     return rgb, depth, cal
 
 

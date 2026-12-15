@@ -150,15 +150,15 @@ def stub_data():
             "outline_px": SHIRT}
 
 
-def depth_calibration(size=(200, 200), serial="S"):
+def depth_calibration(size=(200, 200)):
     k = [200., 0, 100., 0, 200., 100., 0, 0, 1]
     width, height = size
     intrinsics = {"K": k, "D": [0.] * 5, "distortion_model": "pinhole",
                   "width": width, "height": height}
-    return {"serial": serial, "depth": dict(intrinsics), "color": dict(intrinsics),
+    return {"depth": dict(intrinsics), "color": dict(intrinsics),
             "depth_to_color": {"rotation": np.eye(3).reshape(9, order="F").tolist(),
-                               "translation": [0., 0., 0.]},
-            "depth_scale_m": .001}
+                               "rotation_order": "column-major",
+                               "translation": [0., 0., 0.], "translation_unit": "m"}}
 
 
 def depth_payload(size=(200, 200), millimetres=500):
@@ -185,6 +185,14 @@ class TestDepth(unittest.TestCase):
     def test_calibration_must_match_color_size(self):
         with self.assertRaisesRegex(ValueError, "color frame size"):
             calibration(depth_calibration(), (320, 240))
+
+    def test_calibration_rejects_other_extrinsics_layouts(self):
+        for key, value in (("rotation_order", "row-major"), ("translation_unit", "mm")):
+            with self.subTest(key=key):
+                data = depth_calibration()
+                data["depth_to_color"][key] = value
+                with self.assertRaisesRegex(ValueError, "Unsupported depth-to-color"):
+                    calibration(data, (200, 200))
 
     def test_bad_depth_payload(self):
         with self.assertRaises(ValueError):

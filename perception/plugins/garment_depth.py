@@ -47,6 +47,10 @@ def calibration(cal, size):
             raise ValueError(f"Invalid {kind} size")
     if [color["width"], color["height"]] != list(size):
         raise ValueError("Depth calibration does not match the color frame size")
+    if extr.get("rotation_order", "column-major") != "column-major":
+        raise ValueError("Unsupported depth-to-color rotation order")
+    if extr.get("translation_unit", "m") != "m":
+        raise ValueError("Unsupported depth-to-color translation unit")
     _matrix(extr.get("rotation"), (9,), "depth-to-color rotation")
     _matrix(extr.get("translation"), (3,), "depth-to-color translation")
     return depth, color, extr

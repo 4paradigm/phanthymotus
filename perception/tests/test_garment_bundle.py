@@ -45,11 +45,23 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(call('check_next')['step'], 'fold_left_sleeve')
         self.assertEqual(call('reset')['next_check'], 'video_flat')
 
-    def test_same_device_required(self):
+    def test_same_usb_serial_and_factory_calibration_required(self):
+        calibration = {'color': {'K': [200., 0, 100., 0, 200., 100., 0, 0, 1]},
+                       'depth_to_color': {'rotation': [1., 0, 0, 0, 1., 0, 0, 0, 1.],
+                                          'rotation_order': 'column-major',
+                                          'translation': [0., 0., 0.], 'translation_unit': 'm'}}
         args = {'input_topics': ['/depth', '/front'], 'camera_info': {
-            '/depth': {'format': 'image/depth-zlib', 'vendor': {'realsense_rgbd': {'serial': 'A'}}},
-            '/front': {'vendor': {'serial': 'B'}}}}
-        with self.assertRaises(ValueError):
+            '/depth': {'format': 'image/depth-zlib', 'vendor': {
+                'serial': 'USB-A', 'sdk_serial': 'SDK-DIFFERENT-A', 'realsense_rgbd': calibration}},
+            '/front': {'vendor': {'serial': 'USB-B'}}}}
+        with self.assertRaisesRegex(ValueError, 'matching RGB/depth USB serial'):
             bind(args)
-        args['camera_info']['/front']['vendor']['serial'] = 'A'
-        self.assertEqual(bind(args)[:2], ('/front', '/depth'))
+        args['camera_info']['/front']['vendor']['serial'] = 'USB-A'
+        self.assertEqual(bind(args), ('/front', '/depth', calibration))
+        # The SDK serial is not the pairing key, and factory calibration is mandatory.
+        args['camera_info']['/depth']['vendor'] = {'sdk_serial': 'USB-A', 'realsense_rgbd': calibration}
+        with self.assertRaisesRegex(ValueError, 'matching RGB/depth USB serial'):
+            bind(args)
+        args['camera_info']['/depth']['vendor'] = {'serial': 'USB-A'}
+        with self.assertRaisesRegex(ValueError, 'factory RGB-D calibration'):
+            bind(args)
