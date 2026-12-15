@@ -9,7 +9,7 @@ export const KvLatestRenderer = {
   canRender: (hint) => hint && (hint.startsWith('text/') || hint === 'data/json'),
 
   _el: null,
-  _cells: {},  // { cellKey: { el, keyEl, valueEl, rootKey, lastValue } }
+  _cells: {},  // { cellKey: { el, valueEl, rootKey, lastValue } }
 
   mount(container) {
     this._el = document.createElement('div');
@@ -45,7 +45,7 @@ export const KvLatestRenderer = {
     } catch { /* non-JSON, ignore */ }
   },
 
-  _updateCell(key, value, label = key, rootKey = key) {
+  _updateCell(key, value, label, rootKey) {
     let cell = this._cells[key];
     if (!cell) {
       const el = document.createElement('div');
@@ -61,12 +61,10 @@ export const KvLatestRenderer = {
       el.appendChild(valueEl);
 
       this._el.appendChild(el);
-      cell = { el, keyEl, valueEl, rootKey, lastValue: undefined };
+      cell = { el, valueEl, rootKey, lastValue: undefined };
       this._cells[key] = cell;
     }
 
-    cell.rootKey = rootKey;
-    cell.keyEl.textContent = label;
     const formatted = _formatValue(value);
     if (formatted !== cell.lastValue) {
       cell.valueEl.textContent = formatted;

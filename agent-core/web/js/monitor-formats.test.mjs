@@ -94,8 +94,8 @@ for (const payload of [{ 'a.b': 1, a: { b: 2 } }, { a: { b: 2 }, 'a.b': 1 }]) {
       assert.equal(renderer._el.children.length, 2);
       assert.equal(cell('a.b').valueEl.textContent, '1');
       assert.equal(cell('a', 'b').valueEl.textContent, '2');
-      assert.equal(cell('a.b').keyEl.textContent, 'a.b');
-      assert.equal(cell('a', 'b').keyEl.textContent, 'a.b');
+      assert.equal(cell('a.b').el.children[0].textContent, 'a.b');
+      assert.equal(cell('a', 'b').el.children[0].textContent, 'a.b');
       assert.equal(cell('a.b').rootKey, 'a.b');
       assert.equal(cell('a', 'b').rootKey, 'a');
       receive({ a: { x: 3 } });
@@ -116,18 +116,6 @@ for (const payload of [{ 'a.b': 1, a: { b: 2 } }, { a: { b: 2 }, 'a.b': 1 }]) {
     });
   });
 }
-
-test('unchanged values still refresh the cell source and label', () => {
-  withLatest(({ renderer }) => {
-    renderer._updateCell('cell', 1, 'old label', 'old root');
-    const cell = renderer._cells.cell;
-    renderer._updateCell('cell', 1, 'new label', 'new root');
-    assert.equal(renderer._cells.cell, cell);
-    assert.equal(cell.lastValue, '1');
-    assert.equal(cell.rootKey, 'new root');
-    assert.equal(cell.keyEl.textContent, 'new label');
-  });
-});
 
 test('unmount and remount discard old state and DOM', () => {
   withLatest(({ renderer, container, receive, cell }) => {
