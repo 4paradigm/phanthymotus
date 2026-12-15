@@ -91,8 +91,11 @@ def shell_fixture(tmp_path):
                  ros / 'lib/libbuiltin_interfaces__rosidl_generator_c.so',
                  tmp_path / 'lib/libcrypto.so',
                  tmp_path / 'local/lib/librtabmap_core.so',
-                 tmp_path / 'local/bin/motus-saved-grid'):
+                 tmp_path / 'local/lib/libg2o_core.so',
+                 tmp_path / 'local/bin/motus-saved-grid',
+                 tmp_path / 'local/bin/rtabmap-reprocess'):
         path.touch()
+    (tmp_path / 'local/bin/rtabmap-reprocess').chmod(0o755)
     (ros / 'setup.bash').write_text('''export TEST_ROS_READY=1
 ros2() {
     case " ${MISSING_PACKAGES} " in *" $3 "*) return 1;; *) return 0;; esac
@@ -114,6 +117,10 @@ curl() {
     cp "$TEST_ROOT/source.tar.gz" "$2"
 }
 git() { return 91; }
+ldd() {
+    test -f "$1" || return 1
+    printf '\tlibg2o_core.so => %s/local/lib/libg2o_core.so (0x0)\n' "$TEST_ROOT"
+}
 cmake() {
     test "$TEST_ROS_READY" = 1 || return 92
     printf '%s\n' "$*" >> "$TEST_ROOT/cmake-args"

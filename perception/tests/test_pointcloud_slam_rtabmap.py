@@ -62,7 +62,12 @@ def test_runtime_parameters_use_external_odom_exact_sync_and_scan_only(tmp_path)
         assert params['odom_frame_id'] == '' and params['approx_sync'] is False
         assert all(params[key] is False for key in ['subscribe_depth', 'subscribe_rgb',
             'subscribe_rgbd', 'subscribe_stereo', 'publish_tf'])
-        assert params['Reg/Strategy'] == '1' and params['Optimizer/Strategy'] == '0'
+        expected_optimizer = '1' if backend()._g2o_available() else '0'
+        assert params['Reg/Strategy'] == '1' and params['Optimizer/Strategy'] == expected_optimizer
+        if expected_optimizer == '1':
+            assert params['Optimizer/Robust'] == 'true'
+        else:
+            assert 'Optimizer/Robust' not in params
         assert params['Rtabmap/MemoryThr'] == '300' and params['Rtabmap/TimeThr'] == '100'
         assert params['Grid/Sensor'] == '0' and params['Icp/VoxelSize'] == '0.08'
         assert params['Grid/3D'] == 'true'
