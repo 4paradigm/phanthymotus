@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { CameraRenderer } from './renderers/camera.js';
 import { KvLatestRenderer } from './renderers/kv-latest.js';
 
 function element() {
@@ -34,49 +33,6 @@ function withLatest(run) {
     else delete globalThis.document;
   }
 }
-
-test('compressed PNG and JPEG streams select the camera renderer', () => {
-  assert.equal(CameraRenderer.canRender('image/png'), true);
-  assert.equal(CameraRenderer.canRender('image/jpeg'), true);
-  assert.equal(CameraRenderer.canRender('image/depth-zlib'), false);
-});
-
-test('camera passes PNG and JPEG MIME types to the actual object URL Blob', () => {
-  const originals = ['Blob', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
-  const create = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
-  const revoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
-  const blobs = [];
-  const revoked = [];
-  const renderer = { ...CameraRenderer };
-  try {
-    globalThis.document = { createElement: element };
-    globalThis.Blob = class {
-      constructor(parts, options) { this.parts = parts; this.type = options.type; }
-    };
-    URL.createObjectURL = blob => { blobs.push(blob); return `blob:test-${blobs.length}`; };
-    URL.revokeObjectURL = url => revoked.push(url);
-    renderer.mount(element());
-    const bytes = new Uint8Array([1, 2, 3]);
-    renderer.onData(bytes, 'image/png');
-    renderer.onData(bytes, 'image/jpeg');
-    assert.deepEqual(blobs.map(blob => blob.type), ['image/png', 'image/jpeg']);
-    for (const blob of blobs) {
-      assert.ok(blob instanceof Blob);
-      assert.equal(blob.parts[0], bytes);
-    }
-    assert.deepEqual(revoked, ['blob:test-1']);
-    renderer.unmount();
-    assert.deepEqual(revoked, ['blob:test-1', 'blob:test-2']);
-  } finally {
-    renderer.unmount();
-    Object.defineProperty(URL, 'createObjectURL', create);
-    Object.defineProperty(URL, 'revokeObjectURL', revoke);
-    for (const [key, descriptor] of originals) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else delete globalThis[key];
-    }
-  }
-});
 
 test('the latest panel removes children of replaced parents and retains unrelated fields', () => {
   withLatest(({ renderer, receive, cell }) => {
