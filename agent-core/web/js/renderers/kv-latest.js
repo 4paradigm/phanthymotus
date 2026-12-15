@@ -9,7 +9,7 @@ export const KvLatestRenderer = {
   canRender: (hint) => hint && (hint.startsWith('text/') || hint === 'data/json'),
 
   _el: null,
-  _cells: {},  // { key: { el, valueEl, lastValue } }
+  _cells: {},  // { cellKey: { el, keyEl, valueEl, rootKey, lastValue } }
 
   mount(container) {
     this._el = document.createElement('div');
@@ -32,20 +32,20 @@ export const KvLatestRenderer = {
       const flat = _flatten(decoded);
       for (const key of Object.keys(this._cells)) {
         // An explicitly replaced parent also replaces its flattened children.
-        const parent = key.split('.')[0];
-        if (Object.prototype.hasOwnProperty.call(decoded, parent)
-            && !Object.prototype.hasOwnProperty.call(flat, key)) {
+        const { rootKey } = this._cells[key];
+        if (Object.prototype.hasOwnProperty.call(decoded, rootKey)
+            && !flat.has(key)) {
           this._cells[key].el.remove();
           delete this._cells[key];
         }
       }
-      for (const [key, value] of Object.entries(flat)) {
-        this._updateCell(key, value);
+      for (const [cellKey, { value, label, rootKey }] of flat) {
+        this._updateCell(cellKey, value, label, rootKey);
       }
     } catch { /* non-JSON, ignore */ }
   },
 
-  _updateCell(key, value) {
+  _updateCell(key, value, label = key, rootKey = key) {
     let cell = this._cells[key];
     if (!cell) {
       const el = document.createElement('div');
@@ -53,7 +53,7 @@ export const KvLatestRenderer = {
 
       const keyEl = document.createElement('div');
       keyEl.className = 'kv-key';
-      keyEl.textContent = key;
+      keyEl.textContent = label;
       el.appendChild(keyEl);
 
       const valueEl = document.createElement('div');
@@ -61,10 +61,12 @@ export const KvLatestRenderer = {
       el.appendChild(valueEl);
 
       this._el.appendChild(el);
-      cell = { el, valueEl, lastValue: undefined };
+      cell = { el, keyEl, valueEl, rootKey, lastValue: undefined };
       this._cells[key] = cell;
     }
 
+    cell.rootKey = rootKey;
+    cell.keyEl.textContent = label;
     const formatted = _formatValue(value);
     if (formatted !== cell.lastValue) {
       cell.valueEl.textContent = formatted;
@@ -85,16 +87,17 @@ export const KvLatestRenderer = {
   },
 };
 
-/** Flatten object 1 level deep using dot notation */
+/** Flatten one level, keeping path identity separate from the display label. */
 function _flatten(obj) {
-  const result = {};
+  const result = new Map();
   for (const [k, v] of Object.entries(obj)) {
-    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)
+        && Object.keys(v).length > 0) {
       for (const [sk, sv] of Object.entries(v)) {
-        result[`${k}.${sk}`] = sv;
+        result.set(JSON.stringify([k, sk]), { label: `${k}.${sk}`, rootKey: k, value: sv });
       }
     } else {
-      result[k] = v;
+      result.set(JSON.stringify([k]), { label: k, rootKey: k, value: v });
     }
   }
   return result;
