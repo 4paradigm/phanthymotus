@@ -350,6 +350,9 @@ def test_decision_core_is_not_callable_by_the_model(agentcore_registry):
 
     assert out.startswith('Error')
     assert '"status": "ok"' not in out
+    # names what it does declare: saying "declares no action" of a tool that declares
+    # start/stop/info is a line the model would be right to disbelieve
+    assert 'info, config' in out
     forward.assert_not_awaited()
 
 

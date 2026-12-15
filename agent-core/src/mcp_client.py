@@ -1378,8 +1378,15 @@ async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
 
     allowed = model_actions(mcp_id, tool_name)
     if not allowed:
-        return (f'Error: "{tool_name}" is not yours to call. It declares no action of '
-                f'its own — start/stop/info/config are the canvas\'s, not yours.')
+        # Say which of the two it is. "declares no action" read as plainly wrong for
+        # `remote_camera`, which declares start/stop/info — just none of them the
+        # model's. The model reads this line, so it has to be true of the tool it names.
+        schema = ((registry.get(mcp_id) or {}).get('input_schemas') or {}).get(
+            f'mcp__{mcp_id}__{tool_name}') or {}
+        declared = ((schema.get('properties') or {}).get('action') or {}).get('enum') or []
+        why = (f'its only actions ({", ".join(declared)}) belong to the canvas'
+               if declared else 'it declares no action of its own')
+        return f'Error: "{tool_name}" is not yours to call — {why}.'
 
     # 只有一个可用 action 时允许省略：模型漏写 action 不该变成一次静默的生命周期调用
     # （mcp_manage 对 remote_mic 的默认就是 action="start"）。
