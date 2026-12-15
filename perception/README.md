@@ -3455,7 +3455,7 @@ downstream, so the level has to be visible from outside.
 - `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
   不跟踪身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
   `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
-  从触发时算起，设 0 可关闭冷却。
+  从触发时算起，取值 0–600 秒，设 0 可关闭冷却。
 
 只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
 

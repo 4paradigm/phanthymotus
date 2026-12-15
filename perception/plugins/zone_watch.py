@@ -23,7 +23,7 @@ _FIELDS = {
                     "description": "目标框落在区域内的最小面积比例"},
     "dwell_s": {"type": "number", "default": 3.0, "minimum": 0.2, "maximum": 60},
     "release_s": {"type": "number", "default": 1.5, "minimum": 0.2, "maximum": 60},
-    "cooldown_s": {"type": "number", "default": 10.0, "minimum": 0},
+    "cooldown_s": {"type": "number", "default": 10.0, "minimum": 0, "maximum": 600},
     "wake_priority": {"type": "integer", "enum": [0, 1], "default": 1,
                       "description": "驻留事件：1 唤醒主 Agent，0 仅记录"},
 }
@@ -343,18 +343,26 @@ class ZoneWatchPlugin:
         topic = args.get("input_topic", "")
         if not isinstance(topic, str) or not isinstance(args.get("instance_id", ""), str):
             raise ValueError("input_topic and instance_id must be strings")
+        topics = args.get("input_topics", [])
+        if not isinstance(topics, list) or not all(isinstance(t, str) and t.strip() for t in topics):
+            raise ValueError("input_topics must be a list of non-empty strings")
+        if topics:
+            # Canvas can send both forms, with input_topic naming only the first wire.
+            topic = topic or topics[0]
+            if any(t != topic for t in topics):
+                raise ValueError("input_topic and input_topics must name a single topic")
         key = args.get("instance_id") or topic
         if action == "info":
             return self._info(key, topic)
         if action == "stop":
             return self._stop(key)
         changes = {k: v for k, v in args.items()
-                   if k not in ("action", "instance_id", "input_topic")}
+                   if k not in ("action", "instance_id", "input_topic", "input_topics",
+                                "_trace_id", "camera_info", "input_bindings")}
         if action == "config":
             # ValueError must reach JSON-RPC: Core checks it before auto-starting a card.
             return self._configure(key, changes)
         if action == "start":
-            changes.pop("camera_info", None)  # Canvas also forwards upstream camera metadata.
             return self._start(key, topic, changes)
 
     def shutdown(self) -> None:

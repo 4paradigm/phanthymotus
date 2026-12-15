@@ -122,7 +122,7 @@ def test_malformed_or_filtered_detections_do_not_count():
     ("roi", [0.2, 0, 0.219, 1]), ("roi", [0, 0.7, 1, 0.6]), ("roi", [0, 0, 1, 0.01]),
     ("min_confidence", -0.1), ("min_overlap", 1.1), ("min_overlap", float("nan")),
     ("dwell_s", 0.19), ("dwell_s", 60.1), ("release_s", 0), ("release_s", 61),
-    ("cooldown_s", -1), ("cooldown_s", float("inf")), ("cooldown_s", "1"),
+    ("cooldown_s", -1), ("cooldown_s", 600.1), ("cooldown_s", float("inf")), ("cooldown_s", "1"),
     ("wake_priority", True), ("wake_priority", 2), ("wake_priority", 0.5), ("typo", 0),
 ])
 def test_invalid_config_is_rejected_atomically(field, bad):
@@ -189,6 +189,40 @@ def test_bundle_dispatch_wiring_and_timer(executor, monkeypatch):
     assert (info["hit_count"], info["wake_count"], info["last_event"]) == (3, 1, cleared)
     bundle.shutdown()
     assert node.destroyed and not executor.nodes
+
+
+def test_core_canvas_metadata_is_not_configuration(executor):
+    plugin = ZoneWatchPlugin({}, executor)
+    args = {"_trace_id": "test", "camera_info": {TOPIC: {}}, "input_bindings": [],
+            "input_topic": TOPIC, "input_topics": [TOPIC, TOPIC]}
+    plugin.dispatch("config", {**args, "cooldown_s": 600})
+    started = plugin.dispatch("start", {**args, "dwell_s": 1})
+    assert started["state"] == "running"
+    assert started["config"]["cooldown_s"] == 600 and started["config"]["dwell_s"] == 1
+    assert args.keys().isdisjoint(started["config"])
+    plugin.shutdown()
+
+
+def test_single_plural_input_resolves_the_same_instance(executor):
+    plugin = ZoneWatchPlugin({}, executor)
+    started = plugin.dispatch("start", {"input_topics": [TOPIC]})
+    assert executor.nodes[0].subscriptions[0].topic == TOPIC
+    assert started["topic_out"][0]["topic"] == TOPIC + "/zone_events"
+    plugin.dispatch("stop", {"input_topic": TOPIC})
+    assert not executor.nodes
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topics": [TOPIC, "/side/objects"]},
+    {"input_topic": TOPIC, "input_topics": [TOPIC, "/side/objects"]},
+    {"input_topic": TOPIC, "input_topics": ["/side/objects"]},
+    {"input_topics": TOPIC}, {"input_topics": [TOPIC, None]}, {"input_topics": [" "]},
+])
+def test_rejects_ambiguous_or_invalid_input_topics(executor, args):
+    plugin = ZoneWatchPlugin({}, executor)
+    with pytest.raises(ValueError, match="input_topics"):
+        plugin.dispatch("start", args)
+    assert not executor.nodes
 
 
 def test_instances_config_restart_and_idempotent_stop(executor):
