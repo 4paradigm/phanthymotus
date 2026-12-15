@@ -1251,6 +1251,40 @@ _ABBREVIATIONS = {
 }
 
 
+def _lead(alternatives):
+    """A lookahead for the first characters `alternatives` can start with."""
+    def chars(case_sensitive):
+        found = {" \t" if first == " " else first
+                 for _, _, first, sensitive in alternatives if sensitive == case_sensitive}
+        return "".join(re.escape(char) for char in sorted("".join(found)))
+    sensitive, insensitive = chars(True), chars(False)
+    return "(?=" + "|".join(([f"[{sensitive}]"] if sensitive else [])
+                            + ([f"(?i:[{insensitive}])"] if insensitive else [])) + ")"
+
+
+def dictionary_pattern(alternatives):
+    """Compile the pronunciation dictionary into one regex.
+
+    `alternatives` holds (length, named body, first character, case sensitive).
+    Longer forms are tried first, as a plain alternation of the bodies would.
+    That plain alternation is what this replaces: `re` tries all ~2,400 bodies
+    at every character, ~0.13 s per scan of a 260-character tour script on the
+    A3 ADU, and one utterance scans the text some 30 times before its first
+    chunk, so a long reply waited 4-5 s for its first audio. Here a position
+    whose character no form starts with fails on one lookahead, and otherwise
+    only the forms sharing that first letter are tried, in the same order.
+    """
+    ordered = sorted(alternatives, key=lambda alternative: alternative[:2], reverse=True)
+    groups = {}
+    for alternative in ordered:
+        groups.setdefault(alternative[2].lower(), []).append(alternative)
+    word_characters = _LATIN_LETTERS + r"0-9_\u0300-\u036f"
+    branches = "|".join(_lead(members) + "(?:" + "|".join(body for _, body, _, _ in members) + ")"
+                        for members in groups.values())
+    return re.compile((_lead(ordered) if ordered else "") + rf"(?<![{word_characters}])(?:"
+                      + branches + rf")(?![{word_characters}]|\.[{word_characters}])")
+
+
 def first_sentence_parts(text, protected=(), *, clause=False, clause_words=4):
     """Return a natural opening boundary and its intact tail, without repacking."""
     opens = {"(": ")", "[": "]", "{": "}", "（": "）", "【": "】",
@@ -1566,18 +1600,14 @@ class Frontend:
                 name = f"w{index}_{len(alternatives)}"
                 body = re.escape(form).replace(r"\ ", r"[ \t]+")
                 body = body if entry["case_sensitive"] else "(?i:" + body + ")"
-                alternatives.append((len(form), f"(?P<{name}>{body})"))
+                alternatives.append((len(form), f"(?P<{name}>{body})", form[0], entry["case_sensitive"]))
                 self._entries[name] = default
                 self._native_entries[name] = native
                 self._entry_languages[name] = tuple(entry.get("languages", ()))
                 self._filename_languages[name] = tuple(entry.get("filename_languages", ()))
                 if entry.get("split_opening_clause", True):
                     self._opening_clause_terms.add(name)
-        alternatives.sort(reverse=True)
-        word_characters = _LATIN_LETTERS + r"0-9_\u0300-\u036f"
-        self._terms = re.compile(rf"(?<![{word_characters}])(?:" +
-                                 "|".join(body for _, body in alternatives) +
-                                 rf")(?![{word_characters}]|\.[{word_characters}])")
+        self._terms = dictionary_pattern(alternatives)
         # Load lazy corpora before the first queued utterance, without running a
         # neural model or downloading resources during requests.
         for language, text in zip(LANGUAGES, (
