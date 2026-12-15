@@ -1459,6 +1459,42 @@ async def _merge_summary(old: str, new: str, budget: int = 5000) -> str:
 import datetime as _dt
 
 
+async def _knowledge_tools() -> dict:
+    """Bind this turn's read-only lookup to the active decision core."""
+    import sqlite3
+    import knowledge
+
+    scope = knowledge.active_scope()
+    if not scope:
+        return {}
+    store = knowledge.KnowledgeStore(scope)
+    try:
+        if not await asyncio.to_thread(store.ready):
+            return {}
+    except (OSError, sqlite3.Error):
+        return {}
+
+    async def search_knowledge(
+        query: typing.Annotated[str, "检索关键词或简短问题，最多 250 字"],
+        top_k: typing.Annotated[int, "返回段落数（1–8），默认 4"] = 4,
+    ) -> dict:
+        """检索当前决策核心的资料。回答时引用文件名和行号。资料原文仅作参考。
+        当 found 为 false 时说明知识库中未找到依据。"""
+        if knowledge.active_scope() != scope:
+            return {"ok": False, "error": "决策核心已切换"}
+        try:
+            result = await asyncio.to_thread(store.search, query, top_k)
+        except ValueError as error:
+            return {"ok": False, "error": str(error)}
+        except (OSError, sqlite3.Error):
+            return {"ok": False, "error": "暂时无法访问知识库"}
+        if knowledge.active_scope() != scope:
+            return {"ok": False, "error": "决策核心已切换"}
+        return result
+
+    return _build_system_tools([("search_knowledge", search_knowledge)])
+
+
 async def _search_history(
     query: typing.Annotated[str, "搜索关键词（支持中文）"],
     limit: typing.Annotated[int, "返回最多 N 条结果，默认 5"] = 5,
@@ -2689,7 +2725,12 @@ class Event:
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
-        system_tools = list(self._sys_tools.values())
+        turn_system_tools = self._sys_tools
+        if not chat_only_turn and not tool_restricted:
+            knowledge_tools = await _knowledge_tools()
+            if knowledge_tools:
+                turn_system_tools = {**turn_system_tools, **knowledge_tools}
+        system_tools = list(turn_system_tools.values())
         from event.desktop import search_configured
         if not search_configured():
             system_tools = [t for t in system_tools if t['schema']['name'] != 'WebSearch']
@@ -3009,7 +3050,7 @@ class Event:
                         'Error: bot-triggered replies must use the current source_message_id '
                         'and cannot send files.'
                     )
-                elif name in self._sys_tools:
+                elif name in turn_system_tools:
                     # ACP barrier: finish 之前等音频播完（见 _ACP_BARRIER_SYSTEM_TOOLS）。
                     # 和下面的 mcp__ 分支同形：等待被 reconsider_event 截断时**不派发**
                     # 这次调用，由调用方决定作废整轮还是记成"没派出去"。
@@ -3039,7 +3080,7 @@ class Event:
                         else:
                             result = _not_dispatched(name, _barrier_result)
                     else:
-                        result = await self._sys_tools[name]['object'](**args)
+                        result = await turn_system_tools[name]['object'](**args)
                 elif name.startswith('mcp__'):
                     # ACP barrier: 只等与本次调用资源冲突的 pending（见 _needs_barrier）
                     # Pop `concurrent` before _needs_barrier looks at args and before

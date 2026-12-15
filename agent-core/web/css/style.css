@@ -844,6 +844,31 @@ html, body {
   font-size: 11px;
 }
 
+.knowledge-panel { margin-top: 16px; }
+.knowledge-panel > h3 {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+.knowledge-actions,
+.knowledge-documents > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.knowledge-actions button,
+.knowledge-documents button { padding: 5px 10px; }
+.knowledge-documents {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  margin: 8px 0 0;
+  list-style: none;
+}
+.knowledge-documents span { min-width: 0; overflow-wrap: anywhere; }
+
 /* Expert settings, folded away. A card with two dozen tuning knobs laid out
    flat cannot be configured by anyone who did not write it. */
 .tool-config-advanced {

@@ -14,7 +14,7 @@
 import { showToast } from './toast.js';
 
 import { showTopicDetail } from './detail-panel.js';
-import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, hasSharedRequired } from './sidebar.js';
+import { showToolDetail, isToolConfigured, isInstanceConfigured, openInstanceConfigModal, openToolConfigModal, hasSharedRequired } from './sidebar.js';
 import { startMicStream, stopMicStream, isMicActive, isMicSuspended } from './mic-stream.js';
 import { startCameraStream, stopCameraStream, isCameraActive, warmPermission } from './camera-stream.js';
 import { fetchInstanceConfig, micOptions, cameraOptions, describeMediaError } from './browser-source.js';
@@ -1155,6 +1155,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
   }).join('');
 
   if (effectiveType === 'controller') {
+    const canConfigure = mcpId === 'agentcore' && toolName === 'decision_core' && configSchema;
     // Controller cards: no fields, no execute button — only start/stop/info via header
     el.innerHTML = `
       <div class="canvas-card-body-wrap">
@@ -1164,6 +1165,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
             <div class="canvas-card-driver" title="${_esc(driverName)}">${_esc(driverName)}</div>
           </div>
           <button class="tool-card-info-btn canvas-card-info-btn" title="详情"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></button>
+          ${canConfigure ? '<button type="button" class="canvas-card-instance-cfg-btn" title="配置决策核心" aria-label="配置决策核心">⚙</button>' : ''}
           <button class="canvas-card-close" title="从画布移除">✕</button>
         </div>
       </div>
@@ -1171,6 +1173,11 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
       <div class="canvas-port-col right">${outPortsHtml}</div>
       <div class="canvas-port-col bottom"><div class="canvas-port executor" data-dir="executor" data-format="executor" data-tip="连接执行器"></div></div>
     `;
+
+    el.querySelector('.canvas-card-instance-cfg-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openToolConfigModal(mcpId, toolName, configSchema);
+    });
 
     el.querySelector('.canvas-card-close').addEventListener('click', (e) => {
       e.stopPropagation();

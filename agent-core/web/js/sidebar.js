@@ -9,6 +9,7 @@ import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow } from './conf
 import { isMobile, closeSidebarMobile } from './mobile.js';
 import { makeQrField, isDisplayOnly } from './qr-field.js';
 import { openDeployPanel } from './deploy-panel.js';
+import { knowledgePanel } from './knowledge-panel.js';
 import { parseToolReply, keptSelection, failureReply } from './config-options.js';
 
 /**
@@ -1216,6 +1217,8 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
     if (ctrl) ctrl.addEventListener('change', _applyShowWhen);
   }
   _applyShowWhen();
+
+  if (liveEditable) bodyEl.appendChild(knowledgePanel(ensureEdit));
 
   // Handlers
   const close = () => { overlay.classList.add('hidden'); };
