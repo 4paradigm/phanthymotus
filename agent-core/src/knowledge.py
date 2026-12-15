@@ -239,6 +239,12 @@ class KnowledgeStore:
                              (identity,)).fetchone()
         return (row["source"], row["data"]) if row else None
 
+    def enabled(self) -> bool:
+        if not self._db.is_file():
+            return False
+        with self._connect() as db:
+            return self._enabled(db)
+
     def ready(self) -> bool:
         if not self._db.is_file():
             return False

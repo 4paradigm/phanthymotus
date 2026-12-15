@@ -1,4 +1,7 @@
+import asyncio
+from importlib import import_module
 from io import BytesIO
+import json
 import sqlite3
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -7,10 +10,15 @@ from fastapi.testclient import TestClient
 import pytest
 
 import auth
+import collector
 import config
+import ros2_bridge
 from api.knowledge import router
 from event.llm import _knowledge_tools
 from knowledge import KnowledgeStore, MAX_BYTES
+
+
+llm = import_module('event.llm')
 
 
 @pytest.fixture
@@ -256,3 +264,62 @@ def test_preview_pagination_and_original_backfill(decision_core):
     assert len(store.status()["documents"]) == 1
     assert store.preview(identity)["has_original"]
     assert store.original(identity) == ("manual.md", content)
+
+
+@pytest.mark.parametrize("model_outcome", ["answer", "failure", "no_match"])
+async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypatch, model_outcome):
+    scope = "hotel"
+    decision_core(scope)
+    store = KnowledgeStore(scope)
+    excerpt = "行李寄存可在一楼礼宾台办理。当日 22:00 前凭证取回。失物自登记起保存 30 天。"
+    store.ingest("酒店服务手册.txt", excerpt.encode())
+    source = collector.WEB_MESSAGE_SOURCE
+    question = "行李寄存与失物招领" if model_outcome != "no_match" else "hydraulic"
+    web_event = {"source": source, "text": json.dumps({"text": question}), "ts": 1}
+    monkeypatch.setattr(collector, "_output", asyncio.Queue())
+    assert not await collector._queue_web_knowledge(web_event, question)
+    store.set_enabled(True)
+    assert not await collector._queue_web_knowledge(dict(web_event, source="dds:/channel/request/test"), question)
+    assert await collector._queue_web_knowledge(web_event, question)
+
+    activity, published, calls = [], [], []
+
+    async def push(event):
+        activity.append(event)
+
+    async def generate(**kwargs):
+        calls.append(kwargs)
+        if model_outcome == "failure":
+            raise RuntimeError("endpoint unavailable")
+        return {
+            "content": "请到一楼礼宾台办理行李寄存。失物保存 30 天。",
+            "tool_calls": [{"function": {"name": "mcp__channel__channel_reply"}}],
+        }
+
+    monkeypatch.setattr(llm, "push_event", push)
+    monkeypatch.setattr(llm.client, "call", generate)
+    monkeypatch.setattr(ros2_bridge, "publish", lambda topic, data: published.append((topic, json.loads(data))))
+    agent = llm.Event()
+    agent._current_turn = []
+    await agent._one_turn(await collector.next_trigger())
+
+    assert len(published) == 1
+    topic, decision = published[0]
+    assert topic == "/decision_core"
+    assert decision["source"] == source and decision["decisions"] == []
+    assert decision["text"] == {
+        "answer": "请到一楼礼宾台办理行李寄存。失物保存 30 天。",
+        "failure": excerpt,
+        "no_match": "知识库里没有找到这个问题的答案。",
+    }[model_outcome]
+    assert [event["payload"]["tool"] for event in activity if event["type"] == "mcp_call"] == [
+        "search_knowledge"
+    ]
+    assert [event["type"] for event in activity].count("llm_request") == len(calls)
+    if model_outcome == "no_match":
+        assert not calls
+    else:
+        assert len(calls) == 1
+        call = calls[0]
+        assert call["retry"] is False and call["tool_list"] == []
+        assert json.loads(call["message_list"][-1]["content"]) == {"问题": question, "资料": [excerpt]}

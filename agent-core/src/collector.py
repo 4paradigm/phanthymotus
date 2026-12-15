@@ -18,12 +18,17 @@ collector.py — 双队列事件收集器。
 import asyncio
 import datetime
 import json as _json
+import sqlite3
 import time
 from collections import deque
 
 import config
 import event_bus
+import knowledge
 import steer_judge
+
+
+WEB_MESSAGE_SOURCE = 'dds:/remote_control/message'
 
 
 # ── P>0 管道 ─────────────────────────────────────────────────────────────────
@@ -1223,6 +1228,25 @@ def project_running() -> bool:
     return bool((config.main.get('core') or {}).get('project_running', False))
 
 
+async def _queue_web_knowledge(ev: dict, question: str) -> bool:
+    """Keep web knowledge questions out of mixed batches and steering."""
+    if ev['source'] != WEB_MESSAGE_SOURCE or not question.strip():
+        return False
+    scope = knowledge.active_scope()
+    if not scope:
+        return False
+    try:
+        if not await asyncio.to_thread(knowledge.KnowledgeStore(scope).enabled):
+            return False
+    except (OSError, sqlite3.Error):
+        # Let the read-only path report an unavailable index in the dashboard.
+        pass
+    trigger = _build_trigger([ev], urgent=True)
+    trigger['_web_knowledge'] = {'scope': scope, 'question': question.strip()}
+    await _output.put(trigger)
+    return True
+
+
 async def _drain_loop():
     """持续从 event_bus 消费事件，按 priority 分流到两个管道。"""
     ring_size = config.main.get('event', {}).get('llm', {}).get('source_ring_size', 50)
@@ -1293,6 +1317,8 @@ async def _drain_loop():
             _note_dialogue(ev, facts)
 
         if priority > 0:
+            if source == WEB_MESSAGE_SOURCE and await _queue_web_knowledge(ev, facts.text):
+                continue
             # ── P>0: 送 main agent ──
             if not _busy:
                 # 空闲时不判定（设计稿 §5），唯独回声要先挡：见 is_dialogue_echo。

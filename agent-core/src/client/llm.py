@@ -659,6 +659,7 @@ class Client():
         cancel_event: 'asyncio.Event | None' = None,
         reconsider_event: 'asyncio.Event | None' = None,
         model_override: 'str | None' = None,
+        retry: bool = True,
     ) -> dict:
 
         message_list = _prepare_messages(message_list)
@@ -689,6 +690,8 @@ class Client():
                 try:
                     return await client.chat.completions.create(**kwargs)
                 except openai.BadRequestError as e:
+                    if not retry:
+                        raise
                     err = str(e)
                     if 'stream_options' in kwargs and 'stream_options' in err:
                         print(f'[llm] {model} @ {url} rejects stream_options — '
@@ -754,7 +757,7 @@ class Client():
             )
             # include_usage 让最后一帧带 usage。个别网关不认这个字段，认了 400
             # 就记住并降级——usage 没了只是统计缺一行，不该让整次调用失败。
-            if not getattr(client, '_no_stream_options', False):
+            if retry and not getattr(client, '_no_stream_options', False):
                 kwargs['stream_options'] = {'include_usage': True}
 
             hb = (asyncio.create_task(_heartbeat(model, url, t0, acc))
@@ -884,6 +887,8 @@ class Client():
                     endpoint_dead = [False] * len(client_list)
                     alive = [(i, client_list[i], configs[i]) for i in range(len(client_list))]
 
+                if not retry:
+                    alive = alive[:1]
                 # 竞速调用所有存活 endpoint
                 task_list = [
                     asyncio.create_task(_go(c, _override_model or cfg['model'],
@@ -931,6 +936,8 @@ class Client():
                 kind, retry_after = _classify_error(error)
 
                 print(f'[llm] error classified as {kind} (attempt {attempt + 1}/{max_retries + 1})')
+                if not retry:
+                    raise error
 
                 if kind == LLMErrorKind.BILLING:
                     # 标记触发 402 的 endpoint 为 dead，切换到下一个
@@ -991,7 +998,7 @@ class Client():
         # 对话离开这台机器的人，在不知情时把对话发去了云端。
         if getattr(self, 'local_cfg', None):
             lclient, lcfg, target = await self._local_endpoint()
-            msg = await _race([lcfg], [lclient], [False], LOCAL_MAX_RETRIES,
+            msg = await _race([lcfg], [lclient], [False], LOCAL_MAX_RETRIES if retry else 0,
                               LOCAL_FIRST_TOKEN_TIMEOUTS_S)
             if isinstance(msg.get('_usage'), dict):
                 # 给主循环按本机的上下文容量提前压缩历史用，见 event/llm.py
@@ -1019,7 +1026,7 @@ class Client():
             client_list = self.client_list
             endpoint_dead = self._endpoint_dead
 
-        return await _race(configs, client_list, endpoint_dead, 2, None, _override_model)
+        return await _race(configs, client_list, endpoint_dead, 2 if retry else 0, None, _override_model)
 
     async def _local_endpoint(self):
         """(client, cfg, target)。本机用不了就抛 LocalModelUnavailable，说清楚为什么。

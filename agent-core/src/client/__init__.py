@@ -43,6 +43,7 @@ async def call(
     model_override: str | None = None,
     trace_id: str = '',
     caller_info: dict | None = None,
+    retry: bool = True,
 ) -> dict:
     """Unified LLM call with automatic usage recording.
 
@@ -58,6 +59,7 @@ async def call(
         model_override: Optional model name override
         trace_id: Optional trace ID for usage attribution
         caller_info: Optional caller metadata {'agent_type': 'main_agent'|'subagent'}
+        retry: Allow endpoint retries and compatibility retries.
 
     Returns:
         LLM response dict (with _usage field attached)
@@ -85,6 +87,7 @@ async def call(
         cancel_event=cancel_event,
         reconsider_event=reconsider_event,
         model_override=model_override,
+        **({} if retry else {'retry': False}),
     )
 
     # Log response

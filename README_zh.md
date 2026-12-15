@@ -176,7 +176,8 @@ Dashboard（`http://<设备IP>:15678`）提供：
 
 从画布中的决策核心齿轮打开配置，在「知识库」上传 PDF、Word（`.docx`）或
 UTF-8 的 `.txt`、`.md`，然后勾选「启用知识库」。Agent 可按中英文关键词
-检索，引用文件名、PDF 页码、Word 段落号或文本行号。
+检索。启用知识库后，画布上的 `remote_message` 会进入网页文字问答模式。
+问题检索后，答案直接显示在 `decision_core` 的文本输出中，省略出处。
 
 PDF 和 Word 每份最多 10 MiB，PDF 最多 200 页，纯扫描件需先做 OCR。
 文本每份最多 256 KiB。旧版 Word `.doc` 可另存为 `.docx` 后上传。
