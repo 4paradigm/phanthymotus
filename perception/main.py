@@ -220,6 +220,14 @@ class PerceptionBundle:
             self._plugins.append(plugin)
             log.info("VideoObjectPerceptionPlugin loaded (namespace=%s)", namespace)
 
+        if plugins_cfg.get("zone_watch", {}).get("enabled", False):
+            try:
+                from plugins.zone_watch import ZoneWatchPlugin
+                self._plugins.append(ZoneWatchPlugin(plugins_cfg["zone_watch"], executor))
+                log.info("ZoneWatchPlugin loaded")
+            except Exception:
+                log.exception("ZoneWatchPlugin failed to load; continuing without it")
+
         # `vdp:` is the pre-rename spelling of this section; a config.yaml a
         # machine already has on disk still uses it.
         depth_cfg = plugins_cfg.get("visual_depth") or plugins_cfg.get("vdp") or {}

@@ -3439,6 +3439,32 @@ and six buckets cannot answer "is the room getting darker".
 trimmed and a card whose detector has stopped working look identical from
 downstream, so the level has to be visible from outside.
 
+### `zone_watch`：区域驻留唤醒
+
+在画布连 `vop → zone_watch → decision_core`，不要把逐帧检测结果也接到决策卡。
+输入是 VOP 的 `data/json`（如 `/head/objects`），输出是 `<input_topic>/zone_events`。
+每张卡监测一路输入的一个区域；多实例用不同输入话题，避免输出重名。`info` 可以在
+启动前推导话题；只有 `start`（必填 `input_topic`）才创建 ROS 节点，不加载模型。
+
+用 `config` 设置实例参数，或在 `start` 时直接覆盖。默认值如下：
+
+- `zone_name="zone"`，`roi=[0,0,1,1]`。以图像左上角为原点，按 `[左,上,右,下]`
+  填写，取值 0–1，宽高至少 0.02。默认把 VOP 的 `position` 从 [-1,1] 换算成
+  [0,1] 后判断中心点。只有帧带有效 `image_size=[宽,高]` 且目标带像素 `bbox` 时，
+  才改用交集占目标框面积的比例（`min_overlap=0.15`）。当前 VOP 流不带 `image_size`。
+- `labels=["person"]`，`min_confidence=0.3`。按区域是否有人或其他匹配目标计时，
+  不跟踪身份。至少两帧命中且持续 `dwell_s=3.0` 秒才触发；短暂漏检不重计。
+  `release_s=1.5` 秒未命中或断流会重置。两个时长均为 0.2–60 秒。`cooldown_s=10`
+  从触发时算起，设 0 可关闭冷却。
+
+只发两种事件，均带 `zone`、`timestamp` 和 `log_type: true`：
+
+- `zone_dwell`：`priority` 取 `wake_priority`（默认 1 唤醒主 Agent，0 仅记录）。
+  `count` 是本帧命中数，`label`、`confidence` 和 `position_norm` 取最高置信目标。
+  `dwell_s` 是实际驻留时间，`crop_bbox` 就是 ROI，可传给 `vision_capture(camera="head", bbox=...)`。
+- `zone_cleared`：`priority: 0`，不唤醒。`held_s` 从首次到最后一次命中，
+  `reason` 为 `departed`（离开）或 `input_timeout`（断流）。
+
 ### visual_depth outputs metres — this file used to say otherwise
 
 Every payload is in **metres**, with `"scale": "metric"` and `"unit": "m"`.
