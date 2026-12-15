@@ -910,7 +910,8 @@ class ChannelManager:
             ch_cfg = get_channel_config(channel_id) or {}
             sender_open_id = ctx.get('user_id', '')
             if (ch_cfg.get('bot_to_bot_enabled', False) and sender_open_id
-                    and any(bot.get('open_id') == sender_open_id
+                    and any(bot.get('chat_id') == ctx.get('chat_id')
+                            and bot.get('open_id') == sender_open_id
                             for bot in ch_cfg.get('trusted_bots', []))):
                 # 回复可信机器人的请求时自动 @ 它：飞书里不 @ 对方就收不到，LLM 常漏填 mention_open_id。
                 mention_open_id = sender_open_id

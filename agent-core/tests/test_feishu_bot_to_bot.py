@@ -695,6 +695,28 @@ class ChannelManagerBotReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.adapter.sent), 1)
         self.assertEqual(self.adapter.sent[0].mention_open_id, '')
 
+    async def test_trusted_bot_from_other_chat_does_not_auto_mention(self):
+        configs = config.main['channel_configs']
+        configs[0]['trusted_bots'] = [{
+            'id': 'peer', 'name': 'Peer bot',
+            'chat_id': 'oc_other_group', 'open_id': 'ou_peer',
+        }]
+        config.main['channel_configs'] = configs
+        self.manager._set_last_context(
+            'feishu_test', 'oc_group', 'ou_peer',
+            message_id='om_request', sender_type='bot', chat_type='group',
+            expect_reply=True,
+        )
+
+        result = await self.manager.send_to_channel(
+            'feishu_test', text='收到', source_message_id='om_request',
+        )
+
+        self.assertIn('Reply sent', result)
+        self.assertNotIn('bot mention', result)
+        self.assertEqual(len(self.adapter.sent), 1)
+        self.assertEqual(self.adapter.sent[0].mention_open_id, '')
+
     async def test_trusted_bot_final_message_does_not_auto_mention(self):
         configs = config.main['channel_configs']
         configs[0]['trusted_bots'] = [{
