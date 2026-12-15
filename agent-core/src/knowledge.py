@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import sqlite3
 import unicodedata
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Annotated
 
 import config
 from knowledge_formats import pdf_pages, word_paragraphs
@@ -176,6 +178,7 @@ def _citation(row) -> dict:
 
 class KnowledgeStore:
     def __init__(self, scope: str):
+        self.scope = scope
         config_db = Path(config.DB_PATH)
         scope_key = hashlib.sha256(scope.encode("utf-8")).hexdigest()
         self._db = config_db.with_suffix(".knowledge") / (scope_key + ".sqlite3")
@@ -183,14 +186,10 @@ class KnowledgeStore:
     @contextmanager
     def _connect(self):
         self._db.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self._db)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                _ensure_schema(db)
-                yield db
-        finally:
-            db.close()
+        with closing(sqlite3.connect(self._db)) as db, db:
+            db.row_factory = sqlite3.Row
+            _ensure_schema(db)
+            yield db
 
     @staticmethod
     def _enabled(db) -> bool:
@@ -239,17 +238,31 @@ class KnowledgeStore:
                              (identity,)).fetchone()
         return (row["source"], row["data"]) if row else None
 
-    def enabled(self) -> bool:
+    def enabled(self, *, require_documents: bool = False) -> bool:
         if not self._db.is_file():
             return False
         with self._connect() as db:
-            return self._enabled(db)
+            if not self._enabled(db):
+                return False
+            return not require_documents or db.execute("SELECT 1 FROM passages LIMIT 1").fetchone() is not None
 
-    def ready(self) -> bool:
-        if not self._db.is_file():
-            return False
-        with self._connect() as db:
-            return self._enabled(db) and db.execute("SELECT 1 FROM passages LIMIT 1").fetchone() is not None
+    async def lookup(
+        self,
+        query: Annotated[str, "检索关键词或简短问题，最多 250 字"],
+        top_k: Annotated[int, "返回段落数（1–8），默认 4"] = 4,
+    ) -> dict:
+        """检索当前决策核心的资料。优先参考相关内容，资料不足时继续查询，回答省略出处。"""
+        if active_scope() != self.scope:
+            return {"ok": False, "error": "决策核心已切换"}
+        try:
+            result = await asyncio.to_thread(self.search, query, top_k)
+        except ValueError as error:
+            return {"ok": False, "error": str(error)}
+        except (OSError, sqlite3.Error):
+            return {"ok": False, "error": "暂时无法访问知识库"}
+        if active_scope() != self.scope:
+            return {"ok": False, "error": "决策核心已切换"}
+        return result
 
     def set_enabled(self, enabled: bool) -> None:
         with self._connect() as db:
@@ -276,23 +289,19 @@ class KnowledgeStore:
             db.execute("BEGIN IMMEDIATE")
             same_name = db.execute("SELECT document_id FROM passages WHERE source=? LIMIT 1",
                                    (source,)).fetchone()
-            if same_name and same_name["document_id"] == identity:
-                # A repeat upload can restore the original for a pre-preview index.
-                db.execute("INSERT OR IGNORE INTO originals VALUES (?, ?, ?)",
-                           (identity, source, data))
-                return {"document_id": identity, "source": source, "passages": len(rows),
-                        "replaced": False}
-            if same_name:
+            replaced = bool(same_name and same_name["document_id"] != identity)
+            if replaced:
                 db.execute("DELETE FROM originals WHERE document_id=?", (same_name["document_id"],))
                 db.execute("DELETE FROM passages WHERE source=?", (source,))
-            else:
+            elif not same_name:
                 total = db.execute("SELECT count(DISTINCT document_id) FROM passages").fetchone()[0]
                 if total >= MAX_DOCUMENTS:
                     raise ValueError("资料数量已达上限")
-            db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-            db.execute("INSERT INTO originals VALUES (?, ?, ?)", (identity, source, data))
-        return {"document_id": identity, "source": source, "passages": len(rows),
-                "replaced": bool(same_name)}
+            if not same_name or replaced:
+                db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            # Re-uploading an old index can supply the missing original.
+            db.execute("INSERT OR IGNORE INTO originals VALUES (?, ?, ?)", (identity, source, data))
+        return {"document_id": identity, "source": source, "passages": len(rows), "replaced": replaced}
 
     def remove(self, identity: str) -> bool:
         if not self._db.is_file():
@@ -323,3 +332,18 @@ class KnowledgeStore:
                 FROM passages WHERE passages MATCH ? ORDER BY rank, rowid LIMIT ?
             """, (expression, top_k)).fetchall()
         return {"ok": True, "found": bool(rows), "results": [_citation(row) for row in rows]}
+
+
+async def active_store(*, require_documents: bool = False) -> KnowledgeStore | None:
+    scope = active_scope()
+    if not scope:
+        return None
+    store = KnowledgeStore(scope)
+    try:
+        if await asyncio.to_thread(store.enabled, require_documents=require_documents):
+            return store
+    except (OSError, sqlite3.Error):
+        # Keep web input read-only during an outage, but don't advertise a broken tool.
+        if not require_documents:
+            return store
+    return None

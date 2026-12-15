@@ -874,6 +874,8 @@ class Client():
         async def _race(configs, client_list, endpoint_dead, max_retries: int,
                         ladder: list | None = None, _override_model: str | None = None) -> dict:
             """在一组 endpoint 上竞速 + 按错误类型重试。endpoint_dead 原地改写。"""
+            if not retry:
+                max_retries = 0
             last_error = None
             for attempt in range(max_retries + 1):
                 # 筛选存活的 endpoint
@@ -998,7 +1000,7 @@ class Client():
         # 对话离开这台机器的人，在不知情时把对话发去了云端。
         if getattr(self, 'local_cfg', None):
             lclient, lcfg, target = await self._local_endpoint()
-            msg = await _race([lcfg], [lclient], [False], LOCAL_MAX_RETRIES if retry else 0,
+            msg = await _race([lcfg], [lclient], [False], LOCAL_MAX_RETRIES,
                               LOCAL_FIRST_TOKEN_TIMEOUTS_S)
             if isinstance(msg.get('_usage'), dict):
                 # 给主循环按本机的上下文容量提前压缩历史用，见 event/llm.py
@@ -1026,7 +1028,7 @@ class Client():
             client_list = self.client_list
             endpoint_dead = self._endpoint_dead
 
-        return await _race(configs, client_list, endpoint_dead, 2 if retry else 0, None, _override_model)
+        return await _race(configs, client_list, endpoint_dead, 2, None, _override_model)
 
     async def _local_endpoint(self):
         """(client, cfg, target)。本机用不了就抛 LocalModelUnavailable，说清楚为什么。

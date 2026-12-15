@@ -34,136 +34,106 @@ export function documentPreview(request) {
   const pages = dialog.querySelector('.knowledge-preview-pages');
   const previous = dialog.querySelector('.knowledge-preview-prev');
   const next = dialog.querySelector('.knowledge-preview-next');
-  let active;
+  function open(documentInfo, scope) {
+    if (dialog.open || !scope) return;
+    const path = `/documents/${encodeURIComponent(documentInfo.document_id)}`;
+    const query = new URLSearchParams({ scope });
+    const controller = new AbortController();
+    const { signal } = controller;
+    let url;
+    let page;
 
-  const isCurrent = state => active === state && dialog.open && !state.controller.signal.aborted;
-
-  function showPassages(state) {
-    viewKind.textContent = '查看原始 PDF';
-    content.replaceChildren();
-    for (const passage of state.preview.passages) {
-      const section = document.createElement('section');
-      const label = document.createElement('h4');
-      label.textContent = locationLabel(passage);
-      const excerpt = document.createElement('pre');
-      excerpt.textContent = passage.excerpt;
-      section.append(label, excerpt);
-      content.appendChild(section);
+    function close() {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+      content.replaceChildren();
+      dialog.close();
     }
-    previous.disabled = !state.preview.offset;
-    next.disabled = !state.preview.has_more;
-    pages.hidden = previous.disabled && next.disabled;
-    status.textContent = state.preview.has_original ? '索引正文' : '索引正文 · 重新上传可补齐原件';
-  }
 
-  function originalUrl(state) {
-    if (!state.original) {
-      state.original = request(`${state.path}/original?${state.query}`, { signal: state.controller.signal }, true)
-        .then(blob => {
-          if (!isCurrent(state)) return null;
-          state.url = URL.createObjectURL(blob);
-          return state.url;
-        }).catch(error => {
-          state.original = null;
-          throw error;
-        });
+    function showPdf() {
+      const frame = document.createElement('iframe');
+      frame.src = url;
+      frame.title = documentInfo.source;
+      frame.referrerPolicy = 'no-referrer';
+      content.replaceChildren(frame);
+      pages.hidden = true;
+      viewKind.textContent = '查看索引正文';
+      status.textContent = '';
     }
-    return state.original;
-  }
 
-  function showPdf(state) {
-    viewKind.textContent = '查看索引正文';
-    const frame = document.createElement('iframe');
-    frame.title = state.preview.source;
-    frame.src = state.url;
-    frame.referrerPolicy = 'no-referrer';
-    content.replaceChildren(frame);
-    pages.hidden = true;
-    status.textContent = '';
-  }
-
-  async function loadPassages(state, offset) {
-    pages.hidden = true;
-    status.textContent = '正在读取资料…';
-    try {
-      state.preview = await request(`${state.path}?${state.query}&offset=${offset}`, {
-        signal: state.controller.signal,
-      });
-      if (!isCurrent(state)) return;
-      download.hidden = !state.preview.has_original;
-      showPassages(state);
-      if (state.openPdf && state.preview.has_original) {
-        state.openPdf = false;
-        await originalUrl(state);
-        if (!isCurrent(state)) return;
-        viewKind.hidden = false;
-        showPdf(state);
+    function showText() {
+      content.replaceChildren();
+      for (const passage of page.passages) {
+        const label = document.createElement('h4');
+        label.textContent = locationLabel(passage);
+        const excerpt = document.createElement('pre');
+        excerpt.textContent = passage.excerpt;
+        content.append(label, excerpt);
       }
-    } catch (error) {
-      if (isCurrent(state)) status.textContent = error.message;
+      previous.disabled = !page.offset;
+      next.disabled = !page.has_more;
+      pages.hidden = download.disabled || (previous.disabled && next.disabled);
+      viewKind.textContent = '查看原始 PDF';
+      status.textContent = page.has_original ? '索引正文' : '索引正文 · 重新上传可补齐原件';
     }
-  }
 
-  previous.onclick = () => {
-    if (active?.preview) loadPassages(active, active.preview.offset - active.preview.page_size);
-  };
-  next.onclick = () => {
-    if (active?.preview) loadPassages(active, active.preview.offset + active.preview.page_size);
-  };
-  viewKind.onclick = () => {
-    if (!active?.url) return;
-    if (content.querySelector('iframe')) showPassages(active);
-    else showPdf(active);
-  };
-  download.onclick = async () => {
-    const state = active;
-    if (!state) return;
-    download.disabled = true;
-    try {
-      const url = await originalUrl(state);
-      if (!url || !isCurrent(state)) return;
+    async function run(action) {
+      download.disabled = viewKind.disabled = true;
+      pages.hidden = true;
+      try {
+        await action();
+      } catch (error) {
+        if (!signal.aborted) status.textContent = error.message;
+      } finally {
+        if (!signal.aborted) {
+          download.disabled = viewKind.disabled = false;
+          pages.hidden = !page || !!content.querySelector('iframe') || (!page.offset && !page.has_more);
+        }
+      }
+    }
+
+    async function original() {
+      if (url) return;
+      const blob = await request(`${path}/original?${query}`, { signal }, true);
+      if (!signal.aborted) url = URL.createObjectURL(blob);
+    }
+
+    async function load(offset, previewPdf = false) {
+      status.textContent = '正在读取资料…';
+      page = await request(`${path}?${query}&offset=${offset}`, { signal });
+      if (signal.aborted) return;
+      showText();
+      download.hidden = !page.has_original;
+      if (previewPdf && page.has_original) {
+        await original();
+        if (signal.aborted) return;
+        viewKind.hidden = false;
+        showPdf();
+      }
+    }
+
+    previous.onclick = () => run(() => load(page.offset - page.page_size));
+    next.onclick = () => run(() => load(page.offset + page.page_size));
+    viewKind.onclick = () => content.querySelector('iframe') ? showText() : showPdf();
+    download.onclick = () => run(async () => {
+      await original();
+      if (signal.aborted) return;
       const link = document.createElement('a');
       link.href = url;
-      link.download = state.preview.source;
+      link.download = documentInfo.source;
       link.click();
-    } catch (error) {
-      if (isCurrent(state)) status.textContent = error.message;
-    } finally {
-      if (isCurrent(state)) download.disabled = false;
-    }
-  };
-  function close() {
-    const state = active;
-    active = null;
-    state?.controller.abort();
-    if (state?.url) URL.revokeObjectURL(state.url);
-    content.replaceChildren();
-    dialog.close();
+    });
+    dialog.querySelector('.knowledge-preview-close').onclick = close;
+    dialog.oncancel = event => {
+      event.preventDefault();
+      close();
+    };
+    title.textContent = documentInfo.source;
+    dialog.setAttribute('aria-label', `预览 ${documentInfo.source}`);
+    download.hidden = viewKind.hidden = pages.hidden = true;
+    dialog.showModal();
+    run(() => load(0, /\.pdf$/i.test(documentInfo.source)));
   }
-  dialog.querySelector('.knowledge-preview-close').onclick = close;
-  dialog.oncancel = event => {
-    event.preventDefault();
-    close();
-  };
 
-  return {
-    dialog,
-    open(documentInfo, scope) {
-      if (dialog.open || !scope) return;
-      const state = {
-        path: `/documents/${encodeURIComponent(documentInfo.document_id)}`,
-        query: new URLSearchParams({ scope }),
-        openPdf: /\.pdf$/i.test(documentInfo.source),
-        controller: new AbortController(),
-      };
-      active = state;
-      title.textContent = documentInfo.source;
-      dialog.setAttribute('aria-label', `预览 ${documentInfo.source}`);
-      content.replaceChildren();
-      download.hidden = viewKind.hidden = pages.hidden = true;
-      download.disabled = false;
-      dialog.showModal();
-      loadPassages(state, 0);
-    },
-  };
+  return { dialog, open };
 }

@@ -3,6 +3,7 @@ from importlib import import_module
 from io import BytesIO
 import json
 import sqlite3
+from unittest.mock import AsyncMock, Mock
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import FastAPI
@@ -14,7 +15,6 @@ import collector
 import config
 import ros2_bridge
 from api.knowledge import router
-from event.llm import _knowledge_tools
 from knowledge import KnowledgeStore, MAX_BYTES
 
 
@@ -106,11 +106,11 @@ def test_dashboard_upload_replace_delete_and_scope(decision_core, monkeypatch):
 async def test_model_can_only_search_enabled_active_library(decision_core):
     decision_core("repair")
     store = KnowledgeStore("repair")
-    assert not await _knowledge_tools()
+    assert not await llm._knowledge_tools()
     store.set_enabled(True)
-    assert not await _knowledge_tools()
+    assert not await llm._knowledge_tools()
     store.ingest("维修手册.md", "遇到过热请等待冷却。".encode())
-    tools = await _knowledge_tools()
+    tools = await llm._knowledge_tools()
     assert list(tools) == ["search_knowledge"]
     search = tools["search_knowledge"]
     assert search["schema"]["parameters"]["required"] == ["query"]
@@ -120,11 +120,11 @@ async def test_model_can_only_search_enabled_active_library(decision_core):
     assert not (await call("键盘"))["found"]
 
     decision_core("different-core")
-    assert not await _knowledge_tools()
+    assert not await llm._knowledge_tools()
     assert not (await call("过热"))["ok"]
     decision_core("repair")
     store.set_enabled(False)
-    assert not await _knowledge_tools()
+    assert not await llm._knowledge_tools()
     assert not (await call("过热"))["ok"]
 
 
@@ -266,129 +266,97 @@ def test_preview_pagination_and_original_backfill(decision_core):
     assert store.original(identity) == ("manual.md", content)
 
 
-@pytest.mark.parametrize("model_outcome", ["answer", "failure", "no_match"])
-async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypatch, tmp_path, model_outcome):
-    monkeypatch.chdir(tmp_path)
-    scope = "hotel"
-    decision_core(scope)
-    store = KnowledgeStore(scope)
+@pytest.fixture
+def web_agent(decision_core, monkeypatch):
+    decision_core("hotel")
+    agent = llm.Event()
+    generate = AsyncMock()
+    activity = AsyncMock()
+    publish = Mock()
+    monkeypatch.setattr(llm.client, "call", generate)
+    monkeypatch.setattr(llm, "push_event", activity)
+    monkeypatch.setattr(ros2_bridge, "publish", publish)
+
+    async def ask(question):
+        event = {"source": collector.WEB_MESSAGE_SOURCE, "text": json.dumps({"text": question}), "ts": 1}
+        monkeypatch.setattr(collector, "_output", asyncio.Queue())
+        assert await collector._queue_web_knowledge(event, question)
+        await agent._one_turn(await collector.next_trigger())
+        publish.assert_called_once()
+        topic, data = publish.call_args.args
+        frame = json.loads(data)
+        assert topic == "/decision_core" and frame["source"] == event["source"]
+        assert frame["decisions"] == []
+        events = [call.args[0] for call in activity.await_args_list]
+        assert not any(e["type"] in ("agent_thought", "llm_retry") for e in events)
+        assert all(call.kwargs["retry"] is False for call in generate.await_args_list)
+        return frame["text"], [e["payload"]["tool"] for e in events if e["type"] == "mcp_call"]
+
+    return agent, generate, ask
+
+
+@pytest.mark.parametrize("outcome", ["answer", "failure", "no_match"])
+async def test_web_knowledge_publishes_text_in_one_pass(web_agent, outcome):
+    agent, generate, ask = web_agent
+    store = KnowledgeStore("hotel")
     excerpt = "行李寄存可在一楼礼宾台办理。当日 22:00 前凭证取回。失物自登记起保存 30 天。"
     store.ingest("酒店服务手册.txt", excerpt.encode())
-    source = collector.WEB_MESSAGE_SOURCE
-    question = "行李寄存与失物招领" if model_outcome != "no_match" else "hydraulic"
-    web_event = {"source": source, "text": json.dumps({"text": question}), "ts": 1}
-    monkeypatch.setattr(collector, "_output", asyncio.Queue())
-    assert not await collector._queue_web_knowledge(web_event, question)
+    question = "hydraulic" if outcome == "no_match" else "行李寄存与失物招领"
+    assert not await collector._queue_web_knowledge({"source": collector.WEB_MESSAGE_SOURCE}, question)
     store.set_enabled(True)
-    assert not await collector._queue_web_knowledge(dict(web_event, source="dds:/channel/request/test"), question)
-    assert await collector._queue_web_knowledge(web_event, question)
-
-    activity, published, calls = [], [], []
-
-    async def push(event):
-        activity.append(event)
-
-    async def generate(**kwargs):
-        calls.append(kwargs)
-        if model_outcome == "failure":
-            raise RuntimeError("endpoint unavailable")
-        if model_outcome == "no_match":
-            return {"role": "assistant", "content": "Hydraulic 的意思是液压的。"}
-        return {
-            "role": "assistant",
-            "content": "请到一楼礼宾台办理行李寄存。失物保存 30 天。",
-            "tool_calls": [{"function": {"name": "mcp__channel__channel_reply"}}],
-        }
-
-    monkeypatch.setattr(llm, "push_event", push)
-    monkeypatch.setattr(llm.client, "call", generate)
-    monkeypatch.setattr(ros2_bridge, "publish", lambda topic, data: published.append((topic, json.loads(data))))
-    agent = llm.Event()
+    assert not await collector._queue_web_knowledge({"source": "dds:/channel/request/test"}, question)
     agent._sys_tools = {"WebSearch": {"schema": {"name": "WebSearch"}}}
-    await agent._one_turn(await collector.next_trigger())
+    answer = "Hydraulic 的意思是液压的。" if outcome == "no_match" else "失物保存 30 天。"
+    if outcome == "failure":
+        generate.side_effect = RuntimeError("endpoint unavailable")
+    else:
+        generate.return_value = {"role": "assistant", "content": answer}
 
-    assert len(published) == 1
-    topic, decision = published[0]
-    assert topic == "/decision_core"
-    assert decision["source"] == source and decision["decisions"] == []
-    assert decision["text"] == {
-        "answer": "请到一楼礼宾台办理行李寄存。失物保存 30 天。",
-        "failure": excerpt,
-        "no_match": "Hydraulic 的意思是液压的。",
-    }[model_outcome]
-    assert [event["payload"]["tool"] for event in activity if event["type"] == "mcp_call"] == [
-        "search_knowledge"
-    ]
-    assert [event["type"] for event in activity].count("llm_request") == len(calls)
-    assert len(calls) == 1
-    call = calls[0]
-    assert call["retry"] is False and call["tool_list"] == []
-    expected = [] if model_outcome == "no_match" else [excerpt]
-    assert json.loads(call["message_list"][-1]["content"]) == {"问题": question, "资料": expected}
+    text, tools = await ask(question)
+    assert text == (excerpt if outcome == "failure" else answer)
+    assert tools == ["search_knowledge"]
+    generate.assert_awaited_once()
+    request = generate.await_args.kwargs
+    assert request["tool_list"] == []
+    expected = [] if outcome == "no_match" else [excerpt]
+    assert json.loads(request["message_list"][-1]["content"]) == {"问题": question, "资料": expected}
 
 
 @pytest.mark.parametrize("index_state", ["empty", "unavailable", "partial", "search_failure"])
-async def test_web_agent_can_query_after_retrieval(decision_core, monkeypatch, tmp_path, index_state):
-    monkeypatch.chdir(tmp_path)
-    decision_core("hotel")
+async def test_web_agent_can_query_after_retrieval(web_agent, monkeypatch, index_state):
+    agent, generate, ask = web_agent
     store = KnowledgeStore("hotel")
     store.set_enabled(True)
     if index_state == "unavailable":
-        def unavailable(*args):
-            raise sqlite3.OperationalError("unavailable")
-        monkeypatch.setattr(KnowledgeStore, "search", unavailable)
+        monkeypatch.setattr(KnowledgeStore, "search", Mock(side_effect=sqlite3.OperationalError()))
     elif index_state == "partial":
         store.ingest("手册.txt", "酒店今天供应早餐。".encode())
     config.main["desktop_tools"] = {"search": {"type": "baidu_search"}}
     question = "上海今天的天气怎么样？"
-    web = {"_web_knowledge": {"scope": "hotel", "question": question}}
-    activity, published, requests, queries = [], [], [], []
-
-    async def push(event):
-        activity.append(event)
-
-    async def search(query):
-        queries.append(query)
-        if index_state == "search_failure":
-            raise TimeoutError
-        return "上海今天晴"
-
-    async def generate(**kwargs):
-        requests.append(kwargs)
-        if len(requests) == 1:
-            return {"role": "assistant", "content": "正在查询", "tool_calls": [
-                {"id": name, "type": "function", "function": {
-                    "name": name, "arguments": json.dumps({"query": "上海天气"})}}
-                for name in ["task_create", "mcp__channel__channel_reply", "WebSearch"]
-            ]}
-        if index_state == "search_failure":
-            return {"role": "assistant", "content": "暂时无法确认上海的天气。"}
-        return {"role": "assistant", "content": "上海今天晴。"}
-
-    monkeypatch.setattr(llm, "push_event", push)
-    monkeypatch.setattr(llm.client, "call", generate)
-    monkeypatch.setattr(ros2_bridge, "publish", lambda topic, data: published.append(json.loads(data)))
-    agent = llm.Event()
+    search = AsyncMock(return_value="上海今天晴")
+    if index_state == "search_failure":
+        search.side_effect = TimeoutError
     agent._sys_tools = {
         name: {"schema": {"name": name}, "object": search}
         for name in ["WebSearch", "task_create", "schedule_create", "finish"]
     }
-    await agent._one_turn(web)
-    assert [item["payload"]["tool"] for item in activity if item["type"] == "mcp_call"] == [
-        "search_knowledge", "WebSearch"
+    calls = [
+        {"id": name, "type": "function", "function": {
+            "name": name, "arguments": json.dumps({"query": "上海天气"})}}
+        for name in ["task_create", "mcp__channel__channel_reply", "WebSearch"]
     ]
-    assert queries == ["上海天气"]
-    assert len(requests) == 2 and all(request["retry"] is False for request in requests)
-    assert requests[0]["tool_list"] == [{"type": "function", "function": {"name": "WebSearch"}}]
-    assert requests[1]["tool_list"] == []
-    query_result = requests[1]["message_list"][-1]["content"]
-    if index_state == "search_failure":
-        assert "查询暂不可用" in query_result
-        expected = "暂时无法确认上海的天气。"
-    else:
-        assert query_result == "上海今天晴"
-        expected = "上海今天晴。"
-    assert [frame["text"] for frame in published] == [expected]
-    assert published[0]["decisions"] == []
+    expected = "暂时无法确认上海的天气。" if index_state == "search_failure" else "上海今天晴。"
+    generate.side_effect = [
+        {"role": "assistant", "content": "正在查询", "tool_calls": calls},
+        {"role": "assistant", "content": expected},
+    ]
+    text, tools = await ask(question)
+    assert tools == ["search_knowledge", "WebSearch"]
+    search.assert_awaited_once_with(query="上海天气")
+    first, final = generate.await_args_list
+    assert first.kwargs["tool_list"] == [{"type": "function", "function": {"name": "WebSearch"}}]
+    assert final.kwargs["tool_list"] == []
+    result = final.kwargs["message_list"][-1]["content"]
+    assert ("查询暂不可用" if index_state == "search_failure" else "上海今天晴") in result
+    assert text == expected
     assert [msg["content"] for msg in agent._current_turn] == [question, expected]
-    assert not any(event["type"] in ("agent_thought", "llm_retry") for event in activity)

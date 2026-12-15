@@ -87,7 +87,7 @@ async def call(
         cancel_event=cancel_event,
         reconsider_event=reconsider_event,
         model_override=model_override,
-        **({} if retry else {'retry': False}),
+        retry=retry,
     )
 
     # Log response

@@ -18,7 +18,6 @@ collector.py — 双队列事件收集器。
 import asyncio
 import datetime
 import json as _json
-import sqlite3
 import time
 from collections import deque
 
@@ -1232,17 +1231,11 @@ async def _queue_web_knowledge(ev: dict, question: str) -> bool:
     """Keep web knowledge questions out of mixed batches and steering."""
     if ev['source'] != WEB_MESSAGE_SOURCE or not question.strip():
         return False
-    scope = knowledge.active_scope()
-    if not scope:
+    store = await knowledge.active_store()
+    if not store:
         return False
-    try:
-        if not await asyncio.to_thread(knowledge.KnowledgeStore(scope).enabled):
-            return False
-    except (OSError, sqlite3.Error):
-        # Let the read-only path report an unavailable index in the dashboard.
-        pass
     trigger = _build_trigger([ev], urgent=True)
-    trigger['_web_knowledge'] = {'scope': scope, 'question': question.strip()}
+    trigger['_web_knowledge'] = {'scope': store.scope, 'question': question.strip()}
     await _output.put(trigger)
     return True
 

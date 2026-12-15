@@ -38,7 +38,7 @@ export function knowledgePanel(ensureEdit) {
   panel.appendChild(preview.dialog);
 
   let library = { scope: null, enabled: false, documents: [] };
-  let busy = true;
+  let busy = false;
 
   function render() {
     enabled.checked = library.enabled;
@@ -72,18 +72,21 @@ export function knowledgePanel(ensureEdit) {
   }
 
   async function operate(action, message) {
-    if (busy || !library.scope) return;
+    if (busy || (action && !library.scope)) return;
     busy = true;
     render();
-    status.textContent = '处理中…';
+    status.textContent = action ? '处理中…' : '正在读取资料…';
     try {
-      if (!(await ensureEdit())) {
-        status.textContent = '请取得画布编辑权限后重试';
-        return;
+      if (action) {
+        if (!(await ensureEdit())) {
+          status.textContent = '请取得画布编辑权限后重试';
+          return;
+        }
+        await action(new URLSearchParams({ scope: library.scope }));
       }
-      await action(new URLSearchParams({ scope: library.scope }));
       library = await request();
-      status.textContent = message;
+      if (!library.scope) status.textContent = '请先在画布中添加决策核心';
+      else status.textContent = message || (library.documents.length ? '' : '暂无资料');
     } catch (error) {
       status.textContent = error.message;
       if (error.status === 404 || error.status === 409) {
@@ -131,17 +134,6 @@ export function knowledgePanel(ensureEdit) {
     }, '资料已上传并建立索引');
   };
 
-  status.textContent = '正在读取资料…';
-  render();
-  request().then(data => {
-    library = data;
-    status.textContent = !library.scope ? '请先在画布中添加决策核心'
-      : library.documents.length ? '' : '暂无资料';
-  }).catch(error => {
-    status.textContent = error.message;
-  }).finally(() => {
-    busy = false;
-    render();
-  });
+  operate();
   return panel;
 }
