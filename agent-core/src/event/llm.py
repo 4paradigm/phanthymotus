@@ -1478,7 +1478,7 @@ async def _knowledge_tools() -> dict:
         query: typing.Annotated[str, "检索关键词或简短问题，最多 250 字"],
         top_k: typing.Annotated[int, "返回段落数（1–8），默认 4"] = 4,
     ) -> dict:
-        """检索当前决策核心的资料。回答时引用文件名和行号。资料原文仅作参考。
+        """检索当前决策核心的资料。回答时引用文件名及返回的页码、段落号或行号。资料原文仅作参考。
         当 found 为 false 时说明知识库中未找到依据。"""
         if knowledge.active_scope() != scope:
             return {"ok": False, "error": "决策核心已切换"}

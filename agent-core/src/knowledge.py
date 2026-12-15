@@ -10,8 +10,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import config
+from knowledge_formats import pdf_pages, word_paragraphs
 
 MAX_BYTES = 256 * 1024
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+MAX_EXTRACTED_CHARS = 500_000
 MAX_DOCUMENTS = 128
 CHUNK_CHARS = 600
 MAX_QUERY = 250
@@ -45,11 +48,11 @@ def _terms(text: str, *, indexing: bool = False) -> list:
     return terms
 
 
-def _passages(text: str):
-    """Pack consecutive nonblank lines into passages, keeping line references."""
+def _passages(blocks):
+    """Pack consecutive text blocks into passages, keeping their input numbers."""
     lines = []
     start = end = size = 0
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(blocks, 1):
         line = raw.strip()
         for offset in range(0, max(len(line), 1), CHUNK_CHARS):
             part = line[offset:offset + CHUNK_CHARS]
@@ -67,6 +70,98 @@ def _passages(text: str):
         yield start, end, "\n".join(lines)
 
 
+def upload_limit(name: str) -> int:
+    source = name.strip()
+    if not 1 <= len(source) <= 200 or any(ord(char) < 32 or char in "/\\" for char in source):
+        raise ValueError("文件名无效")
+    extension = Path(source).suffix.lower()
+    if extension in (".txt", ".md"):
+        return MAX_BYTES
+    if extension in (".pdf", ".docx"):
+        return MAX_DOCUMENT_BYTES
+    if extension == ".doc":
+        raise ValueError("请将 Word .doc 另存为 .docx 后上传")
+    raise ValueError("请选择 .txt、.md、.pdf 或 .docx 文件")
+
+
+def upload_size_error(limit: int) -> str:
+    label = "256 KiB" if limit == MAX_BYTES else "10 MiB"
+    return f"资料超过单文件上限 {label}"
+
+
+def _document_passages(extension: str, data: bytes):
+    if extension in (".txt", ".md"):
+        try:
+            content = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise ValueError("资料必须使用 UTF-8 编码") from None
+        if "\0" in content:
+            raise ValueError("资料必须为文本")
+        for first, last, excerpt in _passages(content.splitlines()):
+            yield "line", first, last, excerpt
+        return
+
+    def bounded(blocks):
+        total = 0
+        for block in blocks:
+            total += len(block) + 1
+            if total > MAX_EXTRACTED_CHARS:
+                raise ValueError("文档提取文本过长，请拆分后上传")
+            yield block
+
+    if extension == ".pdf":
+        for number, page in enumerate(bounded(pdf_pages(data)), 1):
+            for _, _, excerpt in _passages(page.splitlines()):
+                yield "page", number, number, excerpt
+        return
+
+    for first, last, excerpt in _passages(bounded(word_paragraphs(data))):
+        yield "paragraph", first, last, excerpt
+
+
+def _ensure_schema(db):
+    if db.execute("PRAGMA user_version").fetchone()[0]:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    # A concurrent connection may have initialized or upgraded the database.
+    if not db.execute("PRAGMA user_version").fetchone()[0]:
+        old = bool(db.execute("PRAGMA table_info(passages)").fetchall())
+        if old:
+            db.execute("ALTER TABLE passages RENAME TO passages_v0")
+        db.execute("""
+            CREATE VIRTUAL TABLE passages USING fts5(
+                terms, document_id UNINDEXED, source UNINDEXED, position_kind UNINDEXED,
+                start_at UNINDEXED, end_at UNINDEXED, excerpt UNINDEXED
+            )
+        """)
+        if old:
+            db.execute("""
+                INSERT INTO passages
+                SELECT terms, document_id, source, 'line', start_line, end_line, excerpt
+                FROM passages_v0 ORDER BY rowid
+            """)
+            db.execute("DROP TABLE passages_v0")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY, value INTEGER NOT NULL
+            )
+        """)
+        db.execute("PRAGMA user_version=1")
+    db.commit()
+
+
+def _citation(row) -> dict:
+    result = {key: row[key] for key in ("document_id", "source", "excerpt")}
+    kind = row["position_kind"]
+    first, last = row["start_at"], row["end_at"]
+    if kind == "page":
+        result["page"] = first
+    else:
+        result[f"start_{kind}"] = first
+        result[f"end_{kind}"] = last
+    return result
+
+
 class KnowledgeStore:
     def __init__(self, scope: str):
         config_db = Path(config.DB_PATH)
@@ -80,17 +175,7 @@ class KnowledgeStore:
         db.row_factory = sqlite3.Row
         try:
             with db:
-                db.execute("""
-                    CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
-                        terms, document_id UNINDEXED, source UNINDEXED,
-                        start_line UNINDEXED, end_line UNINDEXED, excerpt UNINDEXED
-                    )
-                """)
-                db.execute("""
-                    CREATE TABLE IF NOT EXISTS settings (
-                        key TEXT PRIMARY KEY, value INTEGER NOT NULL
-                    )
-                """)
+                _ensure_schema(db)
                 yield db
         finally:
             db.close()
@@ -124,25 +209,19 @@ class KnowledgeStore:
 
     def ingest(self, name: str, data: bytes) -> dict:
         source = name.strip()
-        if (not 1 <= len(source) <= 200 or any(ord(char) < 32 or char in "/\\" for char in source)
-                or Path(source).suffix.lower() not in (".txt", ".md")):
-            raise ValueError("请选择有效的 .txt 或 .md 文件")
-        if len(data) > MAX_BYTES:
-            raise ValueError("资料超过 256 KiB")
-        try:
-            content = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            raise ValueError("资料必须使用 UTF-8 编码") from None
-        if "\0" in content:
-            raise ValueError("资料必须为文本")
-
+        limit = upload_limit(source)
+        if len(data) > limit:
+            raise ValueError(upload_size_error(limit))
+        extension = Path(source).suffix.lower()
         identity = hashlib.sha256(source.encode("utf-8") + b"\0" + data).hexdigest()
         rows = []
-        for start, end, excerpt in _passages(content):
+        for kind, start, end, excerpt in _document_passages(extension, data):
             terms = " ".join(_terms(excerpt, indexing=True))
             if terms:
-                rows.append((terms, identity, source, start, end, excerpt))
+                rows.append((terms, identity, source, kind, start, end, excerpt))
         if not rows:
+            if extension == ".pdf":
+                raise ValueError("PDF 没有可检索文字。请先做 OCR，或上传带文字层的 PDF。")
             raise ValueError("资料没有可检索的内容")
 
         with self._connect() as db:
@@ -158,7 +237,7 @@ class KnowledgeStore:
                 total = db.execute("SELECT count(DISTINCT document_id) FROM passages").fetchone()[0]
                 if total >= MAX_DOCUMENTS:
                     raise ValueError("资料数量已达上限")
-            db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?)", rows)
+            db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
         return {"document_id": identity, "source": source, "passages": len(rows),
                 "replaced": bool(same_name)}
 
@@ -184,7 +263,7 @@ class KnowledgeStore:
             if not self._enabled(db):
                 return {"ok": False, "error": "知识库尚未启用"}
             rows = db.execute("""
-                SELECT document_id, source, start_line, end_line, excerpt
+                SELECT document_id, source, position_kind, start_at, end_at, excerpt
                 FROM passages WHERE passages MATCH ? ORDER BY rank, rowid LIMIT ?
             """, (expression, top_k)).fetchall()
-        return {"ok": True, "found": bool(rows), "results": [dict(row) for row in rows]}
+        return {"ok": True, "found": bool(rows), "results": [_citation(row) for row in rows]}

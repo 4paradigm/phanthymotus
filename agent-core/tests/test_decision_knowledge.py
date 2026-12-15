@@ -1,3 +1,7 @@
+from io import BytesIO
+import sqlite3
+from zipfile import ZIP_DEFLATED, ZipFile
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
@@ -98,3 +102,114 @@ async def test_model_can_only_search_enabled_active_library(decision_core):
     store.set_enabled(False)
     assert not await _knowledge_tools()
     assert not (await call("过热"))["ok"]
+
+
+def _pdf(*texts):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    for text in texts:
+        page = writer.add_blank_page(width=612, height=792)
+        if text:
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({
+                    NameObject("/F1"): DictionaryObject({
+                        NameObject("/Type"): NameObject("/Font"),
+                        NameObject("/Subtype"): NameObject("/Type1"),
+                        NameObject("/BaseFont"): NameObject("/Helvetica"),
+                    })
+                })
+            })
+            content = DecodedStreamObject()
+            content.set_data(f"BT /F1 12 Tf 24 700 Td ({text}) Tj ET".encode("ascii"))
+            page.replace_contents(content)
+
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def _docx():
+    output = BytesIO()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", """
+          <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            <Override PartName="/word/document.xml"
+              ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+          </Types>""")
+        archive.writestr("_rels/.rels", """
+          <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Target="word/document.xml"
+              Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>
+          </Relationships>""")
+        archive.writestr("word/document.xml", """
+          <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+              <w:p><w:r><w:t>维修指南</w:t></w:r></w:p>
+              <w:p/>
+              <w:tbl><w:tr><w:tc><w:p>
+                <w:r><w:t>环境温</w:t></w:r><w:r><w:t>度超过上限后停止运行。</w:t></w:r>
+              </w:p></w:tc></w:tr></w:tbl>
+            </w:body>
+          </w:document>""")
+    return output.getvalue()
+
+
+def test_pdf_and_word_upload_return_source_locations(decision_core):
+    decision_core("formats")
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    with TestClient(app) as client:
+        path = "/api/knowledge"
+        scope = {"scope": "formats"}
+        for name, payload in (("manual.PDF", _pdf("Introduction", "Hydraulic pressure sensor")),
+                              ("设备维修.docx", _docx())):
+            uploaded = client.post(path + "/documents", params={**scope, "name": name}, content=payload)
+            assert uploaded.status_code == 201, uploaded.text
+        assert client.put(path + "/settings", params=scope, json={"enabled": True}).status_code == 200
+        store = KnowledgeStore("formats")
+        hit = store.search("hydraulic")["results"][0]
+        assert (hit["source"], hit["page"], hit["excerpt"]) == (
+            "manual.PDF", 2, "Hydraulic pressure sensor",
+        )
+        hit = store.search("环境温度")["results"][0]
+        assert (hit["source"], hit["start_paragraph"], hit["end_paragraph"], hit["excerpt"]) == (
+            "设备维修.docx", 3, 3, "环境温度超过上限后停止运行。",
+        )
+        assert client.delete(path + "/documents/" + hit["document_id"], params=scope).status_code == 200
+        assert not store.search("环境温度")["found"]
+
+        blank = client.post(path + "/documents", params={**scope, "name": "manual.PDF"}, content=_pdf(""))
+        assert blank.status_code == 400 and "OCR" in blank.json()["detail"]
+        assert store.search("hydraulic")["found"]
+        legacy = client.post(path + "/documents", params={**scope, "name": "old.doc"}, content=b"x")
+        assert legacy.status_code == 400 and "另存为" in legacy.json()["detail"]
+
+
+def test_existing_text_index_is_upgraded_with_line_references(decision_core):
+    decision_core("upgrade")
+    original = KnowledgeStore("upgrade")
+    original._db.parent.mkdir(parents=True)
+    db = sqlite3.connect(original._db)
+    try:
+        with db:
+            db.execute("""CREATE VIRTUAL TABLE passages USING fts5(
+                terms, document_id UNINDEXED, source UNINDEXED, start_line UNINDEXED,
+                end_line UNINDEXED, excerpt UNINDEXED
+            )""")
+            db.execute("INSERT INTO passages VALUES ('battery', 'old', 'guide.md', 2, 3, 'Battery care')")
+            db.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+            db.execute("INSERT INTO settings VALUES ('enabled', 1)")
+    finally:
+        db.close()
+
+    hit = original.search("battery")["results"][0]
+    assert hit == {
+        "document_id": "old", "source": "guide.md", "start_line": 2, "end_line": 3,
+        "excerpt": "Battery care",
+    }
+    original.ingest("new.pdf", _pdf("Hydraulic sensor"))
+    assert original.search("battery")["found"]
+    assert original.search("hydraulic")["results"][0]["page"] == 1

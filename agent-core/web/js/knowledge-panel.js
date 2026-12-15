@@ -1,5 +1,6 @@
 const ENDPOINT = '/api/knowledge';
-const MAX_FILE_BYTES = 256 * 1024;
+const TEXT_LIMIT = 256 * 1024;
+const DOCUMENT_LIMIT = 10 * 1024 * 1024;
 
 async function request(path = '', options) {
   const response = await fetch(ENDPOINT + path, options);
@@ -20,9 +21,9 @@ export function knowledgePanel(ensureEdit) {
     <div class="knowledge-actions">
       <label><input type="checkbox" class="knowledge-enabled"> 启用知识库</label>
       <button type="button" class="tool-config-options-btn knowledge-upload">上传资料</button>
-      <input type="file" hidden accept=".txt,.md">
+      <input type="file" hidden accept=".txt,.md,.pdf,.docx">
     </div>
-    <p class="tool-config-help">支持 UTF-8 的 .txt 和 .md，单文件最大 256 KiB。</p>
+    <p class="tool-config-help">支持 PDF、Word（.docx）和 UTF-8 文本（.txt、.md）。PDF 和 Word 每份最多 10 MiB，文本每份最多 256 KiB。</p>
     <ul class="knowledge-documents"></ul>
     <p class="tool-config-help knowledge-status" role="status"></p>
   `;
@@ -101,8 +102,14 @@ export function knowledgePanel(ensureEdit) {
     const file = picker.files[0];
     picker.value = '';
     if (!file) return;
-    if (!/\.(txt|md)$/i.test(file.name) || file.size > MAX_FILE_BYTES) {
-      status.textContent = '请选择不超过 256 KiB 的 .txt 或 .md 文件';
+    const isText = /\.(txt|md)$/i.test(file.name);
+    if (!isText && !/\.(pdf|docx)$/i.test(file.name)) {
+      status.textContent = /\.doc$/i.test(file.name) ? '请将 Word .doc 另存为 .docx 后上传'
+        : '请选择 .pdf、.docx、.txt 或 .md 文件';
+      return;
+    }
+    if (file.size > (isText ? TEXT_LIMIT : DOCUMENT_LIMIT)) {
+      status.textContent = isText ? '文本资料超过 256 KiB' : 'PDF 或 Word 资料超过 10 MiB';
       return;
     }
     if (library.documents.some(entry => entry.source === file.name)

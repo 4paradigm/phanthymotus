@@ -28,6 +28,9 @@ async def _storage_call(operation, *args):
         return await run_in_threadpool(operation, *args)
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
+    except ModuleNotFoundError as error:
+        log.exception("Knowledge document parser unavailable")
+        raise HTTPException(503, "文档解析组件缺失，请更新 Agent Core") from error
     except (OSError, sqlite3.Error) as error:
         log.exception("Knowledge storage operation failed")
         raise HTTPException(503, "暂时无法访问知识库") from error
@@ -51,12 +54,16 @@ async def set_enabled(scope: str, settings: Settings):
 @router.post("/documents", status_code=201)
 async def upload(request: Request, scope: str, name: str):
     _active_store(scope)
+    try:
+        limit = knowledge.upload_limit(name)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
     # Read the file directly. This bounds chunked uploads before any parsing or
     # persistence and never treats the browser's filename as a filesystem path.
     data = bytearray()
     async for chunk in request.stream():
-        if len(data) + len(chunk) > knowledge.MAX_BYTES:
-            raise HTTPException(413, "资料超过 256 KiB")
+        if len(data) + len(chunk) > limit:
+            raise HTTPException(413, knowledge.upload_size_error(limit))
         data.extend(chunk)
     return await _storage_call(_active_store(scope).ingest, name, bytes(data))
 
