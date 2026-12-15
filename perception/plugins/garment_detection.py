@@ -1,9 +1,4 @@
 """garment perception. Input is BGR, coordinates are image pixels."""
-import argparse
-import json
-import sys
-from pathlib import Path
-
 import cv2
 import numpy as np
 
@@ -156,23 +151,6 @@ def collar_center(frame, notch, width):
     return [x, y + max(scores)[1]//2]
 
 
-def draw_points(frame, data):
-    scale = max(.5, frame.shape[1]/2250)
-    for group, color in (("references_px", (255, 180, 30)), ("candidates_px", (0, 150, 255)),
-                         ("neck", (220, 60, 235))):
-        points = data.get(group, {})
-        if group == "neck" and data.get("collar_px"):
-            points = {"collar": data["collar_px"]}
-        for name, pt in points.items():
-            cv2.circle(frame, tuple(pt), int(13*scale), color, -1)
-            label = name.replace("_tip", "")
-            tw = cv2.getTextSize(label, 0, scale, 2)[0][0]
-            tx = min(max(2, pt[0]-tw//2), frame.shape[1]-tw-3)
-            ty = pt[1]+int(52*scale) if pt[1] < 85*scale else pt[1]-int(24*scale)
-            for ink, thickness in [((20, 20, 20), 5), (color, 2)]:
-                cv2.putText(frame, label, (tx, ty), 0, scale, ink, thickness, cv2.LINE_AA)
-
-
 def upright_angle(pts):
     """Rotation (deg) that minimises the garment's rotated bounding area."""
     pts = np.float32(pts).reshape(-1, 2)
@@ -265,33 +243,3 @@ class GarmentDetector:
         elif data["objects"]:
             data["status"] = "uncertain_or_other"
         return data
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--weights", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("images", nargs="+", type=Path)
-    args = parser.parse_args()
-    print("Output:", args.out)
-    args.out.mkdir(parents=True, exist_ok=True)
-    detector = GarmentDetector(args.weights)
-    for path in args.images:
-        frame = cv2.imread(str(path))
-        if frame is None:
-            raise ValueError(f"Cannot read {path}")
-        data = detector.detect(frame)
-        data["image"] = path.name
-        if data.get("outline_px"):
-            cv2.polylines(frame, [np.int32(data["outline_px"])], True, (0, 230, 130), 3)
-        draw_points(frame, data)
-        cv2.putText(frame, data["status"], (12, 32), 0, .75, (0, 220, 255), 2)
-        (args.out / (path.name + ".json")).write_text(json.dumps(data, indent=2), encoding="utf8")
-        if not cv2.imwrite(str(args.out / (path.name + ".preview.jpg")), frame):
-            raise IOError("Cannot save preview")
-        print(path.name, data["status"], data.get("edges"),
-              [(o["category"], o["confidence"]) for o in data["objects"]])
-
-
-if __name__ == "__main__":
-    sys.exit(main())

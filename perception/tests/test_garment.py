@@ -11,7 +11,7 @@ from plugins.garment_detection import (back_project, inspect_outline,
 from plugins.garment_depth import Stability, calibration, measure
 
 from plugins.garment_fold2d import plan, plan_from_outline, reflect
-from plugins.garment_frame import load_extrinsics, parse_matrix, to_base
+from tools.garment_frame import load_extrinsics, parse_matrix, to_base
 from plugins.garment import load_detector
 
 SHIRT = [[60, 20], [140, 20], [180, 40], [180, 70], [140, 70], [140, 180],
@@ -197,6 +197,15 @@ class TestDepth(unittest.TestCase):
     def test_bad_depth_payload(self):
         with self.assertRaises(ValueError):
             measure(stub_data(), zlib.compress(b"short"), depth_calibration())
+
+    def test_depth_zlib_bomb_is_bounded_before_inflating(self):
+        data = depth_calibration()
+        size = 2 * data["depth"]["width"] * data["depth"]["height"]
+        bomb = zlib.compress(b"\0" * (size * 2), 9)
+        self.assertLess(len(bomb), 2000)
+        with self.assertRaisesRegex(ValueError, "Invalid compressed depth frame"):
+            measure(stub_data(), bomb, data)
+        self.assertEqual(len(zlib.decompress(bomb)), size * 2)
 
     def test_stability_requires_three_consistent_samples(self):
         stable = Stability()

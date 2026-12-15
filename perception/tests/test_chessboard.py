@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from plugins.garment_chessboard import (board_homography, fit_base_board,
+from tools.garment_chessboard import (board_homography, fit_base_board,
                                                    find_corners, object_points,
                                                    table_homography)
 from plugins.garment_table import load, pixel_to_base

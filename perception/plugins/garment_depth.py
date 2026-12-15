@@ -61,11 +61,16 @@ def decode(payload, cal):
     width, height = depth["width"], depth["height"]
     if not 0 < len(payload) <= MAX_DEPTH_BYTES:
         raise ValueError("Invalid depth frame size")
+    size = 2 * width * height
     try:
-        raw = zlib.decompress(payload)
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(payload, size + 1)
+        if len(raw) > size or inflater.unconsumed_tail:
+            raise ValueError("Invalid compressed depth frame")
+        raw += inflater.flush(size + 1 - len(raw))
     except zlib.error as exc:
         raise ValueError("Invalid compressed depth frame") from exc
-    if len(raw) != 2 * width * height:
+    if len(raw) != size:
         raise ValueError("Depth frame size mismatch")
     return np.frombuffer(raw, "<u2").reshape(height, width)
 

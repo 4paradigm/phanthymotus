@@ -5,8 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
-from plugins.garment_camera_calibration import fit
-from plugins.garment_frame import load_extrinsics, to_base
+from tools.garment_camera_calibration import fit
+from tools.garment_frame import load_extrinsics, to_base
 
 
 def rotation(axis, angle):

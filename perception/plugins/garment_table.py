@@ -20,7 +20,7 @@ def _matrix(values, shape, name):
 
 
 def load(path):
-    """Load and validate the table calibration written by garment_chessboard."""
+    """Load and validate the table calibration written by tools/garment_chessboard.py."""
     if not path or not Path(path).is_file():
         raise ValueError("Missing table calibration file")
     try:

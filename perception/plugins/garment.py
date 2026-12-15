@@ -207,7 +207,6 @@ class GarmentPlugin:
         detection['topic_out'] = [JSON_PORT]
         folding = tool('folding', 'Review silhouette after each manual fold; no motion',
                        ['preview_right', 'preview', 'check_next', 'reset'], [JSON_PORT])
-        folding['inputSchema']['x-manual-execution'] = True
         return [detection, folding]
 
     def dispatch(self, name, args):

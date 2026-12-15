@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 try:
-    from plugins.garment_camera_calibration import fit_points
+    from tools.garment_camera_calibration import fit_points
 except ImportError:  # direct execution from this directory
     from garment_camera_calibration import fit_points
 
