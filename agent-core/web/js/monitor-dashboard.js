@@ -54,7 +54,6 @@ export function deactivate() {
   for (const card of _cards.values()) {
     clearTimeout(card.staleTimer);
     clearTimeout(card.retryTimer);
-    card.generation = (card.generation || 0) + 1;
     card.ws?.close();
     card.renderer?.unmount?.();
   }
@@ -467,11 +466,10 @@ function _wsHandler(topicPath, getRenderer, format, socket) {
       // Only bus JPEG previews have observable frames here. video/* URL streams
       // and depth renderers do not share this protocol.
       if (!(ev.data instanceof ArrayBuffer) || !ev.data.byteLength) return;
-      const generation = owner.generation || 0;
       const sequence = owner.sequence = (owner.sequence || 0) + 1;
       getRenderer().onData(ev.data, format, () => {
         if (_cards.get(topicPath) !== owner || owner.ws !== socket
-            || (owner.generation || 0) !== generation || sequence < (owner.delivered || 0)) return false;
+            || sequence < (owner.delivered || 0)) return false;
         owner.delivered = sequence;
         owner.gotData = true;
         owner.el.classList.add('has-data');
@@ -479,7 +477,7 @@ function _wsHandler(topicPath, getRenderer, format, socket) {
         status.hidden = true;
         clearTimeout(owner.staleTimer);
         owner.staleTimer = setTimeout(() => {
-          if (_cards.get(topicPath) === owner && (owner.generation || 0) === generation) status.hidden = false;
+          if (_cards.get(topicPath) === owner) status.hidden = false;
         }, 10000);
         return true;
       });
@@ -497,10 +495,6 @@ function _wsHandler(topicPath, getRenderer, format, socket) {
 function _refreshRenderer(topicPath) {
   const card = _cards.get(topicPath);
   if (!card) return;
-  clearTimeout(card.staleTimer);
-  card.generation = (card.generation || 0) + 1;
-  const stale = card.el.querySelector('.monitor-video-stale');
-  if (stale) { stale.hidden = true; card.gotData = false; card.el.classList.remove('has-data'); }
   const body = card.el.querySelector('.monitor-card-body');
   card.renderer?.unmount?.();
   body.innerHTML = '';

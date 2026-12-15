@@ -126,12 +126,3 @@ test('in-flight decode cannot update a removed card', () => {
   assert.equal(f.timers.size, 0);
   assert.equal(a.c.gotData, undefined);
 });
-
-test('renderer rebuild invalidates in-flight decode', () => {
-  const f = fixture(), a = f.card('/a');
-  const complete = a.send();
-  a.c.generation = 1;
-  assert.equal(complete(), false);
-  assert.equal(f.timers.size, 0);
-  assert.equal(a.c.gotData, undefined);
-});
