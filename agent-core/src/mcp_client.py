@@ -844,6 +844,12 @@ def canonical_tool_name(full_name: str) -> str:
     strip the repeated `<mcp_id>__` prefix when `full_name` is not already in
     `split_map` or declared as a bare tool, and the remainder after the last
     `__` is a declared tool of `mcp_id`.
+
+    Do not call this from a consumer. `normalize_tool_call_names()` below is the
+    single place a model-written name is repaired; everything downstream of the
+    LLM boundary — `call_tool`, `offered_name`, `_needs_barrier`, `_is_sensor`,
+    `resolve_tool_binding`, the recorded history — is entitled to assume the name
+    it holds is already canonical.
     """
     if not isinstance(full_name, str) or not full_name.startswith('mcp__'):
         return full_name
@@ -863,6 +869,54 @@ def canonical_tool_name(full_name: str) -> str:
     return full_name
 
 
+def normalize_tool_call_names(tool_calls: list) -> dict:
+    """Repair the model's tool-call names **in place**, once, at the LLM boundary.
+
+    Returns `{tool_call_id: name_the_model_actually_wrote}` for every call that was
+    repaired, so the dispatcher can tell the model what it got wrong.
+
+    Two reasons this lives at the boundary rather than inside each consumer.
+
+    **One repair site, not N.** The consumers of a tool name are `call_tool`,
+    `offered_name`, `resolve_tool_binding`, `_needs_barrier`, `_is_utterance`,
+    `_is_sensor`, the activity stream and the recorded history — and normalizing in
+    each makes every future consumer responsible for remembering. `offered_name`
+    already shows how that ends: its docstring promises "认的写法和 call_tool 的纠错
+    一致" and it had silently stopped matching one of them, so a name call_tool
+    would have recovered was refused as "本轮不可用 —— 设备离线" instead.
+
+    **The model has to see the correction.** The names are rewritten on the same
+    dicts that go into `turn_messages`, so the assistant message the model reads
+    back next round carries the corrected spelling rather than the one it invented.
+    Repairing silently, and leaving the bad name in history beside a successful
+    result, teaches the model that the bad name works — on U1 it reused it for the
+    rest of the conversation.
+    """
+    repaired = {}
+    for call in tool_calls or []:
+        fn = (call or {}).get('function') or {}
+        raw = fn.get('name')
+        if not isinstance(raw, str):
+            continue
+        canonical = canonical_tool_name(raw)
+        if canonical != raw:
+            fn['name'] = canonical
+            repaired[call.get('id', '')] = raw
+    return repaired
+
+
+def renamed_note(bad: str, good: str) -> str:
+    """What to append to the tool result of a call whose name had to be repaired.
+
+    Lives here, beside the repair itself, because both agent loops append it and a
+    second copy of the wording is exactly the kind of duplication that lets the two
+    paths drift.
+    """
+    return (f'[note] You called it `{bad}` — that is not a tool name, you repeated '
+            f'the MCP id. The tool is `{good}`, and this call was dispatched to it. '
+            f'Use the correct name from the tool list.')
+
+
 def offered_name(full_name: str, offered: set) -> bool:
     """模型写出的工具名，是不是这一轮真的给了它的某个工具。
 
@@ -875,6 +929,9 @@ def offered_name(full_name: str, offered: set) -> bool:
       - 原样就在表里；
       - `mcp__<id>__<tool>__<action>`，而表里给的是没拆的 `mcp__<id>__<tool>`；
       - `mcp__<id>__<action>`（模型漏了工具那一段），表里恰好只有一个以它结尾的拆分名。
+
+    `full_name` 到这里已经是规范名 —— 重复 mcp_id 之类的错拼在 LLM 边界上由
+    `normalize_tool_call_names()` 统一修过了，这里不再认第二套写法。
     """
     if full_name in offered:
         return True
@@ -898,12 +955,10 @@ async def call_tool(full_name: str, args: dict) -> str:
     返回工具结果的文本表示（用于填入 tool role 消息）。
     图片内容返回 OpenAI multi-modal list。
     """
-    canonical = canonical_tool_name(full_name)
-    if canonical != full_name:
-        print(f'[mcp] {full_name} is not a tool name — resolved to '
-              f'{canonical.split("__", 2)[2]}; the model repeated the MCP id')
-        full_name = canonical
-
+    # `full_name` 是规范名：模型写的名字在 LLM 边界上就由
+    # `normalize_tool_call_names()` 修过了，其余调用方（peer/delegation、
+    # api/mcp_manage、canvas）都是自己拼出来的。这里再修一遍只会让"哪里负责纠错"
+    # 这件事散到第二个地方去。
     # 优先查找 split_map（拆分工具的反向解析）
     mcp_id = None
     tool_name = None
@@ -1262,34 +1317,101 @@ def with_parallel_param(schema: dict, tool_type: str | None) -> dict:
     }}
 
 
-async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
-    """Dispatch tool call for internal (agentcore/channel) tools."""
-    if tool_name == 'channel_reply':
-        action = args.get('action', '')
-        if action == 'send':
-            text = args.get('text', '') or ''
-            files = args.get('files', []) or []
-            if not text and not files:
-                return 'Error: provide "text" and/or "files".'
-            from channel.manager import manager as channel_mgr
-            # instance_id 由 llm.py 从画布绑定注入（_bound_instance_ids），
-            # 用它解析卡片上选的 channel —— 卡片配置必须真正决定回复去向
-            return await channel_mgr.send_reply(
-                instance_id=args.get('instance_id', ''),
-                text=text,
-                files=files,
-                mention_open_id=args.get('mention_open_id', ''),
-                source_message_id=args.get('source_message_id', ''),
-                expect_reply=args.get('expect_reply', False),
-                trusted_bot_id=args.get('trusted_bot_id', ''),
-            )
-        return f'Error: Unknown action "{action}". Use action="send" with "text" and/or "files".'
+def model_actions(mcp_id: str, tool_name: str) -> list:
+    """The actions of a declared tool that the **model** may invoke.
 
+    Read off the registry's own copy of the tool's `inputSchema` — the same
+    declaration `_register_internal_mcps()` built the schemas from, so there is no
+    second source to drift. Derived, not hardcoded: an action the tool
+    never declared is not an action, and `start`/`stop`/`info`/`config` belong to
+    the canvas — the same cut `present_to_llm` makes for processor cards, applied
+    here to the internal MCPs it does not reach (they register no `tool_meta`, so
+    `present_to_llm` sees `type=None` and filters nothing).
+
+    What that leaves per declared internal tool, as of this commit:
+
+    | tool                           | model may call |
+    |--------------------------------|----------------|
+    | `decision_core`                | nothing — `config` would let the model
+    |                                | rewrite its own LLM url, key and model |
+    | `remote_mic`, `remote_camera`  | nothing — canvas-driven sources |
+    | `channel_request`              | nothing — inbound gateway, and its own
+    |                                | description says "You never call this tool" |
+    | `remote_message`               | `send_message` |
+    | `remote_audio`                 | `send_audio` |
+    | `remote_image`                 | `send_image` |
+    | `channel_reply`                | `send` |
+    """
+    schema = ((registry.get(mcp_id) or {}).get('input_schemas') or {}).get(
+        f'mcp__{mcp_id}__{tool_name}') or {}
+    action = (schema.get('properties') or {}).get('action') or {}
+    return [a for a in (action.get('enum') or []) if a not in _SYSTEM_ACTIONS]
+
+
+async def _dispatch_internal(mcp_id: str, tool_name: str, args: dict) -> str:
+    """Dispatch an internal-MCP tool call made by the model.
+
+    **Internal tools are implemented once**, in `api/mcp_manage.mcp_call_tool` —
+    the same implementation the canvas drives for start/stop/info/config. This
+    function used to be a second, near-empty copy of it: it implemented
+    `channel_reply` and answered every other internal tool with
+    `{"status": "ok"}`. Seven declared tools (`decision_core`, `remote_mic`,
+    `remote_message`, `remote_audio`, `remote_image`, `remote_camera`,
+    `channel_request`) therefore reported success to the model without doing
+    anything, and nothing in the two copies kept them in step.
+
+    Turning that fallback into an error (#494) stopped the lie but left the gap:
+    `remote_message` still could not send a message, it just said so now. So this
+    forwards to the real implementation instead, and the duplicate `channel_reply`
+    body is gone with it.
+
+    What the model may invoke is narrowed by `model_actions()`, never widened:
+    forwarding blind would hand it the canvas's lifecycle verbs, including
+    `decision_core(action="config")`.
+    """
     available = (registry.get(mcp_id) or {}).get('tools') or []
-    if available:
-        return (f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}". '
-                f'Available: {", ".join(available)}')
-    return f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}".'
+    if tool_name not in available:
+        if available:
+            return (f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}". '
+                    f'Available: {", ".join(available)}')
+        return f'Error: unknown internal tool "{tool_name}" for MCP "{mcp_id}".'
+
+    allowed = model_actions(mcp_id, tool_name)
+    if not allowed:
+        return (f'Error: "{tool_name}" is not yours to call. It declares no action of '
+                f'its own — start/stop/info/config are the canvas\'s, not yours.')
+
+    # 只有一个可用 action 时允许省略：模型漏写 action 不该变成一次静默的生命周期调用
+    # （mcp_manage 对 remote_mic 的默认就是 action="start"）。
+    action = str(args.get('action') or '') or (allowed[0] if len(allowed) == 1 else '')
+    if action not in allowed:
+        return (f'Error: unknown action "{action}" for "{tool_name}". '
+                f'Available: {", ".join(allowed)}')
+
+    from api.mcp_manage import MCPCallRequest, mcp_call_tool
+    result = await mcp_call_tool(
+        mcp_id, MCPCallRequest(tool=tool_name, arguments={**args, 'action': action}))
+    result = result or {}
+    if result.get('code') != 200:
+        return f'Error: {result.get("message") or f"{tool_name} failed"}'
+    data = result.get('data')
+    # mcp_manage wraps a tool's own return as `{'result': ...}`; the model wants the
+    # payload, not the envelope.
+    if isinstance(data, dict) and set(data) == {'result'}:
+        data = data['result']
+    # A refusal inside a 200 still has to read as an error to the model. The callers
+    # that matter test the text: `_channel_replied` is set on any channel_reply
+    # result that does not start with `Error`, so an empty reply coming back as
+    # `{"error": "text or files is required"}` would be counted as delivered and the
+    # turn would end believing the user had been answered.
+    if isinstance(data, dict):
+        refusal = data.get('error') or (
+            data.get('message') if data.get('state') == 'error' else None)
+        if refusal:
+            return f'Error: {refusal}'
+    if data is None:
+        return f'{tool_name}({action}) ok'
+    return data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
 
 
 # ── ACP: 异步动作完成协议 ─────────────────────────────────────────────────────
@@ -1732,7 +1854,6 @@ def resolve_tool_binding(name: str, args: dict) -> tuple[str, str, str | None] |
     silently stop matching for whichever convention they didn't hardcode.
     Returns None if `name` isn't a currently-registered tool of any device.
     """
-    name = canonical_tool_name(name)
     for mcp_id, info in registry.items():
         split = info.get('split_map', {}).get(name)
         if split:
