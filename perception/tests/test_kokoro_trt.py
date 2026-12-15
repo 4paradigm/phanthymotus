@@ -499,3 +499,28 @@ def test_dropped_symbols_are_logged_bounded_and_escaped(caplog):
     (record,) = [r for r in caplog.records if "outside the vocabulary" in r.getMessage()]
     message = record.getMessage()
     assert "dropping 500 symbol(s)" in message and len(message) < 200 and message.isascii()
+
+
+def test_dictionary_pattern_matches_like_a_plain_alternation():
+    """The first-letter grouping is a speed-up only: same matches, same winner."""
+    import re
+    from plugins.kokoro_trt_frontend import _LATIN_LETTERS, dictionary_pattern
+
+    forms = [("ModelHub", False), ("Model", True), ("model", True), ("GPU", True),
+             ("gpus", False), ("Rise VGPU", True), ("∞", True), ("ΔE", True), (" kW", True)]
+    alternatives = []
+    for index, (form, case_sensitive) in enumerate(forms):
+        body = re.escape(form).replace(r"\ ", r"[ \t]+")
+        body = body if case_sensitive else "(?i:" + body + ")"
+        alternatives.append((len(form), f"(?P<w{index}>{body})", form[0], case_sensitive))
+    word = _LATIN_LETTERS + r"0-9_̀-ͯ"
+    plain = re.compile(rf"(?<![{word}])(?:"
+                       + "|".join(b for _, b in sorted((a[:2] for a in alternatives), reverse=True))
+                       + rf")(?![{word}]|\.[{word}])")
+    grouped = dictionary_pattern(alternatives)
+    for text in ("我们的MODELHUB和Model、model跑在GPU上，GPUS也行", "Rise  VGPU是∞，ΔE=1",
+                 "功率5\tkW", "Modelhub.x ModelHubs GPU.io", "纯中文没有任何术语。", ""):
+        assert ([(m.span(), m.lastgroup) for m in grouped.finditer(text)]
+                == [(m.span(), m.lastgroup) for m in plain.finditer(text)]), text
+    assert grouped.search("MODELHUB").lastgroup == "w0"     # case-insensitive, longest first
+    assert grouped.search("Model").lastgroup == "w1"
