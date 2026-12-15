@@ -19,6 +19,8 @@ MAX_DOCUMENTS = 128
 CHUNK_CHARS = 600
 MAX_QUERY = 250
 MAX_RESULTS = 8
+PREVIEW_PAGE_SIZE = 40
+_SCHEMA_VERSION = 2
 _CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _WORDS = re.compile(rf"[{_CJK}]+|(?:(?![{_CJK}])[^\W_])+")
 
@@ -120,11 +122,13 @@ def _document_passages(extension: str, data: bytes):
 
 
 def _ensure_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0]:
+    if db.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
         return
+
     db.execute("BEGIN IMMEDIATE")
-    # A concurrent connection may have initialized or upgraded the database.
-    if not db.execute("PRAGMA user_version").fetchone()[0]:
+    # A concurrent connection may have upgraded the database while we waited.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 0:
         old = bool(db.execute("PRAGMA table_info(passages)").fetchall())
         if old:
             db.execute("ALTER TABLE passages RENAME TO passages_v0")
@@ -146,7 +150,15 @@ def _ensure_schema(db):
                 key TEXT PRIMARY KEY, value INTEGER NOT NULL
             )
         """)
-        db.execute("PRAGMA user_version=1")
+    if version < 2:
+        db.execute("""
+            CREATE TABLE originals (
+                document_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                data BLOB NOT NULL
+            )
+        """)
+        db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
     db.commit()
 
 
@@ -197,6 +209,36 @@ class KnowledgeStore:
             """).fetchall()
         return {"enabled": enabled, "documents": [dict(row) for row in rows]}
 
+    def preview(self, identity: str, offset: int = 0) -> dict | None:
+        if not self._db.is_file():
+            return None
+        with self._connect() as db:
+            db.execute("BEGIN")
+            first = db.execute("SELECT source FROM passages WHERE document_id=? LIMIT 1",
+                               (identity,)).fetchone()
+            if first is None:
+                return None
+            rows = db.execute("""
+                SELECT document_id, source, position_kind, start_at, end_at, excerpt
+                FROM passages WHERE document_id=? ORDER BY rowid LIMIT ? OFFSET ?
+            """, (identity, PREVIEW_PAGE_SIZE + 1, offset)).fetchall()
+            has_original = db.execute("SELECT 1 FROM originals WHERE document_id=?",
+                                      (identity,)).fetchone() is not None
+        return {
+            "source": first["source"], "has_original": has_original,
+            "offset": offset, "page_size": PREVIEW_PAGE_SIZE,
+            "has_more": len(rows) > PREVIEW_PAGE_SIZE,
+            "passages": [_citation(row) for row in rows[:PREVIEW_PAGE_SIZE]],
+        }
+
+    def original(self, identity: str) -> tuple[str, bytes] | None:
+        if not self._db.is_file():
+            return None
+        with self._connect() as db:
+            row = db.execute("SELECT source, data FROM originals WHERE document_id=?",
+                             (identity,)).fetchone()
+        return (row["source"], row["data"]) if row else None
+
     def ready(self) -> bool:
         if not self._db.is_file():
             return False
@@ -229,15 +271,20 @@ class KnowledgeStore:
             same_name = db.execute("SELECT document_id FROM passages WHERE source=? LIMIT 1",
                                    (source,)).fetchone()
             if same_name and same_name["document_id"] == identity:
+                # A repeat upload can restore the original for a pre-preview index.
+                db.execute("INSERT OR IGNORE INTO originals VALUES (?, ?, ?)",
+                           (identity, source, data))
                 return {"document_id": identity, "source": source, "passages": len(rows),
                         "replaced": False}
             if same_name:
+                db.execute("DELETE FROM originals WHERE document_id=?", (same_name["document_id"],))
                 db.execute("DELETE FROM passages WHERE source=?", (source,))
             else:
                 total = db.execute("SELECT count(DISTINCT document_id) FROM passages").fetchone()[0]
                 if total >= MAX_DOCUMENTS:
                     raise ValueError("资料数量已达上限")
             db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            db.execute("INSERT INTO originals VALUES (?, ?, ?)", (identity, source, data))
         return {"document_id": identity, "source": source, "passages": len(rows),
                 "replaced": bool(same_name)}
 
@@ -245,7 +292,10 @@ class KnowledgeStore:
         if not self._db.is_file():
             return False
         with self._connect() as db:
-            return db.execute("DELETE FROM passages WHERE document_id=?", (identity,)).rowcount > 0
+            removed = db.execute("DELETE FROM passages WHERE document_id=?", (identity,)).rowcount > 0
+            if removed:
+                db.execute("DELETE FROM originals WHERE document_id=?", (identity,))
+            return removed
 
     def search(self, query: str, top_k: int = 4) -> dict:
         if not isinstance(query, str) or not 1 <= len(query) <= MAX_QUERY:

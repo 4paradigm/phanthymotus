@@ -43,6 +43,17 @@ def test_dashboard_upload_replace_delete_and_scope(decision_core, monkeypatch):
                                content="# FAQ\n\n过热时先关闭电源。\n\nBattery: charge to 80%.".encode())
         assert original.status_code == 201
         identity = original.json()["document_id"]
+        preview_path = path + "/documents/" + identity
+        preview = client.get(preview_path, params={"scope": "repair"})
+        assert preview.status_code == 200
+        assert preview.headers["cache-control"] == "private, no-store"
+        assert preview.json()["has_original"]
+        assert preview.json()["passages"][1]["excerpt"] == "过热时先关闭电源。"
+        raw = client.get(preview_path + "/original", params={"scope": "repair"})
+        assert raw.status_code == 200
+        assert raw.content == "# FAQ\n\n过热时先关闭电源。\n\nBattery: charge to 80%.".encode()
+        assert raw.headers["x-content-type-options"] == "nosniff"
+        assert "filename*=UTF-8''%E6%89%8B%E5%86%8C.md" in raw.headers["content-disposition"]
         assert client.get(path).json()["documents"][0]["source"] == "手册.md"
         assert not KnowledgeStore("repair").search("过热")["ok"]
         assert client.put(path + "/settings", params={"scope": "repair"},
@@ -66,6 +77,9 @@ def test_dashboard_upload_replace_delete_and_scope(decision_core, monkeypatch):
         delete = path + "/documents/" + identity
         assert client.delete(delete, params={"scope": "repair"}).status_code == 409
         assert client.delete(delete, params={"scope": "front-desk"}).status_code == 404
+        assert client.get(preview_path, params={"scope": "repair"}).status_code == 409
+        assert client.get(preview_path, params={"scope": "front-desk"}).status_code == 404
+        assert client.get(preview_path + "/original", params={"scope": "repair"}).status_code == 409
 
         decision_core("repair")
         replaced = client.post(path + "/documents", params={"scope": "repair", "name": "手册.md"},
@@ -73,9 +87,11 @@ def test_dashboard_upload_replace_delete_and_scope(decision_core, monkeypatch):
         assert replaced.status_code == 201 and replaced.json()["replaced"]
         assert not KnowledgeStore("repair").search("battery")["found"]
         assert client.delete(delete, params={"scope": "repair"}).status_code == 404
+        assert client.get(preview_path + "/original", params={"scope": "repair"}).status_code == 404
         new_id = replaced.json()["document_id"]
         assert client.delete(path + "/documents/" + new_id, params={"scope": "repair"}).status_code == 200
         assert client.get(path).json()["documents"] == []
+        assert client.get(path + f"/documents/{new_id}/original", params={"scope": "repair"}).status_code == 404
         assert not KnowledgeStore("repair").search("replacement")["found"]
 
 
@@ -213,3 +229,30 @@ def test_existing_text_index_is_upgraded_with_line_references(decision_core):
     original.ingest("new.pdf", _pdf("Hydraulic sensor"))
     assert original.search("battery")["found"]
     assert original.search("hydraulic")["results"][0]["page"] == 1
+
+
+def test_preview_pagination_and_original_backfill(decision_core):
+    decision_core("existing-format")
+    store = KnowledgeStore("existing-format")
+    content = b"\n\n".join(f"Section {i}".encode() for i in range(44))
+    item = store.ingest("manual.md", content)
+    identity = item["document_id"]
+
+    # Simulate a database deployed before original documents were retained.
+    with sqlite3.connect(store._db) as db:
+        db.execute("DROP TABLE originals")
+        db.execute("PRAGMA user_version=1")
+
+    first = store.preview(identity)
+    assert first["offset"] == 0 and first["has_more"] and not first["has_original"]
+    assert first["passages"][0]["excerpt"] == "Section 0"
+    next_page = store.preview(identity, first["page_size"])
+    assert not next_page["has_more"]
+    assert next_page["passages"][-1]["excerpt"] == "Section 43"
+    assert store.original(identity) is None
+
+    repeated = store.ingest("manual.md", content)
+    assert repeated == item
+    assert len(store.status()["documents"]) == 1
+    assert store.preview(identity)["has_original"]
+    assert store.original(identity) == ("manual.md", content)

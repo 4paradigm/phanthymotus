@@ -1,16 +1,16 @@
+import { documentPreview } from './knowledge-preview.js';
+
 const ENDPOINT = '/api/knowledge';
 const TEXT_LIMIT = 256 * 1024;
 const DOCUMENT_LIMIT = 10 * 1024 * 1024;
 
-async function request(path = '', options) {
+async function request(path = '', options, asBlob = false) {
   const response = await fetch(ENDPOINT + path, options);
+  if (response.ok) return asBlob ? response.blob() : response.json();
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(typeof data.detail === 'string' ? data.detail : `操作失败（HTTP ${response.status}）`);
-    error.status = response.status;
-    throw error;
-  }
-  return data;
+  const error = new Error(typeof data.detail === 'string' ? data.detail : `操作失败（HTTP ${response.status}）`);
+  error.status = response.status;
+  throw error;
 }
 
 export function knowledgePanel(ensureEdit) {
@@ -34,6 +34,9 @@ export function knowledgePanel(ensureEdit) {
   const list = panel.querySelector('.knowledge-documents');
   const status = panel.querySelector('.knowledge-status');
 
+  const preview = documentPreview(request);
+  panel.appendChild(preview.dialog);
+
   let library = { scope: null, enabled: false, documents: [] };
   let busy = true;
 
@@ -43,8 +46,12 @@ export function knowledgePanel(ensureEdit) {
     list.replaceChildren();
     for (const documentInfo of library.documents) {
       const item = document.createElement('li');
-      const name = document.createElement('span');
+      const name = document.createElement('button');
+      name.type = 'button';
+      name.className = 'knowledge-document-name';
       name.textContent = documentInfo.source;
+      name.title = `预览 ${documentInfo.source}`;
+      name.onclick = () => preview.open(documentInfo, library.scope);
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'tool-config-options-btn';
@@ -52,7 +59,7 @@ export function knowledgePanel(ensureEdit) {
       remove.setAttribute('aria-label', `删除 ${documentInfo.source}`);
       remove.disabled = busy;
       remove.onclick = () => {
-        if (confirm(`删除「${documentInfo.source}」并移除其检索索引？`)) {
+        if (confirm(`删除「${documentInfo.source}」及其原件和检索索引？`)) {
           operate(scope => request(
             `/documents/${encodeURIComponent(documentInfo.document_id)}?${scope}`,
             { method: 'DELETE' },

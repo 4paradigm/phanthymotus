@@ -2,8 +2,11 @@
 
 import logging
 import sqlite3
+from pathlib import PurePath
+from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictBool
 from starlette.concurrency import run_in_threadpool
 
@@ -66,6 +69,37 @@ async def upload(request: Request, scope: str, name: str):
             raise HTTPException(413, knowledge.upload_size_error(limit))
         data.extend(chunk)
     return await _storage_call(_active_store(scope).ingest, name, bytes(data))
+
+
+@router.get("/documents/{identity}")
+async def preview(identity: str, scope: str, offset: int = Query(0, ge=0)):
+    data = await _storage_call(_active_store(scope).preview, identity, offset)
+    _active_store(scope)
+    if data is None:
+        raise HTTPException(404, "资料已被替换或删除，请刷新列表")
+    return JSONResponse(data, headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/documents/{identity}/original")
+async def original(identity: str, scope: str):
+    data = await _storage_call(_active_store(scope).original, identity)
+    _active_store(scope)
+    if data is None:
+        raise HTTPException(404, "原件不可用，可查看已索引的正文")
+    source, content = data
+    media_type = {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".txt": "text/plain",
+        ".md": "text/plain",
+    }.get(PurePath(source).suffix.lower(), "application/octet-stream")
+    return Response(
+        content=content, media_type=media_type, headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(source, safe='')}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.delete("/documents/{identity}")

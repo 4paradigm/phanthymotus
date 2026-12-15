@@ -867,7 +867,73 @@ html, body {
   margin: 8px 0 0;
   list-style: none;
 }
-.knowledge-documents span { min-width: 0; overflow-wrap: anywhere; }
+.knowledge-documents .knowledge-document-name {
+  min-width: 0;
+  padding-left: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.knowledge-preview {
+  box-sizing: border-box;
+  width: min(760px, 92vw);
+  max-height: 90vh;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--text);
+}
+.knowledge-preview::backdrop { background: rgba(0, 0, 0, 0.5); }
+.knowledge-preview-header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.knowledge-preview-header h3 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.knowledge-preview-tools,
+.knowledge-preview-pages { margin-top: 8px; }
+.knowledge-preview button { padding: 5px 10px; }
+.knowledge-preview-status {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.knowledge-preview-status:empty,
+.knowledge-preview-tools:not(:has(button:not([hidden]))) { display: none; }
+.knowledge-preview-content {
+  max-height: 66vh;
+  margin-top: 10px;
+  overflow: auto;
+}
+.knowledge-preview-content iframe {
+  display: block;
+  width: 100%;
+  height: 60vh;
+  border: 0;
+}
+.knowledge-preview-content h4 {
+  margin: 8px 0 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.knowledge-preview-content pre {
+  margin: 0 0 12px;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Expert settings, folded away. A card with two dozen tuning knobs laid out
    flat cannot be configured by anyone who did not write it. */
