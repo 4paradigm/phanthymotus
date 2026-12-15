@@ -346,6 +346,7 @@ def _register_core_mcp(silent=False):
                 ),
                 'inputSchema': {
                     'type': 'object',
+                    'x-resource': 'channel',
                     'properties': {
                         'action': {'type': 'string', 'enum': ['send'], 'description': 'Action'},
                         'text': {'type': 'string', 'description': 'Reply text to send to the user'},
@@ -391,6 +392,11 @@ def _register_core_mcp(silent=False):
                                 },
                                 'required': ['path'],
                             },
+                        },
+                        'concurrent': {
+                            'type': 'boolean',
+                            'default': True,
+                            'description': '默认 true：不等待本 agent 此前发起、尚未完成的动作。设为 false 则排在那些动作之后发送。',
                         },
                     },
                     'required': ['action'],
