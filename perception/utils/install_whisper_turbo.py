@@ -58,6 +58,35 @@ OVERRIDES = {
     },
 }
 
+# DRIVE OS 7 (Thor on the A3 ADU). The release has no runtime for it, so the
+# whole runtime is ours: ggml 0.9.5 from whisper.cpp v1.8.3 (2eeeba5, the
+# release's runtime commit) built with CUDA 12.8 for sm_101, and libwhisper +
+# the worker from the release's source/ plus tools/whisper_turbo/*.patch, as
+# build.sh does — compiled in a container FROM driveos-base so they link the
+# image's glibc. Model, LoRA and licences still come from the release.
+DOS70_URL = ("https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/"
+             "public/whisper-turbo/dos70-v1.8.3-20261212")
+DOS70_RUNTIME = {
+    "dos70/bin/whisper_turbo_worker": {
+        "size": 262856,
+        "sha256": "73c54d480b124e02372be76ef4c60ef052694f62df524f10f11e2ab8c9123d67"},
+    "dos70/lib/libggml.so.0.9.5": {
+        "size": 77824,
+        "sha256": "f46d93ff7189d487731e4f31b0d2ac65a5e06a48e8d7ce381179705aa14585fd"},
+    "dos70/lib/libggml-base.so.0.9.5": {
+        "size": 656488,
+        "sha256": "b151c8917bef589e38c406a0b5a8897b29d1483f2b0854a08414a06e2de4bba4"},
+    "dos70/lib/libggml-cpu.so.0.9.5": {
+        "size": 714128,
+        "sha256": "b8ac08fae9556102f811fb22831d36bd69034baf910208d1f8450805ae1ae5ed"},
+    "dos70/lib/libggml-cuda.so.0.9.5": {
+        "size": 51685400,
+        "sha256": "6165c8edd0f1cb8251695f047d6c87dbed4111f003e0f6deccea0cee54559ffe"},
+    "dos70/lib/libwhisper.so.1.8.3": {
+        "size": 629152,
+        "sha256": "a3a51940d1328c423da4ed36ac48d4b91a4328ee43951d10f17793e6564960d7"},
+}
+
 
 def _sources():
     # Match other bundles: an operator's verified mirror replaces the first
@@ -67,9 +96,10 @@ def _sources():
 
 def ensure_release(model_dir, jetpack, on_status=None):
     """Install one JetPack runtime; serialize shared-cache first use."""
-    if jetpack not in ("511", "61"):
-        raise RuntimeError("Whisper Turbo requires JetPack 5.1.1 or 6.1; "
-                           "WHISPER_TURBO_JP_VERSION must be 511 or 61")
+    if jetpack not in ("511", "61", "dos70"):
+        raise RuntimeError("Whisper Turbo requires JetPack 5.1.1 / 6.1 or DRIVE OS 7; "
+                           "WHISPER_TURBO_JP_VERSION must be 511, 61 or dos70")
+    prefix = "dos70" if jetpack == "dos70" else "jp" + jetpack
     from utils.model_downloader import ensure_verified_bundle
     from utils.model_progress import fetch_status
 
@@ -77,7 +107,7 @@ def ensure_release(model_dir, jetpack, on_status=None):
     progress, _ = fetch_status(on_status, "Whisper Turbo")
     root = Path(model_dir)
     root.mkdir(parents=True, exist_ok=True)
-    runtime = root / ("jp" + jetpack)
+    runtime = root / prefix
     with (root / ".install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         ensure_verified_bundle("whisper-turbo-manifest", str(root), sources,
@@ -85,11 +115,11 @@ def ensure_release(model_dir, jetpack, on_status=None):
                                                  "sha256": MANIFEST_SHA256}})
         manifest = json.loads((root / "release.json").read_text())
         files = {item["path"]: item for item in manifest["files"]}
-        worker = "jp" + jetpack + "/bin/whisper_turbo_worker"
-        if worker not in files:
+        worker = prefix + "/bin/whisper_turbo_worker"
+        if worker not in files and jetpack != "dos70":
             raise RuntimeError("Whisper release has no worker for JetPack " + jetpack)
         wanted = [name for name in files
-                  if name.startswith(("jp" + jetpack + "/", "lora/"))]
+                  if name.startswith((prefix + "/", "lora/"))]
         wanted += [MODEL_FILE,
                    "LICENSE.whisper", "LICENSE.whisper.cpp", "MODEL_CARD.json"]
         overrides = OVERRIDES.get(jetpack, {})
@@ -101,6 +131,9 @@ def ensure_release(model_dir, jetpack, on_status=None):
         if overrides:
             ensure_verified_bundle("whisper-turbo-overrides", str(root), OVERRIDES_URL,
                                    overrides, progress_cb=progress)
+        if jetpack == "dos70":
+            ensure_verified_bundle("whisper-turbo-dos70", str(root), DOS70_URL,
+                                   DOS70_RUNTIME, progress_cb=progress)
         for program in (runtime / "bin").iterdir():
             program.chmod(0o755)
         # Worker looks for <dirname(model)>/lora/*.wslr; bridge sibling lora/.
@@ -119,7 +152,7 @@ def ensure_release(model_dir, jetpack, on_status=None):
                 link.symlink_to(real.name)
         # JP5 needs a private CUDA 11.8 runtime for lazy module loading. Never
         # install these packages into the system used by other plugins.
-        packages = manifest.get("cuda_runtime_packages", {}).get("jp" + jetpack, [])
+        packages = manifest.get("cuda_runtime_packages", {}).get(prefix, [])
         cuda_root = runtime / "cuda-runtime"
         marker = cuda_root / ".release"
         if packages and (not marker.is_file() or marker.read_text() != MANIFEST_SHA256):

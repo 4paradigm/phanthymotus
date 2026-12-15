@@ -194,7 +194,7 @@ async def qq_group(channel_id: str, req: QQGroupSetting):
     return {'group_enabled': req.group_enabled}
 
 
-class QQSessionRef(BaseModel):
+class QRSessionRef(BaseModel):
     session_id: str = Field(min_length=43, max_length=43)
 
 
@@ -214,14 +214,43 @@ async def start_qq_qr(response: fastapi.Response):
     return session
 
 
-@router.post('/qq/qr/{action}')
-async def qq_qr_session(action: str, req: QQSessionRef, response: fastapi.Response):
+class WecomQRStartReq(BaseModel):
+    channel_id: str = Field(min_length=1)
+
+
+def _wecom_setup():
+    if not auth.is_enabled():
+        raise fastapi.HTTPException(403, 'Enable Dashboard authentication before connecting WeCom')
+    from channel import wecom_qr_onboarding
+    return wecom_qr_onboarding
+
+
+@router.post('/wecom/qr/start')
+async def start_wecom_qr(req: WecomQRStartReq, response: fastapi.Response):
     response.headers['Cache-Control'] = 'no-store'
-    session = _qq_setup().get(req.session_id)
+    try:
+        session = await _wecom_setup().start(req.channel_id)
+    except ValueError as exc:
+        raise fastapi.HTTPException(400, str(exc)) from exc
+    if session is None:
+        raise fastapi.HTTPException(429, 'Too many QR sessions')
+    return session
+
+
+# One route for both platforms: status/cancel only ever reads the session record,
+# which channel/qr_session.py defines once.
+@router.post('/{platform}/qr/{action}')
+async def qr_session(platform: str, action: str, req: QRSessionRef, response: fastapi.Response):
+    response.headers['Cache-Control'] = 'no-store'
+    setup = {'qq': _qq_setup, 'wecom': _wecom_setup}.get(platform)
+    if setup is None:
+        raise fastapi.HTTPException(404, 'Unknown QR platform')
+    session = setup().get(req.session_id)
     if session is None or action not in ('status', 'cancel'):
-        raise fastapi.HTTPException(404, 'QQ QR session not found')
+        raise fastapi.HTTPException(404, f'{platform} QR session not found')
     if action == 'cancel':
         session.cancel()
+    # QQ's snapshot reads the adapter and the Canvas wiring, so keep it off the loop.
     return await asyncio.to_thread(session.snapshot)
 
 
