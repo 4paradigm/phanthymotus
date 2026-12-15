@@ -280,6 +280,11 @@ class PerceptionBundle:
             self._plugins.append(BarcodeScanPlugin(plugins_cfg["barcode"], executor))
             log.info("BarcodeScanPlugin loaded")
 
+        garment = plugins_cfg.get('garment') or {}
+        if garment.get('enabled') and garment.get('weights'):
+            from plugins.garment import GarmentPlugin
+            self._plugins.append(GarmentPlugin(garment, executor))
+
         if plugins_cfg.get("aruco", {}).get("enabled", False):
             from plugins.aruco import ArucoPlugin
             self._plugins.append(ArucoPlugin(plugins_cfg["aruco"], executor))
