@@ -25,9 +25,7 @@ import config
 import event_bus
 import knowledge
 import steer_judge
-
-
-WEB_MESSAGE_SOURCE = 'dds:/remote_control/message'
+from canvas_binding import WEB_MESSAGE_SOURCE
 
 
 # ── P>0 管道 ─────────────────────────────────────────────────────────────────
@@ -1231,7 +1229,7 @@ async def _queue_web_knowledge(ev: dict, question: str) -> bool:
     """Keep web knowledge questions out of mixed batches and steering."""
     if ev['source'] != WEB_MESSAGE_SOURCE or not question.strip():
         return False
-    store = await knowledge.active_store()
+    store = await knowledge.active_store((WEB_MESSAGE_SOURCE,))
     if not store:
         return False
     trigger = _build_trigger([ev], urgent=True)

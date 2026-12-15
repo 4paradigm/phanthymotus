@@ -30,6 +30,8 @@ import mcp_client
 import perf_log
 import prompt as prompt_mod
 from api.motus_stream import push_event
+from client.llm import RoundReconsider, TurnCancelled
+from event import knowledge_qa
 
 
 # 活动面板里一条触发事件能有多长。
@@ -140,22 +142,6 @@ def _sanitise_turn(turn: list) -> list:
             msg = {**msg, 'content': _tool_content(msg.get('content'))}
         out.append(msg)
     return out
-
-
-# ── Turn 取消异常 ────────────────────────────────────────────────────────────────
-
-class TurnCancelled(Exception):
-    """用户消息抢占时抛出，中断正在进行的 sensor turn。"""
-    pass
-
-
-class RoundReconsider(Exception):
-    """`reconsider_event` 打断了一次还在飞的 LLM 请求时抛出。
-
-    跟 `TurnCancelled` 不同：不结束这个 turn，`turn_messages` 也不清空——调用方
-    （`_one_turn` 的主循环）捕获后原地把新到的 steering drain 进上下文，直接发起
-    新一轮请求，不把这次失败的请求记进历史。"""
-    pass
 
 
 # ── 系统工具注册（静态，仅 finish / memory）──────────────────────────────────
@@ -1469,8 +1455,8 @@ async def _merge_summary(old: str, new: str, budget: int = 5000) -> str:
 import datetime as _dt
 
 
-async def _knowledge_tools() -> dict:
-    store = await knowledge.active_store(require_documents=True)
+async def _knowledge_tools(sources=()) -> dict:
+    store = await knowledge.active_store(sources, require_documents=True)
     return _build_system_tools([('search_knowledge', store.lookup)]) if store else {}
 
 
@@ -2589,8 +2575,6 @@ class Event:
     async def _one_turn(self, trigger_event: dict, cancel_event: asyncio.Event | None = None,
                         reconsider_event: asyncio.Event | None = None):
         if web := trigger_event.get('_web_knowledge'):
-            from event import knowledge_qa
-
             queries = {name: tool for name, tool in self._sys_tools.items() if name in _READ_ONLY_QUERIES}
             answer, stats = await knowledge_qa.answer(web, self._turns, queries, cancel_event, push_event)
             self._current_turn.extend([
@@ -2718,7 +2702,9 @@ class Event:
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
         turn_system_tools = self._sys_tools
-        if not tool_restricted and (knowledge_tools := await _knowledge_tools()):
+        payload = trigger_event.get('payload')
+        sources = payload.get('sources', ()) if isinstance(payload, dict) else ()
+        if not tool_restricted and (knowledge_tools := await _knowledge_tools(sources)):
             turn_system_tools = {**self._sys_tools, **knowledge_tools}
         system_tools = list(turn_system_tools.values())
         from event.desktop import search_configured

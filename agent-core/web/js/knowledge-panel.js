@@ -13,7 +13,7 @@ async function request(path = '', options, asBlob = false) {
   throw error;
 }
 
-export function knowledgePanel(ensureEdit) {
+export function knowledgePanel(ensureEdit, cardId) {
   const panel = document.createElement('section');
   panel.className = 'tool-config-shared-group knowledge-panel';
   panel.innerHTML = `
@@ -37,6 +37,7 @@ export function knowledgePanel(ensureEdit) {
   const preview = documentPreview(request);
   panel.appendChild(preview.dialog);
 
+  const query = new URLSearchParams({ scope: cardId });
   let library = { scope: null, enabled: false, documents: [] };
   let busy = false;
 
@@ -82,16 +83,13 @@ export function knowledgePanel(ensureEdit) {
           status.textContent = '请取得画布编辑权限后重试';
           return;
         }
-        await action(new URLSearchParams({ scope: library.scope }));
+        await action(new URLSearchParams(query));
       }
-      library = await request();
-      if (!library.scope) status.textContent = '请先在画布中添加决策核心';
-      else status.textContent = message || (library.documents.length ? '' : '暂无资料');
+      library = await request(`?${query}`);
+      status.textContent = message || (library.documents.length ? '' : '暂无资料');
     } catch (error) {
       status.textContent = error.message;
-      if (error.status === 404 || error.status === 409) {
-        try { library = await request(); } catch { /* Keep the original error visible. */ }
-      }
+      if (error.status === 409) library = { scope: null, enabled: false, documents: [] };
     } finally {
       busy = false;
       render();

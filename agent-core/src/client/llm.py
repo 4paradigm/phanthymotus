@@ -154,8 +154,25 @@ def _valid_tool_call(tc) -> bool:
     return isinstance(fn, dict) and bool(fn.get('name'))
 
 
+class TurnCancelled(Exception):
+    """用户消息抢占时抛出，中断正在进行的 sensor turn。"""
+    pass
+
+
+class RoundReconsider(Exception):
+    """`reconsider_event` 打断了一次还在飞的 LLM 请求时抛出。
+
+    跟 `TurnCancelled` 不同：不结束这个 turn，`turn_messages` 也不清空——调用方
+    （`_one_turn` 的主循环）捕获后原地把新到的 steering drain 进上下文，直接发起
+    新一轮请求，不把这次失败的请求记进历史。"""
+    pass
+
+
 class LocalModelUnavailable(RuntimeError):
     """选了本机模型，而 ModelHub 现在给不出（没加载、在加载、没回应、不存在）。"""
+
+
+REQUEST_ERRORS = (openai.OpenAIError, httpx.HTTPError, OSError, asyncio.TimeoutError, LocalModelUnavailable)
 
 
 class LLMErrorKind:
@@ -917,14 +934,12 @@ class Client():
                 if cancel_task and cancel_task in done:
                     for t in task_list:
                         t.cancel()
-                    from event.llm import TurnCancelled
                     raise TurnCancelled("Interrupted by user message during LLM call")
 
                 # reconsider 先完成 → 这次请求作废，但 turn 不结束，调用方原地重问
                 if reconsider_task and reconsider_task in done:
                     for t in task_list:
                         t.cancel()
-                    from event.llm import RoundReconsider
                     raise RoundReconsider("Higher-priority input arrived during LLM call")
 
                 # 检查是否有成功的

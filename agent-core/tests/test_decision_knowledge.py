@@ -13,6 +13,7 @@ import pytest
 import auth
 import collector
 import config
+import knowledge
 import ros2_bridge
 from api.knowledge import router
 from knowledge import KnowledgeStore, MAX_BYTES
@@ -101,6 +102,93 @@ def test_dashboard_upload_replace_delete_and_scope(decision_core, monkeypatch):
         assert client.get(path).json()["documents"] == []
         assert client.get(path + f"/documents/{new_id}/original", params={"scope": "repair"}).status_code == 404
         assert not KnowledgeStore("repair").search("replacement")["found"]
+
+
+async def test_second_core_owns_its_documents_and_wired_input(decision_core):
+    decision_core("first")
+    layout = config.main["canvas_layout"]
+    layout["cards"].extend([
+        {"id": "second", "mcpId": "agentcore", "toolName": "decision_core"},
+        {"id": "input", "mcpId": "agentcore", "toolName": "remote_message"},
+    ])
+    link = {"fromCardId": "input", "toCardId": "second", "fromTopic": "/remote_control/message"}
+    layout["connections"] = [link]
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        path = "/knowledge"
+        params = {"scope": "second"}
+        assert client.get(path, params=params).json()["scope"] == "second"
+        assert client.get(path, params={"scope": "input"}).status_code == 409
+        assert client.get(path).json()["scope"] is None
+        result = client.post(path + "/documents", params={**params, "name": "hotel.txt"}, content=b"hotel")
+        assert result.status_code == 201
+        assert client.put(path + "/settings", params=params, json={"enabled": True}).is_success
+        assert client.get(path, params={"scope": "first"}).json() == {
+            "scope": "first", "enabled": False, "documents": [],
+        }
+        sources = (collector.WEB_MESSAGE_SOURCE,)
+        tools = await llm._knowledge_tools(sources)
+        lookup = tools["search_knowledge"]["object"]
+        assert (await lookup("hotel"))["found"]
+        assert not await llm._knowledge_tools((*sources, "dds:/unwired"))
+        layout["connections"].append({**link, "toCardId": "first"})
+        assert not await llm._knowledge_tools(sources)
+        assert not (await lookup("hotel"))["ok"]
+        url = path + "/documents/" + result.json()["document_id"]
+        assert client.delete(url, params={"scope": "first"}).status_code == 404
+        assert client.delete(url, params=params).is_success
+
+
+def test_switch_before_worker_rejects_settings(decision_core, monkeypatch):
+    decision_core("first")
+
+    async def delayed(operation):
+        decision_core("second")
+        return operation()
+
+    monkeypatch.setattr("api.knowledge.run_in_threadpool", delayed)
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        result = client.put("/knowledge/settings?scope=first", json={"enabled": True})
+        assert result.status_code == 409
+    assert not KnowledgeStore("first").enabled()
+
+
+def test_switch_during_indexing_rolls_back(decision_core, monkeypatch):
+    decision_core("first")
+    passages = knowledge._document_passages
+
+    def switch(*args):
+        yield from passages(*args)
+        decision_core("second")
+
+    monkeypatch.setattr(knowledge, "_document_passages", switch)
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        result = client.post("/knowledge/documents", params={"scope": "first", "name": "a.txt"},
+                             content=b"secret")
+        assert result.status_code == 409
+    decision_core("first")
+    assert not KnowledgeStore("first").status()["documents"]
+
+
+def test_original_quota_accounts_for_replacement_and_rollback(decision_core, monkeypatch):
+    decision_core("hotel")
+    monkeypatch.setattr(knowledge, "MAX_ORIGINAL_BYTES", 8)
+    store = KnowledgeStore("hotel")
+    store.ingest("a.txt", b"room")
+    item = store.ingest("b.txt", b"desk")
+    store.ingest("b.txt", b"desk")
+    with pytest.raises(ValueError, match="容量"):
+        store.ingest("b.txt", b"lobby")
+    assert store.original(item["document_id"]) == ("b.txt", b"desk")
+    store.set_enabled(True)
+    assert store.search("desk")["found"]
+    store.ingest("b.txt", b"bar")
+    store.ingest("c.txt", b"x")
 
 
 async def test_model_can_only_search_enabled_active_library(decision_core):
@@ -295,6 +383,14 @@ def web_agent(decision_core, monkeypatch):
     return agent, generate, ask
 
 
+async def test_web_knowledge_propagates_unexpected_failures(web_agent):
+    _, generate, ask = web_agent
+    KnowledgeStore("hotel").set_enabled(True)
+    generate.side_effect = AssertionError("unexpected failure")
+    with pytest.raises(AssertionError, match="unexpected failure"):
+        await ask("早餐")
+
+
 @pytest.mark.parametrize("outcome", ["answer", "failure", "no_match"])
 async def test_web_knowledge_publishes_text_in_one_pass(web_agent, outcome):
     agent, generate, ask = web_agent
@@ -308,7 +404,7 @@ async def test_web_knowledge_publishes_text_in_one_pass(web_agent, outcome):
     agent._sys_tools = {"WebSearch": {"schema": {"name": "WebSearch"}}}
     answer = "Hydraulic 的意思是液压的。" if outcome == "no_match" else "失物保存 30 天。"
     if outcome == "failure":
-        generate.side_effect = RuntimeError("endpoint unavailable")
+        generate.side_effect = ConnectionError("endpoint unavailable")
     else:
         generate.return_value = {"role": "assistant", "content": answer}
 

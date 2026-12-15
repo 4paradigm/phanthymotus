@@ -1179,7 +1179,7 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
 
     el.querySelector('.canvas-card-instance-cfg-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      openToolConfigModal(mcpId, toolName, configSchema);
+      openToolConfigModal(mcpId, toolName, configSchema, id);
     });
 
     el.querySelector('.canvas-card-close').addEventListener('click', (e) => {

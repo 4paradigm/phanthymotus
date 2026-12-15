@@ -1022,7 +1022,7 @@ function _applyOptionsReply(bodyEl, reply) {
   }
 }
 
-export async function openToolConfigModal(mcpId, toolName, configSchema) {
+export async function openToolConfigModal(mcpId, toolName, configSchema, cardId) {
   // 决策核心例外：大模型、播报这些设置保存后从下一次请求起生效，不用停掉控制。
   // 以前一律要先停，于是「开了才发现大模型没配」就得停掉、配好、再开一次。
   const liveEditable = mcpId === 'agentcore' && toolName === 'decision_core';
@@ -1045,7 +1045,8 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
 
   // Which keys this dialog owns (config-scope.js): every tool-level key while
   // the tool has no card, only the `scope: "tool"` ones once it has.
-  const shownKeys = sidebarKeys(props, cardsForTool(mcpId, toolName).length > 0);
+  const cards = cardsForTool(mcpId, toolName);
+  const shownKeys = sidebarKeys(props, cards.length > 0);
 
   for (const [key, def] of Object.entries(props)) {
     if (!shownKeys.includes(key)) continue;
@@ -1218,7 +1219,10 @@ export async function openToolConfigModal(mcpId, toolName, configSchema) {
   }
   _applyShowWhen();
 
-  if (liveEditable) bodyEl.appendChild(knowledgePanel(ensureEdit));
+  if (liveEditable) {
+    const scope = cardId ?? (cards.length === 1 ? cards[0].id : null);
+    if (scope) bodyEl.appendChild(knowledgePanel(ensureEdit, scope));
+  }
 
   // Handlers
   const close = () => { overlay.classList.add('hidden'); };

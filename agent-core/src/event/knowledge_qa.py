@@ -2,15 +2,20 @@
 
 import asyncio
 import json
+import logging
+import sqlite3
 import time
 from uuid import uuid4
 
 import client
 import collector
+import config
 import knowledge
 import prompt
+from client.llm import REQUEST_ERRORS, TurnCancelled
 from event.desktop import search_configured
-from event.llm import TurnCancelled
+
+log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "优先用相关资料回答。资料为空、无关或不足时，使用通用知识或一次只读查询。"
@@ -26,10 +31,8 @@ async def _query(call: dict, tool: dict, emit) -> dict:
         args = json.loads(call["function"]["arguments"])
         await emit({"type": "mcp_call", "payload": {"tool": name, "args": args}})
         text = await tool["object"](**args)
-    except TurnCancelled:
-        raise
-    except Exception as error:
-        print(f"[knowledge] {name} failed: {type(error).__name__}")
+    except (ValueError, TypeError, OSError, sqlite3.Error, asyncio.TimeoutError):
+        log.exception("Knowledge query %s failed", name)
         text = "查询暂不可用，请根据已知信息回答。"
     await emit({"type": "mcp_result", "payload": {"tool": name, "result": text}})
     return {"role": "tool", "tool_call_id": call["id"], "content": text}
@@ -38,6 +41,7 @@ async def _query(call: dict, tool: dict, emit) -> dict:
 async def answer(web: dict, history: list, queries: dict, cancel_event, emit) -> tuple[str, dict]:
     started = time.perf_counter()
     scope, question = web["scope"], web["question"]
+    store = knowledge.KnowledgeStore(scope, (collector.WEB_MESSAGE_SOURCE,))
     trace_id = str(uuid4())
     usage = {}
     rounds = 0
@@ -45,19 +49,20 @@ async def answer(web: dict, history: list, queries: dict, cancel_event, emit) ->
     def current() -> bool:
         if cancel_event and cancel_event.is_set():
             raise TurnCancelled("Web question cancelled")
-        return knowledge.active_scope() == scope
+        return store.is_current()
 
     await emit({"type": "trigger", "mcp_id": collector.WEB_MESSAGE_SOURCE, "payload": {"text": question}})
     query = question[:knowledge.MAX_QUERY]
     await emit({"type": "mcp_call", "payload": {"tool": "search_knowledge", "args": {"query": query}}})
-    result = await knowledge.KnowledgeStore(scope).lookup(query)
+    result = await store.lookup(query)
     excerpts = [item["excerpt"] for item in result.get("results", [])]
     await emit({"type": "mcp_result", "payload": {
         "tool": "search_knowledge", "result": result.get("error", f"检索到 {len(excerpts)} 段资料"),
     }})
 
     messages = [{"role": "system", "content": f"当前时间 {prompt.format_ts()}。{INSTRUCTIONS}"}]
-    for turn in history[-4:]:
+    recent = config.main.get("event", {}).get("llm", {}).get("tier1_turns", 6)
+    for turn in history[max(0, len(history) - recent):]:
         if turn and turn[0].get("_web_scope") == scope:
             messages.extend({"role": msg["role"], "content": msg["content"]} for msg in turn)
     messages.append({"role": "user", "content": json.dumps(
@@ -74,14 +79,12 @@ async def answer(web: dict, history: list, queries: dict, cancel_event, emit) ->
         await emit({"type": "llm_request", "payload": {"round": rounds}})
         rounds += 1
         try:
-            response = await asyncio.wait_for(client.call(
+            response = await client.call(
                 message_list=messages, tool_list=offered, cancel_event=cancel_event, retry=False,
                 trace_id=trace_id, caller_info={"agent_type": "main_agent"},
-            ), timeout=15)
-        except TurnCancelled:
-            raise
-        except Exception as error:
-            print(f"[knowledge] answer failed: {type(error).__name__}")
+            )
+        except REQUEST_ERRORS:
+            log.exception("Knowledge answer request failed")
             break
         if stats := response.get("_usage"):
             await emit({"type": "llm_usage", "payload": stats})

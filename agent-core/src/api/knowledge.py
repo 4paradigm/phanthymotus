@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictBool
 from starlette.concurrency import run_in_threadpool
 
+import canvas_binding
 import knowledge
 
 router = APIRouter(prefix="/knowledge")
@@ -20,15 +21,17 @@ class Settings(BaseModel):
     enabled: StrictBool
 
 
-def _active_store(scope: str) -> knowledge.KnowledgeStore:
-    if not scope or knowledge.active_scope() != scope:
-        raise HTTPException(409, "决策核心已切换，请重新打开配置")
-    return knowledge.KnowledgeStore(scope)
+async def _storage_call(scope: str, operation, *args):
+    def run():
+        knowledge.validate_scope(scope)
+        return operation(knowledge.KnowledgeStore(scope), *args)
 
-
-async def _storage_call(operation, *args):
     try:
-        return await run_in_threadpool(operation, *args)
+        result = await run_in_threadpool(run)
+        knowledge.validate_scope(scope)
+        return result
+    except knowledge.StaleScope as error:
+        raise HTTPException(409, str(error)) from error
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
     except ModuleNotFoundError as error:
@@ -40,23 +43,23 @@ async def _storage_call(operation, *args):
 
 
 @router.get("")
-async def status():
-    scope = knowledge.active_scope()
-    if not scope:
+async def status(scope: str | None = None):
+    if scope is None:
+        scope = canvas_binding.decision_core_for()
+    if scope is None:
         return {"scope": None, "enabled": False, "documents": []}
-    data = await _storage_call(knowledge.KnowledgeStore(scope).status)
+    data = await _storage_call(scope, knowledge.KnowledgeStore.status)
     return {"scope": scope, **data}
 
 
 @router.put("/settings")
 async def set_enabled(scope: str, settings: Settings):
-    await _storage_call(_active_store(scope).set_enabled, settings.enabled)
+    await _storage_call(scope, knowledge.KnowledgeStore.set_enabled, settings.enabled)
     return {"enabled": settings.enabled}
 
 
 @router.post("/documents", status_code=201)
 async def upload(request: Request, scope: str, name: str):
-    _active_store(scope)
     try:
         limit = knowledge.upload_limit(name)
     except ValueError as error:
@@ -68,13 +71,12 @@ async def upload(request: Request, scope: str, name: str):
         if len(data) + len(chunk) > limit:
             raise HTTPException(413, knowledge.upload_size_error(limit))
         data.extend(chunk)
-    return await _storage_call(_active_store(scope).ingest, name, bytes(data))
+    return await _storage_call(scope, knowledge.KnowledgeStore.ingest, name, bytes(data))
 
 
 @router.get("/documents/{identity}")
 async def preview(identity: str, scope: str, offset: int = Query(0, ge=0)):
-    data = await _storage_call(_active_store(scope).preview, identity, offset)
-    _active_store(scope)
+    data = await _storage_call(scope, knowledge.KnowledgeStore.preview, identity, offset)
     if data is None:
         raise HTTPException(404, "资料已被替换或删除，请刷新列表")
     return JSONResponse(data, headers={"Cache-Control": "private, no-store"})
@@ -82,8 +84,7 @@ async def preview(identity: str, scope: str, offset: int = Query(0, ge=0)):
 
 @router.get("/documents/{identity}/original")
 async def original(identity: str, scope: str):
-    data = await _storage_call(_active_store(scope).original, identity)
-    _active_store(scope)
+    data = await _storage_call(scope, knowledge.KnowledgeStore.original, identity)
     if data is None:
         raise HTTPException(404, "原件不可用，可查看已索引的正文")
     source, content = data
@@ -104,6 +105,6 @@ async def original(identity: str, scope: str):
 
 @router.delete("/documents/{identity}")
 async def delete(identity: str, scope: str):
-    if not await _storage_call(_active_store(scope).remove, identity):
+    if not await _storage_call(scope, knowledge.KnowledgeStore.remove, identity):
         raise HTTPException(404, "资料已被替换或删除，请刷新列表")
     return {"removed": True}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 import sqlite3
 import unicodedata
@@ -11,13 +12,17 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Annotated
 
+import canvas_binding
 import config
 from knowledge_formats import pdf_pages, word_paragraphs
+
+log = logging.getLogger(__name__)
 
 MAX_BYTES = 256 * 1024
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 500_000
 MAX_DOCUMENTS = 128
+MAX_ORIGINAL_BYTES = 128 * 1024 * 1024
 CHUNK_CHARS = 600
 MAX_QUERY = 250
 MAX_RESULTS = 8
@@ -27,16 +32,15 @@ _CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _WORDS = re.compile(rf"[{_CJK}]+|(?:(?![{_CJK}])[^\W_])+")
 
 
-def active_scope() -> str | None:
-    """Return the saved decision card's ID for the current canvas."""
-    layout = config.main.get("canvas_layout") or {}
-    return next(
-        (card["id"] for card in (layout.get("cards") or [])
-         if isinstance(card, dict)
-         and card.get("mcpId") == "agentcore" and card.get("toolName") == "decision_core"
-         and isinstance(card.get("id"), str) and card["id"]),
-        None,
-    )
+class StaleScope(Exception):
+    """The requested decision core is no longer on this canvas."""
+
+
+def validate_scope(scope: str, layout: dict | None = None) -> None:
+    if layout is None:
+        layout = config.main.get("canvas_layout") or {}
+    if scope not in canvas_binding.decision_core_ids(layout):
+        raise StaleScope("决策核心已切换，请重新打开配置")
 
 
 def _terms(text: str, *, indexing: bool = False) -> list:
@@ -177,8 +181,9 @@ def _citation(row) -> dict:
 
 
 class KnowledgeStore:
-    def __init__(self, scope: str):
+    def __init__(self, scope: str, sources=()):
         self.scope = scope
+        self._sources = tuple(sources)
         config_db = Path(config.DB_PATH)
         scope_key = hashlib.sha256(scope.encode("utf-8")).hexdigest()
         self._db = config_db.with_suffix(".knowledge") / (scope_key + ".sqlite3")
@@ -190,6 +195,15 @@ class KnowledgeStore:
             db.row_factory = sqlite3.Row
             _ensure_schema(db)
             yield db
+
+    @contextmanager
+    def _write(self):
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            with config.canvas_snapshot() as layout:
+                validate_scope(self.scope, layout)
+                db.commit()
 
     @staticmethod
     def _enabled(db) -> bool:
@@ -246,26 +260,30 @@ class KnowledgeStore:
                 return False
             return not require_documents or db.execute("SELECT 1 FROM passages LIMIT 1").fetchone() is not None
 
+    def is_current(self) -> bool:
+        return canvas_binding.decision_core_for(self._sources) == self.scope
+
     async def lookup(
         self,
         query: Annotated[str, "检索关键词或简短问题，最多 250 字"],
         top_k: Annotated[int, "返回段落数（1–8），默认 4"] = 4,
     ) -> dict:
         """检索当前决策核心的资料。优先参考相关内容，资料不足时继续查询，回答省略出处。"""
-        if active_scope() != self.scope:
+        if not self.is_current():
             return {"ok": False, "error": "决策核心已切换"}
         try:
             result = await asyncio.to_thread(self.search, query, top_k)
         except ValueError as error:
             return {"ok": False, "error": str(error)}
         except (OSError, sqlite3.Error):
+            log.exception("Knowledge lookup failed")
             return {"ok": False, "error": "暂时无法访问知识库"}
-        if active_scope() != self.scope:
+        if not self.is_current():
             return {"ok": False, "error": "决策核心已切换"}
         return result
 
     def set_enabled(self, enabled: bool) -> None:
-        with self._connect() as db:
+        with self._write() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES ('enabled', ?)", (int(enabled),))
 
     def ingest(self, name: str, data: bytes) -> dict:
@@ -285,8 +303,7 @@ class KnowledgeStore:
                 raise ValueError("PDF 没有可检索文字。请先做 OCR，或上传带文字层的 PDF。")
             raise ValueError("资料没有可检索的内容")
 
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._write() as db:
             same_name = db.execute("SELECT document_id FROM passages WHERE source=? LIMIT 1",
                                    (source,)).fetchone()
             replaced = bool(same_name and same_name["document_id"] != identity)
@@ -297,6 +314,12 @@ class KnowledgeStore:
                 total = db.execute("SELECT count(DISTINCT document_id) FROM passages").fetchone()[0]
                 if total >= MAX_DOCUMENTS:
                     raise ValueError("资料数量已达上限")
+            retained = db.execute(
+                "SELECT COALESCE(SUM(length(data)), 0) FROM originals WHERE document_id != ?",
+                (identity,),
+            ).fetchone()[0]
+            if retained + len(data) > MAX_ORIGINAL_BYTES:
+                raise ValueError("知识库原件容量已达上限，请删除不需要的资料")
             if not same_name or replaced:
                 db.executemany("INSERT INTO passages VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
             # Re-uploading an old index can supply the missing original.
@@ -306,7 +329,7 @@ class KnowledgeStore:
     def remove(self, identity: str) -> bool:
         if not self._db.is_file():
             return False
-        with self._connect() as db:
+        with self._write() as db:
             removed = db.execute("DELETE FROM passages WHERE document_id=?", (identity,)).rowcount > 0
             if removed:
                 db.execute("DELETE FROM originals WHERE document_id=?", (identity,))
@@ -334,15 +357,16 @@ class KnowledgeStore:
         return {"ok": True, "found": bool(rows), "results": [_citation(row) for row in rows]}
 
 
-async def active_store(*, require_documents: bool = False) -> KnowledgeStore | None:
-    scope = active_scope()
+async def active_store(sources=(), *, require_documents: bool = False) -> KnowledgeStore | None:
+    scope = canvas_binding.decision_core_for(sources)
     if not scope:
         return None
-    store = KnowledgeStore(scope)
+    store = KnowledgeStore(scope, sources)
     try:
         if await asyncio.to_thread(store.enabled, require_documents=require_documents):
             return store
     except (OSError, sqlite3.Error):
+        log.exception("Knowledge status unavailable")
         # Keep web input read-only during an outage, but don't advertise a broken tool.
         if not require_documents:
             return store
