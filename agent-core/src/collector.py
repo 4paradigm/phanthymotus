@@ -21,6 +21,7 @@ import json as _json
 import time
 from collections import deque
 
+import canvas_binding
 import config
 import event_bus
 import knowledge
@@ -1231,9 +1232,12 @@ async def _queue_web_knowledge(ev: dict, question: str) -> bool:
         return False
     store = await knowledge.active_store((WEB_MESSAGE_SOURCE,))
     if not store:
-        return False
+        layout = config.main.get('canvas_layout') or {}
+        if len(canvas_binding.decision_core_ids(layout)) < 2 or canvas_binding.decision_core_for((ev['source'],)):
+            return False
     trigger = _build_trigger([ev], urgent=True)
-    trigger['_web_knowledge'] = {'scope': store.scope, 'question': question.strip()}
+    trigger.update(source=ev['source'], text=question.strip(),
+                   _web_knowledge={'scope': store.scope if store else None})
     await _output.put(trigger)
     return True
 
@@ -1297,19 +1301,20 @@ async def _drain_loop():
                 import hooks
                 asyncio.create_task(hooks.fire('on_kws_wakeup'))
 
-        # Ring buffer 始终存储（所有事件，供 raw_input_info 查询）
+        # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
+        facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
+        # Keep private web questions out of the global raw_input_info history.
+        if source == WEB_MESSAGE_SOURCE and facts and await _queue_web_knowledge(ev, facts.text):
+            continue
+
         if source not in _source_ring:
             _source_ring[source] = deque(maxlen=ring_size)
         _source_ring[source].append(ev)
 
-        # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
-        facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
         if facts is not None and facts.is_asr and facts.session_id:
             _note_dialogue(ev, facts)
 
         if priority > 0:
-            if source == WEB_MESSAGE_SOURCE and await _queue_web_knowledge(ev, facts.text):
-                continue
             # ── P>0: 送 main agent ──
             if not _busy:
                 # 空闲时不判定（设计稿 §5），唯独回声要先挡：见 is_dialogue_echo。

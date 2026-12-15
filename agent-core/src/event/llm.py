@@ -30,7 +30,7 @@ import mcp_client
 import perf_log
 import prompt as prompt_mod
 from api.motus_stream import push_event
-from client.llm import RoundReconsider, TurnCancelled
+from client.llm import REQUEST_ERRORS, RoundReconsider, TurnCancelled
 from event import knowledge_qa
 
 
@@ -612,10 +612,9 @@ _BOT_READ_ONLY_SYSTEM_TOOLS = frozenset({'finish'})
 # 可以松一档：纯信息检索、没有副作用的系统工具（联网搜索、历史/记忆检索、原始输入
 # 查询）都算读，不算 mutate。Bot 门禁维持只给 finish，因为群里任何人都能顶一个
 # Bot 身份，是更弱的信任边界。
-_READ_ONLY_QUERIES = frozenset({
+_VIEWER_READ_ONLY_SYSTEM_TOOLS = _BOT_READ_ONLY_SYSTEM_TOOLS | frozenset({
     'WebSearch', 'search_history', 'memory_recall', 'raw_input_info',
 })
-_VIEWER_READ_ONLY_SYSTEM_TOOLS = _BOT_READ_ONLY_SYSTEM_TOOLS | _READ_ONLY_QUERIES
 
 
 def _restricted_channel_tool_allowed(name: str, *, bot_restricted: bool = True) -> bool:
@@ -1650,6 +1649,7 @@ def get_recent_context_rich(max_turns: int = 20, max_chars: int = 6000) -> str:
 
 class Event:
     def __init__(self):
+        self._web_conversation = None
         self._turns: list[list[dict]] = []  # 每轮对话的消息列表
         self._context_pressure = None  # (prompt_tokens, context_tokens)：本机模型答的上一轮
         self._sys_tools:   dict       = {}
@@ -2082,6 +2082,7 @@ class Event:
         self._history_gen += 1
         self._cancel_compression()
         self._turns = []
+        self._web_conversation = None
         self._summary = None
         self._session_id = None
         self._next_index = 0
@@ -2119,6 +2120,12 @@ class Event:
         if not self._current_turn:
             return
         import chat_history
+        if trigger_event is not None and (
+            trigger_event.get('_private_turn') or chat_history.uses_knowledge(self._current_turn)
+        ):
+            trigger_event['_private_turn'] = True
+            self._discard_current_row()
+            return
         try:
             if not self._session_id:
                 self._session_id = chat_history.create_session(chat_history.KIND_MAIN)
@@ -2156,6 +2163,8 @@ class Event:
 
     def _save_current_turn(self, trigger_event: dict):
         """保存 _current_turn 到内存历史 + SQLite。"""
+        if trigger_event.get('_web_knowledge') or trigger_event.get('_private_turn'):
+            return
         # 保存前 compact：截断大 tool results，减少 tier1 历史占用
         turn = _compact_turn(self._current_turn)
         self._current_turn[:] = turn
@@ -2574,16 +2583,11 @@ class Event:
 
     async def _one_turn(self, trigger_event: dict, cancel_event: asyncio.Event | None = None,
                         reconsider_event: asyncio.Event | None = None):
-        if web := trigger_event.get('_web_knowledge'):
-            queries = {name: tool for name, tool in self._sys_tools.items() if name in _READ_ONLY_QUERIES}
-            answer, stats = await knowledge_qa.answer(web, self._turns, queries, cancel_event, push_event)
-            self._current_turn.extend([
-                {'role': 'user', 'content': web['question'], '_web_scope': web['scope']},
-                {'role': 'assistant', 'content': answer},
-            ])
-            _publish_decision(collector.WEB_MESSAGE_SOURCE, answer, [])
-            await push_event({'type': 'turn_end', 'payload': stats})
-            return
+        web = None
+        if request := trigger_event.get('_web_knowledge'):
+            if not self._web_conversation or self._web_conversation.scope != request['scope']:
+                self._web_conversation = knowledge_qa.WebConversation(request['scope'])
+            web = self._web_conversation
 
         import time as _time
         from uuid import uuid4
@@ -2591,7 +2595,7 @@ class Event:
         bot_restricted = _bot_channel_restricted(trigger_event)
         viewer_restricted = _viewer_channel_restricted(trigger_event)
         from channel import chat_only
-        chat_only_turn = bool(trigger_event.get('_chat_only_channel'))
+        chat_only_turn = bool(web or trigger_event.get('_chat_only_channel'))
         if chat_only_turn:
             reconsider_event = None
         tool_restricted = chat_only_turn or bot_restricted or viewer_restricted
@@ -2615,7 +2619,8 @@ class Event:
         _no_output_retried = False            # 哑火护栏只触发一次，防死循环
 
         # Reset Python sandbox namespace for this turn
-        self._desktop_tools.reset_python_namespace()
+        if not web:
+            self._desktop_tools.reset_python_namespace()
 
         # 性能追踪（开放 span 式）
         _trace_id = str(uuid4())
@@ -2700,7 +2705,7 @@ class Event:
         })
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
-        bound_schemas = self._get_bound_tool_schemas()
+        bound_schemas = [] if web else self._get_bound_tool_schemas()
         turn_system_tools = self._sys_tools
         payload = trigger_event.get('payload')
         sources = payload.get('sources', ()) if isinstance(payload, dict) else ()
@@ -2710,7 +2715,9 @@ class Event:
         from event.desktop import search_configured
         if not search_configured():
             system_tools = [t for t in system_tools if t['schema']['name'] != 'WebSearch']
-        if chat_only_turn:
+        if web:
+            system_tools = [tool for tool in system_tools if tool['schema']['name'] == 'WebSearch']
+        elif chat_only_turn:
             system_tools = [self._sys_tools['finish']]
             bound_schemas = [chat_only.REPLY_SCHEMA] if any(
                 s['name'] == chat_only.REPLY_TOOL for s in bound_schemas) else []
@@ -2731,7 +2738,8 @@ class Event:
         bound_tool_names = {s['name'] for s in bound_schemas}
 
         # ── 冻结 system message（turn 内复用，保证 prefix caching 命中）────
-        frozen_system = prompt_mod.build_system(mcp_client.registry, bound_tool_names)
+        frozen_system = (knowledge_qa.system_message() if web else
+                         prompt_mod.build_system(mcp_client.registry, bound_tool_names))
 
         finish_tool = 'finish'
         llm_cfg = config.main.get('event', {}).get('llm', {})
@@ -2740,7 +2748,9 @@ class Event:
         absolute_max = max_rounds * 5  # 绝对上限防死循环
         response    = None
         decisions   = []
-        turn_messages = self._current_turn  # alias for brevity
+        # Web questions and retrieved passages must never enter the shared history.
+        turn_messages = await web.prepare(trigger_event['text'], push_event) if web else self._current_turn
+        problem = ''
         _turn_usage = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0}
 
         round_idx = 0
@@ -2779,7 +2789,7 @@ class Event:
                 break
 
             # ── 截断续跑：达到 max_rounds 时截断 turn_messages ────────────
-            if round_idx >= max_rounds:
+            if not web and round_idx >= max_rounds:
                 if len(turn_messages) > truncate_keep:
                     turn_messages_new = [turn_messages[0]] + turn_messages[-truncate_keep:]
                     turn_messages.clear()
@@ -2795,11 +2805,13 @@ class Event:
                 _compact_turn_messages(turn_messages, compact_keep_recent)
 
             # ── 构建分层 prompt ────────────────────────────────────────────
-            history = [] if bot_restricted else self._build_history()
+            if web and (problem := await web.problem()):
+                break
+            history = [] if bot_restricted or web else self._build_history()
             # 本轮已产生的消息也要加入历史（多轮工具调用场景）
             current_history = history + _sanitize(_scrub(turn_messages))
 
-            if round_idx == 0:
+            if round_idx == 0 and not web:
                 # 首轮：加入 L4 触发事件（含 L2 动态快照）
                 messages = prompt_mod.build(
                     system_msg    = frozen_system,
@@ -2818,10 +2830,11 @@ class Event:
 
             await push_event({'type': 'llm_request', 'payload': {'round': round_idx}})
 
-            # 保存请求日志
+            # Do not duplicate private passages in the shared prompt dump or console.
+            logged_messages = [] if web else messages
             pathlib.Path('./resource/log').mkdir(parents=True, exist_ok=True)
             pathlib.Path('./resource/log/llm.json').write_text(
-                json.dumps(messages, ensure_ascii=False)
+                json.dumps(logged_messages, ensure_ascii=False)
             )
             pathlib.Path('./resource/log/llm_tools.json').write_text(
                 json.dumps(all_tool_list, ensure_ascii=False, indent=2)
@@ -2832,7 +2845,7 @@ class Event:
             tool_count = len(all_tool_list)
             # Estimate prompt size (rough: 1 token ≈ 3 chars for CJK)
             prompt_chars = sum(len(m.get('content') or '') for m in messages)
-            last_user = next((m.get('content', '')[:200] for m in reversed(messages) if m.get('role') == 'user'), '')
+            last_user = next((m.get('content', '')[:200] for m in reversed(logged_messages) if m.get('role') == 'user'), '')
             print(f'[decision] llm request: round={round_idx} messages={msg_count} tools={tool_count} ~chars={prompt_chars} last_user={last_user}')
 
             # ── 调用 LLM（含上下文溢出恢复 + 取消检查）──────────────────────
@@ -2859,6 +2872,7 @@ class Event:
                     tool_list    = all_tool_list,
                     cancel_event = cancel_event,
                     reconsider_event = reconsider_event,
+                    retry        = not web,
                     trace_id     = _trace_id,
                     caller_info  = {'agent_type': 'main_agent'},
                 )
@@ -2880,6 +2894,12 @@ class Event:
                 total_rounds += 1
                 continue
             except Exception as e:
+                if web:
+                    if not isinstance(e, REQUEST_ERRORS):
+                        raise
+                    problem = '暂时无法生成回答。'
+                    await push_event({'type': 'error', 'payload': {'message': type(e).__name__}})
+                    break
                 from client.llm import LLMErrorKind, _classify_error
                 kind, _ = _classify_error(e)
                 if kind == LLMErrorKind.CONTEXT_OVERFLOW and round_idx == 0:
@@ -2914,6 +2934,13 @@ class Event:
                         raise
                 else:
                     raise
+            if web:
+                if cancel_event and cancel_event.is_set():
+                    raise TurnCancelled("Interrupted during web question")
+                response = knowledge_qa.restrict_response(response, all_tool_list)
+                if response.get('tool_calls') and (problem := await web.problem()):
+                    break
+                all_tool_list = []
             turn_messages.append(response)
             self._flush_current_turn(trigger_event)
             _flush_spans()
@@ -2923,7 +2950,7 @@ class Event:
             _round_end_ts = time.time()
             _spans.append({'span': f'llm_round_{round_idx}', 'component': 'core',
                            'start_ts': _round_start_ts, 'end_ts': _round_end_ts})
-            resp_text = (response.get('content') or '')[:300]
+            resp_text = '' if web else (response.get('content') or '')[:300]
             resp_tools = []
             for c in (response.get('tool_calls') or []):
                 name = c['function']['name']
@@ -2941,7 +2968,7 @@ class Event:
             # 播报工具，或框架在连续沉默后生成的进度汇报（_report_progress）。
             # agent_thought 照发：仪表盘仍要看到模型在想什么，只是不再念出来。
             text = response.get('content') or ''
-            if text:
+            if text and not web:
                 await push_event({'type': 'agent_thought', 'payload': {'text': text}})
 
             # 本轮是否发生了面向用户的输出。_round_already_notified 原本用于去重（模型
@@ -2954,9 +2981,10 @@ class Event:
             _usage = response.get('_usage')
             if _usage:
                 # 本机模型答的这一轮：记下 prompt 占了它上下文的多少，轮末据此提前压缩
-                self._context_pressure = (
-                    (_usage.get('prompt_tokens') or 0, _usage.get('context_tokens'))
-                    if _usage.get('served_by') == 'modelhub' else None)
+                if not web:
+                    self._context_pressure = (
+                        (_usage.get('prompt_tokens') or 0, _usage.get('context_tokens'))
+                        if _usage.get('served_by') == 'modelhub' else None)
                 _turn_usage['prompt_tokens'] += _usage.get('prompt_tokens') or 0
                 _turn_usage['completion_tokens'] += _usage.get('completion_tokens') or 0
                 _turn_usage['total_tokens'] += _usage.get('total_tokens') or 0
@@ -3012,7 +3040,7 @@ class Event:
                     'payload': {'tool': name, 'args': args},
                 })
 
-                if chat_only_turn:
+                if trigger_event.get('_chat_only_channel'):
                     result = await chat_only.dispatch(name, args, trigger_event)
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
                     reason = 'an untrusted bot source' if bot_restricted else 'a viewer-role source'
@@ -3056,7 +3084,12 @@ class Event:
                         else:
                             result = _not_dispatched(name, _barrier_result)
                     else:
-                        result = await turn_system_tools[name]['object'](**args)
+                        try:
+                            result = await turn_system_tools[name]['object'](**args)
+                        except (OSError, asyncio.TimeoutError):
+                            if not web:
+                                raise
+                            result = '查询暂不可用，请根据已知信息回答。'
                 elif name.startswith('mcp__'):
                     # ACP barrier: 只等与本次调用资源冲突的 pending（见 _needs_barrier）
                     # Pop `concurrent` before _needs_barrier looks at args and before
@@ -3327,7 +3360,7 @@ class Event:
             # 汇报的回灌在这里排空 —— 和 steering 同一个安全点。定时器可能在
             # assistant(tool_calls) 已入列、tool 结果还没入列的窗口触发，那时当场 append
             # 会造出 provider 会拒的消息序列。
-            while _pending_narration_feedback:
+            while not web and _pending_narration_feedback:
                 turn_messages.append(
                     _narration_feedback_message(_pending_narration_feedback.pop(0)))
 
@@ -3370,10 +3403,13 @@ class Event:
 
         # 检查是否需要压缩（保存由 run_forever 的 finally 统一处理）。放后台跑，
         # 不让下一个事件（尤其是现场语音）等两次 LLM 调用。
-        await self._maybe_compress(background=True)
-
-        _publish_decision(trigger_event.get('source', ''),
-                          response.get('content', '') if response else '', decisions)
+        answer = response.get('content', '') if response else ''
+        if web:
+            answer = problem or await web.finish(trigger_event['text'], answer)
+            decisions = []
+        else:
+            await self._maybe_compress(background=True)
+        _publish_decision(trigger_event.get('source', ''), answer, decisions)
 
         await push_event({'type': 'turn_end', 'payload': {
             'rounds': total_rounds + 1,
@@ -3389,7 +3425,7 @@ class Event:
         #
         # 活全干完时必须**显式取消**，不能只是"不重新计时"：turn 里那个定时器还在睡，
         # 它会一直活到下一个任务，然后对着刚起步几秒的新任务播一句进度。
-        if not _active_work_summary():
+        if not web and not _active_work_summary():
             _on_all_work_done()
 
         # 性能追踪：提交 spans

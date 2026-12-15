@@ -256,6 +256,17 @@ def rebuild_fts():
         conn.commit()
 
 
+def uses_knowledge(turn: list[dict]) -> bool:
+    """Keep instance-specific data out of shared prompts, including older saved turns."""
+    return any(
+        "_web_scope" in message or any(
+            (call.get("function") or {}).get("name") == "search_knowledge"
+            for call in message.get("tool_calls") or [] if isinstance(call, dict)
+        )
+        for message in turn if isinstance(message, dict)
+    )
+
+
 def search(query: str, limit: int = 10) -> list[dict]:
     """全文搜索历史对话。"""
     with _get_conn() as conn:
@@ -274,6 +285,8 @@ def search(query: str, limit: int = 10) -> list[dict]:
     results = []
     for session_id, turn_index, messages_json, ts in rows:
         messages = json.loads(messages_json)
+        if uses_knowledge(messages):
+            continue
         texts = []
         for m in messages:
             content = m.get('content', '')
@@ -342,10 +355,11 @@ def get_last_session_turns(limit: int = 10, max_uncovered: int = 30) -> dict | N
         ).fetchone()[0]
     if not rows and not summary:
         return None
-    rows = list(reversed(rows))
+    rows = [(index, json.loads(raw)) for index, raw in reversed(rows)]
+    rows = [(index, turn) for index, turn in rows if not uses_knowledge(turn)]
     return {
         'session_id': session_id,
-        'turns': [json.loads(r[1]) for r in rows],
+        'turns': [r[1] for r in rows],
         'indexes': [r[0] for r in rows],
         'summary': summary or None,
         # 摘要覆盖到的序号也算用过：那几轮的行可能没写进库（save_turn 失败），只在摘要里。

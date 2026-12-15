@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 import auth
+import chat_history
 import collector
 import config
 import knowledge
@@ -354,8 +355,35 @@ def test_preview_pagination_and_original_backfill(decision_core):
     assert store.original(identity) == ("manual.md", content)
 
 
+def test_private_turns_are_not_shared_or_restored(decision_core):
+    agent = llm.Event()
+    trigger = {"source": "collector", "text": "question"}
+    regular = [{"role": "user", "content": "ordinary question"}]
+    legacy = [{"role": "user", "content": "breakfast", "_web_scope": "first"}]
+    retrieved = [
+        {"role": "assistant", "tool_calls": [{"function": {"name": "search_knowledge"}}]},
+        {"role": "tool", "content": "private excerpt"},
+    ]
+    agent._current_turn = list(regular)
+    agent._save_current_turn(trigger)
+    agent._current_index = None
+    agent._current_turn = list(regular)
+    agent._flush_current_turn(trigger)
+    agent._current_turn.extend(retrieved)
+    agent._flush_current_turn(trigger)
+    agent._save_current_turn(trigger)
+    assert agent._turns == [regular]
+    assert chat_history.get_last_session_turns()["turns"] == [regular]
+    chat_history.save_turn(agent._session_id, 1, legacy)
+    chat_history.save_turn(agent._session_id, 2, retrieved)
+    restored = chat_history.get_last_session_turns()
+    assert restored["turns"] == [regular] and restored["indexes"] == [0]
+    assert restored["next_index"] == 3
+
+
 @pytest.fixture
-def web_agent(decision_core, monkeypatch):
+def web_agent(decision_core, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     decision_core("hotel")
     agent = llm.Event()
     generate = AsyncMock()
@@ -369,7 +397,12 @@ def web_agent(decision_core, monkeypatch):
         event = {"source": collector.WEB_MESSAGE_SOURCE, "text": json.dumps({"text": question}), "ts": 1}
         monkeypatch.setattr(collector, "_output", asyncio.Queue())
         assert await collector._queue_web_knowledge(event, question)
-        await agent._one_turn(await collector.next_trigger())
+        trigger = await collector.next_trigger()
+        agent._current_turn = []
+        publish.reset_mock()
+        activity.reset_mock()
+        await agent._one_turn(trigger)
+        agent._save_current_turn(trigger)
         publish.assert_called_once()
         topic, data = publish.call_args.args
         frame = json.loads(data)
@@ -381,6 +414,71 @@ def web_agent(decision_core, monkeypatch):
         return frame["text"], [e["payload"]["tool"] for e in events if e["type"] == "mcp_call"]
 
     return agent, generate, ask
+
+
+async def test_web_context_is_private_and_scoped(web_agent):
+    agent, generate, ask = web_agent
+    KnowledgeStore("hotel").set_enabled(True)
+    agent._turns = [[{"role": "user", "content": "ordinary context"}]]
+    agent._sys_tools = {name: {"schema": {"name": name}} for name in
+                        ("search_history", "raw_input_info", "memory_recall", "finish")}
+    generate.return_value = {"role": "assistant", "content": "hotel answer"}
+    await ask("breakfast")
+    first = generate.await_args.kwargs
+    assert not first["tool_list"]
+    assert "ordinary context" not in str(first["message_list"])
+    assert "hotel answer" not in str(agent._build_history())
+    assert agent._session_id is None
+    await ask("when?")
+    assert "hotel answer" in str(generate.await_args.kwargs["message_list"])
+    config.main["canvas_layout"]["cards"][0]["id"] = "other"
+    KnowledgeStore("other").set_enabled(True)
+    await ask("breakfast")
+    assert "hotel answer" not in str(generate.await_args.kwargs["message_list"])
+    agent.forget_conversation()
+    await ask("when?")
+    assert "hotel answer" not in str(generate.await_args.kwargs["message_list"])
+
+
+async def test_ambiguous_web_question_never_becomes_an_action(web_agent):
+    _, generate, ask = web_agent
+    layout = config.main["canvas_layout"]
+    layout["cards"].extend([
+        {"id": "other", "mcpId": "agentcore", "toolName": "decision_core"},
+        {"id": "input", "mcpId": "agentcore", "toolName": "remote_message"},
+    ])
+    layout["connections"] = [{"fromCardId": "input", "toCardId": core} for core in ("hotel", "other")]
+    KnowledgeStore("hotel").set_enabled(True)
+    text, tools = await ask("breakfast")
+    assert "连线" in text and not tools
+    generate.assert_not_awaited()
+
+
+async def test_disable_while_model_running_suppresses_answer(web_agent):
+    agent, generate, ask = web_agent
+    store = KnowledgeStore("hotel")
+    store.set_enabled(True)
+
+    async def disable(**kwargs):
+        store.set_enabled(False)
+        return {"role": "assistant", "content": "stale answer"}
+
+    generate.side_effect = disable
+    text, _ = await ask("breakfast")
+    assert "已停用" in text and "stale answer" not in text
+    assert not agent._build_history()
+
+
+async def test_rejected_tool_cannot_publish_plans_or_trigger_retries(web_agent):
+    _, generate, ask = web_agent
+    KnowledgeStore("hotel").set_enabled(True)
+    generate.return_value = {
+        "role": "assistant", "content": "正在重试",
+        "tool_calls": [{"id": "1", "function": {"name": "task_create", "arguments": "{}"}}],
+    }
+    text, tools = await ask("早餐")
+    assert text == "暂时无法生成回答。" and tools == ["search_knowledge"]
+    generate.assert_awaited_once()
 
 
 async def test_web_knowledge_propagates_unexpected_failures(web_agent):
@@ -409,7 +507,7 @@ async def test_web_knowledge_publishes_text_in_one_pass(web_agent, outcome):
         generate.return_value = {"role": "assistant", "content": answer}
 
     text, tools = await ask(question)
-    assert text == (excerpt if outcome == "failure" else answer)
+    assert text == ("暂时无法生成回答。" if outcome == "failure" else answer)
     assert tools == ["search_knowledge"]
     generate.assert_awaited_once()
     request = generate.await_args.kwargs
@@ -455,4 +553,4 @@ async def test_web_agent_can_query_after_retrieval(web_agent, monkeypatch, index
     result = final.kwargs["message_list"][-1]["content"]
     assert ("查询暂不可用" if index_state == "search_failure" else "上海今天晴") in result
     assert text == expected
-    assert [msg["content"] for msg in agent._current_turn] == [question, expected]
+    assert not agent._build_history()
