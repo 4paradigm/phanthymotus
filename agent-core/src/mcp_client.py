@@ -322,7 +322,7 @@ def pendings_to_wait_for(want: frozenset | None, *, owner: str,
     return out
 
 
-def take_parallel_flag(args: dict) -> bool:
+def take_parallel_flag(args: dict, default: bool = False) -> bool:
     """Pop `concurrent` out of a call's arguments and return it.
 
     Popped, not read: the parameter is injected by the harness and means nothing to
@@ -330,8 +330,32 @@ def take_parallel_flag(args: dict) -> bool:
     schema validation.
     """
     if not isinstance(args, dict):
+        return bool(default)
+    return bool(args.pop(PARALLEL_PARAM, default))
+
+
+def declared_parallel_default(full_name: str) -> bool:
+    """Return True iff the tool's schema declares `properties.concurrent.default` as True."""
+    if not isinstance(full_name, str) or not full_name.startswith('mcp__'):
         return False
-    return bool(args.pop(PARALLEL_PARAM, False))
+    parts = full_name.split('__')
+    mcp_id = parts[1] if len(parts) > 1 else ''
+    entry = registry.get(mcp_id)
+    if not entry:
+        return False
+    for candidate in (
+        (entry.get('input_schemas') or {}).get(full_name),
+        ((entry.get('schemas') or {}).get(full_name) or {}).get('parameters'),
+    ):
+        if not isinstance(candidate, dict):
+            continue
+        props = candidate.get('properties')
+        if not isinstance(props, dict):
+            continue
+        spec = props.get(PARALLEL_PARAM)
+        if isinstance(spec, dict) and 'default' in spec:
+            return spec.get('default') is True
+    return False
 
 
 def _forget_pending(aids, outcome: str | None = None) -> None:
@@ -481,6 +505,21 @@ def declared_read_only(tool: dict, action: str | None = None) -> bool | None:
     return hint if isinstance(hint, bool) else None
 
 
+def _build_tool_meta(tool: dict, raw_input_schema: dict | None = None) -> dict:
+    """Build tool_meta entry for an unsplit MCP tool declaration."""
+    if raw_input_schema is None:
+        raw_input_schema = tool.get('inputSchema') or {'type': 'object', 'properties': {}}
+    action_enum = raw_input_schema.get('properties', {}).get('action', {}).get('enum')
+    return {
+        'type': tool.get('type'),
+        'action_enum': action_enum,
+        'has_config_schema': bool(tool.get('configSchema')),
+        'completion': raw_input_schema.get('x-completion'),
+        'resource': parse_resources(raw_input_schema.get('x-resource')),
+        'read_only': declared_read_only(tool),
+    }
+
+
 # ── 连接单个 MCP ───────────────────────────────────────────────────────────────
 
 async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> None:
@@ -513,15 +552,7 @@ async def _connect_one(mcp_id: str, name: str, url: str, render_hint: str) -> No
                     schemas[schema['name']] = schema
                     raw_input_schema = tool.get('inputSchema') or {'type': 'object', 'properties': {}}
                     input_schemas[schema['name']] = raw_input_schema
-                    action_enum = raw_input_schema.get('properties', {}).get('action', {}).get('enum')
-                    tool_meta[schema['name']] = {
-                        'type': tool.get('type'),
-                        'action_enum': action_enum,
-                        'has_config_schema': bool(tool.get('configSchema')),
-                        'completion': raw_input_schema.get('x-completion'),
-                        'resource': parse_resources(raw_input_schema.get('x-resource')),
-                        'read_only': declared_read_only(tool),
-                    }
+                    tool_meta[schema['name']] = _build_tool_meta(tool, raw_input_schema)
                 else:
                     # 拆分：多个 sub-schemas
                     group = []
@@ -724,24 +755,29 @@ def _register_internal_mcps():
         tools = m.get('tools', [])
         schemas = {}
         input_schemas = {}
+        tool_meta = {}
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
             tool_name = tool.get('name', '')
             full_name = f'mcp__{mcp_id}__{tool_name}'
+            raw_input_schema = tool.get('inputSchema')
             # Build schema in the format LLM expects
             schema = {
                 'name': full_name,
                 'description': tool.get('description', ''),
-                'parameters': tool.get('inputSchema', {'type': 'object', 'properties': {}}),
+                'parameters': raw_input_schema if raw_input_schema is not None else {'type': 'object', 'properties': {}},
             }
             schemas[full_name] = schema
-            input_schemas[full_name] = tool.get('inputSchema', {})
+            input_schemas[full_name] = raw_input_schema if raw_input_schema is not None else {}
+            if isinstance(raw_input_schema, dict) and raw_input_schema.get('x-resource'):
+                tool_meta[full_name] = _build_tool_meta(tool, raw_input_schema)
         registry[mcp_id] = {
             'online': True,
             'transport': 'internal',
             'schemas': schemas,
             'input_schemas': input_schemas,
+            'tool_meta': tool_meta,
             'tool_groups': {},
             'split_map': {},
         }

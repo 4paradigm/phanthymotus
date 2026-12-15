@@ -793,7 +793,8 @@ class Subagent:
                 # `self._cancel_event` so a cancelled subagent stops waiting rather
                 # than holding its slot for the full playback.
                 from event.llm import _acp_barrier, _needs_barrier
-                _parallel = mcp_client.take_parallel_flag(args)
+                _parallel = mcp_client.take_parallel_flag(
+                    args, default=mcp_client.declared_parallel_default(name))
                 _bar_needed, _bar_want = _needs_barrier(name, args)
                 if _bar_needed:
                     await _acp_barrier(f'subagent:{self.id}/{name}',
