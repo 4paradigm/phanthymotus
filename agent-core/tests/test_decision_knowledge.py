@@ -267,7 +267,8 @@ def test_preview_pagination_and_original_backfill(decision_core):
 
 
 @pytest.mark.parametrize("model_outcome", ["answer", "failure", "no_match"])
-async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypatch, model_outcome):
+async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypatch, tmp_path, model_outcome):
+    monkeypatch.chdir(tmp_path)
     scope = "hotel"
     decision_core(scope)
     store = KnowledgeStore(scope)
@@ -291,7 +292,10 @@ async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypat
         calls.append(kwargs)
         if model_outcome == "failure":
             raise RuntimeError("endpoint unavailable")
+        if model_outcome == "no_match":
+            return {"role": "assistant", "content": "Hydraulic 的意思是液压的。"}
         return {
+            "role": "assistant",
             "content": "请到一楼礼宾台办理行李寄存。失物保存 30 天。",
             "tool_calls": [{"function": {"name": "mcp__channel__channel_reply"}}],
         }
@@ -300,7 +304,7 @@ async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypat
     monkeypatch.setattr(llm.client, "call", generate)
     monkeypatch.setattr(ros2_bridge, "publish", lambda topic, data: published.append((topic, json.loads(data))))
     agent = llm.Event()
-    agent._current_turn = []
+    agent._sys_tools = {"WebSearch": {"schema": {"name": "WebSearch"}}}
     await agent._one_turn(await collector.next_trigger())
 
     assert len(published) == 1
@@ -310,16 +314,81 @@ async def test_web_knowledge_publishes_text_in_one_pass(decision_core, monkeypat
     assert decision["text"] == {
         "answer": "请到一楼礼宾台办理行李寄存。失物保存 30 天。",
         "failure": excerpt,
-        "no_match": "知识库里没有找到这个问题的答案。",
+        "no_match": "Hydraulic 的意思是液压的。",
     }[model_outcome]
     assert [event["payload"]["tool"] for event in activity if event["type"] == "mcp_call"] == [
         "search_knowledge"
     ]
     assert [event["type"] for event in activity].count("llm_request") == len(calls)
-    if model_outcome == "no_match":
-        assert not calls
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["retry"] is False and call["tool_list"] == []
+    expected = [] if model_outcome == "no_match" else [excerpt]
+    assert json.loads(call["message_list"][-1]["content"]) == {"问题": question, "资料": expected}
+
+
+@pytest.mark.parametrize("index_state", ["empty", "unavailable", "partial", "search_failure"])
+async def test_web_agent_can_query_after_retrieval(decision_core, monkeypatch, tmp_path, index_state):
+    monkeypatch.chdir(tmp_path)
+    decision_core("hotel")
+    store = KnowledgeStore("hotel")
+    store.set_enabled(True)
+    if index_state == "unavailable":
+        def unavailable(*args):
+            raise sqlite3.OperationalError("unavailable")
+        monkeypatch.setattr(KnowledgeStore, "search", unavailable)
+    elif index_state == "partial":
+        store.ingest("手册.txt", "酒店今天供应早餐。".encode())
+    config.main["desktop_tools"] = {"search": {"type": "baidu_search"}}
+    question = "上海今天的天气怎么样？"
+    web = {"_web_knowledge": {"scope": "hotel", "question": question}}
+    activity, published, requests, queries = [], [], [], []
+
+    async def push(event):
+        activity.append(event)
+
+    async def search(query):
+        queries.append(query)
+        if index_state == "search_failure":
+            raise TimeoutError
+        return "上海今天晴"
+
+    async def generate(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            return {"role": "assistant", "content": "正在查询", "tool_calls": [
+                {"id": name, "type": "function", "function": {
+                    "name": name, "arguments": json.dumps({"query": "上海天气"})}}
+                for name in ["task_create", "mcp__channel__channel_reply", "WebSearch"]
+            ]}
+        if index_state == "search_failure":
+            return {"role": "assistant", "content": "暂时无法确认上海的天气。"}
+        return {"role": "assistant", "content": "上海今天晴。"}
+
+    monkeypatch.setattr(llm, "push_event", push)
+    monkeypatch.setattr(llm.client, "call", generate)
+    monkeypatch.setattr(ros2_bridge, "publish", lambda topic, data: published.append(json.loads(data)))
+    agent = llm.Event()
+    agent._sys_tools = {
+        name: {"schema": {"name": name}, "object": search}
+        for name in ["WebSearch", "task_create", "schedule_create", "finish"]
+    }
+    await agent._one_turn(web)
+    assert [item["payload"]["tool"] for item in activity if item["type"] == "mcp_call"] == [
+        "search_knowledge", "WebSearch"
+    ]
+    assert queries == ["上海天气"]
+    assert len(requests) == 2 and all(request["retry"] is False for request in requests)
+    assert requests[0]["tool_list"] == [{"type": "function", "function": {"name": "WebSearch"}}]
+    assert requests[1]["tool_list"] == []
+    query_result = requests[1]["message_list"][-1]["content"]
+    if index_state == "search_failure":
+        assert "查询暂不可用" in query_result
+        expected = "暂时无法确认上海的天气。"
     else:
-        assert len(calls) == 1
-        call = calls[0]
-        assert call["retry"] is False and call["tool_list"] == []
-        assert json.loads(call["message_list"][-1]["content"]) == {"问题": question, "资料": [excerpt]}
+        assert query_result == "上海今天晴"
+        expected = "上海今天晴。"
+    assert [frame["text"] for frame in published] == [expected]
+    assert published[0]["decisions"] == []
+    assert [msg["content"] for msg in agent._current_turn] == [question, expected]
+    assert not any(event["type"] in ("agent_thought", "llm_retry") for event in activity)

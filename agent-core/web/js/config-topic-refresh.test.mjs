@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { inputArgs, inputKey } from './topic-derive.js';
 
-const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 function code(name) {
   const at = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   return at < 0 ? '' : source.slice(at, source.indexOf('\n}\n', at) + 3);
@@ -64,7 +64,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
   document.addEventListener('canvas-topics-updated', () => { changes++; });
   const scope = {
     _cards: cards, inputArgs, inputKey, document, Event, console,
-    _allMcps: metadata, _draggingCardId: null, _connections: connections,
+    _allMcps: metadata, _projectRunning: true, _draggingCardId: null, _connections: connections,
     _inputTopicsFor: () => [], _revalidateDerivedTopics() {}, _scheduleRedraw() {},
     _buildCardEl: c => cards.find(old => old.id === c.id).el,
     _makeDraggable() {}, _syncGeometryObservers() {}, _syncEmptyState() {},
@@ -81,7 +81,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     },
   };
   const api = runInNewContext(
-    (dom ? code('_fmtColorClass') + code('_esc') + code('_buildCardEl') : '')
+    code('_hasConfigButton') + (dom ? code('_fmtColorClass') + code('_esc') + code('_buildCardEl') : '')
     + (revalidate ? code('_inputTopicsFor') + code('_revalidateDerivedTopics') : '')
     + code('_parseMcpCallResult') + code('_fetchTopicsFromDriver') + code('_refreshConfiguredTopics')
     + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
@@ -285,4 +285,33 @@ test('restored processors revalidate saved output provenance once per page', asy
   p.resolve();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(reads, 1, 'successful same-input verification stays cached');
+});
+
+test('decision core polling leaves the message input mounted and does not autosave', () => {
+  const core = { name: 'decision_core', type: 'controller', configSchema: { properties: {
+    llm_model: { type: 'string' },
+  } } };
+  const message = { name: 'remote_message', type: 'sensor', inputSchema: { properties: {
+    action: { enum: ['send_message'] }, text: { type: 'string' },
+  } } };
+  const metadata = [{ id: 'agentcore', tools: [message, core] }];
+  const p = refreshHarness([], async () => reply('/unused'), [], { dom: true, metadata });
+  for (const tool of metadata[0].tools) {
+    p.add({ id: tool.name, mcpId: 'agentcore', toolName: tool.name, x: 0, y: 0 }, false);
+  }
+  const [sender, controller] = p.cards();
+  const field = sender.el.querySelector('.canvas-field-input');
+  field.value = '行李寄存与失物招领';
+  const original = controller.el;
+  p.poll(metadata);
+  p.poll(metadata);
+  assert.equal(controller.el, original);
+  assert.equal(p.saves(), 0);
+
+  core.topic_in = [{ format: 'data/json' }];
+  p.poll(metadata);
+  assert.notEqual(controller.el, original);
+  assert.equal(sender.el.querySelector('.canvas-field-input'), field);
+  assert.equal(field.value, '行李寄存与失物招领');
+  assert.equal(p.saves(), 1);
 });
