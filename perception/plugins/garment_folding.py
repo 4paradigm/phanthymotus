@@ -19,7 +19,7 @@ def right_cuff(poly, hi, y, height, span):
             c = vertices[(i+2*direction) % len(vertices)]
             dx, dy = map(int, b-a)
             if (.09*height <= dy <= .36*height and abs(dx) <= .85*dy
-                    and y < a[1] < b[1] < y+.5*height
+                    and y < a[1] < b[1] < y+.58*height
                     and min(a[0], b[0]) > hi+.05*span
                     and abs(c[0]-hi) < .08*span and abs(c[1]-b[1]) < .1*height
                     and b[0]-c[0] > .06*span):

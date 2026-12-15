@@ -49,6 +49,18 @@ class TestDetectorGeometry(unittest.TestCase):
         self.assertEqual(x, 20)
         self.assertAlmostEqual(y, 55, delta=2)
 
+    def test_foreshortened_sleeves_end_below_midline(self):
+        import cv2
+        outline = [[110, 25], [215, 25], [310, 55], [320, 106], [282, 101],
+                   [294, 180], [42, 180], [60, 101], [28, 110], [20, 62]]
+        result = inspect_outline(outline, 340, 210)
+        points = result['candidates_px']
+        self.assertLess(points['left_sleeve_tip'][0], 30)
+        self.assertGreater(points['right_sleeve_tip'][0], 300)
+        mask = np.zeros((210, 340), np.uint8)
+        cv2.fillPoly(mask, [np.int32(outline)], 1)
+        self.assertFalse(plan(mask, 'video_flat', points)['robot_command'])
+
     def test_one_sleeve_hidden(self):
         partial = [[60, 20], [140, 20], [180, 40], [180, 70], [140, 70],
                    [140, 180], [60, 180]]

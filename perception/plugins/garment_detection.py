@@ -38,7 +38,7 @@ def inspect_outline(contour, width, height):
     cv2.fillPoly(mask, [pts - (x, y)], 1)
     left = mask.argmax(axis=1)
     right = w - 1 - mask[:, ::-1].argmax(axis=1)
-    torso = slice(int(.55*h), int(.85*h))
+    torso = slice(int(.59*h), int(.85*h))
     lo, hi = int(np.median(left[torso])), int(np.median(right[torso]))
     bad = {"status": "ambiguous_shape"}
     if min(w, h) < 40 or hi-lo < .3*w:
@@ -52,10 +52,13 @@ def inspect_outline(contour, width, height):
         # Look for a long, mostly vertical outer seam on either side.
         poly = cv2.approxPolyDP(pts, .018*h, True).reshape(-1, 2) - (x, y)
         seams = []
+        # A low cuff is plausible only if the edge returns to the torso below it.
+        below = np.median(edge[int(.59*h):int(.64*h)])
         for u, v in zip(poly, np.roll(poly, -1, axis=0)):
             dx, dy = abs(v-u)
             if (.09*h <= dy <= .36*h and dx <= .85*dy
-                    and max(u[1], v[1]) < .52*h
+                    and max(u[1], v[1]) < .58*h
+                    and (max(u[1], v[1]) < .52*h or sign*(below-column) < .05*w)
                     and min(sign*(u[0]-column), sign*(v[0]-column)) > .025*w):
                 outer = max((u, v), key=lambda pt: (sign*pt[0], -pt[1]))
                 seams.append((int(dy), int((u[1]+v[1])//2), int(outer[1])))

@@ -22,7 +22,8 @@ def torso(mask):
     _, y, w, h = cv2.boundingRect(mask)
     if h < 80 or w < 60:
         raise ValueError("missing torso")
-    rows = np.arange(y+int(.50*h), y+int(.69*h))
+    # Clear the lower cuff edge of foreshortened shirts before sampling sides.
+    rows = np.arange(y+int(.59*h), y+int(.78*h))
     band = mask[rows]
     if not band.any(axis=1).all():
         raise ValueError("incomplete torso")
