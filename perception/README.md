@@ -4877,9 +4877,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest perception/tests/test_table_db
 
 `garment_detection` and `garment_folding` are opt-in, review-only cards for a
 fixed overhead camera over a flat shirt. Neither issues robot commands.
-Enable `plugins.garment.enabled` and set `plugins.garment.weights`; when
-`enabled` is true without `weights`, `main.py` logs a warning and registers no
-garment card. `garment_detection` consumes a JPEG topic and publishes
+Enable `plugins.garment.enabled`. Detection uses the shared isolated ORT worker
+and the pinned `/models/garment/garment.onnx` bundle. `info` reports loading
+or model errors. `garment_detection` consumes a JPEG topic and publishes
 `garment/1` JSON on `<topic>/garment`; `garment_folding` reads that JSON for a
 manual silhouette/fold preview. `garment_detection` accepts an optional
 `image/depth-zlib` input for optical millimetres.

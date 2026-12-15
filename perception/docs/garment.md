@@ -1,6 +1,8 @@
 # Manual garment review
 
-Enable `plugins.garment.enabled` and set `plugins.garment.weights` to the read-only path of the DeepFashion2 YOLOv8s segmentation checkpoint. Install `plugins/requirements.garment.txt` in the opt-in Perception environment. The detector checks the SHA-256 pinned in `plugins/garment_model.py` before loading. Neither card is registered by default.
+Enable `plugins.garment.enabled` in the Jetson Perception configuration. Both cards are off by default. The deployment operator stages `garment.onnx` under the existing `/models/garment/` volume or sets `GARMENT_MODEL_BASE_URL` to an approved COS directory containing that file. No public object is assumed. `utils/model_downloader.py` pins the file size and SHA-256. Detection `info` reports progress or errors; manual preview needs no model.
+
+The shipped isolated ONNX Runtime worker runs CPU inference with two threads. No runtime torch or ultralytics installation is needed. The fixed DeepFashion2 YOLOv8s-seg export uses opset 12, float32 RGB input `images` at 1×3×640×640, no embedded NMS, outputs 1×49×8400 and 1×32×160×160. Input images are letterboxed, not stretched. Do not substitute a `.pt` checkpoint. Deployment and throughput must be verified on the target Jetson.
 
 Connect a fixed overhead JPEG to `garment_detection`. Optional depth requires `image/depth-zlib`, factory calibration in the depth port's `camera_info.vendor.realsense_rgbd` (`color` plus `depth_to_color`, rotation column-major and translation in metres), and the same nonempty USB descriptor serial in `camera_info.vendor.serial` on both the RGB and depth ports. Never compare against the depth port's `vendor.sdk_serial`. Start the sensors first. If identity or calibration is missing, connect JPEG alone. Depth is paired within 250 ms. Inspect `depth_status` for availability.
 

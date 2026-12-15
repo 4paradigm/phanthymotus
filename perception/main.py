@@ -282,12 +282,9 @@ class PerceptionBundle:
 
         garment = plugins_cfg.get('garment') or {}
         if garment.get('enabled'):
-            if garment.get('weights'):
-                from plugins.garment import GarmentPlugin
-                self._plugins.append(GarmentPlugin(garment, executor))
-                log.info("GarmentPlugin loaded")
-            else:
-                log.warning("garment is enabled but plugins.garment.weights is empty; card skipped")
+            from plugins.garment import GarmentPlugin
+            self._plugins.append(GarmentPlugin(garment, executor))
+            log.info("GarmentPlugin loaded")
 
         if plugins_cfg.get("aruco", {}).get("enabled", False):
             from plugins.aruco import ArucoPlugin

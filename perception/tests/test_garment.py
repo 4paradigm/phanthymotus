@@ -12,7 +12,7 @@ from plugins.garment_depth import Stability, calibration, measure
 
 from plugins.garment_fold2d import plan, plan_from_outline, reflect
 from tools.garment_frame import load_extrinsics, parse_matrix, to_base
-from plugins.garment import load_detector
+from unittest.mock import patch
 
 SHIRT = [[60, 20], [140, 20], [180, 40], [180, 70], [140, 70], [140, 180],
          [60, 180], [60, 70], [20, 70], [20, 40]]
@@ -249,14 +249,29 @@ class TestFrame(unittest.TestCase):
                 parse_matrix(matrix)
 
 
-class TestMountedWeights(unittest.TestCase):
-    def test_missing_weights(self):
-        with self.assertRaisesRegex(ValueError, "Missing garment"):
-            load_detector(None)
+class TestGarmentModel(unittest.TestCase):
+    def test_invalid_cache_is_not_loaded(self):
+        from utils import model_downloader as md
+        with tempfile.TemporaryDirectory() as root, patch.object(md, 'MODELS_ROOT', root), \
+                patch.dict('os.environ', {'GARMENT_MODEL_BASE_URL': ''}):
+            path = Path(root) / 'garment' / 'garment.onnx'
+            path.parent.mkdir()
+            path.write_bytes(b'truncated')
+            with self.assertRaisesRegex(ValueError, 'Missing or invalid'):
+                md.ensure_garment_model()
 
-    def test_reject_invalid_checkpoint(self):
-        with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
-            load_detector(__file__)
+    def test_mask_and_box_map_back_after_padding_and_nms(self):
+        from plugins.garment_detection import decode_instances
+        from plugins.vision_runtime import letterbox
+        _, meta = letterbox(np.zeros((240, 320, 3), np.uint8), 640, 640)
+        rows = np.zeros((1, 49, 8400), np.float32)
+        rows[0, :4, :2] = np.array([[320], [320], [400], [200]])
+        rows[0, 4, :2] = [.9, .8]
+        rows[0, 17, :2] = 1
+        proto = np.ones((1, 32, 160, 160), np.float32)
+        obj, = decode_instances([proto, rows], meta)
+        self.assertEqual(obj['bbox_xyxy'], [60, 70, 260, 170])
+        np.testing.assert_allclose(np.min(obj['contour_px'], axis=0), [60, 70], atol=2)
 
 
 if __name__ == "__main__":

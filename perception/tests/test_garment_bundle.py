@@ -15,7 +15,7 @@ class BundleTest(unittest.TestCase):
             from main import PerceptionBundle
         cfg = {'plugins': {'echo_cancellation': {'enabled': False},
                            'audio_mixer': {'enabled': False},
-                           'garment': {'enabled': True, 'weights': 'offline'}}}
+                           'garment': {'enabled': True}}}
         bundle = PerceptionBundle(cfg, None)
         name = 'garment_folding'
         self.assertIn(name, [t['name'] for t in bundle.get_all_tools()])
@@ -51,13 +51,20 @@ class BundleTest(unittest.TestCase):
                                           'rotation_order': 'column-major',
                                           'translation': [0., 0., 0.], 'translation_unit': 'm'}}
         args = {'input_topics': ['/depth', '/front'], 'camera_info': {
-            '/depth': {'format': 'image/depth-zlib', 'vendor': {
+            '/depth': {'format': 'image/depth-zlib', 'K': calibration['color']['K'],
+                       'width': 200, 'height': 200, 'D': [0.] * 5, 'vendor': {
                 'serial': 'USB-A', 'sdk_serial': 'SDK-DIFFERENT-A', 'realsense_rgbd': calibration}},
             '/front': {'vendor': {'serial': 'USB-B'}}}}
         with self.assertRaisesRegex(ValueError, 'matching RGB/depth USB serial'):
             bind(args)
         args['camera_info']['/front']['vendor']['serial'] = 'USB-A'
-        self.assertEqual(bind(args), ('/front', '/depth', calibration))
+        from plugins.garment_depth import decode
+        import zlib
+        calibration['color'].update(width=200, height=200)
+        rgb, depth, bound = bind(args)
+        self.assertEqual((rgb, depth), ('/front', '/depth'))
+        self.assertEqual(decode(zlib.compress(bytes(80000)), bound).shape, (200, 200))
+        self.assertNotIn('depth', calibration)
         # The SDK serial is not the pairing key, and factory calibration is mandatory.
         args['camera_info']['/depth']['vendor'] = {'sdk_serial': 'USB-A', 'realsense_rgbd': calibration}
         with self.assertRaisesRegex(ValueError, 'matching RGB/depth USB serial'):

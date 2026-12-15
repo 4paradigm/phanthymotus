@@ -207,23 +207,65 @@ def back_project(points, transform):
     return out
 
 
+CLASSES = ('short_sleeved_shirt', 'long_sleeved_shirt', 'short_sleeved_outwear',
+           'long_sleeved_outwear', 'vest', 'sling', 'shorts', 'trousers', 'skirt',
+           'short_sleeved_dress', 'long_sleeved_dress', 'vest_dress', 'sling_dress')
+
+
+def decode_instances(outputs, meta):
+    """Pinned YOLOv8-seg: xywh, 13 scores, 32 prototype coefficients per anchor."""
+    from plugins.vision_runtime import undo_letterbox
+    rows, proto = sorted(outputs, key=lambda a: a.ndim)
+    if rows.shape != (1, 49, 8400) or proto.shape != (1, 32, 160, 160):
+        raise ValueError('Unexpected garment segmentation model layout')
+    rows = rows[0].T
+    scores = rows[:, 4:17].max(axis=1)
+    keep = scores >= .1
+    rows, scores = rows[keep], scores[keep]
+    if not len(rows):
+        return []
+    classes = rows[:, 4:17].argmax(axis=1)
+    boxes = rows[:, :4].copy()
+    boxes[:, :2] -= boxes[:, 2:] / 2
+    offsets = boxes.copy()
+    offsets[:, :2] += classes[:, None] * 2048
+    indices = np.asarray(cv2.dnn.NMSBoxes(offsets.tolist(), scores.tolist(), .1, .7)).ravel()
+    boxes[:, 2:] += boxes[:, :2]
+    mapped = undo_letterbox(boxes, meta)
+    objects = []
+    for i in indices[:100]:
+        objects.append(dict(category=CLASSES[classes[i]], confidence=round(float(scores[i]), 4),
+                            bbox_xyxy=np.rint(mapped[i]).astype(int).tolist(), contour_px=[]))
+    selected = [i for i, obj in enumerate(objects) if obj['confidence'] >= .6]
+    if len(selected) == 1 and objects[selected[0]]['category'] == CLASSES[0]:
+        # Only this mask is consumed by the landmark path. Crop in prototype space.
+        i = indices[selected[0]]
+        mask = (rows[i, 17:] @ proto[0].reshape(32, -1)).reshape(160, 160)
+        x1, y1, x2, y2 = boxes[i] / 4
+        yy, xx = np.ogrid[:160, :160]
+        mask[(xx < x1) | (xx >= x2) | (yy < y1) | (yy >= y2)] = 0
+        binary = (cv2.resize(mask, (640, 640)) > 0).astype(np.uint8)
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            contour = max(contours, key=cv2.contourArea).reshape(-1, 2)
+            pts = (contour - [meta.pad_x, meta.pad_y]) / meta.scale
+            pts = np.clip(np.rint(pts), 0, [meta.orig_w-1, meta.orig_h-1])
+            objects[selected[0]]['contour_px'] = pts.astype(int).tolist()
+    return objects
+
+
 class GarmentDetector:
-    def __init__(self, weights):
-        from ultralytics import YOLO
-        self.model = YOLO(str(weights), task="segment")
+    def __init__(self, session):
+        self.model = session
 
     def detect(self, frame):
         h, w = frame.shape[:2]
-        result = self.model.predict(frame, imgsz=640, conf=.1, device="cpu", verbose=False)[0]
+        from plugins.vision_runtime import letterbox, to_blob
+        canvas, meta = letterbox(frame, 640, 640)
+        outputs = self.model.run(None, {'images': to_blob(canvas, np.float32)})
         data = {"image_size": [w, h], "status": "no_detection",
                 "candidates_px": {}, "references_px": {}, "collar_px": None,
-                "rotation_deg": 0.0, "objects": []}
-        for i, box in enumerate(result.boxes):
-            contour = [] if result.masks is None else result.masks.xy[i].round().astype(int).tolist()
-            data["objects"].append({
-                "category": result.names[int(box.cls.item())],
-                "confidence": round(float(box.conf.item()), 4),
-                "bbox_xyxy": box.xyxy[0].round().int().tolist(), "contour_px": contour})
+                "rotation_deg": 0.0, "objects": decode_instances(outputs, meta)}
         selected = [obj for obj in data["objects"] if obj["confidence"] >= .6]
         if len(selected) > 1:
             data["status"] = "multiple_detections"

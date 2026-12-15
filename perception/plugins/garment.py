@@ -60,7 +60,12 @@ def bind(args):
     depth_serial = depth_port.get('vendor', {}).get('serial')
     if not rgb_serial or rgb_serial != depth_serial:
         raise ValueError('Cannot verify matching RGB/depth USB serial; use JPEG alone')
-    return rgb, depth, cal
+    # The driver publishes depth intrinsics on the port, not in the RGB-D extension.
+    geometry = {k: depth_port.get(k) for k in ('width', 'height', 'K', 'D', 'distortion_model')}
+    if not geometry['K'] or not geometry['width'] or not geometry['height']:
+        raise ValueError('Missing depth intrinsics; start the depth sensor first')
+    geometry['D'] = geometry['D'] or []
+    return rgb, depth, dict(cal, depth=geometry)
 
 
 class Stream:
@@ -76,7 +81,7 @@ class Stream:
             self.depth_topic = None
         else:
             self.topic, self.depth_topic, self.cal = bind(args)
-            self.detector = load_detector(cfg['weights'])
+            self.loading = 'Preparing garment model'
             self.stability = Stability()
 
     def start(self, executor):
@@ -155,6 +160,20 @@ class Stream:
         return data
 
     def run(self, message):
+        try:
+            self.detector = load_detector(lambda text: setattr(self, 'loading', text))
+        except Exception as exc:
+            self.error = str(exc)
+            log.exception('Garment model unavailable')
+            return
+        finally:
+            self.loading = None
+        try:
+            self._process_frames(message)
+        finally:
+            self.detector.model.unload()
+
+    def _process_frames(self, message):
         while self.event.wait():
             with self.lock:
                 if self.closed.is_set():
@@ -185,6 +204,8 @@ class Stream:
                 table = self.cfg.get('tables', {}).get(self.topic, {})
                 result.update(self.preview.evaluate(action, frame, table.get('path'), table.get('frame')))
             elif action == 'info':
+                if self.loading:
+                    result.update(state='loading', desc=self.loading)
                 result.update(topic_out=[dict(JSON_PORT, topic=self.topic + '/garment')],
                               depth_topic=self.depth_topic, latest=data if fresh else None)
             else:

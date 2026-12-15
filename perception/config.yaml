@@ -16,7 +16,6 @@ file_intake:
 plugins:
   garment:
     enabled: false
-    weights: ""
 
   # Advertised when enabled; canvas start only creates the PCM path, never plays a song.
   phanthy_music:

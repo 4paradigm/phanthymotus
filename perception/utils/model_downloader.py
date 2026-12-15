@@ -387,6 +387,22 @@ def ensure_verified_bundle(
     return paths
 
 
+GARMENT_FILES = {'garment.onnx': {
+    'size': 47361710,
+    'sha256': '4e949426eac14658b95258113d1cb38923b7848ba4d7b75ca03b78db2ee2cd64',
+}}
+
+
+def ensure_garment_model(progress_cb=None):
+    directory = os.path.join(MODELS_ROOT, 'garment')
+    base = os.environ.get('GARMENT_MODEL_BASE_URL', '')
+    if not base and not _bundle_matches(directory, GARMENT_FILES):
+        raise ValueError('Missing or invalid /models/garment/garment.onnx; stage the pinned file '
+                         'or configure GARMENT_MODEL_BASE_URL for the published bundle')
+    return ensure_verified_bundle('garment', directory, base, GARMENT_FILES,
+                                  progress_cb=progress_cb)['garment.onnx']
+
+
 def _file_matches(path: str, metadata: dict) -> bool:
     """Return whether one file exists and matches its pinned size and SHA256."""
     try:
