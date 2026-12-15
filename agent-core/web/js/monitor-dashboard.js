@@ -460,7 +460,7 @@ function _handleWsMessage(ev, renderer, format) {
  * `getRenderer` is resolved per frame because a mode switch replaces it.
  */
 function _wsHandler(topicPath, getRenderer, format, socket) {
-  return async (ev) => {
+  return (ev) => {
     const owner = _cards.get(topicPath);
     if (!owner || owner.ws !== socket) return;
     if (format === 'image/jpeg') {
@@ -763,7 +763,7 @@ function _onPointerEnd() {
   document.removeEventListener('touchmove', _blockTouchScroll, { passive: false });
 
   if (changed) _saveLayout();
-  if (resized) _refreshRenderer(topicPath);
+  if (resized && card.format !== 'image/jpeg') _refreshRenderer(topicPath);
 }
 
 /**
