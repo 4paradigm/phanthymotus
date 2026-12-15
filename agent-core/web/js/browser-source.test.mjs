@@ -64,7 +64,10 @@ class FakeAudioContext {
   }
   resume() { this.resumes++; if (this.unlocked) this.state = 'running'; return Promise.resolve(); }
   createMediaStreamSource() { return { connect() {} }; }
-  createScriptProcessor() { this.processor = { connect() {}, disconnect() {} }; return this.processor; }
+  createScriptProcessor(bufferSize) {
+    this.processor = { bufferSize, connect() {}, disconnect() {} };
+    return this.processor;
+  }
   createGain() { return { gain: {}, connect() {} }; }
   get destination() { return {}; }
   close() { this.closed = true; return Promise.resolve(); }
@@ -280,15 +283,58 @@ test('stop, change the device, start again: the new device is used', async () =>
   assert.deepEqual(media.calls.map((c) => c.audio.deviceId.exact), ['device-b', 'device-c']);
 });
 
-test('a running stream still converts 48 kHz to 16 kHz Int16 and sends it', async () => {
+test('the fallback sends 32 ms PCM frames across 48 kHz callbacks', async () => {
   const run = mic.startMicStream('wss://h/ws/mic', () => {}, async () => ({}));
   await grant();
   await run;
   const proc = FakeAudioContext.all[0].processor;
-  proc.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(4800).fill(0.5) } });
   const sent = FakeWebSocket.all[0].sent;
+  const emit = (value) => proc.onaudioprocess({
+    inputBuffer: { getChannelData: () => new Float32Array(proc.bufferSize).fill(value) },
+  });
+  assert.equal(proc.bufferSize, 1024);
+  emit(0.5);
+  assert.equal(sent.length, 0);
+  emit(-0.5);
   assert.equal(sent.length, 1);
-  assert.equal(new Int16Array(sent[0]).length, 1600);
+  emit(-0.5);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent.map((frame) => frame.byteLength), [1024, 1024]);
+  const first = new DataView(sent[0]);
+  assert.equal(first.getInt16(0, true), 16383);
+  assert.equal(first.getInt16(1022, true), -16384);
+  assert.ok(new Int16Array(sent[1]).every((sample) => sample === -16384));
+});
+
+test('the audio worklet sends ordered 32 ms frames at 44.1 kHz', async () => {
+  let Processor;
+  globalThis.AudioWorkletProcessor = class {
+    constructor() { this.port = { postMessage() {} }; }
+  };
+  globalThis.registerProcessor = (_name, registered) => { Processor = registered; };
+  globalThis.sampleRate = 44100;
+  try {
+    await import('./mic-stream.js?realm=worklet');
+    const worklet = new Processor();
+    const sent = [];
+    worklet.port.postMessage = (buffer) => sent.push(new Int16Array(buffer));
+    const samples = Float32Array.from({ length: 44100 }, (_, i) => (i % 1000) / 1000);
+    for (let offset = 0; offset < samples.length; offset += 128) {
+      worklet.process([[samples.subarray(offset, offset + 128)]]);
+    }
+    assert.equal(sent.length, 31);
+    for (const [frameIndex, frame] of sent.entries()) {
+      assert.equal(frame.length, 512);
+      for (const [sampleIndex, value] of frame.entries()) {
+        const sourceIndex = Math.floor((frameIndex * 512 + sampleIndex) * 44100 / 16000);
+        assert.equal(value, Math.trunc(samples[sourceIndex] * 32767));
+      }
+    }
+  } finally {
+    delete globalThis.AudioWorkletProcessor;
+    delete globalThis.registerProcessor;
+    delete globalThis.sampleRate;
+  }
 });
 
 test('a mic started without a gesture says so, and the first click unlocks it', async () => {
