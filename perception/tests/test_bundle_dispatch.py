@@ -179,3 +179,23 @@ def test_get_all_tools_prefixes_sub_tools_only(bundle_cls):
     assert names == {"face_recognition", "asr", "asr_start"}
     for name in names:
         assert bundle.owns(name), name
+
+
+def test_button_locator_card_registration_and_dispatch(bundle_cls, tmp_path):
+    from vision_stubs import _FakeExecutor
+
+    plugins = {"echo_cancellation": {"enabled": False}, "audio_mixer": {"enabled": False}}
+    executor = _FakeExecutor()
+    assert not bundle_cls({"plugins": plugins}, executor).owns("button_locator")
+    plugins["button_locator"] = {"enabled": True, "template_dir": str(tmp_path)}
+    bundle = bundle_cls({"plugins": plugins}, executor)
+    tool, = bundle.get_all_tools()
+    assert (tool["name"], tool["type"], tool["multiInstance"]) == ("button_locator", "actuator", True)
+    assert tool["topic_in"][0]["format"] == "image/jpeg" and not tool.get("topic_out")
+    assert bundle.dispatch("button_locator_list_templates", {})["templates"] == []
+    assert not executor.nodes
+    args = {"action": "start", "instance_id": "a", "input_topic": "/jpeg", "_trace_id": "test"}
+    assert bundle.dispatch("button_locator", args)["state"] == "running"
+    assert bundle.dispatch("button_locator_info", {"instance_id": "a"})["state"] == "running"
+    bundle.shutdown()
+    assert not executor.nodes

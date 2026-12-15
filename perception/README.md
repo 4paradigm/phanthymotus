@@ -4563,6 +4563,28 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
 `ffmpeg` is already in this image (it is installed for the model decoders), so
 `Dockerfile.jetson` needs no change for this card.
 
+## 遥控器按键定位 (`button_locator`)
+
+按需返回二维坐标，不发布话题、不执行按键动作。连接 `image/jpeg` 相机并 `start` 后，
+只缓存最近的压缩帧（默认 `window_s=1`、`window_max_frames=30`，可按实例 `config`）。
+流式调用选窗口内最新帧，过期返回 `no_frames`，不沿用旧坐标。不接相机可直接传
+`image_path` 读白名单目录内的照片；不接受 URL 或 base64。
+
+1. `enroll_by_photo` / `enroll_by_stream`：在固定观察高度框住整个遥控器，包括钥匙环等
+   不对称特征。传 `template_name`、`roi=[左,上,右,下]`、`target_point=[x,y]` 和可选
+   `button_radius_px`。框和点都是**全图** [0,1] 坐标，点须在框内。裁剪宽高各 20–512 px。
+   模板由所有实例共享，默认存放在 `/models/button_locator`，最多 32 个；同名覆盖。
+   `list_templates` 列出名称，`delete_template` 按名称删除。
+2. `locate_by_photo` / `locate_by_stream`：可传 `roi` 缩小搜索区域。传 `template_name` 时
+   匹配任意面内角度和约 ±8% 的尺度变化；分数不足（默认 0.55）返回 `low_confidence`，
+   竞争方向分差小于 0.05 默认返回 `ambiguous_orientation`。不传模板则按对比度找紧凑按钮
+   （默认置信度 0.35、半径 6–80 px），按 `button_hint` 选择位置或明暗，返回最多 8 个候选。
+
+只有 `ok=true` 且 `found=true` 才有可用坐标：`pixel`、`point_norm_01`、`point_norm_pm1`
+（TRON2 的 [-1,1] 全图坐标）、`bbox_norm_01`、`image_size`、`radius_px` 和 `confidence`。
+未找到是正常业务结果，`ok=false` 表示输入或读取失败。反光、遮挡、俯仰变化或多个相同遥控器
+可能导致误识；零样本模式只认外观和方位，不能辨别 A/B 字符。
+
 ## ArUco 定位 (`aruco`)
 
 Wire a camera's `image/jpeg` output into the card. Each processed frame publishes one

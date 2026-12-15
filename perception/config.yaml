@@ -452,6 +452,16 @@ plugins:
     # 码里的内容是不可信输入，会直接进 LLM 的上下文 —— 这是对那个暴露面的上限
     max_text_chars: 2048
 
+  # 按需定位遥控器按键。模板目录和读图安全上限仅由部署配置指定。
+  button_locator:
+    enabled: true
+    template_dir: /models/button_locator
+    window_s: 1.0
+    window_max_frames: 30
+    max_image_bytes: 67108864
+    max_image_pixels: 60000000
+    image_roots: ["/models", "/tmp", "/work"]
+
   aruco:
     enabled: true
     dictionary: DICT_4X4_50
