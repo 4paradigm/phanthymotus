@@ -142,8 +142,11 @@ def _post_json(path: str, payload: dict, timeout: float) -> None:
     urllib.request.urlopen(request, timeout=timeout, context=_unverified_ssl_context())
 
 
-def fire_hook(name: str) -> None:
+def fire_hook(name: str, params: dict | None = None) -> None:
     """Fire an agent-core hook without blocking the caller.
+
+    ``params`` are merged into every bound card's call by agent-core (the
+    driver tts card sends ``on_speaking`` with ``{"error": true}`` the same way).
 
     on_speaking used to be a synchronous urlopen(timeout=2) inside the publish
     loop, fired after the pacing clock had already been latched — so the request
@@ -153,7 +156,10 @@ def fire_hook(name: str) -> None:
     """
     def _send():
         try:
-            _post_json("/api/hooks/fire", {"hook": name}, timeout=2)
+            body = {"hook": name}
+            if params:
+                body["params"] = params
+            _post_json("/api/hooks/fire", body, timeout=2)
         except Exception as exc:
             log.debug("[tts] hook %s failed: %s", name, exc)
 
@@ -212,6 +218,18 @@ TOOLS = [
                 # vits2-zh-en only; every other engine ignores it. A plain string,
                 # not an enum: the canvas debug panel preselects an enum's first
                 # value, which would force a reading on every test speak instead of auto.
+                # Read by the card bound to on_speaking, not by the TTS: the A3
+                # face_play card shows its error face first when the sentence
+                # reports a failure. A tool failure the LLM explains in a normal
+                # sentence never raises, so agent-core's on_error never fires.
+                "error": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Optional, action=speak. Set true when this sentence tells the "
+                                   "user that something failed: a lookup returned nothing, the "
+                                   "network or a device is down, a request could not be done. "
+                                   "Does not change how the text is spoken"
+                },
                 "reading_language": {
                     "type": "string",
                     "description": "Optional, action=speak, vits2-zh-en only. Leave empty: "
@@ -229,7 +247,7 @@ TOOLS = [
             # routing-related is listed: instance_id comes from the canvas
             # binding, and a value the LLM made up would override it.
             "x-action-params": {
-                "speak": {"params": ["text", "reading_language"], "required": ["text"],
+                "speak": {"params": ["text", "reading_language", "error"], "required": ["text"],
                           "description": "Say this text"},
                 "interrupt": {"params": [],
                               "description": "Stop what is being said now and drop "
@@ -1574,7 +1592,7 @@ class _TTSNode(Node):
         with self._interrupt_lock:
             return self._interrupt_gen
 
-    def enqueue(self, text: str, trace_id: str = '', action_id: str = ''):
+    def enqueue(self, text: str, trace_id: str = '', action_id: str = '', error: bool = False):
         if self.state != "running":
             raise RuntimeError("TTS not running; call start first")
         # One queue item = one utterance = one EOF = one ACP action. The 280-char
@@ -1582,7 +1600,7 @@ class _TTSNode(Node):
         # segment on the queue as its own utterance, so a long text emitted an
         # EOF and reset the pacing clock every 280 characters, and the gap
         # between segments was a full synthesis with no audio flowing at all.
-        self._text_queue.put((text, trace_id, action_id, self._current_gen()))
+        self._text_queue.put((text, trace_id, action_id, self._current_gen(), error))
 
     @staticmethod
     def _split_text(text: str, max_chars: int = 280) -> list:
@@ -1626,6 +1644,7 @@ class _TTSNode(Node):
             # formats. A missing gen means "cannot be stale", so such an item is
             # always played rather than silently dropped.
             _gen = None
+            _error = isinstance(item, tuple) and len(item) >= 5 and item[4] is True
             if isinstance(item, tuple):
                 if len(item) >= 4:
                     text, _trace_id, _action_id, _gen = item[:4]
@@ -1686,7 +1705,7 @@ class _TTSNode(Node):
                         now = _time.monotonic()
                         t0 = now - max(0, len(prebuf) - 1) * FRAME_INTERVAL_S
                         t0_wall = _time.time()
-                        fire_hook("on_speaking")
+                        fire_hook("on_speaking", {"error": True} if _error else None)
                     target = t0 + frames_sent * FRAME_INTERVAL_S
                     now = _time.monotonic()
                     if now < target:
@@ -2114,6 +2133,9 @@ class SherpaOnnxTTSPlugin:
             text = args.get("text", "")
             if not text:
                 raise ValueError("text is required")
+            error = args.get("error", False)
+            if not isinstance(error, bool):
+                raise ValueError("error must be a boolean")
             # Find any existing running node to reuse
             with self._nodes_lock:
                 node = None
@@ -2143,7 +2165,7 @@ class SherpaOnnxTTSPlugin:
             # ACP: 生成 action_id
             import uuid as _uuid
             action_id = f"speak-{_uuid.uuid4().hex[:8]}"
-            node.enqueue(text, trace_id=args.get('_trace_id', ''), action_id=action_id)
+            node.enqueue(text, trace_id=args.get('_trace_id', ''), action_id=action_id, error=error)
             return {"status": "queued", "action_id": action_id, "text": text}
 
         elif action == "config":
