@@ -4566,9 +4566,10 @@ verified live RTMP push to Bilibili LiveHime and LAN TCP MPEG-TS streaming, as w
 ## 遥控器按键定位 (`button_locator`)
 
 按需返回二维坐标，不发布话题、不执行按键动作。连接 `image/jpeg` 相机并 `start` 后，
-只缓存最近的压缩帧（默认 `window_s=1`、`window_max_frames=30`，可按实例 `config`）。
-流式调用选窗口内最新帧，过期返回 `no_frames`，不沿用旧坐标。不接相机可直接传
-`image_path` 读白名单目录内的照片；不接受 URL 或 base64。
+仅保留最新一帧压缩图像，超过 `window_s`（默认 1 秒，可按实例 `config`）返回 `no_frames`。
+不接相机可直接传 `image_path` 读白名单目录内的照片；不接受 URL 或 base64。
+解码前检查图像尺寸。各实例的定位请求串行执行，裁剪后的搜索区域默认最多 400 万像素
+（`max_search_pixels`），超限时请用 `roi` 缩小搜索范围。
 
 1. `enroll_by_photo` / `enroll_by_stream`：在固定观察高度框住整个遥控器，包括钥匙环等
    不对称特征。传 `template_name`、`roi=[左,上,右,下]`、`target_point=[x,y]` 和可选

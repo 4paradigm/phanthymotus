@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
@@ -10,12 +11,13 @@ import re
 import tempfile
 import threading
 import time
-from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
 import cv2
 import numpy as np
+from PIL import Image
 from rclpy.node import Node
 from sensor_msgs.msg import CompressedImage
 
@@ -30,12 +32,11 @@ _HINTS = ["center", "left", "right", "top", "bottom", "top_left", "top_right",
 _WINDOW = {
     "window_s": {"type": "number", "minimum": 0.1, "maximum": 10, "default": 1.0,
                  "title": "Frame window (seconds)", "scope": "instance"},
-    "window_max_frames": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30,
-                          "title": "Maximum buffered frames", "scope": "instance"},
 }
 _ENROLL = ["template_name", "roi", "target_point", "button_radius_px"]
 _LOCATE = ["template_name", "roi", "button_hint", "min_confidence",
            "min_radius_px", "max_radius_px", "require_unambiguous"]
+_OPTIONAL = (*_LOCATE, "button_radius_px", "window_s", "input_topic")
 _ACTIONS = {
     "start": ["input_topic"], "stop": [], "info": ["input_topic"], "config": list(_WINDOW),
     "enroll_by_stream": _ENROLL, "enroll_by_photo": ["image_path", *_ENROLL],
@@ -100,11 +101,15 @@ def _crop(image, roi):
 def _decode(data, max_pixels):
     if not data:
         raise BadInput("empty image")
-    # Reject oversized PNGs before allocating the raster, and check every decoded format.
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        w, h = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
-        if w * h > max_pixels:
-            raise BadInput("image exceeds max_image_pixels")
+    # Read dimensions without allocating the raster; still verify the decoded result.
+    try:
+        with Image.open(io.BytesIO(data)) as header:
+            if header.width * header.height > max_pixels:
+                raise BadInput("image exceeds max_image_pixels")
+    except Image.DecompressionBombError as exc:
+        raise BadInput("image exceeds safe pixel limits") from exc
+    except (OSError, ValueError) as exc:
+        raise BadInput("cannot read image header") from exc
     image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
     if image is None or image.size > max_pixels:
         raise BadInput("cannot decode image or image exceeds max_image_pixels")
@@ -390,9 +395,11 @@ class _Templates:
         return template, target, radius
 
 
-def _locate(image, args, templates):
+def _locate(image, args, templates, max_search_pixels):
     h, w = image.shape
     search, x0, y0 = _crop(image, args.get("roi", [0, 0, 1, 1]))
+    if search.size > max_search_pixels:
+        raise BadInput(f"search exceeds max_search_pixels ({max_search_pixels}); narrow the roi")
     use_template = "template_name" in args
     threshold = _number(args.get("min_confidence", 0.55 if use_template else 0.35),
                         "min_confidence", 0.1, 0.99)
@@ -432,7 +439,7 @@ def _locate(image, args, templates):
     return {**result, "found": True}
 
 
-# ── A bounded JPEG window. Only the MCP caller decodes and searches. ─────────
+# ── Latest JPEG only. Only the MCP caller decodes and searches. ──────────────
 
 class _Camera(Node):
     def __init__(self, topic, settings, byte_limit):
@@ -441,13 +448,12 @@ class _Camera(Node):
         self.state = "starting"
         self._lock = threading.RLock()
         self._limit = byte_limit
-        self._frames = deque()
+        self._frame = None
         self.configure(settings)
 
     def configure(self, settings):
         with self._lock:
             self._window = settings["window_s"]
-            self._frames = deque(self._frames, maxlen=settings["window_max_frames"])
 
     def start(self):
         with self._lock:
@@ -461,27 +467,28 @@ class _Camera(Node):
     def retire(self, executor):
         with self._lock:
             self.state = "idle"
-            self._frames.clear()
+            self._frame = None
         dispose_node(executor, self)
 
     def _on_image(self, msg):
         with self._lock:
             if self.state != "running":
                 return
-            now = time.monotonic()
-            while self._frames and self._frames[0][0] < now - self._window:
-                self._frames.popleft()
             if len(msg.data) > self._limit:
-                self._frames.clear()  # Do not fall back to an old position.
+                self._frame = None  # Do not fall back to an old position.
                 return
-            self._frames.append((now, bytes(msg.data)))
+            self._frame = (time.monotonic(), bytes(msg.data))
 
     def latest(self, window_s):
         with self._lock:
-            cutoff = time.monotonic() - min(window_s, self._window)
-            if self._frames and self._frames[-1][0] >= cutoff:
-                return self._frames[-1][1]
-            return None
+            if self._frame is None:
+                return None
+            timestamp, data = self._frame
+            age = time.monotonic() - timestamp
+            if age > self._window:
+                self._frame = None
+                return None
+            return data if age <= window_s else None
 
 
 def _topics(topic):
@@ -492,8 +499,6 @@ def _settings(values):
     for key, value in values.items():
         field = _WINDOW[key]
         _number(value, key, field["minimum"], field["maximum"])
-        if field["type"] == "integer" and type(value) is not int:
-            raise BadInput(f"{key} must be an integer")
     return values
 
 
@@ -503,6 +508,7 @@ class ButtonLocatorPlugin:
     def __init__(self, plugin_cfg: dict, executor):
         self._executor = executor
         self._lock = threading.RLock()
+        self._locate_lock = threading.Lock()
         self._nodes = {}
         self._overrides = {}
         self._defaults = _settings({k: plugin_cfg.get(k, spec["default"])
@@ -512,6 +518,9 @@ class ButtonLocatorPlugin:
         self._roots = {"image_roots": plugin_cfg.get("image_roots", DEFAULT_IMAGE_ROOTS)}
         self._bytes = plugin_cfg.get("max_image_bytes", DEFAULT_MAX_IMAGE_BYTES)
         self._pixels = plugin_cfg.get("max_image_pixels", 60_000_000)
+        self._search_pixels = plugin_cfg.get("max_search_pixels", 4_000_000)
+        if type(self._search_pixels) is not int or self._search_pixels <= 0:
+            raise BadInput("max_search_pixels must be a positive integer")
 
     def get_tools(self):
         return TOOLS
@@ -608,13 +617,26 @@ class ButtonLocatorPlugin:
         key = args.get("instance_id", "")
         params = {k: v for k, v in args.items() if k not in (
             "action", "instance_id", "_trace_id", "camera_info", "input_bindings", "input_topics")}
+        # Canvas sends empty controls even for omitted options. Keep False and zero explicit.
+        for field in _OPTIONAL:
+            if params.get(field) in (None, ""):
+                params.pop(field, None)
         try:
+            topic = params.pop("input_topic", "")
+            topics = args.get("input_topics", [])
+            if not isinstance(key, str) or not isinstance(topic, str):
+                raise BadInput("instance_id and input_topic must be strings")
+            if not isinstance(topics, list) or not all(
+                    isinstance(t, str) and t.strip() for t in topics):
+                raise BadInput("input_topics must be a list of non-empty strings")
+            if topics:
+                topic = topic or topics[0]
+                if any(t != topic for t in topics):
+                    raise BadInput("input_topic and input_topics must name a single camera")
+            key = key or topic
             unknown = params.keys() - set(_ACTIONS[action])
             if unknown:
                 raise BadInput(f"unsupported parameters for {action}: {sorted(unknown)}")
-            topic = params.get("input_topic", "")
-            if not isinstance(key, str) or not isinstance(topic, str):
-                raise BadInput("instance_id and input_topic must be strings")
             if action == "start":
                 return self._start(key, topic)
             if action == "stop":
@@ -628,20 +650,22 @@ class ButtonLocatorPlugin:
             template_name = params.get("template_name")
             if action == "delete_template":
                 return self._templates.delete(template_name)
-            if action.endswith("_by_photo"):
-                path = params.get("image_path")
-                if not isinstance(path, str) or not path:
-                    raise BadInput("image_path is required")
-                data = read_local(path, self._roots, self._bytes,
-                                  url_action="an uploaded image_path")
-                image = _decode(data, self._pixels)
-            else:
-                image = self._stream(key, params)
-                if isinstance(image, dict):
-                    return image
-            if action.startswith("enroll_"):
-                return self._templates.enroll(template_name, image, params)
-            return _locate(image, params, self._templates)
+            # Queue before reading: no backlog of decoded images or stale camera snapshots.
+            with self._locate_lock if action.startswith("locate_") else nullcontext():
+                if action.endswith("_by_photo"):
+                    path = params.get("image_path")
+                    if not isinstance(path, str) or not path:
+                        raise BadInput("image_path is required")
+                    data = read_local(path, self._roots, self._bytes,
+                                      url_action="an uploaded image_path")
+                    image = _decode(data, self._pixels)
+                else:
+                    image = self._stream(key, params)
+                    if isinstance(image, dict):
+                        return image
+                if action.startswith("enroll_"):
+                    return self._templates.enroll(template_name, image, params)
+                return _locate(image, params, self._templates, self._search_pixels)
         except BadInput as exc:
             return exc.as_result()
         except (OSError, ValueError, cv2.error) as exc:

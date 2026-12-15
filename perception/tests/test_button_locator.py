@@ -2,6 +2,8 @@
 
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import cv2
@@ -20,7 +22,7 @@ def card(tmp_path):
 
     def call(action, **params):
         args = {"action": action, "_trace_id": "probe", "instance_id": "wrist",
-                "camera_info": {}, "input_bindings": [], "input_topics": ["/unused"], **params}
+                "camera_info": {}, "input_bindings": [], "input_topics": [], **params}
         result = plugin.dispatch("button_locator", args)
         json.dumps(result, allow_nan=False)
         return result
@@ -234,6 +236,79 @@ def test_confined_paths_byte_and_pixel_limits(tmp_path):
         assert not plugin.dispatch("config", {"image_roots": ["/"]})["ok"]
 
 
+@pytest.mark.parametrize("extension", [".jpg", ".webp", ".tiff", ".bmp", ".png"])
+def test_oversize_header_stops_before_opencv_decodes(monkeypatch, extension):
+    image = _remote()
+    data = cv2.imencode(extension, image)[1].tobytes()
+    monkeypatch.setattr(cv2, "imdecode", lambda *_: pytest.fail("decoded oversized image"))
+    with pytest.raises(locator.BadInput, match="max_image_pixels"):
+        locator._decode(data, image.size - 1)
+
+
+def test_pillow_bomb_guard_returns_bad_input(card, tmp_path, monkeypatch):
+    call, _ = card
+    monkeypatch.setattr(locator.Image, "MAX_IMAGE_PIXELS", 100)
+    result = call("locate_by_photo", image_path=_photo(tmp_path, _remote()))
+    assert not result["ok"] and result["reason"] == "bad_input"
+
+
+def test_search_limit_applies_to_cropped_area_in_both_modes(card, tmp_path):
+    call, _ = card
+    name = _enroll(call, tmp_path)
+    path = _photo(tmp_path, np.zeros((2000, 2001), np.uint8))
+    for params in ({}, {"template_name": name}):
+        result = call("locate_by_photo", image_path=path, **params)
+        assert not result["ok"] and "max_search_pixels" in result["detail"]
+        assert "roi" in result["detail"]
+        clipped = call("locate_by_photo", image_path=path, roi=[0, 0, 2000 / 2001, 1], **params)
+        assert clipped["ok"] and not clipped["found"]
+
+
+def test_locate_requests_share_one_lock_across_cameras(card, tmp_path, monkeypatch):
+    call, _ = card
+    path = _photo(tmp_path, _remote())
+    entered, release, second = Event(), Event(), Event()
+
+    def locate(*args):
+        if entered.is_set():
+            second.set()
+        else:
+            entered.set()
+            assert release.wait(5)
+        return {"ok": True}
+
+    monkeypatch.setattr(locator, "_locate", locate)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(call, "locate_by_photo", image_path=path)
+        try:
+            assert entered.wait(5)
+            other = pool.submit(call, "locate_by_photo", image_path=path, instance_id="other")
+            assert not second.wait(0.1)
+        finally:
+            release.set()
+        assert first.result()["ok"] and other.result()["ok"] and second.is_set()
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+def test_blank_canvas_fields_use_defaults(card, tmp_path, blank):
+    call, _ = card
+    path = _photo(tmp_path, _buttons_scene())
+    result = call("locate_by_photo", image_path=path, template_name=blank, roi=None,
+                  button_hint=blank, min_confidence=None, require_unambiguous=None)
+    assert result["found"] and result["method"] == "zeroshot" and result["button_hint"] == "center"
+    image, params = _reference()
+    params["button_radius_px"] = None
+    assert call("enroll_by_photo", image_path=_photo(tmp_path, image), **params)["ok"]
+
+
+@pytest.mark.parametrize("topics", [["/wrist", "/other"], ["/other"], [None], "/wrist"])
+def test_conflicting_or_invalid_camera_topics_do_not_start(card, topics):
+    call, executor = card
+    result = call("start", input_topic="/wrist", input_topics=topics)
+    assert not result["ok"] and "input_topics" in result["detail"]
+    assert not executor.nodes
+
+
 def test_template_files_limit_overwrite_and_removal(card, tmp_path):
     call, _ = card
     image, args = _reference()
@@ -265,10 +340,12 @@ def test_camera_enroll_locate_expiry_and_independent_lifecycle(card, monkeypatch
     call, executor = card
     now = 1.0
     monkeypatch.setattr(locator, "time", SimpleNamespace(monotonic=lambda: now))
-    assert call("config", window_s=0.75, window_max_frames=2)["status"] == "configured"
+    cfg = call("config", input_topic="/wrist", window_s=0.75)
+    assert cfg["status"] == "configured" and cfg["config"] == {"window_s": 0.75}
     assert not executor.nodes
-    assert call("start", input_topic="/wrist")["state"] == "running"
-    call("start", input_topic="/wrist")
+    started = call("start", input_topics=["/wrist"])
+    assert started["state"] == "running" and started["topic_in"][0]["topic"] == "/wrist"
+    call("start", input_topic="/wrist", input_topics=["/wrist", "/wrist"])
     node, = executor.nodes
     sub, = node.subscriptions
     assert sub.topic == "/wrist" and sub.qos is locator.CAMERA_QOS
@@ -276,25 +353,30 @@ def test_camera_enroll_locate_expiry_and_independent_lifecycle(card, monkeypatch
     assert call("start", instance_id="photo")["state"] == "running"
     assert call("locate_by_stream", instance_id="photo")["reason"] == "no_input_topic"
     assert set(call("info")["instances"]) == {"wrist", "photo"}
-    assert call("info")["config"]["window_max_frames"] == 2
+    assert call("info")["config"] == {"window_s": 0.75}
 
     def push(image):
-        sub.callback(_FakeCompressedImage(cv2.imencode(".jpg", image)[1].tobytes()))
+        data = cv2.imencode(".jpg", image)[1].tobytes()
+        sub.callback(_FakeCompressedImage(data))
+        return data
 
     reference, args = _reference()
     push(reference)
     assert call("enroll_by_stream", **args)["ok"]
     push(np.zeros((H, W), np.uint8))
     image, target = _scene(_remote(), 215, 1.05)
-    push(image)
-    assert len(node._frames) == 2
+    newest = push(image)
+    assert node._frame == (now, newest)
     result = call("locate_by_stream", template_name=args["template_name"],
                   window_s=0.5, roi=[0.3, 0.05, 0.98, 0.95])
     assert result["found"] and math.dist(result["pixel"], target) < 2.5
     now += 0.6
     assert call("locate_by_stream", window_s=0.5)["reason"] == "no_frames"
+    assert node.latest(0.75) == newest  # A shorter per-call window does not discard a fresh frame.
     now += 0.2
-    assert call("locate_by_stream")["reason"] == "no_frames"
+    assert call("locate_by_stream", window_s=None)["reason"] == "no_frames"
+    assert node._frame is None
+    push(image)
     assert call("stop")["state"] == call("stop")["state"] == "idle"
-    assert node.destroyed and not node._frames and len(executor.nodes) == 1
+    assert node.destroyed and node._frame is None and len(executor.nodes) == 1
     assert call("info", instance_id="photo")["state"] == "running"

@@ -457,9 +457,9 @@ plugins:
     enabled: true
     template_dir: /models/button_locator
     window_s: 1.0
-    window_max_frames: 30
     max_image_bytes: 67108864
     max_image_pixels: 60000000
+    max_search_pixels: 4000000
     image_roots: ["/models", "/tmp", "/work"]
 
   aruco:
