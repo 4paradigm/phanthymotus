@@ -64,7 +64,7 @@ def pytest_collectstart(collector):
 
 _STUBS = {
     "sensor_msgs.msg": ("CompressedImage", "Image"),
-    "std_msgs.msg": ("String",),
+    "std_msgs.msg": ("String", "UInt8MultiArray"),
 }
 
 for _path, _names in _STUBS.items():
