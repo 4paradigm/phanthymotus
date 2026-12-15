@@ -34,7 +34,9 @@
 
 低电时查 `native_basic_status({})` 的 1002/6 应答。参照 [#739](https://github.com/4paradigm/phanthymotus-driver/pull/739) 的原厂状态，0 为空闲，1 为前往，2 为设备报告充电，3 为退出，4 为故障，5 为在桩未充。只有 0 可播。其他状态或异常回执禁止播报，电流符号不作为判断依据。现场须核实固件映射。不能把 ROS `charge_status` 原始数值套用该枚举。
 
-看到 `confirming` 后，下一份独立低值才检查音路。播报前再查两卡和启用状态。`queued` 仅代表受理，`cooldown` 表示处于间隔内，`mouth_busy` 表示已有语音占用，`completion_unconfirmed` 表示语音完成回执长期未到。不要手工清空共享资源。查 `speaker.info` 的写入帧、丢帧和最后错误，再由现场人员确认实际发声。
+看到 `confirming` 后，下一份独立低值才检查音路。播报前再查两卡和启用状态。`queued` 仅代表受理，`cooldown` 表示处于间隔内，`mouth_busy` 表示已有语音占用。不要手工清空共享资源。查 `speaker.info` 的写入帧、丢帧和最后错误，再由现场人员确认实际发声。
+
+后台提醒只与占用同一语音资源的操作互斥，独立于主 Agent 的动作顺序。仅在 TTS 确认入队后把文案交给 Core 的回声过滤。日志中的 `acp` 表示此条播报的回执。收到匹配动作的完成报告且帧数为正时记为 `completed`，不代表硬件已发声。取消、失败和零帧分别记为 `cancelled`、`failed` 或 `error`、`no_frames`。回执长期未到、已被回收或内容不完整时显示 `completion_unconfirmed`。
 
 ## 回充的执行界限
 

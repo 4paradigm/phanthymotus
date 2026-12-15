@@ -308,6 +308,83 @@ def test_own_acp_timeout_never_clears_an_unrelated_action():
     assert calls == [["a1"],["a1"]] and len(r.spoken) == 1
     async def reap(ids, timeout):
         assert ids == ["a1"]
-        return {"status":"completed"}
+        return {"status":"completed", "results":{"a1":{
+            "action_id":"a1", "status":"completed", "result":{"frames":66}}}}
     r.watch.settle = reap
     assert r.step()["acp"] == "completed" and len(r.spoken) == 2
+
+
+@pytest.mark.parametrize("status,frames,expected", [
+    ("completed", 66, "completed"), ("cancelled", 0, "cancelled"),
+    ("cancelled", 10, "cancelled"), ("failed", 2, "failed"),
+    ("completed", 0, "no_frames"), ("completed", True, "completion_unconfirmed"),
+    ("completed", None, "completion_unconfirmed"), ("other", 5, "completion_unconfirmed"),
+])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_sync_wait_and_speech_outcome_are_distinct(status, frames, expected, timeout):
+    r = Rig()
+    r.active.clear()
+    r.watch.pending = ("mine", r.now)
+    async def settle(ids, **kwargs):
+        assert ids == ["mine"]
+        payload = {"mine":{"action_id":"mine", "status":status, "result":{"frames":frames}}}
+        if timeout:
+            return {"status":"timeout", "pending":[], "completed":payload}
+        return {"status":"completed", "results":payload}
+    r.watch.settle = settle
+    assert r.step() == {"acp":expected, "voice":"disabled"}
+    assert r.watch.pending is None and not r.spoken
+
+
+@pytest.mark.parametrize("reply,remember", [
+    ({"status":"queued", "action_id":"a1"}, True),
+    ({"skipped":"resource busy"}, False), ({"error":"offline"}, False),
+    ({"status":"queued"}, False), ({"state":"error", "action_id":"a1"}, False),
+])
+def test_echo_filter_only_learns_accepted_speech(reply, remember):
+    r = Rig()
+    notes = []
+    r.watch.note_speech = notes.append
+    r.reply = reply
+    r.step()
+    r.step()
+    assert notes == ([r.spoken[0][1]] if remember else [])
+
+
+def test_watcher_uses_separate_ordering_but_shares_the_mouth(monkeypatch, tmp_path):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "isolated.db"))
+    import mcp_client as mcp
+    from m20_power import watch
+
+    meta = {"resource":frozenset({"mouth"}), "completion":{"actions":["speak"], "timeout":60}}
+    monkeypatch.setitem(mcp.registry, "power_test", {
+        "online":True, "tools":["tts"], "tool_meta":{"mcp__power_test__tts__speak":meta}})
+    monkeypatch.setattr(watch, "active", lambda slug: slug == VOICE)
+    aid = "test-m20-voice"
+    async def dispatch(*args):
+        return {"status":"queued", "action_id":aid}
+    monkeypatch.setattr(mcp, "call_tool_direct", dispatch)
+
+    async def exercise():
+        owner = mcp.current_agent_context.get()
+        args = {"action":"speak", "text":"test"}
+        try:
+            await watch.core_call("power_test", "tts", args)
+            assert mcp.current_agent_context.get() == owner
+            def waits(channel):
+                return mcp.pendings_to_wait_for(frozenset({channel}), owner=owner, concurrent=False)
+            assert aid not in waits("base")
+            assert aid in waits("mouth")
+            assert not mcp.is_background(aid)
+            assert await watch.core_call("power_test", "tts", args) == {"skipped":"resource busy"}
+            r = Rig()
+            r.watch.pending, r.watch.settle = (aid, r.now), mcp.sync
+            r.active.clear()
+            assert mcp.mark_action_complete(aid, {
+                "action_id":aid, "status":"cancelled", "result":{"frames":0}})
+            assert (await r.watch.tick())["acp"] == "cancelled"
+            assert aid not in waits("mouth")
+        finally:
+            mcp.mark_action_complete(aid, {"status":"cancelled"})
+            await mcp.sync([aid], timeout=0.1)
+    asyncio.run(exercise())

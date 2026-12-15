@@ -62,10 +62,28 @@ class Settings:
         return cls(**raw)
 
 
+def _speech_outcome(wait, aid):
+    """sync() describes the wait. Only the TTS callback describes the utterance."""
+    key = {"completed": "results", "timeout": "completed"}.get(wait.get("status"))
+    responses = wait.get(key)
+    payload = responses.get(aid) if isinstance(responses, dict) else None
+    if not isinstance(payload, dict) or payload.get("action_id") != aid:
+        return "completion_unconfirmed"
+    status = payload.get("status")
+    if status in ("cancelled", "failed", "error"):
+        return status
+    result = payload.get("result")
+    frames = result.get("frames") if isinstance(result, dict) else None
+    if status != "completed" or type(frames) is not int or frames < 0:
+        return "completion_unconfirmed"
+    return "completed" if frames else "no_frames"
+
+
 class Watch:
-    def __init__(self, cfg, active, call, clock=time, *, settle=None):
+    def __init__(self, cfg, active, call, clock=time, *, settle=None, note_speech=None):
         self.cfg, self.active, self.call, self.clock = cfg, active, call, clock
         self.settle, self.pending = settle, None
+        self.note_speech = note_speech
         self._busy = False
         self.last_receipt = self.last_source = self.last_low = None
         self.next_attempt = 0.0
@@ -92,11 +110,11 @@ class Watch:
                 result = await self.settle([aid], timeout=0.02)
                 if result["status"] == "cancelled":
                     raise asyncio.CancelledError
-                if result.get("pending"):
+                if aid in result.get("pending", ()):
                     if self.clock.monotonic() - sent >= 60:
                         report["acp"] = "completion_unconfirmed"
                 else:
-                    report["acp"] = result["status"]
+                    report["acp"] = _speech_outcome(result, aid)
                     self.pending = None
             await self._cycle(report)
         except (ValueError, TimeoutError, asyncio.TimeoutError, OSError, OverflowError) as exc:
@@ -215,6 +233,8 @@ class Watch:
                 "tts_unconfirmed")
         self.latched = True
         report.update(voice="queued", action_id=result["action_id"], playback_confirmed=False)
+        if self.note_speech is not None:
+            self.note_speech(text)
 
 
 async def core_call(mid, tool, args):
@@ -229,7 +249,14 @@ async def core_call(mid, tool, args):
         require("mouth" in (spec.get("resource") or ()) and
                 "speak" in (spec.get("completion") or {}).get("actions", ()), "missing_mouth_acp")
         require(active(VOICE), "disabled_before_dispatch")
-    return await mcp_client.call_tool_hook(mid, tool, args, barrier_aware=speaking)
+        # Independent narration must not join the main agent's ordered actions.
+        # Keep the resource barrier so both still share the same mouth.
+        token = mcp_client.current_agent_context.set("m20-power")
+        try:
+            return await mcp_client.call_tool_hook(mid, tool, args, barrier_aware=True)
+        finally:
+            mcp_client.current_agent_context.reset(token)
+    return await mcp_client.call_tool_hook(mid, tool, args, barrier_aware=False)
 
 
 def active(slug):
@@ -245,8 +272,10 @@ async def run(path):
     except (OSError, TypeError, ValueError, OverflowError) as exc:
         LOG.error("M20 monitor disabled: invalid configuration (%s)", type(exc).__name__)
         return
+    import collector
     import mcp_client
-    watch = Watch(cfg, active, core_call, settle=mcp_client.sync)
+    watch = Watch(cfg, active, core_call, settle=mcp_client.sync,
+                  note_speech=collector.note_robot_speech)
     previous = None
     while True:
         try:
