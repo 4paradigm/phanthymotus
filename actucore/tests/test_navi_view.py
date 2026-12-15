@@ -96,6 +96,11 @@ def _render(**over):
     return V.render(**args)
 
 
+# Height of the bottom strip that holds `render`'s status line (drawn at
+# height - 10 at scale 0.65, so about 20 px of glyphs plus the casing).
+_STATUS_STRIP_PX = 30
+
+
 # ── the frame ────────────────────────────────────────────────────────────────
 
 @needs_cv2
@@ -217,7 +222,15 @@ def test_no_corridor_reading_draws_no_corridor(monkeypatch):
     # HUD lettering can also be pure white, depending on the OpenCV rasterizer.
     monkeypatch.setattr(V, "_CORRIDOR", (17, 163, 93))
     frame = _render(clearance=None)
-    assert not (frame == np.array(V._CORRIDOR)).all(axis=2).any()
+    # The status line along the bottom is drawn in the same white as the
+    # corridor. Whether its anti-aliased strokes reach exactly (255, 255, 255)
+    # depends on the OpenCV build (5.x does, the Jetson base's 4.x does not), so
+    # leave that strip out: the corridor is drawn above it.
+    above_status = frame[:-_STATUS_STRIP_PX]
+    assert not (above_status == np.array(V._CORRIDOR)).all(axis=2).any()
+    # And the check still sees a corridor when one is drawn.
+    drawn = _render(clearance=1.5)[:-_STATUS_STRIP_PX]
+    assert (drawn == np.array(V._CORRIDOR)).all(axis=2).any()
 
 
 # ── the target ───────────────────────────────────────────────────────────────

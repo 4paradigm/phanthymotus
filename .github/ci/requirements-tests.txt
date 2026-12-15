@@ -1,0 +1,23 @@
+# Test dependencies for perception/ and actucore/ in GitHub Actions.
+#
+# These are only what the test suites import on top of the code itself. The
+# versions follow the Jetson images, so a green run here means something about
+# the robots:
+#   - numpy: perception/Dockerfile.jetson's /etc/jetpack.env
+#     (jp511 / Python 3.8 -> 1.24.4, jp61 / Python 3.10 -> 1.26.4)
+#   - zxing-cpp: the same Dockerfile (jp511 ships an in-house 2.2.0 wheel,
+#     jp61 installs 3.1.1 from PyPI)
+#   - OpenCV: the Jetson base images ship a 4.x cv2; 5.x anti-aliases text
+#     differently enough to change pixel-exact assertions.
+#
+# The optional language frontends (Thai, Japanese, VITS2) are NOT listed here:
+# the workflow installs them from the same requirements files the image build
+# uses, so this file cannot drift behind them.
+pytest==8.3.5
+numpy==1.24.4; python_version < "3.9"
+numpy==1.26.4; python_version >= "3.9"
+opencv-python-headless==4.10.0.84
+pyyaml==6.0.2
+jsonschema==4.23.0
+zxing-cpp==2.2.0; python_version < "3.9"
+zxing-cpp==3.1.1; python_version >= "3.9"

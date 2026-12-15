@@ -1,0 +1,24 @@
+# Lint for the Python in this repo, run by .github/workflows/ci.yml.
+#
+# Deliberately narrow for now: only the rules that catch code which is broken
+# at runtime (syntax errors, undefined names, comparisons that are always
+# true/false). Each of these is a bug, not a style preference, so the set can be
+# enforced on every PR without a reformatting sweep. Widen it one rule family at
+# a time, fixing the existing hits in the same change.
+
+# Production interpreters: perception/ and actucore/ run on the Jetson images
+# (JetPack 5.1.1 is Python 3.8, JetPack 6.1 is 3.10); agent-core/ runs on ROS 2
+# Humble's Python 3.10.
+target-version = "py38"
+
+[per-file-target-version]
+"agent-core/**" = "py310"
+"agents/**" = "py312"
+
+[lint]
+select = [
+    "E9",   # syntax errors
+    "F63",  # invalid comparisons (`is` with a literal, ...)
+    "F7",   # misplaced break/continue/return/yield
+    "F82",  # undefined names
+]
