@@ -48,14 +48,14 @@ class Config:
     llm_api_key: str = ""
     llm_model: str = "claude-opus-5-5"
     max_diff_lines: int = 3000
-    llm_max_tokens: int = 4000
-    llm_timeout_seconds: int = 180
+    llm_max_tokens: int = 32000
+    llm_timeout_seconds: int = 600
 
     # Agentic review loop. Rounds and wall-clock are both bounded: the round cap
     # alone would allow a pathological review to run for hours at the per-request
     # timeout, which is how agent-core's main loop can.
-    review_max_rounds: int = 20
-    review_timeout_seconds: int = 600
+    review_max_rounds: int = 60
+    review_timeout_seconds: int = 1800
     # Added files at or above this size are reported separately and should live
     # in COS instead of the repo.
     large_file_threshold_kb: int = 500
@@ -221,10 +221,10 @@ def load_config() -> Config:
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
         llm_model=os.environ.get("LLM_MODEL", "claude-opus-5-5"),
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
-        llm_max_tokens=_env_int("LLM_MAX_TOKENS", 4000),
-        llm_timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 180),
-        review_max_rounds=_env_int("REVIEW_MAX_ROUNDS", 20),
-        review_timeout_seconds=_env_int("REVIEW_TIMEOUT_SECONDS", 600),
+        llm_max_tokens=_env_int("LLM_MAX_TOKENS", 32000),
+        llm_timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 600),
+        review_max_rounds=_env_int("REVIEW_MAX_ROUNDS", 60),
+        review_timeout_seconds=_env_int("REVIEW_TIMEOUT_SECONDS", 1800),
         large_file_threshold_kb=_env_int("LARGE_FILE_THRESHOLD_KB", 500),
         pr_context_max_chars=_env_int("PR_CONTEXT_MAX_CHARS", 4000),
         pr_context_max_comments=_env_int("PR_CONTEXT_MAX_COMMENTS", 20),

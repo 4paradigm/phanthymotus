@@ -44,15 +44,15 @@ logger = logging.getLogger(__name__)
 # transcript independently re-truncates every tool result, and the trace
 # under-reports what the model actually saw — which is how a truncation bug
 # stayed invisible across several passes over the traces.
-MAX_READ_CHARS = 12000
-MAX_DIFF_CHARS = 12000
-MAX_GREP_CHARS = 8000
-MAX_LIST_CHARS = 8000
+MAX_READ_CHARS = 40000
+MAX_DIFF_CHARS = 40000
+MAX_GREP_CHARS = 20000
+MAX_LIST_CHARS = 20000
 
 # Backstop for any path that still calls `_cap` without an explicit limit. Not
 # what bounds normal tool output any more — each tool below counts characters
 # while it builds its result, so the size is bounded by construction.
-MAX_RESULT_CHARS = 12000
+MAX_RESULT_CHARS = 40000
 
 MAX_READ_LINES = 400
 MAX_GREP_MATCHES = 60
