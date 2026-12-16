@@ -1013,7 +1013,7 @@ RUN --mount=type=bind,source=perception/tools/rtabmap_pointcloud_smoke.py,target
     test -x /opt/rtabmap_ros/lib/rtabmap_odom/rgbd_odometry && \
     test -x /usr/local/bin/motus-saved-grid && \
     python3 -c "from cv2 import flann_Index, distanceTransform, filter2D" && \
-    ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=127 python3 /tmp/rtabmap_pointcloud_smoke.py
+    PYTHONPATH="/work${PYTHONPATH:+:${PYTHONPATH}}" ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=127 python3 /tmp/rtabmap_pointcloud_smoke.py
 
 # One write per log line instead of 8 KB block flushes that can tear a Docker
 # log record mid-write.

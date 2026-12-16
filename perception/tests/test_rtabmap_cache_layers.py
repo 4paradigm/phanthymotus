@@ -366,3 +366,14 @@ def test_rtabmap_runtime_overlay_strips_dev_artifacts_before_copy():
     assert '-name cmake -exec rm -rf {} +' in strip_cmd
     assert "-name '*.a' -delete" in strip_cmd
     assert 'rm -rf /tmp/rtabmap-ws /tmp/build_rtabmap_ros_group.sh' in strip_cmd
+
+
+def test_bind_mounted_rtabmap_smoke_sets_pythonpath_for_plugins():
+    recipe = DOCKERFILE.read_text().replace(chr(92) + chr(10), ' ')
+    instructions = re.findall(r'^(FROM|RUN|COPY) (.*)$', recipe, re.M)
+    smoke_cmd = next(
+        val for op, val in instructions
+        if op == 'RUN' and '/tmp/rtabmap_pointcloud_smoke.py' in val
+    )
+    assert '--mount=type=bind,source=perception/tools/rtabmap_pointcloud_smoke.py,target=/tmp/rtabmap_pointcloud_smoke.py' in smoke_cmd
+    assert 'PYTHONPATH="/work${PYTHONPATH:+:${PYTHONPATH}}"' in smoke_cmd
