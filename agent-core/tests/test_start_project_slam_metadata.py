@@ -453,7 +453,10 @@ def test_cloud_camera_info_lists_still_reject_duplicate_or_conflicting_formats(d
         collect_slam_inputs([wire], info, lambda c: c['fromTopic'])
 
 
-def test_saved_map_pose_and_depth_reach_navigation_without_visual_objects(rig):
+def test_saved_map_pose_and_depth_reach_navigation_without_visual_objects(rig, monkeypatch):
+    monkeypatch.setitem(config.main, 'services', {'mcp': [{'id': 'test-mcp', 'tools': [
+        {'name': 'navi', 'inputSchema': {'x-input-bindings': True}},
+    ]}]})
     rig.ports['slam'] = [
         {'topic': '/pointcloud_slam/map', 'format': 'sensor/mapping'},
         {'topic': '/pointcloud_slam/status', 'format': 'data/json'},
@@ -481,7 +484,10 @@ def test_saved_map_pose_and_depth_reach_navigation_without_visual_objects(rig):
     }
 
 
-def test_non_default_namespaced_navigation_map_reaches_navi_without_global_fallback(rig):
+def test_non_default_namespaced_navigation_map_reaches_navi_without_global_fallback(rig, monkeypatch):
+    monkeypatch.setitem(config.main, 'services', {'mcp': [{'id': 'test-mcp', 'tools': [
+        {'name': 'navi', 'inputSchema': {'x-input-bindings': True}},
+    ]}]})
     rig.ports['slam'] = [
         {'topic': '/floor2/map', 'format': 'sensor/mapping'},
         {'topic': '/floor2/status', 'format': 'data/json'},
@@ -505,3 +511,17 @@ def test_non_default_namespaced_navigation_map_reaches_navi_without_global_fallb
         '/floor2/nav_grid': 'data/navigation-map',
         '/floor2/pose': 'state/map-pose',
     }
+
+def test_input_bindings_follow_schema_flag_not_hardcoded_tool_name(rig, monkeypatch):
+    monkeypatch.setitem(config.main, 'services', {'mcp': [{'id': 'test-mcp', 'tools': [
+        {'name': 'custom_navigator', 'inputSchema': {'x-input-bindings': True}},
+        {'name': 'navi', 'inputSchema': {}, 'topic_in': [{'format': 'image/depth-zlib'}]},
+    ]}]})
+    connections = [
+        dict(_wire('depth', 0, 'custom', '/bumi/depth', 'image/depth-zlib'), toPortIdx='0'),
+        dict(_wire('depth', 0, 'plain_navi', '/bumi/depth', 'image/depth-zlib'), toPortIdx='0'),
+    ]
+    cards = [_card('custom', 'custom_navigator'), _card('plain_navi', 'navi'), _card('depth', 'camera_depth')]
+    assert run({'cards': cards, 'connections': connections}) is True
+    assert rig.starts['custom']['input_bindings'] == {'/bumi/depth': 'image/depth-zlib'}
+    assert 'input_bindings' not in rig.starts['plain_navi']

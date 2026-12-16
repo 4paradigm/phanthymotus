@@ -587,21 +587,21 @@ export async function initCanvas(initialMcps) {
 
 function _withSlamRgbInput(topics, declarations, tool) {
   const ports = topics || [];
-  if (tool?.inputSchema?.['x-slam-input-contract'] !== 'motus.slam_input/1' &&
-      tool?.name !== 'pointcloud_slam') return ports;
+  if (tool?.inputSchema?.['x-slam-input-contract'] !== 'motus.slam_input/1') return ports;
   // Expose RGB on older SLAM cards without changing saved topics or wire indices.
   const missing = (declarations || []).filter(port => port.optional && port.format === 'image/jpeg' &&
     !ports.some(saved => saved.format === port.format));
   return missing.length ? [...ports, ...missing] : ports;
 }
 
-function _removeRetiredDepthInputs(card, declarations) {
-  if (!['pointcloud', 'rgbd_odometry'].includes(card.toolName) || !card.topicIn?.length ||
-      !declarations?.some(port => port.format === 'image/depth-zlib')) return false;
+function _removeRetiredDepthInputs(card, declarations, tool) {
+  const retired = tool?.inputSchema?.['x-retired-input-formats'];
+  if (!Array.isArray(retired) || !retired.length || !card.topicIn?.length ||
+      !declarations?.length) return false;
   const formats = new Set(declarations.map(port => port.format));
+  const retiredSet = new Set(retired);
   const previous = card.topicIn;
-  const retained = previous.filter(port => formats.has(port.format) ||
-    !['image/depth-f32', 'image/depth-f32-zlib'].includes(port.format));
+  const retained = previous.filter(port => formats.has(port.format) || !retiredSet.has(port.format));
   if (retained.length === previous.length) return false;
 
   // Keep each surviving wire on its original port after the saved list changes.
@@ -640,7 +640,7 @@ export function updateCanvasMcps(mcps) {
     // Tool-schema-level data from pings must NOT overwrite instance-specific topics.
     const liveTopicIn  = typeof toolObj === 'object' ? toolObj.topic_in  : null;
     const liveTopicOut = typeof toolObj === 'object' ? toolObj.topic_out : null;
-    if (_removeRetiredDepthInputs(card, liveTopicIn)) topicsChanged = true;
+    if (_removeRetiredDepthInputs(card, liveTopicIn, toolObj)) topicsChanged = true;
     if (typeof toolObj === 'object' && toolObj.multiInstance) {
       // (skip topic update — fall through to configSchema check below)
     } else {

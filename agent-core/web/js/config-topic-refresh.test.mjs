@@ -291,6 +291,7 @@ test('restored processors revalidate saved output provenance once per page', asy
 
 function slamMetadata(withRgb = true) {
   return [{ id: 'robot', tools: [{ name: 'pointcloud_slam', type: 'processor', multiInstance: false,
+    inputSchema: { 'x-slam-input-contract': 'motus.slam_input/1' },
     topic_in: [{ format: 'state/odom' }, { format: 'sensor/pointcloud2' },
       ...(withRgb ? [{ format: 'image/jpeg', optional: true }] : [])],
     topic_out: [{ topic: '/pointcloud_slam/map', format: 'sensor/mapping' }] }] }];
@@ -306,9 +307,10 @@ test('restored VO and pointcloud cards drop retired float depth ports and retain
   const raw = { format: 'image/depth-f32' };
   const compressed = { format: 'image/depth-f32-zlib' };
   const voInputs = [{ format: 'image/jpeg' }, zlib, { format: 'sensor/imu' }, { format: 'state/odom' }];
+  const retiredSchema = { 'x-retired-input-formats': ['image/depth-f32', 'image/depth-f32-zlib'] };
   const metadata = [{ id: 'robot', tools: [
-    { name: 'pointcloud', multiInstance: true, topic_in: [zlib] },
-    { name: 'rgbd_odometry', multiInstance: true, topic_in: voInputs },
+    { name: 'pointcloud', multiInstance: true, inputSchema: retiredSchema, topic_in: [zlib] },
+    { name: 'rgbd_odometry', multiInstance: true, inputSchema: retiredSchema, topic_in: voInputs },
   ] }];
   const depthWire = { id: 'depth', fromCardId: 'camera', fromPortIdx: '0', toCardId: 'cloud', toPortIdx: '0' };
   const retiredWire = { ...depthWire, id: 'float', fromPortIdx: '1', toPortIdx: '1' };
@@ -375,6 +377,7 @@ test('configured RGB input survives saved-card restoration and metadata/config r
 test('SLAM input migration leaves unrelated saved cards unchanged', () => {
   const metadata = slamMetadata();
   metadata[0].tools[0].name = 'unrelated_processor';
+  delete metadata[0].tools[0].inputSchema;
   const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), [],
     { dom: true, metadata });
   p.add({ id: 'other', mcpId: 'robot', toolName: 'unrelated_processor', topicIn: [...slamInputs] }, false);
@@ -397,4 +400,23 @@ test('schema-declared SLAM consumers migrate only the optional JPEG input', () =
   assert.deepEqual(inputPorts(p.cards()[0]).map(port => port.dataset.format),
     ['state/odom', 'sensor/pointcloud2', 'image/jpeg']);
   assert.equal(p.cards()[0].topicIn.length, 3);
+});
+
+test('retired depth input migration follows x-retired-input-formats rather than tool names', async () => {
+  const zlib = { format: 'image/depth-zlib' };
+  const raw = { format: 'image/depth-f32' };
+  const metadata = [{ id: 'robot', tools: [
+    { name: 'custom_depth_consumer', multiInstance: true,
+      inputSchema: { 'x-retired-input-formats': ['image/depth-f32'] }, topic_in: [zlib] },
+    { name: 'pointcloud', multiInstance: true, topic_in: [zlib] },
+  ] }];
+  const p = refreshHarness([], async () => ({ json: async () => ({ code: 503 }) }), [],
+    { dom: true, metadata });
+  p.add({ id: 'custom', mcpId: 'robot', toolName: 'custom_depth_consumer', topicIn: [zlib, raw] }, false);
+  p.add({ id: 'cloud', mcpId: 'robot', toolName: 'pointcloud', topicIn: [zlib, raw] }, false);
+  await p.save();
+  await p.reload();
+  const [custom, cloud] = p.cards();
+  assert.deepEqual(inputPorts(custom).map(port => port.dataset.format), [zlib.format]);
+  assert.deepEqual(inputPorts(cloud).map(port => port.dataset.format), [zlib.format, raw.format]);
 });

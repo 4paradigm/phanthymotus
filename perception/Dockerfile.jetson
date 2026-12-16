@@ -13,8 +13,9 @@ ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/
 ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
 ARG JP_VERSION=511
 ARG ENABLE_VITS2_TRT=1
+ARG BASE_REGISTRY=bj-warehouse.tencentcloudcr.com
 
-FROM bj-warehouse.tencentcloudcr.com/phanthy-motus/jetson-base:jp${JP_VERSION}-torch AS runtime-base
+FROM ${BASE_REGISTRY}/phanthy-motus/jetson-base:jp${JP_VERSION}-torch AS runtime-base
 ARG PYPI_MIRROR APT_MIRROR JP_VERSION ENABLE_VITS2_TRT
 
 # ── Everything that differs per JetPack line, resolved once ──────────────────
@@ -979,8 +980,6 @@ print('[build] zxing-cpp:', version('zxing-cpp'), 'ok,', \
       'try_invert' in zxingcpp.read_barcodes.__doc__.splitlines()[0] and 'with try_invert' or 'no try_invert')" \
       || echo "[build] zxing-cpp: NOT INSTALLED — the barcode card will report decoder_unavailable"
 
-COPY perception/tools/rtabmap_pointcloud_smoke.py /work/tools/rtabmap_pointcloud_smoke.py
-
 # The aruco card needs the contrib aruco module in the base OpenCV; fail the
 # build rather than ship a card that can only report an import error.
 RUN python3 -c "import cv2; cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50); print('[build] cv2.aruco', cv2.__version__)"
@@ -1010,10 +1009,11 @@ ENV AMENT_PREFIX_PATH="/opt/rtabmap_ros:/ros_ws/install/audio_msgs:/opt/ros/humb
 
 # Runs directly, outside pytest and its ROS stubs, without GPU/camera access.
 # Also checks generated Python typesupport through the runtime .pth/ENV paths.
-RUN test -x /opt/rtabmap_ros/lib/rtabmap_odom/rgbd_odometry && \
+RUN --mount=type=bind,source=perception/tools/rtabmap_pointcloud_smoke.py,target=/tmp/rtabmap_pointcloud_smoke.py \
+    test -x /opt/rtabmap_ros/lib/rtabmap_odom/rgbd_odometry && \
     test -x /usr/local/bin/motus-saved-grid && \
     python3 -c "from cv2 import flann_Index, distanceTransform, filter2D" && \
-    ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=127 python3 /work/tools/rtabmap_pointcloud_smoke.py
+    ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=127 python3 /tmp/rtabmap_pointcloud_smoke.py
 
 # One write per log line instead of 8 KB block flushes that can tear a Docker
 # log record mid-write.
