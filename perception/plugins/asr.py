@@ -32,7 +32,9 @@ from plugins.vad_preroll import PcmHistory
 from plugins.asr_base import ASRAdapter
 from plugins import asr_dialogue as dialogue
 from plugins.whisper_turbo import LANGUAGE_OPTIONS as WHISPER_LANGUAGE_OPTIONS, WhisperTurboAdapter
+from plugins.qwen3_asr import LANGUAGE_OPTIONS as QWEN3_LANGUAGE_OPTIONS, Qwen3ASRAdapter
 from utils.install_whisper_turbo import MODEL_DIR as WHISPER_TURBO_MODEL_DIR
+from utils.install_qwen3_asr import MODEL_DIR as QWEN3_ASR_MODEL_DIR
 
 log = logging.getLogger(__name__)
 
@@ -711,13 +713,20 @@ TOOLS = [
                 # The two paraformers and zipformer-en were dropped for accuracy;
                 # REMOVED_ASR_MODELS maps a card still holding one onto its
                 # replacement rather than letting it fail to resolve.
-                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small", "whisper-turbo-q5"], "description": "ASR model. Whisper Turbo Q5 requires GPU, downloads on first start, and has no token timing for precise wake direction", "default": "sensevoice-small", "scope": "shared"},
+                "asr_model":     {"type": "string", "enum": ["x-asr-zh-en", "parakeet-en", "sensevoice-small", "whisper-turbo-q5", "qwen3-asr-q5"], "description": "ASR model. Whisper Turbo Q5 and Qwen3-ASR Q5 require GPU, download on first start, and have no token timing for precise wake direction", "default": "sensevoice-small", "scope": "shared"},
                 "whisper_language": {
                     "type": "string", "title": "Whisper 识别语种",
                     "oneOf": [{"const": value, "title": title}
                               for value, title in WHISPER_LANGUAGE_OPTIONS.items()],
                     "default": "auto", "scope": "shared",
                     "x-show-when": {"asr_model": "whisper-turbo-q5"},
+                },
+                "qwen3_language": {
+                    "type": "string", "title": "Qwen3 识别语种",
+                    "oneOf": [{"const": value, "title": title}
+                              for value, title in QWEN3_LANGUAGE_OPTIONS.items()],
+                    "default": "auto", "scope": "shared",
+                    "x-show-when": {"asr_model": "qwen3-asr-q5"},
                 },
                 # Which weights each device loads is in ASR_MODELS; only models
                 # with a verified gpu entry list one, so x-show-when hides this
@@ -731,9 +740,9 @@ TOOLS = [
                 # and only rejects a device the request actually changed.
                 "device":        {"type": "string", "enum": ["cpu", "gpu"],
                                   "description": "Inference device. Supported precision and memory "
-                                                 "depend on the model; Whisper Turbo Q5 requires GPU",
+                                                 "depend on the model; Whisper Turbo Q5 and Qwen3-ASR Q5 require GPU",
                                   "default": "cpu", "scope": "shared",
-                                  "x-show-when": {"asr_model": ["parakeet-en", "sensevoice-small", "whisper-turbo-q5"]}},
+                                  "x-show-when": {"asr_model": ["parakeet-en", "qwen3-asr-q5", "sensevoice-small", "whisper-turbo-q5"]}},
                 # `kws` (a second sherpa KeywordSpotter on the raw audio) was
                 # removed; REMOVED_TRIGGER_MODES migrates cards still set to it.
                 "trigger_mode":  {"type": "string", "enum": ["vad", "asr_kws", "asr_kws_dialogue"], "description": "Trigger mode (vad = always listen, asr_kws = ASR + phoneme matching, asr_kws_dialogue = 唤醒后连续对话：唤醒或机器人说完话后一段时间内不用再叫唤醒词)", "default": "asr_kws", "scope": "shared"},
@@ -761,7 +770,7 @@ TOOLS = [
                 # 压掉，所以普通一句话只多出一个 lang 字段。
                 # 只对 sensevoice-small 有意义：别的模型的结果里没有这些字段，
                 # 开着也只是调一个返回空 dict 的默认实现。
-                "emit_audio_tags": {"type": "boolean", "description": "Include detected language in ASR output. SenseVoice also provides audio-event metadata; Whisper Turbo provides language only", "default": True, "scope": "shared", "x-show-when": {"asr_model": ["sensevoice-small", "whisper-turbo-q5"]}},
+                "emit_audio_tags": {"type": "boolean", "description": "Include detected language in ASR output. SenseVoice also provides audio-event metadata; Whisper Turbo and Qwen3-ASR provide language only", "default": True, "scope": "shared", "x-show-when": {"asr_model": ["sensevoice-small", "whisper-turbo-q5", "qwen3-asr-q5"]}},
                 # 默认 **关**，而上面那个默认开。不是保守，是实测：Orin 6 上 351
                 # 段真机语音里 340 段是 NEUTRAL/EMO_UNKNOWN，剩下 11 段基本是错的
                 # （「小范小范，你好呀。」→ SAD，出现三次；「我的断网了？」→ HAPPY）。
@@ -1048,6 +1057,7 @@ class SherpaOnnxXASRAdapter(ASRAdapter):
 # counts, and emitted nothing but `</s>`. See utils/onnx_provider.py for the
 # measurements and perception/README.md for the admission checklist.
 WHISPER_MODEL = "whisper-turbo-q5"
+QWEN3_MODEL = "qwen3-asr-q5"
 
 ASR_MODELS = {
     WHISPER_MODEL: {
@@ -1055,6 +1065,12 @@ ASR_MODELS = {
         "adapter": WhisperTurboAdapter,
         "devices": {"gpu": {"dir": WHISPER_TURBO_MODEL_DIR, "dtype": "q5_0",
                             "runtime": "whisper.cpp"}},
+    },
+    QWEN3_MODEL: {
+        "label": "Qwen3-ASR 0.6B Q5 (multilingual, GPU)",
+        "adapter": Qwen3ASRAdapter,
+        "devices": {"gpu": {"dir": QWEN3_ASR_MODEL_DIR, "dtype": "q5_k_m",
+                            "runtime": "transcribe.cpp"}},
     },
     "x-asr-zh-en": {
         "label": "X-ASR Bilingual (zh+en, offline transducer)",
@@ -2495,6 +2511,10 @@ class ASRPlugin:
         if self._whisper_language not in WHISPER_LANGUAGE_OPTIONS:
             log.warning("[asr] unknown saved whisper_language %r; using auto", self._whisper_language)
             self._whisper_language = 'auto'
+        self._qwen3_language = plugin_cfg.get('qwen3_language', 'auto')
+        if self._qwen3_language not in QWEN3_LANGUAGE_OPTIONS:
+            log.warning("[asr] unknown saved qwen3_language %r; using auto", self._qwen3_language)
+            self._qwen3_language = 'auto'
         self._asr_model    = plugin_cfg.get('asr_model', DEFAULT_ASR_MODEL)
         # Mirrors what _build_asr_adapter resolved, including its fall back to cpu
         # for a model with no weights for the requested device, so `info` and the
@@ -2614,7 +2634,11 @@ class ASRPlugin:
         return desc + "；唤醒后连续对话"
 
     def _recognition_language(self) -> str:
-        return self._whisper_language if self._asr_model == WHISPER_MODEL else self._language
+        if self._asr_model == WHISPER_MODEL:
+            return self._whisper_language
+        if self._asr_model == QWEN3_MODEL:
+            return self._qwen3_language
+        return self._language
 
     def _sync_cfg(self, node: _ASRNode) -> None:
         """Push current shared plugin config into an existing node."""
@@ -2914,7 +2938,13 @@ class ASRPlugin:
                 return {"status": "error", "asr_model": self._asr_model,
                         "message": f"Unknown whisper_language {whisper_language!r}; "
                                    f"available: {', '.join(WHISPER_LANGUAGE_OPTIONS)}"}
+            qwen3_language = cfg.get('qwen3_language', self._qwen3_language)
+            if qwen3_language not in QWEN3_LANGUAGE_OPTIONS:
+                return {"status": "error", "asr_model": self._asr_model,
+                        "message": f"Unknown qwen3_language {qwen3_language!r}; "
+                                   f"available: {', '.join(QWEN3_LANGUAGE_OPTIONS)}"}
             self._whisper_language = self._plugin_cfg['whisper_language'] = whisper_language
+            self._qwen3_language = self._plugin_cfg['qwen3_language'] = qwen3_language
             # Shared config update
             self._language = cfg.get('language', self._language)
             if 'vad_threshold' in cfg:
@@ -3055,7 +3085,8 @@ class ASRPlugin:
                         "message": self._load_status or
                                    f"正在加载模型 '{self._asr_model}' ({self._device})"}
             return {"status": "configured", "asr_model": self._asr_model,
-                    "whisper_language": self._whisper_language}
+                    "whisper_language": self._whisper_language,
+                    "qwen3_language": self._qwen3_language}
 
         return None
 
