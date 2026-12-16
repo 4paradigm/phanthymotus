@@ -124,6 +124,58 @@ def test_every_engine_has_a_pinned_archive_per_supported_platform_line():
             assert entry["size"] > 0 and len(entry["sha256"]) == 64
 
 
+def test_the_lexicon_is_pinned_on_its_own_with_its_version_in_the_name():
+    # Separate from the archives: they are ~320 MB each and the lexicon changes weekly.
+    (name, entry), = model_downloader.KOKORO_TRT_LEXICON.items()
+    assert name.startswith("frontend_lexicon-v") and name.endswith(".json")
+    assert entry["size"] > 0 and len(entry["sha256"]) == 64
+
+
+def test_the_lexicon_lands_beside_the_release_never_inside_it(monkeypatch, tmp_path):
+    calls = []
+
+    def bundle(name, target, base, files, progress_cb=None):
+        calls.append((target, base, files))
+        return {f: f"{target}/{f}" for f in files}
+
+    monkeypatch.setattr(model_downloader, "require_models_subpath", lambda path: path)
+    monkeypatch.setattr(model_downloader, "ensure_verified_bundle", bundle)
+    path = model_downloader.ensure_kokoro_trt_lexicon(str(tmp_path))
+    (target, base, files), = calls
+    assert target == f"{tmp_path}/lexicon", "inside <family>/ the archive's staging replace would take it"
+    assert base == model_downloader.KOKORO_TRT_MODEL_BASE
+    assert files == model_downloader.KOKORO_TRT_LEXICON
+    assert path == f"{tmp_path}/lexicon/{next(iter(files))}"
+
+
+def test_the_engine_reads_the_pinned_lexicon_not_the_archives_copy(monkeypatch):
+    seen = {}
+
+    class _Adapter:
+        def __init__(self, release, **kwargs):
+            seen.update(kwargs, release=release)
+
+    monkeypatch.setattr(kokoro_trt, "KokoroTRTAdapter", _Adapter)
+    monkeypatch.setattr(model_downloader, "ensure_kokoro_trt_model",
+                        lambda engine, model_dir, *a: f"{model_dir}/jp61")
+    monkeypatch.setattr(model_downloader, "ensure_kokoro_trt_lexicon",
+                        lambda model_dir, *a: f"{model_dir}/lexicon/frontend_lexicon-vX.json")
+    tts._build_tts_adapter({"engine": "phanthyvoice-multi"})
+    assert seen["release"] == "/models/phanthyvoice-multi/jp61"
+    assert seen["lexicon"] == "/models/phanthyvoice-multi/lexicon/frontend_lexicon-vX.json"
+
+
+def test_the_frontend_takes_the_lexicon_it_is_given_else_the_releases():
+    import ast
+    from pathlib import Path
+    source = Path(kokoro_trt.__file__).with_name("kokoro_trt_frontend.py").read_text(encoding="utf-8")
+    init = next(node for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.ClassDef) and node.name == "Frontend").body
+    init = next(node for node in init if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    assert [arg.arg for arg in init.args.args] == ["self", "model_dir", "languages", "lexicon"]
+    assert 'Path(lexicon) if lexicon else model_dir / "frontend_lexicon.json"' in ast.get_source_segment(source, init)
+
+
 # ── ONNX Runtime backend (DRIVE OS 7) ─────────────────────────────────────────
 
 class _Arg:
@@ -236,7 +288,7 @@ def test_a_release_without_plans_loads_its_onnx_stages(monkeypatch, tmp_path):
 
     _fake_ort(monkeypatch)
     monkeypatch.setitem(sys.modules, "plugins.kokoro_trt_frontend",
-                        types.SimpleNamespace(LANGUAGES=("zh", "en"), Frontend=lambda root, languages: _Frontend()))
+                        types.SimpleNamespace(LANGUAGES=("zh", "en"), Frontend=lambda root, languages, lexicon=None: _Frontend()))
     np.save(tmp_path / "v.npy", np.zeros((1, 256), np.float32))
     (tmp_path / "vocab.json").write_text(json.dumps({"a": 1}))
     (tmp_path / "manifest.json").write_text(json.dumps({
