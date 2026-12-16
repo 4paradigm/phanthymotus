@@ -10,6 +10,12 @@ Perception 的 avspeaker 根据人声活动和连续唇动选择唯一候选。�
 4. 启动数据源及两张处理卡，用 {"action":"follow","seconds":10} 空跑。info 返回 proposed_yaw_rad_s。空跑不发布速度。follow 返回唯一 action_id，执行期间占用 base。到时上报 completed，仅代表时段结束。检查 observed_speaker 判断是否发现过候选。取消、停止、事件异常或掉流超时上报 failed，并附原因。ACP 回执不证明底盘物理停止。
 5. 实机还需要支持 motus.control/1 的 base_link 速度执行器，例如 phanthymotus-driver PR #833 的接口。用 control/velocity 连接下游，核验下游的 watchdog 和急停、摄像头方向、通道映射、时延及机器人播放时的抑制效果。仅在现场监督下开放 allow_live，下游须声明 dry_run=false，follow 也须显式传 dry_run=false 和 confirm_hardware=true，并持续提供回放参考。只输出 wz，其他五轴为零。观测过期 250 ms 停止转向，断流 1 秒结束任务。验收时检查取消与断流后的实际停车、ACP 回调和并发底盘动作互斥。
 
+## 回放参考协议
+
+先合入 [Q1 驱动 #917](https://github.com/4paradigm/phanthymotus-driver/pull/917)，默认关闭输出。部署消费端后再启用并连接。示例为 `{"schema":"motus.playback_level/1","timestamp":1797417867.22,"rms_s16":50}`。时间为 Unix 秒，rms_s16 指双通道原始有符号 16 位采样值的均方根，范围 0 至 32768。字段名已约定单位，若额外提供 unit，只接受 s16。
+
+连接参考后，协议错误、过期或不同步的参考不能用于配对。最近 300 ms 内任一有效电平达到 50 时标记回放，不选择发言人。该阈值需在设备上校准。
+
 ## 离线回归
 
 分别在 perception 和 actucore 目录运行以下命令，确保对应目录位于 Python 导入路径中。

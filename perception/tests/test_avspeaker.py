@@ -1,10 +1,43 @@
+import json
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from plugins.avspeaker import Inputs, resolve
 from plugins.avspeaker.fusion import Face, SpeakerFusion
 
 
 class TestAVSpeaker(unittest.TestCase):
+    @patch("plugins.avspeaker.time.time", return_value=100.)
+    def test_playback_contract_and_threshold(self, clock):
+        roles = resolve({"input_topics": ["/video", "/mic", "/level"], "input_bindings": {
+            "/video": "image/jpeg", "/mic": "audio/pcm-16k", "/level": "data/json"}}, {})
+        self.assertEqual(roles["reference"], "/level")
+        for level, expected in ((0, False), (49.9, False), (50, True), (32768, True)):
+            with self.subTest(level=level):
+                data = Inputs(True)
+                data.video = (100., b"frame")
+                data.audio.append((100., bytes(3200)))
+                payload = dict(schema="motus.playback_level/1", timestamp=100., rms_s16=level)
+                data.receive("reference", SimpleNamespace(data=json.dumps(payload)))
+                self.assertIs(data.pair(clock())[3], expected)
+
+    @patch("plugins.avspeaker.time.time", return_value=100.)
+    def test_invalid_reference_blocks_pairing(self, clock):
+        data = Inputs(True)
+        data.video = (100., b"frame")
+        data.audio.append((100., bytes(3200)))
+        valid = dict(schema="motus.playback_level/1", timestamp=100., rms_s16=0)
+        for bad in ({"schema": "motus.playback_level/2"}, {"unit": "dBFS"},
+                    {"unit": "normalized"}, {"timestamp": 100000}, {"timestamp": 99.5},
+                    {"rms_s16": -1}, {"rms_s16": 32769}, {"rms_s16": True},
+                    {"rms_s16": "50"}, {"rms_s16": float("nan")}):
+            with self.subTest(bad=bad):
+                data.receive("reference", SimpleNamespace(data=json.dumps(valid)))
+                self.assertIsNotNone(data.pair(clock()))
+                data.receive("reference", SimpleNamespace(data=json.dumps({**valid, **bad})))
+                self.assertIsNone(data.pair(clock()))
+
     def test_unique_or_ambiguous(self):
         for moving, expected in [((True, False), "speaking"), ((True, True), "multiple_speakers"),
                                  ((False, False), "no_lip_evidence")]:

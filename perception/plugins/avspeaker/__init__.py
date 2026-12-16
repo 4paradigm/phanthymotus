@@ -9,6 +9,8 @@ import time
 
 TOPIC = "/perception/avspeaker/events"
 SCHEMA = "motus.visible_speaker/1"
+PLAYBACK_SCHEMA = "motus.playback_level/1"
+PLAYBACK_THRESHOLD_S16 = 50  # raw RMS sample counts, not dBFS
 FORMATS = {"image/jpeg": "video", "audio/pcm-16k": "audio", "data/json": "reference"}
 
 
@@ -52,7 +54,8 @@ class Inputs:
                 if role == "reference":
                     obj = json.loads(msg.data)
                     stamp, value = obj["timestamp"], obj["rms_s16"]
-                    if (obj["schema"] != "motus.playback_level/1" or type(value) not in (int, float)
+                    if (obj["schema"] != PLAYBACK_SCHEMA or obj.get("unit", "s16") != "s16"
+                            or type(value) not in (int, float)
                             or type(stamp) not in (int, float) or not 0 <= value <= 32768
                             or not 0 <= time.time() - stamp <= .3):
                         raise ValueError()
@@ -93,7 +96,7 @@ class Inputs:
             pcm = b"".join(chunk for t, chunk in self.audio if end - t <= .15)
             if len(pcm) < 3200:
                 return None
-            playback = any(v >= 50 for t, v in self.levels if now-t <= .3)
+            playback = any(v >= PLAYBACK_THRESHOLD_S16 for t, v in self.levels if now-t <= .3)
             return stamp, jpeg, pcm[-3200:], playback, min(end, stamp)
 
 
