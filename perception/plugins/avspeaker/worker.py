@@ -34,6 +34,17 @@ def detect(jpeg, mesh):
 
 
 
+def read_exact(stream, size):
+    """完整读取指定字节数，避免管道短读导致音频块不完整或图像截断。"""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def main():
     import mediapipe as mp
     import webrtcvad
@@ -47,9 +58,11 @@ def main():
             stamp, count, playback = json.loads(header)
             if not 0 < count <= 4194304:
                 raise ValueError("invalid image length")
-            pcm = sys.stdin.buffer.read(3200)  # last five 20 ms mono frames
-            jpeg = sys.stdin.buffer.read(count)
-            if len(jpeg) != count:
+            pcm = read_exact(sys.stdin.buffer, 3200)  # last five 20 ms mono frames
+            if pcm is None:
+                return
+            jpeg = read_exact(sys.stdin.buffer, count)
+            if jpeg is None:
                 return
             vad = webrtcvad.Vad(2)  # Overlapping audio windows must not reuse VAD history.
             voiced = []
@@ -58,7 +71,8 @@ def main():
                 rms2 = np.mean(np.frombuffer(block, dtype="<i2").astype(np.float32)**2)
                 voiced.append(bool(vad.is_speech(block, 16000) and rms2 >= 120**2))
             audio = "playback" if playback else "speech" if sum(voiced) >= 3 and voiced[-1] else "quiet"
-            faces = detect(jpeg, mesh) if audio == "speech" else []
+            # Keep tracking visible faces between turns, even while TTS is active.
+            faces = detect(jpeg, mesh)
             result = fusion.update(stamp, faces, audio)
             print(json.dumps(dict(result, audio=audio), allow_nan=False), flush=True)
 

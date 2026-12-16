@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+from uuid import uuid4
 
 TOPIC = "/perception/avspeaker/events"
 SCHEMA = "motus.visible_speaker/1"
@@ -170,6 +171,7 @@ class AVSpeakerPlugin:
             if proc.stdout.readline() != b"ready\n":
                 raise RuntimeError("AV inference unavailable")
             last, prior, previous = 0., None, 0.
+            epoch = uuid4().hex
             self.state = {"state": "running", "reference": inputs.reference}
             while not done.wait(.02):
                 pair = inputs.pair(time.time())
@@ -184,7 +186,8 @@ class AVSpeakerPlugin:
                 result = json.loads(proc.stdout.readline())
                 if done.is_set() or not 0 <= time.time() - observed <= .25:
                     continue
-                event = dict(result, schema=SCHEMA, timestamp=observed, reference=inputs.reference)
+                event = dict(result, schema=SCHEMA, timestamp=observed, reference=inputs.reference,
+                             track_epoch=epoch)
                 pub.publish(message(data=json.dumps(event, allow_nan=False)))
                 self.state = dict(event, state="running")
         except Exception as exc:

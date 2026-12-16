@@ -16,9 +16,20 @@ Perception 的 avspeaker 根据人声活动和连续唇动选择唯一候选。�
 
 连接参考后，协议错误、过期或不同步的参考不能用于配对。最近 300 ms 内任一有效电平达到 50 时标记回放，不选择发言人。该阈值需在设备上校准。
 
+## 多人连续对话与轨迹路由（可选）
+
+1. 在 `perception/config.yaml` 中将 `plugins.asr.av_dialogue_input` 设为当前 ASR 使用的精确 PCM 输入话题（默认空字符串，关闭）；仅在 `asr_kws_dialogue` 连续对话模式下生效。ASR 会按整段语音采集时间窗口 `[audio_start_ts, audio_end_ts]`（而非转写返回时刻）将 `avspeaker` 事件绑定为 `av_dialogue`（`bound` / `ambiguous` / `overlap` / `unavailable`），并在短暂停顿（≤2 s）期间保留可见人脸几何位置同时清空唇动历史，避免停顿续说丢失轨迹或旧位置误转。
+2. 在 Agent Core 中设置环境变量 `AV_DIALOGUE_ASR_TOPIC` 为对应的本地 ASR 输出话题（须以 `/` 开头且以 `/asr` 结尾，默认未设置即关闭）。启用后：
+   - 仅在唯一绑定的 `mouth` 语音端点上执行低延迟社交应答（唤醒空喊/“你在听吗”）或“打断一下”播报中断（纯打断短语只请求中断播报，不另开 LLM 轮次）；多端点或非 `mouth` 资源一律退回常规流程，不跨设备广播。
+   - 多人同时发言或轨迹歧义（`ambiguous`）只走口头澄清话术，不将混合转写作为工具命令执行。
+   - 连续对话忙时去重同时比较 `(text, session_id, speaker/track)`，避免同一会话中不同发言人问同一问题被误判重复而漏答。
+   - ActuCore `speaker_facing` 在同会话切换新发言人时要求持续新证据（0.35 s）后再转向，期间保持静止。
+
 ## 离线回归
 
-分别在 perception 和 actucore 目录运行以下命令，确保对应目录位于 Python 导入路径中。
+分别在 perception、actucore 和 agent-core 目录运行以下命令，确保对应目录位于 Python 导入路径中。
 
     python -B -m unittest discover -s tests -p test_avspeaker.py
+    python -B -m pytest tests/test_asr_dialogue.py tests/test_asr_dialogue_node.py
     python -B -m unittest discover -s tests -p test_speaker_facing.py
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/test_av_dialogue.py tests/test_steer_judge.py

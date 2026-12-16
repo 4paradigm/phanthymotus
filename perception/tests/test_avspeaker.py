@@ -5,9 +5,71 @@ from unittest.mock import patch
 
 from plugins.avspeaker import Inputs, resolve
 from plugins.avspeaker.fusion import Face, SpeakerFusion
+from plugins.avspeaker.dialogue import TurnBinder
 
 
 class TestAVSpeaker(unittest.TestCase):
+    def test_pause_keeps_geometry_but_requires_new_lip_evidence(self):
+        f = SpeakerFusion()
+        def frame(i, voice):
+            return f.update(i/10, [Face(.3, .4, .1, .05 + .08*(i%2))], voice)
+        for i in range(8):
+            before = frame(i, "speech")
+        self.assertEqual(before["reason"], "speaking")
+        for i in range(8, 19):
+            self.assertIsNone(frame(i, "quiet")["target"])
+        self.assertIsNone(frame(19, "speech")["target"])
+        for i in range(20, 27):
+            after = frame(i, "speech")
+        self.assertEqual(after["target"], before["target"])
+        for i in range(27, 51):
+            frame(i, "quiet")
+        for i in range(51, 59):
+            final = frame(i, "speech")
+        self.assertNotEqual(final["target"], before["target"])
+
+    @patch("plugins.avspeaker.dialogue.time.time", return_value=100.)
+    def test_mixed_turn_and_playback_never_claim_a_person(self, _):
+        for reason, second, playback, expected in (
+                ("speaking", 2, False, "ambiguous"), ("multiple_speakers", None, False, "ambiguous"),
+                ("speaking", 1, True, "overlap"), ("playback", None, False, "overlap"),
+                ("quiet", None, False, "unavailable")):
+            binder = TurnBinder()
+            for t, target, why in ((99.7, 1, "speaking"), (99.8, second, reason)):
+                binder.receive(SimpleNamespace(data=json.dumps(dict(
+                    schema="motus.visible_speaker/1", track_epoch="a"*32, timestamp=t,
+                    reason=why, audio="speech", target=target, x=.4))))
+            self.assertEqual(binder.bind(99., 100., "s", playback), {"state": expected})
+
+    @patch("plugins.avspeaker.dialogue.time.time", return_value=100.)
+    def test_restarts_and_invalid_frames(self, _):
+        binder = TurnBinder()
+        def receive(ts, epoch, x):
+            binder.receive(SimpleNamespace(data=json.dumps(dict(
+                schema="motus.visible_speaker/1", track_epoch=epoch*32, timestamp=ts,
+                reason="speaking", audio="speech", target=1, x=x))))
+        receive(99.62, "a", .2)
+        receive(99.72, "b", .2)
+        receive(99.81, "b", 1.5)
+        receive(99.84, "b", True)
+        receive(99.67, "a", .3)
+        self.assertEqual(binder.bind(99., 100., "s", False)["state"], "unavailable")
+        self.assertEqual(binder.bind(99., 100., "", False)["state"], "unavailable")
+        self.assertEqual(binder.bind(99., 100., None, False)["state"], "unavailable")
+
+    def test_worker_read_exact_merges_short_reads(self):
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location(
+            "avspeaker_worker", Path(__file__).resolve().parents[1] / "plugins/avspeaker/worker.py")
+        worker_mod = importlib.util.module_from_spec(spec)
+        with patch.dict("sys.modules", {"fusion": __import__("plugins.avspeaker.fusion", fromlist=["*"])}):
+            spec.loader.exec_module(worker_mod)
+        chunks = iter([b"12", b"345", b"6"])
+        stream = SimpleNamespace(read=lambda n: next(chunks, b""))
+        self.assertEqual(worker_mod.read_exact(stream, 6), b"123456")
+        self.assertIsNone(worker_mod.read_exact(stream, 2))
+
     @patch("plugins.avspeaker.time.time", return_value=100.)
     def test_playback_contract_and_threshold(self, clock):
         roles = resolve({"input_topics": ["/video", "/mic", "/level"], "input_bindings": {

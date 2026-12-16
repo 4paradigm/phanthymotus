@@ -1701,6 +1701,8 @@ class _ASRNode(Node):
         # in the order they were decided in.
         self._dialogue_lock = threading.Lock()
         self._dialogue = dialogue.DialogueSession()
+        self._turn_binder = None
+        self._visible_sub = None
         self._robot_voice = dialogue.RobotVoiceHistory()
         self._dialogue_mode = False
         self._robot_voice_msgs = 0
@@ -2136,6 +2138,8 @@ class _ASRNode(Node):
                     "kws_triggered": True, "wake_only": True})
                 payload["session_id"] = item.get("session_id")
                 payload["session_opened_by"] = item.get("opened_by")
+                if self._turn_binder is not None:
+                    payload["av_dialogue"] = {"state": "wake"}
                 self._publish_json(self._pub, payload, "wake-only")
                 log.info(f"[asr] wake word alone → {dialogue.WAKE_ONLY_TEXT}")
 
@@ -2182,6 +2186,9 @@ class _ASRNode(Node):
             payload["session_id"] = outcome.session_id
             payload["session_opened_by"] = outcome.opened_by
             payload["robot_speaking"] = robot_speaking
+            if self._turn_binder is not None:
+                payload["av_dialogue"] = self._turn_binder.bind(
+                    speech_start, end_ts, outcome.session_id, robot_speaking)
             if outcome.route == dialogue.ROUTE_DIALOGUE:
                 payload["dialogue"] = True
                 payload["kws_triggered"] = False
@@ -2207,6 +2214,15 @@ class _ASRNode(Node):
         if due is None:
             return 1.0
         return max(0.05, min(1.0, due - time.time()))
+
+    def enable_visual_dialogue(self):
+        from plugins.avspeaker import TOPIC
+        from plugins.avspeaker.dialogue import TurnBinder
+        if self._visible_sub is None:
+            binder = TurnBinder()
+            self._visible_sub = self.create_subscription(
+                String, TOPIC, binder.receive, _LOW_LAT_QOS)
+            self._turn_binder = binder
 
     def _robot_voice_cb(self, msg) -> None:
         try:
@@ -2865,6 +2881,8 @@ class ASRPlugin:
                                     emit_emotion=self._emit_emotion,
                                     direction_topic=direction_topic)
                     try:
+                        if self._plugin_cfg.get("av_dialogue_input") == input_topic:
+                            node.enable_visual_dialogue()
                         self._executor.add_node(node)
                     except Exception:
                         node.destroy_node()

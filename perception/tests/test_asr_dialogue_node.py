@@ -186,6 +186,28 @@ def test_dialogue_subscriptions_exist_only_in_the_dialogue_mode(monkeypatch):
 
 # ── utterance shapes ─────────────────────────────────────────────────────────
 
+def test_av_binds_by_audio_window_not_latest_face(worker_for):
+    node = _make_node([f"{KEYWORD}介绍一下自己", "你会做什么"])
+    node.enable_visual_dialogue()
+    assert node._visible_sub.topic == "/perception/avspeaker/events"
+    w = worker_for(node, start=False)
+    now = time.time()
+    for ago, target in ((.43, 1), (.35, 1), (.16, 2), (.08, 2)):
+        node._visible_sub.callback(_Msg(json.dumps(dict(
+            schema="motus.visible_speaker/1", timestamp=now-ago, track_epoch="a"*32,
+            reason="speaking", audio="speech", target=target, x=.25))))
+    w.say(now-.46, now-.30)
+    w.say(now-.30, now-.02)
+    w.start()
+    assert _wait(lambda: len(_asr(node)) == 2)
+    a, b = _asr(node)
+    assert a["session_id"] == b["session_id"]
+    assert a["av_dialogue"]["track"].endswith(":1")
+    assert b["av_dialogue"]["track"].endswith(":2")
+    assert b["av_dialogue"]["changed"] and b["dialogue"]
+    assert not a["av_dialogue"]["changed"]
+
+
 def test_wake_then_follow_up_then_out_of_session(worker_for):
     node = _make_node([f"{KEYWORD}，现在几点", "那明天呢", "随便聊聊"],
                       dialogue_active_s=5)

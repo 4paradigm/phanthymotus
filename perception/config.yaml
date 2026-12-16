@@ -39,6 +39,9 @@ plugins:
     bitrate_kbps: 2500
 
   asr:
+    # Exact ASR PCM input to pair with avspeaker in asr_kws_dialogue mode.
+    # Leave empty to disable. Use echo-cancelled audio for spoken interruptions.
+    av_dialogue_input: ""
     enabled: true
     # Matches the configSchema default. SenseVoice on CPU is also the faster of
     # the two int8 options (RTF 14.2x vs 9.1x for streaming paraformer) and has

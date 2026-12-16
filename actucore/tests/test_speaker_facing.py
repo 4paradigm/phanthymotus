@@ -61,6 +61,9 @@ class TestFacing(unittest.TestCase):
         self.event(target=2, x=.8)
         self.assertEqual(self.frames[-1]["values"], [0]*6)
         self.event(target=2, x=.8)
+        self.assertEqual(self.frames[-1]["values"], [0]*6)
+        for _ in range(4):
+            self.event(target=2, x=.8)
         self.assertLess(self.frames[-1]["values"][-1], 0)
         self.call("cancel")
         self.assertEqual(self.frames[-1]["values"], [0]*6)

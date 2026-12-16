@@ -103,6 +103,8 @@ class SpeakerFacingPlugin:
                 self.event = None
                 self.yaw = 0.
                 self.target = None
+                self.focus = None
+                self.focus_seen = 0.
                 self.observed_speaker = False
                 self.dry = dry
                 self.started = time.time()
@@ -171,12 +173,19 @@ class SpeakerFacingPlugin:
         if not e or not 0 <= now-e["timestamp"] <= .25 or e["reason"] != "speaking":
             self.target = None
             return 0.
-        if self.target != e["target"]:
-            self.target = e["target"]
+        key = (e.get("track_epoch"), e["target"])
+        if self.target != key:
+            self.target = key
             self.first_stamp = e["timestamp"]
             return 0.
         if self.first_stamp == e["timestamp"]:
             return 0.
+        # Switching within a conversation needs sustained, fresh evidence.
+        # While deciding, hold orientation without replaying an old command.
+        if (self.focus is not None and self.focus != key and now - self.focus_seen < 2.
+                and e["timestamp"] - self.first_stamp < .35):
+            return 0.
+        self.focus, self.focus_seen = key, e["timestamp"]
         error = .5 - e["x"]
         if abs(error) <= (.055 if self.yaw else .10) or error*self.yaw < 0:
             return 0.
