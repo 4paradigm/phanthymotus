@@ -466,7 +466,7 @@ class KokoroTRTAdapter(TTSAdapter):
     dry_run_text = "Hi."
 
     def __init__(self, model_dir, *, speed=1.0, language="auto", voicepack=None, labels=None,
-                 on_status=None):
+                 on_status=None, lexicon=None):
         from plugins.kokoro_trt_frontend import LANGUAGES, Frontend
 
         root = Path(model_dir)
@@ -490,7 +490,9 @@ class KokoroTRTAdapter(TTSAdapter):
         self.set_voicepack(voicepack or manifest["default_voicepack"])
         if on_status:
             on_status("Loading the text frontend")
-        self._frontend = Frontend(root, languages=self.LANGUAGES)
+        # `lexicon` is the separately pinned one (utils.model_downloader.
+        # KOKORO_TRT_LEXICON); without it the release's own copy is read.
+        self._frontend = Frontend(root, languages=self.LANGUAGES, lexicon=lexicon)
         # A release ships TensorRT plans, or (DRIVE OS 7, whose TensorRT cannot
         # build them — see KokoroORT) the ONNX source the plans are built from.
         if (root / "encoder.plan").is_file():

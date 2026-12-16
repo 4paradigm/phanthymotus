@@ -3420,7 +3420,7 @@ class _TermMatcher:
 class Frontend:
     """Load dictionaries once; expose stateless per-utterance language evidence."""
 
-    def __init__(self, model_dir, languages=LANGUAGES):
+    def __init__(self, model_dir, languages=LANGUAGES, lexicon=None):
         """Load the frontends for `languages` only: a zh/en model needs neither
         Cutlet, the espeak voices nor the Thai tokenizer and their dictionaries."""
         model_dir = Path(model_dir)
@@ -3477,7 +3477,7 @@ class Frontend:
         self._lock = threading.RLock()
         self._identifier = LanguageIdentifier.from_modelstring(model, norm_probs=False)
         self._identifier.set_languages(self._languages)
-        self._lexicon_path = model_dir / "frontend_lexicon.json"
+        self._lexicon_path = Path(lexicon) if lexicon else model_dir / "frontend_lexicon.json"
         lexicon = json.loads(self._lexicon_path.read_text(encoding="utf-8"))
         cfg = lexicon["normalization"]
         self._chinese_readings = lexicon.get("chinese_readings", {})
