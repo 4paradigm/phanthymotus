@@ -11,6 +11,7 @@ survives a restart and shows in-flight work as it happens.
 
 import asyncio
 import dataclasses
+import re
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -342,68 +343,55 @@ async def _run_once(
         # already here and the images are already built, so a second pass costs
         # one review while a job-level retry would rebuild and re-publish every
         # image to ask the same question again.
-        review_cfg = config
-        refused_by = ""
-        for review_attempt in range(1, REVIEW_ATTEMPTS + 1):
-            agent = ReviewAgent(
-                review_cfg,
-                worktree,
-                build_context(
-                    job.repo_full_name, targets, driver_paths, changed_files
+        component_ctx = build_context(
+            job.repo_full_name, targets, driver_paths, changed_files
+        )
+
+        def make_facts(**extra) -> PRFacts:
+            return PRFacts(
+                repo=job.repo_full_name,
+                pr_number=job.pr_number,
+                base_ref=base_ref,
+                changed_files=changed_files,
+                diff_stat=diff_stat,
+                large_files=big,
+                infra_files=infra,
+                shared_base_files=shared,
+                context=pr_ctx,
+                test_summary=summarize_for_review(job.test_results),
+                test_failure_text=failure_context(
+                    job.test_results, config.test_context_max_chars
                 ),
-                PRFacts(
-                    repo=job.repo_full_name,
-                    pr_number=job.pr_number,
-                    base_ref=base_ref,
-                    changed_files=changed_files,
-                    diff_stat=diff_stat,
-                    large_files=big,
-                    infra_files=infra,
-                    shared_base_files=shared,
-                    context=pr_ctx,
-                    test_summary=summarize_for_review(job.test_results),
-                    test_failure_text=failure_context(
-                        job.test_results, config.test_context_max_chars
-                    ),
-                    repos_text=views.describe(),
-                ),
+                repos_text=views.describe(),
+                **extra,
+            )
+
+        async def run_review(cfg, attempt, **extra):
+            return await ReviewAgent(
+                cfg, worktree, component_ctx, make_facts(**extra),
                 # Records what the loop did, streamed to disk so the dashboard
                 # can follow a review in progress rather than only see the
-                # verdict.
+                # verdict. A second-opinion pass appends to the same trace.
                 trace=ReviewTrace(store.review_trace_path(job.id)),
-                on_round=_round_reporter(job, store, review_cfg.llm_model),
-                attempt=review_attempt,
+                on_round=_round_reporter(job, store, cfg.llm_model),
+                attempt=attempt,
                 views=views,
+            ).run()
+
+        result, review_cfg, refused_by = await _primary_review(
+            job, config, run_review)
+
+        second_model = config.second_opinion_model
+        if (second_model and second_model != review_cfg.llm_model
+                and second_model != refused_by and not result.empty
+                and not result.refused and result.complete):
+            second = await run_review(
+                dataclasses.replace(config, llm_model=second_model), 1,
+                prior_review=result.markdown, prior_model=review_cfg.llm_model,
             )
-            result = await agent.run()
-            if result.refused:
-                # Never the same model again: the gateway charges the deposit
-                # for repeated attempts at a refused conversation. One pass with
-                # the fallback model instead, said so on the PR.
-                fallback = config.llm_fallback_model
-                if not refused_by and fallback and fallback != review_cfg.llm_model:
-                    refused_by = review_cfg.llm_model
-                    logger.warning(f"Job {job.id}: {refused_by} declined this PR "
-                                   f"({result.error}); reviewing with {fallback}")
-                    review_cfg = dataclasses.replace(config, llm_model=fallback)
-                    continue
-                result.markdown = (
-                    f"_`{review_cfg.llm_model}` declined to review this PR "
-                    "(upstream policy refusal). Not retried: the gateway "
-                    "penalises repeated attempts at a refused conversation._"
-                )
-                result.empty = False
-                break
-            # Anything the model actually wrote is worth posting, even from a
-            # loop that ended badly — so only a wholly empty failure repeats.
-            if not (result.stopped_reason == "error" and result.empty):
-                break
-            if review_attempt < REVIEW_ATTEMPTS:
-                logger.warning(
-                    f"Job {job.id}: review produced nothing "
-                    f"({result.error or 'unknown error'}) — starting over "
-                    f"({review_attempt + 1}/{REVIEW_ATTEMPTS})"
-                )
+            addendum = second_opinion_section(second, second_model)
+            if addendum:
+                result.markdown += "\n\n" + addendum
 
         if refused_by and not result.refused:
             result.markdown = (
@@ -450,6 +438,77 @@ async def _run_once(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+async def _primary_review(job, config, run_review):
+    """The main review, with in-place retries and the refusal fallback.
+
+    Returns (result, config it ran with, model that refused or "").
+    """
+    review_cfg = config
+    refused_by = ""
+    result = None
+    for review_attempt in range(1, REVIEW_ATTEMPTS + 1):
+        result = await run_review(review_cfg, review_attempt)
+        if result.refused:
+            # Never the same model again: the gateway charges the deposit
+            # for repeated attempts at a refused conversation. One pass with
+            # the fallback model instead, said so on the PR.
+            fallback = config.llm_fallback_model
+            if not refused_by and fallback and fallback != review_cfg.llm_model:
+                refused_by = review_cfg.llm_model
+                logger.warning(f"Job {job.id}: {refused_by} declined this PR "
+                               f"({result.error}); reviewing with {fallback}")
+                review_cfg = dataclasses.replace(config, llm_model=fallback)
+                continue
+            result.markdown = (
+                f"_`{review_cfg.llm_model}` declined to review this PR "
+                "(upstream policy refusal). Not retried: the gateway "
+                "penalises repeated attempts at a refused conversation._"
+            )
+            result.empty = False
+            break
+        # Anything the model actually wrote is worth posting, even from a
+        # loop that ended badly — so only a wholly empty failure repeats.
+        if not (result.stopped_reason == "error" and result.empty):
+            break
+        if review_attempt < REVIEW_ATTEMPTS:
+            logger.warning(
+                f"Job {job.id}: review produced nothing "
+                f"({result.error or 'unknown error'}) — starting over "
+                f"({review_attempt + 1}/{REVIEW_ATTEMPTS})"
+            )
+    return result, review_cfg, refused_by
+
+
+def second_opinion_section(result, model: str) -> str:
+    """The second model's additions as a section, or "" when it adds nothing.
+
+    Only its Issues and Suggestions are kept — the summary would repeat the
+    first review's. A pass that failed, was refused or found nothing posts
+    nothing, so the comment never carries an empty or error-only addendum.
+    """
+    if result is None or result.refused or result.empty or not result.complete:
+        return ""
+    text = result.markdown
+    issues = _section(text, "Issues")
+    suggestions = _section(text, "Suggestions")
+    nothing = ("", "no issues found.", "nothing to add.", "no suggestions.")
+    parts = []
+    if issues.strip().lower() not in nothing:
+        parts.append(issues.strip())
+    if suggestions.strip().lower() not in nothing:
+        parts.append("**Suggestions**\n" + suggestions.strip())
+    if not parts:
+        return ""
+    return (f"### Second opinion (`{model}`)\n"
+            "_Only what the review above missed or got wrong._\n\n"
+            + "\n\n".join(parts))
+
+
+def _section(markdown: str, name: str) -> str:
+    m = re.search(rf"^### {name}\n(.*?)(?=^### |\Z)", markdown, re.S | re.M)
+    return m.group(1) if m else ""
 
 
 async def _review_views(job, config, workspace_mgr, worktree, pr_ctx) -> Views:

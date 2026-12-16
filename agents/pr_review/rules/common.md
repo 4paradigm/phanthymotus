@@ -185,7 +185,7 @@ the review is posted either way.
 
 ## Merge bar: lean, root-cause, layered
 
-Three standards every PR must meet before it can merge. A violation of any of
+Five standards every PR must meet before it can merge. A violation of any of
 them is a finding under **Issues**, not a suggestion — name the `file:line` and
 say what to delete or move.
 
@@ -258,6 +258,66 @@ A cross-repo change (driver + `phanthymotus`) is two PRs with matching branch
 names; review each for whether it can merge without the other, and say in which
 order they must land.
 
+### 4. Reuse before you add — check how the repo already does it
+
+Before accepting any **new** script, Dockerfile, top-level directory, helper,
+base class or validation harness, search for an existing one that does the same
+job (`find_files`, `grep`, across both repositories with `repo=`). If one
+exists, the finding is "use the existing one", with its path. Flag:
+
+- a new top-level directory (`tools/` beside `scripts/`) or a second image built
+  only to run a check that an existing driver runs inside its own image (e.g.
+  `unitree/g1/tests/validate_ros_lifecycle.py`, gated on an env var with
+  `--network none --read-only`);
+- code copied from `common/` or another driver instead of imported, inherited or
+  delegated to — compare the copy with the original and say what has already
+  drifted (`DriverBundle.action_response_sent`, `logsafe`, `file_intake`'s
+  `try/except ImportError` guard that every other driver carries);
+- a new file in one driver that copies source from another driver
+  (`COPY ../other_driver/x.py`) — the cross-driver coupling `common/` exists to
+  remove;
+- a hand-maintained list that silently goes stale (a Dockerfile `COPY`ing
+  modules one by one, a `close()` naming plugin prefixes) where the existing
+  drivers copy a package or iterate generically.
+
+Approving a new mechanism because it is "documented" or "dev-only" is not a
+review: the question is whether it needed to exist at all.
+
+### 5. Cards stay independent of each other
+
+A card is a plain tool (see `README_dev.md`). Inside one driver, one card may
+depend on another only through a **declared** interface passed in at
+construction — the way `unitree/g1/teaching.py` takes `control` in `__init__`.
+Flag:
+
+- finding a sibling by scanning `bundle.plugins` for a `PREFIX` or name;
+- reading another card's private attributes (`card._executor`, `card._state`,
+  `card.mode` when it is not documented API);
+- one card calling another card's `dispatch()` — say so explicitly, even where a
+  driver already does it, so the reviewer of record decides whether it stays.
+
+## Physical safety: evidence, not assertion
+
+Applies to any card that can move hardware (arms, base, head, grippers, motors),
+and to any change in its limits, timeouts or watchdogs.
+
+- **Real-machine verification is a merge condition.** The PR must record which
+  machine it ran on and what was observed (log, video, measured values), for
+  the motion paths it adds or changes. Offline tests with a transport double
+  prove the logic, not the robot — say so when the code itself says "must be
+  tested on ROS". Missing evidence is an **Issue**, not a suggestion. If the PR
+  names a machine, check it against the debug-machine table in `CLAUDE.md` /
+  the driver README; an unknown machine is worth asking about.
+- **Every safety threshold needs its basis.** A tracking-error abort, a
+  watchdog period, an observation age, a speed cap or a ttl must say whether it
+  was measured (and how) or estimated. A value that was *loosened* in this PR —
+  `0.35 rad` raised to `1.0` because the old one "tripped" — is the case to
+  press hardest: the last hard guard on a motion path must not be set by "a bit
+  more than what fired".
+- **Defaults must fail closed.** A motion card enabled by default, or a config
+  default that claims a verified source (`source: "measured"`) for numbers
+  nobody measured, is an Issue.
+
 ## Correctness, in priority order
 
 1. **Correctness** — bugs, races, unhandled errors, wrong logic. State the
@@ -271,6 +331,12 @@ order they must land.
    missing error handling.
 
 ## How to review
+
+For a large PR (dozens of files), plan before reading: list the files that carry
+behaviour, the existing implementations to compare them against, and the
+contracts on the other side of the change; then read in that order. Reading
+every diff first fills the context before any comparison has been made.
+
 
 Read before judging. Use the tools: read the component's docs, read the files
 the PR changes, and compare against an existing implementation of the same kind.

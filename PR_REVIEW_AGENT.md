@@ -493,6 +493,18 @@ holding its target, never followed. The same refusals apply as in the checkout
 (secret-bearing names, `..`), plus revisions are restricted so `rev:path` and
 option-shaped strings cannot be passed to git.
 
+**Second opinion.** With `SECOND_OPINION_MODEL` set (and different from the
+model that wrote the review), a second pass runs after the first. It is given
+the first review and asked only for what it missed or got wrong, verified
+against the code; its Issues/Suggestions are appended as a
+`### Second opinion (<model>)` section, and nothing is appended when it has
+nothing to add or fails. Two models miss different things — on driver #806 and
+#887 each found real defects the other did not — at roughly twice the cost.
+
+**Prose is sent back once.** A model that answers in text instead of calling
+`finish_review` is asked once to submit it through the tool, so the comment
+keeps its Summary / Issues structure; a second prose answer is posted as is.
+
 **A refused conversation is never retried with the same model.** When the
 gateway answers that the upstream declined the conversation (on the `router`
 this is HTTP 400 "此类会话已被官方拒答，请不要继续尝试，否则将扣除保证金" —

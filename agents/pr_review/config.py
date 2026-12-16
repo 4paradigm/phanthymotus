@@ -50,6 +50,10 @@ class Config:
     # Used once, instead of retrying, when llm_model declines a PR (an upstream
     # policy refusal). Empty disables the fallback.
     llm_fallback_model: str = ""
+    # After the primary review, this model reviews again and reports only what
+    # the first missed or got wrong; posted as a "Second opinion" section.
+    # Empty disables it. Skipped when it is the model that wrote the review.
+    second_opinion_model: str = ""
     max_diff_lines: int = 3000
     llm_max_tokens: int = 32000
     # Hosts fetch_doc may read (comma-separated in DOC_FETCH_HOSTS). Empty means
@@ -62,6 +66,9 @@ class Config:
     # timeout, which is how agent-core's main loop can.
     review_max_rounds: int = 60
     review_timeout_seconds: int = 1800
+    # Prompt tokens at which the loop starts pressing the model to write. Raise
+    # it for a model with a larger context window.
+    review_context_warn_tokens: int = 150_000
     # Added files at or above this size are reported separately and should live
     # in COS instead of the repo.
     large_file_threshold_kb: int = 500
@@ -227,6 +234,7 @@ def load_config() -> Config:
         llm_api_key=os.environ.get("LLM_API_KEY", ""),
         llm_model=os.environ.get("LLM_MODEL", "claude-opus-5-5"),
         llm_fallback_model=os.environ.get("LLM_FALLBACK_MODEL", ""),
+        second_opinion_model=os.environ.get("SECOND_OPINION_MODEL", ""),
         max_diff_lines=_env_int("MAX_DIFF_LINES", 3000),
         llm_max_tokens=_env_int("LLM_MAX_TOKENS", 32000),
         doc_fetch_hosts=tuple(
@@ -236,6 +244,7 @@ def load_config() -> Config:
         llm_timeout_seconds=_env_int("LLM_TIMEOUT_SECONDS", 600),
         review_max_rounds=_env_int("REVIEW_MAX_ROUNDS", 60),
         review_timeout_seconds=_env_int("REVIEW_TIMEOUT_SECONDS", 1800),
+        review_context_warn_tokens=_env_int("REVIEW_CONTEXT_WARN_TOKENS", 150_000),
         large_file_threshold_kb=_env_int("LARGE_FILE_THRESHOLD_KB", 500),
         pr_context_max_chars=_env_int("PR_CONTEXT_MAX_CHARS", 4000),
         pr_context_max_comments=_env_int("PR_CONTEXT_MAX_COMMENTS", 20),
