@@ -2983,7 +2983,8 @@ async function _executeCard(el, mcpId, toolName, instanceId) {
   const args = {};
   el.querySelectorAll('.canvas-field-input').forEach(input => {
     const key = input.dataset.key;
-    if (Array.isArray(params) && key !== 'action' && !params.includes(key)) return;
+    const hiddenByAction = input.closest?.('.canvas-field')?.style?.display === 'none';
+    if (Array.isArray(params) && key !== 'action' && !params.includes(key) && hiddenByAction) return;
     const val = input.value.trim();
     if (val !== '') {
       if (input.type === 'number') args[key] = Number(val);

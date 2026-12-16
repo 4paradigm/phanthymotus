@@ -7,11 +7,21 @@ const source = readFileSync(new URL('./canvas.js', import.meta.url), 'utf8');
 const start = source.indexOf('async function _executeCard(');
 const executeCard = source.slice(start, source.indexOf('\n}\n', start) + 2);
 
-function harness(action, mapName, confirmed = true) {
+function harness(action, mapName, confirmed = true, extraFields = []) {
   const button = { disabled: false, textContent: '▶ 执行' };
-  const input = (key, value) => ({ type: 'text', dataset: { key }, value });
+  const input = (key, value, hidden = false) => ({
+    type: 'text',
+    dataset: { key },
+    value,
+    closest: sel => sel === '.canvas-field' ? { style: { display: hidden ? 'none' : '' } } : null,
+  });
   const actionField = input('action', action);
-  const fields = [actionField, input('map_name', mapName), input('map_id', 'stale-id')];
+  const fields = [
+    actionField,
+    input('map_name', mapName),
+    input('map_id', 'stale-id', true),
+    ...extraFields.map(([k, v, h]) => input(k, v, h)),
+  ];
   const prompts = [];
   const requests = [];
   const schema = {
@@ -74,4 +84,14 @@ test('selecting a map sends only the visible action fields with declared types',
   await call();
   assert.deepEqual(prompts, []);
   assert.deepEqual(requests[0].body.arguments, { action: 'select_map', map_name: 'false' });
+});
+
+test('visible unlisted fields are preserved while hidden unlisted fields are excluded', async () => {
+  const { call, requests } = harness('select_map', 'lobby', true, [['extra_note', 'keep-me', false]]);
+  await call();
+  assert.deepEqual(requests[0].body.arguments, {
+    action: 'select_map',
+    map_name: 'lobby',
+    extra_note: 'keep-me',
+  });
 });

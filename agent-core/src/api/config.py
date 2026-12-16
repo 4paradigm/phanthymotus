@@ -996,16 +996,20 @@ async def _do_start_project_impl():
         return out
 
     def _requires_slam_metadata(card: dict) -> bool:
-        """Opt-in from the consumer schema; retain support for older SLAM tools."""
+        """Opt-in from the consumer schema; fall back to tool name only when schema is absent."""
         mcp_id, tool_name = card.get('mcpId'), card.get('toolName')
+        found_schema = False
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != mcp_id:
                 continue
             for tool in mcp.get('tools') or []:
-                if (isinstance(tool, dict) and tool.get('name') == tool_name
-                        and (tool.get('inputSchema') or {}).get('x-slam-input-contract')
-                        == 'motus.slam_input/1'):
-                    return True
+                if isinstance(tool, dict) and tool.get('name') == tool_name:
+                    found_schema = True
+                    if ((tool.get('inputSchema') or {}).get('x-slam-input-contract')
+                            == 'motus.slam_input/1'):
+                        return True
+        if found_schema:
+            return False
         # A saved canvas can outlive its cached tool schema. This name is the
         # generic consumer, not a robot preset, and must never silently fall
         # back to unaudited runtime guesses.
@@ -1026,13 +1030,17 @@ async def _do_start_project_impl():
         return collect_slam_inputs(inbound, resolved_info, _topic_of_connection, input_ports=input_ports)
 
     def _requires_source_metadata(card: dict) -> bool:
+        found_schema = False
         for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
             if mcp.get('id') != card.get('mcpId'):
                 continue
             for tool in mcp.get('tools') or []:
-                if (isinstance(tool, dict) and tool.get('name') == card.get('toolName')
-                        and (tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True):
-                    return True
+                if isinstance(tool, dict) and tool.get('name') == card.get('toolName'):
+                    found_schema = True
+                    if (tool.get('inputSchema') or {}).get('x-input-metadata-consumer') is True:
+                        return True
+        if found_schema:
+            return False
         return card.get('toolName') == 'pointcloud'
 
     def _upstream_source_metadata(card_id: str) -> dict:

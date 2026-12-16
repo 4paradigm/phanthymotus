@@ -92,7 +92,7 @@ def collect_slam_inputs(connections, resolved_info, topic_of_connection, *, inpu
                 reason = 'connected RGB wire conflicts with its live output; using point-cloud loop closure'
             if reason:
                 optional_diagnostics.append({'topic': topic or '', 'field': 'rgb_input',
-                    'port_index': int(conn.get('toPortIdx', 0) or 0),
+                    'port_index': _port_index(conn, 'toPortIdx', 'toPortIndex'),
                     'source_card_id': src_id, 'reason': reason})
                 continue
         if not topic:

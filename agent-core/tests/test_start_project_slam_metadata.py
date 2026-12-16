@@ -525,3 +525,54 @@ def test_input_bindings_follow_schema_flag_not_hardcoded_tool_name(rig, monkeypa
     assert run({'cards': cards, 'connections': connections}) is True
     assert rig.starts['custom']['input_bindings'] == {'/bumi/depth': 'image/depth-zlib'}
     assert 'input_bindings' not in rig.starts['plain_navi']
+
+
+def test_slam_and_source_metadata_follow_schema_flag_not_hardcoded_tool_name(rig, monkeypatch):
+    monkeypatch.setitem(config.main, 'services', {'mcp': [{'id': 'test-mcp', 'tools': [
+        {'name': 'custom_slam', 'inputSchema': {'x-slam-input-contract': 'motus.slam_input/1'}},
+        {'name': 'pointcloud_slam', 'inputSchema': {}},
+        {'name': 'custom_cloud', 'inputSchema': {'x-input-metadata-consumer': True}},
+        {'name': 'pointcloud', 'inputSchema': {}},
+    ]}]})
+    connections = [
+        dict(_wire('odom', 1, 'custom_slam', '/slam/odom', 'state/odom'), toPortIdx='0'),
+        dict(_wire('cloud', 1, 'custom_slam', '/lidar/native', 'sensor/pointcloud2'), toPortIdx='1'),
+        dict(_wire('odom', 1, 'plain_slam', '/slam/odom', 'state/odom'), toPortIdx='0'),
+        dict(_wire('cloud', 1, 'plain_slam', '/lidar/native', 'sensor/pointcloud2'), toPortIdx='1'),
+        dict(_wire('depth', 0, 'custom_cloud', '/bumi/depth', 'image/depth-zlib'), toPortIdx='0'),
+        dict(_wire('depth', 0, 'plain_cloud', '/bumi/depth', 'image/depth-zlib'), toPortIdx='0'),
+    ]
+    cards = [
+        _card('custom_slam', 'custom_slam'),
+        _card('plain_slam', 'pointcloud_slam'),
+        _card('custom_cloud', 'custom_cloud'),
+        _card('plain_cloud', 'pointcloud'),
+        _card('odom', 'loco_state'),
+        _card('cloud', 'lidar_cloud'),
+        _card('depth', 'camera_depth'),
+    ]
+    assert run({'cards': cards, 'connections': connections}) is True
+    assert 'input_metadata' in rig.starts['custom_slam']
+    assert 'input_metadata' not in rig.starts['plain_slam']
+    assert 'input_metadata' in rig.starts['custom_cloud']
+    assert 'input_metadata' not in rig.starts['plain_cloud']
+
+
+def test_optional_rgb_diagnostic_uses_camel_case_to_port_index():
+    input_ports = [
+        {'format': 'state/odom'},
+        {'format': 'sensor/pointcloud2'},
+        {'format': 'image/jpeg', 'optional': True},
+    ]
+    wire = {
+        'fromCardId': 'cam',
+        'fromPortIdx': '0',
+        'toCardId': 'slam',
+        'toPortIndex': '2',
+        'fromTopic': '/cam/rgb',
+        'format': 'image/jpeg',
+    }
+    info = {'cam': {'topic_out': [{'topic': '/cam/rgb', 'format': 'data/json'}]}}
+    result = collect_slam_inputs([wire], info, lambda c: c['fromTopic'], input_ports=input_ports)
+    assert len(result['optional_input_diagnostics']) == 1
+    assert result['optional_input_diagnostics'][0]['port_index'] == 2
