@@ -75,7 +75,7 @@ class _Takeover:
     id: str
     requester: str
     deadline: float
-    layout: CanvasSnapshot | None = None
+    layout: CanvasLayout | None = None
 
 
 _takeover: _Takeover | None = None
@@ -157,7 +157,10 @@ def _settle_takeover(outcome: str, *, grant: bool = False, release_reason: str =
         def finish(failure: str | None) -> None:
             _finish_takeover(failure or outcome, failure is None, release_reason)
 
-        return _start_layout_write(request.layout, request.requester, replace=True, finish=finish)
+        return _start_layout_write(
+            request.layout, request.requester, replace=True,
+            draft_configs=request.layout.draft_configs, finish=finish,
+        )
     _finish_takeover(outcome, grant, release_reason)
 
 
@@ -385,7 +388,7 @@ class CanvasLayout(CanvasSnapshot):
 
 class TakeoverRequest(BaseModel):
     session_id: str
-    layout: CanvasSnapshot | None = None
+    layout: CanvasLayout | None = None
 
 
 class TakeoverResponse(BaseModel):
@@ -447,24 +450,31 @@ async def request_takeover(body: TakeoverRequest):
                 raise
             return _editor_conflict(_STORAGE_BUSY_MESSAGE, 503)
     await _refresh_editor()
-    if _same_session(session, _editor_session):
+    owns_editor = _same_session(session, _editor_session)
+    if owns_editor and body.layout is None:
         return {'code': 200, **_editor_state()}
     if not allowed:
         return _editor_conflict('Stop intelligent control before applying a personal layout.')
-    if _editor_session is None:
-        if body.layout is not None:
-            def finish(failure: str | None) -> None:
-                if failure is None:
-                    _set_editor(session, 'takeover_personal')
-
-            task = _start_layout_write(body.layout, session, replace=True, finish=finish)
-            return await _layout_write_result(task)
-        _set_editor(session, 'claim')
-        return {'code': 200, **_editor_state()}
     if _takeover:
         if _same_session(session, _takeover.requester):
             return {'code': 200, **_editor_state()}
         return _editor_conflict('Another takeover request is pending.')
+    if _editor_session is None or owns_editor:
+        layout = body.layout
+        if layout is None:
+            _set_editor(session, 'claim')
+            return {'code': 200, **_editor_state()}
+        if owns_editor and not _matches_editor_lease(layout.editor_generation, layout.editor_instance):
+            return _editor_conflict('Canvas edit state changed. Try again.', 409)
+
+        def finish(failure: str | None) -> None:
+            if failure is None:
+                _set_editor(session, 'takeover_personal', renew=True)
+
+        task = _start_layout_write(
+            layout, session, replace=True, draft_configs=layout.draft_configs, finish=finish,
+        )
+        return await _layout_write_result(task)
     _takeover = _Takeover(uuid4().hex, session, time.monotonic() + _TAKEOVER_TIMEOUT, body.layout)
     _takeover_result = None
     asyncio.get_running_loop().call_later(_TAKEOVER_TIMEOUT, _takeover_timeout, _takeover.id)
@@ -695,6 +705,8 @@ def _start_layout_write(
                     _persist_layout, layout, draft_configs, solution_configs,
                 )
             except _InvalidDraftConfig as error:
+                if finish is not None:
+                    finish('takeover_invalid_draft')
                 return _editor_conflict(str(error), 422), None
             except sqlite3.OperationalError as error:
                 if not _is_storage_busy(error):
