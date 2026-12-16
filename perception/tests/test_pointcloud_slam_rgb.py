@@ -174,31 +174,35 @@ def test_decode_error_and_wrong_dimensions_recover_without_reusing_old_frame():
 
 def test_decoded_cache_is_bounded_and_expired_at_take():
     result = helper(max_pending=2)
+    step = 300_000_000
     try:
         for i in range(4):
-            result.image(message(STAMP+i), now_ns=STAMP+i)
+            stamp = STAMP + i * step
+            result.image(message(stamp), now_ns=stamp)
             wait_for(lambda: result.info()['decoded'] == i+1)
         assert result.info()['buffered_frames'] == 2
-        assert result.take(STAMP+600_000_000, STAMP+600_000_000)[0] == STAMP+3
+        last = STAMP + 3 * step
+        assert result.take(last + 600_000_000, last + 600_000_000)[0] == last
         assert result.info()['buffered_frames'] == 1
     finally: result.close()
 
 
 def test_late_cloud_can_match_the_retained_jpeg_capture():
     result = helper(max_pending=2)
+    step = 300_000_000
     try:
         for i in range(4):
-            stamp = STAMP + i * 100_000_000
+            stamp = STAMP + i * step
             result.image(message(stamp, data=bytes([i])), now_ns=stamp)
             wait_for(lambda: result.info()['decoded'] == i + 1)
-        assert result.take(STAMP, STAMP + 350_000_000, exact=True) is None
+        assert result.take(STAMP, STAMP + 3 * step + 50_000_000, exact=True) is None
         stamp, image, generation = result.take_retained(STAMP + 10_000, max_skew_ns=20_000)
         assert stamp == STAMP and image[0, 0, 0] == 0
         assert result.take_retained(STAMP, max_skew_ns=20_000) is None
-        result.image(message(STAMP + 400_000_000, format='png'), now_ns=STAMP + 400_000_000)
+        result.image(message(STAMP + 4 * step, format='png'), now_ns=STAMP + 4 * step)
         with result.publication(generation) as valid:
             assert not valid
-        assert result.take_retained(STAMP + 100_000_000, max_skew_ns=0) is None
+        assert result.take_retained(STAMP + step, max_skew_ns=0) is None
     finally:
         result.close()
 
