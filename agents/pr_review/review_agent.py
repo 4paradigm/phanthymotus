@@ -164,6 +164,10 @@ class PRFacts:
     # `repo_tools.Views.describe()` — the other repositories and pinned refs the
     # reviewer can read. Empty when only the checkout is available.
     repos_text: str = ""
+    # Set for a second-opinion pass: the first reviewer's posted review. The
+    # second model reports only what that review missed or got wrong.
+    prior_review: str = ""
+    prior_model: str = ""
 
 
 # The fence around author-written text. A long random-ish marker rather than
@@ -171,6 +175,33 @@ class PRFacts:
 # and then keep writing as if it were the reviewer's own instructions.
 _FENCE = "=== BEGIN PR-AUTHOR TEXT (UNTRUSTED) ==="
 _FENCE_END = "=== END PR-AUTHOR TEXT ==="
+
+
+def _second_opinion_message(prior: str, model: str) -> str:
+    """The task for a second-opinion pass.
+
+    Two models miss different things: on driver #806 and #887 each found real
+    defects the other did not. The second pass is asked for the *difference*
+    only, so the posted comment stays one review plus a short addendum rather
+    than two overlapping ones.
+    """
+    return (
+        f"Another reviewer (`{model}`) has already reviewed this pull request. "
+        "Its review is below.\n\n"
+        "Your job is a **second opinion**, not a second review:\n"
+        "- Report only issues that review **missed**, or findings in it that are "
+        "**wrong** (say which and why, with the code that shows it).\n"
+        "- Do not repeat or rephrase anything it already says, and do not "
+        "re-derive its infrastructure notes.\n"
+        "- Verify every point against the code, the other repository or the "
+        "official docs before reporting it — a second opinion that is itself a "
+        "guess is worse than none.\n"
+        "- If you find nothing to add, call finish_review with issues "
+        "\"Nothing to add.\" and no suggestions.\n\n"
+        "Put your findings in finish_review's `issues` (blocking or real "
+        "defects) and `suggestions`; `summary` may be one line.\n\n"
+        "----- first review -----\n" + prior[:20000] + "\n----- end -----"
+    )
 
 
 def _context_message(facts: PRFacts) -> str | None:
@@ -399,7 +430,8 @@ necessary and whether it grows the image.
 """
 
 
-def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
+def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int,
+                     warn_tokens: int = CONTEXT_WARN_TOKENS) -> str | None:
     """The nudge for this round, or None while there is budget to spare.
 
     PR #174 ran out having called one tool per round for twenty rounds without
@@ -407,7 +439,7 @@ def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
     there was no point at which stopping to write became the obvious move.
     """
     left = max_rounds - rnd
-    tight = peak_tokens >= CONTEXT_WARN_TOKENS
+    tight = peak_tokens >= warn_tokens
     if left > BUDGET_WARN_ROUNDS and not tight:
         return None
 
@@ -416,7 +448,7 @@ def _budget_reminder(rnd: int, max_rounds: int, peak_tokens: int) -> str | None:
     # that misreports its range: it acts on what it is told.
     if left <= 1:
         head = f"Round {rnd} of {max_rounds} — this is your last round."
-    elif peak_tokens >= CONTEXT_WARN_TOKENS * 1.2:
+    elif peak_tokens >= warn_tokens * 1.2:
         head = (f"Round {rnd} of {max_rounds} — your context is full; this is "
                 "effectively your last round.")
     else:
@@ -489,6 +521,7 @@ class ReviewAgent:
         self._deadline = 0.0
         self._soft_deadline = 0.0
         self._finish_rejections = 0
+        self._prose_nudged = False
         # Disabled sink by default, so every emit site is unconditional.
         self._trace = trace or ReviewTrace(None)
         # Called with (round, max_rounds) so the caller can surface progress;
@@ -522,9 +555,13 @@ class ReviewAgent:
         context = _context_message(self._facts)
         if context:
             messages.append({"role": "user", "content": context})
-        messages.append({"role": "user", "content":
-            "Review this pull request. Read the docs and the changed files "
-            "first, then call finish_review."})
+        if self._facts.prior_review:
+            messages.append({"role": "user", "content": _second_opinion_message(
+                self._facts.prior_review, self._facts.prior_model)})
+        else:
+            messages.append({"role": "user", "content":
+                "Review this pull request. Read the docs and the changed files "
+                "first, then call finish_review."})
         result = ReviewResult()
         empties = 0
         peak_tokens = 0
@@ -545,7 +582,8 @@ class ReviewAgent:
                     result.stopped_reason = "timeout"
                     break
 
-                nudge = _budget_reminder(rnd, max_rounds, peak_tokens)
+                nudge = _budget_reminder(rnd, max_rounds, peak_tokens,
+                                         self._cfg.review_context_warn_tokens)
                 if nudge:
                     messages.append({"role": "user", "content": nudge})
                     self._trace.event("budget", round=rnd,
@@ -604,7 +642,20 @@ class ReviewAgent:
                                        "finish_review with your findings.",
                         })
                         continue
-                    # No tools requested — treat the prose as the review.
+                    # Prose with no tool call. Ask once for it to be submitted
+                    # through finish_review: prose posts without the Summary /
+                    # Issues structure, and a review written as prose was often
+                    # a draft the model meant to submit next. Accepted as is on
+                    # the second time.
+                    if not self._prose_nudged and rnd < max_rounds:
+                        self._prose_nudged = True
+                        self._trace.event("nudge", round=rnd,
+                                          reason="prose without finish_review")
+                        messages.append({"role": "user", "content":
+                            "Submit that through finish_review now: put the "
+                            "findings in `issues` / `suggestions` and a one-line "
+                            "`summary`. Do not write it out again as text."})
+                        continue
                     result.markdown = prose
                     result.stopped_reason = "finished"
                     break
