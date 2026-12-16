@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 import config
 import aiohttp
+from api import layout_write
 from tool_config import find_tool
 import openai as openai_lib
 
@@ -211,9 +212,8 @@ async def _do_start_project():
     """
     global _start_project_task
     import asyncio as _aio
-    from api.canvas import wait_for_layout_write
 
-    await wait_for_layout_write()
+    await layout_write.wait()
     task = _start_project_task
     if task is not None and not task.done():
         print('[start-project] already in progress, ignoring concurrent call')
@@ -1367,10 +1367,8 @@ class ProjectRunningRequest(BaseModel):
 
 @router.put('/project-running')
 async def set_project_running(req: ProjectRunningRequest):
-    from api.canvas import wait_for_layout_write
-
     if req.running:
-        await wait_for_layout_write()
+        await layout_write.wait()
     core = config.main.get('core', {})
     core['project_running'] = req.running
     config.main['core'] = core

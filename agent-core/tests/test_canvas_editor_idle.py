@@ -71,7 +71,6 @@ def env(monkeypatch):
     monkeypatch.setattr(canvas, '_disconnect_tasks', {})
     monkeypatch.setattr(canvas, '_takeover', None)
     monkeypatch.setattr(canvas, '_takeover_result', None)
-    monkeypatch.setattr(canvas, '_layout_write', None)
 
     return clock, events
 

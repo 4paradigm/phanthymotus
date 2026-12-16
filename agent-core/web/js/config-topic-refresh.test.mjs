@@ -87,7 +87,7 @@ function refreshHarness(cards, fetch, connections = [], { dom = false, metadata 
     + (revalidate ? code('_inputTopicsFor') + code('_revalidateDerivedTopics') : '')
     + code('_parseMcpCallResult') + code('_fetchTopicsFromDriver') + code('_refreshConfiguredTopics')
     + code('updateCanvasMcps') + code('_resolveAllTopics') + code('_addCard') + code('_renderCanvasLayout')
-    + code('_layoutCards') + code('_layoutSnapshot') + code('_layoutPayload') + code('_editorLease')
+    + code('_layoutSnapshot') + code('_editorLease')
     + code('_saveLayout') + code('_writeLayout') + code('_reloadLayout')
     + `\n({ refresh: _refreshConfiguredTopics, info: _fetchTopicsFromDriver, poll: updateCanvasMcps,
       add: _addCard, save: _saveLayout, reload: _reloadLayout, resolve: _resolveAllTopics, cards: () => _cards });`, scope);

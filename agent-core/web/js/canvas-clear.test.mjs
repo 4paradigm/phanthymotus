@@ -18,7 +18,7 @@ function code(name) {
 }
 const handlers = ['_ensureEdit', '_projectEditLockReason', '_editLockReason', '_refuseEdit',
   '_editsLocked', '_clearCanvas', '_debouncedSave', '_saveLayout', '_writeLayout',
-  '_canvasBusy', '_layoutCards', '_layoutSnapshot', '_layoutPayload', '_editorLease',
+  '_canvasBusy', '_layoutSnapshot', '_editorLease',
   '_staleEditorState', '_applyEditorState', '_syncEmptyState'].map(code).join('\n');
 
 function fixture({ confirmed = true, editor = true, running = false, known = true } = {}) {

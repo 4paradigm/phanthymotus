@@ -389,7 +389,7 @@ export function saveDraftConfig(mcpId, toolName, writes) {
       entry.mcp_id !== mcpId || entry.tool_name !== toolName || entry.instance_id !== instance_id);
     _draftEditing.push({ mcp_id: mcpId, tool_name: toolName, instance_id, values: merged });
   }
-  return _saveWorkingDraft();
+  return _saveCanvasDraft();
 }
 export function isEditor() { return _isEditor; }
 
@@ -994,24 +994,6 @@ function _addCard(data, save = true) {
 
   const el = _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: data.topicIn, topicOut: data.topicOut, topicOutFrom });
   _viewport.appendChild(el);
-  if (_draftEditing && !el.querySelector('.canvas-card-instance-cfg-btn')) {
-    const mcp = _allMcps.find(item => item.id === mcpId);
-    const tool = (mcp?.tools || []).find(item => item?.name === toolName);
-    const header = el.querySelector('.canvas-card-header');
-    if (header && tool?.configSchema) {
-      const settings = document.createElement('button');
-      settings.type = 'button';
-      settings.className = 'tool-card-info-btn canvas-card-instance-cfg-btn';
-      settings.textContent = '⚙';
-      settings.title = '配置草稿卡片';
-      settings.setAttribute('aria-label', '配置草稿卡片');
-      settings.onclick = event => {
-        event.stopPropagation();
-        openInstanceConfigModal(mcpId, toolName, id, tool.configSchema, tool.description);
-      };
-      header.append(settings);
-    }
-  }
 
   // Restore or initialize persisted topic data
   let topicInData  = data.topicIn  || [];
@@ -1086,7 +1068,7 @@ async function _clearCanvas() {
   if (_draftEditing) {
     _renderCanvasLayout({});
     _draftEditing = [];
-    _saveWorkingDraft();
+    _saveCanvasDraft();
     return;
   }
 
@@ -1128,7 +1110,7 @@ async function _clearCanvas() {
     if (_layoutGen !== gen) { _showToast('画布刚刚被更新，未清空，请确认后重试'); return; }
 
     const doomed = _cards;
-    if (await _writeLayout([], [], [], { timeout: 15000 })) {
+    if (await _writeLayout(_layoutSnapshot([], [], []), { timeout: 15000 })) {
       // Something reloaded the canvas while the write was in flight; show what
       // the server ended up with rather than the empty canvas we assume.
       if (_layoutGen !== gen) await _reloadLayout();
@@ -1657,6 +1639,19 @@ function _buildCardEl({ id, mcpId, toolName, driverName, x, y, topicIn: savedTop
     });
   }
 
+  if (_draftEditing && configSchema && !el.querySelector('.canvas-card-instance-cfg-btn')) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tool-card-info-btn canvas-card-instance-cfg-btn';
+    button.textContent = '⚙';
+    button.title = '配置草稿卡片';
+    button.setAttribute('aria-label', button.title);
+    el.querySelector('.canvas-card-header').append(button);
+    button.onclick = event => {
+      event.stopPropagation();
+      openInstanceConfigModal(mcpId, toolName, id, configSchema, toolObj.description);
+    };
+  }
   return el;
 }
 
@@ -3267,14 +3262,14 @@ let _saveTimer = null;
 let _saveDeferred = false;  // a save was skipped during a clear; replay it after
 const _pendingLayoutSaves = new Set();
 function _debouncedSave({ draft = false } = {}) {
-  if (_draftEditing) { _saveWorkingDraft(); return; }
+  if (_draftEditing) return _saveCanvasDraft();
   if (draft && _isEditor) _saveCanvasDraft();
   clearTimeout(_saveTimer);
   _saveTimer = setTimeout(() => { _saveTimer = null; _saveLayout(); }, 400);
 }
 
 function _saveLayout({ draft = false, ...options } = {}) {
-  if (_draftEditing) return Promise.resolve(_saveWorkingDraft());
+  if (_draftEditing) return Promise.resolve(_saveCanvasDraft());
   // System-triggered saves must not auto-claim.
   if (!_isEditor) return Promise.resolve(false);
   // Nor race the clear's empty write — but remember them, or an aborted clear
@@ -3283,13 +3278,13 @@ function _saveLayout({ draft = false, ...options } = {}) {
     _saveDeferred = true;
     return Promise.resolve(false);
   }
-  const cards = _layoutCards();
-  if (draft) _saveCanvasDraft(_layoutSnapshot(cards));
-  return _writeLayout(cards, _connections, _execConnections, options);
+  const snapshot = _layoutSnapshot();
+  if (draft) _saveCanvasDraft(snapshot);
+  return _writeLayout(snapshot, options);
 }
 
-function _layoutCards() {
-  return _cards.map(c => ({
+function _layoutSnapshot(source = _cards, connections = _connections, execConnections = _execConnections) {
+  const cards = source.map(c => ({
     id:         c.id,
     mcpId:      c.mcpId,
     toolName:   c.toolName,
@@ -3300,18 +3295,10 @@ function _layoutCards() {
     topicOut:   c.topicOut || [],
     topicOutFrom: c.topicOutFrom,
   }));
-}
-
-function _layoutSnapshot(cards = _layoutCards(), connections = _connections, execConnections = _execConnections) {
   return { cards, connections, execConnections, transform: { zoom: _zoom, tx: _tx, ty: _ty } };
 }
 
-function _layoutPayload(cards, connections, execConnections) {
-  return { ..._layoutSnapshot(cards, connections, execConnections), ..._editorLease() };
-}
-
-function _writeLayout(cards, connections, execConnections, { timeout = 0 } = {}) {
-  const layout = _layoutPayload(cards, connections, execConnections);
+function _writeLayout(snapshot, { timeout = 0 } = {}) {
   const pending = (async () => {
     const controller = timeout ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeout) : null;
@@ -3319,7 +3306,7 @@ function _writeLayout(cards, connections, execConnections, { timeout = 0 } = {})
       const resp = await fetch('/api/canvas/layout', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(layout),
+        body:    JSON.stringify({ ...snapshot, ..._editorLease() }),
         signal: controller?.signal,
       });
       if (resp.status === 403) {
@@ -3380,25 +3367,23 @@ function _updateEditorUI() {
   const sharedStatus = ownsShared ? '你持有编辑权' : _currentEditor ? '他人编辑中' : '空闲';
   const applyHint = _draftEditing && (_projectEditLockReason()
     || (_takeover && !waitingForTakeover && !ownsShared ? '请先处理接管申请' : ''));
-  const applyBlocked = _draftEditing && (applyHint || _takeover);
   const busy = _canvasBusy();
   const template = JSON.stringify([variant, _takeover?.id, busy, _editorInstance, applyHint,
     _draftEditing && sharedStatus]);
   if (bar.dataset.state !== template) {
     bar.dataset.state = template;
     const countdown = '<span class="editor-countdown" aria-hidden="true"></span>';
+    const personal = _takeover?.layout_source === 'personal';
+    const request = personal ? '对方申请使用自己的草稿' : '对方申请接手共享画布';
+    const waiting = `<span class="editor-label" role="status">等待接管 · ${personal ? '应用草稿' : '继续当前画布'} ${countdown}</span>
+      <button class="editor-btn" id="canvas-cancel-takeover">取消申请</button>`;
     if (_draftEditing) {
-      let access = `<span class="editor-label" role="status">共享画布 · ${sharedStatus}</span>`;
-      if (waitingForTakeover) {
-        const source = _takeover.layout_source === 'personal' ? ' · 应用草稿' : '';
-        access = `<span class="editor-label" role="status">等待接管${source} ${countdown}</span>
-          <button class="editor-btn" id="canvas-cancel-takeover">取消申请</button>`;
-      } else if (ownsShared || (_currentEditor && !_takeover && _editorInstance)) {
-        let status = `共享画布 · ${sharedStatus}`;
+      const status = ownsShared && _takeover ? request : `共享画布 · ${sharedStatus}`;
+      let access = waitingForTakeover ? waiting : `<span class="editor-label" role="status">${status}</span>`;
+      if (ownsShared || (_currentEditor && !_takeover && _editorInstance)) {
         let options = '<option value="takeover">接管他人画布</option>';
         let requestCountdown = '';
         if (ownsShared && _takeover) {
-          status = _takeover.layout_source === 'personal' ? '对方申请使用自己的草稿' : '共享画布 · 收到接管申请';
           options = '<option value="approve">交接画布</option><option value="deny">拒绝</option>';
           requestCountdown = `<span class="editor-label">${countdown}</span>`;
         } else if (ownsShared) {
@@ -3428,8 +3413,6 @@ function _updateEditorUI() {
     } else if (_editorSyncing) {
       bar.innerHTML = _SVG_PEN + '<span class="editor-label" role="status">正在加载已保存的画布…</span>';
     } else if (_isEditor && _takeover) {
-      const personal = _takeover.layout_source === 'personal';
-      const request = personal ? '对方申请使用自己的草稿' : '对方申请接手共享画布';
       bar.innerHTML = `${_SVG_PEN}<span class="editor-label" role="status">${request} ${countdown}</span>
         <button class="editor-btn editor-btn--claim" id="canvas-approve-takeover">交接画布</button>
         <button class="editor-btn" id="canvas-deny-takeover">拒绝</button>`;
@@ -3440,9 +3423,7 @@ function _updateEditorUI() {
         <button class="editor-btn" id="canvas-release-btn">释放</button>`;
       bar.querySelector('#canvas-release-btn').onclick = _releaseEdit;
     } else if (waitingForTakeover) {
-      const source = _takeover.layout_source === 'personal' ? '使用我的草稿' : '继续当前画布';
-      bar.innerHTML = `${_SVG_LOCK}<span class="editor-label" role="status">等待接管 · ${source} ${countdown}</span>
-        <button class="editor-btn" id="canvas-cancel-takeover">取消申请</button>`;
+      bar.innerHTML = _SVG_LOCK + waiting;
     } else if (_currentEditor) {
       bar.innerHTML = _SVG_LOCK + '<span class="editor-label editor-label--locked">其他人编辑中</span>';
       if (_takeover) {
@@ -3463,7 +3444,7 @@ function _updateEditorUI() {
     if (cancelTakeover) cancelTakeover.onclick = () => _respondTakeover('cancel');
     for (const control of bar.querySelectorAll('button, select')) control.disabled = busy;
     const apply = bar.querySelector('#canvas-apply-draft');
-    if (apply && applyBlocked) apply.disabled = true;
+    if (apply && (applyHint || _takeover)) apply.disabled = true;
   }
   _updateTakeoverCountdown();
   _setCanvasReadonly((!_draftEditing && !_isEditor) || busy);
@@ -3496,10 +3477,6 @@ async function _editorPost(path, fields) {
   return response.ok;
 }
 
-function _activeDraftId() {
-  return `${_sessionId}:${_editorInstance}:${_editorGeneration}`;
-}
-
 async function _loadDraftStore() {
   try {
     const response = await fetch('/api/peer/identity');
@@ -3518,7 +3495,8 @@ async function _loadDraftStore() {
 }
 
 function _saveCanvasDraft(layout = _layoutSnapshot(), { initial = false } = {}) {
-  const id = _activeDraftId();
+  const id = _draftEditing ? 'working' : `${_sessionId}:${_editorInstance}:${_editorGeneration}`;
+  if (_draftEditing) layout = { ...layout, draft_configs: _draftEditing };
   try {
     if (_draftStore) {
       _draftStore.save(id, layout, initial);
@@ -3531,17 +3509,6 @@ function _saveCanvasDraft(layout = _layoutSnapshot(), { initial = false } = {}) 
     console.warn('Could not save canvas draft', error);
     if (!_draftWriteFailed) _showToast('草稿未保存，请检查浏览器存储空间');
     _draftWriteFailed = true;
-    return false;
-  }
-}
-
-function _saveWorkingDraft() {
-  try {
-    _draftStore.save('working', { ..._layoutSnapshot(), draft_configs: _draftEditing });
-    return true;
-  } catch (error) {
-    console.warn('Could not save working draft', error);
-    _showToast('草稿未保存，请检查浏览器存储空间');
     return false;
   }
 }
@@ -3568,7 +3535,7 @@ async function _showCanvasDrafts() {
     _renderCanvasLayout(draft);
     _setCanvasTransform(draft.transform);
     _revealHandoffCards();
-    _saveWorkingDraft();
+    _saveCanvasDraft();
   } catch (error) {
     console.warn('Could not open working draft', error);
     _showToast('无法读取草稿，请检查浏览器存储');
@@ -3580,29 +3547,11 @@ async function _showCanvasDrafts() {
 
 async function _leaveDraftCanvas({ applied = false, reveal = applied } = {}) {
   if (_switchingCanvas || !_draftEditing || _draggingCardId || _draggingConn) return false;
-  if (!applied && !_saveWorkingDraft()) return false;
+  if (!applied && !_saveCanvasDraft()) return false;
   _switchingCanvas = true;
   _updateEditorUI();
   try {
-    const response = await fetch('/api/canvas/layout');
-    if (!response.ok) return false;
-    const data = await response.json();
-    if (_staleEditorState(data)) return false;
-    _draftEditing = null;
-    _canvasEl.classList.remove('canvas-mode-draft');
-    _renderCanvasLayout(data.data || {});
-    _setCanvasTransform((!applied && _loadViewport()) || data.data?.transform);
-    if (reveal) {
-      _revealHandoffCards();
-      _saveViewport();
-    }
-    _applyEditorState(data, { layoutLoaded: true });
-    void refreshToolConfigs();
-    if (_projectRunning) _rearmBrowserSources();
-    return true;
-  } catch (error) {
-    console.warn('Could not return to the shared canvas', error);
-    return false;
+    return await _reloadLayout({ leaveDraft: true, applied, reveal });
   } finally {
     _switchingCanvas = false;
     _updateEditorUI();
@@ -3631,27 +3580,35 @@ function _setCanvasTransform(view = {}) {
   _applyTransform();
 }
 
-async function _requestTakeover({ applyDraft = false } = {}) {
-  if (_canvasBusy() || _takeover) return;
-  const fromDraft = !!_draftEditing;
-  if (fromDraft && !_saveWorkingDraft()) return;
+async function _runEditorAction(action) {
+  if (_canvasBusy()) return;
   _takeoverBusy = true;
   _updateEditorUI();
   try {
-    const fields = applyDraft ? {
-      layout: { ..._layoutSnapshot(), ..._editorLease(), draft_configs: _draftEditing },
-    } : undefined;
-    if (!(await _editorPost('request-takeover', fields))) {
-      _showToast(applyDraft ? '未能应用草稿，请检查卡片设置和共享画布状态' : '暂时无法申请接管，请刷新状态后重试');
-    } else if (!applyDraft && fromDraft && _draftEditing && _currentEditor === _sessionId && !_editorSyncing) {
-      await _openTakenOverCanvas();
-    }
+    await action();
   } catch (error) {
-    _showToast(error.cause === 503 ? error.message : '申请发送失败，请检查网络');
+    console.warn('Canvas edit request failed', error);
+    _showToast(error.cause === 503 ? error.message : '未能确认编辑权，请检查网络');
   } finally {
     _takeoverBusy = false;
     _updateEditorUI();
   }
+}
+
+async function _requestTakeover({ applyDraft = false } = {}) {
+  if (_takeover) return;
+  return _runEditorAction(async () => {
+    const snapshot = _draftEditing && _layoutSnapshot();
+    if (snapshot && !_saveCanvasDraft(snapshot)) return;
+    const fields = applyDraft ? {
+      layout: { ...snapshot, ..._editorLease(), draft_configs: _draftEditing },
+    } : undefined;
+    if (!(await _editorPost('request-takeover', fields))) {
+      _showToast(applyDraft ? '未能应用草稿，请检查卡片设置和共享画布状态' : '暂时无法申请接管，请刷新状态后重试');
+    } else if (!applyDraft && snapshot && _draftEditing && _currentEditor === _sessionId && !_editorSyncing) {
+      await _openTakenOverCanvas();
+    }
+  });
 }
 
 async function _flushBeforeRelease(lease) {
@@ -3673,12 +3630,10 @@ async function _flushBeforeRelease(lease) {
 }
 
 async function _respondTakeover(action) {
-  if (_canvasBusy() || !_takeover) return;
+  if (!_takeover) return;
   const requestId = _takeover.id;
   const fromDraft = !!_draftEditing;
-  _takeoverBusy = true;
-  _updateEditorUI();
-  try {
+  return _runEditorAction(async () => {
     const response = { request_id: requestId, action };
     if (action === 'approve' && fromDraft) {
       // Only the shared saves started before entering the draft belong to this handoff.
@@ -3704,12 +3659,7 @@ async function _respondTakeover(action) {
     } else if (responded && fromDraft && action === 'approve') {
       _showToast('已交接共享画布');
     }
-  } catch (error) {
-    _showToast(error.cause === 503 ? error.message : '回应未确认，请检查网络');
-  } finally {
-    _takeoverBusy = false;
-    _updateEditorUI();
-  }
+  });
 }
 
 function _setCanvasReadonly(readonly) {
@@ -3722,23 +3672,16 @@ function _setCanvasReadonly(readonly) {
 
 async function _releaseEdit() {
   const fromDraft = !!_draftEditing;
-  if (!(fromDraft ? _currentEditor === _sessionId : _isEditor) || _canvasBusy()) return;
+  if (!(fromDraft ? _currentEditor === _sessionId : _isEditor)) return;
   const lease = _editorLease();
-  _takeoverBusy = true;
-  _updateEditorUI();
-  try {
+  return _runEditorAction(async () => {
     if (!(await _flushBeforeRelease(lease))) {
       if (_currentEditor === _sessionId) _showToast('共享画布尚未保存，请重试');
       return;
     }
     const released = await _editorPost('release-edit', lease);
     if (fromDraft && released) _showToast('已释放共享编辑权');
-  } catch (error) {
-    _showToast(error.cause === 503 ? error.message : '释放未送达，请检查网络');
-  } finally {
-    _takeoverBusy = false;
-    _updateEditorUI();
-  }
+  });
 }
 
 function _staleEditorState(data) {
@@ -3794,16 +3737,13 @@ function _applyEditorState(data, { layoutLoaded = false, announce = true } = {})
   const result = data.takeover_result;
   if (result?.requester === _sessionId && result.id !== _handledTakeover) {
     _handledTakeover = result.id;
-    if (announce && result.outcome === 'takeover_denied') _showToast('当前编辑者拒绝了接管申请');
-    if (announce && result.outcome === 'takeover_layout_locked') {
-      _showToast('智能控制正在运行或切换，停止后可以重新申请使用草稿');
-    }
-    if (announce && result.outcome === 'takeover_save_failed') {
-      _showToast('画布存储繁忙，请重新申请接管');
-    }
-    if (announce && result.outcome === 'takeover_invalid_draft') {
-      _showToast('草稿设置无效，请更新卡片设置后重新申请');
-    }
+    const message = {
+      takeover_denied: '当前编辑者拒绝了接管申请',
+      takeover_layout_locked: '智能控制正在运行或切换，停止后可以重新申请使用草稿',
+      takeover_save_failed: '画布存储繁忙，请重新申请接管',
+      takeover_invalid_draft: '草稿设置无效，请更新卡片设置后重新申请',
+    }[result.outcome];
+    if (announce && message) _showToast(message);
   }
   const appliedDraft = reason === 'takeover_personal'
     || (result?.requester === _sessionId && result.layout_source === 'personal' && result.outcome === reason);
@@ -3888,17 +3828,31 @@ async function _sendPing() {
 ['pointerdown', 'keydown', 'wheel'].forEach(ev =>
   document.addEventListener(ev, _pingEdit, { capture: true, passive: true }));
 
-async function _reloadLayout() {
-  if (_draftEditing) return false;
+async function _reloadLayout({ leaveDraft = false, applied = false, reveal = false } = {}) {
+  if (_draftEditing && !leaveDraft) return false;
   try {
-    const layoutRes = await fetch('/api/canvas/layout');
-    const layoutJson = await layoutRes.json();
-    if (!layoutRes.ok || _draftEditing || _staleEditorState(layoutJson)) return false;
-    _renderCanvasLayout(layoutJson.data || {});
-    if (_editorSyncing && layoutJson.editor === _sessionId) _revealHandoffCards();
-    _applyEditorState(layoutJson, { layoutLoaded: true });
+    const response = await fetch('/api/canvas/layout');
+    if (!response.ok) return false;
+    const data = await response.json();
+    if ((_draftEditing && !leaveDraft) || _staleEditorState(data)) return false;
+    if (leaveDraft) {
+      _draftEditing = null;
+      _canvasEl.classList.remove('canvas-mode-draft');
+    }
+    _renderCanvasLayout(data.data || {});
+    if (leaveDraft) _setCanvasTransform((!applied && _loadViewport()) || data.data?.transform);
+    if (reveal || (_editorSyncing && data.editor === _sessionId)) _revealHandoffCards();
+    if (reveal) _saveViewport();
+    _applyEditorState(data, { layoutLoaded: true });
+    if (leaveDraft) {
+      void refreshToolConfigs();
+      if (_projectRunning) _rearmBrowserSources();
+    }
     return true;
-  } catch { return false; }
+  } catch (error) {
+    console.warn('Could not reload shared canvas', error);
+    return false;
+  }
 }
 
 function _renderCanvasLayout(layout) {
