@@ -637,3 +637,31 @@ ttl  = negotiate.ttl_ms(rate, descriptor)
 
 这两个模块原本在 `plugins/vla/` 下，第二个消费者出现时提到了 `control_stream/`；
 `plugins/vla/` 留了两个 re-export shim，所以照旧从那里 import 的代码不用改。
+
+### PrimeBot Q1 integration
+
+Use the Q1 Driver bundle's `loco_servo` actuator rather than the old standalone
+Q1 navigation service. Wire detections, depth, and `loco_state` odometry into
+`navi`, and wire `navi`'s `control/velocity` output to `loco_servo`. The canvas
+start uses the Driver's dry-run default. The Q1 Driver README describes the
+separate, explicit live enable and hardware confirmation.
+
+Run the ROS-free cross-repository test against the matching Driver checkout:
+
+```sh
+MOTUS_DRIVER_CHECKOUT=/path/to/phanthymotus-driver PYTHONPATH=perception/utils \
+  python -m pytest actucore/tests/test_navi_card.py -k q1_servo
+```
+
+### Agent Core TLS
+
+ActuCore registration and `navi` completion callbacks use the same TLS policy.
+The standard service mounts only Agent Core's public certificate, read-only,
+from `/opt/phanthy-motus/data/certs/cert.pem`. Start Agent Core first so it
+creates the certificate. The local default connects to `https://localhost:15678`
+and trusts the mounted certificate without hostname matching because the
+standard self-signed certificate does not cover `localhost`. Verification of
+the certificate itself remains required. Recreate ActuCore after certificate
+rotation so its mount sees the new file. To use a CA-signed remote endpoint,
+configure `AGENT_CORE_URL`, `AGENT_CORE_CA_HOST_PATH`, and
+`AGENT_CORE_VERIFY_HOSTNAME=1` in the deployment environment.
