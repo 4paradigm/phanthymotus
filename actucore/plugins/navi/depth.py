@@ -93,7 +93,7 @@ def _valid(patch: np.ndarray) -> np.ndarray:
     return patch[np.isfinite(patch) & (patch > 0)]
 
 
-def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
+def sample_box(depth_m: np.ndarray, bbox_norm, *, percentile: float = TARGET_PERCENTILE) -> float | None:
     """Distance to whatever fills a normalised box, or None if unreadable.
 
     `bbox_norm` is `(x1, y1, x2, y2)` in 0..1 of the frame. Normalised rather
@@ -112,7 +112,7 @@ def sample_box(depth_m: np.ndarray, bbox_norm) -> float | None:
     valid = _valid(depth_m[top:bottom, left:right])
     if valid.size == 0:
         return None
-    return round(float(np.percentile(valid, TARGET_PERCENTILE)), 3)
+    return round(float(np.percentile(valid, percentile)), 3)
 
 
 def sample_point(depth_m: np.ndarray, position, window: float = 0.05) -> float | None:
@@ -130,6 +130,18 @@ def sample_point(depth_m: np.ndarray, position, window: float = 0.05) -> float |
         (x + 1) / 2 - half_w, (y + 1) / 2 - half_h,
         (x + 1) / 2 + half_w, (y + 1) / 2 + half_h,
     ))
+
+
+def side_coverage(depth_m: np.ndarray) -> tuple[float, float]:
+    """Valid-depth fraction in the left and right thirds of OBSTACLE_ROW_SPAN."""
+    height, width = depth_m.shape
+    rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):int(height * OBSTACLE_ROW_SPAN[1]), :]
+    third = max(1, width // 3)
+    left = rows[:, :third]
+    right = rows[:, width - third:]
+    cov_l = float((np.isfinite(left) & (left > 0.)).mean()) if left.size else 1.0
+    cov_r = float((np.isfinite(right) & (right > 0.)).mean()) if right.size else 1.0
+    return cov_l, cov_r
 
 
 def nearest_by_band(depth_m: np.ndarray) -> dict:
@@ -169,8 +181,135 @@ def bands_from_summary(summary: dict) -> dict:
 # ── the corridor: what the robot will actually drive through ─────────────────
 
 
+def _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics, *, full_bottom=False):
+    height, width = depth_m.shape
+    row_end = height if full_bottom else int(height * OBSTACLE_ROW_SPAN[1])
+    rows = depth_m[int(height * OBSTACLE_ROW_SPAN[0]):row_end]
+    if intrinsics is None:
+        cx = (width - 1) / 2.
+        step = 2. * np.tan(half_fov_rad) / width
+    else:
+        calibrated_width, fx, cx = intrinsics
+        scale = width / calibrated_width
+        cx = (cx + .5) * scale - .5
+        step = 1. / (fx * scale)
+    return rows, (np.arange(width) - cx) * step, step
+
+
+def front_obstructed(depth_m, stop_m, half_width_m, half_fov_rad, intrinsics):
+    """Check the optical strip for a close surface without a capture-time mount."""
+    rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
+    valid = np.isfinite(rows) & (rows > 0.)
+    strip = valid & (abs(rows * tangent) <= half_width_m)
+    near = strip & (rows <= stop_m)
+    if not near.any():
+        return False
+    # Preserve the whole-strip veto and count support within each column
+    # so a narrow post is not diluted by the background on either side.
+    counts = near.sum(axis=0)
+    return (100 * counts.sum() >= OBSTACLE_PERCENTILE * strip.sum()
+            or np.any((counts > 0) & (100 * counts >= OBSTACLE_PERCENTILE * valid.sum(axis=0))))
+
+
+def obstacle_columns(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False):
+    """Return near obstacle samples in forward, right metres."""
+    points, _ = obstacle_samples(depth_m, half_fov_rad, intrinsics, body=body,
+                                 supported_surface=supported_surface)
+    return points
+
+
+def _same_surface(first, second):
+    return abs(first - second) <= .035 + .02 * np.minimum(first, second)
+
+
+def obstacle_samples(depth_m, half_fov_rad, intrinsics=None, *, body=None, supported_surface=False,
+                     goal_surface=None):
+    """Project each column once. Keep its optical pixel and depth for goal association."""
+    rows, tangent, _ = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics,
+                                                  full_bottom=(body is not None))
+    valid = np.isfinite(rows) & (rows >= .17)
+    if body is not None:
+        mount, vertical = body
+        height = depth_m.shape[0]
+        calibration_height, fy, cy = vertical
+        scale = height / calibration_height
+        iy = np.arange(rows.shape[0]) + int(height * OBSTACLE_ROW_SPAN[0])
+        vertical_ray = (iy - ((cy + .5) * scale - .5)) / (fy * scale)
+        height_ray = (mount[2, 0] * tangent + mount[2, 1] * vertical_ray[:, None] + mount[2, 2])
+        valid &= rows * height_ray + mount[2, 3] > .20
+    elif supported_surface:
+        # A box face or a leg returns similar depths at two elevations.
+        # Ground depth changes along the same image column with elevation.
+        step = max(1, round(depth_m.shape[0] * .04))
+        upper, lower = rows[:-step], rows[step:]
+        supported = (valid[:-step] & valid[step:]
+                     & _same_surface(upper, lower))
+        valid[:] = False
+        valid[:-step] |= supported
+        valid[step:] |= supported
+    columns = valid.any(axis=0)
+    if not columns.any():
+        return np.empty((0, 2)), None
+    samples = rows[:, columns]
+    selected = valid[:, columns]
+    if selected.all():
+        forward = np.percentile(samples, OBSTACLE_PERCENTILE, axis=0)
+    else:
+        samples = np.where(selected, samples, np.nan)
+        # NaNs sort after the valid readings. Columns of equal valid length
+        # can use NumPy's native percentile together, including its rounding.
+        ordered = np.sort(samples, axis=0)
+        counts = selected.sum(axis=0)
+        order = np.argsort(counts)
+        boundaries = np.flatnonzero(np.diff(counts[order])) + 1
+        percentiles = []
+        for cols in np.split(order, boundaries):
+            values = ordered[:counts[cols[0]], cols]
+            percentiles.append(np.percentile(values, OBSTACLE_PERCENTILE, axis=0))
+        forward = np.concatenate(percentiles)[np.argsort(order)]
+    right = forward * tangent[columns]
+    if body is not None or goal_surface is not None:
+        pixel_y = np.nanargmin(abs(samples - forward), axis=0)
+    if body is None:
+        points = np.column_stack((forward, right))
+    else:
+        optical = np.column_stack((right, forward * vertical_ray[pixel_y], forward))
+        projected = optical @ mount[:3, :3].T + mount[:3, 3]
+        points = projected[:, :2] * (1., -1.)
+
+    if goal_surface is None:
+        return points, None
+    (x1, y1, x2, y2), near, far = goal_surface
+    height, width = depth_m.shape
+    x = np.flatnonzero(columns)
+    y = int(height * OBSTACLE_ROW_SPAN[0]) + pixel_y
+    at_goal = (y >= y1 * height) & (y <= y2 * height) & (near <= forward) & (forward <= far)
+    inside = at_goal & (x >= x1 * width) & (x <= x2 * width)
+    if not inside.any():
+        return points, None
+    # A carried object may project past the box. Follow the same depth surface
+    # across the edge only when most of that surface is inside the box.
+    # A post touching the edge of the box remains steering evidence.
+    adjacent = ((np.diff(x) == 1) & at_goal[1:] & at_goal[:-1]
+                & _same_surface(forward[1:], forward[:-1]))
+    # The column percentile may jump at a sleeve or a carried object when
+    # its near return occupies only a few rows. Join the two in-box columns
+    # only if their near surfaces actually touch in the same image rows.
+    seams = np.flatnonzero(~adjacent & (np.diff(x) == 1) & inside[1:] & inside[:-1])
+    if seams.size:
+        left, right = samples[:, seams], samples[:, seams + 1]
+        contact = (_same_surface(left, forward[seams]) & _same_surface(right, forward[seams + 1])
+                   & _same_surface(left, right))
+        adjacent[seams] = np.any(contact[:-1] & contact[1:], axis=0)
+    group = np.cumsum(np.r_[False, ~adjacent])
+    support = np.bincount(group, weights=inside)
+    span = np.bincount(group)
+    associated = 2 * support > span
+    return points, at_goal & associated[group]
+
+
 def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
-             reference_m: float, lateral_offset_m: float = 0.0):
+             reference_m: float, lateral_offset_m: float = 0.0, intrinsics=None):
     """Nearest obstacle inside a metric corridor, and how much of it was measured.
 
     Returns `(clearance_m | None, coverage)`. `clearance_m` is None when nothing
@@ -215,18 +354,7 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     not whether the way ahead is clear but whether the way the robot is about to
     move into is.
     """
-    height, width = depth_m.shape
-
-    top = int(height * OBSTACLE_ROW_SPAN[0])
-    bottom = int(height * OBSTACLE_ROW_SPAN[1])
-    rows = depth_m[top:bottom, :]
-
-    # Tangent of the horizontal angle for each column, right-positive. Derived
-    # from the half-FOV rather than from intrinsics because **nothing in this
-    # project publishes intrinsics** — see the card's degradations. It is the
-    # one number here that is a configuration rather than a measurement.
-    tangent = ((np.arange(width) - (width - 1) / 2.0)
-               * (2.0 * np.tan(half_fov_rad) / width))
+    rows, tangent, step = _obstacle_rows_and_tangent(depth_m, half_fov_rad, intrinsics)
 
     lateral = tangent[None, :] * rows
     inside = np.abs(lateral - lateral_offset_m) <= half_width_m
@@ -247,7 +375,6 @@ def corridor(depth_m: np.ndarray, *, half_width_m: float, half_fov_rad: float,
     reference = max(1e-6, reference_m)
     low = (lateral_offset_m - half_width_m) / reference
     high = (lateral_offset_m + half_width_m) / reference
-    step = 2.0 * np.tan(half_fov_rad) / width
     wanted = max(1e-9, (high - low) / step)
 
     window = (tangent >= low) & (tangent <= high)

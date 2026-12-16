@@ -12,6 +12,8 @@ perception/main.py — Perception Stack bundle 统一入口。
   measure          物体可见宽高测量（VOP + 深度 + camera_info）
   ocr              文字识别（RapidOCR + TensorRT）
   barcode          扫码（zxing-cpp，二维码/条形码，零模型，按需识别）
+  aruco            ArUco 定位（相机光学坐标系位姿，可选监控叠加图）
+  table_db         表格数据库（导入 xlsx/csv，增删改查与计数，SQLite，只用标准库）
   pose             人体关键点与动作分类（COCO-17 + TensorRT，动作为几何规则）
   face_recognition 人脸识别与建库（InsightFace buffalo_sc）
 
@@ -196,6 +198,18 @@ class PerceptionBundle:
                 log.error("PhanthyMusicPlugin failed to load; continuing without phanthy_music",
                           exc_info=True)
 
+        # `stream` sends the wired camera and microphone out of the canvas
+        # (rtmp / tcp). It belongs to this layer because it only knows
+        # about `image/jpeg` and `audio/pcm-16k`, never about a robot.
+        if plugins_cfg.get("stream", {}).get("enabled", False):
+            try:
+                from plugins.stream import StreamPlugin
+                self._plugins.append(StreamPlugin(plugins_cfg.get("stream", {}), executor))
+                log.info("StreamPlugin loaded")
+            except Exception:
+                log.error("StreamPlugin failed to load; continuing without stream",
+                          exc_info=True)
+
         if plugins_cfg.get("vop", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["vop"].get("namespace", "").strip()
@@ -265,6 +279,20 @@ class PerceptionBundle:
             # plugin that fails to load and silently disappears.
             self._plugins.append(BarcodeScanPlugin(plugins_cfg["barcode"], executor))
             log.info("BarcodeScanPlugin loaded")
+
+        if plugins_cfg.get("aruco", {}).get("enabled", False):
+            from plugins.aruco import ArucoPlugin
+            self._plugins.append(ArucoPlugin(plugins_cfg["aruco"], executor))
+            log.info("ArucoPlugin loaded")
+
+        # Standard library only (sqlite3 + zipfile): nothing to download, so the
+        # constructor cannot fail on a machine without extra wheels. Lives here,
+        # not in agent-core, because the files it hands out must be readable by
+        # face_recognition / ocr / vop under this container's /models.
+        if plugins_cfg.get("table_db", {}).get("enabled", False):
+            from plugins.table_db import TableDbPlugin
+            self._plugins.append(TableDbPlugin(plugins_cfg.get("table_db", {}), executor))
+            log.info("TableDbPlugin loaded")
 
         if plugins_cfg.get("soundevent", {}).get("enabled", False):
             from plugins.soundevent import SoundEventPlugin
@@ -408,6 +436,29 @@ def make_handler():
                         if client_queue in _sse_clients:
                             _sse_clients.remove(client_queue)
                 return
+            # Plugins may serve a GET route of their own (table_db hands stored
+            # files to browsers, vision cards and agent-core, none of which can
+            # read this container's /models). The plugin authorises the request
+            # itself: its links are consumed by clients that cannot add headers,
+            # so it signs them (see TableDbPlugin.handle_http_get).
+            for plugin in (_bundle._plugins if _bundle is not None else []):
+                handler = getattr(plugin, "handle_http_get", None)
+                if handler is None:
+                    continue
+                served = handler(self.path, dict(self.headers))
+                if served is None:
+                    continue
+                status, body, content_type, filename = served
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if filename:
+                    from urllib.parse import quote
+                    self.send_header("Content-Disposition",
+                                     "attachment; filename*=UTF-8''%s" % quote(filename))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(404)
             self.end_headers()
 
@@ -536,9 +587,14 @@ def make_handler():
                     is_info = (args.get('action') == 'info')
                     music_call = (name == 'phanthy_music' or name.startswith('phanthy_music_')
                   or name == 'audio_mixer' or name.startswith('audio_mixer_'))
+                    # stream carries a stream key in `url`. Omit its arguments
+                    # from the MCP log so the key never lands in plain text on disk.
+                    stream_call = (name == 'stream' or name.startswith('stream_'))
                     if not is_info:
                         if music_call:
                             log.info("[mcp] tools/call: phanthy_music (payload omitted)")
+                        elif stream_call:
+                            log.info("[mcp] tools/call: stream (payload omitted)")
                         else:
                             log.info(f"[mcp] tools/call: {name}({_brief(args)})")
                     result = _bundle.dispatch(name, args)

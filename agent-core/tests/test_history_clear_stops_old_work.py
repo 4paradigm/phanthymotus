@@ -111,6 +111,12 @@ class CompressionRaceTest(unittest.IsolatedAsyncioTestCase):
     async def test_compression_without_a_clear_still_works(self):
         ev = llm_mod.Event()
         ev._turns = [list(_OLD_TURN) for _ in range(30)]
+        # 像线上那样每轮都落过库、分到序号：摘要要连同覆盖到的序号落库才会删内存里的轮次
+        ev._session_id = chat_history.create_session()
+        for i, turn in enumerate(ev._turns):
+            chat_history.save_turn(ev._session_id, i, turn)
+            ev._turn_index[id(turn)] = i
+        ev._next_index = len(ev._turns)
 
         async def compress(_turns):
             return '摘要'

@@ -73,7 +73,12 @@ def _push_factory(topic: str):
             try:
                 q.put_nowait(data)
             except asyncio.QueueFull:
-                pass  # drop frame for slow consumer
+                if msg_fmt == 'sensor/skeleton':
+                    # Joint poses are snapshots, not events. A slow panel
+                    # must catch up to the current pose instead of replaying it.
+                    previous = q.get_nowait()
+                    q.put_nowait(None if previous is None else data)
+                # Ordered streams (especially audio) keep their existing policy.
         # 处理 perf_span 类型消息（来自 perception TTS 等组件）
         if topic == '/perception/perf_spans':
             try:
@@ -306,7 +311,7 @@ async def bus_ws(websocket: fastapi.WebSocket, topic: str):
         else:
             await websocket.send_bytes(snapshot)
 
-    q: asyncio.Queue = asyncio.Queue(maxsize=4096)
+    q: asyncio.Queue = asyncio.Queue(maxsize=1 if fmt == 'sensor/skeleton' else 4096)
     _topic_queues.setdefault(topic, []).append(q)
 
     try:

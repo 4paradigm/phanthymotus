@@ -1,34 +1,24 @@
 """Short-lived Dashboard sessions for the official SDK's QR flow."""
 
 import asyncio
-import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import logging
-import secrets
-import time
 
-import qrcode
-from qrcode.image.svg import SvgPathImage
 from qqbot_agent_sdk import OnboardExpiredError, start_onboard
 
 from channel.adapters.qq_official import quiet_sdk_logs
 from channel.manager import add_channel_config, get_channel_config, manager, update_channel_config
 from channel import qq_canvas
 from channel.qq_credentials import validate_app_id, write_secret
+from channel.qr_session import Session as BaseSession, TTL as _TTL, get as _get_session, qr_data_url, reserve
 
-_TTL = 300
 _SESSIONS = {}
 _SETUP_LOCK = asyncio.Lock()
 
 
 @dataclass
-class Session:
-    id: str = field(default_factory=lambda: secrets.token_urlsafe(32))
-    created: float = field(default_factory=time.monotonic)
-    state: str = 'starting'
-    qr: str = ''
-    channel_id: str = ''
-    task: asyncio.Task | None = None
+class Session(BaseSession):
+    """QQ keeps reporting after the credentials land: the gateway and the Canvas wiring follow."""
 
     def snapshot(self):
         status = self.state
@@ -42,14 +32,7 @@ class Session:
                 status = 'canvas_pending'
             else:
                 status = 'canvas_setup'
-        return {'session_id': self.id, 'status': status, 'qr_data_url': self.qr,
-                'channel_id': self.channel_id}
-
-    def cancel(self):
-        if self.state in ('starting', 'waiting'):
-            self.state = 'cancelled'
-            self.qr = ''
-            self.task.cancel()
+        return {**super().snapshot(), 'status': status}
 
 
 def _save_credentials_config(app_id, secret, channel_id):
@@ -69,8 +52,7 @@ async def _run(session):
     def qr_ready(url):
         if session.state != 'starting':
             return
-        qr = qrcode.make(url, image_factory=SvgPathImage)
-        session.qr = 'data:image/svg+xml;base64,' + base64.b64encode(qr.to_string()).decode('ascii')
+        session.qr = qr_data_url(url)
         session.state = 'waiting'
 
     quiet_sdk_logs()
@@ -110,20 +92,9 @@ async def _run(session):
 
 
 def start():
-    now = time.monotonic()
-    for key, session in list(_SESSIONS.items()):
-        if session.task.done() and (session.state == 'cancelled' or now - session.created > _TTL * 3):
-            del _SESSIONS[key]
-    if len(_SESSIONS) >= 64 or sum(not s.task.done() for s in _SESSIONS.values()) >= 4:
-        return None
-    session = Session()
-    _SESSIONS[session.id] = session
-    session.task = asyncio.create_task(_run(session))
-    return session.snapshot()
+    session = reserve(_SESSIONS, Session, _run)
+    return session.snapshot() if session else None
 
 
 def get(session_id):
-    session = _SESSIONS.get(session_id)
-    if session and time.monotonic() - session.created <= _TTL * 3:
-        return session
-    return None
+    return _get_session(_SESSIONS, session_id)

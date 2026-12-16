@@ -67,8 +67,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
+
+from . import depth as depth_mod, reactive
 from .camera import half_fov as _resolve_half_fov
-from .track import Tracker
+from .track import TENTATIVE, Tracker
 
 # Status values. `arrived` and `stuck` are terminal for one `navigate_to`;
 # the rest are things that happen on the way.
@@ -81,6 +84,7 @@ STUCK = "stuck"
 BLIND = "blind"          # no usable observation — distinct from "nothing seen"
 FAILED = "failed"        # terminal, and the caller is owed this answer
 IDLE = "idle"
+WAITING_FOR_DEPTH_MOUNT = "反应式避障：等待深度的配对外参"
 
 # A distance schedule, not online plant identification. Bounds are fixed so a
 # stalled chassis cannot learn an ever-larger command or a new speed floor.
@@ -116,43 +120,31 @@ class Config:
     # target/heading requirements still apply; this is not a tolerance for
     # stale or predicted observations. Callers may request zero per action.
     stop_tolerance_m: float = 0.05
-    slow_distance_m: float = 1.5
+    slow_distance_m: float = 1.0
     obstacle_stop_m: float = 0.6
-    # Lateral offset that still allows full speed. **Not a gate** — past it the
-    # speed is scaled down, reaching zero at align_full_stop. See
-    # `_alignment_scale`.
-    align_tol: float = 0.15
-    # Turn only, no travel, past this: the target is near the edge of frame,
-    # and driving straight at it is driving somewhere else.
-    align_full_stop: float = 0.45
-    # Alignment tolerance for *arriving*, far looser than the one above — and
-    # it has to be.
+    reactive_hold_s: float = .8
+    reactive_rear_m: float | None = None
+    reactive_intrinsics: tuple | None = None
+    reactive_vertical_intrinsics: tuple | None = None
+    reactive_unregistered_depth: bool = False
+    # After the track stays lost past reacquire_grace_s, relax position/width
+    # gates and confirm the highest-scoring person candidate via normal
+    # confirm_hits continuity.
+    reacquire_grace_s: float = 1.5
+    # Alignment tolerance for *arriving*.
     #
     # `bearing` is a normalised lateral offset, not an angle: the same sideways
     # step barely moves the frame at 5 m and swings it several tolerances wide
-    # at 0.7 m. Requiring `align_tol` to arrive therefore asks a person standing
-    # in front of the robot to hold still. On r1_sz the distance had long since
-    # reached 0.73 m while the card kept reporting "turning in place first" and
-    # never arrived — and `idle_timeout_s` could not catch it either, because
-    # turning counts as motion and an oscillating aligner never stalls.
+    # at 0.7 m.
     arrive_align_tol: float = 0.30
+    # Physical angular cap (~11.5 deg) on arrival alignment so wide-FOV cameras
+    # (where 0.30 * half_fov_rad can exceed 17 deg) still turn to face the target.
+    arrive_align_max_rad: float = 0.20
     # How long to keep trying to align, once inside the stop distance, before
     # accepting arrival anyway. Spinning for ever in front of the target is a
     # far worse outcome than facing it a little off: the position is what
     # arriving means, the heading is a courtesy.
     arrive_patience_s: float = 3.0
-    # How long the corridor may stay blocked before the task gives up **naming
-    # the obstacle**. Without it a blocked robot sidesteps and turns for ever:
-    # it is commanding motion, so the idle timeout never fires, and the caller
-    # is told nothing. Generous, because stepping out from in front of something
-    # legitimately takes a few seconds.
-    blocked_timeout_s: float = 12.0
-    # Speed retained when the target is at `align_full_stop` or further off.
-    # 0.0 restores the original behaviour — stop dead and turn in place — and is
-    # the right setting for a base that cannot translate sideways. Anything
-    # above 0 keeps the robot moving through the correction, which is what makes
-    # the path an arc instead of a sequence of stops.
-    align_min_scale: float = 0.45
     k_yaw: float = 0.6
     k_fwd: float = 0.6
     adaptive_k_fwd: bool = False
@@ -185,26 +177,6 @@ class Config:
     # Turn it off for a base with no lateral degree of freedom — the descriptor
     # pinning vy to zero does that on its own, but this says so in one place.
     use_lateral: bool = True
-    # Scales the lateral component only. Below 1.0 the robot leans on turning
-    # more than on strafing, which is the conservative direction: the depth map
-    # is forward-facing, so sideways is the direction it knows least about.
-    lateral_scale: float = 1.0
-    # Past this offset, turn rather than strafe: the bearing estimate is worst at
-    # the frame edge, and so is the depth band that would have to clear it.
-    lateral_max_bearing: float = 0.7
-    # Strafe only when the honest lateral speed is at least this share of the
-    # robot's lateral floor — i.e. when `_lift` amplifies by no more than 1/this.
-    # See `_worth_strafing`: without it, a target a few percent off centre
-    # produced a full-speed sidestep.
-    lateral_lift_ratio: float = 0.5
-    # Hysteresis. An axis engages at its threshold and releases at this fraction
-    # of it — without the gap, an error hovering at the threshold toggles the
-    # axis at tick rate, and on a deadbanded robot that toggle is full speed to
-    # nothing and back.
-    release_frac: float = 0.4
-    # ...and stays engaged at least this long, so one noisy frame cannot end a
-    # turn that has only just started.
-    min_dwell_s: float = 0.25
     # Driver limits fit this rate to the executable bidirectional yaw envelope.
     search_rate: float = 0.6
     # Backstop only. The sweep below is what normally ends a search, because it
@@ -220,9 +192,21 @@ class Config:
     #
     # Turning counts as motion. Publishing an all-zero twist does not.
     idle_timeout_s: float = 10.0
+    # Upper bound on staying in AVOIDING without translational progress (e.g.
+    # repeatedly pivoting in place at a dead-end or blocked doorway).
+    blocked_timeout_s: float = 12.0
+    # Upper bound on waiting for a static front obstacle to clear while the
+    # target is lost (prevents indefinite deadlock when wedged in a dead-end).
+    front_hold_timeout_s: float = 20.0
+    # After holding stationary for a static front obstacle while the target is
+    # lost, allow an in-place escape pivot toward the more open side if turning
+    # clearance holds with extra safety padding. None disables escape pivoting.
+    front_hold_escape_s: float | None = 2.5
     search_sweep_rad: float = 6.4        # a bit over one full turn
     lost_frames: int = 10
     max_obs_age_ms: int = 500
+    max_depth_age_ms: int | None = None
+    max_feedback_gap_ms: int = 300
     stuck_window_s: float = 3.0
     stuck_speed_ratio: float = 0.2
     # Confidence needed to **start** following something. Below this a
@@ -244,14 +228,13 @@ class Config:
     clearance_margin_m: float = 0.15
     # How much of the corridor has to carry a real depth reading before its
     # clearance is believed. Below `coverage_min` the card stops going forward
-    # and says so; between the two it slows in proportion.
+    # and says so.
     #
     # **Unknown is not free.** A depth map has holes, and the things that make
     # them — chair legs, table edges, glass — are exactly the things that catch
     # a shoulder. Without this a corridor full of holes reads as an empty one,
     # because every invalid pixel drops silently out of the minimum.
     coverage_min: float = 0.25
-    coverage_full: float = 0.60
 
     # ── tracking (see track.py) ──────────────────────────────────────────
     # A detection this dim may not create a track, but it may keep one alive if
@@ -381,47 +364,10 @@ class Config:
 
 
 @dataclass
-class Gate:
-    """Whether one axis is commanding motion right now.
-
-    A switch rather than a gain, because a robot with a deadband has no slow
-    regime to be proportional in. The error decides *whether* to move; `_lift`
-    decides how fast, and the answer is "at least the floor".
-
-    Hysteresis plus a minimum dwell, and both are load-bearing. Without the gap
-    between `engage` and `release`, an error sitting on the threshold turns the
-    axis on and off every tick; without the dwell, a single bad detection frame
-    ends a turn 100 ms after it started. Either one produces the same symptom —
-    a robot that judders instead of moving.
-    """
-
-    on: bool = False
-    held_s: float = 0.0
-
-    def update(self, error: float, *, engage: float, release: float,
-               dt: float, min_dwell_s: float) -> bool:
-        self.held_s += dt
-        if self.on:
-            if error <= release and self.held_s >= min_dwell_s:
-                self.on = False
-                self.held_s = 0.0
-        elif error >= engage:
-            self.on = True
-            self.held_s = 0.0
-        return self.on
-
-
-@dataclass
 class State:
     """What the policy remembers between ticks. Owned by the card, passed in."""
 
     target: str = ""
-    yaw_gate: Gate = field(default_factory=Gate)
-    fwd_gate: Gate = field(default_factory=Gate)
-    # The lateral axis needs one for the same reason the other two do — see
-    # `_approach`. It did not have one, and that is why every run began with a
-    # sidestep nobody asked for.
-    vy_gate: Gate = field(default_factory=Gate)
     # What the corridor read on the last tick. Kept so the debug overlay can
     # draw the number the decision was made from, rather than measuring the
     # depth map a second time and risking a picture that disagrees with the
@@ -429,6 +375,10 @@ class State:
     last_clearance: float = None
     last_coverage: float = 1.0
     tracker: Tracker = field(default_factory=Tracker)
+    reactive: reactive.Avoidance = field(default_factory=reactive.Avoidance)
+    recovery_stop_ms: int | None = None
+    unpaired_front_stop_ms: int | None = None
+    unpaired_target_stop_ms: int | None = None
     # What we last asked the chassis to do. Stands in for odometry when none is
     # wired: with a deadband the robot either does roughly the commanded speed
     # or nothing at all, so the command is a serviceable proxy — much better
@@ -440,12 +390,15 @@ class State:
     searched_rad: float = 0.0
     commanded_vx: float = 0.0
     adaptive_fwd_scale: float = 1.0
-    avoidance_yaw_override: bool = False
     moving_for_s: float = 0.0
     close_for_s: float = 0.0
     idle_for_s: float = 0.0
-    arrived: bool = False
     blocked_for_s: float = 0.0
+    front_hold_for_s: float = 0.0
+    front_hold_escape_side: int = 0
+    last_odom_vx: float | None = None
+    arrived: bool = False
+    pending_stop: Decision | None = None
     # Set once, read forever after: failure is terminal for one navigate_to.
     failed_reason: str = ""
     notes: list = field(default_factory=list)
@@ -462,10 +415,20 @@ class Decision:
     bearing: float | None = None
     k_fwd_effective: float | None = None
     k_yaw_effective: float | None = None
+    observed_front_hold: bool = False
 
     @property
     def publishes(self) -> bool:
         return self.values is not None
+
+
+def deadband_for(limits, translating):
+    """Use the chassis's moving floors only when the command translates."""
+    if translating:
+        moving = limits.get("min_magnitude_moving")
+        if moving:
+            return moving
+    return limits.get("min_magnitude")
 
 
 def apply_deadband(values, min_magnitude) -> list:
@@ -521,24 +484,6 @@ def _twist(vx: float, vy: float, wz: float) -> list:
 
 def _clamp(value: float, limit: float) -> float:
     return max(-limit, min(limit, value))
-
-
-def _lift(value: float, floor: float, ceiling: float) -> float:
-    """Quantise one axis onto what the robot can actually execute.
-
-    Clamp to the ceiling, then round the magnitude **up** to the floor. Unlike
-    `apply_deadband` there is no "too small, drop it to zero" case, because by
-    the time a value reaches here a `Gate` has already decided this axis should
-    be moving. Splitting the decision from the magnitude is what keeps the two
-    from disagreeing — the old arrangement had the policy ask for 0.2 m/s and a
-    filter downstream silently answer 0.
-    """
-    value = _clamp(value, ceiling)
-    if not floor or value == 0.0:
-        return value
-    if abs(value) >= floor:
-        return value
-    return floor if value > 0 else -floor
 
 
 # Ceilings are raised to this multiple of the floor when they sit below it.
@@ -832,6 +777,37 @@ def _bearing(obj) -> float:
     return float(position[0]) if position else 0.0
 
 
+def _arrive_aligned(bearing: float, angle: float, config: Config) -> bool:
+    return (abs(bearing) <= config.arrive_align_tol
+            and abs(angle) <= config.arrive_align_max_rad)
+
+
+def person_torso_distance(obj, depth) -> float | None:
+    """Sample the central upper body; a foreground box can hide the legs."""
+    box = (obj or {}).get("bbox_norm")
+    if not box or (depth or {}).get("map") is None:
+        return None
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    torso_box = (left + .25 * width, top + .20 * height,
+                 right - .25 * width, top + .50 * height)
+    torso = depth_mod.sample_box(depth["map"], torso_box)
+    if torso is None:
+        return None
+    # If foreground depth bleeds into the upper torso (strongly bimodal 20%-50%
+    # band), prefer the 50%-75% lower-body band only when it agrees with the
+    # upper-torso p75 (same human surface, never a far background wall).
+    torso_far = depth_mod.sample_box(depth["map"], torso_box, percentile=75)
+    if torso_far is not None and torso_far > torso and not depth_mod._same_surface(torso, torso_far):
+        lower = depth_mod.sample_box(depth["map"], (left + .25 * width, top + .50 * height,
+                                                    right - .25 * width, top + .75 * height))
+        if lower is not None and depth_mod._same_surface(torso_far, lower):
+            return lower
+    near = depth_mod.sample_box(depth["map"], box)
+    # Retain the nearer surface of a slanted person for close approach.
+    return min(torso, near) if near is not None and depth_mod._same_surface(torso, near) else torso
+
+
 def target_distance(obj, depth, config: Config) -> float | None:
     """How far the chosen object is, by whatever the depth source allows.
 
@@ -864,9 +840,44 @@ def _band_of(bearing: float) -> str:
 
 
 def step(*, detections, depth, odom, config: Config, state: State,
-         dt: float) -> Decision:
-    decision = _account_idle(_decide(detections, depth, odom, config, state, dt),
-                             state, config, dt)
+         dt: float, control_limits=None) -> Decision:
+    decision = decide_command(detections=detections, depth=depth, odom=odom, config=config,
+                              state=state, dt=dt, control_limits=control_limits)
+    return account_command(decision, state, config, dt)
+
+
+def decide_command(*, detections, depth, odom, config: Config, state: State,
+                   dt: float, control_limits=None) -> Decision:
+    limits = control_limits
+    forward_floor = config.floor_vx
+    if limits:
+        # Braking is an upper bound. A positive vx below the moving floor
+        # must become zero before the controller selects a yaw for this gait.
+        moving = deadband_for(limits, translating=True)
+        if moving:
+            forward_floor = max(forward_floor, moving[0] or 0.)
+    prior_stop_ms = state.recovery_stop_ms
+    decision = _decide(detections, depth, odom, config, state, dt, forward_floor)
+    escaping_hold = (state.front_hold_escape_side != 0 and decision.values is not None
+                     and abs(decision.values[5]) > 1e-6)
+    if (prior_stop_ms is not None and state.recovery_stop_ms is not None
+            and not escaping_hold
+            and decision.status not in (ARRIVED, FAILED, IDLE)):
+        # The publisher retries the first brake until it succeeds. Missing
+        # depth or a missing mount cannot release it or renew a zero packet.
+        frame_ms = depth.get("paired_source_ms", depth.get("source_ms")) if depth else None
+        confirmed = frame_ms == state.recovery_stop_ms and state.recovery_stop_ms > prior_stop_ms
+        decision = Decision(None, AVOIDING, "反应式避障：等待新的正前净空", observed_front_hold=confirmed)
+    if decision.status != SEARCHING:
+        state.tracker.search_hint = None
+    if limits and decision.publishes:
+        vx, vy = decision.values[:2]
+        decision.values = apply_deadband(decision.values, deadband_for(limits, vx or vy))
+    return decision
+
+
+def account_command(decision: Decision, state: State, config: Config, dt: float) -> Decision:
+    decision = _account_idle(decision, state, config, dt)
     if (decision.values is None or decision.values[0] <= 0
             or decision.status in (ARRIVED, FAILED, IDLE, BLIND, SEARCHING, ALIGNING)):
         # Do not carry an increased approach gain through a hold, search or
@@ -949,8 +960,610 @@ def _ego_twist(odom, state: State):
     return tuple(out), measured
 
 
+def _open_escape_side(points, rear: float, fallback_side: float) -> int:
+    """Pick the more open lateral side (+1 left, -1 right) for a bounded escape pivot."""
+    pf, pr = points.T
+    in_view = pf >= -rear
+    left_pts = pf[in_view & (pr < 0.)]
+    right_pts = pf[in_view & (pr > 0.)]
+    left_open = float(np.percentile(left_pts, 25)) if left_pts.size else 0.
+    right_open = float(np.percentile(right_pts, 25)) if right_pts.size else 0.
+    if left_open > right_open + .05:
+        return 1
+    if right_open > left_open + .05:
+        return -1
+    return -1 if fallback_side > 0 else 1
+
+
+def _try_front_hold_escape(config, state, points, rear, stop_line, front_clear, held_s):
+    """Return a slow in-place escape yaw rate when stalled behind a safe-margin front obstacle."""
+    if (config.front_hold_escape_s is None or held_s < config.front_hold_escape_s
+            or front_clear is None or front_clear < reactive.pivot_safety_floor(stop_line) - 1e-4):
+        return None
+    yaw_limit = min(config.search_rate, config.wz_max)
+    near = state.reactive.near_points
+    if near is not None and len(near):
+        escape_points = (np.vstack((points, near[:, :2]))
+                         if points is not None and len(points) else near[:, :2])
+    else:
+        escape_points = points
+    if (yaw_limit < config.floor_wz or escape_points is None or not len(escape_points)
+            or not reactive.turning_clear(escape_points, state.reactive.near_front, front=0., rear=rear,
+                                          half_width=config.half_width_m,
+                                          padding=.10 * config.half_width_m + .08)):
+        return None
+    if state.front_hold_escape_side == 0:
+        state.front_hold_escape_side = _open_escape_side(escape_points, rear, state.last_seen_side)
+    rate = min(yaw_limit, max(config.floor_wz, .45))
+    return state.front_hold_escape_side * rate
+
+
+def _recovery_brake(depth, config, state, points, use_body, stop_line, stamp):
+    """Latch only a near frontal surface during a stationary recovery manoeuvre."""
+    held = state.recovery_stop_ms
+    limit = stop_line + (.03 if held is not None else 0.)
+    front_clear = None
+    if use_body:
+        forward, right = points.T
+        in_front = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
+        clearance = float(in_front.min()) if in_front.size else None
+        front_clear = clearance
+        blocked = clearance is not None and clearance <= limit
+    else:
+        blocked = (depth.get("map") is not None
+                   and depth_mod.front_obstructed(depth["map"], limit, _keepout_m(config),
+                                                  config.half_fov_rad, config.reactive_intrinsics))
+        if points is not None and len(points):
+            forward, right = points.T
+            in_front = forward[(forward >= 0.) & (abs(right) <= _keepout_m(config))]
+            if in_front.size:
+                front_clear = float(in_front.min())
+                if front_clear <= limit:
+                    blocked = True
+        clearance = _clearance(depth, config)[0] if held is not None and not blocked else None
+    if blocked:
+        state.recovery_stop_ms = max(stamp, held or 0)
+        target_live = state.tracker.track is not None and state.tracker.track.observed
+        rear = config.reactive_rear_m or 2. * config.half_width_m
+        if held is not None and not target_live and state.idle_for_s < 1.0:
+            wz = _try_front_hold_escape(config, state, points, rear, stop_line,
+                                        front_clear, state.front_hold_for_s)
+            if wz is not None:
+                return Decision(_twist(0., 0., wz), AVOIDING,
+                                "反应式避障：前障持续受阻，朝开阔侧原地脱困",
+                                observed_front_hold=(stamp > held))
+        return Decision(_twist(0., 0., 0.), AVOIDING, "反应式避障：重捕时正前近障，停车")
+    if held is not None:
+        if clearance is None or clearance <= limit or (held != 0 and stamp <= held):
+            return Decision(None, AVOIDING, "反应式避障：等待新的正前净空")
+        state.recovery_stop_ms = None
+        if state.front_hold_escape_side != 0:
+            state.reactive.target_heading = None
+            state.reactive.remaining = 0.
+            state.reactive.side = 0
+            # last_seen_side is right-positive (+1 right -> wz < 0), opposite to
+            # left-positive front_hold_escape_side (+1 left -> wz > 0).
+            state.last_seen_side = float(-state.front_hold_escape_side)
+        state.front_hold_escape_side = 0
+    return None
+
+
+def _backproject_box_to_depth(box, motion, range_m: float, config: Config):
+    """Map a current-frame normalized bbox back to an ego-registered depth frame."""
+    x1, y1, x2, y2 = box
+    if not (0. <= x1 < x2 <= 1. and 0. <= y1 < y2 <= 1.):
+        return None
+    forward, left, yaw = motion
+    c, s = math.cos(yaw), math.sin(yaw)
+    z = max(0.5, float(range_m))
+    intr = config.reactive_intrinsics
+    half_tan = math.tan(config.half_fov_rad)
+
+    def map_x(xn: float) -> float | None:
+        t_now = (xn * intr[0] - 0.5 - intr[2]) / intr[1] if intr is not None else (2. * xn - 1.) * half_tan
+        f_old = c * z + s * (z * t_now) + forward
+        if f_old <= 0.1:
+            return None
+        r_old = -s * z + c * (z * t_now) - left
+        t_old = r_old / f_old
+        if intr is not None:
+            return (t_old * intr[1] + intr[2] + 0.5) / intr[0]
+        return 0.5 + 0.5 * t_old / max(1e-6, half_tan)
+
+    old_x1, old_x2 = map_x(x1), map_x(x2)
+    if old_x1 is None or old_x2 is None:
+        return None
+    lo, hi = max(0., min(old_x1, old_x2)), min(1., max(old_x1, old_x2))
+    if hi - lo < 1e-3:
+        return None
+    return (lo, y1, hi, y2)
+
+
+def _coasted_person_mask(obstacles: np.ndarray, track, config: Config, rear: float, use_body: bool):
+    """Mask a briefly coasted/reacquiring person from steering obstacles without masking walls or foreground blockers."""
+    pf = float(track.position[0]) - (rear / 2. if use_body else 0.)
+    pr = -float(track.position[1])
+    if pf <= 0. or not len(obstacles):
+        return None
+    f, r = obstacles.T
+    near = max(0., pf - config.stop_distance_m)
+    far = pf + max(config.stop_tolerance_m, 0.35)
+    at_goal = (f >= near) & (f <= far)
+    inside = at_goal & (np.abs(r - pr) <= 0.35)
+    if not inside.any():
+        return None
+    adjacent = (at_goal[1:] & at_goal[:-1]
+                & depth_mod._same_surface(f[1:], f[:-1])
+                & (np.abs(r[1:] - r[:-1]) <= 0.12))
+    group = np.cumsum(np.r_[False, ~adjacent])
+    support = np.bincount(group, weights=inside)
+    span = np.bincount(group)
+    associated = 2 * support > span
+    mask = at_goal & associated[group]
+    return mask if mask.any() else None
+
+
+def _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom):
+    stop = _twist(0., 0., 0.)
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    avoid = state.reactive
+    depth_map = (depth or {}).get("map")
+    bands = (depth or {}).get("bands") or {}
+    has_bands = any(isinstance(v, (int, float)) and math.isfinite(v) and v > 0. for v in bands.values())
+    if depth_map is None and not has_bands:
+        # Silence leaves the existing packet's original deadline in place.
+        return Decision(None, BLIND, "反应式避障：等待有效深度")
+    bands_only = depth_map is None
+    mount = None if bands_only else depth.get("body_from_optical")
+    use_body = (not bands_only and mount is not None
+                and config.reactive_intrinsics is not None
+                and config.reactive_vertical_intrinsics is not None)
+    waiting_for_mount = not bands_only and not use_body and (depth.get("body_mount_required") or avoid.body_projection)
+    paired_map = depth.get("paired_map", depth_map)
+    source_ms = depth.get("source_ms") or depth.get("received_ms", 0)
+    paired_ms = depth.get("paired_source_ms", -1) if "paired_map" in depth else source_ms
+    restart_margin = .03 if avoid.front_blocked or state.unpaired_front_stop_ms is not None else 0.
+    available = track is not None and track.range_known and track.since_obs_s <= config.max_coast_s
+    live = available and track.observed and not state.tracker.bearing_only_on_reused_depth
+    target_obj = state.tracker.matched_object if live else None
+    current_target_close = False
+    if waiting_for_mount or "paired_map" in depth:
+        # This frame can veto an older pair. Only a registered frame at
+        # least as recent as the obstruction can authorize a restart.
+        current_range = target_distance(target_obj, depth, config) if target_obj else None
+        current_target_close = current_range is not None and current_range <= config.arrival_distance_m
+        if current_target_close:
+            state.unpaired_target_stop_ms = max(source_ms, state.unpaired_target_stop_ms or 0)
+        if depth_mod.front_obstructed(depth_map, config.obstacle_stop_m + restart_margin,
+                                      _keepout_m(config), config.half_fov_rad, config.reactive_intrinsics):
+            state.unpaired_front_stop_ms = max(source_ms, state.unpaired_front_stop_ms or 0)
+            avoid.front_blocked = True
+            state.last_clearance = None
+            return Decision(stop, AVOIDING, "反应式避障：新深度显示前方受阻")
+    if state.unpaired_front_stop_ms is not None and (not use_body or paired_ms < state.unpaired_front_stop_ms):
+        return Decision(stop, AVOIDING, "反应式避障：等待新深度配对确认前方净空")
+    if state.unpaired_target_stop_ms is not None and not use_body:
+        return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
+    if waiting_for_mount:
+        return Decision(None, BLIND, WAITING_FOR_DEPTH_MOUNT)
+    if use_body and mount[0, 2] < .75:
+        return Decision(stop, BLIND, "反应式避障：相机未覆盖车身前方")
+    if use_body and not state.reactive.body_projection:
+        avoid = state.reactive = reactive.Avoidance(body_projection=True,
+                                                    front_blocked=avoid.front_blocked,
+                                                    last_target_yaw=avoid.last_target_yaw,
+                                                    target_hue=avoid.target_hue)
+    if use_body:
+        depth_map = paired_map
+        depth = dict(depth, map=depth_map)
+    state.last_clearance, state.last_coverage = _clearance(depth, config)
+    if state.last_coverage < config.coverage_min:
+        return Decision(stop, BLIND, "反应式避障：前方深度覆盖不足")
+
+    if bands_only:
+        registered = False
+        forward_stop = config.obstacle_stop_m
+        depth_view = None
+        raw_obstacles = reactive.obstacles_from_bands(bands, config.half_fov_rad)
+        target_band = _band_of(_bearing(target_obj)) if target_obj is not None else None
+        obstacles = reactive.obstacles_from_bands(
+            bands, config.half_fov_rad,
+            exclude_band=target_band,
+            target_range=track.range_m if available else None,
+        )
+        on_goal = None
+        goal_surface = None
+    else:
+        body = (mount, config.reactive_vertical_intrinsics) if use_body else None
+        motion = depth.get("planar_delta")
+        registered = motion is not None and any(motion)
+        # A confirmed person's return beyond the requested stopping position need
+        # not be bypassed. A distinct foreground surface in the same box still does.
+        goal_surface = None
+        if live:
+            if use_body and "paired_map" in depth:
+                capture = host = depth.get("paired_source_ms")
+                frame = depth.get("paired_frame_id", depth.get("frame_id"))
+            else:
+                capture = depth.get("capture_ms", depth.get("source_ms"))
+                host = depth.get("source_ms") or depth.get("received_ms")
+                frame = depth.get("frame_id")
+            person = state.tracker.person_at_depth(capture, config.max_obs_age_ms, frame, host_ms=host)
+            box = (person or {}).get("bbox_norm")
+            if (not use_body and motion is not None and depth.get("source_ms") is not None
+                    and target_obj and target_obj.get("name", "").lower() == "person"):
+                target_box = target_obj.get("bbox_norm")
+                if person is None and target_box:
+                    det_frame = (detections or {}).get("capture_frame_id")
+                    det_cap = (detections or {}).get("capture_stamp_ns")
+                    frame_ok = (det_cap is None and not det_frame) or (bool(det_frame) and det_frame == frame)
+                    if frame_ok:
+                        shifted = _backproject_box_to_depth(target_box, motion, track.range_m, config)
+                        if shifted is not None:
+                            person = target_obj
+                            box = shifted
+                elif person is target_obj and box and registered and abs(motion[2]) >= 0.08:
+                    det_ts = (detections or {}).get("timestamp")
+                    det_ms = det_ts * 1000. if type(det_ts) in (int, float) and math.isfinite(det_ts) else None
+                    if det_ms is not None and host is not None and det_ms - host > 150.:
+                        shifted = _backproject_box_to_depth(box, motion, track.range_m, config)
+                        if shifted is not None:
+                            box = shifted
+            if box and person.get("name", "").lower() == "person":
+                measured_range = person_torso_distance({"bbox_norm": box}, depth)
+                point = state.tracker.last_measured_point
+                if (person is target_obj and measured_range is not None and point is not None
+                        and avoid.target_heading is None
+                        and state.unpaired_target_stop_ms is None
+                        and config.reactive_intrinsics is not None
+                        and math.hypot(*point) <= config.stop_distance_m
+                        and _arrive_aligned(_bearing(target_obj),
+                                            _bearing(target_obj) * config.half_fov_rad, config)):
+                    state.arrived = True
+                    return Decision(stop, ARRIVED, "原目标已在要求的水平距离内",
+                                    distance_m=math.hypot(*point), bearing=_bearing(target_obj))
+                if measured_range is not None:
+                    near = max(0., measured_range - config.stop_distance_m)
+                    far = measured_range + max(config.stop_tolerance_m, 0.35)
+                    goal_surface = (box, near, far)
+        obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
+                                                        body=body, goal_surface=goal_surface)
+        if registered:
+            obstacles = reactive.register_depth(obstacles, motion)
+        forward_stop = config.obstacle_stop_m
+        if use_body:
+            obstacles[:, 0] -= rear / 2.
+            forward_stop = max(0., forward_stop + mount[0, 3] - rear / 2.)
+        depth_view = (depth_map, mount if use_body else None,
+                      config.reactive_intrinsics, config.reactive_vertical_intrinsics, motion)
+        if registered or use_body:
+            forward, right = obstacles.T
+            in_corridor = (forward >= -rear) & (abs(right) <= _keepout_m(config))
+            state.last_clearance = float(forward[in_corridor].min()) if in_corridor.any() else None
+        raw_obstacles = obstacles
+    if state.recovery_stop_ms is not None:
+        if live:
+            state.recovery_stop_ms = None
+            state.front_hold_escape_side = 0
+        else:
+            brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+            if brake is not None:
+                return brake
+    if state.unpaired_front_stop_ms is not None:
+        if state.last_clearance is None:
+            return Decision(stop, AVOIDING, "反应式避障：等待前方净空读数")
+        if state.last_clearance > forward_stop + restart_margin:
+            state.unpaired_front_stop_ms = None
+    paired_range = None
+    if state.unpaired_target_stop_ms is not None:
+        paired_range = target_distance(target_obj, depth, config) if target_obj else None
+        paired_close = paired_range is not None and paired_range <= config.arrival_distance_m
+        # Current agreement on standoff can support a checked alignment turn.
+        # Travel requires a range measurement at least as recent as the veto.
+        if not (current_target_close and source_ms >= state.unpaired_target_stop_ms and paired_close):
+            if paired_ms < state.unpaired_target_stop_ms or paired_range is None or current_target_close:
+                return Decision(stop, AVOIDING, "反应式避障：目标进入停止距离，等待配对测距确认")
+            if not paired_close:
+                state.unpaired_target_stop_ms = None
+    view_tangent = None
+    if not bands_only and not use_body and config.reactive_intrinsics is not None:
+        camera_width, fx, cx = config.reactive_intrinsics
+        view_tangent = min(cx, camera_width - 1. - cx) / fx
+        obstacles, on_goal = depth_mod.obstacle_samples(depth_map, config.half_fov_rad, config.reactive_intrinsics,
+                                                        supported_surface=True, goal_surface=goal_surface)
+        if registered:
+            obstacles = reactive.register_depth(obstacles, motion)
+
+    if avoid.target_heading is not None and avoid.remaining <= 0.:
+        if live:
+            avoid.target_heading = None
+            avoid.target_hue = getattr(track, "hue", "")
+        else:
+            # Do not pivot away from an already-visible tentative track or
+            # unique hue-matched person when odometry drift flipped target_heading.
+            cand_yaw = None
+            if state.tracker.track is not None and state.tracker.track.state == TENTATIVE:
+                cand_yaw = -state.tracker.track.bearing_rad
+            elif state.target.lower().split("#", 1)[0] == "person":
+                known_hues = set(state.tracker._confirmed_hues)
+                if avoid.target_hue and avoid.target_hue != "neutral":
+                    known_hues.add(avoid.target_hue)
+                if known_hues:
+                    hue_hits = [
+                        obj for obj in ((detections or {}).get("objects") or [])
+                        if str(obj.get("name", "")).lower() == "person"
+                        and float(obj.get("confidence") or 0.) >= config.min_confidence
+                        and hue_of(obj) in known_hues
+                    ]
+                    if len(hue_hits) == 1:
+                        cand_yaw = -_bearing(hue_hits[0]) * config.half_fov_rad
+            if cand_yaw is not None and avoid.target_heading * cand_yaw < 0.:
+                avoid.target_heading = cand_yaw
+    detouring = avoid.target_heading is not None
+    search_view = use_body or config.reactive_intrinsics is not None or bands_only
+    scan_after_detour = (detouring and avoid.remaining <= 0. and not live and search_view
+                         and (state.searching_for_s > 0.
+                              or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
+    if scan_after_detour or (not available and not detouring and (avoid.remaining <= 0. or avoid.target_room <= 0.)):
+        angle = state.reactive.last_target_yaw
+        yaw_limit = min(config.search_rate, config.wz_max)
+        # Sweep towards the last sighting and up to one half-view beyond it.
+        # Both the compensated angle and the existing search timeout bound a
+        # pivot, including when a stationary base reports zero yaw.
+        initial = angle is None and not detouring
+        if initial:
+            objects = (detections or {}).get("objects")
+            if not isinstance(objects, list):
+                return Decision(None, BLIND, "首次搜索：等待有效检测")
+            if select_target(objects, state.target, config) is not None:
+                return Decision(stop if any(state.commanded) else None, SEARCHING, "首次搜索：等待目标确认")
+        if not search_view or yaw_limit <= 0 or (not initial and
+                (angle is None or state.searching_for_s >= config.search_timeout_s)):
+            return Decision(None, BLIND, "反应式避障：等待目标")
+        if yaw_limit < config.floor_wz:
+            return Decision(None, BLIND, "反应式避障：等待目标，原地转向未达执行阈值")
+        search_pts = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                      if len(avoid.near_points) and len(raw_obstacles)
+                      else (avoid.near_points[:, :2] if len(avoid.near_points) else raw_obstacles))
+        turn_clear = reactive.turning_clear(search_pts, avoid.near_front, front=0., rear=rear,
+                                            half_width=config.half_width_m, padding=.10 * config.half_width_m)
+        if initial or turn_clear or any(state.commanded):
+            brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+            if brake is not None:
+                return brake
+        if not turn_clear:
+            return Decision(stop if initial and any(state.commanded) else None,
+                            BLIND, "反应式避障：等待目标，原地转向净空不足")
+        if initial:
+            return _search(config, state, dt, odom, initial=True)
+        hint = None
+        if avoid.remaining <= 0. and state.target.lower().split("#", 1)[0] == "person":
+            hint = state.tracker.search_bearing(detections, depth, config, ego[2], dt)
+        if hint is None:
+            if (state.tracker.track is not None and state.tracker.track.state == TENTATIVE
+                    and state.tracker.track.hits >= 2):
+                return Decision(stop if any(state.commanded) else None, SEARCHING,
+                                "反应式避障：候选人可见，暂停旋转等待确认")
+            sweep = angle - state.last_seen_side * config.half_fov_rad
+            candidate = state.tracker.search_hint
+            # After the tail clears, an outward sweep can lose an edge box
+            # before the next images arrive. Aim at the saved target while
+            # checking it, without accepting the new person's bearing.
+            keep_in_view = (scan_after_detour and candidate is not None
+                            and angle * candidate.border_turn > 0. and angle * sweep < 0.)
+            tolerance = reactive.return_tolerance(config.floor_wz)
+            if not keep_in_view:
+                angle = sweep
+                if -angle * state.last_seen_side <= tolerance:
+                    if candidate is not None:
+                        return Decision(None, SEARCHING, "反应式避障：等待候选人方位确认")
+                    if state.tracker.track is not None and state.tracker.track.state == TENTATIVE:
+                        return Decision(stop if any(state.commanded) else None, SEARCHING,
+                                        "反应式避障：候选人可见，暂停旋转等待确认")
+                    if state.searched_rad < min(math.pi, config.search_sweep_rad):
+                        rate = min(yaw_limit, max(config.floor_wz, config.search_rate))
+                        state.searching_for_s += dt
+                        step_rad = abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else rate * dt
+                        state.searched_rad += step_rad
+                        return Decision(_twist(0., 0., -state.last_seen_side * rate),
+                                        SEARCHING, "反应式避障：扩大范围旋转寻找目标")
+                    return Decision(None, BLIND, "反应式避障：等待目标")
+        else:
+            angle = hint
+        state.searching_for_s += dt
+        centered = config.bearing_std_rad
+        if state.tracker.person_continuously_visible:
+            # The original is already in view. A heading acceptable on
+            # arrival needs no floor-speed pivot while its range is checked.
+            centered = max(centered, config.arrive_align_tol * config.half_fov_rad)
+        if hint is not None and abs(angle) <= centered:
+            return Decision(stop if any(state.commanded) else None, SEARCHING, "反应式避障：候选人居中，等待确认")
+        yaw = min(yaw_limit, max(config.floor_wz, abs(angle)))
+        state.searched_rad += abs(ego[2]) * dt if abs(ego[2]) > 1e-4 else yaw * dt
+        reason = "反应式避障：朝候选人转向，等待确认" if hint is not None else "反应式避障：近场清晰，朝最近目标方位复探"
+        return Decision(_twist(0., 0., math.copysign(yaw, angle)), SEARCHING, reason)
+    inner = max(0., config.stop_distance_m - config.stop_tolerance_m)
+    distance = track.range_m if available else state.reactive.target_room + inner
+    angle = -track.bearing_rad if available else 0.
+    bearing = _clamp(-angle / max(1e-6, config.half_fov_rad), 1.)
+    in_arrival_band = live and not detouring and distance <= config.arrival_distance_m
+    if in_arrival_band:
+        state.close_for_s += dt
+    if (in_arrival_band
+            and (_arrive_aligned(bearing, angle, config)
+                 or state.close_for_s >= config.arrive_patience_s)
+            and (state.unpaired_target_stop_ms is None or paired_range <= config.arrival_distance_m)):
+        state.arrived = True
+        return Decision(stop, ARRIVED, "目标距离和朝向已达标", distance_m=distance, bearing=bearing)
+
+    room = max(0., distance - inner)
+    state.reactive.target_room = (room if live else
+                                  max(0., min(room, state.reactive.target_room - max(0., ego[0]) * dt)))
+    room = avoid.target_room
+    if not live and detouring:
+        # With the target out of view, finish only the observed bypass.
+        room = max(room, avoid.remaining)
+    if state.unpaired_target_stop_ms is not None:
+        room = 0.
+    gain = _forward_gain(config, state, distance, live, distance <= config.arrival_distance_m, dt)
+    yaw_gain = config.response_yaw_gain if config.response_yaw_gain is not None else config.k_yaw
+    # Only steering uses the associated surface. Braking and turn clearance
+    # continue to see all measured points, including the person.
+    if on_goal is None and available and not live and track.name.lower() == "person" and len(obstacles):
+        on_goal = _coasted_person_mask(obstacles, track, config, rear, use_body)
+    goal_points = obstacles[on_goal] if (on_goal is not None and on_goal.any()) else None
+    goal_only_front_block = False
+    front_edge_close = False
+    if on_goal is not None:
+        obstacles = obstacles[~on_goal]
+        if (live and state.last_clearance is not None
+                and state.last_clearance <= forward_stop + restart_margin and on_goal.any()):
+            nf, nr = obstacles.T
+            non_goal_in_corridor = (nf >= -rear) & (abs(nr) <= _keepout_m(config))
+            goal_only_front_block = (
+                not non_goal_in_corridor.any()
+                or float(nf[non_goal_in_corridor].min()) > forward_stop + restart_margin
+            )
+            if state.last_clearance <= min(forward_stop + 0.05, config.arrival_distance_m) and goal_only_front_block:
+                near_target = (
+                    distance <= config.arrival_distance_m
+                    or (forward_stop <= config.arrival_distance_m
+                        and distance <= config.arrival_distance_m + 0.35)
+                )
+                if near_target:
+                    front_edge_close = True
+                    avoid.side = 0
+                    avoid.target_heading = None
+                    avoid.near_front = None
+                    if not in_arrival_band:
+                        state.close_for_s += dt
+                    aligned_enough = (
+                        (_arrive_aligned(bearing, angle, config) or state.close_for_s >= config.arrive_patience_s)
+                        if distance <= config.arrival_distance_m
+                        else state.close_for_s >= config.arrive_patience_s
+                    )
+                    if (aligned_enough
+                            and (state.unpaired_target_stop_ms is None
+                                 or paired_range <= config.arrival_distance_m + 0.35)):
+                        state.arrived = True
+                        return Decision(stop, ARRIVED, "目标距离和朝向已达标",
+                                        distance_m=distance, bearing=bearing)
+                    if distance > config.arrival_distance_m and state.last_clearance <= forward_stop:
+                        return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
+                                        distance_m=distance, bearing=bearing)
+                elif state.last_clearance <= forward_stop:
+                    return Decision(stop, AVOIDING, "反应式避障：目标在前方停止距离内，保持停车",
+                                    distance_m=distance, bearing=bearing)
+    if not in_arrival_band and not front_edge_close:
+        state.close_for_s = 0.0
+    if not bands_only:
+        reactive.update_blind_zone(
+            obstacles, avoid, rear=rear, half_width=config.half_width_m,
+            stop_line=forward_stop, depth_view=depth_view, view_tangent=view_tangent,
+            half_fov_rad=config.half_fov_rad, goal_points=goal_points,
+        )
+        if avoid.near_front is not None:
+            nf_dist = avoid.near_front[0]
+            if state.last_clearance is None or nf_dist < state.last_clearance:
+                state.last_clearance = nf_dist
+    depth_age_ms = depth.get("age_ms")
+    effective_wz_max = config.wz_max
+    if depth_age_ms is not None and depth_age_ms > 450:
+        effective_wz_max = min(config.wz_max, max(config.floor_wz, 0.55))
+    target_speed = gain * room
+    if live and forward_floor > 0. and room > .10 and 0. < target_speed < forward_floor:
+        target_speed = forward_floor
+    vx, wz = reactive.command(
+        obstacles, angle, room, state.reactive, front=0., rear=rear,
+        half_width=config.half_width_m, margin=.10 * config.half_width_m,
+        speed=min(config.vx_max, target_speed), yaw_limit=effective_wz_max,
+        braking=.45, hold=config.reactive_hold_s, forward_floor=forward_floor,
+        yaw_floor=config.floor_wz_moving, standstill_floor=config.floor_wz,
+        yaw_gain=yaw_gain / max(1e-6, config.half_fov_rad), measured=ego, dt=dt,
+        forward_stop=forward_stop, target_observed=live,
+        front_clearance=state.last_clearance, turn_obstacles=raw_obstacles,
+        side_coverage=(1., 1.) if bands_only else depth_mod.side_coverage(depth_map),
+        half_fov_rad=config.half_fov_rad,
+    )
+    # Outermost hard safety filter:
+    # 1. Once stopped, require room beyond the stop line before walking again.
+    # 2. Never pivot in place if turn_clear is False or clearance < pivot_safety_floor.
+    state.reactive.front_blocked = (state.last_clearance is not None
+                                    and state.last_clearance <= forward_stop + restart_margin)
+    if state.reactive.front_blocked:
+        if vx:
+            wz = avoid.standstill_wz or 0.
+        vx = 0.
+    pivot_floor = reactive.pivot_safety_floor(forward_stop)
+    if not vx and (not avoid.turn_clear
+                   or (state.last_clearance is not None and state.last_clearance < pivot_floor - 1e-4)):
+        wz = 0.
+    vy = 0.
+    if (config.use_lateral and config.vy_max > 0. and avoid.front_blocked and not vx and not wz
+            and not goal_only_front_block
+            and (not live or (distance is not None and distance > config.arrival_distance_m))
+            and abs(avoid.last_heading) >= .20
+            and state.last_clearance is not None and state.last_clearance >= pivot_floor - 1e-4):
+        side_dir = 1. if avoid.last_heading > 0. else -1.
+        keepout = _keepout_m(config)
+        if len(avoid.near_points):
+            side_obs = (np.vstack((raw_obstacles, avoid.near_points[:, :2]))
+                        if len(raw_obstacles) else avoid.near_points[:, :2])
+        else:
+            side_obs = raw_obstacles
+        if len(side_obs):
+            rf, rr = side_obs.T
+            beside_band = (rf >= -rear - .10) & (rf <= forward_stop + .15) & (-side_dir * rr > 0.)
+            side_clear = float(np.min(-side_dir * rr[beside_band], initial=math.inf)) - keepout
+        else:
+            side_clear = math.inf
+        if side_clear >= .08:
+            vy = side_dir * min(config.vy_max, max(config.floor_vy, .35 * config.vy_max))
+    if (avoid.front_blocked and not vx and not vy and not wz
+            and not goal_only_front_block
+            and (not live or (distance is not None and distance > config.arrival_distance_m))):
+        avoid.front_blocked_s += dt
+        esc_wz = _try_front_hold_escape(config, state, raw_obstacles, rear, forward_stop,
+                                        state.last_clearance, avoid.front_blocked_s)
+        if esc_wz is not None:
+            return Decision(_twist(0., 0., esc_wz),
+                            AVOIDING, "反应式避障：前障持续受阻，朝开阔侧原地脱困",
+                            distance_m=distance, bearing=bearing,
+                            k_fwd_effective=gain, k_yaw_effective=yaw_gain)
+    else:
+        avoid.front_blocked_s = 0.
+        if not avoid.front_blocked:
+            state.front_hold_escape_side = 0
+    if not vx and not vy and not live and avoid.target_heading is not None and avoid.remaining <= 0.:
+        brake = _recovery_brake(depth, config, state, raw_obstacles, use_body, forward_stop, paired_ms)
+        if brake is not None:
+            return brake
+    status = AVOIDING if state.reactive.remaining or not vx else APPROACHING
+    reason = "反应式避障"
+    if avoid.front_blocked:
+        reason = "反应式避障：侧移绕障" if vy else "反应式避障：前向制动，等待净空"
+    elif avoid.target_heading is not None:
+        if avoid.remaining <= 0.:
+            reason = "反应式避障：回正并重捕目标"
+        elif not vx and avoid.near_front is not None:
+            reason = "反应式避障：前向制动，检查绕行侧"
+        elif avoid.side_limited:
+            reason = "反应式避障：侧近障碍限制前进"
+        else:
+            reason = "反应式避障：保持绕行侧"
+    if avoid.forward_below_floor and not avoid.front_blocked:
+        reason += "，前进速度低于底盘下限"
+    if not vx and not vy and not wz and avoid.standstill_wz is not None:
+        if not avoid.standstill_wz:
+            reason += "，原地转向未达执行阈值"
+        elif not avoid.turn_clear:
+            reason += "，原地转向净空不足"
+    return Decision(_twist(vx, vy, wz), status, reason, distance_m=distance, bearing=bearing,
+                    k_fwd_effective=gain, k_yaw_effective=yaw_gain)
+
+
 def _decide(detections, depth, odom, config: Config, state: State,
-            dt: float) -> Decision:
+            dt: float, forward_floor: float) -> Decision:
     """One tick.
 
     `detections` — vop's latest payload, or None if stale/absent.
@@ -971,196 +1584,81 @@ def _decide(detections, depth, odom, config: Config, state: State,
     if not state.target:
         return Decision(None, IDLE, "no navigation target")
 
+    if config.reactive_unregistered_depth:
+        stop = _twist(0., 0., 0.) if any(state.commanded) else None
+        return Decision(stop, BLIND, "深度与目标图像的配准未确认，等待相机标定")
+
     # The tracker runs **before** the blind check, so a spell with no
     # observation is a run of misses rather than time that did not happen. It
     # is also the only way the coast clock advances while the card is blind —
     # otherwise a camera that stopped publishing would leave a track coasting
     # for ever, and the robot driving towards a prediction nobody is checking.
     ego, ego_measured = _ego_twist(odom, state)
-    track = state.tracker.step(detections=detections, depth=depth,
+    avoid = state.reactive
+    rear = config.reactive_rear_m or 2. * config.half_width_m
+    reactive.advance_detour(avoid, ego, dt, rear)
+    if avoid.last_target_yaw is not None:
+        avoid.last_target_yaw -= ego[2] * dt
+    reacquire_yaw = avoid.target_heading if avoid.target_heading is not None else avoid.last_target_yaw
+    target_depth = depth
+    if depth:
+        if "paired_map" in depth:
+            target_depth = {"map": depth["paired_map"], "body_from_optical": depth.get("body_from_optical")}
+        elif depth.get("body_from_optical") is None and (depth.get("body_mount_required") or avoid.body_projection):
+            target_depth = None
+    if avoid.target_heading is not None and (state.tracker.track is None or not state.tracker.track.observed):
+        avoid.detour_lost_s += dt
+    else:
+        avoid.detour_lost_s = 0.
+    active_bypass = avoid.remaining > 0.
+    lone_centered_person = False
+    if avoid.detour_lost_s >= 2.5:
+        people = [
+            obj for obj in ((detections or {}).get("objects") or [])
+            if str(obj.get("name", "")).lower() == "person"
+            and float(obj.get("confidence") or 0.) >= 0.85
+        ]
+        if len(people) == 1 and abs(_bearing(people[0])) <= 0.35:
+            lone_centered_person = (not active_bypass) or avoid.detour_lost_s >= 4.0
+    allow_soft_reacquire = (
+        lone_centered_person
+        or (not active_bypass
+            and (avoid.target_heading is None
+                 or state.searching_for_s > 0.
+                 or abs(avoid.target_heading) <= reactive.return_tolerance(config.floor_wz)))
+    )
+    track = state.tracker.step(detections=detections, depth=target_depth,
                                target=state.target, config=config,
-                               ego=ego, ego_measured=ego_measured, dt=dt)
+                               ego=ego, ego_measured=ego_measured, dt=dt,
+                               reacquire_yaw=reacquire_yaw,
+                               reacquire_hue=avoid.target_hue,
+                               # A bearing alone must not interrupt a committed bypass or passage.
+                               allow_delayed_bearing=(avoid.target_heading is None and not active_bypass),
+                               allow_soft_reacquire=allow_soft_reacquire)
 
-    # No usable observation is not the same as "nothing is there". Emitting
-    # nothing lets the watchdog stop the robot, which is the right resting
-    # state for "this policy cannot see".
-    if detections is None or depth is None:
-        return Decision(None, BLIND,
-                        "observation stale or missing (vop / depth); publishing nothing, "
-                        "leaving the stop to the downstream watchdog")
-
-    bands = depth.get("bands") or {}
-
-    if track is None:
-        return _search(config, state, dt, odom)
-
-    state.missing_frames = 0
-    state.searching_for_s = 0.0
-    state.searched_rad = 0.0
-    # Back to the normalised offset the rest of this file is written in.
-    # `track.py` works in metres and radians; every threshold here — align_tol,
-    # arrive_align_tol, lateral_max_bearing — is a fraction of the image half
-    # width, and converting them instead would change what every deployed
-    # config means.
-    bearing = _clamp(track.bearing_rad / max(1e-6, config.half_fov_rad), 1.0)
-    state.last_seen_side = 1.0 if bearing >= 0 else -1.0
-    # None, not a number, when depth has never had a reading for this object.
-    # The summary-only path legitimately produces that, and the whole approach
-    # law below already handles an unknown distance — what it must not do is
-    # act on the placeholder the tracker needed in order to exist.
-    distance = track.range_m if track.range_known else None
-
-    # Turn towards it, proportionally. Positive bearing means the target is
-    # right of centre, and `wz` is positive counter-clockwise, so the sign is
-    # inverted here.
-    #
-    # **Left unquantised for now.** Whether this has to be lifted to a deadband
-    # depends on something not known yet at this point — whether the robot ends
-    # up translating — so the decision is deferred to `_finalise_yaw` once vx is
-    # settled. See `floor_wz_moving`.
-    live = track.observed
-    yaw_gain = (config.response_yaw_gain if config.response_yaw_gain is not None
-                else config.k_yaw)
-    # Pure proportional steering. odom.wz remains an observation for
-    # ego-motion tracking, but is never fed back into the command as a hidden
-    # D-like term.
-    raw_wz = _clamp(-yaw_gain * bearing, config.wz_max)
-
-    within = distance is not None and distance <= config.arrival_distance_m
-    if within:
-        state.close_for_s += dt
-    else:
-        state.close_for_s = 0.0
-
-    # Arrived: in position and roughly facing it — or turning in place for long
-    # enough. The second clause is not optional; see `arrive_patience_s`.
-    # **Arriving is a claim, and a coasted position cannot support it.**
-    #
-    # "I have reached the target" and "something is in the way" are different
-    # conclusions, and until now the first could impersonate the second: the
-    # arrival test runs before `_avoid`, so a track sitting on an obstacle
-    # reported success while the real target was metres away. On r1_sz that
-    # happened twice in a row — the track had been resurrected onto a traffic
-    # cone and the card declared it had arrived.
-    #
-    # A prediction is a good enough reason to keep walking and a bad one to
-    # declare the journey over, so arrival needs a live fix. Without one the
-    # code below falls through to the obstacle logic, which will stop for the
-    # thing that is actually there and say so.
-    if within and live and (abs(bearing) <= config.arrive_align_tol
-                            or state.close_for_s >= config.arrive_patience_s):
-        state.arrived = True
-        # One explicit zero before going quiet, so the chassis stops on a
-        # command rather than on a watchdog timeout — arriving is a success and
-        # should not look like a dropped link in the driver's log.
-        return Decision(_twist(0.0, 0.0, 0.0), ARRIVED,
-                        f"target at {distance:.2f} m, stop distance reached"
-                        + f" (threshold {config.arrival_distance_m:.2f} m = "
-                          f"{config.stop_distance_m:.2f} m + "
-                          f"{config.stop_tolerance_m:.2f} m tolerance)"
-                        + ("" if abs(bearing) <= config.arrive_align_tol else
-                           f" (still {bearing:+.2f} off-centre after "
-                           f"{state.close_for_s:.1f}s in range; not waiting to "
-                           f"align — see arrive_patience_s)"),
-                        distance_m=distance, bearing=bearing)
-
-    # Forward speed scales continuously with alignment rather than switching.
-    #
-    # A gate (vx = 0 whenever |bearing| > align_tol) deadlocks at close range:
-    # `bearing` is a normalised lateral offset, so the same sideways step is far
-    # larger at 0.7 m than at 5 m, and a person standing in front of the robot
-    # only has to shift slightly for the card never to clear it. On r1_sz that
-    # presented as "the person is right there and the only thing moving is wz".
-    # Scaling keeps the intent — turn first when badly off — without the
-    # threshold.
-    align = _alignment_scale(bearing, config)
-    if align <= 0.0:
-        state.commanded_vx = 0.0
-        # Turning in place: the standing floor applies, so this is the one path
-        # that still needs the gate and the lift.
-        wz = _finalise_yaw(raw_wz, False, bearing, config, state, dt)
-        return Decision(_twist(0.0, 0.0, wz), ALIGNING,
-                        f"目标偏离画面中心 {bearing:+.2f}（归一化），先原地转正",
-                        distance_m=distance, bearing=bearing,
-                        k_yaw_effective=yaw_gain)
-
-    speed = config.vx_max * align
-    status, reason = APPROACHING, "approaching"
-    forward_gain = _forward_gain(config, state, distance, live, within, dt)
-    if distance is not None:
-        speed = min(speed, max(0.0, forward_gain
-                               * (distance - config.stop_distance_m) * align))
-        reason = f"target at {distance:.2f} m"
-
-    if within:
-        # Distance is already acceptable. Wait for the existing heading/live
-        # conditions without creeping towards the nominal, tighter distance.
-        speed = 0.0
-
-    if within and not live:
-        # Inside the stop distance by the tracker's reckoning, but the position
-        # is a prediction. Do not walk into whatever is actually there, and do
-        # not call it an arrival either — hold still and let `_avoid` below
-        # name the thing in the corridor, if there is one.
-        speed = 0.0
-        status = SEARCHING
-        reason = ("目标看起来已经在 {:.2f} m 内，但当前并没有真正看到它"
-                  "（轨迹处于预测状态），不按到达处理").format(distance)
-
-    # Keep walking until the stop distance is genuinely reached.
-    #
-    # `speed` falls below the robot's floor well before then — at R1's numbers,
-    # 0.67 m before — so without this gate the robot stopped short of a target
-    # it could see perfectly well and then failed on the idle timeout. The gate
-    # engages on metres remaining, and `_lift` supplies the only speed the robot
-    # has for the final stretch.
-    remaining = 99.0 if distance is None else distance - config.stop_distance_m
-    driving = state.fwd_gate.update(
-        remaining, engage=0.05, release=0.0,
-        dt=dt, min_dwell_s=config.min_dwell_s)
-
-    vx, vy = _approach(speed if driving else 0.0, bearing, depth, config,
-                       state, dt)
-    tracking_wz = raw_wz
-    state.avoidance_yaw_override = False
-    vx, vy, raw_wz, status, reason = _avoid(vx, vy, raw_wz, depth, config,
-                                            status, reason, state)
-    if within and config.stop_tolerance_m > 0 and (vx or vy):
-        # Avoidance may propose a sidestep after the approach has stopped.
-        # A configured arrival tolerance also holds that translation while
-        # heading/live-fix checks finish; retain the avoidance yaw decision.
-        vx = vy = 0.0
-        reason += "; holding translation within arrival tolerance"
-
-    # **Blocked is an outcome, not a mood.** Trying to get round something is
-    # the right first response, and it is what `_avoid` just did — but a robot
-    # that has been shuffling sideways for twelve seconds is not making
-    # progress, and the caller deserves the real reason rather than a timeout
-    # or, worse, a report that it arrived.
-    if status == AVOIDING and not vx:
-        state.blocked_for_s += dt
-        if state.blocked_for_s >= config.blocked_timeout_s:
-            blocked = (f"前方被挡住了 {state.blocked_for_s:.0f} 秒，绕不过去："
-                       f"{reason}")
-            state.failed_reason = blocked
-            return Decision(None, FAILED, blocked,
-                            distance_m=distance, bearing=bearing)
-    else:
-        state.blocked_for_s = 0.0
-    # Now vx is settled, so which deadband the yaw axis is subject to is known.
-    wz = _finalise_yaw(raw_wz, bool(vx or vy), bearing, config, state, dt)
-
+    point = state.tracker.last_measured_point
+    if point is not None:
+        avoid.last_target_yaw = math.atan2(point[1], point[0])
+        if avoid.target_heading is not None:
+            avoid.target_heading = avoid.last_target_yaw
+    if (track is not None and track.observed and track.since_obs_s == 0.
+            and not state.tracker.bearing_only_on_reused_depth):
+        avoid.last_target_yaw = -track.bearing_rad
+        if avoid.target_heading is None:
+            avoid.target_hue = getattr(track, "hue", "")
+        state.last_seen_side = math.copysign(1., track.bearing_rad)
+        state.searching_for_s = 0.
+        state.searched_rad = 0.
+    decision = _reactive_decision(detections, depth, config, state, track, ego, dt, forward_floor, odom)
+    vx = decision.values[0] if decision.publishes and decision.values else 0.0
     stuck = _stuck(odom, state, vx, dt, config)
     if stuck:
         state.failed_reason = stuck
-        return Decision(None, FAILED, stuck, distance_m=distance, bearing=bearing)
-
+        return Decision(None, FAILED, stuck,
+                        distance_m=decision.distance_m, bearing=decision.bearing)
+    state.last_odom_vx = odom.get("vx") if isinstance(odom, dict) else None
     state.commanded_vx = vx
-    tracking_yaw_used = raw_wz == tracking_wz and not state.avoidance_yaw_override
-    return Decision(_twist(vx, vy, wz), status, reason,
-                    distance_m=distance, bearing=bearing,
-                    k_fwd_effective=forward_gain if distance is not None and not within else None,
-                    k_yaw_effective=yaw_gain if tracking_yaw_used else None)
+    return decision
 
 
 def _account_idle(decision: Decision, state: State, config: Config,
@@ -1175,17 +1673,74 @@ def _account_idle(decision: Decision, state: State, config: Config,
     refused downstream, or simply deciding nothing, without this function having
     to enumerate them.
 
-    Turning counts as motion; an all-zero twist does not. Arriving is exempt —
-    it is a success that happens to command zero.
+    A stopped recovery action stays active while new source-stamped depth
+    confirms its front obstruction. Arrival is a successful terminal stop.
     """
     if decision.status in (ARRIVED, FAILED, IDLE):
         return decision
 
     moving = decision.values is not None and any(abs(v) > 1e-6
                                                  for v in decision.values)
-    if moving:
+    translating = decision.values is not None and (
+        abs(decision.values[0]) > 1e-6 or abs(decision.values[1]) > 1e-6
+    )
+    # If odometry is wired and confirms the chassis is physically stationary while
+    # only a sub-0.05 m/s forward micro-creep (below _check_stuck's threshold) is
+    # commanded with no lateral/yaw motion, do not let it defeat idle/blocked timeouts.
+    if (moving and decision.values is not None
+            and 0. < abs(decision.values[0]) <= 0.05
+            and abs(decision.values[1]) <= 1e-6 and abs(decision.values[5]) <= 1e-6
+            and state.last_odom_vx is not None and abs(state.last_odom_vx) < 0.01):
+        moving = False
+        translating = False
+    target_live = state.tracker.track is not None and state.tracker.track.observed
+    # A newly measured obstruction calls for the same stationary action.
+    # Repeated/stale depth and failed publications still consume the idle timeout.
+    if decision.observed_front_hold:
         state.idle_for_s = 0.0
+        state.blocked_for_s = 0.0
+        if target_live:
+            state.front_hold_for_s = 0.0
+            state.front_hold_escape_side = 0
+            return decision
+        state.front_hold_for_s += dt
+        if state.front_hold_for_s < config.front_hold_timeout_s:
+            return decision
+        state.failed_reason = (
+            f"front obstacle held for {config.front_hold_timeout_s:.0f}s "
+            f"while target lost ({decision.reason}); giving up")
+        return Decision(None, FAILED, state.failed_reason,
+                        distance_m=decision.distance_m, bearing=decision.bearing)
+    if decision.status == AVOIDING and not translating:
+        state.blocked_for_s += dt
+        if state.blocked_for_s >= config.blocked_timeout_s:
+            state.failed_reason = (
+                f"前方被挡住了 {config.blocked_timeout_s:.0f}s，绕不过去：{decision.reason}"
+            )
+            return Decision(None, FAILED, state.failed_reason,
+                            distance_m=decision.distance_m, bearing=decision.bearing)
+    else:
+        state.blocked_for_s = 0.0
+    in_recovery_hold = (
+        state.recovery_stop_ms is not None
+        and (decision.values is None or state.front_hold_escape_side != 0)
+    )
+    if moving and not in_recovery_hold:
+        state.idle_for_s = 0.0
+        state.front_hold_for_s = 0.0
+        state.front_hold_escape_side = 0
         return decision
+    if in_recovery_hold and not target_live:
+        state.front_hold_for_s += dt
+        if state.front_hold_for_s >= config.front_hold_timeout_s:
+            state.failed_reason = (
+                f"front obstacle held for {config.front_hold_timeout_s:.0f}s "
+                f"while target lost ({decision.reason}); giving up")
+            return Decision(None, FAILED, state.failed_reason,
+                            distance_m=decision.distance_m, bearing=decision.bearing)
+    else:
+        state.front_hold_for_s = 0.0
+        state.front_hold_escape_side = 0
 
     state.idle_for_s += dt
     if state.idle_for_s < config.idle_timeout_s:
@@ -1198,77 +1753,9 @@ def _account_idle(decision: Decision, state: State, config: Config,
                     distance_m=decision.distance_m, bearing=decision.bearing)
 
 
-def _finalise_yaw(raw: float, translating: bool, bearing: float,
-                  config: Config, state: State, dt: float) -> float:
-    """Quantise the yaw command onto what the robot can execute *right now*.
-
-    The floor is not a constant of the axis — it is a constant of the *gait*.
-    Standing, R1 does nothing below 1.0 rad/s. Walking, 0.05 rad/s is visible.
-    So the same 0.05 command is unexecutable in one state and fine in the other,
-    and which state applies is only known after `_avoid` has had its say about
-    vx.
-
-    The gate and the lift apply to **one band only**: commands the robot cannot
-    execute, i.e. below the floor. Above it, proportional control works and the
-    machinery is not merely unnecessary but harmful — both exist *because* a
-    deadbanded axis cannot correct slowly, and applying them where it can turns
-    a 0.05 rad/s correction into a 1.0 rad/s one: a twenty-fold overshoot, a
-    reversal, and another overshoot.
-
-    Conditioning on the command rather than on the state is what makes this one
-    rule instead of two: standing, almost every useful yaw lands under the 1.0
-    floor and is gated; walking, almost nothing does.
-    """
-    floor = config.floor_wz_moving if translating else config.floor_wz
-    if floor <= 1e-6 or abs(raw) >= floor:
-        # Keep the gate's state coherent, so a later transition back to turning
-        # in place does not inherit a stale "already engaged".
-        state.yaw_gate.on = False
-        state.yaw_gate.held_s = 0.0
-        return raw
-
-    turning = state.yaw_gate.update(
-        abs(bearing), engage=config.align_tol,
-        release=config.align_tol * config.release_frac,
-        dt=dt, min_dwell_s=config.min_dwell_s)
-    return _lift(raw, floor, config.wz_max) if turning else 0.0
-
-
-def _alignment_scale(bearing: float, config: Config) -> float:
-    """前进速度乘的那个系数：对得越正走得越快。
-
-    1.0 直到 align_tol，之后线性降到 align_full_stop 处的 `align_min_scale`。
-
-    这个下限以前是硬 0 —— 目标一偏就完全停下先转正。对能横移的底盘没有理由这么
-    做：`_approach` 会把速度按方位角拆成 vx/vy，本来就是朝着目标走的，停下来只是
-    多一次起步。留 `align_min_scale: 0.0` 可以退回原来的走法，不能横移的底盘应该
-    这么配。
-    """
-    offset = abs(bearing)
-    if offset <= config.align_tol:
-        return 1.0
-    floor = max(0.0, min(1.0, config.align_min_scale))
-    if offset >= config.align_full_stop:
-        return floor
-    span = max(1e-6, config.align_full_stop - config.align_tol)
-    return floor + (1.0 - floor) * (config.align_full_stop - offset) / span
-
-
 def _keepout_m(config: Config) -> float:
-    """The half-width to keep clear: the declared box plus a margin for the
-    parts of the robot the box does not describe."""
-    return config.half_width_m + config.clearance_margin_m
-
-
-def _side_label(room, coverage, config: Config) -> str:
-    """One side's verdict, for a reason string an operator has to act on."""
-    if coverage < config.coverage_min:
-        return f"只有 {coverage * 100:.0f}% 深度有效"
-    if room is None:
-        return "无读数"
-    if room <= config.slow_distance_m:
-        return f"{room:.2f} m 处有东西"
-    return f"{room:.2f} m"
+    """The half-width to keep clear: 1.1x declared body half-width."""
+    return reactive.passage_width(config.half_width_m)
 
 
 def _clearance(depth, config: Config, lateral_offset_m: float = 0.0):
@@ -1292,238 +1779,11 @@ def _clearance(depth, config: Config, lateral_offset_m: float = 0.0):
                               half_width_m=_keepout_m(config),
                               half_fov_rad=config.half_fov_rad,
                               reference_m=config.obstacle_stop_m,
-                              lateral_offset_m=lateral_offset_m)
+                              lateral_offset_m=lateral_offset_m,
+                              intrinsics=config.reactive_intrinsics)
 
 
-def _may_strafe(towards_right: bool, depth, config: Config) -> bool:
-    """Whether it is honest to put speed on `vy` right now.
-
-    The question is not "is the right third of the picture empty" — that
-    describes what is ahead-and-to-the-right at a couple of metres, not what is
-    beside the shoulder. It is whether the corridor the robot would **move
-    into** is both measured and clear. An unmeasured one blocks: sideways is
-    the direction a forward-facing camera knows least about, and this is the one
-    place the policy could move into space it cannot see.
-
-    A sidestep whose corridor falls outside the lens gets zero coverage and is
-    refused on that alone, which is the correct answer rather than a special
-    case.
-    """
-    if not config.use_lateral or config.vy_max <= 0:
-        return False
-    offset = _keepout_m(config) * (1.0 if towards_right else -1.0)
-    room, coverage = _clearance(depth, config, lateral_offset_m=offset)
-    if coverage < config.coverage_min:
-        return False
-    return room is None or room > config.slow_distance_m
-
-
-def _approach(speed: float, bearing: float, depth, config: Config,
-              state: "State" = None, dt: float = 0.0):
-    """Split the approach speed between forward and sideways.
-
-    The target sits at roughly `bearing * half_fov_rad` off the nose, so
-    travelling towards it is that speed rotated by that angle — which is a
-    straight line to the thing, walked while turning to face it, instead of a
-    turn followed by a walk.
-
-    The two floors quantise the result, so the realised direction is coarser
-    than the computed one. That is the robot, not the arithmetic: it cannot put
-    0.12 m/s on an axis. The yaw loop is closing the same error at the same
-    time, so a coarse arc still converges.
-    """
-    if speed <= 0.0:
-        return 0.0, 0.0
-
-    angle = bearing * config.half_fov_rad
-    forward = _lift(speed * math.cos(angle), config.floor_vx, config.vx_max)
-
-    if abs(bearing) > config.lateral_max_bearing:
-        # Too far off to trust either the bearing or the side band. Turn.
-        return forward, 0.0
-    lateral = -speed * math.sin(angle) * config.lateral_scale
-    if lateral == 0.0 or not _may_strafe(lateral < 0, depth, config):
-        return forward, 0.0
-    if not _worth_strafing(lateral, config, state, dt):
-        return forward, 0.0
-    return forward, _lift(lateral, config.floor_vy, config.vy_max)
-
-
-def _worth_strafing(lateral: float, config: Config, state, dt: float) -> bool:
-    """Whether this lateral component is big enough to be worth a real sidestep.
-
-    **`_lift` is not free on a deadbanded axis.** It raises whatever it is given
-    to the floor, so a target 0.05 off centre asks for 0.04 m/s and receives
-    R1's minimum 0.4 — a **ninefold** amplification, and a visible sideways lurch
-    at the start of every run before the robot settles into walking forward.
-    That is what an operator sees as "it always does a sidestep it does not
-    need, and then comes towards me".
-
-    The yaw axis already had this covered (`_finalise_yaw` + its gate); the
-    lateral one did not, which is the whole bug.
-
-    The threshold is derived rather than tuned: strafe only when the honest
-    lateral is at least half the floor, i.e. when `_lift` is amplifying by no
-    more than 2x. Below that the yaw loop closes the same error, more slowly and
-    without the lurch — and it is already turning anyway.
-
-    Hysteresis and dwell for the same reason every other gate here has them: an
-    error sitting on the threshold would otherwise switch the axis on and off at
-    tick rate, which is the juddering this card was written to remove.
-    """
-    if config.floor_vy <= 1e-6:
-        return True                      # no deadband, no amplification, no gate
-    engage = config.floor_vy * config.lateral_lift_ratio
-    if state is None:
-        return abs(lateral) >= engage
-    return state.vy_gate.update(
-        abs(lateral), engage=engage, release=engage * config.release_frac,
-        dt=dt, min_dwell_s=config.min_dwell_s)
-
-
-def _avoid(vx, vy, wz, depth, config: Config, status, reason, state=None):
-    """Slow for what is ahead, and move out from in front of it if it is close.
-
-    Backing away is not available — the depth map covers what the camera sees
-    and nothing behind the robot, so reversing is moving blind.
-
-    When something is close enough to stop for, the robot both turns towards
-    the freer side **and** steps towards it. Turning alone only changes where it
-    is pointing; on a base that can translate, the sidestep is what actually
-    gets it out of the way, and doing both at once is one continuous motion
-    rather than a pirouette followed by a walk.
-    """
-    bands = (depth or {}).get("bands") or {}
-    ahead, coverage = _clearance(depth, config)
-    if state is not None:
-        state.last_clearance, state.last_coverage = ahead, coverage
-
-    # Too little of the corridor measured to say anything about it. Not the same
-    # as "clear", and it used to be treated as such — an invalid pixel simply
-    # dropped out of the minimum, so a corridor full of holes and an empty one
-    # produced the same number. The objects that make holes are the ones that
-    # catch a shoulder.
-    if coverage < config.coverage_min:
-        return (0.0, 0.0, wz, AVOIDING,
-                f"正前方只有 {coverage * 100:.0f}% 的深度有效，看不清就不往前走"
-                f"（需要 {config.coverage_min * 100:.0f}%）")
-
-    # Between the two thresholds the clearance is believed, but less of it than
-    # we would like was measured, so it is approached more slowly.
-    trust = min(1.0, max(0.0, (coverage - config.coverage_min)
-                         / max(1e-6, config.coverage_full - config.coverage_min)))
-
-    if ahead is None:
-        return _scaled(vx, trust, config.floor_vx, config.vx_max), \
-                _scaled(vy, trust, config.floor_vy, config.vy_max), \
-                wz, status, reason
-
-    if ahead <= config.obstacle_stop_m:
-        # **Which way out, decided on metric corridors — not on the angular
-        # thirds.**
-        #
-        # This branch was the other half of the bug the metric corridor was
-        # introduced to fix. "Is the way ahead blocked" became metric; "which way
-        # do I go" stayed on `bands`, which describe what is ahead-and-to-the-side
-        # at a couple of metres rather than what is beside the shoulder. A
-        # **doorway** beside the path is the worst case for that: you can see
-        # through it, so it reads as the *emptiest* band, and the robot steers
-        # into the one thing in reach.
-        #
-        # That is what happened on r1_sz. The robot could have walked straight
-        # through a 1.1 m door; instead it reached the doorway, deliberately
-        # turned towards it, and put a shoulder into the frame — at
-        # `wz_max` = 1.5 rad/s and `vy_max` = 1.0 m/s, because the escape was
-        # full-scale and unconditional.
-        #
-        # So both sides are now judged by the corridor the robot would actually
-        # move into, which is the same question `_may_strafe` asks, and the turn
-        # is refused outright when neither side is measured and clear.
-        keep = _keepout_m(config)
-        left_room, left_cov = _clearance(depth, config, lateral_offset_m=-keep)
-        right_room, right_cov = _clearance(depth, config, lateral_offset_m=keep)
-
-        def _room(room, coverage):
-            """How much room a side offers, or None if the answer is not usable.
-
-            Unmeasured is not free. Sideways is the direction a forward-facing
-            camera knows least about, and this is the one place the policy moves
-            into space it cannot see.
-            """
-            if coverage < config.coverage_min:
-                return None
-            if room is None:
-                return float("inf")
-            return room if room > config.slow_distance_m else None
-
-        options = {-1.0: _room(left_room, left_cov),
-                   1.0: _room(right_room, right_cov)}
-        usable = {sign: room for sign, room in options.items() if room is not None}
-
-        if not usable:
-            # Nowhere to go that we can see. Keep the target-derived yaw — it at
-            # least points at the target — and do not spin towards a band: a
-            # walking humanoid rotating at wz_max sweeps its shoulders through
-            # space no corridor checked, which is exactly how one found a
-            # doorframe.
-            return (0.0, 0.0, wz, AVOIDING,
-                    f"走廊内 {ahead:.2f} m 处有障碍，两侧也都不可用"
-                    f"（左 {_side_label(left_room, left_cov, config)}，"
-                    f"右 {_side_label(right_room, right_cov, config)}）；停下")
-
-        sign = max(usable, key=lambda k: usable[k])
-        # Turn towards the gap rather than at full scale. The gap sits at
-        # `atan(keep / ahead)` off the nose, so this is the same proportional law
-        # the main loop uses applied to the angle that actually has to be closed
-        # — bounded, derived, and about a third of what wz_max was commanding.
-        gap_angle = math.atan2(keep, max(ahead, 0.1))
-        yaw_gain = (config.response_yaw_gain if config.response_yaw_gain is not None
-                    else config.k_yaw)
-        wz = _clamp(-sign * yaw_gain * gap_angle, config.wz_max)
-        if state is not None:
-            state.avoidance_yaw_override = True
-        # `sign` indexes the **offset corridor** (+1 = the one displaced to the
-        # right), while the body frame has y pointing **left** — so the sidestep
-        # takes the opposite sign. Getting this wrong steps into the obstacle it
-        # just decided to avoid, at full speed, and every other signal in the
-        # decision still looks right.
-        vy = (_lift(-sign * config.vy_max * config.lateral_scale,
-                    config.floor_vy, config.vy_max)
-              if _may_strafe(sign > 0, depth, config) else 0.0)
-        side = "右" if sign > 0 else "左"
-        return (0.0, vy, wz, AVOIDING,
-                f"走廊内 {ahead:.2f} m 处有障碍；停止前进，朝{side}侧"
-                + ("让开并转向" if vy else "转向"))
-
-    if ahead < config.slow_distance_m:
-        span = max(1e-6, config.slow_distance_m - config.obstacle_stop_m)
-        scale = max(0.0, (ahead - config.obstacle_stop_m) / span)
-        # Both translation axes scale together, so slowing down does not also
-        # change the direction of travel.
-        scale *= trust
-        return (_scaled(vx, scale, config.floor_vx, config.vx_max),
-                _scaled(vy, scale, config.floor_vy, config.vy_max), wz, AVOIDING,
-                f"{reason}；走廊内 {ahead:.2f} m 处有障碍，减速")
-
-    return (_scaled(vx, trust, config.floor_vx, config.vx_max),
-            _scaled(vy, trust, config.floor_vy, config.vy_max), wz,
-            status, reason)
-
-
-def _scaled(value: float, factor: float, floor: float, ceiling: float) -> float:
-    """Slow an axis down, keeping it executable. Zero stays zero.
-
-    The lift is what makes this honest on a robot with a deadband: scaling 0.4
-    by 0.5 asks for a speed R1 does not have, and quietly produces no motion at
-    all. Here it produces the slowest motion that exists, and the caller can see
-    that it did.
-    """
-    if not value:
-        return 0.0
-    return _lift(value * factor, floor, ceiling)
-
-
-def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
+def _search(config: Config, state: State, dt: float, odom=None, *, initial=False) -> Decision:
     """Target not in frame. Turn towards where it last was, then give up.
 
     Two ways to stop, and the first is the better one. With odometry the sweep
@@ -1569,7 +1829,7 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
     has checked.
     """
     state.missing_frames += 1
-    if state.missing_frames < config.lost_frames:
+    if not initial and state.missing_frames < config.lost_frames:
         # Briefly occluded — a person walking past. Emitting nothing for a few
         # frames lets the watchdog hold rather than starting a search for
         # something that has not actually gone.
@@ -1595,7 +1855,8 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
     # robot sweeps away from the last place it saw the thing — which still
     # finds it eventually, by going all the way round, and so reads as "search
     # is just slow" rather than as a wrong sign.
-    wz = -config.search_rate * state.last_seen_side
+    rate = min(config.search_rate, config.wz_max) if initial else config.search_rate
+    wz = -rate * state.last_seen_side
 
     # **The component along the direction we are turning, signed — not `abs`.**
     #
@@ -1614,7 +1875,10 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
     # negative credit that a later real sweep has to pay off.
     measured = _measured_yaw_rate(odom)
     sweep_measured = measured is not None
-    if sweep_measured:
+    if initial and not sweep_measured:
+        # Only the preceding packet could have turned the base during this tick.
+        measured = state.commanded[2]
+    if measured is not None:
         direction = 1.0 if wz >= 0 else -1.0
         state.searched_rad = max(0.0, state.searched_rad
                                  + measured * direction * dt)
@@ -1656,7 +1920,7 @@ def _search(config: Config, state: State, dt: float, odom=None) -> Decision:
         return Decision(None, FAILED, state.failed_reason)
 
     return Decision(_twist(0.0, 0.0, wz), SEARCHING,
-                    f"target lost; turning towards the side it was last seen")
+                    "首次搜索：原地转向寻找目标" if initial else "target lost; turning towards the side it was last seen")
 
 
 def _stuck(odom, state: State, commanded_vx: float, dt: float,

@@ -53,19 +53,26 @@ _DB_DEFAULTS = {
             'prompt_memory':  './resource/memory/prompt_memory.md',
             'trigger_interval_ms': 1000,
             'collector_max_window': 20,
-            'history_turns': 30,
+            'history_turns': 30,                # 内存里未压缩轮次的硬上限：只有压缩一直失败时才会碰到
             'max_rounds': 100,                  # 单 turn 触发截断续跑的轮数阈值
             'truncate_keep_rounds': 50,         # 截断时保留最新消息条数
             'compress_threshold_chars': 80000,  # 约 20K tokens，超过此字符数触发压缩（兜底）
-            'compress_keep_recent': 6,          # 压缩时保留最近 N 轮不动（旧逻辑兼容）
+            'compress_keep_recent': 6,          # 已不再使用（旧配置兼容保留）
             'tier1_turns': 6,                   # tiered retention: 全量保留最近 N 轮
             'tier2_turns': 8,                   # tiered retention: 降质保留再往前 N 轮
             'summary_max_chars': 5000,          # rolling summary 最大字符数
+            'compress_chunk_turns': 6,          # 可见窗口（tier1+tier2）之外攒够 N 轮才压一次：只决定多久调一次模型，不减少可见轮数
             'turn_compact_threshold': 20,       # turn 内消息超过此数触发 compaction
             'turn_compact_keep_recent': 12,     # turn 内 compaction 保留最近 N 条完整
             'save_compact_chars': 500,          # turn 保存时 tool result 截断到此长度
             'source_ring_size': 50,             # per-source ring buffer 大小（供 raw_input_info 查询）
-            'interrupt_mode': 'steer',          # 打断模式: steer | interrupt | followup
+            'interrupt_mode': 'steer',          # 打断模式: steer | interrupt | followup | judge
+            # 忙时判定（interrupt_mode=judge，以及任何模式下带 dialogue 的语音）用的小模型。
+            # 空 = 跟 subagent.bg_model 一样（它也空就是主模型）。
+            'steer_judge_model': None,
+            # 判定超时，超时按 queue 处理。Orin 6 实测 qwen3.8-flash（router）判一次
+            # 1.4–2.0 s，800 ms 时一律超时、模型判定形同虚设；停止词/唤醒词走规则不等它。
+            'steer_judge_timeout_ms': 2500,
             'barge_in_threshold_ms': 500,       # 语音 barge-in 阈值（ms），低于此值视为 backchannel
             # 主动播报：距上次面向用户的输出多久没动静就自动生成并播报一句进展汇报。
             # 0 = 关闭。播放期间不计时（正在说话时根本没有计时器）。
@@ -162,6 +169,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     for table, column, ddl in (
         ('chat_sessions', 'kind', 'kind TEXT DEFAULT \'main\''),
         ('chat_messages', 'updated_at', 'updated_at REAL'),
+        # 主会话的 rolling summary 和它覆盖到的最后一个 turn_index，重启续跑时一起读回
+        ('chat_sessions', 'rolling_summary', 'rolling_summary TEXT'),
+        ('chat_sessions', 'summary_through', 'summary_through INTEGER'),
     ):
         try:
             conn.execute(f'ALTER TABLE {table} ADD COLUMN {ddl}')

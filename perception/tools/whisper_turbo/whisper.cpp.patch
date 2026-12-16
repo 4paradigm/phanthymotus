@@ -1,0 +1,35 @@
+--- a/source/whisper.cpp
++++ b/source/whisper.cpp
+@@ -880,10 +880,12 @@
+ 
+     whisper_mel mel;
+ 
+-    // Eligible only for immediate base LID -> base transcription of the same PCM.
++    // Eligible only for immediate LID -> transcription of the same PCM, with the
++    // same adapter (or none) active for both: encoder_lora records which.
+     const float * encoder_pcm = nullptr;
+     int encoder_pcm_samples = 0;
+     bool base_encoder_ready = false;
++    int encoder_lora = -1;
+ 
+     whisper_batch batch;
+ 
+@@ -2610,7 +2612,8 @@
+     wstate.n_encode++;
+ 
+     const bool ok = !(abort_callback && abort_callback(abort_callback_data));
+-    wstate.base_encoder_ready = ok && wctx.lora_active == -1 && mel_offset == 0;
++    wstate.base_encoder_ready = ok && mel_offset == 0;
++    wstate.encoder_lora = wctx.lora_active;
+     return ok;
+ }
+ 
+@@ -7964,7 +7967,7 @@
+                    const float * samples,
+                            int   n_samples) {
+     auto * state = ctx->state;
+-    const bool can_reuse = state->base_encoder_ready && ctx->lora_active == -1 &&
++    const bool can_reuse = state->base_encoder_ready && ctx->lora_active == state->encoder_lora &&
+         samples == state->encoder_pcm && n_samples > 0 && n_samples == state->encoder_pcm_samples &&
+         params.audio_ctx == state->exp_n_audio_ctx && params.offset_ms == 0 && !params.vad &&
+         params.language && params.language[0] && strcmp(params.language, "auto") != 0 && !params.detect_language;
