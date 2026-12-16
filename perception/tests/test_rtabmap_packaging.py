@@ -48,8 +48,7 @@ def test_native_command_selects_external_odom_cloud_and_pcl_toro(tmp_path):
     expected_optimizer = '1' if _g2o_available() else '0'
     assert params['Icp/Strategy'] == '0'
     assert params['Optimizer/Strategy'] == expected_optimizer
-    if expected_optimizer == '1':
-        assert params['Optimizer/Robust'] == 'true'
+    assert 'Optimizer/Robust' not in params
     assert params['frame_id'] == 'build_smoke/base'
     assert params['Icp/VoxelSize'] == params['Grid/CellSize'] == '0.12'
     assert params['topic_queue_size'] == params['sync_queue_size'] == 7

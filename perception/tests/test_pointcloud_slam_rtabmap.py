@@ -64,10 +64,7 @@ def test_runtime_parameters_use_external_odom_exact_sync_and_scan_only(tmp_path)
             'subscribe_rgbd', 'subscribe_stereo', 'publish_tf'])
         expected_optimizer = '1' if backend()._g2o_available() else '0'
         assert params['Reg/Strategy'] == '1' and params['Optimizer/Strategy'] == expected_optimizer
-        if expected_optimizer == '1':
-            assert params['Optimizer/Robust'] == 'true'
-        else:
-            assert 'Optimizer/Robust' not in params
+        assert 'Optimizer/Robust' not in params
         assert params['Rtabmap/MemoryThr'] == '300' and params['Rtabmap/TimeThr'] == '100'
         assert params['Grid/Sensor'] == '0' and params['Icp/VoxelSize'] == '0.08'
         assert params['Grid/3D'] == 'true'
@@ -85,18 +82,18 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['subscribe_odom'] is True and params['approx_sync'] is False
     assert all(params[k] is False for k in ('subscribe_rgb', 'subscribe_rgbd', 'subscribe_depth'))
     assert params['Reg/Strategy'] == '1'
-    assert params['RGBD/OptimizeMaxError'] == '5.0'
-    assert params['RGBD/ProximityOdomGuess'] == 'true'
+    assert params['RGBD/OptimizeMaxError'] == '3.0'
+    assert params['RGBD/ProximityOdomGuess'] == 'false'
     assert params['RGBD/ProximityBySpace'] == 'true'
     assert params['RGBD/ProximityMaxGraphDepth'] == '0'
-    assert params['RGBD/ProximityPathMaxNeighbors'] == '10'
-    assert params['RGBD/NeighborLinkRefining'] == 'true'
+    assert params['RGBD/ProximityPathMaxNeighbors'] == '5'
+    assert params['RGBD/NeighborLinkRefining'] == 'false'
     assert params['RGBD/LocalRadius'] == '6.0'
     assert params['RGBD/LinearUpdate'] == '0.15'
     assert params['RGBD/AngularUpdate'] == '0.15'
     assert params['Mem/STMSize'] == '20'
-    assert params['Icp/MaxCorrespondenceDistance'] == '0.25'
-    assert params['Icp/CorrespondenceRatio'] == '0.2'
+    assert 'Icp/MaxCorrespondenceDistance' not in params
+    assert 'Icp/CorrespondenceRatio' not in params
     assert params['RGBD/LoopCovLimited'] == 'true'
     assert params['Grid/RangeMax'] == '0'
     assert params['Mem/BadSignaturesIgnored'] == 'false'
@@ -321,7 +318,7 @@ def test_g2o_runtime_detection_enables_robust_optimizer(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, '_g2o_available', lambda: True)
     params = mod.mapping_parameters(tmp_path / 'g2o.db', '/private/g2o', cfg)
     assert params['Optimizer/Strategy'] == '1'
-    assert params['Optimizer/Robust'] == 'true'
+    assert 'Optimizer/Robust' not in params
     assert params['Optimizer/GravitySigma'] == '0.3'
     planar = mod.mapping_parameters(tmp_path / 'g2o_3dof.db', '/private/g2o', dict(cfg, force_3dof=True))
     assert planar['Reg/Force3DoF'] == 'true'
@@ -358,7 +355,8 @@ def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_su
     monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
     monkeypatch.setattr(mod.subprocess, 'run', _fake_run)
     assert mod.reprocess_database(db, use_g2o=True, force_3dof=True, voxel_size_m=0.06, max_obstacle_height_m=2.0) is True
-    assert '--Optimizer/Robust' in seen_cmd
+    assert '--Optimizer/Strategy' in seen_cmd and '1' in seen_cmd
+    assert '--Optimizer/Robust' not in seen_cmd
     assert '--Reg/Force3DoF' in seen_cmd
     assert '--Icp/VoxelSize' in seen_cmd and '0.06' in seen_cmd
     assert '--Grid/MaxObstacleHeight' in seen_cmd and '2.0' in seen_cmd

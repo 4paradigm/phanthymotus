@@ -55,17 +55,13 @@ def reprocess_database(database_path, *, timeout_s=30., use_g2o=None, force_3dof
         '--Grid/CellSize', voxel,
         '--RGBD/ProximityBySpace', 'true',
         '--RGBD/ProximityMaxGraphDepth', '0',
-        '--RGBD/ProximityPathMaxNeighbors', '10',
+        '--RGBD/ProximityPathMaxNeighbors', '5',
         '--RGBD/LocalRadius', '6.0',
-        '--RGBD/OptimizeMaxError', '5.0',
-        '--Icp/MaxCorrespondenceDistance', '0.25',
-        '--Icp/CorrespondenceRatio', '0.2',
+        '--RGBD/OptimizeMaxError', '3.0',
         '--Optimizer/Strategy', '1' if g2o else '0',
     ]
-    if g2o:
-        cmd.extend(['--Optimizer/Robust', 'true'])
-        if not force_3dof:
-            cmd.extend(['--Optimizer/GravitySigma', '0.3'])
+    if g2o and not force_3dof:
+        cmd.extend(['--Optimizer/GravitySigma', '0.3'])
     if force_3dof:
         cmd.extend(['--Reg/Force3DoF', 'true'])
     if (not isinstance(max_obstacle_height_m, bool)
@@ -163,8 +159,6 @@ def mapping_parameters(database_path, namespace, settings):
         'Rtabmap/MemoryThr': str(settings['max_working_nodes']),
         'Rtabmap/TimeThr': str(settings['max_update_ms']),
         'DbSqlite3/JournalMode': '0', 'DbSqlite3/Synchronous': '1'}
-    if _g2o_available():
-        parameters['Optimizer/Robust'] = 'true'
     if settings.get('rgb_input') is not None or settings.get('scan_origin_recovery'):
         # A native envelope always contains the scan, with optional images.
         parameters.update(subscribe_sensor_data=True, subscribe_scan_cloud=False,
@@ -174,24 +168,22 @@ def mapping_parameters(database_path, namespace, settings):
     if settings.get('rgb_input') is not None:
         # Follow the default 2 Hz metric cloud stream so that successive
         # observations can preserve geometric overlap through a turn.
-        # Keep Reg/Strategy=1 (ICP) while RGB BoW proposes global loop closures,
-        # assemble multi-frame local submaps for proximity ICP, remove graph-depth
-        # cap on large loops, and filter stationary bloat to keep latency low.
+        # Keep RGBD/NeighborLinkRefining=false so narrow-FOV depth ICP cannot
+        # distort accurate visual-IMU odometry along corridors, while enabling
+        # unlimited graph-depth proximity loop closure with multi-frame submaps.
         parameters.update({'Reg/Strategy': '1',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
                            'Mem/STMSize': '20',
                            'Rtabmap/DetectionRate': '2',
                            'RGBD/LinearUpdate': '0.15',
                            'RGBD/AngularUpdate': '0.15',
-                           'RGBD/NeighborLinkRefining': 'true',
+                           'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
-                           'RGBD/OptimizeMaxError': '5.0',
-                           'RGBD/ProximityOdomGuess': 'true',
+                           'RGBD/OptimizeMaxError': '3.0',
+                           'RGBD/ProximityOdomGuess': 'false',
                            'RGBD/ProximityMaxGraphDepth': '0',
-                           'RGBD/ProximityPathMaxNeighbors': '10',
+                           'RGBD/ProximityPathMaxNeighbors': '5',
                            'RGBD/LocalRadius': '6.0',
-                           'Icp/MaxCorrespondenceDistance': '0.25',
-                           'Icp/CorrespondenceRatio': '0.2',
                            'Grid/RangeMax': '0'})
         if cuda_available():
             parameters.update({'GFTT/Gpu': 'true', 'ORB/Gpu': 'true', 'FAST/Gpu': 'true',
