@@ -56,7 +56,7 @@ def decision_core_for(sources=()) -> str | None:
     return matched.pop() if len(matched) == 1 else None
 
 
-def bound_tool_names() -> set[str]:
+def bound_tool_names(*, core_id: str | None = None) -> set[str]:
     """Full tool names (`mcp__<mcp_id>__<tool>`) wired to the decision core.
 
     Reads the same canvas layout event/llm.py does. Includes tools whose MCP is
@@ -72,7 +72,8 @@ def bound_tool_names() -> set[str]:
 
     names = set()
     for ec in exec_conns:
-        if ec.get('fromCardId') not in core_card_ids:
+        source_id = ec.get('fromCardId')
+        if source_id not in core_card_ids or (core_id is not None and source_id != core_id):
             continue
         mcp_id = ec.get('toMcpId', '')
         tool_name = ec.get('toToolName', '')

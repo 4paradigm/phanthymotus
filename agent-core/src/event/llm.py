@@ -2011,7 +2011,7 @@ class Event:
         """事件驱动：通过 collector 批量获取事件，每批跑一轮推理。"""
         while True:
             ev = await collector.next_trigger()
-            self._chat_only_active = bool(ev.get('_chat_only_channel') or ev.get('_web_knowledge'))
+            self._chat_only_active = bool(ev.get('_chat_only_channel') or ev.get('_web_question'))
             self._current_turn = []  # 本轮消息，无论成功失败都会保存
             self._current_index = None
             # 注册取消信号（用户消息可通过此信号中断 sensor turn）
@@ -2171,7 +2171,7 @@ class Event:
 
     def _save_current_turn(self, trigger_event: dict):
         """保存 _current_turn 到内存历史 + SQLite。"""
-        if trigger_event.get('_web_knowledge') or trigger_event.get('_private_turn'):
+        if trigger_event.get('_web_question') or trigger_event.get('_private_turn'):
             return
         # 保存前 compact：截断大 tool results，减少 tier1 历史占用
         turn = _compact_turn(self._current_turn)
@@ -2592,7 +2592,7 @@ class Event:
     async def _one_turn(self, trigger_event: dict, cancel_event: asyncio.Event | None = None,
                         reconsider_event: asyncio.Event | None = None):
         web = None
-        if request := trigger_event.get('_web_knowledge'):
+        if request := trigger_event.get('_web_question'):
             if not self._web_conversation or self._web_conversation.scope != request['scope']:
                 self._web_conversation = knowledge_qa.WebConversation(request['scope'])
             web = self._web_conversation

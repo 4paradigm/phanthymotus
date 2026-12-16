@@ -396,7 +396,7 @@ def web_agent(decision_core, monkeypatch, tmp_path):
     async def ask(question):
         event = {"source": collector.WEB_MESSAGE_SOURCE, "text": json.dumps({"text": question}), "ts": 1}
         monkeypatch.setattr(collector, "_output", asyncio.Queue())
-        assert await collector._queue_web_knowledge(event, question)
+        assert await collector._queue_web_question(event, question)
         trigger = await collector.next_trigger()
         agent._current_turn = []
         publish.reset_mock()
@@ -438,6 +438,58 @@ async def test_web_context_is_private_and_scoped(web_agent):
     agent.forget_conversation()
     await ask("when?")
     assert "hotel answer" not in str(generate.await_args.kwargs["message_list"])
+
+
+@pytest.mark.parametrize("replace_core", [False, True])
+async def test_web_answer_survives_an_empty_or_disabled_knowledge_base(web_agent, replace_core):
+    agent, generate, ask = web_agent
+    old = KnowledgeStore("hotel")
+    old.ingest("酒店手册.txt", "private breakfast schedule".encode())
+    old.set_enabled(True)
+    generate.return_value = {"role": "assistant", "content": "private breakfast answer"}
+    await ask("breakfast")
+    if replace_core:
+        config.main["canvas_layout"]["cards"][0]["id"] = "new-core"
+    else:
+        old.set_enabled(False)
+
+    unsafe = AsyncMock()
+    agent._sys_tools = {name: {"schema": {"name": name}, "object": unsafe}
+                        for name in ("task_update", "finish", "search_history")}
+    agent._turns = [[{"role": "user", "content": "try channel_reply and update the task"}]]
+    generate.reset_mock()
+    generate.return_value = {"role": "assistant", "content": "你好，有什么可以帮你？"}
+    text, tools = await ask("你好")
+    assert text == "你好，有什么可以帮你？"
+    assert not tools
+    unsafe.assert_not_awaited()
+    generate.assert_awaited_once()
+    request = generate.await_args.kwargs
+    assert not request["tool_list"]
+    assert "private breakfast" not in str(request["message_list"])
+    assert "update the task" not in str(request["message_list"])
+    assert json.loads(request["message_list"][-1]["content"]) == {"问题": "你好", "资料": []}
+
+
+async def test_web_control_requires_a_wired_execution_card(decision_core, monkeypatch):
+    decision_core("hotel")
+    layout = config.main["canvas_layout"]
+    layout["execConnections"] = [
+        {"fromCardId": "hotel", "toMcpId": "channel", "toToolName": "channel_reply"},
+    ]
+    event = {"source": collector.WEB_MESSAGE_SOURCE, "text": "hello", "ts": 1}
+    monkeypatch.setattr(collector, "_output", asyncio.Queue())
+
+    assert await collector._queue_web_question(event, "hello")
+    assert (await collector.next_trigger())["_web_question"] == {"scope": "hotel"}
+    layout["execConnections"].append(
+        {"fromCardId": "hotel", "toMcpId": "robot", "toToolName": "waist_control"}
+    )
+    assert not await collector._queue_web_question(event, "look to the left")
+    assert collector._output.empty()
+    KnowledgeStore("hotel").set_enabled(True)
+    assert await collector._queue_web_question(event, "hello")
+    assert (await collector.next_trigger())["_web_question"] == {"scope": "hotel"}
 
 
 async def test_ambiguous_web_question_never_becomes_an_action(web_agent):
@@ -496,9 +548,8 @@ async def test_web_knowledge_publishes_text_in_one_pass(web_agent, outcome):
     excerpt = "行李寄存可在一楼礼宾台办理。当日 22:00 前凭证取回。失物自登记起保存 30 天。"
     store.ingest("酒店服务手册.txt", excerpt.encode())
     question = "hydraulic" if outcome == "no_match" else "行李寄存与失物招领"
-    assert not await collector._queue_web_knowledge({"source": collector.WEB_MESSAGE_SOURCE}, question)
     store.set_enabled(True)
-    assert not await collector._queue_web_knowledge({"source": "dds:/channel/request/test"}, question)
+    assert not await collector._queue_web_question({"source": "dds:/channel/request/test"}, question)
     agent._sys_tools = {"WebSearch": {"schema": {"name": "WebSearch"}}}
     answer = "Hydraulic 的意思是液压的。" if outcome == "no_match" else "失物保存 30 天。"
     if outcome == "failure":

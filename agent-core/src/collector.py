@@ -1226,18 +1226,21 @@ def project_running() -> bool:
     return bool((config.main.get('core') or {}).get('project_running', False))
 
 
-async def _queue_web_knowledge(ev: dict, question: str) -> bool:
-    """Keep web knowledge questions out of mixed batches and steering."""
+async def _queue_web_question(ev: dict, question: str) -> bool:
+    """Keep text questions out of mixed batches and shared Agent history."""
     if ev['source'] != WEB_MESSAGE_SOURCE or not question.strip():
         return False
-    store = await knowledge.active_store((WEB_MESSAGE_SOURCE,))
-    if not store:
-        layout = config.main.get('canvas_layout') or {}
-        if len(canvas_binding.decision_core_ids(layout)) < 2 or canvas_binding.decision_core_for((ev['source'],)):
+    from channel.chat_only import REPLY_TOOL
+
+    sources = (WEB_MESSAGE_SOURCE,)
+    scope = canvas_binding.decision_core_for(sources)
+    # Preserve explicitly wired robot control when the knowledge base is disabled.
+    if scope and canvas_binding.bound_tool_names(core_id=scope) - {REPLY_TOOL}:
+        if not await knowledge.active_store(sources) and canvas_binding.decision_core_for(sources) == scope:
             return False
+
     trigger = _build_trigger([ev], urgent=True)
-    trigger.update(source=ev['source'], text=question.strip(),
-                   _web_knowledge={'scope': store.scope if store else None})
+    trigger.update(source=ev['source'], text=question.strip(), _web_question={'scope': scope})
     await _output.put(trigger)
     return True
 
@@ -1304,7 +1307,7 @@ async def _drain_loop():
         # 传感器读数每秒几十条，用不上这些事实，别为它们白解析一遍 JSON。
         facts = _event_facts(ev) if priority > 0 or 'asr' in source.lower() else None
         # Keep private web questions out of the global raw_input_info history.
-        if source == WEB_MESSAGE_SOURCE and facts and await _queue_web_knowledge(ev, facts.text):
+        if source == WEB_MESSAGE_SOURCE and facts and await _queue_web_question(ev, facts.text):
             continue
 
         if source not in _source_ring:

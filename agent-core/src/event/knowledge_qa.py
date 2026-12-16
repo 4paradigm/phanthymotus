@@ -21,27 +21,39 @@ class WebConversation:
     def __init__(self, scope: str | None):
         self.scope = scope
         self._history = []
+        self._uses_knowledge = False
         self._store = knowledge.KnowledgeStore(scope, (WEB_MESSAGE_SOURCE,)) if scope else None
 
     async def problem(self) -> str:
         if not self._store:
             return "请检查画布连线，网页输入需要连接到唯一的决策核心。"
-        active = await knowledge.active_store((WEB_MESSAGE_SOURCE,))
-        if not active or active.scope != self.scope or not self._store.is_current():
+        active = await knowledge.active_store((WEB_MESSAGE_SOURCE,)) if self._uses_knowledge else None
+        if not self._store.is_current():
             self._history.clear()
-            return "知识库已停用或决策核心已切换。"
+            return "决策核心已切换，请重新提问。"
+        if self._uses_knowledge and not active:
+            self._history.clear()
+            return "知识库已停用，请重新提问。"
         return ""
 
     async def prepare(self, question: str, emit) -> list[dict]:
         if not self._store:
             return []
-        query = question[:knowledge.MAX_QUERY]
-        await emit({"type": "mcp_call", "payload": {"tool": "search_knowledge", "args": {"query": query}}})
-        result = await self._store.lookup(query)
-        excerpts = [item["excerpt"] for item in result.get("results", [])]
-        await emit({"type": "mcp_result", "payload": {
-            "tool": "search_knowledge", "result": result.get("error", f"检索到 {len(excerpts)} 段资料"),
-        }})
+        active = await knowledge.active_store((WEB_MESSAGE_SOURCE,))
+        uses_knowledge = bool(active and active.scope == self.scope)
+        if uses_knowledge != self._uses_knowledge:
+            self._history.clear()
+        self._uses_knowledge = uses_knowledge
+
+        excerpts = []
+        if uses_knowledge:
+            query = question[:knowledge.MAX_QUERY]
+            await emit({"type": "mcp_call", "payload": {"tool": "search_knowledge", "args": {"query": query}}})
+            result = await self._store.lookup(query)
+            excerpts = [item["excerpt"] for item in result.get("results", [])]
+            await emit({"type": "mcp_result", "payload": {
+                "tool": "search_knowledge", "result": result.get("error", f"检索到 {len(excerpts)} 段资料"),
+            }})
         content = json.dumps({"问题": question, "资料": excerpts}, ensure_ascii=False)
         return [*self._history, {"role": "user", "content": content}]
 
