@@ -183,6 +183,81 @@ the review is posted either way.
 - A suite reported as "could not be run" is an agent-side problem. Say nothing
   about it; it is not a fact about this PR.
 
+## Merge bar: lean, root-cause, layered
+
+Three standards every PR must meet before it can merge. A violation of any of
+them is a finding under **Issues**, not a suggestion — name the `file:line` and
+say what to delete or move.
+
+### 1. Lean: no redundant, dead or unrelated code
+
+The diff should contain what the change needs and nothing else. Flag:
+
+- **Dead code** — functions, branches, parameters, config keys, formats or ports
+  that nothing in this PR (or on `main`) calls, reads or wires. A parser for an
+  input no card produces, a format string registered but never declared by any
+  driver, a parameter that every caller leaves at its default. "Might be useful
+  later" is not a reason to merge it.
+- **Redundancy** — a second implementation of something the repo already has
+  (search before accepting a new helper), two code paths doing the same job, a
+  value cached in two places, copy-pasted blocks that differ by a constant.
+- **Unrelated changes** — reformatting, renames, drive-by refactors or fixes
+  outside the PR's stated purpose. Ask for them to go in their own PR.
+- **Leftovers** — debug prints, commented-out code, TODOs with no owner, test
+  fixtures nothing uses.
+
+Prefer the smaller diff. If the same behaviour can be had by deleting code
+rather than adding it, say so.
+
+### 2. Fix the cause, not the symptom — no "flying wires"
+
+A fix must sit where the problem is, not where it happened to show up. Flag
+patches that make one symptom go away by bypassing the system's normal path:
+
+- special-casing one device, robot or vendor name inside shared code
+  (`if "tianyi" in name`, a whitelist of vendor strings) instead of fixing the
+  contract or the device's declaration;
+- a component reaching around the normal channel — calling another card's MCP
+  tool directly, publishing on another component's topic, hard-coding a topic
+  or port that should come from the canvas / descriptor, reading or writing
+  another object's private attributes (`other._lock`, `plugin._state`);
+- a hard-coded constant, sleep, retry or try/except that hides a race or a wrong
+  value rather than removing it;
+- a flag or mode added so the new path can skip a check the old path relies on.
+
+When you flag one, say where the real fix belongs (which file, which contract,
+which layer). If the PR description names a symptom, check that the diff
+addresses its cause.
+
+### 3. Do not break the layer architecture
+
+The four layers and what each may do:
+
+| Layer | Owns | Must not |
+|-------|------|----------|
+| **Driver** (`phanthymotus-driver`) | Talking to one device; exposes MCP tools and DDS topics with declared formats | Contain decision logic, call other drivers, or import from `phanthymotus` |
+| **Perception** (`perception/`) | Turning sensor data into events (ASR, TTS, vision); on-robot inference | Drive actuators or call a driver's tools; scatter new per-robot branches outside the existing platform/runtime selection |
+| **ActuCore** (`actucore/`) | Executing behaviours (navigation, VLA) from sensor topics to control topics | Talk to a vendor SDK directly, or bypass the control contract (`motus.control/1`) to reach a driver |
+| **Agent Core** (`agent-core/`) | Orchestration: LLM loop, canvas wiring, MCP registry, DDS bridge | Contain device-specific code paths; the canvas and the declared formats/descriptors are how it learns about a device |
+
+Layers meet only through the published contracts: MCP tools (`tools/list`,
+`configSchema`, `x-action-params`), DDS topics with a `topic_out[].format`, and
+the descriptors those carry (`control_interface`, `scan_interface`, …). Flag:
+
+- an import across layers, or code in one layer that knows another layer's
+  internals;
+- a new contract field, format or tool added on one side with no consumer on the
+  other, or a consumer relying on something no producer declares;
+- changing an existing contract (reordering ports, renaming a format, changing a
+  payload layout) without updating every producer and consumer, and the doc that
+  specifies it (`phanthymotus-driver/README_dev.md`, `phanthymotus/README.md`);
+- device- or vendor-specific knowledge pushed up into Agent Core or ActuCore
+  instead of being declared by the driver.
+
+A cross-repo change (driver + `phanthymotus`) is two PRs with matching branch
+names; review each for whether it can merge without the other, and say in which
+order they must land.
+
 ## Correctness, in priority order
 
 1. **Correctness** — bugs, races, unhandled errors, wrong logic. State the
@@ -190,8 +265,10 @@ the review is posted either way.
 2. **Security** — unvalidated input, unsafe subprocess or shell use, path
    traversal, secrets in logs.
 3. **Architecture** — does the change respect the Agent Core / Perception /
-   Driver separation, and the MCP boundary between them?
-4. **Quality** — naming, dead code, duplicated logic, missing error handling.
+   ActuCore / Driver separation and the contracts between them? See "Merge bar"
+   above.
+4. **Quality** — lean diff (no dead, redundant or unrelated code), naming,
+   missing error handling.
 
 ## How to review
 

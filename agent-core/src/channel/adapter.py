@@ -17,6 +17,7 @@ adapter 负责上传到平台。
 """
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Awaitable
 
@@ -26,6 +27,7 @@ KIND_IMAGE = 'image'
 KIND_VIDEO = 'video'
 KIND_AUDIO = 'audio'
 KIND_FILE  = 'file'
+_DEDUP_MAX = 512
 
 
 @dataclass
@@ -66,6 +68,8 @@ class InboundMessage:
     lan_message_id: str = ''  # Wire ID; message_id is namespaced by authenticated peer
     lan_reply_channel_id: str = ''
     in_reply_to: str = ''
+    # Optional lazy media load, called by ChannelManager only after admission.
+    prepare_attachments: Callable[[], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -85,7 +89,7 @@ class OutboundMessage:
     cancel_event: object | None = None  # Optional local cancellation for long LAN exchanges
 
 
-# 收到消息时的回调签名
+# True means accepted; False/None means rejected or an unreported legacy result.
 OnMessageCallback = Callable[[InboundMessage], Awaitable[bool | None]]
 
 
@@ -131,6 +135,23 @@ class ChannelAdapter(ABC):
         self.config = config
         self._on_message = on_message
         self._running = False
+        self._seen_ids: OrderedDict[str, None] = OrderedDict()
+        self._duplicate_drops = 0
+
+    def _is_duplicate(self, message_id: str) -> bool:
+        """Remember the last 512 distinct IDs; duplicate hits do not refresh the window."""
+        if not message_id:
+            return False
+        if message_id in self._seen_ids:
+            self._duplicate_drops += 1
+            if self._duplicate_drops == 1 or self._duplicate_drops % 100 == 0:
+                print(f'[{self.platform}] duplicate messages dropped: '
+                      f'count={self._duplicate_drops} latest_id={str(message_id)[:128]!r}')
+            return True
+        self._seen_ids[message_id] = None
+        if len(self._seen_ids) > _DEDUP_MAX:
+            self._seen_ids.popitem(last=False)
+        return False
 
     @property
     def is_running(self) -> bool:
@@ -158,6 +179,10 @@ class ChannelAdapter(ABC):
     async def health_check(self) -> tuple[bool, str]:
         """返回 (是否连通, 失败原因)。默认只看 _running，子类应重写为真实探测。"""
         return (self._running, '' if self._running else 'adapter not running')
+
+    def should_auto_reconnect(self) -> bool:
+        """需要人工处理的连接状态可由适配器禁止自动重连。"""
+        return True
 
     def status(self) -> str:
         """返回当前状态：connected / degraded / disconnected。

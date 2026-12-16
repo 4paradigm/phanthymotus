@@ -170,7 +170,10 @@ export function targetLabel(br) {
   const name = br.driver_path || br.target || 'build';
   // A job can hold two perception builds — without the variant they render as
   // duplicates of each other.
-  return br.variant ? `${name} (jetson-jp${br.variant})` : name;
+  if (!br.variant) return name;
+  // `driveos7.0` is already the tag suffix; JetPack variants are bare versions.
+  const suffix = br.variant.startsWith('driveos') ? br.variant : `jetson-jp${br.variant}`;
+  return `${name} (${suffix})`;
 }
 
 /** "owner/repo" -> "repo", which is what disambiguates in this UI. */

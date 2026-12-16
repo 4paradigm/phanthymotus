@@ -1278,6 +1278,12 @@ class VideoDepthPerceptionPlugin:
                         lambda text: setattr(self, "_model_load_status", text), "DepthART Metric-S")
                     paths = ensure_depthart_model(os.environ.get("DEPTHART_MODEL_DIR", "/models/depthart"),
                                                   progress_cb=progress_cb)
+                    if "depthart.onnx" in paths:
+                        # DRIVE OS 7: no engine — the ONNX on ONNX Runtime CUDA.
+                        from plugins.depthart_runtime import DepthARTOnnxSession
+                        self._model_load_status = "Loading DepthART Metric-S (ONNX Runtime)"
+                        self._model = DepthARTOnnxSession(paths["depthart.onnx"])
+                        return
                     engine, plugin = paths["depthart.engine"], paths["libdepthart_selective_scan_trt.so"]
                 self._model_load_status = "Loading DepthART Metric-S engine"
                 self._model = DepthARTSession(engine, plugin)

@@ -181,8 +181,10 @@ class YamNetLite:
             raise FileNotFoundError("YAMNet model not found: %s" % path)
         try:
             from tflite_runtime.interpreter import Interpreter
-        except ImportError as error:
-            raise RuntimeError("tflite-runtime is not installed") from error
+        except ModuleNotFoundError as error:
+            if error.name != "tflite_runtime":
+                raise
+            from ai_edge_litert.interpreter import Interpreter
 
         self.labels = labels_from_model(path)
         self._interpreter = Interpreter(model_path=str(path), num_threads=NUM_THREADS)

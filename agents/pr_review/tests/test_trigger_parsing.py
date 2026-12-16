@@ -17,9 +17,13 @@ import re
 import pytest
 
 from agents.pr_review.comments import format_help_message
+from agents.pr_review.builder import log_filename
 from agents.pr_review.models import (
     SUPPORTED_JP_VERSIONS,
+    BuildTarget,
+    build_label,
     parse_trigger_command,
+    variant_script_args,
 )
 
 
@@ -115,6 +119,43 @@ def test_an_unrecognised_argument_is_logged(caplog):
     with caplog.at_level("WARNING"):
         parse("/request_bot_review jpp61")
     assert "jpp61" in caplog.text
+
+
+# ── DRIVE OS (dos7) ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("token", ["dos7", "dos70", "dos7.0", "DOS7", "driveos7",
+                                   "driveos7.0", "driveos-7", "dos"])
+def test_every_driveos_spelling_resolves_to_driveos_7_0(token):
+    assert parse(f"/request_bot_review {token}")["perception_variants"] == ["driveos7.0"]
+
+
+def test_dos7_alone_asks_for_perception_and_next_to_actucore_only_actucore():
+    assert parse("/request_bot_review dos7")["force_targets"] == ["perception"]
+    assert parse("/request_bot_review actucore dos7")["force_targets"] == ["actucore"]
+
+
+def test_jetpack_and_driveos_can_be_asked_for_together():
+    assert parse("/request_bot_review jp61 dos7")["perception_variants"] == ["6.1", "driveos7.0"]
+
+
+@pytest.mark.parametrize("token", ["dos8", "dos7.5", "driveos6"])
+def test_an_unsupported_driveos_version_is_dropped(token):
+    assert parse(f"/request_bot_review {token}")["perception_variants"] == []
+
+
+def test_a_driveos_variant_builds_with_driveos_version_and_is_labelled_by_its_tag_suffix():
+    assert variant_script_args("driveos7.0") == ["--driveos-version", "7.0"]
+    assert variant_script_args("6.1") == ["--jp-version", "6.1"]
+    assert build_label(BuildTarget.PERCEPTION, None, "driveos7.0") == "perception (driveos7.0)"
+    assert build_label(BuildTarget.PERCEPTION, None, "6.1") == "perception (jetson-jp6.1)"
+    assert log_filename(0, BuildTarget.ACTUCORE, None, "driveos7.0") == "0-actucore-driveos7.0.log"
+
+
+def test_the_help_advertises_dos7_and_it_parses():
+    help_text = format_help_message()
+    assert "/request_bot_review dos7" in help_text
+    assert parse("/request_bot_review dos7")["perception_variants"] == ["driveos7.0"]
 
 
 # ── The help message and the parser must agree ───────────────────────────────

@@ -19,6 +19,8 @@ def get_session(session_id: str):
     turns = chat_history.get_session_turns(session_id)
     return {
         'session_id': session_id,
+        # 已压缩部分的摘要。一般和 messages 重复；轮次没写进库时它是唯一的记录
+        'rolling_summary': chat_history.get_rolling_summary(session_id),
         'messages': [t['messages'] for t in turns],
         'turn_times': [
             {'started_at': t['started_at'], 'updated_at': t['updated_at']}

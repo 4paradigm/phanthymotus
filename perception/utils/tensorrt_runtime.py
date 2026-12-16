@@ -24,6 +24,7 @@ import ctypes.util
 import json
 import logging
 import math
+import re
 import threading
 from pathlib import Path
 
@@ -61,7 +62,30 @@ _TRT_FAMILIES = {8: "jp511", 10: "jp61"}
 _FAMILY_ALIASES = {
     "511": "jp511", "jp511": "jp511", "jp5": "jp511",
     "61": "jp61", "jp61": "jp61", "jp6": "jp61",
+    "dos70": "dos70", "driveos7": "dos70", "driveos-7": "dos70",
 }
+
+# NVIDIA DRIVE OS 7 (Thor; the AgiBot A3's ADU) also runs TensorRT 10 — 10.13 —
+# so the major alone would hand it Orin plans built for TensorRT 10.4, which do
+# not load on a different GPU. Its kernel is the tell, the same way
+# agent-core/src/hostarch.py tells it apart: an NVIDIA BSP kernel (`-tegra`)
+# on the 6.1 line, which no JetPack release uses. A host property read at
+# runtime — like the TensorRT version — not an image ENV or build argument.
+_DRIVEOS_FAMILY = "dos70"
+_DRIVEOS_KERNEL_RE = re.compile(r"\b6\.1\.\d+\S*-tegra\b")
+
+
+def _kernel_string() -> str:
+    try:
+        with open("/proc/version") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def on_driveos() -> bool:
+    """True on an NVIDIA DRIVE OS 7 host (see _DRIVEOS_KERNEL_RE)."""
+    return bool(_DRIVEOS_KERNEL_RE.search(_kernel_string()))
 
 
 def tensorrt_version() -> str:
@@ -74,7 +98,7 @@ def tensorrt_version() -> str:
 
 
 def tensorrt_family(version: str | None = None) -> str:
-    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61").
+    """Map the runtime TensorRT version to an engine family ("jp511"/"jp61"/"dos70").
 
     Passing an explicit `version` skips importing tensorrt (used by tests and
     by manifests that want to describe both families).
@@ -104,6 +128,8 @@ def tensorrt_family(version: str | None = None) -> str:
     family = _TRT_FAMILIES.get(major)
     if family is None:
         raise TensorRTError(f"Unsupported TensorRT version: {text}")
+    if major == 10 and on_driveos():
+        return _DRIVEOS_FAMILY
     return family
 
 
