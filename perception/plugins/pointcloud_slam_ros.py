@@ -1100,7 +1100,7 @@ class RtabmapNode(Node):
                     local = self._motion.timeline.relative(rgb_stamp, stamp) @ mount
         registration = np.linalg.inv(local) @ matrix
         if measured_depth is None:
-            depth = project_depth(points[::max(1, (len(points)+99999)//100000)], registration,
+            depth = project_depth(points[::max(1, (len(points)+29999)//30000)], registration,
                                   self._rgb.K, self._rgb.width, self._rgb.height)
         else:
             depth = project_measured_depth(measured_depth, registration, self._rgb.K,
