@@ -11,6 +11,7 @@ Run: python -m pytest perception/tests -q
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -427,6 +428,33 @@ def test_scan_by_photo_without_an_argument(card):
     plugin, _, _ = card
     result = plugin.dispatch("barcode", {"action": "scan_by_photo"})
     assert result["ok"] is False and result["reason"] == "bad_input"
+
+
+def test_hit_log_redacts_payload_and_source(monkeypatch, caplog):
+    url = "https://internal.example/private-path-7788/label.png?sig=QUERY_SECRET_4455"
+    codes = [
+        {"format": "QRCode", "text": "PAYLOAD_1234 中文凭证 TOKEN_SECRET_9912", "valid": True},
+        {"format": "Code128", "text": "https://code.example/?key=VALUE_8844", "valid": True},
+    ]
+    plugin, _, _ = _make_plugin(monkeypatch, decoder=_DecoderProbe(codes=codes))
+    monkeypatch.setattr(barcode_plugin, "load_image_bytes", lambda *a, **kw: (b"image", url))
+
+    with caplog.at_level(logging.INFO, logger=barcode_plugin.log.name):
+        result = plugin.dispatch("barcode", {"action": "scan_by_url", "url": url})
+
+    assert "[barcode] count=2 formats=QRCode,Code128 elapsed_ms=1" in caplog.messages
+    for marker in ("PAYLOAD_1234", "中文凭证", "TOKEN_SECRET_9912", "code.example",
+                   "VALUE_8844", "internal.example", "private-path-7788", "QUERY_SECRET_4455"):
+        assert marker not in caplog.text
+    assert result == {
+        "ok": True,
+        "count": 2,
+        "codes": codes,
+        "source": url,
+        "image": {"width": 200, "height": 100},
+        "elapsed_ms": 1,
+        "note": barcode_plugin._UNTRUSTED_NOTE,
+    }
 
 
 def test_scan_by_url_rejects_a_non_http_scheme(card):

@@ -28,7 +28,7 @@ Consequences worth knowing before changing anything here:
 
 **A decoded payload is untrusted text.** It is attacker-chosen, and this card
 feeds it directly into an LLM's context. Hence the `max_text_chars` cap (with
-`truncated` stated, never silent), `escape_log_text` on every logged payload,
+`truncated` stated, never silent), the omission of decoded payloads and scan sources from hit logs,
 and the warning in the tool description. A sticker is not an instruction.
 
 Fiducial markers (ArUco / AprilTag) are deliberately **not** here: their
@@ -722,11 +722,10 @@ class BarcodeScanPlugin:
 
     def _ok(self, result: dict, source: str, extra: dict) -> dict:
         codes = result["codes"]
-        log.info("[barcode] %d code(s) from %s: %s", len(codes),
-                 escape_log_text(source),
-                 escape_log_text(", ".join(
-                     f"{code['format']}={code['text'][:64]}" for code in codes
-                 )))
+        log.info("[barcode] count=%d formats=%s elapsed_ms=%d",
+                 len(codes),
+                 ",".join(code["format"] for code in codes),
+                 result["elapsed_ms"])
         return {
             "ok": True,
             "count": len(codes),

@@ -4312,7 +4312,7 @@ an LLM's context. Hence, and please keep all three:
 
 * `max_text_chars` (2048) truncates, and says `truncated: true` — never silently,
   because an LLM acting on a URL that lost its tail acts on a different URL;
-* every logged payload goes through `escape_log_text`;
+* hit logs record only count, symbology formats, and `elapsed_ms` — never the decoded payload or scan source;
 * the warning rides along in both the tool description *and* every hit's `note`.
   The description is read once at registration; the note travels with the payload
   it is about.
