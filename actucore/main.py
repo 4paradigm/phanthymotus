@@ -143,8 +143,21 @@ class ActuCoreBundle:
             self._plugins.append(NaviPlugin(plugins_cfg["navi"], executor))
             log.info("NaviPlugin loaded")
 
+        if plugins_cfg.get("speaker_facing", {}).get("enabled", False):
+            from plugins.speaker_facing import SpeakerFacingPlugin
+            self._plugins.append(SpeakerFacingPlugin(plugins_cfg["speaker_facing"], executor))
+
         if not self._plugins:
             log.info("no cards enabled — ActuCore is running as an empty MCP host")
+
+    def shutdown(self):
+        for plugin in self._plugins:
+            shutdown = getattr(plugin, "shutdown", None)
+            if shutdown:
+                try:
+                    shutdown()
+                except Exception:
+                    log.exception("plugin shutdown failed: %s", plugin.PREFIX)
 
     def get_all_tools(self) -> list:
         """Every card's schema. One broken card must not take the rest with it.
@@ -461,6 +474,7 @@ def main():
         # `executor.shutdown()` 会让 `spin()` 返回，所以在 `rclpy.shutdown()` 之前
         # 把线程 join 掉 —— 让 C++ 那边在解释器还活着的时候退干净。超时是兜底：
         # 关不干净也不能把关机卡死，daemon 线程本来就会被强制收走。
+        _bundle.shutdown()
         executor.shutdown()
         spin_thread.join(timeout=5.0)
         if spin_thread.is_alive():

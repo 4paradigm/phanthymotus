@@ -210,6 +210,10 @@ class PerceptionBundle:
                 log.error("StreamPlugin failed to load; continuing without stream",
                           exc_info=True)
 
+        if plugins_cfg.get("avspeaker", {}).get("enabled", False):
+            from plugins.avspeaker import AVSpeakerPlugin
+            self._plugins.append(AVSpeakerPlugin(plugins_cfg["avspeaker"], executor))
+
         if plugins_cfg.get("vop", {}).get("enabled", False):
             import re, socket
             namespace = plugins_cfg["vop"].get("namespace", "").strip()
