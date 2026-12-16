@@ -9,6 +9,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import time
 
 from utils.cv2_compat import cuda_available
 from utils.dds_transport import receive_environment
@@ -33,7 +34,8 @@ def _g2o_available():
         return False
 
 
-def reprocess_database(database_path, *, timeout_s=45., use_g2o=None):
+def reprocess_database(database_path, *, timeout_s=30., use_g2o=None, force_3dof=False,
+                       voxel_size_m=0.08, max_obstacle_height_m=None):
     """Run an offline global proximity loop-closure & graph optimization pass before saving.
 
     Skips cleanly if `rtabmap-reprocess` is unavailable, times out, or fails verification,
@@ -45,9 +47,12 @@ def reprocess_database(database_path, *, timeout_s=45., use_g2o=None):
         return False
     g2o = _g2o_available() if use_g2o is None else bool(use_g2o)
     tmp_db = db.with_name(f'.{db.stem}.{os.getpid()}.reprocess.db')
+    voxel = str(float(voxel_size_m)) if isinstance(voxel_size_m, (int, float)) and not isinstance(voxel_size_m, bool) and voxel_size_m > 0 else '0.08'
     cmd = [
         exe,
         '--Reg/Strategy', '1',
+        '--Icp/VoxelSize', voxel,
+        '--Grid/CellSize', voxel,
         '--RGBD/ProximityBySpace', 'true',
         '--RGBD/ProximityMaxGraphDepth', '0',
         '--RGBD/ProximityPathMaxNeighbors', '10',
@@ -59,7 +64,16 @@ def reprocess_database(database_path, *, timeout_s=45., use_g2o=None):
     ]
     if g2o:
         cmd.extend(['--Optimizer/Robust', 'true'])
+        if not force_3dof:
+            cmd.extend(['--Optimizer/GravitySigma', '0.3'])
+    if force_3dof:
+        cmd.extend(['--Reg/Force3DoF', 'true'])
+    if (not isinstance(max_obstacle_height_m, bool)
+            and isinstance(max_obstacle_height_m, (int, float))
+            and max_obstacle_height_m > 0):
+        cmd.extend(['--Grid/MaxObstacleHeight', str(float(max_obstacle_height_m))])
     cmd.extend([str(db), str(tmp_db)])
+    started = time.monotonic()
     try:
         orig_nodes = 0
         with sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro&immutable=1', uri=True) as conn:
@@ -76,10 +90,13 @@ def reprocess_database(database_path, *, timeout_s=45., use_g2o=None):
         if new_nodes < orig_nodes:
             return False
         os.replace(tmp_db, db)
-        log.info('[rtabmap] offline reprocess succeeded (%d nodes, g2o=%s)', new_nodes, g2o)
+        elapsed = time.monotonic() - started
+        log.info('[rtabmap] offline reprocess succeeded (%d nodes, g2o=%s, 3dof=%s, %.2fs)',
+                 new_nodes, g2o, bool(force_3dof), elapsed)
         return True
     except Exception as exc:
-        log.warning('[rtabmap] offline reprocess skipped: %s', exc)
+        elapsed = time.monotonic() - started
+        log.warning('[rtabmap] offline reprocess skipped after %.2fs: %s', elapsed, exc)
         return False
     finally:
         try:
@@ -203,6 +220,8 @@ def mapping_parameters(database_path, namespace, settings):
             parameters['Grid/MaxObstacleHeight'] = str(float(max_obs_h))
     if settings.get('force_3dof') and not is_optical:
         parameters['Reg/Force3DoF'] = 'true'
+    elif _g2o_available() and not is_optical:
+        parameters['Optimizer/GravitySigma'] = '0.3'
     parameters.update(native_overrides(settings.get('native_parameters', {})))
     return parameters
 

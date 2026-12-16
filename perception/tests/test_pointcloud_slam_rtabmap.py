@@ -322,10 +322,15 @@ def test_g2o_runtime_detection_enables_robust_optimizer(tmp_path, monkeypatch):
     params = mod.mapping_parameters(tmp_path / 'g2o.db', '/private/g2o', cfg)
     assert params['Optimizer/Strategy'] == '1'
     assert params['Optimizer/Robust'] == 'true'
+    assert params['Optimizer/GravitySigma'] == '0.3'
+    planar = mod.mapping_parameters(tmp_path / 'g2o_3dof.db', '/private/g2o', dict(cfg, force_3dof=True))
+    assert planar['Reg/Force3DoF'] == 'true'
+    assert 'Optimizer/GravitySigma' not in planar
     monkeypatch.setattr(mod, '_g2o_available', lambda: False)
     toro = mod.mapping_parameters(tmp_path / 'toro.db', '/private/toro', cfg)
     assert toro['Optimizer/Strategy'] == '0'
     assert 'Optimizer/Robust' not in toro
+    assert 'Optimizer/GravitySigma' not in toro
 
 
 def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_success(tmp_path, monkeypatch):
@@ -352,7 +357,11 @@ def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_su
 
     monkeypatch.setattr(mod.shutil, 'which', lambda name: '/usr/local/bin/rtabmap-reprocess')
     monkeypatch.setattr(mod.subprocess, 'run', _fake_run)
-    assert mod.reprocess_database(db, use_g2o=True) is True
+    assert mod.reprocess_database(db, use_g2o=True, force_3dof=True, voxel_size_m=0.06, max_obstacle_height_m=2.0) is True
     assert '--Optimizer/Robust' in seen_cmd
+    assert '--Reg/Force3DoF' in seen_cmd
+    assert '--Icp/VoxelSize' in seen_cmd and '0.06' in seen_cmd
+    assert '--Grid/MaxObstacleHeight' in seen_cmd and '2.0' in seen_cmd
+    assert '--Optimizer/GravitySigma' not in seen_cmd
     with sqlite3.connect(db) as conn:
         assert conn.execute('SELECT COUNT(*) FROM Node').fetchone()[0] == 4

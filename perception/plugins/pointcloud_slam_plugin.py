@@ -843,10 +843,22 @@ class PointCloudSlamPlugin:
                 if artifacts['segments']:
                     if self._session_settings.get('reprocess_on_save', True):
                         from .pointcloud_slam_rtabmap import reprocess_database
+                        child_frame = str(self._session_settings.get('child_frame') or '').lower()
+                        pose_ref = str(self._session_settings.get('pose_reference') or '').lower()
+                        is_optical = (
+                            pose_ref == 'camera_optical'
+                            or 'optical' in child_frame
+                            or (pose_ref != 'body' and any(tok in child_frame for tok in ('camera', 'depth', 'color', 'rgb', 'cam')))
+                        )
+                        reprocess_kw = dict(
+                            force_3dof=bool(self._session_settings.get('force_3dof')) and not is_optical,
+                            voxel_size_m=self._session_settings.get('voxel_size_m', 0.08),
+                            max_obstacle_height_m=None if is_optical else self._session_settings.get('max_obstacle_height_m', 2.0),
+                        )
                         for seg in artifacts['segments']:
                             db_path = seg.get('database')
                             if db_path:
-                                reprocess_database(db_path)
+                                reprocess_database(db_path, **reprocess_kw)
                     map_id, revision, _ = save_rtabmap_revision(_ARCHIVE_DIR, artifacts,
                         self._session_settings, self._map_name, self._bound_map_id, save_request,
                         append_to_bound=self._bound_map_id is not None)
