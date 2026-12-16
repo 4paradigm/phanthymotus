@@ -89,9 +89,9 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['RGBD/ProximityPathMaxNeighbors'] == '5'
     assert params['RGBD/NeighborLinkRefining'] == 'false'
     assert params['RGBD/LocalRadius'] == '6.0'
-    assert params['RGBD/LinearUpdate'] == '0.15'
-    assert params['RGBD/AngularUpdate'] == '0.15'
-    assert params['Mem/STMSize'] == '20'
+    assert 'RGBD/LinearUpdate' not in params
+    assert 'RGBD/AngularUpdate' not in params
+    assert 'Mem/STMSize' not in params
     assert 'Icp/MaxCorrespondenceDistance' not in params
     assert 'Icp/CorrespondenceRatio' not in params
     assert params['RGBD/LoopCovLimited'] == 'true'

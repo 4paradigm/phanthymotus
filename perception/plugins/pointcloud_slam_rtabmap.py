@@ -173,10 +173,7 @@ def mapping_parameters(database_path, namespace, settings):
         # unlimited graph-depth proximity loop closure with multi-frame submaps.
         parameters.update({'Reg/Strategy': '1',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
-                           'Mem/STMSize': '20',
                            'Rtabmap/DetectionRate': '2',
-                           'RGBD/LinearUpdate': '0.15',
-                           'RGBD/AngularUpdate': '0.15',
                            'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
                            'RGBD/OptimizeMaxError': '3.0',
