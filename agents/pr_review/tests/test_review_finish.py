@@ -92,3 +92,19 @@ def test_repeatedly_cut_off_finish_posts_the_prose_marked_incomplete(monkeypatch
     assert "incomplete, not clean" in result.markdown
     assert "queue check never fires" in result.markdown
     assert "No issues found" not in result.markdown
+
+
+def test_gateway_refusal_is_marked_refused_and_not_connection_errors():
+    assert ra.is_refusal('HTTP 400 ...{"message":"此类会话已被官方拒答，请不要继续尝试，否则将扣除保证金"}')
+    assert not ra.is_refusal("ConnectError: [Errno 111] Connection refused")
+
+
+def test_refused_round_sets_refused(monkeypatch):
+    agent = make_agent(monkeypatch, [])
+
+    async def refuse(self, client, messages, rnd, tool_choice="auto"):
+        raise RuntimeError('HTTP 400: {"error":{"message":"此类会话已被官方拒答"}}')
+
+    monkeypatch.setattr(ra.ReviewAgent, "_call_with_retry", refuse)
+    result = asyncio.run(agent.run())
+    assert result.refused and result.stopped_reason == "error"

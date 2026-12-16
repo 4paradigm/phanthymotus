@@ -10,6 +10,7 @@ survives a restart and shows in-flight work as it happens.
 """
 
 import asyncio
+import dataclasses
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,7 @@ from .tester import (
 )
 from .pr_context import PRContext, build_pr_context
 from .review_agent import PRFacts, ReviewAgent
+from .repo_tools import RepoRefs, Views, linked_prs
 from .review_trace import ReviewTrace
 from .reviewer import infra_files, large_files, run_rule_checks
 from .store import JobStore
@@ -332,13 +334,19 @@ async def _run_once(
             "comments_dropped": pr_ctx.comments_dropped,
         }
 
+        # What the reviewer may read beyond the checkout: main of every repo
+        # this service watches, this PR's head, and any PR its text links to.
+        views = await _review_views(job, config, workspace_mgr, worktree, pr_ctx)
+
         # Retried in place rather than by failing the job: the worktree is
         # already here and the images are already built, so a second pass costs
         # one review while a job-level retry would rebuild and re-publish every
         # image to ask the same question again.
+        review_cfg = config
+        refused_by = ""
         for review_attempt in range(1, REVIEW_ATTEMPTS + 1):
             agent = ReviewAgent(
-                config,
+                review_cfg,
                 worktree,
                 build_context(
                     job.repo_full_name, targets, driver_paths, changed_files
@@ -357,15 +365,35 @@ async def _run_once(
                     test_failure_text=failure_context(
                         job.test_results, config.test_context_max_chars
                     ),
+                    repos_text=views.describe(),
                 ),
                 # Records what the loop did, streamed to disk so the dashboard
                 # can follow a review in progress rather than only see the
                 # verdict.
                 trace=ReviewTrace(store.review_trace_path(job.id)),
-                on_round=_round_reporter(job, store, config.llm_model),
+                on_round=_round_reporter(job, store, review_cfg.llm_model),
                 attempt=review_attempt,
+                views=views,
             )
             result = await agent.run()
+            if result.refused:
+                # Never the same model again: the gateway charges the deposit
+                # for repeated attempts at a refused conversation. One pass with
+                # the fallback model instead, said so on the PR.
+                fallback = config.llm_fallback_model
+                if not refused_by and fallback and fallback != review_cfg.llm_model:
+                    refused_by = review_cfg.llm_model
+                    logger.warning(f"Job {job.id}: {refused_by} declined this PR "
+                                   f"({result.error}); reviewing with {fallback}")
+                    review_cfg = dataclasses.replace(config, llm_model=fallback)
+                    continue
+                result.markdown = (
+                    f"_`{review_cfg.llm_model}` declined to review this PR "
+                    "(upstream policy refusal). Not retried: the gateway "
+                    "penalises repeated attempts at a refused conversation._"
+                )
+                result.empty = False
+                break
             # Anything the model actually wrote is worth posting, even from a
             # loop that ended badly — so only a wholly empty failure repeats.
             if not (result.stopped_reason == "error" and result.empty):
@@ -377,6 +405,11 @@ async def _run_once(
                     f"({review_attempt + 1}/{REVIEW_ATTEMPTS})"
                 )
 
+        if refused_by and not result.refused:
+            result.markdown = (
+                f"> Reviewed by `{review_cfg.llm_model}`: `{refused_by}` declined "
+                "this PR (upstream policy refusal).\n\n" + result.markdown
+            )
         job.review_text = result.markdown
         job.review_rounds = result.rounds
         job.review_stopped_reason = result.stopped_reason
@@ -417,6 +450,22 @@ async def _run_once(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+async def _review_views(job, config, workspace_mgr, worktree, pr_ctx) -> Views:
+    """Pin the refs a review may read and wrap them for the tools."""
+    texts = [pr_ctx.title, pr_ctx.description] + [c.get("body", "") for c in pr_ctx.comments]
+    linked = linked_prs(texts, tuple(config.repo_names), job.repo_full_name, job.pr_number)
+    repos = {}
+    for full in config.repo_names:
+        refs = ["main"]
+        if full == job.repo_full_name:
+            refs.append(f"pull/{job.pr_number}")
+        refs += linked.get(full, [])
+        pinned = await workspace_mgr.pin_refs(full, refs)
+        if pinned:
+            repos[full.split("/")[-1]] = RepoRefs(workspace_mgr.bare_path(full), pinned)
+    return Views(job.repo_full_name.split("/")[-1], repos, Path(worktree))
 
 
 async def _build_pr_context(
