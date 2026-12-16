@@ -114,14 +114,191 @@ def test_a_voicepack_chosen_earlier_survives_a_rebuild(_female):
     assert holder["adapter"].cfg["phanthyvoice_voicepack"] == "温暖柔和-女声"
 
 
-def test_every_engine_has_a_pinned_archive_per_supported_jetpack_line():
+def test_every_engine_has_a_pinned_archive_per_supported_platform_line():
     archives = model_downloader.KOKORO_TRT_ARCHIVES
     assert set(archives) == set(TRT_ENGINES)
-    assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511"}
-    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511"}
+    assert set(archives["phanthyvoice-multi"]) == {"jp61", "jp511", "dos70"}
+    assert set(archives["phanthyvoice-zh-en"]) == {"jp61", "jp511", "dos70"}
     for family in archives.values():
         for entry in family.values():
             assert entry["size"] > 0 and len(entry["sha256"]) == 64
+
+
+def test_the_lexicon_is_pinned_on_its_own_with_its_version_in_the_name():
+    # Separate from the archives: they are ~320 MB each and the lexicon changes weekly.
+    (name, entry), = model_downloader.KOKORO_TRT_LEXICON.items()
+    assert name.startswith("frontend_lexicon-v") and name.endswith(".json")
+    assert entry["size"] > 0 and len(entry["sha256"]) == 64
+
+
+def test_the_lexicon_lands_beside_the_release_never_inside_it(monkeypatch, tmp_path):
+    calls = []
+
+    def bundle(name, target, base, files, progress_cb=None):
+        calls.append((target, base, files))
+        return {f: f"{target}/{f}" for f in files}
+
+    monkeypatch.setattr(model_downloader, "require_models_subpath", lambda path: path)
+    monkeypatch.setattr(model_downloader, "ensure_verified_bundle", bundle)
+    path = model_downloader.ensure_kokoro_trt_lexicon(str(tmp_path))
+    (target, base, files), = calls
+    assert target == f"{tmp_path}/lexicon", "inside <family>/ the archive's staging replace would take it"
+    assert base == model_downloader.KOKORO_TRT_MODEL_BASE
+    assert files == model_downloader.KOKORO_TRT_LEXICON
+    assert path == f"{tmp_path}/lexicon/{next(iter(files))}"
+
+
+def test_the_engine_reads_the_pinned_lexicon_not_the_archives_copy(monkeypatch):
+    seen = {}
+
+    class _Adapter:
+        def __init__(self, release, **kwargs):
+            seen.update(kwargs, release=release)
+
+    monkeypatch.setattr(kokoro_trt, "KokoroTRTAdapter", _Adapter)
+    monkeypatch.setattr(model_downloader, "ensure_kokoro_trt_model",
+                        lambda engine, model_dir, *a: f"{model_dir}/jp61")
+    monkeypatch.setattr(model_downloader, "ensure_kokoro_trt_lexicon",
+                        lambda model_dir, *a: f"{model_dir}/lexicon/frontend_lexicon-vX.json")
+    tts._build_tts_adapter({"engine": "phanthyvoice-multi"})
+    assert seen["release"] == "/models/phanthyvoice-multi/jp61"
+    assert seen["lexicon"] == "/models/phanthyvoice-multi/lexicon/frontend_lexicon-vX.json"
+
+
+def test_the_frontend_takes_the_lexicon_it_is_given_else_the_releases():
+    import ast
+    from pathlib import Path
+    source = Path(kokoro_trt.__file__).with_name("kokoro_trt_frontend.py").read_text(encoding="utf-8")
+    init = next(node for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.ClassDef) and node.name == "Frontend").body
+    init = next(node for node in init if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    assert [arg.arg for arg in init.args.args] == ["self", "model_dir", "languages", "lexicon"]
+    assert 'Path(lexicon) if lexicon else model_dir / "frontend_lexicon.json"' in ast.get_source_segment(source, init)
+
+
+# ── ONNX Runtime backend (DRIVE OS 7) ─────────────────────────────────────────
+
+class _Arg:
+    def __init__(self, name, type="tensor(float)"):
+        self.name, self.type = name, type
+
+
+class _Session:
+    """One stage of the ONNX release, recording what it was fed."""
+
+    IO = {"encoder": ([_Arg("tokens", "tensor(int64)"), _Arg("style"), _Arg("speed")], ["d", "t_en", "duration"]),
+          "acoustic": ([_Arg("d"), _Arg("t_en"), _Arg("indices", "tensor(int32)"), _Arg("style")], ["features", "f0"]),
+          "vocoder": ([_Arg("features"), _Arg("f0"), _Arg("style")], ["audio"])}
+
+    def __init__(self, path, options, providers):
+        self.stage = __import__("os").path.basename(path).split(".")[0].split("-")[0]
+        self.providers, self.feeds = providers, []
+        self._inputs, self._outputs = self.IO[self.stage]
+
+    def get_inputs(self):
+        return self._inputs
+
+    def get_providers(self):
+        return self.providers
+
+    def get_outputs(self):
+        return [_Arg(name) for name in self._outputs]
+
+    def run(self, _, feed):
+        self.feeds.append(feed)
+        if self.stage == "encoder":
+            n = feed["tokens"].shape[1]
+            return [np.zeros((1, 640, n), np.float32), np.zeros((1, 512, n), np.float32),
+                    np.full(n, 2, np.int64)]
+        if self.stage == "acoustic":
+            f = 2 * feed["indices"].shape[0]
+            return [np.zeros((1, 512, f), np.float32), np.zeros((1, f), np.float32)]
+        return [np.zeros(feed["f0"].shape[1] * kokoro_trt.HOP, np.float32)]
+
+
+class _Worker:
+    """plugins.ort_worker's worker: sessions by key, as KokoroORT loads them."""
+
+    def __init__(self, providers):
+        self.providers, self.loaded, self.unloaded = providers, {}, []
+
+    def load(self, key, path, providers, options):
+        session = _Session(path, options, list(self.providers))
+        self.loaded[key] = session
+        return session
+
+    def unload(self, key):
+        self.unloaded.append(key)
+
+
+def _fake_ort(monkeypatch, providers=("CUDAExecutionProvider", "CPUExecutionProvider")):
+    from plugins import ort_worker
+
+    worker = _Worker(providers)
+    monkeypatch.setattr(ort_worker, "get_worker", lambda: worker)
+    return worker
+
+
+def _ort_runtime(tmp_path, max_duration=512):
+    return kokoro_trt.KokoroORT(tmp_path / "encoder.onnx", tmp_path / "acoustic.onnx",
+                                vocoder=tmp_path / "vocoder-polyphase.onnx", max_duration=max_duration)
+
+
+def test_onnx_runtime_backend_keeps_the_plans_contract(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch)
+    runtime = _ort_runtime(tmp_path)
+    tokens = np.array([[0, 5, 6, 0]], dtype=np.int64)
+    audio, duration = runtime.infer(tokens, np.zeros((1, 256), np.float32), 1.0)
+    assert duration.tolist() == [2, 2, 2, 2] and not runtime.host_excitation
+    # what the adapter checks after every chunk: 2 x HOP samples per duration frame
+    assert audio.size == 2 * kokoro_trt.HOP * int(duration.sum())
+    encoder, acoustic, _ = runtime._sessions
+    assert encoder.providers[0] == "CUDAExecutionProvider"
+    fed = acoustic.feeds[0]["indices"]
+    assert fed.dtype == np.int32 and fed.tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
+    assert encoder.feeds[0]["speed"].shape == (1,)
+
+
+def test_onnx_runtime_backend_reports_too_long_before_the_acoustic_stage(monkeypatch, tmp_path):
+    _fake_ort(monkeypatch)
+    runtime = _ort_runtime(tmp_path, max_duration=7)
+    with pytest.raises(kokoro_trt.SequenceTooLong):
+        runtime.infer(np.zeros((1, 4), np.int64), np.zeros((1, 256), np.float32), 1.0)
+    assert runtime._sessions[1].feeds == []
+
+
+def test_onnx_runtime_backend_refuses_to_run_without_cuda(monkeypatch, tmp_path):
+    worker = _fake_ort(monkeypatch, providers=("CPUExecutionProvider",))
+    with pytest.raises(RuntimeError, match="CUDA"):
+        _ort_runtime(tmp_path)
+    # nothing is left resident in the worker's child
+    assert sorted(worker.unloaded) == sorted(worker.loaded)
+
+
+def test_closing_the_onnx_backend_unloads_its_sessions_from_the_worker(monkeypatch, tmp_path):
+    worker = _fake_ort(monkeypatch)
+    _ort_runtime(tmp_path).close()
+    assert len(worker.loaded) == 3 and sorted(worker.unloaded) == sorted(worker.loaded)
+
+
+def test_a_release_without_plans_loads_its_onnx_stages(monkeypatch, tmp_path):
+    import json
+    import sys
+    import types
+
+    _fake_ort(monkeypatch)
+    monkeypatch.setitem(sys.modules, "plugins.kokoro_trt_frontend",
+                        types.SimpleNamespace(LANGUAGES=("zh", "en"), Frontend=lambda root, languages, lexicon=None: _Frontend()))
+    np.save(tmp_path / "v.npy", np.zeros((1, 256), np.float32))
+    (tmp_path / "vocab.json").write_text(json.dumps({"a": 1}))
+    (tmp_path / "manifest.json").write_text(json.dumps({
+        "sample_rate": 24000, "precision": "float32", "languages": ["zh", "en"],
+        "voicepacks": {"v": "v.npy"}, "default_voicepack": "v", "max_duration_frames": 512,
+        "onnx_files": {"encoder": "onnx/encoder.onnx", "acoustic": "onnx/acoustic.onnx",
+                       "vocoder": "onnx/vocoder-polyphase.onnx"}}))
+    adapter = kokoro_trt.KokoroTRTAdapter(tmp_path)
+    assert isinstance(adapter._runtime, kokoro_trt.KokoroORT)
+    assert adapter._runtime.max_duration == 512
 
 
 # ── host-side harmonic source ─────────────────────────────────────────────────
@@ -374,3 +551,28 @@ def test_dropped_symbols_are_logged_bounded_and_escaped(caplog):
     (record,) = [r for r in caplog.records if "outside the vocabulary" in r.getMessage()]
     message = record.getMessage()
     assert "dropping 500 symbol(s)" in message and len(message) < 200 and message.isascii()
+
+
+def test_dictionary_pattern_matches_like_a_plain_alternation():
+    """The first-letter grouping is a speed-up only: same matches, same winner."""
+    import re
+    from plugins.kokoro_trt_frontend import _LATIN_LETTERS, dictionary_pattern
+
+    forms = [("ModelHub", False), ("Model", True), ("model", True), ("GPU", True),
+             ("gpus", False), ("Rise VGPU", True), ("∞", True), ("ΔE", True), (" kW", True)]
+    alternatives = []
+    for index, (form, case_sensitive) in enumerate(forms):
+        body = re.escape(form).replace(r"\ ", r"[ \t]+")
+        body = body if case_sensitive else "(?i:" + body + ")"
+        alternatives.append((len(form), f"(?P<w{index}>{body})", form[0], case_sensitive))
+    word = _LATIN_LETTERS + r"0-9_̀-ͯ"
+    plain = re.compile(rf"(?<![{word}])(?:"
+                       + "|".join(b for _, b in sorted((a[:2] for a in alternatives), reverse=True))
+                       + rf")(?![{word}]|\.[{word}])")
+    grouped = dictionary_pattern(alternatives)
+    for text in ("我们的MODELHUB和Model、model跑在GPU上，GPUS也行", "Rise  VGPU是∞，ΔE=1",
+                 "功率5\tkW", "Modelhub.x ModelHubs GPU.io", "纯中文没有任何术语。", ""):
+        assert ([(m.span(), m.lastgroup) for m in grouped.finditer(text)]
+                == [(m.span(), m.lastgroup) for m in plain.finditer(text)]), text
+    assert grouped.search("MODELHUB").lastgroup == "w0"     # case-insensitive, longest first
+    assert grouped.search("Model").lastgroup == "w1"

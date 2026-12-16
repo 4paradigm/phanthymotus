@@ -15,6 +15,8 @@ the real SDK is absent — so the image still tests against the real thing.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
 import sys
 import types
@@ -65,3 +67,22 @@ def _install_docker_stub() -> None:
 
 
 _install_docker_stub()
+
+
+def pytest_pyfunc_call(pyfuncitem):
+    """Run bare `async def` tests when pytest-asyncio is not loaded.
+
+    The documented way to run this suite is `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`,
+    which suppresses a globally-installed plugin that aborts collection — and
+    with it pytest-asyncio, which is not a declared dependency of this project.
+    Without this hook a `pytest.mark.asyncio` test does not fail: it *errors*
+    with "async def functions are not natively supported", so a file written in
+    that style is green in the image and 57 errors on a laptop.
+    """
+    if not inspect.iscoroutinefunction(pyfuncitem.obj):
+        return None
+    if pyfuncitem.config.pluginmanager.hasplugin('asyncio'):
+        return None          # pytest-asyncio is present and owns these tests
+    args = {name: pyfuncitem.funcargs[name] for name in pyfuncitem._fixtureinfo.argnames}
+    asyncio.run(pyfuncitem.obj(**args))
+    return True

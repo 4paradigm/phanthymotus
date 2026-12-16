@@ -353,6 +353,49 @@ TOOLS = [
 
 # ── TTS Adapter ──────────────────────────────────────────────────────────────
 
+def _float_to_pcm16(samples) -> bytes:
+    """sherpa-onnx float samples in [-1, 1] → 16-bit little-endian PCM."""
+    scaled = np.asarray(samples, dtype=np.float32) * 32767
+    return np.clip(scaled, -32768, 32767).astype("<i2").tobytes()
+
+
+def _generate_streaming(tts, text: str, sid: int, speed: float):
+    """Yield PCM per sentence as sherpa-onnx produces it.
+
+    `OfflineTts.generate` blocks until the whole text is synthesized; its
+    callback fires once per sentence (sherpa splits on 。，！？… itself). Run it
+    on a worker and hand each sentence over as it lands, so the first audio waits
+    for the first clause, not the whole utterance — measured on the A3 for
+    小范小范，今天天气很好，我们一起去公园散步吧。: first audio 247 ms instead of
+    823 ms. Closing the generator (an interrupted utterance) stops generation at
+    the next sentence instead of synthesizing the rest for nobody.
+    """
+    chunks: queue.Queue = queue.Queue()
+    closed = threading.Event()
+    done = object()
+
+    def on_sentence(samples, progress):
+        chunks.put(_float_to_pcm16(samples))
+        return 0 if closed.is_set() else 1
+
+    def run():
+        try:
+            tts.generate(text, sid=sid, speed=speed, callback=on_sentence)
+        except BaseException as error:  # noqa: BLE001 - re-raised on the consumer
+            chunks.put(error)
+        finally:
+            chunks.put(done)
+
+    threading.Thread(target=run, name="tts-sherpa-generate", daemon=True).start()
+    try:
+        while (item := chunks.get()) is not done:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        closed.set()
+
+
 class TTSAdapter(ABC):
     # Text _TTSNode.start() synthesizes to prove the model works before declaring
     # `running`. Per-adapter, because a probe is only valid if the adapter's own
@@ -483,17 +526,12 @@ class MatchaTTSAdapter(TTSAdapter):
         return b''.join(self.synthesize_stream(text))
 
     def synthesize_stream(self, text: str):
-        import struct
         # Normalise before the engine sees the text, and only the Chinese parts of
         # it — see the rule_fsts comment in __init__.
         text = self._zh_norm.normalize(text)
-        audio = self._tts.generate(text, sid=self._sid, speed=self._speed)
-        float_samples = audio.samples
-        # Matcha + vocos-16khz outputs 16kHz directly, no resampling needed
-        pcm = struct.pack(f'<{len(float_samples)}h',
-                         *[int(max(-32768, min(32767, s * 32767))) for s in float_samples])
-        for i in range(0, len(pcm), CHUNK_BYTES):
-            yield pcm[i:i + CHUNK_BYTES]
+        # Matcha + vocos-16khz outputs 16kHz directly, no resampling needed.
+        # Sentence by sentence; the caller re-frames to CHUNK_BYTES.
+        yield from _generate_streaming(self._tts, text, self._sid, self._speed)
 
     def set_speed(self, speed: float) -> None:
         # sherpa-onnx applies `speed` per generate() call (it overrides the
@@ -630,17 +668,13 @@ class MmsThaiTTSAdapter(TTSAdapter):
         return b''.join(self.synthesize_stream(text))
 
     def synthesize_stream(self, text: str):
-        import struct
-
         normalized = self._frontend.normalize(text)
         if not normalized:
             log.warning("[tts] nothing speakable left in %r after Thai normalisation", text)
             return
         for chunk in self._frontend.iter_chunks(normalized):
             audio = self._tts.generate(chunk, sid=self._sid, speed=self._speed)
-            float_samples = audio.samples
-            pcm = struct.pack(f'<{len(float_samples)}h',
-                              *[int(max(-32768, min(32767, s * 32767))) for s in float_samples])
+            pcm = _float_to_pcm16(audio.samples)
             for i in range(0, len(pcm), CHUNK_BYTES):
                 yield pcm[i:i + CHUNK_BYTES]
 
@@ -1411,15 +1445,17 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
         )
     if engine in KOKORO_TRT_ENGINES:
         from plugins.kokoro_trt import KokoroTRTAdapter
-        from utils.model_downloader import ensure_kokoro_trt_model
+        from utils.model_downloader import ensure_kokoro_trt_lexicon, ensure_kokoro_trt_model
         from utils.model_progress import fetch_status
         progress_cb, stage_cb = fetch_status(on_status, engine)
         spec = KOKORO_TRT_ENGINES[engine]
+        release = ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb)
         return KokoroTRTAdapter(
-            ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb),
+            release,
             speed=speed, language=cfg.get(f"{spec['prefix']}_language") or 'auto',
             voicepack=cfg.get(f"{spec['prefix']}_voicepack"), labels=spec["voicepacks"],
-            on_status=on_status)
+            on_status=on_status,
+            lexicon=ensure_kokoro_trt_lexicon(model_dir, progress_cb))
     if engine == 'kokoro-multi':
         return KokoroTTSAdapter(
             model_dir, speaker_id, speed, device,
@@ -2310,7 +2346,8 @@ class TTSPlugin:
     so it can change at runtime (`action=config`, `tts_engine=...`) and not only
     at process start. Switching disposes the previous engine's nodes and builds
     the new one on a background thread, because sherpa-onnx downloads its Matcha
-    model in its constructor and that is open-ended.
+    model in its constructor and that is open-ended; the instances that were
+    running are then started again on the new engine, on the topics they had.
 
     `action=config` then waits up to ENGINE_SWITCH_WAIT_S for that build and only
     answers `loading` if it is still going, so the bounded part — constructing the
@@ -2343,6 +2380,15 @@ class TTSPlugin:
         # the same batch, which is exactly what the dashboard does, left the card
         # cancelled even though the engine had loaded fine.
         self._pending_starts: dict[str, dict] = {}
+        # The start args of every instance the resident engine is running, keyed
+        # like _pending_starts. A switch disposes the outgoing engine's nodes, and
+        # these are what bring them back on the incoming one — on the topics they
+        # were wired to. Before this, a switch left them stopped, and the next
+        # `speak` to such an instance built a fresh node with no input_topic, i.e.
+        # on the default /perception/tts: audio reached whatever speaker listens
+        # there instead of the one the card was wired to (heard on the A3,
+        # 2026-12-13, after Agent Core re-sent a card config).
+        self._running_starts: dict[str, dict] = {}
         self._available_engines = tuple(self._cfg.get("available_engines", TTS_ENGINES))
         engine = self._select_engine(self._cfg.get("engine")
                                      or self._cfg.get("tts_engine"))
@@ -2429,49 +2475,77 @@ class TTSPlugin:
                         self._building = ""
                         self._build_error = str(error)
                 return
-            stale = None
-            replay = []
-            with self._lock:
-                if self._building != engine:
-                    stale = impl          # another switch superseded this one
-                else:
-                    self._impl = impl
-                    self._impl_engine = engine
-                    self._building = ""
-                    self._build_error = None
+            # Honour the starts that arrived mid-build, and bring back the instances
+            # the switch stopped. Without the first the engine comes up idle, and
+            # Agent Core — which polls `info` after a start answered `loading` —
+            # reports the card as "启动已取消". Without the second, see
+            # _running_starts.
+            #
+            # Replayed *before* the engine is installed, not after: once it is
+            # visible, a `speak` to one of these instances could reach it before
+            # its start had, and build a node on the default topic — the very
+            # thing the replay is for. Callers meanwhile still get `loading`, and
+            # a start arriving during the replay is queued and picked up by the
+            # next round of this loop.
+            while True:
+                with self._lock:
+                    if self._building != engine:
+                        stale = impl      # another switch superseded this one
+                        break
                     replay = list(self._pending_starts.values())
                     self._pending_starts.clear()
+                    if not replay:
+                        stale = None
+                        self._impl = impl
+                        self._impl_engine = engine
+                        self._building = ""
+                        self._build_error = None
+                        break
+                for start_args in replay:
+                    self._replay_start(impl, engine, start_args)
             if stale is not None:
                 _dispose_impl(stale)
-                return
-
-            # Honour the starts that arrived mid-build. Without this the engine
-            # comes up idle, and Agent Core — which polls `info` after a start
-            # answered `loading` — reports the card as "启动已取消".
-            for start_args in replay:
-                instance = (start_args.get("instance_id")
-                            or start_args.get("input_topic") or "?")
-                try:
-                    log.info("[tts] replaying start deferred during the %s build: %s",
-                             engine, instance)
-                    result = impl.dispatch("tts", start_args) or {}
-                except Exception:
-                    log.error("[tts] deferred start failed after the %s build",
-                              engine, exc_info=True)
-                    continue
-                # dispatch REPORTS failure, it does not raise it — start() returns
-                # {"state": "error", ...} for a failed dry-run — so the except above
-                # never fired and a replayed start that failed was completely
-                # silent. That is what made a broken Thai start look like a
-                # successful one: the only trace was the frontend's own warning,
-                # and the card kept whatever state Agent Core inferred from
-                # polling. Inspect the result.
-                if result.get("state") == "error":
-                    log.error("[tts] deferred start for %s failed after the %s "
-                              "build: %s", instance, engine,
-                              result.get("message") or result.get("desc") or result)
 
         threading.Thread(target=_run, name=f"tts-engine-{engine}", daemon=True).start()
+
+    def _replay_start(self, impl, engine: str, start_args: dict) -> None:
+        instance = start_args.get("instance_id") or start_args.get("input_topic") or "?"
+        try:
+            log.info("[tts] replaying deferred start on the %s engine: %s (%s)", engine, instance,
+                     start_args.get("input_topic") or "default topic")
+            result = impl.dispatch("tts", start_args) or {}
+        except Exception:
+            log.error("[tts] deferred start failed on the %s engine", engine, exc_info=True)
+            return
+        # dispatch REPORTS failure, it does not raise it — start() returns
+        # {"state": "error", ...} for a failed dry-run — so the except above
+        # never fired and a replayed start that failed was completely
+        # silent. That is what made a broken Thai start look like a
+        # successful one: the only trace was the frontend's own warning,
+        # and the card kept whatever state Agent Core inferred from
+        # polling. Inspect the result.
+        if result.get("state") == "error":
+            log.error("[tts] deferred start for %s failed on the %s engine: %s",
+                      instance, engine,
+                      result.get("message") or result.get("desc") or result)
+            return
+        self._remember(start_args)
+
+    @staticmethod
+    def _instance_key(args: dict) -> str:
+        return args.get("instance_id") or args.get("input_topic") or ""
+
+    def _remember(self, start_args: dict) -> None:
+        with self._lock:
+            self._running_starts[self._instance_key(start_args)] = dict(start_args)
+
+    def _forget(self, stop_args: dict) -> None:
+        key = self._instance_key(stop_args)
+        with self._lock:
+            if key:
+                self._running_starts.pop(key, None)
+            else:
+                self._running_starts.clear()
 
     def get_tools(self) -> list:
         from copy import deepcopy
@@ -2500,6 +2574,10 @@ class TTSPlugin:
             load_status = self._load_status if building else None
         if impl is not None:
             result = impl.dispatch(name, args)
+            if action == "start" and isinstance(result, dict) and result.get("state") != "error":
+                self._remember(args)
+            elif action == "stop":
+                self._forget(args)
             if isinstance(result, dict) and action == "info":
                 # Assignment, not setdefault: the facade is the only thing that
                 # knows which engine is live, and an implementation that reports
@@ -2543,11 +2621,12 @@ class TTSPlugin:
                 # Cancel a deferred start rather than letting it revive the node
                 # after the operator asked for it to stop.
                 with self._lock:
-                    key = args.get("instance_id") or args.get("input_topic") or ""
+                    key = self._instance_key(args)
                     if key in self._pending_starts:
                         self._pending_starts.pop(key, None)
                     elif not key:
                         self._pending_starts.clear()
+                self._forget(args)
                 return {"state": "idle"}
             return {"state": "loading",
                     "message": f"TTS engine {building} is initializing, retry shortly"}
@@ -2594,6 +2673,11 @@ class TTSPlugin:
                     engine != self._impl_engine or self._impl is None)
                 if switching:
                     outgoing, self._impl = self._impl, None
+                    # The outgoing engine's instances come back on the new one,
+                    # on their own topics (see _running_starts). A start already
+                    # queued for the same instance is newer and wins.
+                    self._pending_starts = {**self._running_starts, **self._pending_starts}
+                    self._running_starts.clear()
                     self._impl_engine = ""
                     self._engine = engine
                     self._cfg["engine"] = engine

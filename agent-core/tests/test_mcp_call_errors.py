@@ -61,6 +61,7 @@ def test_jrpc_error_is_surfaced_not_swallowed(r1_registry, monkeypatch):
 
     out = asyncio.run(mcp_client.call_tool(LOCO_MOVE, {'vyaw': 1.5}))
 
+    assert isinstance(out, mcp_client.ToolCallError)
     assert out != '{}', 'the exact symptom: an error rendered as an empty result'
     assert 'Unknown tool: move' in out
     assert '-32601' in out
@@ -74,6 +75,7 @@ def test_unknown_tool_error_lists_the_valid_names(r1_registry, monkeypatch):
 
     out = asyncio.run(mcp_client.call_tool(LOCO_MOVE, {}))
 
+    assert isinstance(out, mcp_client.ToolCallError)
     assert LOCO_MOVE in out, 'so the model can correct itself instead of retrying blind'
 
 
@@ -88,6 +90,7 @@ def test_three_segment_name_resolves_to_the_split_tool(r1_registry, monkeypatch)
     assert seen[0]['name'] == 'loco', 'previously sent name="move", which no driver has'
     assert seen[0]['arguments']['action'] == 'move', 'action was previously not injected'
     assert seen[0]['arguments']['vyaw'] == 1.5
+    assert not isinstance(out, mcp_client.ToolCallError)
     assert '{"ret": 0}' in out
 
 
@@ -107,6 +110,7 @@ def test_ambiguous_short_name_is_refused_with_the_options(monkeypatch):
 
     out = asyncio.run(mcp_client.call_tool(f'mcp__{MCP_ID}__stop', {}))
 
+    assert isinstance(out, mcp_client.ToolCallError)
     assert not called, 'must not pick one of two tools at random'
     assert '不明确' in out
     assert f'mcp__{MCP_ID}__loco__stop' in out and f'mcp__{MCP_ID}__arm__stop' in out
@@ -171,6 +175,7 @@ def test_a_stale_name_for_an_unknown_tool_is_still_refused(monkeypatch):
 
     # Dispatched unchanged — the card does not exist, so there is nothing to
     # resolve and the driver's own "Unknown tool" is the honest answer.
+    assert isinstance(out, mcp_client.ToolCallError)
     assert seen[0]['name'] == 'no_such_card__play'
     assert '-32601' in out
 
@@ -182,6 +187,7 @@ def test_successful_call_is_unchanged(r1_registry, monkeypatch):
 
     out = asyncio.run(mcp_client.call_tool(LOCO_MOVE, {'vyaw': 1.5}))
 
+    assert not isinstance(out, mcp_client.ToolCallError)
     assert out == '{"ret": 0, "vyaw": 1.5}'
     assert seen[0]['arguments']['action'] == 'move'
 
@@ -193,4 +199,5 @@ def test_empty_result_without_an_error_still_stringifies(r1_registry, monkeypatc
 
     out = asyncio.run(mcp_client.call_tool(LOCO_MOVE, {}))
 
+    assert not isinstance(out, mcp_client.ToolCallError)
     assert out == '{}'
