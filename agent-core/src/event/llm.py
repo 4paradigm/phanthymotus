@@ -3256,8 +3256,8 @@ class Event:
                     _dispatch_ok = False
                     result = f'未知工具: {name}'
 
-                if (name == 'mcp__channel__channel_reply'
-                        and isinstance(result, str) and not result.startswith('Error')):
+                _call_succeeded = _dispatch_ok and _user_facing_dispatch_succeeded(result)
+                if name == 'mcp__channel__channel_reply' and _call_succeeded:
                     # 面向用户的输出 —— 与 on_notify 绑定的工具等价，一起喂给沉默计数器。
                     # source_message_id 只管 replied_message_ids 那本账（哪条消息回过了），
                     # 主动发起的 channel 消息没有它，但用户一样收到了。
