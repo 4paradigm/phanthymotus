@@ -2047,7 +2047,9 @@ class Event:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                print(f'[decision] error in _one_turn: {e}')
+                private = ev.get('_web_question') or ev.get('_private_turn')
+                detail = type(e).__name__ if private else str(e)
+                print(f'[decision] error in _one_turn: {detail}')
                 # Fire on_error hook (LED feedback etc.)
                 if not self._chat_only_active and not ev.get('_bot_channel_event'):
                     import hooks
@@ -2055,9 +2057,9 @@ class Event:
                 # 把错误也记入本轮消息
                 self._current_turn.append({
                     'role': 'assistant',
-                    'content': f'[错误] {type(e).__name__}: {e}',
+                    'content': f'[错误] {detail}' if private else f'[错误] {type(e).__name__}: {detail}',
                 })
-                await push_event({'type': 'error', 'payload': {'message': str(e)}})
+                await push_event({'type': 'error', 'payload': {'message': detail}})
             finally:
                 _cancel_ctx.reset(_cancel_token)
                 self._turn_cancel = None
@@ -2469,6 +2471,10 @@ class Event:
         phase = 'new'
         live = self._current_turn if turn_alive else None
         if live:
+            import chat_history
+            if chat_history.uses_knowledge(live):
+                _narration_gate('private knowledge turn', stop=False)
+                return
             # 只讲**上次汇报之后新增的那几条**，理由同子代理那边：喂整个 turn 的话模型
             # 会从里面自己挑，两次之间跳掉中间过程，听着像两件不相干的事。
             #
@@ -2636,6 +2642,7 @@ class Event:
         _spans = []  # 收集所有 span
         _spans_committed = 0  # 已落盘的 span 数（turn 跑到一半也提交，见 _flush_spans）
         _tool_names_collected = []
+        trigger_log_text = '' if web else trigger_event.get('text', '')[:300]
 
         def _flush_spans():
             """把本轮新产生的 span 落盘，让性能面板能看到正在跑的 turn。
@@ -2652,7 +2659,7 @@ class Event:
                     trace_id=_trace_id,
                     spans=new,
                     source=trigger_event.get('source', ''),
-                    trigger_text=trigger_event.get('text', '')[:300],
+                    trigger_text=trigger_log_text,
                 )
                 _spans_committed = len(_spans)
             except Exception as _pe:
@@ -2673,7 +2680,7 @@ class Event:
 
         # Log incoming event
         _urgent_tag = ' [URGENT]' if trigger_event.get('_urgent') else ''
-        print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={trigger_event.get("text", "")[:300]}')
+        print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={trigger_log_text}')
 
         # Fire on_thinking hook (non-blocking LED feedback etc.)
         import hooks
@@ -2746,8 +2753,10 @@ class Event:
         bound_tool_names = {s['name'] for s in bound_schemas}
 
         # ── 冻结 system message（turn 内复用，保证 prefix caching 命中）────
-        frozen_system = (knowledge_qa.system_message() if web else
-                         prompt_mod.build_system(mcp_client.registry, bound_tool_names))
+        frozen_system = prompt_mod.build_system(
+            mcp_client.registry, bound_tool_names,
+            text_policy=knowledge_qa.TEXT_POLICY if web else None,
+        )
 
         finish_tool = 'finish'
         llm_cfg = config.main.get('event', {}).get('llm', {})
@@ -2839,7 +2848,8 @@ class Event:
             await push_event({'type': 'llm_request', 'payload': {'round': round_idx}})
 
             # Do not duplicate private passages in the shared prompt dump or console.
-            logged_messages = [] if web else messages
+            log_content = not (web or trigger_event.get('_private_turn'))
+            logged_messages = messages if log_content else []
             pathlib.Path('./resource/log').mkdir(parents=True, exist_ok=True)
             pathlib.Path('./resource/log/llm.json').write_text(
                 json.dumps(logged_messages, ensure_ascii=False)
@@ -2881,6 +2891,7 @@ class Event:
                     cancel_event = cancel_event,
                     reconsider_event = reconsider_event,
                     retry        = not web,
+                    log_content  = log_content,
                     trace_id     = _trace_id,
                     caller_info  = {'agent_type': 'main_agent'},
                 )
@@ -2935,6 +2946,7 @@ class Event:
                         response = await client.call(
                             message_list = messages,
                             tool_list    = all_tool_list,
+                            log_content  = log_content,
                             trace_id     = _trace_id,
                             caller_info  = {'agent_type': 'main_agent'},
                         )
@@ -2965,11 +2977,11 @@ class Event:
             _round_end_ts = time.time()
             _spans.append({'span': f'llm_round_{round_idx}', 'component': 'core',
                            'start_ts': _round_start_ts, 'end_ts': _round_end_ts})
-            resp_text = '' if web else (response.get('content') or '')[:300]
+            resp_text = (response.get('content') or '')[:300] if log_content else ''
             resp_tools = []
             for c in (response.get('tool_calls') or []):
                 name = c['function']['name']
-                args_str = c['function'].get('arguments', '')[:300]
+                args_str = c['function'].get('arguments', '')[:300] if log_content else ''
                 resp_tools.append(f'{name}({args_str})')
             print(f'[decision] llm response: round_time={_round_elapsed:.2f}s text={resp_text!r}')
             if resp_tools:
@@ -2983,7 +2995,7 @@ class Event:
             # 播报工具，或框架在连续沉默后生成的进度汇报（_report_progress）。
             # agent_thought 照发：仪表盘仍要看到模型在想什么，只是不再念出来。
             text = response.get('content') or ''
-            if text and not web:
+            if text and log_content:
                 await push_event({'type': 'agent_thought', 'payload': {'text': text}})
 
             # 本轮是否发生了面向用户的输出。_round_already_notified 原本用于去重（模型
@@ -3019,10 +3031,14 @@ class Event:
                 try:
                     args = json.loads(call['function']['arguments'] or '{}')
                 except (json.JSONDecodeError, TypeError) as _ae:
-                    raw = str(call['function'].get('arguments'))[:200]
-                    print(f'[decision] malformed arguments for {name}: {_ae}; raw={raw!r}')
+                    message = f'malformed tool arguments for {name}'
+                    if log_content:
+                        raw = str(call['function'].get('arguments'))[:200]
+                        print(f'[decision] {message}: {_ae}; raw={raw!r}')
+                    else:
+                        print(f'[decision] {message}')
                     await push_event({'type': 'error', 'payload': {
-                        'message': f'malformed tool arguments for {name}: {_ae}'}})
+                        'message': f'{message}: {_ae}' if log_content else message}})
                     return {'id': call['id'], 'result':
                             f'Error: arguments for {name} were not valid JSON ({_ae}). '
                             f'Call the tool again with a well-formed JSON object.'}

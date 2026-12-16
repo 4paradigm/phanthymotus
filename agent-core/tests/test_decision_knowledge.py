@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import contextmanager
 from importlib import import_module
 from io import BytesIO
 import json
@@ -83,7 +84,9 @@ def test_dashboard_upload_replace_delete_and_scope(decision_core, monkeypatch):
         assert KnowledgeStore("repair").search("battery")["found"]
 
         decision_core("front-desk")
-        assert client.get(path).json() == {"scope": "front-desk", "enabled": False, "documents": []}
+        layout = client.get(path).json()
+        assert (layout["scope"], layout["enabled"], layout["documents"]) == ("front-desk", False, [])
+        assert layout["archives"][0]["documents"] == ["手册.md"]
         delete = path + "/documents/" + identity
         assert client.delete(delete, params={"scope": "repair"}).status_code == 409
         assert client.delete(delete, params={"scope": "front-desk"}).status_code == 404
@@ -139,6 +142,56 @@ async def test_second_core_owns_its_documents_and_wired_input(decision_core):
         url = path + "/documents/" + result.json()["document_id"]
         assert client.delete(url, params={"scope": "first"}).status_code == 404
         assert client.delete(url, params=params).is_success
+
+
+def test_can_restore_detached_library_without_overwriting_active_data(decision_core):
+    decision_core("old")
+    source = KnowledgeStore("old")
+    data = "早餐从早上七点开始".encode()
+    doc = source.ingest("手册.txt", data)
+    source.set_enabled(True)
+    layout = config.main["canvas_layout"]
+    old = layout["cards"][0]
+    decision_core("new")
+    layout["cards"].append(old)
+    app = FastAPI()
+    app.include_router(router)
+
+    with TestClient(app) as client:
+        path = "/knowledge"
+        params = {"scope": "new"}
+        restore = {"archive": source._db.stem}
+        assert "archives" not in client.get(path, params=params).json()
+        assert client.post(path + "/restore", params=params, json=restore).status_code == 409
+        decision_core("new")
+        entries = client.get(path, params=params).json()["archives"]
+        assert [(x["id"], x["documents"]) for x in entries] == [(source._db.stem, ["手册.txt"])]
+        assert client.post(path + "/restore", params=params, json=restore).json() == {"restored": True}
+        assert client.post(path + "/restore", params=params, json=restore).status_code == 400
+        assert client.get(path + "/documents/" + doc["document_id"] + "/original",
+                          params=params).content == data
+        assert KnowledgeStore("new").search("早餐")["found"]
+        assert source.original(doc["document_id"]) == ("手册.txt", data)
+
+
+def test_restore_rolls_back_if_archive_card_is_reconnected(decision_core, monkeypatch):
+    decision_core("old")
+    source = KnowledgeStore("old")
+    source.ingest("hotel.txt", b"Hotel handbook")
+    layout = config.main["canvas_layout"]
+    old = layout["cards"][0]
+    decision_core("new")
+
+    @contextmanager
+    def reconnected():
+        layout["cards"].append(old)
+        yield layout
+
+    monkeypatch.setattr(config, "canvas_snapshot", reconnected)
+    target = KnowledgeStore("new")
+    with pytest.raises(knowledge.StaleScope, match="重新关联"):
+        target.restore(source._db.stem)
+    assert not target.status()["documents"]
 
 
 def test_switch_before_worker_rejects_settings(decision_core, monkeypatch):
@@ -416,6 +469,28 @@ def web_agent(decision_core, monkeypatch, tmp_path):
     return agent, generate, ask
 
 
+async def test_web_system_prefix_is_stable(web_agent, monkeypatch, tmp_path):
+    _, generate, ask = web_agent
+    identity = tmp_path / "resource/memory/identity.md"
+    identity.parent.mkdir(parents=True)
+    identity.write_text("测试酒店助手", encoding="utf-8")
+    now = "2026-12-16T10:01:00"
+    monkeypatch.setattr(llm.prompt_mod, "format_ts", lambda *args, **kwargs: now)
+    generate.return_value = {"role": "assistant", "content": "你好。"}
+
+    await ask("你好")
+    first = generate.await_args.kwargs["message_list"]
+    now = "2026-12-16T10:04:00"
+    await ask("现在几点？")
+    second = generate.await_args.kwargs["message_list"]
+    assert first[0] == second[0]
+    assert "测试酒店助手" in first[0]["content"] and "数据" in first[0]["content"]
+    assert "长期记忆" not in first[0]["content"] and "2026-12-16" not in first[0]["content"]
+    assert json.loads(first[-1]["content"])["当前时间"] == "2026-12-16T10:01:00"
+    assert json.loads(second[-1]["content"])["当前时间"] == now
+    assert generate.await_args.kwargs["log_content"] is False
+
+
 async def test_web_context_is_private_and_scoped(web_agent):
     agent, generate, ask = web_agent
     KnowledgeStore("hotel").set_enabled(True)
@@ -468,7 +543,8 @@ async def test_web_answer_survives_an_empty_or_disabled_knowledge_base(web_agent
     assert not request["tool_list"]
     assert "private breakfast" not in str(request["message_list"])
     assert "update the task" not in str(request["message_list"])
-    assert json.loads(request["message_list"][-1]["content"]) == {"问题": "你好", "资料": []}
+    question = json.loads(request["message_list"][-1]["content"])
+    assert question["问题"] == "你好" and question["资料"] == []
 
 
 async def test_web_control_requires_a_wired_execution_card(decision_core, monkeypatch):
@@ -564,7 +640,8 @@ async def test_web_knowledge_publishes_text_in_one_pass(web_agent, outcome):
     request = generate.await_args.kwargs
     assert request["tool_list"] == []
     expected = [] if outcome == "no_match" else [excerpt]
-    assert json.loads(request["message_list"][-1]["content"]) == {"问题": question, "资料": expected}
+    payload = json.loads(request["message_list"][-1]["content"])
+    assert payload["问题"] == question and payload["资料"] == expected
 
 
 @pytest.mark.parametrize("index_state", ["empty", "unavailable", "partial", "search_failure"])

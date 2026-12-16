@@ -1,4 +1,5 @@
 import typing
+from contextvars import ContextVar
 import base64
 import os
 import pathlib
@@ -12,6 +13,7 @@ import json
 import config
 
 LOG_PATH = pathlib.Path('./resource/log')
+log_request_body = ContextVar('log_request_body', default=True)
 
 
 def _prepare_messages(messages: list[dict]) -> list[dict]:
@@ -134,7 +136,7 @@ async def _log_request(request: httpx.Request):
     的斜杠，如 zai-org/glm-5.2），也要整体吞掉异常——调试日志不该拖垮真实请求。
     """
     try:
-        if not request.content:
+        if not log_request_body.get() or not request.content:
             return
         body = json.loads(request.content)
         model = str(body.get('model', 'unknown')).replace('/', '_')
@@ -824,7 +826,8 @@ class Client():
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
-                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}: {e}')
+                detail = f': {e}' if log_request_body.get() else ''
+                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}{detail}')
                 raise
             finally:
                 # CancelledError 走不到上面的 except（它是 BaseException），
@@ -869,7 +872,8 @@ class Client():
                             msg['tool_calls'] = [tc.to_dict() for tc in m.tool_calls]
                         except Exception:
                             pass
-                    print(f'[llm] WARNING: message.to_dict() failed ({parse_err}), using fallback parse')
+                    error = str(parse_err) if log_request_body.get() else type(parse_err).__name__
+                    print(f'[llm] WARNING: message.to_dict() failed ({error}), using fallback parse')
                 msg = _finalize_message(msg)
                 _attach_reasoning(msg, _attr(response.choices[0].message,
                                              'reasoning_content', '') or '')
@@ -879,7 +883,8 @@ class Client():
                 return msg
             except Exception as e:
                 elapsed = time.perf_counter() - t0
-                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}: {e}')
+                detail = f': {e}' if log_request_body.get() else ''
+                print(f'[llm] {model} @ {url} failed after {elapsed:.2f}s: {type(e).__name__}{detail}')
                 raise
 
         async def _go(client, model, think_mode: bool, attempt: int = 0,

@@ -28,6 +28,7 @@ MAX_QUERY = 250
 MAX_RESULTS = 8
 PREVIEW_PAGE_SIZE = 40
 _SCHEMA_VERSION = 2
+_ARCHIVE_KEY = re.compile(r"[a-f0-9]{64}")
 _CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _WORDS = re.compile(rf"[{_CJK}]+|(?:(?![{_CJK}])[^\W_])+")
 
@@ -168,6 +169,22 @@ def _ensure_schema(db):
     db.commit()
 
 
+def _scope_key(scope: str) -> str:
+    return hashlib.sha256(scope.encode("utf-8")).hexdigest()
+
+
+def _active_keys(layout: dict) -> set[str]:
+    return {_scope_key(scope) for scope in canvas_binding.decision_core_ids(layout)}
+
+
+@contextmanager
+def _open_database(path: Path):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.row_factory = sqlite3.Row
+        _ensure_schema(db)
+        yield db
+
+
 def _citation(row) -> dict:
     result = {key: row[key] for key in ("document_id", "source", "excerpt")}
     kind = row["position_kind"]
@@ -185,24 +202,24 @@ class KnowledgeStore:
         self.scope = scope
         self._sources = tuple(sources)
         config_db = Path(config.DB_PATH)
-        scope_key = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+        scope_key = _scope_key(scope)
         self._db = config_db.with_suffix(".knowledge") / (scope_key + ".sqlite3")
 
     @contextmanager
     def _connect(self):
         self._db.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self._db)) as db, db:
-            db.row_factory = sqlite3.Row
-            _ensure_schema(db)
+        with _open_database(self._db) as db:
             yield db
 
     @contextmanager
-    def _write(self):
+    def _write(self, *, archive: str | None = None):
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
             with config.canvas_snapshot() as layout:
                 validate_scope(self.scope, layout)
+                if archive and archive in _active_keys(layout):
+                    raise StaleScope("旧知识库已重新关联到画布，请刷新后重试")
                 db.commit()
 
     @staticmethod
@@ -325,6 +342,51 @@ class KnowledgeStore:
             # Re-uploading an old index can supply the missing original.
             db.execute("INSERT OR IGNORE INTO originals VALUES (?, ?, ?)", (identity, source, data))
         return {"document_id": identity, "source": source, "passages": len(rows), "replaced": replaced}
+
+    def archives(self) -> list[dict]:
+        """Summarize detached libraries without opening an active card's data."""
+        active = _active_keys(config.main.get("canvas_layout") or {})
+        archives = []
+        for path in self._db.parent.glob("*.sqlite3"):
+            if not _ARCHIVE_KEY.fullmatch(path.stem) or path.stem in active or path.is_symlink():
+                continue
+            try:
+                updated = path.stat().st_mtime
+                with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+                    names = [row[0] for row in db.execute(
+                        "SELECT DISTINCT source FROM passages ORDER BY source"
+                    )]
+            except (OSError, sqlite3.Error):
+                log.warning("Cannot read knowledge archive %s", path.stem, exc_info=True)
+                continue
+            if names:
+                archives.append({"id": path.stem, "updated": updated, "documents": names})
+        return sorted(archives, key=lambda item: (-item["updated"], item["id"]))
+
+    def restore(self, archive: str) -> None:
+        if not _ARCHIVE_KEY.fullmatch(archive):
+            raise ValueError("旧知识库标识无效")
+        if archive in _active_keys(config.main.get("canvas_layout") or {}):
+            raise StaleScope("只能恢复已经移出画布的知识库")
+
+        path = self._db.with_name(archive + ".sqlite3")
+        if not path.is_file() or path.is_symlink():
+            raise ValueError("旧知识库不存在")
+        with _open_database(path) as source, self._write(archive=archive) as target:
+            source.execute("BEGIN")
+            count = source.execute("SELECT count(DISTINCT document_id) FROM passages").fetchone()[0]
+            total = source.execute("SELECT COALESCE(SUM(length(data)), 0) FROM originals").fetchone()[0]
+            if not count or count > MAX_DOCUMENTS or total > MAX_ORIGINAL_BYTES:
+                raise ValueError("旧知识库没有资料或超过当前容量上限")
+            if target.execute("SELECT 1 FROM passages LIMIT 1").fetchone():
+                raise ValueError("只能恢复到没有资料的知识库")
+            columns = "terms, document_id, source, position_kind, start_at, end_at, excerpt"
+            target.executemany(f"INSERT INTO passages ({columns}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               source.execute(f"SELECT {columns} FROM passages ORDER BY rowid"))
+            target.executemany("INSERT INTO originals (document_id, source, data) VALUES (?, ?, ?)",
+                               source.execute("SELECT document_id, source, data FROM originals"))
+            target.execute("INSERT OR REPLACE INTO settings VALUES ('enabled', ?)",
+                           (int(self._enabled(source)),))
 
     def remove(self, identity: str) -> bool:
         if not self._db.is_file():

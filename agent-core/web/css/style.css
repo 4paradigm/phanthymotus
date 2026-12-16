@@ -850,6 +850,9 @@ html, body {
   font-size: 13px;
   color: var(--text);
 }
+.knowledge-archives[hidden] { display: none; }
+.knowledge-archives select { flex: 1; min-width: 0; }
+
 .knowledge-actions,
 .knowledge-documents > li {
   display: flex;

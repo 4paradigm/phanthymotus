@@ -17,6 +17,7 @@ import importlib
 import json
 import os
 import sys
+from unittest.mock import Mock
 
 import httpx
 
@@ -95,3 +96,41 @@ def test_non_json_body_is_swallowed(tmp_path, capsys):
     finally:
         llm_mod.LOG_PATH = original
     assert 'request log failed' in capsys.readouterr().out
+
+
+async def test_private_requests_keep_usage_without_writing_bodies(tmp_path, monkeypatch):
+    import client
+    import config
+    import llm_logger
+
+    monkeypatch.chdir(tmp_path)
+    hook_dir = tmp_path / 'resource' / 'log'
+    hook_dir.mkdir(parents=True)
+    monkeypatch.setattr(llm_mod, 'LOG_PATH', hook_dir)
+    monkeypatch.setattr(config, 'main', {})
+    monkeypatch.setattr(llm_logger, '_instance', None)
+    record_usage = Mock()
+    monkeypatch.setattr(client.perf_log, 'record_usage', record_usage)
+    usage = {'total_tokens': 2}
+
+    async def fixture_model(message_list, **kwargs):
+        await llm_mod._log_request(httpx.Request(
+            'POST', 'https://example.invalid/v1', json={'model': 'model', 'messages': message_list},
+        ))
+        return {'role': 'assistant', 'content': message_list[0]['content'], '_usage': usage}
+
+    monkeypatch.setattr(client, 'llm', fixture_model)
+    private = [{'role': 'user', 'content': 'private document excerpt'}]
+    public = [{'role': 'user', 'content': 'ordinary diagnostic sample'}]
+    await client.call(private, tool_list=[], trace_id='private', log_content=False)
+    assert not [path for path in tmp_path.rglob('*') if path.is_file()]
+    record_usage.assert_called_once_with('private', usage)
+
+    await client.call(public, tool_list=[], trace_id='public')
+    assert 'ordinary diagnostic sample' in (hook_dir / 'llm_request_model.json').read_text(encoding='utf-8')
+    for directory in ('llm_data', 'llm_recent_request'):
+        logs = [path.read_text(encoding='utf-8')
+                for path in (tmp_path / 'resource' / directory).rglob('*') if path.is_file()]
+        assert logs and all('private document excerpt' not in entry for entry in logs)
+        assert any('ordinary diagnostic sample' in entry for entry in logs)
+    assert record_usage.call_count == 2

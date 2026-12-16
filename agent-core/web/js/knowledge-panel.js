@@ -25,6 +25,10 @@ export function knowledgePanel(ensureEdit, cardId) {
     </div>
     <p class="tool-config-help">支持 PDF、Word（.docx）和 UTF-8 文本（.txt、.md）。PDF 和 Word 每份最多 10 MiB，文本每份最多 256 KiB。</p>
     <ul class="knowledge-documents"></ul>
+    <div class="knowledge-actions knowledge-archives" hidden>
+      <select aria-label="选择旧知识库"></select>
+      <button type="button" class="tool-config-options-btn knowledge-restore">恢复旧资料</button>
+    </div>
     <p class="tool-config-help knowledge-status" role="status"></p>
   `;
 
@@ -33,6 +37,9 @@ export function knowledgePanel(ensureEdit, cardId) {
   const picker = panel.querySelector('input[type=file]');
   const list = panel.querySelector('.knowledge-documents');
   const status = panel.querySelector('.knowledge-status');
+  const archives = panel.querySelector('.knowledge-archives');
+  const archivePicker = archives.querySelector('select');
+  const restore = archives.querySelector('.knowledge-restore');
 
   const preview = documentPreview(request);
   panel.appendChild(preview.dialog);
@@ -45,6 +52,15 @@ export function knowledgePanel(ensureEdit, cardId) {
     enabled.checked = library.enabled;
     enabled.disabled = upload.disabled = busy || !library.scope;
     list.replaceChildren();
+    const available = library.archives || [];
+    archives.hidden = available.length === 0;
+    restore.disabled = archivePicker.disabled = busy || !library.scope;
+    archivePicker.replaceChildren(...available.map(item => {
+      const names = item.documents.slice(0, 2).join('、');
+      const rest = item.documents.length > 2 ? `等 ${item.documents.length} 份` : '';
+      const time = new Date(item.updated * 1000).toLocaleString();
+      return new Option(`${names}${rest} · ${time}`, item.id);
+    }));
     for (const documentInfo of library.documents) {
       const item = document.createElement('li');
       const name = document.createElement('button');
@@ -103,6 +119,17 @@ export function knowledgePanel(ensureEdit, cardId) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled: next }),
     }), next ? '知识库已启用' : '知识库已停用');
+  };
+
+  restore.onclick = () => {
+    const archive = archivePicker.value;
+    if (archive && confirm('将所选旧知识库的资料和启用状态复制到当前决策核心？')) {
+      operate(scope => request(`/restore?${scope}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archive }),
+      }), '已恢复旧资料');
+    }
   };
 
   upload.onclick = () => picker.click();

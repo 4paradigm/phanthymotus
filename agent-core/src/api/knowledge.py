@@ -21,6 +21,10 @@ class Settings(BaseModel):
     enabled: StrictBool
 
 
+class Restore(BaseModel):
+    archive: str
+
+
 async def _storage_call(scope: str, operation, *args):
     def run():
         knowledge.validate_scope(scope)
@@ -48,8 +52,20 @@ async def status(scope: str | None = None):
         scope = canvas_binding.decision_core_for()
     if scope is None:
         return {"scope": None, "enabled": False, "documents": []}
-    data = await _storage_call(scope, knowledge.KnowledgeStore.status)
-    return {"scope": scope, **data}
+
+    def describe(store: knowledge.KnowledgeStore) -> dict:
+        data = store.status()
+        if not data["documents"] and (archives := store.archives()):
+            data["archives"] = archives
+        return data
+
+    return {"scope": scope, **(await _storage_call(scope, describe))}
+
+
+@router.post("/restore")
+async def restore(scope: str, settings: Restore):
+    await _storage_call(scope, knowledge.KnowledgeStore.restore, settings.archive)
+    return {"restored": True}
 
 
 @router.put("/settings")
