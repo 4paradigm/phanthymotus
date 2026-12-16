@@ -426,6 +426,7 @@ class NaviPlugin:
                 "x-completion": {"actions": ["navigate_to", "navigate_to_place", "rotate_to"], "timeout": _ACP_TIMEOUT_S},
                 "x-hooks": {"on_interrupt_all": {"action": "stop_navigation"},
                             "on_interrupt_motion": {"action": "stop_navigation"}},
+                "x-input-bindings": True,
                 "x-is-dangerous": True,
                 "x-resource": ["base"],
             },
@@ -1474,11 +1475,6 @@ class NaviPlugin:
             pivot_wz = math.copysign(rate, yaw_diff)
             pivot_ok = route.grid.motion_clear(pose, (0., 0., pivot_wz), hold,
                                                body_points=decision.place_body_points)
-            if not pivot_ok and route.grid._rect is None:
-                pts = decision.place_body_points
-                rad_m = route.grid._radius * route.grid.resolution
-                pivot_ok = (pts is None or not len(pts)
-                            or float(np.min(np.hypot(pts[:, 0], pts[:, 1]))) > rad_m)
             if pivot_ok:
                 route.align_s += dt
                 align_twist = [0.] * ACTION_DIM

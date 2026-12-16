@@ -100,6 +100,7 @@ TOOLS = [
             },
             "required": ["action"],
             "x-input-metadata-consumer": True,
+            "x-retired-input-formats": ["image/depth-f32", "image/depth-f32-zlib"],
             "x-action-params": {
                 "start": {
                     "params": ["input_topic", "input_topics"],

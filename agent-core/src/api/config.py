@@ -1067,8 +1067,13 @@ async def _do_start_project_impl():
         return fmt
 
     def _requires_input_bindings(card: dict) -> bool:
-        if card.get('toolName') == 'navi':
-            return True
+        for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+            if mcp.get('id') != card.get('mcpId'):
+                continue
+            for tool in mcp.get('tools') or []:
+                if (isinstance(tool, dict) and tool.get('name') == card.get('toolName')
+                        and (tool.get('inputSchema') or {}).get('x-input-bindings') is True):
+                    return True
         return any(
             isinstance(p, dict) and p.get('format') in ('data/navigation-map', 'state/map-pose')
             for p in _consumer_input_ports(card)

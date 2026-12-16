@@ -240,7 +240,7 @@ class RgbdOdometryPlugin:
     def get_tools(self):
         return [{'name': 'rgbd_odometry', 'type': 'processor', 'multiInstance': True,
                  'description': 'RGB-D 视觉里程计：彩色和实测深度估计相机位姿，接入相机 IMU 自动启用辅助',
-                 'inputSchema': {'type': 'object', 'x-input-metadata-consumer': True, 'properties': {
+                 'inputSchema': {'type': 'object', 'x-input-metadata-consumer': True, 'x-retired-input-formats': ['image/depth-f32', 'image/depth-f32-zlib'], 'properties': {
                      'action': {'type': 'string', 'enum': ['start', 'stop', 'info']}}},
                  'configSchema': {'type': 'object', 'properties': {'controller_rotation': {
                      'type': ['object', 'null'], 'scope': 'instance', 'title': '控制器旋转先验',
