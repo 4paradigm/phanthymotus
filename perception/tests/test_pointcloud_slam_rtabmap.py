@@ -81,7 +81,8 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert params['subscribe_scan_cloud'] is False
     assert params['subscribe_odom'] is True and params['approx_sync'] is False
     assert all(params[k] is False for k in ('subscribe_rgb', 'subscribe_rgbd', 'subscribe_depth'))
-    assert params['Reg/Strategy'] == '1'
+    assert params['Reg/Strategy'] == '2'
+    assert params['Vis/MinInliers'] == '15'
     assert params['RGBD/OptimizeMaxError'] == '3.0'
     assert params['RGBD/ProximityOdomGuess'] == 'true'
     assert params['RGBD/ProximityBySpace'] == 'true'

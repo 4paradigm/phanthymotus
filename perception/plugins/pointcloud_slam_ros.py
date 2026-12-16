@@ -89,9 +89,9 @@ _RGB_RESERVATION_SKEW_NS = 20_000_000
 # Sub-millisecond hardware-synced RGB-D pair (e.g. RealSense ~20 us skew).
 _RGB_HARDWARE_SYNC_SKEW_NS = 1_000_000
 # A measured observation can become a durable visual anchor. Keep its own
-# projection long enough for the measured Tianyi latency (~290 ms p95).
-_MEASURED_RGB_WAIT_MS = 400
-_FIRST_MAP_RGB_WAIT_MS = _MEASURED_RGB_WAIT_MS
+# projection up to one 2 Hz scan period (500 ms) for Jetson GIL contention.
+_MEASURED_RGB_WAIT_MS = 500
+_FIRST_MAP_RGB_WAIT_MS = 400
 # Allow one default RTAB-Map detection period for native startup and a usable root.
 _MAP_ROOT_WINDOW_S = 1.
 # Keep on-demand scan motion active briefly after an async RGB fallback.

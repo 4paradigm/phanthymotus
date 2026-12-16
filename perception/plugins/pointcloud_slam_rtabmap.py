@@ -171,7 +171,8 @@ def mapping_parameters(database_path, namespace, settings):
         # Keep RGBD/NeighborLinkRefining=false so narrow-FOV depth ICP cannot
         # distort accurate visual-IMU odometry along corridors, while enabling
         # unlimited graph-depth proximity loop closure with multi-frame submaps.
-        parameters.update({'Reg/Strategy': '1',
+        parameters.update({'Reg/Strategy': '2',
+                           'Vis/MinInliers': '15',
                            'Kp/MaxFeatures': '500', 'Mem/BadSignaturesIgnored': 'false',
                            'Rtabmap/DetectionRate': '2',
                            'RGBD/NeighborLinkRefining': 'false',
