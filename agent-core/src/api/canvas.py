@@ -464,17 +464,10 @@ async def request_takeover(body: TakeoverRequest):
         if layout is None:
             _set_editor(session, 'claim')
             return {'code': 200, **_editor_state()}
-        if owns_editor and not _matches_editor_lease(layout.editor_generation, layout.editor_instance):
+        has_lease = layout.editor_generation is not None or layout.editor_instance is not None
+        if (owns_editor or has_lease) and not _matches_editor_lease(layout.editor_generation, layout.editor_instance):
             return _editor_conflict('Canvas edit state changed. Try again.', 409)
-
-        def finish(failure: str | None) -> None:
-            if failure is None:
-                _set_editor(session, 'takeover_personal', renew=True)
-
-        task = _start_layout_write(
-            layout, session, replace=True, draft_configs=layout.draft_configs, finish=finish,
-        )
-        return await _layout_write_result(task)
+        return await _apply_draft(layout, session, 'takeover_personal')
     _takeover = _Takeover(uuid4().hex, session, time.monotonic() + _TAKEOVER_TIMEOUT, body.layout)
     _takeover_result = None
     asyncio.get_running_loop().call_later(_TAKEOVER_TIMEOUT, _takeover_timeout, _takeover.id)
@@ -613,11 +606,14 @@ async def restore_draft(layout: CanvasLayout):
         return _editor_conflict('Canvas edit state changed. Try again.', 409)
     if _takeover:
         return _editor_conflict('Resolve the current takeover request before restoring a draft.')
+    return await _apply_draft(layout, session_id, 'draft_restored')
 
+
+async def _apply_draft(layout: CanvasLayout, session_id: str, reason: str):
     def finish(failure: str | None) -> None:
         if failure is None:
             # Fence saves sent with the lease from before the draft was restored.
-            _set_editor(session_id, 'draft_restored', renew=True)
+            _set_editor(session_id, reason, renew=True)
 
     task = _start_layout_write(layout, session_id, replace=True, draft_configs=layout.draft_configs, finish=finish)
     return await _layout_write_result(task)
