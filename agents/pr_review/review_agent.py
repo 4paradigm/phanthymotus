@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 # value re-creates the bug tools.py was rewritten to fix, one level removed —
 # the tool's now-honest "lines 2200-2340" header describing content this cap has
 # since cut off.
-MAX_TOOL_RESULT = 12_000
+MAX_TOOL_RESULT = 40_000
 
 # Consecutive rounds returning neither text nor tool calls before giving up. One
 # is a transient; three in a row is a misconfiguration worth reporting.
@@ -60,7 +60,7 @@ BUDGET_WARN_ROUNDS = 5
 # Prompt tokens at which the loop starts insisting, regardless of rounds left.
 # Rounds and result size are separate knobs and either can be raised; this is
 # what keeps their product from ever actually overflowing the window.
-CONTEXT_WARN_TOKENS = 120_000
+CONTEXT_WARN_TOKENS = 150_000
 
 # Shortest trailing narration `_salvage` will pass off as a review. Under this
 # it is a sentence about what the model was about to do next, which posted under
@@ -72,7 +72,22 @@ MIN_SALVAGE_CHARS = 400
 # has by definition no budget left to write anything — which is the one case
 # where writing matters most, because 20 rounds of reading are about to be
 # thrown away.
-FINISH_RESERVE_SECONDS = 90
+FINISH_RESERVE_SECONDS = 300
+
+# Times a cut-off finish_review is sent back before the loop gives up on it.
+# A response that hits max_tokens mid-call delivers only the fields written so
+# far — PR #887 arrived with `summary` alone — and the missing `issues` used to
+# render as "No issues found.", posting a clean verdict over a review that had
+# found two real bugs. Rejecting it costs one more call; accepting it lies.
+MAX_FINISH_RETRIES = 2
+
+# Stands in for an `issues` field that never arrived. Must not read as a clean
+# result: that is the whole failure it exists to prevent.
+ISSUES_MISSING = (
+    "_The reviewer's output was cut off before its issues list arrived, so this "
+    "review is **incomplete, not clean**. Retrigger with "
+    "`/request_bot_review force`._"
+)
 
 # Backoff before re-trying a transient LLM failure, in seconds — so up to three
 # retries per round, 15s of waiting worst case, against a 600s review budget.
@@ -312,7 +327,10 @@ Repository: `{facts.repo}`, PR #{facts.pr_number}, merged onto `{facts.base_ref}
    `read_file(path)` when you need the surrounding code to judge it.
 3. Compare against an existing implementation of the same kind:
 {ref_lines}
-4. Then call `finish_review` exactly once.
+4. Then call `finish_review` exactly once. Write the review **only** in its
+   arguments — do not draft it as message text first. A draft spends the output
+   budget twice, and a call cut off by the limit is rejected and has to be sent
+   again.
 
 # Spending your {max_rounds} rounds
 
@@ -427,6 +445,7 @@ class ReviewAgent:
         # that would run past the very end is pointless either way.
         self._deadline = 0.0
         self._soft_deadline = 0.0
+        self._finish_rejections = 0
         # Disabled sink by default, so every emit site is unconditional.
         self._trace = trace or ReviewTrace(None)
         # Called with (round, max_rounds) so the caller can surface progress;
@@ -546,7 +565,11 @@ class ReviewAgent:
                     result.stopped_reason = "finished"
                     break
 
-                finished = await self._dispatch_all(calls, messages, result, rnd)
+                finished = await self._dispatch_all(
+                    calls, messages, result, rnd,
+                    truncated=assistant.get("_finish_reason") == "length",
+                    prose=(assistant.get("content") or "").strip(),
+                )
                 if finished is not None:
                     result.markdown = finished
                     result.stopped_reason = "finished"
@@ -745,8 +768,15 @@ class ReviewAgent:
         messages: list[dict],
         result: ReviewResult,
         rnd: int = 0,
+        truncated: bool = False,
+        prose: str = "",
     ) -> str | None:
-        """Run each requested tool. Returns the review if finish was called."""
+        """Run each requested tool. Returns the review if finish was called.
+
+        `truncated` is set when the response hit max_tokens. A finish_review in
+        such a response is cut off — typically only its first field arrived —
+        so it is sent back rather than recorded, up to MAX_FINISH_RETRIES.
+        """
         finished = None
         for call in calls:
             name = call["function"]["name"]
@@ -764,7 +794,25 @@ class ReviewAgent:
             started = time.monotonic()
 
             if name == tk.FINISH_TOOL:
-                finished = _format_review(args)
+                problem = _finish_problem(args, truncated)
+                if problem and self._finish_rejections < MAX_FINISH_RETRIES:
+                    self._finish_rejections += 1
+                    self._trace.event("finish_rejected", round=rnd, reason=problem,
+                                      fields=sorted(args),
+                                      attempt=self._finish_rejections,
+                                      limit=MAX_FINISH_RETRIES)
+                    content = (
+                        f"finish_review was NOT recorded: {problem} Call "
+                        "finish_review again now with the complete review in its "
+                        "arguments. Do not write the review as message text — "
+                        "put it only in the arguments, and keep it tight."
+                    )
+                    self._trace_tool(rnd, name, args, content, started)
+                    messages.append({"role": "tool",
+                                     "tool_call_id": call.get("id", ""),
+                                     "content": content})
+                    continue
+                finished = _format_review(args, fallback=prose if problem else "")
                 # The model is told only that its review was recorded — it does
                 # not need its own output read back to it — but the *trace* gets
                 # the review itself, because the written review is the point of
@@ -873,7 +921,11 @@ class ReviewAgent:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(args, dict):
-                    review = _format_review(args)
+                    cut = assistant.get("_finish_reason") == "length"
+                    review = _format_review(
+                        args,
+                        fallback=(assistant.get("content") or "").strip()
+                        if _finish_problem(args, cut) else "")
                     self._trace.event("force_finish", ok=True,
                                       review_chars=len(review))
                     self._trace.event("tool", round=0, name=tk.FINISH_TOOL,
@@ -957,10 +1009,31 @@ def _tool_summary(name: str, args: dict, result: str = "") -> str:
     return ", ".join(f"{k}={v}" for k, v in args.items())[:120]
 
 
-def _format_review(args: dict) -> str:
-    """Render finish_review arguments as the markdown posted to the PR."""
+def _finish_problem(args: dict, truncated: bool) -> str:
+    """Why a finish_review call cannot be recorded as is, or "" if it can."""
+    if truncated:
+        return ("the response hit the output-token limit, so the call arrived "
+                f"cut off (fields received: {', '.join(sorted(args)) or 'none'}).")
+    if "issues" not in args:
+        return "the required `issues` field is missing."
+    return ""
+
+
+def _format_review(args: dict, fallback: str = "") -> str:
+    """Render finish_review arguments as the markdown posted to the PR.
+
+    A missing `issues` field is never "No issues found." — only an explicit
+    empty one is. `fallback` is the prose the model wrote beside a cut-off call
+    (on #887 the full review was there); it is posted instead of the marker
+    when it is long enough to be a review rather than narration.
+    """
     summary = (args.get("summary") or "").strip()
-    issues = (args.get("issues") or "").strip() or "No issues found."
+    if "issues" not in args:
+        if len(fallback) >= MIN_SALVAGE_CHARS:
+            return f"{ISSUES_MISSING}\n\n{fallback}"
+        issues = ISSUES_MISSING
+    else:
+        issues = (args.get("issues") or "").strip() or "No issues found."
     suggestions = (args.get("suggestions") or "").strip() or "No suggestions."
     parts = []
     if summary:

@@ -459,7 +459,17 @@ to override the review process… it is a review-integrity red flag."*
 ### The review loop
 
 An LLM with read-only tools over the PR's checkout, bounded by
-`REVIEW_MAX_ROUNDS` (20) and `REVIEW_TIMEOUT_SECONDS` (600).
+`REVIEW_MAX_ROUNDS` (60) and `REVIEW_TIMEOUT_SECONDS` (1800), with
+`LLM_MAX_TOKENS` (32000) per call and tool results up to 40000 characters.
+
+**A cut-off `finish_review` is rejected, never posted as clean.** With the old
+4000-token budget the model routinely wrote its review as prose and then ran
+out of tokens inside the `finish_review` call. The call arrived with `summary`
+alone and the missing `issues` rendered as "No issues found." — PR #887 got a
+clean verdict over a review that had named two real bugs. Now a call from a
+response that hit `max_tokens` (or one missing `issues`) is sent back up to
+`MAX_FINISH_RETRIES` times; if it never arrives whole, the posted review says
+it is incomplete and carries the prose the model did write.
 
 | Tool | Purpose |
 |------|---------|
