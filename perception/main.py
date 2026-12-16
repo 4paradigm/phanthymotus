@@ -264,9 +264,12 @@ class PerceptionBundle:
                           exc_info=True)
 
         if plugins_cfg.get("rgbd_odometry", {}).get("enabled", False):
-            from plugins.rgbd_odometry import RgbdOdometryPlugin
-            self._plugins.append(RgbdOdometryPlugin(plugins_cfg["rgbd_odometry"], executor, input_registry=self._spatial_inputs))
-            log.info("RgbdOdometryPlugin loaded")
+            try:
+                from plugins.rgbd_odometry import RgbdOdometryPlugin
+                self._plugins.append(RgbdOdometryPlugin(plugins_cfg["rgbd_odometry"], executor, input_registry=self._spatial_inputs))
+                log.info("RgbdOdometryPlugin loaded")
+            except Exception:
+                log.error("RgbdOdometryPlugin failed to load; continuing without rgbd_odometry", exc_info=True)
 
         slam_cfg = plugins_cfg.get("pointcloud_slam") or {}
         if slam_cfg.get("enabled", False):

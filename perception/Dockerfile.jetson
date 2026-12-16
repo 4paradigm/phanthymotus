@@ -92,12 +92,12 @@ RUN if ls /etc/apt/sources.list.d/*.list 1>/dev/null 2>&1; then \
 # builds fall back to ld.so's default search path, which already covers the
 # /usr/lib/aarch64-linux-gnu these packages install into.
 RUN rm -f /etc/apt/sources.list.d/* && rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/* && \
-    mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig && \
+    mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
     printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && \
     chmod +x /usr/sbin/ldconfig && \
     apt-get -o Acquire::AllowInsecureRepositories=true update && \
     apt-get install -y --no-install-recommends --allow-unauthenticated ffmpeg libvips42 && \
-    mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig && \
+    mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
     { ldconfig || echo '[build] ldconfig skipped — emulated build, using default search path'; } && \
     apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
@@ -108,7 +108,7 @@ RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} colcon-common-extensions && \
 COPY deploy/ros-base/audio_msgs/ /ros_ws/src/audio_msgs/
 RUN cd /ros_ws && \
     . /opt/ros/humble/install/setup.bash && \
-    colcon build --event-handlers console_direct+ --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release
+    colcon build --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release
 
 # ── Python deps ────────────────────────────────────────────────────
 # PyYAML goes first, on its own, with --ignore-installed. The jp5.11 base is
@@ -365,18 +365,15 @@ RUN . /etc/jetpack.env; \
 # ldconfig shimmed for the same reason as the ffmpeg step above — this is the
 # step that actually failed on `--jp-version 6.1`, because layers 1-11 were
 # cached and it was the first apt install to run.
-RUN mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig && \
+RUN mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
     printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && \
     chmod +x /usr/sbin/ldconfig && \
     apt-get update && \
     apt-get install -y --no-install-recommends espeak-ng && \
-    mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig && \
+    mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
     { ldconfig || echo '[build] ldconfig skipped — emulated build, using default search path'; } && \
     rm -rf /var/lib/apt/lists/*
-# Pin to 3.4.0 so cache misses above do not pull 3.6+ and break the
-# kokoro-trt frontend check (phonemizer.__version__.startswith("3.4"))
-# or drift from the version asr_kws was tuned on.
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} phonemizer==3.4.0
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} phonemizer
 # phonemizer finds libespeak-ng with ctypes.util.find_library, which shells out to
 # `ldconfig -p` — and the ldconfig shimming above means libespeak-ng never makes it
 # into the cache, so find_library returns None and EspeakBackend raises "espeak not
@@ -408,12 +405,12 @@ COPY perception/plugins/vits2_tts_trt/requirements.jetson.txt /tmp/vits2-require
 RUN if [ "${ENABLE_VITS2_TRT}" = "1" ] && \
        ! python3 -c "import os,sysconfig;raise SystemExit(0 if os.path.exists(os.path.join(sysconfig.get_paths()['include'],'Python.h')) else 1)"; then \
       echo '[build] CPython headers missing — installing python3-dev for the source builds' && \
-      mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig && \
+      mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real && \
       printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig && \
       chmod +x /usr/sbin/ldconfig && \
       apt-get update && \
       apt-get install -y --no-install-recommends python3-dev && \
-      mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig && \
+      mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig && \
       { ldconfig || echo '[build] ldconfig skipped — emulated build, using default search path'; } && \
       rm -rf /var/lib/apt/lists/*; \
     fi
@@ -617,13 +614,13 @@ WORKDIR /work
 # OpenCV/PCL and Python ABI. No Python geometry wheels or second ROS install.
 RUN set -e; . /etc/jetpack.env; \
     case "${JP_VERSION}:${PY_ABI}" in 61:3.10|511:3.8) ;; *) echo 'RTAB-Map JetPack/Python ABI mismatch'; exit 1 ;; esac; \
-    mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig; \
+    mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real; \
     printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig; chmod +x /usr/sbin/ldconfig; \
     apt-get update; apt-get install -y --no-install-recommends --no-upgrade \
       curl ca-certificates git cmake ccache build-essential python3-dev libpcl-dev \
       libeigen3-dev libboost-system-dev libboost-filesystem-dev libboost-thread-dev libboost-python-dev \
       libsqlite3-dev zlib1g-dev libssl-dev libsuitesparse-dev; \
-    mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig; \
+    mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig; \
     ldconfig || echo '[build] ldconfig skipped under emulation'; \
     . /opt/ros/humble/install/setup.bash; \
     rtabmap_python="$(command -v python3)"; \
@@ -876,7 +873,7 @@ COPY --from=rtabmap-builder /opt/rtabmap_ros/ /opt/rtabmap_ros/
 
 # Install only the runtime shared libraries required by RTAB-Map/PCL/Boost/SQLite.
 RUN set -e; \
-    mv /usr/sbin/ldconfig /tmp/ldconfig.perception-orig; \
+    mv /usr/sbin/ldconfig /usr/sbin/ldconfig.real; \
     printf '#!/bin/sh\nexit 0\n' > /usr/sbin/ldconfig; chmod +x /usr/sbin/ldconfig; \
     apt-get update; apt-get install -y --no-install-recommends --no-upgrade \
       libpcl-common* libpcl-io* libpcl-filters* libpcl-kdtree* libpcl-octree* \
@@ -889,7 +886,7 @@ RUN set -e; \
       libpcl-surface* libpcl-features* \
       libsqlite3-0 zlib1g libssl1.1; \
     apt-get install -y --no-install-recommends --no-upgrade libcholmod3 libcxsparse3 || true; \
-    mv -f /tmp/ldconfig.perception-orig /usr/sbin/ldconfig; \
+    mv -f /usr/sbin/ldconfig.real /usr/sbin/ldconfig; \
     ldconfig || echo '[build] ldconfig skipped under emulation'; \
     apt-get clean; \
     rm -rf /var/cache/apt/archives/* /var/lib/apt/lists/*

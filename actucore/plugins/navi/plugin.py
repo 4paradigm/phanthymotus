@@ -1416,7 +1416,7 @@ class NaviPlugin:
         error = math.atan2(dy, dx) - yaw
         yaw_err = math.atan2(math.sin(error), math.cos(error))
         on_final_leg = target == route.path[-1]
-        at_goal = on_final_leg and distance <= .20
+        at_goal = on_final_leg and distance <= self._config.place_arrival_tolerance_m
         goal_dist = math.hypot(route.path[-1][0] - x, route.path[-1][1] - y)
         route.last_goal_dist_m = goal_dist
         route.last_yaw_err_rad = yaw_err
@@ -2802,9 +2802,10 @@ class NaviPlugin:
                         # Uncompensated depth and head-mounted RGB-D (body_mount)
                         # must satisfy total capture-to-now age <= registered_age
                         # so outgoing commands stay below downstream staleness gates.
-                        # When fresh verified 360-deg LiDAR is online, bridge brief
-                        # depth drops up to 1000 ms at reduced speed instead of
-                        # triggering an abrupt BLIND brake.
+                        # Estimated (pending real-robot calibration): when fresh verified
+                        # 360-deg LiDAR is online, bridge brief depth drops up to 1000 ms
+                        # while flagging depth_stale_lidar_guard so policy caps speed
+                        # instead of triggering an abrupt BLIND brake.
                         host_aged = self._depth_header_host_time and (delta is None or self._depth_mount_required)
                         stale_beyond_normal = ((now - self._depth_ms > depth_age and delta is None)
                                                or (host_aged and now - stamp > registered_age))

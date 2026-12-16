@@ -272,7 +272,8 @@ class RgbLoopInput:
                 if not candidates:
                     return None
             if not candidates:
-                self._fallback('no decoded RGB available')
+                if not self._jpeg_history:
+                    self._fallback('no decoded RGB available')
                 return None
             selected = min(candidates, key=lambda item: abs(item[0]-cloud_stamp))
             if max_skew_ns is not None and abs(selected[0]-cloud_stamp)>max_skew_ns:

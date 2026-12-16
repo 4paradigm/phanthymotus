@@ -121,6 +121,10 @@ class Config:
     # target/heading requirements still apply; this is not a tolerance for
     # stale or predicted observations. Callers may request zero per action.
     stop_tolerance_m: float = 0.05
+    # Estimated (pending real-robot calibration): XY arrival radius for
+    # saved-map place navigation, matching typical RTAB-Map localization
+    # jitter (~0.1-0.2 m) so the base settles without hunting.
+    place_arrival_tolerance_m: float = 0.20
     slow_distance_m: float = 1.0
     obstacle_stop_m: float = 0.6
     reactive_hold_s: float = .8
@@ -169,6 +173,8 @@ class Config:
     rotate_yaw_release: float = 0.06
     pitch_align_tol: float = 0.12
     pitch_align_release: float = 0.06
+    # Estimated (pending real-robot calibration): hysteresis margin before
+    # switching to a nearer target during rotate_to search.
     rotate_switch_margin_m: float = 0.35
     rotate_switch_hits: int = 3
     rotate_assoc_gate: float = 0.50
@@ -185,8 +191,11 @@ class Config:
     head_obstacle_pitch_down_rad: float = 0.75  # ~43 deg total camera pitch-down for near-field obstacles
     head_forward_max_yaw_rad: float = 0.61      # ~35 deg max yaw for forward corridor coverage
     head_forward_max_pitch_down_rad: float = 0.91  # ~52 deg max pitch-down for forward corridor coverage
-    head_lidar_max_yaw_rad: float = 1.15        # ~66 deg max yaw when fresh 360-deg LiDAR guards chassis
-    head_lidar_offaxis_vx_max: float = 0.20     # m/s cap when head is >35 deg off-axis on LiDAR guard
+    # Estimated (pending real-robot calibration): widened head yaw cap (~66 deg),
+    # reduced off-axis forward speed cap, and 360-deg LiDAR freshness limit
+    # (~6 scans at 10 Hz) when verified LiDAR guards the chassis.
+    head_lidar_max_yaw_rad: float = 1.15
+    head_lidar_offaxis_vx_max: float = 0.20
     max_lidar_age_ms: int = 600
     head_k_yaw: float = 0.85
     head_k_pitch: float = 0.45
@@ -383,7 +392,7 @@ class Config:
             if adaptive and not math.isfinite(base_gain * maximum):
                 raise ValueError(f"adaptive {key} and its maximum must be finite and nonnegative")
             setattr(self, key, base_gain)
-        for key in ("stop_distance_m", "stop_tolerance_m"):
+        for key in ("stop_distance_m", "stop_tolerance_m", "place_arrival_tolerance_m"):
             value = getattr(self, key)
             if isinstance(value, bool):
                 raise ValueError(f"{key} must be a finite nonnegative number")
@@ -1319,6 +1328,8 @@ def _lidar_guards_front(depth, config: Config, state: State, dt: float = 0.0) ->
     """Does verified 360-deg LiDAR cover the forward corridor, with brief glitch hold?"""
     if lidar_mod.covers_forward(
             depth, half_width=_keepout_m(config), stop_m=config.obstacle_stop_m):
+        # Estimated (pending real-robot calibration): 0.45 s (~4-5 LiDAR scans)
+        # glitch hold while >=24 verified returns remain present.
         state.lidar_cover_hold_s = 0.45
         return True
     if dt > 0.0 and state.lidar_cover_hold_s > 0.0:
@@ -1333,6 +1344,10 @@ def _pivot_floor(config: Config, stop_line: float, *, lidar_front: bool = False)
     """Minimum frontal clearance required for safe in-place pivoting."""
     floor_m = reactive.pivot_safety_floor(stop_line)
     if lidar_front and config.turn_radius_m is not None:
+        # Estimated (pending real-robot calibration): when verified 360-deg
+        # LiDAR guards the chassis and turn_radius_m is declared, allow
+        # tight-corridor in-place pivots down to 0.12 m frontal clearance
+        # (depth-only mode keeps the stricter reactive.pivot_safety_floor).
         return min(floor_m, 0.12)
     return floor_m
 
