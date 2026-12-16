@@ -1432,3 +1432,49 @@ def test_tracking_rgb_alignment_fallback_activates_scan_motion_for_bounded_windo
     assert _wait_until(lambda: n.status()['forwarded_clouds'] == 3)
     assert submitted == [1_000_000_000, 1_100_000_000]
     assert len(paused) > paused_before
+
+
+def test_subms_hardware_synced_rgb_is_reserved_at_ingress(calibrated_node):
+    """RealSense-like 20 us color/depth stamp skew must still match ingress reservations."""
+    from sensor_msgs.msg import CompressedImage
+    n = calibrated_node
+    rgb_msg = CompressedImage()
+    rgb_msg.data, rgb_msg.format = b'good', 'jpeg'
+    rgb_msg.header = NS(stamp=NS(sec=1, nanosec=20_000), frame_id='camera')  # 20 us after 1_000_000_000 ns cloud
+    n._rgb_image(rgb_msg)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 1)
+    send(n, 1000)
+    assert _wait_until(lambda: n.status()['forwarded_clouds'] == 1)
+    msg = published(n, '/sensor_data')[0].raw_messages[-1]
+    assert msg.left.data and msg.right.data
+    assert n.status()['loop_closure_mode'] == 'image'
+
+
+def test_high_rate_rgb_throttles_background_decode_while_retaining_history(calibrated_node):
+    """30 Hz JPEG bursts should cap background decoding while retaining every compressed frame."""
+    import time
+    from sensor_msgs.msg import CompressedImage
+    n = calibrated_node
+
+    def push_ns(stamp_ns):
+        msg = CompressedImage()
+        msg.data, msg.format = b'good', 'jpeg'
+        sec, nsec = divmod(stamp_ns, 10**9)
+        msg.header = NS(stamp=NS(sec=sec, nanosec=nsec), frame_id='camera')
+        n._rgb_image(msg)
+
+    base_ns = 1_000_000_000
+    # Prime 2 frames spaced by 300 ms so the rolling buffer has >= 2 decoded frames.
+    push_ns(base_ns)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 1)
+    push_ns(base_ns + 300_000_000)
+    assert _wait_until(lambda: n._rgb.info()['decoded'] == 2)
+    # Push 6 rapid 30 Hz frames (~33 ms apart, all within 250 ms of the last decoded stamp).
+    for i in range(1, 7):
+        push_ns(base_ns + 300_000_000 + i * 33_000_000)
+    time.sleep(0.05)
+    assert n._rgb.info()['decoded'] == 2
+    # Every throttled frame must still be decodable on demand via take_retained().
+    target = base_ns + 300_000_000 + 4 * 33_000_000
+    retained = n._rgb.take_retained(target, max_skew_ns=1_000_000)
+    assert retained is not None and retained[0] == target

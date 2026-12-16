@@ -153,15 +153,21 @@ def nearest_depth(u, v, z, width, height):
 
 
 def project_depth(points, camera_from_cloud, K, width, height):
-    transform = rigid(camera_from_cloud)
-    points = np.asarray(points, dtype=float).reshape(-1, 3)
-    points = points[np.isfinite(points).all(axis=1)]
-    moved = points @ transform[:3, :3].T + transform[:3, 3]
-    moved = moved[np.isfinite(moved).all(axis=1) & (moved[:, 2] > 0)]
-    pixels = moved @ np.asarray(K, dtype=float).reshape(3, 3).T
+    transform = rigid(camera_from_cloud)[:3].astype(np.float32)
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if not pts.size:
+        return np.zeros((height, width), dtype=np.float32)
+    moved = pts @ transform[:, :3].T + transform[:, 3]
+    moved = moved[moved[:, 2] > np.float32(0.)]
+    if not moved.size:
+        return np.zeros((height, width), dtype=np.float32)
+    k = np.asarray(K, dtype=np.float32).reshape(3, 3)
     with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-        uv = np.rint(pixels[:, :2]/pixels[:, 2:3])
-    return nearest_depth(uv[:, 0], uv[:, 1], moved[:, 2], width, height)
+        inv_z = np.float32(1.) / moved[:, 2]
+        u = np.rint((moved[:, 0] * k[0, 0] + moved[:, 1] * k[0, 1]) * inv_z + k[0, 2])
+        v = np.rint(moved[:, 1] * k[1, 1] * inv_z + k[1, 2])
+    return nearest_depth(u, v, moved[:, 2], width, height)
 
 
 def camera_transform(value, field='color_from_depth'):

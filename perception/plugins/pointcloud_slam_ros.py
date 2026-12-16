@@ -86,6 +86,8 @@ _MAP_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST, depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 _RGB_WAIT_MS = 20
 _RGB_RESERVATION_SKEW_NS = 20_000_000
+# Sub-millisecond hardware-synced RGB-D pair (e.g. RealSense ~20 us skew).
+_RGB_HARDWARE_SYNC_SKEW_NS = 1_000_000
 # A measured observation can become a durable visual anchor. Keep its own
 # projection long enough for the measured Tianyi latency (~290 ms p95).
 _MEASURED_RGB_WAIT_MS = 400
@@ -295,12 +297,22 @@ class RtabmapNode(Node):
 
     def _reserve_decoded_rgb(self, stamp):
         with self._lock:
-            if self._stopped() or not (any(key[0] == stamp for key in self._cloud_ingress) or
-                                      any(item[0] == stamp for item in self._queue)):
+            if self._stopped():
                 return
-            rgb = self._rgb.take(stamp, self._measurement_clock_ns(), exact=True)
+            cloud_stamp = next(
+                (key[0] for key in self._cloud_ingress if abs(key[0] - stamp) <= _RGB_HARDWARE_SYNC_SKEW_NS),
+                None,
+            )
+            if cloud_stamp is None:
+                cloud_stamp = next(
+                    (item[0] for item in self._queue if abs(item[0] - stamp) <= _RGB_HARDWARE_SYNC_SKEW_NS),
+                    None,
+                )
+            if cloud_stamp is None:
+                return
+            rgb = self._rgb.take(cloud_stamp, self._measurement_clock_ns(), max_skew_ns=_RGB_HARDWARE_SYNC_SKEW_NS)
             if rgb is not None:
-                self._rgb_reservations[stamp] = rgb
+                self._rgb_reservations[cloud_stamp] = rgb
                 while len(self._rgb_reservations) > self.stream.max_pending*3:
                     self._rgb_reservations.popitem(last=False)
 
@@ -451,7 +463,7 @@ class RtabmapNode(Node):
                     if self._rgb is not None:
                         searching = self._searching_rgbd()
                         rgb = self._rgb.take(stamp, self._measurement_clock_ns(),
-                            exact=not searching, max_skew_ns=_RGB_RESERVATION_SKEW_NS if searching else None)
+                            max_skew_ns=_RGB_RESERVATION_SKEW_NS if searching else _RGB_HARDWARE_SYNC_SKEW_NS)
                         if rgb is not None:
                             # Own this image with its waiting cloud, independently
                             # of the decoder's rolling cache and runtime backlog.
@@ -493,28 +505,7 @@ class RtabmapNode(Node):
             reason='numeric cloud and pose' if pose is not None else 'external pose absent; native registration required')
         if predicted:
             self._map_decision = dict(action='register', reason='inertial guess requires native scan registration')
-        max_range = self._settings.get('max_mapping_range_m')
-        range_kw = {}
-        if not isinstance(max_range, bool) and isinstance(max_range, (int, float)) and max_range > 0:
-            range_kw = dict(max_range_m=float(max_range),
-                            far_outlier_range_m=min(3.0, float(max_range) * .75))
-        try:
-            normalized = normalize_cloud(cloud, observation, None,
-                                         max_points=self.stream.max_cloud_points, **range_kw)
-        except ValueError:
-            self._rgb_reservations.pop(stamp, None)
-            self._dropped += 1
-            return
-        cloud = normalized.message
         measured_frame = pose is not None and not predicted
-        if (measured_frame and self._settings.get('filter_dynamic_objects', True)
-                and normalized.points is not None and matrix is not None):
-            filtered_pts = self._dynamic_filter.filter_points(
-                normalized.points, pose_matrix(pose) @ matrix, stamp,
-                origin_key=getattr(pose, 'external_origin', None),
-            )
-            if len(filtered_pts) != len(normalized.points):
-                cloud, _ = repack_xyz_cloud(cloud, filtered_pts)
         if len(self._queue) >= self.stream.max_pending:
             evict_index = next(
                 (i for i, queued in enumerate(self._queue)
@@ -715,10 +706,43 @@ class RtabmapNode(Node):
         with self._lock:
             if self._retire_overtaken(item):
                 return
-        stamp, cloud, pose, matrix, received = item[:5]
+        stamp, raw_cloud, pose, matrix, received = item[:5]
+        cloud = raw_cloud
+        observation = item[6] if len(item) > 6 else None
+        deadlines = item[7] if len(item) > 7 else (0., 0.)
+        depth = item[8] if len(item) > 8 else None
         dynamic_mount = self.stream.extrinsic_mode == 'dynamic' or (len(item) > 9 and item[9])
         predicted = pose is not None and pose.prediction_anchor_ns is not None
         measured = pose if not predicted else None
+        # Normalize and dynamic-filter on the worker thread (never holding self._lock)
+        # so RGB preparation and odometry/cloud ingress are never blocked.
+        max_range = self._settings.get('max_mapping_range_m')
+        range_kw = {}
+        if not isinstance(max_range, bool) and isinstance(max_range, (int, float)) and max_range > 0:
+            range_kw = dict(max_range_m=float(max_range),
+                            far_outlier_range_m=min(3.0, float(max_range) * .75))
+        try:
+            normalized = normalize_cloud(cloud, observation, None,
+                                         max_points=self.stream.max_cloud_points, **range_kw)
+        except ValueError:
+            with self._lock:
+                self._rgb_reservations.pop(stamp, None)
+                self._motion_mounts.pop(stamp, None)
+                self._dropped += 1
+            return
+        cloud = normalized.message
+        decoded_points = normalized.points
+        if (measured is not None and self._settings.get('filter_dynamic_objects', True)
+                and decoded_points is not None and matrix is not None
+                and getattr(self, '_last_filtered_stamp', None) != stamp):
+            self._last_filtered_stamp = stamp
+            filtered_pts = self._dynamic_filter.filter_points(
+                decoded_points, pose_matrix(pose) @ matrix, stamp,
+                origin_key=getattr(pose, 'external_origin', None),
+            )
+            if len(filtered_pts) != len(decoded_points):
+                cloud, _ = repack_xyz_cloud(cloud, filtered_pts)
+                decoded_points = filtered_pts
         transform = self._TransformStamped()
         transform.header = deepcopy(cloud.header)
         transform.header.frame_id = segment['process'].namespace.lstrip('/') + '/base'
@@ -758,10 +782,10 @@ class RtabmapNode(Node):
         if dynamic_mount:
             odom_tf.transforms.append(transform)
         cloud.header.frame_id = transform.child_frame_id
-        observation = item[6] if len(item) > 6 else None
-        deadlines = item[7] if len(item) > 7 else (0., 0.)
-        depth = item[8] if len(item) > 8 else None
-        native, rgb_generation = self._sensor_data(cloud, pose, matrix, motion_generation, observation, deadlines, depth)
+        native, rgb_generation = self._sensor_data(
+            cloud, pose, matrix, motion_generation, observation, deadlines, depth,
+            decoded_points=decoded_points, task_cloud=raw_cloud,
+        )
         payload = b''
         if predicted:
             # The standard odometry input stays null. Even an older native
@@ -872,11 +896,15 @@ class RtabmapNode(Node):
         return False  # One bounded fallback scan when RGB-D never becomes usable.
 
     def _sensor_data(self, cloud, pose, matrix, motion_generation=None, observation=None, deadlines=(0., 0.),
-                     measured_depth=None):
+                     measured_depth=None, *, decoded_points=None, task_cloud=None):
         """Scan is mandatory; optional source-timed imagery may fail independently."""
         if motion_generation is None:
             motion_generation = self._motion_generation
-        stamp, _, points = decode_cloud(cloud, max_points=self.stream.max_cloud_points)
+        if decoded_points is not None:
+            stamp = self._stamp(cloud)
+            points = decoded_points
+        else:
+            stamp, _, points = decode_cloud(cloud, max_points=self.stream.max_cloud_points)
         rgb_deadline, motion_deadline = deadlines
         data = self._SensorData()
         data.header = deepcopy(cloud.header)
@@ -909,15 +937,14 @@ class RtabmapNode(Node):
             return data, None  # Keep the guessed motion out of the measured scan.
         if self._rgb is None or self._rgb_subscription_error or self._rgb.camera is None:
             return data, None
-        key = (pose.segment_id if pose is not None else None, stamp, id(cloud))
+        owner_cloud = cloud if task_cloud is None else task_cloud
+        key = (pose.segment_id if pose is not None else None, stamp, id(owner_cloud))
         # Seed a new map with visual evidence when a connected JPEG has arrived.
         # An existing database must establish its own map-to-odometry relation.
         if self._root_deadline is None:
             self._root_deadline = (time.monotonic() + _MAP_ROOT_WINDOW_S
                 if self._restored_map is None and pose is not None and self._rgb.info()['received'] else 0.)
         budget_ms = _MEASURED_RGB_WAIT_MS if pose is not None else _RGB_WAIT_MS
-        if pose is not None and self._rgb_timeout_streak >= 3:
-            budget_ms = max(_RGB_WAIT_MS, 250)
         if not self._root_wait_done.is_set() and time.monotonic() < self._root_deadline:
             budget_ms = _FIRST_MAP_RGB_WAIT_MS
         try:
@@ -933,7 +960,7 @@ class RtabmapNode(Node):
                     raise MotionPending('completed RGB preparation is waiting for its observation')
             if task is None or ready and task[0] != key:
                 future = Future()
-                self._rgb_task = (key, future, cloud, time.monotonic())
+                self._rgb_task = (key, future, owner_cloud, time.monotonic())
 
                 def prepare():
                     started = time.perf_counter()

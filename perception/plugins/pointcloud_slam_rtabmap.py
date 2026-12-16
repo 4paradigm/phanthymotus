@@ -177,7 +177,7 @@ def mapping_parameters(database_path, namespace, settings):
                            'RGBD/NeighborLinkRefining': 'false',
                            'RGBD/LoopCovLimited': 'true',
                            'RGBD/OptimizeMaxError': '3.0',
-                           'RGBD/ProximityOdomGuess': 'false',
+                           'RGBD/ProximityOdomGuess': 'true',
                            'RGBD/ProximityMaxGraphDepth': '0',
                            'RGBD/ProximityPathMaxNeighbors': '5',
                            'RGBD/LocalRadius': '6.0',

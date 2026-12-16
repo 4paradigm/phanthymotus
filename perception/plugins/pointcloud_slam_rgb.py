@@ -12,6 +12,11 @@ from .pointcloud_slam_capture_mount import CaptureMounts, validate_mount_declara
 
 _JPEG_HISTORY_BYTES = 16 * 1024 * 1024
 _JPEG_HISTORY_FRAMES = 180
+# Cap speculative background JPEG decoding (~4 Hz once the rolling buffer is
+# primed) so high-rate 30 Hz color streams do not saturate the Jetson GIL;
+# every compressed frame is still retained in _jpeg_history for exact on-demand
+# decoding via take_retained().
+_BACKGROUND_DECODE_INTERVAL_NS = 250_000_000
 
 
 def validate_rgb_camera(declaration, *, topic):
@@ -75,6 +80,7 @@ class RgbLoopInput:
         self._jpeg_history_bytes = 0
         self._raw, self._thread, self._closed = None, None, False
         self._generation, self._last_stamp, self._used_stamp = 0, 0, 0
+        self._last_decoded_stamp = None
         self._counts = dict(received=0, decoded=0, decode_failures=0, dropped=0, matched=0)
         self._decoding_stamp = None
         self._state = 'disconnected' if descriptor is None else 'fallback'
@@ -150,10 +156,7 @@ class RgbLoopInput:
                         not 0 < len(msg.data) <= 4*1024*1024):
                     raise ValueError('RGB requires JPEG data of at most 4 MiB')
                 self._last_stamp = stamp
-                if self._raw is not None:
-                    self._counts['dropped'] += 1
                 data = bytes(msg.data)
-                self._raw = (stamp, data, self._generation)
                 # Keep compressed captures for delayed clouds without growing
                 # the decoded queue or decoding old frames on the ingress path.
                 self._jpeg_history_bytes += len(data) - len(self._jpeg_history.pop(stamp, b''))
@@ -162,7 +165,16 @@ class RgbLoopInput:
                        self._jpeg_history_bytes > _JPEG_HISTORY_BYTES):
                     _, evicted = self._jpeg_history.popitem(last=False)
                     self._jpeg_history_bytes -= len(evicted)
-                self._condition.notify()
+                throttled = (
+                    len(self._frames) >= 2
+                    and self._last_decoded_stamp is not None
+                    and 0 <= stamp - self._last_decoded_stamp < _BACKGROUND_DECODE_INTERVAL_NS
+                )
+                if not throttled:
+                    if self._raw is not None:
+                        self._counts['dropped'] += 1
+                    self._raw = (stamp, data, self._generation)
+                    self._condition.notify()
             except Exception as error:
                 self._fallback(error, clear=True)
 
@@ -219,6 +231,7 @@ class RgbLoopInput:
                     if self._closed or generation != self._generation:
                         continue
                     self._frames.append((stamp, image))
+                    self._last_decoded_stamp = stamp
                     self._counts['decoded'] += 1
                     self._state, self._reason = 'ready', None
                     self._condition.notify_all()

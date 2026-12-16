@@ -83,7 +83,7 @@ def test_optional_rgb_uses_one_sensor_data_process_for_image_and_scan_fallback(t
     assert all(params[k] is False for k in ('subscribe_rgb', 'subscribe_rgbd', 'subscribe_depth'))
     assert params['Reg/Strategy'] == '1'
     assert params['RGBD/OptimizeMaxError'] == '3.0'
-    assert params['RGBD/ProximityOdomGuess'] == 'false'
+    assert params['RGBD/ProximityOdomGuess'] == 'true'
     assert params['RGBD/ProximityBySpace'] == 'true'
     assert params['RGBD/ProximityMaxGraphDepth'] == '0'
     assert params['RGBD/ProximityPathMaxNeighbors'] == '5'
