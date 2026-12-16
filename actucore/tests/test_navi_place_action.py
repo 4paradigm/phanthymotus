@@ -1132,7 +1132,7 @@ def test_place_does_not_complete_when_blocked_outside_arrival_radius(place_card)
     assert not any(s.packets[-1]["values"])
 
 
-def test_place_derives_navigation_map_from_single_map_pose_wire(place_card):
+def test_place_requires_explicit_navigation_map_wire(place_card):
     s = place_card
     node = s.card._node
     bound, err = s.card._bind_inputs(
@@ -1141,9 +1141,24 @@ def test_place_derives_navigation_map_from_single_map_pose_wire(place_card):
         input_bindings={"/cam/depth": "image/depth-zlib",
                         "/pointcloud_slam/map_pose": "state/map-pose"},
     )
-    assert err == ""
+    assert err != ""
     assert bound["map_pose"] == "/pointcloud_slam/map_pose"
-    assert bound["navigation_map"] == "/pointcloud_slam/navigation_map"
+    assert bound["navigation_map"] == ""
+
+
+def test_place_binds_explicit_namespaced_navigation_map_via_input_bindings(place_card):
+    s = place_card
+    node = s.card._node
+    bound, err = s.card._bind_inputs(
+        node,
+        ["/cam/depth", "/floor2/nav_grid", "/floor2/pose"],
+        input_bindings={"/cam/depth": "image/depth-zlib",
+                        "/floor2/nav_grid": "data/navigation-map",
+                        "/floor2/pose": "state/map-pose"},
+    )
+    assert err == ""
+    assert bound["navigation_map"] == "/floor2/nav_grid"
+    assert bound["map_pose"] == "/floor2/pose"
 
 
 def test_place_escapes_occupied_start_cell_under_live_depth_then_hands_over(place_card):

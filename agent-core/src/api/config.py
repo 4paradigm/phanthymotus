@@ -666,6 +666,7 @@ async def _do_start_project_impl():
                                  camera_info: dict = None,
                                  slam_inputs: dict = None,
                                  source_metadata: dict = None,
+                                 input_bindings: dict = None,
                                  scan_info: dict = None):
         """Start a card, then call info() to get its resolved topic_out."""
         mcp_id = card.get('mcpId', '')
@@ -734,10 +735,13 @@ async def _do_start_project_impl():
             # ports. An empty input_metadata is still meaningful: it disables
             # Perception's legacy ROS inference instead of inventing evidence.
             args.update(slam_inputs)
-        elif source_metadata:
-            # Depth -> pointcloud can propagate provenance without changing
-            # the contract for ordinary older or display-only cards.
-            args['input_metadata'] = source_metadata
+        else:
+            if source_metadata:
+                # Depth -> pointcloud can propagate provenance without changing
+                # the contract for ordinary older or display-only cards.
+                args['input_metadata'] = source_metadata
+            if input_bindings:
+                args['input_bindings'] = input_bindings
 
         try:
             req = MCPCallRequest(tool=tool_name, arguments=args)
@@ -1036,6 +1040,50 @@ async def _do_start_project_impl():
         inbound = [c for c in connections if c.get('toCardId') == card_id]
         return collect_connected_metadata(inbound, resolved_info, _topic_of_connection)
 
+    def _port_format(out_list: list, port_idx: int) -> str:
+        if 0 <= port_idx < len(out_list):
+            return str(out_list[port_idx].get('format') or '')
+        return str(out_list[0].get('format') or '') if len(out_list) == 1 else ''
+
+    def _format_of_connection(conn: dict) -> str:
+        from_card_id = conn.get('fromCardId', '')
+        port_idx = _source_port_index(conn)
+        fmt = _port_format(resolved_topics.get(from_card_id) or [], port_idx)
+        if not fmt:
+            fmt = str(conn.get('format') or '')
+        from_card = next((c for c in cards if c.get('id') == from_card_id), None)
+        if not fmt:
+            fmt = _port_format((from_card or {}).get('topicOut') or [], port_idx)
+        if not fmt and from_card:
+            mcp_id = from_card.get('mcpId') or ''
+            tool_name = from_card.get('toolName') or ''
+            for mcp in (config.main.get('services', {}) or {}).get('mcp', []) or []:
+                if mcp.get('id') != mcp_id:
+                    continue
+                for tool in mcp.get('tools') or []:
+                    if isinstance(tool, dict) and tool.get('name') == tool_name:
+                        fmt = _port_format(tool.get('topic_out') or [], port_idx)
+                        break
+        return fmt
+
+    def _requires_input_bindings(card: dict) -> bool:
+        if card.get('toolName') == 'navi':
+            return True
+        return any(
+            isinstance(p, dict) and p.get('format') in ('data/navigation-map', 'state/map-pose')
+            for p in _consumer_input_ports(card)
+        )
+
+    def _upstream_input_bindings(card_id: str) -> dict:
+        """Explicit `{topic: format}` bindings for connected inputs on canvas."""
+        out: dict = {}
+        for conn in [c for c in connections if c.get('toCardId') == card_id]:
+            topic = _topic_of_connection(conn)
+            fmt = _format_of_connection(conn)
+            if topic and fmt and topic not in out:
+                out[topic] = fmt
+        return out
+
     def _upstream_scan_info(card_id: str) -> dict:
         """LiDAR frame/mount declarations (`motus.scan/1`) from upstream sources, keyed by topic."""
         out: dict = {}
@@ -1231,11 +1279,16 @@ async def _do_start_project_impl():
                 errors.append(f'{tool_name} ({card.get("id", "")})')
                 continue
 
+        input_bindings = None
+        if slam_inputs is None and _requires_input_bindings(card):
+            input_bindings = _upstream_input_bindings(card.get('id', ''))
+
         await _start_and_resolve(card, input_topic=input_topic, input_topics=input_topics,
                                  control_interface=descriptor,
                                  control_interfaces=descriptors_by_port,
                                  camera_info=_upstream_camera_info(card.get('id', '')),
                                  slam_inputs=slam_inputs, source_metadata=source_metadata,
+                                 input_bindings=input_bindings,
                                  scan_info=_upstream_scan_info(card.get('id', '')))
 
     # 有 card 失败 → 全部回滚，不标记 running

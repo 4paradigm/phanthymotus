@@ -475,7 +475,9 @@ class NaviPlugin:
                 {"format": "sensor/pointcloud",
                  "desc": "激光雷达点云（可选，接 laser_scan 的 sensor/pointcloud 输出；提供水平 360° 避障并解锁大角度转头盯目标）"},
                 {"format": "state/map-pose",
-                 "desc": "地点导航所用的当前地图定位（自动关联同前缀 navigation_map）"},
+                 "desc": "地点导航所用的当前地图定位（来自 pointcloud_slam）"},
+                {"format": "data/navigation-map",
+                 "desc": "地点导航所用的占据栅格地图与标点（来自 pointcloud_slam）"},
             ],
         }]
 
@@ -2158,12 +2160,6 @@ class NaviPlugin:
             # last only makes "why is the distance wrong" harder to answer.
             if not bound[role]:
                 bound[role] = topic
-
-        if bound["map_pose"] and not bound["navigation_map"]:
-            if bound["map_pose"].endswith("/map_pose"):
-                bound["navigation_map"] = bound["map_pose"][:-len("/map_pose")] + "/navigation_map"
-            else:
-                bound["navigation_map"] = "/pointcloud_slam/navigation_map"
 
         rotation_only = (
             (bool(self._descriptor)
