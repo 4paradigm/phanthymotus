@@ -18,7 +18,17 @@ actucore:
     # DDS profile 只读挂载。必须与其它 DDS 容器加载同一份，
     # 否则本容器会与本机其余部分失联。
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Agent Core must have generated its public certificate before ActuCore is deployed.
+    - type: bind
+      source: ${AGENT_CORE_CA_HOST_PATH:-/opt/phanthy-motus/data/certs/cert.pem}
+      target: /run/certs/agent-core.pem
+      read_only: true
+      bind:
+        create_host_path: false
   environment:
+    - AGENT_CORE_URL=${AGENT_CORE_URL:-https://localhost:15678}
+    - AGENT_CORE_CA_BUNDLE=/run/certs/agent-core.pem
+    - AGENT_CORE_VERIFY_HOSTNAME=${AGENT_CORE_VERIFY_HOSTNAME:-0}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml

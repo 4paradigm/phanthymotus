@@ -1691,3 +1691,51 @@ def test_failed_start_unwinds_allocated_node_and_view_worker(monkeypatch, fail_s
     assert card._view_thread is None
     assert events == ["join view", "destroy node"]
 
+
+
+def test_q1_servo_negotiates_and_accepts_navigation_frame(monkeypatch):
+    """Set MOTUS_DRIVER_CHECKOUT to the matching Driver branch to run this test."""
+    import importlib
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    checkout = os.environ.get("MOTUS_DRIVER_CHECKOUT")
+    if not checkout:
+        pytest.skip("MOTUS_DRIVER_CHECKOUT is required for the Q1 cross-repo contract test")
+    driver = Path(checkout).resolve()
+    assert (driver / "primebot/q1/servo.py").is_file()
+    monkeypatch.syspath_prepend(str(driver))
+    monkeypatch.syspath_prepend(str(driver / "primebot/q1"))
+    servo = importlib.import_module("servo")
+    assert Path(servo.__file__).is_relative_to(driver)
+
+    node = Mock()
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=lambda *_a, **_kw: node))
+    vendor_link = Mock()
+    sink_card = servo.LocoServoCard(vendor_link, SimpleNamespace(ctx_core=None, executor_core=Mock()))
+    planner = _card(vx_max=1.)
+    planner._open_publisher = lambda: setattr(planner, "_node", _FakeNode())
+    output = planner.get_tools()[0]["topic_out"][0]
+    assert output["format"] == sink_card.get_tool()["topic_in"][0]["format"]
+    assert sink_card.dispatch("start", {"input_topics": [output["topic"]]})["state"] == "running"
+    try:
+        sink_info = sink_card.dispatch("info", {})
+        assert sink_info["topic_in"] == [{"topic": output["topic"], "format": output["format"]}]
+        descriptor = sink_info["control_interface"]
+        result = planner.dispatch("navi", {"action": "start", "control_interface": descriptor,
+                                          "input_topics": ["/cam/objects", "/cam/visual_depth",
+                                                           "/primebot_q1/state/odom"]})
+        assert result["state"] == "running", result
+        assert planner._config.vx_max == descriptor["limits"]["upper"][0]
+        assert 0 < result["ttl_ms"] <= descriptor["rate"]["watchdog_ms"]
+        callback = node.create_subscription.call_args.args[2]
+        now = navi_plugin.time.time() + .001  # Frame is newer than the sink's start epoch.
+        packet = planner._command_message([.2, -.1, 0, 0, 0, .3], now, int(now * 1000))
+        callback(SimpleNamespace(data=json.dumps(packet)))
+        state = sink_card.dispatch("info", {})
+        assert state["last_verdict"] == "applied", state
+        assert state["dry_run_values"] == [.2, -.1, 0, 0, 0, .3]
+        vendor_link.request.assert_not_called()
+    finally:
+        planner.dispatch("navi", {"action": "stop"})
+        sink_card.stop()

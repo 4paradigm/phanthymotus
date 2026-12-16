@@ -310,11 +310,7 @@ def make_handler():
 def _start_registration(mcp_port: int, name: str, category: str):
     """Register this service with agent-core in a background thread, then heartbeat every 30s."""
     import urllib.request as _urllib
-    import ssl as _ssl
-    agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-    _ctx = _ssl.create_default_context()
-    _ctx.check_hostname = False
-    _ctx.verify_mode = _ssl.CERT_NONE
+    from plugins import agent_core_tls
     payload = json.dumps({
         "name": name,
         "url":  f"http://localhost:{mcp_port}/mcp",
@@ -336,20 +332,21 @@ def _start_registration(mcp_port: int, name: str, category: str):
         last_alive = 0.0
         while True:
             try:
+                url, context = agent_core_tls.endpoint("/api/mcp")
                 req = _urllib.Request(
-                    f"{agent_core_url}/api/mcp", data=payload,
+                    url, data=payload,
                     headers={"Content-Type": "application/json"}, method="POST",
                 )
-                with _urllib.urlopen(req, timeout=3, context=_ctx):
+                with _urllib.urlopen(req, timeout=3, context=context):
                     now = _t.monotonic()
                     if healthy is not True:
-                        log.info(f"[register] heartbeat ok → {agent_core_url}"
+                        log.info(f"[register] heartbeat ok → {url}"
                                  + ("" if healthy is None else " (recovered)"))
                         healthy = True
                         last_alive = now
                     elif now - last_alive >= REGISTER_ALIVE_INTERVAL_S:
                         last_alive = now
-                        log.info(f"[register] still registered → {agent_core_url}")
+                        log.info(f"[register] still registered → {url}")
                 _t.sleep(30)
             except Exception as e:
                 # Every failure is logged: a flapping link is a real symptom and

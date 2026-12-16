@@ -41,6 +41,7 @@ import time
 import uuid
 from dataclasses import replace
 
+from .. import agent_core_tls
 from ..control_stream import build as build_message
 from ..control_stream import negotiate
 from . import camera as camera_mod
@@ -268,12 +269,12 @@ class NaviPlugin:
             "name": "navi",
             "type": "processor",
             "multiInstance": False,
-            "description": ("视觉导航：朝一个目标走过去。目标不在视野里时会**自行"
-                            "原地转身搜索**，所以不需要先手动转动机器人。"
-                            "路上按深度减速避障，到设定距离停下。"
-                            "底盘速度范围、横移能力、搜索转速和转向响应均从"
-                            "下游 Driver 描述符读取；未声明响应时使用通用默认"
-                            "转向P。info 可查看最终采用的限制和增益。"),
+            "description": ("Navigate toward a visible target using object detections, depth, and "
+                            "odometry. The planner can turn in place to search, slow down around "
+                            "obstacles, and stop at the requested distance. Connect its "
+                            "motus.control/1 body-velocity output to a compatible actuator. "
+                            "Use the JPEG diagnostic view and info to inspect decisions and "
+                            "the limits negotiated with the downstream Driver."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2224,21 +2225,16 @@ class NaviPlugin:
         motion fault.
         """
         import json as _json
-        import os as _os
-        import ssl as _ssl
         import urllib.request as _urllib
 
-        url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-        context = _ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = _ssl.CERT_NONE
         payload = _json.dumps({"action_id": action_id, "status": status,
                                "result": result, "tool": "navi",
                                "ts": time.time()}).encode()
-        request = _urllib.Request(f"{url}/api/acp/complete", data=payload,
-                                  headers={"Content-Type": "application/json"})
         try:
-            _urllib.urlopen(request, timeout=10, context=context).read()
+            url, context = agent_core_tls.endpoint("/api/acp/complete")
+            request = _urllib.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            with _urllib.urlopen(request, timeout=10, context=context) as response:
+                response.read()
             log.info("navi ACP %s: %s", status, result.get("reason"))
         except Exception as error:                            # noqa: BLE001
             log.warning("navi ACP callback failed: %s", error)
