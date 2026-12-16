@@ -57,10 +57,72 @@ def reply_hint(fields):
     """Help the normal LLM/TTS pipeline address the correct conversational turn."""
     key = track_of(fields)
     if not key:
-        return "正常回答，不猜测提问者身份或位置。指代不明确时先简短追问。"
+        return "正常回答，不猜测提问者身份或位置。指代不明确时先简短追问；可按对话情绪配合屏幕表情。"
     if fields["av_dialogue"].get("changed") is True:
-        return "当前发言轨迹已变化。回答当前问题，不把上一人的个人信息或指代套用给当前提问者。"
-    return "结合本轮对话中同一临时轨迹的上下文简洁回答。不要朗读编号或坐标。"
+        return "当前发言轨迹已变化。回答当前问题，不把上一人的个人信息或指代套用给当前提问者；可按情绪配合屏幕表情。"
+    return "结合本轮对话中同一临时轨迹的上下文简洁回答。不要朗读编号或坐标；可按情绪配合屏幕表情，勿抢占移动控制。"
+
+
+def _has_binding(hooks, hook_id):
+    checker = getattr(hooks, "has_bindings", None)
+    if callable(checker):
+        return bool(checker(hook_id))
+    lister = getattr(hooks, "list_hooks", None)
+    return bool(lister and lister().get(hook_id))
+
+
+def fire_hook_async(hooks, hook_id, *, barrier_aware=False):
+    """若目标 hook 存在绑定，在当前事件循环中非阻塞触发一次（失败只记日志不抛错）。"""
+    if not _has_binding(hooks, hook_id):
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+
+    async def _run():
+        try:
+            if barrier_aware:
+                await hooks.fire(hook_id, barrier_aware=True)
+            else:
+                await hooks.fire(hook_id)
+        except Exception:
+            logging.exception("AV dialogue lifecycle hook %s failed", hook_id)
+
+    loop.create_task(_run())
+    return True
+
+
+_idle_hook_pending = False
+
+
+def mark_idle_hook_pending():
+    """标记播报结束后需要补发 on_idle（供直连短应答播报与 turn 结束共用）。"""
+    global _idle_hook_pending
+    _idle_hook_pending = True
+
+
+def clear_idle_hook_pending():
+    global _idle_hook_pending
+    _idle_hook_pending = False
+
+
+def consume_idle_hook_pending():
+    global _idle_hook_pending
+    was = _idle_hook_pending
+    _idle_hook_pending = False
+    return was
+
+
+def fire_speaking_hooks(hooks):
+    """机器人真正开口播报时同步触发视觉/灯效与可选的安全讲话手势。"""
+    clear_idle_hook_pending()
+    fired = fire_hook_async(hooks, "on_speaking")
+    if _has_binding(hooks, "on_speak_gesture"):
+        busy_check = getattr(hooks, "notify_resource_busy", None)
+        if not (callable(busy_check) and busy_check("on_speak_gesture")):
+            fired = fire_hook_async(hooks, "on_speak_gesture", barrier_aware=True) or fired
+    return fired
 
 
 class VoiceRouter:
@@ -99,6 +161,7 @@ class VoiceRouter:
                     return "normal"
                 result = await asyncio.wait_for(hooks.fire(hook), timeout=1.)
                 if delivered(result):
+                    fire_hook_async(hooks, "on_hearing")
                     # 仅说了“打断一下”等纯打断短语时只停播报，不再为打断词本身另开 LLM 轮次。
                     if (steer_judge.normalize(fields.get("text") or "") in INTERRUPTS
                             and not fields.get("kws_triggered")):
@@ -111,6 +174,8 @@ class VoiceRouter:
                 hooks.fire(hook, extra_params={"text": line}, barrier_aware=True), timeout=1.)
             if delivered(result):
                 note(line)
+                fire_speaking_hooks(hooks)
+                mark_idle_hook_pending()
                 self.last_prompt = time.monotonic()
                 return "handled"
         except asyncio.TimeoutError:

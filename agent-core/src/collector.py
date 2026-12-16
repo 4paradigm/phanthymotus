@@ -1194,17 +1194,23 @@ async def _apply_verdict(ev: dict, facts: 'steer_judge.Facts', verdict: str, rea
                                     f'第 {_turn_steers + 1} 次起改为 queue）')
 
     if verdict == 'interrupt':
+        if facts.is_asr:
+            _fire_hearing_hook()
         _priority_pending.append(ev)
         # 和 interrupt 模式同一条路：turn 抛 TurnCancelled，run_forever 接住后调
         # _interrupt_active_outputs —— TTS、动作、ACP pending 都在那里停。
         if _cancel_event:
             _cancel_event.set()
     elif verdict == 'steer':
+        if facts.is_asr:
+            _fire_hearing_hook()
         _turn_steers += 1
         _put_steering(ev)
         if _reconsider_event:
             _reconsider_event.set()
     elif verdict == 'queue':
+        if facts.is_asr:
+            _fire_hearing_hook()
         _put_steering(ev)
     elif verdict == 'ignore':
         overheard = _as_overheard(ev)
@@ -1269,6 +1275,12 @@ def project_running() -> bool:
     天轶上一天 3668 个 turn 就是这么来的。
     """
     return bool((config.main.get('core') or {}).get('project_running', False))
+
+
+def _fire_hearing_hook() -> None:
+    """有效前景人声进入处理时非阻塞触发 on_hearing（用于倾听表情/灯效反馈）。"""
+    import hooks
+    av_dialogue.fire_hook_async(hooks, 'on_hearing')
 
 
 async def _drain_loop():
@@ -1362,6 +1374,8 @@ async def _drain_loop():
                     await _push_judge_activity(facts, steer_judge.DROP,
                                                '回声：空闲时转写到机器人自己刚说的话', 'rule')
                     continue
+                if facts is not None and facts.is_asr and facts.text:
+                    _fire_hearing_hook()
                 await _emit_batch([ev], urgent=True)
             else:
                 # 忙时判定。连续对话里的语音（dialogue: true）在**任何**模式下都走
@@ -1383,6 +1397,8 @@ async def _drain_loop():
                             _asr_text, session_id=_asr_sid, speaker=_asr_spk):
                         print(f'[collector] dedup: ASR text "{_asr_text[:30]}" already pending, skip')
                         continue
+                    if _asr_text:
+                        _fire_hearing_hook()
 
                 # 按模式处理
                 if _interrupt_mode == 'steer':

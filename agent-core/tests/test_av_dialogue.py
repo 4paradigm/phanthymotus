@@ -55,13 +55,14 @@ def make_asr_event(text: str, *, session_id: str | None = 's1', track: int | Non
 
 class FakeHooks:
     def __init__(self, *, bindings=None, resources=frozenset({'mouth'}), mouth_busy=False,
-                 fire_result=None, delay=0.0):
+                 busy_map=None, fire_result=None, delay=0.0):
         self._bindings = bindings if bindings is not None else {
             'on_notify': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'speak', 'params': {}}],
             'on_interrupt_speak': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'stop', 'params': {}}],
         }
         self._resources = resources
         self._mouth_busy = mouth_busy
+        self._busy_map = dict(busy_map or {})
         self._fire_result = fire_result if fire_result is not None else [
             {'hook': 'on_notify', 'mcp_id': 'q1', 'tool': 'tts', 'result': {'accepted': True, 'state': 'ok'}}
         ]
@@ -71,10 +72,15 @@ class FakeHooks:
     def list_hooks(self):
         return self._bindings
 
+    def has_bindings(self, hook_id):
+        return bool(self._bindings.get(hook_id))
+
     def notify_resources(self, hook_id='on_notify'):
         return self._resources
 
     def notify_resource_busy(self, hook_id='on_notify'):
+        if hook_id in self._busy_map:
+            return self._busy_map[hook_id]
         return self._mouth_busy
 
     async def fire(self, hook_id, **kwargs):
@@ -247,6 +253,56 @@ class VoiceRouterTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(idle_hooks.calls[0][1].get('barrier_aware'))
             self.assertEqual(noted, ['嗯，我在听，您请说。'])
 
+    async def test_speaking_and_hearing_lifecycle_hooks_with_gesture_guard(self):
+        # 1) 绑定 on_speaking + on_speak_gesture 且身体空闲 -> 两者均触发，手势走 barrier_aware=True。
+        free_hooks = FakeHooks(bindings={
+            'on_notify': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'speak', 'params': {}}],
+            'on_interrupt_speak': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'interrupt_all', 'params': {}}],
+            'on_speaking': [{'mcp_id': 'q1', 'tool': 'expression', 'action': 'play', 'params': {'emotion': 'speaking'}}],
+            'on_speak_gesture': [{'mcp_id': 'q1', 'tool': 'preset_postures', 'action': 'speak_a', 'params': {'confirm': True}}],
+            'on_hearing': [{'mcp_id': 'q1', 'tool': 'expression', 'action': 'play', 'params': {'emotion': 'listening'}}],
+        }, busy_map={'on_speak_gesture': False})
+        self.assertTrue(av_dialogue.fire_speaking_hooks(free_hooks))
+        await asyncio.sleep(0)
+        self.assertEqual(free_hooks.calls, [
+            ('on_speaking', {}),
+            ('on_speak_gesture', {'barrier_aware': True}),
+        ])
+
+        # 2) 身体/底盘正忙（如正在行走或转向）-> 照常触发 on_speaking 表情，但跳过 on_speak_gesture 手势。
+        busy_body_hooks = FakeHooks(bindings=free_hooks._bindings, busy_map={'on_speak_gesture': True})
+        self.assertTrue(av_dialogue.fire_speaking_hooks(busy_body_hooks))
+        await asyncio.sleep(0)
+        self.assertEqual(busy_body_hooks.calls, [('on_speaking', {})])
+
+        # 3) VoiceRouter 直连播报与打断分别联动 on_speaking / on_hearing。
+        router = av_dialogue.VoiceRouter()
+        noted = []
+        with mock.patch.dict(os.environ, {'AV_DIALOGUE_ASR_TOPIC': ASR_TOPIC}):
+            talk_hooks = FakeHooks(bindings=free_hooks._bindings, mouth_busy=False,
+                                   busy_map={'on_notify': False, 'on_speak_gesture': False})
+            r = await router.route(
+                ASR_SOURCE,
+                {'session_id': 's1', 'text': '【唤醒】', 'wake_only': True,
+                 'audio_end_ts': time.time() - 0.1, 'av_dialogue': {'state': 'wake'}},
+                busy=False, recent=[], hooks=talk_hooks, note=noted.append)
+            await asyncio.sleep(0)
+            self.assertEqual(r, 'handled')
+            self.assertEqual([c[0] for c in talk_hooks.calls],
+                             ['on_notify', 'on_speaking', 'on_speak_gesture'])
+
+            barge_hooks = FakeHooks(bindings=free_hooks._bindings, mouth_busy=True,
+                                    busy_map={'on_notify': True})
+            r2 = await router.route(
+                ASR_SOURCE,
+                {'session_id': 's1', 'text': '打断一下', 'robot_speaking': True,
+                 'audio_end_ts': time.time() - 0.1, 'av_dialogue': {'state': 'overlap'}},
+                busy=True, recent=[], hooks=barge_hooks, note=noted.append)
+            await asyncio.sleep(0)
+            self.assertEqual(r2, 'handled')
+            self.assertEqual([c[0] for c in barge_hooks.calls],
+                             ['on_interrupt_speak', 'on_hearing'])
+
 
 class CollectorAVDialogueIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -372,6 +428,30 @@ class CollectorAVDialogueIntegrationTest(unittest.IsolatedAsyncioTestCase):
             steered = await collector.drain_steering()
             self.assertEqual(len(steered), 1)
             self.assertIn('换个问题', steered[0]['text'])
+
+    async def test_collector_fires_on_hearing_for_real_speech_but_not_echo_or_backchannel(self):
+        hearing_hooks = FakeHooks(bindings={
+            'on_notify': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'speak', 'params': {}}],
+            'on_interrupt_speak': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'interrupt_all', 'params': {}}],
+            'on_hearing': [{'mcp_id': 'q1', 'tool': 'expression', 'action': 'play', 'params': {'emotion': 'listening'}}],
+        })
+        collector.note_robot_speech('北京市全市面积约一万六千四百平方公里。')
+        with mock.patch.dict(os.environ, {'AV_DIALOGUE_ASR_TOPIC': ASR_TOPIC}), \
+                mock.patch.object(hooks_mod, 'list_hooks', hearing_hooks.list_hooks), \
+                mock.patch.object(hooks_mod, 'has_bindings', hearing_hooks.has_bindings), \
+                mock.patch.object(hooks_mod, 'notify_resources', hearing_hooks.notify_resources), \
+                mock.patch.object(hooks_mod, 'notify_resource_busy', hearing_hooks.notify_resource_busy), \
+                mock.patch.object(hooks_mod, 'fire', hearing_hooks.fire):
+            # 1) 回声与附和“嗯”不得触发 on_hearing。
+            await self.feed(make_asr_event('对，16400。', session_id='s1', state='overlap', robot_speaking=True))
+            await self.feed(make_asr_event('嗯', session_id='s1', track=1))
+            await asyncio.sleep(0)
+            self.assertEqual(hearing_hooks.calls, [])
+
+            # 2) 真正的前景提问触发 on_hearing。
+            await self.feed(make_asr_event('明天天气怎么样', session_id='s1', track=1))
+            await asyncio.sleep(0)
+            self.assertEqual([c[0] for c in hearing_hooks.calls], ['on_hearing'])
 
 
 if __name__ == '__main__':
