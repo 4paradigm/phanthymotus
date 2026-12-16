@@ -477,7 +477,39 @@ it is incomplete and carries the prose the model did write.
 | `read_file(path, start_line, max_lines)` | line-numbered text |
 | `grep(pattern, path, glob)` | matches as `file:line: text` |
 | `file_diff(path)` | this PR's diff for one file |
+| `find_files(pattern)` | paths matching a glob |
+| `git_log(rev, path)` / `git_show(rev, path)` / `git_blame(path, …)` | history: the PR's own commits, why a line exists |
+| `fetch_doc(url, offset)` | an official documentation page, as text |
 | `finish_review(summary, issues, suggestions)` | terminal |
+
+`list_dir`, `read_file`, `grep` and `find_files` take `repo=` / `ref=`, and the
+git tools `repo=`, to read **beyond the checkout**: `main` of every repository
+the service watches, the PR's own head (`pull/<n>`), and up to three PRs the
+description or discussion links to by URL or `repo#n`. The worker fetches and
+pins those refs before the review (`GitWorkspaceManager.pin_refs`), and the
+tools read **git objects** at the pinned shas (`repo_tools.py`) — no second
+working tree, nothing a concurrent fetch can move, and a symlink is just a blob
+holding its target, never followed. The same refusals apply as in the checkout
+(secret-bearing names, `..`), plus revisions are restricted so `rev:path` and
+option-shaped strings cannot be passed to git.
+
+**A refused conversation is never retried with the same model.** When the
+gateway answers that the upstream declined the conversation (on the `router`
+this is HTTP 400 "此类会话已被官方拒答，请不要继续尝试，否则将扣除保证金" —
+another attempt costs the deposit), the review runs once with
+`LLM_FALLBACK_MODEL` instead and says so at the top of the comment; with no
+fallback configured, the comment says the model declined. Seen on PR #887
+under `claude-opus-5-5` with the new tools; `gpt-5.6-terra` reviewed the same
+PR fully.
+
+`fetch_doc` (`doc_tools.py`) reads `https` pages from an allow-list
+(`DEFAULT_DOC_HOSTS`, overridable with `DOC_FETCH_HOSTS`): Microsoft Learn,
+ROS 2 and its middlewares, Python, NVIDIA, Docker, man7, raw GitHub and a few
+library sites. Every redirect hop is re-checked, so a listed host cannot bounce
+the request into the VPC. It exists because PR #887's two real bugs —
+`Win32_PrintJob.JobStatus` parsed with `int()`, `PrinterState` read with
+`ExtendedPrinterStatus`'s numbering — are invisible from the repository: the
+code agreed with itself and its tests fed hand-made values.
 
 **The prompt no longer carries the diff.** It carries the file list, `--stat`,
 and the deterministic results; the loop reads what it needs. That structurally

@@ -105,6 +105,16 @@ LLM_RETRY_DELAYS = (1.0, 4.0, 10.0)
 # anything at all. At the old MAX_FIELD_CHARS of 8000 it was dead code.
 MAX_REVIEW_IN_TRACE = 20_000
 
+# Substrings of an LLM error that mean "declined", not "failed". Specific on
+# purpose: a bare "refus" would also catch httpx's "Connection refused".
+REFUSAL_MARKERS = ("拒答", "content_policy", "content policy", "content_filter",
+                   "safety system")
+
+
+def is_refusal(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in REFUSAL_MARKERS)
+
 
 @dataclass
 class ReviewResult:
@@ -118,6 +128,11 @@ class ReviewResult:
     # from "the reviewer produced nothing at all" — the second is worth another
     # attempt, the first is worth posting.
     empty: bool = False
+    # The gateway or the model declined the conversation itself (a policy
+    # refusal, not a failure). Never retried with the same model: the router
+    # answers "此类会话已被官方拒答，请不要继续尝试，否则将扣除保证金" — another
+    # attempt costs the deposit, and the answer will not change.
+    refused: bool = False
 
     @property
     def complete(self) -> bool:
@@ -146,6 +161,9 @@ class PRFacts:
     # Assertion output and tracebacks produced by running PR-authored code —
     # same trust class as the description, so it goes in the fenced user turn.
     test_failure_text: str = ""
+    # `repo_tools.Views.describe()` — the other repositories and pinned refs the
+    # reviewer can read. Empty when only the checkout is available.
+    repos_text: str = ""
 
 
 # The fence around author-written text. A long random-ish marker rather than
@@ -286,6 +304,15 @@ def _system_prompt(ctx: ComponentContext, facts: PRFacts, max_rounds: int) -> st
             "deliberately.\n"
         )
 
+    repos_block = ""
+    if facts.repos_text:
+        repos_block = (
+            "\n## Other repositories and refs you can read\n\n"
+            "Pass `repo=` (and `ref=`) to `list_dir`, `read_file`, `grep` and "
+            "`find_files`, and `repo=` to the git tools. Without them those tools "
+            "read this PR's checkout.\n\n" + facts.repos_text + "\n"
+        )
+
     return f"""\
 You are reviewing a pull request for an embodied-AI platform. You have read-only
 tools over the PR's checkout and {max_rounds} rounds of tool use, so spend them on
@@ -318,7 +345,7 @@ Repository: `{facts.repo}`, PR #{facts.pr_number}, merged onto `{facts.base_ref}
 ## Infrastructure files touched (from a deterministic check)
 
 {infra}
-{shared_block}{test_block}
+{shared_block}{test_block}{repos_block}
 # How to work
 
 1. Read the authoritative docs for this component first:
@@ -327,7 +354,21 @@ Repository: `{facts.repo}`, PR #{facts.pr_number}, merged onto `{facts.base_ref}
    `read_file(path)` when you need the surrounding code to judge it.
 3. Compare against an existing implementation of the same kind:
 {ref_lines}
-4. Then call `finish_review` exactly once. Write the review **only** in its
+4. Go beyond the checkout when the change does:
+   - **The other side of a contract.** A format, descriptor field, topic or
+     tool that one repository produces and the other consumes: read the other
+     repository with `repo=` (and `ref=` for a linked PR). "Not verifiable from
+     this repo" is no longer an answer when the counterpart is listed below.
+   - **External systems.** When the PR parses or drives something outside this
+     codebase — a WMI class, a ROS message, a vendor SDK, a Linux interface —
+     check field types, units and enum values with `fetch_doc` against the
+     official page. Tests that feed hand-made values prove only that the code
+     agrees with itself; a wrong field name or numbering passes them all.
+   - **History.** `git_log("main..HEAD")` for the PR's own commits;
+     `git_blame` / `git_show` to learn why the code the PR changes or removes
+     was written that way, before calling it redundant.
+   - `find_files` to locate files by glob instead of walking directories.
+5. Then call `finish_review` exactly once. Write the review **only** in its
    arguments — do not draft it as message text first. A draft spends the output
    budget twice, and a call cut off by the limit is rejected and has to be sent
    again.
@@ -433,11 +474,13 @@ class ReviewAgent:
         trace: ReviewTrace | None = None,
         on_round=None,
         attempt: int = 1,
+        views=None,
     ):
         self._cfg = config
         self._ctx = ctx
         self._facts = facts
-        self._sb = tk.Sandbox(worktree, base_ref=facts.base_ref)
+        self._sb = tk.Sandbox(worktree, base_ref=facts.base_ref, views=views,
+                              doc_hosts=config.doc_fetch_hosts or None)
         self._endpoint = chat_completions_url(config.llm_base_url)
         # Hard deadline bounds the whole review including the forced finish;
         # `_soft_deadline` is what the round loop stops at, so the reserve is
@@ -520,6 +563,7 @@ class ReviewAgent:
                     logger.warning(f"review round {rnd} failed: {e}")
                     result.stopped_reason = "error"
                     result.error = f"{type(e).__name__}: {e}"
+                    result.refused = is_refusal(str(e))
                     self._trace.event("round", round=rnd,
                                       elapsed=round(time.monotonic() - started, 2),
                                       error=result.error)
