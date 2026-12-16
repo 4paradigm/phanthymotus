@@ -26,6 +26,20 @@ automatic detection reuses base encoder features for non-LoRA languages to
 avoid redundant encoding. Select a fixed language to decode directly and skip
 language detection.
 
+### Qwen3-ASR Q5
+
+Select `asr_model: qwen3-asr-q5` with `device: gpu` on JetPack 5.1.1 or 6.1 to
+use the optional multilingual Qwen3-ASR 0.6B `Q5_K_M` backend (same 8
+languages: `zh`, `en`, `ja`, `fr`, `de`, `es`, `ru`, `th`, powered by a
+persistent `transcribe.cpp` CUDA worker). The pinned runtime/model bundle
+downloads on first load and releases its GPU worker once the last instance
+stops. CUDA graphs are disabled (`GGML_CUDA_DISABLE_GRAPHS=1`) to keep unified
+memory bounded under multi-instance concurrency, and near-silent segments
+(below `-42 dBFS` RMS and `0.05` peak) are gated before inference. In the ASR
+configuration, `Qwen3 识别语种` (`qwen3_language`) defaults to automatic
+8-language detection per segment; select a fixed language to skip language
+detection.
+
 ### ROS2 Message Type
 
 ```
@@ -109,11 +123,11 @@ start can use the VAD onset; a spoken prefix returns `unknown`. Recognition
 and wake triggering continue normally. Check token timing accuracy on the
 robot; the timestamps do not establish the physical alignment error by themselves.
 
-Whisper Turbo Q5 does not provide word or token timestamps. Text wake-word
-matching still works. Wake direction follows the no-timing rule above: a wake
-word at the utterance start can use the VAD onset, while a spoken prefix before
-the wake word returns `unknown`. Use a timestamp-capable backend when wake
-direction must be matched after other speech.
+Whisper Turbo Q5 and Qwen3-ASR Q5 do not provide word or token timestamps.
+Text wake-word matching still works. Wake direction follows the no-timing rule
+above: a wake word at the utterance start can use the VAD onset, while a spoken
+prefix before the wake word returns `unknown`. Use a timestamp-capable backend
+when wake direction must be matched after other speech.
 
 Direction history keeps up to 60 seconds / 1201 events, covering a 30-second
 VAD segment plus queueing margin at Bumi's maximum 20 Hz publication rate.
