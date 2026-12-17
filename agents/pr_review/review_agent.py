@@ -108,7 +108,13 @@ MAX_REVIEW_IN_TRACE = 20_000
 # Substrings of an LLM error that mean "declined", not "failed". Specific on
 # purpose: a bare "refus" would also catch httpx's "Connection refused".
 REFUSAL_MARKERS = ("拒答", "content_policy", "content policy", "content_filter",
-                   "safety system")
+                   "safety system",
+                   # The router sometimes sends a Claude request to a channel
+                   # that serves only the Claude Code client, and answers
+                   # 400 "This service only accepts requests from Claude Code".
+                   # Same treatment: the same model will get the same answer,
+                   # so the fallback model reviews instead.
+                   "only accepts requests from claude code", "仅支持 claude code")
 
 
 def is_refusal(text: str) -> bool:

@@ -493,6 +493,12 @@ holding its target, never followed. The same refusals apply as in the checkout
 (secret-bearing names, `..`), plus revisions are restricted so `rev:path` and
 option-shaped strings cannot be passed to git.
 
+**Throughput and restarts.** `MAX_CONCURRENT_JOBS` (4) bounds jobs and
+`MAX_CONCURRENT_BUILDS` (2) bounds builds and test runs inside them, so jobs
+waiting on the LLM do not hold the docker daemon. A stop leaves queued jobs
+queued and the next start runs them again (`JobQueue.restore`); only jobs that
+had started are closed out as interrupted.
+
 **Second opinion.** With `SECOND_OPINION_MODEL` set (and different from the
 model that wrote the review), a second pass runs after the first. It is given
 the first review and asked only for what it missed or got wrong, verified

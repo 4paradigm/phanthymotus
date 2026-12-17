@@ -77,9 +77,13 @@ class JobQueue:
         Without this, a job killed mid-build leaves a comment frozen at
         "Building..." with nothing ever resolving it.
         """
+        # Queued jobs are left queued: they have not started, the store keeps
+        # them, and the next start runs them (`restore`). Cancelling them made
+        # every redeploy drop the whole backlog — 18 PRs at once on 12-16 — and
+        # each author had to retrigger by hand.
         pending = [
             j for j in self._jobs
-            if j.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.RETRYING)
+            if j.status in (JobStatus.RUNNING, JobStatus.RETRYING)
         ]
         if not pending:
             return
@@ -107,6 +111,19 @@ class JobQueue:
                 )
 
     # ── Enqueue / introspection ───────────────────────────────────────────────
+
+    async def restore(self, jobs: list[ReviewJob]) -> int:
+        """Re-queue jobs that were still queued when the agent last stopped.
+
+        Oldest first, so they keep their place ahead of new triggers. No
+        supersede pass: these are distinct requests that already survived one.
+        """
+        for job in sorted(jobs, key=lambda j: j.created_at):
+            self._jobs.append(job)
+            await self._queue.put(job)
+        if jobs:
+            logger.info(f"Restored {len(jobs)} queued job(s) from the last run")
+        return len(jobs)
 
     async def enqueue(self, job: ReviewJob):
         """Add a job, superseding queued jobs for the same PR."""

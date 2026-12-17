@@ -78,7 +78,11 @@ class Config:
     pr_context_max_comments: int = 20
 
     # Worker
-    max_concurrent_jobs: int = 2
+    max_concurrent_jobs: int = 4
+    # Builds and test runs at once, independent of max_concurrent_jobs. A job is
+    # mostly waiting on the LLM, so jobs can run wider than the docker daemon
+    # and the disk can take ~16 GB perception builds.
+    max_concurrent_builds: int = 2
     # What actually bounds a build: time since its last line of output. A live
     # docker build prints constantly (buildx progress, compiler lines, layer
     # exports); a wedged one prints nothing. Slowness is not a hang — bounding
@@ -248,7 +252,8 @@ def load_config() -> Config:
         large_file_threshold_kb=_env_int("LARGE_FILE_THRESHOLD_KB", 500),
         pr_context_max_chars=_env_int("PR_CONTEXT_MAX_CHARS", 4000),
         pr_context_max_comments=_env_int("PR_CONTEXT_MAX_COMMENTS", 20),
-        max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 2),
+        max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 4),
+        max_concurrent_builds=_env_int("MAX_CONCURRENT_BUILDS", 2),
         build_idle_timeout_seconds=_env_int("BUILD_IDLE_TIMEOUT_SECONDS", 600),
         build_timeout_seconds=_env_int("BUILD_TIMEOUT_SECONDS", 7200),
         job_timeout_seconds=_env_int("JOB_TIMEOUT_SECONDS", 14400),
