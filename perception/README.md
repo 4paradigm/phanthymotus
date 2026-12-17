@@ -784,6 +784,20 @@ listing only what its model has, and changing either reloads nothing. Adding a t
   the xiaoyou one — 391 Chinese phrase readings, its terms and case aliases, 316
   business entries and 13k reviewed English pronunciations. Its `cmu_fallback` is
   audit-only by its own policy and is left out.
+- **Lexicon.** The archives' `frontend_lexicon.json` is no longer read. The frontend
+  takes `KOKORO_TRT_LEXICON` (`utils/model_downloader.py`) instead: one 1.5 MB file
+  for both engines and every platform line, on COS as
+  `kokoro-trt/frontend_lexicon-v<N>-<date>.json`, pinned by size and SHA256 and
+  downloaded to `<model_dir>/lexicon/`. It is pinned apart from the plans for two
+  reasons. It changes weekly and the plans do not, so in the archive every fix cost
+  each robot a ~320 MB download, and the six archives had drifted: v13 on JP6/JP5,
+  v17 on DRIVE OS. And it has to ship with `kokoro_trt_frontend.py`: v18's 4,213
+  terms take 67 ms per scan with the older regex frontend and 0.3 ms with the trie,
+  and its `jieba_phrases` are read only by the current frontend. To update it,
+  upload the new file under a new versioned name, verify a downloaded copy, and
+  change the pin in the same commit as any frontend change it needs. Currently v18
+  (lanxijiang/Kokoro-Multi-TRT-JP61 `v18_20261215`): 4,213 entries, 6,160 English
+  overrides, 5,414 Chinese readings, 1,786 jieba phrases and 412 units.
 - **The phanthyvoice-zh-en JP5 vocoder** was exported without Kokoro's harmonic
   source, so it takes `source_phase` and `excitation_noise`; `harmonic_excitation()`
   computes them from the acoustic stage's F0. The runtime recognises the variant by
