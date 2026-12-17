@@ -18,8 +18,12 @@ Repeat-trigger policy, keyed on the commit rather than the PR:
   leave the commit permanently un-reviewable.
 - **`/request_bot_review force`** → re-review regardless.
 - **Build first, review on request.** A bare trigger builds; `review` adds the
-  tests and the LLM review (`REVIEW_BY_DEFAULT` flips that). A build-only job
-  never counts as "already reviewed" for a later `review` request.
+  tests and the LLM review (`REVIEW_BY_DEFAULT` flips that).
+- **`review` never needs `force`.** Reviews are requested by hand, so asking
+  for one is the decision to run it — on a commit that was already reviewed
+  too. Only a job already in flight for the same commit stops it. The
+  "already done" skip now guards only repeated bare (build) triggers, and
+  identical builds are reused rather than rebuilt anyway.
 
 The check reads SQLite, not the in-memory queue, because the queue is empty
 after a restart and would let a completed review be redone unnoticed.
@@ -200,13 +204,10 @@ async def _should_skip(
     # cancelled, timed out, or errored delivered nothing, so re-triggering is
     # the right response — otherwise a restart or an infrastructure failure
     # would leave that commit permanently un-reviewable.
-    conclusive = [j for j in prior if j["status"] in CONCLUSIVE_STATUSES]
     if wants_review:
-        # A build-only job answered a different question; it must not stop the
-        # review that is now being asked for.
-        conclusive = [j for j in conclusive
-                      if not (j.get("options") or {}).get("build_only")
-                      or j["status"] == "build_failed"]
+        # An explicit `review` is the decision to run one; no `force` needed.
+        return None
+    conclusive = [j for j in prior if j["status"] in CONCLUSIVE_STATUSES]
     if not conclusive:
         logger.info(
             f"Prior attempt(s) for {head_sha[:7]} ended without a result "

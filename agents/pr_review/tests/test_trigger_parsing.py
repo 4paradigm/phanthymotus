@@ -306,7 +306,14 @@ def test_build_only_prior_does_not_block_a_review():
     assert make("/request_bot_review review", prior=[built]) is not None
     assert make("/request_bot_review", prior=[built]) is None
     reviewed = {"status": "review_done", "finished_at": 1, "options": {"build_only": False}}
-    assert make("/request_bot_review review", prior=[reviewed]) is None
+    # An explicit review always runs, even on a reviewed commit — no force.
+    assert make("/request_bot_review review", prior=[reviewed]) is not None
+    assert make("/request_bot_review", prior=[reviewed]) is None
+
+
+def test_review_is_still_stopped_by_a_job_in_flight():
+    running = {"status": "running", "finished_at": None, "options": {}}
+    assert make("/request_bot_review review", prior=[running]) is None
 
 
 def test_build_only_next_step_comment_asks_for_results_then_review():
