@@ -78,3 +78,52 @@ def test_builds_and_tests_have_separate_slots():
     assert worker._test_slot(cfg)._value == 3
     assert worker._build_slot(cfg) is not worker._test_slot(cfg)
     worker._build_slots = worker._test_slots = None
+
+
+def test_identical_tree_builds_are_found_for_reuse(tmp_path):
+    from agents.pr_review.models import BuildResult, BuildTarget
+    async def go():
+        store = JobStore(str(tmp_path))
+        store.init()
+        first = job(9)
+        await store.save_job(first)
+        await store.save_build_result(first.id, 0, BuildResult(
+            target=BuildTarget.DRIVER, driver_path="unitree/g1", success=True,
+            image_tag="reg/g1:1", log_tail="", source_tree="t" * 40))
+        await store.save_build_result(first.id, 1, BuildResult(
+            target=BuildTarget.CORE, driver_path=None, success=False,
+            image_tag="", log_tail="", source_tree="t" * 40))
+        found = await store.reusable_builds(first.repo_full_name, 9, "t" * 40)
+        assert [(b.target, b.image_tag, b.reused_from) for b in found] == [
+            (BuildTarget.DRIVER, "reg/g1:1", first.id)]
+        assert await store.reusable_builds(first.repo_full_name, 9, "u" * 40) == []
+        assert await store.reusable_builds(first.repo_full_name, 10, "t" * 40) == []
+    asyncio.run(go())
+
+
+def test_reuse_skips_the_build_and_keeps_the_image(tmp_path, monkeypatch):
+    from agents.pr_review import worker
+    from agents.pr_review.config import Config
+    from agents.pr_review.models import BuildResult, BuildTarget
+    built = []
+
+    async def fake_build(worktree, path, config, log_path):
+        built.append(path)
+        return BuildResult(target=BuildTarget.DRIVER, driver_path=path,
+                           success=True, image_tag="reg/new", log_tail="")
+    monkeypatch.setattr(worker, "build_driver", fake_build)
+
+    async def go():
+        store = JobStore(str(tmp_path))
+        store.init()
+        j = job(11)
+        prior = BuildResult(target=BuildTarget.DRIVER, driver_path="a/b", success=True,
+                            image_tag="reg/old", log_tail="", source_tree="t", reused_from="j0")
+        plan = [(BuildTarget.DRIVER, "a/b", ""), (BuildTarget.DRIVER, "c/d", "")]
+        res = await worker._execute_builds(
+            j, plan, tmp_path, Config(), store, source_tree="t",
+            reusable={(BuildTarget.DRIVER, "a/b", ""): prior})
+        assert built == ["c/d"]
+        assert res[0].image_tag == "reg/old" and "Reused" in res[0].log_tail
+        assert res[1].image_tag == "reg/new" and res[1].source_tree == "t"
+    asyncio.run(go())
