@@ -1201,6 +1201,13 @@ async def _countdown_body(seconds: float) -> None:
 
 # ── 事件回调：名字照着上面那张表，代码读起来就是状态机 ──────────────────────
 
+def _fire_speaking_hooks() -> None:
+    """仅视听对话轮派发语音时触发屏幕反馈。"""
+    import av_dialogue
+    import hooks
+    av_dialogue.fire_speaking_hooks(hooks)
+
+
 def _on_speaking_started() -> None:
     """一次面向用户的输出被派发出去了。"""
     _stop_countdown()
@@ -1226,6 +1233,10 @@ def _on_speaking_finished() -> None:
         _restart_countdown()
     elif not _mouth_busy():
         _stop_countdown()
+        import av_dialogue
+        if av_dialogue.consume_idle_hook_pending():
+            import hooks
+            av_dialogue.fire_hook_async(hooks, 'on_idle')
 
 
 def _on_task_started() -> None:
@@ -2032,6 +2043,7 @@ class Event:
             from peer.delegation import current_cancel_event as _cancel_ctx
             _cancel_token = _cancel_ctx.set(cancel_ev)
             try:
+                self._av_turn = bool(ev.get("_av_turn"))
                 await self._one_turn(ev, cancel_event=cancel_ev, reconsider_event=reconsider_ev)
             except TurnCancelled:
                 print(f'[decision] turn cancelled by user message')
@@ -2063,10 +2075,18 @@ class Event:
                 collector.set_cancel_event(None)
                 collector.set_reconsider_event(None)
                 collector.set_busy(False)
-                # Fire on_idle hook (LED state reset etc.)
+                # Fire on_idle hook (LED/expression state reset etc.)
+                # 如果此刻嘴还在播报，延后到 _on_speaking_finished() 播完再切回 idle，
+                # 避免抢先清掉正在展示的 speaking 表情或灯效。
                 if not self._chat_only_active and not ev.get('_bot_channel_event'):
-                    import hooks as _hooks_idle
-                    asyncio.create_task(_hooks_idle.fire('on_idle'))
+                    import av_dialogue as _av_idle
+                    if ev.get("_av_turn") and _mouth_busy():
+                        _av_idle.mark_idle_hook_pending()
+                    else:
+                        _av_idle.clear_idle_hook_pending()
+                        import hooks as _hooks_idle
+                        asyncio.create_task(_hooks_idle.fire('on_idle'))
+                self._av_turn = False
                 # Bot 输入不进入共享历史，避免在后续人工 turn 中延迟执行。
                 # 这一轮跑的时候历史被清过，就不存：它属于被清掉的那段对话。
                 if (self._current_turn and not ev.get('_bot_channel_event')
@@ -2548,6 +2568,8 @@ class Event:
             _restart_countdown()
             return
         collector.note_robot_speech(report)   # 自动播报也是机器人说的话（回声规则）
+        if getattr(self, "_av_turn", False):
+            _fire_speaking_hooks()
 
         global _last_narration_gate
         _last_narration_gate = ''
@@ -2658,9 +2680,11 @@ class Event:
         _urgent_tag = ' [URGENT]' if trigger_event.get('_urgent') else ''
         print(f'[decision] received{_urgent_tag} event: source={trigger_event.get("source", "?")} text={trigger_event.get("text", "")[:300]}')
 
-        # Fire on_thinking hook (non-blocking LED feedback etc.)
+        # Fire on_thinking hook (non-blocking LED/expression feedback etc.)
         import hooks
         if not (chat_only_turn or bot_restricted):
+            import av_dialogue as _av_think
+            _av_think.clear_idle_hook_pending()
             asyncio.create_task(hooks.fire('on_thinking'))
 
         # ── Auto-interrupt: 新用户 turn 开始时清除旧的 pending ACP ──
@@ -3086,7 +3110,10 @@ class Event:
                         if name != 'mcp__channel__channel_reply' and _is_utterance(name):
                             # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。
                             # channel_reply 是发到消息平台的字，不出声，不算。
-                            collector.note_robot_speech(_utterance_text(args))
+                            _spoken = _utterance_text(args)
+                            collector.note_robot_speech(_spoken)
+                            if _spoken and trigger_event.get("_av_turn") and not (chat_only_turn or bot_restricted):
+                                _fire_speaking_hooks()
                         result = await mcp_client.call_tool(name, args)
                         # interrupt hook 绑定的工具执行后：清 pending + 通知其他绑定方
                         if not _bar_needed and mcp_client.get_pending_actions():

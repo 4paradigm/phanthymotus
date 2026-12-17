@@ -623,30 +623,43 @@ def _wake_direction_fields(text: str, char_ends: list, end_pos: int,
             "speaker_direction_window_end_us": max(end for _, _, end in selected)}
 
 
-def _resolve_asr_inputs(args: dict) -> tuple[str, str]:
-    """Pick the audio and direction inputs by topic name.
-
-    The direction input is the topic whose path has a `sound_direction`
-    segment — the name Bumi's card publishes on. Everything else is a
-    candidate for audio. Connection order never decides: a canvas wired
-    direction-first must resolve the same as audio-first.
-    """
-    topics = args.get("input_topics") or []
-    if not topics and args.get("input_topic"):
-        topics = [args["input_topic"]]
-
-    def _is_direction(topic: str) -> bool:
-        return "sound_direction" in [seg for seg in str(topic).split("/") if seg]
-
-    audio = next((t for t in topics if not _is_direction(t)), "")
-    direction = next((t for t in topics if _is_direction(t)), "")
-    return audio, direction
+VISIBLE_SCHEMA = "motus.visible_speaker/1"
 
 
-def _asr_topics_in(audio_topic: str = "", direction_topic: str = "") -> list[dict]:
+def _asr_ports(args):
+    """Resolve canvas declarations independent of wire order or topic names."""
+    topics = args.get("input_topics") or [args.get("input_topic")]
+    bindings = args.get("input_bindings") or {}
+    roles = {}
+    for topic in dict.fromkeys(filter(None, topics)):
+        port = bindings.get(topic, {})
+        fmt = port.get("format") if isinstance(port, dict) else port
+        if fmt == "data/json":
+            if isinstance(port, dict) and port.get("schema") not in (None, VISIBLE_SCHEMA):
+                raise ValueError("Expected motus.visible_speaker/1")
+            role = "visual"
+        elif fmt == "sensor/sound-direction" or (not fmt and "sound_direction" in topic.split("/")):
+            role = "direction"
+        else:
+            role = "audio"
+        if role == "audio" and role in roles and not fmt:
+            continue  # Legacy untyped canvas keeps the first PCM input.
+        if role in roles:
+            raise ValueError(f"Multiple ASR {role} inputs. Check canvas port formats.")
+        roles[role] = topic
+    return tuple(roles.get(k, "") for k in ("audio", "direction", "visual"))
+
+
+def _resolve_asr_inputs(args):
+    return _asr_ports(args)[:2]
+
+
+def _asr_topics_in(audio_topic="", direction_topic="", visual_topic=""):
     return [{"topic": audio_topic, "format": AUDIO_FORMAT, "desc": "mic audio input"},
             {"topic": direction_topic, "format": "sensor/sound-direction",
-             "desc": "sound direction input"}]
+             "desc": "sound direction input"},
+            {"topic": visual_topic, "format": "data/json", "schema": VISIBLE_SCHEMA,
+             "desc": VISIBLE_SCHEMA}]
 
 
 _ASR_PUB_QOS = QoSProfile(
@@ -775,7 +788,9 @@ TOOLS = [
             "required": []
         },
         "topic_in":  [{"format": AUDIO_FORMAT, "desc": "mic audio input"},
-                      {"format": "sensor/sound-direction", "desc": "sound direction input"}],
+                      {"format": "sensor/sound-direction", "desc": "sound direction input"},
+                      {"format": "data/json", "schema": VISIBLE_SCHEMA,
+                       "desc": VISIBLE_SCHEMA}],
         # 两条输出。第二条是未触发唤醒词的话语，带 priority 0 —— 它**不会自动流
         # 到 LLM**：agent-core 订阅的是画布上连进 decision_core 入口的 topic
         # （api/mcp_manage.py 的 all_topics 来自那次 start 调用的参数），不是这里
@@ -1567,7 +1582,7 @@ def _vad_worker(pcm_q: multiprocessing.Queue, result_q: multiprocessing.Queue,
             capture_history.popleft()
         vad.accept_waveform(float_samples)
 
-        # Detect speech onset → notify main thread for on_hearing hook
+        # Detect speech onset → notify main thread (dialogue session tracking)
         _is_speaking = vad.is_speech_detected()
         if _is_speaking and not _was_speaking:
             result_q.put(("speech_start", ts, ts))
@@ -1701,6 +1716,9 @@ class _ASRNode(Node):
         # in the order they were decided in.
         self._dialogue_lock = threading.Lock()
         self._dialogue = dialogue.DialogueSession()
+        self._turn_binder = None
+        self._visible_sub = None
+        self._visual_topic = ""
         self._robot_voice = dialogue.RobotVoiceHistory()
         self._dialogue_mode = False
         self._robot_voice_msgs = 0
@@ -2136,6 +2154,8 @@ class _ASRNode(Node):
                     "kws_triggered": True, "wake_only": True})
                 payload["session_id"] = item.get("session_id")
                 payload["session_opened_by"] = item.get("opened_by")
+                if self._turn_binder is not None:
+                    payload["av_dialogue"] = {"state": "wake", "source_topic": self._output_topic}
                 self._publish_json(self._pub, payload, "wake-only")
                 log.info(f"[asr] wake word alone → {dialogue.WAKE_ONLY_TEXT}")
 
@@ -2182,6 +2202,10 @@ class _ASRNode(Node):
             payload["session_id"] = outcome.session_id
             payload["session_opened_by"] = outcome.opened_by
             payload["robot_speaking"] = robot_speaking
+            if self._turn_binder is not None:
+                payload["av_dialogue"] = self._turn_binder.bind(
+                    speech_start, end_ts, outcome.session_id, robot_speaking)
+                payload["av_dialogue"]["source_topic"] = self._output_topic
             if outcome.route == dialogue.ROUTE_DIALOGUE:
                 payload["dialogue"] = True
                 payload["kws_triggered"] = False
@@ -2207,6 +2231,20 @@ class _ASRNode(Node):
         if due is None:
             return 1.0
         return max(0.05, min(1.0, due - time.time()))
+
+    def enable_visual_dialogue(self, topic):
+        from plugins.avspeaker.dialogue import TurnBinder
+        if topic == self._visual_topic:
+            return
+        if self._visible_sub is not None:
+            self.destroy_subscription(self._visible_sub)
+        self._visible_sub = self._turn_binder = None
+        self._visual_topic = ""
+        if topic:
+            binder = TurnBinder()
+            self._visible_sub = self.create_subscription(String, topic, binder.receive, _LOW_LAT_QOS)
+            self._turn_binder = binder
+            self._visual_topic = topic
 
     def _robot_voice_cb(self, msg) -> None:
         try:
@@ -2342,22 +2380,8 @@ class _ASRNode(Node):
                         # transcribed and judged by its own start time.
                         with self._dialogue_lock:
                             self._dialogue.on_speech_start(float(item[1]))
-                    try:
-                        import urllib.request as _urllib_req
-                        import json as _json_hook
-                        _hook_req = _urllib_req.Request(
-                            "https://localhost:15678/api/hooks/fire",
-                            data=_json_hook.dumps({"hook": "on_hearing"}).encode(),
-                            headers={"Content-Type": "application/json"},
-                            method="POST"
-                        )
-                        import ssl as _ssl
-                        _ctx = _ssl.create_default_context()
-                        _ctx.check_hostname = False
-                        _ctx.verify_mode = _ssl.CERT_NONE
-                        _urllib_req.urlopen(_hook_req, timeout=2, context=_ctx)
-                    except Exception as _he:
-                        log.debug(f"[asr] fire on_hearing failed: {_he}")
+                    # on_hearing 由 agent-core（collector）按前景/回声门控触发；
+                    # 这里再发一次会让 LED/表情闪两下，且绕过那个门控。
                     continue
                 utterance, start_ts, end_ts = item[:3]
                 # Fourth element since speaker recognition: how many leading
@@ -2486,7 +2510,7 @@ class _ASRNode(Node):
     def _status_dict(self) -> dict:
         return {
             "state":     self.state,
-            "topic_in": _asr_topics_in(self._input_topic, self._direction_topic),
+            "topic_in": _asr_topics_in(self._input_topic, self._direction_topic, getattr(self, "_visual_topic", "")),
             "topic_out": _asr_topics_out(
                 self._input_topic, self._publish_background_enabled),
         }
@@ -2723,7 +2747,7 @@ class ASRPlugin:
         instance_id = args.get("instance_id", "")
 
         if action == "info":
-            input_topic, direction_topic = _resolve_asr_inputs(args)
+            input_topic, direction_topic, visual_topic = _asr_ports(args)
             # Report loading/error state at plugin level. A start that is still
             # queued behind the load counts as loading too: the caller polling
             # this reads anything else as final, and `idle` in that window would
@@ -2742,7 +2766,7 @@ class ASRPlugin:
                 return {
                     "name": "ASR", "manufacture": "Embodied", "model": self._asr_model,
                     "state": "loading",
-                    "topic_in": _asr_topics_in(input_topic, direction_topic),
+                    "topic_in": _asr_topics_in(input_topic, direction_topic, visual_topic),
                     "topic_out": _asr_topics_out(
                         input_topic, self._publish_background_enabled),
                     "desc": self._load_status or f"正在加载模型 '{self._asr_model}' …",
@@ -2751,7 +2775,7 @@ class ASRPlugin:
                 return {
                     "name": "ASR", "manufacture": "Embodied", "model": self._asr_model,
                     "state": "error",
-                    "topic_in": _asr_topics_in(input_topic, direction_topic),
+                    "topic_in": _asr_topics_in(input_topic, direction_topic, visual_topic),
                     "topic_out": _asr_topics_out(
                         input_topic, self._publish_background_enabled),
                     "desc": f"Model load failed: {self._load_error}",
@@ -2765,7 +2789,7 @@ class ASRPlugin:
                 return {
                     "name": "ASR", "manufacture": "Embodied", "model": "asr",
                     "state": node.state,
-                    "topic_in": _asr_topics_in(node._input_topic, node._direction_topic),
+                    "topic_in": _asr_topics_in(node._input_topic, node._direction_topic, getattr(node, "_visual_topic", "")),
                     "topic_out": _asr_topics_out(
                         node._input_topic, node._publish_background_enabled),
                     "desc": self._node_desc(node),
@@ -2777,7 +2801,7 @@ class ASRPlugin:
                 return {
                     "name": "ASR", "manufacture": "Embodied", "model": "asr",
                     "state": "idle",
-                    "topic_in": _asr_topics_in(input_topic, direction_topic),
+                    "topic_in": _asr_topics_in(input_topic, direction_topic, visual_topic),
                     "topic_out": _asr_topics_out(
                         input_topic, self._publish_background_enabled),
                     "desc": "ASR service — converts audio/pcm-16k to text",
@@ -2785,14 +2809,14 @@ class ASRPlugin:
             # Aggregate info for all instances (no instance_id = ping/overview only)
             if nodes_snapshot:
                 topics_in = [port for n in nodes_snapshot
-                             for port in _asr_topics_in(n._input_topic, n._direction_topic)]
+                             for port in _asr_topics_in(n._input_topic, n._direction_topic, getattr(n, "_visual_topic", ""))]
                 topics_out = [t for n in nodes_snapshot
                               for t in _asr_topics_out(
                                   n._input_topic, n._publish_background_enabled)]
                 states = list(set(n.state for n in nodes_snapshot))
                 state = "running" if "running" in states else states[0] if states else "idle"
             else:
-                topics_in = _asr_topics_in(input_topic, direction_topic)
+                topics_in = _asr_topics_in(input_topic, direction_topic, visual_topic)
                 topics_out = _asr_topics_out(
                     input_topic, self._publish_background_enabled)
                 state = "idle"
@@ -2836,7 +2860,7 @@ class ASRPlugin:
                 return {"state": "error", "message": f"Model failed to load: {self._load_error}"}
             if not self._adapter:
                 return {"state": "error", "message": "ASR model not loaded"}
-            input_topic, direction_topic = _resolve_asr_inputs(args)
+            input_topic, direction_topic, visual_topic = _asr_ports(args)
             if not input_topic:
                 raise ValueError("input_topic is required")
             try:
@@ -2865,6 +2889,8 @@ class ASRPlugin:
                                     emit_emotion=self._emit_emotion,
                                     direction_topic=direction_topic)
                     try:
+                        if visual_topic:
+                            node.enable_visual_dialogue(visual_topic)
                         self._executor.add_node(node)
                     except Exception:
                         node.destroy_node()
@@ -2873,9 +2899,11 @@ class ASRPlugin:
                 else:
                     # Sync latest config into existing node before restart
                     self._sync_cfg(node)
-                    if node._direction_topic != direction_topic:
+                    if node._direction_topic != direction_topic or getattr(node, "_visual_topic", "") != visual_topic:
                         node.stop()
                         node._direction_topic = direction_topic
+                        if visual_topic or getattr(node, "_visual_topic", ""):
+                            node.enable_visual_dialogue(visual_topic)
             # Outside the lock on purpose: node.start() blocks up to 15s, and the
             # node is already registered, so a concurrent stop can find it, set
             # its _stop_event, and have start() roll itself back to idle.

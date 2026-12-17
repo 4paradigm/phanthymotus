@@ -607,6 +607,15 @@ print('[build] kokoro-trt frontend ok')"; \
 
 # ── Application code ───────────────────────────────────────────────
 ENV WHISPER_TURBO_JP_VERSION=${JP_VERSION}
+ARG ENABLE_AVSPEAKER=0
+COPY perception/plugins/requirements.avspeaker.txt /tmp/requirements.avspeaker.txt
+RUN if [ "$ENABLE_AVSPEAKER" = "1" ]; then \
+    /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3,10)' && \
+    /usr/bin/python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps \
+        --require-hashes --target=/opt/avspeaker -i "$PYPI_MIRROR" -r /tmp/requirements.avspeaker.txt && \
+    PYTHONPATH=/opt/avspeaker /usr/bin/python3 -S -c 'import cv2, mediapipe as mp, webrtcvad; mp.solutions.face_mesh.FaceMesh().close()' && \
+    du -sk /opt/avspeaker; fi && rm -f /tmp/requirements.avspeaker.txt
+
 WORKDIR /work
 COPY perception/main.py    /work/main.py
 COPY perception/plugins/   /work/plugins/

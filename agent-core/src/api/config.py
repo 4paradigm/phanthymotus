@@ -702,6 +702,41 @@ async def _do_start_project_impl():
             args['input_topic'] = input_topic
             info_args['input_topic'] = input_topic
 
+        # Only pass typed bindings to a consumer declaring the matching schema.
+        # Topic strings are resolved by the canvas, never inferred from a card name.
+        declared = {schema for port in card.get("topicIn", []) or []
+                    if isinstance(port, dict) and port.get("format") == "data/json"
+                    and isinstance(schema := port.get("schema") or port.get("desc"), str)
+                    and schema.startswith("motus.")}
+        bindings = {}
+        for conn in connections if declared else ():
+            if conn.get("toCardId") != card_id:
+                continue
+            upstream = conn.get("fromCardId")
+            saved = next((c.get("topicOut") for c in cards if c.get("id") == upstream), None)
+            try:
+                idx = int(conn.get("fromPortIdx") or 0)
+            except (TypeError, ValueError):
+                continue
+            port = {}
+            for ports in (saved, resolved_topics.get(upstream)):
+                if isinstance(ports, list) and 0 <= idx < len(ports) and isinstance(ports[idx], dict):
+                    port.update(ports[idx])
+            if not port.get("format"):
+                continue
+            binding = {"format": port["format"]}
+            schema = port.get("schema") or port.get("desc")
+            if isinstance(schema, str) and schema.startswith("motus."):
+                binding["schema"] = schema
+            topic = _topic_of_connection(conn)
+            if topic in wanted:
+                bindings[topic] = binding
+        if bindings and (
+            any(b.get("schema") and b["schema"] in declared for b in bindings.values())
+            or not any(b.get("format") == "data/json" for b in bindings.values())
+        ):
+            args["input_bindings"] = info_args["input_bindings"] = bindings
+
         if control_interface:
             # The action space of the card this one drives. Sent on `start` so a
             # producer can reconcile against it and refuse — not on `info`,

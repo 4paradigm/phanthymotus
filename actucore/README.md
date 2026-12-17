@@ -9,7 +9,11 @@ Hardware → Driver·Sensor → Perception → Agent Loop → ActuCore → Drive
 
 执行模型（VLA 策略、导航、抓取策略、locomotion、whole-body control）以**卡片**的形式挂在这里，聚合成一个 MCP HTTP server，由 Agent Core 通过 MCP JSON-RPC 调用。
 
-**当前提供 `vla` 与 `navi` 卡片，均默认开启。** `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
+**默认开启 `vla` 与 `navi`。`speaker_facing` 默认关闭，当前只允许空跑。**
+
+`speaker_facing` 从画布接收 `motus.visible_speaker/1`，按下游 twist 描述符计算原地转向建议。用 `follow` 限时观察，`info` 查看 `proposed_yaw_rad_s`，`cancel` 结束。空跑不发布速度，ACP 终态不证明真机已停车。[接线与阈值](../perception/plugins/avspeaker/README.md)
+
+ `enabled` 只决定卡片出不出现在工具列表里，不决定它动不动 —— 真正的门槛在画布连线、协商和驱动侧的检查链，见下。
 
 ## `vla` 卡片
 

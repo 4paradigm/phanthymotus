@@ -70,6 +70,10 @@ else
     # 表在 build_common.sh 的 jetpack_vars 里，build_actucore.sh 共用同一份。
     jetpack_vars "${JP_VERSION}" || exit 1
     BUILD_ARGS="${BUILD_ARGS} JP_VERSION=${JP_ARG}"
+    if [[ "${ENABLE_AVSPEAKER:-0}" == 1 ]]; then
+        [[ "${JP_ARG}" == 61 ]] || { echo "AVSpeaker needs JetPack 6.1" >&2; exit 1; }
+        BUILD_ARGS="${BUILD_ARGS} ENABLE_AVSPEAKER=1"
+    fi
 fi
 
 # 两条线的 base 都只有 arm64

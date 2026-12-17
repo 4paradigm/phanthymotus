@@ -557,3 +557,71 @@ def test_loading_progress_retains_instance_identity(driver, monkeypatch, termina
     assert left[-1]['status'] == expected[terminal]
     if terminal != 'timeout':
         assert any(p['status'] == 'loading' and p.get('message') == 'downloading' for p in left)
+
+
+def test_canvas_input_bindings_require_matching_json_schema(driver):
+    layout = _two_sources_into(GREEDY, 'decision_core')
+    schema = 'motus.visible_speaker/1'
+    layout['cards'][0]['topicOut'][0]['schema'] = schema
+    layout['cards'][-1]['topicIn'] = [{'format': 'data/json', 'schema': schema}]
+    assert _start(layout)
+    bindings = driver.starts[GREEDY]['input_bindings']
+    assert bindings['/remote_control/message']['schema'] == schema
+    assert bindings['/ubuntu/mic/audio']['format'] == 'audio/pcm-16k'
+
+
+def test_canvas_input_bindings_for_avspeaker_three_and_two_inputs(driver):
+    schema = 'motus.playback_level/1'
+    cam_id, mic_id, pb_id, av_id = 'cam-1', 'q1-mic', 'q1-pb', GREEDY
+    # 3-input case: JPEG + PCM + motus.playback_level/1 JSON
+    layout3 = {
+        'cards': [
+            _card(cam_id, 'camera', [{'topic': '/cam/image', 'format': 'image/jpeg'}]),
+            _card(mic_id, 'mic', [{'topic': '/q1/mic/audio', 'format': 'audio/pcm-16k'}]),
+            _card(pb_id, 'playback', [{'topic': '/q1/mic/playback_level', 'format': 'data/json', 'schema': schema}]),
+            {**_card(av_id, 'avspeaker'), 'topicIn': [
+                {'format': 'image/jpeg', 'desc': 'video'},
+                {'format': 'audio/pcm-16k', 'desc': 'audio'},
+                {'format': 'data/json', 'schema': schema, 'desc': schema},
+            ]},
+        ],
+        'connections': [
+            _conn(cam_id, av_id, '/cam/image'),
+            _conn(mic_id, av_id, '/q1/mic/audio'),
+            _conn(pb_id, av_id, '/q1/mic/playback_level'),
+        ],
+    }
+    assert _start(layout3)
+    b3 = driver.starts[av_id]['input_bindings']
+    assert b3['/cam/image'] == {'format': 'image/jpeg'}
+    assert b3['/q1/mic/audio'] == {'format': 'audio/pcm-16k'}
+    assert b3['/q1/mic/playback_level'] == {'format': 'data/json', 'schema': schema}
+
+    # 2-input case: JPEG + PCM only (no data/json) still passes input_bindings.
+    driver.starts.clear()
+    layout2 = {
+        'cards': [layout3['cards'][0], layout3['cards'][1], layout3['cards'][3]],
+        'connections': layout3['connections'][:2],
+    }
+    assert _start(layout2)
+    b2 = driver.starts[av_id]['input_bindings']
+    assert set(b2) == {'/cam/image', '/q1/mic/audio'}
+
+    # Unmatched data/json with no schema must not trigger input_bindings.
+    driver.starts.clear()
+    other_id = 'other-json'
+    bad_layout = {
+        'cards': [
+            layout3['cards'][0],
+            layout3['cards'][1],
+            _card(other_id, 'other_json', [{'topic': '/other/json', 'format': 'data/json'}]),
+            layout3['cards'][3],
+        ],
+        'connections': [
+            _conn(cam_id, av_id, '/cam/image'),
+            _conn(mic_id, av_id, '/q1/mic/audio'),
+            _conn(other_id, av_id, '/other/json'),
+        ],
+    }
+    assert _start(bad_layout)
+    assert 'input_bindings' not in driver.starts[av_id]
