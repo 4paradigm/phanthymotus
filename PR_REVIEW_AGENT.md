@@ -493,6 +493,17 @@ holding its target, never followed. The same refusals apply as in the checkout
 (secret-bearing names, `..`), plus revisions are restricted so `rev:path` and
 option-shaped strings cannot be passed to git.
 
+**Build by default, review on request.** A bare `/request_bot_review` builds
+and posts the image references; `/request_bot_review review` also runs the test
+suites and the LLM review (`REVIEW_BY_DEFAULT=true` restores the old
+behaviour). Most triggers are authors iterating on a build, and a multi-minute
+review on each of them is what kept the queue 30 deep. A build-only job never
+counts as "already reviewed" when a review is asked for later.
+
+**Thinking budget.** `LLM_REASONING_EFFORT` is sent as `reasoning_effort` —
+the only thinking control the router honours. Unset, Claude runs at its
+maximum and spends its whole output budget thinking each round.
+
 **Driver PRs are tested too** (`TEST_COMPONENTS` includes `drivers`). For each
 driver the job built, its image runs `<driver>/tests/` plus the root `tests/`
 files that name the driver (and any the PR changed), with the checkout on

@@ -818,7 +818,11 @@ def format_help_message() -> str:
 ```
 /request_bot_review
 ```
-Triggers a full build and review of the current PR head commit.
+Builds the current PR head commit and posts the image references. It does not
+run the tests or the code review — ask for those with `review`:
+```
+/request_bot_review review
+```
 
 ### Options
 
@@ -832,19 +836,25 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review force
   ```
 
+- **`review`** — Also run the test suites and the code review (slow: several
+  minutes per PR). Combine with anything below, e.g. `review force`.
+  ```
+  /request_bot_review review
+  ```
+
 - **`skip-build`** — Skip the build step, only run the review (requires cached build)
   ```
   /request_bot_review skip-build
   ```
 
-- **`build-only`** — Only build, skip the review step
+- **`build-only`** — Only build (the default; kept for old habits)
   ```
   /request_bot_review build-only
   ```
 
-- **`skip-tests`** — Skip running `agent-core/tests` / `perception/tests` /
-  `actucore/tests` in the images this job builds. They run by default, do not
-  block the review, and are fed to the reviewer as context.
+- **`skip-tests`** — With `review`, skip the test suites (agent-core,
+  perception, actucore and the driver's own tests) that otherwise run in the
+  images this job builds and are fed to the reviewer as context.
   ```
   /request_bot_review skip-tests
   ```

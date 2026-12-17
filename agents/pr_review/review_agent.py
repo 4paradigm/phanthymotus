@@ -748,6 +748,24 @@ class ReviewAgent:
             shared_base_files=self._facts.shared_base_files,
         )
 
+    def _request_body(self, messages: list[dict], tool_choice) -> dict:
+        body = {
+            "model": self._cfg.llm_model,
+            "messages": _sanitize(messages),
+            "tools": tk.SCHEMAS,
+            "tool_choice": tool_choice,
+            "temperature": 0.3,
+            "max_tokens": self._cfg.llm_max_tokens,
+        }
+        # The router runs Claude at its maximum thinking budget unless told
+        # otherwise, and honours only `reasoning_effort` (a `thinking` object
+        # is ignored). Measured on 12-17: a 300-word answer from opus took
+        # 23.7 s, all 3000 tokens spent thinking and no text; at "medium"
+        # 16.6 s, at "low" 12.0 s.
+        if self._cfg.llm_reasoning_effort:
+            body["reasoning_effort"] = self._cfg.llm_reasoning_effort
+        return body
+
     def _trace_round(self, rnd: int, started: float, usage: dict, assistant: dict):
         """One line per model call: cost and pacing.
 
@@ -831,14 +849,7 @@ class ReviewAgent:
                 "Authorization": f"Bearer {self._cfg.llm_api_key}",
                 "Content-Type": "application/json",
             },
-            json={
-                "model": self._cfg.llm_model,
-                "messages": _sanitize(messages),
-                "tools": tk.SCHEMAS,
-                "tool_choice": tool_choice,
-                "temperature": 0.3,
-                "max_tokens": self._cfg.llm_max_tokens,
-            },
+            json=self._request_body(messages, tool_choice),
         )
         # Shares the diagnosable failure messages with the single-call path: a
         # gateway answering 200 with its web UI otherwise surfaces as

@@ -413,9 +413,9 @@ def normalize_jp_version(raw: str) -> str | None:
 def parse_trigger_command(comment_body: str) -> dict | None:
     """Parse a `/request_bot_review` command out of a comment body.
 
-    Returns {"skip_build", "build_only", "skip_tests", "force", "force_targets",
-    "perception_variants", "help"}, or None when the comment does not contain
-    the trigger.
+    Returns {"skip_build", "build_only", "skip_tests", "review", "force",
+    "force_targets", "perception_variants", "help"}, or None when the comment
+    does not contain the trigger.
     """
     if not comment_body:
         return None
@@ -432,6 +432,7 @@ def parse_trigger_command(comment_body: str) -> dict | None:
             "skip_build": False,
             "build_only": False,
             "skip_tests": False,
+            "review": False,
             "force": False,
             "force_targets": [],
             "perception_variants": [],
@@ -446,6 +447,10 @@ def parse_trigger_command(comment_body: str) -> dict | None:
                 result["build_only"] = True
             elif lowered == "skip-tests":
                 result["skip_tests"] = True
+            elif lowered in ("review", "--review", "-r"):
+                # Run the tests and the LLM review too. Without it the job only
+                # builds (see trigger.create_job_from_comment).
+                result["review"] = True
             elif lowered in ("force", "--force", "-f"):
                 # Re-review a commit that was already reviewed.
                 result["force"] = True

@@ -17,6 +17,9 @@ Repeat-trigger policy, keyed on the commit rather than the PR:
   timed out, or errored) → allowed. Those delivered nothing, so refusing would
   leave the commit permanently un-reviewable.
 - **`/request_bot_review force`** → re-review regardless.
+- **Build first, review on request.** A bare trigger builds; `review` adds the
+  tests and the LLM review (`REVIEW_BY_DEFAULT` flips that). A build-only job
+  never counts as "already reviewed" for a later `review` request.
 
 The check reads SQLite, not the in-memory queue, because the queue is empty
 after a restart and would let a completed review be redone unnoticed.
@@ -88,9 +91,14 @@ async def create_job_from_comment(
     # tell the comment was seen.
     await github_client.add_reaction(repo_full_name, comment_id, "eyes")
 
+    # `skip-build` has only ever meant "just review", so it asks for a review.
+    wants_review = (trigger["review"] or trigger["skip_build"]
+                    or config.review_by_default) and not trigger["build_only"]
+
     if not trigger["force"]:
         skip = await _should_skip(
-            repo_full_name, pr_number, head_sha, job_queue, store
+            repo_full_name, pr_number, head_sha, job_queue, store,
+            wants_review=wants_review,
         )
         if skip is not None:
             logger.info(
@@ -117,8 +125,10 @@ async def create_job_from_comment(
         requester=requester,
         source=source,
         skip_build=trigger["skip_build"],
-        build_only=trigger["build_only"],
-        skip_tests=trigger["skip_tests"],
+        build_only=not wants_review,
+        # Tests belong to the review: a build-only trigger is an author
+        # iterating, and the suites are review context.
+        skip_tests=trigger["skip_tests"] or not wants_review,
         force_targets=trigger["force_targets"],
         perception_variants=trigger["perception_variants"],
     )
@@ -153,7 +163,8 @@ async def create_job_from_comment(
 
 
 async def _should_skip(
-    repo: str, pr_number: int, head_sha: str, job_queue, store
+    repo: str, pr_number: int, head_sha: str, job_queue, store,
+    wants_review: bool = True,
 ) -> tuple[str, str] | None:
     """Decide whether to skip this trigger. Returns (reason, comment) or None.
 
@@ -190,6 +201,12 @@ async def _should_skip(
     # the right response — otherwise a restart or an infrastructure failure
     # would leave that commit permanently un-reviewable.
     conclusive = [j for j in prior if j["status"] in CONCLUSIVE_STATUSES]
+    if wants_review:
+        # A build-only job answered a different question; it must not stop the
+        # review that is now being asked for.
+        conclusive = [j for j in conclusive
+                      if not (j.get("options") or {}).get("build_only")
+                      or j["status"] == "build_failed"]
     if not conclusive:
         logger.info(
             f"Prior attempt(s) for {head_sha[:7]} ended without a result "
