@@ -9,6 +9,7 @@ event/skills.py — 技能系统（混合模式）。
 set_progress_report 系统工具。
 """
 
+import sqlite3
 import typing
 
 import config
@@ -19,12 +20,14 @@ import config
 # LLM 按需激活的 slugs。落库、导入时读回：重启续跑会把历史里的 activate_skill 一起
 # 读回来，这份状态不跟着恢复，模型就以为技能还在、不会再激活。只存 slug，指令每次
 # 从当前已安装的版本读。只经 set_runtime_activated 修改。
+# 和 UI 的 active 一样是全局状态、不跟会话走：清空历史本来就不清它，重启也不该清。
 _RUNTIME_KEY = 'skills_runtime_activated'
 _runtime_activated: set[str] = set(config.main.get(_RUNTIME_KEY, []))
 
 
 def set_runtime_activated(slugs: set[str]) -> None:
-    """先写库再改内存，写库失败时两边仍一致。"""
+    """先写库再改内存，写库失败时两边仍一致。先复制一份：传进来的可能就是这个集合本身。"""
+    slugs = set(slugs)
     config.main[_RUNTIME_KEY] = sorted(slugs)
     _runtime_activated.clear()
     _runtime_activated.update(slugs)
@@ -86,14 +89,15 @@ class active_skills:
 
     @staticmethod
     def discard(slug):
+        # 先卸载再隐藏：后一步写失败时技能只是仍可见，不会隐藏了却还在加载集合里，
+        # 下次在 UI 启用就不经激活直接带着指令出现。
+        set_runtime_activated(_runtime_activated - {slug})
         skills_cfg = config.main.get('skills', {'installed': []})
         for s in skills_cfg['installed']:
             if s['slug'] == slug:
                 s['active'] = False
                 break
         config.main['skills'] = skills_cfg
-        # 同时从 runtime 移除
-        set_runtime_activated(_runtime_activated - {slug})
 
 
 # ── 系统工具 ───────────────────────────────────────────────────────────────────
@@ -107,7 +111,10 @@ class Tools:
         skill = next((s for s in avail if s['slug'] == slug), None)
         if not skill:
             return f'技能 "{slug}" 不可用。可用技能: {", ".join(s["slug"] for s in avail)}'
-        set_runtime_activated(_runtime_activated | {slug})
+        try:
+            set_runtime_activated(_runtime_activated | {slug})
+        except (sqlite3.Error, OSError) as error:
+            return f'技能「{skill["name"]}」未激活：保存加载状态失败（{error}）。'
         return f'已激活技能「{skill["name"]}」。完整指令已注入，请立即根据指令执行任务，不要 finish。'
 
     async def deactivate_skill(self,
@@ -116,7 +123,10 @@ class Tools:
         """停用一个已激活的技能，从上下文中移除其指令以节省空间。当你不再需要某个技能时调用。"""
         if slug not in _runtime_activated:
             return f'技能 "{slug}" 未处于激活状态。'
-        set_runtime_activated(_runtime_activated - {slug})
+        try:
+            set_runtime_activated(_runtime_activated - {slug})
+        except (sqlite3.Error, OSError) as error:
+            return f'技能「{slug}」未停用：保存加载状态失败（{error}）。'
         return f'已停用技能「{slug}」，其指令已从上下文移除。'
 
     async def skill_file(self,

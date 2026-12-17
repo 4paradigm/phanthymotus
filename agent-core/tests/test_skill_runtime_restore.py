@@ -93,16 +93,55 @@ def test_skill_hidden_while_down_is_not_loaded_after_restart(store):
     assert boot().get_active_skills() == []
 
 
-def test_failed_write_leaves_the_skill_unloaded(monkeypatch):
-    class ReadOnly(dict):
-        def __setitem__(self, key, value):
-            raise OSError('database is locked')
+class _ReadOnlyStore(dict):
+    def __setitem__(self, key, value):
+        raise OSError('database is locked')
 
-    monkeypatch.setattr(config, 'main', ReadOnly(
+
+def test_failed_write_leaves_the_skill_unloaded(monkeypatch):
+    monkeypatch.setattr(config, 'main', _ReadOnlyStore(
         skills={'installed': [{'slug': SLUG, 'name': '前台', 'instruction': 'v1',
                                'active': True}]}))
     module = boot()
 
-    with pytest.raises(OSError):
-        asyncio.run(module.Tools().activate_skill(SLUG))
+    result = asyncio.run(module.Tools().activate_skill(SLUG))
+    assert '保存加载状态失败' in result
     assert module._runtime_activated == set()
+
+
+def test_failed_write_on_deactivate_keeps_the_skill_loaded(store, monkeypatch):
+    module = boot()
+    asyncio.run(module.Tools().activate_skill(SLUG))
+    monkeypatch.setattr(config, 'main', _ReadOnlyStore(store))
+
+    result = asyncio.run(module.Tools().deactivate_skill(SLUG))
+    assert '保存加载状态失败' in result
+    assert module._runtime_activated == {SLUG}
+
+
+def test_discard_unloads_before_hiding_so_partial_failure_does_not_leak(store, monkeypatch):
+    class FailOnSkillsKey(dict):
+        def __setitem__(self, key, value):
+            if key == 'skills':
+                raise OSError('database is locked')
+            super().__setitem__(key, value)
+
+    module = boot()
+    asyncio.run(module.Tools().activate_skill(SLUG))
+    failing = FailOnSkillsKey(store)
+    monkeypatch.setattr(config, 'main', failing)
+
+    with pytest.raises(OSError):
+        module.active_skills.discard(SLUG)
+    assert module._runtime_activated == set()
+    assert failing[module._RUNTIME_KEY] == []
+
+
+def test_set_runtime_activated_accepts_the_backing_set_itself(store):
+    module = boot()
+    asyncio.run(module.Tools().activate_skill(SLUG))
+
+    module.set_runtime_activated(module._runtime_activated)
+
+    assert module._runtime_activated == {SLUG}
+    assert store[module._RUNTIME_KEY] == [SLUG]
