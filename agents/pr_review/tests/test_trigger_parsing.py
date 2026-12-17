@@ -306,7 +306,14 @@ def test_build_only_prior_does_not_block_a_review():
     assert make("/request_bot_review review", prior=[built]) is not None
     assert make("/request_bot_review", prior=[built]) is None
     reviewed = {"status": "review_done", "finished_at": 1, "options": {"build_only": False}}
-    assert make("/request_bot_review review", prior=[reviewed]) is None
+    # An explicit review always runs, even on a reviewed commit — no force.
+    assert make("/request_bot_review review", prior=[reviewed]) is not None
+    assert make("/request_bot_review", prior=[reviewed]) is None
+
+
+def test_review_is_still_stopped_by_a_job_in_flight():
+    running = {"status": "running", "finished_at": None, "options": {}}
+    assert make("/request_bot_review review", prior=[running]) is None
 
 
 def test_build_only_next_step_comment_asks_for_results_then_review():
@@ -314,3 +321,28 @@ def test_build_only_next_step_comment_asks_for_results_then_review():
     body = format_review_next_step("a" * 40)
     assert "测试结果" in body and "/request_bot_review review" in body
     assert "aaaaaaa" in body
+
+
+def test_the_agents_own_comments_never_trigger():
+    from agents.pr_review.comments import format_review_next_step
+    # The next-step comment has `/request_bot_review review` on its own line.
+    assert parse_trigger_command(format_review_next_step("a" * 40))["review"]
+    assert make(format_review_next_step("a" * 40)) is None
+
+
+class ClosedGH(FakeGH):
+    async def get_pr(self, repo, n):
+        pr = await super().get_pr(repo, n)
+        pr.update(state="closed", merged_at="2026-12-17T09:31:00Z")
+        return pr
+
+
+def test_closed_pr_gets_a_notice_not_silence():
+    gh = ClosedGH()
+    q = FakeQueue()
+    asyncio.run(trig.create_job_from_comment(
+        "4paradigm/phanthymotus-driver", 7, 1, "/request_bot_review review", "u",
+        Config(repo_names=("4paradigm/phanthymotus-driver",)), gh, q,
+        FakeStore([]), source="poll"))
+    assert q.jobs == []
+    assert gh.comments and "已合并" in gh.comments[-1]

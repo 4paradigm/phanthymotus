@@ -736,6 +736,16 @@ Push a new commit to review the change, or use
 """
 
 
+def format_skipped_not_open(merged: bool) -> str:
+    """A trigger on a PR that is closed or already merged."""
+    state = "已合并" if merged else "已关闭"
+    return f"""{BOT_MARKER}
+## PR Review Agent — 未执行
+
+这个 PR {state}，不再构建或评审。需要的话请在新的 PR 上触发。
+"""
+
+
 def format_skipped_already_reviewed(
     head_sha: str, status: str, finished_at: float | None
 ) -> str:
@@ -747,13 +757,14 @@ def format_skipped_already_reviewed(
         when = f" on {ts.strftime('%Y-%m-%d %H:%M')} UTC"
 
     return f"""{BOT_MARKER}
-## PR Review Agent — Already reviewed
+## PR Review Agent — Already built
 
-`{head_sha[:7]}` was already reviewed{when} (result: `{status}`). This request
-was skipped rather than rebuilding an unchanged commit.
+`{head_sha[:7]}` was already built{when} (result: `{status}`). This request was
+skipped rather than rebuilding an unchanged commit.
 
-- Pushed a fix? The new commit will be reviewed when you trigger again.
-- Want this commit re-reviewed anyway? Use `/request_bot_review force`.
+- Want the tests and the code review? Comment `/request_bot_review review` — it
+  always runs, no `force` needed.
+- Need a fresh build of this same commit? Use `/request_bot_review force`.
 """
 
 
@@ -851,13 +862,15 @@ run the tests or the code review — ask for those with `review`:
   /request_bot_review help
   ```
 
-- **`force`** — Re-review a commit that was already reviewed
+- **`force`** — Rebuild a commit that was already built. Not needed with
+  `review`: asking for a review always runs one.
   ```
   /request_bot_review force
   ```
 
 - **`review`** — Also run the test suites and the code review (slow: several
-  minutes per PR). Combine with anything below, e.g. `review force`.
+  minutes per PR). Runs even if this commit was reviewed before — no `force`
+  needed. Combine with anything below, e.g. `review jp61`.
   ```
   /request_bot_review review
   ```
@@ -907,7 +920,7 @@ run the tests or the code review — ask for those with `review`:
 ```
 
 ### Notes
-- Only one review runs at a time per commit. Repeat triggers on the same commit are skipped unless `force` is specified.
+- Only one job runs at a time per commit. A repeated bare trigger on an already-built commit is skipped unless `force` is specified; `review` always runs.
 - Build artifacts are cached, so `skip-build` works only after a successful build.
 - Reviews typically take 15-25 minutes depending on the PR size and build targets.
 """
