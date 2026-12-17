@@ -1068,6 +1068,12 @@ async def mcp_call_tool(mcp_id: str, req: MCPCallRequest,
 
     # ── Handle internal agentcore MCP (no HTTP transport) ──
     if mcp_id == 'agentcore':
+        if req.tool == 'rag':
+            # Passive resource. Instance configuration is read from the canvas on each turn.
+            action = req.arguments.get('action')
+            if action not in ('start', 'stop', 'info', 'config'):
+                raise fastapi.HTTPException(status_code=400, detail='Unknown RAG action')
+            return {'code': 200, 'data': {'state': 'idle', 'topic_in': [], 'topic_out': []}}
         # remote_mic and remote_message — simple internal tools
         if req.tool == 'remote_mic':
             action = req.arguments.get('action', 'start')

@@ -807,6 +807,18 @@ html, body {
   opacity: 0.6;
   cursor: progress;
 }
+.knowledge-panel { margin: 16px 0 0; padding: 0; border: 0; min-width: 0; }
+.knowledge-panel .tool-config-options-row { margin-top: 8px; }
+.knowledge-panel button { padding: 7px 12px; }
+.knowledge-panel .knowledge-name { flex: 1; min-width: 0; overflow-wrap: anywhere; text-align: left; }
+.knowledge-panel pre {
+  max-height: 32vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.6;
+}
 /* Per-field help. Sits under its input, quieter than the label, so the label
    can stay a short name and the explanation still has somewhere to live. */
 .tool-config-help {
@@ -1154,6 +1166,7 @@ html, body {
 }
 .cap-type-badge.sensor    { background: rgba(6,182,212,0.10); color: #0891B2; }
 .cap-type-badge.actuator  { background: rgba(217,119,6,0.10); color: #B45309; }
+.cap-type-badge.resource,
 .cap-type-badge.processor { background: var(--purple-bg); color: var(--purple); }
 .cap-type-badge.controller { background: rgba(5,150,105,0.10); color: var(--emerald); }
 
@@ -1271,6 +1284,7 @@ html, body {
 /* ── Canvas cards (kept for canvas.js compatibility) ───────────────────── */
 .canvas-card.sensor    { border-top: 2.5px solid #0891B2; }
 .canvas-card.actuator  { border-top: 2.5px solid #B45309; }
+.canvas-card.resource,
 .canvas-card.processor { border-top: 2.5px solid var(--purple); }
 .canvas-card.controller { border-top: 2.5px solid var(--emerald); }
 

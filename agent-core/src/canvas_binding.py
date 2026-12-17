@@ -14,6 +14,47 @@ gate has one definition instead of two divergent ones.
 import config
 
 
+def bound_libraries(sources: list[str]) -> tuple[str, ...]:
+    """Resolve only the resources wired to the unique core receiving this batch."""
+    layout = config.main.get('canvas_layout') or {}
+    cards = {c['id']: c for c in layout.get('cards', []) if c.get('id')}
+    cores = {key for key, card in cards.items()
+             if card.get('mcpId') == 'agentcore' and card.get('toolName') == 'decision_core'}
+    libraries = {key for key, card in cards.items()
+                 if card.get('mcpId') == 'agentcore' and card.get('toolName') == 'rag'}
+    if not libraries or not cores or not sources:
+        return ()
+
+    targets = {source: set() for source in sources}
+    for link in layout.get('connections', []):
+        card = cards.get(link.get('fromCardId'))
+        core = link.get('toCardId')
+        if not card or core not in cores:
+            continue
+        topic = link.get('fromTopic')
+        if not topic:
+            ports = card.get('topicOut') or []
+            index = str(link.get('fromPortIdx', 0))
+            if index.isdecimal() and int(index) < len(ports):
+                topic = ports[int(index)].get('topic')
+        source = f'dds:{topic}'
+        if topic and source in targets:
+            targets[source].add(core)
+
+    matched = set.union(*targets.values())
+    if not all(targets.values()) or len(matched) != 1:
+        return ()
+    bound = []
+    for link in layout.get('execConnections', []):
+        key = link.get('toCardId')
+        if (link.get('fromCardId') in matched and key in libraries
+                and link.get('toMcpId') == 'agentcore' and link.get('toToolName') == 'rag'):
+            settings = config.main.get(f'tool_config:agentcore:rag:{key}') or {}
+            if settings.get('enabled', True) is True and key not in bound:
+                bound.append(key)
+    return tuple(bound)
+
+
 def bound_tool_names() -> set[str]:
     """Full tool names (`mcp__<mcp_id>__<tool>`) wired to the decision core.
 

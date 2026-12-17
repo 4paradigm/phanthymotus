@@ -1822,6 +1822,8 @@ class Event:
             info = mcp_client.registry.get(mcp_id)
             if not info or not info.get('online'):
                 continue
+            if info.get('transport') == 'internal' and not mcp_client.model_actions(mcp_id, tool_name):
+                continue
             full_name = f"mcp__{mcp_id}__{tool_name}"
             if card_id:
                 self._bound_instance_ids[full_name] = card_id

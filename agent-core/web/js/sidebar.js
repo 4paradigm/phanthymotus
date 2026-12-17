@@ -8,6 +8,7 @@ import { isProjectRunning, addCardFromSidebar, ensureEdit, cardsForTool } from '
 import { isToolScope, cardSharedKeys, sidebarKeys, mergeSharedRow } from './config-scope.js';
 import { isMobile, closeSidebarMobile } from './mobile.js';
 import { makeQrField, isDisplayOnly } from './qr-field.js';
+import { knowledgePanel } from './knowledge.js';
 import { openDeployPanel } from './deploy-panel.js';
 import { parseToolReply, keptSelection, failureReply } from './config-options.js';
 
@@ -184,7 +185,7 @@ export function renderSidebar(mcps, topicStatuses = {}) {
 
 // ── Section builders ──────────────────────────────────────────────────────────
 
-const _TYPE_ORDER = ['controller', 'sensor', 'actuator', 'processor', ''];
+const _TYPE_ORDER = ['controller', 'sensor', 'actuator', 'processor', 'resource', ''];
 
 function _buildSection(mcp) {
   const name = mcp.server_name || mcp.name || mcp.id;
@@ -1556,6 +1557,10 @@ export async function openInstanceConfigModal(mcpId, toolName, instanceId, confi
     host.appendChild(label);
     host.appendChild(input);
     if (help) host.appendChild(help);
+  }
+
+  if (mcpId === 'agentcore' && toolName === 'rag') {
+    bodyEl.appendChild(knowledgePanel(instanceId, ensureEdit));
   }
 
   if (!hasFields) {
