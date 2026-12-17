@@ -85,6 +85,33 @@ class Qwen3ASRAdapter(ASRAdapter):
                 on_status("Loading Qwen3-ASR on GPU")
             self._start()
 
+    def _worker_env(self):
+        env = dict(os.environ)
+        runtime = self._worker.parent.parent
+        cuda_root = runtime / "cuda-runtime" / "usr" / "local" / "cuda-11.8"
+        compat_dir = cuda_root / "compat"
+        target_lib = cuda_root / "targets" / "aarch64-linux" / "lib"
+        extra_libs = [str(p) for p in (compat_dir, target_lib) if p.is_dir()]
+        if extra_libs:
+            existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+            merged = extra_libs + [p for p in existing if p not in extra_libs]
+            env["LD_LIBRARY_PATH"] = ":".join(merged)
+        compat_driver = compat_dir / "libcuda.so.1"
+        if compat_driver.is_file():
+            # JP5 needs the private CUDA 11.8 compat driver for lazy module loading;
+            # JP6 omits compat/ so the host CUDA 12.6 driver stays on the default path.
+            preload = [p for p in env.get("LD_PRELOAD", "").split() if p]
+            driver = str(compat_driver)
+            if driver not in preload:
+                preload.insert(0, driver)
+            env["LD_PRELOAD"] = " ".join(preload)
+        env["CUDA_MODULE_LOADING"] = "LAZY"
+        env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+        env["QWEN3_FAST_LID"] = "1"
+        env["QWEN3_LID8"] = "1"
+        env["QWEN3_MIN_KV"] = "512"
+        return env
+
     def _start(self):
         if not self._active:
             raise RuntimeError("Qwen3-ASR worker was released")
@@ -92,12 +119,7 @@ class Qwen3ASRAdapter(ASRAdapter):
             return
         if self._process is not None:
             self._close_worker()
-        env = dict(os.environ)
-        env["CUDA_MODULE_LOADING"] = "LAZY"
-        env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
-        env["QWEN3_FAST_LID"] = "1"
-        env["QWEN3_LID8"] = "1"
-        env["QWEN3_MIN_KV"] = "512"
+        env = self._worker_env()
         self._stderr = tempfile.TemporaryFile()
         try:
             self._process = subprocess.Popen(
