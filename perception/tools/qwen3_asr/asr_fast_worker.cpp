@@ -1,5 +1,10 @@
-// Unified persistent GGML CUDA worker (Qwen3-ASR + Fun-ASR-MLT-Nano) via transcribe.cpp.
-// UTF-8 safe JSON output; reports text, raw_text, lang, mel_ms, encode_ms, decode_ms, n_tokens, tok_per_s, hwm_mib.
+// Persistent GGML CUDA ASR worker via transcribe.cpp (UTF-8 safe JSON protocol).
+// Preserved verbatim alongside transcribe.cpp.patch to match the published
+// wangxinghong/asr-qwen3-0.6b-q5-v1@c2d880ab binary (sha256 afc5d57c...).
+// Note: Qwen3ASRAdapter only passes `audio`, `language`, `--n-ctx`, `--threads`,
+// and `QWEN3_{FAST_LID,LID8,MIN_KV}`. The remaining benchmark-harness knobs
+// (`prompt`, `itn`, `vocabulary`, `ASR_*`, `--backend`, `QWEN3_EN_*`) are unused
+// in production and slated for removal on the next native binary rebuild.
 #include "transcribe.h"
 #define DR_WAV_IMPLEMENTATION
 #include "dr_wav.h"
