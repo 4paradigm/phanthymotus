@@ -30,6 +30,31 @@ from plugins.zh_text_norm import ZhTextNormalizer
 
 log = logging.getLogger(__name__)
 
+# The Kokoro TensorRT engines (plugins/kokoro_trt.py), one row each: the card
+# fields' prefix, the languages the model reads, and its voicepacks as card label
+# -> voicepack id in the release (first is the default). The card shows each
+# engine its own `<prefix>_language` and `<prefix>_voicepack` dropdowns. Labels
+# are ours, not the archive's, so renaming one or adding a voice needs no repack.
+KOKORO_TRT_ENGINES = {
+    "phanthyvoice-multi": {
+        "prefix": "phanthyvoice_multi",
+        "languages": ("zh", "en", "ja", "ru", "de", "fr", "es", "th"),
+        # English labels: the multilingual engine is used mostly in English.
+        "voicepacks": {
+            "Bright & Friendly - Male": "01_mingliang", "Warm & Soothing - Male": "02_wenrun",
+            "Sunny & Energetic - Male": "03_yangguang", "Warm & Composed - Male": "04_wennuan",
+            "Wise & Mature - Male": "05_ruizhi", "Steady Young - Male": "06_chenwen"},
+    },
+    "phanthyvoice-zh-en": {
+        "prefix": "phanthyvoice",
+        "languages": ("zh", "en"),
+        "voicepacks": {
+            "台湾腔（悦文）-女声": "01yuewen", "知性从容-女声": "02zhushou",
+            "明朗元气-女声": "03yuanqi", "温暖柔和-女声": "04nuantang",
+            "优雅知性-女声": "05zhilan", "清晰干练-女声": "06qingyan"},
+    },
+}
+
 SAMPLE_RATE = 16000
 CHUNK_BYTES = 3200  # 100ms @ 16kHz 16-bit mono
 PCM_FRAME_S = CHUNK_BYTES / (SAMPLE_RATE * 2)  # 0.1s of audio per frame
@@ -239,12 +264,12 @@ TOOLS = [
                 # without rebuilding the image. Mirrors asr_model in asr.py.
                 "tts_engine": {"type": "string",
                                "enum": ["vits2-zh-en", "matcha-zh-en", "mms-th",
-                                        "kokoro-multi"],
+                                        "kokoro-multi", "phanthyvoice-multi", "phanthyvoice-zh-en"],
                                "description": "TTS engine, named <model>-<languages> to match "
                                               "asr_model (vits2-zh-en = VITS2 on TensorRT, "
                                               "matcha-zh-en = Matcha-icefall, "
                                               "mms-th = MMS Thai, "
-                                              "kokoro-multi = Kokoro-82M v1.0)",
+                                              "kokoro-multi = Kokoro-82M v1.0, phanthyvoice-multi / phanthyvoice-zh-en = fine-tuned Kokoro-82M on TensorRT, GPU only)",
                                "default": "vits2-zh-en", "scope": "shared"},
                 # matcha-zh-en, mms-th and kokoro-multi only — vits2-zh-en is a
                 # TensorRT engine and never touches ONNX Runtime, so this field does
@@ -279,7 +304,7 @@ TOOLS = [
                 # into "supported" and "experimental" fields because the dashboard
                 # renders one dropdown and the caveat belongs in the docs.
                 "tts_language": {
-                    "type": "string",
+                    "title": "Pronunciation language", "type": "string",
                     "enum": ["en-us", "en-gb", "zh", "ja", "es", "fr", "it",
                              "pt-br", "hi"],
                     "description": "Pronunciation language for kokoro-multi. Chinese is "
@@ -287,6 +312,23 @@ TOOLS = [
                                    "voice for the non-Chinese parts of the text",
                     "default": "en-us", "scope": "shared",
                     "x-show-when": {"tts_engine": ["kokoro-multi"]}},
+                # The TensorRT Kokoro engines (plugins/kokoro_trt.py): each engine its
+                # own language and voicepack dropdowns, listing only what that model
+                # has. `auto` decides per utterance. Both are a setting on the
+                # resident model, so changing either reloads nothing.
+                **{key: value
+                   for engine, spec in KOKORO_TRT_ENGINES.items()
+                   for key, value in (
+                       (f"{spec['prefix']}_language", {
+                           "title": "Pronunciation language", "type": "string",
+                           "enum": ["auto", *spec["languages"]], "default": "auto",
+                           "description": "auto picks the language of each utterance",
+                           "scope": "shared", "x-show-when": {"tts_engine": engine}}),
+                       (f"{spec['prefix']}_voicepack", {
+                           "title": "Voicepack", "type": "string",
+                           "enum": list(spec["voicepacks"]),
+                           "default": next(iter(spec["voicepacks"])),
+                           "scope": "shared", "x-show-when": {"tts_engine": engine}}))},
                 # Thai has no spaces between words, and MMS was trained on text
                 # that spaced only phrase boundaries. Segmenting every word may
                 # help prosody or hurt it — off until it has been A/B'd on device.
@@ -296,7 +338,9 @@ TOOLS = [
                                    "experimental — may change prosody either way)",
                     "default": False, "scope": "shared",
                     "x-show-when": {"tts_engine": "mms-th"}},
-                "speaker_id": {"type": "integer", "description": "Speaker ID (vits2-zh-en and mms-th support 0 only; for kokoro-multi it is an index within the selected language — 0 is that language's first voice, and the voice moves with tts_language)", "default": 0, "scope": "shared"},
+                "speaker_id": {"type": "integer", "description": "Speaker ID (vits2-zh-en and mms-th support 0 only; for kokoro-multi it is an index within the selected language — 0 is that language's first voice, and the voice moves with tts_language)", "default": 0, "scope": "shared",
+                               # The TensorRT Kokoro engines pick a voice by voicepack.
+                               "x-hide-when": {"tts_engine": list(KOKORO_TRT_ENGINES)}},
                 "speed":      {"type": "number", "description": "Speech speed (1.0 = normal)", "default": 1.0, "scope": "shared"},
             },
             "required": []
@@ -308,6 +352,49 @@ TOOLS = [
 
 
 # ── TTS Adapter ──────────────────────────────────────────────────────────────
+
+def _float_to_pcm16(samples) -> bytes:
+    """sherpa-onnx float samples in [-1, 1] → 16-bit little-endian PCM."""
+    scaled = np.asarray(samples, dtype=np.float32) * 32767
+    return np.clip(scaled, -32768, 32767).astype("<i2").tobytes()
+
+
+def _generate_streaming(tts, text: str, sid: int, speed: float):
+    """Yield PCM per sentence as sherpa-onnx produces it.
+
+    `OfflineTts.generate` blocks until the whole text is synthesized; its
+    callback fires once per sentence (sherpa splits on 。，！？… itself). Run it
+    on a worker and hand each sentence over as it lands, so the first audio waits
+    for the first clause, not the whole utterance — measured on the A3 for
+    小范小范，今天天气很好，我们一起去公园散步吧。: first audio 247 ms instead of
+    823 ms. Closing the generator (an interrupted utterance) stops generation at
+    the next sentence instead of synthesizing the rest for nobody.
+    """
+    chunks: queue.Queue = queue.Queue()
+    closed = threading.Event()
+    done = object()
+
+    def on_sentence(samples, progress):
+        chunks.put(_float_to_pcm16(samples))
+        return 0 if closed.is_set() else 1
+
+    def run():
+        try:
+            tts.generate(text, sid=sid, speed=speed, callback=on_sentence)
+        except BaseException as error:  # noqa: BLE001 - re-raised on the consumer
+            chunks.put(error)
+        finally:
+            chunks.put(done)
+
+    threading.Thread(target=run, name="tts-sherpa-generate", daemon=True).start()
+    try:
+        while (item := chunks.get()) is not done:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        closed.set()
+
 
 class TTSAdapter(ABC):
     # Text _TTSNode.start() synthesizes to prove the model works before declaring
@@ -357,6 +444,10 @@ class TTSAdapter(ABC):
         `config` used to rebuild the session for any change at all.
         """
         del speed
+
+    def set_voicepack(self, voicepack: str) -> None:
+        """Change the voicepack on the resident model; only kokoro_trt has them."""
+        del voicepack
 
     def set_language(self, language: str) -> None:
         """Change the pronunciation language on the resident model, if it has one.
@@ -435,17 +526,12 @@ class MatchaTTSAdapter(TTSAdapter):
         return b''.join(self.synthesize_stream(text))
 
     def synthesize_stream(self, text: str):
-        import struct
         # Normalise before the engine sees the text, and only the Chinese parts of
         # it — see the rule_fsts comment in __init__.
         text = self._zh_norm.normalize(text)
-        audio = self._tts.generate(text, sid=self._sid, speed=self._speed)
-        float_samples = audio.samples
-        # Matcha + vocos-16khz outputs 16kHz directly, no resampling needed
-        pcm = struct.pack(f'<{len(float_samples)}h',
-                         *[int(max(-32768, min(32767, s * 32767))) for s in float_samples])
-        for i in range(0, len(pcm), CHUNK_BYTES):
-            yield pcm[i:i + CHUNK_BYTES]
+        # Matcha + vocos-16khz outputs 16kHz directly, no resampling needed.
+        # Sentence by sentence; the caller re-frames to CHUNK_BYTES.
+        yield from _generate_streaming(self._tts, text, self._sid, self._speed)
 
     def set_speed(self, speed: float) -> None:
         # sherpa-onnx applies `speed` per generate() call (it overrides the
@@ -582,17 +668,13 @@ class MmsThaiTTSAdapter(TTSAdapter):
         return b''.join(self.synthesize_stream(text))
 
     def synthesize_stream(self, text: str):
-        import struct
-
         normalized = self._frontend.normalize(text)
         if not normalized:
             log.warning("[tts] nothing speakable left in %r after Thai normalisation", text)
             return
         for chunk in self._frontend.iter_chunks(normalized):
             audio = self._tts.generate(chunk, sid=self._sid, speed=self._speed)
-            float_samples = audio.samples
-            pcm = struct.pack(f'<{len(float_samples)}h',
-                              *[int(max(-32768, min(32767, s * 32767))) for s in float_samples])
+            pcm = _float_to_pcm16(audio.samples)
             for i in range(0, len(pcm), CHUNK_BYTES):
                 yield pcm[i:i + CHUNK_BYTES]
 
@@ -1361,6 +1443,19 @@ def _build_tts_adapter(cfg: dict, on_status=None) -> TTSAdapter:
             phrase_spacing=bool(cfg.get('thai_phrase_spacing', False)),
             on_status=on_status,
         )
+    if engine in KOKORO_TRT_ENGINES:
+        from plugins.kokoro_trt import KokoroTRTAdapter
+        from utils.model_downloader import ensure_kokoro_trt_lexicon, ensure_kokoro_trt_model
+        from utils.model_progress import fetch_status
+        progress_cb, stage_cb = fetch_status(on_status, engine)
+        spec = KOKORO_TRT_ENGINES[engine]
+        release = ensure_kokoro_trt_model(engine, model_dir, progress_cb, stage_cb)
+        return KokoroTRTAdapter(
+            release,
+            speed=speed, language=cfg.get(f"{spec['prefix']}_language") or 'auto',
+            voicepack=cfg.get(f"{spec['prefix']}_voicepack"), labels=spec["voicepacks"],
+            on_status=on_status,
+            lexicon=ensure_kokoro_trt_lexicon(model_dir, progress_cb))
     if engine == 'kokoro-multi':
         return KokoroTTSAdapter(
             model_dir, speaker_id, speed, device,
@@ -1820,7 +1915,7 @@ def _session_keys(cfg: dict) -> dict:
 class SherpaOnnxTTSPlugin:
     PREFIX = "tts"
 
-    def __init__(self, plugin_cfg: dict, executor):
+    def __init__(self, plugin_cfg: dict, executor, on_status=None):
         self._cfg      = plugin_cfg
         # Normalise the session keys up front so the first `config` that repeats
         # them compares equal instead of rebuilding what was just built.
@@ -1832,10 +1927,17 @@ class SherpaOnnxTTSPlugin:
         # ThreadingHTTPServer gives every tools/call its own — so the dashboard's
         # heartbeat can show it while a rebuild is still blocked here.
         self._load_status = None
+
+        def report(text):
+            self._load_status = text
+            # The facade builds this plugin off-thread and serves `info` itself
+            # until construction returns, so a first download's progress has to
+            # reach it too or the card only says "Switching to ..." for minutes.
+            if on_status is not None:
+                on_status(text)
+
         try:
-            self._adapter  = _build_tts_adapter(
-                plugin_cfg,
-                on_status=lambda text: setattr(self, "_load_status", text))
+            self._adapter  = _build_tts_adapter(plugin_cfg, on_status=report)
         except Exception as e:
             log.error(f"[tts] failed to load model: {e}", exc_info=True)
             self._adapter = None
@@ -2078,7 +2180,13 @@ class SherpaOnnxTTSPlugin:
             # dashboard would differ from a stored `1.0` and defeat the check.
             incoming = _session_keys(cfg)
             speed = float(cfg['speed']) if 'speed' in cfg else None
-            language = str(cfg['tts_language']) if cfg.get('tts_language') else None
+            # The TensorRT Kokoro engines have their own language and voicepack
+            # fields (see the configSchema); both apply without a reload.
+            trt = KOKORO_TRT_ENGINES.get(str(self._cfg.get('engine', '')).lower())
+            language_key = f"{trt['prefix']}_language" if trt else 'tts_language'
+            language = str(cfg[language_key]) if cfg.get(language_key) else None
+            voicepack_key = f"{trt['prefix']}_voicepack" if trt else None
+            voicepack = str(cfg[voicepack_key]) if cfg.get(voicepack_key) else None
 
             needs_rebuild = any(self._cfg.get(key) != value
                                 for key, value in incoming.items())
@@ -2091,7 +2199,9 @@ class SherpaOnnxTTSPlugin:
             if speed is not None:
                 self._cfg['speed'] = speed
             if language is not None:
-                self._cfg['tts_language'] = language
+                self._cfg[language_key] = language
+            if voicepack is not None:
+                self._cfg[voicepack_key] = voicepack
 
             if needs_rebuild or self._adapter is None:
                 changed = sorted(incoming) if needs_rebuild else ['(no model loaded)']
@@ -2125,6 +2235,8 @@ class SherpaOnnxTTSPlugin:
                     # A no-op on every engine but Kokoro; TTSAdapter defines it so
                     # this does not need to know which one is resident.
                     self._adapter.set_language(language)
+                if voicepack is not None:
+                    self._adapter.set_voicepack(voicepack)
             return {"status": "configured", "rebuilt": bool(needs_rebuild)}
 
         elif action == "interrupt":
@@ -2160,7 +2272,7 @@ DEFAULT_TTS_ENGINE = "vits2-zh-en"
 # `matcha` and `mms-th` both run on sherpa-onnx.
 #
 # Language codes, not country codes: `zh`, not `cn`.
-TTS_ENGINES = ("vits2-zh-en", "matcha-zh-en", "mms-th", "kokoro-multi")
+TTS_ENGINES = ("vits2-zh-en", "matcha-zh-en", "mms-th", "kokoro-multi", *KOKORO_TRT_ENGINES)
 # What each engine can speak, in the codes the rest of this file uses. Answered
 # by action=support_language straight from the facade: it is a property of the
 # engine, not of a loaded model, so it works while an engine is still loading.
@@ -2171,6 +2283,7 @@ ENGINE_LANGUAGES = {
     "matcha-zh-en": ("zh", "en"),
     "mms-th": ("th",),
     "kokoro-multi": KokoroTTSAdapter.LANGUAGES,
+    **{engine: spec["languages"] for engine, spec in KOKORO_TRT_ENGINES.items()},
 }
 # Older spellings, still accepted. `vits2_trt` and `sherpa_onnx` are not
 # decoration: both are already persisted in ConfigDB rows and in config.yaml on
@@ -2201,6 +2314,9 @@ ENGINE_MODEL_DIRS = {
     # it: the two devices load different weight files (fp32 vs int8), so they are
     # separate downloads that must not overwrite each other.
     "kokoro-multi": "/models/kokoro-multi",
+    # The archive for the running TensorRT lands in `<dir>/jp61` or `<dir>/jp511`.
+    "phanthyvoice-multi": "/models/phanthyvoice-multi",
+    "phanthyvoice-zh-en": "/models/phanthyvoice-zh-en",
 }
 # Where an engine wants to run when nothing has been configured. Only Kokoro
 # differs: it is a 310 MB fp32 graph on gpu and the CUDA provider is worth having,
@@ -2230,7 +2346,8 @@ class TTSPlugin:
     so it can change at runtime (`action=config`, `tts_engine=...`) and not only
     at process start. Switching disposes the previous engine's nodes and builds
     the new one on a background thread, because sherpa-onnx downloads its Matcha
-    model in its constructor and that is open-ended.
+    model in its constructor and that is open-ended; the instances that were
+    running are then started again on the new engine, on the topics they had.
 
     `action=config` then waits up to ENGINE_SWITCH_WAIT_S for that build and only
     answers `loading` if it is still going, so the bounded part — constructing the
@@ -2252,6 +2369,7 @@ class TTSPlugin:
         self._impl_engine = ""
         self._building = ""          # engine name while a build is in flight
         self._build_error = None
+        self._load_status = None     # the in-flight build's download/load progress
         # `start` calls that arrived while a build was in flight, keyed by
         # instance_id, replayed against the new engine once it is resident. Agent
         # Core's contract for a start that answers `state: loading` is that the
@@ -2262,6 +2380,16 @@ class TTSPlugin:
         # the same batch, which is exactly what the dashboard does, left the card
         # cancelled even though the engine had loaded fine.
         self._pending_starts: dict[str, dict] = {}
+        # The start args of every instance the resident engine is running, keyed
+        # like _pending_starts. A switch disposes the outgoing engine's nodes, and
+        # these are what bring them back on the incoming one — on the topics they
+        # were wired to. Before this, a switch left them stopped, and the next
+        # `speak` to such an instance built a fresh node with no input_topic, i.e.
+        # on the default /perception/tts: audio reached whatever speaker listens
+        # there instead of the one the card was wired to (heard on the A3,
+        # 2026-12-13, after Agent Core re-sent a card config).
+        self._running_starts: dict[str, dict] = {}
+        self._available_engines = tuple(self._cfg.get("available_engines", TTS_ENGINES))
         engine = self._select_engine(self._cfg.get("engine")
                                      or self._cfg.get("tts_engine"))
         self._engine = engine
@@ -2285,8 +2413,7 @@ class TTSPlugin:
 
     # ── engine plumbing ─────────────────────────────────────────────────
 
-    @staticmethod
-    def _select_engine(value) -> str:
+    def _select_engine(self, value) -> str:
         engine = str(value or DEFAULT_TTS_ENGINE).strip().lower()
         # Underscores fold to hyphens before the alias lookup, so both the stored
         # `vits2_trt` and a hand-typed `vits2_zh_en` land on the same key and the
@@ -2296,7 +2423,7 @@ class TTSPlugin:
         # everything downstream — _build, ENGINE_MODEL_DIRS, the `engine` field in
         # info — sees only the current name.
         engine = ENGINE_ALIASES.get(engine, engine)
-        if engine not in TTS_ENGINES:
+        if engine not in TTS_ENGINES or engine not in self._available_engines:
             raise ValueError(f"Unsupported TTS engine: {engine}")
         return engine
 
@@ -2310,7 +2437,9 @@ class TTSPlugin:
         cfg["engine"] = engine
         cfg["model_dir"] = self._model_dir_for(engine)
         impl = (self._build_vits2(cfg) if engine == "vits2-zh-en"
-                else SherpaOnnxTTSPlugin(cfg, self._executor))
+                else SherpaOnnxTTSPlugin(
+                    cfg, self._executor,
+                    on_status=lambda text: self._report_load_status(engine, text)))
         # An implementation may swallow its own model-load failure and come back
         # as an object that reports error through info (sherpa does exactly
         # that). Installing it would make the facade claim ready and let a start
@@ -2322,6 +2451,11 @@ class TTSPlugin:
                 or f"engine {engine} reported an error after construction"
             )
         return impl
+
+    def _report_load_status(self, engine: str, text: str) -> None:
+        with self._lock:
+            if self._building == engine:
+                self._load_status = text
 
     def _build_vits2(self, cfg: dict):
         from plugins.vits2_tts import Vits2TTSPlugin
@@ -2341,52 +2475,85 @@ class TTSPlugin:
                         self._building = ""
                         self._build_error = str(error)
                 return
-            stale = None
-            replay = []
-            with self._lock:
-                if self._building != engine:
-                    stale = impl          # another switch superseded this one
-                else:
-                    self._impl = impl
-                    self._impl_engine = engine
-                    self._building = ""
-                    self._build_error = None
+            # Honour the starts that arrived mid-build, and bring back the instances
+            # the switch stopped. Without the first the engine comes up idle, and
+            # Agent Core — which polls `info` after a start answered `loading` —
+            # reports the card as "启动已取消". Without the second, see
+            # _running_starts.
+            #
+            # Replayed *before* the engine is installed, not after: once it is
+            # visible, a `speak` to one of these instances could reach it before
+            # its start had, and build a node on the default topic — the very
+            # thing the replay is for. Callers meanwhile still get `loading`, and
+            # a start arriving during the replay is queued and picked up by the
+            # next round of this loop.
+            while True:
+                with self._lock:
+                    if self._building != engine:
+                        stale = impl      # another switch superseded this one
+                        break
                     replay = list(self._pending_starts.values())
                     self._pending_starts.clear()
+                    if not replay:
+                        stale = None
+                        self._impl = impl
+                        self._impl_engine = engine
+                        self._building = ""
+                        self._build_error = None
+                        break
+                for start_args in replay:
+                    self._replay_start(impl, engine, start_args)
             if stale is not None:
                 _dispose_impl(stale)
-                return
-
-            # Honour the starts that arrived mid-build. Without this the engine
-            # comes up idle, and Agent Core — which polls `info` after a start
-            # answered `loading` — reports the card as "启动已取消".
-            for start_args in replay:
-                instance = (start_args.get("instance_id")
-                            or start_args.get("input_topic") or "?")
-                try:
-                    log.info("[tts] replaying start deferred during the %s build: %s",
-                             engine, instance)
-                    result = impl.dispatch("tts", start_args) or {}
-                except Exception:
-                    log.error("[tts] deferred start failed after the %s build",
-                              engine, exc_info=True)
-                    continue
-                # dispatch REPORTS failure, it does not raise it — start() returns
-                # {"state": "error", ...} for a failed dry-run — so the except above
-                # never fired and a replayed start that failed was completely
-                # silent. That is what made a broken Thai start look like a
-                # successful one: the only trace was the frontend's own warning,
-                # and the card kept whatever state Agent Core inferred from
-                # polling. Inspect the result.
-                if result.get("state") == "error":
-                    log.error("[tts] deferred start for %s failed after the %s "
-                              "build: %s", instance, engine,
-                              result.get("message") or result.get("desc") or result)
 
         threading.Thread(target=_run, name=f"tts-engine-{engine}", daemon=True).start()
 
+    def _replay_start(self, impl, engine: str, start_args: dict) -> None:
+        instance = start_args.get("instance_id") or start_args.get("input_topic") or "?"
+        try:
+            log.info("[tts] replaying deferred start on the %s engine: %s (%s)", engine, instance,
+                     start_args.get("input_topic") or "default topic")
+            result = impl.dispatch("tts", start_args) or {}
+        except Exception:
+            log.error("[tts] deferred start failed on the %s engine", engine, exc_info=True)
+            return
+        # dispatch REPORTS failure, it does not raise it — start() returns
+        # {"state": "error", ...} for a failed dry-run — so the except above
+        # never fired and a replayed start that failed was completely
+        # silent. That is what made a broken Thai start look like a
+        # successful one: the only trace was the frontend's own warning,
+        # and the card kept whatever state Agent Core inferred from
+        # polling. Inspect the result.
+        if result.get("state") == "error":
+            log.error("[tts] deferred start for %s failed on the %s engine: %s",
+                      instance, engine,
+                      result.get("message") or result.get("desc") or result)
+            return
+        self._remember(start_args)
+
+    @staticmethod
+    def _instance_key(args: dict) -> str:
+        return args.get("instance_id") or args.get("input_topic") or ""
+
+    def _remember(self, start_args: dict) -> None:
+        with self._lock:
+            self._running_starts[self._instance_key(start_args)] = dict(start_args)
+
+    def _forget(self, stop_args: dict) -> None:
+        key = self._instance_key(stop_args)
+        with self._lock:
+            if key:
+                self._running_starts.pop(key, None)
+            else:
+                self._running_starts.clear()
+
     def get_tools(self) -> list:
-        return TOOLS
+        from copy import deepcopy
+
+        tools = deepcopy(TOOLS)
+        engine_schema = tools[0]["configSchema"]["properties"]["tts_engine"]
+        engine_schema.update(default=self._engine, enum=list(self._available_engines))
+        return tools
 
     # ── dispatch ────────────────────────────────────────────────────────
 
@@ -2404,8 +2571,13 @@ class TTSPlugin:
             building = self._building
             error = self._build_error
             engine = self._engine
+            load_status = self._load_status if building else None
         if impl is not None:
             result = impl.dispatch(name, args)
+            if action == "start" and isinstance(result, dict) and result.get("state") != "error":
+                self._remember(args)
+            elif action == "stop":
+                self._forget(args)
             if isinstance(result, dict) and action == "info":
                 # Assignment, not setdefault: the facade is the only thing that
                 # knows which engine is live, and an implementation that reports
@@ -2425,7 +2597,7 @@ class TTSPlugin:
             result = {
                 "name": "TTS", "manufacture": "Embodied", "model": engine,
                 "engine": engine, "state": state,
-                "desc": (f"Switching to the {building} engine..." if building
+                "desc": ((load_status or f"Switching to the {building} engine...") if building
                          else f"Engine {engine} failed to load: {error}"),
             }
             if state == "error" and error:
@@ -2449,11 +2621,12 @@ class TTSPlugin:
                 # Cancel a deferred start rather than letting it revive the node
                 # after the operator asked for it to stop.
                 with self._lock:
-                    key = args.get("instance_id") or args.get("input_topic") or ""
+                    key = self._instance_key(args)
                     if key in self._pending_starts:
                         self._pending_starts.pop(key, None)
                     elif not key:
                         self._pending_starts.clear()
+                self._forget(args)
                 return {"state": "idle"}
             return {"state": "loading",
                     "message": f"TTS engine {building} is initializing, retry shortly"}
@@ -2486,25 +2659,31 @@ class TTSPlugin:
     def _config(self, name: str, args: dict) -> dict:
         """Apply shared config, switching engines when tts_engine changes."""
         requested = args.get("tts_engine") or args.get("engine")
+        engine = self._select_engine(requested) if requested else None
         forwarded = {k: v for k, v in args.items()
                      if k not in ("tts_engine", "engine")}
         for key in SHARED_CONFIG_KEYS:
             if key in args:
                 self._cfg[key] = args[key]
 
-        if requested:
-            engine = self._select_engine(requested)
+        if engine is not None:
             with self._lock:
                 already_building = self._building == engine
                 switching = not already_building and (
                     engine != self._impl_engine or self._impl is None)
                 if switching:
                     outgoing, self._impl = self._impl, None
+                    # The outgoing engine's instances come back on the new one,
+                    # on their own topics (see _running_starts). A start already
+                    # queued for the same instance is newer and wins.
+                    self._pending_starts = {**self._running_starts, **self._pending_starts}
+                    self._running_starts.clear()
                     self._impl_engine = ""
                     self._engine = engine
                     self._cfg["engine"] = engine
                     self._building = engine
                     self._build_error = None
+                    self._load_status = None
             if switching:
                 # Stop the old engine's nodes before the new one publishes on
                 # the same topics — two live TTS publishers on one topic is the

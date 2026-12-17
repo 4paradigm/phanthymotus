@@ -2514,6 +2514,8 @@ html, body {
 /* 旁人说的话 —— 和 asr_result 同色系但更淡：同一类信息（听到的话），不同的
    地位（没在跟机器人说）。 */
 .log-type.asr_background { background: #E8F7F3; color: #3F8C79; }
+/* 忙时判定的结论（打断/改道/排队/忽略）。 */
+.log-type.steer_judge   { background: var(--yellow-bg); color: var(--yellow); }
 .log-type.project_stop_begin,
 .log-type.project_stop_item,
 .log-type.project_stop_done { background: var(--bg-hover); color: var(--text-muted); }
@@ -5946,6 +5948,18 @@ html, body {
   color: var(--text-dim);
   font-family: 'JetBrains Mono', monospace;
 }
+.history-rolling-summary {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-size: 0.8rem;
+  color: var(--text-dim);
+}
+.history-rolling-summary > summary { cursor: pointer; }
+.history-rolling-summary > div { margin-top: 6px; white-space: pre-wrap; }
+
 .history-usage-summary {
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -7547,7 +7561,7 @@ html, body {
   gap: 8px;
   margin-top: 12px;
 }
-.channel-qq-onboarding {
+.channel-qr-onboarding {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   justify-items: center;
@@ -7555,13 +7569,13 @@ html, body {
   padding: 8px 0;
   text-align: center;
 }
-.channel-qq-onboarding [role="status"] {
+.channel-qr-onboarding [role="status"] {
   max-width: 32ch;
   font-size: 0.95rem;
   font-weight: 600;
   line-height: 1.6;
 }
-.channel-qq-onboarding img:not([hidden]) {
+.channel-qr-onboarding img:not([hidden]) {
   display: block;
   width: min(204px, 100%);
   height: auto;
@@ -7571,7 +7585,7 @@ html, body {
   border-radius: 12px;
   box-shadow: var(--shadow-sm);
 }
-.channel-qq-onboarding .channel-form-actions {
+.channel-qr-onboarding .channel-form-actions {
   justify-content: center;
   flex-wrap: wrap;
   margin-top: 0;

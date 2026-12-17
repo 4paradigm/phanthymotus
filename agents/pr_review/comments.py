@@ -300,13 +300,21 @@ the Python it actually ships:
         elif t.status == "skipped":
             body += f"\n> `{t.component}` not run — {t.skip_reason}\n"
 
+    for t in tests:
+        for check in t.checks:
+            if "FAILED" in check:
+                body += f"\n> :x: `{t.component}`: {check.splitlines()[0]}\n"
     failing = [(t, t.failing_ids) for t in tests if t.failing_ids]
     if failing:
         body += "\n<details>\n<summary>Failing tests</summary>\n\n"
         for t, ids in failing:
             body += f"**{t.component}**\n\n"
+            flaky, pre = set(t.flaky_ids), set(t.preexisting_ids)
             for test_id in ids[:MAX_LISTED_FAILING_TESTS]:
-                body += f"- `{test_id}`\n"
+                note = (" — passed when re-run (flaky)" if test_id in flaky
+                        else " — also fails on the base branch" if test_id in pre
+                        else "")
+                body += f"- `{test_id}`{note}\n"
             if len(ids) > MAX_LISTED_FAILING_TESTS:
                 body += f"- … and {len(ids) - MAX_LISTED_FAILING_TESTS} more\n"
             body += "\n"
@@ -452,7 +460,7 @@ def _deploy_help(built: list[BuildResult]) -> str:
 **{name}**
 
 ```bash
-curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- {r.image_tag}
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- {r.image_tag}
 ```
 
 Agent Core cannot run beside the one already on the machine, so this replaces
@@ -467,7 +475,7 @@ the swap.
 **{name}**
 
 ```bash
-curl -fsSL https://motus.phanthy.com/run-pr-image.sh | bash -s -- {r.image_tag}
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo bash -s -- {r.image_tag}
 ```
 
 Then `--logs {r.container_name}`, `--status`, `--down`, after the `--` the same
@@ -505,6 +513,26 @@ reboot.
 Once this PR is approved, the version becomes installable from the web console.
 """
     return out
+
+
+def format_review_next_step(head_sha: str) -> str:
+    """Closing comment for a build-only job: test it, report it, then ask for review."""
+    return f"""{BOT_MARKER}
+## PR Review Agent — 下一步
+
+`{head_sha[:7]}` 已完成构建，本次**没有**运行测试和代码评审。
+
+如果你用上面的镜像在真机上测试成功了：
+
+1. 在本 PR 里评论你的测试结果：在哪台机器上测的、测了什么、结果如何（日志、截图或视频都可以）。
+2. 然后评论下面这条命令，运行测试用例和代码评审：
+
+```
+/request_bot_review review
+```
+
+评审会把你的真机测试结果作为依据之一；会动硬件的改动，没有真机结果通常不能合并。
+"""
 
 
 def format_no_build_needed(head_sha: str) -> str:
@@ -680,8 +708,8 @@ def format_interrupted(head_sha: str, was_running: bool) -> str:
 ## PR Review Agent — Interrupted
 
 Review of `{head_sha[:7]}` {what} because the agent was stopped or restarted.
-
-Comment `/request_bot_review` again to retrigger.
+It is queued again and will run from the start when the agent is back — no need
+to retrigger.
 """
 
 
@@ -810,7 +838,11 @@ def format_help_message() -> str:
 ```
 /request_bot_review
 ```
-Triggers a full build and review of the current PR head commit.
+Builds the current PR head commit and posts the image references. It does not
+run the tests or the code review — ask for those with `review`:
+```
+/request_bot_review review
+```
 
 ### Options
 
@@ -824,19 +856,25 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review force
   ```
 
+- **`review`** — Also run the test suites and the code review (slow: several
+  minutes per PR). Combine with anything below, e.g. `review force`.
+  ```
+  /request_bot_review review
+  ```
+
 - **`skip-build`** — Skip the build step, only run the review (requires cached build)
   ```
   /request_bot_review skip-build
   ```
 
-- **`build-only`** — Only build, skip the review step
+- **`build-only`** — Only build (the default; kept for old habits)
   ```
   /request_bot_review build-only
   ```
 
-- **`skip-tests`** — Skip running `agent-core/tests` / `perception/tests` /
-  `actucore/tests` in the images this job builds. They run by default, do not
-  block the review, and are fed to the reviewer as context.
+- **`skip-tests`** — With `review`, skip the test suites (agent-core,
+  perception, actucore and the driver's own tests) that otherwise run in the
+  images this job builds and are fed to the reviewer as context.
   ```
   /request_bot_review skip-tests
   ```
@@ -849,14 +887,17 @@ Triggers a full build and review of the current PR head commit.
   /request_bot_review unitree/g1     # Build specific driver
   ```
 
-- **JetPack Variants** — Build perception or actucore for specific JetPack
-  versions. A version on its own means perception; next to `actucore` it
+- **Platform Variants** — Build perception or actucore for specific JetPack
+  versions or DRIVE OS (`dos7`). A version on its own means perception; next to `actucore` it
   applies to actucore alone.
   ```
   /request_bot_review jp511            # perception, JetPack 5.11
   /request_bot_review jp61             # perception, JetPack 6.1
   /request_bot_review jp511 jp61       # Both versions
   /request_bot_review actucore jp61    # actucore only, JetPack 6.1
+  /request_bot_review dos7             # perception, DRIVE OS 7 (AgiBot A3 ADU)
+  /request_bot_review jp61 dos7        # perception on JetPack 6.1 and DRIVE OS 7
+  /request_bot_review actucore dos7    # actucore only, DRIVE OS 7
   ```
 
 ### Combining Options

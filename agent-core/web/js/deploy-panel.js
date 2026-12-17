@@ -844,6 +844,7 @@ const _ACC_LABEL = {
   'jetson-jp7': 'JetPack 7',
   'jetson-jp7.1': 'JetPack 7.1',
   'jetson-jp7.2': 'JetPack 7.2',
+  'driveos-7':  'DRIVE OS 7',
   'agnostic':   '通用',
   'none':       '无 NVIDIA 加速器',
 };

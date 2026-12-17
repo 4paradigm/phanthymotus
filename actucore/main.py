@@ -33,6 +33,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -359,6 +360,63 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+#: Consecutive immediate InvalidHandle raises tolerated before giving up.
+#: One raise is a race; a handle that is permanently invalid raises on every
+#: call, and retrying it forever is a silent busy loop with a healthy-looking
+#: service in front of it.
+_SPIN_RETRY_LIMIT = 20
+
+
+def _spin_executor(executor):
+    """Spin, tolerating the teardown race, but never hiding a wedged executor.
+
+    Humble can have a take already queued on a node that just left the
+    executor, so `spin()` raises `InvalidHandle` once and is fine on the next
+    call. That is a transient and worth absorbing.
+
+    What must not be absorbed is the other case. An `InvalidHandle` that comes
+    back immediately, every time, means a handle in the executor is dead for
+    good — which is what a plugin tearing down in the wrong order produces, and
+    the whole ROS layer stops with the HTTP server still answering. Retrying
+    that forever converts a crash into an invisible outage. So the retry is
+    bounded: spin that survives a second resets the budget, and exhausting it
+    re-raises so the container restarts loudly.
+    """
+    from rclpy.exceptions import InvalidHandle
+
+    failures = 0
+    last_warn_s = 0.0
+    while True:
+        t0 = time.monotonic()
+        try:
+            executor.spin()
+            return
+        except InvalidHandle:
+            now = time.monotonic()
+            if now - t0 >= 1.0:
+                # Real work happened in between; this is a fresh transient.
+                failures = 0
+            failures += 1
+            if failures > _SPIN_RETRY_LIMIT:
+                log.error(
+                    "ROS executor raised InvalidHandle %d times without making "
+                    "progress; a handle is permanently dead (plugin teardown "
+                    "order). Not retrying — the ROS layer is down and the "
+                    "process must not pretend otherwise.",
+                    failures, exc_info=True,
+                )
+                raise
+            if failures == 1 or now - last_warn_s >= 5.0:
+                log.warning(
+                    "ROS handle retired during callback dispatch (%d/%d); resuming executor",
+                    failures, _SPIN_RETRY_LIMIT,
+                    exc_info=(failures == 1),
+                )
+                last_warn_s = now
+            if failures >= 3:
+                time.sleep(min(0.2, 0.02 * (failures - 2)))
+
+
 def main():
     global _bundle
 
@@ -377,10 +435,7 @@ def main():
     executor = rclpy.executors.MultiThreadedExecutor()
     _bundle  = ActuCoreBundle(cfg, executor)
 
-    def _spin():
-        executor.spin()
-
-    spin_thread = threading.Thread(target=_spin, daemon=True, name="actucore_spin")
+    spin_thread = threading.Thread(target=_spin_executor, args=(executor,), daemon=True, name="actucore_spin")
     spin_thread.start()
 
     _start_registration(mcp_port, "ActuCore", "actucore")

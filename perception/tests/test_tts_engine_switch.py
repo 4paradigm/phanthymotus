@@ -98,7 +98,7 @@ def _fake_engines(monkeypatch):
     # hardcoded name silently filed a Thai engine under "matcha-zh-en".
     monkeypatch.setattr(
         tts, "SherpaOnnxTTSPlugin",
-        lambda cfg, executor: _FakeEngine(cfg.get("engine", "matcha-zh-en"), cfg, executor,
+        lambda cfg, executor, on_status=None: _FakeEngine(cfg.get("engine", "matcha-zh-en"), cfg, executor,
                                           engines.add, delay=0.3),
     )
     monkeypatch.setattr(
@@ -196,7 +196,7 @@ def test_config_gives_up_waiting_and_reports_loading(monkeypatch, _fake_engines)
 
 def test_config_reports_a_build_failure_instead_of_loading(monkeypatch):
     class _Boom:
-        def __init__(self, cfg, executor):
+        def __init__(self, cfg, executor, on_status=None):
             raise RuntimeError("Protobuf parsing failed")
 
     monkeypatch.setattr(tts, "SherpaOnnxTTSPlugin", _Boom)
@@ -222,6 +222,28 @@ def test_info_reports_loading_while_the_new_engine_builds(monkeypatch, _fake_eng
     assert "matcha-zh-en" in info["desc"]
     # Other actions answer loading too, rather than hanging or lying.
     assert plugin.dispatch("tts", {"action": "speak", "text": "hi"})["state"] == "loading"
+
+
+def test_info_shows_the_download_progress_of_a_building_engine(monkeypatch):
+    """A first switch to a Kokoro engine downloads ~325 MB inside the build, while
+    the facade answers `info` itself; the downloader's line has to reach it, or the
+    card says only "Switching to ..." for minutes."""
+    release, reported = threading.Event(), threading.Event()
+
+    def build(cfg, executor, on_status=None):
+        on_status("Downloading phanthyvoice-zh-en: 42%")
+        reported.set()
+        release.wait(5)
+        return _FakeEngine(cfg["engine"], cfg, executor, lambda impl: None)
+
+    monkeypatch.setattr(tts, "SherpaOnnxTTSPlugin", build)
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "phanthyvoice-zh-en"})
+    assert reported.wait(5)
+    info = plugin.dispatch("tts", {"action": "info"})
+    assert info["state"] == "loading" and info["desc"] == "Downloading phanthyvoice-zh-en: 42%"
+    release.set()
 
 
 def test_switching_back_and_forth_keeps_one_engine_live(_fake_engines):
@@ -259,6 +281,21 @@ def test_shared_config_survives_an_engine_switch(_fake_engines):
     plugin.dispatch("tts", {"action": "config", "tts_engine": "matcha-zh-en"})
     assert _wait_until(lambda: "matcha-zh-en" in _fake_engines)
     assert _fake_engines["matcha-zh-en"].cfg["speed"] == 0.7
+
+
+def test_available_engines_narrows_the_selector_and_the_switch(_fake_engines):
+    """A platform image lists only the engines it can run (DRIVE OS has no VITS2
+    engine bundle yet): the canvas must not offer the others, and a stored
+    config naming one must be refused rather than half-switched."""
+    plugin = tts.TTSPlugin({"engine": "matcha-zh-en",
+                            "available_engines": ["matcha-zh-en", "mms-th"]}, _FakeExecutor())
+    schema = plugin.get_tools()[0]["configSchema"]["properties"]["tts_engine"]
+    assert schema["enum"] == ["matcha-zh-en", "mms-th"]
+    assert schema["default"] == "matcha-zh-en"
+    with pytest.raises(ValueError):
+        plugin.dispatch("tts", {"action": "config", "tts_engine": "vits2-zh-en"})
+    # the module-level schema the other images use is untouched
+    assert tts.TOOLS[0]["configSchema"]["properties"]["tts_engine"]["enum"] == list(tts.TTS_ENGINES)
 
 
 def test_unknown_engine_is_refused_without_touching_the_live_one(_fake_engines):
@@ -361,7 +398,7 @@ def test_engines_are_named_after_the_model_not_the_runtime():
     visible.
     """
     assert set(tts.TTS_ENGINES) == {"vits2-zh-en", "matcha-zh-en", "mms-th",
-                                    "kokoro-multi"}
+                                    "kokoro-multi", "phanthyvoice-multi", "phanthyvoice-zh-en"}
     assert tts.DEFAULT_TTS_ENGINE == "vits2-zh-en"
     for engine in tts.TTS_ENGINES:
         assert "_" not in engine, "asr_model uses hyphens; do not mix separators"
@@ -454,7 +491,7 @@ def test_engine_that_reports_error_after_construction_is_not_installed(monkeypat
             raise RuntimeError("no model")
 
     monkeypatch.setattr(tts, "SherpaOnnxTTSPlugin",
-                        lambda cfg, executor: _BrokenEngine())
+                        lambda cfg, executor, on_status=None: _BrokenEngine())
     plugin = tts.TTSPlugin({"engine": "matcha-zh-en"}, _FakeExecutor())
 
     info = plugin.dispatch("tts", {"action": "info"})
@@ -560,7 +597,7 @@ def test_a_deferred_start_that_fails_is_reported(monkeypatch, caplog):
 
     monkeypatch.setattr(
         tts, "SherpaOnnxTTSPlugin",
-        lambda cfg, executor: _FailingStart(cfg.get("engine", "matcha-zh-en"), cfg,
+        lambda cfg, executor, on_status=None: _FailingStart(cfg.get("engine", "matcha-zh-en"), cfg,
                                             executor, engines.add, delay=0.3),
     )
     monkeypatch.setattr(
@@ -789,3 +826,91 @@ def test_the_default_engine_is_vits2_zh_en():
     # config.yaml and the schema must agree, or the card shows one default while
     # the process boots another.
     assert config["plugins"]["tts"]["engine"] == "vits2-zh-en"
+
+
+# ── instances survive a switch, on their own topics ─────────────────────────
+#
+# On the A3 (2026-12-13) Agent Core re-sent the TTS card's config after a
+# perception restart, which switched the engine under a running instance. The
+# switch stopped it, and the next `speak` to that instance built a fresh node
+# with no input_topic — on the default /perception/tts, where the driver's
+# speaker card was listening. The audio came out of a speaker the instance was
+# never wired to.
+
+def _starts(engine):
+    return [c for c in engine.calls if c.get("action") == "start"]
+
+
+def test_a_running_instance_is_restarted_on_its_topic_after_a_switch(monkeypatch, _fake_engines):
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "start", "instance_id": "card-1", "input_topic": "/test/in"})
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "matcha-zh-en"})
+
+    _wait_until(lambda: "matcha-zh-en" in _fake_engines)
+    incoming = _fake_engines["matcha-zh-en"]
+    _wait_until(lambda: _starts(incoming))
+    time.sleep(0.2)
+    assert [(c["instance_id"], c["input_topic"]) for c in _starts(incoming)] == [("card-1", "/test/in")]
+
+
+def test_an_instance_stopped_before_the_switch_stays_stopped(monkeypatch, _fake_engines):
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "start", "instance_id": "card-1", "input_topic": "/test/in"})
+    plugin.dispatch("tts", {"action": "stop", "instance_id": "card-1"})
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "matcha-zh-en"})
+
+    _wait_until(lambda: "matcha-zh-en" in _fake_engines)
+    _wait_until(lambda: plugin.dispatch("tts", {"action": "info"})["state"] != "loading")
+    assert not _starts(_fake_engines["matcha-zh-en"])
+
+
+def test_a_stop_during_the_switch_also_cancels_the_carried_over_instance(monkeypatch, _fake_engines):
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "start", "instance_id": "card-1", "input_topic": "/test/in"})
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "matcha-zh-en"})
+    plugin.dispatch("tts", {"action": "stop", "instance_id": "card-1"})
+
+    _wait_until(lambda: "matcha-zh-en" in _fake_engines)
+    _wait_until(lambda: plugin.dispatch("tts", {"action": "info"})["state"] != "loading")
+    time.sleep(0.2)
+    assert not _starts(_fake_engines["matcha-zh-en"])
+
+
+def test_the_new_engine_is_not_visible_until_its_instances_are_back(monkeypatch, _fake_engines):
+    """A speak that reached the new engine before the replay would build a node on
+    the default topic — so nothing may reach it until the replay is done."""
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "start", "instance_id": "card-1", "input_topic": "/test/in"})
+
+    seen = []
+    real_dispatch = _FakeEngine.dispatch
+
+    def dispatch(self, name, args):
+        if args.get("action") == "start" and self.name == "matcha-zh-en":
+            seen.append(plugin._impl is self)
+        return real_dispatch(self, name, args)
+
+    monkeypatch.setattr(_FakeEngine, "dispatch", dispatch)
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "matcha-zh-en"})
+    # until then a speak is answered `loading`, not routed to a half-started engine
+    assert plugin.dispatch("tts", {"action": "speak", "instance_id": "card-1", "text": "hi"})["state"] == "loading"
+    _wait_until(lambda: seen)
+    assert seen == [False]
+    _wait_until(lambda: plugin._impl is _fake_engines["matcha-zh-en"])
+
+
+def test_switching_twice_carries_the_instance_through_both(monkeypatch, _fake_engines):
+    monkeypatch.setattr(tts, "ENGINE_SWITCH_WAIT_S", 0.05)
+    plugin = _plugin()
+    plugin.dispatch("tts", {"action": "start", "instance_id": "card-1", "input_topic": "/test/in"})
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "matcha-zh-en"})
+    _wait_until(lambda: plugin.dispatch("tts", {"action": "info"})["state"] != "loading")
+    plugin.dispatch("tts", {"action": "config", "tts_engine": "vits2-zh-en"})
+    _wait_until(lambda: plugin.dispatch("tts", {"action": "info"})["state"] != "loading")
+    time.sleep(0.2)
+    last = plugin._impl
+    assert [(c["instance_id"], c["input_topic"]) for c in _starts(last)][-1] == ("card-1", "/test/in")
