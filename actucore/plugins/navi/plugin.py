@@ -3154,7 +3154,7 @@ class NaviPlugin:
                     match_deadline = min(match_ms + match_max_age_ms,
                                          pose_ms + pose_max_age_ms,
                                          self._map_pose_received_ms + int(self._config.max_obs_age_ms))
-                depth_age = self._config.max_depth_age_ms or self._config.max_obs_age_ms
+                depth_age = (self._config.max_depth_age_ms or self._config.max_obs_age_ms) + (500 if lidar_fresh else 0)
                 # Expensive sweep checks must not extend the original command lease
                 # or authorize a turn from a limiter baseline the watchdog has reset.
                 nominal_deadline = int(now * 1000) + ttl_ms

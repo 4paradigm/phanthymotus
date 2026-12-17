@@ -117,6 +117,8 @@ def _accept_global_match(score, rival, med_err, *, has_visual_query, moved_paral
     )
     if visual_supported:
         return True
+    if score >= .90 and med_err <= .07 and (score - rival) >= .02:
+        return True
     if score >= .85 and med_err <= .08 and (score - rival) >= .04:
         return True
     margin = .08 if moved_parallax else .10
@@ -968,19 +970,13 @@ class SavedMapNavigation:
         score, med_err, _, best_vm, best = checks[0]
         rival = max((s for s, _, _, _, p in checks[1:] if not _near(best, p)), default=0.)
         best_latest = best @ relative[-1]
-        rival_vm_checks = max(
-            (vm for _, _, _, vm, p in checks[1:]
-             if np.linalg.norm(p[:2, 3] - best[:2, 3]) >= 2.5
-             or abs(math.remainder(_yaw(p) - _yaw(best), 2 * math.pi)) >= math.radians(50)),
+        rival_vm = max(
+            (vm for s, _, _, vm, p in checks[1:]
+             if s >= _GLOBAL_ACCEPT_INLIER
+             and (np.linalg.norm(p[:2, 3] - best[:2, 3]) >= 2.5
+                  or abs(math.remainder(_yaw(p) - _yaw(best), 2 * math.pi)) >= math.radians(50))),
             default=0,
         )
-        rival_vm_global = max(
-            (count for count, kf_pose in vis_matches
-             if np.linalg.norm(kf_pose[:2, 3] - best_latest[:2, 3]) >= 2.5
-             or abs(math.remainder(_yaw(kf_pose) - _yaw(best_latest), 2 * math.pi)) >= math.radians(50)),
-            default=0,
-        )
-        rival_vm = max(rival_vm_checks, rival_vm_global)
         accepted = _accept_global_match(
             score, rival, med_err,
             has_visual_query=has_visual_query,
