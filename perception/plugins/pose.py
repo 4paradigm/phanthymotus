@@ -8,7 +8,7 @@ through `utils.tensorrt_runtime` (letterbox and decode in
 what each person in frame is doing. Multi-instance, one instance per input
 topic.
 
-**Three output topics, not one, and that is the design.** agent-core copies the
+**Output topics.** agent-core copies the
 *whole* message of a subscribed topic into the event bus as event text
 (`agent-core/src/topic_subscriber.py`), so every byte published on the topic
 wired to `decision_core` is a byte of LLM context on every frame. 17 keypoints x
@@ -53,6 +53,7 @@ from std_msgs.msg import String
 
 from utils.ros_lifecycle import dispose_node
 
+from plugins.pose_depth import DepthStream, input_pair, source_ns
 from plugins.image_input import BadInput, load_image_bytes
 from plugins.pose_action import (
     ACTION_LABELS_ZH,
@@ -319,6 +320,11 @@ TOOLS = [
                 # ── advanced: what gets published ───────────────────────────
                 "publish_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Body keypoints in the agent stream", "description": "The agent's stream is text the model reads every frame, and a skeleton means nothing to it. The dashboard gets the full skeleton on its own topic either way.", "default": "off", "scope": "instance", "advanced": True},
                 "publish_hand_keypoints": {"type": "string", "enum": list(KEYPOINT_LEVELS), "title": "Hand keypoints in the agent stream", "description": "Same trade-off as above, for the 42 hand points.", "default": "off", "scope": "instance", "advanced": True},
+                "depth_registered": {
+                    "type": "boolean", "scope": "instance", "default": False,
+                    "title": "Confirm depth registered to RGB",
+                    "description": "Only enable for verified pixel-aligned RGB-D without a registration declaration. Does not override an explicit unknown or mismatched camera.",
+                },
                 "publish_bbox": {"type": "boolean", "title": "Include pixel boxes", "description": "Adds each person's box in pixels to the agent stream.", "default": True, "scope": "instance", "advanced": True},
                 "kpt_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "title": "Joint visibility threshold", "description": "A joint below this is treated as not seen — neither drawn nor used to judge posture. Better than placing it at a guess.", "default": 0.3, "scope": "instance", "advanced": True},
 
@@ -348,7 +354,11 @@ TOOLS = [
                 "fall_settle_s": {"type": "number", "minimum": 0.2, "title": "Fall: time on the ground (s)", "description": "How long they must stay down. Bending to pick something up is briefly horizontal too.", "default": DEFAULT_THRESHOLDS["fall_settle_s"], "scope": "instance", "advanced": True},
             },
         },
-        "topic_in": [{"format": "image/jpeg", "desc": "camera image input"}],
+        "topic_in": [
+            {"format": "image/jpeg", "desc": "camera image input"},
+            {"format": "image/depth-zlib", "optional": True,
+             "desc": "optional registered metric depth for COCO-17 XYZ"},
+        ],
         "topic_out": [
             {"format": "data/json", "desc": "per-person action labels and positions"},
             {"format": "sensor/pose2d", "desc": "COCO-17 keypoints for the skeleton renderer"},
@@ -373,7 +383,7 @@ class _PoseNode(Node):
                  gesture_tracker: Optional[GestureEventTracker] = None,
                  publish_gesture_events: bool = True,
                  hand_channel=None, publish_hand_keypoints: str = "off",
-                 hand_gestures=()):
+                 hand_gestures=(), depth_stream=None):
         super().__init__(f"pose_{node_suffix}" if node_suffix else "pose")
         # Topic-less is a supported mode, as in vop and tts: a card driven only
         # by recognize_by_photo has no camera, but still wants somewhere to
@@ -441,6 +451,7 @@ class _PoseNode(Node):
         self._gesture_count = 0
 
         self._sub: Optional[object] = None
+        self._depth_stream = depth_stream
         self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
@@ -486,6 +497,10 @@ class _PoseNode(Node):
                 self._sub = self.create_subscription(
                     CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
                 )
+                if self._depth_stream is not None:
+                    self.create_subscription(
+                        CompressedImage, self._depth_stream.topic,
+                        self._depth_stream.push, _LOW_LAT_QOS)
                 self._worker = threading.Thread(
                     target=self._inference_worker, daemon=True,
                     name=f"pose_worker_{self._input_topic}")
@@ -537,14 +552,14 @@ class _PoseNode(Node):
         self._last_inference_time = now
         # Drop the old frame if the queue is full (no backpressure).
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(msg)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(msg)
             except queue.Full:
                 pass
 
@@ -554,13 +569,13 @@ class _PoseNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                message = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
             started = time.time()
             try:
                 frame = cv2.imdecode(
-                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
@@ -569,7 +584,7 @@ class _PoseNode(Node):
                     outputs, meta, self._confidence
                 )
                 persons = self._describe(boxes, scores, keypoints, frame, started)
-                self._publish(persons, frame, started)
+                self._publish(persons, frame, started, rgb_ns=source_ns(message))
             except Exception as e:
                 log.error(f"[pose] inference error: {e}", exc_info=True)
 
@@ -780,7 +795,7 @@ class _PoseNode(Node):
 
     def _publish(self, persons: list, frame=None,
                  started: Optional[float] = None, *,
-                 emit_gestures: bool = True) -> None:
+                 emit_gestures: bool = True, rgb_ns: Optional[int] = None) -> None:
         self._detect_count += 1
         self._person_count = len(persons)
         payload = {
@@ -817,6 +832,8 @@ class _PoseNode(Node):
                          else [list(edge) for edge in COCO_SKELETON]),
             "persons": [self._skeleton_record(p) for p in persons],
         }
+        if self._depth_stream is not None and rgb_ns is not None:
+            self._depth_stream.enrich(skeleton, rgb_ns, self._kpt_confidence)
         skeleton_message = String()
         skeleton_message.data = json.dumps(skeleton, ensure_ascii=False)
         self._pub_skeleton.publish(skeleton_message)
@@ -1599,7 +1616,7 @@ class PosePerceptionPlugin:
 
     # ── node lifecycle ───────────────────────────────────────────────────
 
-    def _start_node(self, node_key: str, input_topic: str):
+    def _start_node(self, node_key: str, input_topic: str, depth_stream=None):
         """Create and start a _PoseNode for the given topic.
 
         Registers the node before starting it so a concurrent stop can always
@@ -1628,6 +1645,7 @@ class PosePerceptionPlugin:
                 hand_channel=self._hand_channel_for(merged),
                 publish_hand_keypoints=merged["publish_hand_keypoints"],
                 hand_gestures=merged["gesture_whitelist"],
+                depth_stream=depth_stream,
             )
             self._executor.add_node(node)
             self._nodes[node_key] = node
@@ -1666,13 +1684,16 @@ class PosePerceptionPlugin:
         """
         from plugins.camera_info import inherit
 
-        topic = args.get("input_topic") or ""
-        if not topic:
-            topics = args.get("input_topics") or []
-            topic = topics[0] if topics else ""
-        key = instance_id or topic or _DEFAULT_INSTANCE
         with self._nodes_lock:
-            upstream = self._upstream_camera.get(key) or {}
+            upstream = self._upstream_camera.get(instance_id) or {}
+        topic = upstream.get("topic")
+        if not topic:
+            try:
+                topic, _ = input_pair(args)
+            except ValueError:
+                return {}
+            with self._nodes_lock:
+                upstream = self._upstream_camera.get(instance_id or topic) or {}
         declared = inherit(upstream, topic=output_topic_for(topic),
                            fmt="data/json", stage="perception/pose")
         return {"camera_info": declared} if declared else {}
@@ -1829,18 +1850,25 @@ class PosePerceptionPlugin:
             for key, node in nodes.items()
         }
 
-        input_topic = args.get("input_topic", "")
-        if not input_topic:
-            topics_list = args.get("input_topics") or []
-            if topics_list:
-                input_topic = topics_list[0]
-        if instance_id and instance_id in nodes:
+        # Agent Core repeats the topic list on info, without the camera
+        # declarations used to classify non-standard topic names at start.
+        if instance_id in nodes:
             input_topic = nodes[instance_id]._input_topic
-        elif not input_topic and nodes:
-            input_topic = next(iter(nodes.values()))._input_topic
+        else:
+            try:
+                input_topic, _ = input_pair(args)
+            except ValueError as error:
+                return {"state": "error", "message": str(error)}
+            if not input_topic and nodes and not instance_id:
+                input_topic = next(iter(nodes.values()))._input_topic
 
         topics_in = ([{"topic": input_topic, "format": "image/jpeg"}]
                      if input_topic else [])
+        active = nodes.get(instance_id or input_topic)
+        if active is None and not instance_id:
+            active = next((n for n in nodes.values() if n._input_topic == input_topic), None)
+        if active and active._depth_stream:
+            topics_in.append({"topic": active._depth_stream.topic, "format": "image/depth-zlib"})
         topics_out = []
         if input_topic or nodes:
             topics_out = [
@@ -1865,6 +1893,8 @@ class PosePerceptionPlugin:
             "action_backend_effective": self._effective_backend(),
             "postures": sorted(POSTURE_LABELS_ZH),
             "instances": instances,
+            **({"depth_calibration": active._depth_stream.state}
+               if active and active._depth_stream else {}),
             "topic_in": topics_in,
             "topic_out": topics_out,
             "desc": ("COCO-17 human keypoints + action labels (TensorRT); "
@@ -1946,9 +1976,8 @@ class PosePerceptionPlugin:
         # paired with camera B's distances.
         if topics_out:
             from plugins.camera_info import inherit
-            key = instance_id if instance_id in nodes else (
-                next(iter(nodes), None) if nodes
-                else (instance_id or input_topic or _DEFAULT_INSTANCE))
+            key = next((k for k, n in nodes.items() if n is active),
+                       instance_id or input_topic or _DEFAULT_INSTANCE)
             with self._nodes_lock:
                 upstream = self._upstream_camera.get(key) or {}
             declared = inherit(upstream, topic=topics_out[0]["topic"],
@@ -1987,28 +2016,36 @@ class PosePerceptionPlugin:
         return "rules" if self._backend_fallback else self._action_backend
 
     def _start(self, args: dict, instance_id: str) -> dict:
-        input_topic = args.get("input_topic")
-        if not input_topic:
-            topics_list = args.get("input_topics") or []
-            if topics_list:
-                input_topic = topics_list[0]
+        try:
+            input_topic, depth_topic = input_pair(args)
+        except ValueError as error:
+            return {"state": "error", "message": str(error)}
         # No topic is a supported mode, as in vop and tts: the card comes up
         # on-demand, loads the engine, owns its publishers and answers
         # recognize_by_photo. It simply has nothing to subscribe to.
         node_key = instance_id or input_topic or _DEFAULT_INSTANCE
-        # Recorded before the node starts, and recorded even when empty, so a
-        # restart that no longer carries a declaration replaces the old entry
-        # rather than leaving one claiming a camera that is no longer wired.
-        if input_topic:
-            from plugins.camera_info import for_topic as _camera_for_topic
-            with self._nodes_lock:
-                self._upstream_camera[node_key] = _camera_for_topic(
-                    args.get("camera_info"), input_topic)
+        from plugins.camera_info import for_topic as _camera_for_topic
 
+        rgb = _camera_for_topic(args.get("camera_info"), input_topic)
         with self._nodes_lock:
             running = self._nodes.get(node_key)
+            if running is None and input_topic:
+                self._upstream_camera[node_key] = rgb
         if running is not None:
+            current = running._depth_stream
+            if input_topic and (running._input_topic != input_topic
+                                or (current.topic if current else "") != depth_topic):
+                return {"state": "error", "message": "Stop pose before changing camera inputs"}
             return running.start()
+
+        depth_stream = None
+        if depth_topic:
+            with self._nodes_lock:
+                cfg = self._instance_configs.get(node_key, {})
+                confirmed = cfg.get("depth_registered", self._plugin_cfg.get("depth_registered"))
+            depth_stream = DepthStream(
+                depth_topic, rgb,
+                _camera_for_topic(args.get("camera_info"), depth_topic), confirmed is True)
 
         if self._model is None:
             if self._model_loading:
@@ -2027,7 +2064,7 @@ class PosePerceptionPlugin:
                     self._ensure_model()
                     self._model_loading = False
                     self._model_load_status = None
-                    self._start_node(node_key, input_topic)
+                    self._start_node(node_key, input_topic, depth_stream)
                 except Exception as error:  # noqa: BLE001
                     self._model_loading = False
                     self._model_load_error = str(error)
@@ -2039,7 +2076,7 @@ class PosePerceptionPlugin:
                     "output": output_topic_for(input_topic),
                     "message": "Engine loading in background, will start automatically"}
 
-        self._start_node(node_key, input_topic)
+        self._start_node(node_key, input_topic, depth_stream)
         with self._nodes_lock:
             running = self._nodes.get(node_key)
         if running is None:
@@ -2079,6 +2116,8 @@ class PosePerceptionPlugin:
             self._max_persons = int(cfg["max_persons"])
         if "publish_keypoints" in cfg:
             self._publish_keypoints = _keypoint_level(cfg["publish_keypoints"])
+        if "depth_registered" in cfg:
+            self._plugin_cfg["depth_registered"] = cfg["depth_registered"] is True
         if "publish_bbox" in cfg:
             self._publish_bbox = bool(cfg["publish_bbox"])
         if "publish_overlay" in cfg:
