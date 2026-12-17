@@ -83,16 +83,19 @@ class JobQueue:
         # each author had to retrigger by hand.
         pending = [
             j for j in self._jobs
-            if j.status in (JobStatus.RUNNING, JobStatus.RETRYING)
+            if j.status in (JobStatus.RUNNING, JobStatus.RETRYING,
+                            JobStatus.BUILD_SUCCESS)
         ]
         if not pending:
             return
 
         logger.info(f"Notifying {len(pending)} unfinished job(s) of shutdown")
         for job in pending:
-            was_running = job.status != JobStatus.QUEUED
-            job.status = JobStatus.CANCELLED
-            job.error = "Agent stopped before the job finished"
+            was_running = True
+            # Left in its in-flight status: the next start's reconcile_orphans
+            # puts it back in the queue to run again, so nobody has to
+            # retrigger it by hand.
+            job.error = "Agent stopped before the job finished; it will run again"
             await self._store.save_job(job)
             if job.progress_comment_id is None:
                 continue
