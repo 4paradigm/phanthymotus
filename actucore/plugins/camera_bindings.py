@@ -56,10 +56,10 @@ def resolve_cameras(image_bindings, camera_map=None, *, legacy_single=False, exp
             if not _KEY.fullmatch(declared):
                 key = declared.rsplit('/', 1)[-1]
                 if not _KEY.fullmatch(key) or (expected_keys is not None and key not in expected_keys):
-                    if not single or (expected_keys is not None and len(expected_keys) != 1):
+                    if not single or expected_keys not in (None, ['cam0']):
                         raise ValueError(f'{topic}: camera ID has no matching safe model key; check camera_map')
                     key, source = 'cam0', 'legacy_single'
-        elif single:
+        elif single and expected_keys in (None, ['cam0']):
             camera_id = role = key = 'cam0'
             source = 'legacy_single'
         else:

@@ -1508,15 +1508,18 @@ async def _stop_cards(cards, progress: bool = False, *, connections=(), layout_c
                                            {'action': 'interrupt', 'instance_id': vla['id']})
             if reply.get('state') not in ('interrupted', 'idle') or reply.get('error'):
                 raise RuntimeError('VLA interrupt 未确认')
-            info = await read_vla()
+            info = await read_vla(allow_legacy=True)
             if reply['state'] == 'idle' and info['state'] != 'idle':
                 raise RuntimeError('VLA 中断时尚未确认空闲')
             return info
 
-        async def read_vla():
+        async def read_vla(*, allow_legacy=False):
             info = payload_of(await call(vla, 'info', STOP_CARD_TIMEOUT_S))
-            if (info.get('state') not in ('paused', 'loading', 'idle')
-                    or 'session_id' not in info or type(info.get('generation')) is not int
+            if info.get('state') not in ('paused', 'loading', 'idle'):
+                raise RuntimeError('VLA 暂停状态或回执状态未确认')
+            if allow_legacy and {'session_id', 'generation', 'sync_lease_pending'}.isdisjoint(info):
+                return info
+            if ('session_id' not in info or type(info.get('generation')) is not int
                     or type(info.get('sync_lease_pending')) is not bool):
                 raise RuntimeError('VLA 暂停状态或回执状态未确认')
             return info
@@ -1531,7 +1534,7 @@ async def _stop_cards(cards, progress: bool = False, *, connections=(), layout_c
         if not servo_result['ok']:
             issue = f'{issue}；' if issue else ''
             issue += 'Servo 停止未确认'
-        if not issue:
+        if not issue and 'sync_lease_pending' in initial:
             async def wait_for_receipt():
                 while True:
                     info = await read_vla()

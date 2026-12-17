@@ -385,6 +385,9 @@ def test_restart_is_rejected_while_teardown_runs(rig, monkeypatch):
 
 @pytest.mark.parametrize('reverse', [False, True])
 @pytest.mark.parametrize('outcome', ['delivered', 'late', 'lost', 'wrong-session', 'wrong-generation',
+                                     'legacy-paused', 'legacy-loading', 'legacy-idle', 'legacy-running',
+                                     'missing-session_id', 'missing-generation', 'missing-sync_lease_pending',
+                                     'bool-generation', 'int-pending', 'lease-disappeared',
                                      'servo-error', 'servo-unknown', 'servo-timeout',
                                      'interrupt-error', 'interrupt-idle-loading'])
 def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, reverse, outcome):
@@ -403,6 +406,7 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
     calls = []
     servo_idle = False
     vla_reads_after_idle = 0
+    legacy = outcome.startswith('legacy-')
     monkeypatch.setattr(api_config, 'STOP_CARD_TIMEOUT_S', 0.12)
     monkeypatch.setattr(api_config, '_STOP_POLL_INTERVAL_S', 0.005)
     long_timeout = 0.16 if outcome == 'servo-timeout' else 18.0
@@ -413,7 +417,8 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
         assert (mcp_id, tool_name, args) == ('actu', 'vla', {'action': 'interrupt', 'instance_id': vla['id']})
         assert config_mod.main['core']['project_running'] is False
         calls.append((vla['id'], 'interrupt'))
-        state = {'interrupt-error': 'error', 'interrupt-idle-loading': 'idle'}.get(outcome, 'interrupted')
+        state = {'interrupt-error': 'error', 'interrupt-idle-loading': 'idle',
+                 'legacy-idle': 'idle'}.get(outcome, 'interrupted')
         return {'state': state}
 
     async def call(mcp_id, req, timeout_s=None):
@@ -440,10 +445,23 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
                     'generation': 2 if servo_idle and outcome == 'wrong-generation' else 1,
                     'sync_lease_pending': not servo_idle or outcome == 'lost' or
                     (outcome == 'late' and vla_reads_after_idle == 1)}
+            if legacy:
+                data = {'state': outcome.removeprefix('legacy-')}
+            elif servo_idle and outcome == 'lease-disappeared':
+                data = {'state': 'paused'}
+            elif not servo_idle:
+                if outcome.startswith('missing-'):
+                    del data[outcome.removeprefix('missing-')]
+                elif outcome == 'bool-generation':
+                    data['generation'] = True
+                elif outcome == 'int-pending':
+                    data['sync_lease_pending'] = 1
         else:
             assert action == 'stop'
             if instance == vla['id']:
-                assert servo_idle and vla_reads_after_idle > (1 if outcome == 'late' else 0)
+                assert servo_idle
+                if not legacy:
+                    assert vla_reads_after_idle > (1 if outcome == 'late' else 0)
             data = {'state': 'idle'}
         return {'code': 200, 'data': data}
 
@@ -452,15 +470,22 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
     results = run(api_config._do_stop_project())
     assert [r['card_id'] for r in results] == [c['id'] for c in cards]
     statuses = {r['card_id']: r['ok'] for r in results}
-    assert statuses == {vla['id']: outcome in ('delivered', 'late'),
+    success = outcome in ('delivered', 'late', 'legacy-paused', 'legacy-loading', 'legacy-idle')
+    assert statuses == {vla['id']: success,
                         servo['id']: outcome not in ('servo-error', 'servo-unknown', 'servo-timeout'),
                         other['id']: True, recorder['id']: True}
     assert [action for instance, action in calls if instance == recorder['id']] == ['stop']
     assert calls.index((vla['id'], 'interrupt')) < calls.index((servo['id'], 'stop'))
+    if legacy or outcome.startswith('missing-') or outcome in ('bool-generation', 'int-pending'):
+        assert calls.count((vla['id'], 'info')) == 1
+    if outcome == 'lease-disappeared':
+        assert vla_reads_after_idle == 1
     if statuses[servo['id']]:
         assert calls.index((other['id'], 'stop')) < calls.index((servo['id'], 'info'))
         assert calls.index((recorder['id'], 'stop')) < calls.index((servo['id'], 'info'))
-    if not statuses[vla['id']]:
+    if success:
+        assert calls.index((servo['id'], 'info')) < calls.index((vla['id'], 'stop'))
+    else:
         assert (vla['id'], 'stop') not in calls
         assert '保留 VLA 回执订阅' in next(r['error'] for r in results if r['card_id'] == vla['id'])
     done = rig.events[-1]

@@ -938,7 +938,10 @@ class VLAPlugin:
 
     def _config(self, args: dict):
         with self._lock:
-            if (self._running or self._starting) and {"execution_mode", "sync_chunk"} & args.keys():
+            # Core replays saved instance settings before execute, pause, resume and interrupt.
+            if (self._running or self._starting) and any(
+                    key in args and args[key] != self._cfg.get(key, default)
+                    for key, default in (("execution_mode", "continuous"), ("sync_chunk", {}))):
                 return self._error("stop VLA before changing the negotiated execution mode")
             if any(name in args and args[name] != self._cfg.get(name)
                    for name in ("provider", *_PROBE_CONFIG_KEYS)):

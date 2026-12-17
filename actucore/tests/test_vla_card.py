@@ -878,6 +878,32 @@ def test_sync_config_fields_are_scoped_and_keep_the_cloud_timeout_default():
                for text in (">=5000 毫秒", "max_infer_wait_ms", "健康探测"))
 
 
+def test_default_config_replay_before_actions_does_not_report_an_error():
+    card = _started_card()
+    for action in ("pause", "resume", "interrupt", "execute"):
+        result = card.dispatch("config", {"execution_mode": "continuous", "sync_chunk": {}})
+        assert result["state"] == "running"
+        assert card.dispatch(action, {"task": "fixture task"})["state"] != "error"
+        assert card.dispatch("info", {})["error"] == ""
+
+
+@pytest.mark.parametrize("starting", [False, True])
+def test_sync_config_replay_preserves_errors_but_changes_are_rejected(starting):
+    budget = dict(max_infer_wait_ms=500, chunk_deadline_ms=750, max_exec_steps=2, max_state_drift=[.01] * 7)
+    saved = dict(execution_mode="sync_chunk", sync_chunk=budget)
+    card = make_card(**saved) if starting else _started_card(**saved)
+    card._starting = starting
+    card._last_error = "provider unavailable"
+    replay = json.loads(json.dumps(saved))
+    assert "config" in card.dispatch("config", replay)
+    assert card.dispatch("info", {})["error"] == "provider unavailable"
+    before = dict(card._cfg)
+    for change in ({"execution_mode": "continuous"}, {"sync_chunk": dict(budget, max_state_drift=[.02] * 7)},
+                   {"sync_chunk": None}):
+        assert card.dispatch("config", {**change, "topic": "/changed"})["state"] == "error"
+        assert card._cfg == before
+
+
 def test_pause_keeps_the_planned_chunk_and_interrupt_throws_it_away():
     """The whole reason both exist.
 

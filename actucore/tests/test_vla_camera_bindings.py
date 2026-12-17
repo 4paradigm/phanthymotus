@@ -152,6 +152,7 @@ def test_legacy_single_only_and_stable_declaration_without_a_map():
     wires, mapping = ports(2)
     bare = [{'topic': w['topic'], 'format': w['format']} for w in wires]
     assert resolve_cameras(bare[:1], legacy_single=True)['cam0']['id_source'] == 'legacy_single'
+    assert 'cam0' in resolve_cameras(bare[:1], legacy_single=True, expected_keys=['cam0'])
     with pytest.raises(ValueError):
         resolve_cameras(bare[:1])  # recorder never falls back
     with pytest.raises(ValueError):
@@ -181,7 +182,7 @@ def test_canonical_camera_ids_use_their_own_suffix_not_wire_order(count, keys):
 
 
 @pytest.mark.parametrize('ident, keys', [
-    ('rig/head', ['front']), ('rig/..', None), ('rig/', ['cam0']), ('front.cam', None), ('cam 0', ['front']),
+    ('rig/head', ['cam0']), ('rig/..', None), ('rig/', ['cam0']), ('front.cam', None), ('cam 0', ['cam0']),
 ])
 def test_legacy_single_unmatched_suffix_keeps_identity_and_uses_cam0(ident, keys):
     _stub_ros_messages()
@@ -195,6 +196,24 @@ def test_legacy_single_unmatched_suffix_keeps_identity_and_uses_cam0(ident, keys
     assert view['camera_id'] == view['role'] == ident and view['id_source'] == 'legacy_single'
     with pytest.raises(ValueError):
         resolve_cameras(wires, expected_keys=keys)  # no legacy fallback for other callers
+
+
+@pytest.mark.parametrize('ident, keys', [
+    ('rig/head', ['front']), ('rig/..', ['front']), ('cam 0', ['front']), (None, ['front']),
+    ('rig/head', ['cam0', 'front']), (None, ['cam0', 'front']), (None, []),
+])
+def test_legacy_single_cannot_override_model_camera_keys(ident, keys):
+    wires, _ = ports(1)
+    if ident is None:
+        del wires[0]['camera_info']
+    else:
+        wires[0]['camera_info']['id'] = ident
+    with pytest.raises(ValueError, match='camera_map') as error:
+        resolve_cameras(wires, legacy_single=True, expected_keys=keys)
+    topic = wires[0]['topic']
+    graph = _Graph({topic: ['sensor_msgs/msg/CompressedImage']})
+    binding, reason = make_card()._bind_inputs(graph, [topic], _caps(n_cameras=1, camera_keys=keys), wires)
+    assert binding is None and reason == str(error.value) and not graph.subscribed
 
 
 @pytest.mark.parametrize('ids, keys', [
