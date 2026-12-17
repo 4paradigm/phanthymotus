@@ -728,8 +728,7 @@ def test_native_rgbd_worker_preserves_encoder_bytes_in_typed_depth_payload(monke
     assert out.depth_compressed.format == 'png'
     assert bytes(out.depth_compressed.data) == png
     assert encoded[0][0] == '.png'
-    assert encoded[0][2] == [cv2.IMWRITE_PNG_COMPRESSION, 1,
-                             cv2.IMWRITE_PNG_STRATEGY, cv2.IMWRITE_PNG_STRATEGY_RLE]
+    assert encoded[0][2] == [cv2.IMWRITE_PNG_COMPRESSION, 0]
     np.testing.assert_array_equal(encoded[0][1], depth)
 
 

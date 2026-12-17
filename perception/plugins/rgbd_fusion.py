@@ -134,6 +134,22 @@ class InertialFilter:
         self.rejection = None
         self.P = np.diag([.005**2]*3 + [.03**2]*3 + [.02**2]*3 + [.01**2]*3 + [.1**2]*3)
 
+    @classmethod
+    def from_prior(cls, stamp, pose, velocity, gravity, bg, ba, lever):
+        """Warm-start ESKF in motion from a previously converged gravity/bias prior."""
+        obj = cls.__new__(cls)
+        camera, obj.R = pose_values(pose)
+        obj.lever = _vector(lever)
+        obj.p, obj.v = camera+obj.R@obj.lever, _vector(velocity)
+        g = _vector(gravity)
+        obj.g = g / np.linalg.norm(g) * 9.80665
+        obj.bg = _vector(bg)
+        obj.ba = _vector(ba)
+        obj.stamp = stamp
+        obj.rejection = None
+        obj.P = np.diag([.01**2]*3 + [.15**2]*3 + [.04**2]*3 + [.02**2]*3 + [.2**2]*3)
+        return obj
+
     def propagate(self, dt, gyro, force):
         if not 0 < dt <= .1:
             raise ValueError('inertial interval outside 0..100 ms')
@@ -261,7 +277,7 @@ class ShortTermFusion:
     prediction is followed by an attempted legal visual correction, and only
     then are predicted (no correction) or corrected uncertainties judged.
     """
-    def __init__(self, segment, frame, clock, K, depth_geometry=False, *, inertial_association=False):
+    def __init__(self, segment, frame, clock, K, depth_geometry=False, *, inertial_association=False, warm_prior=None):
         from .rgbd_geometry import DepthRegistration
         self.segment, self.frame, self.clock = segment, frame, clock
         self.imu = ImuAttitude(frame, clock)
@@ -270,6 +286,7 @@ class ShortTermFusion:
         self.warmup = deque(maxlen=30)
         self.visual_fallback_stamp = None
         self.filter = None
+        self.warm_prior = warm_prior
         self.lever = self.translations = None
         self.geometry = DepthRegistration(K) if depth_geometry else None
         # Native association may use the same IMU even when a particular frame
@@ -400,11 +417,13 @@ class ShortTermFusion:
         first_stamp, first_pose = self.warmup[0]
         positions = np.array([p['position'] for _, p in self.warmup])
         first_rotation = pose_values(first_pose)[1]
+        dt_s = (stamp - first_stamp) / 1e9
         angular_motion = max(np.linalg.norm(log_rotation(first_rotation.T@pose_values(p)[1]))
                              for _, p in self.warmup)
-        velocity = (positions[-1]-positions[0])/((stamp-first_stamp)/1e9)
-        if (angular_motion > .005 or np.linalg.norm(velocity) > .05 or
-                np.max(np.linalg.norm(positions-positions[-1], axis=1)) > .025):
+        velocity = (positions[-1]-positions[0])/dt_s
+        stationary_visual = (angular_motion <= .005 and np.linalg.norm(velocity) <= .05 and
+                             np.max(np.linalg.norm(positions-positions[-1], axis=1)) <= .025)
+        if not stationary_visual and self.warm_prior is None:
             self.visual_fallback_stamp = stamp
             return False
         if (not self.samples or self.samples[0][0] > first_stamp or self.samples[-1][0] < stamp):
@@ -433,12 +452,42 @@ class ShortTermFusion:
         entries = [(first_stamp, boundaries[0][:3], boundaries[0][3:])] + entries + [
                    (stamp, boundaries[1][:3], boundaries[1][3:])]
         gyro, accel = np.array([s[1] for s in entries]), np.array([s[2] for s in entries])
-        if (np.max(np.linalg.norm(gyro, axis=1)) > .1 or np.max(np.std(accel, axis=0)) > .15 or
-                abs(np.linalg.norm(accel.mean(axis=0))-9.80665) > .3):
-            return False
-        self.filter = InertialFilter(stamp, pose, velocity, accel.mean(axis=0), gyro.mean(axis=0), self.lever)
-        self.good = 1
-        return True
+        stationary_imu = (np.max(np.linalg.norm(gyro, axis=1)) <= .1 and np.max(np.std(accel, axis=0)) <= .15 and
+                          abs(np.linalg.norm(accel.mean(axis=0))-9.80665) <= .3)
+        if stationary_visual and stationary_imu:
+            self.filter = InertialFilter(stamp, pose, velocity, accel.mean(axis=0), gyro.mean(axis=0), self.lever)
+            self.good = 1
+            return True
+        if self.warm_prior is not None and dt_s > 0.:
+            # Warm in-segment re-lock during motion: reuse converged gravity/bias
+            # prior (or active IMU gravity estimate) and visual finite-difference velocity.
+            if np.linalg.norm(velocity) > 1.5 or angular_motion / dt_s > 1.5:
+                return False
+            prior = self.warm_prior
+            gravity = prior.get('g')
+            if gravity is None and self.imu is not None and self.imu.state == 'active':
+                q_imu = self.imu.orientation_at(stamp, stamp)
+                if q_imu is not None:
+                    _, r_vis = pose_values(pose)
+                    up_cam = rotation_from_quaternion(q_imu).T @ np.array([0., 0., 1.])
+                    gravity = -r_vis @ up_cam * 9.80665
+            if gravity is None or np.linalg.norm(gravity) < 1e-3:
+                return False
+            # Estimate instantaneous velocity over the final two visual frames
+            # when available so turns/accelerations are reflected accurately.
+            prev_stamp, prev_pose = self.warmup[-2]
+            dt_last = (stamp - prev_stamp) / 1e9
+            if dt_last >= .05:
+                vel_est = (np.asarray(pose['position'], dtype=float) -
+                           np.asarray(prev_pose['position'], dtype=float)) / dt_last
+                if np.linalg.norm(vel_est) <= 1.5:
+                    velocity = vel_est
+            bg = prior.get('bg', np.zeros(3))
+            ba = prior.get('ba', np.zeros(3))
+            self.filter = InertialFilter.from_prior(stamp, pose, velocity, gravity, bg, ba, self.lever)
+            self.good = 1
+            return True
+        return False
 
     def _propagate(self, stamp, estimate=None):
         estimate = self.filter if estimate is None else estimate

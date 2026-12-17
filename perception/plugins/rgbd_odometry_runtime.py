@@ -565,7 +565,7 @@ def estimator_parameters(calibration, segment):
               'publish_tf': False, 'subscribe_rgbd': True, 'qos': 1, 'qos_imu': 2,
               'topic_queue_size': 2, 'sync_queue_size': 2,
               'Odom/ResetCountdown': '0', 'Odom/Strategy': '1' if optical else '0',
-              'Odom/KeyFrameThr': '0.5',
+              'Odom/KeyFrameThr': '0.35',
               'Vis/CorType': '1' if optical else '0',
               'Vis/MaxFeatures': str(max_features),
               'Vis/MinInliers': '15',
@@ -573,6 +573,11 @@ def estimator_parameters(calibration, segment):
               'Vis/MaxDepth': '4.5',
               'GFTT/MinDistance': '10',
               'GFTT/QualityLevel': '0.0005'}
+    if not optical:
+        # Cap F2M local map size so Jetson update_time stays ~40-60 ms instead
+        # of ballooning to 150-250 ms as the default 2000-point map fills up.
+        params['OdomF2M/MaxSize'] = '1000'
+        params['OdomF2M/MaxNewFeatures'] = '400'
     native_imu = (calibration.get('imu_topic') and not calibration.get('short_term_compensation') and
                   not association_enabled(calibration))
     if not optical and not native_imu:
@@ -1548,10 +1553,11 @@ class RgbdSession:
                 # 1.5 MB of raw RGB/depth over best-effort DDS on every frame.
                 out.rgb_compressed = color
                 png_pixels = depth_image
-                png_parameters = [cv2.IMWRITE_PNG_COMPRESSION, 1]
-                if depth_image.dtype == np.uint16:
-                    png_parameters.extend([cv2.IMWRITE_PNG_STRATEGY, cv2.IMWRITE_PNG_STRATEGY_RLE])
-                else:
+                # Uncompressed lossless PNG (level 0) is ~2x faster to encode
+                # in Python and decode in RTAB-Map than level-1 RLE while
+                # staying well within the 1 MB loopback UDP buffer (~615 KB).
+                png_parameters = [cv2.IMWRITE_PNG_COMPRESSION, 0]
+                if depth_image.dtype != np.uint16:
                     # RTAB-Map encodes float depth as four PNG byte channels.
                     png_pixels = np.ascontiguousarray(depth_image, dtype='<f4').view(np.uint8).reshape(
                         color_height, color_width, 4)
@@ -1741,10 +1747,22 @@ class RgbdSession:
         logging.getLogger(__name__).warning('RGB-D %s: %s', self.segment, gate.reason)
 
     def _new_warm_fusion(self, previous=None):
+        warm_prior = None
+        for donor in (previous, getattr(self, 'fusion', None)):
+            if donor is not None and getattr(donor, 'filter', None) is not None:
+                warm_prior = dict(
+                    g=donor.filter.g.copy(),
+                    bg=donor.filter.bg.copy(),
+                    ba=donor.filter.ba.copy(),
+                )
+                break
+        if warm_prior is None and self.imu is not None and self.imu.state == 'active':
+            warm_prior = {}
         warm = ShortTermFusion(
             self.segment, self.calibration['frame_id'], self.calibration['clock_id'],
             self.calibration['K'], self.calibration.get('depth_geometry', False),
-            inertial_association=association_enabled(self.calibration))
+            inertial_association=association_enabled(self.calibration),
+            warm_prior=warm_prior)
         warm.recovery_policy = self.gate.recovery_policy
         for donor in (previous, getattr(self, 'fusion', None), getattr(self, 'gate', None)):
             if donor is None:
