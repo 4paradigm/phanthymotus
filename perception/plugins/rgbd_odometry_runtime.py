@@ -1296,7 +1296,14 @@ class RgbdSession:
                     calibration['_start_with_rotation_only'] = True
                 return dict(action='restart', calibration=calibration, reason=self.gate.reason)
             health = self._auxiliary_info(now_ns, now_s)
+            in_segment_warm_relock = (
+                self.gate.state == 'tracking' and
+                getattr(self, 'fallback', None) is not None and
+                bool(self.fallback.get('recoverable')) and
+                self.imu is not None and self.imu.state == 'active'
+            )
             if (mode['degraded'] and health.get('status') == 'ready' and
+                    not in_segment_warm_relock and
                     now_s-self.mode_changed_at >= ASSISTANCE_RETRY_S):
                 calibration = dict(source)
                 for key in ('imu_topic', 'imu_assisted', 'short_term_compensation',
@@ -1577,17 +1584,22 @@ class RgbdSession:
                     info.r = np.eye(3).ravel().tolist()
                     info.p = [k[0], 0., k[2], 0., 0., k[4], k[5], 0., 0., 0., 1., 0.]
                     setattr(out, field, info)
-                if hasattr(self,'stage_times'):
-                    with self.lock:self.stage_times['decode'].append(max(0,time.monotonic_ns()-decode_started))
+                decode_ns = max(0, time.monotonic_ns() - decode_started)
+                if hasattr(self, 'stage_times'):
+                    with self.lock:
+                        self.stage_times['decode'].append(decode_ns)
                 wait_started=time.monotonic_ns()
                 covered=self._wait_for_imu(capture_stamp, deadline=imu_deadline)
-                if hasattr(self,'stage_times'):
-                    with self.lock:self.stage_times['imu_wait'].append(max(0,time.monotonic_ns()-wait_started))
+                wait_ns = max(0, time.monotonic_ns() - wait_started)
+                if hasattr(self, 'stage_times'):
+                    with self.lock:
+                        self.stage_times['imu_wait'].append(wait_ns)
                 if not covered:
                     with self.lock:
                         self.counts['dropped_pairs'] += 1
                     continue
                 probe_deadline = None
+                should_publish = False
                 with self.lock:
                     self._drain_imu()
                     ready = (self.gate.state != 'lost' if self.fusion is not None else
@@ -1631,8 +1643,10 @@ class RgbdSession:
                                 probe_deadline = min(probe_deadline, time.monotonic_ns() + reply_ns)
                             self.probe_stamp = capture_stamp
                             self.probe_ack.clear()
-                        self.rgbd.publish(out)
                         self.counts['pairs'] += 1
+                        should_publish = True
+                if should_publish and not self.stop_event.is_set():
+                    self.rgbd.publish(out)
                 if probe_deadline is not None and not self.stop_event.is_set():
                     # Native odometry has one processing slot. Release the
                     # session lock while it registers this actual capture.

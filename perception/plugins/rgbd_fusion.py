@@ -376,7 +376,9 @@ class ShortTermFusion:
                 self.state, self.reason = 'coasting', 'camera frames delayed'
                 self._start_pause()
             if self.last_visual_wall and now_ns-self.last_visual_wall > self.bridge_budget_ns:
-                self.fault('visual correction absent beyond the inertial bridge')
+                self._start_pause()
+                if now_ns-self.last_visual_wall > self.bridge_budget_ns:
+                    self.fault('visual correction absent beyond the inertial bridge')
         return self.state
 
     def _expire(self, stamp):
@@ -483,7 +485,12 @@ class ShortTermFusion:
                 if np.linalg.norm(vel_est) <= 1.5:
                     velocity = vel_est
             bg = prior.get('bg', np.zeros(3))
-            ba = prior.get('ba', np.zeros(3))
+            if 'ba' in prior:
+                ba = prior['ba']
+            else:
+                _, r_vis = pose_values(pose)
+                g_norm = gravity / np.linalg.norm(gravity) * 9.80665
+                ba = np.clip(accel.mean(axis=0) + r_vis.T @ g_norm, -0.5, 0.5)
             self.filter = InertialFilter.from_prior(stamp, pose, velocity, gravity, bg, ba, self.lever)
             self.good = 1
             return True
@@ -615,6 +622,7 @@ class ShortTermFusion:
                 self._accept_correction(stamp, visual_pose, depth)
             else:
                 self.state, self.reason = 'coasting', reason or 'visual observation rejected'
+                self._start_pause()
                 if age <= MAX_FRAME_AGE_NS:
                     self._assist_with_geometry(stamp, depth, now_ns, diagnostic)
                 diagnostic['corrected_sigma_m'] = self.position_sigma() if self.aid == 'depth_geometry' else None
