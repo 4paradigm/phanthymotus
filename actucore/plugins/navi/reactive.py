@@ -12,12 +12,16 @@ import math
 
 import numpy as np
 
+from . import dwa as dwa_mod
+
 
 @dataclass
 class Avoidance:
     near_points: np.ndarray = field(default_factory=lambda: np.empty((0, 4), dtype=float))
     near_still_s: float = 0.
     last_heading: float = 0.
+    last_vx: float = 0.
+    last_wz: float = 0.
     side: int = 0
     remaining: float = 0.
     target_room: float = 0.
@@ -511,7 +515,50 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
     room = min(best_reach, front_clearance) - stop_line
     obstacle_cap = braking_speed(room, braking, hold)
     non_goal_cap = braking_speed(best_reach - stop_line, braking, hold)
-    cap = min(obstacle_cap, braking_speed(target_room, braking, hold))
+    target_cap = braking_speed(target_room, braking, hold)
+    cap = min(obstacle_cap, target_cap)
+
+    # Unified DWA local trajectory planner (shared by navigate_to & navigate_to_place).
+    # Evaluates constant-curvature arcs against the full fused obstacle set (live depth +
+    # 2D LiDAR + blind-zone memory) with smoothness and doorway-centering clearance cost.
+    def _yaw_at_floor(floor, error):
+        if abs(error) < max(.045, .24 * floor) or floor > yaw_limit:
+            return 0.
+        return math.copysign(min(yaw_limit, max(floor, abs(yaw_gain * error))), error)
+
+    nom_corr = best_heading - .33 * measured[2]
+    if best_heading * measured[2] < 0.:
+        nom_corr = best_heading
+    nom_w = _yaw_at_floor(yaw_floor, nom_corr) if nom_corr * best_heading > 0. else 0.
+    nom_v = min(speed * max(0., math.cos(best_heading)), cap)
+    dwa_v_max = min(speed, target_cap)
+    if (dwa_v_max > 0. and cap > 0. and target_room > .05 and abs(desired_yaw) <= 1.05
+            and (front_clearance is None or front_clearance > stop_line + .02)):
+        dwa_res = dwa_mod.solve(
+            combined, desired_yaw, target_room,
+            v_cur=measured[0] if abs(measured[0]) > 1e-3 else state.last_vx,
+            w_cur=measured[2] if abs(measured[2]) > 1e-3 else state.last_wz,
+            v_max=dwa_v_max, w_max=yaw_limit,
+            v_floor=max(forward_floor, .03) if state.side_limited else forward_floor,
+            w_floor=yaw_floor,
+            half_width=half_width, rear=rear, margin=margin,
+            turn_radius=turn_radius, braking=braking, hold=hold,
+            stop_line=stop_line, dt=dt,
+            nominal_v=nom_v, nominal_w=nom_w,
+            side_coverage=side_coverage,
+        )
+        if dwa_res is not None:
+            vx_out = min(dwa_res.vx, cap)
+            min_fwd = max(forward_floor, .03) if state.side_limited else forward_floor
+            if vx_out >= min_fwd and vx_out > 0.:
+                static_floor = yaw_floor if standstill_floor is None else standstill_floor
+                pivot_err = best_heading if abs(best_heading) >= abs(desired_yaw) else desired_yaw
+                state.standstill_wz = _yaw_at_floor(static_floor, pivot_err) if pivot_err else None
+                state.last_vx = vx_out
+                state.last_wz = dwa_res.wz
+                state.forward_below_floor = False
+                return vx_out, dwa_res.wz
+
     forward = min(speed * max(0., math.cos(best_heading)), cap)
     if (forward_floor > 0. and target_observed and not state.side_limited
             and abs(best_heading) <= .45 and target_room > .10 and room > .05
@@ -571,10 +618,16 @@ def command(obstacles, target_yaw, target_room, state, *, front, rear, half_widt
             return 0., fallback_wz
 
     if correction * best_heading <= 0.:
+        state.last_vx, state.last_wz = forward, 0.
         return forward, 0.
 
     if forward:
-        return forward, yaw_at(yaw_floor, correction)
+        wz_out = yaw_at(yaw_floor, correction)
+        state.last_vx, state.last_wz = forward, wz_out
+        return forward, wz_out
     if front_clearance < pivot_floor - 1e-4:
+        state.last_vx, state.last_wz = 0., 0.
         return 0., 0.
-    return 0., (state.standstill_wz or 0.) if state.turn_clear else 0.
+    wz_out = (state.standstill_wz or 0.) if state.turn_clear else 0.
+    state.last_vx, state.last_wz = 0., wz_out
+    return 0., wz_out
