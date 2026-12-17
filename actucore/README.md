@@ -68,16 +68,24 @@ SmolVLA 的天花板是 `max_action_dim: 32` —— 训练时把动作补到 32 
 
 `mock` 的用途不是演示，是**在接任何模型之前验证整条通路**——画布连线、协商、消息构造、驱动侧检查链、watchdog、拔网线。它按各关节半行程的比例构造，因此**在结构上就出不了限位**，默认幅度很小。
 
+### 接线与执行
+
+- **绑定相机。** 将图像端口接入 VLA，按模型需要接入 `state/joint`。视角按 `camera_info.id` 识别，不按接线顺序。若要指定模型键，实例配置 `camera_map` 须以实际图像话题为键，逐路填写完整 `camera_id`、视角 `role` 和模型键 `cam_key`。
+- **选择执行模式。** `execution_mode` 默认 `continuous`，按协商频率逐步下发。`sync_chunk` 要求 VLA 与同一 Servo 构成反馈环，双方协商执行预算；收到真实完成且已静止的回执后，才用新观测推理下一块。详见[同步块契约](../docs/vla-sync-chunk.md)。
+- **探测能力。** `info()` 默认不探测。启动前可用 `info(probe=true)` 按已保存的配置查询云端能力或读取本地 SmolVLA 的 `config.json`，不加载权重，也不启动任务。
+- **启动不等于执行。** `start` 在加载期间可先返回 `loading`，就绪后进入 `paused`（`_execution_armed=False`）。即使已有 `task`，也不会自动推理或下发动作。Agent 开始或切换任务须传非空自然语言指令，例如 `execute(task="把红杯放到托盘上")`。本次启动后首次成功 `execute` 之前，`resume` 会被拒绝。
+- **同步复位。** 只有操作员确认下游已停稳后，才可调用 `reset_sync(confirm_stopped=true)`。卡片须已协商 `sync_chunk`，已暂停或停止、不在启停中且推理线程已退出。复位清除本地租约和旧观测，不会让设备停机或自动恢复执行。
+
 安全上这张卡片自己只做很少的事：
 
 - **不自启动。** bundle 生命周期的 `start()` 故意什么都不做，策略不能因为容器重启就继续跑。
 - **不声明 `x-completion`。** 策略跑到被停为止，没有"完成"；声明了会让一个 ACP pending 挂住整张卡片的生命周期，把其它所有 actuator 堵在 barrier 后面。
-- **`x-resource` + 两个 interrupt hook** 都指向 `stop`。
+- **`x-resource`** 声明占用的资源；两个中断钩子都调用 `interrupt`，停止下发并丢弃旧计划，不销毁卡片。
 - 推理失败时**发布空**而不是重发上一条：接收端的 watchdog 会让机械臂停住，而重发会让它继续按一个已经不在跑的策略动。
 
 真正保证安全的东西在驱动侧 —— `common/control.ControlSink` 逐条检查、静默即 hold、受力即停。这个分工是刻意的：actucore 这个进程可能崩溃、被 OOM kill、或者丢掉网络，这三种情况都不能是"机器人靠它停下来"。
 
-协议见 `phanthymotus-driver/README_dev.md` §「Continuous Control」，设计见 `docs/vla-integration.md`。
+协议见 `phanthymotus-driver/README_dev.md` §「Continuous Control」，设计见 [VLA 接入方案](../docs/vla-integration.md)。
 
 ```bash
 cd actucore && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests -q

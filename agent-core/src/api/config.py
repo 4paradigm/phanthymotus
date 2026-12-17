@@ -121,15 +121,19 @@ async def get_project_running():
 
 # ── Start / Stop Project (统一入口) ─────────────────────────────────────────────
 
-def _is_passive_recorder_card(card: dict | None, connections=(), *, require_registered: bool = False) -> bool:
-    if not isinstance(card, dict) or card.get('toolName') != 'recorder' or not card.get('id'):
+def _is_passive_tap_card(card: dict | None, connections=(), *, require_registered: bool = False) -> bool:
+    def tap_inputs(ports):
+        if not isinstance(ports, list):
+            return False
+        formats = [str(port.get('format') or '') for port in ports if isinstance(port, dict)]
+        return '*' in formats and not any(fmt.startswith('control/') for fmt in formats)
+
+    if not isinstance(card, dict) or not card.get('id'):
         return False
-    if (card.get('topicOut')
-            or any(conn.get('fromCardId') == card['id'] for conn in connections or [])
-            or any(str(port.get('format') or '').startswith('control/')
-                   for port in card.get('topicIn') or [] if isinstance(port, dict))):
+    if (card.get('topicOut') or not tap_inputs(card.get('topicIn'))
+            or any(conn.get('fromCardId') == card['id'] for conn in connections or [])):
         return False
-    tool = find_tool(card.get('mcpId') or '', 'recorder')
+    tool = find_tool(card.get('mcpId') or '', card.get('toolName') or '')
     if not tool:
         return not require_registered
     if tool.get('type') != 'processor' or tool.get('topic_out'):
@@ -137,9 +141,7 @@ def _is_passive_recorder_card(card: dict | None, connections=(), *, require_regi
     schema = tool.get('inputSchema')
     if isinstance(schema, dict) and (schema.get('x-is-dangerous') or schema.get('x-resource')):
         return False
-    ports = [port for port in tool.get('topic_in') or [] if isinstance(port, dict)]
-    return (any(port.get('format') == '*' for port in ports)
-            and not any(str(port.get('format') or '').startswith('control/') for port in ports))
+    return tap_inputs(tool.get('topic_in'))
 
 
 def _vla_servo_feedback_links(cards, connections):
@@ -156,7 +158,7 @@ def _vla_servo_feedback_links(cards, connections):
     for src, links in controls.items():
         if (by_id.get(src) or {}).get('toolName') != 'vla':
             continue
-        commands = [link for link in links if not _is_passive_recorder_card(
+        commands = [link for link in links if not _is_passive_tap_card(
             by_id.get(link.get('toCardId')), connections)]
         if len(commands) != 1:
             continue
@@ -1077,8 +1079,8 @@ async def _do_start_project_impl():
                 return False
             if verified_passive is not None:
                 return id(other) in verified_passive
-            return _is_passive_recorder_card(cards_by_id.get(other.get('toCardId')), connections,
-                                             require_registered=True)
+            return _is_passive_tap_card(cards_by_id.get(other.get('toCardId')), connections,
+                                        require_registered=True)
 
         return not any(
             (other.get('fromCardId') == link.get('fromCardId')
@@ -1239,7 +1241,7 @@ async def _do_start_project_impl():
                 sources.append(tool_name)
             elif reachable:
                 if (payload and not descriptor and not payload.get('topic_out')
-                        and _is_passive_recorder_card(target, connections, require_registered=True)):
+                        and _is_passive_tap_card(target, connections, require_registered=True)):
                     verified_passive.add(id(conn))
             else:
                 unreachable.append(tool_name)
@@ -1502,6 +1504,7 @@ async def _stop_cards(cards, progress: bool = False, *, connections=(), layout_c
         from mcp_client import call_tool_direct
 
         async def interrupt():
+            # Call directly so mcp_call_tool cannot replay config RPCs before interrupt.
             reply = await call_tool_direct(vla['mcpId'], vla['toolName'],
                                            {'action': 'interrupt', 'instance_id': vla['id']})
             if reply.get('state') not in ('interrupted', 'idle') or reply.get('error'):

@@ -16,6 +16,7 @@ WEB_JS = Path(__file__).resolve().parents[1] / 'web' / 'js'
     'mixed', 'mixed-dynamic', 'mixed-depth', 'depth-first', 'single', 'manual', 'duplicate',
     'probe', 'probe-clean', 'probe-error', 'late-probe', 'budget-update', 'budget-clamp',
     'recorder-tap', 'recorder-offline', 'recorder-active', 'stale-error', 'probe-failed',
+    'tap-passive', 'tap-output', 'tap-outgoing', 'tap-control', 'tap-no-wildcard',
     'port-only', 'port-and-calibration', 'port-null', 'port-schema', 'port-topic', 'port-format', 'port-id',
     'port-duplicate-calibration', 'port-bad-calibration',
 ])
@@ -126,8 +127,14 @@ if (scenario.startsWith('port-')) {
   camera.topic_out[1].camera_info = scenario === 'port-null' ? null : meta;
 }
 if (scenario === 'ambiguous') layout.connections.push(edge('v', 'missing', 0, 0, 'control/joint'));
-if (['recorder-tap', 'recorder-offline', 'recorder-active'].includes(scenario)) {
-  layout.cards.push({...card('r', 'perc', 'recorder'), topicIn: [{format: '*'}], topicOut: []});
+if (scenario.startsWith('recorder-') || scenario.startsWith('tap-')) {
+  const tap = {...card('r', 'perc', scenario.startsWith('tap-') ? 'audit_sink' : 'recorder'),
+               topicIn: [{format: '*'}], topicOut: []};
+  if (scenario === 'tap-output') tap.topicOut.push({format: 'data/json'});
+  if (scenario === 'tap-outgoing') layout.connections.push(edge('r', 'c', 0, 0, 'data/json'));
+  if (scenario === 'tap-control') tap.topicIn.push({format: 'control/joint'});
+  if (scenario === 'tap-no-wildcard') tap.topicIn = [{format: 'data/json'}];
+  layout.cards.push(tap);
   layout.connections.push(edge('v', 'r', 0, 0, 'control/joint'));
 }
 const mixed = ['mixed', 'mixed-dynamic', 'duplicate'].includes(scenario) || depth;
@@ -175,7 +182,7 @@ globalThis.fetch = async (url, opt) => {
   if (tool === 'servo') return reply({control_interface: {
     control_interface: 'motus.control/1', mode: 'joint_position', dof: 1, sync_chunk: budget,
   }});
-  if (tool === 'recorder') {
+  if (tool === 'recorder' || tool === 'audit_sink') {
     if (scenario === 'recorder-offline') return rpc({code: 500, message: 'offline'});
     if (scenario === 'recorder-active') return reply({state: 'idle', control_interface: {control_interface: 'motus.control/1'}});
     return reply({state: 'idle', topic_out: []});
@@ -383,7 +390,7 @@ else if (probeScenario) {
     assert.equal(selectFor('/actual').value, 'manual_rgb');
     assert(optionValues(selectFor('/actual')).includes('manual_rgb'));
     assert.deepEqual(JSON.parse(map.value), saved.camera_map);
-  } else if (scenario === 'empty' || scenario === 'hidden' || scenario === 'recorder-tap' || scenario === 'stale-error' || scenario === 'probe-failed') {
+  } else if (['empty', 'hidden', 'recorder-tap', 'tap-passive', 'stale-error', 'probe-failed'].includes(scenario)) {
     assert.equal(JSON.parse(sync.value).exec_steps, 6);
     if (scenario === 'hidden') { mode.value = 'continuous'; await mode.fire('change'); }
     if (scenario === 'stale-error') {

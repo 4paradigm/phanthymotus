@@ -391,7 +391,7 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
     vla = {'id': 'paired-vla', 'mcpId': 'actu', 'toolName': 'vla'}
     servo = {'id': 'paired-servo', 'mcpId': 'driver', 'toolName': 'servo'}
     other = {'id': 'unrelated-servo', 'mcpId': 'driver', 'toolName': 'servo'}
-    recorder = {'id': 'passive-recorder', 'mcpId': 'trace', 'toolName': 'recorder'}
+    recorder = {'id': 'passive-recorder', 'mcpId': 'trace', 'toolName': 'recorder', 'topicIn': [{'format': '*'}]}
     pair = [servo, vla] if reverse else [vla, servo]
     cards = pair + [other, recorder]
     config_mod.main['canvas_layout'] = {'cards': cards, 'connections': [
@@ -475,7 +475,7 @@ def test_removed_pair_uses_outgoing_layout_with_retained_recorder(rig, monkeypat
 
     vla = {'id': 'v', 'mcpId': 'actu', 'toolName': 'vla'}
     servo = {'id': 's', 'mcpId': 'driver', 'toolName': 'servo'}
-    tap = {'id': 'r', 'mcpId': 'trace', 'toolName': 'recorder'}
+    tap = {'id': 'r', 'mcpId': 'trace', 'toolName': 'audit_sink', 'topicIn': [{'format': '*'}]}
     cards = [vla, servo, tap]
     config_mod.main['canvas_layout'] = {'cards': cards, 'connections': [
         {'fromCardId': 'v', 'toCardId': 's', 'format': 'control/joint'},

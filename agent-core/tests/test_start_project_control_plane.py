@@ -418,16 +418,23 @@ def test_sync_extension_only_reaches_a_single_control_link(driver, wiring):
 
 @pytest.mark.parametrize('tap', [
     'passive', 'unregistered', 'offline', 'live-descriptor', 'live-output', 'actuator',
-    'dangerous', 'resource', 'teleop', 'non-control',
+    'dangerous', 'resource', 'teleop', 'non-control', 'other-tool', 'control', 'no-wildcard', 'output',
 ])
-def test_only_a_verified_recorder_tap_preserves_sync_extension(driver, monkeypatch, tap):
+def test_only_a_verified_tap_preserves_sync_extension(driver, monkeypatch, tap):
     recorder = 'card-recorder'
+    name = 'audit_sink' if tap == 'other-tool' else 'recorder'
     servo = {**ARM_DESCRIPTOR, 'sync_chunk': {'schema': 'motus.sync_chunk/1'}}
     driver.descriptors[ARM] = servo
-    registration = {'name': 'recorder', 'type': 'processor', 'topic_in': [{'format': '*'}],
+    registration = {'name': name, 'type': 'processor', 'topic_in': [{'format': '*'}],
                     'inputSchema': {'type': 'object'}}
     if tap == 'actuator':
         registration['type'] = 'actuator'
+    elif tap == 'control':
+        registration['topic_in'].append({'format': 'control/joint'})
+    elif tap == 'no-wildcard':
+        registration['topic_in'] = [{'format': 'data/json'}]
+    elif tap == 'output':
+        registration['topic_out'] = [{'format': 'data/json'}]
     elif tap == 'dangerous':
         registration['inputSchema']['x-is-dangerous'] = True
     elif tap == 'resource':
@@ -439,8 +446,8 @@ def test_only_a_verified_recorder_tap_preserves_sync_extension(driver, monkeypat
     elif tap == 'live-output':
         driver.topic_outs[recorder] = [{'topic': '/fixture/trace', 'format': 'data/json'}]
     monkeypatch.setattr(config_api, 'find_tool', lambda mcp, tool:
-                        registration if (mcp, tool) == ('mcp-recorder', 'recorder') and tap != 'unregistered' else {})
-    cards = [_card(VLA, 'vla'), _card(ARM, 'servo'), _card(recorder, 'recorder')]
+                        registration if (mcp, tool) == (f'mcp-{name}', name) and tap != 'unregistered' else {})
+    cards = [_card(VLA, 'vla'), _card(ARM, 'servo'), dict(_card(recorder, name), topicIn=[{'format': '*'}])]
     links = [_conn(VLA, ARM), _conn(VLA, recorder, fmt='data/json' if tap == 'non-control' else 'control/joint')]
     if tap == 'teleop':
         cards.append(_card(TELEOP, 'teleop'))
@@ -450,7 +457,7 @@ def test_only_a_verified_recorder_tap_preserves_sync_extension(driver, monkeypat
     assert _errors(driver.events) == []
     if tap != 'non-control':
         assert recorder in driver.infos
-    assert driver.starts[VLA]['control_interface'] == (servo if tap == 'passive' else ARM_DESCRIPTOR)
+    assert driver.starts[VLA]['control_interface'] == (servo if tap in ('passive', 'other-tool') else ARM_DESCRIPTOR)
     assert 'sync_chunk' in driver.descriptors[ARM]
 
 

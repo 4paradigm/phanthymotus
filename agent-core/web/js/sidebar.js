@@ -1411,19 +1411,19 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
     && _vlaPort({ topic_in: topicIn }, e.toPortIdx, 'in')?.format === e.format);
   // Count all control wires, including those with an invalid target or format.
   const isControl = e => typeof e.format === 'string' && e.format.startsWith('control/');
-  const isPassiveRecorder = e => {
+  const isPassiveTap = e => {
     if (!isControl(e) || e.fromCardId !== card.id) return false;
     const target = byId.get(e.toCardId);
-    if (target?.toolName !== 'recorder') return false;
-    if (Array.isArray(target.topicOut) && target.topicOut.length) return false;
+    if (!target) return false;
+    if (target.topicOut && (!Array.isArray(target.topicOut) || target.topicOut.length)) return false;
     if (links.some(other => other.fromCardId === target.id)) return false;
     const inputs = Array.isArray(target.topicIn) ? target.topicIn : [];
     return inputs.some(p => p?.format === '*')
       && !inputs.some(p => typeof p?.format === 'string' && p.format.startsWith('control/'));
   };
   const outgoing = links.filter(e => e.fromCardId === card.id && (isControl(e) || String(e.fromPortIdx) === '0'));
-  const passiveTaps = outgoing.filter(isPassiveRecorder);
-  const activeOutgoing = outgoing.filter(e => !isPassiveRecorder(e));
+  const passiveTaps = outgoing.filter(isPassiveTap);
+  const activeOutgoing = outgoing.filter(e => !isPassiveTap(e));
   const edge = activeOutgoing.length === 1 && activeOutgoing[0];
   const sink = edge && byId.get(edge.toCardId);
   const singleServo = sink?.toolName === 'servo' && edge.format === 'control/joint'

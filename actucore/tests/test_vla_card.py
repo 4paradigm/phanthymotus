@@ -477,7 +477,8 @@ def test_vla_config_rpc_does_not_log_credentials(monkeypatch, caplog, tool, acti
     import main
 
     caplog.set_level(logging.INFO)
-    cfg = {"api_key": "private-bearer-key", "endpoint": "http://private.invalid"}
+    cfg = {"api_key": "private-bearer-密钥\n'\"\\suffix", "endpoint": "http://private.invalid",
+           "cloud_model_name": "payload-only-model"}
     arguments = {**cfg, **({"action": action} if action else {})}
     bundle = object.__new__(main.ActuCoreBundle)
     bundle._plugins = [make_card()]
@@ -498,15 +499,30 @@ def test_vla_config_rpc_does_not_log_credentials(monkeypatch, caplog, tool, acti
 
     result = json.loads(call()["result"]["content"][0]["text"])
     assert all(result["config"][k] == v for k, v in cfg.items())  # Keep the RPC reply unchanged.
+    assert "tools/call" not in caplog.text
 
-    def fail(*_):
-        raise RuntimeError("could not apply " + cfg["api_key"])
+    def fail(_, args):
+        key, endpoint = args["api_key"], args["endpoint"]
+        error = RuntimeError(f"could not apply config {key} at {endpoint}: {key!r} "
+                             f"{json.dumps(key)} {json.dumps(key, ensure_ascii=False)} {arguments!r}")
+        error.__notes__ = [str(key)]
+        raise error from ValueError(endpoint)
 
     monkeypatch.setattr(bundle, "dispatch", fail)
-    assert call()["error"]["code"] == -32603
-    assert "VLA config RPC failed" in caplog.text
-    assert not any(value in caplog.text for value in cfg.values())
-    assert not any(record.exc_info for record in caplog.records)
+    error = call()["error"]
+    assert error["code"] == -32603 and "could not apply config" in error["message"]
+    record, = [r for r in caplog.records if "VLA config RPC failed" in r.getMessage()]
+    assert "RuntimeError: could not apply config" in record.getMessage()
+    trace = logging.Formatter().formatException(record.exc_info)
+    assert "Traceback" in trace and "in fail" in trace
+    for text in (caplog.text, trace, error["message"]):
+        assert not any(value in text for value in ("private-bearer-", cfg["endpoint"], cfg["cloud_model_name"]))
+
+    for field, invalid in (("api_key", 871342655), ("endpoint", ["invalid-secret"])):
+        error = call({**arguments, field: invalid})["error"]
+        assert error["message"] == f"{field} must be a string"
+        assert caplog.records[-1].exc_info and error["message"] in caplog.records[-1].getMessage()
+    assert "871342655" not in caplog.text and "invalid-secret" not in caplog.text
 
 
 def test_prefix_has_no_underscore():

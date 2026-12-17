@@ -233,6 +233,7 @@ def test_vla_servo_canvas_replays_live_config_into_actucore(monkeypatch, tmp_pat
         cards.append(dict(id='fixture-teleop', mcpId='fixture', toolName='teleop'))
         connections.append(wire('teleop', 'servo', command, 'control/joint'))
     if 'recorder' in save_order:
+        next(c for c in cards if c['toolName'] == 'recorder')['topicIn'] = [{'format': '*'}]
         connections.extend([wire('vla', 'recorder', '', 'control/joint'),
                             wire('servo', 'recorder', '', 'state/joint', '1')])
     layout = dict(cards=cards, connections=connections, execConnections=[], transform={})

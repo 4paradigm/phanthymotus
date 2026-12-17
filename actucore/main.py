@@ -31,6 +31,7 @@ logsafe.install()
 import json
 import logging
 import os
+import re
 import signal
 import threading
 import time
@@ -301,11 +302,30 @@ def make_handler():
                 log.debug(f"Client disconnected before response")
             except Exception as e:
                 if is_vla_config:
-                    log.error("VLA config RPC failed: %s", type(e).__name__)
+                    # Exceptions can interpolate individual values or dump the entire config.
+                    secrets = set()
+                    for key in ("api_key", "endpoint"):
+                        value = args.get(key)
+                        if value is not None and not isinstance(value, str):
+                            message = f"{key} must be a string"
+                            break
+                        if value:
+                            secrets.update((value, repr(value)[1:-1], json.dumps(value)[1:-1],
+                                            json.dumps(value, ensure_ascii=False)[1:-1]))
+                    else:
+                        message = str(e)
+                        for value in sorted(secrets, key=len, reverse=True):
+                            message = message.replace(value, "[redacted]")
+                        # Bound the diagnostic and omit even a truncated dict/JSON dump.
+                        message = re.sub(r"\{.*\}|\{.*", "[redacted]", message[:_LOG_ARG_CHARS], flags=re.S)
+                    # Retain call sites, not the original exception, its cause or its notes.
+                    safe = Exception(f"{type(e).__name__}: {message}")
+                    log.error("VLA config RPC failed: %s", safe, exc_info=(Exception, safe, e.__traceback__))
                 else:
                     log.error(f"RPC error: {e}", exc_info=True)
+                    message = str(e)
                 try:
-                    err(-32603, str(e))
+                    err(-32603, message)
                 except BrokenPipeError:
                     pass
 

@@ -153,18 +153,24 @@ def test_joint_feedback_starts_servo_before_policy_in_either_layout_order(pair):
     assert order(cards, conns) == ['servo', 'camera', 'vla', 'downstream']
 
 
-@pytest.mark.parametrize('has_output', [False, True], ids=['passive', 'with-output'])
-def test_recorder_tap_preserves_feedback_order_only_if_passive(has_output):
-    cards = [card(tool, tool) for tool in ('recorder', 'vla', 'servo', 'camera')]
+@pytest.mark.parametrize('shape', ['passive', 'output', 'outgoing', 'control', 'no-wildcard'])
+def test_unregistered_tap_preserves_feedback_order_only_if_passive(shape):
+    tap = card('recorder', 'audit_sink')
+    tap['topicIn'] = [{'format': 'data/json' if shape == 'no-wildcard' else '*'}]
+    if shape == 'control':
+        tap['topicIn'].append({'format': 'control/joint'})
+    if shape == 'output':
+        tap['topicOut'] = [{'format': 'data/json'}]
+    cards = [tap, card('vla', 'vla'), card('servo', 'servo'), card('camera', 'camera')]
     conns = [dict(conn('vla', 'servo', '/cmd'), format='control/joint'),
              dict(conn('servo', 'vla', '/joints'), format='state/joint'),
              dict(conn('vla', 'recorder', '/cmd'), format='control/joint'),
              dict(conn('servo', 'recorder', '/joints'), format='state/joint'),
              dict(conn('camera', 'recorder', '/image'), format='image/jpeg')]
-    if has_output:
-        conns.append(conn('recorder', 'vla', '/recorded'))
+    if shape == 'outgoing':
+        conns.append(conn('recorder', 'other', '/recorded'))
     ordered, cyclic = order_cards_by_dependency(cards, conns)
-    if has_output:
+    if shape != 'passive':
         assert [c['id'] for c in ordered] == ['camera']
         assert [c['id'] for c in cyclic] == ['recorder', 'vla', 'servo']
     else:

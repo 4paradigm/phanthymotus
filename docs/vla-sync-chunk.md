@@ -42,6 +42,8 @@ Driver 的 `control_interface.sync_chunk` 为同一组上限，并显式声明 `
 | VLA 回执检查 | 5 秒 | 前两步均成功后，确认 `session_id`、`generation` 未变且 `sync_lease_pending` 为 `false`。 |
 | VLA `stop` | 5 秒 | 仅当前三步均成功才停止 VLA；否则报告失败并保留回执订阅。 |
 
+画布上只删除 Servo、保留 VLA 时，不走上述四阶段成对停机流程；若未确认的租约超时（`sync_phase: blocked`），操作员须确认下游已停稳，待 VLA 暂停或停止且推理线程退出后，再显式调用 `reset_sync(confirm_stopped=true)`。
+
 ## 四道返回门与块完成
 
 1. 健康探测独立定期刷新带有效期的缓存。缓存未知、过期或失败不发起新推理，不阻塞正在回放的块。ROS 定时器只观察结果，不做 HTTP。推理只有一项在途；供应端超时后未返回的调用不会释放给另一项推理。
