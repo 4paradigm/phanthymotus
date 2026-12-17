@@ -2710,7 +2710,7 @@ class Event:
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
-        local_finish = LocalFinish() if local_text else None
+        local_finish = LocalFinish() if local_text and not trigger_event.get('_voice_text') else None
         turn_tools = self._sys_tools
         if local_finish:
             turn_tools = {**turn_tools, **_build_system_tools([('finish', local_finish.__call__)])}
@@ -2765,6 +2765,7 @@ class Event:
         truncate_keep = llm_cfg.get('truncate_keep_rounds', 50)
         absolute_max = max_rounds * 5  # 绝对上限防死循环
         response    = None
+        web_finish_only = False
         decisions   = []
         turn_messages = self._current_turn  # alias for brevity
         _turn_usage = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0}
@@ -2953,6 +2954,7 @@ class Event:
                 print(f'[decision] {_bad} is not a tool name — the model repeated the '
                       f'MCP id; corrected before dispatch')
             if web_reply and (calls := response.get('tool_calls')):
+                web_finish_only = len(calls) == 1 and calls[0]['function']['name'] == finish_tool
                 # Drop obsolete calls before dispatch and history. Text emitted alongside
                 # a rejected call may be internal reasoning and is never a final answer.
                 accepted = [call for call in calls if web_tool_allowed(call['function']['name'])]
@@ -3432,9 +3434,11 @@ class Event:
         import ros2_bridge
         output = response.get('content', '') if response else ''
         if local_finish and response and response.get('tool_calls'):
-            output = local_finish.answer
-        if web_reply and not output:
-            output = '本轮未生成可显示的答复。'
+            # Only a sole, executed web finish can close an answer written in content.
+            use_final_content = web_finish_only and local_finish.answer == ''
+            output = output if use_final_content else (local_finish.answer or '')
+        if web_reply:
+            output = (output or '').strip() or '本轮未生成可显示的答复。'
         decision = {
             'text': output,
             'decisions': decisions,

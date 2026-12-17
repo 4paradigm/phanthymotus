@@ -120,7 +120,7 @@ async def test_retrieval_falls_back_to_normal_tools(hotel, state, monkeypatch):
 
 
 @pytest.mark.parametrize('source', [
-    'dds:/remote_control/message', 'dds:/mic/audio/asr_event', 'dds:/other/input',
+    'dds:/remote_control/message', 'dds:/other/input',
 ])
 async def test_local_answer_uses_existing_decision_topic(local_turn, source):
     frame, request = await local_turn(source, {'answer': '请到一楼礼宾台。'}, content='内部过程')
@@ -172,31 +172,74 @@ async def test_web_question_can_still_query_current_sensor_data(local_turn):
     assert [step['tool_calls'][0]['name'] for step in frame['decisions']] == ['raw_input_info', 'finish']
 
 
-async def test_obsolete_web_calls_do_not_publish_thoughts_or_retry(local_turn):
+@pytest.mark.parametrize('args', [None, {}])
+async def test_obsolete_web_calls_do_not_publish_thoughts_or_retry(local_turn, args):
     rejected = {'id': 'reply', 'type': 'function', 'function': {
         'name': 'mcp__channel__channel_reply', 'arguments': '{}',
     }}
-    frame, _ = await local_turn('dds:/remote_control/message', None,
+    frame, _ = await local_turn('dds:/remote_control/message', args,
                                 content='内部过程', extra=[rejected])
     assert frame['text'] == '本轮未生成可显示的答复。'
-    events = [call.args[0]['type'] for call in llm.push_event.await_args_list]
-    assert 'mcp_call' not in events
-    assert 'llm_retry' not in events
+    events = [call.args[0] for call in llm.push_event.await_args_list]
+    assert [event['payload']['tool'] for event in events if event['type'] == 'mcp_call'] == (
+        [] if args is None else ['finish']
+    )
+    assert all(event['type'] != 'llm_retry' for event in events)
 
 
-@pytest.mark.parametrize('args', [None, {}])
+@pytest.mark.parametrize('args', [None, {}, {'answer': ' '}])
 async def test_web_output_does_not_retry_for_missing_speech(local_turn, args, monkeypatch):
     import hooks
     monkeypatch.setattr(llm, '_narration_enabled', lambda: True)
     monkeypatch.setattr(hooks, 'has_bindings', lambda name: name == 'on_notify')
-    text = '美国位于北美洲。' if args is None else '内部过程'
+    text = '美国位于北美洲。'
     frame, _ = await local_turn('dds:/remote_control/message', args, content=text)
-    assert frame['text']
-    if args is None:
-        assert frame['text'] == text
-    else:
-        assert frame['text'] != text
+    assert frame['text'] == text
     assert all(call.args[0]['type'] != 'llm_retry' for call in llm.push_event.await_args_list)
+
+
+async def test_web_empty_finish_requires_successful_dispatch(local_turn, monkeypatch):
+    monkeypatch.setattr(llm, '_acp_barrier', AsyncMock(return_value={'status': 'cancelled'}))
+    frame, _ = await local_turn('dds:/remote_control/message', {}, content='未完成的操作过程')
+    assert frame['text'] == '本轮未生成可显示的答复。'
+
+
+async def test_voice_with_knowledge_uses_existing_speaker_and_finish_barrier(hotel, monkeypatch):
+    import hooks
+
+    layout = config.main['canvas_layout']
+    layout['cards'].append({'id': 'mic', 'mcpId': 'perception', 'toolName': 'asr'})
+    topic = '/mic/audio/asr_event'
+    layout['connections'].append({'fromCardId': 'mic', 'toCardId': 'core', 'fromTopic': topic})
+    speak = 'mcp__speaker__tts'
+    schema = {'name': speak, 'parameters': {'type': 'object'}}
+    layout['execConnections'].append({'fromCardId': 'core', 'toMcpId': 'speaker', 'toToolName': 'tts'})
+    monkeypatch.setattr(llm.mcp_client, 'registry', {'speaker': {
+        'online': True, 'schemas': {speak: schema},
+    }})
+    monkeypatch.setattr(hooks, '_registry', {})
+    hooks.register('speaker', 'tts', {'on_notify': {'action': 'speak'}})
+    send = AsyncMock(return_value='已开始播报')
+    wait_for_audio = AsyncMock(return_value={'status': 'completed'})
+    monkeypatch.setattr(llm.mcp_client, 'call_tool', send)
+    monkeypatch.setattr(llm.mcp_client, 'get_pending_actions', lambda: ['audio'] if send.await_count else [])
+    monkeypatch.setattr(llm.mcp_client, 'await_pending', wait_for_audio)
+
+    answer = '失物保存 30 天。'
+    call = {'id': 'say', 'type': 'function', 'function': {'name': speak, 'arguments': json.dumps({
+        'action': 'speak', 'text': answer,
+    })}}
+    frame, request = await hotel('dds:' + topic, {}, '失物招领', extra=[call])
+    finish = next(tool['function'] for tool in request['tool_list'] if tool['function']['name'] == 'finish')
+    assert 'answer' not in finish['parameters']['properties']
+    assert 'finish(answer=' not in request['message_list'][0]['content']
+    assert '<knowledge>' in request['message_list'][-1]['content']
+    assert [step['name'] for step in frame['decisions'][0]['tool_calls']] == [speak, 'finish']
+    send.assert_awaited_once()
+    assert send.await_args.args[0] == speak
+    assert send.await_args.args[1]['text'] == answer
+    wait_for_audio.assert_awaited_once()
+    assert wait_for_audio.await_args.kwargs['scoped'] is False
 
 
 @pytest.mark.parametrize('source', ['dds:/channel/request/qq', 'dds:/battery'])
