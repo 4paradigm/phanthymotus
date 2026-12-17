@@ -46,7 +46,7 @@ log = logging.getLogger(__name__)
 DEFAULT_TOPIC = "/actucore/vla/cmd"
 _PROBE_CONFIG_KEYS = ("endpoint", "api_key", "cloud_model_name")
 _PROBE_TTL_S = 30
-_PROBE_ERROR = "模型能力探测失败，请检查已保存的云端配置后重试。"
+_PROBE_ERROR = "模型能力探测失败，请检查已保存的模型配置后重试。"
 # Which topic format to publish. Only the ones a driver can consume today; the
 # card refuses anything else rather than publishing into a void.
 # **这些串必须和驱动卡片 `topic_in[].format` 里写的**逐字相同**。** 画布连线按
@@ -252,7 +252,6 @@ class VLAPlugin:
         self._chunk: list = []
         self._chunk_index = 0
         self._chunk_obs_ms = 0
-        self._chunk_refs = None
         self._last_error = ""
         # 观测从哪一刻开始一直不来。0 表示不饿着。见 _report_starvation。
         self._starved_since = 0.0
@@ -289,7 +288,7 @@ class VLAPlugin:
                                         "description": "仅用于 reset_sync：操作员确认下游设备已停稳且不会继续执行旧块，"
                                                        "须显式传 true。只清本卡租约，不停止设备或自动恢复。"},
                     "task": {"type": "string", "description": "自然语言指令"},
-                    "probe": {"type": "boolean", "description": "info 时探测已保存的云端模型能力"},
+                    "probe": {"type": "boolean", "description": "info 时探测已保存的云端或本地模型能力"},
                     "refresh": {"type": "boolean", "description": "与 probe 一起使用，忽略探测缓存"},
                     # Handed over by agent-core from the card wired downstream.
                     # Not operator-editable: it is a reading of the other card,
@@ -442,7 +441,7 @@ class VLAPlugin:
                     # 只有服务器知道答案的名字。
                      "endpoint": {"type": "string", "scope": "shared", "x-sensitive": True,
                                  "x-show-when": {"provider": remote_providers}},
-                     "api_key": {"type": "string", "scope": "shared", "format": "password",
+                     "api_key": {"type": "string", "scope": "shared", "format": "password", "x-sensitive": True,
                                 "x-show-when": {"provider": remote_providers}},
                     "cloud_model_name": {"type": "string", "scope": "shared",
                                          "x-show-when": {"provider": remote_providers}},
@@ -776,7 +775,7 @@ class VLAPlugin:
             self._invalidate(drop_chunk=True)
             self._sync.reset_after_confirmed_stop(self._wall_ms(), time.monotonic())
             self._clear_observation()
-            self._chunk_obs_ms, self._chunk_refs, self._chunk_expiry = 0, None, 0.
+            self._chunk_obs_ms, self._chunk_expiry = 0, 0.
             self._last_error = ""
             self._starved_since = 0.
             return {"state": "paused" if self._running else "idle", "generation": self._generation,
@@ -886,19 +885,25 @@ class VLAPlugin:
             if not probe or (self._running and self._capabilities):
                 return result
             result["capabilities"] = {}  # A stopped provider's last capabilities are not live.
-            if self._cfg.get("provider") != "vla_cloud" or not self._cfg.get("endpoint"):
-                return result
-            key = tuple(self._cfg.get(name) for name in _PROBE_CONFIG_KEYS)
-            cached = self._capability_probe_cache
-            if not refresh and cached is not None and cached[0] == key and now < cached[1]:
-                result["capabilities"] = deepcopy(cached[2])
+            key = None  # Local checkpoint metadata is read afresh; only cloud probes use the TTL.
+            if result["provider"] == "vla_cloud" and self._cfg.get("endpoint"):
+                key = tuple(self._cfg.get(name) for name in _PROBE_CONFIG_KEYS)
+                cached = self._capability_probe_cache
+                if not refresh and cached is not None and cached[0] == key and now < cached[1]:
+                    result["capabilities"] = deepcopy(cached[2])
+                    return result
+            elif result["provider"] != "smolvla":
                 return result
             cfg = dict(self._cfg)
             token = self._capability_probe_token = object()
             generation = self._generation
 
         try:
-            capabilities = self._probe_cloud_capabilities(cfg)
+            if cfg["provider"] == "smolvla":
+                from .providers.smolvla import SmolVLAProvider
+                capabilities = SmolVLAProvider.probe_capabilities(cfg)
+            else:
+                capabilities = self._probe_cloud_capabilities(cfg)
         except Exception:  # No provider exception text, URL or credentials belong in the reply or log.
             capabilities = None
 
@@ -913,7 +918,8 @@ class VLAPlugin:
                 self._capability_probe_cache = None
                 result["probe_error"] = _PROBE_ERROR
             else:
-                self._capability_probe_cache = (key, time.monotonic() + _PROBE_TTL_S, capabilities)
+                if key is not None:
+                    self._capability_probe_cache = (key, time.monotonic() + _PROBE_TTL_S, capabilities)
                 result["capabilities"] = deepcopy(capabilities)
             return result
 
@@ -938,6 +944,8 @@ class VLAPlugin:
                    for name in ("provider", *_PROBE_CONFIG_KEYS)):
                 self._capability_probe_cache = None
                 self._capability_probe_token = None
+            elif self._cfg.get("provider") == "smolvla" and {"model_name", "model_dir", "models"} & args.keys():
+                self._capability_probe_token = None  # Discard any in-flight read of the previous checkpoint.
             for key, value in (args or {}).items():
                 if key not in ("action", "instance_id"):
                     self._cfg[key] = value
@@ -1486,7 +1494,6 @@ class VLAPlugin:
         self._chunk, self._chunk_index = actions, 0
         self._chunk_observation, self._chunk_expiry = obs, expiry
         self._chunk_obs_ms = stamp
-        self._chunk_refs = obs.obs_stamps_ns if obs is not None else None
 
     def _advance(self, wall, mono):
         self._collect(wall, mono)
@@ -1585,7 +1592,7 @@ class VLAPlugin:
         index, size = self._chunk_index, len(self._chunk)
         self._chunk_index += 1
         self._seq += 1
-        message = build_message(
+        return build_message(
             seq=self._seq,
             values=values,
             mode=self._descriptor.get("mode", "joint_position"),
@@ -1599,9 +1606,6 @@ class VLAPlugin:
             chunk_size=size,
             sync_chunk=sync,
         )
-        if self._chunk_refs is not None:
-            message['obs_stamps_ns'] = self._chunk_refs
-        return message
 
     # ── helpers ──────────────────────────────────────────────────────────────
 

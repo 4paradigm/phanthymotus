@@ -46,7 +46,7 @@ Driver 的 `control_interface.sync_chunk` 为同一组上限，并显式声明 `
 
 1. 健康探测独立定期刷新带有效期的缓存。缓存未知、过期或失败不发起新推理，不阻塞正在回放的块。ROS 定时器只观察结果，不做 HTTP。推理只有一项在途；供应端超时后未返回的调用不会释放给另一项推理。
 2. 返回时校验当前 `generation` 和运行状态；从最旧观测算年龄，超过 `max_infer_wait_ms` 立即拒绝。发布首步前重新核对 `state/joint` 和 `ready_topic` 的权威反馈都新鲜、两份当前实测值逐轴相等、控制权未变，再将当前实测值与冻结的推理观测比对逐轴漂移。动作块在发布任何一步前校验步数、维度、有限性；不满足任一条件整块发送 0 步。
-3. 正常动作仍由 `motus.control/1` 携带 `stamp_ms`、`obs_stamp_ms`、`ttl_ms`、`seq` 和 `chunk.index/size`。同步块另带 `execution_mode`、`session_id`、`generation`、`chunk_id`、绝对 Unix `chunk_deadline_ms`、冻结测量 `obs_state`。原始 `obs_stamp_ms` 和完整原始观测引用不被刷新。Driver 首步校验接纳窗口，块内继续检查单步 TTL、序号、步长、速度、限位、仲裁和看门狗；只对同一已接纳块不重套连续模式的观测年龄上限。墙钟用于比较消息戳，单调钟保护本机时段不因墙钟回拨而延长。
+3. 正常动作仍由 `motus.control/1` 携带 `stamp_ms`、`obs_stamp_ms`、`ttl_ms`、`seq` 和 `chunk.index/size`。同步块另带 `execution_mode`、`session_id`、`generation`、`chunk_id`、绝对 Unix `chunk_deadline_ms`、冻结测量 `obs_state`。块内 `obs_stamp_ms` 保持不变，各路纳秒时间戳仅供 VLA 内部校验，不随动作下发。Driver 首步校验接纳窗口，块内继续检查单步 TTL、序号、步长、速度、限位、仲裁和看门狗；只对同一已接纳块不重套连续模式的观测年龄上限。墙钟用于比较消息戳，单调钟保护本机时段不因墙钟回拨而延长。
 4. 发完允许的步数转为等待。`receipt_topic` 上只有与 `(source, session_id, generation, chunk_id)` 匹配的 `motus.sync_chunk/1` `kind: terminal`、`status: completed`、`stationary: true` 能结束正常块。`stamp_ms` 是测量确认时刻；重复、错代、乱序、受理 ACK 和逾期的 `completed` 均不能推进。下一次推理前，每路影像和两类状态（模型状态、权威反馈）的源毫秒时间戳必须严格大于完成戳，本地接收时刻也必须晚于本地消费回执的单调时刻。缺少完成反馈进入错误停顿，不忙等，也不拿旧帧重试。即使迟到的真实 `aborted` 证明旧块已停稳，也不会自动恢复推理；需显式重启卡片。
 
 `pause`、`interrupt`、`stop` 或新的 `execute` 使旧代推理立即失效，不等待后端响应。在同步模式，剩余未发布步也被丢弃；已发出的动作不能撤回。新任务不能覆盖尚未确认静止的旧块。传统连续模式的 `pause` 只保留已开始回放的旧计划，其仍受单步 TTL/观测年龄检查；在途或尚未接纳的结果也会被作废。Driver 断流时按原看门狗与块期限保护，不能用静默冒充取消完成。

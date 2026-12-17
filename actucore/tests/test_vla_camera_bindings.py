@@ -66,9 +66,10 @@ def test_role_pixels_survive_reversed_wires_and_callbacks(n, monkeypatch):
     monkeypatch.setattr(cloud, '_send', lambda req: request.append(req) or {'actions': [[0.0], [0.0]]})
     card._provider = cloud
     first = card.next_command()
-    assert first['obs_stamps_ns'] == obs.obs_stamps_ns
+    assert first['obs_stamp_ms'] == obs.t_capture_ms == 2000 and 'obs_stamps_ns' not in first
     callbacks[state['topic']](NS(data=json.dumps({'values': [3], 'stamp_ns': 4_000_000_000})))
-    assert card.next_command()['obs_stamps_ns'] == first['obs_stamps_ns']  # one frozen chunk
+    second = card.next_command()
+    assert second['obs_stamp_ms'] == first['obs_stamp_ms'] and 'obs_stamps_ns' not in second
     assert len(request) == 1 and request[0].selector == '/infer'
     wire = json.loads(request[0].data)['images']
     assert set(wire) == set(card._binding['cameras'])

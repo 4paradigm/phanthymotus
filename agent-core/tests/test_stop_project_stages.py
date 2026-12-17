@@ -467,3 +467,58 @@ def test_feedback_pair_stops_without_losing_the_terminal(rig, monkeypatch, rever
     assert done['type'] == 'project_stop_done'
     assert [item['card_id'] for item in done['payload']['failed']] == [
         c['id'] for c in cards if not statuses[c['id']]]
+
+
+@pytest.mark.parametrize('via', ['canvas', 'solution', 'current', 'empty', 'keep-vla', 'keep-servo'])
+def test_removed_pair_uses_outgoing_layout_with_retained_recorder(rig, monkeypatch, via):
+    from api import canvas, solutions
+
+    vla = {'id': 'v', 'mcpId': 'actu', 'toolName': 'vla'}
+    servo = {'id': 's', 'mcpId': 'driver', 'toolName': 'servo'}
+    tap = {'id': 'r', 'mcpId': 'trace', 'toolName': 'recorder'}
+    cards = [vla, servo, tap]
+    config_mod.main['canvas_layout'] = {'cards': cards, 'connections': [
+        {'fromCardId': 'v', 'toCardId': 's', 'format': 'control/joint'},
+        {'fromCardId': 's', 'toCardId': 'v', 'format': 'state/joint'},
+        {'fromCardId': 'v', 'toCardId': 'r', 'format': 'control/joint'},
+    ]}
+    calls = []
+
+    async def interrupt(mcp_id, tool, args):
+        if via in ('canvas', 'solution'):
+            assert not config_mod.main['canvas_layout']['connections']  # Already replaced.
+        calls.append((tool, args['action']))
+        return {'state': 'interrupted'}
+
+    async def call(mcp_id, req, timeout_s=None):
+        calls.append((req.tool, req.arguments['action']))
+        data = {'state': 'idle'}
+        if req.tool == 'vla' and req.arguments['action'] == 'info':
+            data.update(state='paused', session_id='old', generation=1,
+                        sync_lease_pending=('servo', 'stop') not in calls)
+        return {'code': 200, 'data': data}
+
+    monkeypatch.setattr('mcp_client.call_tool_direct', interrupt)
+    monkeypatch.setattr('api.mcp_manage.mcp_call_tool', call)
+    monkeypatch.setattr(canvas, 'notify_layout_changed', lambda *args: None)
+    if via == 'canvas':
+        monkeypatch.setattr(canvas, '_editor_session', None)
+        monkeypatch.setattr(canvas, '_editor_last_seen', 0)
+        assert run(canvas.save_layout(canvas.CanvasLayout(cards=[tap])))['code'] == 200
+    elif via == 'solution':
+        monkeypatch.setattr(canvas, 'delete_all_tool_configs', lambda: 0)
+        run(solutions._apply_canvas({'cards': [dict(tap, deviceRef='d')]}, {'d': 'trace'}))
+    elif via == 'empty':
+        assert run(api_config.stop_removed_cards(cards, [tap], connections=[])) == 2
+        assert sorted(calls) == [('servo', 'stop'), ('vla', 'stop')]
+        return
+    elif via.startswith('keep-'):
+        keep, removed = (vla, servo) if via == 'keep-vla' else (servo, vla)
+        assert run(api_config.stop_removed_cards(cards, [tap, keep])) == 1
+        assert calls == [(removed['toolName'], 'stop')]
+        return
+    else:
+        assert run(api_config.stop_removed_cards(cards, [tap])) == 2
+    assert calls == [('vla', 'interrupt'), ('vla', 'info'), ('servo', 'stop'),
+                     ('vla', 'info'), ('vla', 'stop')]
+    assert not rig.events

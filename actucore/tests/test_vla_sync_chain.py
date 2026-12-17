@@ -457,8 +457,7 @@ def assert_block(block, capture, measured):
         assert cmd["values"] == ACTIONS[i] and "gripper" not in cmd
         assert cmd["obs_state"] == measured
         assert cmd["obs_stamp_ms"] == capture
-        assert cmd["obs_stamps_ns"] == dict(state=capture * 10**6,
-                                            images={key: capture * 10**6 for key in CAMERAS})
+        assert "obs_stamps_ns" not in cmd
         assert capture <= cmd["stamp_ms"] < first["chunk_deadline_ms"]
         assert 0 < cmd["ttl_ms"] <= DESCRIPTOR["rate"]["watchdog_ms"]
         assert all(cmd[k] == first[k] for k in (*IDENTITY, "chunk_deadline_ms"))

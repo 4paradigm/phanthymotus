@@ -315,6 +315,32 @@ def test_info_answers_before_anything_has_started():
     assert "mock" in info["providers_available"]
 
 
+def test_smolvla_probe_reads_only_the_saved_checkpoint_metadata(tmp_path, monkeypatch, caplog):
+    from plugins.vla.providers.smolvla import SmolVLAProvider
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("metadata probe must not construct a provider, load weights or query the cloud")
+
+    monkeypatch.setattr(SmolVLAProvider, "__init__", unexpected)
+    monkeypatch.setattr(VLAPlugin, "_probe_cloud_capabilities", unexpected)
+    models = {"local": {"model_dir": str(tmp_path)}, "missing": {"model_dir": str(tmp_path / "absent")}}
+    (tmp_path / "config.json").write_text(json.dumps({
+        "input_features": {"observation.images.front": {"shape": [3, 224, 224]}, "observation.state": {}},
+        "output_features": {"action": {"shape": [6]}}, "fps": 20, "n_action_steps": 12,
+    }))
+    card = make_card(provider="smolvla", models=models, model_name="local")
+    result = card.dispatch("info", {"probe": True, "model_name": "missing"})
+    caps = result["capabilities"]
+    assert result["state"] == "idle" and caps["model"] == "local"
+    assert caps["camera_keys"] == ["front"] and caps["needs_state"] and caps["image_size"] == 224
+    assert (caps["action_dim"], caps["chunk_size"], caps["control_hz"]) == (6, 12, 20)
+    assert not card.dispatch("info", {})["capabilities"]
+    card.dispatch("config", {"model_name": "missing"})
+    failed = card.dispatch("info", {"probe": True})
+    assert failed["capabilities"] == {} and failed["probe_error"]
+    assert str(tmp_path) not in json.dumps([result, failed]) + caplog.text
+
+
 @pytest.mark.parametrize(("timeout", "budget"), [(None, 500), (75, 75), (9000, 1500)])
 def test_capability_probe_uses_saved_endpoint_and_monotonic_cache(monkeypatch, timeout, budget):
     from plugins.vla.providers import vla_cloud
@@ -695,6 +721,7 @@ def test_cloud_credentials_and_private_endpoint_are_marked_in_generated_schema()
     schema = make_card(provider="vla_cloud", endpoint=endpoint, api_key=key).get_tools()[0]["configSchema"]
     props = schema["properties"]
     assert props["api_key"]["format"] == "password"
+    assert props["api_key"]["x-sensitive"] is True
     assert props["endpoint"]["x-sensitive"] is True
     assert endpoint not in json.dumps(schema) and key not in json.dumps(schema)
 
@@ -2047,7 +2074,8 @@ def test_continuous_tick_keeps_the_frozen_observation_across_pause(monkeypatch):
     first, = publisher.messages
     assert first["chunk"] == {"index": 0, "size": 2}
     assert first["values"] == [-0.25] * 7
-    assert first["obs_stamps_ns"] == obs.obs_stamps_ns
+    assert first["obs_stamp_ms"] == obs.t_capture_ms and "obs_stamps_ns" not in first
+    assert obs.obs_stamps_ns["images"]["cam0"] == obs.t_capture_ms * 10**6 + 10
 
     assert card.dispatch("pause", {})["chunk_pending"] == 1
     _feed_observation(card, obs.t_capture_ms + 1, 0.5)
@@ -2059,7 +2087,7 @@ def test_continuous_tick_keeps_the_frozen_observation_across_pause(monkeypatch):
     assert second["seq"] == first["seq"] + 1
     assert second["chunk"] == {"index": 1, "size": 2}
     assert second["values"] == [-0.125] * 7
-    assert second["obs_stamps_ns"] == first["obs_stamps_ns"]
+    assert second["obs_stamp_ms"] == first["obs_stamp_ms"] and "obs_stamps_ns" not in second
     assert provider.inferences.empty(), "resume must not replace a retained chunk"
 
 

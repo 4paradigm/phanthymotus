@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import types
+from unittest.mock import Mock
 import zlib
 
 import pytest
@@ -667,6 +668,30 @@ def test_invalid_action_numbers_are_not_returned(http, step):
     http._responses["/infer"] = {"actions": [step]}
     with pytest.raises(RuntimeError, match="invalid actions"):
         make_provider().infer(_observation())
+
+
+def test_https_handshake_failure_never_retries_or_sends_plaintext(monkeypatch):
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 8443))
+                 for ip in ("192.0.2.1", "192.0.2.2")]
+    raw, tls, request = Mock(), Mock(), Mock()
+    tls.do_handshake.side_effect = ssl.SSLError("certificate rejected")
+
+    def wrap(context, sock, *, server_hostname, do_handshake_on_connect):
+        assert sock is raw and server_hostname == "vla.internal"
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        assert not do_handshake_on_connect
+        return tls
+
+    monkeypatch.setattr(socket, "getaddrinfo", Mock(return_value=addresses))
+    monkeypatch.setattr(socket, "socket", Mock(return_value=raw))
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap)
+    monkeypatch.setattr(cloud.http.client.HTTPConnection, "request", request)
+    with pytest.raises(ssl.SSLError, match="certificate rejected"):
+        make_provider()._exchange(Mock(), cloud._Flight(time.monotonic() + 5))
+    raw.connect.assert_called_once_with(addresses[0][-1])
+    tls.do_handshake.assert_called_once_with()
+    tls.close.assert_called_once_with()
+    request.assert_not_called()
 
 
 def test_https_verifies_endpoint_identity_before_sending_bearer(loopback, tmp_path, monkeypatch):

@@ -1102,13 +1102,13 @@ async def _do_start_project_impl():
         source = cards_by_id[command['fromCardId']]
         target = cards_by_id[command['toCardId']]
         mcp_id, card_id = source.get('mcpId', ''), source['id']
-        tool = find_tool(mcp_id, 'vla')
+        tool = find_tool(mcp_id, source['toolName'])
         sink = find_tool(target.get('mcpId', ''), target.get('toolName', ''))
         port = _feedback_port(tool, command, output=True)
         _feedback_port(sink, command, output=False)
         _feedback_port(sink, feedback, output=True)
         _feedback_port(tool, feedback, output=False)
-        rows = f'tool_config:{mcp_id}:vla'
+        rows = f'tool_config:{mcp_id}:{source["toolName"]}'
         shared = config.main.get(rows) or {}
         instance = config.main.get(f'{rows}:{card_id}') or {}
         if not isinstance(shared, dict) or not isinstance(instance, dict):
@@ -1397,7 +1397,7 @@ STOP_CARD_TIMEOUT_S = 5.0
 STOP_SERVO_TIMEOUT_S = 18.0
 
 
-async def _stop_cards(cards, progress: bool = False, *, connections=()) -> list[dict]:
+async def _stop_cards(cards, progress: bool = False, *, connections=(), layout_cards=None) -> list[dict]:
     """Send `stop` to each card's instance. Returns one result per card.
 
     `stop` is idempotent — a plugin that is already idle returns
@@ -1551,7 +1551,10 @@ async def _stop_cards(cards, progress: bool = False, *, connections=()) -> list[
 
     by_id = {c.get('id'): c for c in targets}
     pairs = {}
-    for command, _ in _vla_servo_feedback_links(targets, connections):
+    # A retained recorder can still be a passive tap in the outgoing layout.
+    for command, _ in _vla_servo_feedback_links(layout_cards or targets, connections):
+        if command['fromCardId'] not in by_id or command['toCardId'] not in by_id:
+            continue
         vla, servo = by_id[command['fromCardId']], by_id[command['toCardId']]
         job = _aio.create_task(stop_pair(vla, servo))
         pairs[id(vla)] = pairs[id(servo)] = job
@@ -1563,7 +1566,7 @@ async def _stop_cards(cards, progress: bool = False, *, connections=()) -> list[
     return list(await _aio.gather(*(stop_target(c) for c in targets)))
 
 
-async def stop_removed_cards(old_cards, new_cards) -> int:
+async def stop_removed_cards(old_cards, new_cards, *, connections=None) -> int:
     """Stop instances belonging to cards that just left the layout.
 
     `_do_stop_project` stops what the *saved layout* lists, so a card removed
@@ -1583,7 +1586,9 @@ async def stop_removed_cards(old_cards, new_cards) -> int:
     removed = [c for c in (old_cards or []) if c.get('id') and c.get('id') not in live]
     if not removed:
         return 0
-    results = await _stop_cards(removed)
+    if connections is None:
+        connections = (config.main.get('canvas_layout') or {}).get('connections') or []
+    results = await _stop_cards(removed, connections=connections, layout_cards=old_cards)
     count = sum(1 for r in results if r.get('ok'))
     print(f'[layout] stopped {count}/{len(results)} instance(s) for removed '
           f'card(s): {", ".join(c.get("id", "") for c in removed)}')
