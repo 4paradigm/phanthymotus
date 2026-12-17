@@ -76,6 +76,9 @@ class Config:
     # because it is untrusted text sharing a context window with the rules.
     pr_context_max_chars: int = 4000
     pr_context_max_comments: int = 20
+    # GitHub logins whose deploy-approval lifecycle comment is trusted as the
+    # record of whether a PR was deployed and validated on a machine.
+    deploy_approval_authors: tuple[str, ...] = ("4pd-pr-assistant",)
 
     # Worker
     max_concurrent_jobs: int = 4
@@ -123,7 +126,9 @@ class Config:
     # actucore was missing here while its 117 tests sat in the repo: an
     # actucore PR got a build and a review, and a test section that did not
     # mention it at all.
-    test_components: tuple[str, ...] = ("agent-core", "perception", "actucore")
+    # "drivers" runs each built driver's tests (see tester.DRIVER_SUITE).
+    test_components: tuple[str, ...] = ("agent-core", "perception", "actucore",
+                                        "drivers")
     # Deliberately far above what a suite costs, because these bound a wedged
     # container, not a slow one. Measured on the perception suite (787 tests):
     # 34s native on Orin 6, 61s under qemu on the x86 build host — emulation is
@@ -252,6 +257,8 @@ def load_config() -> Config:
         large_file_threshold_kb=_env_int("LARGE_FILE_THRESHOLD_KB", 500),
         pr_context_max_chars=_env_int("PR_CONTEXT_MAX_CHARS", 4000),
         pr_context_max_comments=_env_int("PR_CONTEXT_MAX_COMMENTS", 20),
+        deploy_approval_authors=tuple(a.lower() for a in _env_csv(
+            "DEPLOY_APPROVAL_AUTHORS", ("4pd-pr-assistant",))),
         max_concurrent_jobs=_env_int("MAX_CONCURRENT_JOBS", 4),
         max_concurrent_builds=_env_int("MAX_CONCURRENT_BUILDS", 2),
         build_idle_timeout_seconds=_env_int("BUILD_IDLE_TIMEOUT_SECONDS", 600),
@@ -264,7 +271,7 @@ def load_config() -> Config:
         data_host_dir=os.environ.get("DATA_HOST_DIR", ""),
         tests_enabled=_env_bool("TESTS_ENABLED", True),
         test_components=_env_csv(
-            "TEST_COMPONENTS", ("agent-core", "perception", "actucore")
+            "TEST_COMPONENTS", ("agent-core", "perception", "actucore", "drivers")
         ),
         test_timeout_seconds=_env_int("TEST_TIMEOUT_SECONDS", 3600),
         test_idle_timeout_seconds=_env_int("TEST_IDLE_TIMEOUT_SECONDS", 900),

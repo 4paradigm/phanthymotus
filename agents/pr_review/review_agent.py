@@ -341,6 +341,17 @@ def _system_prompt(ctx: ComponentContext, facts: PRFacts, max_rounds: int) -> st
             "deliberately.\n"
         )
 
+    deploy_block = ""
+    deploy = facts.context.deploy_status if facts.context else ""
+    if deploy:
+        deploy_block = (
+            "\n## Deploy-approval lifecycle (from the deploy service)\n\n"
+            "Whether this commit was deployed to a machine and validated. Steps "
+            "4-8 checked is the real-machine evidence the safety rules ask for; "
+            "unchecked means it has not run on a robot.\n\n```\n"
+            + deploy + "\n```\n"
+        )
+
     repos_block = ""
     if facts.repos_text:
         repos_block = (
@@ -382,7 +393,7 @@ Repository: `{facts.repo}`, PR #{facts.pr_number}, merged onto `{facts.base_ref}
 ## Infrastructure files touched (from a deterministic check)
 
 {infra}
-{shared_block}{test_block}{repos_block}
+{shared_block}{test_block}{deploy_block}{repos_block}
 # How to work
 
 1. Read the authoritative docs for this component first:
