@@ -127,3 +127,28 @@ def test_reuse_skips_the_build_and_keeps_the_image(tmp_path, monkeypatch):
         assert res[0].image_tag == "reg/old" and "Reused" in res[0].log_tail
         assert res[1].image_tag == "reg/new" and res[1].source_tree == "t"
     asyncio.run(go())
+
+
+def test_merge_backfill_does_not_block_polling(tmp_path):
+    from agents.pr_review.config import Config
+    from agents.pr_review.poller import Poller
+    calls = []
+
+    class SlowGH:
+        async def list_repo_comments(self, repo, since, page, per_page):
+            calls.append(("poll", repo))
+            return []
+
+    async def go():
+        cfg = Config(data_dir=str(tmp_path), repo_names=("o/a",), poll_interval_seconds=1)
+        p = Poller(cfg, SlowGH(), job_queue=None, store=None)
+
+        async def slow_backfill(repo):
+            await asyncio.sleep(30)          # the 70-100 s closed-PR listing
+        p._backfill_merge_commits = slow_backfill
+        await p.start()
+        await asyncio.sleep(2.5)
+        polled = p.poll_count
+        await p.stop()
+        assert polled >= 2, polled
+    asyncio.run(go())
