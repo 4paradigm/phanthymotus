@@ -3653,6 +3653,34 @@ on jp5.11 (see `plugins/kokoro_worker.py`). A learned skeleton-action model
 hence `action_backend`, and hence `classify()` taking plain `PoseFrame`s and
 returning a plain dict.
 
+### Optional registered depth for pose
+
+Wire one JPEG camera and optionally its **registered** `image/depth-zlib` stream
+to the same pose instance, in either order. The depth stream must contain
+little-endian uint16 optical Z in millimetres. Both ports must declare the same
+camera ID and image size in `camera_info` and share a rectified pinhole grid.
+At least one declaration must carry the matching 3x3 K. A camera declaring
+`vendor.registration_to_color = registered` enables projection automatically.
+For a producer without this field, set `depth_registered` only after verifying
+pixel registration. This setting cannot override explicit unknown registration,
+mismatched calibration, or nonzero distortion. Restart after rewiring.
+
+The existing skeleton message gains a `depth` object with `state` and source
+timestamps in nanoseconds (decimal strings when available). Each inference
+uses the closest available depth capture within 50 ms from a 12-frame buffer.
+The two ROS header stamps must use the same clock. Pose never waits for depth.
+Check `info.depth_calibration` if no pair is accepted. A missing or corrupt
+pair leaves the 2D result intact and omits all metric fields.
+
+When `depth.state` is `ok`, each skeleton person gains `keypoints_3d_m`, a
+17-element COCO array of [right, down, forward] metres in the RGB optical
+frame. A low-confidence, missing or mixed-depth joint becomes null. Appended
+hand landmarks remain 2D. `torso_center_m`, `torso_distance_m`, and `facing`
+use shoulders and hips. Facing is an estimate from anatomical left/right,
+not gaze. `nearest_keypoint_index` and `nearest_keypoint_distance_m` describe
+visible samples, not collision clearance. Check `quality_flags` before using
+a joint. RGB-only streams, photo actions and the lean topic stay unchanged.
+
 ### Four output topics, and why it is not one
 
 | topic | format | who consumes it |
