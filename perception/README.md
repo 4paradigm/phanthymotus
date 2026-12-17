@@ -1843,7 +1843,9 @@ Checklist:
 2. Decode real audio on the target device and read the transcripts. Compare against
    the same weights on the other provider, and against the cpu entry.
 3. Add the entry to `ASR_MODELS` with its `dtype`, and add the pinned bundle to
-   `SHERPA_GPU_BUNDLES` in `utils/model_downloader.py`.
+   `SHERPA_GPU_BUNDLES` in `utils/model_downloader.py` (for sherpa-onnx models) or
+   a `utils/install_*.py` installer backed by `utils/install_cuda_bundle.py` (for
+   native CUDA workers such as `install_whisper_turbo.py` and `install_qwen3_asr.py`).
 4. Add the model to the `device` field's `x-show-when` list in the configSchema.
    `tests/test_asr_device_registry.py` asserts that list matches the registry, that
    no gpu entry is int8, and that no cpu entry is fp16.

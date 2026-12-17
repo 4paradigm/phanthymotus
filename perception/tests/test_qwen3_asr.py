@@ -326,24 +326,36 @@ def test_release_interrupts_busy_worker_and_blocks_restart(tmp_path):
 
 def test_worker_crash_restarts_cleanly_and_bad_wav_is_rejected(tmp_path):
     flag = tmp_path / "crashed_once"
+    calls_file = tmp_path / "calls.txt"
     adapter = fake_worker(
         tmp_path,
         "print(json.dumps({'ready':True,'gpu':True}),flush=True)\n"
         "for line in sys.stdin:\n"
+        f" with open({str(calls_file)!r},'a') as f: f.write('1\\n')\n"
+        f" n=len(pathlib.Path({str(calls_file)!r}).read_text().splitlines())\n"
         f" p=pathlib.Path({str(flag)!r})\n"
-        " if not p.exists():\n"
+        " if n==2 and not p.exists():\n"
         "  p.write_text('1'); sys.exit(7)\n"
         " print(json.dumps({'text':'recovered','lang':'en'}),flush=True)\n",
     )
+    silent = wav_bytes(amplitude=0)
     speech = wav_bytes(amplitude=4000)
     try:
         adapter.prepare()
         first_pid = adapter._process.pid
+        assert adapter.transcribe_rich(silent) == ("", {})
+        assert len(calls_file.read_text().splitlines()) == 1
         with pytest.raises(RuntimeError, match="exited"):
             adapter.transcribe(speech)
         assert adapter._process is None
-        assert adapter.transcribe_rich(speech) == ("recovered", {"lang": "en"})
+        # Crash resets _warmed, so the first silent clip warms the restarted worker.
+        assert adapter.transcribe_rich(silent) == ("", {})
         assert adapter._process.pid != first_pid
+        assert len(calls_file.read_text().splitlines()) == 3
+        assert adapter.transcribe_rich(silent) == ("", {})
+        assert len(calls_file.read_text().splitlines()) == 3
+        assert adapter.transcribe_rich(speech) == ("recovered", {"lang": "en"})
+        assert len(calls_file.read_text().splitlines()) == 4
         bad = io.BytesIO()
         with wave.open(bad, "wb") as stream:
             stream.setnchannels(1)
