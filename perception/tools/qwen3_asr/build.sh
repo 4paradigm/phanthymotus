@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Rebuild the Qwen3-ASR native CUDA worker (`qwen3_asr_worker.native`) shipped in
 # wangxinghong/asr-qwen3-0.6b-q5-v1 from upstream handy-computer/transcribe.cpp at
-# fcdf11ce393741db1bf7a84c9d3b6d74c6684866 plus the patch and worker beside this
-# script. Run on a Jetson Orin (JP5.1.1) inside the perception JP5.1.1 Ubuntu
-# 20.04 image so the binary links against glibc <= 2.31 (works on both JP5.1.1
-# and JP6.1).
+# fcdf11ce393741db1bf7a84c9d3b6d74c6684866 plus the verbatim patch and worker beside
+# this script (kept verbatim to preserve exact provenance for release c2d880ab).
+#
+# Host preconditions (cannot be satisfied from the perception image alone):
+#   - Jetson Orin host running JetPack 5.1.1 with /usr/local/cuda-11.4 installed
+#   - Separately fetched cmake >= 3.18 binary (Ubuntu 20.04 ships cmake 3.16)
+#
+# Runs inside the perception JP5.1.1 Ubuntu 20.04 image and enforces a GLIBC <= 2.31
+# ceiling (the published c2d880ab binary's actual max symbols via `readelf -V` are
+# GLIBC_2.29 / GLIBCXX_3.4.26, compatible with both JP5.1.1 and JP6.1).
 #
 #   build.sh <perception-jp511-image> <transcribe.cpp-tree> <cmake>=3.18-bin> <out-dir>
 #

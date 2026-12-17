@@ -67,6 +67,9 @@ def ensure_release(model_dir, jetpack, on_status=None):
         )
         for program in (runtime / "bin").iterdir():
             program.chmod(0o755)
+        # qwen3_asr_worker.native links libtranscribe/libggml statically (no
+        # jp*/lib/*.so.* files in the release), while dpkg-deb -x preserves the
+        # internal SONAME symlinks inside cuda-runtime/.
         # Private CUDA 11.8 runtime (JP5 compat+cudart+cublas; JP6 cudart+cublas
         # paired with host CUDA 12.6 driver). Never installed into system paths.
         packages = manifest.get("cuda_runtime_packages", {}).get(prefix, [])

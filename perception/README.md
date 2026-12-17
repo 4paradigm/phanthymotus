@@ -34,8 +34,8 @@ languages: `zh`, `en`, `ja`, `fr`, `de`, `es`, `ru`, `th`, powered by a
 persistent `transcribe.cpp` CUDA worker). The pinned runtime/model bundle
 downloads on first load and releases its GPU worker once the last instance
 stops. CUDA graphs are disabled (`GGML_CUDA_DISABLE_GRAPHS=1`) to keep unified
-memory bounded under multi-instance concurrency, and near-silent segments
-(below `-42 dBFS` RMS and `0.05` peak) are gated before inference. In the ASR
+memory bounded under multi-instance concurrency, and digital-silence segments
+(below `-70 dBFS` RMS and `0.001` peak) are gated before inference. In the ASR
 configuration, `Qwen3 识别语种` (`qwen3_language`) defaults to automatic
 8-language detection per segment; select a fixed language to skip language
 detection.

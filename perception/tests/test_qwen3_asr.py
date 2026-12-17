@@ -412,3 +412,33 @@ def test_worker_env_exposes_private_cuda_runtime_for_jp5_and_jp6(
         assert "LD_PRELOAD" not in seen_env
     child_ld = json.loads(child_env_file.read_text())["ld_library_path"].split(":")
     assert child_ld == ld_parts
+
+
+def test_silence_gate_preserves_quiet_audible_speech_and_logs_drops(tmp_path, caplog):
+    import logging
+    calls_file = tmp_path / "calls.txt"
+    adapter = fake_worker(
+        tmp_path,
+        "print(json.dumps({'ready':True,'gpu':True}),flush=True)\n"
+        "for line in sys.stdin:\n"
+        f" with open({str(calls_file)!r},'a') as f: f.write('1\\n')\n"
+        " print(json.dumps({'text':'quiet speech ok','lang':'en'}),flush=True)\n",
+    )
+    warmup_zero = wav_bytes(amplitude=0)
+    quiet_audible = wav_bytes(amplitude=167)  # peak ~0.0051, matches lang80 ordinary-0020
+    digital_silence = wav_bytes(amplitude=10)  # peak ~0.0003, rms ~-70.3 dBFS
+    try:
+        adapter.prepare()
+        assert adapter.transcribe_rich(warmup_zero, "zh-CN") == ("", {})
+        assert len(calls_file.read_text().splitlines()) == 1
+        assert adapter.transcribe_rich(quiet_audible, "auto") == (
+            "quiet speech ok", {"lang": "en"},
+        )
+        assert len(calls_file.read_text().splitlines()) == 2
+        with caplog.at_level(logging.INFO, logger="plugins.qwen3_asr"):
+            assert adapter.transcribe_rich(digital_silence, "auto") == ("", {})
+        assert len(calls_file.read_text().splitlines()) == 2
+        assert "silence gate dropped" in caplog.text
+        assert "rms=" in caplog.text and "peak=" in caplog.text
+    finally:
+        adapter.release()
