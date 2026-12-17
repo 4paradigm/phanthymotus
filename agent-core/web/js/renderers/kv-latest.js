@@ -4,6 +4,15 @@
  */
 import { decodeNestedJson } from './json-util.js';
 
+const GAS_CHANNELS = [
+  ['co', 'Carbon Monoxide', 'ppm'],
+  ['h2s', 'Hydrogen Sulfide', 'ppm'],
+  ['o2', 'Oxygen', '%VOL'],
+  ['ex', 'Combustible Gas', '%LEL'],
+  ['co2', 'Carbon Dioxide', 'ppm'],
+  ['nox', 'Nitrogen Oxides', 'ppm'],
+];
+
 export const KvLatestRenderer = {
   name: 'kv-latest',
   canRender: (hint) => hint && (hint.startsWith('text/') || hint === 'data/json'),
@@ -11,7 +20,8 @@ export const KvLatestRenderer = {
   _el: null,
   _cells: {},  // { key: { el, valueEl, lastValue } }
 
-  mount(container) {
+  mount(container, _mcpId, topicPath) {
+    this._gas = /(?:^|\/)lynx_m20\/gas_sensor$/.test(topicPath ?? '');
     this._el = document.createElement('div');
     this._el.className = 'renderer-kv-latest';
     this._cells = {};
@@ -28,14 +38,26 @@ export const KvLatestRenderer = {
       // Same second-layer decode the log view does: a field holding a JSON
       // string becomes the object it encodes, so its fields get their own
       // cells instead of one cell full of escaped source text.
-      const flat = _flatten(decodeNestedJson(json));
+      const decoded = decodeNestedJson(json);
+      if (this._gas) {
+        const fresh = decoded.state === 'running' && decoded.fresh === true;
+        for (const [key, label, unit] of GAS_CHANNELS) {
+          const value = decoded[key];
+          this._updateCell(key, fresh && Number.isFinite(value) ? `${value} ${unit}` : null, label);
+        }
+        const status = fresh ? 'Live' : decoded.state === 'error' ? 'Unavailable'
+          : decoded.state === 'idle' ? 'Stopped' : 'Waiting for data';
+        this._updateCell('state', status, 'Status');
+        return;
+      }
+      const flat = _flatten(decoded);
       for (const [key, value] of Object.entries(flat)) {
         this._updateCell(key, value);
       }
     } catch { /* non-JSON, ignore */ }
   },
 
-  _updateCell(key, value) {
+  _updateCell(key, value, label = key) {
     let cell = this._cells[key];
     if (!cell) {
       const el = document.createElement('div');
@@ -43,7 +65,12 @@ export const KvLatestRenderer = {
 
       const keyEl = document.createElement('div');
       keyEl.className = 'kv-key';
-      keyEl.textContent = key;
+      keyEl.textContent = label;
+      if (this._gas) {
+        keyEl.style.textTransform = 'none';
+        keyEl.style.whiteSpace = 'normal';
+        keyEl.style.overflowWrap = 'anywhere';
+      }
       el.appendChild(keyEl);
 
       const valueEl = document.createElement('div');
@@ -69,6 +96,7 @@ export const KvLatestRenderer = {
   onEvent() {},
 
   unmount() {
+    this._gas = false;
     this._el?.remove();
     this._el = null;
     this._cells = {};
