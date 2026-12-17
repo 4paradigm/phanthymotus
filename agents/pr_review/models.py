@@ -201,6 +201,13 @@ class BuildResult:
     # the build's identity, not a detail of it: one job can produce two
     # perception images, and only this tells them apart.
     variant: str = ""
+    # Git tree hash of the source this image was built from. Two runs of the
+    # same PR get different merge commits (a fresh `git merge` each time) but
+    # the same tree when nothing changed, which is what makes a build reusable.
+    source_tree: str = ""
+    # Set when this result was taken from an earlier identical build rather
+    # than built in this job: the id of the job that built it.
+    reused_from: str = ""
     # Wall clock for the whole script invocation, None while still building.
     # Recorded because "was it slow or was it stuck?" is the first question
     # asked of a long build, and reading it off log timestamps is tedious.

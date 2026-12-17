@@ -274,7 +274,10 @@ async def _run_once(
         )
 
         async with _build_slot(config):
-            results = await _execute_builds(job, plan, worktree, config, store)
+            tree = await _source_tree(worktree)
+        reusable = await _reusable(job, plan, tree, store)
+        results = await _execute_builds(job, plan, worktree, config, store,
+                                        source_tree=tree, reusable=reusable)
         job.build_results = results
         await store.save_job(job)
 
@@ -727,12 +730,59 @@ async def _execute_tests(
     return results
 
 
+async def _source_tree(worktree: Path) -> str:
+    """Tree hash of what is about to be built, or "" if git cannot say."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "rev-parse", "HEAD^{tree}", cwd=str(worktree),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await proc.communicate()
+        return out.decode().strip() if proc.returncode == 0 else ""
+    except OSError:
+        return ""
+
+
+async def _image_exists(ref: str) -> bool:
+    """Whether the registry still has `ref`. Any doubt counts as no."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "buildx", "imagetools", "inspect", ref,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        return await asyncio.wait_for(proc.wait(), timeout=60) == 0
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
+async def _reusable(job, plan, tree: str, store) -> dict:
+    """Earlier successful builds of this PR from the identical source tree.
+
+    Keyed by (target, driver path, variant). Covers both cases where the same
+    source is built again: a job interrupted by a restart and run again, and a
+    `review` request on a commit that a build-only job already built — the
+    normal flow since builds became the default. An image no longer in the
+    registry is not reused.
+    """
+    if not tree:
+        return {}
+    wanted = {(t, d, v) for t, d, v in plan}
+    found: dict = {}
+    for b in await store.reusable_builds(job.repo_full_name, job.pr_number, tree):
+        key = (b.target, b.driver_path, b.variant or "")
+        if key in wanted and key not in found and await _image_exists(b.image_tag):
+            found[key] = b
+    if found:
+        logger.info(f"Job {job.id}: reusing {len(found)} build(s) of tree {tree[:10]}")
+    return found
+
+
 async def _execute_builds(
     job: ReviewJob,
     plan: list[tuple[BuildTarget, str | None, str]],
     worktree: Path,
     config: Config,
     store: JobStore,
+    source_tree: str = "",
+    reusable: dict | None = None,
 ) -> list[BuildResult]:
     """Build each planned target in sequence, persisting each result.
 
@@ -771,6 +821,17 @@ async def _execute_builds(
             ),
         )
 
+        prior = (reusable or {}).get((target, driver_path, variant or ""))
+        if prior is not None:
+            # Same source, image still in the registry: nothing to build. The
+            # log pane points at the run that built it.
+            result = dataclasses.replace(
+                prior, log_tail=f"Reused {prior.image_tag}: built from the same "
+                f"source tree ({source_tree[:10]}) by job {prior.reused_from}.",
+                duration_seconds=0.0)
+            results.append(result)
+            await store.save_build_result(job.id, idx, result)
+            continue
         if target == BuildTarget.CORE:
             result = await build_core(worktree, config, log_path)
         elif target == BuildTarget.PERCEPTION:
@@ -780,6 +841,7 @@ async def _execute_builds(
         else:
             result = await build_driver(worktree, driver_path, config, log_path)
 
+        result.source_tree = source_tree
         results.append(result)
 
         # Note which container the target declares, while the worktree still

@@ -518,6 +518,19 @@ four minutes under qemu; its one failure passed alone on both the PR and main.
 from `DEPLOY_APPROVAL_AUTHORS`) is summarised into the system message, so the
 real-machine rule can be checked against the record rather than the PR text.
 
+**Updating without a restart, and without rebuilding twice.**
+- The rules (`agents/pr_review/rules/*.md`) are bind-mounted from the host
+  checkout and read when each job starts. A rules-only change is deployed by
+  fast-forwarding the checkout (`git -C /root/embodied-ai/phanthymotus merge
+  --ff-only origin/main`): the next job uses it, nothing restarts. Code and
+  `.env` changes still need `./deploy.sh` and interrupt running jobs.
+- Every build records the git tree it was built from. Before building, the
+  worker looks for a successful build of the same PR from the identical tree
+  whose image is still in the registry, and reuses it instead of building.
+  That covers a job interrupted by a restart and run again, and the normal
+  "build first, then `review`" flow, where the second trigger is a new job on
+  unchanged code.
+
 **Throughput and restarts.** `MAX_CONCURRENT_JOBS` (8) bounds jobs,
 `MAX_CONCURRENT_BUILDS` (1) bounds builds and `MAX_CONCURRENT_TESTS` (3) test
 runs, each counted separately, so jobs waiting on the LLM do not hold the docker
