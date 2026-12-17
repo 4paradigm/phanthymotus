@@ -2697,7 +2697,13 @@ class Event:
 
         # 合并工具表：系统工具 + 画布上绑定的 MCP 工具（通过 executor connections）
         bound_schemas = self._get_bound_tool_schemas()
-        system_tools = list(self._sys_tools.values())
+        local_text = trigger_event.get('_input_text')
+        if tool_restricted or _trigger_channel_ids(trigger_event):
+            local_text = None
+        turn_tools = self._sys_tools
+        if local_text:
+            turn_tools = {**turn_tools, **_build_system_tools([('finish', event.finish.with_answer)])}
+        system_tools = list(turn_tools.values())
         from event.desktop import search_configured
         if not search_configured():
             system_tools = [t for t in system_tools if t['schema']['name'] != 'WebSearch']
@@ -2725,6 +2731,7 @@ class Event:
         frozen_system = prompt_mod.build_system(mcp_client.registry, bound_tool_names)
 
         finish_tool = 'finish'
+        final_answer = ''
         llm_cfg = config.main.get('event', {}).get('llm', {})
         max_rounds  = llm_cfg.get('max_rounds', 100)
         truncate_keep = llm_cfg.get('truncate_keep_rounds', 50)
@@ -2964,7 +2971,7 @@ class Event:
             # ── 工具调用 ──────────────────────────────────────────────────
 
             async def _dispatch(call: dict) -> dict:
-                nonlocal _finish_deferred, _channel_replied
+                nonlocal _finish_deferred, _channel_replied, final_answer
                 name = call['function']['name']
                 # 模型写歪 arguments（被 max_tokens 截断、或者干脆不是 JSON）是随机
                 # 发生的。这里以前不设防，一次 JSONDecodeError 直接冒到 run_forever
@@ -3024,7 +3031,7 @@ class Event:
                         'Error: bot-triggered replies must use the current source_message_id '
                         'and cannot send files.'
                     )
-                elif name in self._sys_tools:
+                elif name in turn_tools:
                     # ACP barrier: finish 之前等音频播完（见 _ACP_BARRIER_SYSTEM_TOOLS）。
                     # 和下面的 mcp__ 分支同形：等待被 reconsider_event 截断时**不派发**
                     # 这次调用，由调用方决定作废整轮还是记成"没派出去"。
@@ -3054,7 +3061,9 @@ class Event:
                         else:
                             result = _not_dispatched(name, _barrier_result)
                     else:
-                        result = await self._sys_tools[name]['object'](**args)
+                        result = await turn_tools[name]['object'](**args)
+                        if name == finish_tool and local_text and isinstance(args.get('answer'), str):
+                            final_answer = args['answer'].strip()
                 elif name.startswith('mcp__'):
                     # ACP barrier: 只等与本次调用资源冲突的 pending（见 _needs_barrier）
                     # Pop `concurrent` before _needs_barrier looks at args and before
@@ -3164,6 +3173,7 @@ class Event:
             # when finish's barrier was cut short by a new message: the finish never
             # executed, so the finish detection below must not end the turn.
             _finish_deferred = False
+            final_answer = ''
             # Same lifecycle: set by _dispatch when a channel_reply actually landed.
             _channel_replied = False
             for c in tool_calls:
@@ -3288,6 +3298,8 @@ class Event:
             # 而 `tts(...) + finish()` 同轮是常见形状（Orin5 日志里就有），那时 results 非空、
             # 不 void，会一路落到这个 break 上。
             if _turn_ends_on_finish(tool_calls, finish_tool, _finish_deferred):
+                if final_answer:
+                    break
                 # 整个 turn 一次都没出过声就别急着结束 —— 见 _no_output_guard。
                 if not await _no_output_guard(text):
                     break
@@ -3381,8 +3393,11 @@ class Event:
 
         # 发布决策到 /decision_core DDS topic
         import ros2_bridge
+        output = response.get('content', '') if response else ''
+        if local_text and response and response.get('tool_calls'):
+            output = final_answer
         decision = {
-            'text': response.get('content', '') if response else '',
+            'text': output,
             'decisions': decisions,
             'source': trigger_event.get('source', ''),
             'ts': time.time(),
