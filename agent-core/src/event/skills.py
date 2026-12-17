@@ -3,7 +3,7 @@ event/skills.py — 技能系统（混合模式）。
 
 两层状态：
   1. DB `active` 字段 — UI 控制技能对 LLM 的可见性（出现在 <skills> 列表中）
-  2. 内存 `_runtime_activated` — LLM 调用 activate_skill 后才注入完整 instruction
+  2. `_runtime_activated`（落库）— LLM 调用 activate_skill 后才注入完整 instruction
 
 提供 activate_skill / deactivate_skill / skill_file / set_auto_narration /
 set_progress_report 系统工具。
@@ -16,8 +16,18 @@ import config
 
 # ── 运行时状态 ─────────────────────────────────────────────────────────────────
 
-# LLM 按需激活的 slugs（内存态，重启清空）
-_runtime_activated: set[str] = set()
+# LLM 按需激活的 slugs。落库、导入时读回：重启续跑会把历史里的 activate_skill 一起
+# 读回来，这份状态不跟着恢复，模型就以为技能还在、不会再激活。只存 slug，指令每次
+# 从当前已安装的版本读。只经 set_runtime_activated 修改。
+_RUNTIME_KEY = 'skills_runtime_activated'
+_runtime_activated: set[str] = set(config.main.get(_RUNTIME_KEY, []))
+
+
+def set_runtime_activated(slugs: set[str]) -> None:
+    """先写库再改内存，写库失败时两边仍一致。"""
+    config.main[_RUNTIME_KEY] = sorted(slugs)
+    _runtime_activated.clear()
+    _runtime_activated.update(slugs)
 
 # 自动播报运行时覆盖（内存态，重启清空）。None = 跟随全局配置 event.llm.auto_narration。
 # 唯一写者是 set_auto_narration 工具 —— 技能不再预先声明要不要播报（原先的
@@ -83,7 +93,7 @@ class active_skills:
                 break
         config.main['skills'] = skills_cfg
         # 同时从 runtime 移除
-        _runtime_activated.discard(slug)
+        set_runtime_activated(_runtime_activated - {slug})
 
 
 # ── 系统工具 ───────────────────────────────────────────────────────────────────
@@ -97,7 +107,7 @@ class Tools:
         skill = next((s for s in avail if s['slug'] == slug), None)
         if not skill:
             return f'技能 "{slug}" 不可用。可用技能: {", ".join(s["slug"] for s in avail)}'
-        _runtime_activated.add(slug)
+        set_runtime_activated(_runtime_activated | {slug})
         return f'已激活技能「{skill["name"]}」。完整指令已注入，请立即根据指令执行任务，不要 finish。'
 
     async def deactivate_skill(self,
@@ -106,7 +116,7 @@ class Tools:
         """停用一个已激活的技能，从上下文中移除其指令以节省空间。当你不再需要某个技能时调用。"""
         if slug not in _runtime_activated:
             return f'技能 "{slug}" 未处于激活状态。'
-        _runtime_activated.discard(slug)
+        set_runtime_activated(_runtime_activated - {slug})
         return f'已停用技能「{slug}」，其指令已从上下文移除。'
 
     async def skill_file(self,
