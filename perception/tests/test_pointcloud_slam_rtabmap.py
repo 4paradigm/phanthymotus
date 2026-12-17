@@ -359,6 +359,8 @@ def test_reprocess_database_skips_when_unavailable_and_atomically_replaces_on_su
     assert '--Optimizer/Strategy' in seen_cmd and '1' in seen_cmd
     assert '--Optimizer/Robust' not in seen_cmd
     assert '--Reg/Force3DoF' in seen_cmd
+    assert '--RGBD/ProximityOdomGuess' in seen_cmd and '--RGBD/ProximityAngle' in seen_cmd and '180' in seen_cmd
+    assert '--Icp/MaxCorrespondenceDistance' in seen_cmd and '0.3' in seen_cmd
     assert '--Icp/VoxelSize' in seen_cmd and '0.06' in seen_cmd
     assert '--Grid/MaxObstacleHeight' in seen_cmd and '2.0' in seen_cmd
     assert '--Optimizer/GravitySigma' not in seen_cmd
