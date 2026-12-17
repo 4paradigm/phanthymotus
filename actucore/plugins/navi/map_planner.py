@@ -481,6 +481,7 @@ class NavigationMap:
             raise ValueError("start or goal footprint is outside known free space")
         if self._clear(a, b, radius):
             return [tuple(start), tuple(goal)]
+        safe_r = self._preferred_radius if self._preferred_radius > radius else radius
         source = (math.floor(a[0]), math.floor(a[1]))
         target = (math.floor(b[0]), math.floor(b[1]))
 
@@ -492,6 +493,8 @@ class NavigationMap:
 
         hi_sq = (radius + .71) ** 2
         lo_sq = max(0., radius - .01) ** 2
+        safe_sq = safe_r * safe_r
+        band = max(1e-6, safe_r - radius)
         w_lim, h_lim = self.width - radius, self.height - radius
         edt = self._edt_sq
 
@@ -520,12 +523,20 @@ class NavigationMap:
             x, y = node
             for dx, dy in _STEPS:
                 nxt = (x+dx, y+dy)
-                new_cost = cost + (math.sqrt(2) if dx and dy else 1.)
-                if new_cost >= costs.get(nxt, math.inf) or not walkable(*nxt):
+                step = math.sqrt(2) if dx and dy else 1.
+                if cost + step >= costs.get(nxt, math.inf) or not walkable(*nxt):
                     continue
                 # Between adjacent centers, every grid square is nearest to
                 # one of the rectangle's corners. Check the other two too.
                 if dx and dy and not (walkable(x+dx, y) and walkable(x, y+dy)):
+                    continue
+                if safe_r > radius:
+                    d2 = float(edt[nxt[1], nxt[0]])
+                    if d2 < safe_sq:
+                        closeness = max(0., min(1., (safe_r - math.sqrt(d2)) / band))
+                        step *= 1. + 3. * closeness * closeness
+                new_cost = cost + step
+                if new_cost >= costs.get(nxt, math.inf):
                     continue
                 costs[nxt], parents[nxt] = new_cost, node
                 hx, hy = abs(nxt[0]-target[0]), abs(nxt[1]-target[1])
@@ -538,10 +549,26 @@ class NavigationMap:
         while nodes[-1] != source:
             nodes.append(parents[nodes[-1]])
         points = [a] + [center(node) for node in reversed(nodes)] + [b]
-        corners = [a]
-        for i in range(1, len(points)-1):
-            if not self._clear(corners[-1], points[i+1], radius):
-                corners.append(points[i])
+
+        if safe_r > radius:
+            def _point_clearance(p):
+                ix = min(self.width - 1, max(0, int(math.floor(p[0]))))
+                iy = min(self.height - 1, max(0, int(math.floor(p[1]))))
+                return max(radius, min(safe_r, math.sqrt(float(edt[iy, ix])) - .71))
+
+            corners = [a]
+            corner_r = _point_clearance(a)
+            for i in range(1, len(points)-1):
+                nxt_r = _point_clearance(points[i+1])
+                shortcut_r = max(radius, min(corner_r, nxt_r))
+                if not self._clear(corners[-1], points[i+1], shortcut_r):
+                    corners.append(points[i])
+                    corner_r = _point_clearance(points[i])
+        else:
+            corners = [a]
+            for i in range(1, len(points)-1):
+                if not self._clear(corners[-1], points[i+1], radius):
+                    corners.append(points[i])
         return [tuple(start)] + [self._world(p) for p in corners[1:]] + [tuple(goal)]
 
     def _oriented_path(self, start, goal, heading):
