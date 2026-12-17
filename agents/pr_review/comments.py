@@ -300,13 +300,21 @@ the Python it actually ships:
         elif t.status == "skipped":
             body += f"\n> `{t.component}` not run — {t.skip_reason}\n"
 
+    for t in tests:
+        for check in t.checks:
+            if "FAILED" in check:
+                body += f"\n> :x: `{t.component}`: {check.splitlines()[0]}\n"
     failing = [(t, t.failing_ids) for t in tests if t.failing_ids]
     if failing:
         body += "\n<details>\n<summary>Failing tests</summary>\n\n"
         for t, ids in failing:
             body += f"**{t.component}**\n\n"
+            flaky, pre = set(t.flaky_ids), set(t.preexisting_ids)
             for test_id in ids[:MAX_LISTED_FAILING_TESTS]:
-                body += f"- `{test_id}`\n"
+                note = (" — passed when re-run (flaky)" if test_id in flaky
+                        else " — also fails on the base branch" if test_id in pre
+                        else "")
+                body += f"- `{test_id}`{note}\n"
             if len(ids) > MAX_LISTED_FAILING_TESTS:
                 body += f"- … and {len(ids) - MAX_LISTED_FAILING_TESTS} more\n"
             body += "\n"

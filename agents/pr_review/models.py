@@ -254,6 +254,15 @@ class TestResult:
     # a failing suite.
     timeout_kind: str = ""
     skip_reason: str = ""
+    # Failing ids that fail on the base branch too, from re-running the same
+    # paths there. A red that main already has is not this PR's finding; the
+    # local reviews always made that check by hand.
+    preexisting_ids: list[str] = field(default_factory=list)
+    # Failing ids that passed when re-run alone on the PR's code — flaky.
+    flaky_ids: list[str] = field(default_factory=list)
+    # Extra deterministic checks run alongside (driver suites: the repo's
+    # scripts/check_service_yml.py), as "name: ok" / "name: FAILED …" lines.
+    checks: list[str] = field(default_factory=list)
 
     def label(self) -> str:
         return f"{self.component} tests"

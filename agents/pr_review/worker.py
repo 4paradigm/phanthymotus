@@ -285,7 +285,8 @@ async def _run_once(
         # and perception did not still gets core's suite. plan_suites only
         # picks components whose own build succeeded.
         async with _build_slot(config):
-            test_results = await _run_tests(job, results, worktree, config, store)
+            test_results = await _run_tests(job, results, worktree, config, store,
+                                            changed_files)
         if any(t.status not in (None, "skipped") for t in test_results):
             await _post(
                 job, github_client,
@@ -564,6 +565,7 @@ async def _build_pr_context(
         raw_comments,
         max_chars=config.pr_context_max_chars,
         max_comments=config.pr_context_max_comments,
+        deploy_authors=tuple(config.deploy_approval_authors),
     )
     logger.info(
         f"Job {job.id}: PR context — description {len(ctx.description)} chars"
@@ -632,6 +634,7 @@ async def _run_tests(
     worktree: Path,
     config: Config,
     store: JobStore,
+    changed_files: list[str] | None = None,
 ) -> list[TestResult]:
     """Run the suites for whatever this job built. Never raises.
 
@@ -642,7 +645,8 @@ async def _run_tests(
     if not config.tests_enabled or job.skip_tests:
         return []
     try:
-        return await _execute_tests(job, build_results, worktree, config, store)
+        return await _execute_tests(job, build_results, worktree, config, store,
+                                    changed_files)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -656,6 +660,7 @@ async def _execute_tests(
     worktree: Path,
     config: Config,
     store: JobStore,
+    changed_files: list[str] | None = None,
 ) -> list[TestResult]:
     """Run each planned suite in sequence, persisting each result.
 
@@ -695,7 +700,8 @@ async def _execute_tests(
         )
 
         result = await run_suite(
-            component, image_ref, job.id, worktree, config, log_path, junit_dir
+            component, image_ref, job.id, worktree, config, log_path, junit_dir,
+            changed_files=changed_files, base_ref=job.pr_base_ref,
         )
         await store.save_test_result(job.id, idx, result)
         results.append(result)

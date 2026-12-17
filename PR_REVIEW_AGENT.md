@@ -493,6 +493,20 @@ holding its target, never followed. The same refusals apply as in the checkout
 (secret-bearing names, `..`), plus revisions are restricted so `rev:path` and
 option-shaped strings cannot be passed to git.
 
+**Driver PRs are tested too** (`TEST_COMPONENTS` includes `drivers`). For each
+driver the job built, its image runs `<driver>/tests/` plus the root `tests/`
+files that name the driver (and any the PR changed), with the checkout on
+`PYTHONPATH`, and `scripts/check_service_yml.py`. When something fails, the
+failing files are run again on the PR's code — a test that passes alone is
+reported as flaky — and what still fails is run on the base branch (`git
+archive`) in the same image, so a red that main already has is reported as
+pre-existing rather than pinned on the PR. On #806 this ran 675 tests in about
+four minutes under qemu; its one failure passed alone on both the PR and main.
+
+**Deploy-approval status.** The deploy service's lifecycle comment (trusted only
+from `DEPLOY_APPROVAL_AUTHORS`) is summarised into the system message, so the
+real-machine rule can be checked against the record rather than the PR text.
+
 **Throughput and restarts.** `MAX_CONCURRENT_JOBS` (4) bounds jobs and
 `MAX_CONCURRENT_BUILDS` (2) bounds builds and test runs inside them, so jobs
 waiting on the LLM do not hold the docker daemon. A stop leaves queued jobs
