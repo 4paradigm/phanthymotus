@@ -9,7 +9,7 @@ from threading import Lock
 
 import numpy as np
 
-from plugins.camera_info import camera_id, for_topic
+from plugins.camera_info import _rescale_K, camera_id, for_topic
 
 
 DEPTH_FORMAT = "image/depth-zlib"
@@ -65,14 +65,24 @@ class DepthStream:
         if (rgb_vendor.get("clock_id") and vendor.get("clock_id")
                 and rgb_vendor["clock_id"] != vendor["clock_id"]):
             return "clock_mismatch"
-        self.size = [rgb.get("width"), rgb.get("height")]
-        if not all(isinstance(v, int) and v > 0 for v in self.size):
+        self.rgb_size = [rgb.get("width"), rgb.get("height")]
+        self.depth_size = [depth.get("width"), depth.get("height")]
+        if not all(type(v) is int and v > 0 for v in self.rgb_size + self.depth_size):
             return "invalid_calibration"
-        if self.size != [depth.get("width"), depth.get("height")]:
-            return "size_mismatch"
+        self.pixel_scale = None
+        k = rgb.get("K")
         try:
-            k = np.asarray(rgb.get("K") if rgb.get("K") is not None else depth.get("K"),
-                           dtype=float)
+            if self.rgb_size != self.depth_size:
+                # A pure resize preserves rays only if both K matrices agree after scaling.
+                if registration != "registered":
+                    return "size_mismatch"
+                k = _rescale_K(k, self.rgb_size, self.depth_size)
+                if k is None or depth.get("K") is None:
+                    return "invalid_calibration"
+                rw, rh = self.rgb_size
+                dw, dh = self.depth_size
+                self.pixel_scale = (dw / rw, dh / rh, 1.0)
+            k = np.asarray(k if k is not None else depth.get("K"), dtype=float)
             if k.shape != (9,) or not np.isfinite(k).all() or min(k[0], k[4]) <= 0:
                 return "invalid_calibration"
             if not np.allclose(k[[1, 3, 6, 7, 8]], [0, 0, 0, 0, 1]):
@@ -84,7 +94,7 @@ class DepthStream:
                     np.shape(depth["K"]) != (9,) or not np.allclose(k, depth["K"], atol=.01)):
                 return "calibration_mismatch"
             self.intrinsics = k[[0, 4, 2, 5]]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return "invalid_calibration"
         return "ready"
 
@@ -103,7 +113,7 @@ class DepthStream:
             meta["state"] = "missing_source_time"
             return
         meta["rgb_stamp_ns"] = str(rgb_ns)
-        if self.size != skeleton["image_size"]:
+        if self.rgb_size != skeleton["image_size"]:
             meta["state"] = "size_mismatch"
             return
         with self._lock:
@@ -119,11 +129,12 @@ class DepthStream:
         from plugins.measure.geometry import DepthError, decode
 
         try:
-            depth = decode(bytes(message.data), *self.size)
+            depth = decode(bytes(message.data), *self.depth_size)
         except DepthError:
             meta["state"] = "invalid_depth"
             return
-        result = observe(skeleton, depth, self.intrinsics, threshold)
+        result = observe(skeleton, depth, self.intrinsics, threshold,
+                         pixel_scale=self.pixel_scale)
         meta["state"] = result["state"]
         for person, extra in zip(skeleton["persons"], result["persons"]):
             person.update(extra)
@@ -179,12 +190,15 @@ def _person(samples, depth, intrinsics, threshold):
     return result
 
 
-def observe(skeleton, depth_m, intrinsics, threshold=.5):
+def observe(skeleton, depth_m, intrinsics, threshold=.5, *, pixel_scale=None):
     """Project the COCO-17 prefix, excluding optional hand landmarks."""
     persons = []
     for person in skeleton["persons"]:
         samples = np.asarray(person["keypoints"][:17], dtype=float)
         if samples.shape != (17, 3):
             return {"state": "invalid_pose", "persons": []}
+        if pixel_scale is not None:
+            # Work on a copy in depth pixels. Preserve the RGB joints and their scores.
+            samples = samples * pixel_scale
         persons.append(_person(samples, depth_m, intrinsics, threshold))
     return {"state": "ok", "persons": persons}

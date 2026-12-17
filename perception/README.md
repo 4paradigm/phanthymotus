@@ -3658,12 +3658,19 @@ returning a plain dict.
 Wire one JPEG camera and optionally its **registered** `image/depth-zlib` stream
 to the same pose instance, in either order. The depth stream must contain
 little-endian uint16 optical Z in millimetres. Both ports must declare the same
-camera ID and image size in `camera_info` and share a rectified pinhole grid.
-At least one declaration must carry the matching 3x3 K. A camera declaring
+camera ID in `camera_info`. For equal resolutions, at least one declaration
+must carry the matching 3x3 K. A camera declaring
 `vendor.registration_to_color = registered` enables projection automatically.
 For a producer without this field, set `depth_registered` only after verifying
 pixel registration. This setting cannot override explicit unknown registration,
 mismatched calibration, or nonzero distortion. Restart after rewiring.
+
+For different resolutions, the depth port must explicitly declare
+`registered` and both ports must provide K. Pose checks that scaling RGB
+intrinsics by the width and height ratios reproduces the depth intrinsics.
+It maps joints onto the native depth grid without resizing the images or
+changing 2D output. Cropped or offset grids fail this check. Manual
+confirmation alone cannot enable cross-resolution projection.
 
 The existing skeleton message gains a `depth` object with `state` and source
 timestamps in nanoseconds (decimal strings when available). Each inference

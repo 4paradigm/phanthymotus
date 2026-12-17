@@ -104,6 +104,58 @@ def test_depth_calibration_rejects_mismatches():
         assert stream.state == reason
 
 
+def _scaled_pair():
+    rgb = dict(id="head", width=1920, height=1080,
+               K=[1200, 0, 960, 0, 1125, 540, 0, 0, 1])
+    depth = dict(id="head", width=640, height=480,
+                 K=[400, 0, 320, 0, 500, 240, 0, 0, 1],
+                 vendor={"registration_to_color": "registered"})
+    return rgb, depth
+
+
+def test_registered_resize_samples_native_depth_and_preserves_rgb_points():
+    rgb, depth = _scaled_pair()
+    stream = DepthStream("/depth", rgb, depth)
+    assert stream.state == "ready"
+    # A non-central wrist, with background everywhere but its 3x3 depth patch.
+    raw = np.full((480, 640), 3000, dtype="<u2")
+    points = [[0, 0, 0]] * 17
+    points[9] = [1260, 765, .9]  # maps to (420, 340) with independent x and y scales
+    points[10] = [1920, 540, .9]
+    before = np.array(points)
+    for sec, mm in enumerate((1800, 1400, 1800), 1):
+        raw[339:342, 419:422] = mm
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=0))
+        stream.push(SimpleNamespace(header=header, data=zlib.compress(raw.tobytes())))
+        frame = {"image_size": [1920, 1080], "persons": [{"keypoints": points}]}
+        stream.enrich(frame, sec * 1_000_000_000, .5)
+        assert frame["depth"]["state"] == "ok"
+        person = frame["persons"][0]
+        xyz = person["keypoints_3d_m"]
+        np.testing.assert_allclose(xyz[9], np.array([.25, .2, 1.]) * mm / 1000)
+        assert xyz[10] is None
+        np.testing.assert_array_equal(person["keypoints"], before)
+        assert frame["image_size"] == [1920, 1080]
+    wrong_rgb = {"image_size": [640, 480], "persons": []}
+    stream.enrich(wrong_rgb, 3_000_000_000, .5)
+    assert wrong_rgb["depth"]["state"] == "size_mismatch"
+
+
+def test_resize_requires_explicit_registration_and_both_scaled_intrinsics():
+    rgb, depth = _scaled_pair()
+    for a, b, reason in [
+        (rgb, dict(depth, vendor={}), "size_mismatch"),
+        (rgb, dict(depth, vendor={"registration_to_color": "unknown"}), "unregistered"),
+        (rgb, dict(depth, id="other"), "camera_mismatch"),
+        (dict(rgb, K=None), depth, "invalid_calibration"),
+        (rgb, dict(depth, K=None), "invalid_calibration"),
+        (rgb, dict(depth, width=0), "invalid_calibration"),
+        (rgb, dict(depth, K=rgb["K"]), "calibration_mismatch"),
+        (rgb, dict(depth, K=[400, 0, 319, 0, 500, 240, 0, 0, 1]), "calibration_mismatch"),
+    ]:
+        assert DepthStream("/depth", a, b, confirmed=True).state == reason
+
+
 def test_extra_hand_keypoints_are_excluded_and_threshold_is_respected():
     from plugins.pose_depth import observe
 

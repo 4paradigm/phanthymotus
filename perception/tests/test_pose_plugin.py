@@ -1567,10 +1567,14 @@ def test_a_global_config_call_keeps_the_fall_thresholds():
     assert merged["fall_drop_window_s"] == 1.5
 
 
-def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure():
+@pytest.mark.parametrize("depth_size", [(FRAME_W, FRAME_H), (320, 180)])
+def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure(depth_size):
     rgb = dict(id="head", width=FRAME_W, height=FRAME_H, format="image/jpeg",
                K=[500, 0, 320, 0, 500, 240, 0, 0, 1])
-    depth = dict(rgb, format="image/depth-zlib", vendor={"registration_to_color": "registered"})
+    w, h = depth_size
+    depth = dict(rgb, width=w, height=h, format="image/depth-zlib",
+                 K=[500 * w / FRAME_W, 0, w / 2, 0, 500 * h / FRAME_H, h / 2, 0, 0, 1],
+                 vendor={"registration_to_color": "registered"})
     plugin, _ = _plugin()
     args = {"instance_id": "pair", "input_topic": "/d", "input_topics": ["/d", "/rgb"]}
     plugin.dispatch("pose", dict(args, action="start", camera_info={"/rgb": rgb, "/d": depth}))
@@ -1593,7 +1597,7 @@ def test_pose_registered_depth_matches_capture_stamp_and_keeps_2d_on_failure():
             return json.loads(skeleton.messages[-1])
 
         def send_depth(seconds, millimetres):
-            data = np.full((FRAME_H, FRAME_W), millimetres, dtype="<u2")
+            data = np.full((h, w), millimetres, dtype="<u2")
             msg = _FakeCompressedImage(zlib.compress(data.tobytes()) if millimetres else b"bad")
             msg.header.stamp.sec = seconds
             depth_sub.callback(msg)
