@@ -327,12 +327,14 @@ class NavigationMap:
 
     # Estimated (pending real-robot calibration): max_shift_m=0.20 m absorbs typical
     # localization jitter when the start footprint grazes a static-map obstacle.
-    def _nearest_clear_start(self, start, radius, heading=None, max_shift_m=.20):
+    def _nearest_clear_start(self, start, radius, heading=None, max_shift_m=.20, goal=None):
         """Snap a free-cell start whose footprint grazes an obstacle to the nearest clear cell."""
         a = self._grid(start)
         sx, sy = math.floor(a[0]), math.floor(a[1])
         if not (0 <= sx < self.width and 0 <= sy < self.height) or self._blocked[sy, sx]:
             return None
+        g = self._grid(goal) if goal is not None else None
+        base_goal_m = math.hypot(g[0] - a[0], g[1] - a[1]) * self.resolution if g is not None else 0.
         max_cells = int(math.ceil(max_shift_m / self.resolution))
         candidates = []
         for dy in range(-max_cells, max_cells + 1):
@@ -343,8 +345,12 @@ class NavigationMap:
                 cand = (nx + .5, ny + .5)
                 dist_m = math.hypot(cand[0] - a[0], cand[1] - a[1]) * self.resolution
                 if dist_m <= max_shift_m:
-                    candidates.append((dist_m, cand))
-        for _, cand in sorted(candidates, key=lambda item: item[0]):
+                    score = dist_m
+                    if g is not None:
+                        cand_goal_m = math.hypot(g[0] - cand[0], g[1] - cand[1]) * self.resolution
+                        score += .35 * (cand_goal_m - base_goal_m)
+                    candidates.append((score, dist_m, cand))
+        for _, _, cand in sorted(candidates, key=lambda item: (item[0], item[1])):
             if not self._clear(a, cand, .01):
                 continue
             if self._clear(cand, cand, radius) or (
@@ -399,6 +405,8 @@ class NavigationMap:
         if effective_goal is None:
             return None
         a = self._grid(start)
+        eg = self._grid(effective_goal)
+        base_goal_m = math.hypot(eg[0] - a[0], eg[1] - a[1]) * self.resolution
         sx, sy = math.floor(a[0]), math.floor(a[1])
         max_cells = int(math.ceil(max_escape_m / self.resolution))
         candidates = []
@@ -413,9 +421,11 @@ class NavigationMap:
                 cand = (nx + .5, ny + .5)
                 dist_m = math.hypot(cand[0] - a[0], cand[1] - a[1]) * self.resolution
                 if dist_m <= max_escape_m:
-                    candidates.append((dist_m, cand))
+                    cand_goal_m = math.hypot(eg[0] - cand[0], eg[1] - cand[1]) * self.resolution
+                    score = dist_m + .35 * (cand_goal_m - base_goal_m)
+                    candidates.append((score, dist_m, cand))
         tried = 0
-        for _, cand in sorted(candidates, key=lambda item: item[0]):
+        for _, _, cand in sorted(candidates, key=lambda item: (item[0], item[1])):
             if not self._clear(cand, cand, self._radius):
                 continue
             if not self._escape_ray_ok(a, cand):
@@ -463,7 +473,7 @@ class NavigationMap:
             start_clear = (self._clear(a, a, self._radius)
                            or (self._rect is not None and heading is not None
                                and self._rectangle_clear(a, a, heading)))
-            snapped_start = (self._nearest_clear_start(start, self._radius, heading=heading)
+            snapped_start = (self._nearest_clear_start(start, self._radius, heading=heading, goal=goal)
                              if not start_clear else None)
             if snapped_start is not None:
                 for g in (goal, snapped_goal):
