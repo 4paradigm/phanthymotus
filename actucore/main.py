@@ -301,7 +301,7 @@ def make_handler():
                 log.debug(f"Client disconnected before response")
             except Exception as e:
                 if is_vla_config:
-                    log.error("VLA config RPC failed")
+                    log.error("VLA config RPC failed: %s", type(e).__name__)
                 else:
                     log.error(f"RPC error: {e}", exc_info=True)
                 try:

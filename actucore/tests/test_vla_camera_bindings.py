@@ -148,6 +148,50 @@ def test_legacy_single_only_and_stable_declaration_without_a_map():
         resolve_cameras(wires, mapping)  # declaration and configured ID disagree
 
 
+@pytest.mark.parametrize('count, keys', [(1, ['camera']), (3, None), (3, ['camera', 'camera_left', 'camera_right'])])
+def test_canonical_camera_ids_use_their_own_suffix_not_wire_order(count, keys):
+    _stub_ros_messages()
+    wires, _ = ports(count)
+    names = ['camera', 'camera_left', 'camera_right'][:count]
+    for wire, name in zip(wires, names):
+        wire['camera_info']['id'] = 'rig/serial/' + name
+    graph = _Graph({w['topic']: ['sensor_msgs/msg/CompressedImage'] for w in wires})
+    binding, reason = make_card()._bind_inputs(graph, [w['topic'] for w in reversed(wires)],
+                                               _caps(n_cameras=count, camera_keys=keys), wires)
+    assert not reason and binding['named_cameras']
+    assert binding['images'] == {name: w['topic'] for name, w in zip(names, wires)}
+    assert [binding['cameras'][name]['camera_id'] for name in names] == [w['camera_info']['id'] for w in wires]
+
+
+@pytest.mark.parametrize('ident, keys', [('rig/head', ['front']), ('rig/..', None), ('rig/', ['cam0'])])
+def test_legacy_single_unmatched_suffix_keeps_identity_and_uses_cam0(ident, keys):
+    _stub_ros_messages()
+    wires, _ = ports(1)
+    wires[0]['camera_info']['id'] = ident
+    topic = wires[0]['topic']
+    graph = _Graph({topic: ['sensor_msgs/msg/CompressedImage']})
+    binding, reason = make_card()._bind_inputs(graph, [topic], _caps(n_cameras=1, camera_keys=keys), wires)
+    assert not reason and binding['images'] == {'cam0': topic} and not binding['named_cameras']
+    assert binding['cameras']['cam0']['camera_id'] == ident
+    with pytest.raises(ValueError):
+        resolve_cameras(wires, expected_keys=keys)  # no legacy fallback for other callers
+
+
+@pytest.mark.parametrize('ids, keys', [
+    (['rig/head', 'other/head'], None), (['rig/head', 'rig/..'], None),
+    (['rig/head', 'rig/right'], ['head', 'left']), (['head'], ['front']),
+    (['rig/head'], 'head'), (['rig/head'], [{}]), (['rig/head'], ['head', 'head']),
+])
+def test_bad_camera_keys_never_silently_select_another_view(ids, keys):
+    wires, _ = ports(len(ids))
+    for wire, ident in zip(wires, ids):
+        wire['camera_info']['id'] = ident
+    graph = _Graph({w['topic']: ['sensor_msgs/msg/CompressedImage'] for w in wires})
+    binding, reason = make_card()._bind_inputs(graph, [w['topic'] for w in wires],
+                                               _caps(n_cameras=len(ids), camera_keys=keys), wires)
+    assert binding is None and reason and not graph.subscribed
+
+
 @pytest.mark.parametrize('bad', ['role', 'camera_id', 'cam_key', 'foreign_topic', 'traversal'])
 def test_ambiguous_or_unsafe_bindings_fail(bad):
     wires, mapping = ports(2)

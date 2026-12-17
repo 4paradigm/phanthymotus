@@ -16,6 +16,7 @@ Run: cd actucore && PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/tes
 
 from __future__ import annotations
 
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import pathlib
@@ -27,6 +28,7 @@ import sys
 import threading
 import time
 import types
+import zlib
 
 import pytest
 
@@ -165,8 +167,53 @@ def test_already_encoded_frames_are_not_re_encoded(http):
 
     make_provider().infer(_observation(images={"main": b"jpegbytes"}))
 
-    import base64
     assert base64.b64decode(http.payload()["images"]["main"]) == b"jpegbytes"
+
+
+def test_depth_sizes_follow_bound_ports_not_camera_order_or_rgb_size(http):
+    from test_vla_card import _Graph, make_card
+
+    fmt = "image/depth-zlib"
+    wires = [dict(topic=topic, format=fmt, camera_info=dict(schema="motus.camera/1", topic=topic, id=key,
+                                                          width=w, height=h))
+             for topic, key, w, h in [("/a", "wide", 848, 480), ("/b", "legacy", None, None)]]
+    graph = _Graph({wire["topic"]: ["sensor_msgs/msg/CompressedImage"] for wire in wires})
+    http._responses["/capabilities"] = dict(CAPABILITIES, camera_keys=["legacy", "wide"], needs_state=False,
+                                           camera_formats={"wide": fmt, "legacy": fmt})
+    http._responses["/infer"] = {"actions": [[0.0] * 14]}
+    provider = make_provider()
+    card = make_card(provider="vla_cloud")
+    card._capabilities = provider.capabilities()
+    card._binding, reason = card._bind_inputs(graph, ["/a", "/b"], card._capabilities, wires)
+    assert not reason, reason
+    raw = b"\xe8\x03" * (848 * 480)
+    wide, legacy = zlib.compress(raw), zlib.compress(bytes(640 * 480 * 2))
+    for _, topic, callback, _ in graph.subscribed:
+        assert callback(types.SimpleNamespace(data=wide if topic == "/a" else legacy))
+    obs = card.observation()
+    provider.infer(obs)
+    assert {key: base64.b64decode(data) for key, data in http.payload()["images"].items()} == {
+        "wide": wide, "legacy": legacy}
+    assert "depth_bytes" not in http.payload()
+    for invalid in (legacy, zlib.compress(raw + b"x"), wide[:-1], wide + b"trailing"):
+        obs.images["wide"] = invalid
+        with pytest.raises(ValueError, match="complete image/depth-zlib"):
+            provider.infer(obs)
+    assert len(http.requests) == 2  # No invalid frame reached /infer.
+
+
+@pytest.mark.parametrize("size", [dict(width=848), dict(height=480), dict(width=True, height=480),
+                                  dict(width=848, height=None), dict(width=848, height=0), dict(width=848.0, height=480),
+                                  dict(width=2**32, height=2**32)])
+def test_invalid_depth_dimensions_are_not_legacy_vga(size):
+    from test_vla_card import _Graph, make_card
+
+    wire = dict(topic="/d", format="image/depth-zlib",
+                camera_info=dict(schema="motus.camera/1", topic="/d", id="depth", **size))
+    graph = _Graph({"/d": ["sensor_msgs/msg/CompressedImage"]})
+    caps = dict(camera_keys=["depth"], camera_formats={"depth": wire["format"]})
+    binding, reason = make_card(provider="vla_cloud")._bind_inputs(graph, ["/d"], caps, [wire])
+    assert binding is None and "width/height" in reason and not graph.subscribed
 
 
 def test_sequence_numbers_increase(http):

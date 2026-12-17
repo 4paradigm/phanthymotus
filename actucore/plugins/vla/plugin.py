@@ -29,6 +29,7 @@ from copy import deepcopy
 import json
 import logging
 import math
+import sys
 import threading
 import time
 from unicodedata import category
@@ -160,11 +161,12 @@ class Observation:
     """
 
     __slots__ = ("images", "state", "eef_state", "prompt", "t_capture_ms", "obs_stamps_ns", "named_cameras",
-                 "received_mono")
+                 "received_mono", "depth_bytes")
 
     def __init__(self, images=None, state=None, prompt="", t_capture_ms=0,
-                 eef_state=None, obs_stamps_ns=None, named_cameras=False, received_mono=None):
+                 eef_state=None, obs_stamps_ns=None, named_cameras=False, received_mono=None, depth_bytes=None):
         self.images = images or {}
+        self.depth_bytes = depth_bytes
         self.state = state
         # 机器人当前的末端位姿，标准布局。和 `state` 是两件事：`state` 的宽度和
         # 含义由 checkpoint 决定，这个由协议定义，只服务于把模型的末端**增量**
@@ -1008,8 +1010,10 @@ class VLAPlugin:
                 if wire is not None:
                     return None, f'{topic}: required bound input is missing or has an unknown DDS type'
                 unknown.append(f"{topic}({'/'.join(types) or '无发布者'})")
+        expected_keys = capabilities.get('camera_keys')
         try:
-            cameras = resolve_cameras(image_wires, self._cfg.get('camera_map'), legacy_single=True)
+            cameras = resolve_cameras(image_wires, self._cfg.get('camera_map'), legacy_single=True,
+                                      expected_keys=expected_keys)
         except ValueError as error:
             return None, str(error)
         if cameras:
@@ -1027,8 +1031,20 @@ class VLAPlugin:
                             for key, view in cameras.items()}
             if formats != wire_formats:
                 return None, 'image/depth-zlib requires matching endpoint camera_formats by cam_key'
+            # Size belongs to the connected depth port, not the model's RGB resize setting.
+            bound['depth_bytes'] = {}
+            for key, view in cameras.items():
+                if view['format'] != depth_format:
+                    continue
+                info = wires[view['topic']].get('camera_info', {})
+                width, height = info.get('width'), info.get('height')
+                if width is None and height is None:
+                    continue  # Legacy depth publisher without geometry.
+                if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
+                        or width * height * 2 >= sys.maxsize):  # zlib takes expected bytes + 1
+                    return None, f'{key}: invalid depth camera_info width/height'
+                bound['depth_bytes'][key] = width * height * 2  # uint16 millimetres
 
-        expected_keys = capabilities.get('camera_keys')
         if self._cfg.get('execution_mode') == 'sync_chunk' and len(cameras) > 1 and expected_keys is None:
             return None, 'sync_chunk with multiple cameras requires explicit model camera_keys'
         if bound.get('named_cameras') and expected_keys is not None and (
@@ -1285,6 +1301,7 @@ class VLAPlugin:
         return Observation(images=images, state=state, eef_state=eef_state,
                            prompt=self._task,
                            t_capture_ms=min(stamps) if stamps else 0, obs_stamps_ns=refs,
+                           depth_bytes=(self._binding or {}).get('depth_bytes'),
                            named_cameras=(self._binding or {}).get('named_cameras', False), received_mono=received)
 
     def _close_node(self):

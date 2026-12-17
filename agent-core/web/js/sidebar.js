@@ -47,6 +47,7 @@ let _scroll = null;
 let _empty  = null;
 let _backdrop = null;
 let _modal    = null;
+let _sidebarMcps = [];
 
 // Cached per-tool config states: { "mcp_id:tool_name": { ... } }
 let _toolConfigs = {};
@@ -130,9 +131,10 @@ export function getToolConfigs() { return _toolConfigs; }
  * Refresh sidebar from pre-fetched MCP list.
  */
 export function renderSidebar(mcps, topicStatuses = {}) {
+  const allMcps = mcps || [];
+  _sidebarMcps = allMcps;
   if (!_scroll) return;
 
-  const allMcps = mcps || [];
   const controllers = allMcps.filter(m => m.category === 'controller');
   const drivers = allMcps.filter(m => m.category === 'driver' && m.online === true);
   const perceptions = allMcps.filter(m => m.category === 'perception' && m.online === true);
@@ -1357,6 +1359,7 @@ const _vlaTopic = value => typeof value === 'string' && /^(?:\/[A-Za-z_][A-Za-z_
 const _vlaImage = value => value === 'image/jpeg' || value === 'image/png' || value === 'image/depth-zlib';
 const _vlaObject = value => value && typeof value === 'object' && !Array.isArray(value);
 const _vlaPositive = value => Number.isSafeInteger(value) && value > 0;
+const _vlaDefaultSteps = maxExec => Math.min(8, maxExec);
 
 function _vlaPort(info, index, side = 'out') {
   const ports = info?.['topic_' + side];
@@ -1373,7 +1376,7 @@ function _vlaSyncPreview(descriptor) {
       || sync.max_state_drift.length !== descriptor.dof
       || !sync.max_state_drift.every(n => Number.isFinite(n) && n >= 0)) return null;
   return { ...Object.fromEntries(_vlaBudgetKeys.map(key => [key, sync[key]])),
-           exec_steps: Math.min(8, sync.max_exec_steps) };
+           exec_steps: _vlaDefaultSteps(sync.max_exec_steps) };
 }
 
 async function _vlaInstancePreview(card, signal, opts = {}) {
@@ -1398,8 +1401,11 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
   const savedCard = byId.get(card.id);
   if (savedCard?.mcpId !== card.mcpId || savedCard?.toolName !== 'vla') return null;
   const links = connections.filter(e => e && typeof e === 'object');
-  const topicIn = Array.isArray(savedCard.topicIn) ? savedCard.topicIn : [
-    { format: 'image/jpeg' }, null, { format: 'image/png' }, { format: 'image/depth-zlib' },
+  const mcp = _sidebarMcps.find(m => m.id === card.mcpId);
+  const ports = mcp?.tools?.find(t => t?.name === savedCard.toolName)?.topic_in;
+  // Legacy fallback mirrors VLAPlugin.get_tools() in actucore/plugins/vla/plugin.py.
+  const topicIn = [ports, savedCard.topicIn].find(Array.isArray) || [
+    { format: 'image/jpeg' }, { format: 'state/joint' }, { format: 'image/png' }, { format: 'image/depth-zlib' },
   ];
   const imageLinks = links.filter(e => e.toCardId === card.id && _vlaImage(e.format)
     && _vlaPort({ topic_in: topicIn }, e.toPortIdx, 'in')?.format === e.format);
@@ -1459,7 +1465,7 @@ async function _vlaInstancePreview(card, signal, opts = {}) {
   });
   const keys = vla?.capabilities?.camera_keys;
   return { views: [...views].map(([topic, [id, format]]) => [topic, id, format]), keys: Array.isArray(keys)
-      ? [...new Set(keys.filter(k => typeof k === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(k)))] : [],
+      ? [...new Set(keys.filter(_vlaKey))] : [],
     formats: vla?.capabilities?.camera_formats, controlHz: vla?.capabilities?.control_hz,
     probeError: !vla || Boolean(vla.probe_error) || vla.state === 'error' || (!vla.state && Boolean(vla.error)),
     budget: tapsVerified ? _vlaSyncPreview(servo?.control_interface) : null };
@@ -1471,6 +1477,7 @@ function _vlaPreviewElement(tag, text) {
   return el;
 }
 
+// Match _KEY in actucore/plugins/camera_bindings.py; camera IDs need not be feature keys.
 const _vlaKey = key => typeof key === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(key);
 const _vlaDepth = 'image/depth-zlib';
 const _vlaCloudKeys = ['provider', 'endpoint', 'api_key', 'cloud_model_name', 'timeout_ms'];
@@ -1651,7 +1658,7 @@ function _vlaSyncEditor(host, input) {
     steps.disabled = !_vlaPositive(value?.max_exec_steps);
     steps.max = steps.disabled ? '' : String(value.max_exec_steps);
     steps.value = !steps.disabled && _vlaPositive(value.exec_steps) ? String(value.exec_steps) : '';
-    steps.placeholder = steps.disabled ? '' : String(Math.min(8, value.max_exec_steps));
+    steps.placeholder = steps.disabled ? '' : String(_vlaDefaultSteps(value.max_exec_steps));
   };
   steps.addEventListener('input', () => {
     const n = steps.valueAsNumber;

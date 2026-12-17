@@ -10,17 +10,23 @@ def _identity(value):
             and value.isprintable())
 
 
-def resolve_cameras(image_bindings, camera_map=None, *, legacy_single=False):
+def resolve_cameras(image_bindings, camera_map=None, *, legacy_single=False, expected_keys=None):
     """A nonempty map is exhaustive: it cannot add a wire or omit a required view.
 
-    Driver IDs are opaque and may contain slashes. Never turn those into guessed
-    feature/directory names: require an explicit safe cam_key in that case.
+    Keep the full driver identity. Only a safe final component can name a model
+    feature; neither topic tails nor wire order establish camera identity.
     """
     if not isinstance(image_bindings, (list, tuple)):
         raise ValueError('image_bindings must be a list of actual image ports')
     if camera_map is not None and not isinstance(camera_map, dict):
         raise ValueError('camera_map must be an object keyed by topic')
+    if expected_keys is not None and (
+            not isinstance(expected_keys, list)
+            or not all(isinstance(k, str) and _KEY.fullmatch(k) for k in expected_keys)
+            or len(set(expected_keys)) != len(expected_keys)):
+        raise ValueError('camera_keys must be a list of unique safe feature names')
     camera_map = camera_map or {}
+    single = legacy_single and len(image_bindings) == 1
     cameras, seen_topics, seen_ids, seen_roles = {}, set(), set(), set()
     for wire in image_bindings:
         if not isinstance(wire, dict) or wire.get('format') not in ('image/jpeg', 'image/png', 'image/depth-zlib'):
@@ -47,7 +53,13 @@ def resolve_cameras(image_bindings, camera_map=None, *, legacy_single=False):
         elif declared is not None:
             camera_id = role = key = declared
             source = 'camera_info'
-        elif legacy_single and len(image_bindings) == 1:
+            if '/' in declared:
+                key = declared.rsplit('/', 1)[-1]
+                if not _KEY.fullmatch(key) or (expected_keys is not None and key not in expected_keys):
+                    if not single or (expected_keys is not None and len(expected_keys) != 1):
+                        raise ValueError(f'{topic}: camera ID has no matching safe model key; check camera_map')
+                    key, source = 'cam0', 'legacy_single'
+        elif single:
             camera_id = role = key = 'cam0'
             source = 'legacy_single'
         else:

@@ -34,6 +34,13 @@ A provider implements four methods:
         和一张 23 维的关节卡片，维度完全吻合，把位姿当关节角发下去就是让机械臂走到
         错误的地方。`negotiate.check()` 现在缺它就拒。
 
+        For `sync_chunk`, `state_names` and `action_names` must each equal the
+        driver's ordered `joint_names`. `action_dim` and optional `state_dim`
+        must equal `dof` (`state_dim` defaults to it). Multiple cameras require
+        explicit `camera_keys`. With depth, `vla_cloud` requires `camera_formats`
+        for every key, using the /infer encoding (`image/jpeg` even for PNG
+        inputs, or `image/depth-zlib`). See docs/vla-sync-chunk.md.
+
     infer(observation, inference_delay=0) -> list[list[float]]
         An action chunk, shape (T, action_dim), already in engineering units.
         A single-step model returns T=1.

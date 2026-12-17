@@ -908,6 +908,12 @@ async def _do_start_project_impl():
                 raise ValueError('反馈环端口索引无效') from None
             return 0
 
+    def _command_key(conn):
+        key = (conn.get('fromCardId'), conn.get('toCardId'), conn.get('fromPortIdx'), conn.get('toPortIdx'))
+        # Unvalidated layout edges can contain non-hashable port indices. Only
+        # validated commands enter the map; let normal port checks report errors.
+        return key if all(v is None or type(v) in (int, str) for v in key) else None
+
     def _binding_of_connection(conn: dict, typed: bool) -> tuple[dict, dict]:
         """Resolve the wire and return the live port separately as camera evidence.
 
@@ -917,8 +923,9 @@ async def _do_start_project_impl():
         reported topic_out without a topic on the wanted port consumed its turn
         and blocked both fallbacks.
         """
-        if id(conn) in command_topics:
-            return {'topic': command_topics[id(conn)], 'format': conn['format']}, {}
+        command_topic = command_topics.get(_command_key(conn))
+        if command_topic:
+            return {'topic': command_topic, 'format': conn['format']}, {}
         from_card_id = conn.get('fromCardId', '')
         raw_idx = conn.get('fromPortIdx', 0)
         try:
@@ -1117,13 +1124,16 @@ async def _do_start_project_impl():
             topic = (props.get('topic') or {}).get('default')
         if not isinstance(topic, str) or not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', topic):
             raise ValueError('无法从 VLA 实例配置或注册声明确定绝对指令 topic')
-        command_topics[id(command)] = topic
+        key = _command_key(command)
+        if key is None:
+            raise ValueError('反馈环指令连线无效')
+        command_topics[key] = topic
         default_mode = (props.get('execution_mode') or {}).get('default', 'continuous')
         if effective.get('execution_mode', default_mode) == 'continuous':
             continuous_feedback.add(target['id'])
 
     def _verify_servo(info, command, feedback):
-        topic = command_topics[id(command)]
+        topic = command_topics[_command_key(command)]
         if (info.get('state') not in ('running', 'ready') or info.get('paused')
                 or info.get('input') != topic):
             raise ValueError(f'Servo 未运行或未订阅指令 topic {topic}')
@@ -1160,7 +1170,7 @@ async def _do_start_project_impl():
             raise ValueError('Servo 反馈 topic 在启动期间发生变化')
 
     def _verify_vla(info, command):
-        topic = command_topics[id(command)]
+        topic = command_topics[_command_key(command)]
         outputs = info.get('topic_out') or [info]
         port = _feedback_port({'topic_out': outputs}, command, output=True)
         if info.get('state') not in ('running', 'loading', 'paused') or port.get('topic') != topic:
@@ -1285,7 +1295,7 @@ async def _do_start_project_impl():
         try:
             _prepare_feedback(command, feedback)
         except ValueError as error:
-            topic_errors[id(command)] = str(error)
+            topic_errors[command['toCardId']] = str(error)
 
     for card in all_ordered:
         tool_name = card.get('toolName', '')
@@ -1299,8 +1309,8 @@ async def _do_start_project_impl():
         try:
             if card_id in to_servo:
                 command, feedback = to_servo[card_id]
-                if id(command) in topic_errors:
-                    raise ValueError(topic_errors[id(command)])
+                if card_id in topic_errors:
+                    raise ValueError(topic_errors[card_id])
                 if not _exclusive_command_link(command):
                     raise ValueError('VLA/Servo 反馈环的指令连线不唯一')
                 # Legacy shared rows can carry instance fields, but cannot authorize early Servo start.
@@ -1382,6 +1392,8 @@ async def _do_start_project_impl():
 # 进程的线程把 GIL 饿死、容器正在重启）会让停止永远挂着。容器内实测：
 # `timeout=None` 对着一个只 accept 不回的端口 25 秒仍未返回；给 5 秒则 5.3 秒失败。
 STOP_CARD_TIMEOUT_S = 5.0
+# 反馈环下游可能仍在收尾已接纳的动作块、释放控制权，不能只等普通卡的 5 秒。
+# stop 与确认 idle 的轮询共用这 18 秒，不是每次 info 各给 18 秒。
 STOP_SERVO_TIMEOUT_S = 18.0
 
 
@@ -1484,6 +1496,9 @@ async def _stop_cards(cards, progress: bool = False, *, connections=()) -> list[
         return entry
 
     async def stop_pair(vla, servo):
+        # 每对的四阶段独立计时，默认预算合计 33s，不是整体耗时上限：
+        # 中断并读 VLA (5s) → 停 Servo 并确认 idle (18s，中断失败也尝试)
+        # → 确认同一会话/代次无待收终态 (5s) → 停 VLA (5s)。前置确认失败则保留回执订阅。
         from mcp_client import call_tool_direct
 
         async def interrupt():

@@ -41,7 +41,7 @@ SCHEMA = "motus.vla/1"
 _PROBE_INTERVAL = 1.0
 _PROBE_TTL = 2.0
 _MAX_REPLY = 1 << 20
-_DEPTH_BYTES = 640 * 480 * 2  # image/depth-zlib: little-endian uint16 millimetres
+_LEGACY_DEPTH_BYTES = 640 * 480 * 2  # Uncalibrated image/depth-zlib: uint16 millimetres.
 # DNS can outlive a stopped card. Keep it bounded across restarts and reserve
 # an independent lane so a stalled inference cannot consume the probe slot.
 _SLOTS = {lane: threading.BoundedSemaphore(8) for lane in ("rpc", "health")}
@@ -179,6 +179,7 @@ class VLACloudProvider:
             capabilities = self._capabilities or {}
             formats = capabilities.get("camera_formats")
             model = self._model or capabilities.get("model")
+        depth_bytes = getattr(observation, "depth_bytes", None) or {}
         payload = {
             "schema": SCHEMA,
             "session_id": self._session,
@@ -189,7 +190,8 @@ class VLACloudProvider:
             "prompt": getattr(observation, "prompt", "") or "",
             "images": {
                 name: base64.b64encode(
-                    _checked_depth(image) if isinstance(formats, dict) and formats.get(name) == "image/depth-zlib"
+                    _checked_depth(image, depth_bytes.get(name, _LEGACY_DEPTH_BYTES))
+                    if isinstance(formats, dict) and formats.get(name) == "image/depth-zlib"
                     else _jpeg(image)).decode()
                 for name, image in (getattr(observation, "images", None) or {}).items()
             },
@@ -392,15 +394,15 @@ class VLACloudProvider:
             connection.close()
 
 
-def _checked_depth(image) -> bytes:
-    if isinstance(image, (bytes, bytearray)):
+def _checked_depth(image, expected_bytes: int = _LEGACY_DEPTH_BYTES) -> bytes:
+    if isinstance(image, (bytes, bytearray)) and type(expected_bytes) is int and expected_bytes > 0:
         stream = zlib.decompressobj()
         try:
-            decoded = stream.decompress(image, _DEPTH_BYTES + 1)
-        except zlib.error:
+            decoded = stream.decompress(image, expected_bytes + 1)
+        except (zlib.error, OverflowError):
             pass
         else:
-            if len(decoded) == _DEPTH_BYTES and stream.eof and not stream.unused_data:
+            if len(decoded) == expected_bytes and stream.eof and not stream.unused_data:
                 return bytes(image)
     raise ValueError("expected a complete image/depth-zlib frame")
 

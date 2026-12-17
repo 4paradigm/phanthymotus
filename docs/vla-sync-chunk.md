@@ -14,19 +14,33 @@
 | `max_state_drift` | 按 Driver `joint_names` 排列的逐轴绝对漂移阈值，单位与描述符一致。 |
 | `max_exec_steps` | 块内步数上限，不能超过模型声明的 `chunk_size`。 |
 | `chunk_deadline_ms` | 从开始回放到验证执行终态的执行预算，与推理等待独立。 |
-| `exec_steps` | 可选；本卡希望执行的步数，须落在协商上限内。 |
+| `exec_steps` | 可选；不填时按协商上限执行。画布预填 `min(8, Driver 的 max_exec_steps)`，保存的值不得超过协商上限。 |
 
 Driver 的 `control_interface.sync_chunk` 为同一组上限，并显式声明 `schema: motus.sync_chunk/1`、绝对 `ready_topic`、绝对 `receipt_topic`。上限取双方较严的值，动作、状态和 Driver 关节轴须明确对齐。本版只接纳纯 `joint_position`。同步块要求一对一的控制拓扑：VLA 恰好一条控制输出，下游也只能有这一条控制输入。额外控制目标（含离线或未声明的下游）或第二个控制源都会使 Core 不传同步扩展；卡片拒绝以同步模式启动，不会自动降为连续模式。这项限制不改变 `continuous` 的常规拓扑与仲裁。
 
-多相机按 `cam_key` 采样，不按画布连线或帧到达顺序。给每路观测绑定唯一 `cam_key`、`camera_id` 和 `role`；需要显式指定时，用 `camera_map` 以实际图像话题为键设置这三个字段。同步模式接多路相机时，provider 的 capabilities 必须显式声明 `camera_keys`，且与绑定的 `cam_key` 集合完全一致；缺失、重复或不匹配时拒绝启动。单路既有接法仍可使用旧默认名称。
+同步模式要求模型的 `capabilities` 声明 `needs_state: true`，不依赖末端状态。`state_names` 和 `action_names` 必须分别与 Driver 的 `joint_names` 逐项同序，`action_dim` 必须等于 `dof`；`state_dim` 可省略，提供时也须等于 `dof`。
+
+相机按 `cam_key` 绑定，不按连线或到帧顺序。同步多相机必须声明不重复的 `camera_keys`，与实际绑定的键集合完全一致。其余规则如下：
+
+- 用实时输出端口的 `camera_info.id` 识别视角；仅当端口没有 `camera_info` 时才使用同话题的顶层标定。未设 `camera_map` 时，带 `/` 的 ID 保留全称作为 `camera_id` 和 `role`，仅取最后一段作为模型键。尾段须为安全键且符合已声明的 `camera_keys`；单路旧接法不匹配或尾段不合法时回退到 `cam0`，多路不匹配或重名则拒绝启动。
+- 如需另行指定模型键，用 `camera_map` 按实际图像话题完整列出每路的 `camera_id`、`role` 和 `cam_key`，各自唯一。`camera_id` 必须与连线声明的完整 ID 一致。
+- 深度输入仅支持 `vla_cloud`。`capabilities.camera_formats` 须按 `cam_key` 列全 `/infer` 的实际编码：彩色为 `image/jpeg`（PNG 转 JPEG），深度为 `image/depth-zlib`。每路深度解压后须为对应输入 `camera_info.width × height × 2` 字节（小端 uint16 毫米）；宽高须成对提供且为正整数，均缺失或均为 `null` 时按 640×480 校验。
 
 `ready_topic` 传 `motus.sync_chunk/1` `kind: state`，带真实关节 `values`、Unix `stamp_ms`、`ready`、`stationary`、`holder`（当前控制来源或 `null`）。首块须有新鲜、静止、可接纳新块的权威测量。卡片只从同一测量语义的 `state/joint` 推理：名称和顺序必须一致，采样值须与权威反馈一致；不能只看向量维数，也不能用目标指令充当位置测量。
 
 ## 画布配置与闭环启停
 
 - **接线与配置**：相机和 Servo 的 `state/joint` 接入 VLA；VLA 的 `control/joint` 接回同一个 Servo。八轴示例为 `joint1` 至 `joint7` 加 `gripper`；`arm` 和 `gripper` 的分组范围、顺序与模式须在模型 `control_groups` 和 Driver 描述符中对齐。在 VLA **实例**配置中选择 `sync_chunk` 模式，按相机实际话题保存 `camera_map`，按 Driver 预算设置 `sync_chunk`；弹窗可辅助填入经核对的连线信息。Core 从 Servo 描述符注入 `ready_topic` 和 `receipt_topic`，不需另画两条边。
-- **启动**：识别到一对一反馈环时，Core 先启动 Servo 并核对其订阅和状态输出，再启动 VLA。命令话题来自有效 VLA 配置或工具声明，显式清空则恢复 schema 默认值，不使用画布缓存。需要运动确认时必须在 Servo 实例显式保存，不能从共享配置继承。VLA `start` 默认进入 `paused` 待命，不立即推理；收到带非空任务的 `execute` 才运行。同步状态为 `blocked` 时，`execute` 显式报错，不会自动恢复。
-- **停机**：Core 先 `interrupt` VLA 使后续命令失效，再停止 Servo，最后停止 VLA。停机调用返回不等于实测已静止；旧块仍需可信终态确认，`reset_sync` 只提供给操作员。
+- **启动**：识别到一对一反馈环时，Core 先启动 Servo 并核对其订阅和状态输出，再启动 VLA。命令话题来自有效 VLA 配置或工具声明，显式清空则恢复 schema 默认值，不使用画布缓存。需要运动确认时必须在 Servo 实例显式保存，不能从共享配置继承。VLA `start` 就绪后进入 `paused` 待命，加载期间可先返回 `loading`，不会自动推理。
+- **执行**：Agent 调用 `execute(task=...)` 开始或切换任务时必须传自然语言指令。直接调用卡片时，只有省略 `task` 或传 `null` 才会依次尝试当前任务和配置默认值；显式空白或无可用任务均报错。同步状态为 `blocked` 时，`execute` 不会自动恢复。
+- **停机**：直接反馈环的 `stop_pair` 与其他卡并行，每对按下表串行执行，四个阶段独立计时，默认预算合计 33 秒，不是整体耗时上限。停机返回不代表实测静止，`reset_sync` 只提供给操作员。
+
+| 阶段 | 预算 | 必须确认的结果 |
+|---|---:|---|
+| VLA `interrupt` + `info` | 5 秒 | 中断并读取会话、代次与回执状态。 |
+| Servo `stop` + `info` | 18 秒（`STOP_SERVO_TIMEOUT_S`） | 即使上一步失败也尝试停机。停止和轮询共用预算，必须确认 `idle`。 |
+| VLA 回执检查 | 5 秒 | 前两步均成功后，确认 `session_id`、`generation` 未变且 `sync_lease_pending` 为 `false`。 |
+| VLA `stop` | 5 秒 | 仅当前三步均成功才停止 VLA；否则报告失败并保留回执订阅。 |
 
 ## 四道返回门与块完成
 
