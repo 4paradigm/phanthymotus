@@ -29,9 +29,13 @@ def resolve(args, graph):
     roles = {}
     for topic in dict.fromkeys(topics):
         entry = bindings.get(topic, {})
-        role = FORMATS.get(entry if isinstance(entry, str) else entry.get("format"))
+        fmt = entry if isinstance(entry, str) else entry.get("format")
+        if fmt == "data/json" and isinstance(entry, dict) and entry.get("schema") not in (None, PLAYBACK_SCHEMA):
+            role = None
+        else:
+            role = FORMATS.get(fmt)
         available = graph.get(topic, [])
-        if not role and len(available) == 1:
+        if not role and fmt != "data/json" and len(available) == 1:
             role = types.get(available[0])
         if not role or role in roles or topic == TOPIC:
             raise ValueError("Connect one JPEG, one mono PCM and optionally one playback level")
@@ -117,7 +121,11 @@ class AVSpeakerPlugin:
                  "description": "结合人声、唇动及可选回放电平，输出当前可见发言人横坐标",
                  "inputSchema": {"type": "object", "required": ["action"], "properties": {
                      "action": {"type": "string", "enum": ["start", "info", "stop"]}}},
-                 "topic_in": [{"format": fmt, "desc": role} for fmt, role in FORMATS.items()],
+                 "topic_in": [
+                     {"format": "image/jpeg", "desc": "video"},
+                     {"format": "audio/pcm-16k", "desc": "audio"},
+                     {"format": "data/json", "schema": PLAYBACK_SCHEMA, "desc": PLAYBACK_SCHEMA},
+                 ],
                  "topic_out": [{"topic": TOPIC, "format": "data/json", "schema": SCHEMA, "desc": SCHEMA}]}]
 
     def dispatch(self, name, args):
@@ -157,6 +165,7 @@ class AVSpeakerPlugin:
             cls = {"audio": AudioChunk, "video": CompressedImage, "reference": String}[role]
             node.create_subscription(cls, topic, lambda m, r=role: inputs.receive(r, m),
                                      qos_profile_sensor_data)
+        # Uses the Jetson image's CPython 3.10 paired with isolated wheels in /opt/avspeaker.
         self.proc = subprocess.Popen(
             ["/usr/bin/python3", "-S", "-u", str(Path(__file__).with_name("worker.py"))],
             env={**os.environ, "PYTHONPATH": "/opt/avspeaker", "GLOG_minloglevel": "2"},
@@ -172,7 +181,7 @@ class AVSpeakerPlugin:
         try:
             if proc.stdout.readline() != b"ready\n":
                 raise RuntimeError("AV inference unavailable")
-            last, prior, previous = 0., None, 0.
+            last, previous = 0., 0.
             epoch = uuid4().hex
             self.state = {"state": "running", "reference": inputs.reference}
             while not done.wait(.02):
@@ -180,9 +189,9 @@ class AVSpeakerPlugin:
                 if pair is None:
                     continue
                 stamp, jpeg, pcm, playback, observed = pair
-                if stamp <= last or jpeg == prior or observed <= previous:
+                if stamp <= last or observed <= previous:
                     continue
-                last, prior, previous = stamp, jpeg, observed
+                last, previous = stamp, observed
                 proc.stdin.write(json.dumps([stamp, len(jpeg), playback]).encode()+b"\n"+pcm+jpeg)
                 proc.stdin.flush()
                 result = json.loads(proc.stdout.readline())

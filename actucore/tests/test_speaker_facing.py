@@ -50,7 +50,9 @@ class TestFacing(unittest.TestCase):
         self.p.tick(self.p.node)
 
     def test_acp(self):
-        schema = self.p.get_tools()[0]["inputSchema"]
+        tool = self.p.get_tools()[0]
+        self.assertEqual(tool["topic_in"][0]["schema"], "motus.visible_speaker/1")
+        schema = tool["inputSchema"]
         self.assertEqual(schema["x-completion"]["actions"], ["follow"])
         first = self.call("follow")["action_id"]
         self.assertIn("error", self.call("follow"))
@@ -63,8 +65,10 @@ class TestFacing(unittest.TestCase):
         self.assertFalse(self.frames)
         second = self.call("follow")["action_id"]
         self.assertNotEqual(first, second)
-        self.call("stop")
-        self.assertEqual(self.results.get(timeout=2)["action_id"], second)
+        with patch("plugins.speaker_facing.threading.Thread") as thread_cls:
+            self.call("stop")
+            thread_cls.assert_called_once()
+            self.assertIs(thread_cls.call_args.kwargs.get("daemon"), True)
 
     def test_yaw_only_and_cancel(self):
         token = self.live()
@@ -112,6 +116,21 @@ class TestFacing(unittest.TestCase):
         d["limits"]["min_magnitude"][5] = .01
         d["limits"]["max_delta_per_step"][5] = .03
         self.assertEqual(validate(d), (.3, .01, .03, 170, .25))
+        # Optional max_delta_per_step and max_hz omitted or None default to card caps.
+        omitted = descriptor()
+        omitted["limits"].pop("max_delta_per_step")
+        omitted["rate"].pop("max_hz")
+        omitted["limits"]["min_magnitude"][5] = .01
+        self.assertEqual(validate(omitted), (.3, .01, .04, 200, .25))
+        explicit_none = descriptor()
+        explicit_none["limits"]["max_delta_per_step"] = None
+        explicit_none["rate"]["max_hz"] = None
+        explicit_none["limits"]["min_magnitude"][5] = .01
+        self.assertEqual(validate(explicit_none), (.3, .01, .04, 200, .25))
+        bad_step = descriptor()
+        bad_step["limits"]["max_delta_per_step"] = [1, 2]
+        with self.assertRaisesRegex(ValueError, "max_delta_per_step"):
+            validate(bad_step)
         d["rate"].update(max_hz=5, watchdog_ms=900)
         with self.assertRaisesRegex(ValueError, "max_hz=5.*10.*watchdog_ms=900.*500"):
             validate(d)

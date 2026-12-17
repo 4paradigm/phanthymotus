@@ -8,6 +8,8 @@ mcp_port: 15730
 plugins:
   speaker_facing:
     enabled: false
+    # Gated by SpeakerFacingPlugin.LIVE_VALIDATED (False in source); setting
+    # this to true alone does not enable live follow until hardware validation lands.
     allow_live: false
   vla:
     # enabled 只决定这张卡片**出不出现**在工具列表和侧边栏里，不决定它动不动。

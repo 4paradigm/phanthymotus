@@ -474,6 +474,48 @@ class CollectorAVDialogueIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertEqual([c[0] for c in hearing_hooks.calls], ['on_hearing'])
 
+    async def test_barge_routes_fire_on_hearing_exactly_once(self):
+        barge_hooks = FakeHooks(mouth_busy=True, bindings={
+            'on_notify': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'speak', 'params': {}}],
+            'on_interrupt_speak': [{'mcp_id': 'q1', 'tool': 'tts', 'action': 'interrupt_all', 'params': {}}],
+            'on_hearing': [{'mcp_id': 'q1', 'tool': 'expression', 'action': 'play', 'params': {'emotion': 'listening'}}],
+        })
+        with mock.patch.object(hooks_mod, 'list_hooks', barge_hooks.list_hooks), \
+                mock.patch.object(hooks_mod, 'has_bindings', barge_hooks.has_bindings), \
+                mock.patch.object(hooks_mod, 'notify_resources', barge_hooks.notify_resources), \
+                mock.patch.object(hooks_mod, 'notify_resource_busy', barge_hooks.notify_resource_busy), \
+                mock.patch.object(hooks_mod, 'fire', barge_hooks.fire):
+            # 1) 忙时带问题打断（steer 路径）：精确触发 1 次 on_hearing。
+            collector.set_busy(True)
+            await self.feed(make_asr_event('打断一下，换个问题', session_id='s1', state='overlap',
+                                           robot_speaking=True))
+            if collector._voice_router.pending:
+                await asyncio.gather(*list(collector._voice_router.pending))
+            await asyncio.sleep(0)
+            self.assertEqual([c[0] for c in barge_hooks.calls].count('on_hearing'), 1)
+            self.assertEqual([c[0] for c in barge_hooks.calls].count('on_interrupt_speak'), 1)
+
+            # 2) 空闲时带问题打断（normal 路径）：精确触发 1 次 on_hearing。
+            barge_hooks.calls.clear()
+            collector.set_busy(False)
+            await self.feed(make_asr_event('打断一下，查下天气', session_id='s1', state='overlap',
+                                           robot_speaking=True))
+            if collector._voice_router.pending:
+                await asyncio.gather(*list(collector._voice_router.pending))
+            await asyncio.sleep(0)
+            self.assertEqual([c[0] for c in barge_hooks.calls].count('on_hearing'), 1)
+            self.assertEqual([c[0] for c in barge_hooks.calls].count('on_interrupt_speak'), 1)
+
+            # 3) 纯打断短语（handled 路径）：精确触发 1 次 on_hearing。
+            barge_hooks.calls.clear()
+            await self.feed(make_asr_event('打断一下', session_id='s1', state='overlap',
+                                           robot_speaking=True))
+            if collector._voice_router.pending:
+                await asyncio.gather(*list(collector._voice_router.pending))
+            await asyncio.sleep(0)
+            self.assertEqual([c[0] for c in barge_hooks.calls].count('on_hearing'), 1)
+            self.assertEqual([c[0] for c in barge_hooks.calls].count('on_interrupt_speak'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

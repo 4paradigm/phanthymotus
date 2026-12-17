@@ -32,7 +32,9 @@ def validate(d):
         return type(x) in (int, float) and -math.inf < x < math.inf
 
     def vector(key, default=None):
-        values = limits.get(key, default)
+        values = limits.get(key)
+        if values is None and default is not None:
+            return default
         if not isinstance(values, (list, tuple)) or len(values) != 6 or not all(map(number, values)):
             errors.append(f"{key}={values!r}, expected 6 finite numbers")
             return [0.] * 6
@@ -44,18 +46,20 @@ def validate(d):
             errors.append(f"axis {i} limits [{lo}, {hi}] must include 0")
     cap = min(.30, -lower[5], upper[5])
     floor = vector("min_magnitude", [0.] * 6)[5]
-    delta = vector("max_delta_per_step")[5]
+    delta = vector("max_delta_per_step", [0., 0., 0., 0., 0., .04])[5]
     if cap <= 0 or delta <= 0 or not 0 <= floor <= min(cap, delta):
         errors.append(f"wz needs positive cap={cap}, step={delta} and 0 <= floor={floor} <= {min(cap, delta)}")
 
     def bound(key, low, high=math.inf, default=None):
-        value = rate.get(key, default)
+        value = rate.get(key)
+        if value is None and default is not None:
+            return default
         if not number(value) or not low <= value <= high:
             errors.append(f"{key}={value!r}, expected [{low}, {high}]")
             return low
         return value
 
-    bound("max_hz", 10)
+    bound("max_hz", 10, default=10)
     bound("watchdog_ms", 150, 500)
     age = bound("max_obs_age_ms", 1, default=250)
     ttl = bound("max_command_ttl_ms", 100, default=200)

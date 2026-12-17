@@ -188,10 +188,10 @@ class VoiceRouter:
                     return "normal"
                 result = await asyncio.wait_for(hooks.fire(hook), timeout=1.)
                 if delivered(result):
-                    fire_hook_async(hooks, "on_hearing")
                     # 仅说了“打断一下”等纯打断短语时只停播报，不再为打断词本身另开 LLM 轮次。
                     if (steer_judge.normalize(fields.get("text") or "") in steer_judge.AV_INTERRUPTS
                             and not fields.get("kws_triggered")):
+                        fire_hook_async(hooks, "on_hearing")
                         return "handled"
                     return "steer" if busy else "normal"
                 return "normal"

@@ -135,9 +135,37 @@ class TestAVSpeaker(unittest.TestCase):
         self.assertIsNone(data.pair(5.3))
 
     def test_ports(self):
+        from unittest.mock import Mock
+        from plugins.avspeaker import AVSpeakerPlugin, PLAYBACK_SCHEMA
         args = {"input_topics": ["/a", "/b"], "input_bindings": {
             "/a": "audio/pcm-16k", "/b": "image/jpeg"}}
         self.assertEqual(resolve(args, {}), {"audio": "/a", "video": "/b"})
         args["input_topics"].append("/c")
         with self.assertRaises(ValueError):
             resolve(args, {"/c": ["audio_msgs/msg/AudioChunk"]})
+        # Declaring schema on topic_in lets typed canvas bindings work with an empty ROS graph.
+        tool = AVSpeakerPlugin({}, Mock()).get_tools()[0]
+        self.assertEqual(
+            tool["topic_in"][2],
+            {"format": "data/json", "schema": PLAYBACK_SCHEMA, "desc": PLAYBACK_SCHEMA},
+        )
+        bound = {
+            "input_topics": ["/video", "/mic", "/level"],
+            "input_bindings": {
+                "/video": {"format": "image/jpeg"},
+                "/mic": {"format": "audio/pcm-16k"},
+                "/level": {"format": "data/json", "schema": PLAYBACK_SCHEMA},
+            },
+        }
+        self.assertEqual(resolve(bound, {}), {"video": "/video", "audio": "/mic", "reference": "/level"})
+        # Missing topic from graph when input_bindings is empty must fail loudly.
+        with self.assertRaises(ValueError):
+            resolve({"input_topics": ["/video", "/mic", "/level"], "input_bindings": {}},
+                    {"/video": ["sensor_msgs/msg/CompressedImage"], "/mic": ["audio_msgs/msg/AudioChunk"]})
+        # Unrelated data/json schema must be rejected instead of bound as playback level.
+        bad_schema = dict(bound, input_bindings={
+            **bound["input_bindings"],
+            "/level": {"format": "data/json", "schema": "motus.other/1"},
+        })
+        with self.assertRaises(ValueError):
+            resolve(bad_schema, {"/level": ["std_msgs/msg/String"]})

@@ -731,7 +731,10 @@ async def _do_start_project_impl():
             topic = _topic_of_connection(conn)
             if topic in wanted:
                 bindings[topic] = binding
-        if any(b.get("schema") and b["schema"] in declared for b in bindings.values()):
+        if bindings and (
+            any(b.get("schema") and b["schema"] in declared for b in bindings.values())
+            or not any(b.get("format") == "data/json" for b in bindings.values())
+        ):
             args["input_bindings"] = info_args["input_bindings"] = bindings
 
         if control_interface:

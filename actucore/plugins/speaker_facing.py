@@ -34,7 +34,8 @@ class SpeakerFacingPlugin:
     def get_tools(self):
         return [{"name": self.NAME, "type": "processor", "multiInstance": False,
                  "description": "面向当前可见发言人，仅原地旋转。默认空跑。",
-                 "topic_in": [{"format": "data/json", "desc": "motus.visible_speaker/1"}],
+                 "topic_in": [{"format": "data/json", "schema": "motus.visible_speaker/1",
+                               "desc": "motus.visible_speaker/1"}],
                  "topic_out": [{"format": "control/velocity", "topic": TOPIC,
                                 "desc": "motus.control/1 twist"}],
                  "inputSchema": {"type": "object", "required": ["action"],
@@ -169,7 +170,7 @@ class SpeakerFacingPlugin:
             return
         self.seq += 1
         now = int(time.time()*1000)
-        # A brake is unconditional, so it has no image observation and uses now.
+        # intentional: zero brake marker uses now (no image observation); never copy to non-zero yaw.
         self.send(control_stream.build(seq=self.seq, source="mcp__actucore__" + self.TOOL,
                   mode="twist", dof=6, values=[0., 0., 0., 0., 0., yaw],
                   stamp_ms=now, obs_stamp_ms=int(self.event["timestamp"]*1000) if yaw else now,
@@ -204,7 +205,7 @@ class SpeakerFacingPlugin:
                             "observed_speaker": self.observed_speaker, "physical_stop_confirmed": False}
         payload = dict(action_id=action_id, tool=self.TOOL, status=status,
                        result=self.last_result, ts=time.time())
-        threading.Thread(target=self._report, args=(payload,), daemon=False).start()
+        threading.Thread(target=self._report, args=(payload,), daemon=True).start()
 
     def _report(self, payload):
         for delay in (.1, .3, 1.):

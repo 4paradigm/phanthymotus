@@ -1287,6 +1287,8 @@ async def _finish_av_route(route, *, ev, facts, seq):
         await _apply_verdict(ev, facts, 'steer' if route == 'steer' else 'queue',
                              '视听对话', 'rule', seq)
     else:
+        if facts is not None and facts.is_asr and facts.text:
+            _fire_hearing_hook(ev)
         await _emit_batch([ev], urgent=True)
 
 
