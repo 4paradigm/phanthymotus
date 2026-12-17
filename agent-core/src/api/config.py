@@ -1269,8 +1269,23 @@ async def _do_stop_project_agent() -> None:
     core = config.main.get('core', {})
     core['project_running'] = False
     config.main['core'] = core
+    # 第 2 段设备收尾之前就把在飞的那一轮连同它的队列作废：只翻 project_running
+    # 的话，正在跑的 turn 会一直走到下一个检查点，期间还会从 steering 里接着取消息，
+    # 而被取消后回塞的 steering 又会在下一轮被当成新任务重放 —— 按"停止"的人要的是
+    # 停，不是"停完接着做刚才的事"。
+    #
+    # fail-safe：取消只是"更早生效"，它自己出任何错都不能让第 1 段失败 —— 第 1 段的
+    # 全部保证是"一个赋值加一次广播，不可能失败"，界面靠它翻按钮。出错就记下来，
+    # 照常走完。
+    cancelled = False
+    try:
+        import collector
+        cancelled = bool(collector.cancel_active_turn())
+    except Exception as error:  # noqa: BLE001
+        print(f'[stop-project] cancel_active_turn failed: {error}')
     await push_event({'type': 'project_state', 'payload': {'running': False}})
-    print('[stop-project] agent loop stopped')
+    print('[stop-project] agent loop stopped'
+          + (' (cancelled active turn)' if cancelled else ''))
 
 
 async def _do_stop_project_teardown() -> list[dict]:
