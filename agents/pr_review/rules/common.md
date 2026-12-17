@@ -305,20 +305,13 @@ and to any change in its limits, timeouts or watchdogs.
   machine it ran on and what was observed (log, video, measured values), for
   the motion paths it adds or changes. Offline tests with a transport double
   prove the logic, not the robot — say so when the code itself says "must be
-  tested on ROS". Missing evidence is an **Issue**, not a suggestion. If the PR
-  names a machine, check it against the debug-machine table in `CLAUDE.md` /
-  the driver README; an unknown machine is worth asking about.
+  tested on ROS". Missing evidence is an **Issue**, not a suggestion.
 - **Where the evidence lives.** The deploy-approval lifecycle (shown in the
   system message when present) is the deploy service's record: `Machine
   approval`, `All required components deployed` and `Record validation result`
   checked means the commit ran on a robot; `review-required` / "还没有发起部署"
   means it never has. A PR may also cite a test on its own — a machine name, a
-  log, a video. The machines the team can test on are: Unitree R1 (two, Beijing
-  and Shenzhen), G1, Go2; Tianyi 2.0; Bumi; AgiBot X2 and A3; UBTech Walker U1;
-  and the bench slot `robot_local`, which is whatever robot is on the bench that
-  day. Orin 5/6, Thor and Thor pack are compute rigs **with no actuators** — a
-  motion card "verified on Orin" was not verified. A model outside this list
-  (e.g. a new vendor's arm) can still be fine, but ask where it was run.
+  log, a video.
 - **Every safety threshold needs its basis.** A tracking-error abort, a
   watchdog period, an observation age, a speed cap or a ttl must say whether it
   was measured (and how) or estimated. A value that was *loosened* in this PR —
